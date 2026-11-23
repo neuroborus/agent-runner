@@ -1,7 +1,7 @@
-import { lstatSync } from "node:fs";
 import { spawnSync } from "node:child_process";
-import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+
+import { listValidationFiles } from "./validation-files.js";
 
 const MODES = new Set(["--check", "--write"]);
 
@@ -12,36 +12,7 @@ function run() {
   }
 
   const repositoryPath = process.cwd();
-  const listed = spawnSync(
-    "git",
-    ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-    {
-      cwd: repositoryPath,
-      encoding: "utf8",
-      maxBuffer: 16 * 1024 * 1024,
-    },
-  );
-  if (listed.status === null) {
-    throw listed.error ?? new Error("Git file discovery did not complete.");
-  }
-  if (listed.status !== 0) {
-    process.stderr.write(listed.stderr);
-    return listed.status ?? 1;
-  }
-
-  const paths = listed.stdout.split("\0").filter((path) => {
-    if (path.length === 0) {
-      return false;
-    }
-    try {
-      return lstatSync(resolve(repositoryPath, path)).isFile();
-    } catch (error) {
-      if (error?.code === "ENOENT") {
-        return false;
-      }
-      throw error;
-    }
-  });
+  const paths = listValidationFiles(repositoryPath).files;
   if (paths.length === 0) {
     return 0;
   }

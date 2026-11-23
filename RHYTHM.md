@@ -7,6 +7,10 @@ remain in the owning documentation.
 
 ## 2026-11-23
 
+- **Validation discovery is independent of staging.** Formatter, Markdown
+  structure and product-map discovery now use validated paths from the exactly
+  resolved, literal `HEAD` tree and an anchored, ignore-pruned worktree walk
+  rather than index entries, so staging cannot change validation evidence.
 - **Exercised Codex model misses pause at the frozen checkpoint.** The Runner
   requires a journaled role completion and a complete catalog miss with no
   invocation effect. It preserves writable reservations and existing

@@ -209,7 +209,7 @@ Run the fast tests:
 npm test
 ```
 
-Format every supported tracked or non-ignored repository file:
+Format every supported HEAD-tracked or non-ignored worktree file:
 
 ```bash
 npm run format
