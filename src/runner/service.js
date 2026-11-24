@@ -647,7 +647,41 @@ export function createRunner(options = {}) {
     return runStore.loadRun(run.runId);
   }
 
-  async function assertClarificationResources(run, request) {
+  // An opted-in precheck labels its own failures. Stop and configuration
+  // rechecks around its single bound retry keep their routes.
+  async function assertClarificationResources(
+    run,
+    request,
+    { reacquisition } = {},
+  ) {
+    if (reacquisition === undefined)
+      return checkClarificationResources(run, request);
+    let rechecking = false;
+    try {
+      await checkClarificationResources(run, request, async () => {
+        rechecking = true;
+        await reacquisition.beforeRetry();
+        rechecking = false;
+      });
+    } catch (cause) {
+      if (!rechecking && cause !== null && typeof cause === "object")
+        cause.clarificationCheck =
+          {
+            listing_race: "control_listing_race_repeated",
+            binding_changed: "control_binding_changed",
+          }[workspace.classifyControlFailure(cause)] ??
+          {
+            ERR_UNSAFE_CLARIFICATION_PATH: "protected_overlap",
+            ERR_REPOSITORY_ARTIFACT_NOT_IGNORED: "transcript_not_ignored",
+          }[cause.code] ??
+          "control_inspection";
+      throw cause;
+    }
+    // A stop accepted during either traversal prevents the freeze.
+    await reacquisition.beforeFreeze();
+  }
+
+  async function checkClarificationResources(run, request, beforeRetry) {
     const selected = Object.hasOwn(run.pipelineState, "clarificationRoot");
     if (!selected && run.workspace?.kind !== "directory") return;
     if (selected) {
@@ -668,36 +702,73 @@ export function createRunner(options = {}) {
           (!isAbsolute(name) && name !== ".." && !name.startsWith(`..${sep}`))
         );
       };
-      const controlPaths = [];
-      for (const workspacePath of new Set([run.projectPath, rootPath]))
-        controlPaths.push(
-          ...(await workspace.inspectControls({
-            workspacePath,
-            paths: [transcriptPath],
-            stateRoot: runStore.rootPath,
-          })),
-        );
-      const protectedPaths = [
-        run.taskPath,
-        runStore.rootPath,
-        run.projectConfigurationProtection?.path,
-        ...(run.workspace?.policy?.outputPaths ?? []),
-        ...controlPaths,
-      ].filter(Boolean);
-      if (
-        request.artifactRoot !== rootPath ||
-        request.transcriptPath !== transcriptPath ||
-        protectedPaths.some(
-          (path) =>
-            overlaps(path, transcriptPath) || overlaps(transcriptPath, path),
+      const assertDisjoint = (controlPaths) => {
+        const protectedPaths = [
+          run.taskPath,
+          runStore.rootPath,
+          run.projectConfigurationProtection?.path,
+          ...(run.workspace?.policy?.outputPaths ?? []),
+          ...controlPaths,
+        ].filter(Boolean);
+        if (
+          request.artifactRoot !== rootPath ||
+          request.transcriptPath !== transcriptPath ||
+          protectedPaths.some(
+            (path) =>
+              overlaps(path, transcriptPath) || overlaps(transcriptPath, path),
+          )
         )
-      )
-        throw new RunnerError(
-          "Clarification path overlaps protected resources.",
-          {
-            code: "ERR_UNSAFE_CLARIFICATION_PATH",
-          },
-        );
+          throw new RunnerError(
+            "Clarification path overlaps protected resources.",
+            {
+              code: "ERR_UNSAFE_CLARIFICATION_PATH",
+            },
+          );
+      };
+      const owners = [...new Set([run.projectPath, rootPath])];
+      const inspect = (workspacePath, reacquisition) =>
+        workspace.inspectControls({
+          workspacePath,
+          paths: [transcriptPath],
+          stateRoot: runStore.rootPath,
+          ...(beforeRetry === undefined ? {} : { reacquisition }),
+        });
+      const controlPaths = [];
+      if (beforeRetry === undefined)
+        for (const owner of owners)
+          controlPaths.push(...(await inspect(owner)));
+      else {
+        // First pass: record each reached owner's route evidence. A listing
+        // race keeps its partial evidence and accumulated protected paths.
+        const evidence = new Map();
+        let raced = false;
+        for (const owner of owners) {
+          try {
+            const result = await inspect(owner, null);
+            evidence.set(owner, result.evidence);
+            controlPaths.push(...result.controlPaths);
+          } catch (cause) {
+            if (workspace.classifyControlFailure(cause) !== "listing_race")
+              throw cause;
+            evidence.set(owner, cause.evidence);
+            controlPaths.push(...cause.evidence.paths);
+            raced = true;
+            break;
+          }
+        }
+        if (raced) {
+          // An established overlap needs no second traversal.
+          assertDisjoint(controlPaths);
+          await beforeRetry();
+          // One bound retry; a repeated race is terminal.
+          for (const owner of owners)
+            controlPaths.push(
+              ...(await inspect(owner, evidence.get(owner) ?? null))
+                .controlPaths,
+            );
+        }
+      }
+      assertDisjoint(controlPaths);
     }
     // Check the artifact's own enclosing worktree, including external resources.
     let parent = request.artifactRoot;
@@ -1098,7 +1169,23 @@ export function createRunner(options = {}) {
               await monitor?.check();
               // Stop reconciliation still verifies frozen inputs after drift.
               if (operation !== "inspectTranscript") await checkConfiguration();
-              await assertClarificationResources(run, request);
+              await assertClarificationResources(
+                run,
+                request,
+                operation === "freezeTranscript" &&
+                  pipeline.clarificationFreezeReacquisition === true &&
+                  (run.workspace?.kind ?? "git") === "git"
+                  ? {
+                      reacquisition: {
+                        async beforeRetry() {
+                          await monitor?.check();
+                          await checkConfiguration();
+                        },
+                        beforeFreeze: async () => monitor?.check(),
+                      },
+                    }
+                  : {},
+              );
               return invoke(request, ...args);
             },
           ]),

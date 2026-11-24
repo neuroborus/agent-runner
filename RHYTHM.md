@@ -7,6 +7,14 @@ remain in the owning documentation.
 
 ## 2026-11-24
 
+- **Polishing freezes survive transient Git lock churn.** The Git READY freeze
+  and refreeze precheck may reacquire controls once, bound to the first pass's
+  normalized route evidence, when the only change in a controls-only listing is
+  directory timestamps. Overlap found before the retry and any route, pointer,
+  alias or listing substitution still fail closed with a fixed
+  `clarificationCheck` stop label. The demonstrated failure class is fixed; the
+  historical changed directory and its writer remain unknown.
+
 - **Workspace path compaction uses a component trie.** Sorted resolved paths
   keep the same literal ancestor coverage without scanning every pair.
   `outputBaseline` keeps the lexical guard for caller-supplied output roots.

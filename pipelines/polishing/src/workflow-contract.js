@@ -236,6 +236,18 @@ const ADAPTER_FAILURE_FIELDS = Object.freeze([
   ...FAILURE_FIELDS,
   "diagnosticClass",
 ]);
+// Runner labels for a failed opted-in clarification freeze precheck.
+export const CLARIFICATION_CHECKS = Object.freeze([
+  "control_listing_race_repeated",
+  "control_binding_changed",
+  "protected_overlap",
+  "transcript_not_ignored",
+  "control_inspection",
+]);
+const CLARIFICATION_FAILURE_FIELDS = Object.freeze([
+  ...FAILURE_FIELDS,
+  "clarificationCheck",
+]);
 // Runner-owned FINALIZE hygiene issue; the only source of a persisted FAIL
 // whose checks all pass.
 export const RUNNER_HYGIENE_ISSUE_COMMAND =
@@ -7901,6 +7913,19 @@ export function assertRun(run) {
     run.pause ?? {},
     "diagnosticClass",
   );
+  const hasClarificationCheck = Object.hasOwn(
+    run.pause ?? {},
+    "clarificationCheck",
+  );
+  if (
+    hasClarificationCheck &&
+    (!adapterFailure ||
+      hasAdapterDiagnostic ||
+      !hasExactFields(run.pause, CLARIFICATION_FAILURE_FIELDS) ||
+      !CLARIFICATION_CHECKS.includes(run.pause.clarificationCheck))
+  ) {
+    throw workflowError("Polishing clarification check is invalid.");
+  }
   if (
     (hasAdapterDiagnostic &&
       (!adapterFailure ||
@@ -7910,7 +7935,11 @@ export function assertRun(run) {
     (adapterFailure &&
       !hasExactFields(
         run.pause,
-        hasAdapterDiagnostic ? ADAPTER_FAILURE_FIELDS : FAILURE_FIELDS,
+        hasAdapterDiagnostic
+          ? ADAPTER_FAILURE_FIELDS
+          : hasClarificationCheck
+            ? CLARIFICATION_FAILURE_FIELDS
+            : FAILURE_FIELDS,
       ))
   ) {
     throw workflowError("Polishing adapter diagnostic is invalid.");

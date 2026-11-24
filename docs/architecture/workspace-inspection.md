@@ -132,6 +132,29 @@ Routing directories remain pinned by identity and mode, while links and files
 retain full metadata checks. Unrelated sibling creation outside inspected trees
 does not invalidate alias resolution; inspected trees retain their complete
 listing and metadata race checks.
+An optional `reacquisition` makes that query record route evidence (`null`) or
+bind a fresh attempt to earlier evidence, returning `{controlPaths, evidence}`
+for the same normalized declarations; omission keeps the plain sorted result
+and the short-circuit listing guard. Every routing probe (bare markers, the
+enclosing `.git`, each control name and `commondir`) is normalized by basename
+and stat alone: missing, full metadata for links and pointer files, otherwise
+kind and identity, so directory timestamps never enter evidence. A confined
+pointer read must observe its selecting probe. Each inspected or queued
+directory carries the binding verified by its selecting step: the probe
+identity, the last resolved pointer component, a bare parent captured with its
+markers, or an alias's final resolved hop, whose first hop must match the
+selecting link probe. Later inspection and opening must match it, as must an
+earlier visit of that directory reached first through a listing or route. Scope,
+pointer, metadata, alias and listing entries are keyed by kind and path; a
+listing binds its opened identity, realpath, subdirectory names and routing
+entries, and must agree with that attempt's probes, while ordinary files such
+as lock files are not evidence. Only a controls-only listing guard failure whose
+captured realpath, identity, size and link count are unchanged, with passing
+ancestor bindings, is retry-eligible; it carries the declarations, raced
+listing, entries so far and accumulated protected paths. A bound attempt must
+reproduce every earlier entry. Any other change fails closed, and
+`classifyControlFailure` distinguishes `listing_race` and `binding_changed` by
+class only.
 The state location's existing ancestors are also inspected for control overlap.
 Git and shared metadata targets inside the workspace remain protected; unrelated
 external state-ancestor metadata is traversed for nested Git pointers without

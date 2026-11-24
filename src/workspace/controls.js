@@ -13,8 +13,9 @@ import {
   readDirectory,
   same,
   within,
+  WorkspaceSafetyError,
 } from "./paths.js";
-import { readControlFile } from "./snapshot.js";
+import { readControlFileWithStat } from "./snapshot.js";
 import { assertInspectionDirectory, exclusions, isExcluded } from "./scope.js";
 
 export const CONTROL_NAMES = [
@@ -30,12 +31,111 @@ function resolutionMetadata(stat) {
   return stat.isDirectory() ? identity(stat) : observation(stat);
 }
 
+const RACE = "ERR_WORKSPACE_SNAPSHOT_RACE";
+const LISTING_CHANGED =
+  "Workspace directories changed during control discovery.";
+const ROUTING_NAMES = [
+  ...CONTROL_NAMES,
+  "commondir",
+  "HEAD",
+  "objects",
+  "refs",
+];
+
+class ControlBindingChanged extends WorkspaceSafetyError {
+  constructor() {
+    super(LISTING_CHANGED, { code: RACE });
+  }
+}
+
+class ControlListingRace extends WorkspaceSafetyError {
+  constructor(evidence) {
+    super(LISTING_CHANGED, { code: RACE });
+    Object.defineProperty(this, "evidence", { value: evidence });
+  }
+}
+
+export function controlFailureKind(error) {
+  if (error instanceof ControlListingRace) return "listing_race";
+  return error instanceof ControlBindingChanged ? "binding_changed" : null;
+}
+
+function freeze(value) {
+  if (value && typeof value === "object") {
+    for (const child of Object.values(value)) freeze(child);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+// Route evidence depends only on the basename and stat. Directory timestamps
+// are excluded, so transient lock files cannot change it.
+function probeEvidence(path, stat) {
+  if (stat === null) return "missing";
+  const kind = stat.isDirectory()
+    ? "directory"
+    : stat.isSymbolicLink()
+      ? "symlink"
+      : stat.isFile()
+        ? "file"
+        : "special";
+  return stat.isSymbolicLink() ||
+    (stat.isFile() && [".git", "commondir"].includes(basename(path)))
+    ? { kind, ...observation(stat) }
+    : { kind, ...identity(stat) };
+}
+
+const verified = (inspection) => ({
+  identity: inspection.identity,
+  ancestors: inspection.ancestors,
+});
+
 export async function discoverControls(
   fs,
   declarations,
-  { recursive = true, checkpoint = async () => {} } = {},
+  { recursive = true, checkpoint = async () => {}, reacquisition } = {},
 ) {
   const { workspacePath, stateRoot } = declarations;
+  // Opt-in reacquisition records route evidence (`null`) or binds a fresh
+  // attempt to prior evidence. Without it discovery records nothing.
+  const reacquire = reacquisition !== undefined;
+  const entries = new Map(reacquisition?.entries ?? []);
+  const recorded = new Set();
+  function record(kind, path, value) {
+    if (!reacquire) return;
+    const key = `${kind}:${path}`;
+    if (entries.has(key) && !same(entries.get(key), value))
+      throw new ControlBindingChanged();
+    entries.set(key, value);
+    recorded.add(key);
+  }
+  async function probe(path) {
+    const stat = await metadata(fs, path);
+    record("probe", path, probeEvidence(path, stat));
+    return stat;
+  }
+  // A later inspection or open must match the binding its selecting step verified.
+  function bound(binding, inspection) {
+    if (
+      reacquire &&
+      binding !== undefined &&
+      (!same(binding.identity, inspection.identity) ||
+        (binding.ancestors !== undefined &&
+          !same(binding.ancestors, inspection.ancestors)))
+    )
+      throw new ControlBindingChanged();
+    return inspection;
+  }
+  const evidence = (extra = {}) =>
+    freeze({
+      declarations: {
+        workspacePath,
+        paths: declarations.infrastructurePaths,
+        stateRoot,
+      },
+      ...extra,
+      entries: [...recorded].map((key) => [key, entries.get(key)]),
+    });
   const excludePaths = exclusions(declarations);
   assertSafe(
     !workspacePath.split(sep).some((part) => CONTROL_NAMES.includes(part)),
@@ -43,6 +143,18 @@ export async function discoverControls(
   );
   const paths = new Set();
   const roots = [];
+  // Every verified binding applies whenever its directory is opened, including
+  // through a parent listing before the queued visit.
+  const rootBindings = new Map();
+  function queue(root) {
+    roots.push(root);
+    // Default traversal retains no bindings; only reacquisition checks them.
+    if (reacquire && root.binding !== undefined)
+      rootBindings.set(root.path, [
+        ...(rootBindings.get(root.path) ?? []),
+        root.binding,
+      ]);
+  }
   function protect(path, stateOnly) {
     assertSafe(
       excludePaths.every((excluded) => !overlaps(path, excluded)),
@@ -73,6 +185,8 @@ export async function discoverControls(
     let current = dirname(path);
     let pending = [basename(path)];
     let links = 0;
+    let resolved = null;
+    const texts = [];
     const observed = new Map();
     while (pending.length) {
       await checkpoint("controls");
@@ -90,6 +204,8 @@ export async function discoverControls(
         "Provider control aliases cannot traverse writable outputs or state storage.",
       );
       const stat = await metadata(fs, current);
+      // The first hop must be the stat that selected this alias.
+      if (observed.size === 0) record("probe", path, probeEvidence(path, stat));
       if (stat?.isDirectory()) assertInspectionDirectory(current, declarations);
       assertSafe(
         stat && (stat.isDirectory() || stat.isFile() || stat.isSymbolicLink()),
@@ -102,6 +218,7 @@ export async function discoverControls(
         "ERR_WORKSPACE_SNAPSHOT_RACE",
       );
       observed.set(current, resolutionMetadata(stat));
+      resolved = stat;
       if (stat.isSymbolicLink()) {
         assertSafe(
           stat.nlink === 1n && ++links <= 40,
@@ -111,6 +228,7 @@ export async function discoverControls(
           fatal: true,
           ignoreBOM: true,
         }).decode(await fs.readlink(current, { encoding: "buffer" }));
+        texts.push(target);
         current = isAbsolute(target) ? sep : dirname(current);
         pending = [...target.split(sep), ...pending];
       } else
@@ -132,12 +250,19 @@ export async function discoverControls(
       "Provider control aliases changed during resolution.",
       "ERR_WORKSPACE_SNAPSHOT_RACE",
     );
-    return current;
+    const binding = { identity: identity(resolved) };
+    record("alias", path, {
+      hops: [...observed],
+      links: texts,
+      target: current,
+      binding,
+    });
+    return { target: current, binding };
   }
   // Internal aliases protect both the link and its canonical target. The target
   // must be a real directory below the parent, outside Git metadata.
   async function internalAlias(parent, path) {
-    const target = await aliasTarget(path);
+    const { target, binding } = await aliasTarget(path);
     assertSafe(
       target !== parent && within(parent, target),
       "Provider control aliases must target a directory inside their parent.",
@@ -150,15 +275,21 @@ export async function discoverControls(
       !within(target, workspacePath),
       "Control metadata cannot contain the workspace.",
     );
+    const inspection = bound(binding, await inspectPath(fs, target));
     assertSafe(
-      (await inspectPath(fs, target)).kind === "directory",
+      inspection.kind === "directory",
       "Provider control aliases must target a real directory.",
     );
     protect(target, false);
-    roots.push({ path: target, stateOnly: false });
+    queue({
+      path: target,
+      stateOnly: false,
+      binding: verified(inspection),
+    });
   }
   async function pointerDirectory(base, value) {
     let path = isAbsolute(value) ? sep : base;
+    let binding;
     for (const component of value.split(sep).filter(Boolean)) {
       await checkpoint("controls");
       path = location(path, component);
@@ -172,13 +303,15 @@ export async function discoverControls(
         inspection.kind === "directory",
         "Git metadata pointer ancestors must be real directories.",
       );
+      record("metadata", path, inspection);
+      binding = verified(inspection);
     }
-    return path;
+    return { path, binding };
   }
-  async function directory(path, stateOnly) {
+  async function directory(path, stateOnly, binding) {
     assertInspectionDirectory(path, declarations);
     protect(path, stateOnly);
-    const inspection = await inspectPath(fs, path);
+    const inspection = bound(binding, await inspectPath(fs, path));
     assertSafe(
       inspection.kind === "directory",
       "Git metadata must name a real directory.",
@@ -187,16 +320,25 @@ export async function discoverControls(
       !within(path, workspacePath),
       "Control metadata cannot contain the workspace.",
     );
-    roots.push({ path, stateOnly });
+    record("metadata", path, inspection);
+    queue({ path, stateOnly, binding: verified(inspection) });
   }
-  async function gitMetadata(path, stateOnly) {
-    await directory(path, stateOnly);
+  // A pointer read must observe the same file as its selecting probe.
+  async function readPointer(path) {
+    const { text, stat } = await readControlFileWithStat(fs, path);
+    record("probe", path, probeEvidence(path, stat));
+    return text;
+  }
+  async function gitMetadata(path, stateOnly, binding) {
+    await directory(path, stateOnly, binding);
     const commonPath = join(path, "commondir");
-    if (await metadata(fs, commonPath)) {
-      const text = await readControlFile(fs, commonPath);
+    if (await probe(commonPath)) {
+      const text = await readPointer(commonPath);
       const match = /^([^\r\n\0]+)\r?\n?$/u.exec(text);
       assertSafe(match !== null, "Git common-directory pointer is malformed.");
-      await directory(await pointerDirectory(path, match[1]), stateOnly);
+      const target = await pointerDirectory(path, match[1]);
+      record("pointer", commonPath, { text, ...target });
+      await directory(target.path, stateOnly, target.binding);
     }
   }
   async function inspectControls(
@@ -205,11 +347,15 @@ export async function discoverControls(
   ) {
     await checkpoint("controls");
     assertInspectionDirectory(parent, declarations);
+    // Bind a bare parent together with the markers that select it.
+    const selection = reacquire
+      ? verified(await inspectPath(fs, parent))
+      : undefined;
     const [head, objects, refs] = await Promise.all(
       ["HEAD", "objects", "refs"].map((name) =>
         isExcluded(join(parent, name), excludePaths)
           ? null
-          : metadata(fs, join(parent, name)),
+          : probe(join(parent, name)),
       ),
     );
     // An opaque marker cannot disguise a bare control boundary when the other
@@ -225,19 +371,19 @@ export async function discoverControls(
         refs?.isSymbolicLink() ||
         isExcluded(join(parent, "refs"), excludePaths))
     ) {
-      await gitMetadata(parent, stateOnly);
+      await gitMetadata(parent, stateOnly, selection);
     }
     const enclosingRepository =
-      ancestor && (await metadata(fs, join(parent, ".git"))) !== null;
+      ancestor && (await probe(join(parent, ".git"))) !== null;
     for (const name of CONTROL_NAMES) {
       const path = join(parent, name);
-      const stat = await metadata(fs, path);
+      const stat = await probe(path);
       if (
         (stateOnly || (ancestor && !enclosingRepository)) &&
         name !== ".git"
       ) {
         if (stat === null) continue;
-        const target = await aliasTarget(path);
+        const { target, binding } = await aliasTarget(path);
         assertSafe(
           !overlaps(path, stateRoot) && !overlaps(target, stateRoot),
           "State storage must be disjoint from ancestor provider controls.",
@@ -252,8 +398,13 @@ export async function discoverControls(
             ))
         ) {
           protect(target, false);
-          if ((await inspectPath(fs, target)).kind === "directory")
-            roots.push({ path: target, stateOnly: false });
+          const inspection = bound(binding, await inspectPath(fs, target));
+          if (inspection.kind === "directory")
+            queue({
+              path: target,
+              stateOnly: false,
+              binding: verified(inspection),
+            });
         }
         continue;
       }
@@ -266,17 +417,23 @@ export async function discoverControls(
       }
       await inspectPath(fs, path);
       if (name !== ".git") {
-        if (!stateOnly && stat.isDirectory()) roots.push({ path, stateOnly });
+        if (!stateOnly && stat.isDirectory())
+          queue({
+            path,
+            stateOnly,
+            binding: { identity: identity(stat) },
+          });
         continue;
       }
-      let gitDirectory = path;
+      let gitDirectory = { path, binding: { identity: identity(stat) } };
       if (stat.isFile()) {
-        const text = await readControlFile(fs, path);
+        const text = await readPointer(path);
         const match = /^gitdir: ([^\r\n\0]+)\r?\n?$/u.exec(text);
         assertSafe(match !== null, "Git directory pointer is malformed.");
         gitDirectory = await pointerDirectory(parent, match[1]);
+        record("pointer", path, { text, ...gitDirectory });
       }
-      await gitMetadata(gitDirectory, stateOnly);
+      await gitMetadata(gitDirectory.path, stateOnly, gitDirectory.binding);
     }
   }
   async function inspectScope(scope, stateOnly = false, traverse = true) {
@@ -284,10 +441,11 @@ export async function discoverControls(
       missing: true,
       allowLink: true,
     });
+    record("scope", scope, binding);
     if (binding.kind === "directory")
       assertInspectionDirectory(scope, declarations);
     if (recursive && traverse && !stateOnly && binding.kind === "directory")
-      roots.push({ path: scope, stateOnly });
+      queue({ path: scope, stateOnly });
     for (
       let path = binding.kind === "directory" ? scope : dirname(scope);
       ;
@@ -325,31 +483,91 @@ export async function discoverControls(
   // discovered control dependencies. State-only traversal grants no read roots.
   // A later full traversal upgrades an earlier state-only visit.
   const visited = new Map();
+  const opened = new Map();
+  // A listing must agree with this attempt's routing probes for its parent.
+  // Ordinary non-routing files, such as lock files, are not evidence.
+  function recordListing(path, parent, names) {
+    for (const name of ROUTING_NAMES) {
+      const key = `probe:${join(path, name)}`;
+      if (!recorded.has(key)) continue;
+      const probed = entries.get(key);
+      const entry = names.find((candidate) => candidate.name === name);
+      if (
+        (probed === "missing") !== (entry === undefined) ||
+        (entry !== undefined &&
+          entry.directory !== (probed.kind === "directory"))
+      )
+        throw new ControlBindingChanged();
+    }
+    const value = {
+      identity: identity(parent.stat),
+      realpath: path,
+      directories: names
+        .filter((entry) => entry.directory)
+        .map((entry) => entry.name),
+      routing: names.filter((entry) => ROUTING_NAMES.includes(entry.name)),
+    };
+    record("listing", path, value);
+    return [`listing:${path}`, value];
+  }
   async function descend(path, stateOnly) {
     if (isExcluded(path, excludePaths)) return;
-    if (visited.has(path) && (stateOnly || !visited.get(path))) return;
+    if (visited.has(path) && (stateOnly || !visited.get(path))) {
+      // Routes found after a visit must bind the directory it opened.
+      if (opened.has(path))
+        for (const binding of rootBindings.get(path) ?? [])
+          bound(binding, opened.get(path));
+      return;
+    }
     visited.set(path, stateOnly);
     await inspectControls(path, { stateOnly });
     const parent = await openDirectory(fs, path);
+    if (reacquire) opened.set(path, parent.binding);
     try {
+      for (const binding of rootBindings.get(path) ?? [])
+        bound(binding, parent.binding);
       const names = await readDirectory(fs, parent.anchor);
+      const listing = reacquire ? recordListing(path, parent, names) : null;
       for (const entry of names) {
         await checkpoint("controls");
         if (entry.directory) await descend(join(path, entry.name), stateOnly);
       }
-      assertSafe(
-        same(
-          observation(parent.stat),
-          observation(await parent.handle.stat({ bigint: true })),
-        ) && (await fs.realpath(parent.anchor)) === path,
-        "Workspace directories changed during control discovery.",
-        "ERR_WORKSPACE_SNAPSHOT_RACE",
-      );
+      if (reacquire && !recursive) {
+        // Only timestamp churn of an unchanged route is retry-eligible.
+        const before = observation(parent.stat);
+        const after = observation(await parent.handle.stat({ bigint: true }));
+        const resolved = await fs.realpath(parent.anchor);
+        if (!same(before, after) || resolved !== path) {
+          const times = { modifiedNs: "", changedNs: "" };
+          assertSafe(
+            resolved === path &&
+              same({ ...before, ...times }, { ...after, ...times }),
+            LISTING_CHANGED,
+            RACE,
+          );
+          await assertBindings(fs, [parent.binding]);
+          throw new ControlListingRace(
+            evidence({ race: listing, paths: [...paths].sort() }),
+          );
+        }
+      } else
+        assertSafe(
+          same(
+            observation(parent.stat),
+            observation(await parent.handle.stat({ bigint: true })),
+          ) && (await fs.realpath(parent.anchor)) === path,
+          "Workspace directories changed during control discovery.",
+          "ERR_WORKSPACE_SNAPSHOT_RACE",
+        );
       await assertBindings(fs, [parent.binding]);
     } finally {
       await parent.handle.close();
     }
   }
   for (const { path, stateOnly } of roots) await descend(path, stateOnly);
-  return [...paths].sort();
+  if (!reacquire) return [...paths].sort();
+  // A bound attempt must reproduce every prior route entry.
+  for (const [key] of reacquisition?.entries ?? [])
+    if (!recorded.has(key)) throw new ControlBindingChanged();
+  return { controlPaths: [...paths].sort(), evidence: evidence() };
 }

@@ -97,6 +97,13 @@ registered init slow suite; runtime-resource changes retain release-pack coverag
 Fast `test/runner-configuration.test.js` covers relative external selectors in
 polishing and external project commit selections overriding runner custom
 defaults from Git subdirectories in authoring and execution.
+Its lazy clarification-freeze table drives real Polishing and Plan Execution
+runs with perturbed listing-guard stats after the clarification turn retires:
+one transient race freezes once, while bound-owner changes, repeated races,
+overlap found before the retry, removed ignore rules and stops accepted during
+a raced or clean first traversal never freeze, with Git state and transcript bytes unchanged. Plan Execution keeps its
+single-pass outcome. Polishing contract coverage owns the persisted label
+validation and projected guidance.
 
 ## Selected finalization guidance
 

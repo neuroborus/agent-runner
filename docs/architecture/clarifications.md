@@ -28,6 +28,19 @@ Every transcript operation inspects controls from both the target workspace and
 frozen infrastructure owner, and revalidates enclosing-worktree ignored/untracked
 status through the existing workspace and Git owners. Answer previews remain
 read-only; submission and cold append recovery hold the existing leases.
+A descriptor's `clarificationFreezeReacquisition: true` (Polishing only) lets
+the Git READY freeze and refreeze precheck reacquire controls once. After stop
+and configuration checks, the first pass records both owners' route evidence; a
+controls-only listing race keeps that owner's partial evidence and protected
+paths and stops the pass. The existing overlap check then runs on those paths
+before any retry, followed by another stop and configuration check, one fresh
+bound traversal of every owner, the overlap check over all collected paths and
+the unchanged ignored/untracked check. Either success path ends with a final
+stop check before the freeze. A repeated race, binding change or other guard
+failure is terminal and carries a fixed `clarificationCheck` label; stop and
+configuration failures keep their routes, and the freeze runs at most once
+without other effects. Plan Execution, plan authoring, directory runs, previews,
+submissions and other transcript operations keep the single-pass precheck.
 This grants only Runner transcript effects, never provider outputs,
 parent writes, staging or commit authority.
 

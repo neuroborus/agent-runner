@@ -14,7 +14,11 @@ import {
   within,
   WorkspaceSafetyError,
 } from "./paths.js";
-import { CONTROL_NAMES, discoverControls } from "./controls.js";
+import {
+  CONTROL_NAMES,
+  controlFailureKind,
+  discoverControls,
+} from "./controls.js";
 import { exclusions, inspectScope } from "./scope.js";
 import { traversalCheckpoints } from "./traversal.js";
 import { capture, fingerprints, readTextFile } from "./snapshot.js";
@@ -258,31 +262,51 @@ export function createWorkspaceService({ fileSystem = filesystem } = {}) {
 
   // Exact infrastructure destinations need ancestor controls, including Git
   // pointer/shared metadata, without traversing unrelated project content.
-  async function inspectControls({ workspacePath, paths, stateRoot }) {
+  // An optional `reacquisition` records route evidence (`null`) or binds a
+  // fresh attempt to prior evidence, returning `{ controlPaths, evidence }`.
+  async function inspectControls({
+    workspacePath,
+    paths,
+    stateRoot,
+    reacquisition,
+  }) {
     return boundary(async () => {
       workspacePath = location(process.cwd(), workspacePath);
       assertSafe(Array.isArray(paths), "Control paths must be an array.");
       assertSafe(
+        reacquisition === undefined ||
+          reacquisition === null ||
+          Array.isArray(reacquisition?.entries),
+        "Control reacquisition evidence is invalid.",
+      );
+      assertSafe(
         (await inspectPath(fs, workspacePath)).kind === "directory",
         "Workspace must be an ordinary directory.",
       );
-      return freeze(
-        await discoverControls(
-          fs,
-          {
+      const declarations = {
+        workspacePath,
+        stateRoot: location(process.cwd(), stateRoot),
+        inputPaths: [],
+        sourcePaths: [],
+        configurationPaths: [],
+        artifactPaths: [],
+        infrastructurePaths: paths.map((path) => location(workspacePath, path)),
+        outputPaths: [],
+      };
+      assertSafe(
+        !reacquisition ||
+          same(reacquisition.declarations, {
             workspacePath,
-            stateRoot: location(process.cwd(), stateRoot),
-            inputPaths: [],
-            sourcePaths: [],
-            configurationPaths: [],
-            artifactPaths: [],
-            infrastructurePaths: paths.map((path) =>
-              location(workspacePath, path),
-            ),
-            outputPaths: [],
-          },
-          { recursive: false },
-        ),
+            paths: declarations.infrastructurePaths,
+            stateRoot: declarations.stateRoot,
+          }),
+        "Control reacquisition declarations changed.",
+      );
+      return freeze(
+        await discoverControls(fs, declarations, {
+          recursive: false,
+          ...(reacquisition === undefined ? {} : { reacquisition }),
+        }),
       );
     });
   }
@@ -508,6 +532,7 @@ export function createWorkspaceService({ fileSystem = filesystem } = {}) {
     inspect,
     inspectPath: inspectLocalPath,
     inspectControls,
+    classifyControlFailure: controlFailureKind,
     readFile,
     exclusionPath,
     snapshot,

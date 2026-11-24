@@ -41,6 +41,15 @@ Scoped fixtures reject reads of excluded/unselected trees through both ordinary
 and descriptor paths, preserve protected inputs/controls and required link
 dependencies, bind reconstructed selections and routing identities, and cancel
 discovery/file hashing with verified handle closure and bounded anonymous progress.
+Its controls-only reacquisition table uses a real repository and fixture-local
+linked worktrees with hooked descriptor stats, listings and resolutions: only
+timestamp churn of a stable listing, including a transient lock, retries to the
+undisturbed controls with pointers bound to their resolved targets; size, link
+and realpath changes are terminal; probe-to-read, post-selection (including a
+nested control first opened through its parent listing and a later pointer to
+an already visited replacement), between-attempt and
+listing/probe substitutions report `binding_changed`; default queries and
+full inspection keep the short-circuit guard.
 Real captures prove compact baselines detect source and control drift and that
 output baselines derive absent roots only from covered directory ancestors,
 reject blocking file ancestors, uncovered roots, lexically equivalent output

@@ -90,7 +90,12 @@ async function readRegularFile(
   }
 }
 
-export async function readTextFile(fs, path, limit = Number.MAX_SAFE_INTEGER) {
+export async function readTextFile(
+  fs,
+  path,
+  limit = Number.MAX_SAFE_INTEGER,
+  { withStat = false } = {},
+) {
   const parent = await openDirectory(fs, dirname(path));
   try {
     const result = await readRegularFile(
@@ -106,15 +111,20 @@ export async function readTextFile(fs, path, limit = Number.MAX_SAFE_INTEGER) {
       "File parent changed during reading.",
       RACE,
     );
-    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
-      result.bytes,
-    );
+    const text = new TextDecoder("utf-8", {
+      fatal: true,
+      ignoreBOM: true,
+    }).decode(result.bytes);
+    // The returned stat was verified against the descriptor and the full read.
+    return withStat ? { text, stat: result.stat } : text;
   } finally {
     await parent.handle.close();
   }
 }
 
 export const readControlFile = (fs, path) => readTextFile(fs, path, 8192);
+export const readControlFileWithStat = (fs, path) =>
+  readTextFile(fs, path, 8192, { withStat: true });
 
 export async function capture(
   fs,

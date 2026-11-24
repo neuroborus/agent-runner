@@ -88,6 +88,7 @@ import {
   candidateCleanCheckpoint,
   candidateReviewCheckpoint,
   CATALOG_RESOLUTION_DIAGNOSTIC,
+  CLARIFICATION_CHECKS,
   classifyResolutionResult,
   createFinalizationGuidanceDecision,
   createPolishingState,
@@ -1078,12 +1079,20 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
         ? persistedOutputDiagnostic(cause.diagnostic)
         : undefined;
     const diagnosticClass = adapterDiagnosticClass(cause);
+    // Runner-owned freeze precheck labels never combine with other diagnostics.
+    const clarificationCheck =
+      diagnostic === undefined &&
+      diagnosticClass === undefined &&
+      CLARIFICATION_CHECKS.includes(cause?.clarificationCheck)
+        ? cause.clarificationCheck
+        : undefined;
+    const detail = diagnosticClass ?? clarificationCheck;
     const message =
       diagnostic !== undefined
         ? `Polishing failed: ${code} (${diagnostic.role}/${diagnostic.phase} ${diagnostic.field}: ${diagnostic.constraint}).`
-        : diagnosticClass === undefined
+        : detail === undefined
           ? `Polishing failed: ${code}.`
-          : `Polishing failed: ${code} (${diagnosticClass}).`;
+          : `Polishing failed: ${code} (${detail}).`;
     try {
       await transition(
         { ...state(), workflowState: "FAILED" },
@@ -1093,6 +1102,7 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
             code,
             ...(diagnostic === undefined ? {} : { diagnostic }),
             ...(diagnosticClass === undefined ? {} : { diagnosticClass }),
+            ...(clarificationCheck === undefined ? {} : { clarificationCheck }),
           },
           publicActivity: activity("runner", "polishing", "failed", message),
         },

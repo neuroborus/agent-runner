@@ -1,11 +1,23 @@
 import assert from "node:assert/strict";
-import { mkdir, readFile, readdir, symlink, writeFile } from "node:fs/promises";
+import * as fs from "node:fs/promises";
+import {
+  cp,
+  mkdir,
+  readFile,
+  readdir,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { join, relative } from "node:path";
 import test from "node:test";
 
 import {
   createClarificationService,
   createMcpControlPlane,
+  createRunStore,
+  createWorkspaceService,
   getPipeline,
   main,
 } from "../src/index.js";
@@ -18,6 +30,7 @@ import {
   executeFile,
   PLAN,
   runnerFor,
+  transcriptHash,
 } from "./support/index.js";
 
 const CLARIFICATION_OWNERSHIP_VERSIONS = Object.freeze({
@@ -390,3 +403,236 @@ for (const [kind, artifactRoot] of [
     );
   });
 }
+
+// Real Git controls and Runner prechecks; only the listing guard's second
+// descriptor stat of a selected `.git` is perturbed while controls are queried.
+const CLARIFICATION_FREEZE_CASES = [
+  {
+    name: "a transient project race",
+    race: (c, owner) => owner === "project" && c.traversals.length === 1,
+    traversals: ["record", "bind"],
+    freezes: 1,
+  },
+  {
+    name: "an infrastructure race after a changed project binding",
+    external: true,
+    async race(c, owner) {
+      if (owner !== "infrastructure" || c.traversals.length !== 2) return false;
+      const refs = join(c.f.projectPath, ".git", "refs");
+      await cp(refs, `${refs}.new`, { recursive: true });
+      await rm(refs, { recursive: true });
+      await rename(`${refs}.new`, refs);
+      return true;
+    },
+    traversals: ["record", "record", "bind"],
+    check: "control_binding_changed",
+  },
+  {
+    name: "an ignored sibling write",
+    async race(c) {
+      await writeFile(join(c.f.projectPath, "LOCAL_ARTIFACTS", "sibling"), "");
+      return false;
+    },
+    traversals: ["record"],
+    freezes: 1,
+  },
+  {
+    name: "a persistent race",
+    race: (c, owner) => owner === "project",
+    traversals: ["record", "bind"],
+    check: "control_listing_race_repeated",
+  },
+  {
+    name: "a provider alias found before the race",
+    arm: (f) =>
+      symlink("LOCAL_ARTIFACTS", join(f.projectPath, ".codex"), "dir"),
+    race: (c, owner) => owner === "project",
+    traversals: ["record"],
+    check: "protected_overlap",
+  },
+  {
+    name: "a removed ignore rule",
+    arm: (f) => writeFile(join(f.projectPath, ".gitignore"), ""),
+    race: (c, owner) => owner === "project" && c.traversals.length === 1,
+    traversals: ["record", "bind"],
+    check: "transcript_not_ignored",
+  },
+  {
+    name: "a pause accepted during the first traversal",
+    async race(c, owner) {
+      if (owner !== "project" || c.traversals.length !== 1) return false;
+      await c.store.requestOperatorStop({
+        runId: c.runId,
+        kind: "pause_requested",
+        expectedRevision: (await c.store.loadRun(c.runId)).revision,
+        idempotencyKey: "freeze-precheck-pause",
+      });
+      return true;
+    },
+    traversals: ["record", "plain"],
+    paused: true,
+  },
+  {
+    name: "a pause accepted during a clean first traversal",
+    async race(c, owner) {
+      if (owner === "project" && c.traversals.length === 1)
+        await c.store.requestOperatorStop({
+          runId: c.runId,
+          kind: "pause_requested",
+          expectedRevision: (await c.store.loadRun(c.runId)).revision,
+          idempotencyKey: "freeze-precheck-clean-pause",
+        });
+      return false;
+    },
+    traversals: ["record", "plain"],
+    paused: true,
+  },
+  {
+    name: "a Plan Execution race",
+    pipelineId: "plan-execution",
+    race: (c, owner) => owner === "project",
+    traversals: ["plain"],
+    code: "ERR_WORKSPACE_SNAPSHOT_RACE",
+  },
+];
+
+test("clarification freeze prechecks reacquire controls once only for Git Polishing", async (t) => {
+  for (const scenario of CLARIFICATION_FREEZE_CASES)
+    await t.test(scenario.name, async (t) => {
+      const pipelineId = scenario.pipelineId ?? "polishing";
+      const f = await clarificationAppendFixture(t, pipelineId, {
+        mode: "lazy",
+        kind: "ready",
+        external: scenario.external,
+      });
+      if (scenario.external) {
+        await executeFile("git", ["init", "-q", f.rootPath]);
+        await writeFile(
+          join(f.rootPath, ".git/info/exclude"),
+          "/LOCAL_ARTIFACTS/\n",
+        );
+      }
+      const git = async (...args) =>
+        (await executeFile("git", ["-C", f.projectPath, ...args])).stdout;
+      const index = [
+        await git("rev-parse", "HEAD"),
+        await git("ls-files", "-s"),
+      ];
+      const c = {
+        f,
+        armed: false,
+        inspecting: false,
+        traversals: [],
+        freezes: 0,
+      };
+      const owners = new Map([
+        [join(f.rootPath, ".git"), "infrastructure"],
+        [join(f.projectPath, ".git"), "project"],
+      ]);
+      const service = createWorkspaceService({
+        fileSystem: {
+          ...fs,
+          async open(path, flags) {
+            const handle = await fs.open(path, flags);
+            if (!c.inspecting || !owners.has(path)) return handle;
+            const stat = handle.stat.bind(handle);
+            let calls = 0;
+            handle.stat = async (options) => {
+              const value = await stat(options);
+              if (++calls !== 2 || !(await scenario.race(c, owners.get(path))))
+                return value;
+              return Object.assign(
+                Object.create(Object.getPrototypeOf(value)),
+                value,
+                { mtimeNs: value.mtimeNs + 1n, ctimeNs: value.ctimeNs + 1n },
+              );
+            };
+            return handle;
+          },
+        },
+      });
+      const base = createRunStore({ stateRoot: f.stateRoot });
+      c.store = {
+        ...base,
+        async finishAgentTurn(...args) {
+          const run = await base.finishAgentTurn(...args);
+          if (f.calls.length === 1 && !c.armed) {
+            c.transcript = await f.transcript(run);
+            await scenario.arm?.(f);
+            c.armed = true;
+          }
+          return run;
+        },
+      };
+      const clarifications = createClarificationService({ interactive: false });
+      const ready = [];
+      const { runner } = f.open({
+        store: c.store,
+        workspace: {
+          ...service,
+          async inspectControls(request) {
+            if (!c.armed || c.freezes > 0)
+              return service.inspectControls(request);
+            c.traversals.push(
+              request.reacquisition === undefined
+                ? "plain"
+                : request.reacquisition === null
+                  ? "record"
+                  : "bind",
+            );
+            c.inspecting = true;
+            try {
+              return await service.inspectControls(request);
+            } finally {
+              c.inspecting = false;
+            }
+          },
+        },
+        clarifications: {
+          ...clarifications,
+          freezeTranscript(request) {
+            c.freezes += 1;
+            return clarifications.freezeTranscript(request);
+          },
+        },
+        async onActivity(event) {
+          if (event.phase !== "clarification" || event.kind !== "ready") return;
+          ready.push(event);
+          await base.requestOperatorStop({
+            runId: event.runId,
+            kind: "pause_requested",
+            expectedRevision: event.revision,
+            idempotencyKey: "freeze-ready-pause",
+          });
+        },
+      });
+      c.runId = (await runner.create(f.input)).run.runId;
+      const rejection = await runner.resume({ runId: c.runId }).then(
+        () => null,
+        (cause) => cause,
+      );
+      const run = await base.loadRun(c.runId);
+      assert.equal(f.calls.length, 1);
+      assert.deepEqual(c.traversals, scenario.traversals);
+      assert.equal(c.freezes, scenario.freezes ?? 0);
+      assert.deepEqual(
+        [await git("rev-parse", "HEAD"), await git("ls-files", "-s")],
+        index,
+      );
+      const bytes = await f.transcript(run);
+      assert.equal(bytes, c.transcript);
+      if (scenario.freezes) {
+        assert.equal(ready.length, 1);
+        assert.equal(run.pause.reason, "operator_paused");
+        assert.equal(run.pipelineState.clarificationFrozen, true);
+        assert.equal(run.hashes.executionClarifications, transcriptHash(bytes));
+      } else if (scenario.paused) {
+        assert.equal(run.pause.reason, "operator_paused");
+        assert.equal(run.pipelineState.clarificationFrozen, false);
+      } else {
+        assert.equal(rejection?.code, run.pause.code);
+        assert.equal(run.pause.clarificationCheck, scenario.check);
+        if (scenario.code) assert.equal(run.pause.code, scenario.code);
+      }
+    });
+});

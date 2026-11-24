@@ -144,6 +144,8 @@ export async function clarificationAppendFixture(
     store = createRunStore({ stateRoot: paths.stateRoot }),
     clarifications = createClarificationService({ interactive: false }),
     adapters = { codex: adapter },
+    workspace,
+    onActivity,
   } = {}) {
     return {
       store,
@@ -151,6 +153,8 @@ export async function clarificationAppendFixture(
         adapters,
         runStore: store,
         clarifications,
+        workspace,
+        onActivity,
         loadConfiguration: configurationLoader({
           schemaVersion: 1,
           defaultBackend: "codex",

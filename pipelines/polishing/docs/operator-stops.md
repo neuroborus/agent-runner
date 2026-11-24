@@ -52,3 +52,20 @@ takes the terminal `handoff_whitespace_rejected` disposition, an untouched
 handoff remains pending, and an ambiguous index
 retains a safety blocker. Stop reconciliation never stages or commits; resume
 never restages an already verified handoff.
+
+## Clarification Freeze Checks
+
+A failed READY freeze or refreeze precheck is a `FAILED` `internal_failure`
+that may persist one Runner-owned `clarificationCheck` label:
+`control_listing_race_repeated`, `control_binding_changed`,
+`protected_overlap`, `transcript_not_ignored` or `control_inspection`. The
+field is exclusive with output `diagnostic` and adapter `diagnosticClass`;
+legacy and plain failures omit it. Its projection appends
+`Clarification check: <label>.`, states that the failed freeze attempt changed
+no transcript, index or Git state while earlier authorized transcript edits are
+retained, and gives static guidance ending with "then start a new polishing
+run": stop concurrent Git, IDE or provider-control writers; verify that Git
+metadata, pointers, artifact parents and provider controls are intact; remove
+the conflicting control or alias or choose another artifact root; restore an
+ignore rule covering the artifact root and untrack the transcript, because Agent
+Runner never edits ignore rules; or restore the protected controls.

@@ -2790,3 +2790,82 @@ test("v25 polishing append migration rebinds the exact intent for cold replay", 
     await lease.release();
   }
 });
+
+test("clarification-check failures validate their fixed labels and project static guidance", async (t) => {
+  const fixture = await createFixture(t, { worker: [] });
+  const failed = (pause) => ({
+    ...fixture.currentRun,
+    pipelineState: {
+      ...fixture.currentRun.pipelineState,
+      workflowState: "FAILED",
+    },
+    pause: { reason: "internal_failure", ...pause },
+  });
+  const effect =
+    "This failed freeze attempt changed no transcript, index or Git state; earlier authorized transcript edits are retained.";
+  for (const [label, guidance] of [
+    [
+      "control_listing_race_repeated",
+      "Stop concurrent Git, IDE or provider-control writers",
+    ],
+    [
+      "control_binding_changed",
+      "Verify that the Git metadata, pointers, artifact parents and provider controls are intact",
+    ],
+    [
+      "protected_overlap",
+      "Remove the conflicting control or alias, or choose another artifact root",
+    ],
+    [
+      "transcript_not_ignored",
+      "The transcript is tracked or no longer ignored by its enclosing worktree. Agent Runner never edits ignore rules: restore an ignore rule covering the artifact root and untrack the transcript",
+    ],
+    ["control_inspection", "Restore the protected controls"],
+  ]) {
+    const run = failed({
+      code: "ERR_WORKSPACE_SNAPSHOT_RACE",
+      clarificationCheck: label,
+    });
+    assert.doesNotThrow(() => assertRun(run));
+    assert.equal(
+      polishingPipeline.projections.pause(run).explanation,
+      `Polishing failed. Clarification check: ${label}. ${effect} ${guidance}, then start a new polishing run.`,
+    );
+  }
+  for (const [pause, explanation] of [
+    [{ code: "ERR_POLISHING_FAILED" }, "Polishing failed."],
+    [
+      { code: "ERR_BACKEND_FAILED", diagnosticClass: "process_exit" },
+      "Polishing failed. Adapter diagnostic: process_exit.",
+    ],
+  ]) {
+    assert.doesNotThrow(() => assertRun(failed(pause)));
+    assert.equal(
+      polishingPipeline.projections.pause(failed(pause)).explanation,
+      explanation,
+    );
+  }
+  for (const pause of [
+    { code: "ERR_WORKSPACE_SNAPSHOT_RACE", clarificationCheck: "other" },
+    {
+      code: "ERR_BACKEND_FAILED",
+      diagnosticClass: "process_exit",
+      clarificationCheck: "control_inspection",
+    },
+    {
+      code: "ERR_INVALID_POLISHING_OUTPUT",
+      diagnostic: {
+        role: "worker",
+        phase: "finalization",
+        contract: "finalization",
+        field: "status",
+        constraint: "enum",
+      },
+      clarificationCheck: "control_inspection",
+    },
+  ])
+    assert.throws(
+      () => assertRun(failed(pause)),
+      /Polishing (clarification check|output diagnostic) is invalid/u,
+    );
+});
