@@ -314,10 +314,11 @@ test("guidance prints the complete shared rendering without constructing a pipel
 });
 
 test("guidance edit reports whole-document updates and unchanged closes", async () => {
+  const args = ["guidance", "--project=/project", "--", "edit"];
   for (const updated of [true, false]) {
     const stdout = createSink();
     const stderr = createSink();
-    const exitCode = await main(["guidance", "edit", "--project", "/project"], {
+    const exitCode = await main(args, {
       stdout: stdout.stream,
       stderr: stderr.stream,
       createCommandRunner: () => assert.fail("must not construct a runner"),
@@ -419,6 +420,125 @@ test("issues rejects malformed management commands before dispatch", async () =>
     assert.equal(stdout.read(), "");
     assert.notEqual(stderr.read(), "");
   }
+});
+
+test("every command rejects a repeated single-valued option before admission", async () => {
+  for (const [args, option] of [
+    [
+      [
+        "run",
+        "polishing",
+        "--project",
+        "/project",
+        "--project=/other",
+        "--task",
+        "/task",
+      ],
+      "project",
+    ],
+    ...["resume", "pause", "cancel", "status"].map((command) => [
+      [command, "--run", RUN_ID, "--run", RUN_ID],
+      "run",
+    ]),
+    [["guidance", "--project=/project", "--project=/other"], "project"],
+    [["config", "migrate", "--from", "a", "--from", "b"], "from"],
+    [["update", "--check", "--check"], "check"],
+    [["issues", "list", "--limit", "1", "--limit", "2"], "limit"],
+    [["pipelines", "-h", "--help"], "help"],
+    [["mcp", "--version", "-v"], "version"],
+    [["--help", "--run", RUN_ID, "--run", RUN_ID], "run"],
+  ]) {
+    const stdout = createSink();
+    const stderr = createSink();
+    assert.equal(
+      await main(args, {
+        stdout: stdout.stream,
+        stderr: stderr.stream,
+        get runtimeAdmission() {
+          return assert.fail("must not read runtime admission");
+        },
+        get runner() {
+          return assert.fail("must not enter command dispatch");
+        },
+      }),
+      1,
+      args.join(" "),
+    );
+    assert.equal(stdout.read(), "");
+    assert.equal(
+      stderr.read(),
+      `Option '--${option}' may be supplied only once.\n`,
+    );
+  }
+});
+
+test("issues pass repeatable options through in order", async () => {
+  const ISSUE = "11111111-1111-4111-8111-111111111111";
+  const calls = [];
+  const issues = {
+    async list(input) {
+      calls.push(["list", input]);
+      return { issues: [] };
+    },
+    async update(input) {
+      calls.push(["update", input]);
+      return { issueId: input.issueId };
+    },
+  };
+  const runtimeAdmission = {
+    withAdmission: (_kind, operation) => operation(),
+  };
+  for (const args of [
+    ["issues", "list", "--status=open", "--status", "resolved"],
+    [
+      "issues",
+      "update",
+      "--issue",
+      ISSUE,
+      "--expected-revision",
+      "1",
+      "--expected-hash",
+      "a".repeat(64),
+      "--idempotency-key",
+      "key",
+      "--status",
+      "resolved",
+      "--plan-reference",
+      "first.md",
+      "--plan-reference",
+      "second.md",
+      "--commit-reference",
+      "abc",
+      "--commit-reference",
+      "def",
+    ],
+  ]) {
+    assert.equal(
+      await main(args, {
+        stdout: createSink().stream,
+        stderr: createSink().stream,
+        runtimeAdmission,
+        issues,
+      }),
+      0,
+      args.join(" "),
+    );
+  }
+  assert.deepEqual(calls, [
+    ["list", { statuses: ["open", "resolved"] }],
+    [
+      "update",
+      {
+        idempotencyKey: "key",
+        issueId: ISSUE,
+        expectedRevision: 1,
+        expectedHash: "a".repeat(64),
+        status: "resolved",
+        planReferences: ["first.md", "second.md"],
+        commitReferences: ["abc", "def"],
+      },
+    ],
+  ]);
 });
 
 test("help describes the required commands", async () => {
@@ -685,9 +805,10 @@ test("unknown commands fail with usage", async () => {
   assert.match(stderr.read(), /Unknown command: launch/);
 });
 
-for (const args of [
-  ["status", "extra"],
-  ["run", "plan-authoring", "extra"],
+for (const [args, extra] of [
+  [["status", "extra"], "extra"],
+  [["run", "plan-authoring", "extra"], "extra"],
+  [["status", `--run=${RUN_ID}`, "--", "--run"], "--run"],
 ]) {
   test(`unexpected positional argument fails: ${args.join(" ")}`, async () => {
     const stdout = createSink();
@@ -700,7 +821,7 @@ for (const args of [
 
     assert.equal(exitCode, 1);
     assert.equal(stdout.read(), "");
-    assert.match(stderr.read(), /Unexpected argument: extra/);
+    assert.ok(stderr.read().startsWith(`Unexpected argument: ${extra}\n`));
   });
 }
 
@@ -718,8 +839,15 @@ test("version comes from package metadata", async () => {
   assert.equal(stderr.read(), "");
 });
 
-for (const args of [["--bogus"], ["status", "--bogus"]]) {
-  test(`unknown option fails: ${args.join(" ")}`, async () => {
+for (const [args, diagnostic] of [
+  [["--bogus"], /^Unknown option '--bogus'/u],
+  [["status", "--bogus"], /^Unknown option '--bogus'/u],
+  [
+    ["status", `--run=${RUN_ID}`, "--run"],
+    /^Option '--run <value>' argument missing\n/u,
+  ],
+]) {
+  test(`option syntax error fails: ${args.join(" ")}`, async () => {
     const stdout = createSink();
     const stderr = createSink();
 
@@ -730,7 +858,7 @@ for (const args of [["--bogus"], ["status", "--bogus"]]) {
 
     assert.equal(exitCode, 1);
     assert.equal(stdout.read(), "");
-    assert.match(stderr.read(), /Unknown option '--bogus'/);
+    assert.match(stderr.read(), diagnostic);
   });
 }
 

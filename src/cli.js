@@ -196,6 +196,8 @@ Usage:
   agent-run pipelines
   agent-run mcp
 
+Supply each option once unless it is repeatable for the command.
+
 Pipelines:
 ${PIPELINE_USAGE}
 
@@ -695,17 +697,40 @@ function detachedStopCheckpoint(environment) {
 export async function main(args = process.argv.slice(2), options = {}) {
   let parsed;
   try {
-    parsed = parseCommand(args);
-  } catch {
-    return runCommand(args, options);
+    parsed = parseArgs({
+      args,
+      allowPositionals: true,
+      strict: true,
+      tokens: true,
+      options: OPTIONS,
+    });
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      typeof error.code === "string" &&
+      error.code.startsWith("ERR_PARSE_ARGS")
+    ) {
+      (options.stderr ?? process.stderr).write(`${error.message}\n\n${USAGE}`);
+      return 1;
+    }
+    throw error;
   }
+
+  const repeatedOption = repeatedSingleValuedOption(parsed.tokens);
+  if (repeatedOption !== undefined) {
+    (options.stderr ?? process.stderr).write(
+      `Option '--${repeatedOption}' may be supplied only once.\n`,
+    );
+    return 1;
+  }
+
   const admission =
     options.runtimeAdmission ??
     createRuntimeAdmission({ runStore: createRunStore() });
   try {
     return await admission.withAdmission(
       parsed.positionals[0] === "mcp" ? "mcp" : "cli",
-      () => runCommand(args, options, parsed),
+      () => runCommand(parsed, args.length === 0, options),
       async () =>
         [parsed.values.project, parsed.values.task].filter(
           (path) => typeof path === "string",
@@ -763,18 +788,20 @@ function runtimeDiagnostic(code) {
     : `Runtime verification failed (${code}): ${explanation}`;
 }
 
-function parseCommand(args) {
-  return parseArgs({
-    args,
-    allowPositionals: true,
-    strict: true,
-    tokens: true,
-    options: OPTIONS,
-  });
+// Short aliases are tokenized under their long name, so `-h --help` repeats.
+function repeatedSingleValuedOption(tokens) {
+  const seen = new Set();
+  for (const token of tokens) {
+    if (token.kind !== "option" || OPTIONS[token.name].multiple) continue;
+    if (seen.has(token.name)) return token.name;
+    seen.add(token.name);
+  }
+  return undefined;
 }
 
 async function runCommand(
-  args = process.argv.slice(2),
+  { values, positionals },
+  isEmptyInvocation,
   {
     stdout = process.stdout,
     stderr = process.stderr,
@@ -791,33 +818,14 @@ async function runCommand(
     startMcp = serveMcp,
     environment = process.env,
     idempotencyKeyFactory = randomUUID,
-  } = {},
-  previouslyParsed,
+  },
 ) {
-  let parsed;
-  try {
-    parsed = previouslyParsed ?? parseCommand(args);
-  } catch (error) {
-    if (
-      error instanceof Error &&
-      typeof error.code === "string" &&
-      error.code.startsWith("ERR_PARSE_ARGS")
-    ) {
-      stderr.write(`${error.message}\n\n${USAGE}`);
-      return 1;
-    }
-
-    throw error;
-  }
-
-  const { values, positionals } = parsed;
-
   if (values.version) {
     stdout.write(`${packageMetadata.version}\n`);
     return 0;
   }
 
-  if (values.help || args.length === 0) {
+  if (values.help || isEmptyInvocation) {
     stdout.write(USAGE);
     return 0;
   }
@@ -860,25 +868,13 @@ async function runCommand(
     return 1;
   }
 
-  if (["guidance", "config", "update", "issues"].includes(command)) {
-    if (
-      command === "guidance" &&
-      positionals[1] !== undefined &&
-      positionals[1] !== "edit"
-    ) {
-      stderr.write(`Unknown guidance action: ${positionals[1]}\n\n${USAGE}`);
-      return 1;
-    }
-    const seen = new Set();
-    for (const token of parsed.tokens.filter(
-      (token) => token.kind === "option",
-    )) {
-      if (seen.has(token.name) && !OPTIONS[token.name]?.multiple) {
-        stderr.write(`Option '--${token.name}' may be supplied only once.\n`);
-        return 1;
-      }
-      seen.add(token.name);
-    }
+  if (
+    command === "guidance" &&
+    positionals[1] !== undefined &&
+    positionals[1] !== "edit"
+  ) {
+    stderr.write(`Unknown guidance action: ${positionals[1]}\n\n${USAGE}`);
+    return 1;
   }
 
   if (command === "run") {
