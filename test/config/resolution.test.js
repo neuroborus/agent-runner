@@ -966,6 +966,44 @@ test("profile and source conflicts fail closed", () => {
   );
 });
 
+test("inherited object members are unknown profile selections", () => {
+  const configuration = parseRunnerConfiguration(
+    JSON.stringify({
+      schemaVersion: 1,
+      defaultBackend: "codex",
+      profiles: { "codex-work": { backend: "codex", profile: "work" } },
+    }),
+  );
+
+  for (const profile of ["constructor", "__proto__", "toString"]) {
+    for (const [path, roleOverrides, executionOverrides, sourceSession] of [
+      ["polishing.worker.profile", {}, { profile }, null],
+      ["polishing.worker.profile", { worker: { profile } }, {}, null],
+      [
+        "sourceSession.profile",
+        {},
+        {},
+        { backend: "codex", id: "opaque", profile },
+      ],
+    ]) {
+      assert.throws(
+        () =>
+          resolvePipelineConfiguration(
+            "polishing",
+            configuration,
+            roleOverrides,
+            executionOverrides,
+            sourceSession,
+          ),
+        (error) =>
+          error instanceof ConfigurationError &&
+          error.code === "ERR_UNKNOWN_PROFILE" &&
+          error.message === `${path} selects unknown profile: ${profile}.`,
+      );
+    }
+  }
+});
+
 test("role resolution rejects missing backends and invalid overrides", () => {
   const configuration = parseRunnerConfiguration(
     JSON.stringify({ schemaVersion: 1 }),
