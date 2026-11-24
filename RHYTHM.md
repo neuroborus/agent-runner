@@ -7,6 +7,13 @@ remain in the owning documentation.
 
 ## 2026-11-24
 
+- **Codex 0.171.0 directory profiles accept unset transparent TCP metadata.**
+  The adapter treats `transparent_tcp: null` in `config/read` as unset. Omission
+  remains compatible, and non-null values, including `false`, cause rejection.
+  Enforced permissions and launch arguments are unchanged. This addresses the
+  reproduced `config/read` profile mismatch. The historical audit's exact
+  failing predicate remains unknown.
+
 - **Bootstrap reconciliation disagreements are single-line plain text.**
   Reconciliation guidance now shares the polishing plain-text rule, and its
   `disagreement` field adds the portable plain-text-or-empty `pattern` to its

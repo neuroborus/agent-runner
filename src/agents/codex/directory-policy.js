@@ -76,6 +76,7 @@ const NETWORK_NULL_DEFAULTS = Object.freeze([
   "unix_sockets",
   "allow_local_binding",
   "mitm",
+  "transparent_tcp",
 ]);
 
 function withoutNullDefaults(value, fields) {

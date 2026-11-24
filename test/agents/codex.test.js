@@ -3202,6 +3202,7 @@ function withDirectoryDefaults(configuration) {
     unix_sockets: null,
     allow_local_binding: null,
     mitm: null,
+    transparent_tcp: null,
   });
   return effective;
 }
@@ -3839,6 +3840,18 @@ test("fails closed on directory permission substitution before thread selection"
       "network defaults override",
       (profile) => {
         profile.network.allow_local_binding = false;
+      },
+    ],
+    [
+      "transparent TCP disabled override",
+      (profile) => {
+        profile.network.transparent_tcp = false;
+      },
+    ],
+    [
+      "transparent TCP enabled",
+      (profile) => {
+        profile.network.transparent_tcp = true;
       },
     ],
     [

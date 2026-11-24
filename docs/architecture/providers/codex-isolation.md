@@ -20,14 +20,17 @@ before thread selection. The declared-profile comparison treats omission and
 `workspace_roots`, filesystem `glob_scan_max_depth`, and network `proxy_url`,
 `enable_socks5`, `socks_url`, `enable_socks5_udp`, `allow_upstream_proxy`,
 `dangerously_allow_non_loopback_proxy`, `dangerously_allow_all_unix_sockets`,
-`mode`, `domains`, `unix_sockets`, `allow_local_binding` and `mitm`. These are
-unset optional settings in Codex's public configuration representation, including
-0.167.0 `config/read`; no inheritance or workspace-root override is applied.
-Unknown fields and non-null overrides reject, while filesystem access rules and
+`mode`, `domains`, `unix_sockets`, `allow_local_binding`, `mitm` and
+`transparent_tcp`. Codex's public configuration, including 0.167.0 `config/read`,
+can represent unset optional settings as `null`. Codex 0.171.0 `config/read`
+returns `transparent_tcp: null` when unset. Codex documents transparent TCP as
+an explicit optional setting that defaults to off. Inheritance and workspace-root
+overrides remain disallowed. Unknown fields and non-null overrides, including
+`transparent_tcp: false`, cause rejection. Filesystem access rules and
 `network.enabled: false` must match exactly. Legacy omitted-default profiles
-remain supported. This comparison changes neither the requested profile nor
-Git-backed permissions. Model-free fixtures establish representation compatibility,
-not historical failure attribution or successful live audit acceptance.
+remain supported. The requested profile and Git-backed permissions remain as
+declared. Model-free fixtures establish representation compatibility. Historical
+failure attribution and successful live audit acceptance require separate evidence.
 Native permission paths containing glob metacharacters
 (`*`, `?`, `[`, `]`, `{`, `}` or `\`) are rejected before capability approval or
 launch, preserving literal declarations instead of granting pattern-based access.
