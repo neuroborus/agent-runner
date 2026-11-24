@@ -1118,3 +1118,130 @@ test("journaled transcript appends recover exact replacement bytes and reject in
     );
   }
 });
+
+test("already-published appends require the saved payload and exact prior bytes", async (t) => {
+  const location = await createFixture(t);
+  const service = createClarificationService({ interactive: false });
+  await service.ensureTranscript(location);
+  const question = "Which behavior applies?";
+  for (const [operation, payload, differentPayload] of [
+    [
+      "appendQuestionRound",
+      {
+        round: 1,
+        questions: [{ question, whyItMatters: "Behavior differs." }],
+      },
+      { round: 2 },
+    ],
+    [
+      "appendProductDecision",
+      {
+        number: 1,
+        question,
+        whyBlocked: "The behaviors are incompatible.",
+        evidence: ["The task requires a choice."],
+      },
+      { question: "Which other behavior applies?" },
+    ],
+  ]) {
+    for (const prior of [
+      "",
+      "Prior context.",
+      "Prior context.\n",
+      "Prior context.\n\n",
+    ]) {
+      await writeFile(location.transcriptPath, prior);
+      const request = { ...location, ...payload, expectedHash: sha256(prior) };
+      const published = await service[operation](request);
+      const replay = { ...request, resultHash: published.hash };
+      assert.equal(
+        (await service[operation](replay)).content,
+        published.content,
+      );
+      await assert.rejects(
+        service[operation]({ ...replay, ...differentPayload }),
+        isClarificationError("ERR_INVALID_CLARIFICATION"),
+      );
+      await assert.rejects(
+        service[operation]({
+          ...replay,
+          expectedHash: sha256("Different prefix."),
+        }),
+        isClarificationError("ERR_INVALID_CLARIFICATION"),
+      );
+      assert.equal(
+        await readFile(location.transcriptPath, "utf8"),
+        published.content,
+      );
+    }
+  }
+});
+
+test("interrupted appends recover byte-order-mark transcripts and legacy published bytes", async (t) => {
+  const location = await createFixture(t);
+  const service = createClarificationService({ interactive: false });
+  await service.ensureTranscript(location);
+  const plain = "Prior context with café.\n";
+  const mark = "\uFEFF";
+  const original = mark + plain;
+  const request = {
+    ...location,
+    round: 1,
+    questions: [
+      {
+        question: "Which behavior applies?",
+        whyItMatters: "The result differs.",
+      },
+    ],
+    expectedHash: sha256(original),
+  };
+  await writeFile(location.transcriptPath, original);
+  let intent;
+  const published = await service.appendQuestionRound({
+    ...request,
+    persistAppend(proof) {
+      intent = proof;
+    },
+  });
+  assert.deepEqual(intent, {
+    expectedHash: request.expectedHash,
+    hash: published.hash,
+  });
+  const currentBytes = await readFile(location.transcriptPath, "utf8");
+  assert.ok(currentBytes.startsWith(original));
+  assert.equal(published.hash, sha256(currentBytes));
+
+  // The old decoder stripped the mark before rendering the section.
+  const legacyBytes = currentBytes.slice(mark.length);
+  const cold = createClarificationService({ interactive: false });
+  for (const content of [currentBytes, legacyBytes]) {
+    await writeFile(location.transcriptPath, content);
+    const inode = (await lstat(location.transcriptPath)).ino;
+    const resultHash = sha256(content);
+    const resumed = await cold.appendQuestionRound({ ...request, resultHash });
+    assert.equal(resumed.hash, resultHash);
+    assert.equal((await lstat(location.transcriptPath)).ino, inode);
+    await assert.rejects(
+      cold.appendQuestionRound({
+        ...request,
+        resultHash,
+        expectedHash: sha256(mark + "Other prefix."),
+      }),
+      isClarificationError("ERR_INVALID_CLARIFICATION"),
+    );
+    await assert.rejects(
+      cold.appendQuestionRound({ ...request, resultHash, round: 2 }),
+      isClarificationError("ERR_INVALID_CLARIFICATION"),
+    );
+    assert.equal(await readFile(location.transcriptPath, "utf8"), content);
+  }
+
+  // A legacy intent written before replacement retains its saved result hash.
+  await writeFile(location.transcriptPath, original);
+  const resumed = await cold.appendQuestionRound({
+    ...request,
+    resultHash: sha256(legacyBytes),
+  });
+  assert.equal(resumed.hash, sha256(legacyBytes));
+  assert.equal(await readFile(location.transcriptPath, "utf8"), legacyBytes);
+});

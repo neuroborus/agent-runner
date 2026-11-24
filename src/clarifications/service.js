@@ -233,6 +233,8 @@ function contentHash(content) {
   return createHash("sha256").update(content).digest("hex");
 }
 
+const UTF8_BYTE_ORDER_MARK = "\uFEFF";
+
 function appendSection(source, section) {
   const separator =
     source.length === 0 || source.endsWith("\n\n")
@@ -241,6 +243,25 @@ function appendSection(source, section) {
         ? "\n"
         : "\n\n";
   return `${source}${separator}${section}\n`;
+}
+
+function assertPublishedSection(content, section, expectedHash) {
+  const suffix = `${section}\n`;
+  if (content.endsWith(suffix)) {
+    const prefix = content.slice(0, -suffix.length);
+    for (const separator of ["", "\n", "\n\n"]) {
+      if (!prefix.endsWith(separator)) continue;
+      const prior = prefix.slice(0, prefix.length - separator.length);
+      if (
+        appendSection(prior, section) === content &&
+        (contentHash(prior) === expectedHash ||
+          // The legacy decoder stripped one initial mark before appending.
+          contentHash(UTF8_BYTE_ORDER_MARK + prior) === expectedHash)
+      )
+        return;
+    }
+  }
+  throw new ClarificationError("Pending transcript append content changed.");
 }
 
 function formatQuestionRound(round, questions) {
@@ -398,14 +419,28 @@ export function createClarificationService(options = {}) {
       persistAppend,
     } = options;
     assertHash(expectedHash);
-    const snapshot = await inspectTranscript({ artifactRoot, transcriptPath });
+    const { hasByteOrderMark, ...snapshot } = await readTranscript(
+      await resolveTranscriptPath({ artifactRoot, transcriptPath }),
+      { includeByteOrderMark: true },
+    );
+    const prior = hasByteOrderMark
+      ? UTF8_BYTE_ORDER_MARK + snapshot.content
+      : snapshot.content;
     if (resultHash !== undefined) {
       assertHash(resultHash, "resultHash");
-      if (snapshot.hash === resultHash) return snapshot;
+      if (snapshot.hash === resultHash) {
+        assertPublishedSection(prior, section, expectedHash);
+        return Object.freeze(snapshot);
+      }
     }
     assertExpectedHash(snapshot, expectedHash);
-    const content = appendSection(snapshot.content, section);
-    const hash = contentHash(content);
+    let content = appendSection(prior, section);
+    let hash = contentHash(content);
+    if (resultHash !== undefined && resultHash !== hash && hasByteOrderMark) {
+      // A legacy append may already have journaled the bytes without the mark.
+      content = appendSection(snapshot.content, section);
+      hash = contentHash(content);
+    }
     if (resultHash !== undefined && resultHash !== hash)
       throw new ClarificationError(
         "Pending transcript append content changed.",
@@ -414,7 +449,9 @@ export function createClarificationService(options = {}) {
     // hash before replacement, then supplies it on replay.
     await persistAppend?.({ expectedHash, hash });
     await replaceTranscript(snapshot, content);
-    return inspectTranscript(snapshot);
+    const published = await inspectTranscript(snapshot);
+    assertExpectedHash(published, hash);
+    return published;
   }
 
   async function appendQuestionRound(options) {

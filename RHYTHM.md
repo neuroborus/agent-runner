@@ -7,6 +7,14 @@ remain in the owning documentation.
 
 ## 2026-11-23
 
+- **Polishing journals stagnation arbitration before retirement.** Read-only
+  Arbiter attempts keep their charge and candidate binding through recovery.
+  An invalid reply receives one correction, and lost results pause without
+  redispatch. Verified product-decision appends consume the retained intent
+  when Runner publishes the editor authorization. The provider-facing rationale
+  schema now carries the same single-line plain-text subset as the normalizer,
+  which stays strict because the schema cannot reject whitespace-only text.
+
 - **Validation discovery is independent of staging.** Formatter, Markdown
   structure and product-map discovery now use validated paths from the exactly
   resolved, literal `HEAD` tree and an anchored, ignore-pruned worktree walk

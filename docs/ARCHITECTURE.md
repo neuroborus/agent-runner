@@ -118,6 +118,10 @@ Read [Preparation custody](architecture/validation/preparation.md#preparation-cu
 
 Read [Clarification Lifecycle](architecture/clarifications.md#clarification-lifecycle).
 
+[Polishing stagnation arbitration](architecture/pipelines/polishing.md#stagnation-arbitration)
+binds a read-only role attempt to its journaled result or retry proof before
+settling a direction or publishing a product decision.
+
 ## Shared Plan Contracts
 
 Read [Shared Plan Contracts](architecture/shared-plans.md#shared-plan-contracts).

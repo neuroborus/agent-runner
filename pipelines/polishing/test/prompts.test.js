@@ -251,6 +251,10 @@ test("polishing prompts preserve role and product-decision boundaries", () => {
   }
   assert.match(STAGNATION_INSTRUCTIONS, /cannot approve/u);
   assert.match(
+    STAGNATION_INSTRUCTIONS,
+    /rationale as nonempty single-line plain text without control characters or line or paragraph separators, at most 4000 UTF-16 code units/u,
+  );
+  assert.match(
     finalizationBootstrapInstructions({
       selection: "skill",
       skillPath: ".agents/skills/finalization/SKILL.md",

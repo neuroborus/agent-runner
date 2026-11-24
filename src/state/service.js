@@ -276,6 +276,19 @@ export function resolveStateRoot({
   return location;
 }
 
+// Both admission and descriptor replay use the envelope's own migration rules.
+export function normalizeRunMigration(previous, migrated, metadata, activity) {
+  const { schemaVersion, revision, runtimeCompatibility, updatedAt } = metadata;
+  return normalizeRunState(
+    migrateWorkspacePreparation(
+      previous,
+      { ...migrated, schemaVersion, revision, runtimeCompatibility, updatedAt },
+      activity,
+    ),
+    previous.runId,
+  );
+}
+
 export function createRunStore({
   stateRoot = resolveStateRoot(),
   clock = () => new Date(),
@@ -944,6 +957,7 @@ export function createRunStore({
     };
     return deepFreeze({
       run: snapshot.state,
+      activeTurnStart: snapshot.activeTurnStart,
       events: stream ? events : await Array.fromAsync(events),
       hasWritableCatalogRejection:
         writableCatalogAttempt(snapshot.state, snapshot.activeTurnStart) !==
@@ -1511,21 +1525,16 @@ export function createRunStore({
           code: "ERR_INVALID_RUN_MIGRATION",
         });
       }
-      const nextState = normalizeRunState(
-        migrateWorkspacePreparation(
-          snapshot.state,
-          {
-            ...snapshot.state,
-            schemaVersion: RUN_STATE_SCHEMA_VERSION,
-            revision: snapshot.state.revision + 1,
-            pipelineStateVersion,
-            runtimeCompatibility: RUNTIME_COMPATIBILITY,
-            pipelineState,
-            updatedAt: timestamp(snapshot.state.updatedAt),
-          },
-          normalizedActivity,
-        ),
-        record.runId,
+      const nextState = normalizeRunMigration(
+        snapshot.state,
+        { ...snapshot.state, pipelineStateVersion, pipelineState },
+        {
+          schemaVersion: RUN_STATE_SCHEMA_VERSION,
+          revision: snapshot.state.revision + 1,
+          runtimeCompatibility: RUNTIME_COMPATIBILITY,
+          updatedAt: timestamp(snapshot.state.updatedAt),
+        },
+        normalizedActivity,
       );
       await journal.appendTransition(
         runDirectory,

@@ -193,6 +193,11 @@ Read [Operator Pause And Cancellation](operator-stops.md#operator-pause-and-canc
 
 ## Persistence And Resume
 
+Read [stagnation arbitration](review.md#stagnation-arbitration) for the
+resolution order, read-only correction, and settlement rules. The
+[recovery contract](recovery.md#stagnation-attempt-recovery) owns continuation
+proof and operator stops.
+
 Read [Persistence And Resume](persistence.md#persistence-and-resume).
 
 ### Action-free ownership recovery

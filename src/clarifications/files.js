@@ -238,7 +238,10 @@ export async function resolveTranscriptPath(
   });
 }
 
-export async function readTranscript(location) {
+export async function readTranscript(
+  location,
+  { includeByteOrderMark = false } = {},
+) {
   let handle;
   try {
     handle = await open(
@@ -278,6 +281,12 @@ export async function readTranscript(location) {
       ...location,
       content: source,
       hash: hashContent(content),
+      ...(includeByteOrderMark
+        ? {
+            hasByteOrderMark:
+              content[0] === 0xef && content[1] === 0xbb && content[2] === 0xbf,
+          }
+        : {}),
     });
   } catch (cause) {
     if (cause instanceof ClarificationError) {

@@ -10,6 +10,7 @@ import { normalizeReadOnlySnapshotChanges } from "./git/index.js";
 import {
   createRunStore as createStateRunStore,
   MODEL_CATALOG_RETRY_CODE,
+  normalizeRunMigration,
   RUNTIME_COMPATIBILITY,
 } from "./state/index.js";
 import { projectCapabilityBlockerEvidence } from "./trusted-validation/index.js";
@@ -91,6 +92,7 @@ function assertCatalogTransition(
     commitRejection,
     readOnlyAttempt,
     writableAttempt,
+    normalizeRunMigration,
   );
 }
 

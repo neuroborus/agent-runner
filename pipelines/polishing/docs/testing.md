@@ -174,3 +174,9 @@ separate malformed-output budgets, durable retry reservation and exhaustion,
 provider and interruption recovery, scope drift, formatter-bound whole and
 partial overrides, safe CLI/MCP projections, strict version-10 migration, and
 handoff blocked until replacement finalization and fresh confirmation pass.
+
+Stagnation tests cover route precedence, independent and combined correction,
+bounded diagnostic replacement, output exhaustion, drift in finalization-only
+infrastructure, and recovery through durable attempt and decision publication.
+The [Runner effects coverage](../../../docs/testing/runner.md#polishing-stagnation-recovery)
+owns cold catalog, availability, migration, and editor authorization cases.

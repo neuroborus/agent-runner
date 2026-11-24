@@ -430,3 +430,42 @@ their finding count, identity, content, uniqueness and product-decision field
 identities.
 Repeated invalid output pauses at the exact `REVIEW` or `CONFIRM` checkpoint
 with bounded diagnostics and an explicit null retry.
+
+## Stagnation Arbitration
+
+Resolution first takes the handoff shortcut if there are no findings and
+finalization passed. With no failed finalization, eligible per-finding
+arbitration precedes Reviewer reconsideration. A stable-finding pause takes
+precedence over the stagnation window. When that window is reached, arbitration
+requires the arbitration policy and unused authority. Combined additionally
+requires independent findings and no failed finalization. An ineligible
+stagnation route pauses. Below the window, ordinary finding resolution continues.
+
+Runner records the initial attempt before dispatch, and publishes the validated
+direction, product-decision intent, or bounded rejection before retirement.
+Missing or non-object output, classified provider structured-output failure,
+and semantic rejection permit one fresh read-only correction after the first
+diagnosis. A repeat rejection replaces the diagnostic batch and pauses as
+`arbitration_output_invalid` at `RESOLVE_FINDINGS`. Null resume authorizes one
+more correction without resetting the automatic allowance.
+
+Every stagnation direction requires `rationale` as nonempty single-line plain
+text of at most 4000 UTF-16 code units, without control characters or line or
+paragraph separators. The stagnation instructions state this rule, and the
+schema field carries the supported `minLength` and pattern subset. The strict
+normalizer remains authoritative and also rejects whitespace-only text. Its
+rejection carries only the fixed diagnostic
+`rationale`/`nonempty-plain-text-up-to-4000-characters`, never the rejected
+value, and follows the semantic rejection, correction and exhaustion path above
+without granting a direction, decision or renewed allowance.
+
+The checkpoint settles before ordinary resolution or handoff. The transition
+that clears a direction must apply its exact workflow, findings, gate and
+work-report changes. A product-decision
+intent saves the normalized decision, rationale, next number, and prior
+transcript hash. After retirement, Runner journals the matching append with its
+result hash. Verified publication advances the number, updates the transcript
+hash, creates the editor authorization, and retires both records atomically.
+Replay binds the authorization and its full input request to that append.
+An append without a stagnation intent must have been retained by the exact
+version-25 migration.

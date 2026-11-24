@@ -110,3 +110,16 @@ attempt. The version-10 migration initializes metadata without moving checkpoint
 inferring old rejection output, or replaying pending or completed staging effects.
 The existing polishing malformed-output correction budget and index restrictions
 remain unchanged.
+
+Polishing state version 26 adds a null stagnation correction to version-25
+state. Migration verifies any pending clarification append against the original
+checkpoint fingerprint and recomputes that fingerprint for the new shape.
+The version-23 migration rebinds a pending append the same way after adding the
+clarification root. The append payload, infrastructure fingerprint and both
+transcript hashes stay bound. Cold replay reconstructs the migrated predecessor
+through every skipped migration step, so an older run with a pending append can
+move to version 26 in one transition, and compares the full normalized run,
+allowing only the shared envelope migration and journal metadata, before using
+it for catalog continuity. Live verification and recovery run later under
+leases. Closed runs remain closed, and saved version-25
+catalog continuations keep their checkpoint through eligible dispatch.

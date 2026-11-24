@@ -25,6 +25,7 @@ import {
 import {
   hasLegacyResolutionBackoff,
   legacyResolutionExpiryStart,
+  legacyStagnationStart,
 } from "./resolution-recovery.js";
 
 import {
@@ -77,6 +78,7 @@ import {
 import {
   activeTurn,
   appendCheckpointFingerprint,
+  applyStagnationDirection,
   activity,
   assertRun,
   assertRuntime,
@@ -99,11 +101,17 @@ import {
   disputeHistoryCapacity,
   disputeHistoryFits,
   INTERRUPTED_RESOLUTION_DIAGNOSTIC,
+  INTERRUPTED_STAGNATION_DIAGNOSTIC,
   INVALID_POLISHING_INPUT_CODE,
   isOutputDiagnostic,
   isRecord,
   LAZY_OUTPUT_RETRY_EXPLANATION,
+  LEGACY_ARBITRATION_CHECKPOINT,
+  legacyStagnationRecoveryBoundary,
   matchesResolutionRestatementCatalogAttempt,
+  matchesStagnationBackoff,
+  matchesStagnationCatalogAttempt,
+  lostStagnationAttempt,
   MAX_DIAGNOSTIC_ITEMS,
   MAX_CLARIFICATION_ROUNDS,
   MAX_VALIDATION_ITEMS,
@@ -128,6 +136,7 @@ import {
   normalizedCounters,
   originalResolutionCheckpoint,
   PolishingWorkflowError,
+  productDecisionInputRequest,
   RESOLUTION_CANDIDATE_REPOSITORY_FIELDS,
   RESOLUTION_CORRECTION_CHECKPOINT,
   RESOLUTION_OUTPUT_RETRY_EXPLANATION,
@@ -137,6 +146,14 @@ import {
   resolutionNonDisputableIds,
   resolutionFactsFingerprint,
   resolutionFixBudgetExhausted,
+  selectResolutionRoute,
+  STAGNATION_CHECKPOINT,
+  STAGNATION_OUTPUT_CONTEXT,
+  STAGNATION_PAUSE_DETAILS,
+  stagnationAppendPayload,
+  stagnationDiagnostic,
+  stagnationInactivityRetry,
+  startStagnationAttempt,
   unfinishedResolutionReport,
   sha256,
   snapshotChangeEvidence,
@@ -376,6 +393,8 @@ function lazyOutputContext(phase) {
 }
 
 function roleOutputContextFor(role, schema, checkpoint) {
+  if (schema === STAGNATION_SCHEMA && role === "arbiter")
+    return STAGNATION_OUTPUT_CONTEXT;
   const phase =
     checkpoint === "validation-migration" ? checkpoint : "bootstrap";
   if (schema === BOOTSTRAP_SCHEMA) {
@@ -865,6 +884,7 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
       additionalFixRounds: clearBootstrap ? 0 : current.additionalFixRounds,
       findingOverrides: [],
       resolutionCorrection: null,
+      stagnationCorrection: null,
     };
   }
 
@@ -925,6 +945,8 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
       revision: currentRun.revision + 1,
     });
     const publishesProtectedState =
+      state().stagnationCorrection !== null ||
+      nextPipelineState.stagnationCorrection !== null ||
       !isDeepStrictEqual(state().workReports, nextPipelineState.workReports) ||
       state().resolutionCorrection?.repair != null ||
       (state().resolutionCorrection?.stage === "invoking" &&
@@ -1050,6 +1072,7 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
     // the input stop still requires a new run.
     const retained =
       state().resolutionCorrection !== null ||
+      state().stagnationCorrection !== null ||
       state().pendingClarificationAppend !== null;
     await transition(
       retained
@@ -1227,7 +1250,10 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
         },
       );
     } catch (cause) {
-      if (state().resolutionCorrection?.repair != null)
+      if (
+        state().resolutionCorrection?.repair != null ||
+        state().stagnationCorrection !== null
+      )
         protectedPublicationFailure = { cause };
       throw cause;
     }
@@ -1245,6 +1271,7 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
     } catch (cause) {
       const correction = state().resolutionCorrection;
       if (
+        state().stagnationCorrection !== null ||
         correction?.repair != null ||
         correction?.stage === "ready" ||
         (expiredRestatement && correction?.stage === "correcting")
@@ -1450,6 +1477,11 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
     if (interruptedTurn === null) {
       return true;
     }
+    if (
+      state().stagnationCorrection !== null ||
+      legacyStagnationStart(run) !== undefined
+    )
+      return recoverStagnationTurn();
     if ((await readCurrentInputs()) === null) {
       return false;
     }
@@ -1759,7 +1791,11 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
     for (;;) {
       const result = await runRoleAttempt(role, schema, buildPrompt, options);
       if (result !== availabilityRetry) return result;
-      if (options?.reserveResolution?.repair !== undefined) return result;
+      if (
+        options?.reserveResolution?.repair !== undefined ||
+        options?.reserveStagnation !== undefined
+      )
+        return result;
       await options?.onAvailabilityRetry?.();
       options = { ...options, continueEpisode: false };
     }
@@ -1779,6 +1815,7 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
       reportWorkspaceChange = false,
       continueEpisode = false,
       reserveResolution,
+      reserveStagnation,
       classifyResult,
     } = {},
   ) {
@@ -1859,12 +1896,21 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
       });
     }
     if (runtime.inactivity !== undefined) {
+      const stagnationRetry =
+        reserveStagnation === undefined
+          ? null
+          : stagnationInactivityRetry(currentRun, recoveryCheckpoint);
       currentRun = await runtime.inactivity.before({
         role,
         checkpoint: recoveryCheckpoint,
         repository: turnSnapshot,
+        authorizedRetry: stagnationRetry === "authorize",
         continueEpisode:
           catalogResume ||
+          stagnationRetry === "continue" ||
+          (reserveStagnation !== undefined &&
+            (matchesStagnationBackoff(currentRun) ||
+              state().stagnationCorrection?.retryAuthorized === true)) ||
           (isResolutionRestatement &&
             (state().resolutionCorrection.stage === "retry-ready" ||
               matchesRestatementBackoff() ||
@@ -2009,21 +2055,36 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
         currentRun.activeTurn !== null)
     )
       throw workflowError("Finding repair invocation authority was consumed.");
+    const preparePipelineState =
+      reserveStagnation !== undefined
+        ? (pipelineState, revision) => ({
+            ...pipelineState,
+            stagnationCorrection: startStagnationAttempt(
+              { ...currentRun, pipelineState },
+              availabilityCheckpoint,
+              reserveStagnation,
+              revision,
+            ),
+          })
+        : isResolutionRestatement
+          ? (pipelineState, revision) => ({
+              ...pipelineState,
+              resolutionCorrection: {
+                ...pipelineState.resolutionCorrection,
+                stage: "correcting",
+                restatementStartedAfter: revision,
+              },
+            })
+          : undefined;
+    if (
+      reserveStagnation !== undefined &&
+      !(await verifyStagnationInfrastructure(reserveStagnation))
+    )
+      return null;
     try {
       currentRun = await runtime.startAgentTurn(turn, {
         ...(catalogResume ? { catalogCheckpoint: availabilityCheckpoint } : {}),
-        ...(isResolutionRestatement
-          ? {
-              preparePipelineState: (pipelineState, revision) => ({
-                ...pipelineState,
-                resolutionCorrection: {
-                  ...pipelineState.resolutionCorrection,
-                  stage: "correcting",
-                  restatementStartedAfter: revision,
-                },
-              }),
-            }
-          : {}),
+        ...(preparePipelineState === undefined ? {} : { preparePipelineState }),
         ...(consumeSourceFork || reservation !== null
           ? {
               pipelineState: {
@@ -2040,6 +2101,7 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
       // Invocation may already be durable; never restore unstarted authority.
       if (
         catalogResume ||
+        reserveStagnation !== undefined ||
         isResolutionRestatement ||
         reservation?.repair != null ||
         state().resolutionCorrection?.repair != null
@@ -2057,6 +2119,11 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
     let nextRepositoryBaseline;
     try {
       if (verifyCandidateScope !== undefined && !(await verifyCandidateScope()))
+        return null;
+      if (
+        reserveStagnation !== undefined &&
+        !(await verifyStagnationScope(reserveStagnation))
+      )
         return null;
       try {
         response = await runtime.adapters[role].run(request);
@@ -2304,6 +2371,12 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
         return null;
       }
       repositoryReconciled = true;
+      if (
+        reserveStagnation !== undefined &&
+        (!(await verifyFinalizationGuidance()) ||
+          !(await verifyStagnationInfrastructure(reserveStagnation)))
+      )
+        return null;
       if (catalogMiss) {
         const checkpoint = state().resolutionCorrection;
         if (
@@ -2383,7 +2456,10 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
         );
         return null;
       }
-      if (isResolutionRestatement && availabilityFailure) {
+      if (
+        (isResolutionRestatement || reserveStagnation !== undefined) &&
+        availabilityFailure
+      ) {
         // Retire this turn only with its next backoff. If publication is
         // uncertain, recovery must use the journal to distinguish the attempts.
         try {
@@ -2400,6 +2476,28 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
         }
         assertRun(currentRun);
         return availabilityRetry;
+      }
+      if (reserveStagnation !== undefined) {
+        if (
+          agentError === undefined ||
+          agentError?.failureClass === STRUCTURED_OUTPUT_FAILURE_CLASS
+        ) {
+          await publishStagnationResult(response, agentError, outputContext, {
+            acknowledgedSessions,
+            contextKey,
+          });
+          resumedOutputCheckpoint = null;
+          return true;
+        }
+        if (
+          agentError.recoverable === true ||
+          agentError.ambiguous === true ||
+          inactivityFailure ||
+          lostCatalogResult
+        ) {
+          await exhaustStagnation([INTERRUPTED_STAGNATION_DIAGNOSTIC]);
+          return null;
+        }
       }
       if (isResolutionRestatement && runtime.inactivity?.eligible(agentError)) {
         // Only this attempt's journaled watchdog raises this failure; retry
@@ -2720,17 +2818,7 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
       "product_decision_required",
       {
         expectedHash: transcript.hash,
-        inputRequest: {
-          kind: "product-decision",
-          questions: [
-            {
-              id: "decision",
-              question: decision.question,
-              options: decision.options,
-            },
-          ],
-          rationale: decision.whyBlocked,
-        },
+        inputRequest: productDecisionInputRequest(decision),
         nextPipelineState: {
           ...clearedWorkState(state(), { clearBootstrap: bootstrapDecision }),
           workReports,
@@ -2760,8 +2848,48 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
     );
   }
 
+  async function inspectEffectiveInfrastructure({
+    preserveCheckpoint = true,
+  } = {}) {
+    const current = state();
+    if (current.validationInfrastructure === null) return null;
+    try {
+      return await validationInfrastructureFingerprint([
+        ...new Set([
+          ...current.validationInfrastructure,
+          ...(current.finalizationResult?.validationInfrastructure ?? []),
+        ]),
+      ]);
+    } catch (cause) {
+      if (!preserveCheckpoint) throw cause;
+      await pause("unsafe_git_state", {
+        code: "ERR_REVIEW_VALIDATION_INFRASTRUCTURE_CHANGED",
+      });
+      return undefined;
+    }
+  }
+
   async function inspectAppendCheckpoint() {
     assertRun(currentRun);
+    const { pendingClarificationAppend: pending, stagnationCorrection } =
+      state();
+    const infrastructureFingerprint = await inspectEffectiveInfrastructure({
+      preserveCheckpoint: pending !== null || stagnationCorrection !== null,
+    });
+    if (infrastructureFingerprint === undefined) return null;
+    if (
+      (pending !== null &&
+        infrastructureFingerprint !==
+          pending.checkpoint.infrastructureFingerprint) ||
+      (stagnationCorrection !== null &&
+        infrastructureFingerprint !==
+          stagnationCorrection.infrastructureFingerprint)
+    ) {
+      await pause("unsafe_git_state", {
+        code: "ERR_REVIEW_VALIDATION_INFRASTRUCTURE_CHANGED",
+      });
+      return null;
+    }
     const input = await readCurrentInputs({ allowPendingAppend: true });
     if (
       input === null ||
@@ -2769,35 +2897,6 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
       !(await verifyFinalizationGuidance())
     )
       return null;
-    const pending = state().pendingClarificationAppend;
-    const infrastructure = state().validationInfrastructure;
-    let infrastructureFingerprint;
-    try {
-      infrastructureFingerprint =
-        infrastructure === null
-          ? null
-          : await validationInfrastructureFingerprint([
-              ...new Set([
-                ...infrastructure,
-                ...(state().finalizationResult?.validationInfrastructure ?? []),
-              ]),
-            ]);
-    } catch (cause) {
-      if (pending === null) throw cause;
-      await pause("unsafe_git_state", {
-        code: "ERR_REVIEW_VALIDATION_INFRASTRUCTURE_CHANGED",
-      });
-      return null;
-    }
-    if (
-      pending !== null &&
-      infrastructureFingerprint !== pending.checkpoint.infrastructureFingerprint
-    ) {
-      await pause("unsafe_git_state", {
-        code: "ERR_REVIEW_VALIDATION_INFRASTRUCTURE_CHANGED",
-      });
-      return null;
-    }
     return { infrastructureFingerprint, clarification: input.clarification };
   }
 
@@ -2811,12 +2910,14 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
       questions: payload.questions,
       decision: payload.decision,
       number:
+        payload.number ??
         counters()[
           payload.kind === "questions"
             ? "clarificationRounds"
             : "productDecisions"
         ] + 1,
-      expectedHash: currentRun.hashes.executionClarifications,
+      expectedHash:
+        payload.expectedHash ?? currentRun.hashes.executionClarifications,
       checkpoint: {
         workflowState: state().workflowState,
         infrastructureFingerprint: inspected.infrastructureFingerprint,
@@ -4308,6 +4409,29 @@ ${JSON.stringify(
 
   async function applyResumeAction() {
     if (resumeAction === null) {
+      const stagnation = state().stagnationCorrection;
+      if (currentRun.pause?.reason === "arbitration_output_invalid") {
+        if (
+          !(await verifyStagnationScope(stagnation.infrastructureFingerprint))
+        )
+          return false;
+        if (!Number.isSafeInteger(stagnation.additionalAttempts + 3))
+          throw workflowError("Stagnation correction allowance is exhausted.");
+        await transition(
+          {
+            ...state(),
+            workflowState: "RESOLVE_FINDINGS",
+            stagnationCorrection: {
+              ...stagnation,
+              stage: "ready",
+              additionalAttempts: stagnation.additionalAttempts + 1,
+              retryReadyAt: currentRun.revision + 1,
+            },
+          },
+          { pause: null },
+        );
+        return;
+      }
       const correction = state().resolutionCorrection;
       if (
         currentRun.pause?.reason === "finding_repair_required" &&
@@ -7054,8 +7178,256 @@ ${JSON.stringify(priorFindingDecisions([dispute.findingId]), null, 2)}`,
     return true;
   }
 
+  async function verifyStagnationInfrastructure(expectedInfrastructure) {
+    const infrastructure = await inspectEffectiveInfrastructure();
+    if (infrastructure === expectedInfrastructure) return true;
+    if (infrastructure !== undefined)
+      await pause("unsafe_git_state", {
+        code: "ERR_REVIEW_VALIDATION_INFRASTRUCTURE_CHANGED",
+      });
+    return false;
+  }
+
+  async function verifyStagnationScope(expectedInfrastructure) {
+    return (
+      (await readCurrentInputs()) !== null &&
+      (await verifyPersistedRepository()) &&
+      (await verifyFinalizationGuidance()) &&
+      verifyStagnationInfrastructure(expectedInfrastructure)
+    );
+  }
+
+  async function exhaustStagnation(
+    diagnostics,
+    correction = state().stagnationCorrection,
+  ) {
+    await pause(
+      "arbitration_output_invalid",
+      STAGNATION_PAUSE_DETAILS,
+      {
+        stagnationCorrection: {
+          ...correction,
+          stage: "exhausted",
+          retryAuthorized: false,
+          outputDiagnostics: diagnostics,
+        },
+      },
+      { nextActiveTurn: null },
+    );
+    return false;
+  }
+
+  async function publishStagnationResult(
+    response,
+    error,
+    context,
+    { acknowledgedSessions, contextKey },
+  ) {
+    const current = state();
+    const correction = current.stagnationCorrection;
+    let result;
+    let diagnostics;
+    try {
+      if (error !== undefined)
+        throw invalidRoleOutput(
+          "Arbiter returned invalid structured output.",
+          context,
+          { field: "result", constraint: "provider-structured-output" },
+        );
+      if (!isRecord(response) || !isRecord(response.structured))
+        throw invalidRoleOutput(
+          "Arbiter returned no structured result.",
+          context,
+          { field: "result", constraint: "single-object" },
+        );
+      result = normalizeStagnationResult(response.structured, current);
+      await recordSession(
+        "arbiter",
+        response.sessionId,
+        acknowledgedSessions.has(response.sessionId)
+          ? response.sessionId
+          : undefined,
+        contextKey,
+      );
+    } catch (cause) {
+      if (
+        protectedPublicationFailure !== null ||
+        cause?.code !== "ERR_INVALID_POLISHING_OUTPUT"
+      )
+        throw cause;
+      diagnostics = outputDiagnostics(cause, context)
+        .slice(0, MAX_DIAGNOSTIC_ITEMS)
+        .map(stagnationDiagnostic)
+        .filter(
+          (entry, index, entries) =>
+            entries.findIndex((other) => isDeepStrictEqual(entry, other)) ===
+            index,
+        );
+    }
+    if (diagnostics !== undefined) {
+      if (correction.attempts > 1 || correction.additionalAttempts > 0)
+        return exhaustStagnation(diagnostics);
+      await transition({
+        ...current,
+        stagnationCorrection: {
+          ...correction,
+          stage: "ready",
+          outputDiagnostics: diagnostics,
+        },
+      });
+      return;
+    }
+
+    const decision = result.direction === "PRODUCT_DECISION_REQUIRED";
+    await transition({
+      ...state(),
+      stagnationCorrection: {
+        ...correction,
+        outputDiagnostics: [],
+        direction: decision ? null : result,
+        decisionIntent: decision
+          ? {
+              decision: result.decision,
+              rationale: result.rationale,
+              number: counters().productDecisions + 1,
+              expectedHash: currentRun.hashes.executionClarifications,
+            }
+          : null,
+      },
+    });
+  }
+
+  function hasStagnationContinuation(correction) {
+    return (
+      correction.retryAuthorized ||
+      matchesStagnationBackoff(currentRun) ||
+      runtime.catalogRetry?.resuming("arbiter", correction.checkpoint)
+    );
+  }
+
+  async function recoverStagnationTurn() {
+    const correction = state().stagnationCorrection;
+    try {
+      await runtime.git.reconcileInterrupted(state().repositoryBaseline, {
+        allowWorkspaceChanges: false,
+        allowIndexChanges: false,
+      });
+    } catch (cause) {
+      if (cause?.code !== "ERR_INTERRUPTED_REPOSITORY_CONTROL_CHANGED")
+        throw cause;
+      await pause(
+        interruptedControlChange(cause),
+        { code: cause.code },
+        {},
+        { nextActiveTurn: null },
+      );
+      return false;
+    }
+    if (correction === null) {
+      if (
+        (await readCurrentInputs()) === null ||
+        !(await verifyFinalizationGuidance())
+      )
+        return false;
+      const infrastructure = await inspectEffectiveInfrastructure();
+      if (typeof infrastructure !== "string") return false;
+      return exhaustStagnation(
+        [INTERRUPTED_STAGNATION_DIAGNOSTIC],
+        lostStagnationAttempt(
+          currentRun,
+          infrastructure,
+          legacyStagnationStart(run),
+        ),
+      );
+    }
+    if (!(await verifyStagnationScope(correction.infrastructureFingerprint))) {
+      currentRun = await finishAgentTurn(interruptedTurn);
+      return false;
+    }
+    if (
+      correction.stage === "invoked" &&
+      correction.direction === null &&
+      correction.decisionIntent === null
+    ) {
+      const rejection = operatorStopReadOnlyCatalogRejection;
+      const catalogBinding = {
+        role: "arbiter",
+        checkpoint: correction.checkpoint,
+        resumeState: "RESOLVE_FINDINGS",
+      };
+      if (
+        operatorStop &&
+        rejection !== null &&
+        matchesStagnationCatalogAttempt(
+          currentRun,
+          catalogBinding,
+          rejection.turnStart,
+          rejection.attempt,
+        )
+      ) {
+        await pause("backend_unavailable", {
+          ...catalogBinding,
+          code: runtime.catalogRetry.code,
+        });
+        return false;
+      }
+      return exhaustStagnation([INTERRUPTED_STAGNATION_DIAGNOSTIC]);
+    }
+    currentRun = await finishAgentTurn(interruptedTurn);
+    assertRun(currentRun);
+    interruptedTurn = null;
+    return true;
+  }
+
+  async function continueStagnation() {
+    const correction = state().stagnationCorrection;
+    if (!(await verifyStagnationScope(correction.infrastructureFingerprint)))
+      return false;
+    if (correction.decisionIntent !== null)
+      return appendClarification(
+        stagnationAppendPayload(correction.decisionIntent),
+      );
+    if (correction.direction !== null)
+      return settleStagnationDirection(correction.direction);
+    if (
+      correction.stage === "invoked" &&
+      !hasStagnationContinuation(correction)
+    )
+      return exhaustStagnation([INTERRUPTED_STAGNATION_DIAGNOSTIC]);
+    return arbitrateStagnation();
+  }
+
   async function arbitrateStagnation() {
     const current = state();
+    const correction = current.stagnationCorrection;
+    const infrastructure =
+      correction?.infrastructureFingerprint ??
+      (await inspectEffectiveInfrastructure());
+    if (typeof infrastructure !== "string") return false;
+    const legacyCatalog = runtime.catalogRetry?.resuming(
+      "arbiter",
+      LEGACY_ARBITRATION_CHECKPOINT,
+    );
+    const legacyRecovery = legacyStagnationRecoveryBoundary(currentRun);
+    if (!legacyCatalog && legacyRecovery !== undefined) {
+      if (!(await verifyStagnationScope(infrastructure))) return false;
+      return exhaustStagnation(
+        [INTERRUPTED_STAGNATION_DIAGNOSTIC],
+        lostStagnationAttempt(currentRun, infrastructure, legacyRecovery),
+      );
+    }
+    const retainedLegacyCheckpoint =
+      legacyCatalog ||
+      (correction?.checkpoint === LEGACY_ARBITRATION_CHECKPOINT &&
+        (correction.stage === "invoked" ||
+          [currentRun.availabilityRetry, currentRun.inactivityRecovery].some(
+            (episode) => episode?.checkpoint === LEGACY_ARBITRATION_CHECKPOINT,
+          )));
+    const diagnostics = correction?.outputDiagnostics ?? [];
+    const correctionContext =
+      diagnostics.length === 0
+        ? ""
+        : `\n\nCorrect the Arbiter result using the same schema. Diagnostic batch:\n${JSON.stringify(diagnostics, null, 2)}`;
     const output = await runRole(
       "arbiter",
       STAGNATION_SCHEMA,
@@ -7075,118 +7447,45 @@ ${JSON.stringify(
   },
   null,
   2,
-)}`,
+)}${correctionContext}`,
       {
-        checkpoint: "arbitration",
+        checkpoint: (retainedLegacyCheckpoint
+          ? LEGACY_ARBITRATION_CHECKPOINT
+          : STAGNATION_CHECKPOINT
+        )
+          .split(":")
+          .at(-1),
+        reserveStagnation: infrastructure,
+        freshSession: true,
         recoveryContext: workContext({ includePolishSummary: true }),
       },
     );
-    if (output === null) {
-      return false;
-    }
-    const result = normalizeStagnationResult(output, current);
-    if (result.direction === "PRODUCT_DECISION_REQUIRED") {
-      return productDecision(result.decision, "BOOTSTRAP", {
-        workReport: {
-          phase: "ARBITRATE_STAGNATION",
-          arbitration: {
-            direction: result.direction,
-            rationale: result.rationale,
-          },
-        },
-      });
-    }
-    const direction = {
-      direction: result.direction,
-      rationale: result.rationale,
-    };
-    const workReports = retainWorkReport(current.workReports, {
-      phase: "ARBITRATE_STAGNATION",
-      arbitration: direction,
+    return output !== null && state().workflowState === "RESOLVE_FINDINGS";
+  }
+
+  async function settleStagnationDirection(result) {
+    const [kind, message] = {
+      REWORK_IMPLEMENTATION: [
+        "rework-polishing",
+        "Stagnation Arbiter requested full polishing rework.",
+      ],
+      RECONSIDER_FINDINGS: [
+        "reconsider-findings",
+        "Stagnation Arbiter requested Reviewer reconsideration.",
+      ],
+      CONTINUE_FIXES: [
+        "continue-fixes",
+        "Stagnation Arbiter requested continued fixes.",
+      ],
+    }[result.direction];
+    await transition(applyStagnationDirection(state(), result), {
+      publicActivity: activity("arbiter", "resolution", kind, message),
     });
-    if (result.direction === "REWORK_IMPLEMENTATION") {
-      await transition(
-        {
-          ...current,
-          workflowState: "POLISH",
-          ...clearedCandidateAndTerminalGate(),
-          previousFindings: current.findings,
-          findings: [],
-          pendingDisputes: [],
-          pendingCorrection: true,
-          blockedSinceStagnation: 0,
-          stagnationArbitrationUsed: true,
-          stagnationDirection: direction,
-          reviewReconsideration: [],
-          workReports,
-        },
-        {
-          publicActivity: activity(
-            "arbiter",
-            "resolution",
-            "rework-polishing",
-            "Stagnation Arbiter requested full polishing rework.",
-          ),
-        },
-      );
-      return true;
-    }
-    if (result.direction === "RECONSIDER_FINDINGS") {
-      const retainedFinalization = finalizationGatePassed(current);
-      await transition(
-        {
-          ...current,
-          ...(retainedFinalization || combinedReview(current.settings)
-            ? {
-                ...clearedCandidateAndConfirmationGate(current),
-                previousFindings: current.findings,
-                findings: [],
-              }
-            : {
-                reviewCorrection: null,
-                pendingReviewCorrection: null,
-                candidateReviewResult: null,
-                candidateReviewedFingerprint: null,
-              }),
-          workflowState: candidateCheckpoint(current.settings),
-          blockedSinceStagnation: 0,
-          stagnationArbitrationUsed: true,
-          stagnationDirection: direction,
-          reviewReconsideration: result.findingIds,
-          workReports,
-        },
-        {
-          publicActivity: activity(
-            "arbiter",
-            "resolution",
-            "reconsider-findings",
-            "Stagnation Arbiter requested Reviewer reconsideration.",
-          ),
-        },
-      );
-      return true;
-    }
-    await transition(
-      {
-        ...current,
-        blockedSinceStagnation: 0,
-        stagnationArbitrationUsed: true,
-        stagnationDirection: direction,
-        workReports,
-      },
-      {
-        publicActivity: activity(
-          "arbiter",
-          "resolution",
-          "continue-fixes",
-          "Stagnation Arbiter requested continued fixes.",
-        ),
-      },
-    );
     return true;
   }
 
   async function runResolutionTurn() {
+    if (state().stagnationCorrection !== null) return continueStagnation();
     const continuingRepair =
       state().resolutionCorrection?.stage === "repair-authorized";
     if (state().resolutionCorrection !== null && !continuingRepair) {
@@ -7201,62 +7500,42 @@ ${JSON.stringify(
     )
       return false;
     const current = state();
-    if (current.findings.length === 0 && finalizationGatePassed(current)) {
-      await prepareHandoffIfReady();
-      return true;
-    }
-    if (current.finalizationResult?.status !== "FAIL") {
-      const arbitration = current.pendingDisputes.find(({ findingId }) => {
-        const latest = [...current.disputeHistory]
-          .reverse()
-          .find((entry) => entry.findingId === findingId);
-        return (
-          current.disputeCounts[findingId] >=
-            current.settings.maxDisputesPerFinding &&
-          latest?.attempt === current.disputeCounts[findingId] &&
-          latest.direction === "UPHOLD"
-        );
-      });
-      if (arbitration !== undefined) {
-        return arbitrateFinding(arbitration);
-      }
-      if (current.pendingDisputes.length > 0) {
-        return reconsiderDisputes();
-      }
-    }
-    const stableFindingIds = current.findings
-      .filter(
-        ({ id }) =>
-          (current.sameFindingRounds[id] ?? 0) >=
-          current.settings.maxSameFindingRounds,
-      )
-      .map(({ id }) => id);
-    if (stableFindingIds.length > 0) {
-      await pause("no_progress", {
-        findingIds: stableFindingIds,
-        reason: "stable_findings",
-        resumeState: "RESOLVE_FINDINGS",
-      });
-      return false;
-    }
+    const route = selectResolutionRoute(current);
     if (
-      current.blockedSinceStagnation >= current.settings.stagnationWindowRounds
-    ) {
-      if (
-        !polishingPolicy(current.settings).arbitration ||
-        (combinedReview(current.settings) &&
-          (current.findings.length === 0 ||
-            current.finalizationResult?.status === "FAIL")) ||
-        current.stagnationArbitrationUsed
-      ) {
+      runtime.catalogRetry?.resuming(
+        "arbiter",
+        LEGACY_ARBITRATION_CHECKPOINT,
+      ) &&
+      !["finding-arbitration", "stagnation-arbitration"].includes(route.kind)
+    )
+      throw workflowError(
+        "Model catalog retry changed its frozen checkpoint.",
+        "ERR_MODEL_CATALOG_CHECKPOINT_CHANGED",
+      );
+    switch (route.kind) {
+      case "handoff":
+        await prepareHandoffIfReady();
+        return true;
+      case "finding-arbitration":
+        return arbitrateFinding(route.arbitration);
+      case "reconsider-disputes":
+        return reconsiderDisputes();
+      case "stable-findings":
+        await pause("no_progress", {
+          findingIds: route.findingIds,
+          reason: "stable_findings",
+          resumeState: "RESOLVE_FINDINGS",
+        });
+        return false;
+      case "recurrent-stagnation":
         await pause("no_progress", {
           correctionRounds: counters().correctionRounds,
           reason: "recurrent_stagnation",
           resumeState: "RESOLVE_FINDINGS",
         });
         return false;
-      }
-      return arbitrateStagnation();
+      case "stagnation-arbitration":
+        return arbitrateStagnation();
     }
     const budgetExhausted =
       !continuingRepair &&
@@ -8073,6 +8352,27 @@ ${JSON.stringify(checkpoint.diagnostics, null, 2)}`,
         return currentRun;
       }
       if (
+        state().stagnationCorrection !== null ||
+        legacyStagnationStart(run) !== undefined
+      ) {
+        if (interruptedTurn !== null) await recoverStagnationTurn();
+        else {
+          const correction = state().stagnationCorrection;
+          if (
+            (await verifyStagnationScope(
+              correction.infrastructureFingerprint,
+            )) &&
+            state().workflowState === "RESOLVE_FINDINGS" &&
+            correction.stage === "invoked" &&
+            correction.direction === null &&
+            correction.decisionIntent === null &&
+            !hasStagnationContinuation(correction)
+          )
+            await exhaustStagnation([INTERRUPTED_STAGNATION_DIAGNOSTIC]);
+        }
+        return currentRun;
+      }
+      if (
         state().repositoryBaseline !== null &&
         state().resolutionCorrection !== null
       ) {
@@ -8207,6 +8507,14 @@ ${JSON.stringify(checkpoint.diagnostics, null, 2)}`,
       ) {
         const correction = state().resolutionCorrection;
         const providerPause = currentRun.pause;
+        const stagnation = state().stagnationCorrection;
+        const retryStagnation =
+          stagnation?.stage === "invoked" &&
+          providerPause.resumeState === "RESOLVE_FINDINGS" &&
+          (providerPause.reason === "authentication_required" ||
+            (providerPause.reason === "output_exhausted" &&
+              providerPause.role === "arbiter" &&
+              providerPause.checkpoint === stagnation.checkpoint));
         const retryRestatement =
           correction?.stage === "correcting" &&
           correction.productDecision === null &&
@@ -8226,6 +8534,14 @@ ${JSON.stringify(checkpoint.diagnostics, null, 2)}`,
             workflowState: state().preflightComplete
               ? providerPause.resumeState
               : "CLARIFY",
+            ...(retryStagnation
+              ? {
+                  stagnationCorrection: {
+                    ...stagnation,
+                    retryAuthorized: true,
+                  },
+                }
+              : {}),
             ...(retryRestatement
               ? {
                   resolutionCorrection: { ...correction, stage: "retry-ready" },
@@ -8547,6 +8863,7 @@ ${evidence}`,
           "clarifications.md",
         ),
       });
+    if (cause?.code === "ERR_MODEL_CATALOG_CHECKPOINT_CHANGED") throw cause;
     if (cause?.code === "ERR_PROJECT_CONFIGURATION_CHANGED") {
       throw cause;
     }

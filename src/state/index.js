@@ -1,4 +1,8 @@
-export { createRunStore, resolveStateRoot } from "./service.js";
+export {
+  createRunStore,
+  normalizeRunMigration,
+  resolveStateRoot,
+} from "./service.js";
 export {
   availabilityActivity,
   availabilityDelayMs,

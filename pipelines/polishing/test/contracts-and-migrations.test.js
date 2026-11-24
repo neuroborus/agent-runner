@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
-import { writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
+
+import { createRunStore } from "../../../src/index.js";
 
 import {
   createPolishingState,
@@ -17,6 +19,7 @@ import {
   migratePolishingStateV16,
   migratePolishingStateV17,
   migratePolishingStateV19,
+  migratePolishingStateV25,
   polishingPipeline,
   runPolishing,
 } from "../src/index.js";
@@ -27,8 +30,10 @@ import {
   CLEAN_CONFIRM_SCHEMA,
   FINALIZATION_SCHEMA,
   FINDING_RESOLUTION_SCHEMA,
+  STAGNATION_SCHEMA,
 } from "../src/schemas.js";
 import {
+  appendCheckpointFingerprint,
   assertRun,
   assertSettings,
   classifyResolutionResult,
@@ -43,6 +48,7 @@ import {
   normalizeFinalizationResult,
   normalizePipelineState,
   normalizeResolutionResult,
+  normalizeStagnationResult,
   resolutionCorrectionDiagnostic,
   RUNNER_HYGIENE_ISSUE_COMMAND,
 } from "../src/workflow-contract.js";
@@ -481,7 +487,7 @@ test("migrates version-2 state with empty trust and invalidates its active gate"
   assert.deepEqual(migrated.settings.trustedChecks, []);
   assert.deepEqual(migrated.trustedValidation.commands, []);
   assert.doesNotThrow(() => normalizePipelineState(migrated));
-  assert.equal(polishingPipeline.stateVersion, 25);
+  assert.equal(polishingPipeline.stateVersion, 26);
   const legacyAuthenticationState = { ...completed.pipelineState };
   delete legacyAuthenticationState.authenticationSourceForkRecovery;
   const authenticationMigration = polishingPipeline.migrations[17]({
@@ -2142,6 +2148,78 @@ test("finding-resolution reasons follow the strict plain-text contract", () => {
   }
 });
 
+test("stagnation rationale follows the strict plain-text contract", () => {
+  const pipelineState = { findings: [{ id: "R7" }] };
+  const directed = (rationale) => ({
+    direction: "CONTINUE_FIXES",
+    rationale,
+    findingIds: [],
+    question: "",
+    options: [],
+    whyBlocked: "",
+    evidence: [],
+  });
+  const valid = directed("Continue the current correction loop.");
+  assert.equal(matchesSchemaSubset(STAGNATION_SCHEMA, valid), true);
+  assert.deepEqual(normalizeStagnationResult(valid, pipelineState), {
+    direction: "CONTINUE_FIXES",
+    rationale: "Continue the current correction loop.",
+    findingIds: [],
+  });
+  assert.deepEqual(STAGNATION_SCHEMA.properties.rationale, {
+    type: "string",
+    maxLength: 4000,
+    minLength: 1,
+    pattern: "^[^\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]+$",
+  });
+
+  const multiline = "Continue with sentinel-value.\nSecond line.";
+  const whitespace = "   ";
+  assert.equal(
+    matchesSchemaSubset(STAGNATION_SCHEMA, directed(multiline)),
+    false,
+  );
+  assert.equal(
+    matchesSchemaSubset(STAGNATION_SCHEMA, directed(whitespace)),
+    true,
+  );
+  for (const rationale of [multiline, whitespace]) {
+    assert.throws(
+      () => normalizeStagnationResult(directed(rationale), pipelineState),
+      (error) => {
+        assert.equal(error.code, "ERR_INVALID_POLISHING_OUTPUT");
+        assert.deepEqual(
+          { ...error.diagnostic },
+          {
+            field: "rationale",
+            constraint: "nonempty-plain-text-up-to-4000-characters",
+          },
+        );
+        for (const text of [error.message, JSON.stringify(error.diagnostic)]) {
+          assert.equal(text.includes("sentinel-value"), false);
+        }
+        return true;
+      },
+    );
+  }
+
+  const { evidence: _evidence, ...missing } = valid;
+  for (const malformed of [missing, { ...valid, extra: "sentinel-value" }]) {
+    assert.throws(
+      () => normalizeStagnationResult(malformed, pipelineState),
+      (error) => {
+        assert.equal(error.code, "ERR_INVALID_POLISHING_OUTPUT");
+        assert.deepEqual(
+          { ...error.diagnostic },
+          { field: "result", constraint: "exact-field-set" },
+        );
+        assert.equal(error.message.includes("sentinel-value"), false);
+        return true;
+      },
+    );
+  }
+});
+
 async function exhaustedResolutionRun(t) {
   const invalid = resolution("FIX", "R1");
   invalid.decisions[0].reason = "";
@@ -2423,4 +2501,292 @@ test("legacy clarification ownership is explicit and preflight-paused state neve
       artifactPath: "/elsewhere/LOCAL_ARTIFACTS",
     }),
   );
+});
+
+for (const version of [23, 24]) {
+  test(`v${version} stagnation append migrates directly to v26 for cold replay`, async (t) => {
+    const fixture = await createFixture(t);
+    const stateRoot = join(fixture.taskPath, "..", "migration-state");
+    const store = createRunStore({ stateRoot });
+    const {
+      stagnationCorrection: _,
+      clarificationRoot,
+      ...versionState
+    } = fixture.currentRun.pipelineState;
+    const legacyState =
+      version === 23 ? versionState : { ...versionState, clarificationRoot };
+    const {
+      state: created,
+      lease,
+      directoryPath,
+    } = await store.createRun({
+      pipelineId: "polishing",
+      pipelineStateVersion: version,
+      projectPath: fixture.projectPath,
+      taskPath: fixture.taskPath,
+      roles: fixture.currentRun.roles,
+      pipelineState: legacyState,
+    });
+    try {
+      const append = {
+        kind: "product-decision",
+        questions: [],
+        decision: {
+          question: "Which behavior applies?",
+          options: ["Variant A", "Variant B"],
+          whyBlocked: "Both behaviors remain valid.",
+          evidence: ["No convention chooses a variant."],
+        },
+        number: 1,
+        expectedHash: hash("prior"),
+        resultHash: hash("published"),
+        checkpoint: {
+          workflowState: "RESOLVE_FINDINGS",
+          suspendedState: "BOOTSTRAP",
+          infrastructureFingerprint: null,
+          fingerprint: appendCheckpointFingerprint(created, "RESOLVE_FINDINGS"),
+          workReport: {
+            phase: "ARBITRATE_STAGNATION",
+            arbitration: {
+              direction: "PRODUCT_DECISION_REQUIRED",
+              rationale: "A product decision is required.",
+            },
+          },
+        },
+      };
+      const previous = await store.transitionRun(lease, {
+        pipelineState: { ...legacyState, pendingClarificationAppend: append },
+      });
+      const migrateToCurrent = (run) => {
+        let chained = run;
+        while (chained.pipelineStateVersion < 26) {
+          const step = chained.pipelineStateVersion;
+          chained = {
+            ...chained,
+            pipelineStateVersion: step + 1,
+            pipelineState: polishingPipeline.migrations[step](chained),
+          };
+        }
+        return chained;
+      };
+      assert.throws(
+        () =>
+          migrateToCurrent({
+            ...previous,
+            pipelineState: {
+              ...previous.pipelineState,
+              pendingClarificationAppend: {
+                ...append,
+                checkpoint: {
+                  ...append.checkpoint,
+                  fingerprint: hash("tampered"),
+                },
+              },
+            },
+          }),
+        /Legacy clarification append checkpoint changed/u,
+      );
+      const chained = migrateToCurrent(previous);
+      const migrated = chained.pipelineState;
+      const { checkpoint: rebound, ...payload } =
+        migrated.pendingClarificationAppend;
+      const { checkpoint: original, ...originalPayload } = append;
+      assert.deepEqual(payload, originalPayload);
+      assert.deepEqual(rebound, {
+        ...original,
+        fingerprint: appendCheckpointFingerprint(chained, "RESOLVE_FINDINGS"),
+      });
+      const current = await store.migrateRun(
+        lease,
+        { pipelineStateVersion: 26, pipelineState: migrated },
+        {
+          activity: {
+            actor: "runner",
+            phase: "runtime",
+            kind: "migrated",
+            message: "Migrated polishing state.",
+          },
+        },
+      );
+      assert.equal(current.pipelineStateVersion, 26);
+      assert.deepEqual(
+        await createRunStore({ stateRoot }).loadRun(created.runId),
+        current,
+      );
+
+      const path = join(directoryPath, "events.jsonl");
+      const statePath = join(directoryPath, "state.json");
+      const source = await readFile(path, "utf8");
+      const stateSource = await readFile(statePath, "utf8");
+      const events = source.trimEnd().split("\n").map(JSON.parse);
+      const event = events.at(-1);
+      const substituted = {
+        ...event.state,
+        pipelineState: {
+          ...migrated,
+          pendingClarificationAppend: {
+            ...migrated.pendingClarificationAppend,
+            number: 2,
+          },
+        },
+      };
+      await writeFile(
+        path,
+        `${[...events.slice(0, -1), { ...event, state: substituted }]
+          .map((record) => JSON.stringify(record))
+          .join("\n")}\n`,
+      );
+      await writeFile(statePath, `${JSON.stringify(substituted)}\n`);
+      await assert.rejects(
+        createRunStore({ stateRoot }).loadRun(created.runId),
+        { code: "ERR_INVALID_EVENT_LOG" },
+      );
+      await writeFile(path, source);
+      await writeFile(statePath, stateSource);
+    } finally {
+      await lease.release();
+    }
+  });
+}
+
+test("v25 polishing append migration rebinds the exact intent for cold replay", async (t) => {
+  const fixture = await createFixture(t);
+  const stateRoot = join(fixture.taskPath, "..", "migration-state");
+  const store = createRunStore({ stateRoot });
+  const { stagnationCorrection: _, ...legacyState } =
+    fixture.currentRun.pipelineState;
+  const {
+    state: created,
+    lease,
+    directoryPath,
+  } = await store.createRun({
+    pipelineId: "polishing",
+    pipelineStateVersion: 25,
+    projectPath: fixture.projectPath,
+    taskPath: fixture.taskPath,
+    roles: fixture.currentRun.roles,
+    pipelineState: legacyState,
+  });
+  try {
+    const append = {
+      kind: "questions",
+      questions: [
+        {
+          question: "Which behavior applies?",
+          whyItMatters: "The result differs.",
+        },
+      ],
+      decision: null,
+      number: 1,
+      expectedHash: hash("prior"),
+      resultHash: hash("published"),
+      checkpoint: {
+        workflowState: "CLARIFY",
+        suspendedState: "CLARIFY",
+        workReport: null,
+        infrastructureFingerprint: null,
+        fingerprint: appendCheckpointFingerprint(created, "CLARIFY"),
+      },
+    };
+    const previous = await store.transitionRun(lease, {
+      pipelineState: { ...legacyState, pendingClarificationAppend: append },
+    });
+    const migrated = migratePolishingStateV25(previous);
+    assert.equal(migrated.stagnationCorrection, null);
+    assert.deepEqual(migrated.pendingClarificationAppend, {
+      ...append,
+      checkpoint: {
+        ...append.checkpoint,
+        fingerprint: appendCheckpointFingerprint(
+          { ...previous, pipelineState: migrated },
+          "CLARIFY",
+        ),
+      },
+    });
+    assert.notEqual(
+      migrated.pendingClarificationAppend.checkpoint.fingerprint,
+      append.checkpoint.fingerprint,
+    );
+    assert.throws(
+      () =>
+        migratePolishingStateV25({
+          ...previous,
+          pipelineState: {
+            ...previous.pipelineState,
+            pendingClarificationAppend: {
+              ...append,
+              checkpoint: {
+                ...append.checkpoint,
+                fingerprint: hash("tampered"),
+              },
+            },
+          },
+        }),
+      /Legacy clarification append checkpoint changed/u,
+    );
+
+    const activity = {
+      actor: "runner",
+      phase: "runtime",
+      kind: "migrated",
+      message: "Migrated polishing state.",
+    };
+    const current = await store.migrateRun(
+      lease,
+      {
+        pipelineStateVersion: 26,
+        pipelineState: migrated,
+      },
+      { activity },
+    );
+    const path = join(directoryPath, "events.jsonl");
+    const statePath = join(directoryPath, "state.json");
+    const source = await readFile(path, "utf8");
+    const stateSource = await readFile(statePath, "utf8");
+    const events = source.trimEnd().split("\n").map(JSON.parse);
+    assert.deepEqual(
+      await createRunStore({ stateRoot }).loadRun(created.runId),
+      current,
+    );
+
+    for (const patch of [
+      {
+        pipelineState: {
+          ...migrated,
+          pendingClarificationAppend: {
+            ...migrated.pendingClarificationAppend,
+            resultHash: hash("different bytes"),
+          },
+        },
+      },
+      {
+        providerPolicies: {
+          ...current.providerPolicies,
+          arbiter: {
+            schemaVersion: 1,
+            fingerprint: hash("different provider binding"),
+            supportedAccess: ["read-only"],
+          },
+        },
+      },
+    ]) {
+      const event = events.at(-1);
+      const substituted = { ...event.state, ...patch };
+      await writeFile(
+        path,
+        `${[...events.slice(0, -1), { ...event, state: substituted }]
+          .map((record) => JSON.stringify(record))
+          .join("\n")}\n`,
+      );
+      await writeFile(statePath, `${JSON.stringify(substituted)}\n`);
+      await assert.rejects(
+        createRunStore({ stateRoot }).loadRun(created.runId),
+        { code: "ERR_INVALID_EVENT_LOG" },
+      );
+      await writeFile(path, source);
+      await writeFile(statePath, stateSource);
+    }
+  } finally {
+    await lease.release();
+  }
 });

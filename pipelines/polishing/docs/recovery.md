@@ -125,3 +125,33 @@ prior work instead reconciles into the read-only
 which also owns restatement and gate retry bindings; validation-migration
 retries keep the [persisted](persistence.md#persistence-and-resume) phase,
 role and disagreement.
+
+## Stagnation Attempt Recovery
+
+The attempt start, disposition and retirement each protect uncertain
+acknowledgement. Recovery reads the journal before acting. It verifies the
+candidate, Git controls, inputs, guidance, Arbiter binding and effective
+infrastructure before a correction or settlement. Drift pauses with the
+checkpoint intact. A saved direction or decision settles without invoking the
+Arbiter. Stop reconciliation verifies evidence and leaves settlement for resume.
+
+Catalog continuation keeps the exact consumed attempt. A migrated legacy
+`arbitration` checkpoint can dispatch only the independently selected
+per-finding or stagnation route, using the retained provider checkpoint.
+Availability backoff atomically retires the matching Arbiter turn with its
+classified reason. Replay rejects a backoff scheduled after separate
+retirement. An older backoff or a failed observation alone grants no dispatch.
+A stopped or lost invocation without matching continuation proof records an
+interrupted-result diagnostic and pauses `arbitration_output_invalid`. Only
+reconciliation of an operator stop under project configuration drift may
+instead wrap the non-resumable `project_configuration_changed` blocker; the
+charge stays exhausted. The same disposition applies to a legacy active Arbiter
+turn whose recorded start and saved route identify stagnation arbitration,
+including a start preserved through the matching operator pause and resume. A
+retired legacy turn with a matching backoff or inactivity episode reaches the
+lost-result pause and requires explicit correction. Provider output exhaustion
+keeps its distinct pause.
+
+An explicit correction keeps its authorization until the turn start. Recovery
+reuses a matching inactivity reconstruction persisted after that authorization.
+Once the turn start is durable, owner loss follows the consumed-attempt path.

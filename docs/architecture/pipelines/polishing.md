@@ -60,6 +60,22 @@ Version-24 migration upgrades shape only and grants no writes or renewed
 allowances. Lazy resolution, candidate/terminal gates and runner-owned HANDOFF
 remain unchanged.
 
+## Stagnation Arbitration
+
+Polishing owns the resolution route and nullable stagnation correction.
+Runner publishes the reservation, attempt charge and invocation revision at
+turn start. It records a direction, decision intent, or redacted diagnostic
+before or with retirement. Availability retirement couples the attempt to its
+backoff in one event. Catalog retry binds the failed attempt to the same
+checkpoint. Lost publication acknowledgements defer to journal recovery.
+The checkpoint binds candidate and control state, inputs, Arbiter facts,
+guidance and the effective infrastructure shared with append recovery.
+
+A retained direction settles in one transition. A retained decision authorizes
+only the exact clarification append after retirement. Its verified publication
+creates the one-shot edit authorization and retires both the append and
+stagnation intent in the same event.
+
 ## Lazy Structured-Output Recovery
 
 Polishing owns the corresponding lazy structured-output recovery before its

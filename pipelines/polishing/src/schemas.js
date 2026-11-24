@@ -561,7 +561,7 @@ export const STAGNATION_SCHEMA = deepFreeze({
         "PRODUCT_DECISION_REQUIRED",
       ],
     },
-    rationale: TEXT,
+    rationale: NONEMPTY_PLAIN_TEXT,
     findingIds: {
       type: "array",
       maxItems: MAX_ITEMS,

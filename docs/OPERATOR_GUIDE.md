@@ -13,12 +13,12 @@ refer to the matching checkout, starting at `docs/README.md`.
 
 Choose one pipeline for the intended outcome:
 
-| Pipeline         | Starting point                         | Successful result                                                    |
-| ---------------- | -------------------------------------- | -------------------------------------------------------------------- |
-| `plan-authoring` | A task and optional context            | A reviewed, validated `plan.md`; no implementation or commit         |
-| `plan-execution` | An explicitly selected validated plan  | One verified commit or criterion-bound accepted result per step      |
-| `polishing`      | An existing non-empty local change set | The complete finalized and reviewed changes staged, without a commit |
-| `audit`          | An agreed Git or ordinary workspace    | A reviewed `audit.md`; sources remain read-only                      |
+| Pipeline         | Starting point                         | Successful result                                               |
+| ---------------- | -------------------------------------- | --------------------------------------------------------------- |
+| `plan-authoring` | A task and optional context            | A reviewed, validated `plan.md`; no implementation or commit    |
+| `plan-execution` | An explicitly selected validated plan  | One verified commit or criterion-bound accepted result per step |
+| `polishing`      | An existing non-empty local change set | Complete finalized, reviewed changes staged without a commit    |
+| `audit`          | An agreed Git or ordinary workspace    | A reviewed `audit.md`; sources remain read-only                 |
 
 Execution defaults to commit. Explicit `--plan-kind custom` (MCP
 `planKind: "custom"`) consumes agreed criteria and confined plan declarations,
@@ -110,8 +110,8 @@ integers with a safe product). Set `pipelines.plan-execution.automaticCommitSpli
 to `false` to execute the predefined plan unchanged without size measurement,
 assessment calls or replacement proposals; ordinary validation, review,
 finalization and commit gates still apply. It defaults to `true` and accepts
-only booleans. The value freezes at run creation and never toggles an existing
-run; edit configuration before starting.
+only booleans. The value freezes at run creation; edit configuration before
+starting.
 
 User-global configuration lives outside installations at the
 [platform locations](../README.md#configuration). Before a new workflow, operators
@@ -205,7 +205,7 @@ Check workspace content, `HEAD`, or explicit trees where applicable.
 Staged/index-relative checks and staging completeness belong to the runner's
 commit or handoff boundary. Never build an alternate index or hide staging or
 history-changing dependencies in a script. Git inspection is not universally
-forbidden; what matters is which content and boundary the command checks.
+forbidden; what matters is the content and boundary checked.
 
 Bootstrap supports 256 checks and 256 infrastructure files per role, up to 512
 entries per merged or finalization field. Report complete inventories, putting
@@ -469,7 +469,7 @@ the storage contract (`docs/architecture/recovery/journal.md#write-ahead-publica
 
 The eight accepted prerequisites supplied 67 passing finalization entries;
 29 have exact normalized runner-monotonic durations. These historical outcomes
-do not approve current content. All entries are **PASS**: numbers are milliseconds,
+approve no current content. All entries are **PASS**: numbers are milliseconds,
 `?` means timing unknown, and `—` means no recorded entry. Absence says nothing
 about applicability; never rerun old commits to manufacture timings. Slow rows
 abbreviate `npm run test:slow -- <path>.slow.test.js`: root rows omit `test/`,
@@ -502,7 +502,7 @@ bootstrap blockers were repaired; preserve assertions and investigate new failur
 
 Five earlier gpt-6.1-sol/xhigh native cases establish old-schema READY compatibility
 and one-step independent discovery, without representative long-plan acceptance.
-The four discovery cases measured the following bytes. In both byte tables,
+The four discovery cases measured these bytes. In both byte tables,
 `Prompt/Recon` is the size of each equal prompt/reconstruction, not their sum;
 schema, output, and structured JSON are separate measurements.
 
@@ -515,12 +515,12 @@ schema, output, and structured JSON are separate measurements.
 
 Thread-cumulative token snapshots, completed commands, and compactions:
 
-| Case     | Role     | Input   | Cached input | Output | Reasoning output | Commands | Compactions |
-| -------- | -------- | ------- | ------------ | ------ | ---------------- | -------- | ----------- |
-| Observed | Worker   | 1012648 | 886400       | 13017  | 5606             | 30       | 0           |
-| Observed | Reviewer | 1628878 | 1486848      | 12248  | 4459             | 61       | 0           |
-| Envelope | Worker   | 1782008 | 1632512      | 16601  | 7597             | 46       | 0           |
-| Envelope | Reviewer | 1850213 | 1686272      | 15285  | 6680             | 45       | 0           |
+| Case     | Role     | Input   | Cached  | Output | Reasoning | Commands | Compactions |
+| -------- | -------- | ------- | ------- | ------ | --------- | -------- | ----------- |
+| Observed | Worker   | 1012648 | 886400  | 13017  | 5606      | 30       | 0           |
+| Observed | Reviewer | 1628878 | 1486848 | 12248  | 4459      | 61       | 0           |
+| Envelope | Worker   | 1782008 | 1632512 | 16601  | 7597      | 46       | 0           |
+| Envelope | Reviewer | 1850213 | 1686272 | 15285  | 6680      | 45       | 0           |
 
 The compatibility case reported 12948 input and 1243 output tokens (43
 reasoning), no commands/compactions, unknown prompt/reconstruction sizes,
@@ -617,9 +617,12 @@ original native-platform proof of concept nor those later implementations.
 
 Execution implementation/finding-resolution and polishing finding-report failures
 preserve candidates. One read-only restatement precedes `writable_output_invalid`
-or polishing's `resolution_output_invalid`; explicit resume grants one more
-read-only retry. Inspect bounded diagnostics/`nextActions`; use the offered CLI/MCP
-null resume at that revision. `finding_repair_required` instead grants
+or polishing's `resolution_output_invalid`. Invalid polishing stagnation
+Arbiter output gets one read-only correction before `arbitration_output_invalid`,
+where a lost invocation pauses directly (latest validated diagnostic; findings,
+candidate and spent allowances kept; `output_exhausted` is separate). Explicit
+resume grants one more retry. Inspect bounded diagnostics/`nextActions`; use the
+offered CLI/MCP null resume at that revision. `finding_repair_required` instead grants
 one new repair; `fix_limit_reached` needs its explicit budget grant.
 Neither renews attempts or invents dispositions. Never replay effects or
 edit state. Resolve `environment_blocked` prerequisites first. Candidate edits,
@@ -723,11 +726,11 @@ cause and resume that same run. Do not manually finish, validate, rewrite,
 discard, or commit its resumable work, or mutate frozen inputs or configuration
 to change a resumed run; resume uses its durable snapshot.
 
-| Current action  | Operator procedure                                                                             |
-| --------------- | ---------------------------------------------------------------------------------------------- |
-| `respond`       | Answer the exact pending revision/request, or use the authorized CLI edit. Never answer twice. |
-| `resume`        | Apply only the offered retry/action to the same run; preserve counters and decisions.          |
-| `start-new-run` | Meet its stated prerequisite. The stopped workflow and its changes gain no acceptance.         |
+| Current action  | Operator procedure                                                                     |
+| --------------- | -------------------------------------------------------------------------------------- |
+| `respond`       | Answer the exact pending revision/request once, or use the authorized CLI edit.        |
+| `resume`        | Apply only the offered retry/action to the same run; preserve counters and decisions.  |
+| `start-new-run` | Meet its stated prerequisite. The stopped workflow and its changes gain no acceptance. |
 
 Offered resume actions may cover provider reauthentication/availability, extra
 fix budget, or one applicable finding override. An ordinary CLI retry is
@@ -881,8 +884,8 @@ Keep these outcomes separate:
 
 Reports go to one private per-user global issue store (`docs/product/OPERATOR_MODEL.md#global-issue-store`)
 shared across projects and surviving deletion of its Git or directory origin. No project ignore rule is needed. Each issue keeps its
-Markdown together with one authoritative tracking record that starts `open`.
-Earlier repository-local reports and issue indexes are no longer read or
+Markdown with one authoritative tracking record that starts `open`.
+Earlier repository-local reports and issue indexes are neither read nor
 maintained; leave them in place. Manage the backlog with MCP `issues_list`,
 `issues_read`, and `issues_update`, or the equivalent CLI commands, which
 remain available when deliberate capture is disabled. Mark repaired issues
@@ -938,17 +941,17 @@ agent-run guidance edit --project /path/to/project --project-config LOCAL_ARTIFA
 
 Editing opens a private temporary copy outside the project in `$VISUAL`, with
 `$EDITOR` as fallback only when the preferred editor cannot launch. Configure
-a graphical editor's wait option so it closes only after the edit is complete.
+a graphical editor's wait option so it closes only after editing.
 A failed or signalled editor cannot publish. A successful close still checks
 the original destination, configuration, local hash, content safety, and
 execution ownership before atomic replacement. An unchanged close is a checked
-no-op and leaves a missing local file absent. Temporary copies are cleaned up
-after the command.
+no-op and leaves a missing local file absent. Temporary copies are removed
+afterward.
 
 Through MCP, call `guidance_read` once before first managing a run for each
-project, even when issue reporting is disabled. Supply `projectPath` and, when
+project, even when issue reporting is disabled. Supply `projectPath` and, if
 needed, `projectConfigurationPath`. Read the returned `combinedContent`; retain
-`localContent`, `localHash`, and the resolved paths when preparing an edit.
+`localContent`, `localHash`, and the resolved paths for an edit.
 MCP never opens an editor. After execution releases ownership, send the complete
 replacement to `guidance_update`, for example when the local file was absent:
 

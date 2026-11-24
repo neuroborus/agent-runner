@@ -292,6 +292,16 @@ resume and operator-stop settlement.
 If Runner journals a reconstruction for that expiry before losing its owner,
 recovery uses the saved authorization only until the bound read-only turn starts.
 
+Version 26 adds the nullable stagnation correction. The `ready`, `invoked`,
+and `exhausted` stages retain bounded diagnostics and distinguish an available
+correction from a charged attempt and a paused result. A direction or
+product-decision intent can be published in `invoked` before retirement.
+The effective infrastructure fingerprint covers the deduplicated bootstrap
+and retained finalization paths, including the selected finalization file's
+identity-bound digest. Run-only migration from version 25 verifies and
+rebinds any pending clarification append before leased recovery. Journal
+replay verifies the same migration delta and exact rebound payload.
+
 MCP uses the common STDIO tools, persists idempotency intents before mutation
 and receipts before returning, and launches detached continuation under the
 same lease rules. A worktree conflict leaves the durable run and incomplete

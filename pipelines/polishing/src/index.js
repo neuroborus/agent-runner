@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+
 import {
   CAPABILITY_PAUSE_EXPLANATION,
   isCapabilityPause,
@@ -11,7 +13,7 @@ import {
   combinedReview,
   polishingPolicy,
 } from "./mode-policy.js";
-import { prepareResolutionRecovery } from "./resolution-recovery.js";
+import { preparePolishingRecovery } from "./resolution-recovery.js";
 import {
   createPolishingState,
   MAX_CLARIFICATION_ROUNDS,
@@ -20,7 +22,9 @@ import {
   WORKFLOW_STATES,
 } from "./workflow.js";
 import {
+  appendCheckpointFingerprint,
   assertRun as validateRun,
+  assertStagnationTransition,
   assertRestatementCatalogPause,
   assertDirectReadOnlyCatalogPause,
   assertReadOnlyGateCatalogPause,
@@ -35,6 +39,10 @@ import {
   findingFingerprint,
   isFinalizationPolicy,
   matchesResolutionAvailabilityRetirement,
+  matchesStagnationAvailabilityRetirement,
+  matchesStagnationCatalogReservation,
+  LEGACY_ARBITRATION_CHECKPOINT,
+  selectResolutionRoute,
   matchesResolutionCatalogReservation,
   matchesGateCatalogReservation,
   matchesValidationMigrationCatalogReservation,
@@ -191,6 +199,8 @@ const PUBLIC_PAUSE_EXPLANATIONS = Object.freeze({
   operator_canceled: "The operator canceled this run; it cannot resume.",
   output_exhausted:
     "The provider exhausted its response output. Progress was preserved; explicitly resume the suspended checkpoint, or start a new run with smaller work units if exhaustion repeats.",
+  arbitration_output_invalid:
+    "The Arbiter result remained invalid or its invocation was interrupted. Resume to authorize one fresh read-only correction.",
   authentication_required:
     "Provider authentication is required; reauthenticate, then resume the same checkpoint.",
   backend_unavailable: "The selected backend is temporarily unavailable.",
@@ -346,6 +356,13 @@ function publicEvidence(
       `Suspended checkpoint: ${pause.checkpoint}.`,
     ]);
   }
+  if (pause.reason === "arbitration_output_invalid")
+    return Object.freeze(
+      run.pipelineState.stagnationCorrection.outputDiagnostics.map(
+        ({ field, constraint }) =>
+          `Arbiter field ${field} violated ${constraint}.`,
+      ),
+    );
   if (run.pause.reason === "lazy_output_invalid") {
     return Object.freeze(
       (run.pipelineState.pendingLazyCorrection?.diagnostics ?? [])
@@ -570,6 +587,25 @@ function validateResumeAction(run, action) {
       return;
     throw new Error("Semantic finalization retry is not applicable.");
   }
+  if (run.pause?.reason === "arbitration_output_invalid") {
+    if (
+      action === null &&
+      run.pause.resumeState === "RESOLVE_FINDINGS" &&
+      state.stagnationCorrection?.stage === "exhausted" &&
+      Number.isSafeInteger(state.stagnationCorrection.additionalAttempts + 3)
+    )
+      return;
+    throw new Error("Stagnation arbitration correction is not applicable.");
+  }
+  if (
+    ((run.pause?.reason === "backend_unavailable" &&
+      run.pause.checkpoint === LEGACY_ARBITRATION_CHECKPOINT) ||
+      run.modelCatalogResume?.checkpoint === LEGACY_ARBITRATION_CHECKPOINT) &&
+    !["finding-arbitration", "stagnation-arbitration"].includes(
+      selectResolutionRoute(state).kind,
+    )
+  )
+    throw new Error("The saved arbitration route is no longer applicable.");
   const correction = state.resolutionCorrection;
   if (correction?.stage === "repair-required") {
     const needsBudget =
@@ -1249,22 +1285,92 @@ export function migratePolishingStateV19(run) {
   });
 }
 
+// Verifies a pending append against its original state, then binds the new shape.
+function rebindClarificationAppend(run, migrated) {
+  const append = run.pipelineState.pendingClarificationAppend;
+  if (append != null) {
+    const { checkpoint } = append;
+    if (
+      checkpoint == null ||
+      checkpoint.fingerprint !==
+        appendCheckpointFingerprint(run, checkpoint.workflowState)
+    )
+      throw new PolishingWorkflowError(
+        "Legacy clarification append checkpoint changed.",
+      );
+    migrated.pendingClarificationAppend = {
+      ...append,
+      checkpoint: {
+        ...checkpoint,
+        fingerprint: appendCheckpointFingerprint(
+          { ...run, pipelineState: migrated },
+          checkpoint.workflowState,
+        ),
+      },
+    };
+  }
+  return Object.freeze(migrated);
+}
+
+export function migratePolishingStateV25(run) {
+  if (Object.hasOwn(run.pipelineState, "stagnationCorrection"))
+    throw new PolishingWorkflowError(
+      "Legacy state cannot own a stagnation correction.",
+    );
+  return rebindClarificationAppend(run, {
+    ...run.pipelineState,
+    stagnationCorrection: null,
+  });
+}
+
+// Replays every supported migration step a published v26 transition skipped.
+function catalogTransitionPredecessor(previous, next) {
+  if (
+    next.pipelineStateVersion !== 26 ||
+    previous.pipelineStateVersion >= 26 ||
+    (previous.pipelineStateVersion < 25 &&
+      previous.pipelineState.pendingClarificationAppend == null)
+  )
+    return previous;
+  let current = previous;
+  while (current.pipelineStateVersion < 26) {
+    const version = current.pipelineStateVersion;
+    current = {
+      ...current,
+      pipelineStateVersion: version + 1,
+      pipelineState: polishingPipeline.migrations[version](current),
+    };
+  }
+  return current;
+}
+
 export const polishingPipeline = Object.freeze({
   id: POLISHING_PIPELINE_ID,
   assertCatalogTransition(
     previous,
     next,
-    _activity,
+    activity,
     retryCode,
     turnStart,
     commitRejection,
     readOnlyAttempt,
     writableAttempt,
+    normalizeRunMigration,
   ) {
     if (commitRejection !== undefined)
       throw new Error("Polishing has no COMMIT catalog proof.");
+    const before = catalogTransitionPredecessor(previous, next);
+    if (
+      before !== previous &&
+      !isDeepStrictEqual(
+        normalizeRunMigration(previous, before, next, activity),
+        next,
+      )
+    )
+      throw new Error("Polishing migration changed its saved checkpoint.");
+    assertStagnationTransition(before, next, activity, turnStart);
     const restatement = assertRestatementCatalogPause(
-      previous,
+      before,
       next,
       retryCode,
       turnStart,
@@ -1272,19 +1378,19 @@ export const polishingPipeline = Object.freeze({
       writableAttempt,
     );
     const writableGate = assertWritableGateCatalogPause(
-      previous,
+      before,
       next,
       retryCode,
     );
     const readOnlyGate = assertReadOnlyGateCatalogPause(
-      previous,
+      before,
       next,
       retryCode,
       turnStart,
       readOnlyAttempt,
     );
     const migration = assertValidationMigrationCatalogPause(
-      previous,
+      before,
       next,
       retryCode,
       turnStart,
@@ -1296,7 +1402,7 @@ export const polishingPipeline = Object.freeze({
       readOnlyGate ||
       migration ||
       assertDirectReadOnlyCatalogPause(
-        previous,
+        before,
         next,
         retryCode,
         turnStart,
@@ -1304,14 +1410,24 @@ export const polishingPipeline = Object.freeze({
       )
     );
   },
-  matchesAvailabilityRetirement: matchesResolutionAvailabilityRetirement,
+  matchesAvailabilityRetirement(previous, next, turnStart) {
+    return (
+      matchesStagnationAvailabilityRetirement(previous, next, turnStart) ||
+      matchesResolutionAvailabilityRetirement(previous, next, turnStart)
+    );
+  },
   readRestatementStart: (state) =>
     state.resolutionCorrection?.restatementStartedAfter,
-  matchesCatalogReservation: (previous, next, binding) =>
-    matchesValidationMigrationCatalogReservation(previous, next, binding) ??
-    matchesResolutionCatalogReservation(previous, next, binding) ??
-    matchesGateCatalogReservation(previous, next, binding),
-  stateVersion: 25,
+  matchesCatalogReservation(previous, next, binding) {
+    const before = catalogTransitionPredecessor(previous, next);
+    return (
+      matchesValidationMigrationCatalogReservation(before, next, binding) ??
+      matchesResolutionCatalogReservation(before, next, binding) ??
+      matchesGateCatalogReservation(before, next, binding) ??
+      matchesStagnationCatalogReservation(before, next, binding)
+    );
+  },
+  stateVersion: 26,
   migrations: Object.freeze({
     1: migratePolishingStateV1,
     2: migratePolishingStateV2,
@@ -1362,7 +1478,7 @@ export const polishingPipeline = Object.freeze({
           "Legacy state cannot select clarification resources.",
         );
       // Preserve exact legacy repository ownership, including preflight-paused runs.
-      return Object.freeze({
+      return rebindClarificationAppend(run, {
         ...run.pipelineState,
         clarificationRoot:
           run.pipelineState.repositoryBaseline?.projectPath ?? null,
@@ -1382,6 +1498,7 @@ export const polishingPipeline = Object.freeze({
         resolutionCorrection,
       });
     },
+    25: migratePolishingStateV25,
   }),
   roles: ROLES,
   roleAccess: ROLE_ACCESS,
@@ -1399,7 +1516,7 @@ export const polishingPipeline = Object.freeze({
     status: projectStatus,
   }),
   validateResumeAction,
-  prepareRecovery: prepareResolutionRecovery,
+  prepareRecovery: preparePolishingRecovery,
   workflow: Object.freeze({
     createState: createPolishingState,
     run: runPolishing,

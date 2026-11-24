@@ -635,6 +635,45 @@ function assertStopContinuity(
   return { checkpoint, accepted };
 }
 
+function retainsOperatorTurn(previous, event) {
+  const { state, activity } = event;
+  if (activity?.actor !== "runner" || activity.phase !== "stop") return false;
+  if (activity.kind === "reconciled") {
+    return (
+      previous.activeTurn !== null &&
+      state.stopRequest?.reconciledRevision === state.revision &&
+      state.pause?.reason === "operator_paused" &&
+      state.activeTurn === null &&
+      isDeepStrictEqual(
+        previous.activeTurn,
+        state.stopRequest.checkpoint.activeTurn,
+      ) &&
+      isDeepStrictEqual(state.pipelineState, {
+        ...previous.pipelineState,
+        workflowState: "WAITING_FOR_USER",
+      }) &&
+      isDeepStrictEqual(state.pause.operatorResume, {
+        activeTurn: previous.activeTurn,
+        workflowState: previous.pipelineState.workflowState,
+        pause: previous.pause,
+      })
+    );
+  }
+  const suspended = previous.pause?.operatorResume;
+  return (
+    activity.kind === "resumed" &&
+    previous.pause?.reason === "operator_paused" &&
+    suspended?.activeTurn != null &&
+    isDeepStrictEqual(previous.stopRequest, state.stopRequest) &&
+    isDeepStrictEqual(state.activeTurn, suspended.activeTurn) &&
+    isDeepStrictEqual(state.pause, suspended.pause) &&
+    isDeepStrictEqual(state.pipelineState, {
+      ...previous.pipelineState,
+      workflowState: suspended.workflowState,
+    })
+  );
+}
+
 async function readJournalFilenames(runDirectory) {
   const filenames = (await readdir(runDirectory)).filter(
     (name) => name === EVENTS_FILENAME || /^events-[0-9]+\.jsonl$/iu.test(name),
@@ -779,6 +818,7 @@ async function* readEvents(
           event.activity.actor === role && event.activity.phase === phase
             ? {
                 previousRevision: event.revision - 1,
+                pipelineStateVersion: event.state.pipelineStateVersion,
                 catalogCheckpoint: event.catalogCheckpoint,
                 // Only a start after retirement can prove a restatement.
                 pipelineState:
@@ -788,7 +828,16 @@ async function* readEvents(
               }
             : null;
       } else if (
-        !isDeepStrictEqual(previous?.state.activeTurn, event.state.activeTurn)
+        previous !== null &&
+        (!isDeepStrictEqual(
+          previous.state.activeTurn,
+          event.state.activeTurn,
+        ) ||
+          !isDeepStrictEqual(
+            previous.state.pause?.operatorResume?.activeTurn,
+            event.state.pause?.operatorResume?.activeTurn,
+          )) &&
+        !retainsOperatorTurn(previous.state, event)
       ) {
         activeTurnStart = null;
       }

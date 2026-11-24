@@ -772,3 +772,13 @@ Read the [current contract](state.md#state-and-journal-coverage).
 ## CLI recovery diagnostics
 
 Read the [current contract](#runner-composition-coverage).
+
+## Polishing Stagnation Recovery
+
+Runner effects tests inject acknowledgement loss at turn start, retirement,
+atomic availability backoff and decision publication. They check exactly which
+journaled attempts can resume, including legacy catalog reservations and
+unrelated or stale observations. Append recovery tests verify v25 rebinding
+and require the normalized decision and prior transcript hash before one
+editor authorization. CLI and MCP consume the same descriptor pause evidence
+and null retry action.

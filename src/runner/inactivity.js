@@ -156,6 +156,7 @@ export function createInactivityCoordinator({
       checkpoint: selected,
       repository,
       continueEpisode = false,
+      authorizedRetry = false,
     }) {
       checkpoint = selected;
       catalogRetryRepository = undefined;
@@ -198,9 +199,11 @@ export function createInactivityCoordinator({
       }
       // Backoff can continue after a new availability failure, but a stale
       // episode cannot replenish a reconstruction lost with its owner.
+      // An explicit checkpoint retry can outlive the pause that authorized it.
       if (
         (recovery.attempt === 2 || recovery.expiryRevision == null) &&
         !manualRetry &&
+        !authorizedRetry &&
         !(
           recovery.status === "reconstructing" &&
           run.availabilityRetry?.role === role &&

@@ -133,6 +133,18 @@ authority. Bounded transient append diagnostics remain resumable, while proven
 input/control drift remains non-resumable. Finding-resolution settlement and
 runner-owned handoff keep their independent effect ownership.
 
+For an already-published pending append, the service renders the saved question round
+or product decision and tests the valid separators at the end of the prior
+transcript. It requires the prior prefix to match the saved hash and the
+regenerated complete transcript to equal the current bytes. A matching result
+hash alone grants no editor authorization. Polishing verifies the live
+infrastructure before replay and matches a stagnation append to its saved
+decision intent.
+
+New appends preserve a leading UTF-8 byte-order mark. A legacy append that
+removed the mark can recover when the prior hash includes that mark and the
+legacy rendering matches the exact saved result bytes.
+
 The transcript reader retains its existing error codes and 1 MiB limit. Its
 size and regular-file/single-link guards add optional `constraint` metadata of
 `file_size` or `isolated_regular_file`, respectively. Other path, read, decoding

@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 
 import {
+  isLegacyStagnationTurn,
   originalResolutionCheckpoint,
   RESOLUTION_CORRECTION_CHECKPOINT,
   upgradeLegacyResolutionCorrection,
@@ -8,9 +9,29 @@ import {
 
 const provenBackoffs = new WeakSet();
 const provenExpiries = new WeakMap();
+const legacyStagnationStarts = new WeakMap();
 const RESTATEMENT_BOUNDARY_SCHEMA_VERSION = 28;
 
-export async function prepareResolutionRecovery(run, history) {
+export async function preparePolishingRecovery(run, history) {
+  legacyStagnationStarts.delete(run);
+  if (!isLegacyStagnationTurn(run.pipelineState, run.activeTurn)) {
+    await prepareResolutionRecovery(run, history);
+    return;
+  }
+  const start = history.activeTurnStart;
+  if (
+    start?.pipelineStateVersion < 26 &&
+    (start.pipelineState === null ||
+      isLegacyStagnationTurn(start.pipelineState, run.activeTurn))
+  )
+    legacyStagnationStarts.set(run, start.previousRevision);
+}
+
+export function legacyStagnationStart(run) {
+  return legacyStagnationStarts.get(run);
+}
+
+async function prepareResolutionRecovery(run, history) {
   provenBackoffs.delete(run);
   provenExpiries.delete(run);
   const { resolutionCorrection: correction, repositoryBaseline } =

@@ -8,10 +8,16 @@ import {
 } from "./capability-requirements.js";
 import {
   candidateGatePassed,
+  clearedCandidateAndConfirmationGate,
+  clearedCandidateAndTerminalGate,
   finalizationGatePassed,
   handoffGatePassed,
 } from "./gate-evidence.js";
-import { combinedReview, polishingPolicy } from "./mode-policy.js";
+import {
+  candidateCheckpoint,
+  combinedReview,
+  polishingPolicy,
+} from "./mode-policy.js";
 
 export const MAX_CLARIFICATION_ROUNDS = 3;
 export const DEFAULT_FINALIZATION_POLICY = "auto";
@@ -126,6 +132,7 @@ const PIPELINE_STATE_FIELDS = new Set([
   "additionalFixRounds",
   "findingOverrides",
   "resolutionCorrection",
+  "stagnationCorrection",
 ]);
 const PENDING_EDIT_FIELDS = new Set([
   "schemaVersion",
@@ -364,6 +371,7 @@ const PAUSE_RESUME_STATES = Object.freeze({
   confirmation_output_invalid: Object.freeze(["CONFIRM"]),
   review_output_invalid: Object.freeze(["REVIEW"]),
   lazy_output_invalid: Object.freeze(["CHECK_AND_FIX", "CLEAN_CONFIRM"]),
+  arbitration_output_invalid: Object.freeze(["RESOLVE_FINDINGS"]),
   resolution_output_invalid: Object.freeze(["RESOLVE_FINDINGS"]),
   finding_repair_required: Object.freeze(["RESOLVE_FINDINGS"]),
   fix_limit_reached: Object.freeze([
@@ -3477,7 +3485,17 @@ export function assertDirectReadOnlyCatalogPause(
       "finalization-correction",
     RESOLVE_FINDINGS:
       role === "arbiter"
-        ? policy.arbitration && "arbitration"
+        ? previous.pipelineStateVersion < 26
+          ? policy.arbitration && "arbitration"
+          : before.stagnationCorrection !== null
+            ? matchesStagnationCatalogAttempt(
+                previous,
+                pause,
+                turnStart,
+                attempt,
+              ) && before.stagnationCorrection.checkpoint.split(":").at(-1)
+            : selectResolutionRoute(before).kind === "finding-arbitration" &&
+              "arbitration"
         : role === "reviewer"
           ? policy.independentReview &&
             before.pendingDisputes?.length > 0 &&
@@ -3487,7 +3505,9 @@ export function assertDirectReadOnlyCatalogPause(
   if (
     !purpose ||
     pause.checkpoint !== `${phase}:read-only:${purpose}` ||
-    previous.activeTurn?.phase !== phase ||
+    previous.activeTurn?.role !== role ||
+    previous.activeTurn.phase !== phase ||
+    !isDeepStrictEqual(previous.hashes, next.hashes) ||
     attempt?.role !== role ||
     attempt.checkpoint !== pause.checkpoint ||
     (turnStart?.catalogCheckpoint !== undefined &&
@@ -4035,21 +4055,900 @@ export function normalizeFindingArbitration(payload) {
   return Object.freeze({ direction: payload.direction, rationale });
 }
 
-export function normalizeStagnationResult(payload, pipelineState) {
-  assertExactFields(
-    payload,
-    [
-      "direction",
-      "rationale",
-      "findingIds",
-      "question",
-      "options",
-      "whyBlocked",
-      "evidence",
-    ],
-    "Stagnation arbitration",
-    INVALID_OUTPUT_CODE,
+export const STAGNATION_CHECKPOINT = "resolve-findings:read-only:stagnation";
+export const LEGACY_ARBITRATION_CHECKPOINT =
+  "resolve-findings:read-only:arbitration";
+const STAGNATION_TURN = activeTurn("arbiter", "RESOLVE_FINDINGS");
+
+export const STAGNATION_OUTPUT_CONTEXT = Object.freeze({
+  role: "arbiter",
+  phase: "stagnation",
+  contract: "stagnation-arbitration",
+});
+export const INTERRUPTED_STAGNATION_DIAGNOSTIC = Object.freeze({
+  ...STAGNATION_OUTPUT_CONTEXT,
+  field: "result",
+  constraint: "interrupted-response",
+});
+
+const STAGNATION_DIAGNOSTIC_CONSTRAINTS = new Set([
+  "single-object",
+  "object",
+  "exact-field-set",
+  "provider-structured-output",
+  "maximum-2-mebibytes",
+  "serializable-json",
+  "interrupted-response",
+  "semantic-contract",
+  "stagnation-direction",
+  "current-finding-ids",
+  "empty-inactive-fields",
+  "nonempty-plain-text-up-to-4000-characters",
+  "array-up-to-16-items",
+  "nonempty-array-up-to-32-items",
+]);
+const STAGNATION_DIAGNOSTIC_FIELD =
+  /^(?:result|direction|rationale|findingIds|question|whyBlocked|options|evidence|options\[(?:[0-9]|1[0-5])\]|evidence\[(?:[0-9]|[12][0-9]|3[01])\])$/u;
+
+export function stagnationDiagnostic(value) {
+  const allowed =
+    typeof value?.field === "string" &&
+    STAGNATION_DIAGNOSTIC_FIELD.test(value.field) &&
+    STAGNATION_DIAGNOSTIC_CONSTRAINTS.has(value.constraint);
+  return {
+    ...STAGNATION_OUTPUT_CONTEXT,
+    field: allowed ? value.field : "result",
+    constraint: allowed ? value.constraint : "semantic-contract",
+  };
+}
+
+export const STAGNATION_PAUSE_DETAILS = Object.freeze({
+  code: INVALID_OUTPUT_CODE,
+  resumeState: "RESOLVE_FINDINGS",
+});
+
+function stagnationBindingFingerprint(run) {
+  return appendCheckpointFingerprint(
+    {
+      ...run,
+      pipelineState: { ...run.pipelineState, stagnationCorrection: null },
+      sessionLineage: {
+        source: run.sessionLineage.source,
+        arbiter: run.roles.arbiter,
+      },
+    },
+    "RESOLVE_FINDINGS",
   );
+}
+
+export function startStagnationAttempt(
+  run,
+  checkpoint,
+  infrastructure,
+  revision,
+) {
+  const prior = run.pipelineState.stagnationCorrection;
+  return {
+    stage: "invoked",
+    checkpoint,
+    bindingFingerprint:
+      prior?.bindingFingerprint ?? stagnationBindingFingerprint(run),
+    contentFingerprint: run.pipelineState.repositoryBaseline.contentFingerprint,
+    infrastructureFingerprint: infrastructure,
+    startedAfter: revision,
+    attempts: (prior?.attempts ?? 0) + (prior?.stage === "invoked" ? 0 : 1),
+    additionalAttempts: prior?.additionalAttempts ?? 0,
+    retryAuthorized: false,
+    retryReadyAt: null,
+    outputDiagnostics: prior?.outputDiagnostics ?? [],
+    direction: null,
+    decisionIntent: null,
+  };
+}
+
+export function stagnationAppendPayload(intent) {
+  return {
+    kind: "product-decision",
+    questions: [],
+    decision: intent.decision,
+    number: intent.number,
+    expectedHash: intent.expectedHash,
+    suspendedState: "BOOTSTRAP",
+    workReport: {
+      phase: "ARBITRATE_STAGNATION",
+      arbitration: {
+        direction: "PRODUCT_DECISION_REQUIRED",
+        rationale: intent.rationale,
+      },
+    },
+  };
+}
+
+export function productDecisionInputRequest(decision) {
+  return {
+    kind: "product-decision",
+    questions: [
+      {
+        id: "decision",
+        question: decision.question,
+        options: decision.options,
+      },
+    ],
+    rationale: decision.whyBlocked,
+  };
+}
+
+function matchesStagnationAppend(correction, append) {
+  const intent = correction.decisionIntent;
+  if (intent === null) return false;
+  const payload = stagnationAppendPayload(intent);
+  return (
+    isDeepStrictEqual(append.decision, payload.decision) &&
+    append.kind === payload.kind &&
+    isDeepStrictEqual(append.questions, payload.questions) &&
+    append.number === payload.number &&
+    append.expectedHash === payload.expectedHash &&
+    append.checkpoint.workflowState === "RESOLVE_FINDINGS" &&
+    append.checkpoint.suspendedState === payload.suspendedState &&
+    append.checkpoint.infrastructureFingerprint ===
+      correction.infrastructureFingerprint &&
+    isDeepStrictEqual(append.checkpoint.workReport, payload.workReport)
+  );
+}
+
+function validStagnationDisposition(run, correction) {
+  const { direction, decisionIntent } = correction;
+  if (direction === null && decisionIntent === null) return true;
+  if (
+    correction.stage !== "invoked" ||
+    correction.retryAuthorized ||
+    correction.outputDiagnostics.length !== 0
+  )
+    return false;
+  try {
+    if (direction !== null) {
+      return (
+        decisionIntent === null &&
+        isDeepStrictEqual(
+          direction,
+          normalizeStagnationResult(
+            {
+              question: "",
+              options: [],
+              whyBlocked: "",
+              evidence: [],
+              ...direction,
+            },
+            run.pipelineState,
+          ),
+        ) &&
+        direction.direction !== "PRODUCT_DECISION_REQUIRED"
+      );
+    }
+    const { decision, rationale, number, expectedHash } = decisionIntent;
+    return (
+      hasExactFields(decisionIntent, [
+        "decision",
+        "rationale",
+        "number",
+        "expectedHash",
+      ]) &&
+      Number.isSafeInteger(number) &&
+      number === normalizedCounters(run.counters).productDecisions + 1 &&
+      expectedHash === run.hashes.executionClarifications &&
+      isDeepStrictEqual(
+        { direction: "PRODUCT_DECISION_REQUIRED", rationale, decision },
+        normalizeStagnationResult(
+          {
+            ...decision,
+            direction: "PRODUCT_DECISION_REQUIRED",
+            rationale,
+            findingIds: [],
+          },
+          run.pipelineState,
+        ),
+      )
+    );
+  } catch {
+    return false;
+  }
+}
+
+function assertStagnationCheckpoint(run, state) {
+  const correction = state.stagnationCorrection;
+  const pause = run.pause?.operatorResume?.pause ?? run.pause;
+  if (correction === null) {
+    if (pause?.reason === "arbitration_output_invalid")
+      throw workflowError("Missing polishing stagnation correction.");
+    return;
+  }
+  if (
+    !hasExactFields(correction, [
+      "stage",
+      "checkpoint",
+      "bindingFingerprint",
+      "contentFingerprint",
+      "infrastructureFingerprint",
+      "startedAfter",
+      "attempts",
+      "additionalAttempts",
+      "retryAuthorized",
+      "retryReadyAt",
+      "outputDiagnostics",
+      "direction",
+      "decisionIntent",
+    ]) ||
+    !["RESOLVE_FINDINGS", "WAITING_FOR_USER", "CANCELED", "FAILED"].includes(
+      state.workflowState,
+    ) ||
+    !state.preflightComplete ||
+    state.validationMigrationPending ||
+    state.pendingEdit !== null ||
+    state.resolutionCorrection !== null ||
+    state.stagnationArbitrationUsed ||
+    selectResolutionRoute(state).kind !== "stagnation-arbitration" ||
+    !["ready", "invoked", "exhausted"].includes(correction.stage) ||
+    ![STAGNATION_CHECKPOINT, LEGACY_ARBITRATION_CHECKPOINT].includes(
+      correction.checkpoint,
+    ) ||
+    correction.bindingFingerprint !== stagnationBindingFingerprint(run) ||
+    correction.contentFingerprint !==
+      state.repositoryBaseline.contentFingerprint ||
+    typeof correction.infrastructureFingerprint !== "string" ||
+    !HASH_PATTERN.test(correction.infrastructureFingerprint) ||
+    !Number.isSafeInteger(correction.startedAfter) ||
+    correction.startedAfter < 1 ||
+    correction.startedAfter >= run.revision ||
+    !Number.isSafeInteger(correction.attempts) ||
+    correction.attempts < 1 ||
+    !Number.isSafeInteger(correction.additionalAttempts + 2) ||
+    !Number.isSafeInteger(correction.additionalAttempts) ||
+    correction.additionalAttempts < 0 ||
+    correction.attempts > correction.additionalAttempts + 2 ||
+    (correction.stage === "ready" && correction.additionalAttempts > 0) !==
+      (correction.retryReadyAt !== null) ||
+    (correction.retryReadyAt !== null &&
+      (!Number.isSafeInteger(correction.retryReadyAt) ||
+        correction.retryReadyAt <= correction.startedAfter + 1 ||
+        correction.retryReadyAt > run.revision)) ||
+    typeof correction.retryAuthorized !== "boolean" ||
+    (correction.retryAuthorized &&
+      (correction.stage !== "invoked" || run.activeTurn !== null)) ||
+    !Array.isArray(correction.outputDiagnostics) ||
+    correction.outputDiagnostics.length > MAX_DIAGNOSTIC_ITEMS ||
+    (correction.stage !== "invoked" &&
+      correction.outputDiagnostics.length === 0) ||
+    (correction.stage === "exhausted" &&
+      state.workflowState === "RESOLVE_FINDINGS") ||
+    correction.outputDiagnostics.some(
+      (entry) => !isDeepStrictEqual(entry, stagnationDiagnostic(entry)),
+    ) ||
+    (run.activeTurn != null &&
+      !isDeepStrictEqual(run.activeTurn, STAGNATION_TURN)) ||
+    !validStagnationDisposition(run, correction) ||
+    (state.pendingClarificationAppend !== null &&
+      (run.activeTurn !== null ||
+        !matchesStagnationAppend(
+          correction,
+          state.pendingClarificationAppend,
+        ))) ||
+    (pause?.reason === "arbitration_output_invalid" &&
+      (correction.stage !== "exhausted" ||
+        run.activeTurn !== null ||
+        !isDeepStrictEqual(pause, {
+          reason: "arbitration_output_invalid",
+          ...STAGNATION_PAUSE_DETAILS,
+        })))
+  )
+    throw workflowError("Polishing stagnation correction is invalid.");
+}
+
+function isStagnationAppend(append) {
+  return append?.checkpoint?.workReport?.phase === "ARBITRATE_STAGNATION";
+}
+
+function matchesStagnationEditPublication(previous, next, append) {
+  const { checkpoint, decision, number, resultHash } = append;
+  const edit = next.pipelineState.pendingEdit;
+  return (
+    previous.activeTurn === null &&
+    next.activeTurn === null &&
+    next.pipelineState.workflowState === "WAITING_FOR_USER" &&
+    next.pipelineState.pendingClarificationAppend === null &&
+    edit?.action === "product-decision" &&
+    edit.suspendedState === checkpoint.suspendedState &&
+    edit.artifactRoot === previous.pipelineState.clarificationRoot &&
+    edit.transcriptPath === previous.pipelineState.clarificationPath &&
+    edit.preEditorHash === resultHash &&
+    isDeepStrictEqual(next.pause, {
+      reason: "product_decision_required",
+      authorizationId: edit.id,
+      inputRequest: {
+        id: edit.id,
+        ...productDecisionInputRequest(decision),
+        artifactPath: edit.transcriptPath,
+      },
+    }) &&
+    isDeepStrictEqual(next.counters, {
+      ...normalizedCounters(previous.counters),
+      productDecisions: number,
+      fixRounds: 0,
+      correctionRounds: 0,
+    }) &&
+    isDeepStrictEqual(next.hashes, {
+      ...previous.hashes,
+      executionClarifications: resultHash,
+    }) &&
+    isDeepStrictEqual(
+      next.pipelineState.workReports,
+      retainWorkReport(
+        previous.pipelineState.workReports,
+        checkpoint.workReport,
+      ),
+    )
+  );
+}
+
+function isLegacyStagnationRoute(state) {
+  return (
+    state.workflowState === "RESOLVE_FINDINGS" &&
+    state.validationMigrationPending === false &&
+    state.resolutionCorrection === null &&
+    state.stagnationCorrection == null &&
+    selectResolutionRoute(state).kind === "stagnation-arbitration"
+  );
+}
+
+export function isLegacyStagnationTurn(state, turn) {
+  return (
+    isDeepStrictEqual(turn, STAGNATION_TURN) && isLegacyStagnationRoute(state)
+  );
+}
+
+// A retired legacy episode bounds the lost attempt but proves no continuation
+// through the v26 stagnation reservation.
+export function legacyStagnationRecoveryBoundary(run) {
+  const state = run.pipelineState;
+  if (
+    run.activeTurn !== null ||
+    run.modelCatalogResume != null ||
+    state.pendingClarificationAppend !== null ||
+    !isLegacyStagnationRoute(state)
+  )
+    return undefined;
+  const matches = (episode) =>
+    episode?.role === "arbiter" &&
+    episode.checkpoint === LEGACY_ARBITRATION_CHECKPOINT &&
+    episode.contentFingerprint === state.repositoryBaseline?.contentFingerprint;
+  const backoff = run.availabilityRetry;
+  const inactivity = run.inactivityRecovery;
+  if (
+    matches(inactivity) &&
+    inactivity.configurationFingerprint === run.providerInactivityFingerprint
+  ) {
+    const boundary = Math.max(
+      inactivity.expiryRevision ?? 0,
+      inactivity.reconstructionRevision ?? 0,
+      matches(backoff) ? backoff.reconciledRevision : 0,
+    );
+    if (boundary > 0) return boundary;
+  }
+  return matches(backoff) ? backoff.reconciledRevision : undefined;
+}
+
+export function applyStagnationDirection(state, result) {
+  const direction = {
+    direction: result.direction,
+    rationale: result.rationale,
+  };
+  const settled = {
+    ...state,
+    blockedSinceStagnation: 0,
+    stagnationArbitrationUsed: true,
+    stagnationDirection: direction,
+    stagnationCorrection: null,
+    workReports: retainWorkReport(state.workReports, {
+      phase: "ARBITRATE_STAGNATION",
+      arbitration: direction,
+    }),
+  };
+  if (result.direction === "REWORK_IMPLEMENTATION")
+    return {
+      ...settled,
+      workflowState: "POLISH",
+      ...clearedCandidateAndTerminalGate(),
+      previousFindings: state.findings,
+      findings: [],
+      pendingDisputes: [],
+      pendingCorrection: true,
+      reviewReconsideration: [],
+    };
+  if (result.direction === "RECONSIDER_FINDINGS")
+    return {
+      ...settled,
+      ...(finalizationGatePassed(state) || combinedReview(state.settings)
+        ? {
+            ...clearedCandidateAndConfirmationGate(state),
+            previousFindings: state.findings,
+            findings: [],
+          }
+        : {
+            reviewCorrection: null,
+            pendingReviewCorrection: null,
+            candidateReviewResult: null,
+            candidateReviewedFingerprint: null,
+          }),
+      workflowState: candidateCheckpoint(state.settings),
+      reviewReconsideration: result.findingIds,
+    };
+  return settled;
+}
+
+export function lostStagnationAttempt(run, infrastructure, startedAfter) {
+  return {
+    ...startStagnationAttempt(
+      run,
+      LEGACY_ARBITRATION_CHECKPOINT,
+      infrastructure,
+      startedAfter,
+    ),
+    stage: "exhausted",
+    outputDiagnostics: [INTERRUPTED_STAGNATION_DIAGNOSTIC],
+  };
+}
+
+// Configuration drift during stop reconciliation supersedes the correction
+// pause with a non-resumable blocker; the consumed attempt stays exhausted.
+function settlesStagnationExhaustion(run, activity) {
+  const pause = run.pause?.operatorResume?.pause ?? run.pause;
+  if (pause?.reason === "arbitration_output_invalid") return true;
+  return (
+    activity?.actor === "runner" &&
+    activity.phase === "stop" &&
+    activity.kind === "reconciled" &&
+    ["operator_paused", "operator_canceled"].includes(run.pause?.reason) &&
+    run.stopRequest?.reconciledRevision === run.revision &&
+    isDeepStrictEqual(pause, {
+      reason: "project_configuration_changed",
+      code: "ERR_PROJECT_CONFIGURATION_CHANGED",
+    })
+  );
+}
+
+export function assertStagnationTransition(
+  previous,
+  next,
+  activity,
+  turnStart,
+) {
+  if (next.pipelineStateVersion !== 26) return;
+  const append = next.pipelineState.pendingClarificationAppend;
+  if (previous.pipelineStateVersion < 26) {
+    if (isStagnationAppend(append))
+      throw workflowError("Stagnation append has no verified predecessor.");
+    return;
+  }
+  const before = previous.pipelineState.stagnationCorrection;
+  const after = next.pipelineState.stagnationCorrection;
+  const fail = () => {
+    throw workflowError("Stagnation attempt history is inconsistent.");
+  };
+  // General availability episodes may schedule after a retired turn.
+  // Stagnation requires the scheduling event itself to retire its turn.
+  const episode = next.availabilityRetry;
+  if (
+    episode !== null &&
+    !isDeepStrictEqual(episode, previous.availabilityRetry) &&
+    (episode.checkpoint === STAGNATION_CHECKPOINT ||
+      (episode.role === "arbiter" &&
+        episode.checkpoint === LEGACY_ARBITRATION_CHECKPOINT &&
+        (before !== null || after !== null))) &&
+    !matchesStagnationAvailabilityRetirement(previous, next, turnStart)
+  )
+    fail();
+
+  const priorAppend = previous.pipelineState.pendingClarificationAppend;
+  if (isStagnationAppend(priorAppend)) {
+    if (
+      append === null
+        ? !matchesStagnationEditPublication(previous, next, priorAppend)
+        : !isDeepStrictEqual(append, priorAppend) ||
+          next.pipelineState.pendingEdit !== null
+    )
+      fail();
+  } else if (
+    isStagnationAppend(append) &&
+    (priorAppend !== null ||
+      before?.decisionIntent == null ||
+      !isDeepStrictEqual(before, after))
+  ) {
+    fail();
+  }
+  const starting =
+    activity?.kind === "turn-started" &&
+    isDeepStrictEqual(next.activeTurn, STAGNATION_TURN) &&
+    !next.pipelineState.validationMigrationPending;
+  if (
+    starting &&
+    selectResolutionRoute(previous.pipelineState).kind ===
+      "stagnation-arbitration" &&
+    previous.pipelineState.resolutionCorrection === null
+  ) {
+    const catalog = previous.modelCatalogResume;
+    const catalogMatches =
+      catalog?.role === "arbiter" && catalog.checkpoint === after?.checkpoint;
+    const legacyAuthorized =
+      catalogMatches ||
+      (before?.checkpoint === LEGACY_ARBITRATION_CHECKPOINT &&
+        (before.stage === "invoked" ||
+          [previous.availabilityRetry, previous.inactivityRecovery].some(
+            (episode) => episode?.checkpoint === LEGACY_ARBITRATION_CHECKPOINT,
+          )));
+    if (
+      previous.activeTurn !== null ||
+      after === null ||
+      (!legacyAuthorized &&
+        after.checkpoint === LEGACY_ARBITRATION_CHECKPOINT) ||
+      before?.stage === "exhausted" ||
+      (before?.stage === "invoked" &&
+        (before.checkpoint !== after.checkpoint ||
+          before.direction !== null ||
+          before.decisionIntent !== null ||
+          !(
+            catalogMatches ||
+            before.retryAuthorized ||
+            matchesStagnationBackoff(previous)
+          ))) ||
+      !isDeepStrictEqual(
+        after,
+        startStagnationAttempt(
+          previous,
+          after.checkpoint,
+          before?.infrastructureFingerprint ?? after.infrastructureFingerprint,
+          previous.revision,
+        ),
+      )
+    )
+      fail();
+    assertStagnationCheckpoint(next, next.pipelineState);
+    return;
+  }
+  if (isDeepStrictEqual(before, after)) {
+    if (
+      after != null &&
+      !isDeepStrictEqual(
+        previous.pipelineState.pendingClarificationAppend,
+        next.pipelineState.pendingClarificationAppend,
+      )
+    ) {
+      assertStagnationCheckpoint(next, next.pipelineState);
+      assertClarificationAppend(next.pipelineState);
+      if (
+        append !== null &&
+        append.checkpoint.fingerprint !==
+          appendCheckpointFingerprint(next, append.checkpoint.workflowState)
+      )
+        fail();
+    }
+    return;
+  }
+  if (before === null) {
+    const legacyTurnBoundary =
+      turnStart?.pipelineStateVersion < 26 &&
+      isLegacyStagnationTurn(previous.pipelineState, previous.activeTurn) &&
+      (turnStart.pipelineState === null ||
+        isLegacyStagnationTurn(turnStart.pipelineState, previous.activeTurn))
+        ? turnStart.previousRevision
+        : legacyStagnationRecoveryBoundary(previous);
+    if (
+      after?.stage !== "exhausted" ||
+      !settlesStagnationExhaustion(next, activity) ||
+      next.activeTurn !== null ||
+      legacyTurnBoundary === undefined ||
+      !isDeepStrictEqual(
+        after,
+        lostStagnationAttempt(
+          previous,
+          after.infrastructureFingerprint,
+          legacyTurnBoundary,
+        ),
+      )
+    )
+      fail();
+    assertStagnationCheckpoint(next, next.pipelineState);
+    return;
+  }
+  if (after === null) {
+    if (previous.activeTurn !== null || next.activeTurn !== null) fail();
+    if (before.direction !== null) {
+      if (
+        !isDeepStrictEqual(
+          next.pipelineState,
+          applyStagnationDirection(previous.pipelineState, before.direction),
+        ) ||
+        !isDeepStrictEqual(previous.counters, next.counters) ||
+        !isDeepStrictEqual(previous.hashes, next.hashes) ||
+        next.pause !== null
+      )
+        fail();
+    } else if (
+      before.decisionIntent === null ||
+      priorAppend === null ||
+      !matchesStagnationAppend(before, priorAppend) ||
+      !matchesStagnationEditPublication(previous, next, priorAppend)
+    )
+      fail();
+    return;
+  }
+  assertStagnationCheckpoint(next, next.pipelineState);
+  if (before.stage === "exhausted") {
+    if (
+      previous.pause?.reason !== "arbitration_output_invalid" ||
+      next.pause !== null ||
+      !isDeepStrictEqual(after, {
+        ...before,
+        stage: "ready",
+        additionalAttempts: before.additionalAttempts + 1,
+        retryReadyAt: next.revision,
+      })
+    )
+      fail();
+    return;
+  }
+  if (
+    before.stage !== "invoked" ||
+    before.direction !== null ||
+    before.decisionIntent !== null
+  )
+    fail();
+  if (after.stage === "exhausted") {
+    if (
+      !settlesStagnationExhaustion(next, activity) ||
+      next.activeTurn !== null ||
+      !isDeepStrictEqual(after, {
+        ...before,
+        stage: "exhausted",
+        retryAuthorized: false,
+        outputDiagnostics: after.outputDiagnostics,
+      })
+    )
+      fail();
+    return;
+  }
+  if (after.retryAuthorized) {
+    if (
+      !["authentication_required", "output_exhausted"].includes(
+        previous.pause?.reason,
+      ) ||
+      next.pause !== null ||
+      !isDeepStrictEqual(after, { ...before, retryAuthorized: true })
+    )
+      fail();
+    return;
+  }
+  if (
+    !isDeepStrictEqual(previous.activeTurn, STAGNATION_TURN) ||
+    !isDeepStrictEqual(next.activeTurn, STAGNATION_TURN) ||
+    (after.stage === "ready"
+      ? before.attempts !== 1 ||
+        before.additionalAttempts !== 0 ||
+        !isDeepStrictEqual(after, {
+          ...before,
+          stage: "ready",
+          outputDiagnostics: after.outputDiagnostics,
+        })
+      : (after.direction === null && after.decisionIntent === null) ||
+        !isDeepStrictEqual(after, {
+          ...before,
+          direction: after.direction,
+          decisionIntent: after.decisionIntent,
+          outputDiagnostics: [],
+        }))
+  )
+    fail();
+}
+
+export function stagnationInactivityRetry(run, checkpoint) {
+  const correction = run.pipelineState.stagnationCorrection;
+  const recovery = run.inactivityRecovery;
+  if (
+    run.activeTurn !== null ||
+    correction?.stage !== "ready" ||
+    correction.retryReadyAt === null ||
+    recovery?.role !== "arbiter" ||
+    recovery.checkpoint !== checkpoint ||
+    recovery.contentFingerprint !== correction.contentFingerprint ||
+    recovery.configurationFingerprint !== run.providerInactivityFingerprint
+  )
+    return null;
+  // The ready grant survives until the turn start. An exact later
+  // reconstruction is already durable and must not spend another allowance.
+  return recovery.status === "reconstructing" &&
+    recovery.reconstructionRevision > correction.retryReadyAt
+    ? "continue"
+    : "authorize";
+}
+
+export function matchesStagnationBackoff(run) {
+  const correction = run.pipelineState.stagnationCorrection;
+  const episode = run.availabilityRetry;
+  return (
+    run.activeTurn === null &&
+    correction?.stage === "invoked" &&
+    correction.direction === null &&
+    correction.decisionIntent === null &&
+    episode?.role === "arbiter" &&
+    episode.checkpoint === correction.checkpoint &&
+    episode.contentFingerprint === correction.contentFingerprint &&
+    episode.reconciledRevision > correction.startedAfter + 1
+  );
+}
+
+function matchesStagnationTurn(run, turnStart) {
+  const correction = run.pipelineState.stagnationCorrection;
+  return (
+    correction?.stage === "invoked" &&
+    correction.direction === null &&
+    correction.decisionIntent === null &&
+    isDeepStrictEqual(run.activeTurn, STAGNATION_TURN) &&
+    correction.startedAfter === turnStart?.previousRevision &&
+    isDeepStrictEqual(
+      correction,
+      turnStart?.pipelineState?.stagnationCorrection,
+    ) &&
+    correction.bindingFingerprint === stagnationBindingFingerprint(run)
+  );
+}
+
+export function matchesStagnationCatalogAttempt(
+  run,
+  binding,
+  turnStart,
+  attempt,
+) {
+  return (
+    binding.role === "arbiter" &&
+    binding.resumeState === "RESOLVE_FINDINGS" &&
+    matchesStagnationTurn(run, turnStart) &&
+    binding.checkpoint === run.pipelineState.stagnationCorrection.checkpoint &&
+    attempt?.role === binding.role &&
+    attempt.checkpoint === binding.checkpoint
+  );
+}
+
+export function matchesStagnationAvailabilityRetirement(
+  previous,
+  next,
+  turnStart,
+) {
+  const correction = previous.pipelineState.stagnationCorrection;
+  const episode = next.availabilityRetry;
+  return (
+    matchesStagnationTurn(previous, turnStart) &&
+    next.activeTurn === null &&
+    episode?.role === "arbiter" &&
+    episode.checkpoint === correction.checkpoint &&
+    episode.contentFingerprint === correction.contentFingerprint &&
+    isDeepStrictEqual(next.pipelineState, previous.pipelineState) &&
+    isDeepStrictEqual(next.hashes, previous.hashes) &&
+    isDeepStrictEqual(next.counters, previous.counters)
+  );
+}
+
+export function matchesStagnationCatalogReservation(previous, next, binding) {
+  if (
+    ![STAGNATION_CHECKPOINT, LEGACY_ARBITRATION_CHECKPOINT].includes(
+      binding.checkpoint,
+    )
+  )
+    return undefined;
+  if (previous.pipelineStateVersion < 26) return undefined;
+  const before = previous.pipelineState;
+  const after = next.pipelineState;
+  const correction = before.stagnationCorrection;
+  if (
+    binding.role !== "arbiter" ||
+    binding.resumeState !== "RESOLVE_FINDINGS" ||
+    before.resolutionCorrection !== null ||
+    !isDeepStrictEqual(previous.hashes, next.hashes) ||
+    !isDeepStrictEqual(previous.counters, next.counters)
+  )
+    return false;
+
+  const starting = next.activeTurn !== null;
+  const route = selectResolutionRoute(before).kind;
+  let expected = correction;
+  if (correction === null && binding.checkpoint === STAGNATION_CHECKPOINT)
+    return false;
+  if (
+    correction !== null &&
+    (correction.stage !== "invoked" ||
+      correction.checkpoint !== binding.checkpoint ||
+      correction.direction !== null ||
+      correction.decisionIntent !== null)
+  )
+    return false;
+  if (starting && route === "stagnation-arbitration") {
+    expected = startStagnationAttempt(
+      previous,
+      binding.checkpoint,
+      correction?.infrastructureFingerprint ??
+        after.stagnationCorrection?.infrastructureFingerprint,
+      previous.revision,
+    );
+  } else if (
+    starting &&
+    (route !== "finding-arbitration" || correction !== null)
+  ) {
+    return false;
+  }
+  return isDeepStrictEqual(after, {
+    ...before,
+    workflowState: after.workflowState,
+    stagnationCorrection: expected,
+  });
+}
+
+export function selectResolutionRoute(current) {
+  if (current.findings.length === 0 && finalizationGatePassed(current)) {
+    return { kind: "handoff" };
+  }
+  if (current.finalizationResult?.status !== "FAIL") {
+    const arbitration = current.pendingDisputes.find(({ findingId }) => {
+      const latest = [...current.disputeHistory]
+        .reverse()
+        .find((entry) => entry.findingId === findingId);
+      return (
+        current.disputeCounts[findingId] >=
+          current.settings.maxDisputesPerFinding &&
+        latest?.attempt === current.disputeCounts[findingId] &&
+        latest.direction === "UPHOLD"
+      );
+    });
+    if (arbitration !== undefined) {
+      return { kind: "finding-arbitration", arbitration };
+    }
+    if (current.pendingDisputes.length > 0) {
+      return { kind: "reconsider-disputes" };
+    }
+  }
+  const stableFindingIds = current.findings
+    .filter(
+      ({ id }) =>
+        (current.sameFindingRounds[id] ?? 0) >=
+        current.settings.maxSameFindingRounds,
+    )
+    .map(({ id }) => id);
+  if (stableFindingIds.length > 0) {
+    return { kind: "stable-findings", findingIds: stableFindingIds };
+  }
+  if (
+    current.blockedSinceStagnation >= current.settings.stagnationWindowRounds
+  ) {
+    if (
+      !polishingPolicy(current.settings).arbitration ||
+      (combinedReview(current.settings) &&
+        (current.findings.length === 0 ||
+          current.finalizationResult?.status === "FAIL")) ||
+      current.stagnationArbitrationUsed
+    ) {
+      return { kind: "recurrent-stagnation" };
+    }
+    return { kind: "stagnation-arbitration" };
+  }
+  return { kind: "resolution" };
+}
+
+export function normalizeStagnationResult(payload, pipelineState) {
+  assertExactOutputFields(payload, [
+    "direction",
+    "rationale",
+    "findingIds",
+    "question",
+    "options",
+    "whyBlocked",
+    "evidence",
+  ]);
   assertStructuredResult(payload);
   if (
     !isRecord(payload) ||
@@ -4060,16 +4959,23 @@ export function normalizeStagnationResult(payload, pipelineState) {
       "PRODUCT_DECISION_REQUIRED",
     ].includes(payload.direction)
   ) {
-    throw outputError("Arbiter returned an invalid stagnation direction.");
+    throw outputError("Arbiter returned an invalid stagnation direction.", {
+      field: "direction",
+      constraint: "stagnation-direction",
+    });
   }
   const rationale = normalizeText(
     payload.rationale,
     "stagnation rationale",
     INVALID_OUTPUT_CODE,
+    outputConstraint("rationale", "nonempty-plain-text-up-to-4000-characters"),
   );
   if (payload.direction === "PRODUCT_DECISION_REQUIRED") {
     if (!emptyArray(payload.findingIds)) {
-      throw outputError("Product decision contains inapplicable fields.");
+      throw outputError(
+        "Product decision contains inapplicable fields.",
+        outputConstraint("findingIds", "empty-inactive-fields"),
+      );
     }
     return Object.freeze({
       direction: payload.direction,
@@ -4078,11 +4984,20 @@ export function normalizeStagnationResult(payload, pipelineState) {
     });
   }
   if (!emptyDecision(payload) || !Array.isArray(payload.findingIds)) {
-    throw outputError("Stagnation result contains inapplicable fields.");
+    throw outputError(
+      "Stagnation result contains inapplicable fields.",
+      outputConstraint(
+        inactiveDecisionField(payload) ?? "findingIds",
+        "empty-inactive-fields",
+      ),
+    );
   }
   const findingIds = payload.findingIds.map((id) => {
-    if (!REVIEW_FINDING_ID_PATTERN.test(id)) {
-      throw outputError("Stagnation finding ID is invalid.");
+    if (typeof id !== "string" || !REVIEW_FINDING_ID_PATTERN.test(id)) {
+      throw outputError(
+        "Stagnation finding ID is invalid.",
+        outputConstraint("findingIds", "current-finding-ids"),
+      );
     }
     return id;
   });
@@ -4094,7 +5009,10 @@ export function normalizeStagnationResult(payload, pipelineState) {
         findingIds.some((id) => !currentIds.has(id)))) ||
     (payload.direction !== "RECONSIDER_FINDINGS" && findingIds.length !== 0)
   ) {
-    throw outputError("Stagnation direction names inapplicable findings.");
+    throw outputError("Stagnation direction names inapplicable findings.", {
+      field: "findingIds",
+      constraint: "current-finding-ids",
+    });
   }
   return Object.freeze({
     direction: payload.direction,
@@ -6565,6 +7483,7 @@ export function createPolishingState({
       additionalFixRounds: 0,
       findingOverrides: [],
       resolutionCorrection: null,
+      stagnationCorrection: null,
     }),
   );
 }
@@ -6694,7 +7613,7 @@ export function assertRun(run) {
     typeof run.runId !== "string" ||
     !RUN_ID_PATTERN.test(run.runId) ||
     run.pipelineId !== "polishing" ||
-    run.pipelineStateVersion !== 25 ||
+    run.pipelineStateVersion !== 26 ||
     typeof run.projectPath !== "string" ||
     !isAbsolute(run.projectPath) ||
     resolve(run.projectPath) !== run.projectPath ||
@@ -7160,6 +8079,7 @@ export function assertRun(run) {
     throw workflowError(
       "Invalid clarification append interruption diagnostic.",
     );
+  assertStagnationCheckpoint(run, state);
   const counters = normalizedCounters(run.counters);
   const correction = state.resolutionCorrection;
   if (

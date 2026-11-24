@@ -64,6 +64,14 @@ only an eligible explicit fix-budget grant can authorize an uncharged exhausted 
 
 ## Execution and polishing review
 
+Polishing reserves a read-only stagnation arbitration before calling the
+Arbiter. An invalid result permits one automatic correction. A repeated
+rejection or lost invocation pauses with the latest bounded diagnostic and a
+null resume action for one fresh correction. Findings, the candidate, and spent
+allowances remain bound to the checkpoint. A valid result can direct more work
+or record a blocking product decision. Candidate and terminal review remain
+independent prerequisites for handoff.
+
 Combined execution runs Worker check/fix and a separate read-only clean
 confirmation before the complete independent candidate Reviewer gate. Both
 candidate approvals bind the same content fingerprint. Finalization may format

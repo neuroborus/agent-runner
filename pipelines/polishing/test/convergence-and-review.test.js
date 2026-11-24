@@ -3242,6 +3242,20 @@ test("uses one bounded stagnation arbitration before continuing fixes", async (t
     },
   });
 
+  const retire = fixture.runtime.finishAgentTurn;
+  fixture.runtime.finishAgentTurn = async (turn, options) => {
+    if (turn.role === "arbiter") {
+      const { activeTurn, pipelineState } = fixture.currentRun;
+      assert.deepEqual(activeTurn, turn);
+      assert.equal(
+        pipelineState.stagnationCorrection.direction.direction,
+        "CONTINUE_FIXES",
+      );
+      assert.equal(pipelineState.stagnationArbitrationUsed, false);
+    }
+    return retire(turn, options);
+  };
+
   const result = await fixture.run();
 
   assert.equal(result.pipelineState.workflowState, "DONE");
