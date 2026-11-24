@@ -94,7 +94,7 @@ export async function publishPlanProgress(run, artifact, git) {
     const path = join(anchor, "plan.progress.md");
     const assertIgnored = async (target) => {
       if (!within(run.projectPath, target)) return;
-      const inspected = await git.inspectPath({
+      const inspected = await git.inspectPathMetadata({
         projectPath: run.projectPath,
         path: target,
       });

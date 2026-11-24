@@ -344,6 +344,141 @@ export async function inspectPathAtRoot(
   });
 }
 
+export async function inspectPathMetadataAtRoot(
+  { currentHead, runGit },
+  repositoryPath,
+  requestedPath,
+) {
+  const { relativePath } = await normalizeRepositoryPath(
+    repositoryPath,
+    requestedPath,
+  );
+  const verify = await inspectContentDirectories(repositoryPath, [
+    `${relativePath}/`,
+  ]);
+  const head = await currentHead(repositoryPath);
+  const treeEntries = async (tree, path) => {
+    if (tree === null) return [];
+    const result = await runGit(repositoryPath, [
+      "--no-replace-objects",
+      "ls-tree",
+      "-z",
+      tree,
+      "--",
+      literalPathspec(path),
+    ]);
+    return decodeNullList(result.stdout, "Git tree entries");
+  };
+  let supportsSparseListing = true;
+  const listIndex = async (args) => {
+    if (supportsSparseListing) {
+      const result = await runGit(
+        repositoryPath,
+        [
+          "-c",
+          "sparse.expectFilesOutsideOfPatterns=true",
+          "ls-files",
+          "--sparse",
+          ...args,
+        ],
+        { allowedExitCodes: [0, 129] },
+      );
+      if (result.exitCode === 0) return result.stdout;
+      if (
+        !/^error: unknown option `sparse'\n/u.test(result.stderr.toString())
+      ) {
+        throw new GitSafetyError("Git command failed.", {
+          code: "ERR_GIT_COMMAND_FAILED",
+        });
+      }
+      supportsSparseListing = false;
+    }
+    // A plain listing can expand sparse directories. Keep the real index
+    // selected but make all object stores and transports unavailable. Linux
+    // fdinfo contains only descriptor metadata, with no Git object fanout.
+    const result = await runGit(
+      repositoryPath,
+      ["-c", "core.sparseCheckout=false", "ls-files", ...args],
+      {
+        allowedExitCodes: [0, 128],
+        extraEnv: {
+          GIT_ALTERNATE_OBJECT_DIRECTORIES: "",
+          GIT_ALLOW_PROTOCOL: "",
+          GIT_NO_LAZY_FETCH: "1",
+          GIT_OBJECT_DIRECTORY: "/proc/self/fdinfo",
+        },
+      },
+    );
+    // Git can report a missing sparse tree on stderr and still exit zero.
+    if (result.exitCode !== 0 || result.stderr.length !== 0)
+      throw new GitSafetyError(
+        "Git could not complete the legacy index query without object access.",
+        { code: "ERR_UNSUPPORTED_GIT_PATH" },
+      );
+    return result.stdout;
+  };
+  const paths = [];
+  for (let path = relativePath; path !== "."; path = dirname(path))
+    paths.push(path);
+  let sparseDirectory = null;
+  let tracked = false;
+  // Find a containing sparse directory before asking Git for entries beneath it.
+  for (const path of paths.reverse()) {
+    const target = path === relativePath;
+    let indexEntries;
+    if (sparseDirectory !== null) {
+      indexEntries = await treeEntries(
+        sparseDirectory.tree,
+        path.slice(sparseDirectory.prefix.length),
+      );
+    } else {
+      const args = ["--stage", "-z", "--", literalPathspec(path)];
+      if (!target) {
+        // Exclude descendants while retaining exact entries, including sparse
+        // directories whose index names end with a slash.
+        const escapedPath = path.replace(/[\\*?[]/gu, "\\$&");
+        args.push(
+          `:(top,glob,exclude)${escapedPath}/**/?*`,
+          `:(top,glob,exclude)${escapedPath}/?*/**`,
+        );
+      }
+      indexEntries = decodeNullList(await listIndex(args), "Git index entries");
+      if (!target) {
+        const prefix = `${path}/`;
+        const directoryEntry = indexEntries.find(
+          (entry) => entry.slice(entry.indexOf("\t") + 1) === prefix,
+        );
+        if (directoryEntry !== undefined) {
+          const match = /^040000 ([a-f0-9]{40}(?:[a-f0-9]{24})?) 0\t/u.exec(
+            directoryEntry,
+          );
+          if (match === null) {
+            throw new GitSafetyError("Git sparse index entry is invalid.", {
+              code: "ERR_UNSUPPORTED_GIT_PATH",
+            });
+          }
+          sparseDirectory = { prefix, tree: match[1] };
+        }
+      }
+    }
+    const headEntries = await treeEntries(head, path);
+    if (
+      [indexEntries, headEntries].some((entries) =>
+        entries.some((entry) => entry.startsWith("160000 ")),
+      )
+    )
+      throw unsupportedNestedRepository();
+    if (target) tracked = indexEntries.length > 0 || headEntries.length > 0;
+  }
+  const ignored = await runGit(
+    repositoryPath,
+    ["check-ignore", "--no-index", "-q", "--", `./${relativePath}`],
+    { allowedExitCodes: [0, 1] },
+  );
+  await verify();
+  return Object.freeze({ tracked, ignored: ignored.exitCode === 0 });
+}
+
 export async function normalizeAllowedPaths(repositoryPath, allowedPaths) {
   const locations = await Promise.all(
     allowedPaths.map((path) => normalizeRepositoryPath(repositoryPath, path)),

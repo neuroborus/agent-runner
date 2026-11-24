@@ -46,6 +46,20 @@ durable migration is needed. Historical gitlink measurements, completed
 provenance and consumed effects remain historical evidence; they cannot approve
 a currently unsupported workspace or authorize replay.
 
+Plan progress publication uses `git.inspectPathMetadata({projectPath, path})`
+for repository-local destinations and temporary files. It reports tracking in
+the index or HEAD and applies ignore rules to the literal filename. Scoped
+filesystem probes cover the target and its ancestors. Exact ancestor entries
+in both the index and the replacement-disabled HEAD tree are checked for
+gitlinks. The index lookup keeps sparse directories collapsed and uses literal
+tree queries when an ancestor's sparse entry contains the target. Older Git
+versions without sparse listing support use the same path scopes on ordinary
+indexes. The fallback selects the real index and runs its listing without
+object access or transport, so Git cannot read unrelated trees for a sparse
+expansion. It accepts only a clean Git result, including empty stderr, because
+Git can report a missing tree even when the listing exits successfully.
+Callers that need change classification continue to use `git.inspectPath`.
+
 ## Complete Source Selection
 
 `git.selectSources({projectPath, expectedSelectionFingerprint?, signal?})` resolves an

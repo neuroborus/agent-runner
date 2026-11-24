@@ -528,8 +528,11 @@ and deferred legacy progress until size settings migrate. Fast `runner-plan-prog
 owns confined publication, interrupted replacement, missing/stale regeneration,
 ownership/link/ignore rejection, ancestor substitution during ignore checks
 without redirected writes or leaked temporaries, and inert manual Markdown
-claims. Controlled overlapping publications cover serialization, stale-revision
-suppression, same-revision retry and consumed-commit deferral. CLI and MCP unit
+claims. Its real-Git cases cover `inspectPathMetadata` index-only and HEAD-only
+tracking, literal ignore checks, ancestor gitlinks and embedded repositories,
+collapsed sparse indexes and the object-free legacy fallback. Controlled
+overlapping publications cover serialization, stale-revision suppression,
+same-revision retry and consumed-commit deferral. CLI and MCP unit
 suites cover the shared projection and current-snapshot
 activity revision.
 The slow Runner orchestration suite additionally proves interruption after

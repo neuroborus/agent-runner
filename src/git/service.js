@@ -18,6 +18,7 @@ import {
   contentFingerprintsAtRoot,
   isFullStagingAtRoot,
   inspectPathAtRoot,
+  inspectPathMetadataAtRoot,
   normalizeAllowedPaths,
   pathsFingerprintAtRoot,
   stagedContentMatchesAtRoot,
@@ -309,6 +310,13 @@ export function createGitService(options = {}) {
     const { path, projectPath } = options;
     const repositoryPath = await resolveRepository(runGit, projectPath);
     return inspectPathAtRoot(contentContext, repositoryPath, path);
+  }
+
+  async function inspectPathMetadata(options) {
+    assertOptions(options, "Path-inspection options");
+    const { path, projectPath } = options;
+    const repositoryPath = await resolveRepository(runGit, projectPath);
+    return inspectPathMetadataAtRoot(contentContext, repositoryPath, path);
   }
 
   async function refsFingerprints(repositoryPath, excludedRef = null) {
@@ -777,6 +785,7 @@ export function createGitService(options = {}) {
     ...handoffService,
     contentFingerprint,
     inspectPath,
+    inspectPathMetadata,
     preflight,
     readOnlyChanges,
     reconcileInterrupted,
