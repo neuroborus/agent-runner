@@ -34,6 +34,10 @@ transcripts, chain-of-thought, credentials, or unhashed remote and identity
 values.
 Terminal failures may retain only the root-normalized finite adapter diagnostic
 class, which the descriptor renders as a deterministic CLI/MCP explanation.
+An `ERR_INVALID_POLISHING_OUTPUT` failure may instead retain one validated
+bounded output diagnostic, which the descriptor renders as CLI/MCP evidence.
+A saved initial `POLISH` field and constraint pair the normalizer cannot emit
+keeps the failed record readable and projects as `result/semantic-contract`.
 
 The descriptor projects each pause through one bounded public contract shared
 by CLI status, MCP status, and MCP wait. It contains the finite reason, optional
@@ -57,6 +61,9 @@ or finalization is blocked and the precise `POLISH`, `REVIEW`, `FINALIZE`, `CHEC
 bounded field-and-constraint evidence, `RESOLVE_FINDINGS`, and only the null
 retry; a blocked finding-resolution restatement offers only the same retry.
 `finding_repair_required` explains and offers one new repair invocation.
+Deterministic rejection of a returned initial `POLISH` report fails the run
+with its bounded [field rules](workflow.md#polish) as evidence; safe Worker
+content stays in place, the index is unchanged, and no resume action is offered.
 If the [unfinished repair](review.md#unfinished-repair-continuation) needs an
 uncharged round at `fix_limit_reached`, the only action is the eligible explicit
 fix-budget grant.

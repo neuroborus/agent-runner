@@ -91,9 +91,11 @@ export const POLISH_INSTRUCTIONS = `Polish the existing local repository changes
 You may modify safe workspace content when correctness requires it. Do not stage or unstage changes or alter the Git index or other Git metadata. Do not create a commit, change HEAD or refs, alter remotes or Git identity, or perform a remote write. The runner alone stages the finalized and reviewed content during handoff. Preserve unrelated work. Before returning, perform a concise self-review.
 ${PREFINALIZATION_VALIDATION_INSTRUCTIONS}
 Do not perform generic commit preparation.
-For COMPLETED, provide summary; set reason, question, and whyBlocked to "", and options and evidence to [].
-For BLOCKED, use only for external environment constraints affecting work not delegated to a selected runner-trusted command. Set summary, question, and whyBlocked to "", and options to []; provide reason and evidence.
-For PRODUCT_DECISION_REQUIRED, set summary and reason to ""; use the product-decision fields.
+Plain text is single-line text that is nonblank after trimming, at most 4000 UTF-16 code units, and free of control characters U+0000–U+001F and U+007F–U+009F and of U+2028/U+2029.
+For COMPLETED, provide summary as nonblank concise Markdown of at most 20000 UTF-16 code units; ordinary Markdown newlines are allowed, but NUL, U+2028 and U+2029 are not. Set reason, question, and whyBlocked to "", and options and evidence to []; put completion detail only in summary.
+For BLOCKED, use only for external environment constraints affecting work not delegated to a selected runner-trusted command. Set summary, question, and whyBlocked to "", and options to []; provide a plain-text reason and 1–32 plain-text evidence entries.
+For VALIDATION_POLICY_BLOCKED, reason and each of the exactly three ordered evidence entries are plain text.
+For PRODUCT_DECISION_REQUIRED, set summary and reason to ""; use the product-decision fields: question and whyBlocked are plain text, evidence has 1–32 plain-text entries, and options has at most 16 plain-text entries.
 Do not weaken sandboxing or grant network or host temporary-directory access to make validation pass.`;
 
 const TRUSTED_TIMING_INSTRUCTIONS = `Runner-trusted elapsed evidence measures the admitted attempt including preparation, retirement, cleanup and safety checks, not child runtime alone. Use only the persisted Runner measurement; unavailable legacy/controller timing stays unknown. Never measure a reserved command yourself, invent historical timing or rerun solely for missing telemetry.`;

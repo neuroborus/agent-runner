@@ -5,6 +5,17 @@ sections are added immediately below this introduction. Entries describe the
 resulting behavior, rationale, and important consequences; current contracts
 remain in the owning documentation.
 
+## 2026-11-24
+
+- **Initial polishing reports share portable patterns and diagnose rejections.**
+  The POLISH schema gains only anchored negated-class `pattern` keywords, which
+  both Codex and Claude structured outputs document, and its guidance states
+  every per-outcome rule. Length keywords are not shared, a provider `\s` need
+  not match JavaScript `trim()`, and Codex rejects conditional keywords, so
+  length, trim and status rules stay with the authoritative normalizer. A
+  rejected returned report still fails terminally without retry, now with one
+  bounded `worker/polishing` field and constraint as CLI/MCP evidence.
+
 ## 2026-11-23
 
 - **Polishing journals stagnation arbitration before retirement.** Read-only

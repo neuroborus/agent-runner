@@ -325,6 +325,12 @@ applicable tracked-content checks to `HEAD` or explicit trees and reject index
 mutation, index-relative inspection, alternate-index workarounds, and commit
 preparation. Staging and staged inspection in selected guidance are deferred to
 the runner-owned handoff.
+When deterministic validation rejects a returned initial `POLISH` structured
+report, the run ends as failed with one `polishing: <field> (<constraint>)`
+evidence line in CLI and MCP status. Safe workspace edits stay in place and the
+index is unchanged, so staged changes that existed before the run are retained.
+No resume action is offered. Provider structured-output failures keep their
+existing recovery routes.
 
 ## Pipeline recovery
 

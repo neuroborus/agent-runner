@@ -87,6 +87,7 @@ Read [Plan execution](docs/user/pipelines.md#plan-execution).
 ### Polishing
 
 Read [Polishing](docs/user/pipelines.md#polishing).
+Read [Polishing recovery](docs/user/cli-recovery.md#polishing).
 
 ### Audit: discovery and finding verification
 

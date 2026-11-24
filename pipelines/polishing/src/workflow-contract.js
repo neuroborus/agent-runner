@@ -878,6 +878,64 @@ export function finalizationDiagnostic(value) {
     : outputConstraint("result", "semantic-contract");
 }
 
+export const POLISH_OUTPUT_CONTEXT = Object.freeze({
+  role: "worker",
+  phase: "polishing",
+  contract: "polishing",
+});
+
+const POLISH_PLAIN_TEXT = "nonempty-plain-text-up-to-4000-characters";
+const POLISH_TEXT_FIELD_CONSTRAINTS = new Set([
+  "empty-string",
+  POLISH_PLAIN_TEXT,
+]);
+// Exactly the field and constraint pairs that normalizePolishResult emits.
+const POLISH_DIAGNOSTIC_PAIRS = new Map([
+  [
+    "result",
+    new Set([
+      "exact-field-set",
+      "maximum-2-mebibytes",
+      "serializable-json",
+      "semantic-contract",
+    ]),
+  ],
+  ["status", new Set(["supported-status"])],
+  [
+    "summary",
+    new Set(["empty-string", "concise-markdown-up-to-20000-characters"]),
+  ],
+  ["reason", POLISH_TEXT_FIELD_CONSTRAINTS],
+  ["question", POLISH_TEXT_FIELD_CONSTRAINTS],
+  ["whyBlocked", POLISH_TEXT_FIELD_CONSTRAINTS],
+  ["options", new Set(["empty-array", "array-up-to-16-items"])],
+  [
+    "evidence",
+    new Set([
+      "empty-array",
+      "nonempty-array-up-to-32-items",
+      "exactly-three-policy-evidence-items",
+    ]),
+  ],
+]);
+const POLISH_ITEM_CONSTRAINTS = new Set([POLISH_PLAIN_TEXT]);
+const POLISH_ITEM_FIELD =
+  /^(?:options\[(?:[0-9]|1[0-5])\]|evidence\[(?:[0-9]|[12][0-9]|3[01])\])$/u;
+
+// Reduce unrecognized initial POLISH identities before errors, persisted
+// failures or public projections can expose them.
+export function polishDiagnostic(value) {
+  const constraints =
+    isRecord(value) && typeof value.field === "string"
+      ? POLISH_ITEM_FIELD.test(value.field)
+        ? POLISH_ITEM_CONSTRAINTS
+        : POLISH_DIAGNOSTIC_PAIRS.get(value.field)
+      : undefined;
+  return constraints?.has(value.constraint)
+    ? outputConstraint(value.field, value.constraint)
+    : outputConstraint("result", "semantic-contract");
+}
+
 function hasExactFields(value, fields) {
   return (
     isRecord(value) &&
@@ -2045,6 +2103,23 @@ function normalizeValidationPolicyBlocked(payload) {
   });
 }
 
+// Report the first populated inactive field in POLISH schema order.
+function inactivePolishField(payload, fields) {
+  const field = fields.find((name) =>
+    name === "options" || name === "evidence"
+      ? !emptyArray(payload[name])
+      : payload[name] !== "",
+  );
+  return field === undefined
+    ? undefined
+    : outputConstraint(
+        field,
+        field === "options" || field === "evidence"
+          ? "empty-array"
+          : "empty-string",
+      );
+}
+
 export function normalizePolishResult(payload) {
   const fields = [
     "status",
@@ -2055,7 +2130,7 @@ export function normalizePolishResult(payload) {
     "whyBlocked",
     "evidence",
   ];
-  assertExactFields(payload, fields, "Polishing result", INVALID_OUTPUT_CODE);
+  assertExactOutputFields(payload, fields);
   assertStructuredResult(payload);
   if (
     ![
@@ -2065,13 +2140,30 @@ export function normalizePolishResult(payload) {
       "PRODUCT_DECISION_REQUIRED",
     ].includes(payload.status)
   ) {
-    throw outputError("Worker returned an invalid polishing result.");
+    throw outputError(
+      "Worker returned an invalid polishing result.",
+      outputConstraint("status", "supported-status"),
+    );
   }
-  if (payload.status === "VALIDATION_POLICY_BLOCKED")
+  if (payload.status === "VALIDATION_POLICY_BLOCKED") {
+    const inactive = inactivePolishField(payload, [
+      "summary",
+      "question",
+      "options",
+      "whyBlocked",
+    ]);
+    if (inactive !== undefined) {
+      throw outputError("Policy stop contains an inactive field.", inactive);
+    }
     return normalizeValidationPolicyBlocked(payload);
+  }
   if (payload.status === "PRODUCT_DECISION_REQUIRED") {
-    if (payload.summary !== "" || payload.reason !== "") {
-      throw outputError("Product decision contains inapplicable fields.");
+    const inactive = inactivePolishField(payload, ["summary", "reason"]);
+    if (inactive !== undefined) {
+      throw outputError(
+        "Product decision contains inapplicable fields.",
+        inactive,
+      );
     }
     return Object.freeze({
       status: payload.status,
@@ -2079,14 +2171,16 @@ export function normalizePolishResult(payload) {
     });
   }
   if (payload.status === "BLOCKED") {
-    if (
-      payload.summary !== "" ||
-      payload.question !== "" ||
-      payload.whyBlocked !== "" ||
-      !emptyArray(payload.options)
-    ) {
+    const inactive = inactivePolishField(payload, [
+      "summary",
+      "question",
+      "options",
+      "whyBlocked",
+    ]);
+    if (inactive !== undefined) {
       throw outputError(
         "Blocked polishing result contains inapplicable fields.",
+        inactive,
       );
     }
     return Object.freeze({
@@ -2095,16 +2189,26 @@ export function normalizePolishResult(payload) {
         payload.reason,
         "polishing blocker",
         INVALID_OUTPUT_CODE,
+        outputConstraint("reason", "nonempty-plain-text-up-to-4000-characters"),
       ),
       evidence: normalizeTextList(
         payload.evidence,
         "polishing blocker evidence",
+        { diagnosticField: "evidence" },
       ),
     });
   }
-  if (payload.reason !== "" || !emptyDecision(payload)) {
+  const inactive = inactivePolishField(payload, [
+    "reason",
+    "question",
+    "options",
+    "whyBlocked",
+    "evidence",
+  ]);
+  if (inactive !== undefined) {
     throw outputError(
       "Completed polishing result contains inapplicable fields.",
+      inactive,
     );
   }
   return Object.freeze({
@@ -2113,6 +2217,7 @@ export function normalizePolishResult(payload) {
       payload.summary,
       "polishing summary",
       INVALID_OUTPUT_CODE,
+      outputConstraint("summary", "concise-markdown-up-to-20000-characters"),
     ),
   });
 }

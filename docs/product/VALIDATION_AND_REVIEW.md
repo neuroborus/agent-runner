@@ -519,6 +519,12 @@ on terminal failure. Unknown diagnostic-like values reduce to a generic
 semantic-contract diagnostic; this neither renews correction allowance nor
 changes acceptance. The [polishing contract](../../pipelines/polishing/docs/SPEC.md#finalize)
 owns these rules.
+When deterministic validation rejects a returned initial `POLISH` structured
+report, the run fails with one recognized field and constraint as evidence,
+keeps safe Worker content and the index, and gains no retry or resume action;
+provider structured-output failures keep their existing recovery routes. The
+[Polish contract](../../pipelines/polishing/docs/workflow.md#polish) owns
+these field rules.
 
 Two automatic semantic retries per execution step or polishing run are durable
 and separate from malformed-output and code-fix budgets. Pending retries survive

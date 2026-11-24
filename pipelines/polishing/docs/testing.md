@@ -59,6 +59,10 @@ semantics, and handoff behavior. Cover at least:
   read-only correction, strict redaction, content-fingerprint reset, and
   repeated-invalid terminal behavior;
 - read-only mutation plus ref, remote, and identity guards;
+- initial `POLISH` report patterns, valid outcome controls, fixed
+  field/constraint rejections, and a durable terminal failure that keeps safe
+  Worker edits, the index and counters while projecting redacted CLI/MCP
+  evidence after recovery;
 - durable transitions, interrupted turns, and journal recovery;
 - action-free owner-loss continuation, input and Git-control drift rejection,
   read-only replay guards, preserved partial Worker content with rejected index drift,

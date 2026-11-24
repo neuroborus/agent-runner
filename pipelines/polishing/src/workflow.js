@@ -136,6 +136,8 @@ import {
   normalizedCounters,
   originalResolutionCheckpoint,
   PolishingWorkflowError,
+  POLISH_OUTPUT_CONTEXT,
+  polishDiagnostic,
   productDecisionInputRequest,
   RESOLUTION_CANDIDATE_REPOSITORY_FIELDS,
   RESOLUTION_CORRECTION_CHECKPOINT,
@@ -313,6 +315,11 @@ function outputDiagnostic(cause, context) {
       ...context,
       ...finalizationDiagnostic(cause?.diagnostic),
     });
+  if (context.contract === "polishing")
+    return Object.freeze({
+      ...context,
+      ...polishDiagnostic(cause?.diagnostic),
+    });
   const field = cause?.diagnostic?.field;
   const constraint = cause?.diagnostic?.constraint;
   const candidate = Object.freeze({ ...context, field, constraint });
@@ -445,16 +452,26 @@ function invalidRoleOutput(message, context, diagnostic) {
 }
 
 function persistedOutputDiagnostic(value) {
-  return isOutputDiagnostic(value)
-    ? value.role === "worker" &&
-      value.phase === "finalization" &&
-      value.contract === "finalization"
-      ? Object.freeze({
-          ...finalizationOutputContext(),
-          ...finalizationDiagnostic(value),
-        })
-      : Object.freeze({ ...value })
-    : undefined;
+  if (!isOutputDiagnostic(value)) return undefined;
+  if (
+    value.role === "worker" &&
+    value.phase === "finalization" &&
+    value.contract === "finalization"
+  )
+    return Object.freeze({
+      ...finalizationOutputContext(),
+      ...finalizationDiagnostic(value),
+    });
+  if (
+    value.role === POLISH_OUTPUT_CONTEXT.role &&
+    value.phase === POLISH_OUTPUT_CONTEXT.phase &&
+    value.contract === POLISH_OUTPUT_CONTEXT.contract
+  )
+    return Object.freeze({
+      ...POLISH_OUTPUT_CONTEXT,
+      ...polishDiagnostic(value),
+    });
+  return Object.freeze({ ...value });
 }
 
 function normalizeRoleOutput(normalize, output, context) {
@@ -594,6 +611,23 @@ function normalizeFinalizationRoleOutput(output, trustedCommands) {
       {
         code: cause.code,
         diagnostic: outputDiagnostic(cause, context),
+      },
+    );
+  }
+}
+
+function normalizePolishRoleOutput(output) {
+  try {
+    return normalizePolishResult(output);
+  } catch (cause) {
+    if (cause?.code !== "ERR_INVALID_POLISHING_OUTPUT") {
+      throw cause;
+    }
+    throw new PolishingWorkflowError(
+      "Structured polishing result violates its contract.",
+      {
+        code: cause.code,
+        diagnostic: outputDiagnostic(cause, POLISH_OUTPUT_CONTEXT),
       },
     );
   }
@@ -5117,7 +5151,7 @@ ${evidence}${
     if (output === null) {
       return false;
     }
-    const result = normalizePolishResult(output);
+    const result = normalizePolishRoleOutput(output);
     if (result.status === "VALIDATION_POLICY_BLOCKED")
       return validationPolicyBlocked(result);
     if (result.status === "PRODUCT_DECISION_REQUIRED") {

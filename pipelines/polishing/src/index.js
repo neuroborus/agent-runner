@@ -38,6 +38,8 @@ import {
   finalizationDiagnostic,
   findingFingerprint,
   isFinalizationPolicy,
+  POLISH_OUTPUT_CONTEXT,
+  polishDiagnostic,
   matchesResolutionAvailabilityRetirement,
   matchesStagnationAvailabilityRetirement,
   matchesStagnationCatalogReservation,
@@ -333,6 +335,16 @@ function publicEvidence(
   ) {
     const { field, constraint } = finalizationDiagnostic(pause.diagnostic);
     return Object.freeze([`finalization: ${field} (${constraint}).`]);
+  }
+  if (
+    pause.reason === "internal_failure" &&
+    pause.code === "ERR_INVALID_POLISHING_OUTPUT" &&
+    pause.diagnostic?.role === POLISH_OUTPUT_CONTEXT.role &&
+    pause.diagnostic?.phase === POLISH_OUTPUT_CONTEXT.phase &&
+    pause.diagnostic?.contract === POLISH_OUTPUT_CONTEXT.contract
+  ) {
+    const { field, constraint } = polishDiagnostic(pause.diagnostic);
+    return Object.freeze([`polishing: ${field} (${constraint}).`]);
   }
   if (pause.reason === "handoff_whitespace_rejected") {
     return Object.freeze([

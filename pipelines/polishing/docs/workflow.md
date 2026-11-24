@@ -97,3 +97,41 @@ runs in full under its owner.
 An external environment constraint affecting nondelegated work pauses at
 `POLISH` without discarding safe Worker changes. Any stale candidate,
 finalization, and terminal-confirmation results are invalidated before the pause.
+
+The initial report is flat. Plain text is single-line, nonblank after
+trimming, at most 4,000 UTF-16 code units, and free of U+0000–U+001F,
+U+007F–U+009F, U+2028 and U+2029. Inactive strings are `""` and inactive
+arrays are `[]`.
+
+- `COMPLETED` carries only a nonblank concise Markdown `summary` of at most
+  20,000 UTF-16 code units; ordinary newlines are allowed, but NUL, U+2028 and
+  U+2029 are not.
+- `BLOCKED` carries a plain-text `reason` and 1–32 plain-text `evidence`
+  entries.
+- `VALIDATION_POLICY_BLOCKED` carries a plain-text `reason` and exactly three
+  ordered plain-text `evidence` entries.
+- `PRODUCT_DECISION_REQUIRED` carries plain-text `question` and `whyBlocked`,
+  1–32 plain-text `evidence` entries and at most 16 plain-text `options`.
+
+The schema adds only anchored negated-class `pattern` keywords with `\uXXXX`
+escapes and keeps its existing `maxLength` and `maxItems` bounds. The OpenAI
+Structured Outputs subset used by Codex lists `pattern`, which the
+adapter-owned Codex allowlist accepts without lookaround or backreferences.
+Anthropic's structured outputs support simple patterns without backreferences,
+lookaround or word boundaries, and Claude Code `--json-schema` validates the
+final result against the unchanged forwarded schema. Length keywords are not
+shared, because Anthropic lists `minLength` and `maxLength` as unsupported, so
+POLISH gains none. These rules stay in guidance and the deterministic
+normalizer, which remains authoritative: status-dependent rules, since Codex
+rejects root `anyOf` and conditional keywords; nonblank checks after
+JavaScript `trim()`, since a provider `\s` need not match it; and UTF-16
+length bounds.
+
+When that normalizer rejects a returned report, the run fails terminally with
+one bounded `worker/polishing` field and constraint, such as `evidence` and
+`empty-array`, and CLI/MCP evidence `polishing: evidence (empty-array).`. No
+rejected value is retained, and field and constraint pairs the normalizer
+cannot emit reduce to `result/semantic-contract`, including when a saved run
+is read. There is no resume action, retry or restatement.
+Missing results and provider structured-output failures keep their existing
+classification and retry routes.

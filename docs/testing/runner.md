@@ -105,6 +105,18 @@ coverage. These focused model-free development tests do not replace the
 Runner-owned fast, complete slow and distinct package-install FINALIZE checks
 or subsequent operator-owned native and installed acceptance.
 
+Fast polishing `polish-diagnostics.test.js` owns the initial `POLISH` schema
+patterns and synthetic subset conformance, valid outcome controls, fixed
+field/constraint rejections without rejected values, and the pair allowlist
+reducing unknown identities to `result/semantic-contract`. Its real-Git,
+disk-backed case fails a rejected report terminally with safe Worker edits
+retained, the index and `HEAD` unchanged, and no later turn, then reopens the
+store for redacted CLI/MCP evidence. A saved unknown pair stays readable
+through public Runner status with generic evidence, no resume action and
+unchanged journal bytes; legacy diagnostic-free failures still project none.
+The Runner-owned Codex schema preflight case uses a fake transport and is not
+native provider acceptance.
+
 Fast polishing `resolution-correction` owns finding-resolution report recovery
 in independent and combined modes: one fresh read-only restatement after an
 invalid, lost or interrupted report, once-only fix charges, operator-stop
