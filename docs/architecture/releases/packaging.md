@@ -22,8 +22,9 @@ credentials, state, task inputs, provider controls and unrelated development fil
 are outside the allowlists. The source workspace topology and links are untouched.
 
 The generated release manifest records source-lock SHA-256, dependency identities,
-and every payload file's path, size, executable mode and SHA-256. Its own exact
-bytes and ordinary file mode are checked separately. `packRelease` invokes local offline npm packing with
+and every payload file's path, size, executable mode and SHA-256. It is created
+exclusively and normalized to the ordinary 0644 mode regardless of caller umask;
+its own exact bytes and mode are checked separately. `packRelease` invokes local offline npm packing with
 disabled lifecycle scripts, private HOME/cache (including Node's compile cache) and separate empty user/global
 configuration. Size-checked stdout uses an owned temporary file; stderr is discarded. The standard-
 library `release-archive.js` verifier reads the actual gzip/tar bytes (bounded to

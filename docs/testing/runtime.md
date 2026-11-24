@@ -53,7 +53,8 @@ supersedes an older pending request.
 
 Fast `test/release-assembly.test.js` owns isolated lock-closure assembly, real
 private workspaces, nested dependencies, executable modes, allowlist exclusions,
-metadata/resource/link rejection and no-overwrite output behavior. Synthetic tar
+metadata/resource/link rejection and no-overwrite output behavior. An owned
+child process proves the 0644 manifest mode under a restrictive umask. Synthetic tar
 fixtures prove archive byte/mode identity, path confinement, extended-header
 validation and link/extra-file rejection without npm or processes. `test/release-pack.slow.test.js` owns actual
 offline npm packing and exact archive inspection of the current application,
