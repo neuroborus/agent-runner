@@ -55,12 +55,15 @@ For READY, provide summary, requiredChecks, and validationInfrastructure; set ca
 For CAPACITY_EXHAUSTED, set summary, reason, question, and whyBlocked to "", requiredChecks, validationInfrastructure, options, and evidence to [], and provide capacityField and capacityLimit as described above.
 For PRODUCT_DECISION_REQUIRED, set summary, capacityField, and reason to "", capacityLimit to 0, and requiredChecks and validationInfrastructure to []; use the product-decision fields.`;
 
+const PLAIN_TEXT_INSTRUCTIONS = `Plain text is single-line text that is nonblank after trimming, at most 4000 UTF-16 code units, and free of control characters U+0000–U+001F and U+007F–U+009F and of U+2028/U+2029.`;
+
 export const BOOTSTRAP_RECONCILIATION_INSTRUCTIONS = `Reconcile the independent Worker and Reviewer bootstrap summaries using the task, existing changes, repository, clarifications, and evidence.
 Do not force agreement or modify the repository. Keep every resolved summary staging-independent. Staging, staged handoff, and index-relative checks belong only to HANDOFF; alternate-index workarounds and commit preparation are prohibited. Established checks are input only to the dedicated FINALIZE gate.
 The runner derives the final required-check and validation-infrastructure inventories from the independently accepted role evidence. Do not propose, select, or repeat commands or repository paths. Every accepted role capability requirement and environment blocker is retained independently of this summary; reconciliation or arbitration cannot omit them or replace frozen authority.
 ${EXTERNAL_ACCEPTANCE_SUMMARY_INSTRUCTIONS}
+${PLAIN_TEXT_INSTRUCTIONS}
 For RESOLVED, provide summary; set disagreement, reason, question, and whyBlocked to "", and options and evidence to [].
-For DISAGREEMENT, provide disagreement and evidence; set summary, reason, question, and whyBlocked to "", and options to [].
+For DISAGREEMENT, provide disagreement as a plain-text description of the material disagreement, and evidence; set summary, reason, question, and whyBlocked to "", and options to [].
 For PRODUCT_DECISION_REQUIRED, set summary, disagreement, and reason to ""; use the product-decision fields.`;
 
 export const BOOTSTRAP_ARBITRATION_INSTRUCTIONS = `Resolve the bootstrap disagreement from the task, existing changes, repository, clarifications, and evidence, choosing the minimal valid direction using the provided schema.
@@ -91,7 +94,7 @@ export const POLISH_INSTRUCTIONS = `Polish the existing local repository changes
 You may modify safe workspace content when correctness requires it. Do not stage or unstage changes or alter the Git index or other Git metadata. Do not create a commit, change HEAD or refs, alter remotes or Git identity, or perform a remote write. The runner alone stages the finalized and reviewed content during handoff. Preserve unrelated work. Before returning, perform a concise self-review.
 ${PREFINALIZATION_VALIDATION_INSTRUCTIONS}
 Do not perform generic commit preparation.
-Plain text is single-line text that is nonblank after trimming, at most 4000 UTF-16 code units, and free of control characters U+0000–U+001F and U+007F–U+009F and of U+2028/U+2029.
+${PLAIN_TEXT_INSTRUCTIONS}
 For COMPLETED, provide summary as nonblank concise Markdown of at most 20000 UTF-16 code units; ordinary Markdown newlines are allowed, but NUL, U+2028 and U+2029 are not. Set reason, question, and whyBlocked to "", and options and evidence to []; put completion detail only in summary.
 For BLOCKED, use only for external environment constraints affecting work not delegated to a selected runner-trusted command. Set summary, question, and whyBlocked to "", and options to []; provide a plain-text reason and 1–32 plain-text evidence entries.
 For VALIDATION_POLICY_BLOCKED, reason and each of the exactly three ordered evidence entries are plain text.

@@ -7,6 +7,13 @@ remain in the owning documentation.
 
 ## 2026-11-24
 
+- **Bootstrap reconciliation disagreements are single-line plain text.**
+  Reconciliation guidance now shares the polishing plain-text rule, and its
+  `disagreement` field adds the portable plain-text-or-empty `pattern` to its
+  existing `maxLength`, closing the multiline schema gap. The authoritative
+  normalizer and the existing single correction for a returned result that
+  fails deterministic validation are unchanged.
+
 - **Initial polishing reports share portable patterns and diagnose rejections.**
   The POLISH schema gains only anchored negated-class `pattern` keywords, which
   both Codex and Claude structured outputs document, and its guidance states

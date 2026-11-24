@@ -29,10 +29,11 @@ const NONEMPTY_PLAIN_TEXT = {
   pattern: "^[^\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]+$",
 };
 const SUMMARY = { type: "string", maxLength: MAX_SUMMARY_LENGTH };
-// Initial POLISH patterns use only portable anchored negated classes. Trim,
-// length and status-dependent rules stay with the deterministic normalizer.
+// Initial POLISH and bootstrap reconciliation patterns use only portable
+// anchored negated classes. Trim, length and status-dependent rules stay with
+// the deterministic normalizers.
 const POLISH_SUMMARY = { ...SUMMARY, pattern: "^[^\\u0000\\u2028\\u2029]*$" };
-const POLISH_TEXT = {
+const PLAIN_TEXT_OR_EMPTY = {
   ...TEXT,
   pattern: "^[^\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029]*$",
 };
@@ -191,7 +192,7 @@ export const BOOTSTRAP_RECONCILIATION_SCHEMA = deepFreeze({
       enum: ["RESOLVED", "DISAGREEMENT", "PRODUCT_DECISION_REQUIRED"],
     },
     summary: SUMMARY,
-    disagreement: TEXT,
+    disagreement: PLAIN_TEXT_OR_EMPTY,
     reason: TEXT,
     ...DECISION_PROPERTIES,
   },
@@ -251,10 +252,10 @@ export const POLISH_SCHEMA = deepFreeze({
       ],
     },
     summary: POLISH_SUMMARY,
-    reason: POLISH_TEXT,
-    question: POLISH_TEXT,
+    reason: PLAIN_TEXT_OR_EMPTY,
+    question: PLAIN_TEXT_OR_EMPTY,
     options: { ...OPTION_LIST, items: POLISH_ITEM },
-    whyBlocked: POLISH_TEXT,
+    whyBlocked: PLAIN_TEXT_OR_EMPTY,
     evidence: { ...TEXT_LIST, items: POLISH_ITEM },
   },
   required: [
