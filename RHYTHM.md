@@ -7,6 +7,10 @@ remain in the owning documentation.
 
 ## 2026-11-24
 
+- **Workspace path compaction uses a component trie.** Sorted resolved paths
+  keep the same literal ancestor coverage without scanning every pair.
+  `outputBaseline` keeps the lexical guard for caller-supplied output roots.
+
 - **Codex 0.171.0 directory profiles accept unset transparent TCP metadata.**
   The adapter treats `transparent_tcp: null` in `config/read` as unset. Omission
   remains compatible, and non-null values, including `false`, cause rejection.

@@ -11,6 +11,9 @@ Private `paths.js`, `scope.js`, `controls.js` and `snapshot.js` own confinement,
 inspection selection, filesystem control discovery and guarded capture;
 `traversal.js` owns cancellation/progress checkpoints and `service.js` composes
 inspection and mutation guards.
+Path compaction preserves literal, sorted ancestor coverage over resolved
+absolute paths in near-linear time, while `outputBaseline` retains its lexical
+compaction-and-equality guard for caller-supplied output roots.
 
 ## Snapshot Proofs and Baselines
 

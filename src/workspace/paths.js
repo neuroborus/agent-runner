@@ -38,13 +38,27 @@ export function location(base, value) {
 }
 
 // A parent read already covers descendants; it never expands output authority.
+// Compaction requires resolved absolute paths.
 export function compactPaths(paths) {
-  return [...new Set(paths)]
-    .sort()
-    .filter(
-      (path, index, all) =>
-        !all.some((parent, other) => other !== index && within(parent, path)),
-    );
+  const sorted = [...new Set(paths)].sort();
+  if (sorted[0] === "/") return ["/"];
+
+  const root = new Map();
+  const selected = [];
+  // Ancestors sort first, and a null child marks an already selected path.
+  nextPath: for (const path of sorted) {
+    const components = path.slice(1).split("/");
+    const leaf = components.pop();
+    let node = root;
+    for (const component of components) {
+      if (!node.has(component)) node.set(component, new Map());
+      node = node.get(component);
+      if (node === null) continue nextPath;
+    }
+    node.set(leaf, null);
+    selected.push(path);
+  }
+  return selected;
 }
 
 export function identity(stat) {

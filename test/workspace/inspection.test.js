@@ -641,6 +641,15 @@ test("output baselines partition complete capture and derive only covered missin
 
   await fs.mkdir(reports);
   const created = await capture();
+  for (const outputPaths of [
+    [`${f.workspacePath}/./reports`, reports],
+    Array(1),
+  ]) {
+    assert.throws(
+      () => service.outputBaseline({ ...created.snapshot, outputPaths }),
+      unsafe("ERR_WORKSPACE_PATH"),
+    );
+  }
   assert.equal(created.baseline.outputs[0].entry.kind, "directory");
   assert.equal(created.baseline.outputs[0].descendantCount, 0);
   assert.equal(

@@ -19,6 +19,8 @@ hook execution; they do not replace the full slow gate or operator acceptance.
 
 ## Directory inspection
 
+The pure fast suite `test/workspace/paths.test.js` covers literal ancestry,
+deduplication, root dominance and exact sorted compaction results.
 The fast `test/workspace/inspection.test.js` suite owns the filesystem-only
 directory boundary: non-Git snapshots, enclosing and nested controls for the
 workspace and external reads, Git pointer/shared and bare metadata, pointer
@@ -41,11 +43,20 @@ dependencies, bind reconstructed selections and routing identities, and cancel
 discovery/file hashing with verified handle closure and bounded anonymous progress.
 Real captures prove compact baselines detect source and control drift and that
 output baselines derive absent roots only from covered directory ancestors,
-reject blocking file ancestors, uncovered roots and selected or excluded
-snapshots, keep remainder digests across output-only changes and reject
-`allowOutputs` or malformed partitions in the compact guard.
+reject blocking file ancestors, uncovered roots, lexically equivalent output
+roots, sparse output arrays and selected or excluded snapshots, keep remainder
+digests across output-only changes and reject `allowOutputs` or malformed
+partitions in the compact guard.
 `test/workspace/output-directory.test.js` retains ordinary output preparation and
 scoped output authority independently of source selection.
+
+Run `node scripts/measure-path-compaction.js --enable` for an opt-in, model-free
+comparison of the former and current helpers on increasing counts of distinct
+resolved leaves. The diagnostic checks exact result equality and separately
+times complete inspection and snapshot on a temporary fixture. The comparison
+applies only to the helpers. The fixture timings describe the current workspace
+service on that fixture.
+
 Temporary directories and injected filesystem effects need neither Git nor live
 providers. Workflow/provider integration remains separately owned as those
 consumers land. Fast `test/agents/codex.test.js` owns the public adapter's
