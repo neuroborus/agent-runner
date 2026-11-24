@@ -207,7 +207,8 @@ test("product documentation map covers every versionable document once", async (
     new URL("../docs/README.md", import.meta.url),
     "utf8",
   );
-  const productDocuments = listValidationFiles(REPOSITORY_PATH).files.filter(
+  const { files } = await listValidationFiles(REPOSITORY_PATH);
+  const productDocuments = files.filter(
     (path) => path.startsWith("docs/product/") && path.endsWith(".md"),
   );
   const mappedDocuments = [

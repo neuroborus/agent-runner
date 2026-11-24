@@ -27,10 +27,6 @@ const MARKDOWN = /\.(?:md|markdown)$/iu;
 const README = /^readme\.(?:md|markdown)$/iu;
 const URL_SCHEME = /^(?:[a-z][a-z\d+.-]*:|\/\/)/iu;
 
-function listDocumentationTargets(repositoryPath) {
-  return listValidationFiles(repositoryPath);
-}
-
 function countLines(text) {
   return (
     text.split("\n").length - 1 + Number(text !== "" && !text.endsWith("\n"))
@@ -50,7 +46,7 @@ function compare(left, right) {
 }
 
 async function checkDocumentation(repositoryPath) {
-  const { files, directories } = listDocumentationTargets(repositoryPath);
+  const { files, directories } = await listValidationFiles(repositoryPath);
   const fileSet = new Set(files);
   const documents = new Map();
   for (const path of files.filter((file) => MARKDOWN.test(file))) {

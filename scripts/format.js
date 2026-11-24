@@ -5,14 +5,14 @@ import { listValidationFiles } from "./validation-files.js";
 
 const MODES = new Set(["--check", "--write"]);
 
-function run() {
+async function run() {
   const [mode, ...extraArguments] = process.argv.slice(2);
   if (!MODES.has(mode) || extraArguments.length !== 0) {
     throw new Error("Usage: node scripts/format.js --check|--write");
   }
 
   const repositoryPath = process.cwd();
-  const paths = listValidationFiles(repositoryPath).files;
+  const { files: paths } = await listValidationFiles(repositoryPath);
   if (paths.length === 0) {
     return 0;
   }
@@ -31,4 +31,4 @@ function run() {
   return formatted.status;
 }
 
-process.exitCode = run();
+process.exitCode = await run();

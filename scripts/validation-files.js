@@ -1,7 +1,7 @@
 // Owns validation file discovery: the literal HEAD tree plus nonignored
 // worktree bytes, without reading the index. The returned routing is verified
 // only at discovery; consumers reopen the paths by name.
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import {
   closeSync,
   constants,
@@ -13,6 +13,8 @@ import {
 } from "node:fs";
 
 const MAX_BUFFER = 16 * 1024 * 1024;
+const MAX_IGNORE_INPUT = 64 * 1024;
+const IGNORE_STATUSES = [0, 1];
 const OBJECT_ID = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/u;
 const GIT_NAME = /^\.[gG][iI][tT]$/u;
 const DIRECTORY_FLAGS =
@@ -30,7 +32,10 @@ function decode(bytes, source) {
 }
 
 function decodeLine(bytes, source) {
-  return decode(bytes, source).replace(/\n$/u, "");
+  if (bytes.at(-1) !== 0x0a) {
+    throw new Error(`Validation discovery found unterminated ${source}.`);
+  }
+  return decode(bytes.subarray(0, -1), source);
 }
 
 function decodeNullList(bytes, source) {
@@ -46,60 +51,158 @@ function decodeNullList(bytes, source) {
 // the empty protocol allow-list stops older Git before any transport starts.
 const LOCAL_ONLY = { GIT_ALLOW_PROTOCOL: "", GIT_NO_LAZY_FETCH: "1" };
 
-function gitRunner(repositoryPath, env) {
-  return (args, { accept = [0], input, environment = env } = {}) => {
-    const result = spawnSync("git", ["--no-replace-objects", ...args], {
+function gitRunner(repositoryPath, env, spawnGit, maxBuffer) {
+  return async (
+    args,
+    {
+      accept = [0],
+      input,
+      environment = env,
+      requireQuietStderr = false,
+      allowStdoutOverflow = false,
+    } = {},
+  ) => {
+    const child = spawnGit("git", ["--no-replace-objects", ...args], {
       cwd: repositoryPath,
       env: { ...environment, ...LOCAL_ONLY },
-      input,
-      maxBuffer: MAX_BUFFER,
+      stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
     });
-    if (result.error) throw result.error;
-    if (!accept.includes(result.status)) {
-      const detail = result.stderr.toString("utf8").trim();
-      throw new Error(
-        `git ${args[0]} failed during validation discovery${detail ? `: ${detail}` : "."}`,
+    const failures = [];
+    const fail = (message, cause) =>
+      failures.push(new Error(`git ${args[0]} ${message}`, { cause }));
+    child.on("error", (error) => fail(error.message, error));
+    const closed = new Promise((resolve) =>
+      child.once("close", (status, signal) => resolve({ status, signal })),
+    );
+    let stopAttempted = false;
+    let stopSent = false;
+    const capture = (stream, name) => {
+      const result = { chunks: [], bytes: 0, overflow: false };
+      stream?.on("error", (error) => fail(`${name}: ${error.message}`, error));
+      stream?.on("data", (chunk) => {
+        if (result.overflow) return;
+        const remaining = maxBuffer - result.bytes;
+        result.chunks.push(chunk.subarray(0, remaining));
+        result.bytes += Math.min(chunk.length, remaining);
+        if (chunk.length <= remaining) return;
+        result.overflow = true;
+        if (stopAttempted) return;
+        stopAttempted = true;
+        try {
+          stopSent = child.kill("SIGKILL");
+        } catch (error) {
+          fail(
+            `could not stop after ${name} overflow: ${error.message}`,
+            error,
+          );
+        }
+      });
+      return result;
+    };
+    const stdout = capture(child.stdout, "stdout");
+    const stderr = capture(child.stderr, "stderr");
+    const stdin = child.stdin;
+    let stdinClosed;
+    if (stdin) {
+      stdin.on("error", (error) => fail(`stdin: ${error.message}`, error));
+      stdinClosed = new Promise((resolve) => stdin.once("close", resolve));
+      stdin.end(input);
+    }
+
+    // Child `close` waits for stdout and stderr, but not the writable stdin.
+    const [{ status, signal }] = await Promise.all([closed, stdinClosed]);
+    if (input !== undefined && !stdin?.writableFinished) {
+      fail("did not finish writing stdin.");
+    }
+    for (const name of ["stdout", "stderr"]) {
+      if (!child[name]?.readableEnded) fail(`did not reach ${name} EOF.`);
+    }
+    if (stdout.overflow && !allowStdoutOverflow) {
+      fail("exceeded the stdout capture limit.");
+    }
+    if (stderr.overflow) fail("exceeded the stderr capture limit.");
+    const detail = Buffer.concat(stderr.chunks, Math.min(stderr.bytes, 4096))
+      .toString("utf8")
+      .trim();
+    if (requireQuietStderr && stderr.bytes !== 0) {
+      fail(`wrote to stderr${detail ? `: ${detail}` : "."}`);
+    }
+    if (signal !== null) {
+      if (!stopSent || signal !== "SIGKILL") fail(`terminated by ${signal}.`);
+    } else if (!accept.includes(status)) {
+      fail(`exited with status ${status}${detail ? `: ${detail}` : "."}`);
+    }
+    if (failures.length === 1) throw failures[0];
+    if (failures.length > 0) {
+      throw new AggregateError(
+        failures,
+        failures.map(({ message }) => message).join("\n"),
       );
     }
-    return result;
+    return {
+      status,
+      stdoutOverflow: stdout.overflow,
+      stdout: stdout.overflow
+        ? undefined
+        : Buffer.concat(stdout.chunks, stdout.bytes),
+    };
   };
 }
 
-function resolveHead(git, env) {
-  const head = git(["show-ref", "--verify", "--hash", "--", "HEAD"], {
+function assertEmptyStdout({ stdout }, command) {
+  if (stdout.length !== 0) {
+    throw new Error(
+      `Validation discovery found unexpected stdout from git ${command}.`,
+    );
+  }
+}
+
+async function resolveHead(git, env) {
+  const head = await git(["show-ref", "--verify", "--hash", "--", "HEAD"], {
     accept: [0, 1, 128],
   });
   if (head.status === 0) {
     const objectId = decodeLine(head.stdout, "HEAD object ID");
     if (
       !OBJECT_ID.test(objectId) ||
-      decodeLine(git(["cat-file", "-t", objectId]).stdout, "HEAD type") !==
-        "commit"
+      decodeLine(
+        (await git(["cat-file", "-t", objectId])).stdout,
+        "HEAD type",
+      ) !== "commit"
     ) {
       throw new Error("Validation discovery requires HEAD to be a commit.");
     }
     return objectId;
   }
 
+  assertEmptyStdout(head, "show-ref");
   const target = decodeLine(
-    git(["symbolic-ref", "--quiet", "HEAD"]).stdout,
+    (await git(["symbolic-ref", "--quiet", "HEAD"])).stdout,
     "HEAD target",
   );
   if (!target.startsWith("refs/heads/")) {
     throw new Error("Validation discovery requires a branch HEAD target.");
   }
-  git(["check-ref-format", target]);
-  git(["show-ref", "--verify", "--quiet", "--", target], { accept: [1] });
-  const listed = git(["for-each-ref", "--format=%(refname)"], {
+  assertEmptyStdout(
+    await git(["check-ref-format", target]),
+    "check-ref-format",
+  );
+  assertEmptyStdout(
+    await git(["show-ref", "--verify", "--quiet", "--", target], {
+      accept: [1],
+    }),
+    "show-ref",
+  );
+  const { stdout } = await git(["for-each-ref", "--format=%(refname)"], {
     environment: { ...env, GIT_REF_PARANOIA: "1" },
+    requireQuietStderr: true,
   });
-  if (listed.stderr.length !== 0) {
-    throw new Error(
-      `Validation discovery found incomplete refs: ${listed.stderr.toString("utf8").trim()}`,
-    );
-  }
-  const refs = decode(listed.stdout, "ref list").split("\n").filter(Boolean);
+  const refs =
+    stdout.length === 0 ? [] : decodeLine(stdout, "ref list").split("\n");
   for (const ref of refs) {
+    if (ref === "") {
+      throw new Error("Validation discovery found an empty ref name.");
+    }
     if (
       ref === target ||
       target.startsWith(`${ref}/`) ||
@@ -129,12 +232,17 @@ function safeRelativePath(path) {
   );
 }
 
-function listHeadPaths(git, objectId) {
+async function listHeadPaths(git, objectId) {
   if (objectId === undefined) return [];
-  const paths = decodeNullList(
-    git(["ls-tree", "-r", "-z", "--full-tree", "--name-only", objectId]).stdout,
-    "HEAD path",
-  );
+  const { stdout } = await git([
+    "ls-tree",
+    "-r",
+    "-z",
+    "--full-tree",
+    "--name-only",
+    objectId,
+  ]);
+  const paths = decodeNullList(stdout, "HEAD path");
   for (const path of paths) {
     if (!safeRelativePath(path)) {
       throw new Error("Validation discovery found an unsafe HEAD path.");
@@ -203,23 +311,110 @@ function directoryCursor(rootFd, identities) {
   return { open, close };
 }
 
-function ignoredPaths(git, paths) {
-  if (paths.length === 0) return new Set();
-  const { stdout } = git(["check-ignore", "--no-index", "-z", "--stdin"], {
-    accept: [0, 1],
-    input: Buffer.from(paths.map((path) => `./${path}\0`).join("")),
-  });
-  return new Set(
-    decodeNullList(stdout, "ignored path").map((path) => {
-      if (!path.startsWith("./")) {
-        throw new Error(`Validation discovery found a foreign path: ${path}`);
+function readIgnoreRecords({ stdout, status }, batch, ignored) {
+  let offset = 0;
+  let hasMatch = false;
+  for (const { path, input } of batch) {
+    const fields = [];
+    for (let index = 0; index < 4; index += 1) {
+      const end = stdout.indexOf(0, offset);
+      if (end === -1) {
+        throw new Error(
+          "Validation discovery found an incomplete check-ignore record.",
+        );
       }
-      return path.slice(2);
-    }),
-  );
+      fields.push(stdout.subarray(offset, end));
+      offset = end + 1;
+    }
+    const [source, line, pattern, echo] = fields;
+    if (!echo.equals(input.subarray(0, -1))) {
+      throw new Error(
+        "Validation discovery found a mismatched check-ignore path.",
+      );
+    }
+    if (source.length === 0 && line.length === 0 && pattern.length === 0) {
+      continue;
+    }
+    if (
+      source.length === 0 ||
+      !/^[1-9][0-9]*$/u.test(line.toString("latin1")) ||
+      pattern.length === 0
+    ) {
+      throw new Error(
+        "Validation discovery found a malformed check-ignore match.",
+      );
+    }
+    hasMatch = true;
+    if (pattern[0] !== 0x21) ignored.add(path); // An initial ! negates the match.
+  }
+  if (offset !== stdout.length) {
+    throw new Error("Validation discovery found extra check-ignore output.");
+  }
+  if (status !== (hasMatch ? 0 : 1)) {
+    throw new Error(
+      "Validation discovery found an inconsistent check-ignore exit status.",
+    );
+  }
 }
 
-function listWorktreeCandidates(git, cursor, identities) {
+async function classifyIgnoreBatch(git, batch, ignored) {
+  const result = await git(
+    [
+      "check-ignore",
+      "--no-index",
+      "--verbose",
+      "--non-matching",
+      "-z",
+      "--stdin",
+    ],
+    {
+      accept: IGNORE_STATUSES,
+      input: Buffer.concat(batch.map(({ input }) => input)),
+      requireQuietStderr: true,
+      allowStdoutOverflow: true,
+    },
+  );
+  if (!result.stdoutOverflow) {
+    readIgnoreRecords(result, batch, ignored);
+  } else if (batch.length > 1) {
+    const middle = Math.floor(batch.length / 2);
+    await classifyIgnoreBatch(git, batch.slice(0, middle), ignored);
+    await classifyIgnoreBatch(git, batch.slice(middle), ignored);
+  } else {
+    const [{ path }] = batch;
+    const quiet = await git(
+      ["check-ignore", "--no-index", "--quiet", "--", `./${path}`],
+      { accept: IGNORE_STATUSES, requireQuietStderr: true },
+    );
+    assertEmptyStdout(quiet, "check-ignore --quiet");
+    if (quiet.status === 0) ignored.add(path);
+  }
+}
+
+async function ignoredPaths(git, entries) {
+  const ignored = new Set();
+  let batch = [];
+  let bytes = 0;
+  for (const { path } of entries) {
+    const input = Buffer.from(`./${path}\0`);
+    if (input.length > MAX_IGNORE_INPUT) {
+      throw new Error(
+        "Validation discovery found a path exceeding the check-ignore input limit.",
+      );
+    }
+    if (bytes + input.length > MAX_IGNORE_INPUT) {
+      await classifyIgnoreBatch(git, batch, ignored);
+      batch = [];
+      bytes = 0;
+    }
+    batch.push({ path, input });
+    bytes += input.length;
+  }
+  if (batch.length > 0) await classifyIgnoreBatch(git, batch, ignored);
+  return ignored;
+}
+
+async function listWorktreeCandidates(git, cursor, identities) {
   const candidates = [];
   let level = ["."];
   while (level.length > 0) {
@@ -243,10 +438,7 @@ function listWorktreeCandidates(git, cursor, identities) {
     } finally {
       cursor.close();
     }
-    const ignored = ignoredPaths(
-      git,
-      children.map(({ path }) => path),
-    );
+    const ignored = await ignoredPaths(git, children);
     level = [];
     for (const { path, isDirectory } of children) {
       if (ignored.has(path)) continue;
@@ -256,26 +448,45 @@ function listWorktreeCandidates(git, cursor, identities) {
   return candidates;
 }
 
-export function listValidationFiles(
+export async function listValidationFiles(
   repositoryPath,
-  { env = process.env } = {},
+  { env = process.env, spawnGit = spawn, maxBuffer = MAX_BUFFER } = {},
 ) {
-  const git = gitRunner(repositoryPath, env);
-  const topLevel = realpathSync(
-    decodeLine(git(["rev-parse", "--show-toplevel"]).stdout, "top level"),
-  );
-  if (realpathSync(repositoryPath) !== topLevel) {
-    throw new Error("Validation discovery requires the worktree top level.");
+  if (
+    !Number.isSafeInteger(maxBuffer) ||
+    maxBuffer < 1 ||
+    maxBuffer > MAX_BUFFER
+  ) {
+    throw new RangeError("Invalid validation discovery capture limit.");
   }
-  const tracked = listHeadPaths(git, resolveHead(git, env));
-
+  const topLevel = realpathSync(repositoryPath);
   const rootFd = openSync(topLevel, DIRECTORY_FLAGS);
   const identities = new Map();
   const cursor = directoryCursor(rootFd, identities);
   const files = [];
   const directories = new Set(["."]);
   try {
-    const candidates = listWorktreeCandidates(git, cursor, identities);
+    // Git uses the worktree pathname while traversal uses the open descriptor.
+    const rootIdentity = fstatSync(rootFd, { bigint: true });
+    const assertRootBinding = () => {
+      const current = lstatSync(topLevel, {
+        bigint: true,
+        throwIfNoEntry: false,
+      });
+      if (current === undefined || !sameIdentity(rootIdentity, current)) {
+        throw new Error("Validation discovery worktree root changed.");
+      }
+    };
+    const git = gitRunner(topLevel, env, spawnGit, maxBuffer);
+    const { stdout } = await git(["rev-parse", "--show-toplevel"]);
+    if (realpathSync(decodeLine(stdout, "top level")) !== topLevel) {
+      throw new Error("Validation discovery requires the worktree top level.");
+    }
+    const tracked = await listHeadPaths(git, await resolveHead(git, env));
+    assertRootBinding();
+
+    const candidates = await listWorktreeCandidates(git, cursor, identities);
+    assertRootBinding();
     for (const path of [...new Set([...tracked, ...candidates])].sort()) {
       const separator = path.lastIndexOf("/");
       const parent = separator === -1 ? "." : path.slice(0, separator);
