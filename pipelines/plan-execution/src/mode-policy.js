@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import { replacementSameFindingRounds } from "./replacement-findings.js";
 
 // Private execution decisions; the descriptor still validates supported modes.
 const INDEPENDENT = Object.freeze({
@@ -381,6 +382,94 @@ export function matchesValidationMigrationCatalogReservation(
       workflowState: after.workflowState,
     }) &&
     isDeepStrictEqual(previous.counters, next.counters)
+  );
+}
+
+export const STAGNATION_SEMANTIC_CONSTRAINT = "stagnation-semantic-contract";
+// Only the stagnation normalizer's proven rejection of an exact-shape result
+// carries this identity; every other output failure keeps its own diagnostic.
+export const STAGNATION_SEMANTIC_DIAGNOSTIC = Object.freeze({
+  role: "arbiter",
+  phase: "stagnation",
+  contract: "stagnation",
+  field: "result",
+  constraint: STAGNATION_SEMANTIC_CONSTRAINT,
+});
+
+export function isStagnationSemanticDiagnostic(diagnostic) {
+  return isDeepStrictEqual(diagnostic, STAGNATION_SEMANTIC_DIAGNOSTIC);
+}
+
+function disputeNeedsArbitration(state, dispute) {
+  const count = state.disputeCounts[dispute.findingId] ?? 0;
+  const latest = state.disputeHistory.findLast(
+    (entry) => entry.findingId === dispute.findingId,
+  );
+  return (
+    count >= state.settings.maxDisputesPerFinding &&
+    latest?.attempt === count &&
+    latest.direction === "UPHOLD"
+  );
+}
+
+// Ordered leading resolution routes; the workflow dispatches each one.
+export function selectResolutionRoute(state) {
+  const policy = executionPolicy(state.settings);
+  if (policy.arbitration && state.finalizationResult?.status !== "FAIL") {
+    const dispute = state.pendingDisputes.find((entry) =>
+      disputeNeedsArbitration(state, entry),
+    );
+    if (dispute !== undefined) return { kind: "finding-arbitration", dispute };
+    if (state.pendingDisputes.length > 0)
+      return { kind: "dispute-reconsideration" };
+  }
+  const findingIds = state.findings
+    .filter(
+      (finding) =>
+        replacementSameFindingRounds(state, finding) >=
+        state.settings.maxSameFindingRounds,
+    )
+    .map(({ id }) => id);
+  if (findingIds.length > 0) return { kind: "stable-findings", findingIds };
+  if (state.blockedSinceStagnation >= state.settings.stagnationWindowRounds) {
+    return !policy.arbitration ||
+      (combinedReview(state.settings) &&
+        (state.findings.length === 0 ||
+          state.finalizationResult?.status === "FAIL")) ||
+      state.stagnationArbitrationUsed
+      ? { kind: "stagnation-pause" }
+      : { kind: "stagnation-arbitration" };
+  }
+  return { kind: "finding-resolution" };
+}
+
+// A saved stagnation-output pause may only retry the same pending correction
+// when resume would reach stagnation arbitration before any other recovery.
+export function stagnationOutputRetryEligible(state) {
+  const correction = state.pendingBootstrapCorrection;
+  return (
+    state.preflightComplete === true &&
+    correction != null &&
+    correction.diagnostics.length > 0 &&
+    correction.diagnostics.every(isStagnationSemanticDiagnostic) &&
+    state.stagnationDirection === null &&
+    !state.replacementExecution.separations.some(
+      (entry) => entry.phase !== "ready",
+    ) &&
+    !state.candidateMigrationPending &&
+    !state.validationMigrationPending &&
+    state.writableResult === null &&
+    state.pendingCommit === null &&
+    state.pendingEdit === null &&
+    state.pendingClarificationAppend === null &&
+    !state.validationScopeLegacy &&
+    state.planContextVersion === 1 &&
+    ![state.workerValidation, state.reviewerValidation].some(
+      (validation) =>
+        validation != null && validation.capabilityRequirements === null,
+    ) &&
+    selectResolutionRoute({ ...state, workflowState: "RESOLVE_FINDINGS" })
+      .kind === "stagnation-arbitration"
   );
 }
 

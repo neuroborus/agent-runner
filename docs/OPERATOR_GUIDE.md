@@ -620,14 +620,15 @@ preserve candidates. One read-only restatement precedes `writable_output_invalid
 or polishing's `resolution_output_invalid`. Invalid polishing stagnation
 Arbiter output gets one read-only correction before `arbitration_output_invalid`,
 where a lost invocation pauses directly (latest validated diagnostic; findings,
-candidate and spent allowances kept; `output_exhausted` is separate). Explicit
-resume grants one more retry. Inspect bounded diagnostics/`nextActions`; use the
-offered CLI/MCP null resume at that revision. `finding_repair_required` instead grants
-one new repair; `fix_limit_reached` needs its explicit budget grant.
-Neither renews attempts or invents dispositions. Never replay effects or
-edit state. Resolve `environment_blocked` prerequisites first. Candidate edits,
-input/configuration drift and read-only contamination retain safety stops and all
-review, correction and effect gates (`docs/product/VALIDATION_AND_REVIEW.md`).
+candidate and spent allowances kept; `output_exhausted` is separate). Execution
+pauses there on repeated proven rejection; interrupted retries reconstruct
+read-only. The offered CLI/MCP null resume at that revision grants one more
+retry; `finding_repair_required` instead grants one new repair and
+`fix_limit_reached` needs its explicit budget grant. Neither renews attempts or
+invents dispositions. Never replay effects or edit state. Resolve
+`environment_blocked` prerequisites first. Candidate edits, input/configuration drift and read-only contamination
+retain safety stops and all review, correction and effect gates
+(`docs/product/VALIDATION_AND_REVIEW.md`).
 
 New native sessions use `[<full Runner run UUID>] <bounded description>` on both
 providers. Codex names only a verified, durably acknowledged new child; Claude
@@ -750,10 +751,9 @@ markers or edit journals; a matching error or migrated snapshot alone proves
 no eligibility. Explicit availability failures back off at the same checkpoint.
 See confirmation provenance (`docs/product/VALIDATION_AND_REVIEW.md#evidence-and-fingerprints`).
 
-Classify by current actions rather than an error-name shortcut. Provider usage
-exhaustion and environment limitations may be resumable; exhausted budgets,
-unsafe reconciliation, changed inputs, or ambiguous effects have their own
-bounded recovery rules. Never erase locks, patch state files, reset stagnation
+Classify by current actions, not error names. Provider usage exhaustion and
+environment limitations may be resumable; exhausted budgets, unsafe reconciliation,
+changed inputs, or ambiguous effects have their own bounded recovery rules. Never erase locks, patch state files, reset stagnation
 history, or assume every `no_progress` pause has the same recovery path.
 
 A coding run paused as `validation_policy_blocked` has a proven historical
@@ -792,13 +792,13 @@ equivalent two-field `launchRecovery` object. Restore availability and use only
 the offered resume action. An operator pause preserves this diagnosis; resuming
 the underlying pause clears it before retry, while cancellation clears it
 permanently. A lazy source fork failed at `spawn` or `initialize` is still the
-run's unconsumed single fork. Later fork checkpoints are not offered this
-recovery and fail closed because a provider child may already exist.
+run's unconsumed single fork. Later fork checkpoints fail closed without this
+recovery because a provider child may already exist.
 
 Owned execution requires Linux PID namespaces and system-installed bubblewrap.
 The runner-trusted executor may reuse its already-private PID namespace for a
-nested runner test when its sandbox correctly denies another namespace; it does
-not relax that sandbox. Otherwise, unavailable containment fails before provider
+nested runner test when its sandbox correctly denies another namespace, without
+relaxing that sandbox. Otherwise, unavailable containment fails before provider
 work begins. Stops retain exclusion until the recorded supervisor and descendants,
 including detached services, have stopped. Unknown ownership and older
 group-only records remain conservative recovery barriers; an empty process

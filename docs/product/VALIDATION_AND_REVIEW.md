@@ -72,6 +72,13 @@ allowances remain bound to the checkpoint. A valid result can direct more work
 or record a blocking product decision. Candidate and terminal review remain
 independent prerequisites for handoff.
 
+Execution pauses instead of failing only when both the initial stagnation result
+and its one automatic correction are exact-shape Arbiter output that receives
+the semantic rejection marker. Explicit field diagnostics, malformed envelopes,
+provider failures and other errors keep their existing dispositions. The null
+resume retries the same read-only correction with the candidate, findings and
+budgets preserved.
+
 Combined execution runs Worker check/fix and a separate read-only clean
 confirmation before the complete independent candidate Reviewer gate. Both
 candidate approvals bind the same content fingerprint. Finalization may format

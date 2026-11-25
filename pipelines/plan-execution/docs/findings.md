@@ -173,6 +173,14 @@ reset a budget, or satisfy the commit gate. Content changes remain Worker-only,
 and finding reconsideration remains Reviewer-only. If another complete blocked
 window accumulates after this arbitration, pause instead of invoking it again.
 
+An invalid stagnation result receives one automatic correction. When the
+stagnation normalizer itself rejects an exact-shape result both times, the run
+pauses `arbitration_output_invalid` at `RESOLVE_FINDINGS` with the candidate,
+findings, budgets and spent correction preserved; malformed envelopes, explicit
+field diagnostics, provider failures and other errors keep their existing
+dispositions. The null resume retries the same read-only correction and renews
+no allowance; a further proven rejection pauses again.
+
 ## Exact finding overrides
 
 Also support one explicit override of a currently open finding for the exact

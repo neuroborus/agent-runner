@@ -88,6 +88,7 @@ import {
   resolveActiveRoles,
   sha256,
   snapshotChangeEvidence,
+  stagnationOutputPauseValid,
 } from "./workflow-contract.js";
 
 export {
@@ -234,6 +235,8 @@ const PUBLIC_PAUSE_EXPLANATIONS = Object.freeze({
   operator_canceled: "The operator canceled this run; it cannot resume.",
   arbiter_cannot_resolve:
     "The Arbiter could not resolve the current blocking dispute.",
+  arbitration_output_invalid:
+    "The bounded automatic stagnation-Arbiter correction remains invalid. Resume retries the same read-only correction; the candidate, findings and budgets are preserved.",
   writable_output_invalid:
     "The writable result remains invalid. Resume this same checkpoint to authorize one additional read-only result restatement; candidate work and existing blockers are preserved.",
   finding_repair_required:
@@ -427,6 +430,7 @@ function publicEvidence(
   pause,
   finalizationIssueIds,
   { readOnlySnapshotChanges, capabilityBlockerEvidence },
+  state,
 ) {
   if (isCapabilityPause(pause))
     return typeof capabilityBlockerEvidence === "function"
@@ -474,6 +478,17 @@ function publicEvidence(
       `Suspended role: ${pause.role}.`,
       `Suspended checkpoint: ${pause.checkpoint}.`,
     ]);
+  }
+  if (pause.reason === "arbitration_output_invalid") {
+    return Object.freeze(
+      (state.pendingBootstrapCorrection?.diagnostics ?? [])
+        .filter(isOutputDiagnostic)
+        .map(
+          ({ field, constraint }) =>
+            `Arbiter field ${field} violated ${constraint}.`,
+        )
+        .slice(0, MAX_PUBLIC_EVIDENCE_ITEMS),
+    );
   }
   if (finalizationIssueIds.length > 0) {
     return Object.freeze(
@@ -671,7 +686,12 @@ function projectPause(run, capabilities = {}) {
     reason,
     code: knownReason ? publicCode(run.pause.code) : null,
     explanation: publicExplanation(run.pause, explanation),
-    evidence: publicEvidence(run.pause, finalizationIssueIds, capabilities),
+    evidence: publicEvidence(
+      run.pause,
+      finalizationIssueIds,
+      capabilities,
+      run.pipelineState,
+    ),
     resumeState: unboundMigrationArbiterRetry ? null : publicResumeState(run),
     nextActions: Object.freeze(nextActions),
   });
@@ -728,6 +748,10 @@ function validateResumeAction(run, action) {
     throw new Error(
       "The validation migration Arbiter checkpoint is unavailable.",
     );
+  if (run.pause?.reason === "arbitration_output_invalid") {
+    if (action === null && stagnationOutputPauseValid(run)) return;
+    throw new Error("Stagnation arbitration retry is not applicable.");
+  }
   if (action === null && canRecoverLegacyConfirmation(run)) return;
   if (
     action === null &&

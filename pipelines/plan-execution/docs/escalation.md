@@ -76,6 +76,7 @@ finalization_evidence_rejected
 lazy_output_invalid
 review_output_invalid
 effective_plan_output_invalid
+arbitration_output_invalid
 read_only_agent_mutated_repository
 unexpected_git_ref_change
 unexpected_remote_configuration_change

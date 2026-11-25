@@ -25,6 +25,7 @@ import {
   IMPLEMENTATION_SCHEMA,
   REVIEW_SCHEMA,
 } from "../src/schemas.js";
+import { selectResolutionRoute } from "../src/mode-policy.js";
 import { normalizePipelineState } from "../src/workflow-contract.js";
 import {
   PLAN,
@@ -4099,6 +4100,330 @@ test("pauses after stagnation recurs following its one arbitration", async (t) =
   assert.equal(result.pause.reason, "no_progress");
   assert.equal(result.pause.resumeState, "RESOLVE_FINDINGS");
   assert.equal(fixture.calls.arbiter.length, 1);
+});
+
+const STAGNATION_OUTPUT_SETTINGS = Object.freeze({
+  maxSameFindingRounds: 10,
+  stagnationWindowRounds: 1,
+});
+const STAGNATION_SEMANTIC = Object.freeze({
+  role: "arbiter",
+  phase: "stagnation",
+  contract: "stagnation",
+  field: "result",
+  constraint: "stagnation-semantic-contract",
+});
+const STAGNATION_FALLBACK = Object.freeze({
+  ...STAGNATION_SEMANTIC,
+  constraint: "semantic-contract",
+});
+
+// An exact-shape reconsideration that names no finding fails only the
+// stagnation normalizer's semantic contract.
+const rejectedStagnation = () => stagnation("RECONSIDER_FINDINGS", []);
+
+function stagnationOutputFixture(t, arbiter, options = {}) {
+  return createFixture(t, {
+    arbiter,
+    workReviewer: [reviewFindings("R1"), reviewFindings("R2")],
+    workWorker: [
+      implementationCompleted(),
+      finalizationPassed(),
+      resolution({ id: "R1", decision: "FIX" }),
+      finalizationPassed(),
+      resolution({ id: "R2", decision: "FIX" }),
+      finalizationPassed(),
+    ],
+    ...options,
+  });
+}
+
+function stagnationCorrections(run) {
+  return run.pipelineState.bootstrapCorrections.filter(({ diagnostics }) =>
+    diagnostics.every(({ phase }) => phase === "stagnation"),
+  );
+}
+
+test("pauses a repeated proven stagnation rejection and retries it on resume", async (t) => {
+  const fixture = await stagnationOutputFixture(t, [
+    rejectedStagnation(),
+    rejectedStagnation(),
+    stagnation("CONTINUE_FIXES"),
+  ]);
+
+  const paused = await fixture.run(STAGNATION_OUTPUT_SETTINGS);
+
+  assert.equal(paused.pipelineState.workflowState, "WAITING_FOR_USER");
+  assert.deepEqual(paused.pause, {
+    reason: "arbitration_output_invalid",
+    code: "ERR_INVALID_PLAN_EXECUTION_OUTPUT",
+    resumeState: "RESOLVE_FINDINGS",
+  });
+  assert.equal(paused.activeTurn, null);
+  assert.equal(fixture.calls.arbiter.length, 2);
+  assert.match(
+    fixture.calls.arbiter[1].prompt,
+    /Correction diagnostic batch:[\s\S]*stagnation-semantic-contract/u,
+  );
+  assert.equal(
+    fixture.calls.worker.some(({ access }) => access === "local-commit"),
+    false,
+  );
+  assert.equal(paused.pipelineState.pendingCommit, null);
+  assert.deepEqual(paused.pipelineState.completedCommits, []);
+  const corrected = fixture.transitions.find(
+    ({ patch }) => patch?.pipelineState?.pendingBootstrapCorrection != null,
+  ).patch;
+  const baseline = corrected.pipelineState.repositoryBaseline;
+  assert.deepEqual(
+    await fixture.runtime.git.snapshot({
+      allowedPaths: baseline.allowedPaths,
+    }),
+    baseline,
+  );
+  assert.deepEqual(paused.pipelineState.repositoryBaseline, baseline);
+  assert.deepEqual(paused.counters, corrected.counters);
+  for (const field of [
+    "findings",
+    "pendingDisputes",
+    "blockedSinceStagnation",
+    "bootstrapCorrections",
+  ])
+    assert.deepEqual(
+      paused.pipelineState[field],
+      corrected.pipelineState[field],
+    );
+  assert.deepEqual(
+    paused.pipelineState.findings.map(({ id }) => id),
+    ["R2"],
+  );
+  assert.deepEqual(stagnationCorrections(paused), [
+    { attempt: 1, diagnostics: [STAGNATION_SEMANTIC] },
+  ]);
+  assert.deepEqual(
+    paused.pipelineState.pendingBootstrapCorrection,
+    stagnationCorrections(paused)[0],
+  );
+  assert.equal(paused.pipelineState.stagnationArbitrationUsed, false);
+  const projection = planExecutionPipeline.projections.pause(paused);
+  assert.deepEqual(projection.evidence, [
+    "Arbiter field result violated stagnation-semantic-contract.",
+  ]);
+  assert.deepEqual(projection.nextActions, [{ type: "resume", action: null }]);
+
+  const completed = await fixture.run(STAGNATION_OUTPUT_SETTINGS);
+
+  assert.equal(completed.pipelineState.workflowState, "DONE");
+  assert.equal(fixture.calls.arbiter.length, 3);
+  assert.match(
+    fixture.calls.arbiter[2].prompt,
+    /Correction diagnostic batch:[\s\S]*stagnation-semantic-contract/u,
+  );
+  assert.equal(
+    completed.pipelineState.stagnationDirection.direction,
+    "CONTINUE_FIXES",
+  );
+  assert.equal(completed.pipelineState.pendingBootstrapCorrection, null);
+  assert.deepEqual(stagnationCorrections(completed), [
+    { attempt: 1, diagnostics: [STAGNATION_SEMANTIC] },
+  ]);
+});
+
+test("pauses again when the stagnation retry is rejected", async (t) => {
+  const fixture = await stagnationOutputFixture(t, [
+    rejectedStagnation(),
+    rejectedStagnation(),
+    rejectedStagnation(),
+  ]);
+
+  const paused = await fixture.run(STAGNATION_OUTPUT_SETTINGS);
+  const repaused = await fixture.run(STAGNATION_OUTPUT_SETTINGS);
+
+  assert.equal(repaused.pipelineState.workflowState, "WAITING_FOR_USER");
+  assert.deepEqual(repaused.pause, paused.pause);
+  assert.equal(fixture.calls.arbiter.length, 3);
+  assert.deepEqual(
+    repaused.pipelineState.bootstrapCorrections,
+    paused.pipelineState.bootstrapCorrections,
+  );
+  assert.deepEqual(
+    repaused.pipelineState.pendingBootstrapCorrection,
+    paused.pipelineState.pendingBootstrapCorrection,
+  );
+});
+
+test("keeps malformed stagnation envelopes on the bounded failure path", async (t) => {
+  const { rationale: _, ...missingRationale } = stagnation("CONTINUE_FIXES");
+  const extraField = { ...rejectedStagnation(), extra: "" };
+  for (const [name, outputs, pending] of [
+    ["missing rationale", [missingRationale, missingRationale], "fallback"],
+    ["extra field", [extraField, extraField], "fallback"],
+    ["semantic then malformed", [rejectedStagnation(), missingRationale]],
+  ])
+    await t.test(name, async (t) => {
+      const fixture = await stagnationOutputFixture(t, outputs);
+
+      await assert.rejects(
+        fixture.run(STAGNATION_OUTPUT_SETTINGS),
+        (error) => error.code === "ERR_INVALID_PLAN_EXECUTION_OUTPUT",
+      );
+
+      assert.equal(fixture.calls.arbiter.length, 2);
+      assert.equal(fixture.currentRun.pipelineState.workflowState, "FAILED");
+      assert.equal(fixture.currentRun.pause.reason, "internal_failure");
+      assert.deepEqual(
+        fixture.currentRun.pause.diagnostic,
+        STAGNATION_FALLBACK,
+      );
+      assert.deepEqual(stagnationCorrections(fixture.currentRun), [
+        {
+          attempt: 1,
+          diagnostics: [
+            pending === "fallback" ? STAGNATION_FALLBACK : STAGNATION_SEMANTIC,
+          ],
+        },
+      ]);
+    });
+});
+
+test("keeps unmarked stagnation failures and provider sequences unchanged", async (t) => {
+  const thrown = stagnation("CONTINUE_FIXES");
+  Object.defineProperty(thrown, "direction", {
+    enumerable: true,
+    get() {
+      throw Object.assign(new Error("Normalizer input failed."), {
+        code: "ERR_TEST_STAGNATION_INPUT",
+      });
+    },
+  });
+  await t.test("non-output exception", async (t) => {
+    const fixture = await stagnationOutputFixture(t, [thrown]);
+
+    await assert.rejects(
+      fixture.run(STAGNATION_OUTPUT_SETTINGS),
+      (error) => error.code === "ERR_TEST_STAGNATION_INPUT",
+    );
+
+    assert.equal(fixture.calls.arbiter.length, 1);
+    assert.equal(fixture.currentRun.pause.reason, "internal_failure");
+    assert.equal(fixture.currentRun.pause.code, "ERR_TEST_STAGNATION_INPUT");
+    assert.deepEqual(stagnationCorrections(fixture.currentRun), []);
+  });
+  await t.test("explicit field diagnostic", async (t) => {
+    const invalid = { ...stagnation("CONTINUE_FIXES"), stepAssessment: null };
+    const fixture = await stagnationOutputFixture(t, [invalid, invalid]);
+
+    await assert.rejects(
+      fixture.run(STAGNATION_OUTPUT_SETTINGS),
+      (error) => error.code === "ERR_INVALID_PLAN_EXECUTION_OUTPUT",
+    );
+
+    const diagnostic = {
+      ...STAGNATION_SEMANTIC,
+      field: "stepAssessment",
+      constraint: "bounded-step-assessment",
+    };
+    assert.equal(fixture.currentRun.pipelineState.workflowState, "FAILED");
+    assert.deepEqual(fixture.currentRun.pause.diagnostic, diagnostic);
+    assert.deepEqual(stagnationCorrections(fixture.currentRun), [
+      { attempt: 1, diagnostics: [diagnostic] },
+    ]);
+  });
+  for (const providerCall of [1, 2])
+    await t.test(`provider failure on call ${providerCall}`, async (t) => {
+      const fixture = await stagnationOutputFixture(t, [rejectedStagnation()], {
+        onRoleRun(role, request, call) {
+          if (role !== "arbiter" || call !== providerCall) return;
+          throw Object.assign(new Error("Provider output was invalid."), {
+            code: "ERR_TEST_STAGNATION_OUTPUT",
+            failureClass: "structured-output",
+          });
+        },
+      });
+
+      await assert.rejects(
+        fixture.run(STAGNATION_OUTPUT_SETTINGS),
+        (error) => error.code === "ERR_INVALID_PLAN_EXECUTION_OUTPUT",
+      );
+
+      assert.equal(fixture.calls.arbiter.length, 2);
+      assert.equal(fixture.currentRun.pipelineState.workflowState, "FAILED");
+      assert.equal(fixture.currentRun.pause.reason, "internal_failure");
+      const [correction] = stagnationCorrections(fixture.currentRun);
+      assert.notDeepEqual(
+        providerCall === 1
+          ? correction.diagnostics
+          : [fixture.currentRun.pause.diagnostic],
+        [STAGNATION_SEMANTIC],
+      );
+    });
+});
+
+test("selects resolution routes in their existing order", () => {
+  const state = {
+    settings: {
+      mode: "independent",
+      maxDisputesPerFinding: 1,
+      maxSameFindingRounds: 2,
+      stagnationWindowRounds: 1,
+    },
+    finalizationResult: null,
+    findings: [{ id: "R1" }, { id: "R2" }],
+    pendingDisputes: [],
+    disputeCounts: {},
+    disputeHistory: [],
+    sameFindingRounds: {},
+    blockedSinceStagnation: 0,
+    stagnationArbitrationUsed: false,
+    effectivePlanRevisions: { revisions: [] },
+    replacementExecution: { findingAccounting: [] },
+  };
+  const upheld = (findingId) => ({
+    findingId,
+    attempt: 1,
+    direction: "UPHOLD",
+  });
+  const disputed = {
+    ...state,
+    pendingDisputes: [{ findingId: "R1" }, { findingId: "R2" }],
+    disputeCounts: { R1: 1, R2: 1 },
+    disputeHistory: [upheld("R2"), upheld("R1")],
+  };
+
+  assert.deepEqual(selectResolutionRoute(disputed), {
+    kind: "finding-arbitration",
+    dispute: { findingId: "R1" },
+  });
+  assert.deepEqual(
+    selectResolutionRoute({ ...disputed, disputeCounts: { R1: 0, R2: 0 } }),
+    { kind: "dispute-reconsideration" },
+  );
+  assert.deepEqual(
+    selectResolutionRoute({
+      ...disputed,
+      finalizationResult: { status: "FAIL" },
+      sameFindingRounds: { R2: 2 },
+    }),
+    { kind: "stable-findings", findingIds: ["R2"] },
+  );
+  const stagnated = { ...state, blockedSinceStagnation: 1 };
+  assert.deepEqual(selectResolutionRoute(stagnated), {
+    kind: "stagnation-arbitration",
+  });
+  assert.deepEqual(
+    selectResolutionRoute({ ...stagnated, stagnationArbitrationUsed: true }),
+    { kind: "stagnation-pause" },
+  );
+  assert.deepEqual(
+    selectResolutionRoute({
+      ...stagnated,
+      settings: { ...state.settings, mode: "lazy" },
+    }),
+    { kind: "stagnation-pause" },
+  );
+  assert.deepEqual(selectResolutionRoute(state), {
+    kind: "finding-resolution",
+  });
 });
 
 test("accepts a finite extra fix budget only after exhaustion", async (t) => {

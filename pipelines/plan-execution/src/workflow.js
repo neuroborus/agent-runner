@@ -70,8 +70,11 @@ import {
   primaryFindings,
   executionPolicy,
   findingResolutionCheckpoint,
+  isStagnationSemanticDiagnostic,
   roleProducingPhase,
+  selectResolutionRoute,
   selectRoleSession,
+  STAGNATION_SEMANTIC_CONSTRAINT,
 } from "./mode-policy.js";
 import {
   candidateGatePassed,
@@ -170,6 +173,7 @@ import {
   findingFingerprint,
   createPersistedFinalizationEvidence,
   createPlanExecutionState,
+  hasExactFields,
   isRecord,
   isOutputDiagnostic,
   normalizeAdapterCapabilities,
@@ -231,6 +235,7 @@ const NON_RESUMABLE_APPEND_PAUSES = new Set([
   "unexpected_git_identity_change",
 ]);
 const RETRYABLE_PAUSE_REASONS = new Set([
+  "arbitration_output_invalid",
   "authentication_required",
   "output_exhausted",
   "backend_unavailable",
@@ -4092,6 +4097,7 @@ Include every listed command exactly once in requiredChecks with its actual cano
     focusedContext,
     correctionPatch = () => ({}),
     deferCorrectionClear = false,
+    onSemanticExhaustion,
   }) {
     const context =
       suppliedContext ?? roleOutputContextFor(role, schema, checkpoint);
@@ -4145,10 +4151,7 @@ Include every listed command exactly once in requiredChecks with its actual cano
                 context,
               )
             : normalize(output);
-          if (
-            Object.keys(output).length !== schema.required.length ||
-            schema.required.some((field) => !Object.hasOwn(output, field))
-          )
+          if (!hasExactFields(output, schema.required))
             throw invalidRoleOutput("Invalid context result fields.", context, {
               field: "result",
               constraint: "exact-field-set",
@@ -4196,20 +4199,33 @@ Include every listed command exactly once in requiredChecks with its actual cano
           throw cause;
         }
         if (bootstrapCorrectionAttempt(context) !== undefined) {
+          // Only a proven semantic rejection of the spent correction pauses.
+          if (
+            onSemanticExhaustion !== undefined &&
+            correction !== undefined &&
+            correction.diagnostics.every(isStagnationSemanticDiagnostic) &&
+            outputDiagnostics(cause, context).every(
+              isStagnationSemanticDiagnostic,
+            )
+          )
+            return onSemanticExhaustion();
           throw cause;
         }
         const diagnostics = outputDiagnostics(cause, context).slice(
           0,
           MAX_VALIDATION_ITEMS,
         );
-        const correction = { attempt: 1, diagnostics };
+        const nextCorrection = { attempt: 1, diagnostics };
         const violationLabel =
           diagnostics.length === 1 ? "violation" : "violations";
         await transition(
           {
             ...state(),
-            bootstrapCorrections: [...state().bootstrapCorrections, correction],
-            pendingBootstrapCorrection: correction,
+            bootstrapCorrections: [
+              ...state().bootstrapCorrections,
+              nextCorrection,
+            ],
+            pendingBootstrapCorrection: nextCorrection,
             ...correctionPatch(),
           },
           {
@@ -5150,16 +5166,6 @@ ${JSON.stringify(
       pending: false,
       feedback: null,
     };
-  }
-
-  function disputeNeedsArbitration(dispute) {
-    const count = state().disputeCounts[dispute.findingId] ?? 0;
-    const latest = latestDispute(dispute.findingId);
-    return (
-      count >= state().settings.maxDisputesPerFinding &&
-      latest?.attempt === count &&
-      latest.direction === "UPHOLD"
-    );
   }
 
   async function initializeInputs() {
@@ -8631,7 +8637,45 @@ ${JSON.stringify(
 )}`,
       checkpoint: "arbitration",
       recoveryContext: resolvedContext(),
-      normalize: (output) => normalizeStagnationResult(output, current),
+      normalize: (output) => {
+        try {
+          return normalizeStagnationResult(output, current);
+        } catch (cause) {
+          // Mark only the normalizer's own rejection of an exact-shape result.
+          if (
+            cause?.code !== "ERR_INVALID_PLAN_EXECUTION_OUTPUT" ||
+            cause.diagnostic !== undefined ||
+            !isRecord(output) ||
+            !hasExactFields(output, STAGNATION_SCHEMA.required)
+          )
+            throw cause;
+          throw invalidRoleOutput(
+            "Stagnation result violates its contract.",
+            roleOutputContextFor("arbiter", STAGNATION_SCHEMA, "arbitration"),
+            { field: "result", constraint: STAGNATION_SEMANTIC_CONSTRAINT },
+          );
+        }
+      },
+      onSemanticExhaustion: async () => {
+        await pause(
+          "arbitration_output_invalid",
+          {
+            code: "ERR_INVALID_PLAN_EXECUTION_OUTPUT",
+            resumeState: "RESOLVE_FINDINGS",
+          },
+          {},
+          {
+            nextActiveTurn: null,
+            publicActivity: activity(
+              "runner",
+              "resolution",
+              "paused",
+              "Plan execution paused: arbitration_output_invalid.",
+            ),
+          },
+        );
+        return null;
+      },
     });
     if (result === null) {
       return false;
@@ -8778,46 +8822,27 @@ ${JSON.stringify(
 
   async function runResolutionTurn() {
     const current = state();
-    if (
-      executionPolicy(current.settings).arbitration &&
-      current.finalizationResult?.status !== "FAIL"
-    ) {
-      const arbitration = current.pendingDisputes.find(disputeNeedsArbitration);
-      if (arbitration !== undefined) {
-        return arbitrateFinding(arbitration);
-      }
-      if (current.pendingDisputes.length > 0) {
-        return reconsiderDisputes();
-      }
-    }
-    const stableFindingIds = exhaustedStableFindingIds();
-    if (stableFindingIds.length > 0) {
+    const route = selectResolutionRoute(current);
+    if (route.kind === "finding-arbitration")
+      return arbitrateFinding(route.dispute);
+    if (route.kind === "dispute-reconsideration") return reconsiderDisputes();
+    if (route.kind === "stable-findings") {
       await pause("no_progress", {
-        findingIds: stableFindingIds,
+        findingIds: route.findingIds,
         reason: "stable_findings",
         resumeState: "RESOLVE_FINDINGS",
       });
       return false;
     }
-    if (
-      current.blockedSinceStagnation >= current.settings.stagnationWindowRounds
-    ) {
-      if (
-        !executionPolicy(current.settings).arbitration ||
-        (combinedReview(current.settings) &&
-          (current.findings.length === 0 ||
-            current.finalizationResult?.status === "FAIL")) ||
-        current.stagnationArbitrationUsed
-      ) {
-        await pause("no_progress", {
-          correctionRounds: counters().correctionRounds,
-          reason: "recurrent_stagnation",
-          resumeState: "RESOLVE_FINDINGS",
-        });
-        return false;
-      }
-      return arbitrateStagnation();
+    if (route.kind === "stagnation-pause") {
+      await pause("no_progress", {
+        correctionRounds: counters().correctionRounds,
+        reason: "recurrent_stagnation",
+        resumeState: "RESOLVE_FINDINGS",
+      });
+      return false;
     }
+    if (route.kind === "stagnation-arbitration") return arbitrateStagnation();
     const retryCheckpoint = retryCheckpointEvidence()?.checkpoint;
     const continuingRepair = current.writableResult?.repair != null;
     const budgetExhausted =
@@ -9971,6 +9996,7 @@ ${step.subject}`),
         RETRYABLE_PAUSE_REASONS.has(currentRun.pause.reason) &&
         (!state().preflightComplete ||
           ([
+            "arbitration_output_invalid",
             "authentication_required",
             "output_exhausted",
             "backend_unavailable",
@@ -9997,6 +10023,7 @@ ${step.subject}`),
             ].includes(currentRun.pause.resumeState)))
       ) {
         dispositionPausePersistence =
+          currentRun.pause.reason === "arbitration_output_invalid" ||
           currentRun.modelCatalogResume != null ||
           (currentRun.pause.code !== undefined &&
             currentRun.pause.code === runtime.catalogRetry?.code);

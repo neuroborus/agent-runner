@@ -41,7 +41,11 @@ import {
   commitGatePassed,
   finalizationGatePassed,
 } from "./gate-evidence.js";
-import { executionPolicy, combinedReview } from "./mode-policy.js";
+import {
+  executionPolicy,
+  combinedReview,
+  stagnationOutputRetryEligible,
+} from "./mode-policy.js";
 import { replacementInputReview } from "./replacement-inputs.js";
 import {
   deriveValidationSchedule,
@@ -433,6 +437,7 @@ const EDIT_PAUSE_REASONS = Object.freeze({
   "proactive-clarification": "proactive_clarification",
 });
 const PAUSE_RESUME_STATES = Object.freeze({
+  arbitration_output_invalid: Object.freeze(["RESOLVE_FINDINGS"]),
   output_exhausted: Object.freeze([
     "CLARIFY",
     "BOOTSTRAP",
@@ -958,7 +963,21 @@ export function commitModelSelectionConstraint(diagnosticClass) {
   }
 }
 
-function hasExactFields(value, fields) {
+// Saved-state validation and resume admission share this one check; it no
+// longer applies once resume has cleared the pause.
+export function stagnationOutputPauseValid(run) {
+  return (
+    run.pause?.reason === "arbitration_output_invalid" &&
+    hasExactFields(run.pause, ["reason", "code", "resumeState"]) &&
+    run.pause.code === INVALID_OUTPUT_CODE &&
+    run.pause.resumeState === "RESOLVE_FINDINGS" &&
+    run.activeTurn === null &&
+    run.pipelineState.workflowState === "WAITING_FOR_USER" &&
+    stagnationOutputRetryEligible(run.pipelineState)
+  );
+}
+
+export function hasExactFields(value, fields) {
   return (
     Object.keys(value).length === fields.length &&
     fields.every((field) => Object.hasOwn(value, field))
@@ -7014,6 +7033,12 @@ export function assertRun(run) {
     throw workflowError("Plan-execution run envelope is invalid.");
   }
   const state = normalizePipelineState(run.pipelineState);
+  // Applies in every workflow state, including a retained operator-stop pause.
+  if (
+    run.pause?.reason === "arbitration_output_invalid" &&
+    !stagnationOutputPauseValid(run)
+  )
+    throw workflowError("Plan-execution stagnation-output pause is invalid.");
   if (state.planKind === "custom" && run.workspace?.kind !== "directory")
     throw workflowError(
       "Custom execution requires its frozen directory workspace.",
@@ -7449,6 +7474,7 @@ export function assertRun(run) {
       (run.pause.reason === "commit_failed" && state.pendingCommit === null) ||
       (state.preflightComplete &&
         [
+          "arbitration_output_invalid",
           "authentication_required",
           "output_exhausted",
           "backend_unavailable",

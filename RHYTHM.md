@@ -7,6 +7,15 @@ remain in the owning documentation.
 
 ## 2026-11-25
 
+- **Proven invalid execution stagnation output pauses instead of failing.** When
+  the stagnation normalizer rejects an exact-shape Arbiter result on both the
+  automatic call and its one correction, the run pauses
+  `arbitration_output_invalid` at `RESOLVE_FINDINGS` with the spent correction,
+  candidate and budgets intact; the null resume retries that correction. The
+  marker names the validator only, so the incident's predicate remains unknown.
+  Other output failures keep their dispositions, historical FAILED runs stay
+  terminal, and state and compatibility versions are unchanged.
+
 - **Plan Execution bootstrap reads survive transient Git lock churn.** The
   pre-turn read of the frozen transcript in Git `BOOTSTRAP` reuses the bound
   controls-only reacquisition through explicit internal routing. Runner-labeled

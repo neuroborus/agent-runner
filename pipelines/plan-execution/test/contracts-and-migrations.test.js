@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import test from "node:test";
+import { isDeepStrictEqual } from "node:util";
 
 import {
   createPlanExecutionState,
@@ -35,8 +36,11 @@ import {
   customTurnSchema,
   normalizeCustomResult,
 } from "../src/custom-results.js";
+import { createWritableResult } from "../src/writable-result.js";
+import { normalizeExecutionState } from "../src/bootstrap-progress.js";
 import {
   MAX_BOOTSTRAP_ITEMS,
+  appendCheckpointFingerprint,
   assertRun,
   createPersistedFinalizationEvidence,
   normalizeBootstrapArbitration,
@@ -3448,4 +3452,236 @@ test("clarification-check failures validate their fixed labels and project stati
       }),
     /Plan-execution clarification check is invalid/u,
   );
+});
+
+test("accepts only an exact retryable stagnation-output pause", async (t) => {
+  const fixture = await createFixture(t, {
+    arbiter: [
+      stagnation("RECONSIDER_FINDINGS", []),
+      stagnation("RECONSIDER_FINDINGS", []),
+    ],
+    workReviewer: [reviewFindings("R1"), reviewFindings("R2")],
+    workWorker: [
+      implementationCompleted(),
+      finalizationPassed(),
+      resolution({ id: "R1", decision: "FIX" }),
+      finalizationPassed(),
+    ],
+  });
+  const paused = await fixture.run({
+    maxSameFindingRounds: 10,
+    stagnationWindowRounds: 1,
+  });
+  const { validateRun } = planExecutionPipeline.workflow;
+  assert.equal(paused.pause.reason, "arbitration_output_invalid");
+  validateRun(paused);
+  planExecutionPipeline.validateResumeAction(paused, null);
+  const projection = planExecutionPipeline.projections.pause(paused);
+  assert.equal(
+    projection.explanation,
+    "The bounded automatic stagnation-Arbiter correction remains invalid. Resume retries the same read-only correction; the candidate, findings and budgets are preserved.",
+  );
+  assert.deepEqual(projection.evidence, [
+    "Arbiter field result violated stagnation-semantic-contract.",
+  ]);
+  assert.deepEqual(projection.nextActions, [{ type: "resume", action: null }]);
+  assert.throws(
+    () =>
+      planExecutionPipeline.validateResumeAction(paused, {
+        type: "extra-fix-rounds",
+        amount: 1,
+      }),
+    /Stagnation arbitration retry is not applicable/u,
+  );
+
+  const turn = fixture.transitions.findLast(
+    ({ kind }) => kind === "turn-started",
+  ).activeTurn;
+  const correction = paused.pipelineState.pendingBootstrapCorrection;
+  const unmarked = {
+    ...correction,
+    diagnostics: [
+      { ...correction.diagnostics[0], constraint: "semantic-contract" },
+    ],
+  };
+  const dispute = { findingId: "R2", reason: "Disputed.", evidence: ["E."] };
+  const upheld = (attempt) => ({
+    findingId: "R2",
+    attempt,
+    direction: "UPHOLD",
+    workerReason: "Disputed.",
+    workerEvidence: ["E."],
+    reviewerReason: "Upheld.",
+    reviewerEvidence: [],
+  });
+  const saved = paused.pipelineState;
+  const writableResult = createWritableResult(
+    { ...saved, workflowState: "RESOLVE_FINDINGS" },
+    paused.counters,
+    {
+      beforeFingerprint: saved.repositoryBaseline.contentFingerprint,
+      blockers: saved.findings.map((finding) => ({
+        ...finding,
+        source: "review",
+      })),
+    },
+  );
+  const pendingClarificationAppend = {
+    kind: "product-decision",
+    questions: [],
+    decision: {
+      question: "Which behavior should the step keep?",
+      options: [],
+      whyBlocked: "Both behaviors satisfy the plan.",
+      evidence: ["The plan selects neither behavior."],
+    },
+    number: (paused.counters.productDecisions ?? 0) + 1,
+    expectedHash: paused.hashes.executionClarifications,
+    resultHash: hash("appended transcript"),
+    checkpoint: {
+      workflowState: "RESOLVE_FINDINGS",
+      suspendedState: "IMPLEMENT",
+      fingerprint: appendCheckpointFingerprint(paused, "RESOLVE_FINDINGS"),
+      infrastructureFingerprint: saved.validationInfrastructureFingerprint,
+      preserveLineage: false,
+      workReport: null,
+    },
+  };
+  // The bound append passes run validation in its own interrupted pause.
+  validateRun({
+    ...paused,
+    pause: {
+      reason: "clarification_append_interrupted",
+      code: "ERR_CLARIFICATION_WRITE",
+    },
+    pipelineState: { ...saved, pendingClarificationAppend },
+  });
+  // Saved step evidence requires a ready separation for the current revision,
+  // so no unfinished separation can pass ordinary validation in this pause;
+  // the guard must still reject one before replacement validation runs.
+  const separation = (phase) => ({
+    replacementExecution: {
+      ...paused.pipelineState.replacementExecution,
+      separations: [
+        {
+          revision: 1,
+          preservationId: "00000000-0000-4000-8000-000000000001",
+          operationId: "00000000-0000-4000-8000-000000000002",
+          captureRevision: phase === "capture" ? null : 1,
+          snapshot: null,
+          phase,
+        },
+      ],
+    },
+  });
+  for (const [name, change] of [
+    ["resume state", { pause: { resumeState: "REVIEW" } }],
+    ["saved explanation", { pause: { explanation: "Saved prose." } }],
+    ["saved evidence", { pause: { evidence: [] } }],
+    ["retained active turn", { activeTurn: turn }],
+    [
+      "unmarked correction",
+      {
+        state: {
+          bootstrapCorrections: paused.pipelineState.bootstrapCorrections.map(
+            (entry) =>
+              isDeepStrictEqual(entry, correction) ? unmarked : entry,
+          ),
+          pendingBootstrapCorrection: unmarked,
+        },
+      },
+    ],
+    ["missing correction", { state: { pendingBootstrapCorrection: null } }],
+    [
+      "recorded stagnation use",
+      {
+        state: {
+          stagnationArbitrationUsed: true,
+          stagnationDirection: {
+            direction: "CONTINUE_FIXES",
+            rationale: "Continue the current fixes.",
+          },
+        },
+      },
+    ],
+    [
+      "dispute needing arbitration",
+      {
+        state: {
+          pendingDisputes: [dispute],
+          disputeCounts: { R2: 2 },
+          disputeHistory: [upheld(1), upheld(2)],
+        },
+      },
+    ],
+    ["pending reconsideration", { state: { pendingDisputes: [dispute] } }],
+    [
+      "exhausted stable finding",
+      {
+        state: {
+          settings: {
+            ...paused.pipelineState.settings,
+            maxSameFindingRounds: 1,
+          },
+        },
+      },
+    ],
+    ["capture separation", { state: separation("capture") }],
+    ["restore separation", { state: separation("restore") }],
+    ["candidate migration", { state: { candidateMigrationPending: true } }],
+    ["validation migration", { state: { validationMigrationPending: true } }],
+    ["writable result", { state: { writableResult } }],
+    ["clarification append", { state: { pendingClarificationAppend } }],
+    ["legacy plan context", { state: { planContextVersion: 0 } }],
+    [
+      "legacy validation scope",
+      {
+        state: {
+          validationScopeLegacy: true,
+          validationSchedule: null,
+          validationAmendment: null,
+        },
+      },
+    ],
+    [
+      "unreported capabilities",
+      {
+        state: {
+          workerValidation: {
+            ...paused.pipelineState.workerValidation,
+            capabilityRequirements: null,
+            environmentBlockers: null,
+          },
+        },
+      },
+    ],
+    ["failed run", { state: { workflowState: "FAILED" } }],
+  ]) {
+    const run = {
+      ...paused,
+      ...(change.activeTurn === undefined
+        ? {}
+        : { activeTurn: change.activeTurn }),
+      pause: { ...paused.pause, ...change.pause },
+      pipelineState: { ...paused.pipelineState, ...change.state },
+    };
+    if (!/separation/u.test(name))
+      assert.doesNotThrow(
+        () => normalizeExecutionState(structuredClone(run.pipelineState)),
+        name,
+      );
+    assert.throws(
+      () => validateRun(run),
+      {
+        code: "ERR_INVALID_PLAN_EXECUTION_STATE",
+        message: "Plan-execution stagnation-output pause is invalid.",
+      },
+      name,
+    );
+    assert.throws(
+      () => planExecutionPipeline.validateResumeAction(run, null),
+      /Stagnation arbitration retry is not applicable/u,
+      name,
+    );
+  }
 });

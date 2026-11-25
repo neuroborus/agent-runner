@@ -232,6 +232,13 @@ At minimum cover:
     label exactly, keep legacy and adapter-diagnostic failures unchanged and
     reject unknown labels and diagnostic combinations. Root suite ownership is
     in the [configuration testing guide](../../../docs/testing/configuration-guidance.md).
+81. a stagnation-Arbiter result whose exact-shape output the normalizer rejects
+    on both the automatic call and its correction pauses
+    `arbitration_output_invalid` without commit effects; the null resume
+    retries the same correction until a valid direction clears it; malformed
+    envelopes, explicit diagnostics, non-output errors and provider failures
+    keep their failure; and saved-pause validation and resume admission share
+    one predicate that rejects every single-field disqualifier.
 
 Real Codex/Claude smoke tests should be opt-in integration tests. The owned
 Codex smoke registers its supervised process and must read and validate the

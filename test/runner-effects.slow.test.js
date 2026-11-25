@@ -48,12 +48,17 @@ import {
   CANDIDATE_CLEAN_CONFIRM_SCHEMA,
   CANDIDATE_REVIEW_SCHEMA,
   FINALIZATION_SCHEMA,
+  FINDING_RESOLUTION_SCHEMA as EXECUTION_RESOLUTION,
   REVIEW_SCHEMA,
+  STAGNATION_SCHEMA as EXECUTION_STAGNATION,
 } from "../pipelines/plan-execution/src/schemas.js";
 import {
   checkAndFix,
   cleanConfirmation,
   cleanConfirmationFindings,
+  resolution as executionResolution,
+  reviewFindings,
+  stagnation as executionStagnation,
 } from "../pipelines/plan-execution/test/support/index.js";
 import {
   appendReadFailure,
@@ -3311,4 +3316,212 @@ test("cold replay rejects a stagnation rework settlement that omits its workflow
     code: "ERR_INVALID_EVENT_LOG",
   });
   assert.equal(f.invocations.length, 1);
+});
+
+async function executionStagnationEffects(t, outcomes) {
+  const fixture = await operatorFixture(t, "plan-execution");
+  const adapter = createExecutionAdapter();
+  const fallback = adapter.run.bind(adapter);
+  const configuration = {
+    ...RUNNER_CONFIGURATION,
+    pipelines: {
+      "plan-execution": { maxSameFindingRounds: 10, stagnationWindowRounds: 1 },
+    },
+  };
+  const store = createRunStore({ stateRoot: fixture.stateRoot });
+  const invocations = [];
+  let reviews = 0;
+  adapter.run = async (request) => {
+    if (request.schema === EXECUTION_STAGNATION) {
+      assert.equal(request.access, "read-only");
+      invocations.push(request);
+      return {
+        output: "structured",
+        structured: {
+          ...outcomes.shift(),
+          stepAssessment: requestedStepAssessment(request),
+        },
+        sessionId: `execution-stagnation-${invocations.length}`,
+      };
+    }
+    if (request.schema === EXECUTION_RESOLUTION)
+      return {
+        output: "structured",
+        structured: {
+          result: executionResolution({ id: `R${reviews}`, decision: "FIX" }),
+        },
+        sessionId: request.session?.id ?? `execution-resolution-${reviews}`,
+      };
+    const response = await fallback(request);
+    if (request.schema === CANDIDATE_REVIEW_SCHEMA) {
+      const {
+        validationChange: _,
+        finalizationFindingIds: __,
+        validationEvidence: ___,
+        ...review
+      } = reviewFindings(`R${++reviews}`);
+      const result = response.structured.result ?? response.structured;
+      Object.assign(result, review);
+    }
+    return response;
+  };
+  const open = (runStore = createRunStore({ stateRoot: fixture.stateRoot })) =>
+    createRunner({
+      adapters: { codex: adapter },
+      clarifications: createClarificationService({ interactive: false }),
+      git: createGitService(),
+      loadConfiguration: configurationLoader(configuration),
+      runStore,
+    });
+  const { run } = await open(store).create({
+    pipelineId: "plan-execution",
+    projectPath: fixture.projectPath,
+    taskPath: fixture.taskPath,
+  });
+  const git = async (...args) =>
+    (await executeFile("git", ["-C", fixture.projectPath, ...args])).stdout;
+  const repository = async () => ({
+    head: await git("rev-parse", "HEAD"),
+    log: await git("log", "--format=%H %s"),
+    refs: await git("for-each-ref"),
+  });
+  const before = await repository();
+  const { run: paused } = await open(store).resume({ runId: run.runId });
+  return { fixture, store, open, paused, invocations, before, repository };
+}
+
+const executionStagnationRejected = () =>
+  executionStagnation("RECONSIDER_FINDINGS", []);
+const executionStagnationDecision = () => ({
+  ...executionStagnation("PRODUCT_DECISION_REQUIRED"),
+  question: "Which behavior should the step keep?",
+  options: ["Keep the current behavior", "Adopt the reviewed behavior"],
+  whyBlocked: "Both behaviors satisfy the plan but are incompatible.",
+  evidence: ["The plan does not select either behavior."],
+});
+
+test("execution stagnation-output pause retries its spent correction from a fresh Runner", async (t) => {
+  for (const retry of ["product decision", "rejected retry"])
+    await t.test(retry, async (t) => {
+      const f = await executionStagnationEffects(t, [
+        executionStagnationRejected(),
+        executionStagnationRejected(),
+        retry === "product decision"
+          ? executionStagnationDecision()
+          : executionStagnationRejected(),
+      ]);
+      const { runId } = f.paused;
+
+      assert.deepEqual(f.paused.pause, {
+        reason: "arbitration_output_invalid",
+        code: "ERR_INVALID_PLAN_EXECUTION_OUTPUT",
+        resumeState: "RESOLVE_FINDINGS",
+      });
+      assert.equal(f.invocations.length, 2);
+      assert.deepEqual(await f.repository(), f.before);
+      assert.equal(
+        await readFile(join(f.fixture.projectPath, "feature.js"), "utf8"),
+        "export const value = 1;\n",
+      );
+      const status = await createMcpControlPlane({
+        runner: f.open(),
+        runStore: f.store,
+      }).runStatus({ runId });
+      assert.equal(
+        status.pause.explanation,
+        "The bounded automatic stagnation-Arbiter correction remains invalid. Resume retries the same read-only correction; the candidate, findings and budgets are preserved.",
+      );
+      assert.deepEqual(status.pause.evidence, [
+        "Arbiter field result violated stagnation-semantic-contract.",
+      ]);
+      assert.deepEqual(status.pause.nextActions, [
+        { type: "resume", action: null },
+      ]);
+      await assert.rejects(
+        f.open().resume({
+          runId,
+          action: { type: "extra-fix-rounds", amount: 1 },
+        }),
+        /Stagnation arbitration retry is not applicable/u,
+      );
+
+      const { run: resumed } = await f.open().resume({ runId });
+
+      assert.equal(f.invocations.length, 3);
+      assert.match(
+        f.invocations[2].prompt,
+        /Correction diagnostic batch:[\s\S]*stagnation-semantic-contract/u,
+      );
+      assert.deepEqual(await f.repository(), f.before);
+      if (retry === "product decision") {
+        assert.equal(resumed.pause.reason, "product_decision_required");
+        assert.equal(resumed.pipelineState.pendingBootstrapCorrection, null);
+      } else {
+        assert.deepEqual(resumed.pause, f.paused.pause);
+        assert.deepEqual(
+          resumed.pipelineState.pendingBootstrapCorrection,
+          f.paused.pipelineState.pendingBootstrapCorrection,
+        );
+      }
+      assert.deepEqual(
+        resumed.pipelineState.bootstrapCorrections,
+        f.paused.pipelineState.bootstrapCorrections,
+      );
+    });
+});
+
+test("a lost execution stagnation resume acknowledgement continues durably", async (t) => {
+  const f = await executionStagnationEffects(t, [
+    executionStagnationRejected(),
+    executionStagnationRejected(),
+    executionStagnationDecision(),
+  ]);
+  const { runId } = f.paused;
+  const lost = Object.assign(new Error("Lost resume acknowledgement."), {
+    code: "ERR_TEST_LOST_ACKNOWLEDGEMENT",
+  });
+  let acknowledged = false;
+  const interrupted = {
+    ...f.store,
+    async transitionRun(lease, patch, options) {
+      const result = await f.store.transitionRun(lease, patch, options);
+      if (
+        !acknowledged &&
+        patch.pause === null &&
+        patch.pipelineState?.workflowState === "RESOLVE_FINDINGS"
+      ) {
+        acknowledged = true;
+        throw lost;
+      }
+      return result;
+    },
+  };
+
+  await assert.rejects(
+    f.open(interrupted).resume({ runId }),
+    (cause) => cause === lost,
+  );
+
+  const durable = await f.store.loadRun(runId);
+  assert.equal(durable.pipelineState.workflowState, "RESOLVE_FINDINGS");
+  assert.equal(durable.pause, null);
+  assert.deepEqual(
+    durable.pipelineState.pendingBootstrapCorrection,
+    f.paused.pipelineState.pendingBootstrapCorrection,
+  );
+  assert.deepEqual(
+    durable.pipelineState.bootstrapCorrections,
+    f.paused.pipelineState.bootstrapCorrections,
+  );
+  assert.equal(f.invocations.length, 2);
+
+  const { run: resumed } = await f.open().resume({ runId });
+
+  assert.equal(f.invocations.length, 3);
+  assert.match(
+    f.invocations[2].prompt,
+    /Correction diagnostic batch:[\s\S]*stagnation-semantic-contract/u,
+  );
+  assert.equal(resumed.pause.reason, "product_decision_required");
+  assert.deepEqual(await f.repository(), f.before);
 });
