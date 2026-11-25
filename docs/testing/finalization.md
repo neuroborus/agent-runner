@@ -57,13 +57,15 @@ contract. Persisted checkpoint and
 workspace-effect changes retain the affected runner, state-stop, integration
 and legacy-migration [slow coverage inventory](slow-gates.md); focused tests replace none of it.
 The fast execution `bounded-bootstrap.test.js` uses lightweight effects to cover
-multi-step discovery and batch acceptance, persisted interruption and reload,
-role isolation in all modes, output subdivision, migration exhaustion pauses,
-catalog correction, drift, read-only mutation guards, compatible inventory
-migration, and confirmation provenance after rediscovery. Pure
-`bootstrap-units.test.js` owns partition, binding, and malformed-coverage
-rejection. Durable runner and legacy-migration slow suites own actual journal,
-lease, and consumed-effect composition; changing bootstrap activation or its
+multi-step discovery and batch acceptance, one-step singleton applicability
+with Reviewer-only checks and legacy assignment-correction replay, persisted
+interruption and reload, role isolation in all modes, output subdivision,
+migration exhaustion pauses, catalog correction, drift, read-only mutation
+guards, compatible inventory migration, and confirmation provenance after
+rediscovery. Pure `bootstrap-units.test.js` owns partition, binding, singleton
+classification, derived coverage, and malformed-coverage rejection. Durable
+runner and legacy-migration slow suites own actual journal, lease, and
+consumed-effect composition; changing bootstrap activation or its
 persisted migration requires those affected suites.
 The runner orchestration slow suite additionally proves that output-exhausted
 Reviewer observations and the exact unfinished applicability unit survive runner

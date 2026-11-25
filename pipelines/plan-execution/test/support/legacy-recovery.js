@@ -16,7 +16,9 @@ import { planExecutionPipeline } from "../../src/index.js";
 import {
   REPOSITORY_DISCOVERY_SCHEMA,
   APPLICABILITY_BATCH_SCHEMA,
+  SINGLETON_APPLICABILITY_SCHEMA,
 } from "../../src/bootstrap-unit-schemas.js";
+import { SINGLETON_AFFIRMATION } from "../../src/bootstrap-units.js";
 import * as schemas from "../../src/schemas.js";
 import {
   bootstrapReady,
@@ -163,6 +165,17 @@ export async function createLegacyRecoveryFixture(
             validationInfrastructure: infrastructure,
             capabilityRequirements: [],
             environmentBlockers: [],
+          },
+        };
+      } else if (schema === SINGLETON_APPLICABILITY_SCHEMA) {
+        const unit = JSON.parse(
+          /Applicability request \(data\):\n([^\n]+)/u.exec(request.prompt)[1],
+        );
+        structured = {
+          result: {
+            status: "READY",
+            unitId: unit.unitId,
+            catalogAffirmation: SINGLETON_AFFIRMATION,
           },
         };
       } else if (schema === APPLICABILITY_BATCH_SCHEMA) {

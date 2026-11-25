@@ -17,6 +17,18 @@ remain in the owning documentation.
 
 ## 2026-11-24
 
+- **One-step execution plans derive singleton check applicability.** On an
+  exact validated one-step commit plan, `[1]` is the only valid applicability
+  for every legitimately catalogued check, yet providers could still omit an
+  assignment and fail final assembly. A run on `296b563` failed that way on
+  `requiredChecks[7].steps`; the provider's value is unknown. Each role now
+  affirms its own catalog for step 1 without assignment fields, and the runner
+  derives canonical coverage. Catalog correction, out-of-scope diagnostics and
+  the shared correction allowance stay bounded. New work persists the contract,
+  while saved legacy work and its pending corrections replay unchanged without
+  a state-version bump. Multi-step, custom and effective-revision plans keep
+  assignment batches.
+
 - **Polishing freezes survive transient Git lock churn.** The Git READY freeze
   and refreeze precheck may reacquire controls once, bound to the first pass's
   normalized route evidence, when the only change in a controls-only listing is

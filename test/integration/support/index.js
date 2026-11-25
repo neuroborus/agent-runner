@@ -146,18 +146,27 @@ export function createBackend(
           /Applicability request \(data\):\n([^\n]+)/u.exec(request.prompt)[1],
         );
         role = unit.binding.role;
-        structured = {
-          status: "READY",
-          unitId: unit.unitId,
-          assignments: unit.discovery.requiredChecks.map(({ id }) => ({
-            checkId: id,
-            steps: unit.steps.map(({ number }) => number),
-          })),
-          missingCommands: [],
-          missingInfrastructure: [],
-          capabilityRequirements: [],
-          environmentBlockers: [],
-        };
+        // Only the singleton schema carries an affirmation; others assign steps.
+        const affirmation = resultProperties.catalogAffirmation?.enum[0];
+        structured =
+          affirmation === undefined
+            ? {
+                status: "READY",
+                unitId: unit.unitId,
+                assignments: unit.discovery.requiredChecks.map(({ id }) => ({
+                  checkId: id,
+                  steps: unit.steps.map(({ number }) => number),
+                })),
+                missingCommands: [],
+                missingInfrastructure: [],
+                capabilityRequirements: [],
+                environmentBlockers: [],
+              }
+            : {
+                status: "READY",
+                unitId: unit.unitId,
+                catalogAffirmation: affirmation,
+              };
       } else if (
         request.prompt.includes(
           "Return the complete revised plan only when content changed.",

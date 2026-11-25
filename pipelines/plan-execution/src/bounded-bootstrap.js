@@ -12,6 +12,7 @@ import {
 import {
   APPLICABILITY_BATCH_SCHEMA,
   REPOSITORY_DISCOVERY_SCHEMA,
+  SINGLETON_APPLICABILITY_SCHEMA,
 } from "./bootstrap-unit-schemas.js";
 import {
   BOOTSTRAP_LIMITS as LIMITS,
@@ -27,6 +28,7 @@ import {
 import {
   REPOSITORY_DISCOVERY_INSTRUCTIONS,
   APPLICABILITY_INSTRUCTIONS,
+  SINGLETON_APPLICABILITY_INSTRUCTIONS,
 } from "./prompts.js";
 
 export async function runBoundedBootstrap({
@@ -42,9 +44,21 @@ export async function runBoundedBootstrap({
   guidance,
 }) {
   const context = { role, phase: checkpoint, contract: "bootstrap" };
-  const save = async (work) =>
+  // A pending correction diagnostic retires only with the work its accepted
+  // replacement publishes, so an interruption replays the same correction.
+  const retirement = () =>
+    state().pendingBootstrapCorrection?.diagnostics.every(
+      (diagnostic) =>
+        diagnostic.role === role &&
+        diagnostic.phase === checkpoint &&
+        diagnostic.contract === "bootstrap",
+    )
+      ? { pendingBootstrapCorrection: null }
+      : {};
+  const save = async (work, retire = false) =>
     transition({
       ...state(),
+      ...(retire ? retirement() : {}),
       bootstrapProgress: {
         ...state().bootstrapProgress,
         [role]: {
@@ -102,6 +116,7 @@ export async function runBoundedBootstrap({
         context,
         schema: REPOSITORY_DISCOVERY_SCHEMA,
         correctionPatch,
+        deferCorrectionClear: true,
         wrapped: true,
         deferredDiagnostics: true,
         buildPrompt: (evidence) =>
@@ -153,20 +168,29 @@ export async function runBoundedBootstrap({
               };
         },
       });
-      if (result === null || result.status !== undefined) return result;
+      if (result === null) return null;
+      if (result.status !== undefined) {
+        // An exceptional replacement publishes no work but still retires.
+        const retired = retirement();
+        if (Object.keys(retired).length !== 0)
+          await transition({ ...state(), ...retired });
+        return result;
+      }
       const infrastructure = await fingerprintInfrastructure(
         result.validationInfrastructure,
       );
       scope = scopeFor(state(), role, inputFingerprint, infrastructure);
       const previous = state().bootstrapProgress[role].work;
-      // Catalog replacement invalidates all coverage while retaining both ledgers.
+      // Catalog replacement invalidates all coverage while retaining both ledgers
+      // and the response contract of the work it replaces.
       work = createBootstrapWork(
         scope,
         result,
         LIMITS,
         previous?.correctionAttempt ?? correctionAttempt(context),
+        { legacy: previous !== null && previous.applicability === undefined },
       );
-      await save(work);
+      await save(work, true);
       continue;
     }
     if (work.accepted.length === work.units.length) {
@@ -182,13 +206,19 @@ export async function runBoundedBootstrap({
       unit.end,
     );
     const previousSubdivisions = state().bootstrapProgress[role].subdivisions;
+    // Only persisted singleton work uses the singleton response; all other work,
+    // including legacy records, keeps assignment batches.
+    const singleton = work.applicability !== undefined;
     const result = await runContract({
       role,
       checkpoint,
       context,
-      schema: APPLICABILITY_BATCH_SCHEMA,
+      schema: singleton
+        ? SINGLETON_APPLICABILITY_SCHEMA
+        : APPLICABILITY_BATCH_SCHEMA,
       semanticContext: false,
       correctionPatch,
+      deferCorrectionClear: true,
       wrapped: true,
       outputExhaustionPatch: () => {
         const progress = state().bootstrapProgress[role];
@@ -218,7 +248,7 @@ export async function runBoundedBootstrap({
           executionClarifications: clarification.transcriptPath,
         })}\nFrozen input hashes:\n${JSON.stringify(run().hashes)}`,
       buildPrompt: (evidence) =>
-        `${APPLICABILITY_INSTRUCTIONS}\nApplicability request (data):\n${JSON.stringify(request)}\n${evidence}`,
+        `${singleton ? SINGLETON_APPLICABILITY_INSTRUCTIONS : APPLICABILITY_INSTRUCTIONS}\nApplicability request (data):\n${JSON.stringify(request)}\n${evidence}`,
       normalize: (output) => {
         const result = acceptBootstrapBatch(
           scope,
@@ -240,6 +270,6 @@ export async function runBoundedBootstrap({
       if (progress.subdivisions === previousSubdivisions) return null;
       continue;
     }
-    await save(result);
+    await save(result, true);
   }
 }

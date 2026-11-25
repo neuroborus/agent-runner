@@ -40,6 +40,37 @@ const assert = (valid, field, constraint) => {
   if (!valid) fail(field, constraint);
 };
 const finish = (value) => freezeReport(structuredClone(value));
+const WORK_FIELDS = [
+  "binding",
+  "discovery",
+  "catalogFingerprint",
+  "limits",
+  "correctionAttempt",
+  "pendingCorrection",
+  "units",
+  "accepted",
+  "catalogCorrection",
+];
+const BATCH_FIELDS = [
+  "status",
+  "unitId",
+  "assignments",
+  "missingCommands",
+  "missingInfrastructure",
+  "capabilityRequirements",
+  "environmentBlockers",
+];
+const CORRECTION_FIELDS = BATCH_FIELDS.filter(
+  (field) => !["status", "unitId", "assignments"].includes(field),
+);
+const SINGLETON = "singleton";
+const SINGLETON_FIELDS = Object.freeze({
+  READY: ["catalogAffirmation"],
+  CATALOG_CORRECTION_REQUIRED: CORRECTION_FIELDS,
+  OUT_OF_SCOPE_CATALOG_ENTRIES: ["checkIds"],
+});
+export const SINGLETON_AFFIRMATION =
+  "complete-applicable-pipeline-owned-step-1-procedure";
 const DISCOVERY_FIELDS = [
   "stepAssessment",
   "summary",
@@ -366,7 +397,25 @@ function boundedUnits(scope, discovery, limits) {
   return units;
 }
 
-export function createBootstrapWork(scope, payload, limits, correctionAttempt) {
+// Only a validated original one-step commit plan selects the singleton contract.
+// Multi-step, custom and effective-revision scopes keep assignment batches.
+export function singletonApplicability(scope) {
+  return (
+    scope.binding.planKind === undefined &&
+    scope.binding.effectivePlan === undefined &&
+    scope.steps.length === 1
+  );
+}
+
+// New work persists its response contract before any unit is invoked. Legacy work
+// saved without one keeps the assignment contract, even through catalog correction.
+export function createBootstrapWork(
+  scope,
+  payload,
+  limits,
+  correctionAttempt,
+  { legacy = false } = {},
+) {
   assert(
     [0, 1].includes(correctionAttempt),
     "correctionAttempt",
@@ -375,6 +424,9 @@ export function createBootstrapWork(scope, payload, limits, correctionAttempt) {
   const discovery = normalizeRepositoryDiscovery(payload, scope);
   return finish({
     binding: scope.binding,
+    ...(!legacy && singletonApplicability(scope)
+      ? { applicability: SINGLETON }
+      : {}),
     discovery,
     catalogFingerprint: fingerprint(discovery),
     limits,
@@ -389,15 +441,7 @@ export function createBootstrapWork(scope, payload, limits, correctionAttempt) {
 function normalizeBatch(payload, scope, work, unit, legacy = false) {
   assertStructuredResultSize(payload);
   assert(
-    exact(payload, [
-      "status",
-      "unitId",
-      "assignments",
-      "missingCommands",
-      "missingInfrastructure",
-      "capabilityRequirements",
-      "environmentBlockers",
-    ]) &&
+    exact(payload, BATCH_FIELDS) &&
       payload.unitId === unit.id &&
       Array.isArray(payload.assignments),
     "batch",
@@ -536,21 +580,81 @@ function normalizeBatch(payload, scope, work, unit, legacy = false) {
   return finish(payload);
 }
 
+const singletonCoverage = (work, unit) => ({
+  status: "READY",
+  unitId: unit.id,
+  assignments: work.discovery.requiredChecks.map(({ id }) => ({
+    checkId: id,
+    steps: [1],
+  })),
+  ...Object.fromEntries(CORRECTION_FIELDS.map((field) => [field, []])),
+});
+
+// A strict singleton response never supplies applicability. READY affirms the
+// bound catalog and is journaled as canonical step-1 coverage; correction keeps
+// the existing record. Out-of-scope reports receive a diagnostic, never coverage.
+function normalizeSingleton(payload, scope, work, unit) {
+  assertStructuredResultSize(payload);
+  assert(
+    isRecord(payload) &&
+      typeof payload.status === "string" &&
+      Object.hasOwn(SINGLETON_FIELDS, payload.status),
+    "status",
+    "supported-status",
+  );
+  assert(
+    exact(payload, ["status", "unitId", ...SINGLETON_FIELDS[payload.status]]) &&
+      payload.unitId === unit.id,
+    "batch",
+    "exact-bound-unit-result",
+  );
+  if (payload.status === "OUT_OF_SCOPE_CATALOG_ENTRIES") {
+    const ids = work.discovery.requiredChecks.map(({ id }) => id);
+    assert(
+      Array.isArray(payload.checkIds) &&
+        payload.checkIds.length > 0 &&
+        payload.checkIds.every(
+          (id, index, list) =>
+            ids.includes(id) &&
+            (index === 0 || ids.indexOf(id) > ids.indexOf(list[index - 1])),
+        ),
+      "checkIds",
+      "unique-catalog-order",
+    );
+    fail("checkIds", "pipeline-owned-step-1-catalog");
+  }
+  if (payload.status === "READY") {
+    assert(
+      payload.catalogAffirmation === SINGLETON_AFFIRMATION,
+      "catalogAffirmation",
+      "complete-applicable-pipeline-owned-step-1-procedure",
+    );
+    return normalizeBatch(singletonCoverage(work, unit), scope, work, unit);
+  }
+  return normalizeBatch(
+    {
+      status: payload.status,
+      unitId: payload.unitId,
+      assignments: [],
+      ...Object.fromEntries(
+        CORRECTION_FIELDS.map((field) => [field, payload[field]]),
+      ),
+    },
+    scope,
+    work,
+    unit,
+  );
+}
+
 // Reload validates saved acceptance against current frozen inputs and the saved
 // role allowance. A session reset or a smaller batch cannot mint another attempt.
 export function normalizeBootstrapWork(value, scope, correctionAttempt) {
+  const singleton = isRecord(value) && Object.hasOwn(value, "applicability");
   assert(
-    exact(value, [
-      "binding",
-      "discovery",
-      "catalogFingerprint",
-      "limits",
-      "correctionAttempt",
-      "pendingCorrection",
-      "units",
-      "accepted",
-      "catalogCorrection",
-    ]) && isDeepStrictEqual(value.binding, scope.binding),
+    exact(value, singleton ? [...WORK_FIELDS, "applicability"] : WORK_FIELDS) &&
+      isDeepStrictEqual(value.binding, scope.binding) &&
+      (!singleton ||
+        (value.applicability === SINGLETON && singletonApplicability(scope))),
     "binding",
     "matching-frozen-context",
   );
@@ -559,6 +663,7 @@ export function normalizeBootstrapWork(value, scope, correctionAttempt) {
     value.discovery,
     value.limits,
     value.correctionAttempt,
+    { legacy: !singleton },
   );
   assert(
     [0, 1].includes(correctionAttempt) &&
@@ -606,6 +711,15 @@ export function normalizeBootstrapWork(value, scope, correctionAttempt) {
       true,
     );
     assert(normalized.status === "READY", "accepted", "ready-coverage-only");
+    assert(
+      !singleton ||
+        isDeepStrictEqual(
+          accepted,
+          singletonCoverage(value, value.units[index]),
+        ),
+      "accepted",
+      "canonical-singleton-coverage",
+    );
   }
   if (value.catalogCorrection !== null) {
     assert(
@@ -647,12 +761,9 @@ export function acceptBootstrapBatch(scope, value, payload) {
     "batch",
     "next-unaccepted-unit",
   );
-  const result = normalizeBatch(
-    payload,
-    scope,
-    work,
-    work.units[work.accepted.length],
-  );
+  const result = (
+    work.applicability === SINGLETON ? normalizeSingleton : normalizeBatch
+  )(payload, scope, work, work.units[work.accepted.length]);
   const next =
     result.status === "READY"
       ? {
@@ -716,6 +827,7 @@ export function correctBootstrapCatalog(scope, value, payload) {
     payload,
     work.limits,
     work.correctionAttempt,
+    { legacy: work.applicability === undefined },
   );
   const discovery = replacement.discovery;
   assert(

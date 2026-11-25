@@ -6,6 +6,7 @@ import { migratePlanExecutionStateV27 } from "../src/index.js";
 import {
   APPLICABILITY_BATCH_SCHEMA,
   REPOSITORY_DISCOVERY_SCHEMA,
+  SINGLETON_APPLICABILITY_SCHEMA,
 } from "../src/bootstrap-unit-schemas.js";
 import {
   assertExecutionRun,
@@ -62,6 +63,10 @@ const ready = (unit) => ({
     environmentBlockers: [],
   },
 });
+// One-step plans use the singleton contract; longer plans assign steps.
+const applicability = (schema) =>
+  schema === APPLICABILITY_BATCH_SCHEMA ||
+  schema === SINGLETON_APPLICABILITY_SCHEMA;
 const pauseBeforeWrites = (run) => {
   if (run.pipelineState.resolvedSummary !== null) throw stop;
 };
@@ -309,10 +314,7 @@ test("discovery, applicability and validation migration deliver check ownership 
       bootstrapReady("Migrating Reviewer"),
     ],
     onRoleRun(role, { schema, prompt }) {
-      if (
-        schema === REPOSITORY_DISCOVERY_SCHEMA ||
-        schema === APPLICABILITY_BATCH_SCHEMA
-      )
+      if (schema === REPOSITORY_DISCOVERY_SCHEMA || applicability(schema))
         prompts.push({
           key: `${role}:${fixture.currentRun.activeTurn.phase}:${schema === REPOSITORY_DISCOVERY_SCHEMA ? "discovery" : "applicability"}`,
           prompt,
@@ -374,10 +376,7 @@ for (const target of ["discovery", "indivisible", "mutation", "input-drift"]) {
           affected = true;
           throw outputExhaustion();
         }
-        if (
-          target !== "discovery" &&
-          request.schema === APPLICABILITY_BATCH_SCHEMA
-        ) {
+        if (target !== "discovery" && applicability(request.schema)) {
           affected = true;
           if (target === "indivisible") throw outputExhaustion();
           return writeFile(
@@ -613,10 +612,9 @@ for (const target of ["discovery", "indivisible"]) {
           migrating &&
           !exhausted &&
           role === "worker" &&
-          request.schema ===
-            (target === "discovery"
-              ? REPOSITORY_DISCOVERY_SCHEMA
-              : APPLICABILITY_BATCH_SCHEMA)
+          (target === "discovery"
+            ? request.schema === REPOSITORY_DISCOVERY_SCHEMA
+            : applicability(request.schema))
         ) {
           exhausted = true;
           throw outputExhaustion();
@@ -1005,3 +1003,272 @@ test("confirmation recovery retains journal proof across bounded validation migr
   await prepare(unreviewed);
   assert.equal(canRecoverLegacyConfirmation(failed), false);
 });
+
+test("one-step discovery correction and Reviewer-only checks derive singleton coverage before writes", async (t) => {
+  let interrupted = false;
+  const reviewerCheck = { id: "C2", command: "node reviewer-check.js" };
+  const fixture = await createFixture(t, {
+    worker: [
+      clarificationReady(),
+      {
+        ...bootstrapReady("Worker"),
+        requiredChecks: [{ id: "C1", command: "git diff --cached --check" }],
+      },
+      bootstrapReady("Corrected Worker"),
+      reconciliationResolved(),
+    ],
+    reviewer: [
+      {
+        ...bootstrapReady("Reviewer"),
+        requiredChecks: [
+          ...bootstrapReady("Reviewer").requiredChecks,
+          { ...reviewerCheck, steps: [1] },
+        ],
+      },
+    ],
+    onRoleRun(role, request) {
+      if (!applicability(request.schema)) return;
+      // The response contract is durable before the unfinished unit runs.
+      assert.equal(request.schema, SINGLETON_APPLICABILITY_SCHEMA);
+      assert.equal(
+        fixture.currentRun.pipelineState.bootstrapProgress[role].work
+          .applicability,
+        "singleton",
+      );
+    },
+    onTransition(run) {
+      if (
+        !interrupted &&
+        run.pipelineState.bootstrapProgress.worker.work?.accepted.length === 1
+      ) {
+        interrupted = true;
+        throw stop;
+      }
+      pauseBeforeWrites(run);
+    },
+  });
+  await assert.rejects(fixture.run(), (error) => error === stop);
+  const saved = JSON.parse(JSON.stringify(fixture.currentRun.pipelineState));
+  assert.equal(saved.workerValidation, null);
+  assert.deepEqual(
+    saved.bootstrapProgress.worker.work.accepted[0].assignments,
+    [{ checkId: "C1", steps: [1] }],
+  );
+  assert.deepEqual(
+    saved.bootstrapCorrections.map(({ diagnostics }) =>
+      diagnostics.map(({ role, field }) => [role, field]),
+    ),
+    [[["worker", "requiredChecks[0].command"]]],
+  );
+  fixture.persistPipelineState(saved);
+  await assert.rejects(fixture.run(), (error) => error === stop);
+  const state = fixture.currentRun.pipelineState;
+  const fast = { id: "C1", command: "npm test", steps: [1] };
+  assert.deepEqual(state.workerValidation.requiredChecks, [fast]);
+  assert.deepEqual(state.reviewerValidation.requiredChecks, [
+    fast,
+    { ...reviewerCheck, steps: [1] },
+  ]);
+  assert.deepEqual(state.validationSchedule.steps, [
+    { step: 1, commandIndexes: [0, 1] },
+  ]);
+  assert.deepEqual(
+    state.requiredChecks.map(({ command }) => command),
+    ["npm test", reviewerCheck.command],
+  );
+  assert.equal(state.bootstrapCorrections.length, 1);
+  assert.deepEqual(
+    fixture.applicabilityCalls.map(({ role }) => role),
+    ["worker", "reviewer"],
+  );
+  assert.ok(
+    Object.values(fixture.calls)
+      .flat()
+      .every(({ access }) => access === "read-only"),
+  );
+});
+
+test("legacy pending assignment correction replays its original contract on reload", async (t) => {
+  let phase = "create";
+  let reported = false;
+  let correcting = false;
+  let retired;
+  const turns = [];
+  const fixture = await createFixture(t, {
+    onRoleRun(role, request) {
+      if (!applicability(request.schema)) return;
+      turns.push(fixture.currentRun.activeTurn);
+      correcting = /Correction diagnostic batch/u.test(request.prompt);
+      if (
+        phase === "legacy" &&
+        !reported &&
+        role === "worker" &&
+        request.schema === APPLICABILITY_BATCH_SCHEMA
+      ) {
+        reported = true;
+        return {
+          result: { ...ready(supplied(request)).result, assignments: [] },
+        };
+      }
+    },
+    onTransition(run) {
+      const { pipelineState: state } = run;
+      // A consumed unit correction never persists without its diagnostic.
+      if (state.bootstrapProgress.worker.work?.pendingCorrection)
+        assert.notEqual(state.pendingBootstrapCorrection, null);
+      if (
+        (phase === "create" && state.bootstrapProgress.worker.work !== null) ||
+        (phase === "legacy" && state.pendingBootstrapCorrection !== null) ||
+        (phase === "replay" && state.pendingBootstrapCorrection === null)
+      ) {
+        if (phase === "replay") retired = structuredClone(state);
+        phase = { create: "created", legacy: "corrected" }[phase] ?? "retired";
+        throw stop;
+      }
+      pauseBeforeWrites(run);
+    },
+  });
+  await assert.rejects(fixture.run(), (error) => error === stop);
+  // Work saved before the singleton contract carries no response contract.
+  const legacy = JSON.parse(JSON.stringify(fixture.currentRun.pipelineState));
+  delete legacy.bootstrapProgress.worker.work.applicability;
+  fixture.persistPipelineState(legacy);
+  phase = "legacy";
+  await assert.rejects(fixture.run(), (error) => error === stop);
+  const pending = JSON.parse(JSON.stringify(fixture.currentRun.pipelineState));
+  const work = pending.bootstrapProgress.worker.work;
+  assert.equal(Object.hasOwn(work, "applicability"), false);
+  assert.equal(work.pendingCorrection, "unit");
+  assert.equal(work.correctionAttempt, 1);
+  assert.deepEqual(pending.pendingBootstrapCorrection.diagnostics, [
+    {
+      role: "worker",
+      phase: "bootstrap",
+      contract: "bootstrap",
+      field: "assignments",
+      constraint: "complete-unit-coverage",
+    },
+  ]);
+  // Interrupt the corrected turn after its provider result, before acceptance.
+  phase = "replay";
+  const finishAgentTurn = fixture.runtime.finishAgentTurn;
+  fixture.runtime.finishAgentTurn = (...args) => {
+    if (correcting) {
+      fixture.runtime.finishAgentTurn = finishAgentTurn;
+      throw stop;
+    }
+    return finishAgentTurn(...args);
+  };
+  fixture.persistPipelineState(pending);
+  await assert.rejects(fixture.run(), (error) => error === stop);
+  const interrupted = JSON.parse(
+    JSON.stringify(fixture.currentRun.pipelineState),
+  );
+  assert.deepEqual(
+    interrupted.pendingBootstrapCorrection,
+    pending.pendingBootstrapCorrection,
+  );
+  assert.deepEqual(interrupted.bootstrapProgress, pending.bootstrapProgress);
+  assert.deepEqual(
+    interrupted.bootstrapCorrections,
+    pending.bootstrapCorrections,
+  );
+  fixture.persistPipelineState(interrupted);
+  await assert.rejects(fixture.run(), (error) => error === stop);
+  // The diagnostic retires in the same transition that publishes coverage.
+  const published = retired.bootstrapProgress.worker.work;
+  assert.equal(phase, "retired");
+  assert.equal(published.accepted.length, 1);
+  assert.equal(published.pendingCorrection, null);
+  assert.equal(published.correctionAttempt, 1);
+  assert.equal(Object.hasOwn(published, "applicability"), false);
+  fixture.persistPipelineState(JSON.parse(JSON.stringify(retired)));
+  await assert.rejects(fixture.run(), (error) => error === stop);
+  const state = fixture.currentRun.pipelineState;
+  const calls = fixture.applicabilityCalls.map((request) => ({
+    role: request.role,
+    singleton: request.schema === SINGLETON_APPLICABILITY_SCHEMA,
+    unitId: supplied(request).unitId,
+    correcting: request.prompt.includes(
+      JSON.stringify(pending.pendingBootstrapCorrection, null, 2),
+    ),
+  }));
+  assert.deepEqual(
+    calls.map(({ role, singleton, correcting }) => [
+      role,
+      singleton,
+      correcting,
+    ]),
+    [
+      ["worker", false, false],
+      ["worker", false, true],
+      ["worker", false, true],
+      ["reviewer", true, false],
+    ],
+  );
+  assert.deepEqual(
+    turns.slice(0, 3),
+    Array(3).fill({ role: "worker", phase: "bootstrap" }),
+  );
+  assert.ok(
+    calls.slice(1, 3).every(({ unitId }) => unitId === calls[0].unitId),
+  );
+  assert.deepEqual(state.bootstrapCorrections, pending.bootstrapCorrections);
+  assert.equal(state.pendingBootstrapCorrection, null);
+  assert.deepEqual(state.workerValidation.requiredChecks, [
+    { id: "C1", command: "npm test", steps: [1] },
+  ]);
+});
+
+for (const repeated of [false, true]) {
+  test(`an out-of-scope singleton report gains no coverage ${repeated ? "and fails closed when repeated" : "and consumes the shared allowance"}`, async (t) => {
+    let reports = 0;
+    const fixture = await createFixture(t, {
+      onRoleRun(role, request) {
+        if (
+          role !== "worker" ||
+          request.schema !== SINGLETON_APPLICABILITY_SCHEMA ||
+          reports === (repeated ? 2 : 1)
+        )
+          return;
+        reports++;
+        assert.equal(
+          fixture.currentRun.pipelineState.bootstrapProgress.worker.work
+            .accepted.length,
+          0,
+        );
+        return {
+          result: {
+            status: "OUT_OF_SCOPE_CATALOG_ENTRIES",
+            unitId: supplied(request).unitId,
+            checkIds: ["C1"],
+          },
+        };
+      },
+      onTransition: pauseBeforeWrites,
+    });
+    if (repeated) {
+      await assert.rejects(fixture.run(), {
+        code: "ERR_INVALID_PLAN_EXECUTION_OUTPUT",
+      });
+      assert.equal(fixture.currentRun.pipelineState.workerValidation, null);
+    } else await assert.rejects(fixture.run(), (error) => error === stop);
+    const state = fixture.currentRun.pipelineState;
+    assert.deepEqual(
+      state.bootstrapCorrections.map(({ diagnostics }) =>
+        diagnostics.map(({ field, constraint }) => [field, constraint]),
+      ),
+      [[["checkIds", "pipeline-owned-step-1-catalog"]]],
+    );
+    assert.equal(state.bootstrapProgress.worker.work?.accepted.length ?? 0, 0);
+    if (!repeated)
+      assert.deepEqual(state.workerValidation.requiredChecks, [
+        { id: "C1", command: "npm test", steps: [1] },
+      ]);
+    assert.ok(
+      Object.values(fixture.calls)
+        .flat()
+        .every(({ access }) => access === "read-only"),
+    );
+  });
+}

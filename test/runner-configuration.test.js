@@ -696,10 +696,12 @@ function providerTurn(request) {
     return "plan-context";
   if (request.prompt.includes("Provide a concise bootstrap summary"))
     return "discovery";
+  // Multi-step batch and one-step singleton requests are both applicability.
   if (
-    request.prompt.startsWith(
+    [
       "Assess only the supplied contiguous canonical plan range",
-    )
+      "Review your own accepted repository discovery against the validated one-step commit plan",
+    ].some((opening) => request.prompt.startsWith(opening))
   )
     return "applicability";
   return "other";

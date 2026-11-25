@@ -561,6 +561,42 @@ consumed commit settles by verification before discovery or another writable
 effect. No contract truncates an oversized inventory or treats partial coverage
 as ready.
 
+#### Singleton applicability
+
+A validated original one-step commit plan selects the singleton contract from
+the entire canonical plan: `[1]` is the only valid applicability for every
+legitimately catalogued check. Multi-step plans, custom plans and accepted
+effective revisions keep assignment batches. Each mode-required role still
+performs its independent read-only discovery, separate plan-context review and
+focused review of its own catalog. Singleton `READY` echoes the exact unit ID
+and the fixed `catalogAffirmation` that the bound catalog is the complete,
+applicable, pipeline-owned procedure for step 1; it carries no assignment
+fields. After strict acceptance the runner derives `[1]` for every catalog
+entry in order, preserving exact IDs and commands, and journals that canonical
+coverage through the existing accepted-unit record and bindings.
+
+Missing requirements use the existing `CATALOG_CORRECTION_REQUIRED` path,
+without assignment fields, and are recorded in the existing correction shape.
+`OUT_OF_SCOPE_CATALOG_ENTRIES` identifies bound catalog IDs in catalog order;
+it receives the bounded `checkIds`/`pipeline-owned-step-1-catalog` diagnostic
+and no coverage. The runner never removes an accepted entry, and both paths
+share the role's single correction allowance. Malformed, misbound or
+cross-role responses are rejected under that allowance. A single-step unit
+pauses rather than subdivides on output exhaustion.
+
+New work persists `applicability: "singleton"` before any unit is invoked, so
+reconstruction selects the same schema and prompt. Work saved without it is
+legacy: it keeps the assignment contract, and a pending correction replays with
+its original schema, unit, role, checkpoint, diagnostic and consumed allowance.
+Catalog correction retains the replaced work's contract; only rediscovery from
+retired work selects anew. A pending correction diagnostic retires in the same
+transition that publishes its accepted replacement work, or alone for an
+exceptional discovery outcome, so an interrupted corrected turn replays with
+it. Reload accepts either exact record shape and requires singleton accepted
+units to equal the derived coverage, so the strict state needs no version
+change. Descriptor-driven roles, Worker-first reconciliation, infrastructure
+proof, trusted-command preparation and existing pauses are unchanged.
+
 ### Reconciliation
 
 The remaining reconciliation requirements apply only in independent mode. After

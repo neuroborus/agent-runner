@@ -211,6 +211,25 @@ export function createExecutionAdapter({ bootstrapDisagreement = false } = {}) {
           sessionId: request.session?.id ?? freshSession(),
         };
       }
+      // Only the singleton schema carries an affirmation; others assign steps.
+      const affirmation =
+        request.schema?.properties?.result?.anyOf?.[0]?.properties
+          ?.catalogAffirmation?.enum[0];
+      if (affirmation !== undefined) {
+        const unit = JSON.parse(
+          /Applicability request \(data\):\n([^\n]+)/u.exec(request.prompt)[1],
+        );
+        return {
+          structured: {
+            result: {
+              status: "READY",
+              unitId: unit.unitId,
+              catalogAffirmation: affirmation,
+            },
+          },
+          sessionId: request.session?.id ?? freshSession(),
+        };
+      }
       if (
         request.prompt.startsWith(
           "Assess only the supplied contiguous canonical plan range",

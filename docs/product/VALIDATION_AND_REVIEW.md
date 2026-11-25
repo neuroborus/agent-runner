@@ -303,8 +303,14 @@ amendment can additionally require one of those checks for the current change.
 Polishing continues to use one workspace inventory.
 
 Execution establishes each role's catalog through broad read-only discovery,
-then accepts bounded applicability batches. Accepted units survive interruption
-when their frozen input, role, repository, infrastructure, and catalog bindings
+then accepts bounded applicability batches. For a validated original one-step
+commit plan, each role instead affirms in its own focused review that its bound
+catalog is the complete, applicable, pipeline-owned procedure for step 1, and
+the runner applies every accepted entry to that step. Out-of-scope reports gain
+no coverage and never remove an accepted entry; unfinished work saved before
+this [singleton contract](../../pipelines/plan-execution/docs/bootstrap.md#singleton-applicability)
+keeps its original assignments contract and consumed allowance. Accepted units
+survive interruption when their frozen input, role, repository, infrastructure, and catalog bindings
 remain valid. Complete future-step coverage and capability preparation precede
 writable work. Output exhaustion subdivides only unfinished applicability work
 within a finite persisted allowance; discovery and indivisible exhaustion

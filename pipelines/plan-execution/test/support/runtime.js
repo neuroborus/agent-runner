@@ -82,7 +82,9 @@ import {
 import {
   REPOSITORY_DISCOVERY_SCHEMA,
   APPLICABILITY_BATCH_SCHEMA,
+  SINGLETON_APPLICABILITY_SCHEMA,
 } from "../../src/bootstrap-unit-schemas.js";
+import { SINGLETON_AFFIRMATION } from "../../src/bootstrap-units.js";
 
 const executeFile = promisify(execFile);
 const SOURCE_SESSION = "11111111-1111-4111-8111-111111111111";
@@ -1524,7 +1526,10 @@ async function createFixture(
               sessionId: request.session?.id ?? nextFreshSessionId(role),
             };
           }
-          if (request.schema === APPLICABILITY_BATCH_SCHEMA) {
+          if (
+            request.schema === APPLICABILITY_BATCH_SCHEMA ||
+            request.schema === SINGLETON_APPLICABILITY_SCHEMA
+          ) {
             applicabilityCalls.push({ role, ...request });
             const override = await onRoleRun?.(
               role,
@@ -1538,6 +1543,17 @@ async function createFixture(
               )[1],
             );
             const steps = new Set(supplied.steps.map(({ number }) => number));
+            if (request.schema === SINGLETON_APPLICABILITY_SCHEMA)
+              return {
+                structured: override ?? {
+                  result: {
+                    status: "READY",
+                    unitId: supplied.unitId,
+                    catalogAffirmation: SINGLETON_AFFIRMATION,
+                  },
+                },
+                sessionId: request.session?.id ?? nextFreshSessionId(role),
+              };
             return {
               structured: override ?? {
                 result: {
