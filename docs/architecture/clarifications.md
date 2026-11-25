@@ -39,8 +39,20 @@ the unchanged ignored/untracked check. Either success path ends with a final
 stop check before the freeze. A repeated race, binding change or other guard
 failure is terminal and carries a fixed `clarificationCheck` label; stop and
 configuration failures keep their routes, and the freeze runs at most once
-without other effects. Plan Execution, plan authoring, directory runs, previews,
-submissions and other transcript operations keep the single-pass precheck.
+without other effects. The Runner passes the guarded-use stop check as the
+neutral `beforeUse` hook.
+A descriptor's `clarificationBootstrapReacquisition: true` (Plan Execution only)
+grants the same single bound retry to a Git transcript read only when the
+workflow passes the explicit internal routing argument
+`{ controlReacquisition: "bootstrap" }`, which the Runner strips before calling
+the transcript service. Plan Execution passes it only for the pre-turn read of
+the frozen transcript in `BOOTSTRAP`, decided from its current checkpoint. The
+hook order is the same: stop, first pass, overlap check, stop and configuration
+recheck, bound retry, ignored/untracked check and a final stop check before the
+single read. The unfrozen compatibility read before a refreeze, the freeze,
+other reads, stop reconciliation, directory runs, plan authoring, audit,
+previews, submissions and other transcript operations keep the single-pass
+precheck.
 This grants only Runner transcript effects, never provider outputs,
 parent writes, staging or commit authority.
 

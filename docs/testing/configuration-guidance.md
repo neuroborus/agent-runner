@@ -102,8 +102,20 @@ runs with perturbed listing-guard stats after the clarification turn retires:
 one transient race freezes once, while bound-owner changes, repeated races,
 overlap found before the retry, removed ignore rules and stops accepted during
 a raced or clean first traversal never freeze, with Git state and transcript bytes unchanged. Plan Execution keeps its
-single-pass outcome. Polishing contract coverage owns the persisted label
+single-pass, unlabeled freeze outcome. Polishing contract coverage owns the persisted label
 validation and projected guidance.
+Its independent Plan Execution bootstrap table arms after the Reviewer discovery
+catalog is durable. The targeted project `.git` listing really creates and
+removes an ordinary lock while the listing guard's second descriptor stat is
+pinned to a timestamp-only change, so filesystem timestamp resolution cannot
+decide the case. One transient race leads to one guarded read and exactly one
+applicability request for the saved Reviewer unit before an accepted stop.
+Repeated races, a binding changed between attempts, overlap found before the
+retry and a stop accepted during the raced first traversal never perform the
+guarded read or dispatch a provider turn, and keep Git state and transcript
+bytes unchanged. The first three fail with their label; the stop pauses without
+one. The repeated-race case also projects its label and guidance through CLI and
+MCP without the project path.
 
 ## Selected finalization guidance
 

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
+import { isDeepStrictEqual } from "node:util";
 
 import { createGitService } from "../../../src/git/index.js";
 import { getPipeline } from "../../../src/index.js";
@@ -1715,12 +1716,43 @@ test("checks plan compatibility after a bootstrap product decision", async (t) =
       reconciliationResolved(),
     ],
   });
+  const service = fixture.runtime.clarifications;
+  let events = [];
+  fixture.runtime.clarifications = {
+    ...service,
+    async inspectTranscript(request, ...routing) {
+      events.push({
+        type: "read",
+        routing,
+        workerCalls: fixture.calls.worker.length,
+      });
+      return service.inspectTranscript(request);
+    },
+    async freezeTranscript(options) {
+      events.push({ type: "freeze" });
+      return service.freezeTranscript(options);
+    },
+  };
+  const routed = [{ controlReacquisition: "bootstrap" }];
 
   const paused = await fixture.run();
 
   assert.equal(paused.pause.reason, "product_decision_required");
   assert.equal(paused.pipelineState.pendingEdit.suspendedState, "BOOTSTRAP");
+  const firstFreeze = events.findIndex(({ type }) => type === "freeze");
+  assert.ok(
+    events.some(
+      (event, index) =>
+        index > firstFreeze && isDeepStrictEqual(event.routing, routed),
+    ),
+  );
+  assert.ok(
+    events
+      .slice(0, firstFreeze)
+      .every(({ routing }) => routing === undefined || routing.length === 0),
+  );
   fixture.writeClarification(`${fixture.readClarification()}Behavior A.\n`);
+  events = [];
 
   const resumed = await fixture.run();
 
@@ -1731,7 +1763,83 @@ test("checks plan compatibility after a bootstrap product decision", async (t) =
     /Review the updated clarifications/u,
   );
   assert.equal(resumed.pipelineState.compatibilityCheckRequired, false);
+  // The unfrozen compatibility turn keeps the single-pass read; routing
+  // starts only after the refreeze.
+  const refreeze = events.findIndex(({ type }) => type === "freeze");
+  const reads = events.filter(({ type }) => type === "read");
+  assert.ok(refreeze > 0);
+  assert.ok(
+    events
+      .slice(0, refreeze)
+      .some(({ type, workerCalls }) => type === "read" && workerCalls === 2),
+  );
+  for (const { routing } of events
+    .slice(0, refreeze)
+    .filter(({ type }) => type === "read"))
+    assert.deepEqual(routing, []);
+  const firstRouted = events.findIndex(({ routing }) =>
+    isDeepStrictEqual(routing, routed),
+  );
+  assert.ok(firstRouted > refreeze);
+  assert.ok(reads.every(({ routing }) => routing.length <= 1));
 });
+
+for (const labeled of [true, false])
+  for (const [code, clarificationCheck] of [
+    ["EACCES", "control_inspection"],
+    ["ENOENT", "control_inspection"],
+    ["ERR_UNSAFE_CLARIFICATION_PATH", "protected_overlap"],
+  ])
+    test(`${labeled ? "labeled" : "unlabeled"} ${code} bootstrap precheck ${labeled ? "fails terminally" : "keeps the drift route"}`, async (t) => {
+      const fixture = await createFixture(t);
+      const service = fixture.runtime.clarifications;
+      let routedReads = 0;
+      fixture.runtime.clarifications = {
+        ...service,
+        async inspectTranscript(request, ...routing) {
+          if (routing[0]?.controlReacquisition === "bootstrap") {
+            routedReads += 1;
+            throw Object.assign(new Error("Private filesystem detail"), {
+              code,
+              path: request.transcriptPath,
+              ...(labeled ? { clarificationCheck } : {}),
+            });
+          }
+          return service.inspectTranscript(request);
+        },
+      };
+
+      if (labeled) {
+        await assert.rejects(fixture.run(), (cause) => cause.code === code);
+        assert.equal(fixture.currentRun.pipelineState.workflowState, "FAILED");
+        assert.deepEqual(fixture.currentRun.pause, {
+          reason: "internal_failure",
+          code,
+          clarificationCheck,
+        });
+        assert.match(
+          fixture.transitions.find(
+            ({ options }) => options.activity?.kind === "failed",
+          )?.options.activity.message,
+          new RegExp(
+            `^Plan execution failed: ${code} \\(${clarificationCheck}\\)\\.$`,
+            "u",
+          ),
+        );
+      } else {
+        const result = await fixture.run();
+        assert.equal(result.pipelineState.workflowState, "WAITING_FOR_USER");
+        assert.equal(result.pause.reason, "clarifications_changed");
+        assert.equal(Object.hasOwn(result.pause, "clarificationCheck"), false);
+      }
+      assert.equal(routedReads, 1);
+      assert.equal(fixture.calls.worker.length, 1);
+      assert.equal(fixture.calls.reviewer.length, 0);
+      assert.doesNotMatch(
+        JSON.stringify(fixture.currentRun),
+        /Private filesystem detail/u,
+      );
+    });
 
 test("retires a corrected product decision before restarting bootstrap", async (t) => {
   const fixture = await createFixture(t, {

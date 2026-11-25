@@ -224,6 +224,14 @@ At minimum cover:
     stale or mismatched attempt, possible effects, a legacy `commit_failed`
     catalog pause and workspace drift grant no retry. Root suite ownership is
     in the [runner testing map](../../../docs/testing/runner.md#explicit-model-catalog-recovery).
+80. the [frozen-bootstrap control check](bootstrap.md#frozen-bootstrap-control-check)
+    routes only frozen `BOOTSTRAP` pre-turn reads, never the unfrozen
+    compatibility read before a refreeze; labeled errno and overlap precheck
+    failures end `FAILED` with their label while the same unlabeled codes keep
+    `clarifications_changed`; and contract tests validate and project every
+    label exactly, keep legacy and adapter-diagnostic failures unchanged and
+    reject unknown labels and diagnostic combinations. Root suite ownership is
+    in the [configuration testing guide](../../../docs/testing/configuration-guidance.md).
 
 Real Codex/Claude smoke tests should be opt-in integration tests. The owned
 Codex smoke registers its supervised process and must read and validate the

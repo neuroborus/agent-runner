@@ -677,8 +677,8 @@ export function createRunner(options = {}) {
           "control_inspection";
       throw cause;
     }
-    // A stop accepted during either traversal prevents the freeze.
-    await reacquisition.beforeFreeze();
+    // A stop accepted during either traversal prevents the guarded use.
+    await reacquisition.beforeUse();
   }
 
   async function checkClarificationResources(run, request, beforeRetry) {
@@ -1166,27 +1166,38 @@ export function createRunner(options = {}) {
           Object.entries(clarifications).map(([operation, invoke]) => [
             operation,
             async (request, ...args) => {
+              // Only an explicit internal routing argument selects the
+              // frozen-bootstrap read; it is stripped before the service call.
+              const bootstrapRead =
+                operation === "inspectTranscript" &&
+                isDeepStrictEqual(args, [
+                  { controlReacquisition: "bootstrap" },
+                ]);
               await monitor?.check();
               // Stop reconciliation still verifies frozen inputs after drift.
               if (operation !== "inspectTranscript") await checkConfiguration();
               await assertClarificationResources(
                 run,
                 request,
-                operation === "freezeTranscript" &&
-                  pipeline.clarificationFreezeReacquisition === true &&
-                  (run.workspace?.kind ?? "git") === "git"
+                (run.workspace?.kind ?? "git") === "git" &&
+                  ((operation === "freezeTranscript" &&
+                    pipeline.clarificationFreezeReacquisition === true) ||
+                    (bootstrapRead &&
+                      pipeline.clarificationBootstrapReacquisition === true))
                   ? {
                       reacquisition: {
                         async beforeRetry() {
                           await monitor?.check();
                           await checkConfiguration();
                         },
-                        beforeFreeze: async () => monitor?.check(),
+                        beforeUse: async () => monitor?.check(),
                       },
                     }
                   : {},
               );
-              return invoke(request, ...args);
+              return operation === "inspectTranscript"
+                ? invoke(request)
+                : invoke(request, ...args);
             },
           ]),
         ),

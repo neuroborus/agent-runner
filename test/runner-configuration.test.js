@@ -636,3 +636,337 @@ test("clarification freeze prechecks reacquire controls once only for Git Polish
       }
     });
 });
+
+// Real Git controls, Runner, store and services. Once the Reviewer discovery
+// catalog is durable, the targeted `.git` listing really creates and removes an
+// ordinary lock while its second descriptor stat is pinned to a timestamp-only
+// change, so the typed listing race does not depend on filesystem resolution.
+const BOOTSTRAP_CONTROL_CASES = [
+  {
+    name: "a transient project race",
+    race: (c) => c.traversals.length === 1,
+    traversals: ["record", "bind"],
+    guardedReads: 1,
+  },
+  {
+    name: "a repeated project race",
+    race: () => true,
+    traversals: ["record", "bind"],
+    check: "control_listing_race_repeated",
+    surfaces: true,
+  },
+  {
+    name: "a changed binding between attempts",
+    race: (c) => c.traversals.length === 1,
+    async beforeBind(f) {
+      const refs = join(f.projectPath, ".git", "refs");
+      await cp(refs, `${refs}.new`, { recursive: true });
+      await rm(refs, { recursive: true });
+      await rename(`${refs}.new`, refs);
+    },
+    traversals: ["record", "bind"],
+    check: "control_binding_changed",
+  },
+  {
+    name: "a provider alias found before the retry",
+    arm: (f) =>
+      symlink("LOCAL_ARTIFACTS", join(f.projectPath, ".codex"), "dir"),
+    race: () => true,
+    traversals: ["record"],
+    check: "protected_overlap",
+  },
+  {
+    name: "a pause accepted during the raced first traversal",
+    race: (c) => c.traversals.length === 1,
+    async during(c) {
+      await c.store.requestOperatorStop({
+        runId: c.runId,
+        kind: "pause_requested",
+        expectedRevision: (await c.store.loadRun(c.runId)).revision,
+        idempotencyKey: "bootstrap-precheck-pause",
+      });
+    },
+    traversals: ["record"],
+    paused: true,
+  },
+];
+
+function providerTurn(request) {
+  if (request.prompt.startsWith("Validate the proposed context"))
+    return "plan-context";
+  if (request.prompt.includes("Provide a concise bootstrap summary"))
+    return "discovery";
+  if (
+    request.prompt.startsWith(
+      "Assess only the supplied contiguous canonical plan range",
+    )
+  )
+    return "applicability";
+  return "other";
+}
+
+// Each case owns its fixture, services and store, so the cases run concurrently.
+test(
+  "frozen Plan Execution bootstrap reads reacquire controls once",
+  {
+    concurrency: true,
+  },
+  async (t) => {
+    await Promise.all(
+      BOOTSTRAP_CONTROL_CASES.map((scenario) =>
+        t.test(scenario.name, async (t) => {
+          const f = await clarificationAppendFixture(t, "plan-execution", {
+            mode: "independent",
+            kind: "ready",
+          });
+          const gitPath = join(f.projectPath, ".git");
+          await writeFile(
+            join(gitPath, "info", "exclude"),
+            `${await readFile(join(gitPath, "info", "exclude"), "utf8")}/.codex\n`,
+          );
+          const git = async (...args) =>
+            (await executeFile("git", ["-C", f.projectPath, ...args])).stdout;
+          const gitBaseline = async () => [
+            await git("rev-parse", "HEAD"),
+            await git("ls-files", "-s"),
+            await git("for-each-ref"),
+            await git("status", "--porcelain"),
+          ];
+          const c = {
+            armed: false,
+            injecting: false,
+            traversals: [],
+            events: [],
+            requests: [],
+            retired: null,
+          };
+          const service = createWorkspaceService({
+            fileSystem: {
+              ...fs,
+              async readdir(path, options) {
+                if (
+                  c.injecting &&
+                  path.startsWith("/proc/self/fd/") &&
+                  (await fs.readlink(path)) === gitPath
+                ) {
+                  const lock = join(gitPath, "fixture.lock");
+                  await writeFile(lock, "");
+                  await rm(lock);
+                  await scenario.during?.(c);
+                }
+                return fs.readdir(path, options);
+              },
+              async open(path, flags) {
+                const handle = await fs.open(path, flags);
+                if (!c.injecting || path !== gitPath) return handle;
+                const stat = handle.stat.bind(handle);
+                let calls = 0;
+                handle.stat = async (options) => {
+                  const value = await stat(options);
+                  if (++calls !== 2) return value;
+                  return Object.assign(
+                    Object.create(Object.getPrototypeOf(value)),
+                    value,
+                    {
+                      mtimeNs: value.mtimeNs + 1n,
+                      ctimeNs: value.ctimeNs + 1n,
+                    },
+                  );
+                };
+                return handle;
+              },
+            },
+          });
+          const base = createRunStore({ stateRoot: f.stateRoot });
+          c.store = {
+            ...base,
+            async transitionRun(...args) {
+              const run = await base.transitionRun(...args);
+              const reviewer =
+                run.pipelineState.bootstrapProgress?.reviewer.work;
+              if (
+                !c.armed &&
+                run.pipelineState.workflowState === "BOOTSTRAP" &&
+                run.activeTurn === null &&
+                c.retired?.role === "reviewer" &&
+                c.retired.phase === "plan-context" &&
+                reviewer?.units.length > 0 &&
+                reviewer.accepted.length === 0
+              ) {
+                c.unitId = reviewer.units[0].id;
+                c.transcriptPath = run.pipelineState.clarificationPath;
+                c.transcript = await f.transcript(run);
+                c.baseline = await gitBaseline();
+                await scenario.arm?.(f);
+                c.armed = true;
+              }
+              return run;
+            },
+            async finishAgentTurn(lease, activeTurn) {
+              const run = await base.finishAgentTurn(lease, activeTurn);
+              // Only a successfully retired turn can satisfy arming.
+              c.retired = { role: activeTurn.role, phase: activeTurn.phase };
+              if (
+                scenario.guardedReads &&
+                c.requests.length === 1 &&
+                !c.stopped
+              ) {
+                c.stopped = true;
+                await base.requestOperatorStop({
+                  runId: c.runId,
+                  kind: "pause_requested",
+                  expectedRevision: (await base.loadRun(c.runId)).revision,
+                  idempotencyKey: "bootstrap-retired-pause",
+                });
+              }
+              return run;
+            },
+          };
+          const adapter = createExecutionAdapter();
+          const codex = {
+            ...adapter,
+            async run(request) {
+              assert.equal(request.access, "read-only");
+              const turn = providerTurn(request);
+              if (c.armed)
+                c.requests.push(
+                  turn === "applicability"
+                    ? {
+                        turn,
+                        unitId: JSON.parse(
+                          /Applicability request \(data\):\n([^\n]+)/u.exec(
+                            request.prompt,
+                          )[1],
+                        ).unitId,
+                      }
+                    : { turn },
+                );
+              return adapter.run(request);
+            },
+          };
+          const clarifications = createClarificationService({
+            interactive: false,
+          });
+          const { runner } = f.open({
+            store: c.store,
+            adapters: { codex },
+            workspace: {
+              ...service,
+              async inspectControls(request) {
+                if (!c.armed || request.paths?.[0] !== c.transcriptPath)
+                  return service.inspectControls(request);
+                const kind =
+                  request.reacquisition === undefined
+                    ? "plain"
+                    : request.reacquisition === null
+                      ? "record"
+                      : "bind";
+                if (kind !== "plain") c.traversals.push(kind);
+                c.events.push(kind);
+                if (kind === "bind") await scenario.beforeBind?.(f);
+                c.injecting = kind !== "plain" && scenario.race(c);
+                try {
+                  return await service.inspectControls(request);
+                } finally {
+                  c.injecting = false;
+                }
+              },
+            },
+            clarifications: {
+              ...clarifications,
+              inspectTranscript(request) {
+                if (c.armed) c.events.push("read");
+                return clarifications.inspectTranscript(request);
+              },
+            },
+          });
+          c.runId = (await runner.create(f.input)).run.runId;
+          const rejection = await runner.resume({ runId: c.runId }).then(
+            () => null,
+            (cause) => cause,
+          );
+          const run = await base.loadRun(c.runId);
+          assert.equal(c.armed, true);
+          assert.deepEqual(c.traversals, scenario.traversals);
+          // The guarded read directly follows routed traversals; stop
+          // reconciliation reads follow a plain traversal.
+          const guarded = c.events.filter(
+            (event, index) =>
+              event === "read" &&
+              ["record", "bind"].includes(c.events[index - 1]),
+          );
+          assert.equal(guarded.length, scenario.guardedReads ?? 0);
+          assert.ok(
+            c.events.every(
+              (event, index) =>
+                event !== "read" ||
+                ["record", "bind", "plain"].includes(c.events[index - 1]),
+            ),
+          );
+          assert.deepEqual(await gitBaseline(), c.baseline);
+          const bytes = await f.transcript(run);
+          assert.equal(bytes, c.transcript);
+          assert.equal(
+            transcriptHash(bytes),
+            run.hashes.executionClarifications,
+          );
+          if (scenario.guardedReads) {
+            assert.equal(rejection, null);
+            assert.deepEqual(c.requests, [
+              { turn: "applicability", unitId: c.unitId },
+            ]);
+            assert.equal(run.pause.reason, "operator_paused");
+            return;
+          }
+          assert.deepEqual(c.requests, []);
+          if (scenario.paused) {
+            assert.equal(rejection, null);
+            assert.equal(run.pause.reason, "operator_paused");
+            assert.equal(Object.hasOwn(run.pause, "clarificationCheck"), false);
+            return;
+          }
+          assert.equal(rejection?.code, run.pause.code);
+          assert.equal(run.pipelineState.workflowState, "FAILED");
+          assert.equal(run.pause.clarificationCheck, scenario.check);
+          if (!scenario.surfaces) return;
+          const guidance =
+            "Protected control directory listings changed during both bounded checks";
+          const pause = (
+            await createMcpControlPlane({ runner, runStore: base }).runStatus({
+              runId: c.runId,
+            })
+          ).pause;
+          let output = "";
+          assert.equal(
+            await main(["status", "--run", c.runId], {
+              runner,
+              stdout: {
+                write(chunk) {
+                  output += chunk;
+                },
+              },
+              stderr: {
+                write(chunk) {
+                  assert.fail(chunk);
+                },
+              },
+            }),
+            0,
+          );
+          const lines = output.split("\n");
+          const details = lines
+            .slice(
+              lines.findIndex((line) => line.startsWith("Pause:")),
+              lines.findIndex((line) => line.startsWith("Clarifications:")),
+            )
+            .join("\n");
+          for (const surface of [JSON.stringify(pause), details]) {
+            assert.ok(surface.includes(scenario.check));
+            assert.ok(surface.includes(guidance));
+            assert.equal(surface.includes(f.projectPath), false);
+          }
+        }),
+      ),
+    );
+  },
+);

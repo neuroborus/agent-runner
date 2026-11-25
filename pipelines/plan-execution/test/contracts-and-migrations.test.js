@@ -3349,3 +3349,103 @@ test("legacy clarification ownership is explicit and preflight-paused state neve
     }),
   );
 });
+
+test("clarification-check failures validate their fixed labels and project static guidance", async (t) => {
+  const fixture = await createFixture(t);
+  const failed = (pause) => ({
+    ...fixture.currentRun,
+    pipelineState: {
+      ...fixture.currentRun.pipelineState,
+      workflowState: "FAILED",
+    },
+    pause: { reason: "internal_failure", ...pause },
+  });
+  const effect =
+    "This failed bootstrap check read no transcript and changed no transcript, index, HEAD or refs.";
+  for (const [label, guidance] of [
+    [
+      "control_listing_race_repeated",
+      "Protected control directory listings changed during both bounded checks; the controls were not shown to be invalid. Stop concurrent Git, IDE or provider-control writers",
+    ],
+    [
+      "control_binding_changed",
+      "Verify that the Git metadata, pointers, artifact parents and provider controls are intact",
+    ],
+    [
+      "protected_overlap",
+      "Remove the conflicting control or alias, or choose another artifact root",
+    ],
+    [
+      "transcript_not_ignored",
+      "Agent Runner never edits ignore rules: restore an ignore rule covering the artifact root and untrack the transcript",
+    ],
+    ["control_inspection", "Restore the protected controls"],
+  ]) {
+    const run = failed({
+      code: "ERR_WORKSPACE_SNAPSHOT_RACE",
+      clarificationCheck: label,
+    });
+    assert.doesNotThrow(() => assertRun(run));
+    assert.equal(
+      planExecutionPipeline.projections.pause(run).explanation,
+      `Plan execution failed. Clarification check: ${label}. ${effect} ${guidance}, then start a new run.`,
+    );
+  }
+  for (const [pause, explanation] of [
+    [{ code: "ERR_PLAN_EXECUTION_FAILED" }, "Plan execution failed."],
+    [
+      { code: "ERR_CODEX_TURN_FAILED", diagnosticClass: "turn_bad_request" },
+      "Plan execution failed. Adapter diagnostic: turn_bad_request.",
+    ],
+  ]) {
+    assert.doesNotThrow(() => assertRun(failed(pause)));
+    assert.equal(
+      planExecutionPipeline.projections.pause(failed(pause)).explanation,
+      explanation,
+    );
+  }
+  for (const pause of [
+    { code: "ERR_WORKSPACE_SNAPSHOT_RACE", clarificationCheck: "other" },
+    {
+      code: "ERR_WORKSPACE_SNAPSHOT_RACE",
+      clarificationCheck: "control_inspection",
+      path: "/synthetic/path",
+    },
+    {
+      code: "ERR_CODEX_TURN_FAILED",
+      diagnosticClass: "turn_bad_request",
+      clarificationCheck: "control_inspection",
+    },
+    {
+      code: "ERR_INVALID_PLAN_EXECUTION_OUTPUT",
+      diagnostic: {
+        role: "worker",
+        phase: "bootstrap",
+        contract: "bootstrap",
+        field: "result",
+        constraint: "semantic-contract",
+      },
+      clarificationCheck: "control_inspection",
+    },
+  ])
+    assert.throws(
+      () => assertRun(failed(pause)),
+      /Plan-execution (clarification check|output diagnostic) is invalid/u,
+    );
+  assert.throws(
+    () =>
+      assertRun({
+        ...failed({}),
+        pipelineState: {
+          ...fixture.currentRun.pipelineState,
+          workflowState: "WAITING_FOR_USER",
+        },
+        pause: {
+          reason: "internal_failure",
+          code: "ERR_WORKSPACE_SNAPSHOT_RACE",
+          clarificationCheck: "control_inspection",
+        },
+      }),
+    /Plan-execution clarification check is invalid/u,
+  );
+});

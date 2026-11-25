@@ -151,6 +151,7 @@ import {
   STAGNATION_SCHEMA,
 } from "./schemas.js";
 import {
+  CLARIFICATION_CHECKS,
   CONVENTIONAL_FINALIZATION_SKILL_PATHS,
   INVALID_EXECUTION_INPUT_CODE,
   MAX_CLARIFICATION_ROUNDS,
@@ -212,6 +213,10 @@ const INPUT_DRIFT_ERROR_CODES = new Set([
   "ENOTDIR",
   "EPERM",
 ]);
+// Runner-labeled clarification precheck failures are terminal before drift.
+function isLabeledClarificationCheck(cause) {
+  return CLARIFICATION_CHECKS.includes(cause?.clarificationCheck);
+}
 const NON_RESUMABLE_APPEND_PAUSES = new Set([
   "task_input_changed",
   "clarifications_changed",
@@ -1247,12 +1252,20 @@ Include every listed command exactly once in requiredChecks with its actual cano
         ? persistedOutputDiagnostic(cause.diagnostic)
         : undefined;
     const diagnosticClass = adapterDiagnosticClass(cause);
+    // Runner-owned bootstrap precheck labels never combine with other diagnostics.
+    const clarificationCheck =
+      diagnostic === undefined &&
+      diagnosticClass === undefined &&
+      isLabeledClarificationCheck(cause)
+        ? cause.clarificationCheck
+        : undefined;
+    const detail = diagnosticClass ?? clarificationCheck;
     const message =
       diagnostic !== undefined
         ? `Plan execution failed: ${code} (${diagnostic.role}/${diagnostic.phase} ${diagnostic.field}: ${diagnostic.constraint}).`
-        : diagnosticClass === undefined
+        : detail === undefined
           ? `Plan execution failed: ${code}.`
-          : `Plan execution failed: ${code} (${diagnosticClass}).`;
+          : `Plan execution failed: ${code} (${detail}).`;
     try {
       await transition(
         { ...state(), workflowState: "FAILED" },
@@ -1262,6 +1275,7 @@ Include every listed command exactly once in requiredChecks with its actual cano
             code,
             ...(diagnostic === undefined ? {} : { diagnostic }),
             ...(diagnosticClass === undefined ? {} : { diagnosticClass }),
+            ...(clarificationCheck === undefined ? {} : { clarificationCheck }),
           },
           publicActivity: activity(
             "runner",
@@ -1384,6 +1398,7 @@ Include every listed command exactly once in requiredChecks with its actual cano
   async function readCurrentInputs({
     allowProductDecisionAppend = false,
     allowPendingAppend = false,
+    bootstrapControls = false,
   } = {}) {
     let input;
     try {
@@ -1401,12 +1416,20 @@ Include every listed command exactly once in requiredChecks with its actual cano
     }
     let clarification;
     try {
-      clarification = await runtime.clarifications.inspectTranscript({
+      const request = {
         artifactRoot: state().clarificationRoot,
         transcriptPath: state().clarificationPath,
-      });
+      };
+      clarification = await (bootstrapControls
+        ? runtime.clarifications.inspectTranscript(request, {
+            controlReacquisition: "bootstrap",
+          })
+        : runtime.clarifications.inspectTranscript(request));
     } catch (cause) {
-      if (!INPUT_DRIFT_ERROR_CODES.has(cause?.code)) {
+      if (
+        isLabeledClarificationCheck(cause) ||
+        !INPUT_DRIFT_ERROR_CODES.has(cause?.code)
+      ) {
         throw cause;
       }
       await invalidateInputs("clarifications_changed");
@@ -2193,7 +2216,13 @@ Include every listed command exactly once in requiredChecks with its actual cano
     const outputContext =
       contractContext ?? roleOutputContextFor(role, schema, checkpoint);
     await ensureRoleCapabilities(role);
-    const evidence = await readCurrentInputs();
+    // Only the pre-turn read of the frozen BOOTSTRAP transcript may reacquire
+    // controls; the unfrozen compatibility turn keeps the single pass.
+    const evidence = await readCurrentInputs({
+      bootstrapControls:
+        state().workflowState === "BOOTSTRAP" &&
+        state().clarificationFrozen === true,
+    });
     if (evidence === null) {
       return null;
     }
@@ -10508,6 +10537,7 @@ ${step.subject}`),
         restoreLazySourceFork ? { lazySourceForkConsumed: false } : {},
       );
     }
+    if (isLabeledClarificationCheck(cause)) return fail(cause);
     if (
       preflightComplete &&
       ([

@@ -243,6 +243,19 @@ const ADAPTER_FAILURE_FIELDS = Object.freeze([
   ...LEGACY_OUTPUT_FAILURE_FIELDS,
   "diagnosticClass",
 ]);
+// Runner labels for a failed frozen-bootstrap clarification control check.
+// Pipelines cannot import each other, so Polishing declares the same set.
+export const CLARIFICATION_CHECKS = Object.freeze([
+  "control_listing_race_repeated",
+  "control_binding_changed",
+  "protected_overlap",
+  "transcript_not_ignored",
+  "control_inspection",
+]);
+const CLARIFICATION_FAILURE_FIELDS = Object.freeze([
+  ...LEGACY_OUTPUT_FAILURE_FIELDS,
+  "clarificationCheck",
+]);
 const COMMIT_REJECTION_DIAGNOSTIC_FIELDS = Object.freeze([
   "reason",
   "code",
@@ -7320,6 +7333,19 @@ export function assertRun(run) {
     run.pause ?? {},
     "diagnosticClass",
   );
+  const hasClarificationCheck = Object.hasOwn(
+    run.pause ?? {},
+    "clarificationCheck",
+  );
+  if (
+    hasClarificationCheck &&
+    (!adapterFailure ||
+      hasAdapterDiagnostic ||
+      !hasExactFields(run.pause, CLARIFICATION_FAILURE_FIELDS) ||
+      !CLARIFICATION_CHECKS.includes(run.pause.clarificationCheck))
+  ) {
+    throw workflowError("Plan-execution clarification check is invalid.");
+  }
   if (
     (hasAdapterDiagnostic &&
       (!(adapterFailure || commitRejection) ||
@@ -7335,7 +7361,9 @@ export function assertRun(run) {
         run.pause,
         hasAdapterDiagnostic
           ? ADAPTER_FAILURE_FIELDS
-          : LEGACY_OUTPUT_FAILURE_FIELDS,
+          : hasClarificationCheck
+            ? CLARIFICATION_FAILURE_FIELDS
+            : LEGACY_OUTPUT_FAILURE_FIELDS,
       ))
   ) {
     throw workflowError("Plan-execution adapter diagnostic is invalid.");

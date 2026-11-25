@@ -428,6 +428,34 @@ followed or silently rewritten.
 In independent mode, the Reviewer summary additionally states what it intends
 to verify. Lazy mode creates no Reviewer summary.
 
+### Frozen-bootstrap control check
+
+The descriptor sets `clarificationBootstrapReacquisition: true`. Before each
+role turn, the workflow passes the explicit internal routing argument
+`{ controlReacquisition: "bootstrap" }` to `inspectTranscript` only while its
+current checkpoint is `BOOTSTRAP` with `clarificationFrozen: true`; it never
+edits the run to decide this. For a Git workspace the Runner then reacquires
+controls once after a timestamp-only listing race, under the shared
+[clarification transcript contract](../../../docs/architecture/clarifications.md).
+After an answered bootstrap product decision, `BOOTSTRAP` is restored unfrozen
+for the compatibility turn, so that read and the following freeze keep the
+single-pass precheck. Other reads, stop reconciliation and directory runs do too.
+
+A precheck failure that carries a Runner `clarificationCheck` label is terminal
+before both input-drift routes: the transcript catch and the outer failure
+handler send it to `FAILED` rather than `clarifications_changed`, even for
+`ERR_UNSAFE_CLARIFICATION_PATH` or a drift errno. Unlabeled transcript-service
+errors keep both existing drift routes. The `internal_failure` pause persists the
+label only as exactly `reason`, `code` and `clarificationCheck`, never with an
+output `diagnostic` or adapter `diagnosticClass`; legacy and plain failures omit
+it and need no migration. The labels are `control_listing_race_repeated`,
+`control_binding_changed`, `protected_overlap`, `transcript_not_ignored` and
+`control_inspection`. The shared CLI/MCP pause appends the label, a fixed
+statement that the failed check read no transcript and changed no transcript,
+index, `HEAD` or refs, and static guidance ending with starting a new run, without paths,
+commands or raw causes. A successful retry grants no replay, transcript
+rewrite, editor, correction budget, plan-scope change, staging or commit.
+
 ### Durable bounded bootstrap
 
 `bootstrap-unit-schemas.js` and `bootstrap-units.js` define completed

@@ -72,6 +72,7 @@ import {
   WORKFLOW_STATES,
 } from "./workflow.js";
 import {
+  CLARIFICATION_CHECKS,
   DEFAULT_FINALIZATION_POLICY,
   EMPTY_TRUSTED_VALIDATION,
   MAX_SEMANTIC_FINALIZATION_RETRIES,
@@ -305,6 +306,19 @@ const PUBLIC_PAUSE_EXPLANATIONS = Object.freeze({
   unsafe_git_state:
     "The repository is not at a state that can be reconciled safely.",
 });
+const CLARIFICATION_CHECK_EFFECT =
+  "This failed bootstrap check read no transcript and changed no transcript, index, HEAD or refs.";
+const CLARIFICATION_CHECK_GUIDANCE = Object.freeze({
+  control_listing_race_repeated:
+    "Protected control directory listings changed during both bounded checks; the controls were not shown to be invalid. Stop concurrent Git, IDE or provider-control writers, then start a new run.",
+  control_binding_changed:
+    "Verify that the Git metadata, pointers, artifact parents and provider controls are intact, then start a new run.",
+  protected_overlap:
+    "Remove the conflicting control or alias, or choose another artifact root, then start a new run.",
+  transcript_not_ignored:
+    "Agent Runner never edits ignore rules: restore an ignore rule covering the artifact root and untrack the transcript, then start a new run.",
+  control_inspection: "Restore the protected controls, then start a new run.",
+});
 const PUBLIC_DETAIL_REASONS = new Set([
   "validation_policy_blocked",
   "environment_blocked",
@@ -369,6 +383,11 @@ function publicExplanation(pause, fallback) {
   ) {
     return `${fallback} Adapter diagnostic: ${pause.diagnosticClass}.`;
   }
+  if (
+    pause.reason === "internal_failure" &&
+    CLARIFICATION_CHECKS.includes(pause.clarificationCheck)
+  )
+    return `${fallback} Clarification check: ${pause.clarificationCheck}. ${CLARIFICATION_CHECK_EFFECT} ${CLARIFICATION_CHECK_GUIDANCE[pause.clarificationCheck]}`;
   return PUBLIC_DETAIL_REASONS.has(pause.reason) &&
     typeof pause.explanation === "string" &&
     pause.explanation.length > 0 &&
@@ -2079,6 +2098,9 @@ export const planExecutionPipeline = Object.freeze({
   roles: ROLES,
   roleAccess: planKindPolicy("commit").roleAccess,
   workspace: planKindPolicy("commit").workspace,
+  // Only the Git BOOTSTRAP pre-turn read of the frozen transcript may
+  // reacquire controls once after a timestamp-only listing race.
+  clarificationBootstrapReacquisition: true,
   resolveWorkspace: resolveExecutionWorkspace,
   initialRoleAccess: ({ workspacePolicy }) =>
     workspacePolicy ? ["read-only"] : undefined,

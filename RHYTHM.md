@@ -5,6 +5,16 @@ sections are added immediately below this introduction. Entries describe the
 resulting behavior, rationale, and important consequences; current contracts
 remain in the owning documentation.
 
+## 2026-11-25
+
+- **Plan Execution bootstrap reads survive transient Git lock churn.** The
+  pre-turn read of the frozen transcript in Git `BOOTSTRAP` reuses the bound
+  controls-only reacquisition through explicit internal routing. Runner-labeled
+  precheck failures are terminal before both input-drift routes and persist an
+  exclusive `clarificationCheck` label with static guidance; unlabeled
+  transcript errors keep their drift routes. The demonstrated failure class is
+  fixed; the historical changed directory and its writer remain unknown.
+
 ## 2026-11-24
 
 - **Polishing freezes survive transient Git lock churn.** The Git READY freeze
