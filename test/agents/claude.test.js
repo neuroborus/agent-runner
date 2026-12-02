@@ -4055,6 +4055,43 @@ test("reports custom client attribution as unsupported without provider activity
   );
 });
 
+test("only a typed Claude error carries a permission diagnosis", () => {
+  const code = "ERR_CLAUDE_PERMISSION_DENIED";
+  const diagnosticClass = "permission_bash_unclassified";
+  const lookalike = (fields) =>
+    Object.assign(new Error("denied"), { code, diagnosticClass, ...fields });
+  for (const cause of [
+    lookalike({}),
+    lookalike({ recoverable: true }),
+    lookalike({
+      failure: {
+        failureClass: diagnosticClass,
+        checkpoint: "turn",
+        outcome: "rejected",
+        effect: "none",
+        retry: "transient",
+      },
+    }),
+  ]) {
+    const normalized = normalizeAdapterFailure("claude", cause);
+    assert.deepEqual(normalized.failure, {
+      failureClass: "adapter_failure",
+      checkpoint: "turn",
+      outcome: "rejected",
+      effect: "possible",
+      retry: "terminal",
+    });
+    assert.equal(normalized.recoverable, false);
+    assert.equal(normalized.diagnosticClass, undefined);
+  }
+  const typed = normalizeAdapterFailure(
+    "claude",
+    new ClaudeAdapterError("denied", { code, diagnosticClass }),
+  );
+  assert.equal(typed.failure.failureClass, diagnosticClass);
+  assert.equal(typed.diagnosticClass, diagnosticClass);
+});
+
 test("fails preflight when the CLI or isolation is unsupported", async () => {
   for (const fixture of [
     createFixture({ version: "2.1.232" }),

@@ -22,6 +22,7 @@ import {
 import { isRecoveryPreparation } from "../../src/state/dispatch.js";
 import { normalizeRunState } from "../../src/state/validation.js";
 import {
+  activeTurnAttempt,
   assertObservationContinuity,
   beginObservationAttempt,
   normalizeObservationState,
@@ -681,6 +682,191 @@ test("recovery defers observation retirement until process and resource ownershi
   ]);
   assert.deepEqual(recovered.activeTurn, owned.activeTurn);
   assert.deepEqual(recovered.pipelineState, owned.pipelineState);
+});
+
+test("only a guarded settlement retires the cleared turn's own settled attempt", async (t) => {
+  const clear = (f, options) =>
+    f.store.transitionRun(
+      f.lease,
+      { activeTurn: null },
+      {
+        activity: {
+          actor: "runner",
+          phase: "implement",
+          kind: "failed",
+          message: "Settled.",
+        },
+      },
+      options,
+    );
+  const settledEvent = async (f) => {
+    const event = (
+      await createRunStore({ stateRoot: f.stateRoot }).loadRunHistory(
+        f.state.runId,
+      )
+    ).events.at(-1);
+    assert.equal(event.state.activeTurn, null);
+    return event;
+  };
+  const retire = { retireTurnObservation: true };
+
+  const settled = await fixture(t);
+  const open = await settled.store.startObservationAttempt(
+    settled.lease,
+    selected,
+  );
+  await clear(settled, retire);
+  const retired = (await settledEvent(settled)).state;
+  assert.deepEqual(retired.observations.attempts, [
+    {
+      ...open.observations.attempts[0],
+      status: "interrupted",
+      accounting: "incomplete",
+    },
+  ]);
+
+  const replaced = await fixture(t);
+  const earlier = await replaced.store.startObservationAttempt(
+    replaced.lease,
+    selected,
+  );
+  await replaced.store.startAgentTurn(
+    replaced.lease,
+    { role: "worker", phase: "implement" },
+    {
+      activity: {
+        actor: "worker",
+        phase: "implement",
+        kind: "turn-started",
+        message: "Worker restarted.",
+      },
+    },
+  );
+  await clear(replaced, retire);
+  assert.deepEqual(
+    (await settledEvent(replaced)).state.observations,
+    earlier.observations,
+  );
+
+  const retained = await fixture(t);
+  const resourceAttempt = await retained.store.startObservationAttempt(
+    retained.lease,
+    selected,
+  );
+  await retained.store.recordExecutionResource(retained.lease, {
+    id: "22222222-2222-4222-8222-222222222222",
+    hostname: "fixture-host",
+    commandIdentity: "a".repeat(64),
+    phase: "allocating",
+    root: { path: retained.stateRoot, device: "1", inode: "1" },
+    directory: null,
+  });
+  await clear(retained, retire);
+  assert.deepEqual(
+    (await settledEvent(retained)).state.observations,
+    resourceAttempt.observations,
+  );
+  await retained.store.recordExecutionResource(retained.lease, null);
+
+  const unguarded = await fixture(t);
+  const pending = await unguarded.store.startObservationAttempt(
+    unguarded.lease,
+    selected,
+  );
+  await clear(unguarded);
+  assert.deepEqual(
+    (await settledEvent(unguarded)).state.observations,
+    pending.observations,
+  );
+  await assert.rejects(clear(unguarded, retire), {
+    code: "ERR_INVALID_AGENT_TURN",
+  });
+
+  const mismatched = await fixture(t);
+  const workerAttempt = await mismatched.store.startObservationAttempt(
+    mismatched.lease,
+    selected,
+  );
+  await assert.rejects(
+    mismatched.store.transitionRun(
+      mismatched.lease,
+      { pipelineState: { workflowState: "CONFIRM" } },
+      {},
+      retire,
+    ),
+    { code: "ERR_INVALID_AGENT_TURN" },
+  );
+  const reviewing = await mismatched.store.startAgentTurn(
+    mismatched.lease,
+    { role: "reviewer", phase: "review" },
+    {
+      activity: {
+        actor: "reviewer",
+        phase: "review",
+        kind: "turn-started",
+        message: "Reviewer started.",
+      },
+    },
+  );
+  await clear(mismatched, retire);
+  assert.deepEqual(
+    (await settledEvent(mismatched)).state.observations,
+    workerAttempt.observations,
+  );
+  // The public API cannot open an attempt under another role's turn, so the
+  // role binding alone is also checked on a synthetic leased state.
+  const ownStart = { previousRevision: mismatched.state.revision };
+  assert.deepEqual(
+    activeTurnAttempt(
+      { ...reviewing, activeTurn: { role: "worker", phase: "implement" } },
+      ownStart,
+    ),
+    workerAttempt.observations.attempts[0],
+  );
+  assert.equal(activeTurnAttempt(reviewing, ownStart), null);
+});
+
+test("a pre-append validator sees an immutable leased predecessor and appends nothing on rejection", async (t) => {
+  const f = await fixture(t);
+  const leased = await f.store.startObservationAttempt(f.lease, selected);
+  const reader = () => createRunStore({ stateRoot: f.stateRoot });
+  const eventCount = async () =>
+    (await reader().loadRunHistory(f.state.runId)).events.length;
+  const before = await eventCount();
+  const patch = { pipelineState: { workflowState: "CONFIRM" } };
+  let observed;
+  await assert.rejects(
+    f.store.transitionRun(
+      f.lease,
+      patch,
+      {},
+      {
+        validate(next, previous) {
+          observed = previous;
+          previous.activeTurn.role = "reviewer";
+        },
+      },
+    ),
+    TypeError,
+  );
+  assert.ok(Object.isFrozen(observed.observations.attempts[0]));
+  assert.deepEqual(observed, leased);
+  const failure = new Error("Rejected settlement.");
+  await assert.rejects(
+    f.store.transitionRun(
+      f.lease,
+      patch,
+      {},
+      {
+        validate() {
+          throw failure;
+        },
+      },
+    ),
+    (cause) => cause === failure,
+  );
+  assert.equal(await eventCount(), before);
+  assert.deepEqual(await reader().loadRun(f.state.runId), leased);
 });
 
 test("legacy absence migrates without inventing observations or rewriting historical events", async (t) => {

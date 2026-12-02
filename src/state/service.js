@@ -59,6 +59,7 @@ import {
   hasPreparationCustody,
 } from "./preparation.js";
 import {
+  activeTurnAttempt,
   beginObservationAttempt,
   interruptObservations,
   recordObservations,
@@ -1553,7 +1554,7 @@ export function createRunStore({
       writableCatalogRejection,
       commitCatalogRejection,
     } = {},
-    { preparePipelineState, validate } = {},
+    { preparePipelineState, validate, retireTurnObservation = false } = {},
   ) {
     if (
       expectedRevision !== undefined &&
@@ -1600,7 +1601,21 @@ export function createRunStore({
         );
       }
       const current = snapshot.state;
+      if (
+        retireTurnObservation &&
+        (current.activeTurn === null || normalizedPatch.activeTurn !== null)
+      )
+        throw new RunStoreError(
+          "Only a transition that clears the active turn can retire its observation.",
+          { code: "ERR_INVALID_AGENT_TURN" },
+        );
       const next = { ...current, ...normalizedPatch };
+      // A guarded settlement retires only the cleared turn's own open attempt.
+      if (
+        retireTurnObservation &&
+        activeTurnAttempt(current, snapshot.activeTurnStart) !== null
+      )
+        next.observations = interruptObservations(current.observations);
       // A permitted deferred stop can advance the turn's journal predecessor.
       if (preparePipelineState !== undefined)
         next.pipelineState = preparePipelineState(
@@ -1645,7 +1660,7 @@ export function createRunStore({
         record.runId,
       );
       assertStopProgress(snapshot.state, nextState, resolveStopBoundary);
-      validate?.(deepFreeze(nextState));
+      validate?.(deepFreeze(nextState), deepFreeze(structuredClone(current)));
       await journal.appendTransition(
         runDirectory,
         nextState,

@@ -254,6 +254,28 @@ export function interruptObservations(value) {
   return { ...value, attempts };
 }
 
+// Only the active turn's own open attempt, after custody settles, may retire
+// with the turn; earlier or orphaned attempts stay for leased recovery.
+export function activeTurnAttempt(state, turnStart) {
+  const attempts = state.observations?.attempts ?? [];
+  const attempt = attempts.at(-1);
+  if (
+    turnStart == null ||
+    state.activeTurn == null ||
+    state.preparation !== null ||
+    state.executionProcess !== null ||
+    state.executionResource !== null ||
+    attempt?.status !== "active" ||
+    attempt.role !== state.activeTurn.role
+  )
+    return null;
+  const turnStartedAt = turnStart.previousRevision + 1;
+  return attempt.id > turnStartedAt &&
+    (attempts.at(-2)?.id ?? 0) <= turnStartedAt
+    ? attempt
+    : null;
+}
+
 export function beginObservationAttempt(state, identity, measurements) {
   if (
     !exact(identity, ["role", "checkpoint"]) ||

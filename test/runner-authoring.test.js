@@ -15,11 +15,14 @@ import test from "node:test";
 import { promisify } from "node:util";
 
 import { serializeCustomPlan } from "@agent-runner/custom-plan";
-import { CodexAdapterError } from "../src/agents/index.js";
+import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
+
+import { ClaudeAdapterError, CodexAdapterError } from "../src/agents/index.js";
 import { createClarificationService } from "../src/clarifications/index.js";
 import { parseRunnerConfiguration } from "../src/config/index.js";
 import { createGitService } from "../src/git/index.js";
-import { createMcpControlPlane } from "../src/mcp/index.js";
+import { main } from "../src/index.js";
+import { createMcpControlPlane, createMcpServer } from "../src/mcp/index.js";
 import { createRunner } from "../src/runner/index.js";
 import { createRunStore } from "../src/state/index.js";
 
@@ -36,7 +39,11 @@ const emptyDecision = {
   evidence: [],
 };
 
-async function fixture(t, settings = {}, { git } = {}) {
+async function fixture(
+  t,
+  settings = {},
+  { git, claude = false, wrapStore = (store) => store } = {},
+) {
   const root = await mkdtemp(join(tmpdir(), "runner-custom-authoring-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const projectPath = join(root, "workspace");
@@ -54,7 +61,8 @@ async function fixture(t, settings = {}, { git } = {}) {
   await writeFile(source, "Supplied evidence.\n");
   const calls = [];
   const probes = [];
-  const runStore = createRunStore({ stateRoot: join(root, "state") });
+  const stateRoot = join(root, "state");
+  const runStore = wrapStore(createRunStore({ stateRoot }));
   let configuration = {
     schemaVersion: 1,
     defaultBackend: "codex",
@@ -94,25 +102,27 @@ async function fixture(t, settings = {}, { git } = {}) {
       };
     },
   };
-  const runner = createRunner({
-    adapters: { codex: adapter },
-    runStore,
-    clarifications: createClarificationService({ interactive: false }),
-    git:
-      git ??
-      new Proxy(
-        {},
-        {
-          get() {
-            throw new Error(
-              "Commit selection requires Git; custom selection must not inspect Git.",
-            );
+  const createAuthoringRunner = (store) =>
+    createRunner({
+      adapters: { codex: adapter, ...(claude ? { claude: adapter } : {}) },
+      runStore: store,
+      clarifications: createClarificationService({ interactive: false }),
+      git:
+        git ??
+        new Proxy(
+          {},
+          {
+            get() {
+              throw new Error(
+                "Commit selection requires Git; custom selection must not inspect Git.",
+              );
+            },
           },
-        },
-      ),
-    loadConfiguration: async () =>
-      parseRunnerConfiguration(JSON.stringify(configuration)),
-  });
+        ),
+      loadConfiguration: async () =>
+        parseRunnerConfiguration(JSON.stringify(configuration)),
+    });
+  const runner = createAuthoringRunner(runStore);
   return {
     projectPath,
     taskPath,
@@ -125,6 +135,11 @@ async function fixture(t, settings = {}, { git } = {}) {
     runStore,
     setConfiguration(value) {
       configuration = value;
+    },
+    // A fresh store and Runner read the same durable state without caches.
+    reopen() {
+      const store = createRunStore({ stateRoot });
+      return { runStore: store, runner: createAuthoringRunner(store) };
     },
     input: { pipelineId: "plan-authoring", projectPath, taskPath },
   };
@@ -278,6 +293,193 @@ test("external project selection freezes custom directory configuration before G
   const stopped = await f.runner.resume({ runId: run.runId });
   assert.equal(stopped.run.pause.reason, "project_configuration_changed");
   assert.deepEqual(f.calls, []);
+});
+
+test("a cold Reviewer permission settlement stays terminal through resume, configuration drift and status", async (t) => {
+  const marker = "DO_NOT_PERSIST_DENIED_COMMAND";
+  const f = await fixture(
+    t,
+    { roles: { reviewer: { backend: "claude" } } },
+    {
+      claude: true,
+      wrapStore: (store) => ({
+        ...store,
+        async recordObservationBatch(lease, identity, records, options) {
+          if (options?.status === "failed")
+            throw new Error("Terminal observation write failed.");
+          return store.recordObservationBatch(
+            lease,
+            identity,
+            records,
+            options,
+          );
+        },
+        async transitionRun(...args) {
+          const next = await store.transitionRun(...args);
+          if (next.pipelineState.workflowState === "FAILED")
+            throw new Error("Settlement acknowledgement was lost.");
+          return next;
+        },
+      }),
+    },
+  );
+  const rootPath = join(f.root, "infrastructure");
+  await mkdir(rootPath);
+  const projectConfigurationPath = join(rootPath, "agent-runner.json");
+  await writeFile(
+    projectConfigurationPath,
+    JSON.stringify({
+      schemaVersion: 1,
+      infrastructure: {
+        schemaVersion: 1,
+        placement: "external",
+        projectPath: f.projectPath,
+        rootPath,
+      },
+      pipelines: {
+        "plan-authoring": {
+          planKind: "custom",
+          mode: "independent",
+          criteriaPath: "criteria.md",
+        },
+      },
+    }),
+  );
+  const plan = serializeCustomPlan({
+    kind: "custom",
+    criteria,
+    inputs: [],
+    outputs: [],
+    steps: [
+      {
+        number: 1,
+        title: "Summarize evidence",
+        work: "Read the task and record unavailable references.",
+        expectedResults: "A traceable summary with explicit evidence gaps.",
+        criterionRefs: ["traceability"],
+      },
+    ],
+  });
+  const denial = new ClaudeAdapterError(`Denied ${marker}.`, {
+    code: "ERR_CLAUDE_PERMISSION_DENIED",
+    diagnosticClass: "permission_bash_unclassified",
+  });
+  let runId;
+  f.queue.push(
+    { status: "READY", questions: [], criteria },
+    { status: "DRAFT", plan, ...emptyDecision },
+    (request) => {
+      runId = request.sessionNaming.runId;
+      throw denial;
+    },
+  );
+  const input = { ...f.input, projectConfigurationPath };
+  await assert.rejects(f.runner.run(input), {
+    code: "ERR_CLAUDE_PERMISSION_DENIED",
+  });
+
+  const { runStore, runner } = f.reopen();
+  const { events } = await runStore.loadRunHistory(runId);
+  const index = events.findIndex(({ state }) => state.pause?.role);
+  const { state: reviewing } = events[index - 1];
+  const { state: failed } = events[index];
+  const pause = {
+    reason: "internal_failure",
+    code: "ERR_CLAUDE_PERMISSION_DENIED",
+    diagnosticClass: "permission_bash_unclassified",
+    role: "reviewer",
+  };
+  assert.equal(reviewing.roles.reviewer.backend, "claude");
+  assert.deepEqual(reviewing.activeTurn, { role: "reviewer", phase: "review" });
+  const attempt = reviewing.observations.attempts.at(-1);
+  assert.equal(attempt.role, "reviewer");
+  assert.equal(attempt.status, "active");
+  assert.equal(failed.activeTurn, null);
+  for (const field of ["preparation", "executionProcess", "executionResource"])
+    assert.equal(failed[field], null);
+  assert.deepEqual(failed.observations.attempts.at(-1), {
+    ...attempt,
+    status: "interrupted",
+    accounting: "incomplete",
+  });
+  assert.deepEqual(failed.pause, pause);
+  assert.deepEqual(failed.pipelineState, {
+    ...reviewing.pipelineState,
+    workflowState: "FAILED",
+  });
+  assert.equal(failed.pipelineState.reviewApproved, false);
+  assert.deepEqual(failed.counters, reviewing.counters);
+  assert.deepEqual(failed.hashes, reviewing.hashes);
+  assert.equal(index, events.length - 1);
+  await assert.rejects(readFile(join(f.taskPath, "plan.md")), {
+    code: "ENOENT",
+  });
+
+  const turns = f.calls.length;
+  const probes = f.probes.length;
+  assert.deepEqual((await runner.resume({ runId })).run.pause, pause);
+  await writeFile(projectConfigurationPath, '{"schemaVersion":1}\n');
+  const drifted = await runner.resume({ runId });
+  assert.deepEqual(drifted.run.pause, pause);
+  assert.equal(drifted.run.pipelineState.workflowState, "FAILED");
+  assert.equal(f.calls.length, turns);
+  assert.equal(f.probes.length, probes);
+
+  const explanation = `The read-only Reviewer turn ended with a terminal provider permission diagnostic. The saved draft was preserved without Reviewer approval and no plan was written; this run cannot resume, so start a new run. Adapter diagnostic: ${pause.diagnosticClass}.`;
+  const evidence = [
+    "Failed role: reviewer.",
+    `Adapter diagnostic: ${pause.diagnosticClass}.`,
+    "Saved draft: preserved without Reviewer approval.",
+  ];
+  let output = "";
+  assert.equal(
+    await main(["status", "--run", runId], {
+      runner,
+      stdout: {
+        write: (value) => {
+          output += value;
+        },
+      },
+      stderr: { write: (value) => assert.fail(value) },
+    }),
+    0,
+  );
+  assert.ok(output.includes(`Explanation: ${explanation}`));
+  assert.ok(
+    output.includes(
+      `Evidence:\n${evidence.map((line) => `  ${line}`).join("\n")}\n`,
+    ),
+  );
+  assert.doesNotMatch(output, /Next actions:|Resume state:/u);
+
+  const [clientTransport, serverTransport] =
+    InMemoryTransport.createLinkedPair();
+  const server = createMcpServer({
+    runner,
+    runStore,
+    issueReportingEnabled: false,
+  });
+  const client = new Client({ name: "authoring-status", version: "1.0.0" });
+  t.after(async () => {
+    await client.close();
+    await server.close();
+  });
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+  const status = await client.callTool({
+    name: "run_status",
+    arguments: { runId },
+  });
+  assert.equal(status.isError, undefined);
+  const projected = status.structuredContent.pause;
+  assert.equal(projected.explanation, explanation);
+  assert.deepEqual(projected.evidence, evidence);
+  assert.equal(projected.resumeState, null);
+  assert.deepEqual(projected.nextActions, []);
+  assert.doesNotMatch(
+    JSON.stringify({ events, output, status }),
+    new RegExp(marker, "u"),
+  );
 });
 
 test("configured custom authoring freezes declarations and publishes only its plan in an ordinary directory", async (t) => {

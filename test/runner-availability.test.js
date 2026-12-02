@@ -30,6 +30,7 @@ import {
   recordReadOnlyCatalogMiss,
 } from "./support/model-catalog.js";
 import { outputExhaustion } from "./support/output-exhaustion.js";
+import { getPipeline } from "../src/pipeline-registry.js";
 import { createRunner } from "../src/runner/index.js";
 import { parseRunnerConfiguration } from "../src/config/index.js";
 import { createModelCatalogRecovery } from "../src/runner/model-catalog.js";
@@ -3820,5 +3821,149 @@ for (const disposition of ["authentication_required", "output_exhausted"]) {
         .map(({ kind }) => kind),
       ["retry-scheduled", "retry-started", "recovered"],
     );
+  });
+}
+
+for (const outcome of ["response", "failure"]) {
+  test(`guarded transitions ${outcome === "response" ? "refuse pending response reconciliation" : "keep a durable availability retry after a failure"}`, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "availability-guard-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const projectPath = join(root, "project"),
+      taskPath = join(root, "task");
+    await Promise.all([mkdir(projectPath), mkdir(taskPath)]);
+    await writeFile(join(taskPath, "task.md"), "Plan a change.\n");
+    let now = Date.parse("2026-09-29T10:00:00.000Z");
+    const store = createRunStore({
+      stateRoot: join(root, "state"),
+      clock: () => new Date(now),
+    });
+    // Typed provider errors pass through the Runner's real normalization.
+    const failure = (fields) =>
+      new CodexAdapterError("Provider turn failed.", {
+        code: "ERR_CODEX_TURN_FAILED",
+        ...fields,
+      });
+    let runId, before, guarded, previous, refusal;
+    let calls = 0;
+    const snapshot = ({ allowedPaths }) => ({
+      schemaVersion: 1,
+      projectPath,
+      allowedPaths,
+      contentFingerprint: fingerprint,
+    });
+    const load = () =>
+      createRunStore({ stateRoot: join(root, "state") }).loadRun(runId);
+    // A successful response arms reconciliation until the turn retires.
+    const guard = (runtime) =>
+      Object.freeze({
+        ...runtime,
+        async finishAgentTurn(turn, options) {
+          if (outcome === "response" && calls === 2 && before === undefined) {
+            before = await load();
+            refusal = await runtime
+              .transition({ activeTurn: null }, { validate() {} })
+              .catch((cause) => cause);
+            guarded = await load();
+          }
+          return runtime.finishAgentTurn(turn, options);
+        },
+        async transition(patch, options) {
+          if (outcome === "response" || calls !== 2 || before !== undefined)
+            return runtime.transition(patch, options);
+          before = await load();
+          guarded = await runtime.transition(patch, {
+            ...options,
+            validate(next, leased) {
+              previous = leased;
+            },
+          });
+          return guarded;
+        },
+      });
+    const runner = createRunner({
+      runStore: store,
+      availabilityClock: () => now,
+      availabilityWait: async (ms) => {
+        now += ms;
+      },
+      getPipeline: (id) =>
+        id === planAuthoringPipeline.id
+          ? Object.freeze({
+              ...planAuthoringPipeline,
+              workflow: Object.freeze({
+                ...planAuthoringPipeline.workflow,
+                run: (input) =>
+                  planAuthoringPipeline.workflow.run({
+                    ...input,
+                    runtime: guard(input.runtime),
+                  }),
+              }),
+            })
+          : getPipeline(id),
+      loadConfiguration: async () =>
+        parseRunnerConfiguration(
+          JSON.stringify({ schemaVersion: 1, defaultBackend: "codex" }),
+        ),
+      onActivity: async (event) => {
+        runId = event.runId;
+      },
+      git: {
+        async assertUnchanged() {},
+        async inspectPath({ path }) {
+          return { path, exists: false };
+        },
+        async snapshot(input) {
+          return snapshot(input);
+        },
+        async preflight(input) {
+          return { snapshot: snapshot(input) };
+        },
+      },
+      adapters: {
+        codex: {
+          async probe() {
+            return capabilities();
+          },
+          async run() {
+            if (++calls === 1)
+              throw failure({
+                diagnosticClass: "turn_server_overloaded",
+                availabilityReason: "temporarily_overloaded",
+                recoverable: true,
+              });
+            if (outcome === "failure")
+              throw failure({ diagnosticClass: "turn_bad_request" });
+            return { structured: null };
+          },
+        },
+      },
+    });
+    await assert.rejects(
+      runner.run({
+        pipelineId: "plan-authoring",
+        projectPath,
+        taskPath,
+        settingOverrides: { mode: "lazy" },
+      }),
+      outcome === "response"
+        ? { code: "ERR_INVALID_PLAN_AUTHORING_OUTPUT" }
+        : {
+            code: "ERR_CODEX_TURN_FAILED",
+            diagnosticClass: "turn_bad_request",
+          },
+    );
+    assert.equal(before.availabilityRetry.attempt, 1);
+    const settled = await store.loadRun(runId);
+    if (outcome === "response") {
+      assert.equal(refusal.code, "ERR_INVALID_TRANSITION_OPTIONS");
+      assert.deepEqual(guarded, before);
+      // The refused write left reconciliation pending for the turn's retirement.
+      assert.equal(settled.availabilityRetry, null);
+    } else {
+      assert.deepEqual(previous, before);
+      assert.equal(guarded.revision, before.revision + 1);
+      assert.deepEqual(guarded.availabilityRetry, before.availabilityRetry);
+      assert.deepEqual(settled, guarded);
+    }
   });
 }

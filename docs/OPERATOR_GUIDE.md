@@ -618,19 +618,18 @@ original native-platform proof of concept nor those later implementations.
 Execution implementation/finding-resolution and polishing finding-report failures
 keep candidates. One read-only restatement precedes `writable_output_invalid` or
 polishing `resolution_output_invalid`. Polishing stagnation Arbiters get one
-read-only correction before `arbitration_output_invalid`; lost invocations pause
+read-only correction before `arbitration_output_invalid`; lost ones pause
 directly (latest validated diagnostic, findings, candidate, spent allowances kept;
 not `output_exhausted`). Execution pauses there on repeated proven rejection;
-interrupted retries rebuild read-only. Semantically invalid authoring
-Reviewer/Arbiter results pause at once as
-`review_output_invalid`/`arbitration_output_invalid`, keeping role,
-`REVIEW`/`REVISE` checkpoint, draft, findings, budgets, unspent allowance. Each
-offered CLI/MCP null resume grants one read-only retry (authoring: that role,
-Arbiter fresh; none automatic); `finding_repair_required` grants one repair,
-`fix_limit_reached` needs its budget grant. Never renew attempts, invent
-dispositions, replay effects or edit state. Resolve `environment_blocked`
-prerequisites first. Candidate edits, input/config drift and read-only contamination
-keep safety stops, all review/correction/effect gates
+interrupted retries rebuild read-only. Invalid authoring Reviewer/Arbiter results
+pause as `review_output_invalid`/`arbitration_output_invalid`, keeping role,
+checkpoint, draft, findings, budgets, unspent allowance; Reviewer permission
+`FAILED` is terminal, draft unapproved: start a new run. Each offered null resume
+grants one read-only retry (authoring: that role, Arbiter fresh; none automatic);
+`finding_repair_required` grants one repair, `fix_limit_reached` needs its budget
+grant. Never renew attempts, invent dispositions, replay effects, edit state.
+Resolve `environment_blocked` prerequisites first. Candidate edits, input/config
+drift and read-only contamination keep safety stops and all gates
 (`docs/product/VALIDATION_AND_REVIEW.md`).
 
 New native sessions use `[<full Runner run UUID>] <bounded description>` on both

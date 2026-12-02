@@ -42,9 +42,17 @@ import { ROLE_RESULT_RULES_INSTRUCTIONS } from "../src/prompts.js";
 import { normalizeReviewResult } from "../src/workflow-contract.js";
 
 import {
+  ClaudeAdapterError,
+  CodexAdapterError,
+  normalizeAdapterFailure,
+  STRUCTURED_OUTPUT_FAILURE_CLASS,
+  terminalAdapterDiagnostic,
+} from "../../../src/agents/index.js";
+import {
   attachAvailability,
   availabilityFailure,
 } from "../../../test/support/availability.js";
+import { attachInactivity } from "../../../test/support/inactivity.js";
 import {
   attachAuthentication,
   authenticationFailure,
@@ -413,6 +421,17 @@ function createClarificationService({
   });
 }
 
+function frozenCopy(value) {
+  const freeze = (item) => {
+    if (item !== null && typeof item === "object") {
+      Object.values(item).forEach(freeze);
+      Object.freeze(item);
+    }
+    return item;
+  };
+  return freeze(structuredClone(value));
+}
+
 async function createFixture(
   t,
   {
@@ -420,6 +439,7 @@ async function createFixture(
     clarificationIgnored = true,
     criteriaPath = null,
     emptyClarification = false,
+    externalTask = false,
     interactive = false,
     mode = "independent",
     planKind = "commit",
@@ -437,7 +457,10 @@ async function createFixture(
   } = {},
 ) {
   const projectPath = await mkdtemp(join(tmpdir(), "agent-runner-authoring-"));
-  const taskPath = join(projectPath, "task");
+  const taskRoot = externalTask
+    ? await mkdtemp(join(tmpdir(), "agent-runner-authoring-task-"))
+    : projectPath;
+  const taskPath = join(taskRoot, "task");
   const clarificationPath = join(taskPath, "clarifications.md");
   const planPath = join(taskPath, "plan.md");
   if (planKind === "commit")
@@ -459,7 +482,13 @@ async function createFixture(
   if (emptyClarification) {
     await writeFile(clarificationPath, "");
   }
-  t.after(() => rm(projectPath, { recursive: true, force: true }));
+  t.after(() =>
+    Promise.all(
+      [projectPath, taskRoot].map((path) =>
+        rm(path, { recursive: true, force: true }),
+      ),
+    ),
+  );
 
   const queues = {
     planner: [...planner],
@@ -529,6 +558,10 @@ async function createFixture(
     hashes: {},
     pause: null,
     activeTurn: null,
+    preparation: null,
+    executionProcess: null,
+    executionResource: null,
+    observations: null,
     sessionLineage: { source: sourceSession, children: [] },
     pipelineState: createPlanAuthoringState({
       proactiveClarification,
@@ -629,12 +662,15 @@ async function createFixture(
             }),
       };
     },
+    terminalAdapterDiagnostic,
     async transition(patch, options) {
-      currentRun = {
+      const next = {
         ...currentRun,
         ...patch,
         revision: currentRun.revision + 1,
       };
+      options?.validate?.(frozenCopy(next), frozenCopy(currentRun));
+      currentRun = next;
       transitions.push({ patch, options });
       return currentRun;
     },
@@ -855,7 +891,7 @@ test("writes one validated plan through independent source-session forks", async
 });
 
 test("selects lazy Planner-only mode and migrates legacy runs to independent", async (t) => {
-  assert.equal(planAuthoringPipeline.stateVersion, 10);
+  assert.equal(planAuthoringPipeline.stateVersion, 11);
   const currentState = createPlanAuthoringState();
   const legacyAuthenticationState = { ...currentState };
   delete legacyAuthenticationState.authenticationSourceForkRecovery;
@@ -934,15 +970,45 @@ test("selects lazy Planner-only mode and migrates legacy runs to independent", a
   await inProgress.run();
   const failed = await createFixture(t, { reviewer: [null] });
   await assert.rejects(failed.run(), /no structured result/u);
-  for (const run of [inProgress.currentRun, failed.currentRun]) {
+  const diagnosed = await createFixture(t, {
+    onRoleRun(role) {
+      if (role === "planner")
+        throw normalizeAdapterFailure(
+          "codex",
+          new CodexAdapterError("Delegated.", {
+            code: "ERR_CODEX_ISOLATION",
+            diagnosticClass: "operation_multi_agent",
+          }),
+        );
+    },
+    reviewer: [],
+  });
+  await assert.rejects(diagnosed.run(), { code: "ERR_CODEX_ISOLATION" });
+  assert.equal(
+    diagnosed.currentRun.pause.diagnosticClass,
+    "operation_multi_agent",
+  );
+  for (const run of [
+    inProgress.currentRun,
+    failed.currentRun,
+    diagnosed.currentRun,
+  ]) {
     const versionNine = { ...structuredClone(run), pipelineStateVersion: 9 };
     const migratedNine = planAuthoringPipeline.migrations[9](versionNine);
     assert.deepEqual(migratedNine, versionNine.pipelineState);
     assert.ok(Object.isFrozen(migratedNine));
-    planAuthoringPipeline.workflow.validateRun({
+    const versionTen = {
       ...versionNine,
       pipelineStateVersion: 10,
       pipelineState: migratedNine,
+    };
+    const migratedTen = planAuthoringPipeline.migrations[10](versionTen);
+    assert.deepEqual(migratedTen, versionNine.pipelineState);
+    assert.ok(Object.isFrozen(migratedTen));
+    planAuthoringPipeline.workflow.validateRun({
+      ...versionTen,
+      pipelineStateVersion: 11,
+      pipelineState: migratedTen,
     });
   }
   assert.equal(failed.currentRun.pipelineState.workflowState, "FAILED");
@@ -3404,6 +3470,339 @@ test("acknowledged children override ambiguous or no-turn-effect source-fork rec
         assert.equal((await f.run()).sessionLineage.children.length, 1);
         assert.equal(f.calls.planner.length, 2);
       }
+});
+
+const PERMISSION_CODE = "ERR_CLAUDE_PERMISSION_DENIED";
+const PERMISSION_CLASS = "permission_bash_unclassified";
+const DENIED_MARKER = "DO_NOT_PERSIST_DENIED_COMMAND";
+const REVIEWER_FAILURE = Object.freeze({
+  reason: "internal_failure",
+  code: PERMISSION_CODE,
+  diagnosticClass: PERMISSION_CLASS,
+  role: "reviewer",
+});
+
+function reviewerDenial() {
+  return normalizeAdapterFailure(
+    "claude",
+    new ClaudeAdapterError(`Denied ${DENIED_MARKER}.`, {
+      code: PERMISSION_CODE,
+      diagnosticClass: PERMISSION_CLASS,
+    }),
+  );
+}
+
+test("attributes a terminal Reviewer permission denial without approving the saved draft", async (t) => {
+  const denial = reviewerDenial();
+  let reviewing;
+  const fixture = await createFixture(t, {
+    onRoleRun(role) {
+      if (role !== "reviewer") return;
+      reviewing = structuredClone(fixture.currentRun);
+      throw denial;
+    },
+    reviewer: [],
+  });
+
+  await assert.rejects(fixture.run(), (cause) => cause === denial);
+
+  const failed = fixture.currentRun;
+  assert.deepEqual(failed.pause, REVIEWER_FAILURE);
+  assert.equal(failed.activeTurn, null);
+  const settlement = fixture.transitions.at(-1);
+  assert.deepEqual(settlement.patch.pause, REVIEWER_FAILURE);
+  assert.equal(settlement.patch.activeTurn, null);
+  assert.equal(settlement.options.retireTurnObservation, true);
+  assert.deepEqual(reviewing.activeTurn, { role: "reviewer", phase: "review" });
+  assert.deepEqual(failed.pipelineState, {
+    ...reviewing.pipelineState,
+    workflowState: "FAILED",
+  });
+  assert.notEqual(failed.pipelineState.draft, null);
+  assert.equal(failed.pipelineState.reviewApproved, false);
+  assert.deepEqual(failed.counters, reviewing.counters);
+  await assert.rejects(readFile(fixture.planPath, "utf8"), { code: "ENOENT" });
+  assert.doesNotMatch(
+    JSON.stringify({ failed, transitions: fixture.transitions }),
+    new RegExp(DENIED_MARKER, "u"),
+  );
+  assert.deepEqual(planAuthoringPipeline.projections.pause(failed), {
+    reason: "internal_failure",
+    code: PERMISSION_CODE,
+    explanation: `The read-only Reviewer turn ended with a terminal provider permission diagnostic. The saved draft was preserved without Reviewer approval and no plan was written; this run cannot resume, so start a new run. Adapter diagnostic: ${PERMISSION_CLASS}.`,
+    evidence: [
+      "Failed role: reviewer.",
+      `Adapter diagnostic: ${PERMISSION_CLASS}.`,
+      "Saved draft: preserved without Reviewer approval.",
+    ],
+    resumeState: null,
+    nextActions: [],
+  });
+
+  const turns = { planner: fixture.calls.planner.length, reviewer: 1 };
+  const transitions = fixture.transitions.length;
+  assert.deepEqual(await fixture.run(), failed);
+  assert.equal(fixture.calls.planner.length, turns.planner);
+  assert.equal(fixture.calls.reviewer.length, turns.reviewer);
+  assert.equal(fixture.transitions.length, transitions);
+});
+
+test("attributes a Reviewer permission denial over recorded provider recovery", async (t) => {
+  for (const recovery of ["availabilityRetry", "inactivityRecovery"]) {
+    const denial = reviewerDenial();
+    let started, recorded;
+    const fixture = await createFixture(t, {
+      async onRoleRun(role, request, count) {
+        if (role !== "reviewer") return;
+        if (recovery === "availabilityRetry" && count === 1)
+          throw availabilityFailure();
+        started = structuredClone(fixture.currentRun[recovery]);
+        // Reconstruction is reserved inside the invocation that is denied.
+        if (recovery === "inactivityRecovery")
+          assert.equal(await request.onFreshSession(), true);
+        recorded = structuredClone(fixture.currentRun[recovery]);
+        throw denial;
+      },
+      reviewer: [],
+    });
+    if (recovery === "availabilityRetry") attachAvailability(fixture);
+    else await attachInactivity(fixture);
+
+    await assert.rejects(fixture.run(), (cause) => cause === denial);
+
+    assert.deepEqual(fixture.currentRun.pause, REVIEWER_FAILURE);
+    if (recovery === "inactivityRecovery") {
+      assert.equal(started, null);
+      assert.equal(recorded.status, "reconstructing");
+    } else assert.equal(recorded.attempt, 1);
+    assert.deepEqual(fixture.currentRun[recovery], recorded);
+    assert.equal(
+      fixture.calls.reviewer.length,
+      recovery === "availabilityRetry" ? 2 : 1,
+    );
+  }
+});
+
+test("an unmet leased precondition leaves the interrupted REVIEW checkpoint", async (t) => {
+  for (const [retained, marked] of [
+    ["observations", false],
+    ["executionResource", false],
+    // The Runner marks a failure whose storage cleanup is still pending.
+    ["executionResource", true],
+  ]) {
+    const denial = reviewerDenial();
+    if (marked) denial.executionResourceRetained = true;
+    let reviewing;
+    const fixture = await createFixture(t, {
+      onRoleRun(role, _request, count) {
+        if (role !== "reviewer" || count > 1) return;
+        fixture.currentRun[retained] =
+          retained === "observations"
+            ? {
+                schemaVersion: 2,
+                omittedAttempts: 0,
+                attempts: [{ role: "reviewer", status: "active" }],
+              }
+            : { id: "retained-resource" };
+        reviewing = structuredClone(fixture.currentRun);
+        throw denial;
+      },
+    });
+
+    await assert.rejects(fixture.run(), (cause) => cause === denial);
+
+    assert.ok(
+      fixture.transitions.every(
+        ({ patch }) => patch?.pause?.role === undefined,
+      ),
+    );
+    assert.deepEqual(fixture.currentRun, reviewing);
+    assert.equal(fixture.currentRun.pipelineState.workflowState, "REVIEW");
+    // Leased recovery retires the retained observation or resource.
+    fixture.currentRun[retained] = null;
+    const recovered = await fixture.run();
+    assert.equal(recovered.pipelineState.workflowState, "DONE");
+    assert.equal(fixture.calls.reviewer.length, 2);
+  }
+});
+
+test("default commit input drift before Reviewer attribution invalidates the draft", async (t) => {
+  const fixture = await createFixture(t, {
+    externalTask: true,
+    async onRoleRun(role) {
+      if (role !== "reviewer") return;
+      await writeFile(join(fixture.taskPath, "task.md"), "Changed task.\n");
+      throw reviewerDenial();
+    },
+    reviewer: [],
+  });
+
+  const result = await fixture.run();
+
+  assert.equal(result.pipelineState.workflowState, "WAITING_FOR_USER");
+  assert.equal(result.pause.reason, "input_changed");
+  assert.equal(result.pipelineState.draft, null);
+});
+
+test("other terminal failures keep their generic record", async (t) => {
+  const lookalike = (fields) =>
+    normalizeAdapterFailure(
+      "claude",
+      Object.assign(new Error("denied"), { code: PERMISSION_CODE, ...fields }),
+    );
+  for (const [role, failure, pause] of [
+    [
+      "reviewer",
+      lookalike({ diagnosticClass: PERMISSION_CLASS }),
+      { reason: "internal_failure", code: PERMISSION_CODE },
+    ],
+    [
+      "reviewer",
+      lookalike({
+        failure: {
+          failureClass: PERMISSION_CLASS,
+          checkpoint: "turn",
+          outcome: "rejected",
+          effect: "none",
+          retry: "transient",
+        },
+      }),
+      { reason: "internal_failure", code: PERMISSION_CODE },
+    ],
+    [
+      "planner",
+      reviewerDenial(),
+      {
+        reason: "internal_failure",
+        code: PERMISSION_CODE,
+        diagnosticClass: PERMISSION_CLASS,
+      },
+    ],
+    [
+      "reviewer",
+      normalizeAdapterFailure(
+        "codex",
+        new CodexAdapterError("Delegated.", {
+          code: "ERR_CODEX_ISOLATION",
+          diagnosticClass: "operation_multi_agent",
+        }),
+      ),
+      {
+        reason: "internal_failure",
+        code: "ERR_CODEX_ISOLATION",
+        diagnosticClass: "operation_multi_agent",
+      },
+    ],
+    [
+      "reviewer",
+      normalizeAdapterFailure(
+        "claude",
+        new ClaudeAdapterError("Capacity.", {
+          code: "ERR_CLAUDE_SETTINGS_CAPACITY",
+          diagnosticClass: "operation_settings_capacity",
+        }),
+      ),
+      {
+        reason: "internal_failure",
+        code: "ERR_CLAUDE_SETTINGS_CAPACITY",
+        diagnosticClass: "operation_settings_capacity",
+      },
+    ],
+    [
+      "reviewer",
+      normalizeAdapterFailure(
+        "claude",
+        new ClaudeAdapterError("Claude returned invalid structured output.", {
+          code: "ERR_CLAUDE_STRUCTURED_OUTPUT",
+          failureClass: STRUCTURED_OUTPUT_FAILURE_CLASS,
+        }),
+      ),
+      { reason: "internal_failure", code: "ERR_CLAUDE_STRUCTURED_OUTPUT" },
+    ],
+  ]) {
+    const fixture = await createFixture(t, {
+      onRoleRun(current, _request, count) {
+        if (current === role && (role === "reviewer" || count === 2))
+          throw failure;
+      },
+      reviewer: [],
+    });
+    await assert.rejects(fixture.run());
+    assert.equal(fixture.currentRun.pipelineState.workflowState, "FAILED");
+    assert.deepEqual(fixture.currentRun.pause, pause);
+  }
+});
+
+test("validates the attributed Reviewer failure only at a settled REVIEW checkpoint", async (t) => {
+  const fixture = await createFixture(t, {
+    onRoleRun(role) {
+      if (role === "reviewer") throw reviewerDenial();
+    },
+    reviewer: [],
+  });
+  await assert.rejects(fixture.run());
+  const failed = fixture.currentRun;
+  const { validateRun } = planAuthoringPipeline.workflow;
+  validateRun(failed);
+  // Validation and projection share the bounded 64-character class limit.
+  const longest = `permission_${"a".repeat(53)}`;
+  const bounded = {
+    ...failed,
+    pause: { ...failed.pause, diagnosticClass: longest },
+  };
+  validateRun(bounded);
+  assert.deepEqual(planAuthoringPipeline.projections.pause(bounded).evidence, [
+    "Failed role: reviewer.",
+    `Adapter diagnostic: ${longest}.`,
+    "Saved draft: preserved without Reviewer approval.",
+  ]);
+  assert.throws(() =>
+    validateRun({
+      ...bounded,
+      pause: { ...bounded.pause, diagnosticClass: `${longest}a` },
+    }),
+  );
+  const active = {
+    schemaVersion: 2,
+    omittedAttempts: 0,
+    attempts: [{ role: "reviewer", status: "active" }],
+  };
+  const variant = (change) => {
+    const run = structuredClone(failed);
+    change(run);
+    return run;
+  };
+  for (const change of [
+    (run) => (run.pause.diagnosticClass = "operation_settings_capacity"),
+    (run) => {
+      run.pipelineState.settings.mode = "lazy";
+      run.roles = { planner: run.roles.planner };
+    },
+    (run) => (run.pipelineState.reviewApproved = true),
+    (run) => (run.activeTurn = { role: "reviewer", phase: "review" }),
+    (run) => (run.preparation = { phase: "retained" }),
+    (run) => (run.executionProcess = { pid: 1 }),
+    (run) => (run.executionResource = { id: "retained-resource" }),
+    (run) => (run.observations = active),
+    (run) => (run.pipelineState.settings.mode = "combined"),
+    (run) => (run.pipelineState.clarificationFrozen = false),
+  ])
+    assert.throws(() => validateRun(variant(change)), {
+      message: "Plan-authoring Reviewer failure is invalid.",
+    });
+  for (const pause of [
+    { reason: "internal_failure", code: PERMISSION_CODE },
+    {
+      reason: "internal_failure",
+      code: PERMISSION_CODE,
+      diagnosticClass: PERMISSION_CLASS,
+    },
+  ])
+    for (const change of [
+      (run) => (run.executionResource = { id: "retained-resource" }),
+      (run) => (run.observations = active),
+    ])
+      validateRun(variant((run) => change(Object.assign(run, { pause }))));
 });
 
 test("persists a forbidden-delegation diagnostic without provider data", async (t) => {

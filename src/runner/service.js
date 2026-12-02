@@ -1937,8 +1937,24 @@ export function createRunner(options = {}) {
       },
       async transition(
         patch,
-        { activity, expectedRevision, retainProviderRecovery } = {},
+        {
+          activity,
+          expectedRevision,
+          retainProviderRecovery,
+          validate,
+          retireTurnObservation,
+        } = {},
       ) {
+        // Recovery completion appends bypass the validator, so a guarded
+        // settlement never combines with pending response reconciliation.
+        if (
+          (validate !== undefined || retireTurnObservation !== undefined) &&
+          (providerResponseRole !== null || retainProviderRecovery)
+        )
+          throw new RunnerError(
+            "A guarded transition cannot reconcile a provider response.",
+            { code: "ERR_INVALID_TRANSITION_OPTIONS" },
+          );
         // Reconcile safe content and correction accounting atomically with the
         // response reset, so owner loss cannot turn a retry into a second fix.
         const reconciled = retainProviderRecovery
@@ -1946,16 +1962,21 @@ export function createRunner(options = {}) {
           : await reconcileProviderResponse({ patch, expectedRevision });
         if (retainProviderRecovery) providerResponseRole = null;
         if (reconciled !== undefined && activity == null) return reconciled;
-        const next = await runStore.transitionRun(lease, patch, {
-          activity,
-          expectedRevision: reconciled?.revision ?? expectedRevision,
-          writableCatalogRejection: catalogRetry.writableRejectionFor(
-            patch.pause,
-          ),
-          commitCatalogRejection: catalogRetry.commitRejectionFor(
-            patch.pipelineState?.pendingCommit,
-          ),
-        });
+        const next = await runStore.transitionRun(
+          lease,
+          patch,
+          {
+            activity,
+            expectedRevision: reconciled?.revision ?? expectedRevision,
+            writableCatalogRejection: catalogRetry.writableRejectionFor(
+              patch.pause,
+            ),
+            commitCatalogRejection: catalogRetry.commitRejectionFor(
+              patch.pipelineState?.pendingCommit,
+            ),
+          },
+          { validate, retireTurnObservation },
+        );
         await publish(activity, next);
         return next;
       },

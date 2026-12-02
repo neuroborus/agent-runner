@@ -324,6 +324,8 @@ export async function runPlanAuthoring({
       pause = currentRun.pause,
       publicActivity,
       nextActiveTurn,
+      validate,
+      retireTurnObservation,
     } = {},
   ) {
     currentRun = await runtime.transition(
@@ -334,7 +336,13 @@ export async function runPlanAuthoring({
         pipelineState: nextPipelineState,
         ...(nextActiveTurn === undefined ? {} : { activeTurn: nextActiveTurn }),
       },
-      { activity: publicActivity },
+      {
+        activity: publicActivity,
+        ...(validate === undefined ? {} : { validate }),
+        ...(retireTurnObservation === undefined
+          ? {}
+          : { retireTurnObservation }),
+      },
     );
     assertRun(currentRun);
     return currentRun;
@@ -393,6 +401,69 @@ export async function runPlanAuthoring({
               ? `Plan authoring failed: ${code}.`
               : `Plan authoring failed: ${code} (${diagnosticClass}).`,
           ),
+        },
+      );
+    } catch {}
+    throw cause;
+  }
+
+  // Only a typed terminal permission rejection of the unapproved review
+  // attributes the failure; every other cause keeps the generic record.
+  function reviewerPermissionDiagnostic(role, cause) {
+    const state = pipelineState();
+    if (
+      cause === undefined ||
+      role !== "reviewer" ||
+      state.workflowState !== "REVIEW" ||
+      state.draft === null ||
+      state.reviewApproved ||
+      cause.failure?.outcome !== "rejected" ||
+      cause.failure.checkpoint !== "turn" ||
+      cause.failureClass === STRUCTURED_OUTPUT_FAILURE_CLASS
+    )
+      return null;
+    const diagnostic = runtime.terminalAdapterDiagnostic?.(cause);
+    return diagnostic?.diagnosticClass?.startsWith("permission_") === true
+      ? diagnostic
+      : null;
+  }
+
+  // One leased write retires the exact Reviewer turn and its own observation;
+  // a rejected precondition leaves the interrupted REVIEW checkpoint intact.
+  async function failReviewerPermission({ code, diagnosticClass }, cause) {
+    const turn = activeTurn("reviewer", "REVIEW");
+    dispositionPausePersistence = true;
+    try {
+      await transition(
+        { ...pipelineState(), workflowState: "FAILED" },
+        {
+          nextActiveTurn: null,
+          retireTurnObservation: true,
+          pause: {
+            reason: "internal_failure",
+            code,
+            diagnosticClass,
+            role: "reviewer",
+          },
+          publicActivity: activity(
+            "runner",
+            "plan-authoring",
+            "failed",
+            `Plan authoring failed: ${code} (${diagnosticClass}).`,
+          ),
+          validate(next, previous) {
+            if (
+              !isDeepStrictEqual(previous.activeTurn, turn) ||
+              previous.preparation !== null ||
+              previous.executionProcess !== null ||
+              previous.executionResource !== null ||
+              next.observations?.attempts.at(-1)?.status === "active"
+            )
+              throw workflowError(
+                "Reviewer failure cannot settle the active turn.",
+              );
+            assertRun(next);
+          },
         },
       );
     } catch {}
@@ -723,17 +794,20 @@ ${evidence.inputs.criteria ? `User criteria (${evidence.inputs.criteria.path}):\
         response = await runtime.adapters[role].run(request);
       } catch (cause) {
         agentError = cause;
-        if (isOwnershipFailure(cause)) throw cause;
+        if (isOwnershipFailure(cause)) {
+          // Retained custody cannot settle the denial; keep REVIEW recoverable.
+          if (reviewerPermissionDiagnostic(role, cause) !== null)
+            dispositionPausePersistence = true;
+          throw cause;
+        }
       }
       await safety.assertUnchanged(snapshot);
       await safety.assertUnchanged(pipelineState().repositoryBaseline);
-      if (
-        (custom ||
-          pipelineState().settings.criteriaPath !== null ||
-          pipelineState().settings.sourceReferences.length > 0) &&
-        (await readCurrentInputs()) === null
-      )
-        return null;
+      const inputsRead =
+        custom ||
+        pipelineState().settings.criteriaPath !== null ||
+        pipelineState().settings.sourceReferences.length > 0;
+      if (inputsRead && (await readCurrentInputs()) === null) return null;
       repositoryReconciled = true;
       if (runtime.catalogRetry?.eligible(agentError)) {
         await pause("backend_unavailable", {
@@ -785,6 +859,14 @@ ${evidence.inputs.criteria ? `User criteria (${evidence.inputs.criteria.path}):\
                 : {},
         );
         return null;
+      }
+      const permissionDiagnostic = reviewerPermissionDiagnostic(
+        role,
+        agentError,
+      );
+      if (permissionDiagnostic !== null) {
+        if (!inputsRead && (await readCurrentInputs()) === null) return null;
+        await failReviewerPermission(permissionDiagnostic, agentError);
       }
     } finally {
       if (
@@ -2145,6 +2227,7 @@ ${findingPrompt(pipelineState())}`,
   } catch (cause) {
     if (
       dispositionPausePersistence ||
+      pipelineState().workflowState === "FAILED" ||
       ["ERR_AVAILABILITY_RECOVERY", "ERR_INACTIVITY_RECOVERY"].includes(
         cause?.code,
       )

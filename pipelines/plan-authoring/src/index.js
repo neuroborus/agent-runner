@@ -11,6 +11,7 @@ import {
   assertCatalogTransition,
   assertRun as validateRun,
   isOutputDiagnostic,
+  isPermissionDiagnosticClass,
   isReviewOutputDiagnostic,
   matchesCatalogReservation,
   PLAN_AUTHORING_STATE_VERSION,
@@ -123,6 +124,8 @@ const PUBLIC_PAUSE_EXPLANATIONS = Object.freeze({
   arbitration_output_invalid:
     "The Arbiter result violated its contract. The frozen draft, blockers and budgets are preserved; a null resume retries the same read-only arbitration checkpoint.",
 });
+const REVIEWER_PERMISSION_FAILURE_EXPLANATION =
+  "The read-only Reviewer turn ended with a terminal provider permission diagnostic. The saved draft was preserved without Reviewer approval and no plan was written; this run cannot resume, so start a new run.";
 const REVIEW_OUTPUT_EVIDENCE_ROLES = Object.freeze({
   review_output_invalid: Object.freeze({ role: "reviewer", label: "Reviewer" }),
   arbitration_output_invalid: Object.freeze({
@@ -145,7 +148,20 @@ function publicExplanation(pause, fallback) {
     : fallback;
 }
 
+const isReviewerPermissionFailure = (run) =>
+  run.pipelineState.workflowState === "FAILED" &&
+  run.pause.reason === "internal_failure" &&
+  run.pause.role === "reviewer" &&
+  isPermissionDiagnosticClass(run.pause.diagnosticClass);
+
 function publicEvidence(run) {
+  if (isReviewerPermissionFailure(run)) {
+    return Object.freeze([
+      "Failed role: reviewer.",
+      `Adapter diagnostic: ${run.pause.diagnosticClass}.`,
+      "Saved draft: preserved without Reviewer approval.",
+    ]);
+  }
   if (run.pause.reason === "output_exhausted") {
     return Object.freeze([
       `Suspended role: ${run.pause.role}.`,
@@ -223,9 +239,11 @@ function projectPause(run) {
     run.pause.reason,
   );
   const reason = knownReason ? run.pause.reason : "unknown_pause";
-  const explanation = knownReason
-    ? PUBLIC_PAUSE_EXPLANATIONS[reason]
-    : "No public diagnostic is available for this pause.";
+  const explanation = isReviewerPermissionFailure(run)
+    ? REVIEWER_PERMISSION_FAILURE_EXPLANATION
+    : knownReason
+      ? PUBLIC_PAUSE_EXPLANATIONS[reason]
+      : "No public diagnostic is available for this pause.";
   const pendingRequest =
     run.pipelineState.workflowState === "WAITING_FOR_USER" &&
     run.pause.inputRequest !== undefined &&
@@ -425,6 +443,9 @@ export const planAuthoringPipeline = Object.freeze({
     // Admits the closed Reviewer/Arbiter output pauses; a version-9 runtime
     // must refuse them as skew. Terminal and paused runs keep their outcome.
     9: (run) => Object.freeze({ ...run.pipelineState }),
+    // Admits the attributed Reviewer permission failure; a version-10 runtime
+    // must refuse it as skew. Historical runs keep their outcome.
+    10: (run) => Object.freeze({ ...run.pipelineState }),
   }),
   roles: ROLES,
   roleAccess: ROLE_ACCESS,
@@ -454,6 +475,7 @@ export const planAuthoringPipeline = Object.freeze({
   }),
   validateResumeAction,
   workflow: Object.freeze({
+    nonResumableStates: Object.freeze(["FAILED"]),
     createState: createPlanAuthoringState,
     run: runPlanAuthoring,
     validateRun,

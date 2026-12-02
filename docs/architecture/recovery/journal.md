@@ -15,6 +15,8 @@ non-repairing status semantics.
 Recovery still repairs incomplete tails and lagging snapshots only under the
 run lease. Optional expected-revision transitions reject stale evidence before
 appending anything.
+A pre-append transition validator receives frozen next and leased predecessor
+states; its rejection appends nothing.
 
 The runner supplies this private history to a pipeline's optional
 asynchronous `prepareRecovery` descriptor operation. Proofs consume events

@@ -55,6 +55,12 @@ After migration, leased recovery retires interrupted observations before any
 continuation, including verification-only recovery of a consumed commit.
 Retirement waits for process-ownership proof and resource cleanup; an unresolved
 ownership failure leaves diagnostic state unchanged.
+Within `transitionRun`, only a guarded settlement requesting
+`retireTurnObservation` retires the cleared turn's own still-active attempt in
+the same event, identified by the journaled turn-start revision and only after
+custody has settled; other `transitionRun` writes that clear the turn leave the
+attempt for leased recovery, while `finishAgentTurn` and settled operator-stop
+retirement keep their existing same-event retirement.
 Legacy attempts omit measurements and project `null`;
 reads and later attempts preserve the historical shape without backfilling or
 rewriting events. New attempts record nullable nonnegative safe integer

@@ -394,6 +394,10 @@ Artifact separation also covers effective project overrides of global
 declarations.
 MCP start recovery retains a reserved custom workspace after global plan-kind
 defaults change, while preserving exact-request idempotency.
+A cold attributed Reviewer permission settlement survives a failed terminal
+observation write and a lost acknowledgement in one journaled event, then stays
+provider-free through resume and protected-configuration drift, with matching
+CLI and MCP status projections.
 Pipeline-owned `workflow.test.js` covers all three
 custom authoring gates, missing criteria, declaration correction and legacy
 commit defaults with fake effects. Its regressions cover canonical criterion

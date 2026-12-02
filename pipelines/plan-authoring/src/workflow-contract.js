@@ -17,7 +17,7 @@ import {
   sameCorrectionScope,
 } from "./review-policy.js";
 
-export const PLAN_AUTHORING_STATE_VERSION = 10;
+export const PLAN_AUTHORING_STATE_VERSION = 11;
 export const MAX_CLARIFICATION_ROUNDS = 3;
 
 export const WORKFLOW_STATES = Object.freeze([
@@ -118,7 +118,20 @@ const ADAPTER_FAILURE_FIELDS = Object.freeze([
   ...FAILURE_FIELDS,
   "diagnosticClass",
 ]);
+const REVIEWER_FAILURE_FIELDS = Object.freeze([
+  ...ADAPTER_FAILURE_FIELDS,
+  "role",
+]);
 const ADAPTER_DIAGNOSTIC_CLASS_PATTERN = /^[a-z][a-z0-9_]{0,63}$/u;
+
+// Bounds the attributed Reviewer failure class for validation and projection.
+export function isPermissionDiagnosticClass(value) {
+  return (
+    typeof value === "string" &&
+    ADAPTER_DIAGNOSTIC_CLASS_PATTERN.test(value) &&
+    value.startsWith("permission_")
+  );
+}
 const BACKEND_RESUME_STATES = Object.freeze([
   "CLARIFY",
   "DRAFT",
@@ -1856,6 +1869,33 @@ export function reviewOutputPauseValid(run) {
   }
 }
 
+// The attributed Reviewer failure settles only from the exact REVIEW
+// checkpoint after custody and the turn's own observation have retired.
+function reviewerFailureValid(run, pipelineState) {
+  if (
+    run.pause.role !== "reviewer" ||
+    !isPermissionDiagnosticClass(run.pause.diagnosticClass) ||
+    run.activeTurn !== null ||
+    run.preparation !== null ||
+    run.executionProcess !== null ||
+    run.executionResource !== null ||
+    (run.observations != null &&
+      run.observations.attempts.at(-1)?.status === "active") ||
+    pipelineState.pendingEdit !== null ||
+    pipelineState.pendingClarificationAppend !== null ||
+    pipelineState.pendingLazyCorrection !== null ||
+    pipelineState.settings === null ||
+    !checkpointAllowed(pipelineState.settings, "REVIEW")
+  )
+    return false;
+  try {
+    normalizePipelineState({ ...pipelineState, workflowState: "REVIEW" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function assertRun(run) {
   if (["operator_paused", "operator_canceled"].includes(run?.pause?.reason)) {
     const checkpoint = run.pause.operatorResume;
@@ -2098,9 +2138,14 @@ export function assertRun(run) {
   }
   if (pipelineState.workflowState === "FAILED") {
     const hasAdapterDiagnostic = Object.hasOwn(run.pause, "diagnosticClass");
-    const fields = hasAdapterDiagnostic
-      ? ADAPTER_FAILURE_FIELDS
-      : FAILURE_FIELDS;
+    const attributed = Object.hasOwn(run.pause, "role");
+    const fields = attributed
+      ? REVIEWER_FAILURE_FIELDS
+      : hasAdapterDiagnostic
+        ? ADAPTER_FAILURE_FIELDS
+        : FAILURE_FIELDS;
+    if (attributed && !reviewerFailureValid(run, pipelineState))
+      throw workflowError("Plan-authoring Reviewer failure is invalid.");
     if (
       run.pause.reason !== "internal_failure" ||
       !hasExactFields(run.pause, fields) ||

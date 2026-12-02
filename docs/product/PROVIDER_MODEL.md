@@ -533,7 +533,9 @@ The adapter examines every entry and reports the first present fact in the
 table order, independent of entry order, so no recoverable entry hides another.
 Only `permission_capability` is recoverable. No class claims a task-authority
 violation, a harmless command, or an integration defect, and a label grants no
-retry, approval, resume or acceptance.
+retry, approval, resume or acceptance. Only a typed Claude adapter error carries
+a permission class; untyped causes and prebuilt records presenting one take the
+terminal unclassified fallback.
 
 Polishing and plan-execution role requests carry their established persisted
 required-check commands for this diagnosis only. A denied Bash command outside

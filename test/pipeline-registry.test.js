@@ -115,6 +115,10 @@ test("registry exposes explicit immutable pipeline descriptors", () => {
       assert.ok(pipeline.runOptions.includes(option));
     }
   }
+  // A terminal authoring failure never probes a provider on resume.
+  assert.deepEqual(getPipeline("plan-authoring").workflow.nonResumableStates, [
+    "FAILED",
+  ]);
 });
 
 function pausedRun(pause, pipelineState = {}) {

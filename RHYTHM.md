@@ -7,6 +7,19 @@ remain in the owning documentation.
 
 ## 2026-12-02
 
+- **Reviewer permission denials keep the unapproved draft.** A read-only
+  Reviewer's typed `permission_bash_unclassified` denial stays terminal
+  `FAILED`/`internal_failure`: neither the class nor a matched native reason
+  proves a checkpoint retry safe, so it grants no retry, resume or disposition.
+  The record now attributes the failure to the Reviewer, and one
+  leased-validated event retires the exact Reviewer turn with its own active
+  observation only after custody settles, keeping the draft, counters and any
+  recovery record; a failed precondition appends nothing. Plan-authoring
+  `FAILED` resumes provider-free, and untyped permission lookalikes take the
+  terminal unclassified fallback. State version 11 admits the record and the
+  published compatibility metadata moves with it. The denied operation remains
+  unknown and enforced; historical records are unchanged.
+
 - **Rejected independent authoring review output pauses instead of failing.** A
   completed Reviewer or Arbiter result that fails semantic normalization used to
   end the run as `FAILED`. It now pauses at once as `review_output_invalid` at

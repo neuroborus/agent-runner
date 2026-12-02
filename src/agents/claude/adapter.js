@@ -340,7 +340,19 @@ function claudeFailureRecord(cause) {
   });
 }
 
+// Only a typed adapter error proves a permission diagnosis.
+function presentsPermissionClass(cause) {
+  return [cause?.diagnosticClass, cause?.failure?.failureClass].some(
+    (value) =>
+      typeof value === "string" &&
+      value.startsWith("permission_") &&
+      CLAUDE_DIAGNOSTIC_CLASSES.has(value),
+  );
+}
+
 export function classifyClaudeFailure(cause) {
+  if (!(cause instanceof ClaudeAdapterError) && presentsPermissionClass(cause))
+    return undefined;
   if (cause?.failure !== undefined) {
     return buildClaudeFailure(cause.failure);
   }

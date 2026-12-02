@@ -39,8 +39,12 @@ requiring a live native session. `status` remains lock-free.
 An optional descriptor-owned `workflow.nonResumableStates` list prevents further
 preparation, provider probing or workflow invocation at those states. Runner
 returns only after ordinary owned-process, resource and observation retirement;
-pending operator stops retain their separate reconciliation path. Audit and init
-declare `FAILED`; other pipelines retain their existing recovery gates.
+pending operator stops retain their separate reconciliation path. Audit, init
+and plan-authoring declare `FAILED`; other pipelines retain their existing
+recovery gates. A guarded settlement carrying a pre-append validator or
+observation retirement is refused while provider-response reconciliation is
+pending; that reconciliation is armed after a successful response and, among
+failed responses, only for authentication or output exhaustion.
 Configuration-drift handling preserves a declared nonresumable disposition and
 its terminal evidence. Recovery still validates saved state and canonical ownership
 and retires owned work; retaining the failure accepts no changed configuration.
