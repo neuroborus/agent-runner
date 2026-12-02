@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { readFileSync, readlinkSync, realpathSync } from "node:fs";
 import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { constants as osConstants, tmpdir } from "node:os";
@@ -11,9 +11,13 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { runInNewContext } from "node:vm";
 
 import {
+  argumentCapacityFromAuxv,
   assertOwnedProcessLauncherProtected,
   createOwnershipDiagnostic,
+  executeOwnedProcess,
   inspectOwnedSessionProcesses,
+  ownedArgumentCapacity,
+  ownedArgumentVectorBytes,
   readProcessIdentity,
   resolveOwnedProcessLauncher,
   spawnOwnedProcess,
@@ -2659,4 +2663,145 @@ test("parent raising sites reject malformed outcomes without weakening retiremen
     "supplemental samples cross the boundary only through validated diagnostics",
   );
   assert.deepEqual(completed.registrations, [44, null]);
+});
+
+function auxv(entries) {
+  const buffer = Buffer.alloc(entries.length * 16);
+  for (const [index, [type, value]] of entries.entries()) {
+    buffer.writeBigUInt64LE(type, index * 16);
+    buffer.writeBigUInt64LE(value, index * 16 + 8);
+  }
+  return buffer;
+}
+
+test("derives the owned argument capacity from the auxiliary page size", () => {
+  const entries = (pageSize) => [
+    [33n, 0x7fff0000n],
+    [6n, pageSize],
+    [0n, 0n],
+  ];
+  assert.equal(argumentCapacityFromAuxv(auxv(entries(4096n))), 131_071);
+  assert.equal(argumentCapacityFromAuxv(auxv(entries(65_536n))), 2_097_151);
+  for (const malformed of [
+    Buffer.alloc(0),
+    auxv([
+      [33n, 0x7fff0000n],
+      [0n, 0n],
+    ]),
+    // A terminator before the page size ends the vector.
+    auxv([
+      [0n, 0n],
+      [6n, 4096n],
+    ]),
+    auxv(entries(4096n)).subarray(0, 24),
+    auxv(entries(4096n)).subarray(0, 16),
+    // Entry-aligned truncation can retain the page size and lose the terminator.
+    auxv(entries(4096n)).subarray(0, 32),
+    auxv([...entries(4096n), [33n, 0x7fff0000n]]),
+    auxv([[6n, 4096n], ...entries(65_536n)]),
+    auxv(entries(0n)),
+    auxv(entries(4097n)),
+    "not a buffer",
+  ])
+    assert.equal(argumentCapacityFromAuxv(malformed), null);
+});
+
+// Linux charges execve strings with terminators plus argument and environment
+// pointers; the filename is copied separately.
+function argumentFootprint(file, argumentsList, environment) {
+  const strings = [
+    file,
+    ...argumentsList,
+    ...Object.entries(environment).map(([name, value]) => `${name}=${value}`),
+  ];
+  return (
+    strings.reduce((total, value) => total + Buffer.byteLength(value) + 1, 0) +
+    (argumentsList.length + Object.keys(environment).length + 2) * 8
+  );
+}
+
+function aggregateArgumentBudget() {
+  const soft = readFileSync("/proc/self/limits", "utf8").match(
+    /^Max stack size\s+(\S+)/mu,
+  )?.[1];
+  const stack = soft === "unlimited" ? Number.POSITIVE_INFINITY : Number(soft);
+  if (!(stack > 0)) return 0;
+  // Linux caps a quarter of the stack soft limit at 6 MiB and floors it at ARG_MAX.
+  return Math.max(Math.min(stack / 4, 6 * 1024 * 1024), 128 * 1024);
+}
+
+test("owned launch fails with E2BIG only above the per-string capacity", async (t) => {
+  const capacity = ownedArgumentCapacity();
+  if (capacity === null) {
+    t.skip("The host per-string argument capacity is unavailable.");
+    return;
+  }
+  // Keep the environment isolated even when the test runner enables coverage.
+  const environment = { NODE_V8_COVERAGE: "" };
+  const ownershipMode = "native-sandbox-provider";
+  const launcher = hostSessionLauncher(process.cwd(), { ownershipMode });
+  const vector = (length) => ["-e", "", "x".repeat(length)];
+  const fitting = vector(capacity - ownedArgumentVectorBytes(vector(0)));
+  const oversized = vector(fitting[2].length + 1);
+  assert.equal(ownedArgumentVectorBytes(fitting), capacity);
+  // The supervisor receives grace, target, encoded vector, extra descriptors,
+  // a UUID owner token and the deadline marker after the launcher arguments.
+  const launchArguments = (target) => [
+    ...launcher.arguments,
+    "1000",
+    process.execPath,
+    JSON.stringify(target),
+    "0",
+    "0".repeat(36),
+    "-",
+  ];
+  // Node adds these variables when spawn opens the supervisor's IPC channel.
+  const supervisorEnvironment = {
+    ...environment,
+    NODE_CHANNEL_FD: "3",
+    NODE_CHANNEL_SERIALIZATION_MODE: "json",
+  };
+  const launcherFootprint = (target) =>
+    argumentFootprint(
+      launcher.file,
+      [launcher.file, ...launchArguments(target)],
+      supervisorEnvironment,
+    );
+  const oversizedFootprint = launcherFootprint(oversized);
+  assert.equal(oversizedFootprint, launcherFootprint(fitting) + 1);
+  if (oversizedFootprint >= aggregateArgumentBudget()) {
+    t.skip("The stack soft limit leaves no aggregate argument headroom.");
+    return;
+  }
+  const launch = (target) =>
+    executeOwnedProcess(process.execPath, target, {
+      env: environment,
+      onProcess: async () => {},
+      ownershipMode,
+      resolveLauncher: hostSessionLauncher,
+    });
+  assert.deepEqual(await launch(fitting), { stdout: "", stderr: "" });
+  await assert.rejects(launch(oversized), { code: "E2BIG" });
+  // The same aggregate footprint split below the per-string limit launches.
+  const base = [process.execPath, "-e", ""];
+  let remaining =
+    oversizedFootprint - argumentFootprint(process.execPath, base, environment);
+  const count = Math.ceil(remaining / capacity) + 1;
+  const chunks = [];
+  for (let index = count; index > 0; index -= 1) {
+    const length = Math.floor(remaining / index) - 9;
+    chunks.push("y".repeat(length));
+    remaining -= length + 9;
+  }
+  const control = [...base, ...chunks];
+  assert.equal(
+    argumentFootprint(process.execPath, control, environment),
+    oversizedFootprint,
+  );
+  assert.ok(chunks.every((chunk) => Buffer.byteLength(chunk) < capacity));
+  const child = spawn(process.execPath, control.slice(1), {
+    env: environment,
+    stdio: "ignore",
+  });
+  assert.deepEqual(await once(child, "close"), [0, null]);
 });

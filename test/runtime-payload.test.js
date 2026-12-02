@@ -256,8 +256,11 @@ test("runtime rejects missing, extra, aliased and drifting content without repai
         await mkdir(join(f.directory, "elsewhere"));
         await symlink(join(f.directory, "elsewhere"), f.storageRoot);
       }
-      if (scenario === "unsafe-permissions")
-        await mkdir(f.storageRoot, { mode: 0o755 });
+      if (scenario === "unsafe-permissions") {
+        await mkdir(f.storageRoot);
+        await chmod(f.storageRoot, 0o755);
+        assert.equal((await lstat(f.storageRoot)).mode & 0o777, 0o755);
+      }
       if (scenario === "publication-outside") {
         const runtime = await prepareRuntime(f);
         const reference = join(f.storageRoot, "payloads", runtime.payloadId);

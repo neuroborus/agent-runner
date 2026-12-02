@@ -461,7 +461,11 @@ export function assertCustomOutputPreparation(run, intent) {
   );
 }
 
-export function createCustomResultCheckpoint({ run: initial, runtime }) {
+export function createCustomResultCheckpoint({
+  run: initial,
+  runtime,
+  observeSnapshot = (_checkpoint, operation) => operation(),
+}) {
   let run = initial;
   const plan = parseCustomPlan(run.pipelineState.canonicalPlan);
   const binding = freeze(bindingFor(run));
@@ -528,16 +532,22 @@ export function createCustomResultCheckpoint({ run: initial, runtime }) {
   async function reconcilePreparation() {
     if (ledger.preparation === null) return;
     assertAdmitted(run);
-    await inspect();
+    await observeSnapshot("output-preparation-pending", inspect);
     let { intent, prepared } = ledger.preparation;
     if (prepared === null) {
-      ({ prepared, run } =
-        await runtime.workspace.prepareOutputDirectory(intent));
+      ({ prepared, run } = await observeSnapshot(
+        "output-preparation-invocation",
+        () => runtime.workspace.prepareOutputDirectory(intent),
+      ));
       await persist({ ...ledger, preparation: { intent, prepared } });
     }
     assert(
       same(
-        (await runtime.workspace.inspectOutputDirectory(prepared.path)).before,
+        (
+          await observeSnapshot("output-prepared-identity", () =>
+            runtime.workspace.inspectOutputDirectory(prepared.path),
+          )
+        ).before,
         prepared,
       ),
       "Prepared output changed before settlement.",
@@ -554,7 +564,12 @@ export function createCustomResultCheckpoint({ run: initial, runtime }) {
   }
   async function reconcile() {
     await reconcilePreparation();
-    const snapshot = await inspect();
+    const snapshot = await observeSnapshot(
+      ledger.pending === null
+        ? "output-ledger-verification"
+        : "custom-acceptance-pending",
+      inspect,
+    );
     if (ledger.pending === null) return ledger;
     assertAdmitted(run);
     const record = ledger.pending;
@@ -603,7 +618,7 @@ export function createCustomResultCheckpoint({ run: initial, runtime }) {
     );
   }
   return Object.freeze({
-    verify: inspect,
+    verify: () => observeSnapshot("output-ledger-verification", inspect),
     reconcile,
     async prepareOutputRoots(paths) {
       assertAdmitted(run);
@@ -620,9 +635,11 @@ export function createCustomResultCheckpoint({ run: initial, runtime }) {
       await initialize();
       await reconcilePreparation();
       for (const path of paths) {
-        await inspect();
+        await observeSnapshot("output-ledger-verification", inspect);
         if (ledger.preparedRoots.some((entry) => entry.path === path)) continue;
-        const intent = await runtime.workspace.inspectOutputDirectory(path);
+        const intent = await observeSnapshot("output-preparation-intent", () =>
+          runtime.workspace.inspectOutputDirectory(path),
+        );
         await persist({ ...ledger, preparation: { intent, prepared: null } });
         await reconcilePreparation();
       }
@@ -642,7 +659,10 @@ export function createCustomResultCheckpoint({ run: initial, runtime }) {
           binding.outputPaths.some((root) => within(root, path)),
         ),
       );
-      const snapshot = await inspect();
+      const snapshot = await observeSnapshot(
+        "custom-acceptance-candidate",
+        inspect,
+      );
       const resultFingerprint = customResultFingerprint(
         binding,
         snapshot,

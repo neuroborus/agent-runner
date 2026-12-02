@@ -48,6 +48,8 @@ write, completing durability even when interruption followed rename or unlink.
 Temporary creation has its own journaled intent and parent bindings. Before
 identity publication, recovery accepts only an empty regular file or the exact
 saved link target; regular bytes are written only after identity publication.
+Missing worktree parents are created with requested mode `0o777`, filtered by
+the process umask. Existing directory modes and ownership are preserved.
 Missing parents have a separate creation intent and a durable identity binding
 before descendant work. Recovery rejects an existing parent whose creation
 was interrupted before identity publication rather than adopting it.

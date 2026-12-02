@@ -34,7 +34,13 @@ import {
   atomicWriteFile,
   readOptionalText,
 } from "./files.js";
-import { resolveCommitBoundary, assertStopProgress } from "./stop-policy.js";
+import {
+  resolveCommitBoundary,
+  assertStopProgress,
+  hasExecutionCustody,
+  hasSnapshotRaceBlocker,
+  retainsCustodyWithRaceBlocker,
+} from "./stop-policy.js";
 import {
   normalizePublicActivity,
   normalizeRunState,
@@ -101,6 +107,7 @@ const MAX_EVENT_LOG_BYTES = 64 * 1024 * 1024;
 const MAX_EVENT_SEGMENTS = 1024;
 const MAX_CHECKPOINT_ENTRIES = 8;
 const MAX_CHECKPOINT_BYTES = 16 * 1024 * 1024;
+const CUSTOM_SNAPSHOT_RACE_STATE_VERSION = 47;
 
 class CheckpointInvalid extends Error {}
 
@@ -267,6 +274,7 @@ function assertEventContinuity(
   assertCatalogTransition,
   matchesAvailabilityRetirement,
   readRestatementStart,
+  migratePipelineState,
   activeTurnStart,
 ) {
   const previousState = previous.state;
@@ -340,6 +348,8 @@ function assertEventContinuity(
     });
   }
   assertPreparationContinuity(previousState, state, event.activity);
+  assertCustodyRaceBlocker(previousState, state);
+  assertQuiescentRaceBlocker(previousState, state, migratePipelineState);
   let workspaceCaptured;
   try {
     workspaceCaptured = assertWorkspacePreparationContinuity(
@@ -499,6 +509,87 @@ function assertPreparationContinuity(previous, current, activity) {
   }
 }
 
+// Under recorded custody, a race blocker changes no other checkpoint field.
+function assertCustodyRaceBlocker(previous, current) {
+  if (!hasExecutionCustody(previous)) return;
+  const custom =
+    previous.workspace?.kind === "directory" &&
+    previous.pipelineState.planKind === "custom";
+  const previousPause = previous.pause?.operatorResume?.pause ?? previous.pause;
+  const pause = current.pause?.operatorResume?.pause ?? current.pause;
+  const hasRace = hasSnapshotRaceBlocker(pause);
+  if (
+    // Older writers could migrate with recorded process or resource custody.
+    // A snapshot-race blocker always keeps its saved version, even on a
+    // predecessor checkpoint.
+    (custom &&
+      previous.pipelineStateVersion !== current.pipelineStateVersion &&
+      (current.pipelineStateVersion >= CUSTOM_SNAPSHOT_RACE_STATE_VERSION ||
+        previous.preparation != null ||
+        hasRace ||
+        hasSnapshotRaceBlocker(previousPause))) ||
+    (hasRace &&
+      !isDeepStrictEqual(previous.pause, current.pause) &&
+      !retainsCustodyWithRaceBlocker(previous, current))
+  )
+    throw new RunStoreError("Custody blocker history is inconsistent.", {
+      code: "ERR_INVALID_EVENT_LOG",
+    });
+}
+
+const QUIESCENT_BLOCKER_FIXED_FIELDS = [
+  "counters",
+  "hashes",
+  "modelCompletionReceipts",
+  "preservationRecords",
+  "sessionLineage",
+];
+
+// Without custody, a newly saved race blocker may retire the turn, settle a
+// pending stop or migrate the checkpoint. It changes no other progress.
+function assertQuiescentRaceBlocker(previous, current, migratePipelineState) {
+  const previousPause = previous.pause?.operatorResume?.pause ?? previous.pause;
+  const pause = current.pause?.operatorResume?.pause ?? current.pause;
+  if (
+    hasExecutionCustody(previous) ||
+    !hasSnapshotRaceBlocker(pause) ||
+    isDeepStrictEqual(previousPause, pause)
+  )
+    return;
+  const invalid = () => {
+    throw new RunStoreError("Workspace blocker history is inconsistent.", {
+      code: "ERR_INVALID_EVENT_LOG",
+    });
+  };
+  if (
+    hasExecutionCustody(current) ||
+    QUIESCENT_BLOCKER_FIXED_FIELDS.some(
+      (field) => !isDeepStrictEqual(previous[field], current[field]),
+    )
+  )
+    invalid();
+  // Compare an upgrade with the descriptor's exact migrated predecessor. A
+  // state-only journal has no migration owner and checks unchanged versions.
+  let expected = previous.pipelineState;
+  if (previous.pipelineStateVersion !== current.pipelineStateVersion) {
+    if (migratePipelineState === null) return;
+    try {
+      expected = migratePipelineState(previous, current.pipelineStateVersion);
+    } catch {
+      invalid();
+    }
+  }
+  const persisted = (pipelineState) =>
+    JSON.parse(JSON.stringify(pipelineState));
+  if (
+    !isDeepStrictEqual(
+      persisted({ ...expected, workflowState: null }),
+      persisted({ ...current.pipelineState, workflowState: null }),
+    )
+  )
+    invalid();
+}
+
 function assertStopContinuity(
   previous,
   current,
@@ -559,6 +650,8 @@ function assertStopContinuity(
       if (!isDeepStrictEqual(prior, stop)) invalid();
     } else if (stop.reconciledRevision !== null) {
       if (
+        hasExecutionCustody(previous) ||
+        hasExecutionCustody(current) ||
         stop.reconciledRevision !== current.revision ||
         current.activeTurn !== null ||
         (stop.kind === "cancel_requested"
@@ -571,7 +664,8 @@ function assertStopContinuity(
       assertStopProgress(previous, current, resolveStopBoundary);
     } else if (
       !migrating &&
-      !isDeepStrictEqual(previous.pipelineState, current.pipelineState)
+      !isDeepStrictEqual(previous.pipelineState, current.pipelineState) &&
+      !retainsCustodyWithRaceBlocker(previous, current)
     )
       invalid();
     return { checkpoint, accepted };
@@ -1135,6 +1229,7 @@ export function createStateJournal({
   assertCatalogTransition = null,
   matchesAvailabilityRetirement = null,
   readRestatementStart = null,
+  migratePipelineState = null,
 }) {
   const assertContinuity = (previous, event, stopProof, activeTurnStart) =>
     assertEventContinuity(
@@ -1146,6 +1241,7 @@ export function createStateJournal({
       assertCatalogTransition,
       matchesAvailabilityRetirement,
       readRestatementStart,
+      migratePipelineState,
       activeTurnStart,
     );
   // Owned by this store instance, never a cache of historical state sequences.

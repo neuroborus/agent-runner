@@ -143,7 +143,23 @@ test("boundary messages compose only validated codes and registered classes", ()
     normalizeAdapterFailure("claude", new Error(marker)).message,
     "Agent backend turn failed.",
   );
-  for (const boundary of [...classified, hostile, unclassified])
+  const capacity = normalizeAdapterFailure(
+    "claude",
+    new ClaudeAdapterError(marker, {
+      code: "ERR_CLAUDE_SETTINGS_CAPACITY",
+      diagnosticClass: "operation_settings_capacity",
+    }),
+  );
+  assert.equal(
+    capacity.message,
+    "Agent backend turn failed: ERR_CLAUDE_SETTINGS_CAPACITY (operation_settings_capacity).",
+  );
+  assert.equal(capacity.recoverable, false);
+  assert.deepEqual(terminalAdapterDiagnostic(capacity), {
+    code: "ERR_CLAUDE_SETTINGS_CAPACITY",
+    diagnosticClass: "operation_settings_capacity",
+  });
+  for (const boundary of [...classified, capacity, hostile, unclassified])
     assert.doesNotMatch(
       `${boundary.message}\n${JSON.stringify(boundary)}`,
       new RegExp(marker, "iu"),
@@ -250,6 +266,10 @@ test("built-in provider registration is static and frozen", () => {
     PROVIDER_REGISTRY.list().every(({ failures }) =>
       failures.classes.has("effort_unsupported"),
     ),
+  );
+  assert.equal(
+    PROVIDER_REGISTRY.isDiagnosticClass("operation_settings_capacity"),
+    true,
   );
   assert.deepEqual(
     PROVIDER_REGISTRY.list().map(({ id, clientAttribution }) => [

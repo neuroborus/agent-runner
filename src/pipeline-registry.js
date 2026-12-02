@@ -14,6 +14,7 @@ import {
   RUNTIME_COMPATIBILITY,
 } from "./state/index.js";
 import { projectCapabilityBlockerEvidence } from "./trusted-validation/index.js";
+import { projectSnapshotPause } from "./workspace/index.js";
 
 const PIPELINES = new Map();
 // Root-owned capabilities injected into descriptor projections, so pipelines
@@ -28,7 +29,16 @@ function composePipeline(pipeline) {
     ...pipeline,
     projections: Object.freeze({
       ...pipeline.projections,
-      pause: (run) => pipeline.projections.pause(run, PROJECTION_CAPABILITIES),
+      pause(run) {
+        const projected = pipeline.projections.pause(
+          run,
+          PROJECTION_CAPABILITIES,
+        );
+        return run.workspace?.kind === "directory" &&
+          run.pipelineState.planKind === "custom"
+          ? projectSnapshotPause(run.pause, projected)
+          : projected;
+      },
     }),
   });
 }
@@ -108,6 +118,24 @@ function readRestatementStart(run) {
   return getPipeline(run.pipelineId)?.readRestatementStart?.(run.pipelineState);
 }
 
+// Replays descriptor migrations to the event's version, which may precede the
+// current descriptor validator's state shape.
+export function migratePipelineState(run, version) {
+  const migrations = getPipeline(run.pipelineId)?.migrations;
+  let current = run;
+  while (current.pipelineStateVersion < version) {
+    const migrate = migrations?.[current.pipelineStateVersion];
+    if (typeof migrate !== "function")
+      throw new Error("Pipeline state migration is unavailable.");
+    current = {
+      ...current,
+      pipelineState: migrate(current),
+      pipelineStateVersion: current.pipelineStateVersion + 1,
+    };
+  }
+  return current.pipelineState;
+}
+
 export function createRunStore(options) {
   return createStateRunStore({
     ...options,
@@ -115,6 +143,7 @@ export function createRunStore(options) {
     assertCatalogTransition,
     matchesAvailabilityRetirement,
     readRestatementStart,
+    migratePipelineState,
   });
 }
 

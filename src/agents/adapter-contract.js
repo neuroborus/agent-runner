@@ -66,6 +66,7 @@ const EFFORT_VALUES = new Set([
   "max",
 ]);
 export const EFFORT_DIAGNOSTIC_CLASS = "effort_unsupported";
+export const SETTINGS_CAPACITY_DIAGNOSTIC_CLASS = "operation_settings_capacity";
 export const MODEL_CATALOG_INVALID_DIAGNOSTIC = "model_catalog_invalid";
 export const MODEL_UNAVAILABLE_DIAGNOSTIC = "model_unavailable";
 export const CATALOG_VALIDATED_MODEL = Symbol("catalog-validated model");

@@ -11,8 +11,12 @@ import {
   assertCatalogTransition,
   assertRun as validateRun,
   isOutputDiagnostic,
+  isReviewOutputDiagnostic,
   matchesCatalogReservation,
+  PLAN_AUTHORING_STATE_VERSION,
   resolveActiveRoles,
+  RETRYABLE_PAUSE_REASONS,
+  reviewOutputPauseValid,
 } from "./workflow-contract.js";
 import {
   LEGACY_PLAN_SETTINGS,
@@ -114,6 +118,17 @@ const PUBLIC_PAUSE_EXPLANATIONS = Object.freeze({
     "A material product decision is required before planning can continue.",
   read_only_mutation:
     "The repository changed during a read-only turn; inspect the workspace and start a fresh run.",
+  review_output_invalid:
+    "The Reviewer result violated its contract. The frozen draft, blockers and budgets are preserved; a null resume retries the same read-only review checkpoint.",
+  arbitration_output_invalid:
+    "The Arbiter result violated its contract. The frozen draft, blockers and budgets are preserved; a null resume retries the same read-only arbitration checkpoint.",
+});
+const REVIEW_OUTPUT_EVIDENCE_ROLES = Object.freeze({
+  review_output_invalid: Object.freeze({ role: "reviewer", label: "Reviewer" }),
+  arbitration_output_invalid: Object.freeze({
+    role: "arbiter",
+    label: "Arbiter",
+  }),
 });
 
 function publicCode(value) {
@@ -136,6 +151,18 @@ function publicEvidence(run) {
       `Suspended role: ${run.pause.role}.`,
       `Suspended checkpoint: ${run.pause.checkpoint}.`,
     ]);
+  }
+  if (Object.hasOwn(REVIEW_OUTPUT_EVIDENCE_ROLES, run.pause.reason)) {
+    const { role, label } = REVIEW_OUTPUT_EVIDENCE_ROLES[run.pause.reason];
+    return Object.freeze(
+      (Array.isArray(run.pause.diagnostics) ? run.pause.diagnostics : [])
+        .filter((diagnostic) => isReviewOutputDiagnostic(diagnostic, role))
+        .slice(0, 32)
+        .map(
+          ({ field, constraint }) =>
+            `${label} field ${field} violated ${constraint}.`,
+        ),
+    );
   }
   const diagnostics = run.pipelineState.pendingLazyCorrection?.diagnostics;
   return Object.freeze(
@@ -161,12 +188,7 @@ function publicEvidence(run) {
 
 function publicResumeState(run) {
   return run.pipelineState.workflowState === "WAITING_FOR_USER" &&
-    [
-      "authentication_required",
-      "output_exhausted",
-      "backend_unavailable",
-      "lazy_output_invalid",
-    ].includes(run.pause.reason) &&
+    RETRYABLE_PAUSE_REASONS.includes(run.pause.reason) &&
     WORKFLOW_STATES.includes(run.pause.resumeState)
     ? run.pause.resumeState
     : null;
@@ -286,14 +308,13 @@ function validateResumeAction(run, action) {
     action !== null ||
     (run.pipelineState.pendingEdit === null &&
       ![
-        "authentication_required",
-        "output_exhausted",
-        "backend_unavailable",
-        "lazy_output_invalid",
+        ...RETRYABLE_PAUSE_REASONS,
         "clarification_append_interrupted",
       ].includes(run.pause?.reason)) ||
     (run.pause?.reason === "lazy_output_invalid" &&
-      run.pipelineState.pendingLazyCorrection === null)
+      run.pipelineState.pendingLazyCorrection === null) ||
+    (Object.hasOwn(REVIEW_OUTPUT_EVIDENCE_ROLES, run.pause?.reason ?? "") &&
+      !reviewOutputPauseValid(run))
   ) {
     throw new Error("Resume action is not valid for this paused run.");
   }
@@ -380,7 +401,7 @@ export const planAuthoringPipeline = Object.freeze({
   id: PLAN_AUTHORING_PIPELINE_ID,
   assertCatalogTransition,
   matchesCatalogReservation,
-  stateVersion: 9,
+  stateVersion: PLAN_AUTHORING_STATE_VERSION,
   migrations: Object.freeze({
     1: migratePlanAuthoringStateV1,
     2: migratePlanAuthoringStateV2,
@@ -401,6 +422,9 @@ export const planAuthoringPipeline = Object.freeze({
         pendingClarificationAppend: null,
       });
     },
+    // Admits the closed Reviewer/Arbiter output pauses; a version-9 runtime
+    // must refuse them as skew. Terminal and paused runs keep their outcome.
+    9: (run) => Object.freeze({ ...run.pipelineState }),
   }),
   roles: ROLES,
   roleAccess: ROLE_ACCESS,

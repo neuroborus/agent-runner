@@ -15,8 +15,10 @@ import { join } from "node:path";
 import { serializeCustomPlan } from "@agent-runner/custom-plan";
 import { createClarificationService } from "../../src/clarifications/index.js";
 import {
+  DEFAULT_ARTIFACT_ROOT,
   inspectFinalizationFile,
   parseRunnerConfiguration,
+  PROJECT_CONFIG_FILENAME,
 } from "../../src/config/index.js";
 import { createRunner } from "../../src/runner/index.js";
 import { createRunStore } from "../../src/state/index.js";
@@ -55,6 +57,10 @@ export async function customExecutionFixture(
     outputStep = 2,
     vendorFiles = 0,
     afterOutputPreparation,
+    workspace,
+    wrapRunStore = (runStore) => runStore,
+    executionOverrides,
+    projectConfiguration,
     syntheticEntries = () => [],
     writablePolicy = () => "fixture",
   } = {},
@@ -88,6 +94,14 @@ export async function customExecutionFixture(
     );
   }
   await mkdir(taskPath);
+  if (projectConfiguration !== undefined) {
+    const directory = join(projectPath, DEFAULT_ARTIFACT_ROOT);
+    await mkdir(directory);
+    await writeFile(
+      join(directory, PROJECT_CONFIG_FILENAME),
+      JSON.stringify(projectConfiguration),
+    );
+  }
   const selectedGuidance = !["auto", "none"].includes(finalization)
     ? join(projectPath, finalization)
     : null;
@@ -356,6 +370,7 @@ export async function customExecutionFixture(
   const runnerOptions = {
     adapters: { codex: adapter },
     runStore: store,
+    ...(workspace === undefined ? {} : { workspace }),
     git: new Proxy(
       {},
       {
@@ -385,7 +400,8 @@ export async function customExecutionFixture(
         }),
       ),
   };
-  const openRunner = (runStore) => createRunner({ ...runnerOptions, runStore });
+  const openRunner = (runStore) =>
+    createRunner({ ...runnerOptions, runStore: wrapRunStore(runStore) });
   const runner = openRunner(
     durable && afterTransition
       ? {
@@ -419,6 +435,7 @@ export async function customExecutionFixture(
     pipelineId: "plan-execution",
     projectPath,
     taskPath,
+    executionOverrides,
   });
   runId = created.run.runId;
   const workspaceService = createWorkspaceService();

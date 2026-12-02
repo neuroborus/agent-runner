@@ -16,3 +16,9 @@ attempt `1` and bounded Planner field-and-constraint diagnostics. Its ordered
 version-2 migration initializes both fields empty without moving active or
 terminal workflow positions, reviving terminal work, replaying an accepted
 checkpoint, consuming revision or correction budgets, or writing `plan.md`.
+
+Plan authoring state version 10 admits the closed independent-review output
+pauses `review_output_invalid` and `arbitration_output_invalid`. Its identity
+version-9 migration preserves every draft, finding, counter, lineage, pause and
+terminal disposition unchanged, including historical `FAILED` runs, and makes a
+version-9 runtime refuse the new pause vocabulary as version skew.

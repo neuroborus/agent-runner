@@ -10,7 +10,10 @@ import {
   PROVIDER_REGISTRY,
   terminalAdapterDiagnostic,
 } from "../agents/index.js";
-import { createClarificationService } from "../clarifications/index.js";
+import {
+  ClarificationError,
+  createClarificationService,
+} from "../clarifications/index.js";
 import {
   assertProjectConfigurationProtected,
   inspectFinalizationFile,
@@ -25,17 +28,26 @@ import { createGitService } from "../git/index.js";
 import {
   createRunStore,
   getPipeline as registeredPipeline,
+  migratePipelineState,
   resolveStopBoundary,
 } from "../pipeline-registry.js";
 import {
   inspectOwnedSessionProcesses,
   terminateOwnedProcess,
 } from "../platform/index.js";
-import { createWorkspaceService } from "../workspace/index.js";
+import {
+  createWorkspaceService,
+  describeSnapshotRace,
+  observeSnapshotRace,
+  SNAPSHOT_RACE_CODE,
+  workspaceChangePause,
+  WorkspaceSafetyError,
+} from "../workspace/index.js";
 import { createRuntimeAdmission } from "../runtime/index.js";
 import {
   deepFreeze,
   matchesObservedInactivityExpiry,
+  normalizeRunMigration,
   projectObservations,
   RUNTIME_COMPATIBILITY,
   RUNTIME_COMPATIBILITY_TOKEN,
@@ -62,7 +74,10 @@ import { createModelCatalogRecovery } from "./model-catalog.js";
 import { createAuthenticationPolicy } from "./authentication.js";
 import { createInactivityCoordinator } from "./inactivity.js";
 import { createAvailabilityCoordinator } from "./availability.js";
-import { pipelineForRun as resolvePipelineForRun } from "./migration.js";
+import {
+  pipelineForRun as resolvePipelineForRun,
+  preparePipelineMigration,
+} from "./migration.js";
 import {
   bindWorkspace,
   captureWorkspacePreparation,
@@ -78,6 +93,7 @@ import { createPlanProgressPublisher } from "./plan-progress.js";
 import { createSetupRuntime } from "./setup.js";
 import {
   createStopMonitor,
+  hasSubmittedClarificationDrift,
   reconcileOperatorStop,
   restoreOperatorPause,
   stopPending,
@@ -243,8 +259,11 @@ function isResourceOwnershipFailure(cause) {
   );
 }
 
+const unverifiedCustodyBoundaries = new WeakSet();
+
 function isExecutionOwnershipFailure(cause) {
   return (
+    unverifiedCustodyBoundaries.has(cause) ||
     isResourceOwnershipFailure(cause) ||
     [
       "ERR_EXECUTION_PROCESS_ACTIVE",
@@ -417,9 +436,13 @@ export function createRunner(options = {}) {
   }
 
   async function pauseForProjectConfiguration(run, lease) {
+    const savedPause = run.pause?.operatorResume?.pause ?? run.pause;
+    // Verified configuration drift governs only a snapshot-race diagnosis.
     if (
       isNonResumable(run) ||
-      run.pause?.reason === "project_configuration_changed"
+      run.pause?.reason === "project_configuration_changed" ||
+      (run.pause?.reason === "workspace_changed" &&
+        run.pause.snapshotRace === undefined)
     )
       return run;
     const activity = {
@@ -438,6 +461,9 @@ export function createRunner(options = {}) {
         pause: {
           reason: "project_configuration_changed",
           code: "ERR_PROJECT_CONFIGURATION_CHANGED",
+          ...(savedPause?.snapshotRace !== undefined
+            ? { snapshotRace: savedPause.snapshotRace }
+            : {}),
         },
         activeTurn: null,
       },
@@ -447,28 +473,302 @@ export function createRunner(options = {}) {
     return next;
   }
 
-  async function pauseForWorkspaceDrift(run, lease) {
-    if (run.pause?.reason === "workspace_changed") return run;
+  async function pauseForEarlyBoundaryRace(
+    run,
+    lease,
+    cause,
+    { configurationFailure = null, onRecoveryStage = () => {} } = {},
+  ) {
+    if (
+      lease === undefined ||
+      run.workspace?.kind !== "directory" ||
+      run.pipelineState.planKind !== "custom" ||
+      cause?.code !== SNAPSHOT_RACE_CODE
+    )
+      return null;
+    const settle = async (current) => {
+      if (
+        isNonResumable(current) ||
+        ["DONE", "FAILED", "CANCELED"].includes(
+          current.pipelineState.workflowState,
+        )
+      )
+        return null;
+      const ownership = heldWorktreeLeases.get(current.runId);
+      await runStore.assertWorkspaceLease(
+        lease,
+        ownership?.lease,
+        leasePath(current),
+      );
+      const reconcileRace = () =>
+        reconcilePendingStop(lease, current.runId, {
+          boundaryFailure: cause,
+          configurationFailure,
+          onRecoveryStage,
+        });
+      const retainExecutionCustody =
+        current.preparation != null ||
+        current.executionProcess !== null ||
+        current.executionResource !== null;
+      if (stopPending(current) && !retainExecutionCustody)
+        return reconcileRace();
+      // Verified configuration drift governs; the race labels stay secondary.
+      const blocked = await pauseForWorkspaceDrift(current, lease, cause, {
+        retainExecutionCustody,
+        configurationFailure,
+      });
+      if (!retainExecutionCustody) return blocked;
+      // Stop reconciliation retires custody before any pipeline migration.
+      if (stopPending(blocked)) return reconcileRace();
+      await verifyCustodyBoundary(blocked, lease);
+      let recovered = blocked;
+      if (recovered.preparation != null) {
+        // Preparation custody binds its issued envelope and journal prefix.
+        // Retire it under that contract before any pipeline migration.
+        recovered = await retirePreparation(recovered, lease, onRecoveryStage);
+        if (
+          recovered.executionProcess === null &&
+          recovered.executionResource === null
+        )
+          return recovered;
+      }
+      recovered = await retireRecordedCustody(
+        recovered,
+        lease,
+        onRecoveryStage,
+      );
+      // A predecessor migrates through its ordinary owner once all recorded
+      // custody has been retired.
+      const { pipeline, run: compatible } = pipelineForRun(
+        recovered,
+        undefined,
+        { allowMigration: true },
+      );
+      if (requiresRunMigration(recovered, compatible))
+        recovered = await migrateCompatibleRun(lease, pipeline, compatible);
+      // The saved blocker limits execution to attempt accounting recovery.
+      return execute(pipeline, recovered, lease, null, true, null, {
+        onRecoveryStage,
+        configurationFailure,
+      });
+    };
+    return heldWorktreeLeases.has(run.runId)
+      ? settle(await runStore.loadRun(run.runId))
+      : withStopReconciliationLease(run, settle, lease, {
+          requireWorkspaceLease: true,
+        });
+  }
+
+  async function retirePreparation(run, lease, onRecoveryStage) {
+    if (run.preparation == null) return run;
+    onRecoveryStage("process-recovery");
+    return runStore.recoverPreparation(lease, (owner, inspect) =>
+      terminateOwnedProcess(owner.pid, inspect, { inspectSessionProcesses }),
+    );
+  }
+
+  // Retire recorded process and storage custody under the saved checkpoint
+  // before any field-changing migration.
+  async function retireRecordedCustody(run, lease, onRecoveryStage) {
+    let recovered = run;
+    if (recovered.executionProcess !== null) {
+      onRecoveryStage("process-recovery");
+      const owner = await runStore.inspectExecutionProcess(recovered.runId);
+      await terminateOwnedProcess(
+        owner.pid,
+        () => runStore.inspectExecutionProcess(recovered.runId),
+        { inspectSessionProcesses },
+      );
+      recovered = await runStore.recordExecutionProcess(lease, null);
+    }
+    onRecoveryStage("resource-recovery");
+    return cleanupExecutionResource(recovered, lease);
+  }
+
+  async function pauseForWorkspaceDrift(
+    run,
+    lease,
+    cause,
+    { retainExecutionCustody = false, configurationFailure = null } = {},
+  ) {
+    const custom = run.pipelineState.planKind === "custom";
+    const retained = run.pause?.operatorResume?.pause ?? run.pause;
+    if (
+      retained?.reason === "workspace_changed" ||
+      (custom &&
+        ["project_configuration_changed", "validation_policy_blocked"].includes(
+          retained?.reason,
+        ))
+    )
+      return run;
+    const race = custom ? describeSnapshotRace(cause) : null;
+    const pause =
+      configurationFailure !== null
+        ? {
+            reason: "project_configuration_changed",
+            code: "ERR_PROJECT_CONFIGURATION_CHANGED",
+            ...(race === null ? {} : { snapshotRace: race.snapshotRace }),
+          }
+        : custom
+          ? workspaceChangePause(cause)
+          : { reason: "workspace_changed", code: "ERR_WORKSPACE_DRIFT" };
     const activity = {
       actor: "runner",
       phase: "workspace",
-      kind: "changed",
+      kind: custom && !pause.workspaceDriftVerified ? "blocked" : "changed",
       message:
-        "Frozen workspace inputs or controls changed; execution stopped.",
+        race?.message ??
+        (custom && !pause.workspaceDriftVerified
+          ? "Workspace verification blocked execution. The cause is unknown."
+          : "Frozen workspace inputs or controls changed; execution stopped."),
     };
-    const next = await runStore.transitionRun(
+    let settlementActivity = activity;
+    const next = custom
+      ? await runStore.settleCheckpoint(
+          lease,
+          (latest) => {
+            // The operator can accept a stop against this exact checkpoint
+            // while the execution and workspace leases remain held.
+            if (
+              latest.revision !== run.revision &&
+              !(
+                stopPending(latest) &&
+                latest.stopRequest.checkpoint.revision === run.revision
+              )
+            )
+              throw new RunnerError(
+                "Run changed before workspace settlement.",
+                { code: "ERR_RUN_REVISION_CHANGED" },
+              );
+            // Custody and a predecessor envelope keep the saved checkpoint's
+            // contract. Their owners migrate it after the blocker is durable.
+            const compatible =
+              retainExecutionCustody ||
+              latest.schemaVersion !== RUN_STATE_SCHEMA_VERSION
+                ? latest
+                : pipelineForRun(latest, undefined, { allowMigration: true })
+                    .run;
+            const retainedPause =
+              latest.pause?.reason === "operator_paused" && !stopPending(latest)
+                ? {
+                    ...latest.pause,
+                    operatorResume: {
+                      workflowState: "WAITING_FOR_USER",
+                      pause,
+                      activeTurn: null,
+                    },
+                  }
+                : pause;
+            const patch = {
+              pipelineState: {
+                ...compatible.pipelineState,
+                workflowState: "WAITING_FOR_USER",
+              },
+              pause: retainedPause,
+              activeTurn: null,
+            };
+            const settlement = retainExecutionCustody
+              ? { patch, activity }
+              : stopSettlement(latest, patch, activity);
+            settlementActivity = settlement.activity;
+            return {
+              ...settlement,
+              pipelineStateVersion:
+                compatible.pipelineStateVersion === latest.pipelineStateVersion
+                  ? undefined
+                  : compatible.pipelineStateVersion,
+            };
+          },
+          {
+            validate: (next) =>
+              pipelineForRun(next, undefined, { allowMigration: true }),
+            retainExecutionCustody,
+          },
+        )
+      : await runStore.transitionRun(
+          lease,
+          {
+            pipelineState: {
+              ...run.pipelineState,
+              workflowState: "WAITING_FOR_USER",
+            },
+            pause,
+            activeTurn: null,
+          },
+          { activity },
+        );
+    await publish(settlementActivity, next);
+    return next;
+  }
+
+  async function pauseForSubmittedInitTranscriptDrift(
+    pipeline,
+    run,
+    lease,
+    cause,
+  ) {
+    if (pipeline.id !== "init") return null;
+    const edit = run.pipelineState.pendingEdit;
+    const request = run.pause?.inputRequest;
+    if (
+      run.pipelineState.workflowState !== "WAITING_FOR_USER" ||
+      !(
+        cause instanceof WorkspaceSafetyError ||
+        cause?.cause instanceof WorkspaceSafetyError
+      ) ||
+      edit == null ||
+      request?.id !== edit.id ||
+      request.artifactPath !== edit.transcriptPath ||
+      run.pause.inputResponse?.requestId !== edit.id
+    )
+      return null;
+    const ownership = heldWorktreeLeases.get(run.runId);
+    await runStore.assertWorkspaceLease(
       lease,
-      {
-        pipelineState: {
-          ...run.pipelineState,
-          workflowState: "WAITING_FOR_USER",
-        },
-        pause: { reason: "workspace_changed", code: "ERR_WORKSPACE_DRIFT" },
-        activeTurn: null,
-      },
-      { activity },
+      ownership?.lease,
+      leasePath(run),
     );
-    await publish(activity, next);
+    try {
+      const isolatedPathChanged = await workspace.hasFileIsolationDrift({
+        path: edit.transcriptPath,
+        projectPath: edit.artifactRoot,
+      });
+      if (!isolatedPathChanged) return null;
+    } catch (inspectionFailure) {
+      if (inspectionFailure instanceof WorkspaceSafetyError) return null;
+      throw inspectionFailure;
+    }
+    const activity = {
+      actor: "runner",
+      phase: "clarification",
+      kind: "changed",
+      message: "The submitted clarification transcript is no longer isolated.",
+    };
+    let settlementActivity;
+    const next = await runStore.settleCheckpoint(
+      lease,
+      (latest) => {
+        const settlement = stopSettlement(
+          latest,
+          {
+            pipelineState: latest.pipelineState,
+            pause: {
+              reason: "workspace_changed",
+              code: "ERR_CLARIFICATIONS_CHANGED",
+              resumeState: latest.pause.resumeState,
+              inputRequest: latest.pause.inputRequest,
+              inputResponse: latest.pause.inputResponse,
+            },
+            activeTurn: null,
+          },
+          activity,
+        );
+        settlementActivity = settlement.activity;
+        return settlement;
+      },
+      { validate: pipeline.workflow.validateRun },
+    );
+    await publish(settlementActivity, next);
     return next;
   }
 
@@ -812,6 +1112,17 @@ export function createRunner(options = {}) {
     onConfigurationFailure = () => {},
   ) {
     let providerResponseRole = null;
+    let startedTurnPhase;
+    const custom =
+      run.workspace?.kind === "directory" &&
+      run.pipelineState.planKind === "custom";
+    const observeAdapterSnapshot = (checkpoint, operation) =>
+      custom
+        ? observeSnapshotRace(
+            { guard: "runner-adapter", checkpoint },
+            operation,
+          )
+        : operation();
     const inspectOperation = (phase, operation) =>
       pipeline.inspectOperation
         ? pipeline.inspectOperation(phase, operation)
@@ -1050,8 +1361,15 @@ export function createRunner(options = {}) {
                     await checkConfiguration();
                     const directory = run.workspace?.kind === "directory";
                     const before = directory
-                      ? await inspectOperation("preparation", () =>
-                          safety.snapshot(),
+                      ? await observeAdapterSnapshot(
+                          request.access === "workspace-write" &&
+                            startedTurnPhase === "implement"
+                            ? "implementation-capture-after-turn-start"
+                            : "adapter-before-invocation",
+                          () =>
+                            inspectOperation("preparation", () =>
+                              safety.snapshot(),
+                            ),
                         )
                       : null;
                     if (directory && request.access === "local-commit")
@@ -1115,7 +1433,12 @@ export function createRunner(options = {}) {
                         retired.preparation == null
                       ) {
                         await inspectOperation("post-turn", async () => {
-                          const after = await safety.snapshot();
+                          const after = await observeAdapterSnapshot(
+                            request.access === "read-only"
+                              ? "adapter-after-read-only"
+                              : "adapter-after-write",
+                            () => safety.snapshot(),
+                          );
                           workspace.assertUnchanged({
                             before,
                             after,
@@ -1208,6 +1531,64 @@ export function createRunner(options = {}) {
         snapshot: (...args) => safety.snapshot(...args),
         assertUnchanged: (...args) => safety.assertUnchanged(...args),
         inspectPath: (...args) => safety.inspectPath(...args),
+        ...(custom
+          ? {
+              snapshotRace: Object.freeze({
+                observe: (checkpoint, operation) =>
+                  observeSnapshotRace(
+                    { guard: "execution-workflow", checkpoint },
+                    operation,
+                  ),
+                describe: describeSnapshotRace,
+                async appendSettlement(expected, cause) {
+                  const race = describeSnapshotRace(cause);
+                  if (race === null || monitor === undefined) return;
+                  await monitor.check();
+                  await runStore.assertWorkspaceLease(
+                    lease,
+                    heldWorktreeLeases.get(run.runId)?.lease,
+                    run.workspace.leasePath,
+                  );
+                  // A supervised publisher normally advances the journal twice.
+                  // Its callbacks have retired before the capture can fail.
+                  const current = await runStore.loadRun(run.runId);
+                  if (
+                    stopPending(current) ||
+                    current.activeTurn !== null ||
+                    current.executionProcess !== null ||
+                    current.executionResource !== null ||
+                    current.preparation != null ||
+                    !isDeepStrictEqual(current.pause, expected.pause) ||
+                    !isDeepStrictEqual(
+                      current.pipelineState,
+                      expected.pipelineState,
+                    )
+                  )
+                    return;
+                  if (
+                    race.snapshotRace.checkpoint === "output-after-publication"
+                  )
+                    pipeline.assertOutputPreparation(
+                      current,
+                      expected.pipelineState.customResults?.preparation?.intent,
+                    );
+                  await runStore.transitionRun(
+                    lease,
+                    {},
+                    {
+                      expectedRevision: current.revision,
+                      activity: {
+                        actor: "runner",
+                        phase: "custom-settlement",
+                        kind: "snapshot-race",
+                        message: race.message,
+                      },
+                    },
+                  );
+                },
+              }),
+            }
+          : {}),
         ...(run.workspace?.kind === "directory"
           ? {
               baseline: (...args) => safety.baseline(...args),
@@ -1464,6 +1845,7 @@ export function createRunner(options = {}) {
             preparePipelineState,
             validate: pipeline.workflow.validateRun,
           });
+          startedTurnPhase = next.activeTurn?.phase;
           monitor?.recordWritableNoEffect(null);
           await publish(activity, next);
           return next;
@@ -1649,7 +2031,11 @@ export function createRunner(options = {}) {
     action = null,
     verifyProviderPolicies = false,
     dispatch = null,
-    onRecoveryStage = () => {},
+    {
+      onRecoveryStage = () => {},
+      configurationFailure = null,
+      workspaceCaptured = false,
+    } = {},
   ) {
     if (run.pipelineState.workflowState === "CANCELED") return run;
     if (
@@ -1665,12 +2051,13 @@ export function createRunner(options = {}) {
       );
     }
     pipelineForRun(run, pipeline);
-    let configurationFailure = null;
-    try {
-      await guardProjectConfiguration(run);
-    } catch (cause) {
-      if (cause?.code !== "ERR_PROJECT_CONFIGURATION_CHANGED") throw cause;
-      configurationFailure = cause;
+    if (configurationFailure === null) {
+      try {
+        await guardProjectConfiguration(run);
+      } catch (cause) {
+        if (cause?.code !== "ERR_PROJECT_CONFIGURATION_CHANGED") throw cause;
+        configurationFailure = cause;
+      }
     }
     if (
       configurationFailure !== null &&
@@ -1708,12 +2095,7 @@ export function createRunner(options = {}) {
         configurationFailure,
       });
     // Recover an orphaned supervised process before examining or replaying work.
-    if (run.preparation != null) {
-      onRecoveryStage("process-recovery");
-      run = await runStore.recoverPreparation(lease, (owner, inspect) =>
-        terminateOwnedProcess(owner.pid, inspect, { inspectSessionProcesses }),
-      );
-    }
+    run = await retirePreparation(run, lease, onRecoveryStage);
     if (run.executionProcess !== null) {
       onRecoveryStage("process-recovery");
       const owner = await runStore.inspectExecutionProcess(run.runId);
@@ -1738,9 +2120,17 @@ export function createRunner(options = {}) {
     // Terminal pipeline states still retire owned work, but grant no new work.
     if (isNonResumable(run)) return run;
     if (
-      ["project_configuration_changed", "workspace_changed"].includes(
-        run.pause?.reason,
-      ) &&
+      configurationFailure !== null &&
+      !stopPending(run) &&
+      run.pause?.reason === "workspace_changed"
+    )
+      return pauseForProjectConfiguration(run, lease);
+    if (
+      [
+        "project_configuration_changed",
+        "validation_policy_blocked",
+        "workspace_changed",
+      ].includes(run.pause?.reason) &&
       !stopPending(run)
     ) {
       // Saved safety blockers permit owned cleanup, never checkpoint replay.
@@ -1753,7 +2143,6 @@ export function createRunner(options = {}) {
     ) {
       return pauseForProjectConfiguration(run, lease);
     }
-    let workspaceCaptured = false;
     if (run.workspacePreparation != null) {
       // Detached readiness acknowledges durable, exclusively owned preparation;
       // it never waits for recursive capture or grants provider authority.
@@ -1794,7 +2183,7 @@ export function createRunner(options = {}) {
         run = await runStore.loadRun(run.runId);
         if (!stopPending(run)) {
           if (!cause?.code?.startsWith("ERR_WORKSPACE_")) throw cause;
-          return pauseForWorkspaceDrift(run, lease);
+          return pauseForWorkspaceDrift(run, lease, cause);
         }
       } finally {
         await monitor.close();
@@ -1838,6 +2227,25 @@ export function createRunner(options = {}) {
       try {
         await validatePersistedBoundary(run);
       } catch (cause) {
+        // A failed capture cannot replace a terminal custom disposition.
+        if (
+          run.pipelineState.planKind === "custom" &&
+          cause?.code === SNAPSHOT_RACE_CODE &&
+          ["DONE", "FAILED"].includes(run.pipelineState.workflowState)
+        )
+          throw cause;
+        const blocked = await pauseForEarlyBoundaryRace(run, lease, cause, {
+          configurationFailure,
+          onRecoveryStage,
+        });
+        if (blocked !== null) return blocked;
+        const transcriptDrift = await pauseForSubmittedInitTranscriptDrift(
+          pipeline,
+          run,
+          lease,
+          cause,
+        );
+        if (transcriptDrift !== null) return transcriptDrift;
         const diagnosed = await pauseForInspectionFailure(
           pipeline,
           run,
@@ -1846,7 +2254,7 @@ export function createRunner(options = {}) {
         );
         if (diagnosed !== null) return diagnosed;
         if (!cause?.code?.startsWith("ERR_WORKSPACE_")) throw cause;
-        return pauseForWorkspaceDrift(run, lease);
+        return pauseForWorkspaceDrift(run, lease, cause);
       }
     }
     onRecoveryStage("checkpoint-continuation");
@@ -1871,6 +2279,13 @@ export function createRunner(options = {}) {
       try {
         await validatePersistedBoundary(run);
       } catch (cause) {
+        const transcriptDrift = await pauseForSubmittedInitTranscriptDrift(
+          pipeline,
+          run,
+          lease,
+          cause,
+        );
+        if (transcriptDrift !== null) return transcriptDrift;
         const diagnosed = await pauseForInspectionFailure(
           pipeline,
           run,
@@ -2018,17 +2433,74 @@ export function createRunner(options = {}) {
     return completed;
   }
 
-  async function reconcilePendingStop(lease, runId) {
+  function isCustomDirectoryRun(run) {
+    return (
+      run.workspace?.kind === "directory" &&
+      run.pipelineState.planKind === "custom"
+    );
+  }
+
+  // Stop settlement retaining a saved custom blocker can also migrate its
+  // checkpoint, which custody kept at the saved pipeline state version.
+  function retainsCustomBlocker(run) {
+    return (
+      isCustomDirectoryRun(run) &&
+      [
+        "workspace_changed",
+        "project_configuration_changed",
+        "validation_policy_blocked",
+      ].includes((run.pause?.operatorResume?.pause ?? run.pause)?.reason)
+    );
+  }
+
+  async function reconcilePendingStop(
+    lease,
+    runId,
+    {
+      boundaryFailure = null,
+      configurationFailure = null,
+      onRecoveryStage = () => {},
+    } = {},
+  ) {
     const current = await runStore.loadRun(runId);
-    const { pipeline } = pipelineForRun(current);
-    let configurationFailure = null;
+    const { pipeline, run: compatible } = pipelineForRun(current, undefined, {
+      allowMigration: isCustomDirectoryRun(current),
+    });
     try {
-      await guardProjectConfiguration(current);
+      await verifyCustodyBoundary(current, lease);
     } catch (cause) {
-      if (cause?.code !== "ERR_PROJECT_CONFIGURATION_CHANGED") throw cause;
-      configurationFailure = cause;
+      if (boundaryFailure === null) {
+        const blocked = await pauseForEarlyBoundaryRace(current, lease, cause, {
+          configurationFailure,
+          onRecoveryStage,
+        });
+        if (blocked !== null) return blocked;
+      }
+      throw cause;
     }
+    if (configurationFailure === null) {
+      try {
+        await guardProjectConfiguration(current);
+      } catch (cause) {
+        if (cause?.code !== "ERR_PROJECT_CONFIGURATION_CHANGED") throw cause;
+        configurationFailure = cause;
+      }
+    }
+    const migrationNeeded = requiresRunMigration(current, compatible);
+    const savedPause = current.pause?.operatorResume?.pause ?? current.pause;
+    // Publish a newly observed boundary failure with the upgrade so that an
+    // interrupted acknowledgement cannot leave a clean-looking pending stop.
+    const combinedMigration =
+      migrationNeeded &&
+      (boundaryFailure !== null ||
+        (current.schemaVersion === RUN_STATE_SCHEMA_VERSION &&
+          compatible.pipelineStateVersion !== current.pipelineStateVersion &&
+          retainsCustomBlocker(current) &&
+          (configurationFailure === null ||
+            savedPause?.snapshotRace !== undefined ||
+            savedPause?.reason === "project_configuration_changed")));
     return reconcileOperatorStop({
+      onRecoveryStage,
       inspectSessionProcesses,
       cleanupResources: (current) => cleanupExecutionResource(current, lease),
       run: current,
@@ -2046,16 +2518,34 @@ export function createRunner(options = {}) {
             )
           : null,
       configurationFailure,
+      boundaryFailure,
+      ...(combinedMigration
+        ? { compatibleWorkspaceState: compatible }
+        : migrationNeeded
+          ? {
+              migrateAfterRetirement: (retired) =>
+                migrateCompatibleRun(
+                  lease,
+                  pipeline,
+                  pipelineForRun(retired, pipeline, { allowMigration: true })
+                    .run,
+                ),
+            }
+          : {}),
     });
   }
 
-  async function releaseRunLease(lease, runId) {
+  async function releaseRunLease(lease, runId, { reconcileStop = true } = {}) {
     for (let attempt = 0; attempt < 5; attempt += 1) {
       try {
         await lease.release();
         return;
       } catch (cause) {
-        if (cause?.code !== "ERR_STOP_RECONCILIATION_REQUIRED") throw cause;
+        if (
+          !reconcileStop ||
+          cause?.code !== "ERR_STOP_RECONCILIATION_REQUIRED"
+        )
+          throw cause;
         const current = await runStore.loadRun(runId);
         try {
           await withStopReconciliationLease(
@@ -2078,11 +2568,19 @@ export function createRunner(options = {}) {
     });
   }
 
-  async function withStopReconciliationLease(run, operation, executionLease) {
+  async function withStopReconciliationLease(
+    run,
+    operation,
+    executionLease,
+    { requireWorkspaceLease = false } = {},
+  ) {
     const current = await runStore.loadRun(run.runId);
-    const { pipeline } = pipelineForRun(current);
+    const { pipeline } = pipelineForRun(current, undefined, {
+      allowMigration: isCustomDirectoryRun(current),
+    });
     let ownership = heldWorktreeLeases.get(current.runId);
     if (
+      !requireWorkspaceLease &&
       stopPending(current) &&
       pipeline.classifyStopCheckpoint?.(
         current,
@@ -2117,13 +2615,18 @@ export function createRunner(options = {}) {
     );
   }
 
-  async function releaseWorktreeLease(ownership, executionLease) {
+  async function releaseWorktreeLease(
+    ownership,
+    executionLease,
+    { reconcileStop = true } = {},
+  ) {
     for (let attempt = 0; ; attempt += 1) {
       try {
         await releaseHeldWorktreeLease(ownership);
         return;
       } catch (cause) {
         if (
+          !reconcileStop ||
           cause?.code !== "ERR_STOP_RECONCILIATION_REQUIRED" ||
           executionLease === undefined ||
           attempt >= 4
@@ -2184,7 +2687,10 @@ export function createRunner(options = {}) {
     run,
     operation,
     executionLease,
-    onInspectionFailure = (diagnosed) => diagnosed,
+    {
+      onInspectionFailure = (diagnosed) => diagnosed,
+      configurationFailure = null,
+    } = {},
   ) {
     if (!requiresLease(run)) {
       return operation();
@@ -2206,6 +2712,13 @@ export function createRunner(options = {}) {
           try {
             await validatePersistedBoundary(run, { frozenContent: false });
           } catch (cause) {
+            const blocked = await pauseForEarlyBoundaryRace(
+              run,
+              executionLease,
+              cause,
+              { configurationFailure },
+            );
+            if (blocked !== null) return onInspectionFailure(blocked);
             const pipeline = getPipeline(run.pipelineId);
             if (executionLease === undefined || !pipeline?.inspectionFailure)
               throw cause;
@@ -2245,7 +2758,9 @@ export function createRunner(options = {}) {
       throw cause;
     } finally {
       try {
-        await releaseWorktreeLease(ownership, executionLease);
+        await releaseWorktreeLease(ownership, executionLease, {
+          reconcileStop: !unverifiedCustodyBoundaries.has(operationFailure),
+        });
       } catch (cause) {
         if (isExecutionOwnershipFailure(operationFailure)) {
           throw operationFailure;
@@ -2472,11 +2987,18 @@ export function createRunner(options = {}) {
   }
 
   async function validatePersistedBoundary(run, { frozenContent = true } = {}) {
-    const boundary = await validateBoundary(
-      run,
-      run.workspacePreparation != null
-        ? { kind: "directory", preparation: "deferred" }
-        : (run.workspace ?? { kind: "git" }),
+    const inspectBoundary = (operation) =>
+      observeSnapshotRace(
+        { guard: "persisted-boundary", checkpoint: "resume-boundary" },
+        operation,
+      );
+    const boundary = await inspectBoundary(() =>
+      validateBoundary(
+        run,
+        run.workspacePreparation != null
+          ? { kind: "directory", preparation: "deferred" }
+          : (run.workspace ?? { kind: "git" }),
+      ),
     );
     if (
       boundary.projectPath !== run.projectPath ||
@@ -2497,8 +3019,9 @@ export function createRunner(options = {}) {
           code: "ERR_RUN_PATH_CHANGED",
         });
       if (
-        (await workspace.exclusionPath({ workspacePath: run.projectPath })) !==
-        binding.leasePath
+        (await inspectBoundary(() =>
+          workspace.exclusionPath({ workspacePath: run.projectPath }),
+        )) !== binding.leasePath
       )
         throw new RunnerError("Workspace exclusion key changed.", {
           code: "ERR_RUN_PATH_CHANGED",
@@ -2507,7 +3030,29 @@ export function createRunner(options = {}) {
       // acceptance of the inspected bytes. Frozen inputs are checked after
       // verified process/resource recovery and before any new provider work.
       if (frozenContent && run.workspacePreparation == null)
-        await inspectPipelineWorkspace(run);
+        await inspectBoundary(() => inspectPipelineWorkspace(run));
+    }
+  }
+
+  async function verifyCustodyBoundary(run, lease) {
+    if (
+      run.workspace?.kind !== "directory" ||
+      run.pipelineState.planKind !== "custom" ||
+      (run.preparation == null &&
+        run.executionProcess === null &&
+        run.executionResource === null)
+    )
+      return;
+    try {
+      await runStore.assertWorkspaceLease(
+        lease,
+        heldWorktreeLeases.get(run.runId)?.lease,
+        leasePath(run),
+      );
+      await validatePersistedBoundary(run, { frozenContent: false });
+    } catch (cause) {
+      if (cause instanceof Error) unverifiedCustodyBoundaries.add(cause);
+      throw cause;
     }
   }
 
@@ -2551,22 +3096,64 @@ export function createRunner(options = {}) {
     });
   }
 
+  function requiresRunMigration(stored, compatible) {
+    return (
+      stored.schemaVersion !== RUN_STATE_SCHEMA_VERSION ||
+      stored.runtimeCompatibility?.runnerVersion !==
+        RUNTIME_COMPATIBILITY.runnerVersion ||
+      stored.runtimeCompatibility?.runStateVersion !==
+        RUNTIME_COMPATIBILITY.runStateVersion ||
+      stored.pipelineStateVersion !== compatible.pipelineStateVersion
+    );
+  }
+
+  async function migrateCompatibleRun(lease, pipeline, compatible) {
+    const activity = {
+      actor: "runner",
+      phase: "runtime",
+      kind: "migrated",
+      message:
+        `Migrated run state for ${pipeline.id} to runtime ` +
+        `${RUNTIME_COMPATIBILITY_TOKEN} and pipeline state ` +
+        `${compatible.pipelineStateVersion}.`,
+    };
+    const run = await runStore.migrateRun(
+      lease,
+      {
+        pipelineState: compatible.pipelineState,
+        pipelineStateVersion: compatible.pipelineStateVersion,
+      },
+      { activity },
+    );
+    await publish(activity, run);
+    return run;
+  }
+
   async function recoverCompatibleRun(
     lease,
     runId,
     { validatePreparedRun, onRecoveryStage = () => {} } = {},
   ) {
     const storedRun = await runStore.loadRun(runId);
-    let configurationChanged = false;
-    if (storedRun.pipelineState.workflowState !== "CANCELED") {
+    let configurationFailure = null;
+    // Restoring a retained safety blocker grants no workspace access.
+    const retained = storedRun.pause?.operatorResume?.pause;
+    if (
+      storedRun.pipelineState.workflowState !== "CANCELED" &&
+      !hasSubmittedClarificationDrift(storedRun, retained ?? null) &&
+      !(
+        retained?.reason === "project_configuration_changed" &&
+        retained.snapshotRace !== undefined
+      )
+    ) {
       try {
         await guardProjectConfiguration(storedRun);
       } catch (cause) {
         if (cause?.code !== "ERR_PROJECT_CONFIGURATION_CHANGED") throw cause;
-        configurationChanged = true;
+        configurationFailure = cause;
       }
       if (
-        configurationChanged &&
+        configurationFailure !== null &&
         !isNonResumable(storedRun) &&
         !stopPending(storedRun) &&
         storedRun.activeTurn === null &&
@@ -2584,7 +3171,7 @@ export function createRunner(options = {}) {
           pipeline,
           run: await pauseForProjectConfiguration(storedRun, lease),
           configurationBlocked: true,
-          configurationChanged: true,
+          configurationFailure,
         });
       }
     }
@@ -2595,73 +3182,134 @@ export function createRunner(options = {}) {
       await validatePersistedBoundary(storedRun, { frozenContent: false });
     } catch (cause) {
       if (
-        storedRun.pipelineStateVersion !== prepared.run.pipelineStateVersion ||
-        storedRun.schemaVersion !== RUN_STATE_SCHEMA_VERSION
-      )
-        throw cause;
-      const diagnosed = await pauseForInspectionFailure(
-        prepared.pipeline,
-        storedRun,
-        lease,
-        cause,
-      );
-      if (diagnosed === null) throw cause;
-      return {
-        pipeline: prepared.pipeline,
-        run: diagnosed,
-        inspectionBlocked: true,
-        configurationBlocked: false,
-        configurationChanged: false,
-      };
+        hasSubmittedClarificationDrift(storedRun, retained ?? storedRun.pause)
+      ) {
+        // Classify the read error without proposing a replacement pause.
+        const diagnosis = await prepared.pipeline
+          .inspectOperation("recovery", () => {
+            throw cause;
+          })
+          .catch((failure) => failure);
+        if (
+          diagnosis === cause ||
+          diagnosis?.constraint !== "inspection_unavailable" ||
+          storedRun.preparation != null ||
+          storedRun.executionProcess !== null ||
+          storedRun.executionResource !== null
+        )
+          throw cause;
+        // A temporary read failure cannot unsettle proven drift. The normal
+        // stop path can record or restore this checkpoint without workspace effects.
+      } else {
+        let diagnosed = await pauseForEarlyBoundaryRace(
+          storedRun,
+          lease,
+          cause,
+          { configurationFailure, onRecoveryStage },
+        );
+        if (
+          diagnosed === null &&
+          storedRun.pipelineStateVersion ===
+            prepared.run.pipelineStateVersion &&
+          storedRun.schemaVersion === RUN_STATE_SCHEMA_VERSION
+        ) {
+          diagnosed = await pauseForInspectionFailure(
+            prepared.pipeline,
+            storedRun,
+            lease,
+            cause,
+          );
+        }
+        if (diagnosed === null) throw cause;
+        const configurationBlocked =
+          diagnosed.pause?.reason === "project_configuration_changed";
+        return {
+          pipeline: prepared.pipeline,
+          run: diagnosed,
+          inspectionBlocked: !configurationBlocked,
+          configurationBlocked,
+          configurationFailure,
+        };
+      }
     }
     validatePreparedRun?.(prepared.run);
-    const runtimeMigrationRequired =
-      storedRun.schemaVersion !== RUN_STATE_SCHEMA_VERSION ||
-      storedRun.runtimeCompatibility?.runnerVersion !==
-        RUNTIME_COMPATIBILITY.runnerVersion ||
-      storedRun.runtimeCompatibility?.runStateVersion !==
-        RUNTIME_COMPATIBILITY.runStateVersion;
-    const pipelineMigrationRequired =
-      storedRun.pipelineStateVersion !== prepared.run.pipelineStateVersion;
-    let run;
-    if (runtimeMigrationRequired || pipelineMigrationRequired) {
+    let deferMigration = false;
+    if (requiresRunMigration(storedRun, prepared.run)) {
       // Custody binds the issued envelope and original journal prefix. Settle
       // it under that contract before publishing either kind of migration.
-      if (storedRun.preparation != null) {
-        onRecoveryStage("process-recovery");
-        await runStore.recoverPreparation(lease, (owner, inspect) =>
-          terminateOwnedProcess(owner.pid, inspect, {
-            inspectSessionProcesses,
-          }),
+      const custody =
+        storedRun.preparation != null ||
+        storedRun.executionProcess !== null ||
+        storedRun.executionResource !== null;
+      if (isCustomDirectoryRun(storedRun) && stopPending(storedRun)) {
+        // Stop reconciliation upgrades its checkpoint after retiring custody.
+        deferMigration = true;
+      } else if (isCustomDirectoryRun(storedRun) && custody) {
+        let diagnosed = null;
+        await withStopReconciliationLease(
+          storedRun,
+          async (current) => {
+            const reconcile = () =>
+              reconcilePendingStop(lease, runId, {
+                onRecoveryStage,
+                configurationFailure,
+              });
+            if (stopPending(current)) return reconcile();
+            try {
+              await verifyCustodyBoundary(current, lease);
+            } catch (cause) {
+              // The leased recheck saves its race before cleanup or migration.
+              diagnosed = await pauseForEarlyBoundaryRace(
+                current,
+                lease,
+                cause,
+                { configurationFailure, onRecoveryStage },
+              );
+              if (diagnosed !== null) return;
+              throw cause;
+            }
+            current = await retirePreparation(current, lease, onRecoveryStage);
+            current = await retireRecordedCustody(
+              current,
+              lease,
+              onRecoveryStage,
+            );
+            if (stopPending(current)) return reconcile();
+            const compatible = pipelineForRun(current, prepared.pipeline, {
+              allowMigration: true,
+            }).run;
+            if (requiresRunMigration(current, compatible))
+              await migrateCompatibleRun(lease, prepared.pipeline, compatible);
+          },
+          lease,
+          { requireWorkspaceLease: true },
         );
-        onRecoveryStage("state-recovery");
+        if (diagnosed !== null) {
+          const configurationBlocked =
+            diagnosed.pause?.reason === "project_configuration_changed";
+          return {
+            pipeline: prepared.pipeline,
+            run: diagnosed,
+            inspectionBlocked: !configurationBlocked,
+            configurationBlocked,
+            configurationFailure,
+          };
+        }
+      } else {
+        if (storedRun.preparation != null) {
+          await retirePreparation(storedRun, lease, onRecoveryStage);
+          onRecoveryStage("state-recovery");
+        }
+        await migrateCompatibleRun(lease, prepared.pipeline, prepared.run);
       }
-      const activity = {
-        actor: "runner",
-        phase: "runtime",
-        kind: "migrated",
-        message:
-          `Migrated run state for ${prepared.pipeline.id} to runtime ` +
-          `${RUNTIME_COMPATIBILITY_TOKEN} and pipeline state ` +
-          `${prepared.run.pipelineStateVersion}.`,
-      };
-      run = await runStore.migrateRun(
-        lease,
-        {
-          pipelineState: prepared.run.pipelineState,
-          pipelineStateVersion: prepared.run.pipelineStateVersion,
-        },
-        { activity },
-      );
-      await publish(activity, run);
     }
-    run = await runStore.recoverRun(lease);
-    pipelineForRun(run, prepared.pipeline);
+    const run = await runStore.recoverRun(lease);
+    pipelineForRun(run, prepared.pipeline, { allowMigration: deferMigration });
     return Object.freeze({
       pipeline: prepared.pipeline,
       run,
       configurationBlocked: false,
-      configurationChanged,
+      configurationFailure,
     });
   }
 
@@ -3020,7 +3668,7 @@ export function createRunner(options = {}) {
       pipeline,
       run: loaded,
       configurationBlocked,
-      configurationChanged,
+      configurationFailure,
       inspectionBlocked,
     } = await recoverCompatibleRun(lease, normalized.runId, {
       onRecoveryStage,
@@ -3038,6 +3686,11 @@ export function createRunner(options = {}) {
       recovered.executionProcess === null &&
       recovered.executionResource === null
     ) {
+      if (
+        configurationFailure !== null &&
+        recovered.pause.reason === "workspace_changed"
+      )
+        return pauseForProjectConfiguration(recovered, lease);
       return recovered;
     }
     if (recovered.pipelineState.workflowState === "CANCELED") {
@@ -3057,38 +3710,51 @@ export function createRunner(options = {}) {
       onRecoveryStage("worktree-lease");
       return withStopReconciliationLease(
         recovered,
-        (current) => {
+        async (current) => {
+          // The stop owner retires custody before upgrading its checkpoint.
+          if (
+            requiresRunMigration(current, {
+              pipelineStateVersion: pipeline.stateVersion,
+            })
+          )
+            return reconcilePendingStop(lease, current.runId, {
+              onRecoveryStage,
+              configurationFailure,
+            });
+          try {
+            await verifyCustodyBoundary(current, lease);
+          } catch (cause) {
+            const blocked = await pauseForEarlyBoundaryRace(
+              current,
+              lease,
+              cause,
+              { onRecoveryStage, configurationFailure },
+            );
+            if (blocked !== null) return blocked;
+            throw cause;
+          }
           onRecoveryStage("checkpoint-continuation");
-          return execute(
-            pipeline,
-            current,
-            lease,
-            null,
-            true,
-            null,
+          return execute(pipeline, current, lease, null, true, null, {
             onRecoveryStage,
-          );
+            configurationFailure,
+          });
         },
         lease,
       );
     }
-    if (configurationChanged || safetyPaused) {
+    if (configurationFailure !== null || safetyPaused) {
       onRecoveryStage("worktree-lease");
       return withWorktreeLease(
         recovered,
         () => {
           onRecoveryStage("checkpoint-continuation");
-          return execute(
-            pipeline,
-            recovered,
-            lease,
-            null,
-            true,
-            null,
+          return execute(pipeline, recovered, lease, null, true, null, {
             onRecoveryStage,
-          );
+            configurationFailure,
+          });
         },
         lease,
+        { configurationFailure },
       );
     }
     let operatorRestore = null;
@@ -3135,6 +3801,23 @@ export function createRunner(options = {}) {
       recovered,
       async () => {
         onRecoveryStage("checkpoint-continuation");
+        const verifyBeforeUnpause =
+          operatorRestore !== null && isCustomDirectoryRun(recovered);
+        if (verifyBeforeUnpause) {
+          try {
+            await validatePersistedBoundary(recovered);
+          } catch (cause) {
+            const blocked = await pauseForEarlyBoundaryRace(
+              recovered,
+              lease,
+              cause,
+              { onRecoveryStage },
+            );
+            if (blocked !== null) return blocked;
+            if (!cause?.code?.startsWith("ERR_WORKSPACE_")) throw cause;
+            return pauseForWorkspaceDrift(recovered, lease, cause);
+          }
+        }
         if (operatorRestore !== null) {
           recovered = await runStore.transitionRun(
             lease,
@@ -3153,17 +3836,27 @@ export function createRunner(options = {}) {
             },
           );
         }
-        try {
-          await validatePersistedBoundary(recovered, { frozenContent: false });
-        } catch (cause) {
-          const diagnosed = await pauseForInspectionFailure(
-            pipeline,
-            recovered,
-            lease,
-            cause,
-          );
-          if (diagnosed !== null) return diagnosed;
-          throw cause;
+        if (!verifyBeforeUnpause) {
+          try {
+            await validatePersistedBoundary(recovered, {
+              frozenContent: false,
+            });
+          } catch (cause) {
+            const blocked = await pauseForEarlyBoundaryRace(
+              recovered,
+              lease,
+              cause,
+            );
+            if (blocked !== null) return blocked;
+            const diagnosed = await pauseForInspectionFailure(
+              pipeline,
+              recovered,
+              lease,
+              cause,
+            );
+            if (diagnosed !== null) return diagnosed;
+            throw cause;
+          }
         }
         return execute(
           pipeline,
@@ -3172,7 +3865,7 @@ export function createRunner(options = {}) {
           normalized.action,
           true,
           normalized.dispatch,
-          onRecoveryStage,
+          { onRecoveryStage, workspaceCaptured: verifyBeforeUnpause },
         );
       },
       lease,
@@ -3232,7 +3925,9 @@ export function createRunner(options = {}) {
       throw cause;
     } finally {
       try {
-        await releaseRunLease(lease, normalized.runId);
+        await releaseRunLease(lease, normalized.runId, {
+          reconcileStop: !unverifiedCustodyBoundaries.has(executionFailure),
+        });
       } catch (cause) {
         // Process or preparation ownership can prevent release before boundary
         // inspection reaches cleanup. Keep the handle and the original failure.
@@ -3262,15 +3957,259 @@ export function createRunner(options = {}) {
     return result(run);
   }
 
+  // A descriptor can require fresh slots or restrict a window to an editor close.
+  function structuredInput(pipeline, run) {
+    if (pipeline.structuredInput === undefined) return {};
+    const binding = pipeline.structuredInput(run);
+    if (binding === null)
+      throw staleInputRequest(
+        "Pending input accepts only an authorized editor close; edit the clarification artifact and resume.",
+      );
+    return binding;
+  }
+
+  function staleInputRequest(
+    message = "Pending input request does not match.",
+  ) {
+    return new RunnerError(message, { code: "ERR_STALE_INPUT_REQUEST" });
+  }
+
+  function samePersistedState(left, right) {
+    // Omit absent optional fields, as the journal does.
+    return isDeepStrictEqual(
+      JSON.parse(JSON.stringify(left)),
+      JSON.parse(JSON.stringify(right)),
+    );
+  }
+
+  async function withJournaledResponseAction(normalized, action, operation) {
+    const identity = {
+      key: action.key,
+      tool: "run_respond",
+      arguments: {
+        runId: normalized.runId,
+        requestId: normalized.requestId,
+        expectedRevision: normalized.expectedRevision,
+        answers: normalized.answers.map(({ questionId, answer }) => ({
+          questionId,
+          answer,
+        })),
+      },
+    };
+    let verified = false;
+    try {
+      return await runStore.holdActionIntent(
+        action.handle,
+        identity,
+        async (record, acquired) => {
+          const context = record?.context;
+          if (
+            !acquired.reopened ||
+            record?.status !== "intent" ||
+            !isDeepStrictEqual(acquired.context, context) ||
+            context.runId !== normalized.runId ||
+            context.requestId !== normalized.requestId ||
+            context.expectedRevision !== normalized.expectedRevision ||
+            context.responseHash !== normalized.responseHash ||
+            context.submittedRevision !== null
+          )
+            throw staleInputRequest();
+          verified = true;
+          return operation();
+        },
+      );
+    } catch (cause) {
+      if (verified) throw cause;
+      throw staleInputRequest();
+    }
+  }
+
+  // Only supported migrations of the complete saved checkpoint can intervene
+  // between the request revision and recovery of its already-written response.
+  async function assertLegacyResponseCheckpoint(pipeline, run, normalized) {
+    const edit = run.pipelineState.pendingEdit;
+    const request = run.pause?.inputRequest;
+    if (
+      run.pipelineState.workflowState !== "WAITING_FOR_USER" ||
+      edit?.id !== normalized.requestId ||
+      request?.id !== normalized.requestId ||
+      request.kind !== "clarification" ||
+      request.artifactPath !== edit.transcriptPath ||
+      run.pause.inputResponse !== undefined ||
+      normalized.responseHash === edit.preEditorHash ||
+      run.revision < normalized.expectedRevision
+    )
+      throw staleInputRequest();
+    if (run.revision === normalized.expectedRevision) {
+      orderedInputAnswers(run, normalized);
+      return;
+    }
+    await assertInputCheckpointHistory(pipeline, run, normalized);
+  }
+
+  async function assertInputCheckpointHistory(pipeline, run, input, receipt) {
+    const history = await runStore.loadRunHistory(run.runId, { stream: true });
+    let previous = null;
+    let submitted = false;
+    for await (const { revision, activity, state } of history.events) {
+      if (revision < input.expectedRevision) continue;
+      if (revision === input.expectedRevision) {
+        if (
+          !isDeepStrictEqual(
+            state.pause?.inputRequest,
+            run.pause.inputRequest,
+          ) ||
+          !isDeepStrictEqual(
+            state.pipelineState.pendingEdit,
+            run.pipelineState.pendingEdit,
+          )
+        )
+          throw staleInputRequest();
+        orderedInputAnswers(state, input);
+        previous = state;
+        continue;
+      }
+      if (
+        activity?.phase === "clarification" &&
+        activity.kind === "submitted"
+      ) {
+        if (
+          previous === null ||
+          receipt === undefined ||
+          submitted ||
+          activity.actor !== "runner" ||
+          !samePersistedState(state, {
+            ...previous,
+            revision,
+            updatedAt: state.updatedAt,
+            pause: { ...previous.pause, inputResponse: receipt },
+          })
+        )
+          throw staleInputRequest();
+        submitted = true;
+        previous = state;
+        continue;
+      }
+      if (
+        previous === null ||
+        activity?.actor !== "runner" ||
+        activity.phase !== "runtime" ||
+        activity.kind !== "migrated" ||
+        previous.preparation != null ||
+        state.schemaVersion < previous.schemaVersion ||
+        state.pipelineStateVersion < previous.pipelineStateVersion ||
+        (state.pipelineStateVersion === previous.pipelineStateVersion &&
+          state.schemaVersion === previous.schemaVersion &&
+          isDeepStrictEqual(
+            state.runtimeCompatibility,
+            previous.runtimeCompatibility,
+          ))
+      )
+        throw staleInputRequest();
+      let expected;
+      try {
+        expected = normalizeRunMigration(
+          previous,
+          {
+            ...previous,
+            pipelineStateVersion: state.pipelineStateVersion,
+            pipelineState: migratePipelineState(
+              previous,
+              state.pipelineStateVersion,
+            ),
+          },
+          {
+            schemaVersion: state.schemaVersion,
+            revision: state.revision,
+            runtimeCompatibility: state.runtimeCompatibility,
+            updatedAt: state.updatedAt,
+          },
+          activity,
+        );
+      } catch {
+        throw staleInputRequest();
+      }
+      if (
+        !samePersistedState(state, expected) ||
+        !isDeepStrictEqual(
+          state.pause?.inputRequest,
+          previous.pause.inputRequest,
+        ) ||
+        !isDeepStrictEqual(
+          state.pause?.inputResponse,
+          previous.pause.inputResponse,
+        ) ||
+        !isDeepStrictEqual(
+          state.pipelineState.pendingEdit,
+          previous.pipelineState.pendingEdit,
+        )
+      )
+        throw staleInputRequest();
+      previous = state;
+    }
+    // Replay the saved head as written, then verify the read-only projection.
+    if (
+      previous === null ||
+      submitted !== (receipt !== undefined) ||
+      history.run.revision !== run.revision ||
+      !samePersistedState(previous, history.run) ||
+      !samePersistedState(preparePipelineMigration(history.run, pipeline), run)
+    )
+      throw staleInputRequest();
+  }
+
+  async function matchesLegacyNoopReceipt(run, input, legacyHash) {
+    const edit = run.pipelineState.pendingEdit;
+    const request = run.pause?.inputRequest;
+    const receipt = run.pause?.inputResponse;
+    if (
+      run.runId !== input.runId ||
+      run.revision <= input.expectedRevision ||
+      run.pipelineState.workflowState !== "WAITING_FOR_USER" ||
+      input.answers.length !== 0 ||
+      request?.id !== input.requestId ||
+      request.kind !== "clarification" ||
+      request.questions.length !== 0 ||
+      edit?.id !== request.id ||
+      edit.transcriptPath !== request.artifactPath ||
+      receipt?.requestId !== request.id
+    )
+      return false;
+    try {
+      await assertInputCheckpointHistory(
+        getPipeline(run.pipelineId),
+        run,
+        input,
+        receipt,
+      );
+      await guardProjectConfiguration(run);
+      await assertClarificationResources(run, edit);
+      return await clarifications.matchesLegacyNoopResponse(
+        edit,
+        legacyHash,
+        receipt.transcriptHash,
+      );
+    } catch (cause) {
+      if (
+        cause instanceof ClarificationError ||
+        cause?.code === "ERR_STALE_INPUT_REQUEST"
+      )
+        return false;
+      throw cause;
+    }
+  }
+
   async function previewInput(input) {
     const normalized = normalizeInputSubmission(input);
     const { run } = await status(normalized.runId);
     const answers = orderedInputAnswers(run, normalized);
+    const binding = structuredInput(getPipeline(run.pipelineId), run);
     await guardProjectConfiguration(run);
     await assertClarificationResources(run, run.pipelineState.pendingEdit);
     const preview = await clarifications.previewEditAnswers(
       run.pipelineState.pendingEdit,
       answers,
+      binding,
     );
     return Object.freeze({
       runId: run.runId,
@@ -3280,29 +4219,44 @@ export function createRunner(options = {}) {
     });
   }
 
-  async function submitInput(input) {
+  async function submitInput(input, { respondAction } = {}) {
     const normalized = normalizeInputSubmission(input, {
       requireResponseHash: true,
     });
     const lease = await runStore.acquireRunLease(normalized.runId);
     try {
       let answers;
+      let binding;
+      let recovery = false;
       const {
         run,
         configurationBlocked,
-        configurationChanged,
+        configurationFailure,
         inspectionBlocked,
       } = await recoverCompatibleRun(lease, normalized.runId, {
         validatePreparedRun(preparedRun) {
+          const pipeline = getPipeline(preparedRun.pipelineId);
+          recovery =
+            respondAction != null &&
+            preparedRun.pipelineState.pendingEdit?.action ===
+              "clarification-answers" &&
+            pipeline.structuredInput?.(preparedRun) === null;
+          if (recovery) return;
           answers = orderedInputAnswers(preparedRun, normalized);
+          binding = structuredInput(pipeline, preparedRun);
         },
       });
+      if (inspectionBlocked && run.pause?.reason === "workspace_changed")
+        throw new RunnerError(
+          "Workspace verification blocked this run before input submission.",
+          { code: run.pause.code },
+        );
       if (inspectionBlocked)
         throw new RunnerError(
           "Init inspection failed; inspect the saved diagnosis before supplying input.",
           { code: "ERR_INIT_INSPECTION" },
         );
-      if (configurationBlocked || configurationChanged) {
+      if (configurationBlocked || configurationFailure !== null) {
         throw new RunnerError(
           "The resolved project configuration changed during the run.",
           { code: "ERR_PROJECT_CONFIGURATION_CHANGED" },
@@ -3314,19 +4268,83 @@ export function createRunner(options = {}) {
         });
       }
       const pipeline = getPipeline(run.pipelineId);
-      await withWorktreeLease(
-        run,
-        async () => {
-          if (run.workspace?.kind === "directory") {
+      if (recovery)
+        await assertLegacyResponseCheckpoint(pipeline, run, normalized);
+      const deliver = () =>
+        withWorktreeLease(
+          run,
+          async () => {
+            if (run.workspace?.kind === "directory") {
+              try {
+                await validatePersistedBoundary(run);
+              } catch (cause) {
+                const blocked = await pauseForEarlyBoundaryRace(
+                  run,
+                  lease,
+                  cause,
+                );
+                if (blocked !== null)
+                  throw new RunnerError(
+                    "Workspace verification blocked this run before input submission.",
+                    { code: blocked.pause.code },
+                  );
+                const diagnosed = await pauseForInspectionFailure(
+                  pipeline,
+                  run,
+                  lease,
+                  cause,
+                  "preparation",
+                );
+                if (diagnosed === null) throw cause;
+                throw new RunnerError(
+                  "Init inspection failed; inspect the saved diagnosis before supplying input.",
+                  { code: "ERR_INIT_INSPECTION" },
+                );
+              }
+            }
+            let transcript;
+            const inspectRead = pipeline.inspectOperation
+              ? (operation) =>
+                  pipeline.inspectOperation("preparation", operation)
+              : (operation) => operation();
             try {
-              await validatePersistedBoundary(run);
+              await guardProjectConfiguration(run);
+              const edit = run.pipelineState.pendingEdit;
+              await assertClarificationResources(run, edit);
+              if (recovery) {
+                // The journaled legacy response must already be on disk.
+                transcript = await inspectRead(() =>
+                  clarifications.inspectTranscript({
+                    artifactRoot: edit.artifactRoot,
+                    transcriptPath: edit.transcriptPath,
+                  }),
+                );
+                if (
+                  transcript.artifactRoot !== edit.artifactRoot ||
+                  transcript.transcriptPath !== edit.transcriptPath ||
+                  transcript.hash !== normalized.responseHash ||
+                  transcript.hash === edit.preEditorHash
+                )
+                  throw staleInputRequest(
+                    "The clarification transcript does not match the journaled response.",
+                  );
+              } else
+                transcript = await clarifications.writeEditAnswers(
+                  edit,
+                  answers,
+                  {
+                    ...binding,
+                    expectedHash: normalized.responseHash,
+                    inspectRead,
+                  },
+                );
             } catch (cause) {
               const diagnosed = await pauseForInspectionFailure(
                 pipeline,
-                run,
+                await runStore.loadRun(run.runId),
                 lease,
                 cause,
-                "preparation",
+                null,
               );
               if (diagnosed === null) throw cause;
               throw new RunnerError(
@@ -3334,84 +4352,54 @@ export function createRunner(options = {}) {
                 { code: "ERR_INIT_INSPECTION" },
               );
             }
-          }
-          let transcript;
-          try {
-            await guardProjectConfiguration(run);
-            await assertClarificationResources(
-              run,
-              run.pipelineState.pendingEdit,
-            );
-            transcript = await clarifications.writeEditAnswers(
-              run.pipelineState.pendingEdit,
-              answers,
-              {
-                expectedHash: normalized.responseHash,
-                ...(pipeline.inspectOperation
-                  ? {
-                      inspectRead: (operation) =>
-                        pipeline.inspectOperation("preparation", operation),
-                    }
-                  : {}),
-              },
-            );
-          } catch (cause) {
-            const diagnosed = await pauseForInspectionFailure(
-              pipeline,
-              await runStore.loadRun(run.runId),
+            const next = await runStore.transitionRun(
               lease,
-              cause,
-              null,
-            );
-            if (diagnosed === null) throw cause;
-            throw new RunnerError(
-              "Init inspection failed; inspect the saved diagnosis before supplying input.",
-              { code: "ERR_INIT_INSPECTION" },
-            );
-          }
-          const next = await runStore.transitionRun(
-            lease,
-            {
-              pause: {
-                ...run.pause,
-                inputResponse: {
-                  requestId: normalized.requestId,
-                  transcriptHash: transcript.hash,
+              {
+                pause: {
+                  ...run.pause,
+                  inputResponse: {
+                    requestId: normalized.requestId,
+                    transcriptHash: transcript.hash,
+                  },
                 },
               },
-            },
-            {
-              activity: {
+              {
+                expectedRevision: run.revision,
+                activity: {
+                  actor: "runner",
+                  phase: "clarification",
+                  kind: "submitted",
+                  message: "Pending user input was recorded.",
+                },
+              },
+            );
+            await publish(
+              {
                 actor: "runner",
                 phase: "clarification",
                 kind: "submitted",
                 message: "Pending user input was recorded.",
               },
+              next,
+            );
+            return result(next);
+          },
+          lease,
+          {
+            onInspectionFailure(diagnosed) {
+              throw new RunnerError(
+                "Workspace inspection failed; inspect the saved stop before supplying input.",
+                { code: diagnosed.pause?.code ?? "ERR_WORKSPACE_INSPECTION" },
+              );
             },
-          );
-          await publish(
-            {
-              actor: "runner",
-              phase: "clarification",
-              kind: "submitted",
-              message: "Pending user input was recorded.",
-            },
-            next,
-          );
-          return result(next);
-        },
-        lease,
-        (diagnosed) => {
-          throw new RunnerError(
-            "Workspace inspection failed; inspect the saved stop before supplying input.",
-            { code: diagnosed.pause?.code ?? "ERR_WORKSPACE_INSPECTION" },
-          );
-        },
-      );
+          },
+        );
+      return await (recovery
+        ? withJournaledResponseAction(normalized, respondAction, deliver)
+        : deliver());
     } finally {
       await releaseRunLease(lease, normalized.runId);
     }
-    return result(await runStore.loadRun(normalized.runId));
   }
 
   return Object.freeze({
@@ -3426,6 +4414,7 @@ export function createRunner(options = {}) {
           ),
       ),
     previewInput,
+    matchesLegacyNoopReceipt,
     resume: (input, ...args) =>
       runtimeAdmission.withAdmission(
         "resume",

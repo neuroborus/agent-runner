@@ -273,13 +273,13 @@ longer matches its inspected candidate cannot advance.
 
 The descriptor projects each pause as bounded public data for both CLI and MCP:
 its finite reason, optional validated bounded error code, a deterministic
-explanation, empty evidence except for redacted lazy-correction
-field-and-constraint violations, a validated retry state when present, and only
-the applicable input-response or null-resume action. It
-never projects the stored input request itself, authorization metadata,
-question snapshots, revision counters, prompts, transcripts, native output, or
-raw standard error; the root's separate pending-input projection owns the
-identified questions. It does not expose inactive role configuration or
+explanation, empty evidence except for redacted lazy-correction or finite
+role-scoped Reviewer/Arbiter field-and-constraint violations, a validated retry
+state when present, and only the applicable input-response or null-resume
+action. It never projects the stored input request itself, authorization
+metadata, question snapshots, revision counters, prompts, transcripts, native
+output, or raw standard error; the root's separate pending-input projection owns
+the identified questions. It does not expose inactive role configuration or
 provider-private data.
 CLI status and MCP status, wait, and activity expose the persisted resolved
 mode, while `pipelines_list` exposes the descriptor-owned values, default, and
@@ -349,6 +349,7 @@ workflow state, a deterministic fingerprint of pipeline state, input hashes,
 counters and source lineage, and the existing or newly consumed Arbiter marker.
 Unknown fields, noncanonical payloads, competing editor windows, stale numbers,
 changed checkpoint bindings and unsupported re-entry states reject.
+Version 10 is owned by [Plan-Authoring Migrations](../../../docs/architecture/migrations/plan-authoring.md).
 
 ## Operator Pause And Cancellation
 
@@ -555,6 +556,7 @@ CLEAN_CONFIRM ── CLEAN ──▶ REVIEW
 REVIEW ── findings ──▶ REVISE → CHECK_AND_FIX
 REVIEW ── approved ──▶ VALIDATE → WRITE_PLAN → DONE
 VALIDATE ── invalid ──▶ CHECK_AND_FIX
+invalid Reviewer/Arbiter result ──▶ WAITING_FOR_USER ── null retry ──▶ REVIEW/REVISE
 
 lazy:
 CLARIFY → ANALYZE → DRAFT → CHECK_AND_FIX
@@ -750,11 +752,18 @@ an explicit null retry. Resume reconstructs the same correction without
 recounting its automatic attempt, replaying accepted progress, or writing
 `plan.md` early.
 
+A completed independent Reviewer or Arbiter result that fails normalization pauses
+at once, without automatic correction, as `review_output_invalid` (`REVIEW`) or
+`arbitration_output_invalid` (`REVISE`) with at most 32 finite diagnostics, changing
+no draft, budget or allowance. Only a valid restored checkpoint is admitted; lost
+pause or resume acknowledgements never become `FAILED`.
+
 The pipeline owns strict schemas for clarification readiness, Planner drafts or
 blocking product decisions, Reviewer approval or stable-ID findings, and
 stagnation directions. Fields that do not apply to the selected status remain
 present and empty so every object schema is strict and deterministic. The
 pipeline validates status-specific invariants after adapter validation.
+Reviewer and Arbiter prompts state the enforced text and list bounds.
 
 For commit plans, only the Planner proposes the exact subject in each commit heading. The shared
 `@agent-runner/commit-plan` package parses and validates every proposed subject
@@ -776,18 +785,19 @@ validation issues, and the draft fingerprint as bounded diagnostic evidence.
 Finding-ID changes are evidence rather than a reason to reset the counter; do
 not use fuzzy matching or heuristic progress scores.
 
-In independent and combined modes, after `stagnationWindowRounds` consecutive
-blocked correction rounds, invoke the fresh read-only Arbiter once only for
-independent finding resolution (`REVISE` with Reviewer findings). Give it only the
-current draft, compact correction history, current blockers, finalized inputs,
-and repository evidence. Its strict result may continue revision, request a
-plan restructure, require Reviewer reconsideration of the current findings, or
-require a product decision. It can never approve a plan, waive deterministic
-validation, edit a draft, or reset a budget. Reject a finding-reconsideration
-direction unless it names exactly the currently open finding IDs. A second full
-blocked window pauses with `plan_revision_not_converging`; a second stagnation
-arbitration is forbidden. Lazy mode has no Arbiter and pauses at the first full
-blocked window with the same non-convergence reason.
+In independent and combined modes, after `stagnationWindowRounds` consecutive blocked
+correction rounds, invoke the fresh read-only Arbiter for independent finding resolution
+(`REVISE` with Reviewer findings); one valid outcome consumes its single allowance, and
+each offered null resume after a rejected result permits one fresh read-only retry,
+consuming nothing unless valid. Give it only the current draft, compact correction
+history, current blockers, finalized inputs, and repository evidence. Its strict result
+may continue revision, request a plan restructure, require Reviewer reconsideration of
+the current findings, or require a product decision. It can never approve a plan, waive
+deterministic validation, edit a draft, or reset a budget. Reject a
+finding-reconsideration direction unless it names exactly the currently open finding
+IDs. A second full blocked window pauses with `plan_revision_not_converging`; a second
+stagnation arbitration is forbidden. Lazy mode has no Arbiter and pauses at the first
+full blocked window with the same non-convergence reason.
 Structural exhaustion pauses without arbitration in every mode; the Arbiter
 cannot resolve deterministic plan validation failures.
 
@@ -908,6 +918,7 @@ No large turn implementation moves into the policy module.
   unclassified-Bash permission boundaries without retaining native provider text.
 - Cover redacted terminal adapter diagnostics, including forbidden delegated
   turns, through durable state and the shared CLI/MCP pause projection.
+- Cover rejected Reviewer/Arbiter results, forged pauses and lost acknowledgements.
 
 ## Adapter environment recovery
 

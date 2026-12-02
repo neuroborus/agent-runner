@@ -4,9 +4,15 @@ import {
   EFFORT_DIAGNOSTIC_CLASS,
   MODEL_CATALOG_INVALID_DIAGNOSTIC,
   MODEL_UNAVAILABLE_DIAGNOSTIC,
+  SETTINGS_CAPACITY_DIAGNOSTIC_CLASS,
 } from "../agents/index.js";
 import { terminateOwnedProcess } from "../platform/index.js";
 import { MODEL_CATALOG_RETRY_CODE } from "../state/index.js";
+import {
+  describeSnapshotRace,
+  observeSnapshotRace,
+  workspaceChangePause,
+} from "../workspace/index.js";
 
 import { RunnerError } from "./input.js";
 
@@ -86,6 +92,7 @@ export function createStopMonitor({ runId, lease, runStore, publish }) {
         ...([
           MODEL_CATALOG_INVALID_DIAGNOSTIC,
           EFFORT_DIAGNOSTIC_CLASS,
+          SETTINGS_CAPACITY_DIAGNOSTIC_CLASS,
         ].includes(diagnosticClass)
           ? { diagnosticClass }
           : {}),
@@ -207,6 +214,15 @@ export function createStopMonitor({ runId, lease, runStore, publish }) {
   });
 }
 
+export function hasSubmittedClarificationDrift(run, pause = run.pause) {
+  return (
+    run.pipelineId === "init" &&
+    pause?.reason === "workspace_changed" &&
+    pause.code === "ERR_CLARIFICATIONS_CHANGED" &&
+    pause.inputResponse !== undefined
+  );
+}
+
 // Wrap a pipeline-owned checkpoint without losing its underlying blocker.
 export function stopSettlement(
   current,
@@ -214,8 +230,12 @@ export function stopSettlement(
   activity,
   configurationFailure = null,
   continuesDeferredBoundary = false,
+  configurationSnapshotRace = patch.pause?.snapshotRace,
 ) {
-  if (configurationFailure !== null) {
+  if (
+    configurationFailure !== null &&
+    !hasSubmittedClarificationDrift(current, patch.pause)
+  ) {
     patch = {
       ...patch,
       pipelineState: {
@@ -225,6 +245,9 @@ export function stopSettlement(
       pause: {
         reason: "project_configuration_changed",
         code: "ERR_PROJECT_CONFIGURATION_CHANGED",
+        ...(configurationSnapshotRace === undefined
+          ? {}
+          : { snapshotRace: configurationSnapshotRace }),
       },
       activeTurn: null,
     };
@@ -346,6 +369,9 @@ export async function reconcileOperatorStop({
   preEffectRejection = null,
   writableNoEffectTurn = null,
   configurationFailure = null,
+  boundaryFailure = null,
+  compatibleWorkspaceState = null,
+  migrateAfterRetirement = null,
   cleanupResources = async (run) => run,
   inspectSessionProcesses,
   onRecoveryStage = () => {},
@@ -371,16 +397,22 @@ export async function reconcileOperatorStop({
   onRecoveryStage("resource-recovery");
   current = await cleanupResources(current);
   onRecoveryStage("state-recovery");
-  if (current.observations?.attempts.at(-1).status === "active")
-    current = await runStore.recoverRun(lease);
-  const activity = {
-    actor: "runner",
-    phase: "stop",
-    kind: "reconciling",
-    message: "Operator stop is reconciling repository and effect state.",
-  };
-  current = await runStore.recordStopActivity(lease, activity);
-  await publish(activity, current);
+  if (migrateAfterRetirement !== null)
+    current = await migrateAfterRetirement(current);
+  // A known boundary failure settles with the stop in one journal event once
+  // ownership is quiescent. There is no earlier observation-only retirement.
+  if (boundaryFailure === null && current.pause?.snapshotRace === undefined) {
+    if (current.observations?.attempts.at(-1).status === "active")
+      current = await runStore.recoverRun(lease);
+    const activity = {
+      actor: "runner",
+      phase: "stop",
+      kind: "reconciling",
+      message: "Operator stop is reconciling repository and effect state.",
+    };
+    current = await runStore.recordStopActivity(lease, activity);
+    await publish(activity, current);
+  }
 
   onRecoveryStage("checkpoint-continuation");
   const history =
@@ -406,16 +438,32 @@ export async function reconcileOperatorStop({
     current.stopRequest.kind === "pause_requested"
       ? (history?.readOnlyCatalogRejection ?? null)
       : null;
-  if (history !== null) await pipeline.prepareRecovery(current, history);
+  if (history !== null)
+    await pipeline.prepareRecovery(
+      compatibleWorkspaceState ?? current,
+      history,
+    );
   const simulated =
     current.workspacePreparation == null
       ? reconciliationRuntime(runtime, current)
       : null;
-  let workspaceFailure = null;
+  let workspaceFailure = boundaryFailure;
+  let driftVerified = false;
   let inspectionFailure = null;
-  if (simulated !== null && runtime.workspace?.kind === "directory") {
+  const custom = current.pipelineState.planKind === "custom";
+  const submittedDrift = hasSubmittedClarificationDrift(current);
+  if (
+    !submittedDrift &&
+    simulated !== null &&
+    runtime.workspace?.kind === "directory"
+  ) {
     try {
-      await runtime.workspace.snapshot();
+      if (custom)
+        await observeSnapshotRace(
+          { guard: "stop-reconciliation", checkpoint: "stop-boundary" },
+          () => runtime.workspace.snapshot(),
+        );
+      else await runtime.workspace.snapshot();
     } catch (cause) {
       inspectionFailure = pipeline.inspectionFailure?.(current, cause) ?? null;
       if (
@@ -423,14 +471,25 @@ export async function reconcileOperatorStop({
         !cause?.code?.startsWith("ERR_WORKSPACE_")
       )
         throw cause;
-      workspaceFailure = cause;
+      workspaceFailure ??= cause;
+      driftVerified = cause?.code === "ERR_WORKSPACE_DRIFT";
     }
   }
-  // Directory turns have no Git effects to reconcile. Retain their checkpoint
-  // and the drift blocker after retirement, without accepting changed inputs.
+  // Directory turns have no Git effects to reconcile. A saved workspace
+  // blocker remains authoritative even if another inspection fails.
+  const workspaceBlocked =
+    submittedDrift ||
+    (custom &&
+      [
+        "workspace_changed",
+        "project_configuration_changed",
+        "validation_policy_blocked",
+      ].includes(current.pause?.reason));
+  const pipelineState =
+    compatibleWorkspaceState?.pipelineState ?? current.pipelineState;
   let reconciled =
-    current.workspacePreparation != null
-      ? current
+    current.workspacePreparation != null || workspaceBlocked
+      ? { ...current, pipelineState }
       : workspaceFailure === null
         ? await pipeline.workflow.run({
             action: null,
@@ -447,16 +506,25 @@ export async function reconcileOperatorStop({
           : {
               ...current,
               pipelineState: {
-                ...current.pipelineState,
+                ...pipelineState,
                 workflowState: "WAITING_FOR_USER",
               },
-              pause: {
-                reason: "workspace_changed",
-                code: "ERR_WORKSPACE_DRIFT",
-              },
+              pause: custom
+                ? workspaceChangePause(workspaceFailure)
+                : { reason: "workspace_changed", code: "ERR_WORKSPACE_DRIFT" },
               activeTurn: null,
             };
   reconciled ??= simulated.current();
+  if (
+    driftVerified &&
+    reconciled.pause?.reason === "workspace_changed" &&
+    reconciled.pause.snapshotRace !== undefined
+  ) {
+    reconciled = {
+      ...reconciled,
+      pause: { ...reconciled.pause, workspaceDriftVerified: true },
+    };
+  }
   let outcomeActivity;
   const completed = await runStore.settleCheckpoint(
     lease,
@@ -480,10 +548,14 @@ export async function reconcileOperatorStop({
         },
         null,
         configurationFailure,
+        false,
+        checkpoint.pause?.snapshotRace ??
+          describeSnapshotRace(workspaceFailure)?.snapshotRace,
       );
       outcomeActivity = settlement.activity;
       return {
         ...settlement,
+        pipelineStateVersion: compatibleWorkspaceState?.pipelineStateVersion,
         settlement: simulated?.settlement() ?? {
           kind: "quiescent",
           commit: null,

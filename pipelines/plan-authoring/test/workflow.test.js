@@ -38,6 +38,8 @@ import {
   runPlanAuthoring,
   migratePlanAuthoringStateV6,
 } from "../src/index.js";
+import { ROLE_RESULT_RULES_INSTRUCTIONS } from "../src/prompts.js";
+import { normalizeReviewResult } from "../src/workflow-contract.js";
 
 import {
   attachAvailability,
@@ -853,7 +855,7 @@ test("writes one validated plan through independent source-session forks", async
 });
 
 test("selects lazy Planner-only mode and migrates legacy runs to independent", async (t) => {
-  assert.equal(planAuthoringPipeline.stateVersion, 9);
+  assert.equal(planAuthoringPipeline.stateVersion, 10);
   const currentState = createPlanAuthoringState();
   const legacyAuthenticationState = { ...currentState };
   delete legacyAuthenticationState.authenticationSourceForkRecovery;
@@ -927,6 +929,24 @@ test("selects lazy Planner-only mode and migrates legacy runs to independent", a
   assert.equal(migratedVersionTwo.planPath, completed.pipelineState.planPath);
   assert.deepEqual(migratedVersionTwo.lazyCorrections, []);
   assert.equal(migratedVersionTwo.pendingLazyCorrection, null);
+
+  const inProgress = await createFixture(t, { planner: [questions()] });
+  await inProgress.run();
+  const failed = await createFixture(t, { reviewer: [null] });
+  await assert.rejects(failed.run(), /no structured result/u);
+  for (const run of [inProgress.currentRun, failed.currentRun]) {
+    const versionNine = { ...structuredClone(run), pipelineStateVersion: 9 };
+    const migratedNine = planAuthoringPipeline.migrations[9](versionNine);
+    assert.deepEqual(migratedNine, versionNine.pipelineState);
+    assert.ok(Object.isFrozen(migratedNine));
+    planAuthoringPipeline.workflow.validateRun({
+      ...versionNine,
+      pipelineStateVersion: 10,
+      pipelineState: migratedNine,
+    });
+  }
+  assert.equal(failed.currentRun.pipelineState.workflowState, "FAILED");
+  assert.equal(failed.currentRun.pause.reason, "internal_failure");
 });
 
 test("migrates legacy line targets without changing progress or null settings", async (t) => {
@@ -2479,9 +2499,181 @@ test("rejects reviewer finding IDs that are not kebab-case", async (t) => {
     reviewer: [findings("scope-")],
   });
 
-  await assert.rejects(fixture.run(), /invalid ID/u);
+  const paused = await fixture.run();
 
-  assert.equal(fixture.currentRun.pipelineState.workflowState, "FAILED");
+  assert.equal(paused.pipelineState.workflowState, "WAITING_FOR_USER");
+  assert.equal(paused.pause.reason, "review_output_invalid");
+  assert.deepEqual(planAuthoringPipeline.projections.pause(paused).evidence, [
+    "Reviewer field findings[0].id violated finding-id.",
+  ]);
+});
+
+test("custom independent review rejection pauses for one explicit read-only retry", async (t) => {
+  const invalid = findings("scope-a");
+  invalid.findings[0].evidence = ["Synthetic rejected line\nSecond line."];
+  const fixture = await createFixture(t, {
+    planKind: "custom",
+    planner: [{ ...ready(), criteria: CUSTOM_CRITERIA }, draft(CUSTOM_PLAN)],
+    reviewer: [invalid, approved()],
+  });
+
+  const paused = await fixture.run();
+
+  assert.equal(paused.pipelineState.workflowState, "WAITING_FOR_USER");
+  assert.deepEqual(paused.pause, {
+    reason: "review_output_invalid",
+    code: "ERR_INVALID_PLAN_AUTHORING_OUTPUT",
+    resumeState: "REVIEW",
+    role: "reviewer",
+    diagnostics: [
+      {
+        role: "reviewer",
+        phase: "review",
+        contract: "review",
+        field: "findings[0].evidence[0]",
+        constraint: "plain-text",
+      },
+    ],
+  });
+  assert.equal(paused.activeTurn, null);
+  assert.equal(paused.pipelineState.draft, CUSTOM_PLAN);
+  assert.equal(paused.counters.revisionRounds ?? 0, 0);
+  assert.equal(paused.counters.correctionRounds ?? 0, 0);
+  await assert.rejects(readFile(fixture.planPath, "utf8"), /ENOENT/u);
+  const projected = planAuthoringPipeline.projections.pause(paused);
+  assert.deepEqual(projected.evidence, [
+    "Reviewer field findings[0].evidence[0] violated plain-text.",
+  ]);
+  assert.deepEqual(projected.nextActions, [{ type: "resume", action: null }]);
+  assert.equal(projected.resumeState, "REVIEW");
+  assert.doesNotMatch(JSON.stringify(paused), /Synthetic rejected/u);
+  assert.ok(
+    fixture.calls.reviewer[0].prompt.includes(ROLE_RESULT_RULES_INSTRUCTIONS),
+  );
+
+  const completed = await fixture.run();
+
+  assert.equal(completed.pipelineState.workflowState, "DONE");
+  assert.equal(fixture.calls.planner.length, 2);
+  assert.equal(fixture.calls.reviewer.length, 2);
+});
+
+test("review output pauses survive lost pause and resume acknowledgements", async (t) => {
+  const fixture = await createFixture(t, {
+    reviewer: [findings("scope-"), approved()],
+  });
+  const transition = fixture.runtime.transition;
+  let lost = (patch) => patch.pause?.reason === "review_output_invalid";
+  fixture.runtime.transition = async (patch, options) => {
+    const saved = await transition(patch, options);
+    if (lost(patch)) throw new Error("Lost publication receipt");
+    return saved;
+  };
+
+  await assert.rejects(fixture.run(), /Lost publication receipt/u);
+
+  const paused = fixture.currentRun;
+  assert.equal(paused.pipelineState.workflowState, "WAITING_FOR_USER");
+  assert.equal(paused.pause.reason, "review_output_invalid");
+  assert.ok(
+    fixture.transitions.every(
+      ({ patch }) => patch?.pipelineState?.workflowState !== "FAILED",
+    ),
+  );
+  assert.deepEqual(
+    planAuthoringPipeline.projections.pause(paused).nextActions,
+    [{ type: "resume", action: null }],
+  );
+
+  lost = (patch) =>
+    patch.pause === null && patch.pipelineState.workflowState === "REVIEW";
+  await assert.rejects(fixture.run(), /Lost publication receipt/u);
+  assert.equal(fixture.currentRun.pipelineState.workflowState, "REVIEW");
+  assert.equal(fixture.currentRun.pause, null);
+  fixture.runtime.transition = transition;
+
+  assert.equal((await fixture.run()).pipelineState.workflowState, "DONE");
+  assert.equal(fixture.calls.reviewer.length, 2);
+});
+
+test("review output pause contracts admit only retired valid checkpoints", async (t) => {
+  const review = await createFixture(t, { reviewer: [findings("scope-")] });
+  await review.run();
+  const arbitration = await createFixture(t, {
+    planner: [ready(), draft(), draft(REVISED_PLAN)],
+    reviewer: [findings("scope-a"), findings("scope-b")],
+    arbiter: [reconsiderFindings("different-finding")],
+  });
+  await arbitration.run({ stagnationWindowRounds: 1 });
+  const combined = await createFixture(t, {
+    mode: "combined",
+    planner: [ready(), draft(), checkUnchanged(), clean()],
+    reviewer: [findings("scope-")],
+  });
+  await combined.run();
+  const forged = (field, constraint) => (run) => {
+    run.pause.diagnostics = [
+      {
+        role: "reviewer",
+        phase: "review",
+        contract: "review",
+        field,
+        constraint,
+      },
+    ];
+  };
+  for (const [saved, mutate] of [
+    [review, (run) => (run.pause.resumeState = "REVISE")],
+    [arbitration, (run) => (run.pause.role = "reviewer")],
+    [arbitration, (run) => (run.pipelineState.arbitrationUsed = true)],
+    [review, (run) => (run.activeTurn = { role: "reviewer", phase: "review" })],
+    [review, (run) => (run.pipelineState.clarificationFrozen = false)],
+    [
+      combined,
+      (run) => (run.pipelineState.cleanConfirmationFingerprint = null),
+    ],
+    [review, forged("findings", "plain-text")],
+    [review, forged("findings[32].id", "finding-id")],
+    [review, forged("findings[01].id", "finding-id")],
+  ]) {
+    const invalid = structuredClone(saved.currentRun);
+    mutate(invalid);
+    assert.throws(() => planAuthoringPipeline.workflow.validateRun(invalid));
+    assert.deepEqual(
+      planAuthoringPipeline.projections.pause(invalid).nextActions,
+      [],
+    );
+  }
+  for (const saved of [review, arbitration, combined])
+    planAuthoringPipeline.workflow.validateRun(saved.currentRun);
+
+  assert.throws(() => normalizeReviewResult({ ...approved(), evidence: "" }), {
+    diagnostic: { field: "evidence", constraint: "empty-for-status" },
+  });
+  for (const result of [
+    approved(),
+    findings("scope-a"),
+    productDecision({ findings: [] }),
+  ])
+    assert.equal(normalizeReviewResult(result).status, result.status);
+
+  const historical = structuredClone(review.currentRun);
+  historical.pipelineState.workflowState = "FAILED";
+  historical.pause = {
+    reason: "internal_failure",
+    code: "ERR_INVALID_PLAN_AUTHORING_OUTPUT",
+  };
+  planAuthoringPipeline.workflow.validateRun(historical);
+  const historicalPause = planAuthoringPipeline.projections.pause(historical);
+  assert.deepEqual(historicalPause.nextActions, []);
+  assert.equal(historicalPause.resumeState, null);
+
+  const unstructured = await createFixture(t, { reviewer: [null] });
+  await assert.rejects(unstructured.run(), /no structured result/u);
+  const terminal = await unstructured.run();
+  assert.equal(terminal.pipelineState.workflowState, "FAILED");
+  assert.equal(terminal.pause.reason, "internal_failure");
+  assert.equal(unstructured.calls.reviewer.length, 1);
 });
 
 test("routes product decisions through the transcript and invalidates inputs", async (t) => {
@@ -2704,19 +2896,86 @@ test("routes applicable finding reconsideration back to the Reviewer", async (t)
 });
 
 test("rejects an inapplicable stagnation direction", async (t) => {
+  const boundaryIds = Array.from({ length: 33 }, (_, index) => `id-${index}`);
+  for (const [findingIds, evidence] of [
+    [
+      ["different-finding"],
+      "Arbiter field findingIds violated current-open-findings.",
+    ],
+    [boundaryIds, "Arbiter field findingIds violated item-count."],
+  ]) {
+    const fixture = await createFixture(t, {
+      planner: [ready(), draft(), draft(REVISED_PLAN)],
+      reviewer: [findings("scope-a"), findings("scope-b")],
+      arbiter: [reconsiderFindings(...findingIds)],
+    });
+
+    const paused = await fixture.run({ stagnationWindowRounds: 1 });
+
+    assert.equal(paused.pause.reason, "arbitration_output_invalid");
+    planAuthoringPipeline.workflow.validateRun(paused);
+    const projected = planAuthoringPipeline.projections.pause(paused);
+    assert.deepEqual(projected.evidence, [evidence]);
+    assert.deepEqual(projected.nextActions, [{ type: "resume", action: null }]);
+    await assert.rejects(readFile(fixture.planPath, "utf8"), /ENOENT/u);
+  }
+});
+
+test("custom independent Arbiter rejection pauses without spending its allowance", async (t) => {
+  const revisedCustomPlan = CUSTOM_PLAN.replace(
+    "Read the supplied material.",
+    "Read and cite the supplied material.",
+  );
+  let beforeArbiter;
   const fixture = await createFixture(t, {
-    planner: [ready(), draft(), draft(REVISED_PLAN)],
-    reviewer: [findings("scope-a"), findings("scope-b")],
-    arbiter: [reconsiderFindings("different-finding")],
+    planKind: "custom",
+    planner: [
+      { ...ready(), criteria: CUSTOM_CRITERIA },
+      draft(CUSTOM_PLAN),
+      draft(revisedCustomPlan),
+      draft(CUSTOM_PLAN),
+    ],
+    reviewer: [findings("scope-a"), findings("scope-b"), approved()],
+    arbiter: [reconsiderFindings("scope-a"), continueRevision()],
+    onRoleRun(role) {
+      if (role === "arbiter")
+        beforeArbiter ??= structuredClone(fixture.currentRun);
+    },
   });
 
-  await assert.rejects(
-    fixture.run({ stagnationWindowRounds: 1 }),
-    /Finding reconsideration is not applicable/u,
-  );
+  const paused = await fixture.run({ stagnationWindowRounds: 1 });
 
-  assert.equal(fixture.currentRun.pipelineState.workflowState, "FAILED");
-  await assert.rejects(readFile(fixture.planPath, "utf8"), /ENOENT/u);
+  assert.equal(paused, fixture.currentRun);
+  assert.equal(fixture.calls.planner.length, 3);
+  assert.equal(fixture.calls.reviewer.length, 2);
+  assert.equal(fixture.calls.arbiter.length, 1);
+  assert.ok(
+    fixture.transitions.every(
+      ({ patch }) => patch?.pipelineState?.workflowState !== "FAILED",
+    ),
+  );
+  assert.equal(paused.pause.reason, "arbitration_output_invalid");
+  assert.equal(paused.pause.resumeState, "REVISE");
+  assert.equal(paused.pipelineState.arbitrationUsed, false);
+  assert.deepEqual(paused.counters, beforeArbiter.counters);
+  assert.deepEqual(paused.pipelineState, {
+    ...beforeArbiter.pipelineState,
+    workflowState: "WAITING_FOR_USER",
+  });
+  assert.deepEqual(planAuthoringPipeline.projections.pause(paused).evidence, [
+    "Arbiter field findingIds violated current-open-findings.",
+  ]);
+
+  const completed = await fixture.run({ stagnationWindowRounds: 1 });
+
+  assert.equal(completed.pipelineState.workflowState, "DONE");
+  assert.equal(completed.pipelineState.arbitrationUsed, true);
+  assert.equal(fixture.calls.arbiter.length, 2);
+  assert.equal(fixture.calls.arbiter[1].session, undefined);
+  const arbiterSessions = completed.sessionLineage.children
+    .filter(({ role }) => role === "arbiter")
+    .map(({ sessionId }) => sessionId);
+  assert.equal(new Set(arbiterSessions).size, 2);
 });
 
 test("pauses when plan corrections stagnate again", async (t) => {

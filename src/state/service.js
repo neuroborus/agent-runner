@@ -77,6 +77,7 @@ import {
   assertRunCanAdvance,
   assertStopProgress,
   assertRunCanReleaseOwnership,
+  hasExecutionCustody,
   runRetainsOwnership,
   stopIsPending,
 } from "./stop-policy.js";
@@ -298,6 +299,7 @@ export function createRunStore({
   assertCatalogTransition = null,
   matchesAvailabilityRetirement = null,
   readRestatementStart = null,
+  migratePipelineState = null,
   ownerProbeIntervalMs = 1000,
 } = {}) {
   if (typeof stateRoot !== "string" || !isAbsolute(stateRoot)) {
@@ -316,6 +318,8 @@ export function createRunStore({
       typeof matchesAvailabilityRetirement !== "function") ||
     (readRestatementStart !== null &&
       typeof readRestatementStart !== "function") ||
+    (migratePipelineState !== null &&
+      typeof migratePipelineState !== "function") ||
     typeof clock !== "function" ||
     typeof runIdFactory !== "function" ||
     typeof leaseTokenFactory !== "function" ||
@@ -379,6 +383,7 @@ export function createRunStore({
     assertCatalogTransition,
     matchesAvailabilityRetirement,
     readRestatementStart,
+    migratePipelineState,
   });
   const mutate = createMutationBoundary({
     hostName,
@@ -1497,30 +1502,34 @@ export function createRunStore({
 
     return runLeases.runExclusive(lease, async ({ record, runDirectory }) => {
       const snapshot = await loadSnapshot(runDirectory, record.runId);
+      const current = snapshot.state;
       if (
-        snapshot.state.preparation != null ||
+        current.preparation != null ||
+        (current.workspace?.kind === "directory" &&
+          current.pipelineState.planKind === "custom" &&
+          hasExecutionCustody(current)) ||
         !Number.isSafeInteger(pipelineStateVersion) ||
-        pipelineStateVersion < snapshot.state.pipelineStateVersion ||
+        pipelineStateVersion < current.pipelineStateVersion ||
         pipelineStateVersion < 1 ||
-        (snapshot.state.schemaVersion === RUN_STATE_SCHEMA_VERSION &&
-          snapshot.state.runtimeCompatibility?.runnerVersion ===
+        (current.schemaVersion === RUN_STATE_SCHEMA_VERSION &&
+          current.runtimeCompatibility?.runnerVersion ===
             RUNTIME_COMPATIBILITY.runnerVersion &&
-          snapshot.state.runtimeCompatibility?.runStateVersion ===
+          current.runtimeCompatibility?.runStateVersion ===
             RUNTIME_COMPATIBILITY.runStateVersion &&
-          pipelineStateVersion === snapshot.state.pipelineStateVersion)
+          pipelineStateVersion === current.pipelineStateVersion)
       ) {
         throw new RunStoreError("Run migration target is invalid.", {
           code: "ERR_INVALID_RUN_MIGRATION",
         });
       }
       const nextState = normalizeRunMigration(
-        snapshot.state,
-        { ...snapshot.state, pipelineStateVersion, pipelineState },
+        current,
+        { ...current, pipelineStateVersion, pipelineState },
         {
           schemaVersion: RUN_STATE_SCHEMA_VERSION,
-          revision: snapshot.state.revision + 1,
+          revision: current.revision + 1,
           runtimeCompatibility: RUNTIME_COMPATIBILITY,
-          updatedAt: timestamp(snapshot.state.updatedAt),
+          updatedAt: timestamp(current.updatedAt),
         },
         normalizedActivity,
       );
@@ -2559,6 +2568,7 @@ export function createRunStore({
     migrateRun,
     readPublicActivity,
     readAction: actions.read,
+    holdActionIntent: actions.holdIntent,
     recordChildSession,
     recordModelCompletion,
     recordProviderPolicy,

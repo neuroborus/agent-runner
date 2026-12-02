@@ -76,8 +76,10 @@ import {
   DEFAULT_FINALIZATION_POLICY,
   EMPTY_TRUSTED_VALIDATION,
   MAX_SEMANTIC_FINALIZATION_RETRIES,
+  PLAN_EXECUTION_STATE_VERSION,
   appendCheckpointFingerprint,
   createFinalizationRecovery,
+  commitLaunchConstraint,
   commitModelSelectionConstraint,
   commitReadinessConstraint,
   finalizationFeedbackFindings,
@@ -369,13 +371,14 @@ function publicExplanation(pause, fallback) {
   if (pause.reason === "validation_policy_blocked")
     return `${pause.checkpoint}: ${pause.explanation} Preserve the disclosure and safe work. The operator must assess a separately authorized task-compatible disposition or cancel; retry, finding override and a new run cannot waive the cited policy.`;
   const readinessConstraint = commitReadinessConstraint(pause.diagnosticClass);
-  const modelSelectionConstraint = commitModelSelectionConstraint(
-    pause.diagnosticClass,
-  );
+  // Model selection and launch constraints preserve the candidate alike.
+  const preservedCandidateConstraint =
+    commitModelSelectionConstraint(pause.diagnosticClass) ??
+    commitLaunchConstraint(pause.diagnosticClass);
   if (pause.reason === "commit_failed" && isCatalogCommitRejection(pause))
     return "A model catalog miss was recorded during COMMIT. Any retained authorization is verification-only unless a pre-executor proof was journaled.";
-  if (pause.reason === "commit_failed" && modelSelectionConstraint !== null)
-    return `${modelSelectionConstraint} The reviewed candidate is preserved for separately authorized follow-up.`;
+  if (pause.reason === "commit_failed" && preservedCandidateConstraint !== null)
+    return `${preservedCandidateConstraint} The reviewed candidate is preserved for separately authorized follow-up.`;
   if (pause.reason === "commit_failed" && readinessConstraint !== null) {
     return `${readinessConstraint} The reviewed candidate is preserved. COMMIT has no readiness-output correction; separately authorized follow-up is required.`;
   }
@@ -448,7 +451,8 @@ function publicEvidence(
   if (
     pause.reason === "commit_failed" &&
     (commitReadinessConstraint(pause.diagnosticClass) !== null ||
-      commitModelSelectionConstraint(pause.diagnosticClass) !== null)
+      commitModelSelectionConstraint(pause.diagnosticClass) !== null ||
+      commitLaunchConstraint(pause.diagnosticClass) !== null)
   ) {
     return Object.freeze([`Adapter diagnostic: ${pause.diagnosticClass}.`]);
   }
@@ -737,6 +741,9 @@ function validateResumeAction(run, action) {
     );
   if (run.pause?.reason === "project_configuration_changed") {
     throw new Error("A run with changed project configuration cannot resume.");
+  }
+  if (run.pause?.reason === "workspace_changed") {
+    throw new Error("A run blocked by workspace verification cannot resume.");
   }
   if (
     run.pause?.reason === "operator_paused" &&
@@ -1791,7 +1798,7 @@ function migratePlanExecutionStateV45(run) {
 function catalogTransitionPredecessor(previous, next) {
   if (
     previous.pipelineStateVersion < 43 ||
-    next.pipelineStateVersion > 46 ||
+    next.pipelineStateVersion > planExecutionPipeline.stateVersion ||
     (next.pipelineStateVersion < 46 &&
       previous.pipelineState.pendingClarificationAppend == null)
   )
@@ -1913,11 +1920,13 @@ export const planExecutionPipeline = Object.freeze({
     assertRestatementScopeContinuity(before, next);
     if (
       before !== previous &&
-      next.pipelineState.validationMigrationDisagreement !==
-        before.pipelineState.validationMigrationDisagreement
+      !isDeepStrictEqual(
+        next.pipelineState.validationMigrationDisagreement,
+        before.pipelineState.validationMigrationDisagreement,
+      )
     )
       throw new Error(
-        "State migration cannot create a validation migration disagreement.",
+        "State migration cannot change a validation migration disagreement.",
       );
     if (before !== previous) {
       const append = before.pipelineState.pendingClarificationAppend;
@@ -2009,7 +2018,7 @@ export const planExecutionPipeline = Object.freeze({
     );
   },
   resolveStopBoundary,
-  stateVersion: 46,
+  stateVersion: PLAN_EXECUTION_STATE_VERSION,
   migrations: Object.freeze({
     1: migratePlanExecutionStateV1,
     2: migratePlanExecutionStateV2,
@@ -2118,6 +2127,7 @@ export const planExecutionPipeline = Object.freeze({
       });
     },
     45: migratePlanExecutionStateV45,
+    46: ({ pipelineState }) => pipelineState,
   }),
   roles: ROLES,
   roleAccess: planKindPolicy("commit").roleAccess,

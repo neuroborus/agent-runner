@@ -38,6 +38,8 @@ import {
   MAX_DIAGNOSTIC_ITEMS,
   LAZY_OUTPUT_RETRY_EXPLANATION,
   PlanAuthoringWorkflowError,
+  RETRYABLE_PAUSE_REASONS,
+  REVIEW_OUTPUT_CONTEXTS,
   WORKFLOW_STATES,
   assertRun,
   assertRuntime,
@@ -91,6 +93,15 @@ const INPUT_DRIFT_ERROR_CODES = new Set([
 ]);
 const ADAPTER_DIAGNOSTIC_CLASS_PATTERN = /^[a-z][a-z0-9_]{0,63}$/u;
 const STRUCTURED_OUTPUT_FAILURE_CLASS = "structured-output";
+// Rejected completed Reviewer or Arbiter results pause for an explicit retry.
+const REVIEW_OUTPUT_PAUSE_REASONS = Object.freeze({
+  reviewer: "review_output_invalid",
+  arbiter: "arbitration_output_invalid",
+});
+const REVIEW_OUTPUT_RESUME_STATES = Object.freeze({
+  reviewer: "REVIEW",
+  arbiter: "REVISE",
+});
 
 function activity(actor, phase, kind, message) {
   return Object.freeze({ actor, phase, kind, message });
@@ -331,7 +342,11 @@ export async function runPlanAuthoring({
 
   async function pause(reason, details = {}, pipelineStatePatch = {}) {
     dispositionPausePersistence =
-      ["authentication_required", "output_exhausted"].includes(reason) ||
+      [
+        "authentication_required",
+        "output_exhausted",
+        ...Object.values(REVIEW_OUTPUT_PAUSE_REASONS),
+      ].includes(reason) ||
       (details.code !== undefined &&
         details.code === runtime.catalogRetry?.code);
     await transition(
@@ -1221,6 +1236,22 @@ ${evidence.inputs.criteria ? `User criteria (${evidence.inputs.criteria.path}):\
     return "pause";
   }
 
+  // The rejected turn is already retired; nothing else in the run changes.
+  async function pauseInvalidReviewOutput(cause, role) {
+    if (cause?.code !== "ERR_INVALID_PLAN_AUTHORING_OUTPUT") {
+      throw cause;
+    }
+    return pause(REVIEW_OUTPUT_PAUSE_REASONS[role], {
+      code: cause.code,
+      resumeState: REVIEW_OUTPUT_RESUME_STATES[role],
+      role,
+      diagnostics: outputDiagnostics(cause, REVIEW_OUTPUT_CONTEXTS[role]).slice(
+        0,
+        MAX_DIAGNOSTIC_ITEMS,
+      ),
+    });
+  }
+
   async function arbitrateStagnation() {
     const output = await runRole(
       "arbiter",
@@ -1250,7 +1281,13 @@ ${JSON.stringify(
     if (output === null) {
       return false;
     }
-    const decision = normalizeArbiterResult(output, pipelineState());
+    let decision;
+    try {
+      decision = normalizeArbiterResult(output, pipelineState());
+    } catch (cause) {
+      await pauseInvalidReviewOutput(cause, "arbiter");
+      return false;
+    }
     if (decision.direction === "PRODUCT_DECISION_REQUIRED") {
       return productDecision(decision.decision, {
         arbitrationUsed: true,
@@ -1479,17 +1516,13 @@ ${JSON.stringify(
         if (!(await resumeEdit())) {
           return currentRun;
         }
-      } else if (
-        [
-          "authentication_required",
-          "output_exhausted",
-          "backend_unavailable",
-          "lazy_output_invalid",
-        ].includes(currentRun.pause.reason)
-      ) {
+      } else if (RETRYABLE_PAUSE_REASONS.includes(currentRun.pause.reason)) {
         dispositionPausePersistence =
-          currentRun.pause.code !== undefined &&
-          currentRun.pause.code === runtime.catalogRetry?.code;
+          Object.values(REVIEW_OUTPUT_PAUSE_REASONS).includes(
+            currentRun.pause.reason,
+          ) ||
+          (currentRun.pause.code !== undefined &&
+            currentRun.pause.code === runtime.catalogRetry?.code);
         await transition(
           {
             ...pipelineState(),
@@ -1909,7 +1942,12 @@ ${pipelineState().draft}${reviewDirectionPrompt(pipelineState())}`,
         if (output === null) {
           return currentRun;
         }
-        const result = normalizeReviewResult(output);
+        let result;
+        try {
+          result = normalizeReviewResult(output);
+        } catch (cause) {
+          return await pauseInvalidReviewOutput(cause, "reviewer");
+        }
         if (result.status === "PRODUCT_DECISION_REQUIRED") {
           if (!(await productDecision(result.decision))) {
             return currentRun;

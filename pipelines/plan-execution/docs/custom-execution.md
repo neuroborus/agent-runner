@@ -115,6 +115,23 @@ process retirement returns the current run revision before identity publication.
 There is no cleanup
 or rollback of unrelated content.
 
+The custom workflow distinguishes races during read-only ledger verification,
+root preflight, pending preparation and result acceptance, and the settlement
+of prepared identity and baseline. Preflight has separate guards for the
+Runner's bound-directory inspection and the workspace service's own snapshot.
+If a race escapes settlement, Runner attempts an activity-only journal append
+under the execution and workspace leases, expected revision and stop guard.
+This includes ledger and preflight failures before any publication intent
+exists. The activity is available through MCP `run_activity` after detached
+readiness and carries only the original code and closed guard and checkpoint
+labels in static text.
+
+The post-publication snapshot runs after the supervised publisher's process
+callbacks settle. If it races, Runner reloads verified state and confirms
+that the current checkpoint still owns the exact pending intent before using
+its latest revision for the append. The original race is rethrown even if the
+diagnostic append fails. The activity grants no settlement or replay authority.
+
 Pipeline state version 33 persists required `planKind`. New execution states use
 `commit`; the ordered version-32 migration assigns explicit legacy commit
 semantics without changing counters, sessions, saved mode, refinement eligibility,

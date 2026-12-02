@@ -97,6 +97,7 @@ import {
 } from "./validation-schedule.js";
 import {
   isCatalogCommitRejection,
+  isNonRetryableCommitLaunchRejection,
   isNonRetryableCommitModelRejection,
   isNonRetryableCommitRejection,
   verifiedCommitCheckpoint,
@@ -790,7 +791,11 @@ export async function runPlanExecution({
   assertRun(run);
   const stepPolicy = planKindPolicy(run.pipelineState.planKind);
   const custom = stepPolicy.kind === "custom";
-  if (run.pipelineState.workflowState === "CANCELED") return run;
+  if (
+    run.pipelineState.workflowState === "CANCELED" ||
+    (!operatorStop && custom && run.pause?.reason === "workspace_changed")
+  )
+    return run;
   assertRuntime(runtime, Object.keys(run.roles), stepPolicy.kind);
   const safety = custom
     ? customWorkspace(
@@ -799,6 +804,11 @@ export async function runPlanExecution({
         run.pipelineState.repositoryBaseline,
       )
     : runtime.git;
+  const snapshotRace = custom ? runtime.workspace.snapshotRace : undefined;
+  const observeSnapshot = (checkpoint, operation) =>
+    snapshotRace === undefined
+      ? operation()
+      : snapshotRace.observe(checkpoint, operation);
   const resumeAction = normalizeResumeAction(action);
   if (!operatorStop && run.pause?.reason === "validation_policy_blocked")
     throw workflowError(
@@ -1210,7 +1220,8 @@ Include every listed command exactly once in requiredChecks with its actual cano
     dispositionPausePersistence =
       outputExhausted ||
       authenticationRequired ||
-      isNonRetryableCommitModelRejection(rejection);
+      isNonRetryableCommitModelRejection(rejection) ||
+      isNonRetryableCommitLaunchRejection(rejection);
     await transition(
       {
         ...state(),
@@ -1252,6 +1263,7 @@ Include every listed command exactly once in requiredChecks with its actual cano
 
   async function fail(cause) {
     const code = diagnosticCode(cause, "ERR_PLAN_EXECUTION_FAILED");
+    const race = snapshotRace?.describe(cause) ?? null;
     const diagnostic =
       cause?.code === "ERR_INVALID_PLAN_EXECUTION_OUTPUT"
         ? persistedOutputDiagnostic(cause.diagnostic)
@@ -1259,6 +1271,7 @@ Include every listed command exactly once in requiredChecks with its actual cano
     const diagnosticClass = adapterDiagnosticClass(cause);
     // Runner-owned bootstrap precheck labels never combine with other diagnostics.
     const clarificationCheck =
+      race === null &&
       diagnostic === undefined &&
       diagnosticClass === undefined &&
       isLabeledClarificationCheck(cause)
@@ -1266,11 +1279,12 @@ Include every listed command exactly once in requiredChecks with its actual cano
         : undefined;
     const detail = diagnosticClass ?? clarificationCheck;
     const message =
-      diagnostic !== undefined
+      race?.message ??
+      (diagnostic !== undefined
         ? `Plan execution failed: ${code} (${diagnostic.role}/${diagnostic.phase} ${diagnostic.field}: ${diagnostic.constraint}).`
         : detail === undefined
           ? `Plan execution failed: ${code}.`
-          : `Plan execution failed: ${code} (${detail}).`;
+          : `Plan execution failed: ${code} (${detail}).`);
     try {
       await transition(
         { ...state(), workflowState: "FAILED" },
@@ -1281,6 +1295,7 @@ Include every listed command exactly once in requiredChecks with its actual cano
             ...(diagnostic === undefined ? {} : { diagnostic }),
             ...(diagnosticClass === undefined ? {} : { diagnosticClass }),
             ...(clarificationCheck === undefined ? {} : { clarificationCheck }),
+            ...(race === null ? {} : { snapshotRace: race.snapshotRace }),
           },
           publicActivity: activity(
             "runner",
@@ -1478,7 +1493,12 @@ Include every listed command exactly once in requiredChecks with its actual cano
   async function verifyPersistedRepository() {
     if (!(await ensurePlanPosition())) return false;
     try {
-      await safety.assertUnchanged(state().repositoryBaseline);
+      await observeSnapshot(
+        state().workflowState === "IMPLEMENT" && currentRun.activeTurn === null
+          ? "implementation-baseline-before-turn"
+          : "role-baseline-before-turn",
+        () => safety.assertUnchanged(state().repositoryBaseline),
+      );
     } catch (cause) {
       if (cause?.code !== "ERR_READ_ONLY_REPOSITORY_CHANGED") {
         throw cause;
@@ -2254,15 +2274,21 @@ Include every listed command exactly once in requiredChecks with its actual cano
         );
       }
     }
+    const captureCandidate = (operation) =>
+      observeSnapshot(
+        turn.phase === "implement" && access === "workspace-write"
+          ? "implementation-candidate-before-turn"
+          : "role-candidate-before-turn",
+        operation,
+      );
     if (writableFacts !== undefined)
       await beginWritableResult({
         ...writableFacts,
-        beforeFingerprint: await contentFingerprint(),
+        beforeFingerprint: await captureCandidate(contentFingerprint),
       });
-    const turnSnapshot = await safety.snapshot({
-      allowedPaths: [],
-      projectPath: baseline.projectPath,
-    });
+    const turnSnapshot = await captureCandidate(() =>
+      safety.snapshot({ allowedPaths: [], projectPath: baseline.projectPath }),
+    );
     const turnFixRounds = counters().fixRounds;
     const beforeCustomFingerprint = custom
       ? executionContentFingerprint(state())
@@ -2600,8 +2626,12 @@ Include every listed command exactly once in requiredChecks with its actual cano
       const catalogMiss = runtime.catalogRetry?.eligible(agentError) === true;
       let nextRepositoryBaseline = baseline;
       if (access === "read-only") {
-        await safety.assertUnchanged(turnSnapshot);
-        await safety.assertUnchanged(baseline);
+        await observeSnapshot("role-turn-snapshot-after-invocation", () =>
+          safety.assertUnchanged(turnSnapshot),
+        );
+        await observeSnapshot("role-saved-baseline-after-invocation", () =>
+          safety.assertUnchanged(baseline),
+        );
       } else if (writableNoEffect) {
         try {
           await safety.assertUnchanged(turnSnapshot);
@@ -7810,10 +7840,18 @@ ${JSON.stringify(state().previousFindings, null, 2)}${
     const step = planStep();
     const context = reviewOutputContext();
 
-    async function verifiedCandidateScope(catalogScope = null) {
+    async function verifiedCandidateScope(
+      catalogScope = null,
+      afterInvocation = false,
+    ) {
       const current = state();
       try {
-        await safety.assertUnchanged(current.repositoryBaseline);
+        await observeSnapshot(
+          afterInvocation
+            ? "role-saved-baseline-after-invocation"
+            : "role-baseline-before-turn",
+          () => safety.assertUnchanged(current.repositoryBaseline),
+        );
       } catch (cause) {
         if (cause?.code !== "ERR_READ_ONLY_REPOSITORY_CHANGED") {
           throw cause;
@@ -7821,7 +7859,13 @@ ${JSON.stringify(state().previousFindings, null, 2)}${
         await pause("unsafe_git_state", { code: cause.code });
         return null;
       }
-      const fingerprint = await contentFingerprint();
+      const candidateCheckpoint = afterInvocation
+        ? "role-candidate-after-invocation"
+        : "role-candidate-before-turn";
+      const fingerprint = await observeSnapshot(
+        candidateCheckpoint,
+        contentFingerprint,
+      );
       if (
         combinedReview(current.settings) &&
         current.candidateConfirmationFingerprint !== fingerprint
@@ -7837,7 +7881,9 @@ ${JSON.stringify(state().previousFindings, null, 2)}${
         !(await verifyFinalizationGuidance())
       )
         return null;
-      const correctionScope = await reviewCorrectionScope(current, fingerprint);
+      const correctionScope = await observeSnapshot(candidateCheckpoint, () =>
+        reviewCorrectionScope(current, fingerprint),
+      );
       const correctionDrifted =
         current.reviewCorrection !== null &&
         !reviewCorrectionMatchesScope(
@@ -7949,7 +7995,7 @@ User overrides are runner-owned audit decisions. Do not describe an override as 
           output,
           reviewFindingHistory(current),
         );
-        scope = await verifiedCandidateScope(catalogScope);
+        scope = await verifiedCandidateScope(catalogScope, true);
         if (scope === null) {
           return false;
         }
@@ -7963,7 +8009,7 @@ User overrides are runner-owned audit decisions. Do not describe an override as 
         }
         if (
           catalogScope !== null &&
-          !(await verifiedCandidateScope(catalogScope))
+          !(await verifiedCandidateScope(catalogScope, true))
         )
           return false;
         const diagnostics = outputDiagnostics(cause, context).slice(
@@ -8139,26 +8185,40 @@ User overrides are runner-owned audit decisions. Do not describe an override as 
       return null;
     }
 
-    async function verifiedReviewScope() {
+    async function verifiedReviewScope(afterInvocation = false) {
       const current = state();
       try {
-        await safety.assertUnchanged(current.repositoryBaseline);
+        await observeSnapshot(
+          afterInvocation
+            ? "role-saved-baseline-after-invocation"
+            : "role-baseline-before-turn",
+          () => safety.assertUnchanged(current.repositoryBaseline),
+        );
       } catch (cause) {
         if (cause?.code !== "ERR_READ_ONLY_REPOSITORY_CHANGED") {
           throw cause;
         }
         return pauseForReviewScopeDrift(cause.code);
       }
-      const fingerprint = await contentFingerprint();
+      const candidateCheckpoint = afterInvocation
+        ? "role-candidate-after-invocation"
+        : "role-candidate-before-turn";
+      const fingerprint = await observeSnapshot(
+        candidateCheckpoint,
+        contentFingerprint,
+      );
       if (fingerprint !== current.finalizedFingerprint) {
         return pauseForReviewScopeDrift(
           "ERR_REVIEW_CONTENT_FINGERPRINT_CHANGED",
         );
       }
-      const infrastructureFingerprint =
-        await validationInfrastructureFingerprint(
-          current.finalizationResult.validationInfrastructure,
-        );
+      const infrastructureFingerprint = await observeSnapshot(
+        candidateCheckpoint,
+        () =>
+          validationInfrastructureFingerprint(
+            current.finalizationResult.validationInfrastructure,
+          ),
+      );
       if (
         infrastructureFingerprint !==
         current.finalizationResult.validationInfrastructureFingerprint
@@ -8252,7 +8312,7 @@ User overrides are runner-owned audit decisions. Do not describe an override as 
           reviewFindingHistory(current),
           current.finalizationResult.validationChanged,
         );
-        scope = await verifiedReviewScope();
+        scope = await verifiedReviewScope(true);
         if (scope === null) {
           return false;
         }
@@ -9079,6 +9139,7 @@ ${JSON.stringify(
   function checkpoint() {
     return createCustomResultCheckpoint({
       run: currentRun,
+      observeSnapshot,
       runtime: {
         ...runtime,
         workspace: {
@@ -9098,9 +9159,13 @@ ${JSON.stringify(
               ...patch,
               pipelineState: {
                 ...patch.pipelineState,
-                repositoryBaseline: await safety.preparationSnapshot(
-                  state().repositoryBaseline,
-                  preparation,
+                repositoryBaseline: await observeSnapshot(
+                  "output-prepared-baseline",
+                  () =>
+                    safety.preparationSnapshot(
+                      state().repositoryBaseline,
+                      preparation,
+                    ),
                 ),
               },
             };
@@ -9132,7 +9197,9 @@ ${JSON.stringify(
     });
     // Validate every directory's shape and existing parent before publishing any.
     for (const path of roots)
-      await runtime.workspace.inspectOutputDirectory(path);
+      await observeSnapshot("output-root-preflight", () =>
+        runtime.workspace.inspectOutputDirectory(path),
+      );
     const ledger = state().customResults;
     if (
       ledger === null ||
@@ -9142,7 +9209,9 @@ ${JSON.stringify(
       )
     ) {
       await checkpoint().prepareOutputRoots(roots);
-      await safety.assertUnchanged(state().repositoryBaseline);
+      await observeSnapshot("output-settled-baseline", () =>
+        safety.assertUnchanged(state().repositoryBaseline),
+      );
     }
     await runtime.adapters.worker.assertWorkspaceReady({
       preparableOutputPaths: [],
@@ -9193,9 +9262,13 @@ ${JSON.stringify(
         workflowState: done ? "DONE" : "IMPLEMENT",
         currentStep: done ? null : current.currentStep + 1,
         reviewerStep: null,
-        repositoryBaseline: await safety.snapshot({
-          allowedPaths: current.repositoryBaseline.allowedPaths,
-        }),
+        repositoryBaseline: await observeSnapshot(
+          "custom-accepted-baseline",
+          () =>
+            safety.snapshot({
+              allowedPaths: current.repositoryBaseline.allowedPaths,
+            }),
+        ),
       },
       {
         nextCounters: done
@@ -9955,7 +10028,8 @@ ${step.subject}`),
     if (
       currentRun.pause?.reason === "commit_failed" &&
       state().pendingCommit === null &&
-      isNonRetryableCommitModelRejection(currentRun.pause)
+      (isNonRetryableCommitModelRejection(currentRun.pause) ||
+        isNonRetryableCommitLaunchRejection(currentRun.pause))
     )
       return currentRun;
     if (state().writableResult === null) {
@@ -10446,6 +10520,14 @@ ${step.subject}`),
         return currentRun;
       return pause("clarification_append_interrupted", { code: cause.code });
     }
+    if (customCheckpointSettlement) {
+      try {
+        await snapshotRace?.appendSettlement(currentRun, cause);
+      } catch {
+        // Diagnostics cannot replace the original failure or settle the intent.
+      }
+      throw cause;
+    }
     // Failed publications retain recovery authority; a verified read-only
     // violation still requires the ordinary contamination stop.
     if (
@@ -10453,7 +10535,6 @@ ${step.subject}`),
         cause?.code !== "ERR_READ_ONLY_REPOSITORY_CHANGED") ||
       (replacementCheckpoint &&
         cause?.code !== "ERR_READ_ONLY_REPOSITORY_CHANGED") ||
-      customCheckpointSettlement ||
       commitCheckpointSettlement ||
       commitAuthorizationPersistence ||
       legacyRecoveryPersistence ||

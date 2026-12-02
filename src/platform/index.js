@@ -16,9 +16,12 @@ export {
 
 // Owned processes.
 export {
+  argumentCapacityFromAuxv,
   assertOwnedProcessLauncherProtected,
   executeOwnedProcess,
   inspectOwnedSessionProcesses,
+  ownedArgumentCapacity,
+  ownedArgumentVectorBytes,
   resolveOwnedProcessLauncher,
   spawnOwnedProcess,
   terminateOwnedProcess,

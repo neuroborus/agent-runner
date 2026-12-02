@@ -9,8 +9,10 @@ import { planExecutionPipeline } from "@agent-runner/plan-execution";
 import {
   AgentBoundaryError,
   AUTHENTICATION_REQUIRED_DISPOSITION,
+  ClaudeAdapterError,
   createProviderRegistry,
   deriveLaunchRecovery,
+  normalizeAdapterFailure,
   normalizeFailureRecord,
   PROVIDER_REGISTRY,
 } from "../src/agents/index.js";
@@ -23,6 +25,7 @@ import { createAuthenticationPolicy } from "../src/runner/authentication.js";
 import { RunnerError } from "../src/runner/input.js";
 import { probeRequiredRoles, roleAdapters } from "../src/runner/roles.js";
 import { createRunStore, projectLaunchRecovery } from "../src/state/index.js";
+import { createFixture as createExecutionFixture } from "../pipelines/plan-execution/test/support/index.js";
 
 const CONFIGURATION = Object.freeze({
   backend: "codex",
@@ -956,4 +959,116 @@ test("output-exhaustion policy rejects raw causes and contradictory commit proof
     assert.equal(policy.eligible(invalid), false);
     assert.equal(policy.preEffect(invalid), null);
   }
+});
+
+test("settings capacity fails an ordinary turn once with one CLI and MCP diagnostic", async (t) => {
+  const capacityError = () =>
+    new ClaudeAdapterError("PRIVATE_SETTINGS_PAYLOAD", {
+      code: "ERR_CLAUDE_SETTINGS_CAPACITY",
+      diagnosticClass: "operation_settings_capacity",
+    });
+  const requests = [];
+  const receipts = [];
+  const worker = roleAdapters(
+    {
+      runId: "11111111-1111-4111-8111-111111111111",
+      projectPath: "/workspace/project",
+      pipelineId: planExecutionPipeline.id,
+      roles: { worker: { ...CONFIGURATION, backend: "claude" } },
+      sessionLineage: { source: null },
+    },
+    planExecutionPipeline,
+    {
+      claude: {
+        async probe() {
+          return capabilities();
+        },
+        async run(request) {
+          requests.push(request);
+          throw capacityError();
+        },
+      },
+    },
+    PROVIDER_REGISTRY,
+    async (_role, receipt) => receipts.push(receipt),
+  ).worker;
+  await worker.probe();
+  const request = { access: "workspace-write", prompt: "Implement." };
+  await assert.rejects(worker.run(request), (error) => {
+    assert.equal(error.code, "ERR_CLAUDE_SETTINGS_CAPACITY");
+    assert.equal(error.diagnosticClass, "operation_settings_capacity");
+    assert.equal(error.recoverable, false);
+    assert.equal(error.launchRecovery, undefined);
+    assert.deepEqual(error.failure, {
+      failureClass: "operation_settings_capacity",
+      checkpoint: "turn",
+      outcome: "rejected",
+      effect: "possible",
+      retry: "terminal",
+    });
+    assert.doesNotMatch(JSON.stringify(error), /PRIVATE_SETTINGS/u);
+    return true;
+  });
+  // The rejection neither widens access nor renews the policy receipt.
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].access, "workspace-write");
+  await worker.probe();
+  assert.equal(receipts.length, 1);
+
+  const cause = normalizeAdapterFailure("claude", capacityError());
+  const fixture = await createExecutionFixture(t, {
+    onRoleRun(_role, turn) {
+      if (turn.access === "workspace-write") throw cause;
+    },
+  });
+  await assert.rejects(fixture.run(), (error) => error === cause);
+  assert.equal(fixture.currentRun.pipelineState.workflowState, "FAILED");
+  assert.deepEqual(fixture.currentRun.pause, {
+    reason: "internal_failure",
+    code: "ERR_CLAUDE_SETTINGS_CAPACITY",
+    diagnosticClass: "operation_settings_capacity",
+  });
+  assert.equal((await fixture.run()).pipelineState.workflowState, "FAILED");
+  assert.equal(
+    fixture.calls.worker.filter(({ access }) => access === "workspace-write")
+      .length,
+    1,
+  );
+
+  const projected = projectionFixture(undefined);
+  projected.run.pause = fixture.currentRun.pause;
+  projected.run.pipelineState.workflowState = "FAILED";
+  const runner = {
+    async status() {
+      return projected;
+    },
+  };
+  let output = "";
+  assert.equal(
+    await main(["status", "--run", projected.run.runId], {
+      runner,
+      stdout: {
+        write(value) {
+          output += value;
+        },
+      },
+      stderr: { write() {} },
+    }),
+    0,
+  );
+  const control = createMcpControlPlane({
+    runner,
+    runStore: {
+      async inspectRunLeaseOwner() {
+        return { status: "none" };
+      },
+    },
+  });
+  const status = await control.runStatus({ runId: projected.run.runId });
+  const explanation =
+    "Plan execution failed. Adapter diagnostic: operation_settings_capacity.";
+  assert.equal(status.pause.explanation, explanation);
+  assert.ok(output.includes(explanation));
+  assert.equal(status.launchRecovery, null);
+  assert.doesNotMatch(output, /Launch recovery/u);
 });

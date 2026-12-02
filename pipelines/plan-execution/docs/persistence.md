@@ -321,6 +321,40 @@ version-45 migration verifies the append binding against the original
 checkpoint before rebinding it to version 46 and rejects an invalid original
 binding. Journal replay verifies the same rebinding.
 
+Pipeline state version 47 permits the closed snapshot-race diagnosis on a
+custom execution failure or workspace blocker. The version-46 migration
+returns the saved pipeline state unchanged. Older pauses acquire no inferred
+cause, and pending output preparation and result acceptance keep their exact
+bindings. A saved validation-migration disagreement and its correction
+allowance compare by value across journal snapshots. If cold boundary
+verification races on a quiescent compatible predecessor, Runner records the
+migration and the validated workspace blocker in one journal event under the
+current execution and workspace leases and revision. An accepted catalog retry
+awaiting dispatch loses its active binding through the ordinary transition
+policy. Its completion receipts and historical events remain available.
+When execution custody remains, the blocker preserves the custody records and
+any pending stop. Any retained custody keeps the saved pipeline state version,
+and a preparation reservation also keeps its issued run envelope and journal
+binding. Before upgrading a custom predecessor, Runner retires its custody
+under both leases, including when no blocker has been saved. For a pending
+stop with a newly observed boundary race, Runner records the blocker, stop
+settlement and any required envelope or pipeline upgrade in one event after
+retirement. The accepted request and pending output intent survive the upgrade.
+Replay accepts historical migrations through version 46 with recorded process
+or resource custody when neither checkpoint has a snapshot-race blocker.
+It rejects later migrations with custody, version changes across custody-bound
+race blockers, and stop settlement before retirement. Without custody, a newly
+saved race blocker may retire the turn, settle a pending stop or migrate the
+checkpoint. It introduces no execution custody and keeps counters, hashes,
+completion receipts, preservation records and session lineage. Its pipeline state other than the workflow state
+must equal the predecessor's state after the descriptor's exact migrations. Cleanup requires a valid
+non-frozen workspace boundary.
+Stop settlement preserves the blocker after custody retirement. The closed race
+labels can coexist with a verified workspace-drift marker when stop
+reconciliation establishes both.
+Migration during cancellation preserves a legacy blocker from the settled
+operator pause's underlying checkpoint by value.
+
 Common run-envelope version 3 independently adds nullable bounded active
 provider role and phase. Version-1 and version-2 envelopes project it as `null`
 without rewriting; the next mutating continuation persists the explicit runtime

@@ -159,6 +159,23 @@ lazy plan-authoring run and requires preflight to advertise read-only,
 workspace-write, and local-commit access plus a provider response before
 dependent provider work continues.
 
+## Settings capacity
+
+Fast `test/platform/owned-process.test.js` owns the auxv capacity parser and a
+model-free native boundary: with proven aggregate headroom, an owned vector at
+capacity launches, one byte over fails with `E2BIG`, and a control with the same
+footprint split below the per-string limit succeeds. It skips with a stated reason
+only for unknown capacity or missing headroom. Fast `test/agents/claude.test.js`
+owns settings measured from the serialized payload on the unowned route (exact
+limit with every protection, one byte over with settled storage, the
+pre-allocation lower bound), the fixture-only owned route and its `{}` control,
+unknown capacity, route selection, option validation, path-free messages and
+local-commit `not_started` proof. The registry, stop-retention, commit-safety and
+provider-policy tests own registration, reduced COMMIT stop evidence, protected
+non-retryable pause publication and one-call `FAILED` CLI/MCP parity. The slow
+`test/runner-effects.slow.test.js` variant owns interrupted publication and cold
+recovery through the real store. Native Claude acceptance remains opt-in.
+
 ## Directory policies and scoped adapters
 
 Read the [current contract](workspace-git.md#workspace-and-git-coverage).

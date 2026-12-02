@@ -85,6 +85,40 @@ beneath their operator pause/cancellation without accepting changed inputs.
 Clarification submission revalidates frozen directory inputs under the workspace
 lease before writing answers or consuming the pending response authorization.
 
+In custom execution, a snapshot race during cold boundary validation uses the
+same blocking `workspace_changed` pause with the original
+`ERR_WORKSPACE_SNAPSHOT_RACE` and closed `snapshotRace` guard and checkpoint
+labels. The common pause validator checks the labels on write and on replay.
+CLI and MCP use one static diagnosis and offer no continuation. Verified drift
+keeps its drift diagnosis. Legacy unlabeled pauses keep their disposition and
+show an unknown cause. A blocked clarification retains its pending edit record
+while response and edit authority are suspended. Operator stop reconciliation
+retains a saved workspace blocker and classifies a newly observed failure from
+its cause. CLI and MCP display the resulting diagnosis with the stop.
+When no execution custody remains, one revision-checked event retires any open
+observations, clears the turn marker and saves the blocker. If an
+interrupted run still has a trusted-command preparation reservation or a
+recorded execution process or resource, Runner saves the blocker while
+retaining custody, open observations, and any pending stop. This applies
+without an operator stop. Runner verifies canonical paths, current control
+confinement, and the exclusion key under the workspace lease before retiring
+custody. The saved blocker prevents replay if cleanup loses its acknowledgement,
+and stop settlement retains it even after a clean snapshot. For a pending stop,
+Runner publishes a newly observed boundary race with the stop settlement and
+any required upgrade, so losing acknowledgement cannot lose the diagnosis.
+If reconciliation verifies workspace drift as well, CLI and MCP show both
+diagnoses. Runner verifies the full frozen capture before reopening a settled
+operator pause that could continue custom work. A race keeps the stop receipt
+and records the blocker in the retained checkpoint. A clean unpause restores
+that blocker without replay. Cancellation
+preserves a legacy blocker beneath a settled pause, including when migrating
+its checkpoint. When Runner has verified project configuration drift, the
+configuration blocker governs and CLI and MCP show the snapshot race as
+secondary evidence through clean retries. An existing validation-policy
+blocker keeps its disposition and evidence when workspace verification races.
+A race during full frozen capture preserves a terminal custom checkpoint's
+disposition, revision and saved diagnosis.
+
 Directory bindings freeze normalized local inputs (including criterion files
 when declared), sources, outputs, configuration, infrastructure and artifact
 paths. Their fingerprints pin real ancestors, workspace/control identities and
@@ -97,6 +131,12 @@ Creation discovers task-input presence through confined metadata inspection
 before snapshotting; runtime input content uses guarded workspace reads.
 Provider turns additionally compare complete before/after snapshots, permitting
 only declared outputs for writable roles, including on failed retired attempts.
+Custom execution labels Runner captures immediately before native invocation
+and after adapter return separately from workflow checks of the turn snapshot
+and saved baseline. Before first implementation, workflow verification of the
+saved baseline and capture of the candidate precede the journaled turn start.
+The Runner's pre-invocation capture follows it. Ordinary race failures keep
+their existing turn disposition, with labels in the failure pause and activity.
 Trusted execution and capability preparation revalidate frozen directory bindings
 before invoking their service as well as after it returns.
 Access-specific provider proofs are combined into one immutable role receipt;

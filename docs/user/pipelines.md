@@ -357,6 +357,17 @@ transient inspection failures permit unchanged-input resume; other diagnoses
 require preserving work, correcting prerequisites and a fresh run. Start/resume
 receipts acknowledge admission/dispatch, not successful setup. See
 inspection recovery (`pipelines/init/docs/SPEC.md#inspection-failures`).
+To choose placement or configuration during clarification, write an exact line
+`placement: integrated`, `placement: external` or
+`configurationPath: /absolute/path` in an answer slot or in Context while the
+window is authorized. Selector lines in questions, earlier rounds or older
+Context are ignored. If a selector cannot be attributed to that window or
+conflicts with explicit `--placement`/`--project-config` input, the selection is
+kept and a `selector_correction` pause presents the questions again with fresh
+slots. Do not edit the transcript after a structured response: the run then stops
+with `ERR_CLARIFICATIONS_CHANGED` and needs a fresh run. If the transcript cannot
+fit the next question, shorten it in the authorized window and resume. See
+selector provenance (`pipelines/init/docs/SPEC.md#selector-provenance`).
 Semantic result rejection exposes matching finite corrective feedback in status,
 waits and the resumed role request; see
 semantic rejection (`pipelines/init/docs/SPEC.md#semantic-result-rejection`).

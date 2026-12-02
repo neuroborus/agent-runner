@@ -208,7 +208,19 @@ confirmation accepts the complete snapshot. Status reports created/reused/change
 resources and effective paths only after completion. Partial prerequisites are
 not a setup-completion receipt. Explicit migration retains the old setup and
 prepares the newly selected placement non-destructively. See the [init specification](../../pipelines/init/docs/SPEC.md).
-Setup pauses expose concrete blockers. Expected inspection rejection persists a
+Setup pauses expose concrete blockers. Clarification allows three question
+rounds; further Planner questions or a placement conflict after the third round
+stop as non-resumable `clarification_limit` without another answer window, with
+no resume state or next action. Placement and configuration selectors are adopted
+only from operator text in the closing authorized window: a fresh answer slot or
+new Context selectors. Question text, earlier rounds and older Context never
+select. Unattributable selectors or conflicts with explicit CLI/MCP input keep the
+current selection and pause at a `selector_correction` input checkpoint with fresh
+slots, without charging a round. A transcript that changes after a submitted
+response stops as non-resumable `workspace_changed`
+(`ERR_CLARIFICATIONS_CHANGED`), keeping the request, receipt and authorization. A
+transcript too large for the next question pauses for an authorized manual
+shortening that charges no round. Expected inspection rejection persists a
 bounded phase/constraint before ownership release, even before a provider attempt.
 CLI and MCP status/wait give the same supported next step: restore transient
 inspection access/resources without changing inputs and resume, or preserve work,
@@ -624,6 +636,12 @@ their durable receipt; stale requests are never refreshed implicitly.
 A settled pause rejects another pause but accepts cancellation with a new key
 at its current revision. Reconciliation retains its underlying checkpoint and
 blockers in terminal `CANCELED` without agent work or provider probes.
+
+Cold custom execution keeps pending intent when workspace verification blocks
+the run. CLI and MCP distinguish a failed snapshot capture from verified drift.
+If configuration drift is already verified, it remains the primary diagnosis
+and the snapshot race stays visible as secondary evidence. The workspace
+blocker offers no continuation. See [Run Lifecycle](../architecture/run-lifecycle.md).
 
 The runner service supports `after-current-commit` for a selected execution
 step, including suspended steps; other pipelines and pre-step checkpoints reject

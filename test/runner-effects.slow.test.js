@@ -1059,6 +1059,121 @@ test("reconstructed readiness rejection preserves work and agrees across CLI and
   assert.equal((await store.loadRun(runId)).revision, paused.revision);
 });
 
+test("settings-capacity readiness rejection survives interrupted pause publication across CLI and MCP", async (t) => {
+  const fixture = await operatorFixture(t, "plan-execution");
+  const git = createGitService();
+  const before = await git.snapshot({ projectPath: fixture.projectPath });
+  const adapter = createExecutionAdapter();
+  const run = adapter.run.bind(adapter);
+  let readinessTurns = 0;
+  adapter.run = async (request) => {
+    if (request.access !== "local-commit") return run(request);
+    readinessTurns += 1;
+    throw new ClaudeAdapterError("PRIVATE_SETTINGS_VALUE", {
+      code: "ERR_CLAUDE_SETTINGS_CAPACITY",
+      diagnosticClass: "operation_settings_capacity",
+      effectStarted: false,
+    });
+  };
+  let runId;
+  let interrupt = true;
+  // The pause write lands, then its acknowledgement is lost.
+  const store = createRunStore({
+    stateRoot: fixture.stateRoot,
+    onTransitionBoundary: async (point) => {
+      if (
+        interrupt &&
+        runId !== undefined &&
+        point === "event-appended" &&
+        (await store.loadRun(runId)).pause?.diagnosticClass ===
+          "operation_settings_capacity"
+      ) {
+        interrupt = false;
+        throw new Error("pause publication interrupted");
+      }
+    },
+  });
+  const openRunner = () =>
+    runnerFor(
+      fixture,
+      { claude: adapter },
+      {
+        configuration: { schemaVersion: 1, defaultBackend: "claude" },
+        runStore: store,
+      },
+    );
+  const { run: created } = await openRunner().create({
+    pipelineId: "plan-execution",
+    projectPath: fixture.projectPath,
+    taskPath: fixture.taskPath,
+  });
+  runId = created.runId;
+  await assert.rejects(
+    openRunner().resume({ runId }),
+    /pause publication interrupted/u,
+  );
+  const paused = await store.loadRun(runId);
+  assert.equal(paused.pipelineState.workflowState, "WAITING_FOR_USER");
+  assert.equal(paused.pipelineState.pendingCommit, null);
+  assert.deepEqual(paused.pause, {
+    reason: "commit_failed",
+    code: "ERR_CLAUDE_SETTINGS_CAPACITY",
+    resumeState: "COMMIT",
+    diagnosticClass: "operation_settings_capacity",
+  });
+  assert.equal(typeof paused.pipelineState.reviewedFingerprint, "string");
+  const candidate = await git.snapshot({ projectPath: fixture.projectPath });
+  assert.equal(candidate.head, before.head);
+
+  const control = createMcpControlPlane({
+    runner: openRunner(),
+    runStore: store,
+  });
+  const status = await control.runStatus({ runId });
+  const waited = await control.runWait({ runId, cursor: 0, timeoutMs: 0 });
+  assert.deepEqual(waited.pause, status.pause);
+  assert.deepEqual(status.pause.nextActions, []);
+  assert.equal(status.pause.resumeState, null);
+  assert.deepEqual(status.pause.evidence, [
+    "Adapter diagnostic: operation_settings_capacity.",
+  ]);
+  let output = "";
+  assert.equal(
+    await main(["status", "--run", runId], {
+      runner: openRunner(),
+      stdout: {
+        write(chunk) {
+          output += chunk;
+        },
+      },
+      stderr: {
+        write(chunk) {
+          assert.fail(chunk);
+        },
+      },
+    }),
+    0,
+  );
+  assert.ok(output.includes(status.pause.explanation));
+  assert.match(output, /Adapter diagnostic: operation_settings_capacity\./u);
+  assert.doesNotMatch(output, /Retry with:|PRIVATE_SETTINGS/u);
+  const saved = JSON.stringify(await store.loadRunHistory(runId));
+  assert.doesNotMatch(saved, /PRIVATE_SETTINGS/u);
+
+  // Cold recovery refuses the pause without another readiness turn.
+  const turns = adapter.calls.length;
+  await assert.rejects(openRunner().resume({ runId }), {
+    code: "ERR_INAPPLICABLE_RESUME_ACTION",
+  });
+  assert.equal(adapter.calls.length, turns);
+  assert.equal(readinessTurns, 1);
+  assert.equal((await store.loadRun(runId)).revision, paused.revision);
+  assert.deepEqual(
+    await git.snapshot({ projectPath: fixture.projectPath }),
+    candidate,
+  );
+});
+
 test("durable writable-result recovery preserves an accepted commit and candidate without replay", async (t) => {
   const fixture = await operatorFixture(t, "plan-execution");
   await writeFile(join(fixture.taskPath, "plan.md"), SECOND_PLAN);

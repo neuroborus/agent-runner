@@ -9,6 +9,7 @@ import {
   inspectPath,
   location,
   metadata,
+  openDirectory,
   overlaps,
   same,
   within,
@@ -22,6 +23,7 @@ import {
 import { exclusions, inspectScope } from "./scope.js";
 import { traversalCheckpoints } from "./traversal.js";
 import { capture, fingerprints, readTextFile } from "./snapshot.js";
+import { observeSnapshotRace } from "./snapshot-race.js";
 import {
   assertBaselineUnchanged,
   assertSnapshotProof,
@@ -257,6 +259,33 @@ export function createWorkspaceService({ fileSystem = filesystem } = {}) {
       );
       const binding = await inspectPath(fs, resolved, { missing: true });
       return freeze({ ...binding, relativePath: relative(root, resolved) });
+    });
+  }
+
+  // Diagnose the exact leaf without opening it or following a substituted link.
+  async function hasFileIsolationDrift({ path, projectPath }) {
+    return boundary(async () => {
+      assertSafe(
+        location(process.cwd(), projectPath) === projectPath &&
+          location(projectPath, path) === path &&
+          path !== projectPath &&
+          within(projectPath, path),
+        "Path must remain inside the workspace.",
+      );
+      const parentPath = dirname(path);
+      const parent = await openDirectory(fs, parentPath);
+      try {
+        const leaf = await metadata(fs, join(parent.anchor, basename(path)));
+        await assertBindings(fs, [parent.binding]);
+        assertSafe(
+          (await fs.realpath(parent.anchor)) === parentPath,
+          "File parent changed during inspection.",
+          "ERR_WORKSPACE_SNAPSHOT_RACE",
+        );
+        return leaf !== null && (!leaf.isFile() || leaf.nlink !== 1n);
+      } finally {
+        await parent.handle.close();
+      }
     });
   }
 
@@ -531,6 +560,7 @@ export function createWorkspaceService({ fileSystem = filesystem } = {}) {
   return Object.freeze({
     inspect,
     inspectPath: inspectLocalPath,
+    hasFileIsolationDrift,
     inspectControls,
     classifyControlFailure: controlFailureKind,
     readFile,
@@ -557,7 +587,9 @@ export function createWorkspaceService({ fileSystem = filesystem } = {}) {
       }),
     inspectOutputDirectory: ({ inspection, path }) =>
       boundary(async () => {
-        await snapshot({ inspection });
+        await observeSnapshotRace({ guard: "workspace-service" }, () =>
+          snapshot({ inspection }),
+        );
         return freeze(await inspectOutputDirectory(fs, inspection, path));
       }),
     prepareOutputDirectory: ({
@@ -568,13 +600,27 @@ export function createWorkspaceService({ fileSystem = filesystem } = {}) {
       publishDirectory,
     }) =>
       boundary(async () => {
-        await snapshot({ inspection });
+        await observeSnapshotRace(
+          {
+            guard: "workspace-service",
+            checkpoint: "output-before-preparation",
+          },
+          () => snapshot({ inspection }),
+        );
         const result = await prepareOutputDirectory(fs, inspection, intent, {
           signal,
           beforeCreate,
           publishDirectory,
         });
-        await snapshot({ inspection });
+        await observeSnapshotRace(
+          {
+            guard: "workspace-service",
+            checkpoint: intent.before.exists
+              ? "output-after-existing-root-verification"
+              : "output-after-publication",
+          },
+          () => snapshot({ inspection }),
+        );
         return freeze(result);
       }),
   });

@@ -7,6 +7,8 @@ import { interruptObservations } from "./observations.js";
 import {
   resolveCommitBoundary,
   assertRunCanAdvance,
+  hasSnapshotRaceBlocker,
+  retainsCustodyWithRaceBlocker,
   stopIsPending,
 } from "./stop-policy.js";
 import {
@@ -277,17 +279,19 @@ export function createStopService({
   async function settleCheckpoint(
     lease,
     resolve,
-    { validate = () => {} } = {},
+    { validate = () => {}, retainExecutionCustody = false } = {},
   ) {
     if (typeof resolve !== "function" || typeof validate !== "function") {
       reject("Checkpoint resolver is invalid.", "ERR_INVALID_RUN_TRANSITION");
     }
     return runLeases.runExclusive(lease, async ({ record, runDirectory }) => {
       const snapshot = await loadSnapshot(runDirectory, record.runId);
+      const current = snapshot.state;
       if (
-        snapshot.state.preparation != null ||
-        snapshot.state.executionProcess !== null ||
-        snapshot.state.executionResource !== null
+        !retainExecutionCustody &&
+        (current.preparation != null ||
+          current.executionProcess !== null ||
+          current.executionResource !== null)
       ) {
         throw new RunStoreError(
           "Owned execution must stop before checkpoint settlement.",
@@ -297,12 +301,16 @@ export function createStopService({
           },
         );
       }
-      if (!stopIsPending(snapshot.state)) {
-        assertRunCanAdvance(snapshot.state, resolveStopBoundary);
-      }
-      const { patch, activity, settlement } = resolve(
-        deepFreeze(structuredClone(snapshot.state)),
+      if (!retainExecutionCustody && !stopIsPending(current))
+        assertRunCanAdvance(current, resolveStopBoundary);
+      const { patch, activity, settlement, pipelineStateVersion } = resolve(
+        deepFreeze(structuredClone(current)),
       );
+      if (retainExecutionCustody && settlement !== undefined)
+        reject(
+          "Custody blocker cannot settle a stop.",
+          "ERR_INVALID_RUN_TRANSITION",
+        );
       return persistCheckpoint(
         runDirectory,
         snapshot,
@@ -310,6 +318,8 @@ export function createStopService({
         activity,
         validate,
         settlement,
+        pipelineStateVersion,
+        retainExecutionCustody,
       );
     });
   }
@@ -321,8 +331,49 @@ export function createStopService({
     activity,
     validate = () => {},
     settlement = { kind: "quiescent", commit: null },
+    pipelineStateVersion,
+    retainExecutionCustody = false,
   ) {
     const current = snapshot.state;
+    const nextVersion =
+      pipelineStateVersion === undefined
+        ? current.pipelineStateVersion
+        : pipelineStateVersion;
+    // A compatible stop checkpoint can upgrade just the common envelope.
+    const upgradesEnvelope =
+      pipelineStateVersion !== undefined &&
+      current.schemaVersion !== RUN_STATE_SCHEMA_VERSION;
+    const migrating =
+      upgradesEnvelope || nextVersion !== current.pipelineStateVersion;
+    if (migrating) {
+      const blocker = patch.pause?.operatorResume?.pause ?? patch.pause;
+      const retainedBlocker =
+        stopIsPending(current) &&
+        [
+          "workspace_changed",
+          "project_configuration_changed",
+          "validation_policy_blocked",
+        ].includes(blocker?.reason) &&
+        isDeepStrictEqual(
+          blocker,
+          current.pause?.operatorResume?.pause ?? current.pause,
+        );
+      if (
+        !Number.isSafeInteger(nextVersion) ||
+        nextVersion < current.pipelineStateVersion ||
+        (upgradesEnvelope &&
+          (!stopIsPending(current) || retainExecutionCustody)) ||
+        current.workspace?.kind !== "directory" ||
+        current.pipelineState.planKind !== "custom" ||
+        (!hasSnapshotRaceBlocker(blocker) && !retainedBlocker)
+      ) {
+        reject(
+          "Workspace blocker migration is invalid.",
+          "ERR_INVALID_RUN_MIGRATION",
+        );
+      }
+      activity = { ...activity, phase: "runtime", kind: "migrated" };
+    }
     const continuesDeferredBoundary =
       stopIsPending(current) &&
       settlement.kind === "commit" &&
@@ -334,7 +385,10 @@ export function createStopService({
         resolveCommitBoundary({ ...current, ...patch }, resolveStopBoundary),
         current.stopRequest.targetBoundary,
       );
-    const pending = stopIsPending(current) && !continuesDeferredBoundary;
+    const pending =
+      stopIsPending(current) &&
+      !continuesDeferredBoundary &&
+      !retainExecutionCustody;
     const canceled = current.stopRequest?.kind === "cancel_requested";
     if (
       pending &&
@@ -348,12 +402,25 @@ export function createStopService({
         "ERR_INVALID_STOP_RECONCILIATION",
       );
     }
-    const reconciled = { ...current, ...patch, activeTurn: null };
+    const reconciled = {
+      ...current,
+      ...patch,
+      activeTurn: null,
+      pipelineStateVersion: nextVersion,
+    };
     const next = normalizeRunState(
       {
         ...reconciled,
+        ...(upgradesEnvelope
+          ? {
+              schemaVersion: RUN_STATE_SCHEMA_VERSION,
+              runtimeCompatibility: RUNTIME_COMPATIBILITY,
+            }
+          : {}),
         modelCatalogResume: nextCatalogResume(current, reconciled),
-        observations: interruptObservations(current.observations),
+        observations: retainExecutionCustody
+          ? current.observations
+          : interruptObservations(current.observations),
         stopRequest: pending
           ? {
               ...current.stopRequest,
@@ -367,6 +434,8 @@ export function createStopService({
       },
       current.runId,
     );
+    if (retainExecutionCustody && !retainsCustodyWithRaceBlocker(current, next))
+      reject("Custody blocker is invalid.", "ERR_INVALID_RUN_TRANSITION");
     validate(deepFreeze(next));
     await journal.appendTransition(
       runDirectory,

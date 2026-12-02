@@ -12,6 +12,10 @@ import {
   REVIEW_INSTRUCTIONS,
   STAGNATION_INSTRUCTIONS,
 } from "../src/index.js";
+import {
+  customAuthoringInstructions,
+  ROLE_RESULT_RULES_INSTRUCTIONS,
+} from "../src/prompts.js";
 
 test("clarification instructions keep questions before planning", () => {
   assert.equal(
@@ -59,7 +63,8 @@ ${PRODUCT_DECISION_INSTRUCTIONS}
 For APPROVED, set findings, options, and evidence to [], and question and whyBlocked to "".
 For FINDINGS, provide one or more findings with unique stable lowercase kebab-case IDs, descriptions, and evidence; set question and whyBlocked to "", and options and evidence to [].
 For PRODUCT_DECISION_REQUIRED, set findings to []; use the product-decision fields.
-Otherwise, return only the approval decision and actionable findings using the provided schema.`,
+Otherwise, return only the approval decision and actionable findings using the provided schema.
+${ROLE_RESULT_RULES_INSTRUCTIONS}`,
   );
 });
 
@@ -116,6 +121,31 @@ test("stagnation instructions preserve the required core", () => {
 Always provide rationale.
 For CONTINUE_REVISION or RESTRUCTURE_PLAN, set findingIds, options, and evidence to [], and question and whyBlocked to "".
 For RECONSIDER_FINDINGS, provide exactly the current finding IDs; set question and whyBlocked to "", and options and evidence to [].
-For PRODUCT_DECISION_REQUIRED, set findingIds to []; use the product-decision fields.`,
+For PRODUCT_DECISION_REQUIRED, set findingIds to []; use the product-decision fields.
+${ROLE_RESULT_RULES_INSTRUCTIONS}`,
   );
+});
+
+test("only Reviewer and Arbiter instructions state the enforced result rules", () => {
+  assert.match(
+    ROLE_RESULT_RULES_INSTRUCTIONS,
+    /2 MiB \(2,097,152 bytes\) of serialized UTF-8 JSON/u,
+  );
+  assert.ok(
+    customAuthoringInstructions("REVIEW").endsWith(
+      `\n${ROLE_RESULT_RULES_INSTRUCTIONS}`,
+    ),
+  );
+  for (const instructions of [
+    CLARIFICATION_INSTRUCTIONS,
+    DRAFT_INSTRUCTIONS,
+    CHECK_AND_FIX_INSTRUCTIONS,
+    CLEAN_CONFIRM_INSTRUCTIONS,
+    FINDING_RESOLUTION_INSTRUCTIONS,
+    LAZY_CHECKPOINT_CORRECTION_INSTRUCTIONS,
+    ...["CLARIFY", "DRAFT", "REVISE", "CHECK_AND_FIX", "CLEAN_CONFIRM"].map(
+      customAuthoringInstructions,
+    ),
+  ])
+    assert.ok(!instructions.includes(ROLE_RESULT_RULES_INSTRUCTIONS));
 });

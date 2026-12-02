@@ -569,10 +569,24 @@ test("readiness refusals preserve the candidate without offering blind COMMIT re
   }
 });
 
-test("terminal model selection failures verify consumed COMMIT without offering a fresh authorization", async (t) => {
-  for (const [code, diagnosticClass] of [
-    ["ERR_CODEX_PROTOCOL", "model_catalog_invalid"],
-    ["ERR_UNSUPPORTED_EFFORT", "effort_unsupported"],
+function commitLaunchRejection(provider, code, diagnosticClass) {
+  const AdapterError =
+    provider === "claude" ? ClaudeAdapterError : CodexAdapterError;
+  return normalizeAdapterFailure(
+    provider,
+    new AdapterError("PRIVATE_CATALOG_RESPONSE", {
+      code,
+      diagnosticClass,
+      effectStarted: false,
+    }),
+  );
+}
+
+test("terminal model selection and launch failures verify consumed COMMIT without offering a fresh authorization", async (t) => {
+  for (const [provider, code, diagnosticClass] of [
+    ["codex", "ERR_CODEX_PROTOCOL", "model_catalog_invalid"],
+    ["codex", "ERR_UNSUPPORTED_EFFORT", "effort_unsupported"],
+    ["claude", "ERR_CLAUDE_SETTINGS_CAPACITY", "operation_settings_capacity"],
   ]) {
     let verifications = 0;
     const fixture = await createFixture(t, {
@@ -585,16 +599,8 @@ test("terminal model selection failures verify consumed COMMIT without offering 
         }
       },
       onRoleRun(_role, request) {
-        if (request.access === "local-commit") {
-          throw normalizeAdapterFailure(
-            "codex",
-            new CodexAdapterError("PRIVATE_CATALOG_RESPONSE", {
-              code,
-              diagnosticClass,
-              effectStarted: false,
-            }),
-          );
-        }
+        if (request.access === "local-commit")
+          throw commitLaunchRejection(provider, code, diagnosticClass);
       },
     });
     const interrupted = await fixture.run();
@@ -631,6 +637,70 @@ test("terminal model selection failures verify consumed COMMIT without offering 
     );
     assert.doesNotMatch(JSON.stringify(paused), /PRIVATE_CATALOG_RESPONSE/u);
   }
+});
+
+test("interrupted launch-constraint pause publication recovers without redispatch", async (t) => {
+  const interruption = new Error("Pause publication was interrupted.");
+  let interrupt = true;
+  const fixture = await createFixture(t, {
+    onRoleRun(_role, request) {
+      if (request.access === "local-commit")
+        throw commitLaunchRejection(
+          "claude",
+          "ERR_CLAUDE_SETTINGS_CAPACITY",
+          "operation_settings_capacity",
+        );
+    },
+    onTransition(run) {
+      if (interrupt && run.pause?.reason === "commit_failed") {
+        interrupt = false;
+        throw interruption;
+      }
+    },
+  });
+  // The pause write landed but its acknowledgement failed: the interruption
+  // propagates without a generic failure overwriting the journaled pause.
+  await assert.rejects(fixture.run(), (cause) => cause === interruption);
+  const journaled = fixture.currentRun;
+  assert.equal(journaled.pipelineState.workflowState, "WAITING_FOR_USER");
+  assert.equal(journaled.pipelineState.pendingCommit, null);
+  assert.deepEqual(journaled.pause, {
+    reason: "commit_failed",
+    code: "ERR_CLAUDE_SETTINGS_CAPACITY",
+    resumeState: "COMMIT",
+    diagnosticClass: "operation_settings_capacity",
+  });
+  const reviewedFingerprint = journaled.pipelineState.reviewedFingerprint;
+  assert.equal(typeof reviewedFingerprint, "string");
+
+  // Cold recovery returns the journaled pause without dispatching again.
+  fixture.persistPipelineState(structuredClone(journaled.pipelineState));
+  const paused = await fixture.run();
+  assert.deepEqual(paused.pause, journaled.pause);
+  assert.equal(paused.pipelineState.reviewedFingerprint, reviewedFingerprint);
+  const projection = planExecutionPipeline.projections.pause(paused);
+  assert.equal(projection.resumeState, null);
+  assert.deepEqual(projection.nextActions, []);
+  assert.equal(
+    projection.explanation,
+    "The provider settings exceed the adapter's argument limit or cause the supervised launch to exceed the host's per-string limit. The reviewed candidate is preserved for separately authorized follow-up.",
+  );
+  assert.deepEqual(projection.evidence, [
+    "Adapter diagnostic: operation_settings_capacity.",
+  ]);
+  assert.throws(
+    () => planExecutionPipeline.validateResumeAction(paused, null),
+    /separately authorized follow-up/u,
+  );
+  assert.equal(
+    (await fixture.run()).pause.diagnosticClass,
+    "operation_settings_capacity",
+  );
+  assert.equal(
+    fixture.calls.worker.filter(({ access }) => access === "local-commit")
+      .length,
+    1,
+  );
 });
 
 test("re-authorizes after a proven pre-effect Codex overload rejection", async (t) => {

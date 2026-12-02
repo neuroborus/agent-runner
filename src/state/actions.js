@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, realpath, stat } from "node:fs/promises";
 import { hostname } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { basename, isAbsolute, join } from "node:path";
 
 import { STOP_TIMINGS, validStopTiming } from "./stop-contract.js";
 import { atomicWriteFile, readOptionalText } from "./files.js";
@@ -338,6 +338,10 @@ export function createActionStore({
     }
   }
 
+  // Store-owned facts about each begun handle: whether it
+  // reopened an existing intent and that intent's context at acquisition.
+  const begun = new WeakMap();
+
   async function begin({ key, tool, arguments: actionArguments, context }) {
     if (!isRecord(context)) {
       throw actionError("MCP action input is invalid.");
@@ -402,7 +406,7 @@ export function createActionStore({
       }
 
       let released = false;
-      return Object.freeze({
+      const action = Object.freeze({
         created,
         get legacyIdentity() {
           return record.argumentsHash === legacyArgumentsHash;
@@ -460,6 +464,14 @@ export function createActionStore({
           }
         },
       });
+      begun.set(action, {
+        lease,
+        acquired: deepFreeze({
+          reopened: !created && record.status === "intent",
+          context: structuredClone(record.context),
+        }),
+      });
+      return action;
     } catch (cause) {
       await release();
       throw cause;
@@ -526,5 +538,24 @@ export function createActionStore({
     return deepFreeze(structuredClone(record));
   }
 
-  return Object.freeze({ begin, read, withIssueLease });
+  // Runs an operation while the caller's own begun handle still holds this
+  // exact action's lease, passing the record read under that lease and the
+  // store-owned reopen facts captured when the lease was acquired.
+  async function holdIntent(action, identity, operation) {
+    const handle = begun.get(action);
+    if (handle === undefined)
+      throw actionError("MCP action handle is not a begun action.");
+    const { keyHash } = actionIdentity(
+      identity.key,
+      identity.tool,
+      identity.arguments,
+    );
+    return leases.holdCurrent(handle.lease, async ({ runDirectory }) => {
+      if (basename(runDirectory) !== keyHash)
+        throw actionError("MCP action lease belongs to another action.");
+      return operation(await read(identity), handle.acquired);
+    });
+  }
+
+  return Object.freeze({ begin, holdIntent, read, withIssueLease });
 }

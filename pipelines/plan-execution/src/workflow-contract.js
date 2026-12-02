@@ -231,6 +231,7 @@ export function resolveActiveRoles(settings) {
 const MAX_STRUCTURED_RESULT_BYTES = 2 * 1024 * 1024;
 const INVALID_OUTPUT_CODE = "ERR_INVALID_PLAN_EXECUTION_OUTPUT";
 export const INVALID_EXECUTION_INPUT_CODE = "ERR_INVALID_EXECUTION_INPUT";
+export const PLAN_EXECUTION_STATE_VERSION = 47;
 const OUTPUT_DIAGNOSTIC_FIELDS = Object.freeze([
   "role",
   "phase",
@@ -961,6 +962,12 @@ export function commitModelSelectionConstraint(diagnosticClass) {
     default:
       return null;
   }
+}
+
+export function commitLaunchConstraint(diagnosticClass) {
+  return diagnosticClass === "operation_settings_capacity"
+    ? "The provider settings exceed the adapter's argument limit or cause the supervised launch to exceed the host's per-string limit."
+    : null;
 }
 
 // Saved-state validation and resume admission share this one check; it no
@@ -4934,7 +4941,9 @@ function normalizePendingCommit(value) {
         null ||
         commitModelSelectionConstraint(
           value.preEffectRejection.diagnosticClass,
-        ) !== null) &&
+        ) !== null ||
+        commitLaunchConstraint(value.preEffectRejection.diagnosticClass) !==
+          null) &&
         value.preEffectRejection.recoverable) ||
       [
         hasAvailability,
@@ -7018,7 +7027,7 @@ export function assertRun(run) {
     typeof run.runId !== "string" ||
     !RUN_ID_PATTERN.test(run.runId) ||
     run.pipelineId !== "plan-execution" ||
-    run.pipelineStateVersion !== 46 ||
+    run.pipelineStateVersion !== PLAN_EXECUTION_STATE_VERSION ||
     typeof run.projectPath !== "string" ||
     !isAbsolute(run.projectPath) ||
     resolve(run.projectPath) !== run.projectPath ||
@@ -7345,10 +7354,38 @@ export function assertRun(run) {
   ) {
     throw workflowError("Plan-execution output diagnostic is invalid.");
   }
+  const hasSnapshotRace = Object.hasOwn(run.pause ?? {}, "snapshotRace");
+  const configurationChanged =
+    run.pause?.reason === "project_configuration_changed";
   const adapterFailure =
     state.workflowState === "FAILED" &&
     run.pause?.reason === "internal_failure" &&
-    !outputFailure;
+    !outputFailure &&
+    !hasSnapshotRace;
+  if (
+    hasSnapshotRace &&
+    (state.planKind !== "custom" ||
+      run.pause.code !==
+        (configurationChanged
+          ? "ERR_PROJECT_CONFIGURATION_CHANGED"
+          : "ERR_WORKSPACE_SNAPSHOT_RACE") ||
+      !hasExactFields(run.pause, [
+        "reason",
+        "code",
+        "snapshotRace",
+        ...(run.pause.reason === "workspace_changed" &&
+        Object.hasOwn(run.pause, "workspaceDriftVerified")
+          ? ["workspaceDriftVerified"]
+          : []),
+      ]) ||
+      !(
+        (run.pause.reason === "internal_failure" &&
+          state.workflowState === "FAILED") ||
+        ((run.pause.reason === "workspace_changed" || configurationChanged) &&
+          state.workflowState === "WAITING_FOR_USER")
+      ))
+  )
+    throw workflowError("Plan-execution snapshot race diagnostic is invalid.");
   const commitRejection =
     state.workflowState === "WAITING_FOR_USER" &&
     run.pause?.reason === "commit_failed" &&
@@ -7437,19 +7474,41 @@ export function assertRun(run) {
     );
   }
   if (state.workflowState === "WAITING_FOR_USER") {
-    const configurationChanged =
-      run.pause.reason === "project_configuration_changed";
+    const workspaceChanged =
+      state.planKind === "custom" && run.pause.reason === "workspace_changed";
     if (
       configurationChanged &&
-      (!hasExactFields(run.pause, ["reason", "code"]) ||
+      (!hasExactFields(run.pause, [
+        "reason",
+        "code",
+        ...(hasSnapshotRace ? ["snapshotRace"] : []),
+      ]) ||
         run.pause.code !== "ERR_PROJECT_CONFIGURATION_CHANGED")
     ) {
       throw workflowError("Plan-execution configuration pause is invalid.");
+    }
+    if (
+      workspaceChanged &&
+      (run.activeTurn !== null ||
+        !["ERR_WORKSPACE_DRIFT", "ERR_WORKSPACE_SNAPSHOT_RACE"].includes(
+          run.pause.code,
+        ) ||
+        !hasExactFields(run.pause, [
+          "reason",
+          "code",
+          ...(hasSnapshotRace ? ["snapshotRace"] : []),
+          ...(Object.hasOwn(run.pause, "workspaceDriftVerified")
+            ? ["workspaceDriftVerified"]
+            : []),
+        ]))
+    ) {
+      throw workflowError("Plan-execution workspace pause is invalid.");
     }
     const expectedReason = EDIT_PAUSE_REASONS[state.pendingEdit?.action];
     const hasAuthorizationId = Object.hasOwn(run.pause, "authorizationId");
     if (
       !configurationChanged &&
+      !workspaceChanged &&
       ((state.pendingEdit === null &&
         (hasAuthorizationId ||
           Object.values(EDIT_PAUSE_REASONS).includes(run.pause.reason))) ||

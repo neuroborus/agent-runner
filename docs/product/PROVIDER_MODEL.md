@@ -500,6 +500,14 @@ session guards and the first violated predicate determine rejection. The legacy
 and recovery but is no longer emitted. No raw native records or transcripts
 cross the public or durable boundary.
 
+The provider-neutral `operation_settings_capacity` class reports that Claude's
+inline settings proved too large to launch; its
+[directory-policy contract](../architecture/providers/directory-policy.md#claude-inline-settings-capacity)
+owns attribution. It is terminal and adds no retry, recovery or new effect proof.
+Ordinary turns keep their existing possible-effect record. A local-commit
+readiness rejection keeps the existing proof that the executor never started, so
+a consumed COMMIT authorization is verified and paused without a fresh attempt.
+
 A Claude `ERR_CLAUDE_PERMISSION_DENIED` failure names only the fact its guard
 established from structured native `permission_denials`:
 

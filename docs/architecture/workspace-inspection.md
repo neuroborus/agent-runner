@@ -222,6 +222,12 @@ injection supports deterministic race tests without Git or providers.
 Directory lifecycle protected fingerprints exempt only declared outputs and
 artifacts. A task root coinciding with or containing the workspace never exempts
 other project content; runner-owned task artifacts must be declared explicitly.
+Live capture verifies directory timestamps as well as shape, identity and link
+bindings. Compact baselines digest the persisted entries, which omit directory
+timestamps. A transient create-and-remove can therefore invalidate a live capture
+even when a later compact recapture is equal. The original
+`ERR_WORKSPACE_SNAPSHOT_RACE` establishes a failed capture without attributing
+its cause or establishing lasting drift.
 
 ## Confined Text Reads
 

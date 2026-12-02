@@ -18,6 +18,7 @@ import { createFinalizationGuidanceDecision } from "../pipelines/plan-execution/
 import {
   AgentBoundaryError,
   AUTHENTICATION_REQUIRED_DISPOSITION,
+  ClaudeAdapterError,
   CodexAdapterError,
   normalizeAdapterFailure,
   PROVIDER_REGISTRY,
@@ -2874,7 +2875,8 @@ for (const [checkpoint, observed, reviewPhase] of [
     };
     const f = await fixture(t, "codex", model, {
       pipelineState,
-      pipelineStateVersion: planExecutionPipeline.stateVersion,
+      pipelineStateVersion:
+        reviewPhase === phase ? 46 : planExecutionPipeline.stateVersion,
       role,
     });
     const turn = { role, phase };
@@ -2932,6 +2934,44 @@ for (const [checkpoint, observed, reviewPhase] of [
     ])
       await assertRejectedPause({ ...pausePatch, ...change });
     const paused = await f.store.transitionRun(f.lease, pausePatch);
+    if (paused.pipelineStateVersion === 46) {
+      const activity = {
+        actor: "runner",
+        phase: "runtime",
+        kind: "migrated",
+        message: "Migrated the arbitration checkpoint.",
+      };
+      const migrated = planExecutionPipeline.migrations[46](paused);
+      const migrate = (pipelineState) =>
+        f.store.migrateRun(
+          f.lease,
+          {
+            pipelineState,
+            pipelineStateVersion: planExecutionPipeline.stateVersion,
+          },
+          { activity },
+        );
+      await assert.rejects(
+        migrate({
+          ...migrated,
+          validationMigrationDisagreement: {
+            ...migrated.validationMigrationDisagreement,
+            evidence: ["A different disagreement."],
+          },
+        }),
+        { code: "ERR_INVALID_EVENT_LOG" },
+      );
+      await migrate(migrated);
+      await f.restart();
+      const reloaded = await f.store.loadRun(paused.runId);
+      assert.equal(
+        reloaded.pipelineStateVersion,
+        planExecutionPipeline.stateVersion,
+      );
+      assert.deepEqual(reloaded.pipelineState, paused.pipelineState);
+      assert.deepEqual(reloaded.pause, paused.pause);
+      assert.deepEqual(reloaded.counters, paused.counters);
+    }
     const replacement = {
       pipelineState: {
         ...pipelineState,
@@ -2942,7 +2982,15 @@ for (const [checkpoint, observed, reviewPhase] of [
     await assert.rejects(f.store.transitionRun(f.lease, replacement), {
       code: "ERR_MODEL_CATALOG_CHECKPOINT_CHANGED",
     });
-    await assertRejectedJournalTransition(f, paused, replacement);
+    const predecessor = await f.store.loadRun(paused.runId);
+    await assertRejectedJournalTransition(f, predecessor, {
+      ...replacement,
+      modelCatalogResume: {
+        role,
+        checkpoint,
+        resumeState: pipelineState.workflowState,
+      },
+    });
     const resumed = await f.store.transitionRun(f.lease, {
       pipelineState,
       pause: null,
@@ -3447,8 +3495,8 @@ test("reduced COMMIT stop evidence preserves terminal selection diagnostics with
     },
   });
   const request = { access: "local-commit", authorizationId: "commit-1" };
-  async function reject(cause, attempt = request) {
-    const error = normalizeAdapterFailure("codex", cause);
+  async function reject(cause, attempt = request, provider = "codex") {
+    const error = normalizeAdapterFailure(provider, cause);
     await assert.rejects(
       monitor.invoke(async () => {
         throw error;
@@ -3487,6 +3535,24 @@ test("reduced COMMIT stop evidence preserves terminal selection diagnostics with
         rejection: { code, diagnosticClass, recoverable: false },
       });
     }
+    // Settings capacity is retained through the provider-neutral class.
+    await reject(
+      new ClaudeAdapterError("Settings exceed capacity.", {
+        code: "ERR_CLAUDE_SETTINGS_CAPACITY",
+        diagnosticClass: "operation_settings_capacity",
+        effectStarted: false,
+      }),
+      request,
+      "claude",
+    );
+    assert.deepEqual(monitor.preEffectRejection, {
+      authorizationId: "commit-1",
+      rejection: {
+        code: "ERR_CLAUDE_SETTINGS_CAPACITY",
+        diagnosticClass: "operation_settings_capacity",
+        recoverable: false,
+      },
+    });
   } finally {
     await monitor.close();
   }

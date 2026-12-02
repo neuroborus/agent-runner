@@ -1741,6 +1741,57 @@ test("aliases, hard links, missing reads and ancestor substitution fail closed",
   );
 });
 
+test("a transient edit in an existing output invalidates live capture despite an equal compact recapture", async (t) => {
+  const f = await fixture(t);
+  const output = join(f.workspacePath, "results");
+  await fs.mkdir(output);
+  await fs.writeFile(join(output, "result.txt"), "existing\n");
+  let edit = false;
+  const service = createWorkspaceService({
+    fileSystem: {
+      ...fs,
+      async open(path, flags) {
+        if (
+          edit &&
+          path.startsWith("/proc/self/fd/") &&
+          path.endsWith("/result.txt")
+        ) {
+          edit = false;
+          const transient = join(output, "transient");
+          await fs.writeFile(transient, "");
+          await fs.rm(transient);
+          // Ensure the directory timestamp differs even on coarse filesystems.
+          await fs.utimes(output, 1, 1);
+        }
+        return fs.open(path, flags);
+      },
+    },
+  });
+  const inspection = await service.inspect({
+    workspacePath: f.workspacePath,
+    outputPaths: [output],
+    stateRoot: f.stateRoot,
+  });
+  const before = service.snapshotBaseline(
+    await service.snapshot({ inspection }),
+  );
+  edit = true;
+  await assert.rejects(
+    service.snapshot({ inspection }),
+    unsafe("ERR_WORKSPACE_SNAPSHOT_RACE"),
+  );
+  assert.equal(edit, false);
+  const after = await service.snapshot({ inspection });
+  assert.deepEqual(service.snapshotBaseline(after), before);
+  service.assertUnchanged({ before, after });
+  await fs.writeFile(join(output, "lasting.txt"), "changed\n");
+  const changed = await service.snapshot({ inspection });
+  assert.throws(
+    () => service.assertUnchanged({ before, after: changed }),
+    unsafe("ERR_WORKSPACE_DRIFT"),
+  );
+});
+
 test("snapshot races and special files are rejected without opening unsafe content", async (t) => {
   const f = await fixture(t);
   const path = join(f.workspacePath, "source.txt");

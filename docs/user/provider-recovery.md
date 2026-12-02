@@ -152,3 +152,20 @@ resume performs the source fork once. A failure at `session` or `turn_start`
 fails the run instead of offering a resume that could create a second child.
 Resume clears the projection; an operator pause preserves it, and cancellation
 clears it.
+
+## Claude settings capacity
+
+Claude carries its protections in one inline settings argument. The turn stops
+with `ERR_CLAUDE_SETTINGS_CAPACITY` when the settings exceed the adapter's
+argument limit or cause an owned launch vector to exceed the host's per-string
+limit. Status shows `Adapter diagnostic: operation_settings_capacity.` The
+adapter message reports byte counts only. The rejection is terminal. At COMMIT,
+the reviewed candidate is preserved for separately authorized follow-up.
+
+The runner never reduces protections to fit: Git metadata, discovered controls,
+credential denials and every declared protection stay. For Git and directory
+turns, where the authorized scope allows, an operator can declare fewer or shorter
+read-only roots, use a shorter workspace layout, or unset credential-shaped
+environment variables the task does not need. Reducing declarations may not
+apply when the scope requires them. Recovery is an authorized fresh run, never a
+retry of this run.

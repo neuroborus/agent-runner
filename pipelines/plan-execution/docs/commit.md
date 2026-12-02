@@ -168,6 +168,16 @@ retire the authorization into `commit_failed` without a public retry action.
 Interrupted verification retains the consumed authorization for verification
 only.
 
+The non-retryable launch constraint `operation_settings_capacity` follows the same
+path when the provider settings exceed the adapter's argument limit or cause the
+supervised launch to exceed the host's per-string limit. The pause exposes that
+fixed explanation, candidate preservation, and `Adapter diagnostic: <class>.`
+evidence. Its public resume state is null, it offers no next action, and explicit
+same-run resume is rejected. Publication of this pause and of the model-selection
+pauses is protected: a failed or ambiguously acknowledged pause write rethrows
+with journaled progress intact instead of becoming a generic failure, and cold
+recovery returns the persisted pause without dispatching readiness again.
+
 An authentication disposition follows the same proof boundary without using
 availability scheduling. The consumed record persists only
 `authentication: { disposition: "authentication_required", commitExecutor:

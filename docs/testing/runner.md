@@ -397,7 +397,8 @@ defaults change, while preserving exact-request idempotency.
 Pipeline-owned `workflow.test.js` covers all three
 custom authoring gates, missing criteria, declaration correction and legacy
 commit defaults with fake effects. Its regressions cover canonical criterion
-publication, aggregate serialized declaration budgets before freezing, and correctable canonical draft expansion.
+publication, aggregate serialized declaration budgets before freezing, and correctable canonical draft expansion,
+plus rejected custom Reviewer and Arbiter results that pause with finite evidence and resume without spending the Arbiter allowance.
 Directory-baseline cases reject unknown, scope, link-resolution and malformed
 compact fields, resume a legacy full baseline through its unchanged guards with
 and without drift, and keep the identity version-7 migration lossless.
@@ -434,8 +435,41 @@ composition and accepted-result recovery without Git, plus a durable lazy
 candidate-review diagnostic through its cold null retry; run it when changing public
 custom selection, directory role probing, custom orchestration, settlement, or
 candidate-review correction diagnostics and recovery.
-Its existing combined authoring/execution witness also interrupts after the
-prepared identity and baseline settle, then reconstructs with fresh Runner/store
+
+Model-free snapshot-race regressions cover transient directory edits with an
+equal compact recapture, failed capture after read-only invocation and two
+existing-root preflight guards before intent. The custom execution slow suite
+also covers publisher registration and retirement, activity readback after
+detached readiness, stop precedence and failed diagnostic publication.
+
+Cold readback covers an accepted catalog retry, a journaled turn, a suspended
+clarification edit and pending output intent. It checks lost acknowledgement of
+the combined turn retirement and blocker, retention of a validation-policy
+pause, and a full capture race after metadata inspection of a terminal failure.
+CLI and MCP retain the primary configuration blocker and secondary race labels
+after a clean retry of a journaled turn without custody.
+
+Custody cases cover lost cleanup acknowledgement, exact preparation journal
+bindings under current and predecessor envelopes, a race in the leased custody
+recheck after a clean initial inspection, and clean retries with a
+predecessor's process and resource still recorded. The clean retry retires
+custody before migration, retains the blocker and any stop receipt, and
+dispatches no role. Cold replay rejects a blocker event that also changes the
+checkpoint version or an unrelated field, with or without custody, introduces
+custody after a quiescent predecessor or drops pending output intent during the
+identity migration. It accepts a historical
+version-46 migration followed by custody retirement. An
+exclusion-key mismatch keeps custody recorded.
+
+Stop cases cover a race during cancellation reconciliation and while reopening
+a settled pause, a pending pause that retains the race after clean
+reconciliation, verified workspace drift alongside a race, configuration
+blocker precedence, and cancellation of a settled pause with a legacy blocker
+of unknown cause. Lost acknowledgement of a predecessor upgrade retains the
+race, accepted stop receipt and pending output intent through a clean retry.
+
+The same suite interrupts combined authoring and execution after the prepared
+identity and baseline settle, then reconstructs with fresh Runner/store
 instances. It retains prepared identities, startup/writable receipts, accepted
 result chains and consumed budgets across preparation and confirmation recovery.
 This adds no workflow/mode matrix and remains in the full slow gate.
@@ -604,6 +638,43 @@ byte-limit rejection before proposal acceptance, frozen clarification
 selection, one-shot clarification edits, approval invalidation and bounded revisions.
 One focused shared-service case covers append receipts, structured answers and
 unchanged answer windows without consuming additional question rounds.
+A placement conflict after three consumed rounds persists the canonical
+`clarification_limit` blocker, rejects action-free resume for it and for legacy
+records that retained `placement_conflict`, and keeps an unexhausted conflict
+resumable.
+The fast `pipelines/init/test/selectors.test.js` suite covers selector
+attribution, fixed-size summaries, bound slots, selector-shaped question text,
+per-kind outside comparison and count bounds, unknown legacy and pristine
+baselines, explicit conflicts, and non-canonical paths. It also covers saved
+state bounds, receipt-instance binding, correction and shortening transitions,
+stale closes, transient correction recovery, and older answered rounds copied
+outside or moved into a slot. Copied answers and answers exposed by a moved
+closing marker contribute no selector. A whitespace-only active layout change
+withholds evidence. An apparent selector after an unmatched marker requires
+correction. The Runner close also verifies that proven Context survives a later
+malformed marker.
+The fast `test/clarifications/answer-rounds.test.js` suite covers bound slots,
+outside evidence, untouched or ambiguous presentations, removal of the newest
+repeated round, receipt-bound readback, byte-order-mark answers and no-ops,
+isolation constraints, pristine proof and append capacity before journaling or
+on proof of a prior oversized result.
+The registered init slow suite covers selector-shaped questions and durable large
+baselines, positive slot and outside-Context selection, corrections with stale
+requests and shortening near capacity. It covers submitted transcript drift,
+including symlink and hard-link rejection at the workspace guard and a snapshot
+that encounters an in-scope alias first. The request, receipt and authorization
+are preserved. CLI status and MCP status/wait retain the blocker after
+owner exit and later configuration drift. Legacy coverage includes reopened
+action and migration proof, immutable acquisition facts, rejection of fresh or
+fabricated handles and changed bytes, and recovery of an MCP legacy no-op after
+the raw-byte receipt is durable, with and without a persisted migration before
+submission. The latter checks digest and request mismatches, byte-order mark and
+file identity preservation, and one submission. Malformed requests and jointly
+redirected task bindings fail before projection, transcript access or receipt
+publication. Cold reloads cover settled and journaled unmarked appends, a legacy
+placement window without an answer marker, and a selector in a changed legacy
+answer followed by a copy of an earlier round. The latter preserves the edited
+bytes and reopens fresh slots before Planner work without charging another round.
 Regressions keep unusable unselected siblings out of placement inspection and
 protect exact task artifacts when their directory also contains setup destinations.
 Injected read-only capabilities cover actual document hashing and configuration
@@ -740,7 +811,11 @@ Shared clarification coverage separates initial/replacement reads from write and
 post-write readback failures, preserving bytes and exact answer replay. Blocked
 and exhausted init checkpoints retain their original diagnosis through failed
 recovery, reload and rejected resume; pure validation rejects an inspection
-pause over their state. Publication preparation read rejection retains approvals
+pause over their state. Placement-conflict clarification exhaustion, canonical
+or legacy, projects no resume state or next action through CLI status and MCP
+status/wait and rejects action-free resume before another probe, provider turn,
+authorization or publication, retaining accounting and effects.
+Publication preparation read rejection retains approvals
 without reserving an effect.
 Proposal-policy source-read rejection remains distinct from invalid provider
 content; persistent inspection rejection during stop settlement retains diagnosis.

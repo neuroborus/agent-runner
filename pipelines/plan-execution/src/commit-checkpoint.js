@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { effectivePlanAuthority } from "./plan-position.js";
 import { clearedCandidateAndTerminalGate } from "./gate-evidence.js";
 import {
+  commitLaunchConstraint,
   commitModelSelectionConstraint,
   commitReadinessConstraint,
   createFinalizationRecovery,
@@ -23,8 +24,13 @@ export function isCatalogCommitRejection(value) {
 export function isNonRetryableCommitRejection(value) {
   return (
     isNonRetryableCommitModelRejection(value) ||
+    isNonRetryableCommitLaunchRejection(value) ||
     commitReadinessConstraint(value?.diagnosticClass) !== null
   );
+}
+
+export function isNonRetryableCommitLaunchRejection(value) {
+  return commitLaunchConstraint(value?.diagnosticClass) !== null;
 }
 
 export function isNonRetryableCommitModelRejection(value) {

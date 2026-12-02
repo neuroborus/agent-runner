@@ -519,7 +519,8 @@ function pendingInput(run) {
     run.pipelineState.workflowState !== "WAITING_FOR_USER" ||
     request === undefined ||
     request === null ||
-    run.pause?.inputResponse !== undefined
+    run.pause?.inputResponse !== undefined ||
+    getPipeline(run.pipelineId).structuredInput?.(run) === null
   ) {
     return null;
   }
@@ -611,11 +612,18 @@ function statusProjection({ directoryPath, run }, leaseOwner) {
   };
 }
 
+// A saved blocker is settled even when it retains a submitted receipt.
 function waitIsTerminal(run) {
   const state = run.pipelineState.workflowState;
   return (
     ["DONE", "FAILED", "CANCELED"].includes(state) ||
-    (state === "WAITING_FOR_USER" && run.pause?.inputResponse === undefined)
+    (state === "WAITING_FOR_USER" &&
+      (run.pause?.inputResponse === undefined ||
+        [
+          "workspace_changed",
+          "project_configuration_changed",
+          "init_inspection_failed",
+        ].includes(run.pause.reason)))
   );
 }
 
@@ -1210,6 +1218,10 @@ export function createMcpControlPlane(options = {}) {
         return action.record.result;
       }
       let context = action.record.context;
+      // Only a retried action whose response hash was already journaled may
+      // recover a legacy receipt; a fresh action must preview fresh slots.
+      const recoverJournaledResponse =
+        !action.created && context.responseHash !== null;
       const completedReceipt = {
         runId: input.runId,
         requestId: input.requestId,
@@ -1231,22 +1243,41 @@ export function createMcpControlPlane(options = {}) {
         )
       ).run;
       let submittedRevision = context.submittedRevision;
+      let responseHash = context.responseHash;
       if (
         run.pause?.inputResponse?.requestId === input.requestId &&
         run.pause.inputResponse.transcriptHash === context.responseHash
       ) {
         submittedRevision = run.revision;
       } else if (
-        run.revision === input.expectedRevision &&
-        run.pause?.inputResponse === undefined
+        recoverJournaledResponse &&
+        context.runId === input.runId &&
+        context.requestId === input.requestId &&
+        context.expectedRevision === input.expectedRevision &&
+        context.submittedRevision === null &&
+        (await runner.matchesLegacyNoopReceipt?.(run, input, responseHash))
       ) {
-        ({ run } = await runner.submitInput({
-          ...actionArguments(input),
-          responseHash: context.responseHash,
-        }));
+        responseHash = run.pause.inputResponse.transcriptHash;
         submittedRevision = run.revision;
       } else if (
+        run.pause?.inputResponse === undefined &&
+        (run.revision === input.expectedRevision ||
+          (recoverJournaledResponse &&
+            run.revision > input.expectedRevision &&
+            run.pipelineState.pendingEdit?.id === input.requestId &&
+            getPipeline(run.pipelineId).structuredInput?.(run) === null))
+      ) {
+        ({ run } = await runner.submitInput(
+          { ...actionArguments(input), responseHash: context.responseHash },
+          recoverJournaledResponse
+            ? { respondAction: { key: input.idempotencyKey, handle: action } }
+            : {},
+        ));
+        submittedRevision = run.revision;
+        responseHash = run.pause.inputResponse.transcriptHash;
+      } else if (
         !action.created &&
+        run.pause?.inputResponse === undefined &&
         run.revision > input.expectedRevision &&
         clarificationHash(run) === context.responseHash
       ) {
@@ -1255,7 +1286,7 @@ export function createMcpControlPlane(options = {}) {
         throw new Error("Pending input request is stale.");
       }
       if (context.submittedRevision === null) {
-        context = { ...context, submittedRevision };
+        context = { ...context, responseHash, submittedRevision };
         await action.updateContext(context);
       }
       await launchIfNeeded(input.runId, submittedRevision, {

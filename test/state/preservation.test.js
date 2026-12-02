@@ -108,6 +108,7 @@ async function fixture(t, { linked = false } = {}) {
       await lease.release();
     },
     git,
+    env,
     command,
     write,
     preservationId,
@@ -285,6 +286,78 @@ test("preserves raw changes, deletions, modes and link targets without changing 
     ),
     { code: "ERR_UNSAFE_RUN_ARTIFACT_PATH" },
   );
+});
+
+test("restores missing parents with permissions from the process umask", async (t) => {
+  const f = await fixture(t);
+  const ancestor = join(f.projectPath, "old-directory");
+  const parent = join(ancestor, "new-parent");
+  const path = "old-directory/new-parent/child.txt";
+  await chmod(ancestor, 0o750);
+  const before = await lstat(ancestor);
+  await mkdir(parent);
+  await f.write(path, "unfinished\n");
+  await f.capture();
+  await rm(parent, { recursive: true });
+  await f.release();
+
+  const program = `
+    import assert from "node:assert/strict";
+    import { randomUUID } from "node:crypto";
+
+    const [
+      gitModule, stateModule, stateRoot, runId, projectPath, preservationId, path,
+    ] = process.argv.slice(1);
+    const { createGitService } = await import(gitModule);
+    const { createRunStore } = await import(stateModule);
+    process.umask(0o022);
+    const git = createGitService();
+    const store = createRunStore({ stateRoot });
+    const lease = await store.acquireRunLease(runId);
+    let worktreeLease;
+    try {
+      worktreeLease = await store.acquireWorktreeLease(projectPath, runId);
+      const result = await store.restorePreservation(lease, {
+        preservationId,
+        operationId: randomUUID(),
+        paths: [path],
+        target: "after",
+        expectedSnapshot: await git.snapshot({ projectPath }),
+        worktreeLease,
+        git,
+      });
+      assert.equal(result.complete, true);
+    } finally {
+      await worktreeLease?.release();
+      await lease.release();
+    }
+  `;
+  await execute(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      program,
+      new URL("../../src/git/index.js", import.meta.url).href,
+      new URL("../../src/state/index.js", import.meta.url).href,
+      join(f.root, "state"),
+      f.created.state.runId,
+      f.projectPath,
+      f.preservationId,
+      path,
+    ],
+    { env: f.env },
+  );
+
+  assert.equal(
+    await readFile(join(f.projectPath, path), "utf8"),
+    "unfinished\n",
+  );
+  assert.equal((await lstat(parent)).mode & 0o7777, 0o755);
+  const after = await lstat(ancestor);
+  assert.equal(after.mode, before.mode);
+  assert.equal(after.uid, before.uid);
+  assert.equal(after.gid, before.gid);
 });
 
 test("restores a baseline file over an inspected empty directory", async (t) => {

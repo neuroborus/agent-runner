@@ -14,9 +14,11 @@ root CLI/runtime ──static registry──▶ pipeline workspaces
 The root runner imports registered pipelines. Pipelines do not import the root
 application; the runner supplies state, event, agent, and Git services through a
 runtime context. The registry stores each descriptor as one frozen composed copy
-whose pause projection receives frozen root capabilities, currently only the
-Git-owned read-only snapshot-change normalizer; a direct uncomposed projection
-has no capability and fails closed. Plan authoring and execution consume
+whose pause projection receives frozen root capabilities for Git snapshot
+changes and trusted-validation blockers. The registry applies the workspace
+capability's snapshot-race projection to custom directory pauses. A direct
+uncomposed projection has no root capabilities and fails closed. Plan
+authoring and execution consume
 `@agent-runner/commit-plan`; polishing has no shared-package dependency, and
 pipelines never depend on each other. Do not declare an internal runtime
 dependency before an actual import needs it.

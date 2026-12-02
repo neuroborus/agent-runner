@@ -6,6 +6,8 @@ import { promisify } from "node:util";
 
 import {
   executeOwnedProcess,
+  ownedArgumentCapacity,
+  ownedArgumentVectorBytes,
   ownershipDiagnosticFrom,
 } from "../../platform/index.js";
 import { isolateGitEnvironment } from "../../git/index.js";
@@ -20,6 +22,7 @@ import {
   isEnvironment,
   isRecord,
   sessionName,
+  SETTINGS_CAPACITY_DIAGNOSTIC_CLASS,
   STRUCTURED_OUTPUT_FAILURE_CLASS,
 } from "../adapter-contract.js";
 import { allocateClaudeStorage, environmentError } from "./storage.js";
@@ -74,6 +77,7 @@ const PERMISSION_REASON_CLASSES = Object.freeze(
 );
 const CLAUDE_DIAGNOSTIC_CLASSES = new Set([
   EFFORT_DIAGNOSTIC_CLASS,
+  SETTINGS_CAPACITY_DIAGNOSTIC_CLASS,
   "isolation_workspace_policy",
   "output_root_missing",
   "authentication_unavailable",
@@ -735,7 +739,12 @@ function cliSettings(
   // registers absent project paths for cleanup. The authenticated launcher,
   // selected through managed bwrapPath or PATH, replaces that reservation with
   // the exact runner-authorized workspace access and omitted protections.
-  const deniedWritePaths = [request.cwd, providerCwd, ...gitDirectories];
+  // Omitting providerCwd yields the capacity lower bound before allocation.
+  const deniedWritePaths = [
+    request.cwd,
+    ...(providerCwd === undefined ? [] : [providerCwd]),
+    ...gitDirectories,
+  ];
   return JSON.stringify({
     attribution: { commit: "", pr: "", sessionUrl: false },
     autoCompactEnabled: true,
@@ -788,16 +797,7 @@ function cliSettings(
   });
 }
 
-function commandArguments(
-  request,
-  gitDirectories,
-  protectedEditDenials,
-  credentialEnvironmentNames,
-  session,
-  isolationPolicy,
-  commandLauncherPath,
-  providerCwd,
-) {
+function commandArguments(request, settings, session, commandLauncherPath) {
   const accessConfiguration = accessConfigurationFor(request);
   const argumentsList = [
     "-p",
@@ -809,15 +809,7 @@ function commandArguments(
           claudeCommandLauncherSettings(commandLauncherPath),
         ]),
     "--settings",
-    cliSettings(
-      request,
-      accessConfiguration,
-      gitDirectories,
-      protectedEditDenials,
-      credentialEnvironmentNames,
-      isolationPolicy,
-      providerCwd,
-    ),
+    settings,
     "--add-dir",
     request.cwd,
     "--append-system-prompt",
@@ -857,6 +849,10 @@ function commandArguments(
   }
   if (request.sessionNaming !== undefined && session?.mode !== "continue")
     argumentsList.push("--name", sessionName(request.sessionNaming));
+  return argumentsList;
+}
+
+function assertArgumentSizes(argumentsList) {
   if (
     argumentsList.some(
       (argument) => Buffer.byteLength(argument) > MAX_ARGUMENT_BYTES,
@@ -866,7 +862,33 @@ function commandArguments(
       code: "ERR_INVALID_CLAUDE_OPTIONS",
     });
   }
-  return argumentsList;
+}
+
+// Report only byte counts: settings contain protected and workspace paths.
+function settingsCapacityError(bytes, limit, lowerBound) {
+  return new ClaudeAdapterError(
+    `Claude inline settings launch requires ${lowerBound ? "at least " : ""}${bytes} bytes; the argument capacity is ${limit} bytes.`,
+    {
+      code: "ERR_CLAUDE_SETTINGS_CAPACITY",
+      diagnosticClass: SETTINGS_CAPACITY_DIAGNOSTIC_CLASS,
+    },
+  );
+}
+
+// Attribute an overflow to settings only when a minimal settings value fits.
+function assertSettingsCapacity(argumentsList, { owned, capacity }) {
+  const settingsIndex = argumentsList.indexOf("--settings") + 1;
+  const settingsBytes = Buffer.byteLength(argumentsList[settingsIndex]);
+  if (settingsBytes > MAX_ARGUMENT_BYTES)
+    throw settingsCapacityError(settingsBytes, MAX_ARGUMENT_BYTES, false);
+  if (!owned || capacity === null) return;
+  const vectorBytes = ownedArgumentVectorBytes(argumentsList);
+  if (
+    vectorBytes > capacity &&
+    ownedArgumentVectorBytes(argumentsList.with(settingsIndex, "{}")) <=
+      capacity
+  )
+    throw settingsCapacityError(vectorBytes, capacity, false);
 }
 
 function diagnosticText(payload) {
@@ -1355,6 +1377,7 @@ export function createClaudeAdapter(options = {}) {
       "createSocketServer",
       "env",
       "execute",
+      "ownedLaunch",
       "platform",
     ],
     "Claude adapter options",
@@ -1366,6 +1389,8 @@ export function createClaudeAdapter(options = {}) {
     createSocketServer,
     env = process.env,
     execute = executeFile,
+    // Test-only owned executor with a controlled per-string capacity.
+    ownedLaunch,
     platform = process.platform,
   } = options;
   if (
@@ -1381,7 +1406,16 @@ export function createClaudeAdapter(options = {}) {
     /[\0\r\n]/u.test(architecture) ||
     typeof platform !== "string" ||
     platform.length === 0 ||
-    /[\0\r\n]/u.test(platform)
+    /[\0\r\n]/u.test(platform) ||
+    (ownedLaunch !== undefined &&
+      (!isRecord(ownedLaunch) ||
+        Object.keys(ownedLaunch).some(
+          (field) => !["capacity", "execute"].includes(field),
+        ) ||
+        typeof ownedLaunch.execute !== "function" ||
+        (ownedLaunch.capacity !== null &&
+          (!Number.isSafeInteger(ownedLaunch.capacity) ||
+            ownedLaunch.capacity <= 0))))
   ) {
     throw new ClaudeAdapterError("Claude adapter options are invalid.", {
       code: "ERR_INVALID_CLAUDE_OPTIONS",
@@ -1649,14 +1683,27 @@ export function createClaudeAdapter(options = {}) {
     return capabilities;
   }
 
+  // Monitored launches use the owned supervisor and its per-string capacity.
+  function launchExecutor(request) {
+    if (request.onProcess !== undefined && ownedLaunch !== undefined)
+      return {
+        run: ownedLaunch.execute,
+        owned: true,
+        capacity: ownedLaunch.capacity,
+      };
+    if (request.onProcess !== undefined && execute === executeFile)
+      return {
+        run: executeOwnedProcess,
+        owned: true,
+        capacity: ownedArgumentCapacity(),
+      };
+    return { run: execute, owned: false, capacity: null };
+  }
+
   async function gitMetadataDirectories(request) {
     let result;
     try {
-      result = await (
-        request.onProcess !== undefined && execute === executeFile
-          ? executeOwnedProcess
-          : execute
-      )(
+      result = await launchExecutor(request).run(
         "git",
         [
           "-C",
@@ -1741,6 +1788,24 @@ export function createClaudeAdapter(options = {}) {
     const isolationPolicy =
       request.isolationPolicy ?? isolationPolicies?.[request.access];
     const baseEnvironment = executionEnvironment(processEnvironment, request);
+    const settingsFor = (providerCwd) =>
+      cliSettings(
+        request,
+        accessConfigurationFor(request),
+        gitDirectories,
+        protectedEditDenials,
+        credentialEnvironmentNames,
+        isolationPolicy,
+        providerCwd,
+      );
+    // Settings without the storage path already prove an attributable overflow.
+    const minimumSettingsBytes = Buffer.byteLength(settingsFor());
+    if (minimumSettingsBytes > MAX_ARGUMENT_BYTES)
+      throw settingsCapacityError(
+        minimumSettingsBytes,
+        MAX_ARGUMENT_BYTES,
+        true,
+      );
     const storage = await allocateClaudeStorage(request);
     const providerCwd = join(storage.directory, "native");
     const observations = createClaudeObservations(
@@ -1833,16 +1898,16 @@ export function createClaudeAdapter(options = {}) {
       } catch {
         throw environmentError("preparation");
       }
+      const settings = settingsFor(providerCwd);
       const argumentsList = commandArguments(
         request,
-        gitDirectories,
-        protectedEditDenials,
-        credentialEnvironmentNames,
+        settings,
         selectedSession,
-        isolationPolicy,
         commandLauncher?.path,
-        providerCwd,
       );
+      const launch = launchExecutor(request);
+      assertSettingsCapacity(argumentsList, launch);
+      assertArgumentSizes(argumentsList);
       const turnEnvironment = commandLauncher.environment({
         ...baseEnvironment,
         TMPDIR: join(storage.directory, "tmp"),
@@ -1851,11 +1916,7 @@ export function createClaudeAdapter(options = {}) {
       let processResult;
       try {
         request.signal?.throwIfAborted();
-        processResult = await (
-          request.onProcess !== undefined && execute === executeFile
-            ? executeOwnedProcess
-            : execute
-        )(claudeBinary, argumentsList, {
+        processResult = await launch.run(claudeBinary, argumentsList, {
           cwd: providerCwd,
           encoding: "utf8",
           env: turnEnvironment,

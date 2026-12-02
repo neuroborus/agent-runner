@@ -14,6 +14,10 @@ import {
 } from "../agents/index.js";
 import { normalizeReadOnlySnapshotChanges } from "../git/index.js";
 import { normalizeCapabilityMismatchDiagnostic } from "../trusted-validation/index.js";
+import {
+  normalizeSnapshotRace,
+  SNAPSHOT_RACE_CODE,
+} from "../workspace/index.js";
 import { normalizeInactivityState } from "./inactivity.js";
 import { normalizeAvailabilityState } from "./availability.js";
 import { normalizeLaunchRecovery } from "./launch-recovery.js";
@@ -559,6 +563,30 @@ function normalizePauseFields(source, pause, hasCheckpoint) {
     if (labels === null || !isDeepStrictEqual(labels, pause.snapshotChanges)) {
       fail("run.pause.snapshotChanges is invalid.");
     }
+  }
+  if (Object.hasOwn(pause, "snapshotRace")) {
+    const configurationBlocker =
+      pause.reason === "project_configuration_changed" &&
+      pause.code === "ERR_PROJECT_CONFIGURATION_CHANGED";
+    if (
+      (!configurationBlocker &&
+        (pause.code !== SNAPSHOT_RACE_CODE ||
+          !["internal_failure", "workspace_changed"].includes(pause.reason))) ||
+      normalizeSnapshotRace(pause.snapshotRace) === null
+    )
+      fail("run.pause.snapshotRace is invalid.");
+  }
+  if (Object.hasOwn(pause, "workspaceDriftVerified")) {
+    if (
+      pause.reason !== "workspace_changed" ||
+      (pause.code !== "ERR_WORKSPACE_DRIFT" &&
+        !(
+          pause.code === SNAPSHOT_RACE_CODE &&
+          Object.hasOwn(pause, "snapshotRace")
+        )) ||
+      pause.workspaceDriftVerified !== true
+    )
+      fail("run.pause.workspaceDriftVerified is invalid.");
   }
   const hasRequest = Object.hasOwn(pause, "inputRequest");
   const hasResponse = Object.hasOwn(pause, "inputResponse");

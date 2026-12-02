@@ -24,6 +24,16 @@ narrower access contracts. The launcher's private status channel supplies the
 host PID, verified against its parent and namespace before registration. No
 provider work starts without that proof.
 
+The supervisor receives the complete target vector JSON-encoded as one argument.
+One platform encoding helper serves both the launch and
+`ownedArgumentVectorBytes`, so callers measure exactly the launched bytes.
+`ownedArgumentCapacity` reads `/proc/self/auxv` once to derive Linux's per-string
+limit of 32 pages less the string terminator. It requires `AT_PAGESZ` and a
+complete auxiliary vector ending with `AT_NULL`. Malformed, truncated or unreadable
+data yields `null`, and callers then keep the existing spawn path.
+Only the per-string limit is measured: aggregate `ARG_MAX` failures still
+surface from the existing spawn path.
+
 Launcher verification resolves the fixed system executable to a regular,
 single-linked canonical file and checks that file plus every relevant ancestor
 against the effective Linux mount table. A read-only mount is a protected

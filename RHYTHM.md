@@ -7,6 +7,18 @@ remain in the owning documentation.
 
 ## 2026-12-02
 
+- **Rejected independent authoring review output pauses instead of failing.** A
+  completed Reviewer or Arbiter result that fails semantic normalization used to
+  end the run as `FAILED`. It now pauses at once as `review_output_invalid` at
+  `REVIEW` or `arbitration_output_invalid` at `REVISE`, keeping the draft,
+  findings, budgets and unspent Arbiter allowance; there is no automatic
+  correction, and each explicit null resume retries the same read-only role.
+  Diagnostics are role-scoped field-and-constraint identities from a finite
+  catalog, and the role prompts state the enforced bounds. The incidents'
+  predicates remain unknown. The identity state version 10 admits the new
+  pauses, historical `FAILED` runs stay terminal, and the published
+  compatibility metadata moves with it.
+
 - **Startup keeps the active payload while deferred activation waits.**
   Pre-import selection chose a bound pending payload from its operation ID
   alone, while admission still required the active payload for live users, so
@@ -21,6 +33,30 @@ remain in the owning documentation.
   pending operation.
 
 ## 2026-11-25
+
+- **Oversized Claude inline settings are diagnosed before launch.** Protected
+  roots, Git metadata, discovered controls and credential denials all enter one
+  `--settings` argument, and monitored launches also pass the whole vector to the
+  owned supervisor as one string. Large directory declarations could fail with an
+  unclassified argument error after storage allocation, or with an undiagnosed
+  `E2BIG`. Settings-caused overflow now stops with the terminal
+  `operation_settings_capacity` class: a lower bound before storage allocation,
+  then an exact check on the launched vector, using the auxv per-string capacity
+  for owned launches and a `{}` settings control for attribution. Protections are
+  never trimmed and admitted arguments are unchanged. At COMMIT the rejection keeps
+  the existing executor-not-started proof, and its pause publication is protected
+  like model-selection constraints, so readiness is never replayed.
+
+- **Custom execution diagnoses workspace snapshot races durably.** A failed
+  capture keeps the original `ERR_WORKSPACE_SNAPSHOT_RACE` with closed guard and
+  checkpoint labels, distinct from verified drift. A cold boundary race saves a
+  blocking `workspace_changed` pause without settling pending intent or
+  dispatching a role. Under retained preparation, process or resource custody,
+  Runner saves the blocker against the saved checkpoint and any pending stop.
+  It migrates the checkpoint only after verified custody retirement. Journal
+  replay accepts such a blocker only when nothing else changes. Plan Execution
+  state 47 permits the labels through an identity migration; older pauses gain
+  no inferred cause.
 
 - **Proven invalid execution stagnation output pauses instead of failing.** When
   the stagnation normalizer rejects an exact-shape Arbiter result on both the
@@ -40,6 +76,17 @@ remain in the owning documentation.
   fixed; the historical changed directory and its writer remain unknown.
 
 ## 2026-11-24
+
+- **Init adopts only operator-authored clarification selectors.** Question
+  presentations carry unique instances bound to their append intent, receipt and
+  answer slots. Fixed-size selector baselines bind each window, so question text,
+  earlier rounds and older Context cannot change placement or configuration.
+  Unattributable choices and explicit-input conflicts pause for correction
+  with fresh slots. A submitted response binds its close hash and retains
+  its request and authorization if transcript drift stops the run. Oversized
+  presentations pause for authorized shortening without charging a round. Init
+  state version 4 keeps legacy rounds unbound. Recovery of an unbound legacy
+  receipt requires the same journaled `run_respond` action.
 
 - **One-step execution plans derive singleton check applicability.** On an
   exact validated one-step commit plan, `[1]` is the only valid applicability

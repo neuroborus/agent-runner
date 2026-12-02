@@ -31,6 +31,10 @@ import { INIT_INSTRUCTIONS, PHASE_INSTRUCTIONS } from "./prompts.js";
 import { initGuidanceContent } from "./guidance.js";
 import { initCorrectiveFeedback, isInitRejection } from "./rejection.js";
 import {
+  assertSelectorBaseline,
+  SELECTOR_CORRECTION_REASONS,
+} from "./selectors.js";
+import {
   assertInitInspection,
   assertInspectionFailure,
 } from "./inspection-failure.js";
@@ -54,6 +58,26 @@ const STAGES = [
   "WAITING_FOR_USER",
 ];
 const primaryConvergence = (state) => state.settings.mode !== "independent";
+const EDIT_ACTIONS = Object.freeze([
+  "clarification-answers",
+  "proactive-clarification",
+  "product-decision",
+  "transcript-shortening",
+]);
+// A legacy placement window may need its Runner-owned question presented
+// with fresh slots before any round was charged.
+export const PLACEMENT_QUESTIONS = Object.freeze([
+  Object.freeze({
+    question:
+      "Select an inspected configuration using configurationPath: /absolute/path, or choose placement: integrated or placement: external.",
+    whyItMatters:
+      "Competing infrastructure cannot be merged or selected implicitly.",
+  }),
+]);
+const SELECTOR_ACTIONS = Object.freeze([
+  "clarification-answers",
+  "proactive-clarification",
+]);
 
 export function createInitState({
   settings = {},
@@ -110,6 +134,9 @@ export function createInitState({
     pendingEdit: null,
     questionAppendPending: false,
     transcriptAppendHash: null,
+    answerRound: null,
+    selectorBaseline: null,
+    selectorCorrection: null,
     productDecision: null,
     productDecisionAppended: false,
     productDecisions: 0,
@@ -223,6 +250,48 @@ export function assertInitState(state) {
         (state.questionAppendPending || state.productDecision !== null)),
     "Init transcript append requires a journaled unanswered request.",
   );
+  if (state.answerRound !== null) {
+    exact(state.answerRound, ["instance", "number"]);
+    assertInit(
+      typeof state.answerRound.instance === "string" &&
+        /^[A-Za-z0-9-]{1,64}$/u.test(state.answerRound.instance) &&
+        Number.isSafeInteger(state.answerRound.number) &&
+        state.answerRound.number === Math.max(1, state.clarificationRounds) &&
+        state.pauseReason === "clarification_required" &&
+        state.questions.length > 0,
+      "Init answer round binding is invalid.",
+    );
+  }
+  if (state.selectorBaseline !== null) {
+    assertSelectorBaseline(state.selectorBaseline);
+    assertInit(
+      SELECTOR_ACTIONS.includes(state.pendingEdit?.action) &&
+        (state.selectorBaseline.outside === null ||
+          (state.pendingEdit.action === "clarification-answers" &&
+            state.answerRound !== null)),
+      "Init selector baseline belongs to another authorization.",
+    );
+  }
+  if (state.selectorCorrection !== null) {
+    exact(state.selectorCorrection, ["action", "reason"]);
+    assertInit(
+      SELECTOR_ACTIONS.includes(state.selectorCorrection.action) &&
+        SELECTOR_CORRECTION_REASONS.includes(state.selectorCorrection.reason) &&
+        state.workflowState === "WAITING_FOR_USER" &&
+        state.selection === null &&
+        state.pendingTurn === null &&
+        state.productDecision === null &&
+        (state.selectorCorrection.action === "clarification-answers"
+          ? state.pauseReason === "clarification_required"
+          : state.pauseReason === null) &&
+        [
+          null,
+          state.selectorCorrection.action,
+          "transcript-shortening",
+        ].includes(state.pendingEdit?.action ?? null),
+      "Init selector correction checkpoint is invalid.",
+    );
+  }
   if (state.pauseReason === "clarification_required")
     assertInit(
       state.workflowState === "WAITING_FOR_USER" &&
@@ -230,14 +299,17 @@ export function assertInitState(state) {
         state.inspection !== null &&
         isHash(state.transcriptHash) &&
         state.questions.length > 0 &&
-        state.clarificationRounds > 0 &&
+        (state.clarificationRounds > 0 ||
+          isDeepStrictEqual(state.questions, PLACEMENT_QUESTIONS)) &&
         !state.clarificationReady,
       "Init answer request requires an unanswered clarification round.",
     );
   if (state.questionAppendPending)
     assertInit(
       state.pauseReason === "clarification_required" &&
-        state.pendingEdit === null &&
+        (state.pendingEdit === null ||
+          (state.pendingEdit.action === "transcript-shortening" &&
+            state.transcriptAppendHash === null)) &&
         state.pendingTurn === null,
       "Init question append requires an unanswered clarification round.",
     );
@@ -254,6 +326,7 @@ export function assertInitState(state) {
     ]);
     assertInit(
       state.workflowState === "WAITING_FOR_USER" &&
+        EDIT_ACTIONS.includes(edit.action) &&
         (edit.action === "product-decision"
           ? state.productDecision !== null && state.productDecisionAppended
           : state.selection === null) &&
@@ -273,7 +346,9 @@ export function assertInitState(state) {
           (edit.action === "proactive-clarification" &&
             state.pauseReason !== "clarification_required") ||
           (edit.action === "product-decision" &&
-            state.pauseReason === "product_decision_required")) &&
+            state.pauseReason === "product_decision_required") ||
+          (edit.action === "transcript-shortening" &&
+            state.questionAppendPending)) &&
         edit.preEditorHash === state.transcriptHash,
       "Init pending editor authorization is invalid.",
     );
@@ -822,12 +897,14 @@ export function closeInitClarification(
 // callbacks. An editor is never opened by the proposal contract itself.
 export function acceptInitQuestionAppend(
   state,
-  { round, expectedHash, transcript },
+  { round, instance, expectedHash, transcript },
 ) {
   assertInitState(state);
   assertInit(
     state.questionAppendPending &&
-      round === state.clarificationRounds &&
+      state.pendingEdit === null &&
+      round === (state.answerRound?.number ?? state.clarificationRounds) &&
+      instance === state.answerRound?.instance &&
       expectedHash === state.transcriptHash &&
       transcript?.artifactRoot === state.inspection.taskPath &&
       transcript.transcriptPath ===
@@ -848,15 +925,24 @@ export function acceptInitQuestionAppend(
   return next;
 }
 
-export function authorizeInitEdit(state, authorization) {
+// Every non-decision window binds the fixed-size selector baseline of its
+// verified pre-window transcript in the same transition as its authorization.
+export function authorizeInitEdit(
+  state,
+  authorization,
+  selectorBaseline = null,
+) {
   assertInitState(state);
+  const shortening = authorization.action === "transcript-shortening";
   assertInit(
     (authorization.action === "product-decision"
       ? state.productDecision !== null && state.productDecisionAppended
       : state.selection === null) &&
       state.pendingTurn === null &&
       state.pendingEdit === null &&
-      !state.questionAppendPending &&
+      state.questionAppendPending === shortening &&
+      (selectorBaseline === null ||
+        SELECTOR_ACTIONS.includes(authorization.action)) &&
       state.transcriptAppendHash === null &&
       ["CLARIFY", "WAITING_FOR_USER"].includes(state.workflowState) &&
       !["clarification_limit", "setup_blocked"].includes(state.pauseReason),
@@ -866,6 +952,7 @@ export function authorizeInitEdit(state, authorization) {
     ...state,
     workflowState: "WAITING_FOR_USER",
     pendingEdit: structuredClone(authorization),
+    selectorBaseline: structuredClone(selectorBaseline),
     proactiveClarificationComplete:
       state.proactiveClarificationComplete ||
       authorization.action === "proactive-clarification",
@@ -874,11 +961,7 @@ export function authorizeInitEdit(state, authorization) {
   return next;
 }
 
-export function acceptInitEdit(
-  state,
-  result,
-  selection = state.clarificationSelection,
-) {
+function assertEditResult(state, result) {
   assertInitState(state);
   const edit = state.pendingEdit;
   const decision = edit?.action === "product-decision";
@@ -893,14 +976,33 @@ export function acceptInitEdit(
       result.changed === (result.hash !== edit.preEditorHash),
     "Init editor authorization does not match.",
   );
+  return edit;
+}
+
+export function acceptInitEdit(
+  state,
+  result,
+  selection = state.clarificationSelection,
+) {
+  const edit = assertEditResult(state, result);
+  const decision = edit.action === "product-decision";
+  // Shortening updates only transcript identity; the same presentation retries.
+  if (edit.action === "transcript-shortening") {
+    const next = { ...state, pendingEdit: null, transcriptHash: result.hash };
+    assertInitState(next);
+    return next;
+  }
   if (
     ["clarification-answers", "product-decision"].includes(edit.action) &&
     !result.changed
   )
-    return { ...state, pendingEdit: null };
+    return { ...state, pendingEdit: null, selectorBaseline: null };
   const next = {
     ...state,
     pendingEdit: null,
+    selectorBaseline: null,
+    selectorCorrection: null,
+    answerRound: null,
     workflowState: decision ? "PROPOSE" : "CLARIFY",
     pauseReason: null,
     transcriptHash: result.hash,
@@ -920,6 +1022,28 @@ export function acceptInitEdit(
       state.reinspectionRequired ||
       (!decision &&
         !isDeepStrictEqual(selection, state.clarificationSelection)),
+  };
+  assertInitState(next);
+  return next;
+}
+
+// Withheld selectors keep the accepted bytes, questions, selection and
+// accounting; the correction reopens input before Planner work.
+export function correctInitSelection(state, result, reason) {
+  const edit = assertEditResult(state, result);
+  assertInit(
+    SELECTOR_ACTIONS.includes(edit.action) &&
+      result.changed &&
+      SELECTOR_CORRECTION_REASONS.includes(reason),
+    "Init selector correction does not match its window.",
+  );
+  const next = {
+    ...state,
+    pendingEdit: null,
+    selectorBaseline: null,
+    answerRound: null,
+    transcriptHash: result.hash,
+    selectorCorrection: { action: edit.action, reason },
   };
   assertInitState(next);
   return next;
@@ -1073,6 +1197,15 @@ function operatorStopRequestValid(request, canceled) {
   );
 }
 
+export function initClarificationQuestions(questions) {
+  return questions.map(({ question, whyItMatters }, index) => ({
+    id: `q${index + 1}`,
+    question,
+    rationale: whyItMatters,
+    options: [],
+  }));
+}
+
 export function assertInitRun(run) {
   assertInit(
     run.pipelineId === "init",
@@ -1156,9 +1289,12 @@ export function assertInitRun(run) {
           run.pipelineState.guidanceReceipt !== null),
       "Init inspection rejection requires a settled pause.",
     );
+    // Input checkpoints, including selector correction, keep their saved
+    // waiting state; only agent checkpoints validate at their resume state.
     if (
       run.pipelineState.pendingEdit === null &&
       run.pipelineState.productDecision === null &&
+      run.pipelineState.selectorCorrection === null &&
       run.pipelineState.pauseReason !== "clarification_required"
     )
       assertInitState({
@@ -1192,6 +1328,39 @@ export function assertInitRun(run) {
       ? state.pendingTurn.phase
       : state.workflowState;
   assertInitState({ ...state, workflowState: phase });
+  assertInit(
+    state.inspection === null || state.inspection.taskPath === run.taskPath,
+    "Init inspection does not match the run task.",
+  );
+  assertInit(
+    state.pendingEdit === null ||
+      run.workspace?.kind !== "directory" ||
+      run.workspace.policy.artifactPaths.includes(
+        state.pendingEdit.transcriptPath,
+      ),
+    "Init editor authorization does not match the declared clarification path.",
+  );
+  const request = run.pause?.inputRequest;
+  if (request !== undefined) {
+    const edit = state.pendingEdit;
+    assertInit(
+      edit !== null &&
+        edit.action !== "transcript-shortening" &&
+        request?.id === edit.id &&
+        request.artifactPath === edit.transcriptPath &&
+        request.kind ===
+          (edit.action === "product-decision"
+            ? "product-decision"
+            : "clarification") &&
+        (edit.action !== "clarification-answers" ||
+          state.answerRound === null ||
+          isDeepStrictEqual(
+            request.questions,
+            initClarificationQuestions(state.questions),
+          )),
+      "Init input request does not match its editor authorization.",
+    );
+  }
 }
 
 export function failInitTurn(state, request) {

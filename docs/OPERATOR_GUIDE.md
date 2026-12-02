@@ -616,18 +616,21 @@ original native-platform proof of concept nor those later implementations.
 ## 5. Recover a pause without taking over the work
 
 Execution implementation/finding-resolution and polishing finding-report failures
-preserve candidates. One read-only restatement precedes `writable_output_invalid`
-or polishing's `resolution_output_invalid`. Invalid polishing stagnation
-Arbiter output gets one read-only correction before `arbitration_output_invalid`,
-where a lost invocation pauses directly (latest validated diagnostic; findings,
-candidate and spent allowances kept; `output_exhausted` is separate). Execution
-pauses there on repeated proven rejection; interrupted retries reconstruct
-read-only. The offered CLI/MCP null resume at that revision grants one more
-retry; `finding_repair_required` instead grants one new repair and
-`fix_limit_reached` needs its explicit budget grant. Neither renews attempts or
-invents dispositions. Never replay effects or edit state. Resolve
-`environment_blocked` prerequisites first. Candidate edits, input/configuration drift and read-only contamination
-retain safety stops and all review, correction and effect gates
+keep candidates. One read-only restatement precedes `writable_output_invalid` or
+polishing `resolution_output_invalid`. Polishing stagnation Arbiters get one
+read-only correction before `arbitration_output_invalid`; lost invocations pause
+directly (latest validated diagnostic, findings, candidate, spent allowances kept;
+not `output_exhausted`). Execution pauses there on repeated proven rejection;
+interrupted retries rebuild read-only. Semantically invalid authoring
+Reviewer/Arbiter results pause at once as
+`review_output_invalid`/`arbitration_output_invalid`, keeping role,
+`REVIEW`/`REVISE` checkpoint, draft, findings, budgets, unspent allowance. Each
+offered CLI/MCP null resume grants one read-only retry (authoring: that role,
+Arbiter fresh; none automatic); `finding_repair_required` grants one repair,
+`fix_limit_reached` needs its budget grant. Never renew attempts, invent
+dispositions, replay effects or edit state. Resolve `environment_blocked`
+prerequisites first. Candidate edits, input/config drift and read-only contamination
+keep safety stops, all review/correction/effect gates
 (`docs/product/VALIDATION_AND_REVIEW.md`).
 
 New native sessions use `[<full Runner run UUID>] <bounded description>` on both
@@ -733,14 +736,12 @@ to change a resumed run; resume uses its durable snapshot.
 | `resume`        | Apply only the offered retry/action to the same run; preserve counters and decisions.  |
 | `start-new-run` | Meet its stated prerequisite. The stopped workflow and its changes gain no acceptance. |
 
-Offered resume actions may cover provider reauthentication/availability, extra
-fix budget, or one applicable finding override. An ordinary CLI retry is
-`agent-run resume --run <run-id>`; MCP responses and resumes require the current
-revision and an idempotency key. An override applies only to its named finding
-and exact reviewed content, not to other findings or future repairs. Lazy
-confirmation findings return to fixing and are not arbitrated. New-run
-prerequisites may require a revised plan, reconciled finalization blockers, or
-an uncontaminated worktree.
+Offered resumes may cover reauthentication/availability, fix budget or one
+finding override. CLI: `agent-run resume --run <run-id>`; MCP responses/resumes
+need current revision, idempotency key. Overrides cover only their finding
+and exact reviewed content. Lazy confirmation findings go to fixing
+unarbitrated. New runs may need a revised plan, reconciled finalization blockers
+or uncontaminated worktree.
 
 A legacy execution `FAILED` run after opaque `ERR_CODEX_TURN_FAILED` /
 `turn_other` may offer null `resume` targeting `CONFIRM`. Use only that offered

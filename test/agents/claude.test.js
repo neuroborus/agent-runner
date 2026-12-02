@@ -39,7 +39,10 @@ import test from "node:test";
 import { promisify } from "node:util";
 import { runInNewContext } from "node:vm";
 import { createGitService } from "../../src/git/index.js";
-import { createOwnershipDiagnostic } from "../../src/platform/index.js";
+import {
+  createOwnershipDiagnostic,
+  ownedArgumentVectorBytes,
+} from "../../src/platform/index.js";
 import { createWorkspaceService } from "../../src/workspace/index.js";
 import { largeFinalizationResult } from "../support/index.js";
 
@@ -771,11 +774,13 @@ function createFixture({
   nativeSandbox = true,
   executeFallbackLauncher = false,
   fallbackSandbox = true,
+  ownedCapacity,
   probeOutput = "agent-runner-claude-commit-ok",
   platform = "linux",
   version = "2.1.233",
 } = {}) {
   const calls = [];
+  const ownedCalls = [];
   const socketServers = [];
   let turnIndex = 0;
   const execute = async (file, argumentsList, options) => {
@@ -884,9 +889,21 @@ function createFixture({
     createSocketServer: () => socketServerFixture(socketServers),
     env: env ?? process.env,
     execute,
+    // Monitored launches use this executor with a controlled capacity.
+    ...(ownedCapacity === undefined
+      ? {}
+      : {
+          ownedLaunch: {
+            capacity: ownedCapacity,
+            execute: (file, argumentsList, options) => {
+              ownedCalls.push({ file, argumentsList });
+              return execute(file, argumentsList, options);
+            },
+          },
+        }),
     platform,
   });
-  return { adapter, calls, socketServers };
+  return { adapter, calls, ownedCalls, socketServers };
 }
 
 function request(overrides = {}) {
@@ -9427,4 +9444,348 @@ test("commit readiness awaits the runner boundary before any constrained effect"
     ),
     false,
   );
+});
+
+const MAX_SETTINGS_BYTES = 128 * 1024 - 1;
+
+function isTurnLaunch({ argumentsList }) {
+  return argumentsList.includes("-p");
+}
+
+function assertPathFreeCapacityError(error, bytes, limit, lowerBound) {
+  assert.ok(
+    hasDiagnostic(
+      "ERR_CLAUDE_SETTINGS_CAPACITY",
+      "operation_settings_capacity",
+    )(error),
+  );
+  assert.equal(
+    error.message,
+    `Claude inline settings launch requires ${lowerBound ? "at least " : ""}${bytes} bytes; the argument capacity is ${limit} bytes.`,
+  );
+  assert.doesNotMatch(error.message, /\//u);
+  assert.equal(error.recoverable, false);
+  return true;
+}
+
+// Distinct sibling roots supply bulk; a credential-shaped name tunes bytes.
+// Long shared parents keep the root count, and inspection time, small.
+async function settingsCapacityWorkspace(t) {
+  const directory = await directoryWorkspace(t);
+  const roots = { inputPaths: [], sourcePaths: [] };
+  const parent = (kind) =>
+    join(directory.root, kind, ...Array(3).fill("d".repeat(250)));
+  for (const kind of ["inputs", "sources"])
+    await mkdir(parent(kind), { recursive: true });
+  const policy = async (count) => {
+    for (const [field, kind] of [
+      ["inputPaths", "inputs"],
+      ["sourcePaths", "sources"],
+    ])
+      while (roots[field].length < count) {
+        const path = join(
+          parent(kind),
+          `${String(roots[field].length).padStart(3, "0")}-${"r".repeat(200)}.md`,
+        );
+        await writeFile(path, "Sample.\n");
+        roots[field].push(path);
+      }
+    return {
+      ...directory.workspacePolicy,
+      inputPaths: roots.inputPaths.slice(0, count),
+      sourcePaths: roots.sourcePaths.slice(0, count),
+    };
+  };
+  const launch = (workspacePolicy, padding) => {
+    const fixture = createFixture({
+      env: {
+        PATH: process.env.PATH,
+        HOME: directory.root,
+        [`SAMPLE_${"A".repeat(padding)}_TOKEN`]: "sample",
+      },
+    });
+    const records = [];
+    const run = fixture.adapter.run(
+      request({
+        cwd: directory.cwd,
+        workspacePolicy,
+        onResource: async (value) => {
+          records.push(value);
+        },
+      }),
+    );
+    return { fixture, records, run };
+  };
+  const measure = async (workspacePolicy, padding) => {
+    const { fixture, run } = launch(workspacePolicy, padding);
+    await run;
+    const [call] = turnCalls(fixture);
+    return { call, settings: option(call.argumentsList, "--settings") };
+  };
+  const bytes = async (count) =>
+    Buffer.byteLength((await measure(await policy(count), 0)).settings);
+  // Equal-length roots add equal bytes; callers assert the launched payload.
+  const base = await bytes(1);
+  const perRoot = (await bytes(2)) - base;
+  const count = 1 + Math.floor((MAX_SETTINGS_BYTES - base) / perRoot);
+  assert.ok(count > 1 && count <= 256);
+  return {
+    launch,
+    measure,
+    padding: MAX_SETTINGS_BYTES - base - (count - 1) * perRoot,
+    workspacePolicy: await policy(count),
+  };
+}
+
+test("Claude settings capacity is exact on the unowned argument route", async (t) => {
+  const workspace = await settingsCapacityWorkspace(t);
+  const { call, settings } = await workspace.measure(
+    workspace.workspacePolicy,
+    workspace.padding,
+  );
+  assert.equal(Buffer.byteLength(settings), MAX_SETTINGS_BYTES);
+  const parsed = JSON.parse(settings);
+  const roots = [
+    ...workspace.workspacePolicy.inputPaths,
+    ...workspace.workspacePolicy.sourcePaths,
+  ];
+  assert.equal(new Set(roots).size, roots.length);
+  for (const root of roots) {
+    for (const rule of PROTECTED_DIRECTORY_EDIT_DENIALS)
+      assert.ok(
+        parsed.permissions.deny.includes(
+          rule.replace("/<protected-directory>", root),
+        ),
+      );
+    assert.ok(parsed.sandbox.filesystem.denyWrite.includes(root));
+  }
+  assert.ok(parsed.sandbox.filesystem.denyWrite.includes(call.options.cwd));
+
+  // One byte over: the lower bound fits, so storage is allocated and settled.
+  const over = workspace.launch(
+    workspace.workspacePolicy,
+    workspace.padding + 1,
+  );
+  await assert.rejects(over.run, (error) => {
+    assertPathFreeCapacityError(
+      error,
+      MAX_SETTINGS_BYTES + 1,
+      MAX_SETTINGS_BYTES,
+      false,
+    );
+    assert.deepEqual(error.failure, {
+      failureClass: "operation_settings_capacity",
+      checkpoint: "turn",
+      outcome: "rejected",
+      effect: "possible",
+      retry: "terminal",
+    });
+    return true;
+  });
+  assert.equal(turnCalls(over.fixture).length, 0);
+  assert.deepEqual(
+    over.records.map((value) => value?.phase ?? null),
+    ["allocating", "allocated", null],
+  );
+  const [allocation] = over.records;
+  await assert.rejects(access(join(allocation.root.path, allocation.id)), {
+    code: "ENOENT",
+  });
+
+  // The serialized storage entry and its separator are absent before allocation.
+  const storageEntryBytes =
+    Buffer.byteLength(JSON.stringify(call.options.cwd)) + 1;
+  const early = workspace.launch(
+    workspace.workspacePolicy,
+    workspace.padding + storageEntryBytes + 1,
+  );
+  await assert.rejects(early.run, (error) =>
+    assertPathFreeCapacityError(
+      error,
+      MAX_SETTINGS_BYTES + 1,
+      MAX_SETTINGS_BYTES,
+      true,
+    ),
+  );
+  assert.deepEqual(early.records, []);
+  assert.equal(turnCalls(early.fixture).length, 0);
+});
+
+const OWNED_SCHEMA_FILLER = (length) =>
+  Object.freeze({
+    type: "object",
+    properties: {
+      ok: { type: "boolean", description: "x".repeat(length) },
+    },
+    required: ["ok"],
+    additionalProperties: false,
+  });
+
+function monitoredRequest(overrides = {}) {
+  return request({ onProcess: async () => {}, ...overrides });
+}
+
+async function ownedTurnVector(overrides = {}) {
+  const fixture = createFixture({ ownedCapacity: null });
+  await fixture.adapter.run(monitoredRequest(overrides));
+  return fixture.ownedCalls.find(isTurnLaunch).argumentsList;
+}
+
+test("owned Claude launches reject only settings-caused vector overflow", async () => {
+  const vector = await ownedTurnVector();
+  const bytes = ownedArgumentVectorBytes(vector);
+  const exact = createFixture({ ownedCapacity: bytes });
+  await exact.adapter.run(monitoredRequest());
+  assert.deepEqual(
+    exact.ownedCalls.map(({ file }) => file),
+    ["git", "claude"],
+  );
+  assert.equal(
+    ownedArgumentVectorBytes(exact.ownedCalls.find(isTurnLaunch).argumentsList),
+    bytes,
+  );
+
+  const records = [];
+  const over = createFixture({ ownedCapacity: bytes - 1 });
+  await assert.rejects(
+    over.adapter.run(
+      monitoredRequest({
+        onResource: async (value) => {
+          records.push(value);
+        },
+      }),
+    ),
+    (error) => {
+      assertPathFreeCapacityError(error, bytes, bytes - 1, false);
+      assert.equal(error.failure.checkpoint, "turn");
+      assert.equal(error.failure.retry, "terminal");
+      return true;
+    },
+  );
+  assert.deepEqual(
+    over.ownedCalls.map(({ file }) => file),
+    ["git"],
+  );
+  assert.equal(turnCalls(over).length, 0);
+  assert.deepEqual(
+    records.map((value) => value?.phase ?? null),
+    ["allocating", "allocated", null],
+  );
+  await assert.rejects(access(join(records[0].root.path, records[0].id)), {
+    code: "ENOENT",
+  });
+
+  // A vector that overflows even with minimal settings keeps the launch path.
+  const schema = OWNED_SCHEMA_FILLER(4_096);
+  const filled = await ownedTurnVector({ schema });
+  const minimal = filled.with(filled.indexOf("--settings") + 1, "{}");
+  const unrelated = createFixture({
+    ownedCapacity: ownedArgumentVectorBytes(minimal) - 1,
+  });
+  await unrelated.adapter.run(monitoredRequest({ schema }));
+  assert.equal(unrelated.ownedCalls.filter(isTurnLaunch).length, 1);
+});
+
+test("unknown owned capacity and unowned routes apply only the argument guard", async () => {
+  const schema = OWNED_SCHEMA_FILLER(129_000);
+  for (const [fixture, owned] of [
+    [createFixture({ ownedCapacity: null }), true],
+    // An injected executor without the owned option is never budgeted.
+    [createFixture(), false],
+  ]) {
+    await fixture.adapter.run(monitoredRequest({ schema }));
+    const [launched] = turnCalls(fixture);
+    assert.ok(ownedArgumentVectorBytes(launched.argumentsList) > 131_071);
+    assert.equal(fixture.ownedCalls.filter(isTurnLaunch).length, owned ? 1 : 0);
+    await assert.rejects(
+      fixture.adapter.run(
+        monitoredRequest({ schema: OWNED_SCHEMA_FILLER(128 * 1024) }),
+      ),
+      (error) =>
+        hasCode("ERR_INVALID_CLAUDE_OPTIONS")(error) &&
+        error.diagnosticClass === undefined,
+    );
+    assert.equal(turnCalls(fixture).length, 1);
+  }
+});
+
+test("Claude rejects invalid owned launch options at construction", () => {
+  const execute = async () => ({ stdout: "", stderr: "" });
+  for (const ownedLaunch of [
+    null,
+    [],
+    "owned",
+    { execute },
+    { capacity: 1 },
+    { execute, capacity: 1, extra: true },
+    { execute: "execute", capacity: 1 },
+    { execute, capacity: 0 },
+    { execute, capacity: -1 },
+    { execute, capacity: 1.5 },
+    { execute, capacity: "1" },
+    { execute, capacity: 2 ** 53 },
+  ])
+    assert.throws(
+      () => createClaudeAdapter({ ownedLaunch }),
+      hasCode("ERR_INVALID_CLAUDE_OPTIONS"),
+    );
+  for (const capacity of [null, 1])
+    assert.equal(
+      createClaudeAdapter({ ownedLaunch: { execute, capacity } }).id,
+      CLAUDE_BACKEND_ID,
+    );
+});
+
+test("local-commit readiness over settings capacity never starts the executor", async () => {
+  let commitExecutions = 0;
+  const readiness = (extra = {}) =>
+    monitoredRequest({
+      access: "local-commit",
+      authorizationId: "authorization-1",
+      commit: {
+        expectedHead: EXPECTED_HEAD,
+        message: "feat(test): create commit",
+      },
+      onCommitExecution() {
+        commitExecutions += 1;
+      },
+      ...extra,
+    });
+  let vector;
+  const measuredStop = new ClaudeAdapterError("Readiness vector measured.");
+  const measured = createFixture({
+    ownedCapacity: null,
+    handle({ call }) {
+      if (call.file === "claude" && isTurnLaunch(call)) {
+        vector = call.argumentsList;
+        throw measuredStop;
+      }
+    },
+  });
+  await assert.rejects(measured.adapter.run(readiness()), (error) => {
+    assert.equal(error, measuredStop);
+    return true;
+  });
+  assert.equal(commitExecutions, 0);
+  const capacity = ownedArgumentVectorBytes(vector) - 1;
+  const fixture = createFixture({ ownedCapacity: capacity });
+  await assert.rejects(fixture.adapter.run(readiness()), (error) => {
+    assertPathFreeCapacityError(error, capacity + 1, capacity, false);
+    assert.equal(error.effectStarted, false);
+    assert.deepEqual(error.failure, {
+      failureClass: "operation_settings_capacity",
+      checkpoint: "commit",
+      outcome: "rejected",
+      effect: "none",
+      retry: "terminal",
+      commitExecutor: "not_started",
+    });
+    const normalized = normalizeAdapterFailure("claude", error);
+    assert.equal(normalized.effectStarted, false);
+    assert.equal(normalized.diagnosticClass, "operation_settings_capacity");
+    return true;
+  });
+  assert.equal(turnCalls(fixture).length, 0);
+  assert.equal(commitExecutions, 0);
+  assert.equal(localCommitSandboxCalls(fixture).length, 1); // Capability probe only.
 });

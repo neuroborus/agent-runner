@@ -97,3 +97,34 @@ Only the requested access is advertised, with no local-commit capability.
 Restricted-host directory probes check write denial on the mounted reference file
 and a separate host-root path; a reference's parent under private `/tmp` may be
 writable namespace-local scratch.
+
+## Claude Inline Settings Capacity
+
+Claude receives every access denial, two `Edit(//…)` denials per protected path,
+credential `envVars` denials and the deduplicated `denyWrite` list in one
+`--settings` argument. Git turns protect Git metadata plus at most one read path;
+directory turns protect the existing compacted inspection roots, which grow with
+input, source, configuration, artifact and infrastructure declarations, the task
+path and discovered controls. Two budgets apply: every argument stays within
+131,071 bytes, and a monitored launch through the owned supervisor also keeps its
+encoded vector within the host's per-string capacity (see
+[process supervision](../recovery/process-supervision.md)). One route selection
+serves the Git metadata call and the turn: a monitored request on the default
+executor is owned with the measured capacity; injected executors stay unowned
+unless a test fixture supplies its own owned executor and controlled capacity.
+
+Overflow is attributed to settings only with proof. Before turn storage is
+allocated, after directory verification and protected-path resolution, settings
+serialized without the storage-derived cwd already exceeding the argument limit
+reject with `ERR_CLAUDE_SETTINGS_CAPACITY` (`operation_settings_capacity`, "at
+least"). Capability probing and owned Git inspection may already have run. The
+exact check follows launcher preparation and storage verification on the complete
+launched vector: the settings argument exceeds the limit, or an owned route with
+known capacity overflows while the same vector with `{}` settings fits. The
+generic `ERR_INVALID_CLAUDE_OPTIONS` per-argument guard runs afterwards. Vectors
+that pass that guard keep the existing spawn path when capacity is unknown or
+the `{}` vector itself overflows. An exact rejection removes and journals
+storage, retires the stream and reverifies the directory boundary before it
+surfaces. The adapter message carries fixed text and byte counts only. The class
+is terminal and adds no effect proof. Admitted turns retain byte-identical
+arguments with every protection.

@@ -13,9 +13,11 @@ import {
 import {
   authoringPolicy,
   checkpointAllowed,
+  correctionDecision,
   sameCorrectionScope,
 } from "./review-policy.js";
 
+export const PLAN_AUTHORING_STATE_VERSION = 10;
 export const MAX_CLARIFICATION_ROUNDS = 3;
 
 export const WORKFLOW_STATES = Object.freeze([
@@ -131,6 +133,200 @@ const LAZY_ROLES = Object.freeze(["planner"]);
 export const MAX_DIAGNOSTIC_ITEMS = MAX_ITEMS;
 export const LAZY_OUTPUT_RETRY_EXPLANATION =
   "The bounded automatic lazy checkpoint correction remains invalid. Retry the same correction after the backend can satisfy the unchanged contract.";
+export const RETRYABLE_PAUSE_REASONS = Object.freeze([
+  "authentication_required",
+  "output_exhausted",
+  "backend_unavailable",
+  "lazy_output_invalid",
+  "review_output_invalid",
+  "arbitration_output_invalid",
+]);
+
+// Reviewer and Arbiter rejections name one closed field/constraint identity;
+// Planner call sites supply no field and keep their existing diagnostics.
+const OUTPUT_FIELDS = Object.freeze({
+  result: "result",
+  status: "status",
+  direction: "direction",
+  rationale: "rationale",
+  findings: "findings",
+  findingIds: "findingIds",
+  id: "id",
+  description: "description",
+  evidence: "evidence",
+  question: "question",
+  options: "options",
+  whyBlocked: "whyBlocked",
+});
+const OUTPUT_CONSTRAINTS = Object.freeze({
+  stringType: "string-type",
+  nonEmpty: "non-empty",
+  maximumText: "maximum-4000-characters",
+  plainText: "plain-text",
+  arrayType: "array-type",
+  itemCount: "item-count",
+  objectType: "object-type",
+  findingId: "finding-id",
+  uniqueIds: "unique-ids",
+  allowedValue: "allowed-value",
+  emptyForProductDecision: "empty-for-product-decision",
+  emptyForApproved: "empty-for-approved",
+  emptyForStatus: "empty-for-status",
+  emptyForDirection: "empty-for-direction",
+  currentOpenFindings: "current-open-findings",
+  maximumResult: "maximum-2-mebibytes",
+  semanticContract: "semantic-contract",
+});
+const TEXT_CONSTRAINTS = Object.freeze([
+  OUTPUT_CONSTRAINTS.stringType,
+  OUTPUT_CONSTRAINTS.nonEmpty,
+  OUTPUT_CONSTRAINTS.maximumText,
+  OUTPUT_CONSTRAINTS.plainText,
+]);
+const LIST_CONSTRAINTS = Object.freeze([
+  OUTPUT_CONSTRAINTS.arrayType,
+  OUTPUT_CONSTRAINTS.itemCount,
+]);
+
+function itemField(field, index) {
+  return `${field}[${index}]`;
+}
+
+function memberField(field, member) {
+  return `${field}.${member}`;
+}
+
+function indexedEntries(field, count, entries) {
+  return Array.from({ length: count }, (_, index) =>
+    entries(itemField(field, index)),
+  ).flat();
+}
+
+const RESULT_CATALOG = Object.freeze([
+  [
+    OUTPUT_FIELDS.result,
+    [OUTPUT_CONSTRAINTS.maximumResult, OUTPUT_CONSTRAINTS.semanticContract],
+  ],
+]);
+const DECISION_CATALOG = Object.freeze([
+  [
+    OUTPUT_FIELDS.question,
+    [...TEXT_CONSTRAINTS, OUTPUT_CONSTRAINTS.emptyForStatus],
+  ],
+  [
+    OUTPUT_FIELDS.whyBlocked,
+    [...TEXT_CONSTRAINTS, OUTPUT_CONSTRAINTS.emptyForStatus],
+  ],
+  [
+    OUTPUT_FIELDS.options,
+    [...LIST_CONSTRAINTS, OUTPUT_CONSTRAINTS.emptyForStatus],
+  ],
+  ...indexedEntries(
+    OUTPUT_FIELDS.options,
+    MAX_PRODUCT_DECISION_OPTIONS,
+    (field) => [[field, TEXT_CONSTRAINTS]],
+  ),
+  [
+    OUTPUT_FIELDS.evidence,
+    [...LIST_CONSTRAINTS, OUTPUT_CONSTRAINTS.emptyForStatus],
+  ],
+  ...indexedEntries(OUTPUT_FIELDS.evidence, MAX_ITEMS, (field) => [
+    [field, TEXT_CONSTRAINTS],
+  ]),
+]);
+const REVIEWER_OUTPUT_CATALOG = Object.freeze([
+  ...RESULT_CATALOG,
+  [OUTPUT_FIELDS.status, [OUTPUT_CONSTRAINTS.allowedValue]],
+  [
+    OUTPUT_FIELDS.findings,
+    [
+      ...LIST_CONSTRAINTS,
+      OUTPUT_CONSTRAINTS.uniqueIds,
+      OUTPUT_CONSTRAINTS.emptyForProductDecision,
+      OUTPUT_CONSTRAINTS.emptyForApproved,
+    ],
+  ],
+  ...indexedEntries(OUTPUT_FIELDS.findings, MAX_ITEMS, (finding) => {
+    const evidence = memberField(finding, OUTPUT_FIELDS.evidence);
+    return [
+      [finding, [OUTPUT_CONSTRAINTS.objectType]],
+      [memberField(finding, OUTPUT_FIELDS.id), [OUTPUT_CONSTRAINTS.findingId]],
+      [memberField(finding, OUTPUT_FIELDS.description), TEXT_CONSTRAINTS],
+      [evidence, LIST_CONSTRAINTS],
+      ...indexedEntries(evidence, MAX_ITEMS, (field) => [
+        [field, TEXT_CONSTRAINTS],
+      ]),
+    ];
+  }),
+  ...DECISION_CATALOG,
+]);
+const ARBITER_OUTPUT_CATALOG = Object.freeze([
+  ...RESULT_CATALOG,
+  [OUTPUT_FIELDS.direction, [OUTPUT_CONSTRAINTS.allowedValue]],
+  [OUTPUT_FIELDS.rationale, TEXT_CONSTRAINTS],
+  [
+    OUTPUT_FIELDS.findingIds,
+    [
+      ...LIST_CONSTRAINTS,
+      OUTPUT_CONSTRAINTS.emptyForProductDecision,
+      OUTPUT_CONSTRAINTS.uniqueIds,
+      OUTPUT_CONSTRAINTS.currentOpenFindings,
+      OUTPUT_CONSTRAINTS.emptyForDirection,
+    ],
+  ],
+  ...indexedEntries(OUTPUT_FIELDS.findingIds, MAX_ITEMS, (field) => [
+    [field, [...TEXT_CONSTRAINTS, OUTPUT_CONSTRAINTS.findingId]],
+  ]),
+  ...DECISION_CATALOG,
+]);
+
+function diagnosticIdentity({ field, constraint }) {
+  return `${field}\0${constraint}`;
+}
+
+function catalogIdentities(catalog) {
+  return new Set(
+    catalog.flatMap(([field, constraints]) =>
+      constraints.map((constraint) =>
+        diagnosticIdentity({ field, constraint }),
+      ),
+    ),
+  );
+}
+
+export const REVIEW_OUTPUT_CONTEXTS = Object.freeze({
+  reviewer: Object.freeze({
+    role: "reviewer",
+    phase: "review",
+    contract: "review",
+  }),
+  arbiter: Object.freeze({
+    role: "arbiter",
+    phase: "arbitration",
+    contract: "stagnation",
+  }),
+});
+const REVIEW_OUTPUT_IDENTITIES = Object.freeze({
+  reviewer: catalogIdentities(REVIEWER_OUTPUT_CATALOG),
+  arbiter: catalogIdentities(ARBITER_OUTPUT_CATALOG),
+});
+const REVIEW_OUTPUT_PAUSES = Object.freeze({
+  review_output_invalid: Object.freeze({
+    role: "reviewer",
+    resumeState: "REVIEW",
+  }),
+  arbitration_output_invalid: Object.freeze({
+    role: "arbiter",
+    resumeState: "REVISE",
+  }),
+});
+const REVIEW_OUTPUT_PAUSE_FIELDS = Object.freeze([
+  "reason",
+  "code",
+  "resumeState",
+  "role",
+  "diagnostics",
+]);
 
 export function resolveActiveRoles(settings) {
   return authoringPolicy(settings).independentReview ? ROLES : LAZY_ROLES;
@@ -241,6 +437,27 @@ export function isOutputDiagnostic(value) {
   );
 }
 
+export function isReviewOutputDiagnostic(diagnostic, role) {
+  const context = Object.hasOwn(REVIEW_OUTPUT_CONTEXTS, role)
+    ? REVIEW_OUTPUT_CONTEXTS[role]
+    : undefined;
+  return (
+    context !== undefined &&
+    isOutputDiagnostic(diagnostic) &&
+    diagnostic.role === context.role &&
+    diagnostic.phase === context.phase &&
+    diagnostic.contract === context.contract &&
+    REVIEW_OUTPUT_IDENTITIES[role].has(diagnosticIdentity(diagnostic))
+  );
+}
+
+// Attaches a closed diagnostic only for opted-in Reviewer and Arbiter fields.
+function roleDiagnostic(field, code, constraint) {
+  return field !== undefined && code === INVALID_OUTPUT_CODE
+    ? { field, constraint }
+    : undefined;
+}
+
 function isFindingId(value) {
   return (
     typeof value === "string" &&
@@ -260,6 +477,15 @@ function emptyDecision(payload) {
   );
 }
 
+// Names the first decision field that made emptyDecision fail.
+function inapplicableDecisionField(payload) {
+  if (payload.question !== "") return OUTPUT_FIELDS.question;
+  if (!Array.isArray(payload.options) || payload.options.length !== 0)
+    return OUTPUT_FIELDS.options;
+  if (payload.whyBlocked !== "") return OUTPUT_FIELDS.whyBlocked;
+  return OUTPUT_FIELDS.evidence;
+}
+
 function assertStructuredResultSize(payload) {
   let serialized;
   try {
@@ -277,7 +503,10 @@ function assertStructuredResultSize(payload) {
     throw workflowError(
       "Structured role result is too large.",
       INVALID_OUTPUT_CODE,
-      { field: "result", constraint: "maximum-2-mebibytes" },
+      {
+        field: OUTPUT_FIELDS.result,
+        constraint: OUTPUT_CONSTRAINTS.maximumResult,
+      },
     );
   }
 }
@@ -287,14 +516,24 @@ function normalizeText(
   name,
   maximumLength = MAX_TEXT_LENGTH,
   code = "ERR_INVALID_PLAN_AUTHORING_STATE",
+  field,
 ) {
-  if (
-    typeof value !== "string" ||
-    value.trim().length === 0 ||
-    value.length > maximumLength ||
-    /[\0\p{Cc}\p{Zl}\p{Zp}]/u.test(value)
-  ) {
-    throw workflowError(`${name} must be concise plain text.`, code);
+  const constraint =
+    typeof value !== "string"
+      ? OUTPUT_CONSTRAINTS.stringType
+      : value.trim().length === 0
+        ? OUTPUT_CONSTRAINTS.nonEmpty
+        : value.length > maximumLength
+          ? OUTPUT_CONSTRAINTS.maximumText
+          : /[\0\p{Cc}\p{Zl}\p{Zp}]/u.test(value)
+            ? OUTPUT_CONSTRAINTS.plainText
+            : null;
+  if (constraint !== null) {
+    throw workflowError(
+      `${name} must be concise plain text.`,
+      code,
+      roleDiagnostic(field, code, constraint),
+    );
   }
   return value.trim().replace(/\s+/gu, " ");
 }
@@ -305,6 +544,7 @@ function normalizeTextList(
   {
     allowEmpty = false,
     code = "ERR_INVALID_PLAN_AUTHORING_STATE",
+    field,
     maximum = MAX_ITEMS,
   } = {},
 ) {
@@ -313,11 +553,27 @@ function normalizeTextList(
     (!allowEmpty && value.length === 0) ||
     value.length > maximum
   ) {
-    throw workflowError(`${name} has an invalid number of items.`, code);
+    throw workflowError(
+      `${name} has an invalid number of items.`,
+      code,
+      roleDiagnostic(
+        field,
+        code,
+        Array.isArray(value)
+          ? OUTPUT_CONSTRAINTS.itemCount
+          : OUTPUT_CONSTRAINTS.arrayType,
+      ),
+    );
   }
   return Object.freeze(
     value.map((item, index) =>
-      normalizeText(item, `${name}[${index}]`, MAX_TEXT_LENGTH, code),
+      normalizeText(
+        item,
+        `${name}[${index}]`,
+        MAX_TEXT_LENGTH,
+        code,
+        field === undefined ? undefined : itemField(field, index),
+      ),
     ),
   );
 }
@@ -370,17 +626,20 @@ function assertInputPause(run, pipelineState) {
   }
 }
 
-function normalizeProductDecision(payload) {
+function normalizeProductDecision(payload, { diagnose = false } = {}) {
+  const field = (name) => (diagnose ? OUTPUT_FIELDS[name] : undefined);
   return Object.freeze({
     question: normalizeText(
       payload.question,
       "product decision question",
       MAX_TEXT_LENGTH,
       INVALID_OUTPUT_CODE,
+      field("question"),
     ),
     options: normalizeTextList(payload.options, "product decision options", {
       allowEmpty: true,
       code: INVALID_OUTPUT_CODE,
+      field: field("options"),
       maximum: MAX_PRODUCT_DECISION_OPTIONS,
     }),
     whyBlocked: normalizeText(
@@ -388,9 +647,11 @@ function normalizeProductDecision(payload) {
       "product decision rationale",
       MAX_TEXT_LENGTH,
       INVALID_OUTPUT_CODE,
+      field("whyBlocked"),
     ),
     evidence: normalizeTextList(payload.evidence, "product decision evidence", {
       code: INVALID_OUTPUT_CODE,
+      field: field("evidence"),
     }),
   });
 }
@@ -521,11 +782,24 @@ export function normalizeCheckAndFixResult(payload, currentDraft) {
   return Object.freeze({ status: payload.status, plan: payload.plan });
 }
 
-function normalizeFindings(value, code = INVALID_OUTPUT_CODE) {
+function normalizeFindings(value, code = INVALID_OUTPUT_CODE, field) {
+  const member = (index, name) =>
+    field === undefined
+      ? undefined
+      : name === undefined
+        ? itemField(field, index)
+        : memberField(itemField(field, index), OUTPUT_FIELDS[name]);
   if (!Array.isArray(value) || value.length === 0 || value.length > MAX_ITEMS) {
     throw workflowError(
       "Reviewer findings have an invalid number of items.",
       code,
+      roleDiagnostic(
+        field,
+        code,
+        Array.isArray(value)
+          ? OUTPUT_CONSTRAINTS.itemCount
+          : OUTPUT_CONSTRAINTS.arrayType,
+      ),
     );
   }
   const findings = value.map((finding, index) => {
@@ -533,6 +807,13 @@ function normalizeFindings(value, code = INVALID_OUTPUT_CODE) {
       throw workflowError(
         `Reviewer finding ${index + 1} has an invalid ID.`,
         code,
+        isRecord(finding)
+          ? roleDiagnostic(
+              member(index, "id"),
+              code,
+              OUTPUT_CONSTRAINTS.findingId,
+            )
+          : roleDiagnostic(member(index), code, OUTPUT_CONSTRAINTS.objectType),
       );
     }
     return Object.freeze({
@@ -542,16 +823,21 @@ function normalizeFindings(value, code = INVALID_OUTPUT_CODE) {
         `Reviewer finding ${finding.id}`,
         MAX_TEXT_LENGTH,
         code,
+        member(index, "description"),
       ),
       evidence: normalizeTextList(
         finding.evidence,
         `Reviewer finding ${finding.id} evidence`,
-        { code },
+        { code, field: member(index, "evidence") },
       ),
     });
   });
   if (new Set(findings.map(({ id }) => id)).size !== findings.length) {
-    throw workflowError("Reviewer finding IDs must be unique.", code);
+    throw workflowError(
+      "Reviewer finding IDs must be unique.",
+      code,
+      roleDiagnostic(field, code, OUTPUT_CONSTRAINTS.uniqueIds),
+    );
   }
   return Object.freeze(findings);
 }
@@ -559,24 +845,36 @@ function normalizeFindings(value, code = INVALID_OUTPUT_CODE) {
 export function normalizeReviewResult(payload) {
   const statuses = ["APPROVED", "FINDINGS", "PRODUCT_DECISION_REQUIRED"];
   if (!isRecord(payload) || !statuses.includes(payload.status)) {
-    throw outputError("Reviewer returned an invalid review result.");
+    throw outputError("Reviewer returned an invalid review result.", {
+      field: OUTPUT_FIELDS.status,
+      constraint: OUTPUT_CONSTRAINTS.allowedValue,
+    });
   }
   assertStructuredResultSize(payload);
   if (payload.status === "PRODUCT_DECISION_REQUIRED") {
     if (!Array.isArray(payload.findings) || payload.findings.length !== 0) {
-      throw outputError("A product decision must not include findings.");
+      throw outputError("A product decision must not include findings.", {
+        field: OUTPUT_FIELDS.findings,
+        constraint: OUTPUT_CONSTRAINTS.emptyForProductDecision,
+      });
     }
     return Object.freeze({
       status: payload.status,
-      decision: normalizeProductDecision(payload),
+      decision: normalizeProductDecision(payload, { diagnose: true }),
     });
   }
   if (!emptyDecision(payload)) {
-    throw outputError("Review result contains inapplicable decision fields.");
+    throw outputError("Review result contains inapplicable decision fields.", {
+      field: inapplicableDecisionField(payload),
+      constraint: OUTPUT_CONSTRAINTS.emptyForStatus,
+    });
   }
   if (payload.status === "APPROVED") {
     if (!Array.isArray(payload.findings) || payload.findings.length !== 0) {
-      throw outputError("An approved review must not include findings.");
+      throw outputError("An approved review must not include findings.", {
+        field: OUTPUT_FIELDS.findings,
+        constraint: OUTPUT_CONSTRAINTS.emptyForApproved,
+      });
     }
     return Object.freeze({
       status: payload.status,
@@ -585,7 +883,11 @@ export function normalizeReviewResult(payload) {
   }
   return Object.freeze({
     status: payload.status,
-    findings: normalizeFindings(payload.findings),
+    findings: normalizeFindings(
+      payload.findings,
+      INVALID_OUTPUT_CODE,
+      OUTPUT_FIELDS.findings,
+    ),
   });
 }
 
@@ -642,7 +944,10 @@ export function normalizeArbiterResult(payload, pipelineState) {
     "PRODUCT_DECISION_REQUIRED",
   ];
   if (!isRecord(payload) || !directions.includes(payload.direction)) {
-    throw outputError("Arbiter returned an invalid direction.");
+    throw outputError("Arbiter returned an invalid direction.", {
+      field: OUTPUT_FIELDS.direction,
+      constraint: OUTPUT_CONSTRAINTS.allowedValue,
+    });
   }
   assertStructuredResultSize(payload);
   const rationale = normalizeText(
@@ -650,19 +955,26 @@ export function normalizeArbiterResult(payload, pipelineState) {
     "Arbiter rationale",
     MAX_TEXT_LENGTH,
     INVALID_OUTPUT_CODE,
+    OUTPUT_FIELDS.rationale,
   );
   if (payload.direction === "PRODUCT_DECISION_REQUIRED") {
     if (!Array.isArray(payload.findingIds) || payload.findingIds.length !== 0) {
-      throw outputError("Product-decision arbitration cannot name findings.");
+      throw outputError("Product-decision arbitration cannot name findings.", {
+        field: OUTPUT_FIELDS.findingIds,
+        constraint: OUTPUT_CONSTRAINTS.emptyForProductDecision,
+      });
     }
     return Object.freeze({
       direction: payload.direction,
       rationale,
-      decision: normalizeProductDecision(payload),
+      decision: normalizeProductDecision(payload, { diagnose: true }),
     });
   }
   if (!emptyDecision(payload)) {
-    throw outputError("Arbiter result contains inapplicable decision fields.");
+    throw outputError("Arbiter result contains inapplicable decision fields.", {
+      field: inapplicableDecisionField(payload),
+      constraint: OUTPUT_CONSTRAINTS.emptyForStatus,
+    });
   }
   const findingIds = normalizeTextList(
     payload.findingIds,
@@ -670,13 +982,23 @@ export function normalizeArbiterResult(payload, pipelineState) {
     {
       allowEmpty: true,
       code: INVALID_OUTPUT_CODE,
+      field: OUTPUT_FIELDS.findingIds,
     },
   );
-  if (
-    findingIds.some((id) => !isFindingId(id)) ||
-    new Set(findingIds).size !== findingIds.length
-  ) {
-    throw outputError("Arbiter returned an invalid finding ID.");
+  const invalidIdIndex = findingIds.findIndex((id) => !isFindingId(id));
+  if (invalidIdIndex !== -1 || new Set(findingIds).size !== findingIds.length) {
+    throw outputError(
+      "Arbiter returned an invalid finding ID.",
+      invalidIdIndex === -1
+        ? {
+            field: OUTPUT_FIELDS.findingIds,
+            constraint: OUTPUT_CONSTRAINTS.uniqueIds,
+          }
+        : {
+            field: itemField(OUTPUT_FIELDS.findingIds, invalidIdIndex),
+            constraint: OUTPUT_CONSTRAINTS.findingId,
+          },
+    );
   }
   if (payload.direction === "RECONSIDER_FINDINGS") {
     const currentIds = pipelineState.findings.map(({ id }) => id).sort();
@@ -686,10 +1008,16 @@ export function normalizeArbiterResult(payload, pipelineState) {
       currentIds.length !== requestedIds.length ||
       currentIds.some((id, index) => id !== requestedIds[index])
     ) {
-      throw outputError("Finding reconsideration is not applicable.");
+      throw outputError("Finding reconsideration is not applicable.", {
+        field: OUTPUT_FIELDS.findingIds,
+        constraint: OUTPUT_CONSTRAINTS.currentOpenFindings,
+      });
     }
   } else if (findingIds.length !== 0) {
-    throw outputError("This Arbiter direction cannot name findings.");
+    throw outputError("This Arbiter direction cannot name findings.", {
+      field: OUTPUT_FIELDS.findingIds,
+      constraint: OUTPUT_CONSTRAINTS.emptyForDirection,
+    });
   }
   return Object.freeze({
     direction: payload.direction,
@@ -1476,6 +1804,58 @@ function operatorStopRequestValid(request, canceled) {
   );
 }
 
+// Saved-state validation and resume admission share this check: the rejected
+// turn is retired and resume restores a valid read-only checkpoint unchanged.
+export function reviewOutputPauseValid(run) {
+  const pause = run?.pause;
+  const expected =
+    isRecord(pause) && Object.hasOwn(REVIEW_OUTPUT_PAUSES, pause.reason)
+      ? REVIEW_OUTPUT_PAUSES[pause.reason]
+      : undefined;
+  if (
+    expected === undefined ||
+    !hasExactFields(pause, REVIEW_OUTPUT_PAUSE_FIELDS) ||
+    pause.code !== INVALID_OUTPUT_CODE ||
+    pause.role !== expected.role ||
+    pause.resumeState !== expected.resumeState ||
+    !Array.isArray(pause.diagnostics) ||
+    pause.diagnostics.length === 0 ||
+    pause.diagnostics.length > MAX_DIAGNOSTIC_ITEMS ||
+    pause.diagnostics.some(
+      (diagnostic) => !isReviewOutputDiagnostic(diagnostic, expected.role),
+    ) ||
+    new Set(pause.diagnostics.map(diagnosticIdentity)).size !==
+      pause.diagnostics.length ||
+    run.activeTurn !== null ||
+    run.pipelineState?.workflowState !== "WAITING_FOR_USER"
+  )
+    return false;
+  try {
+    const state = normalizePipelineState(run.pipelineState);
+    if (
+      state.pendingEdit !== null ||
+      state.pendingClarificationAppend !== null ||
+      state.pendingLazyCorrection !== null ||
+      state.authenticationSourceForkRecovery !== null ||
+      !authoringPolicy(state.settings).independentReview
+    )
+      return false;
+    const restored = normalizePipelineState({
+      ...state,
+      workflowState: expected.resumeState,
+    });
+    return (
+      expected.resumeState === "REVIEW" ||
+      (!restored.arbitrationUsed &&
+        restored.arbiterDirection === null &&
+        correctionDecision(restored, normalizedCounters(run.counters)) ===
+          "arbitrate")
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function assertRun(run) {
   if (["operator_paused", "operator_canceled"].includes(run?.pause?.reason)) {
     const checkpoint = run.pause.operatorResume;
@@ -1514,7 +1894,7 @@ export function assertRun(run) {
   if (
     !isRecord(run) ||
     run.pipelineId !== "plan-authoring" ||
-    run.pipelineStateVersion !== 9 ||
+    run.pipelineStateVersion !== PLAN_AUTHORING_STATE_VERSION ||
     typeof run.projectPath !== "string" ||
     !isAbsolute(run.projectPath) ||
     resolve(run.projectPath) !== run.projectPath ||
@@ -1529,6 +1909,11 @@ export function assertRun(run) {
     throw workflowError("Plan-authoring run envelope is invalid.");
   }
   const pipelineState = normalizePipelineState(run.pipelineState);
+  if (
+    Object.hasOwn(REVIEW_OUTPUT_PAUSES, run.pause?.reason ?? "") &&
+    !reviewOutputPauseValid(run)
+  )
+    throw workflowError("Plan-authoring review output pause is invalid.");
   const activeRoles = resolveActiveRoles(pipelineState.settings);
   if (
     Object.keys(run.roles).length !== activeRoles.length ||
@@ -1801,12 +2186,7 @@ export function assertRun(run) {
     const resumeStateMatchesMode =
       !hasResumeState ||
       checkpointAllowed(pipelineState.settings, run.pause.resumeState);
-    const resumableRetry = [
-      "authentication_required",
-      "output_exhausted",
-      "backend_unavailable",
-      "lazy_output_invalid",
-    ].includes(run.pause.reason);
+    const resumableRetry = RETRYABLE_PAUSE_REASONS.includes(run.pause.reason);
     if (
       run.pause.reason === "output_exhausted" &&
       (!hasExactFields(run.pause, [

@@ -1114,6 +1114,60 @@ function normalizedStdio(value) {
   return [...value];
 }
 
+// The supervisor receives the whole target vector as one argument string.
+function encodeOwnedArguments(argumentsList) {
+  return JSON.stringify(argumentsList);
+}
+
+export function ownedArgumentVectorBytes(argumentsList) {
+  return Buffer.byteLength(encodeOwnedArguments(argumentsList));
+}
+
+const AUXV_ENTRY_BYTES = 16;
+const AT_NULL = 0n;
+const AT_PAGESZ = 6n;
+// Linux MAX_ARG_STRLEN counts the terminator in 32 pages per argument string.
+const ARGUMENT_STRING_PAGES = 32;
+
+// Supported hosts are 64-bit little-endian: each entry is a type/value pair.
+export function argumentCapacityFromAuxv(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length % AUXV_ENTRY_BYTES !== 0)
+    return null;
+  let capacity = null;
+  for (let offset = 0; offset < buffer.length; offset += AUXV_ENTRY_BYTES) {
+    const type = buffer.readBigUInt64LE(offset);
+    if (type === AT_NULL)
+      return offset + AUXV_ENTRY_BYTES === buffer.length &&
+        buffer.readBigUInt64LE(offset + 8) === 0n
+        ? capacity
+        : null;
+    if (type === AT_PAGESZ) {
+      if (capacity !== null) return null;
+      const pageSize = buffer.readBigUInt64LE(offset + 8);
+      if (pageSize === 0n || (pageSize & (pageSize - 1n)) !== 0n) return null;
+      capacity = Number(pageSize) * ARGUMENT_STRING_PAGES - 1;
+      if (!Number.isSafeInteger(capacity)) return null;
+    }
+  }
+  return null;
+}
+
+let cachedOwnedArgumentCapacity;
+
+// Covers only the per-string limit; aggregate limits keep the spawn path.
+export function ownedArgumentCapacity() {
+  if (cachedOwnedArgumentCapacity === undefined) {
+    try {
+      cachedOwnedArgumentCapacity = argumentCapacityFromAuxv(
+        readFileSync("/proc/self/auxv"),
+      );
+    } catch {
+      cachedOwnedArgumentCapacity = null;
+    }
+  }
+  return cachedOwnedArgumentCapacity;
+}
+
 export function spawnOwnedProcess(file, argumentsList = [], options = {}) {
   if (typeof file !== "string" || !Array.isArray(argumentsList)) {
     throw ownedError(
@@ -1168,7 +1222,7 @@ export function spawnOwnedProcess(file, argumentsList = [], options = {}) {
       ...launcher.arguments,
       String(descendantGraceMs),
       file,
-      JSON.stringify(argumentsList),
+      encodeOwnedArguments(argumentsList),
       String(extra),
       ownerToken,
       deadlineNs ?? "-",

@@ -4,7 +4,10 @@ import { isDeepStrictEqual } from "node:util";
 
 import { spawnOwnedProcess } from "../platform/index.js";
 import { deepFreeze, MAX_WORKSPACE_PREPARATION_BYTES } from "../state/index.js";
-import { WorkspaceSafetyError } from "../workspace/index.js";
+import {
+  observeSnapshotRace,
+  WorkspaceSafetyError,
+} from "../workspace/index.js";
 import { RunnerError, rejectUnknownFields } from "./input.js";
 
 const PATH_FIELDS = [
@@ -615,25 +618,27 @@ export function directorySafety(
       );
       return workspace.reportArtifact({ inspection, ...request }, options);
     },
-    async inspectOutputDirectory(path) {
-      const { inspection } = await inspectBoundWorkspace(
-        binding,
-        workspace,
-        git,
-      );
-      return workspace.inspectOutputDirectory({ inspection, path });
-    },
-    async prepareOutputDirectory(intent, options = {}) {
-      const { inspection } = await inspectBoundWorkspace(
-        binding,
-        workspace,
-        git,
-      );
-      return workspace.prepareOutputDirectory({
-        inspection,
-        intent,
-        ...options,
-      });
-    },
+    inspectOutputDirectory: (path) =>
+      observeSnapshotRace({ guard: "directory-safety" }, async () => {
+        const { inspection } = await inspectBoundWorkspace(
+          binding,
+          workspace,
+          git,
+        );
+        return workspace.inspectOutputDirectory({ inspection, path });
+      }),
+    prepareOutputDirectory: (intent, options = {}) =>
+      observeSnapshotRace({ guard: "directory-safety" }, async () => {
+        const { inspection } = await inspectBoundWorkspace(
+          binding,
+          workspace,
+          git,
+        );
+        return workspace.prepareOutputDirectory({
+          inspection,
+          intent,
+          ...options,
+        });
+      }),
   });
 }
