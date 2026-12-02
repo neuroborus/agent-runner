@@ -60,7 +60,24 @@ export async function runtimeFixtureDirectory(t) {
   return directory;
 }
 
-export async function runtimeFixture(t, { application, extraFiles = {} } = {}) {
+// Pre-import startup dependencies outside `src/runtime/`. They are not
+// required manifest entries, so payloads that predate them still verify.
+const BOOTSTRAP_DEPENDENCIES = [
+  "src/state/location/index.js",
+  "src/state/runtime-selection/index.js",
+  "src/platform/process-facts/index.js",
+];
+const LEGACY_SELECTION =
+  "// Predates the shared runtime selection and process facts.\nexport async function readRuntimeSelection() { return null; }\n";
+
+// `legacyBootstrap` builds an older compatible payload whose bootstrap and
+// manifest predate the shared selection and process-facts modules. A newer
+// launcher that selects it verifies it against its own manifest and imports
+// only its application, so the stub selection is never executed.
+export async function runtimeFixture(
+  t,
+  { application, extraFiles = {}, legacyBootstrap = false } = {},
+) {
   const directory = await runtimeFixtureDirectory(t);
   const rootPath = join(directory, "installation");
   const storageRoot = join(directory, "runtime");
@@ -114,12 +131,15 @@ export async function runtimeFixture(t, { application, extraFiles = {} } = {}) {
     "bin/agent-run.js",
     await readFile(new URL("../../bin/agent-run.js", import.meta.url)),
   );
-  contents.set(
-    "src/state/location/index.js",
-    await readFile(
-      new URL("../../src/state/location/index.js", import.meta.url),
-    ),
-  );
+  for (const path of legacyBootstrap
+    ? BOOTSTRAP_DEPENDENCIES.slice(0, 1)
+    : BOOTSTRAP_DEPENDENCIES)
+    contents.set(
+      path,
+      await readFile(new URL(`../../${path}`, import.meta.url)),
+    );
+  if (legacyBootstrap)
+    contents.set("src/runtime/selection.js", LEGACY_SELECTION);
   const files = [];
   for (const [path, content] of contents) {
     const bytes = Buffer.from(content);

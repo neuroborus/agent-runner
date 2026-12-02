@@ -65,14 +65,19 @@ out of pipeline descriptors.
 
 The root `src/platform/index.js` is the one native-platform boundary. It
 statically selects the only implementation, Linux, and exposes three groups:
-process facts (`readProcessIdentity`, `readProcessNamespace`), owned processes
-(launch, execution, retirement, session inspection and the protected launcher)
-and trusted-command isolation (system paths, launcher resolution and
-verification, and the fixed bubblewrap profile), plus the process-group
-availability fact. Each capability keeps its own host guard, so other hosts fail
-closed: process facts are unverifiable, owned launches fail with
-`ERR_EXECUTION_PROCESS_UNVERIFIABLE` and isolated commands are rejected before
-launch. No other operating system is claimed.
+process facts (`readProcessIdentity`, `readProcessNamespace`, `processIsAlive`),
+owned processes (launch, execution, retirement, session inspection and the
+protected launcher) and trusted-command isolation (system paths, launcher
+resolution and verification, and the fixed bubblewrap profile), plus the
+process-group availability fact. Each capability keeps its own host guard,
+so other hosts fail closed: process facts are unverifiable, owned launches
+fail with `ERR_EXECUTION_PROCESS_UNVERIFIABLE` and isolated commands are
+rejected before launch. No other operating system is claimed.
 Importing the index has no side effects, and every consumer shares its single
 active-process registry. `runtime/bootstrap.js` and `runtime/admission.js`
-stay standard-library-only and keep their own checks outside it.
+stay standard-library-only and keep their own checks outside it. Outside
+`src/runtime/`, startup selection imports only the standard-library-only
+`platform/process-facts/index.js` and `state/runtime-selection/index.js`; the
+latter owns runtime projection validation and namespaced owner classification
+for both state admission and bootstrap, with caller-supplied observations and
+error vocabulary.

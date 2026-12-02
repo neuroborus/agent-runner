@@ -18,7 +18,7 @@ import {
   readProcessChildren,
   readProcessIdentity,
   readProcessNamespace,
-} from "./linux-process.js";
+} from "./process-facts/index.js";
 
 // Private to the platform: shared by supervision and isolation launchers.
 export const BUBBLEWRAP_CANDIDATES = Object.freeze([

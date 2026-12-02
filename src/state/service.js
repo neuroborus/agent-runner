@@ -5,7 +5,10 @@ import { homedir, hostname } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
-import { createOwnershipDiagnostic } from "../platform/index.js";
+import {
+  createOwnershipDiagnostic,
+  processIsAlive as defaultProcessIsAlive,
+} from "../platform/index.js";
 import {
   clientAttributionFingerprint,
   DEFAULT_CLIENT_ATTRIBUTION,
@@ -244,21 +247,6 @@ function assertDisjointStateRoot(stateRoot, projectPath, taskPath) {
         { code: "ERR_UNSAFE_STATE_ROOT" },
       );
     }
-  }
-}
-
-function defaultProcessIsAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (cause) {
-    if (cause?.code === "ESRCH") {
-      return false;
-    }
-    if (cause?.code === "EPERM") {
-      return true;
-    }
-    throw cause;
   }
 }
 

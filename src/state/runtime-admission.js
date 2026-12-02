@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { join, isAbsolute, resolve } from "node:path";
+import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { lstat } from "node:fs/promises";
 
@@ -7,79 +7,23 @@ import { readProcessNamespace } from "../platform/index.js";
 
 import { atomicWriteFile, readOptionalText } from "./files.js";
 import { createMutationBoundary } from "./mutation.js";
-import { inspectProcessOwner } from "./process-owner.js";
 import {
-  assertRunId,
-  deepFreeze,
-  RunStoreError,
-  validateProcessIdentity,
-} from "./validation.js";
+  exactFields as exact,
+  inspectRuntimeOwner,
+  liveRuntimeUsers,
+  MAX_RUNTIME_USERS,
+  normalizeRuntimeSelection,
+  RUNTIME_USER_KINDS,
+  runtimeIdentity as validateRuntimeIdentity,
+  runtimeOwnerIdentity,
+} from "./runtime-selection/index.js";
+import { assertRunId, deepFreeze, RunStoreError } from "./validation.js";
 
 const MAX_BYTES = 256 * 1024;
-const MAX_USERS = 256;
-const KINDS = new Set(["cli", "mcp", "run", "resume"]);
-const RUNTIME_FIELDS = [
-  "payloadId",
-  "rootPath",
-  "executablePath",
-  "nodePath",
-  "nodeVersion",
-  "nodeIdentity",
-];
-const exact = (value, fields) =>
-  value !== null &&
-  typeof value === "object" &&
-  !Array.isArray(value) &&
-  Object.keys(value).length === fields.length &&
-  fields.every((key) => Object.hasOwn(value, key));
 const failure = (message, code = "ERR_RUNTIME_ADMISSION") =>
   new RunStoreError(message, { code });
-
-function runtimeIdentity(value) {
-  if (
-    !exact(value, RUNTIME_FIELDS) ||
-    !/^[a-f0-9]{64}$/u.test(value.payloadId) ||
-    typeof value.nodeVersion !== "string" ||
-    !/^v24\.\d+\.\d+$/u.test(value.nodeVersion) ||
-    !exact(value.nodeIdentity, ["dev", "ino", "size", "mtimeNs", "ctimeNs"]) ||
-    Object.values(value.nodeIdentity).some(
-      (part) => typeof part !== "string" || !/^\d{1,30}$/u.test(part),
-    )
-  )
-    throw failure("Runtime identity is invalid.");
-  for (const key of ["rootPath", "executablePath", "nodePath"])
-    if (
-      typeof value[key] !== "string" ||
-      value[key].length > 4096 ||
-      !isAbsolute(value[key]) ||
-      resolve(value[key]) !== value[key] ||
-      /[\p{Cc}\p{Zl}\p{Zp}]/u.test(value[key])
-    )
-      throw failure("Runtime location is invalid.");
-  if (value.executablePath !== join(value.rootPath, "bin/agent-run.js"))
-    throw failure("Runtime executable is outside its payload.");
-  return structuredClone(value);
-}
-
-function ownerIdentity(value) {
-  if (
-    !exact(value, ["pid", "hostname", "processIdentity", "namespace"]) ||
-    typeof value.namespace !== "string" ||
-    !/^pid:\[\d+\]$/u.test(value.namespace) ||
-    !Number.isSafeInteger(value.pid) ||
-    value.pid < 1 ||
-    typeof value.hostname !== "string" ||
-    !value.hostname ||
-    value.hostname.length > 255 ||
-    /[\p{Cc}\p{Zl}\p{Zp}]/u.test(value.hostname) ||
-    validateProcessIdentity(value.processIdentity) === null
-  )
-    throw failure(
-      "Runtime owner cannot be verified.",
-      "ERR_RUNTIME_OWNER_UNVERIFIABLE",
-    );
-  return structuredClone(value);
-}
+const runtimeIdentity = (value) => validateRuntimeIdentity(value, failure);
+const ownerIdentity = (value) => runtimeOwnerIdentity(value, failure);
 
 function parse(source) {
   if (source === null)
@@ -99,63 +43,7 @@ function parse(source) {
   } catch {
     throw failure("Runtime admission record is invalid.");
   }
-  if (
-    !exact(value, [
-      "schemaVersion",
-      "revision",
-      "lastOperation",
-      "active",
-      "pending",
-      "users",
-      ...(value?.schemaVersion === 2
-        ? ["activeOperation", "pendingOperation"]
-        : []),
-    ]) ||
-    ![1, 2].includes(value.schemaVersion) ||
-    !Number.isSafeInteger(value.revision) ||
-    value.revision < 1 ||
-    typeof value.lastOperation !== "string" ||
-    !/^(?:admit|activate|release):[a-f0-9-]{36}$/u.test(value.lastOperation) ||
-    !Array.isArray(value.users) ||
-    value.users.length > MAX_USERS
-  )
-    throw failure("Runtime admission record is invalid.");
-  if (value.schemaVersion === 1) {
-    value = {
-      ...value,
-      schemaVersion: 2,
-      activeOperation: null,
-      pendingOperation: null,
-    };
-  }
-  if (value.activeOperation !== null) {
-    assertRunId(value.activeOperation);
-    if (value.active === null)
-      throw failure("Active runtime proof is invalid.");
-  }
-  if (value.pendingOperation !== null) {
-    assertRunId(value.pendingOperation);
-    if (value.pending === null)
-      throw failure("Pending runtime proof is invalid.");
-  }
-  if (value.active !== null) runtimeIdentity(value.active);
-  if (value.pending !== null) runtimeIdentity(value.pending);
-  const ids = new Set();
-  for (const user of value.users) {
-    if (
-      !exact(user, ["id", "runtime", "kind", "owner"]) ||
-      !KINDS.has(user.kind) ||
-      ids.has(user.id)
-    )
-      throw failure("Runtime user record is invalid.");
-    assertRunId(user.id);
-    ids.add(user.id);
-    runtimeIdentity(user.runtime);
-    ownerIdentity(user.owner);
-    if (!isDeepStrictEqual(user.runtime, value.active))
-      throw failure("Runtime user disagrees with the active payload.");
-  }
-  return value;
+  return normalizeRuntimeSelection(value, failure);
 }
 
 function validateCheckpoint(record, operation, id) {
@@ -218,7 +106,12 @@ export function createRuntimeAdmissionStore({
   onPublicationBoundary,
   onBoundary = async () => {},
 }) {
-  const ownerOptions = { hostName, processIdentity, processIsAlive };
+  const ownerOptions = {
+    hostName,
+    processIdentity,
+    processIsAlive,
+    fail: failure,
+  };
   const mutate = createMutationBoundary({
     hostName,
     processId,
@@ -229,15 +122,8 @@ export function createRuntimeAdmissionStore({
     prefix: ".runtime-mutation-",
   });
 
-  async function inspectOwner(record, observer) {
-    if (
-      record.hostname === hostName &&
-      record.processIdentity.bootId !== observer.processIdentity.bootId
-    )
-      return "dead";
-    if (record.namespace !== observer.namespace) return "unverifiable";
-    return inspectProcessOwner(record, ownerOptions);
-  }
+  const inspectOwner = (record, observer) =>
+    inspectRuntimeOwner(record, observer, ownerOptions);
 
   async function owner() {
     return ownerIdentity({
@@ -270,7 +156,7 @@ export function createRuntimeAdmissionStore({
     const identity = await owner();
     const runtime =
       operation === "release" ? null : runtimeIdentity(input.runtime);
-    if (operation === "admit" && !KINDS.has(input.kind))
+    if (operation === "admit" && !RUNTIME_USER_KINDS.includes(input.kind))
       throw failure("Runtime user kind is invalid.");
     const { rootPath } = await ensureRoot();
     const directory = await ensureDirectory(
@@ -310,16 +196,7 @@ export function createRuntimeAdmissionStore({
       };
       const prior = await actions.read(request);
       if (prior !== null) await validateActor(prior);
-      const live = [];
-      for (const user of state.users) {
-        const status = await inspectOwner(user.owner, identity);
-        if (status === "unverifiable")
-          throw failure(
-            "An associated runtime user cannot be verified.",
-            "ERR_RUNTIME_OWNER_UNVERIFIABLE",
-          );
-        if (status === "live") live.push(user);
-      }
+      const live = await liveRuntimeUsers(state.users, identity, ownerOptions);
       if (
         operation === "admit" &&
         live.length === 0 &&
@@ -490,7 +367,7 @@ export function createRuntimeAdmissionStore({
         const bytes = `${JSON.stringify(state)}\n`;
         if (
           Buffer.byteLength(bytes) > MAX_BYTES ||
-          state.users.length > MAX_USERS
+          state.users.length > MAX_RUNTIME_USERS
         )
           throw failure("Runtime admission capacity is exhausted.");
         parse(bytes);

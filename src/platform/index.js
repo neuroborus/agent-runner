@@ -2,7 +2,11 @@
 // keeps its own host guard and fails closed elsewhere.
 
 // Process facts.
-export { readProcessIdentity, readProcessNamespace } from "./linux-process.js";
+export {
+  processIsAlive,
+  readProcessIdentity,
+  readProcessNamespace,
+} from "./process-facts/index.js";
 
 export {
   createOwnershipDiagnostic,

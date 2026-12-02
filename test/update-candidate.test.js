@@ -489,7 +489,22 @@ test("validated activation defers behind a pinned MCP user and completes at its 
     entered.resolve();
     await leave.promise;
   });
-  let selected;
+  const selection = async () =>
+    JSON.parse(
+      await readFile(
+        join(f.store.rootPath, "runtime-admission/runtime.json"),
+        "utf8",
+      ),
+    );
+  const select = () =>
+    prepareRuntime({
+      rootPath: f.rootPath,
+      environment: {},
+      selectActive: true,
+      stateRoot: f.store.rootPath,
+    });
+  let candidate;
+  let pendingOperation;
   try {
     await entered.promise;
     const request = {
@@ -504,38 +519,47 @@ test("validated activation defers behind a pinned MCP user and completes at its 
     assert.equal(deferred.downloadedVersion, f.version);
     assert.equal(deferred.installedVersion, f.version);
     assert.deepEqual(await f.updater.activate(request), deferred);
-    selected = await prepareRuntime({
-      rootPath: f.rootPath,
-      environment: {},
-      selectActive: true,
-      stateRoot: f.store.rootPath,
-    });
+    const pendingSelection = await selection();
+    pendingOperation = pendingSelection.pendingOperation;
+    assert.match(pendingOperation, /^[a-f0-9-]{36}$/u);
+    const fresh = await select();
     assert.equal(
-      (
-        await prepareRuntime({
-          rootPath: f.previous.rootPath,
-          selectActive: true,
-          stateRoot: f.store.rootPath,
-          environment: { [RUNTIME_PAYLOAD_ENV]: JSON.stringify(f.previous) },
-        })
-      ).payloadId,
+      fresh.payloadId,
       f.previous.payloadId,
-      "Detached continuations never select another payload",
+      "Fresh startup keeps the active payload while its MCP owner lives",
     );
     assert.equal(
-      JSON.parse(await readFile(join(selected.rootPath, "package.json")))
+      await createRuntimeAdmission({
+        runStore: f.store,
+        context: fresh,
+      }).withAdmission("cli", async () => "admitted"),
+      "admitted",
+    );
+    candidate = await prepareRuntime({
+      rootPath: pendingSelection.pending.rootPath,
+      environment: {
+        [RUNTIME_PAYLOAD_ENV]: JSON.stringify({
+          ...pendingSelection.pending,
+          mode: "pinned",
+          installationPath: f.rootPath,
+        }),
+      },
+    });
+    assert.equal(
+      JSON.parse(await readFile(join(candidate.rootPath, "package.json")))
         .version,
       f.version,
     );
     await assert.rejects(
       createRuntimeAdmission({
         runStore: f.store,
-        context: selected,
+        context: candidate,
       }).withAdmission("cli", () =>
         assert.fail("Old MCP still holds admission"),
       ),
       { code: "ERR_RUNTIME_RESTART_REQUIRED" },
     );
+    assert.equal((await selection()).pendingOperation, pendingOperation);
     assert.equal(
       await readFile(
         join(f.previous.rootPath, "docs/OPERATOR_GUIDE.md"),
@@ -552,10 +576,29 @@ test("validated activation defers behind a pinned MCP user and completes at its 
     savedBytes,
     "Activation cannot migrate or resume saved progress",
   );
+  const selected = await select();
+  assert.equal(selected.payloadId, candidate.payloadId);
+  assert.equal(selected.rootPath, candidate.rootPath);
+  assert.equal(
+    (
+      await prepareRuntime({
+        rootPath: f.previous.rootPath,
+        selectActive: true,
+        stateRoot: f.store.rootPath,
+        environment: { [RUNTIME_PAYLOAD_ENV]: JSON.stringify(f.previous) },
+      })
+    ).payloadId,
+    f.previous.payloadId,
+    "Detached continuations never select another payload",
+  );
   await createRuntimeAdmission({
     runStore: f.store,
     context: selected,
   }).withAdmission("cli", async () => {
+    const admitted = await selection();
+    assert.equal(admitted.pending, null);
+    assert.equal(admitted.pendingOperation, null);
+    assert.equal(admitted.activeOperation, pendingOperation);
     const status = await f.updater.status({
       preparationId: f.operationId,
       version: f.version,

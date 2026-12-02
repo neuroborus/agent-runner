@@ -5,6 +5,21 @@ sections are added immediately below this introduction. Entries describe the
 resulting behavior, rationale, and important consequences; current contracts
 remain in the owning documentation.
 
+## 2026-12-02
+
+- **Startup keeps the active payload while deferred activation waits.**
+  Pre-import selection chose a bound pending payload from its operation ID
+  alone, while admission still required the active payload for live users, so
+  fresh launches failed with `ERR_RUNTIME_RESTART_REQUIRED`. Bootstrap now
+  applies admission's rule: it validates the complete projection before any peer
+  probe, keeps active while a verified user remains, and selects pending only
+  after every association has retired or is proved dead or replaced. State
+  admission and bootstrap share the standard-library-only
+  `src/state/runtime-selection/index.js` and `src/platform/process-facts/index.js`.
+  They are not mandatory manifest entries, so older compatible payloads still
+  verify. Admission alone resolves races and promotes under the original
+  pending operation.
+
 ## 2026-11-25
 
 - **Proven invalid execution stagnation output pauses instead of failing.** When
