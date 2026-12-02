@@ -19,7 +19,8 @@ import {
   STRUCTURED_OUTPUT_FAILURE_CLASS,
 } from "../src/agents/index.js";
 import { createClarificationService } from "../src/clarifications/index.js";
-import { main } from "../src/index.js";
+import { parseRunnerConfiguration } from "../src/config/index.js";
+import { createRunner, createRunStore, main } from "../src/index.js";
 import { createMcpControlPlane } from "../src/mcp/index.js";
 import { createAuthenticationPolicy } from "../src/runner/authentication.js";
 import { createDispositionPolicy } from "../src/runner/dispositions.js";
@@ -28,13 +29,26 @@ import {
   normalizeChildSession,
   normalizeTransitionPatch,
 } from "../src/state/validation.js";
-import { createWorkspaceService } from "../src/workspace/index.js";
+import {
+  createWorkspaceService,
+  SNAPSHOT_RACE_CODE,
+  SNAPSHOT_RACE_SCOPES,
+  SNAPSHOT_RACE_WORKSPACE_GUARDS,
+} from "../src/workspace/index.js";
+import {
+  AUDIT_RACE_SCOPES,
+  AUDIT_RACE_WORKSPACE_GUARDS,
+} from "../pipelines/audit/src/verification-contract.js";
 import { authenticationFailure } from "./support/authentication.js";
 import {
   attachAvailability,
   availabilityFailure,
 } from "./support/availability.js";
 import { attachInactivity } from "./support/inactivity.js";
+import {
+  modelCatalogMiss,
+  withModelCompletion,
+} from "./support/model-catalog.js";
 import { outputExhaustion } from "./support/output-exhaustion.js";
 
 const HASH = "a".repeat(64);
@@ -109,7 +123,8 @@ function policyFixture(outputs, { mode = "independent", source = null } = {}) {
     }),
     startAgentTurn: (activeTurn, patch) =>
       runtime.transition({ ...patch, activeTurn }),
-    finishAgentTurn: () => runtime.transition({ activeTurn: null }),
+    finishAgentTurn: (_turn, { patch } = {}) =>
+      runtime.transition({ ...patch, activeTurn: null }),
     recordChildSession: async (child) => {
       current = {
         ...current,
@@ -879,4 +894,249 @@ test("directory output baselines project one filtered inspection", async (t) => 
     safety.outputBaseline({ allowedPaths: [join(projectPath, "source.txt")] }),
     { code: "ERR_UNSAFE_WORKSPACE_ACCESS" },
   );
+});
+
+const snapshotRace = () =>
+  Object.assign(new Error("Synthetic snapshot race"), {
+    code: SNAPSHOT_RACE_CODE,
+  });
+
+test("audit race settlement after an input read preserves verified drift and recovery ownership", async () => {
+  for (const [input, settlementFailure] of [
+    ["rejected"],
+    ["changed"],
+    ["ownership"],
+    ["unchanged", true],
+  ]) {
+    const race = snapshotRace();
+    const ownership = Object.assign(new Error("Synthetic ownership failure"), {
+      code: "ERR_EXECUTION_PROCESS_UNVERIFIABLE",
+    });
+    const writeFailure = new Error("Settlement refused");
+    let before;
+    const f = policyFixture([
+      READY,
+      availabilityFailure(),
+      () => {
+        before = f.currentRun;
+        const read = f.runtime.readInputs;
+        f.runtime.readInputs = async () => {
+          if (input === "ownership") throw ownership;
+          if (input === "rejected") throw new Error("Input read rejected");
+          const state = await read();
+          if (input === "changed") state.task.hash = "e".repeat(64);
+          return state;
+        };
+        return race;
+      },
+    ]);
+    const retirements = [];
+    let completed = 0;
+    attachAvailability(f, { onCompleted: () => completed++ });
+    const finish = f.runtime.finishAgentTurn;
+    f.runtime.finishAgentTurn = (turn, options) => {
+      if (options?.patch !== undefined) {
+        retirements.push({ turn, options });
+        if (settlementFailure) throw writeFailure;
+      }
+      return finish(turn, options);
+    };
+    if (input === "changed") await f.execute();
+    else
+      await assert.rejects(
+        f.execute(),
+        (cause) =>
+          cause ===
+          (settlementFailure
+            ? writeFailure
+            : input === "ownership"
+              ? ownership
+              : race),
+      );
+    const run = f.currentRun;
+    assert.deepEqual(run.availabilityRetry, before.availabilityRetry);
+    assert.ok(run.availabilityRetry);
+    assert.equal(completed, 0);
+    if (input === "ownership" || settlementFailure) {
+      assert.deepEqual(run, before);
+      assert.equal(retirements.length, settlementFailure ? 1 : 0);
+      continue;
+    }
+    assert.equal(run.revision, before.revision + 1);
+    assert.equal(run.activeTurn, null);
+    assert.equal(retirements.length, 1);
+    assert.equal(retirements[0].options.repositoryReconciled, false);
+    assert.deepEqual(retirements[0].options.patch.pause, run.pause);
+    if (input === "changed") {
+      assert.deepEqual(run.pause, {
+        reason: "input_changed",
+        resumeState: "DISCOVER",
+      });
+      assert.equal(run.pipelineState.history[0].outcome, "running");
+    } else {
+      assert.equal(run.pipelineState.workflowState, "FAILED");
+      assert.deepEqual(run.pause, {
+        reason: "internal_failure",
+        code: SNAPSHOT_RACE_CODE,
+      });
+      assert.equal(run.pipelineState.history[0].outcome, "interrupted");
+      assert.equal(
+        retirements[0].options.activity.message,
+        `Audit failed: ${SNAPSHOT_RACE_CODE}.`,
+      );
+    }
+  }
+});
+
+test("a clarification race retires atomically without creating a reservation", async () => {
+  for (const baseline of [false, true]) {
+    const race = snapshotRace();
+    let before;
+    const f = policyFixture([
+      () => {
+        before = f.currentRun;
+        if (!baseline) return race;
+        f.runtime.workspace.assertUnchanged = async () => {
+          throw race;
+        };
+        return READY;
+      },
+    ]);
+    if (baseline) await f.execute();
+    else await assert.rejects(f.execute(), (cause) => cause === race);
+    const run = f.currentRun;
+    assert.equal(run.revision, before.revision + 1);
+    assert.equal(run.activeTurn, null);
+    assert.deepEqual(run.pipelineState.history, []);
+    assert.deepEqual(run.pipelineState.recheckHistory, []);
+    assert.equal(run.pipelineState.outputRecovery, null);
+    assert.equal(run.pipelineState.inputs, null);
+    if (baseline) {
+      assert.equal(run.pause.resumeState, "CLARIFY");
+      assert.deepEqual(run.pause.auditSnapshotRace, {
+        guard: "audit-workflow",
+        checkpoint: "audit-post-turn-baseline",
+      });
+    } else assert.equal(run.pipelineState.workflowState, "FAILED");
+  }
+});
+
+test("pre-turn race after accepting a catalog retry retains its discovery reservation", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "audit-catalog-race-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const projectPath = join(root, "project");
+  const taskPath = join(root, "task");
+  const stateRoot = join(root, "state");
+  await Promise.all([mkdir(projectPath), mkdir(taskPath)]);
+  await writeFile(join(taskPath, "task.md"), "Audit the workspace.\n");
+  const store = createRunStore({ stateRoot });
+  const workspace = createWorkspaceService();
+  const configuration = parseRunnerConfiguration(
+    '{"schemaVersion":1,"defaultBackend":"codex"}',
+  );
+  let calls = 0;
+  let accepted;
+  let baselineChecks = 0;
+  const runner = createRunner({
+    loadConfiguration: async () => configuration,
+    runStore: {
+      ...store,
+      async transitionRun(...args) {
+        const run = await store.transitionRun(...args);
+        if (run.modelCatalogResume !== null) accepted = run;
+        return run;
+      },
+    },
+    workspace: {
+      ...workspace,
+      assertUnchanged(request) {
+        if (accepted && ++baselineChecks === 2) throw snapshotRace();
+        return workspace.assertUnchanged(request);
+      },
+    },
+    adapters: {
+      codex: {
+        async probe(request) {
+          return {
+            version: "fixture",
+            readOnly: true,
+            structuredOutput: true,
+            declaredWorkspace: true,
+            remoteWriteBlocked: true,
+            nativeSessionContinuation: true,
+            policyReceipt: {
+              schemaVersion: 1,
+              fingerprint: createHash("sha256")
+                .update(JSON.stringify(request))
+                .digest("hex"),
+              supportedAccess: ["read-only"],
+            },
+          };
+        },
+        async run(request) {
+          assert.equal(request.model, "test-model");
+          assert.ok(++calls <= 2, "Unexpected retry invocation");
+          if (calls === 2) throw modelCatalogMiss(request);
+          return withModelCompletion(
+            { structured: READY, sessionId: "clarification-child" },
+            request,
+          );
+        },
+      },
+    },
+  });
+  const { run: paused } = await runner.run({
+    pipelineId: "audit",
+    projectPath,
+    taskPath,
+    roleOverrides: { auditor: { model: "test-model" } },
+  });
+  assert.equal(paused.pause.code, "ERR_MODEL_CATALOG_RETRY");
+  const { run: blocked } = await runner.resume({
+    runId: paused.runId,
+    action: null,
+  });
+  assert.equal(baselineChecks, 2);
+  assert.deepEqual(accepted.modelCatalogResume, {
+    role: "auditor",
+    checkpoint: "discovery:read-only:1",
+    resumeState: "DISCOVER",
+  });
+  assert.match(accepted.modelCompletionReceipts.auditor, /^[a-f0-9]{64}$/u);
+  assert.equal(accepted.activeTurn, null);
+  assert.equal(accepted.pipelineState.history.at(-1).outcome, "running");
+  assert.deepEqual(
+    accepted.pipelineState.history,
+    paused.pipelineState.history,
+  );
+  assert.equal(blocked.revision, accepted.revision + 1);
+  assert.equal(blocked.activeTurn, null);
+  assert.equal(blocked.modelCatalogResume, null);
+  assert.deepEqual(
+    blocked.modelCompletionReceipts,
+    accepted.modelCompletionReceipts,
+  );
+  assert.deepEqual(
+    blocked.pipelineState.history,
+    accepted.pipelineState.history,
+  );
+  assert.deepEqual(blocked.pause, {
+    reason: "workspace_changed",
+    resumeState: "DISCOVER",
+    code: SNAPSHOT_RACE_CODE,
+    auditSnapshotRace: {
+      guard: "audit-workflow",
+      checkpoint: "audit-pre-turn-baseline",
+    },
+  });
+  assert.equal(calls, 2);
+  assert.deepEqual(
+    await createRunStore({ stateRoot }).loadRun(paused.runId),
+    blocked,
+  );
+});
+
+test("audit owns the same closed workspace race vocabularies as workspace inspection", () => {
+  assert.deepEqual(AUDIT_RACE_WORKSPACE_GUARDS, SNAPSHOT_RACE_WORKSPACE_GUARDS);
+  assert.deepEqual(AUDIT_RACE_SCOPES, SNAPSHOT_RACE_SCOPES);
 });

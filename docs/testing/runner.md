@@ -845,6 +845,15 @@ complete slow gate remains required for integrated acceptance.
 
 ## Audit publication
 
+Snapshot-race coverage distinguishes adapter control discovery and capture
+from the post-turn baseline, preserves report bytes and receipts across
+reload, and checks matching CLI and MCP evidence and resume refusal. Operator
+stops retain the diagnostic through later inspection failures and configuration
+drift. Audit policy fixtures exercise input-drift precedence, unreconciled
+retirement and propagation of ownership and settlement failures. Shared
+journal and public CLI changes also require the affected
+[slow coverage](slow-gates.md).
+
 Read the [current contract](#runner-composition-coverage).
 
 ## Custom execution composition

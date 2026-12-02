@@ -174,6 +174,7 @@ function normalizeEvent(value, runId, lineNumber) {
         25,
         26,
         27,
+        28,
         RUN_STATE_SCHEMA_VERSION,
       ].includes(value.schemaVersion)
     ) {

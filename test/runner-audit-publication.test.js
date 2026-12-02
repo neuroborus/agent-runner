@@ -27,11 +27,17 @@ import { main } from "../src/index.js";
 import { createMcpControlPlane } from "../src/mcp/index.js";
 import { createRunner } from "../src/runner/index.js";
 import { createRunStore } from "../src/state/index.js";
-import { createWorkspaceService } from "../src/workspace/index.js";
+import {
+  createWorkspaceService,
+  SNAPSHOT_RACE_CODE,
+  WorkspaceSafetyError,
+} from "../src/workspace/index.js";
 import {
   READY,
   complete,
+  finding,
   fixture,
+  recheck,
 } from "../pipelines/audit/test/support/index.js";
 
 const execute = promisify(execFile);
@@ -1252,5 +1258,336 @@ test("artifact inspection rejects special-file substitution and growing reads be
     assert.equal(opened, true);
     await assert.rejects(filesystem.stat(path), { code: "ENOENT" });
     await assert.rejects(filesystem.stat(temporaryPath), { code: "ENOENT" });
+  }
+});
+
+test("audit snapshot races keep published evidence and bounded public dispositions", async (t) => {
+  const refusal =
+    "A workspace snapshot race prevented a valid snapshot; this audit cannot resume.";
+  for (const [race, laterFailure] of [
+    ["control-directory"],
+    ["capture-directory"],
+    ["baseline", "inspection"],
+    ["baseline", "configuration"],
+  ]) {
+    await t.test([race, laterFailure].filter(Boolean).join(" "), async (t) => {
+      const root = await mkdtemp(join(tmpdir(), "audit-race-"));
+      t.after(() => rm(root, { recursive: true, force: true }));
+      const projectPath = join(root, "project");
+      const taskPath = join(root, "task");
+      const stateRoot = join(root, "state");
+      const reportPath = join(taskPath, "audit.md");
+      const projectConfigurationPath = join(projectPath, "project.json");
+      const configuration = '{"schemaVersion":1}\n';
+      await Promise.all([mkdir(projectPath), mkdir(taskPath)]);
+      await writeFile(projectConfigurationPath, configuration);
+      await writeFile(join(projectPath, "source.txt"), "Unchanged\n");
+      await writeFile(join(taskPath, "task.md"), "Inspect sources.\n");
+      let inspections = 0;
+      let armed = false;
+      let fired = false;
+      let laterInspections = 0;
+      let blockInspection = false;
+      let runId;
+      let before;
+      let report;
+      const activities = [];
+      const runStore = createRunStore({ stateRoot });
+      async function transientEdit() {
+        armed = false;
+        fired = true;
+        const path = join(taskPath, "transient");
+        await writeFile(path, "");
+        await rm(path);
+        await filesystem.utimes(taskPath, 1, 1);
+      }
+      const workspace = createWorkspaceService({
+        fileSystem: {
+          ...filesystem,
+          async readdir(path, options) {
+            if (
+              armed &&
+              race !== "capture-directory" &&
+              inspections === (race === "baseline" ? 2 : 1) &&
+              (await filesystem.realpath(path)) === taskPath
+            )
+              await transientEdit();
+            return filesystem.readdir(path, options);
+          },
+          async open(path, flags) {
+            if (
+              armed &&
+              race === "capture-directory" &&
+              path.endsWith("/task.md")
+            )
+              await transientEdit();
+            return filesystem.open(path, flags);
+          },
+        },
+      });
+      const verifyFinding = race === "control-directory";
+      const racedTurn = verifyFinding ? 4 : 2;
+      let calls = 0;
+      const adapter = {
+        async probe(request) {
+          return {
+            version: "fixture",
+            readOnly: true,
+            structuredOutput: true,
+            declaredWorkspace: true,
+            remoteWriteBlocked: true,
+            nativeSessionContinuation: true,
+            policyReceipt: {
+              schemaVersion: 1,
+              fingerprint: createHash("sha256")
+                .update(JSON.stringify(request))
+                .digest("hex"),
+              supportedAccess: ["read-only"],
+            },
+          };
+        },
+        async run(request) {
+          assert.equal(request.access, "read-only");
+          calls++;
+          const evidence = JSON.parse(request.prompt.split("\n").at(-1));
+          let structured;
+          if (calls === 1) structured = READY;
+          else if (verifyFinding && calls === 3) structured = recheck(request);
+          else {
+            structured = complete({
+              snapshotFingerprint: evidence.snapshotFingerprint,
+              candidates: verifyFinding && calls === 2 ? [finding()] : [],
+            });
+          }
+          if (calls === racedTurn) {
+            before = await runStore.loadRun(runId);
+            report = await readFile(reportPath);
+            armed = true;
+            if (race === "capture-directory")
+              throw new CodexAdapterError("Synthetic provider failure", {
+                code: "ERR_CODEX_ISOLATION",
+                diagnosticClass: "isolation_workspace_policy",
+              });
+          }
+          return { structured, sessionId: `child-${calls}` };
+        },
+      };
+      const open = (store) =>
+        createRunner({
+          adapters: { codex: adapter },
+          runStore: store,
+          onActivity(activity) {
+            runId ??= activity.runId;
+            activities.push(activity);
+          },
+          workspace: {
+            ...workspace,
+            async inspect(...args) {
+              if (armed) inspections++;
+              return workspace.inspect(...args);
+            },
+            async snapshot(...args) {
+              if (blockInspection) {
+                laterInspections++;
+                throw new WorkspaceSafetyError("Synthetic inspection failure", {
+                  code: "ERR_WORKSPACE_INSPECTION",
+                });
+              }
+              return workspace.snapshot(...args);
+            },
+          },
+          loadConfiguration: async () =>
+            parseRunnerConfiguration(
+              '{"schemaVersion":1,"defaultBackend":"codex"}',
+            ),
+        });
+      const starting = open(runStore).run({
+        pipelineId: "audit",
+        projectPath,
+        taskPath,
+        projectConfigurationPath,
+      });
+      const baseline = race === "baseline";
+      if (baseline) await starting;
+      else await assert.rejects(starting, { code: SNAPSHOT_RACE_CODE });
+      assert.equal(fired, true);
+      assert.equal(calls, racedTurn);
+      const cold = createRunStore({ stateRoot });
+      const runner = open(cold);
+      const control = createMcpControlPlane({ runner, runStore: cold });
+      const saved = await cold.loadRun(runId);
+      const diagnostic = {
+        guard: baseline ? "audit-workflow" : "runner-adapter",
+        checkpoint: baseline
+          ? "audit-post-turn-baseline"
+          : "adapter-after-read-only",
+        workspaceGuard: baseline ? "control-directory" : race,
+        scopes: ["task"],
+        ...(baseline
+          ? {}
+          : { turnResult: verifyFinding ? "completed" : "failed" }),
+      };
+      assert.deepEqual(saved.pause, {
+        reason: baseline ? "workspace_changed" : "internal_failure",
+        ...(baseline ? { resumeState: "DISCOVER" } : {}),
+        code: SNAPSHOT_RACE_CODE,
+        auditSnapshotRace: diagnostic,
+      });
+      assert.equal(saved.activeTurn, null);
+      assert.equal(saved.pipelineState.history.at(-1).outcome, "interrupted");
+      assert.deepEqual(
+        saved.pipelineState.acceptedBatches,
+        before.pipelineState.acceptedBatches,
+      );
+      assert.equal(
+        saved.pipelineState.acceptedBatches.length,
+        verifyFinding ? 1 : 0,
+      );
+      assert.deepEqual(
+        saved.pipelineState.publication,
+        before.pipelineState.publication,
+      );
+      assert.deepEqual(saved.workspace, before.workspace);
+      assert.deepEqual(saved.hashes, before.hashes);
+      assert.deepEqual(await readFile(reportPath), report);
+      const status = await control.runStatus({ runId });
+      assert.deepEqual(status.pause.nextActions, []);
+      assert.match(
+        status.pause.explanation,
+        /receipt and bindings are retained/u,
+      );
+      const waited = await control.runWait({ runId, cursor: 0, timeoutMs: 0 });
+      assert.deepEqual(waited.pause, status.pause);
+      let output = "";
+      assert.equal(
+        await main(["status", "--run", runId], {
+          runner,
+          stdout: {
+            write: (value) => {
+              output += value;
+            },
+          },
+          stderr: { write: (value) => assert.fail(value) },
+        }),
+        0,
+      );
+      assert.ok(output.includes(status.pause.explanation));
+      assert.ok(output.includes(status.pause.evidence[1]));
+      if (!baseline) {
+        const message = `Audit failed: ${SNAPSHOT_RACE_CODE} (guard runner-adapter, checkpoint adapter-after-read-only, workspace guard ${race}, scope task).`;
+        assert.equal(saved.pipelineState.workflowState, "FAILED");
+        assert.match(
+          status.pause.explanation,
+          verifyFinding
+            ? /completed response was discarded/u
+            : /turn ended without an accepted response/u,
+        );
+        assert.ok(activities.some((activity) => activity.message === message));
+        const page = await control.runActivity({
+          runId,
+          cursor: 0,
+          limit: 100,
+        });
+        assert.ok(
+          page.activities.some((activity) => activity.message === message),
+        );
+        return;
+      }
+
+      async function refuse(checkpoint, key) {
+        let error = "";
+        assert.equal(
+          await main(["resume", "--run", runId], {
+            runner,
+            stdout: { write: (value) => assert.fail(value) },
+            stderr: {
+              write: (value) => {
+                error += value;
+              },
+            },
+          }),
+          1,
+        );
+        assert.equal(error, `${refusal}\n`);
+        await assert.rejects(
+          control.runResume({
+            runId,
+            action: null,
+            expectedRevision: checkpoint.revision,
+            idempotencyKey: key,
+          }),
+          { message: refusal },
+        );
+        const after = await cold.loadRun(runId);
+        assert.equal(after.revision, checkpoint.revision);
+        assert.deepEqual(after.stopRequest, checkpoint.stopRequest);
+        assert.deepEqual(after.pause, checkpoint.pause);
+      }
+      await refuse(saved, "direct-clean");
+      await writeFile(
+        projectConfigurationPath,
+        '{"schemaVersion":1,"defaultModel":"changed"}\n',
+      );
+      await refuse(saved, "direct-changed");
+      if (laterFailure === "inspection") {
+        await writeFile(projectConfigurationPath, configuration);
+        blockInspection = true;
+      }
+      const requestStop = (checkpoint, kind) =>
+        runner.requestOperatorStop({
+          runId,
+          expectedRevision: checkpoint.revision,
+          idempotencyKey: kind,
+          kind,
+        });
+      async function stop(checkpoint, kind, reason) {
+        const previousInspections = laterInspections;
+        const receipt = await requestStop(checkpoint, kind);
+        assert.equal(
+          (await cold.loadRun(runId)).stopRequest.reconciledRevision,
+          null,
+        );
+        await runner.resume({ runId, action: null });
+        const stopped = await createRunStore({ stateRoot }).loadRun(runId);
+        assert.equal(stopped.pause.reason, reason);
+        assert.deepEqual(stopped.pause.operatorResume, {
+          workflowState: "WAITING_FOR_USER",
+          pause: saved.pause,
+          activeTurn: null,
+        });
+        assert.equal(stopped.stopRequest.reconciledRevision, stopped.revision);
+        if (blockInspection) assert.ok(laterInspections > previousInspections);
+        assert.match(
+          (await control.runStatus({ runId })).pause.evidence[0],
+          /^Retained blocker:/u,
+        );
+        assert.deepEqual(await readFile(reportPath), report);
+        assert.deepEqual(
+          stopped.pipelineState.publication,
+          before.pipelineState.publication,
+        );
+        return { stopped, receipt };
+      }
+      const { stopped: paused, receipt } = await stop(
+        saved,
+        "pause_requested",
+        "operator_paused",
+      );
+      await writeFile(projectConfigurationPath, configuration);
+      blockInspection = false;
+      await refuse(paused, "retained-clean");
+      await writeFile(
+        projectConfigurationPath,
+        '{"schemaVersion":1,"defaultModel":"changed"}\n',
+      );
+      await refuse(paused, "retained-changed");
+      assert.deepEqual(await requestStop(saved, "pause_requested"), receipt);
+      if (laterFailure === "inspection") {
+        await writeFile(projectConfigurationPath, configuration);
+        blockInspection = true;
+      }
+      await stop(paused, "cancel_requested", "operator_canceled");
+      assert.equal(calls, racedTurn);
+    });
   }
 });

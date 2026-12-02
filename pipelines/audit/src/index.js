@@ -13,7 +13,7 @@ import {
   matchesAuditCatalogReservation,
   migrateOutputRecovery,
 } from "./output-recovery.js";
-import { assertAuditRun } from "./verification-contract.js";
+import { assertAuditRun, isAuditRaceStop } from "./verification-contract.js";
 import { reportPaths, REPORT_FILENAME } from "./publication-contract.js";
 import { runAudit } from "./publication.js";
 import { auditProjections, validateResumeAction } from "./projections.js";
@@ -44,7 +44,7 @@ const LAZY_ROLES = Object.freeze(["auditor"]);
 
 export const auditPipeline = Object.freeze({
   id: "audit",
-  stateVersion: 10,
+  stateVersion: 11,
   migrations: Object.freeze({
     1: ({ pipelineState }) => ({
       ...pipelineState,
@@ -88,7 +88,12 @@ export const auditPipeline = Object.freeze({
       );
       return { ...pipelineState, pendingClarificationAppend: null };
     },
+    // Version 11 admits audit-owned snapshot-race pauses; older pauses and
+    // pipeline state keep their saved disposition.
+    10: ({ pipelineState }) => ({ ...pipelineState }),
   }),
+  snapshotRaceDiagnostics: true,
+  retainsWorkspaceBlocker: isAuditRaceStop,
   roles: ROLES,
   resolveActiveRoles: (settings) =>
     settings?.mode === "lazy" ? LAZY_ROLES : ROLES,

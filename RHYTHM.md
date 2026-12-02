@@ -7,6 +7,15 @@ remain in the owning documentation.
 
 ## 2026-12-02
 
+- **Audit snapshot races retain a bounded diagnosis.** Workspace guards identify
+  the failed check and declaration scopes without exposing checked paths. Audit
+  treats adapter capture failures and baseline blockers as distinct outcomes and
+  accepts no discarded response. A validated journal event settles the turn and
+  reservation together where applicable, keeping accepted findings and published
+  report bindings. Operator stops retain baseline blockers through later drift,
+  and resume refuses before changing their checkpoint. Common envelope 29 and
+  audit version 11 protect this disposition across runtime versions.
+
 - **Reviewer permission denials keep the unapproved draft.** A read-only
   Reviewer's typed `permission_bash_unclassified` denial stays terminal
   `FAILED`/`internal_failure`: neither the class nor a matched native reason

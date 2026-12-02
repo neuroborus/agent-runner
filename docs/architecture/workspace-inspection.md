@@ -229,6 +229,28 @@ even when a later compact recapture is equal. The original
 `ERR_WORKSPACE_SNAPSHOT_RACE` establishes a failed capture without attributing
 its cause or establishing lasting drift.
 
+## Snapshot race evidence
+
+Failing checks retain the first workspace guard and its checked paths privately
+on the error. Inspection and snapshot capture discard the paths after deriving
+all containing declaration scopes. The resulting scopes are sorted and unique.
+`external` applies only when a known checked path has no containing declaration.
+An unmarked race has no workspace evidence.
+
+The workspace guards are `control-directory`, `control-alias`, `control-file`,
+`control-file-parent`, `control-set`, `capture-file`, `capture-directory`,
+`capture-link`, `capture-root-parent`, `capture-binding`, `capture-dependency`
+and `directory-open`. Control-set evidence uses the symmetric difference; a
+parent check uses the parent path. The scope vocabulary is `workspace`,
+`inspection`, `input`, `source`, `configuration`, `artifact`,
+`infrastructure`, `output`, `task`, `state` and `external`.
+
+`describeSnapshotRaceDetail` exposes the validated lifecycle labels or null,
+plus available guard, scopes and read-only adapter turn result. Workspace
+evidence remains available without lifecycle labels. No path, name or raw
+cause crosses this boundary. The original guards and the shared two-key
+snapshot-race contract retain their behavior.
+
 ## Confined Text Reads
 
 `readFile({path, projectPath, optional, maxBytes})` confines text input reads to a real

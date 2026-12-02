@@ -7,6 +7,10 @@ import {
   MAX_AUDIT_DIAGNOSTICS,
 } from "./diagnostics.js";
 import { projectAuditReport, REPORT_FILENAME } from "./publication-contract.js";
+import {
+  AUDIT_SNAPSHOT_RACE_CODE,
+  isAuditRaceStop,
+} from "./verification-contract.js";
 
 const RESUMABLE = Object.freeze([
   "clarification_append_interrupted",
@@ -64,6 +68,59 @@ const EXPLANATIONS = Object.freeze({
   internal_failure: "Audit failed.",
 });
 
+const RACE_REFUSAL =
+  "A workspace snapshot race prevented a valid snapshot; this audit cannot resume.";
+const RACE_OUTCOMES = Object.freeze({
+  "adapter-before-invocation":
+    "The pre-invocation capture failed, so no turn result exists.",
+  "audit-pre-turn-baseline":
+    "The pre-turn baseline check failed, so a new invocation was blocked.",
+  "audit-post-turn-baseline":
+    "The post-turn baseline check failed, so nothing was accepted.",
+});
+const TURN_OUTCOMES = Object.freeze({
+  completed:
+    "The post-turn capture failed, so the completed response was discarded and not accepted.",
+  failed:
+    "The post-turn capture failed, and the turn ended without an accepted response.",
+});
+
+function retainedPause(run) {
+  return ["operator_paused", "operator_canceled"].includes(run.pause?.reason)
+    ? (run.pause.operatorResume?.pause ?? null)
+    : run.pause;
+}
+
+// Static text only; every diagnostic value is shown or marked unavailable.
+function raceDiagnosis(run, pause) {
+  const race = pause.auditSnapshotRace;
+  if (race === undefined)
+    return {
+      explanation:
+        "A workspace snapshot race prevented a valid snapshot. Its cause is unknown.",
+      evidence: [],
+    };
+  const outcome =
+    race.checkpoint === "adapter-after-read-only"
+      ? (TURN_OUTCOMES[race.turnResult] ??
+        "The post-turn capture failed, and no response was accepted.")
+      : RACE_OUTCOMES[race.checkpoint];
+  const retention =
+    run.pipelineState.publication?.published == null
+      ? ""
+      : " The published audit report, its receipt and bindings are retained.";
+  return {
+    explanation: `A workspace snapshot race prevented a valid snapshot. ${outcome}${retention} This audit cannot resume.`,
+    evidence: [
+      `Snapshot guard ${race.guard}. Checkpoint ${race.checkpoint}.`,
+      `Workspace guard ${race.workspaceGuard ?? "unavailable"}. Scope ${race.scopes?.join(",") ?? "unavailable"}.`,
+      ...(race.checkpoint === "adapter-after-read-only"
+        ? [`Turn result ${race.turnResult ?? "unavailable"}.`]
+        : []),
+    ],
+  };
+}
+
 export function validateResumeAction(run, action) {
   if (run.pause?.reason === "audit_report_rendering_changed")
     throw new Error(
@@ -73,6 +130,7 @@ export function validateResumeAction(run, action) {
     throw new Error(
       "Audit report temporary custody cannot be verified; this audit cannot resume.",
     );
+  if (isAuditRaceStop(retainedPause(run))) throw new Error(RACE_REFUSAL);
   if (
     [
       "input_changed",
@@ -116,6 +174,16 @@ export const auditProjections = Object.freeze({
       ["invalid_discovery", "invalid_recheck"].includes(run.pause.reason) &&
       feedback != null &&
       CORRECTION_STATES[feedback.phase] === run.pause.resumeState;
+    const blocker = retainedPause(run);
+    const racePause = isAuditRaceStop(blocker)
+      ? blocker
+      : run.pipelineState.workflowState === "FAILED" &&
+          run.pause.reason === "internal_failure" &&
+          run.pause.code === AUDIT_SNAPSHOT_RACE_CODE
+        ? run.pause
+        : null;
+    const race = racePause === null ? null : raceDiagnosis(run, racePause);
+    const retained = racePause !== null && racePause !== run.pause;
     const diagnosticClass =
       run.pipelineState.workflowState === "FAILED" &&
       run.pause.reason === "internal_failure" &&
@@ -131,21 +199,27 @@ export const auditProjections = Object.freeze({
           : null,
       explanation: correcting
         ? "Audit structured content was rejected. Resume requests a complete corrected result within the remaining pass budget."
-        : diagnosticClass === "isolation_workspace_policy"
-          ? "The provider could not enforce the declared workspace policy. Preserve this failed audit and resolve provider/workspace compatibility before a separately authorized new audit."
-          : (EXPLANATIONS[run.pause.reason] ??
-            "No public diagnostic is available."),
+        : race !== null && !retained
+          ? race.explanation
+          : diagnosticClass === "isolation_workspace_policy"
+            ? "The provider could not enforce the declared workspace policy. Preserve this failed audit and resolve provider/workspace compatibility before a separately authorized new audit."
+            : (EXPLANATIONS[run.pause.reason] ??
+              "No public diagnostic is available."),
       evidence: Object.freeze(
-        correcting
-          ? feedback.diagnostics
-              .slice(0, MAX_AUDIT_DIAGNOSTICS)
-              .map((entry) => {
-                const diagnostic = auditDiagnostic(entry.field, entry.code);
-                return `${CORRECTION_STATES[feedback.phase]}: [${diagnostic.code}] ${diagnosticIssues(diagnostic)[0]}`;
-              })
-          : diagnosticClass === null
-            ? []
-            : [`Adapter diagnostic: ${diagnosticClass}.`],
+        race !== null
+          ? retained
+            ? [`Retained blocker: ${race.explanation}`, ...race.evidence]
+            : race.evidence
+          : correcting
+            ? feedback.diagnostics
+                .slice(0, MAX_AUDIT_DIAGNOSTICS)
+                .map((entry) => {
+                  const diagnostic = auditDiagnostic(entry.field, entry.code);
+                  return `${CORRECTION_STATES[feedback.phase]}: [${diagnostic.code}] ${diagnosticIssues(diagnostic)[0]}`;
+                })
+            : diagnosticClass === null
+              ? []
+              : [`Adapter diagnostic: ${diagnosticClass}.`],
       ),
       resumeState: resumable ? (run.pause.resumeState ?? null) : null,
       nextActions: Object.freeze(

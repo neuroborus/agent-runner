@@ -38,7 +38,79 @@ const CHECKPOINTS = new Set([
   "stop-boundary",
 ]);
 
+// Workspace evidence names only the failing check and declaration scopes.
+export const SNAPSHOT_RACE_WORKSPACE_GUARDS = Object.freeze([
+  "control-directory",
+  "control-alias",
+  "control-file",
+  "control-file-parent",
+  "control-set",
+  "capture-file",
+  "capture-directory",
+  "capture-link",
+  "capture-root-parent",
+  "capture-binding",
+  "capture-dependency",
+  "directory-open",
+]);
+export const SNAPSHOT_RACE_SCOPES = Object.freeze([
+  "workspace",
+  "inspection",
+  "input",
+  "source",
+  "configuration",
+  "artifact",
+  "infrastructure",
+  "output",
+  "task",
+  "state",
+  "external",
+]);
+const WORKSPACE_GUARDS = new Set(SNAPSHOT_RACE_WORKSPACE_GUARDS);
+const TURN_RESULTS = new Set(["completed", "failed"]);
+
 const observations = new WeakMap();
+const details = new WeakMap();
+const turnResults = new WeakMap();
+
+// The innermost failing check owns the evidence; enclosing checks that observe
+// the same error never replace it. Checked paths stay internal.
+export function markSnapshotRace(cause, workspaceGuard, paths) {
+  if (
+    cause?.code === SNAPSHOT_RACE_CODE &&
+    WORKSPACE_GUARDS.has(workspaceGuard) &&
+    !details.has(cause)
+  )
+    details.set(cause, { workspaceGuard, paths: [...paths] });
+  return cause;
+}
+
+// Inspection and snapshot entry points translate checked paths into every
+// containing declaration scope, then drop the paths. A known path outside
+// every declaration is external.
+export function scopeSnapshotRace(cause, scopesOf) {
+  const detail = details.get(cause);
+  if (detail?.paths === undefined) return;
+  const scopes = new Set();
+  for (const path of detail.paths) {
+    const containing = scopesOf(path);
+    for (const scope of containing.length === 0 ? ["external"] : containing)
+      scopes.add(scope);
+  }
+  details.set(cause, {
+    workspaceGuard: detail.workspaceGuard,
+    scopes: [...scopes].sort(),
+  });
+}
+
+export function markSnapshotRaceTurnResult(cause, turnResult) {
+  if (
+    cause?.code === SNAPSHOT_RACE_CODE &&
+    TURN_RESULTS.has(turnResult) &&
+    !turnResults.has(cause)
+  )
+    turnResults.set(cause, turnResult);
+}
 
 export function normalizeSnapshotRace(value) {
   if (
@@ -79,6 +151,19 @@ export function describeSnapshotRace(cause) {
         snapshotRace,
         message: `${SNAPSHOT_RACE_CODE} prevented a valid workspace snapshot. ${evidence(snapshotRace)}`,
       };
+}
+
+// Workspace evidence is available with or without shared lifecycle labels.
+export function describeSnapshotRaceDetail(cause) {
+  if (cause?.code !== SNAPSHOT_RACE_CODE) return null;
+  const detail = details.get(cause);
+  const turnResult = turnResults.get(cause);
+  return {
+    snapshotRace: normalizeSnapshotRace(observations.get(cause)),
+    ...(detail === undefined ? {} : { workspaceGuard: detail.workspaceGuard }),
+    ...(detail?.scopes?.length > 0 ? { scopes: [...detail.scopes] } : {}),
+    ...(turnResult === undefined ? {} : { turnResult }),
+  };
 }
 
 export function workspaceChangePause(cause) {

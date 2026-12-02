@@ -14,6 +14,7 @@ import {
   main,
 } from "../src/index.js";
 import { createStateJournal } from "../src/state/journal.js";
+import { RUN_STATE_SCHEMA_VERSION } from "../src/state/index.js";
 import { createTrustedValidationSnapshot } from "../src/trusted-validation/index.js";
 import {
   createWorkspaceService,
@@ -359,7 +360,7 @@ test("cold workspace races block journaled turns, recorded custody, and accepted
       const before = await coldJournal.loadRun(f.runId);
       assert.equal(
         before.schemaVersion,
-        predecessor && !historicalMigration ? 27 : 28,
+        predecessor && !historicalMigration ? 27 : RUN_STATE_SCHEMA_VERSION,
       );
       assert.equal(
         before.pipelineStateVersion,
@@ -929,7 +930,10 @@ test("a cold workspace race retains trusted preparation custody without a stop",
       }
       if (predecessor) await usePredecessorPreparation(directory, f.runId);
       const before = await journal.loadRun(f.runId);
-      assert.equal(before.schemaVersion, predecessor ? 27 : 28);
+      assert.equal(
+        before.schemaVersion,
+        predecessor ? 27 : RUN_STATE_SCHEMA_VERSION,
+      );
       assert.equal(
         before.pipelineStateVersion,
         predecessor ? 45 : planExecutionPipeline.stateVersion,
@@ -1236,7 +1240,7 @@ test("operator stops retain cold workspace diagnoses and verified drift", async 
         assert.equal(interruptMigration, false);
         const replay = createRunStore({ stateRoot: cold.rootPath });
         stopped = await replay.loadRun(f.runId);
-        assert.equal(stopped.schemaVersion, 28);
+        assert.equal(stopped.schemaVersion, RUN_STATE_SCHEMA_VERSION);
         assert.equal(stopped.stopRequest.reconciledRevision, stopped.revision);
         assert.deepEqual(await replay.requestOperatorStop(stopInput), request);
         assert.equal(f.calls.length, turns);
@@ -1907,7 +1911,10 @@ test("post-publication snapshot diagnostics use the retired publisher revision w
       assert.equal(blocked.pause.reason, "workspace_changed");
       assert.equal(blocked.pause.code, SNAPSHOT_RACE_CODE);
       // A predecessor envelope saves the blocker against its own checkpoint.
-      assert.equal(blocked.schemaVersion, predecessor ? 27 : 28);
+      assert.equal(
+        blocked.schemaVersion,
+        predecessor ? 27 : RUN_STATE_SCHEMA_VERSION,
+      );
       assert.equal(
         blocked.pipelineStateVersion,
         predecessor ? 45 : planExecutionPipeline.stateVersion,

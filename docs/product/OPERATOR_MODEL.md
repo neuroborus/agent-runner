@@ -795,6 +795,12 @@ issues. Reports contain only caller-supplied bounded Markdown; the runner does
 not attach logs or secrets automatically. Reports are published to the
 [global issue store](#global-issue-store).
 
+An audit snapshot-race diagnostic reports only the failed stage and bounded
+workspace scopes. A baseline race blocks continuation even when retained by
+an operator pause or cancellation or followed by configuration drift. Published
+report bytes and receipts remain available. See
+[audit snapshot races](../user/pipelines.md#audit-snapshot-races).
+
 ## Global issue store
 
 Deliberately reported issues form one cross-project backlog in a private

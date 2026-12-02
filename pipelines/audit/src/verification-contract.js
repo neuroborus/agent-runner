@@ -1,5 +1,8 @@
 import { acceptsCleanRecheck, recheckRole } from "./cycles.js";
-import { assertCorrectionFeedback } from "./correction-feedback.js";
+import {
+  assertCorrectionFeedback,
+  CORRECTION_STATES,
+} from "./correction-feedback.js";
 import {
   assertAudit,
   assertAuditResult,
@@ -28,6 +31,123 @@ const OUTCOMES = [
   "corrected",
   "clean",
 ];
+
+export const AUDIT_SNAPSHOT_RACE_CODE = "ERR_WORKSPACE_SNAPSHOT_RACE";
+// Literal copies of the workspace vocabularies; audit owns its persisted shape.
+export const AUDIT_RACE_WORKSPACE_GUARDS = Object.freeze([
+  "control-directory",
+  "control-alias",
+  "control-file",
+  "control-file-parent",
+  "control-set",
+  "capture-file",
+  "capture-directory",
+  "capture-link",
+  "capture-root-parent",
+  "capture-binding",
+  "capture-dependency",
+  "directory-open",
+]);
+export const AUDIT_RACE_SCOPES = Object.freeze([
+  "workspace",
+  "inspection",
+  "input",
+  "source",
+  "configuration",
+  "artifact",
+  "infrastructure",
+  "output",
+  "task",
+  "state",
+  "external",
+]);
+export const AUDIT_RACE_ADAPTER_CHECKPOINTS = Object.freeze([
+  "adapter-before-invocation",
+  "adapter-after-read-only",
+]);
+const RACE_SHAPES = Object.freeze({
+  internal_failure: {
+    guard: "runner-adapter",
+    checkpoints: AUDIT_RACE_ADAPTER_CHECKPOINTS,
+  },
+  workspace_changed: {
+    guard: "audit-workflow",
+    checkpoints: ["audit-pre-turn-baseline", "audit-post-turn-baseline"],
+  },
+});
+
+function validRace(value, reason) {
+  const shape = RACE_SHAPES[reason];
+  if (
+    value === null ||
+    typeof value !== "object" ||
+    ![Object.prototype, null].includes(Object.getPrototypeOf(value))
+  )
+    return false;
+  const { guard, checkpoint, workspaceGuard, scopes, turnResult, ...extra } =
+    value;
+  return (
+    Object.keys(extra).length === 0 &&
+    guard === shape.guard &&
+    shape.checkpoints.includes(checkpoint) &&
+    (!Object.hasOwn(value, "workspaceGuard") ||
+      AUDIT_RACE_WORKSPACE_GUARDS.includes(workspaceGuard)) &&
+    (!Object.hasOwn(value, "scopes") ||
+      (Array.isArray(scopes) &&
+        scopes.length > 0 &&
+        [...scopes].every(
+          (scope, index) =>
+            AUDIT_RACE_SCOPES.includes(scope) &&
+            (index === 0 || scopes[index - 1] < scope),
+        ))) &&
+    (!Object.hasOwn(value, "turnResult") ||
+      (["completed", "failed"].includes(turnResult) &&
+        checkpoint === "adapter-after-read-only"))
+  );
+}
+
+const hasFields = (pause, fields) =>
+  Object.keys(pause).length === fields.length &&
+  fields.every((field) => Object.hasOwn(pause, field));
+
+/** A labeled workflow race stop, either top-level or retained by an operator stop. */
+export function isAuditRaceStop(pause) {
+  return (
+    pause !== null &&
+    typeof pause === "object" &&
+    hasFields(pause, ["reason", "resumeState", "code", "auditSnapshotRace"]) &&
+    pause.reason === "workspace_changed" &&
+    Object.values(CORRECTION_STATES).includes(pause.resumeState) &&
+    pause.code === AUDIT_SNAPSHOT_RACE_CODE &&
+    validRace(pause.auditSnapshotRace, "workspace_changed")
+  );
+}
+
+function assertAuditSnapshotRace(run) {
+  const { pause } = run;
+  const state = run.pipelineState;
+  if (Object.hasOwn(pause ?? {}, "auditSnapshotRace"))
+    assertAudit(
+      pause.reason === "internal_failure"
+        ? state.workflowState === "FAILED" &&
+            hasFields(pause, ["reason", "code", "auditSnapshotRace"]) &&
+            pause.code === AUDIT_SNAPSHOT_RACE_CODE &&
+            validRace(pause.auditSnapshotRace, "internal_failure")
+        : state.workflowState === "WAITING_FOR_USER" && isAuditRaceStop(pause),
+      "Audit snapshot race diagnostic is invalid.",
+    );
+  const checkpoint = pause?.operatorResume;
+  if (Object.hasOwn(checkpoint?.pause ?? {}, "auditSnapshotRace"))
+    assertAudit(
+      isAuditRaceStop(checkpoint.pause) &&
+        checkpoint.workflowState === "WAITING_FOR_USER" &&
+        ((pause.reason === "operator_paused" &&
+          state.workflowState === "WAITING_FOR_USER") ||
+          (pause.reason === "operator_canceled" &&
+            state.workflowState === "CANCELED")),
+      "Audit retained snapshot race diagnostic is invalid.",
+    );
+}
 
 function normalizeDecision(value, entry, path = "recheck.decisions[0]") {
   exact(
@@ -184,6 +304,7 @@ export function assertAuditRun(run) {
       "Audit terminal provider diagnostic is invalid.",
     );
   }
+  assertAuditSnapshotRace(run);
   assertCorrectionFeedback(run);
   assertOutputRecovery(run);
   assertPublication(run);

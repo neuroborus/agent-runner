@@ -477,8 +477,11 @@ export async function reconcileOperatorStop({
   }
   // Directory turns have no Git effects to reconcile. A saved workspace
   // blocker remains authoritative even if another inspection fails.
+  const retainedBlocker =
+    pipeline.retainsWorkspaceBlocker?.(current.pause) === true;
   const workspaceBlocked =
     submittedDrift ||
+    retainedBlocker ||
     (custom &&
       [
         "workspace_changed",
@@ -547,7 +550,7 @@ export async function reconcileOperatorStop({
           activeTurn: canceledRestatement ? null : checkpoint.activeTurn,
         },
         null,
-        configurationFailure,
+        retainedBlocker ? null : configurationFailure,
         false,
         checkpoint.pause?.snapshotRace ??
           describeSnapshotRace(workspaceFailure)?.snapshotRace,

@@ -9,6 +9,8 @@ import { promisify } from "node:util";
 
 import {
   createWorkspaceService,
+  describeSnapshotRaceDetail,
+  SNAPSHOT_RACE_CODE,
   WorkspaceSafetyError,
 } from "../../src/workspace/index.js";
 
@@ -2418,4 +2420,234 @@ test("default control queries and full inspection keep the short-circuit listing
     assert.equal(error.code, "ERR_WORKSPACE_SNAPSHOT_RACE");
     assert.equal(service.classifyControlFailure(error), null);
   }
+});
+
+function raceEvidence(root, expected) {
+  return (cause) => {
+    assert.equal(cause.code, SNAPSHOT_RACE_CODE);
+    assert.ok(!cause.message.includes(root));
+    assert.deepEqual(describeSnapshotRaceDetail(cause), {
+      snapshotRace: null,
+      ...expected,
+    });
+    return true;
+  };
+}
+
+test("external sibling creation during the configuration ancestor probe leaves inspection valid", async (t) => {
+  const { root, workspacePath, stateRoot } = await fixture(t);
+  const configRoot = join(root, "settings");
+  const config = join(configRoot, "project.json");
+  const sibling = join(configRoot, "sibling");
+  await fs.mkdir(configRoot);
+  await fs.writeFile(config, "{}\n");
+  let fired = false;
+  const service = createWorkspaceService({
+    fileSystem: {
+      ...fs,
+      async lstat(path, options) {
+        if (!fired && path === join(configRoot, "HEAD")) {
+          fired = true;
+          await fs.mkdir(sibling);
+        }
+        return fs.lstat(path, options);
+      },
+    },
+  });
+  const result = await service.inspect({
+    workspacePath,
+    stateRoot,
+    configurationPaths: [config],
+  });
+  assert.equal(fired, true);
+  assert.ok((await fs.stat(sibling)).isDirectory());
+  await service.snapshot({ inspection: result });
+});
+
+test("task listing and capture races report the exact guard and declaration", async (t) => {
+  const { root, workspacePath, stateRoot } = await fixture(t);
+  const taskPath = join(root, "task");
+  const source = join(workspacePath, "source.txt");
+  await fs.mkdir(taskPath);
+  await fs.writeFile(join(taskPath, "task.md"), "Inspect source\n");
+  await fs.writeFile(source, "Unchanged\n");
+  let armed;
+  let fired;
+  async function transientEdit() {
+    fired = armed;
+    armed = undefined;
+    const path = join(taskPath, "transient");
+    await fs.writeFile(path, "");
+    await fs.rm(path);
+    await fs.utimes(taskPath, 1, 1);
+  }
+  const service = createWorkspaceService({
+    fileSystem: {
+      ...fs,
+      async readdir(path, options) {
+        if (armed === "controls" && (await fs.realpath(path)) === taskPath)
+          await transientEdit();
+        return fs.readdir(path, options);
+      },
+      async open(path, flags) {
+        if (armed === "capture" && path.endsWith("/task.md"))
+          await transientEdit();
+        return fs.open(path, flags);
+      },
+    },
+  });
+  const inspect = () => service.inspect({ workspacePath, stateRoot, taskPath });
+  const inspection = await inspect();
+  const baseline = service.snapshotBaseline(
+    await service.snapshot({ inspection }),
+  );
+  armed = "controls";
+  await assert.rejects(
+    inspect(),
+    raceEvidence(root, {
+      workspaceGuard: "control-directory",
+      scopes: ["task"],
+    }),
+  );
+  assert.equal(fired, "controls");
+  await fs.utimes(taskPath, 2, 2);
+  armed = "capture";
+  await assert.rejects(
+    service.snapshot({ inspection }),
+    raceEvidence(root, {
+      workspaceGuard: "capture-directory",
+      scopes: ["task"],
+    }),
+  );
+  assert.equal(fired, "capture");
+  service.assertUnchanged({
+    before: baseline,
+    after: await service.snapshot({ inspection }),
+  });
+  assert.equal(await fs.readFile(source, "utf8"), "Unchanged\n");
+});
+
+test("control file and parent guards scope the path each read actually checked", async (t) => {
+  const { root, workspacePath, stateRoot } = await fixture(t);
+  const control = join(workspacePath, ".git");
+  await fs.mkdir(join(root, "metadata"));
+  await fs.writeFile(control, "gitdir: ../metadata\n");
+  let guard;
+  let anchor;
+  let fired;
+  const service = createWorkspaceService({
+    fileSystem: {
+      ...fs,
+      async open(path, flags) {
+        const handle = await fs.open(path, flags);
+        if (!path.endsWith("/.git")) return handle;
+        anchor = dirname(path);
+        if (guard === "control-file") {
+          fired = guard;
+          await fs.appendFile(control, "\n");
+        }
+        return handle;
+      },
+      async realpath(path) {
+        if (guard === "control-file-parent" && path === anchor) {
+          fired = guard;
+          return root;
+        }
+        return fs.realpath(path);
+      },
+    },
+  });
+  const inspect = () =>
+    service.inspect({
+      workspacePath,
+      stateRoot,
+      configurationPaths: [control],
+    });
+  guard = "control-file";
+  await assert.rejects(
+    inspect(),
+    raceEvidence(root, {
+      workspaceGuard: guard,
+      scopes: ["configuration", "workspace"],
+    }),
+  );
+  assert.equal(fired, guard);
+  await fs.writeFile(control, "gitdir: ../metadata\n");
+  anchor = undefined;
+  guard = "control-file-parent";
+  await assert.rejects(
+    inspect(),
+    raceEvidence(root, {
+      workspaceGuard: guard,
+      scopes: ["workspace"],
+    }),
+  );
+  assert.equal(fired, guard);
+});
+
+test("capture scopes a root-parent race to the parent and control-set changes to changed controls", async (t) => {
+  const { root, workspacePath, stateRoot } = await fixture(t);
+  const source = join(workspacePath, "source.txt");
+  const configRoot = join(root, "settings");
+  const config = join(configRoot, "project.json");
+  await fs.mkdir(configRoot);
+  await fs.writeFile(config, "{}\n");
+  await fs.writeFile(source, "Unchanged\n");
+  let guard;
+  let anchor;
+  let fired;
+  const service = createWorkspaceService({
+    fileSystem: {
+      ...fs,
+      async open(path, flags) {
+        if (guard === "capture-root-parent" && path.endsWith("/project.json"))
+          anchor = dirname(path);
+        if (guard === "control-set" && path.endsWith("/source.txt")) {
+          fired = guard;
+          await fs.mkdir(join(configRoot, ".git"));
+        }
+        return fs.open(path, flags);
+      },
+      async realpath(path) {
+        if (guard === "capture-root-parent" && path === anchor) {
+          fired = guard;
+          return root;
+        }
+        return fs.realpath(path);
+      },
+    },
+  });
+  const inspection = await service.inspect({
+    workspacePath,
+    stateRoot,
+    inspectionPaths: [source],
+    configurationPaths: [config],
+  });
+  guard = "capture-root-parent";
+  await assert.rejects(
+    service.snapshot({ inspection }),
+    raceEvidence(root, {
+      workspaceGuard: guard,
+      scopes: ["external"],
+    }),
+  );
+  assert.equal(fired, guard);
+  guard = "control-set";
+  await assert.rejects(
+    service.snapshot({ inspection }),
+    raceEvidence(root, {
+      workspaceGuard: guard,
+      scopes: ["external"],
+    }),
+  );
+  assert.equal(fired, guard);
+  assert.deepEqual(
+    describeSnapshotRaceDetail(
+      new WorkspaceSafetyError("Synthetic race", {
+        code: SNAPSHOT_RACE_CODE,
+      }),
+    ),
+    { snapshotRace: null },
+  );
+  assert.equal(describeSnapshotRaceDetail(new Error("Other failure")), null);
 });

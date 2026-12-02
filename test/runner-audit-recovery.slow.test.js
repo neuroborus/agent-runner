@@ -21,6 +21,11 @@ import { main } from "../src/index.js";
 import { createMcpControlPlane } from "../src/mcp/index.js";
 import { createRunner } from "../src/runner/index.js";
 import { createRunStore } from "../src/state/index.js";
+import {
+  createWorkspaceService,
+  SNAPSHOT_RACE_CODE,
+  WorkspaceSafetyError,
+} from "../src/workspace/index.js";
 import { availabilityFailure } from "./support/availability.js";
 import { assertColdReadbackRejection } from "./support/clarification-append.js";
 import {
@@ -376,7 +381,7 @@ test("cold clarification append audit legacy migration grants no proof and refus
         code: "ERR_UNSUPPORTED_BACKEND",
       });
       const paused = await cold.store.loadRun(runId);
-      assert.equal(paused.pipelineStateVersion, 10);
+      assert.equal(paused.pipelineStateVersion, auditPipeline.stateVersion);
       assert.equal(paused.pipelineState.pendingClarificationAppend, null);
       assert.equal(paused.pipelineState.pendingEdit, null);
       assert.equal(paused.pipelineState.clarificationRounds, 0);
@@ -505,7 +510,7 @@ test("combined pending revisions survive exhaustion, legacy cold migration and i
   assert.equal(f.calls.length, turns);
   const replacement = f.open();
   const saved = await replacement.store.loadRun(legacyRunId);
-  assert.equal(saved.pipelineStateVersion, 10);
+  assert.equal(saved.pipelineStateVersion, auditPipeline.stateVersion);
   assert.equal(saved.pause, null);
   assert.deepEqual(saved.pipelineState.outputRecovery, outputRecovery);
   assert.deepEqual(frozen(saved), frozen(waiting));
@@ -633,7 +638,8 @@ test("combined pending revisions survive exhaustion, legacy cold migration and i
   assert.ok(
     history.events.some(
       ({ state, activity }) =>
-        state.pipelineStateVersion === 10 && activity?.kind === "migrated",
+        state.pipelineStateVersion === auditPipeline.stateVersion &&
+        activity?.kind === "migrated",
     ),
   );
 });
@@ -952,5 +958,169 @@ test("failure and cancellation after exhaustion stay inert across cold resume", 
         /PRIVATE_PROVIDER_MESSAGE/u,
       );
     });
+  }
+});
+
+test("cold audit replay recovers atomic race settlements and distinguishes a rejected append", async (t) => {
+  for (const [checkpoint, rejectAppend] of [
+    ["audit-pre-turn-baseline", false],
+    ["audit-post-turn-baseline", false],
+    ["adapter-after-read-only", false],
+    ["adapter-after-read-only", true],
+  ]) {
+    await t.test(
+      `${checkpoint}: ${rejectAppend ? "before append" : "after append"}`,
+      async (t) => {
+        const f = await fixture(t, "independent");
+        const cold = f.open();
+        const workspace = createWorkspaceService();
+        const race = new WorkspaceSafetyError("Synthetic snapshot race", {
+          code: SNAPSHOT_RACE_CODE,
+        });
+        const interruption = new Error("Controlled settlement interruption");
+        const preTurn = checkpoint === "audit-pre-turn-baseline";
+        const postTurn = checkpoint === "audit-post-turn-baseline";
+        let runId;
+        let armed = false;
+        let inspections = 0;
+        let fired = false;
+        let beforeAppend;
+        let published;
+        let report;
+        const store = createRunStore({
+          stateRoot: f.stateRoot,
+          async onTransitionBoundary(boundary) {
+            if (!rejectAppend && fired && boundary === "event-appended") {
+              const saved = await cold.store.loadRun(runId);
+              if (saved.pause?.auditSnapshotRace?.checkpoint === checkpoint) {
+                published = saved;
+                throw interruption;
+              }
+            }
+          },
+        });
+        f.outputs.push(READY, async (request) => {
+          assert.equal(preTurn, false, "Unexpected discovery launch");
+          report = await f.report();
+          armed = true;
+          return clean(request);
+        });
+        const runner = f.open({
+          runStore: {
+            ...store,
+            async transitionRun(...args) {
+              const saved = await store.transitionRun(...args);
+              if (
+                preTurn &&
+                saved.pipelineState.history.at(-1)?.outcome === "running"
+              ) {
+                report = await f.report();
+                armed = true;
+              }
+              return saved;
+            },
+            async finishAgentTurn(lease, turn, options) {
+              if (!rejectAppend || options?.patch === undefined)
+                return store.finishAgentTurn(lease, turn, options);
+              beforeAppend = await cold.store.loadRun(runId);
+              return store.finishAgentTurn(lease, turn, {
+                ...options,
+                validate(next, prior) {
+                  options.validate(next, prior);
+                  assert.deepEqual(prior, beforeAppend);
+                  assert.equal(
+                    next.pause.auditSnapshotRace.checkpoint,
+                    checkpoint,
+                  );
+                  throw interruption;
+                },
+              });
+            },
+          },
+          workspace: {
+            ...workspace,
+            async inspect(...args) {
+              if (armed && ++inspections === (postTurn ? 2 : 1)) {
+                armed = false;
+                fired = true;
+                throw race;
+              }
+              return workspace.inspect(...args);
+            },
+          },
+          onActivity: (activity) => {
+            runId ??= activity.runId;
+          },
+        }).runner;
+        await assert.rejects(
+          runner.run(f.input),
+          (cause) => cause === interruption,
+        );
+        assert.equal(fired, true);
+        assert.equal(f.calls.length, preTurn ? 1 : 2);
+        const reopened = f.open();
+        const history = await reopened.store.loadRunHistory(runId);
+        assert.equal(await f.report(), report);
+        if (rejectAppend) {
+          assert.ok(beforeAppend);
+          assert.equal(published, undefined);
+          assert.deepEqual(history.run, beforeAppend);
+          assert.deepEqual(history.events.at(-1).state.activeTurn, {
+            role: "auditor",
+            phase: "discovery",
+          });
+          assert.equal(history.run.pipelineState.history[0].outcome, "running");
+          assert.equal(history.run.pause, null);
+          return;
+        }
+
+        assert.deepEqual(history.run, published);
+        const { state: prior } = history.events.at(-2);
+        const { state: settled, activity } = history.events.at(-1);
+        assert.equal(settled.revision, prior.revision + 1);
+        assert.equal(prior.pipelineState.history.at(-1).outcome, "running");
+        assert.deepEqual(
+          prior.activeTurn,
+          preTurn
+            ? null
+            : {
+                role: "auditor",
+                phase: "discovery",
+              },
+        );
+        assert.equal(settled.activeTurn, null);
+        assert.equal(
+          settled.pipelineState.history.at(-1).outcome,
+          "interrupted",
+        );
+        assert.equal(settled.pause.auditSnapshotRace.checkpoint, checkpoint);
+        assert.deepEqual(
+          settled.pipelineState.publication,
+          prior.pipelineState.publication,
+        );
+        assert.ok(settled.pipelineState.publication.published);
+        assert.deepEqual(frozen(settled), frozen(prior));
+        if (preTurn || postTurn) {
+          assert.equal(settled.pipelineState.workflowState, "WAITING_FOR_USER");
+          await assert.rejects(
+            reopened.runner.resume({ runId, action: null }),
+            {
+              code: "ERR_INAPPLICABLE_RESUME_ACTION",
+            },
+          );
+        } else {
+          assert.equal(settled.pipelineState.workflowState, "FAILED");
+          assert.equal(activity.kind, "failed");
+          assert.match(
+            activity.message,
+            /workspace guard unavailable, scope unavailable/u,
+          );
+          await reopened.runner.resume({ runId, action: null });
+        }
+        assert.equal(f.calls.length, preTurn ? 1 : 2);
+        assert.deepEqual(await reopened.store.loadRun(runId), settled);
+        assert.equal(await f.report(), report);
+      },
+    );
   }
 });

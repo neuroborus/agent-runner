@@ -61,13 +61,26 @@ authority. New launches retain the same persisted shape with null ancestry and
 control-group fields; no global pre-launch process census is required. Valid old
 records with or without those optional proofs use the same ownership policy.
 
+## Audit snapshot-race barrier
+
+Common envelope version 29 protects the audit-owned
+[`auditSnapshotRace` pause](../../../pipelines/audit/docs/SPEC.md#workspace-snapshot-races)
+from older readers that could otherwise overwrite or unwrap it. Version 28
+has identity envelope normalization and upgrades through the leased runtime
+migration. Audit state version 10 also migrates by identity to 11.
+Release compatibility metadata records envelope 29 and audit 11. Both
+versions contribute to the detached token, and the common runtime compatibility
+token is `1:29`. An older reader fails with
+`ERR_RUNTIME_VERSION_SKEW` on load, before status, an operator stop,
+detached stop reconciliation or a cold-resume configuration pause can
+interpret or write the checkpoint.
+
 ## Catalog recovery evidence
 
 Common envelope version 28 adds the private per-role completion receipts of
 [explicit-model catalog recovery](../recovery/journal.md#explicit-model-catalog-recovery).
 Migration starts with empty receipts and retains terminal workflow states.
-Current release compatibility metadata uses envelope 28, and the derived
-detached token `1:28` rejects mixed runtimes.
+Version 28 remains a supported predecessor.
 
 Common run-envelope version 28 with version-2 observations adds optional
 rejection evidence on failed attempts. At terminal settlement, Runner derives

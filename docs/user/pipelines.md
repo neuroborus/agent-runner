@@ -283,6 +283,19 @@ gate, no pending verification, unchanged bindings and verified complete publicat
 Zero or Critical findings can accompany success. Findings grant no fixes, Git
 effects or automatic issue creation.
 
+#### Audit snapshot races
+
+A snapshot race means a guarded read could not produce a valid workspace
+snapshot. CLI and MCP status identify the checkpoint and any available
+workspace guard and scope. If capture failed after a completed agent turn,
+its response was discarded. If the race occurred during the pre-turn baseline
+check, it blocked the invocation. Earlier accepted findings and the last
+published report are retained.
+
+A labeled baseline race blocks resume, including after an operator pause.
+Pause and cancel preserve the diagnosis under the operator checkpoint. A
+code-only race in an older failed audit leaves the cause unknown.
+
 ### Init
 
 Init freezes target-bound integrated or external

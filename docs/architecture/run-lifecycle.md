@@ -45,6 +45,15 @@ recovery gates. A guarded settlement carrying a pre-append validator or
 observation retirement is refused while provider-response reconciliation is
 pending; that reconciliation is armed after a successful response and, among
 failed responses, only for authentication or output exhaustion.
+A pipeline may opt into patched `finishAgentTurn` retirement. Runner reconciles
+the provider response first and forwards the pipeline's run validator and
+optional activity. The store rejects keys outside `pipelineState` and `pause`
+before loading. Under its exclusive lease it checks pending stops, preparation
+or process custody, and the exact active turn in that order. Patched retirement
+then requires no retained execution resource. The normalized transition must
+pass stop-progress and pipeline validation before the single event that clears
+the turn and interrupts open observations. Unpatched retirement keeps the
+existing behavior.
 Configuration-drift handling preserves a declared nonresumable disposition and
 its terminal evidence. Recovery still validates saved state and canonical ownership
 and retires owned work; retaining the failure accepts no changed configuration.
@@ -122,6 +131,17 @@ secondary evidence through clean retries. An existing validation-policy
 blocker keeps its disposition and evidence when workspace verification races.
 A race during full frozen capture preserves a terminal custom checkpoint's
 disposition, revision and saved diagnosis.
+
+Audit declares adapter snapshot diagnostics and a predicate for retaining its
+validated workspace blocker. Runner supplies only a read-only diagnostic
+description to audit, with a completed or failed turn marker for a race in
+post-invocation capture. Configuration checks and stop settlement preserve the
+exact audit blocker, including beneath an operator checkpoint. After explicit
+stop-checkpoint handling and before recovery can reinspect or restore an
+operator pause, resume checks the saved blocker and returns the descriptor's
+refusal without appending. A pending stop takes the normal reconciliation path.
+The [audit specification](../../pipelines/audit/docs/SPEC.md#workspace-snapshot-races)
+owns the diagnostic and disposition.
 
 Directory bindings freeze normalized local inputs (including criterion files
 when declared), sources, outputs, configuration, infrastructure and artifact

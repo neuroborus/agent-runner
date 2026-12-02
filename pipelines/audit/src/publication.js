@@ -11,6 +11,7 @@ export async function runAudit({ run, runtime, operatorStop = false }) {
   assertAuditRun(run);
   if (operatorStop) return runAuditDiscovery({ run, runtime, operatorStop });
   let current = run;
+  let settlingRace = false;
   const [path, temporaryPath] = reportPaths(run.taskPath);
   const save = async (patch, options) => {
     current = await runtime.transition(patch, options);
@@ -138,8 +139,16 @@ export async function runAudit({ run, runtime, operatorStop = false }) {
       run: current,
       runtime: {
         ...runtime,
+        finishAgentTurn: async (turn, options) => {
+          settlingRace = options?.patch !== undefined;
+          current = await runtime.finishAgentTurn(turn, options);
+          settlingRace = false;
+          return current;
+        },
         transition: async (patch, options) => {
+          settlingRace = Object.hasOwn(patch.pause ?? {}, "auditSnapshotRace");
           await save(patch, options);
+          settlingRace = false;
           // Editor windows retain the last accepted projection without writes.
           const state = current.pipelineState;
           if (
@@ -164,6 +173,7 @@ export async function runAudit({ run, runtime, operatorStop = false }) {
     }
     return current;
   } catch (cause) {
+    if (settlingRace) throw cause;
     const reason = {
       ERR_AUDIT_REPORT_CHANGED: "audit_report_changed",
       ERR_WORKSPACE_REPORT_CHANGED: "audit_report_changed",

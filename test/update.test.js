@@ -18,6 +18,10 @@ import {
 } from "../src/config/index.js";
 import { listPipelines } from "../src/index.js";
 import {
+  createDetachedRuntimeCompatibilityToken,
+  DETACHED_RUNTIME_COMPATIBILITY_TOKEN,
+} from "../src/pipeline-registry.js";
+import {
   inspectRuntimeInstallation,
   prepareRuntime,
 } from "../src/runtime/index.js";
@@ -89,7 +93,8 @@ test("published compatibility metadata matches current configuration, state and 
   const root = JSON.parse(
     await readFile(new URL("../package.json", import.meta.url), "utf8"),
   );
-  assert.deepEqual(root.agentRunnerCompatibility, {
+  const published = root.agentRunnerCompatibility;
+  assert.deepEqual(published, {
     schemaVersion: 1,
     configurationVersion: CONFIG_SCHEMA_VERSION,
     ...RUNTIME_COMPATIBILITY,
@@ -97,6 +102,18 @@ test("published compatibility metadata matches current configuration, state and 
       listPipelines().map(({ id, stateVersion }) => [id, stateVersion]),
     ),
   });
+  assert.equal(
+    createDetachedRuntimeCompatibilityToken({
+      runtimeCompatibility: published,
+      pipelines: Object.entries(published.pipelines).map(
+        ([id, stateVersion]) => ({
+          id,
+          stateVersion,
+        }),
+      ),
+    }),
+    DETACHED_RUNTIME_COMPATIBILITY_TOKEN,
+  );
 });
 
 test("checks are on demand and no newer version is a successful no-op", async () => {

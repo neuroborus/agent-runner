@@ -217,10 +217,11 @@ state, prove every revision and cross-segment transition, and reject missing,
 misnamed, oversized, or incomplete sealed segments. Only the last segment may
 have an incomplete tail; leased recovery truncates that tail and republishes
 lagging state and derived progress. Existing single-file journals load without
-migration of their records on read. Common-envelope version 21 and detached
-compatibility token `1:21` established the segmented format. New runs use
-version 28 (`1:28`); legacy runs require an explicit leased migration publishing
-a version-21-or-newer record in the original journal before rollover is permitted.
+migration of their records on read. Common-envelope version 21 established the
+segmented format. New runs use the
+[current common envelope](../migrations/common-envelope.md#audit-snapshot-race-barrier).
+Legacy runs require an explicit leased migration publishing a
+version-21-or-newer record in the original journal before rollover is permitted.
 Even if state replacement is interrupted, older readers reject that original
 journal instead of ignoring later segments and appending conflicting revisions.
 If the original segment lacks space for the migration record, publication fails

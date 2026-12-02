@@ -200,6 +200,12 @@ mounts and omits native editing tools for directory turns. Both check protected
 content after every retired attempt, including failures before reconstruction. Directory
 access cannot request a Git commit, and unsupported providers fail closed.
 
+A failed audit snapshot around a read-only turn cannot authorize acceptance
+of that response or another invocation. Runner settles the turn and any
+interrupted reservation atomically after ownership checks. Accepted findings
+and verified publication bindings remain durable.
+See the [audit snapshot-race contract](../../pipelines/audit/docs/SPEC.md#workspace-snapshot-races).
+
 Codex's named-profile route refuses existing regular-file output roots before
 new writable preparation or native work. Backend-owned readiness inspects active
 eventual writers, even when startup access is read-only, and rechecks root shapes

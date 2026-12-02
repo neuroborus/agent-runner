@@ -123,7 +123,7 @@ rounds charge only actual question batches, and a one-shot edit authorization
 is persisted before waiting and consumed on accepted resume. Unexpected input
 or clarification changes block discovery; ordinary questions end at freeze.
 
-State version 10 retains the workspace baseline, frozen declarations and their
+State version 11 retains the workspace baseline, frozen declarations and their
 hash, clarification hash/rounds/pending edit, logical source-fork consumption
 and unrecorded fork context, structured report/fingerprint, versioned finding
 ledger, versioned pending batch, discovery/recheck histories and accepted-batch
@@ -291,6 +291,67 @@ completion, finding acceptance or permission to publish. The lifecycle returns
 at that checkpoint without a redundant unchanged-response turn. The separate
 finding gate and public mode-specific completion/publication consume
 these bindings without changing historical outcomes or renewing either budget.
+
+## Workspace snapshot races
+
+Version 11 admits audit-owned `auditSnapshotRace` diagnostics. The identity
+migration from version 10 keeps existing pause dispositions, including code-less
+workspace stops and code-only failures. Common envelope version 29 provides
+the compatibility barrier. Audit uses no common `pause.snapshotRace` field.
+
+- An adapter capture failure uses `FAILED` with exactly
+  `{reason: "internal_failure", code: "ERR_WORKSPACE_SNAPSHOT_RACE", auditSnapshotRace}`.
+  Its guard is `runner-adapter` and its checkpoint is
+  `adapter-before-invocation` or `adapter-after-read-only`.
+- A baseline race around a turn uses `WAITING_FOR_USER` with exactly
+  `{reason: "workspace_changed", resumeState, code: "ERR_WORKSPACE_SNAPSHOT_RACE", auditSnapshotRace}`.
+  Its guard is `audit-workflow` and its checkpoint is
+  `audit-pre-turn-baseline` or `audit-post-turn-baseline`. The saved checkpoint
+  identifies clarification, discovery or finding verification.
+- Each diagnostic has exactly the required `guard` and `checkpoint`, with
+  optional `workspaceGuard`, `scopes` and `turnResult`. Workspace values come
+  from the closed [inspection vocabularies](../../../docs/architecture/workspace-inspection.md#snapshot-race-evidence).
+  When present, scopes are nonempty, sorted and unique. Only a post-invocation
+  adapter capture can record `turnResult` as `completed` or `failed`.
+
+A pre-turn baseline race settles the reservation and stop in one validated
+transition. If model-catalog reconstruction retains an earlier turn, that
+turn and its reservation stay intact. A post-turn baseline race retires the
+turn and settles the reservation and stop in one event without completing
+provider recovery. Discovery and recheck reservations become interrupted.
+Clarification carries no reservation and clears output recovery when present.
+Baseline checks for clarification append, edit and the resume boundary keep
+their existing code-less pauses.
+
+After a clean post-turn baseline check, the existing structured-output,
+inactivity, availability and recoverable dispositions still take precedence
+over terminal race handling. For a terminal race, Runner reads frozen inputs
+without writing. Verified input drift or pending-append interruption keeps
+its input pause in the same unreconciled retirement. An unrelated input-read
+failure does not replace the race. Ownership failures or a rejected settlement
+write propagate. Otherwise one event retires the turn, interrupts its open
+observations, settles the reservation and saves the failure and activity.
+A race without recognized adapter labels keeps only the common error code.
+No discarded response is accepted, retried or used as recovery proof.
+Accepted findings, report bytes, publication receipts and bindings stay intact.
+
+An operator pause or cancellation preserves the exact baseline blocker under
+`operatorResume` with its suspended state `WAITING_FOR_USER`. The outer state
+is `WAITING_FOR_USER` for pause or `CANCELED` for cancellation. The blocker
+survives later configuration drift and inspection failures. A pending stop
+still reconciles. CLI and MCP refuse resume of a direct or operator-retained
+pause before changing state, with
+“A workspace snapshot race prevented a valid snapshot; this audit cannot resume.”
+
+Public status and wait use static checkpoint-specific text, show unavailable
+evidence explicitly and identify a retained blocker beneath the operator stop.
+Pre-invocation failure has no turn result. Post-turn capture failure distinguishes
+a discarded completed response, a failed turn and an unavailable turn result.
+Baseline checkpoints identify whether invocation was blocked or acceptance
+prevented. Receipt retention appears only after verified publication. A code-only
+race has an unknown cause. Activity reports the bounded guard, checkpoint,
+workspace guard and scopes when labeled. No diagnostic exposes inspected paths
+or raw errors or offers continuation.
 
 ## Explicit output-exhaustion reconstruction
 

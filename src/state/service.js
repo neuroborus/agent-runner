@@ -2105,13 +2105,29 @@ export function createRunStore({
     );
   }
 
-  async function finishAgentTurn(lease, activeTurn) {
+  // An optional settlement records only the workflow outcome of the retired
+  // turn, in the same event that clears it.
+  async function finishAgentTurn(
+    lease,
+    activeTurn,
+    { patch, activity, validate } = {},
+  ) {
     const normalized = normalizeTransitionPatch({ activeTurn }).activeTurn;
     if (normalized === null) {
       throw new RunStoreError("Active agent turn is invalid.", {
         code: "ERR_INVALID_AGENT_TURN",
       });
     }
+    const settled = patch !== undefined;
+    const fields = settled && isRecord(patch) ? Reflect.ownKeys(patch) : null;
+    if (
+      settled &&
+      (fields === null ||
+        fields.some((field) => field !== "pipelineState" && field !== "pause"))
+    )
+      throw new RunStoreError("Agent turn settlement is invalid.", {
+        code: "ERR_INVALID_AGENT_TURN",
+      });
     return runLeases.runExclusive(lease, async ({ record, runDirectory }) => {
       const snapshot = await loadSnapshot(runDirectory, record.runId);
       assertRunCanAdvance(snapshot.state, resolveStopBoundary);
@@ -2120,9 +2136,21 @@ export function createRunStore({
           code: "ERR_INVALID_AGENT_TURN",
         });
       }
+      if (settled && snapshot.state.executionResource !== null)
+        throw new RunStoreError(
+          "Agent turn settlement requires a retired provider response.",
+          { code: "ERR_INVALID_AGENT_TURN" },
+        );
       const nextState = normalizeRunState(
         {
           ...snapshot.state,
+          ...(settled
+            ? normalizeTransitionPatch(
+                Object.fromEntries(
+                  fields.map((field) => [field, patch[field]]),
+                ),
+              )
+            : {}),
           activeTurn: null,
           observations: interruptObservations(snapshot.state.observations),
           revision: snapshot.state.revision + 1,
@@ -2130,7 +2158,19 @@ export function createRunStore({
         },
         record.runId,
       );
-      await journal.appendTransition(runDirectory, nextState, snapshot, null);
+      if (settled) {
+        assertStopProgress(snapshot.state, nextState, resolveStopBoundary);
+        validate?.(
+          deepFreeze(nextState),
+          deepFreeze(structuredClone(snapshot.state)),
+        );
+      }
+      await journal.appendTransition(
+        runDirectory,
+        nextState,
+        snapshot,
+        normalizePublicActivity(activity),
+      );
       return deepFreeze(nextState);
     });
   }

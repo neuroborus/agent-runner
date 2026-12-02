@@ -23,7 +23,12 @@ import {
 import { exclusions, inspectScope } from "./scope.js";
 import { traversalCheckpoints } from "./traversal.js";
 import { capture, fingerprints, readTextFile } from "./snapshot.js";
-import { observeSnapshotRace } from "./snapshot-race.js";
+import {
+  markSnapshotRace,
+  observeSnapshotRace,
+  scopeSnapshotRace,
+  SNAPSHOT_RACE_CODE,
+} from "./snapshot-race.js";
 import {
   assertBaselineUnchanged,
   assertSnapshotProof,
@@ -65,6 +70,32 @@ function freeze(value) {
     Object.freeze(value);
   }
   return value;
+}
+
+// Race evidence leaves the service with declaration scopes, never paths.
+async function scopedRace(declarations, operation) {
+  try {
+    return await operation();
+  } catch (cause) {
+    const trees = [
+      ["workspace", [declarations.workspacePath]],
+      ["inspection", declarations.inspectionPaths ?? []],
+      ["input", declarations.inputPaths],
+      ["source", declarations.sourcePaths],
+      ["configuration", declarations.configurationPaths],
+      ["artifact", declarations.artifactPaths],
+      ["infrastructure", declarations.infrastructurePaths],
+      ["output", declarations.outputPaths],
+      ["task", declarations.taskPath ? [declarations.taskPath] : []],
+      ["state", [declarations.stateRoot]],
+    ];
+    scopeSnapshotRace(cause, (path) =>
+      trees
+        .filter(([, roots]) => roots.some((root) => within(root, path)))
+        .map(([scope]) => scope),
+    );
+    throw cause;
+  }
 }
 
 /** Filesystem inspection and confined output preparation; no provider authority. */
@@ -143,6 +174,28 @@ export function createWorkspaceService({ fileSystem = filesystem } = {}) {
       taskPath,
       stateRoot,
     };
+    return scopedRace(declarations, () =>
+      inspectDeclaredScope(options, declarations, workspace, checkpoint),
+    );
+  }
+
+  async function inspectDeclaredScope(
+    options,
+    declarations,
+    workspace,
+    checkpoint,
+  ) {
+    const {
+      workspacePath,
+      inputPaths,
+      sourcePaths,
+      outputPaths,
+      configurationPaths,
+      artifactPaths,
+      infrastructurePaths,
+      taskPath,
+      stateRoot,
+    } = declarations;
     for (const output of outputPaths)
       assertSafe(
         output !== workspacePath &&
@@ -442,29 +495,37 @@ export function createWorkspaceService({ fileSystem = filesystem } = {}) {
         ...current.protectedPaths,
       ]);
       const linkResolutions = [];
-      const entries = await capture(
-        fs,
-        roots,
-        current.outputPaths,
-        current.protectedPaths,
-        async () => {
-          await assertInspectionBindings(inspection);
-          assertSafe(
-            same(
-              await discoverControls(fs, inspection, { checkpoint }),
-              inspection.controlPaths,
-            ),
-            "Workspace controls changed during snapshot.",
-            "ERR_WORKSPACE_SNAPSHOT_RACE",
-          );
-        },
-        linkResolutions,
-        {
-          excludePaths: exclusions(current),
-          checkpoint,
-          linkPaths: current.inspectionPaths,
-          inspectionFilesOnly: current.inspectionFilesOnly,
-        },
+      const entries = await scopedRace(current, () =>
+        capture(
+          fs,
+          roots,
+          current.outputPaths,
+          current.protectedPaths,
+          async () => {
+            await assertInspectionBindings(inspection);
+            const controls = await discoverControls(fs, inspection, {
+              checkpoint,
+            });
+            if (!same(controls, inspection.controlPaths))
+              throw markSnapshotRace(
+                new WorkspaceSafetyError(
+                  "Workspace controls changed during snapshot.",
+                  { code: SNAPSHOT_RACE_CODE },
+                ),
+                "control-set",
+                new Set(controls).symmetricDifference(
+                  new Set(inspection.controlPaths),
+                ),
+              );
+          },
+          linkResolutions,
+          {
+            excludePaths: exclusions(current),
+            checkpoint,
+            linkPaths: current.inspectionPaths,
+            inspectionFilesOnly: current.inspectionFilesOnly,
+          },
+        ),
       );
       const scope =
         current.inspectionPaths === undefined

@@ -3,6 +3,7 @@ import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import {
   assertBindings,
   assertSafe,
+  assertStable,
   identity,
   inspectPath,
   location,
@@ -17,6 +18,7 @@ import {
 } from "./paths.js";
 import { readControlFileWithStat } from "./snapshot.js";
 import { assertInspectionDirectory, exclusions, isExcluded } from "./scope.js";
+import { markSnapshotRace } from "./snapshot-race.js";
 
 export const CONTROL_NAMES = [
   ".git",
@@ -211,11 +213,12 @@ export async function discoverControls(
         stat && (stat.isDirectory() || stat.isFile() || stat.isSymbolicLink()),
         "Provider control aliases must resolve to ordinary content.",
       );
-      assertSafe(
+      assertStable(
         !observed.has(current) ||
           same(observed.get(current), resolutionMetadata(stat)),
         "Provider control aliases changed during resolution.",
-        "ERR_WORKSPACE_SNAPSHOT_RACE",
+        "control-alias",
+        [current],
       );
       observed.set(current, resolutionMetadata(stat));
       resolved = stat;
@@ -239,16 +242,18 @@ export async function discoverControls(
     }
     for (const [dependency, before] of observed) {
       const after = await metadata(fs, dependency);
-      assertSafe(
+      assertStable(
         after && same(before, resolutionMetadata(after)),
         "Provider control aliases changed during resolution.",
-        "ERR_WORKSPACE_SNAPSHOT_RACE",
+        "control-alias",
+        [dependency],
       );
     }
-    assertSafe(
+    assertStable(
       (await fs.realpath(path)) === current,
       "Provider control aliases changed during resolution.",
-      "ERR_WORKSPACE_SNAPSHOT_RACE",
+      "control-alias",
+      [path],
     );
     const binding = { identity: identity(resolved) };
     record("alias", path, {
@@ -539,25 +544,31 @@ export async function discoverControls(
         const resolved = await fs.realpath(parent.anchor);
         if (!same(before, after) || resolved !== path) {
           const times = { modifiedNs: "", changedNs: "" };
-          assertSafe(
+          assertStable(
             resolved === path &&
               same({ ...before, ...times }, { ...after, ...times }),
             LISTING_CHANGED,
-            RACE,
+            "control-directory",
+            [path],
           );
           await assertBindings(fs, [parent.binding]);
-          throw new ControlListingRace(
-            evidence({ race: listing, paths: [...paths].sort() }),
+          throw markSnapshotRace(
+            new ControlListingRace(
+              evidence({ race: listing, paths: [...paths].sort() }),
+            ),
+            "control-directory",
+            [path],
           );
         }
       } else
-        assertSafe(
+        assertStable(
           same(
             observation(parent.stat),
             observation(await parent.handle.stat({ bigint: true })),
           ) && (await fs.realpath(parent.anchor)) === path,
-          "Workspace directories changed during control discovery.",
-          "ERR_WORKSPACE_SNAPSHOT_RACE",
+          LISTING_CHANGED,
+          "control-directory",
+          [path],
         );
       await assertBindings(fs, [parent.binding]);
     } finally {

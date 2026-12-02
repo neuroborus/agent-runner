@@ -2,6 +2,8 @@ import { constants } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
+import { markSnapshotRace, SNAPSHOT_RACE_CODE } from "./snapshot-race.js";
+
 export class WorkspaceSafetyError extends Error {
   constructor(message, { code = "ERR_WORKSPACE_PATH", cause } = {}) {
     super(message, { cause });
@@ -12,6 +14,16 @@ export class WorkspaceSafetyError extends Error {
 
 export function assertSafe(condition, message, code) {
   if (!condition) throw new WorkspaceSafetyError(message, { code });
+}
+
+// A snapshot race records its failing check and the exact checked paths.
+export function assertStable(condition, message, workspaceGuard, paths) {
+  if (!condition)
+    throw markSnapshotRace(
+      new WorkspaceSafetyError(message, { code: SNAPSHOT_RACE_CODE }),
+      workspaceGuard,
+      paths,
+    );
 }
 
 export function within(parent, path) {
@@ -193,12 +205,13 @@ export async function openDirectory(fs, path) {
   try {
     const stat = await handle.stat({ bigint: true });
     const anchor = `/proc/self/fd/${handle.fd}`;
-    assertSafe(
+    assertStable(
       stat.isDirectory() &&
         same(identity(stat), before.identity) &&
         (await fs.realpath(anchor)) === path,
       "Workspace directory changed during inspection.",
-      "ERR_WORKSPACE_SNAPSHOT_RACE",
+      "directory-open",
+      [path],
     );
     await assertBindings(fs, [before]);
     return { handle, anchor, stat, binding: before };

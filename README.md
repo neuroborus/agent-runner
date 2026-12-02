@@ -91,7 +91,8 @@ Read [Polishing recovery](docs/user/cli-recovery.md#polishing).
 
 ### Audit: discovery and finding verification
 
-Read [Audit: discovery and finding verification](docs/user/pipelines.md#audit-discovery-and-finding-verification).
+Read [Audit: discovery and finding verification](docs/user/pipelines.md#audit-discovery-and-finding-verification)
+and [audit snapshot races](docs/user/pipelines.md#audit-snapshot-races).
 
 ### Init
 

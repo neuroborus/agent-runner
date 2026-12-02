@@ -38,6 +38,8 @@ import {
 import {
   createWorkspaceService,
   describeSnapshotRace,
+  describeSnapshotRaceDetail,
+  markSnapshotRaceTurnResult,
   observeSnapshotRace,
   SNAPSHOT_RACE_CODE,
   workspaceChangePause,
@@ -435,11 +437,20 @@ export function createRunner(options = {}) {
     );
   }
 
+  // A pipeline-owned workspace blocker stays authoritative, even beneath an
+  // operator stop, so later drift cannot replace its diagnosis.
+  function retainsWorkspaceBlocker(run, pause) {
+    return (
+      getPipeline(run.pipelineId)?.retainsWorkspaceBlocker?.(pause) === true
+    );
+  }
+
   async function pauseForProjectConfiguration(run, lease) {
     const savedPause = run.pause?.operatorResume?.pause ?? run.pause;
-    // Verified configuration drift governs only a snapshot-race diagnosis.
+    // The common snapshot-race contract can give configuration precedence.
     if (
       isNonResumable(run) ||
+      retainsWorkspaceBlocker(run, savedPause) ||
       run.pause?.reason === "project_configuration_changed" ||
       (run.pause?.reason === "workspace_changed" &&
         run.pause.snapshotRace === undefined)
@@ -1116,8 +1127,12 @@ export function createRunner(options = {}) {
     const custom =
       run.workspace?.kind === "directory" &&
       run.pipelineState.planKind === "custom";
+    // Declaring pipelines own the persisted diagnostic; custom runs keep theirs.
+    const raceDiagnostics =
+      run.workspace?.kind === "directory" &&
+      pipeline.snapshotRaceDiagnostics === true;
     const observeAdapterSnapshot = (checkpoint, operation) =>
-      custom
+      custom || raceDiagnostics
         ? observeSnapshotRace(
             { guard: "runner-adapter", checkpoint },
             operation,
@@ -1378,6 +1393,7 @@ export function createRunner(options = {}) {
                         { code: "ERR_UNSAFE_WORKSPACE_ACCESS" },
                       );
                     let response;
+                    let turnResult = "failed";
                     try {
                       response = await monitor.invoke(
                         (value) =>
@@ -1396,6 +1412,7 @@ export function createRunner(options = {}) {
                             runStore.recordExecutionResource(lease, value),
                         },
                       );
+                      turnResult = "completed";
                     } catch (cause) {
                       if (
                         authentication.eligible(cause) ||
@@ -1437,7 +1454,18 @@ export function createRunner(options = {}) {
                             request.access === "read-only"
                               ? "adapter-after-read-only"
                               : "adapter-after-write",
-                            () => safety.snapshot(),
+                            async () => {
+                              try {
+                                return await safety.snapshot();
+                              } catch (cause) {
+                                if (
+                                  raceDiagnostics &&
+                                  request.access === "read-only"
+                                )
+                                  markSnapshotRaceTurnResult(cause, turnResult);
+                                throw cause;
+                              }
+                            },
                           );
                           workspace.assertUnchanged({
                             before,
@@ -1531,6 +1559,13 @@ export function createRunner(options = {}) {
         snapshot: (...args) => safety.snapshot(...args),
         assertUnchanged: (...args) => safety.assertUnchanged(...args),
         inspectPath: (...args) => safety.inspectPath(...args),
+        ...(raceDiagnostics
+          ? {
+              snapshotRace: Object.freeze({
+                describe: describeSnapshotRaceDetail,
+              }),
+            }
+          : {}),
         ...(custom
           ? {
               snapshotRace: Object.freeze({
@@ -1864,10 +1899,18 @@ export function createRunner(options = {}) {
       },
       async finishAgentTurn(
         activeTurn,
-        { repositoryReconciled = true, repository } = {},
+        { repositoryReconciled = true, repository, patch, activity } = {},
       ) {
         await reconcileProviderResponse({ repositoryReconciled, repository });
-        return runStore.finishAgentTurn(lease, activeTurn);
+        if (patch === undefined)
+          return runStore.finishAgentTurn(lease, activeTurn);
+        const next = await runStore.finishAgentTurn(lease, activeTurn, {
+          patch,
+          activity,
+          validate: pipeline.workflow.validateRun,
+        });
+        await publish(activity, next);
+        return next;
       },
       async recordChildSession(child, { activity } = {}) {
         const next = await runStore.recordChildSession(lease, child, {
@@ -3683,6 +3726,31 @@ export function createRunner(options = {}) {
           normalized.stopCheckpointRevision
       ) {
         return current;
+      }
+    }
+    // A retained pipeline workspace blocker refuses resume before recovery can
+    // reinspect, pause for configuration or unwrap an operator checkpoint. A
+    // pending stop still reconciles first.
+    const stored = await runStore.loadRun(normalized.runId);
+    if (
+      !stopPending(stored) &&
+      retainsWorkspaceBlocker(
+        stored,
+        stored.pause?.reason === "operator_paused"
+          ? stored.pause.operatorResume?.pause
+          : stored.pause,
+      )
+    ) {
+      const { pipeline, run } = pipelineForRun(stored, undefined, {
+        allowMigration: true,
+      });
+      try {
+        pipeline.validateResumeAction(run, normalized.action);
+      } catch (cause) {
+        throw new RunnerError(cause.message, {
+          cause,
+          code: "ERR_INAPPLICABLE_RESUME_ACTION",
+        });
       }
     }
     const {

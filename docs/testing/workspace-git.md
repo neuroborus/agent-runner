@@ -107,6 +107,11 @@ missing inputs under the same scope. Scoped mount preparation uses the verified
 workspace binding even when capture omits that root. Omitted-scope fixtures retain
 the existing native initialization and whole-directory contracts.
 
+Inspection coverage injects transient listing, file, parent and control-set
+changes at their actual filesystem checks. It asserts the hook fired and
+only closed guard and declaration scope values leave the workspace service.
+It also covers an unrelated external sibling and an unmarked race.
+
 ## Repository boundaries
 
 Fast `test/source-boundaries.test.js` owns source index, dependency-direction

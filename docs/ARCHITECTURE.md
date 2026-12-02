@@ -98,8 +98,8 @@ Read [State-owned operator stop protocol](architecture/recovery/operator-stops.m
 ### Bounded ownership-failure diagnostics
 
 Read [Bounded ownership-failure diagnostics](architecture/recovery/ownership-diagnostics.md#bounded-ownership-failure-diagnostics).
-Its envelope 27 compatibility statement is historical; the
-[common envelope owner](architecture/migrations/common-envelope.md#catalog-recovery-evidence)
+Its envelope 27 compatibility statement is historical. The
+[common envelope owner](architecture/migrations/common-envelope.md#audit-snapshot-race-barrier)
 records current compatibility metadata.
 
 ### Common envelope and pipeline migrations

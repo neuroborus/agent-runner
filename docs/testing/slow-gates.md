@@ -51,6 +51,11 @@ Independent coverage retains finding-Reviewer separation and matching redacted
 CLI status and MCP status/wait explanations, null-action recovery and inert
 completion. Separate failure/cancellation cases retain terminal dispositions
 after exhaustion without new provider work or report publication on cold resume.
+Snapshot-race coverage replays the pre-turn, post-turn and terminal audit
+settlements from the journal after loss of state publication and checks
+failure before append. Shared retirement/journal and envelope changes also
+select Runner effects, legacy confirmation and migration, and detached MCP
+and CLI workflow coverage through the inventory below.
 Provider responses, clocks and interruption boundaries are injected;
 these tests use no live provider, sleeps or canonical-journal edits.
 Run `npm run test:slow -- test/runner-audit-recovery.slow.test.js` when changing
