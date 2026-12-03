@@ -39,7 +39,10 @@ import {
   migratePlanAuthoringStateV6,
 } from "../src/index.js";
 import { ROLE_RESULT_RULES_INSTRUCTIONS } from "../src/prompts.js";
-import { normalizeReviewResult } from "../src/workflow-contract.js";
+import {
+  normalizePlannerResult,
+  normalizeReviewResult,
+} from "../src/workflow-contract.js";
 
 import {
   ClaudeAdapterError,
@@ -891,7 +894,7 @@ test("writes one validated plan through independent source-session forks", async
 });
 
 test("selects lazy Planner-only mode and migrates legacy runs to independent", async (t) => {
-  assert.equal(planAuthoringPipeline.stateVersion, 11);
+  assert.equal(planAuthoringPipeline.stateVersion, 12);
   const currentState = createPlanAuthoringState();
   const legacyAuthenticationState = { ...currentState };
   delete legacyAuthenticationState.authenticationSourceForkRecovery;
@@ -1005,10 +1008,18 @@ test("selects lazy Planner-only mode and migrates legacy runs to independent", a
     const migratedTen = planAuthoringPipeline.migrations[10](versionTen);
     assert.deepEqual(migratedTen, versionNine.pipelineState);
     assert.ok(Object.isFrozen(migratedTen));
-    planAuthoringPipeline.workflow.validateRun({
+    const versionEleven = {
       ...versionTen,
       pipelineStateVersion: 11,
       pipelineState: migratedTen,
+    };
+    const migratedEleven = planAuthoringPipeline.migrations[11](versionEleven);
+    assert.deepEqual(migratedEleven, versionNine.pipelineState);
+    assert.ok(Object.isFrozen(migratedEleven));
+    planAuthoringPipeline.workflow.validateRun({
+      ...versionEleven,
+      pipelineStateVersion: 12,
+      pipelineState: migratedEleven,
     });
   }
   assert.equal(failed.currentRun.pipelineState.workflowState, "FAILED");
@@ -2740,6 +2751,227 @@ test("review output pause contracts admit only retired valid checkpoints", async
   assert.equal(terminal.pipelineState.workflowState, "FAILED");
   assert.equal(terminal.pause.reason, "internal_failure");
   assert.equal(unstructured.calls.reviewer.length, 1);
+});
+
+const REVISION_SENTINEL = "Synthetic rejected revision";
+
+function invalidRevision() {
+  return { ...draft(`${REVISION_SENTINEL} plan`), status: REVISION_SENTINEL };
+}
+
+function revisionDiagnostic(field, constraint) {
+  return {
+    role: "planner",
+    phase: "revise",
+    contract: "revise",
+    field,
+    constraint,
+  };
+}
+
+test("rejected Planner revisions pause at the observed checkpoint and retry once", async (t) => {
+  let beforeRevision;
+  const fixture = await createFixture(t, {
+    planner: [ready(), draft(), invalidRevision(), draft(REVISED_PLAN)],
+    reviewer: [findings("scope-a"), approved()],
+    onRoleRun(role, _request, count) {
+      if (role === "planner" && count === 3)
+        beforeRevision = structuredClone(fixture.currentRun);
+    },
+  });
+  const settings = { maxRevisionRounds: 1, stagnationWindowRounds: 10 };
+
+  const paused = await fixture.run(settings);
+
+  assert.deepEqual(paused.pause, {
+    reason: "revision_output_invalid",
+    code: "ERR_INVALID_PLAN_AUTHORING_OUTPUT",
+    resumeState: "REVISE",
+    role: "planner",
+    diagnostics: [revisionDiagnostic("status", "allowed-value")],
+  });
+  assert.equal(paused.activeTurn, null);
+  assert.deepEqual(paused.pipelineState, {
+    ...beforeRevision.pipelineState,
+    workflowState: "WAITING_FOR_USER",
+  });
+  assert.equal(paused.pipelineState.draft, PLAN);
+  assert.deepEqual(
+    paused.pipelineState.findings.map(({ id }) => id),
+    ["scope-a"],
+  );
+  assert.deepEqual(paused.counters, beforeRevision.counters);
+  await assert.rejects(readFile(fixture.planPath, "utf8"), /ENOENT/u);
+  planAuthoringPipeline.workflow.validateRun(paused);
+  const projected = planAuthoringPipeline.projections.pause(paused);
+  assert.deepEqual(projected.evidence, [
+    "Planner field status violated allowed-value.",
+  ]);
+  assert.equal(projected.resumeState, "REVISE");
+  assert.deepEqual(projected.nextActions, [{ type: "resume", action: null }]);
+  assert.doesNotMatch(
+    JSON.stringify([paused, fixture.transitions]),
+    new RegExp(REVISION_SENTINEL, "u"),
+  );
+
+  const completed = await fixture.run(settings);
+
+  assert.equal(completed.pipelineState.workflowState, "DONE");
+  assert.equal(completed.counters.revisionRounds, 1);
+  assert.equal(fixture.calls.planner.length, 4);
+  assert.equal(fixture.calls.reviewer.length, 2);
+  assert.equal(await readFile(fixture.planPath, "utf8"), REVISED_PLAN);
+});
+
+test("unmeasurable Planner revisions pause with only the semantic fallback", async (t) => {
+  const fixture = await createFixture(t, {
+    planner: [
+      ready(),
+      draft(),
+      { ...draft(REVISED_PLAN), toJSON: () => undefined },
+    ],
+    reviewer: [findings("scope-a")],
+  });
+
+  const paused = await fixture.run();
+
+  assert.equal(paused.pause.reason, "revision_output_invalid");
+  assert.deepEqual(paused.pause.diagnostics, [
+    revisionDiagnostic("result", "semantic-contract"),
+  ]);
+  assert.deepEqual(planAuthoringPipeline.projections.pause(paused).evidence, [
+    "Planner field result violated semantic-contract.",
+  ]);
+});
+
+test("Planner revision pauses survive lost acknowledgements in every review mode", async (t) => {
+  const fixture = await createFixture(t, {
+    planner: [ready(), draft(), invalidRevision(), draft(REVISED_PLAN)],
+    reviewer: [findings("scope-a"), approved()],
+  });
+  const transition = fixture.runtime.transition;
+  let lost = (patch) => patch.pause?.reason === "revision_output_invalid";
+  fixture.runtime.transition = async (patch, options) => {
+    const saved = await transition(patch, options);
+    if (lost(patch)) throw new Error("Lost publication receipt");
+    return saved;
+  };
+
+  await assert.rejects(fixture.run(), /Lost publication receipt/u);
+  assert.equal(fixture.currentRun.pause.reason, "revision_output_invalid");
+  lost = (patch) =>
+    patch.pause === null && patch.pipelineState.workflowState === "REVISE";
+  await assert.rejects(fixture.run(), /Lost publication receipt/u);
+  assert.equal(fixture.currentRun.pipelineState.workflowState, "REVISE");
+  fixture.runtime.transition = transition;
+  const completed = await fixture.run();
+  assert.equal(completed.pipelineState.workflowState, "DONE");
+  assert.equal(completed.counters.revisionRounds, 1);
+  assert.ok(
+    fixture.transitions.every(
+      ({ patch }) => patch?.pipelineState?.workflowState !== "FAILED",
+    ),
+  );
+
+  const combined = await createFixture(t, {
+    mode: "combined",
+    planner: [ready(), draft(), checkUnchanged(), clean(), invalidRevision()],
+    reviewer: [findings("scope-a")],
+  });
+  const combinedPause = await combined.run();
+  assert.equal(combinedPause.pause.reason, "revision_output_invalid");
+  planAuthoringPipeline.workflow.validateRun(combinedPause);
+
+  const unstructured = await createFixture(t, {
+    planner: [ready(), draft(), []],
+    reviewer: [findings("scope-a")],
+  });
+  await assert.rejects(unstructured.run(), /no structured result/u);
+  assert.equal(unstructured.currentRun.pipelineState.workflowState, "FAILED");
+  assert.equal(unstructured.currentRun.pause.reason, "internal_failure");
+});
+
+test("Planner revision normalization names the observed failing check", () => {
+  const code = "ERR_INVALID_PLAN_AUTHORING_OUTPUT";
+  const rejects = (payload, diagnostic) =>
+    assert.throws(
+      () => normalizePlannerResult(payload),
+      (error) =>
+        error.code === code &&
+        assert.deepEqual(error.diagnostic, diagnostic) === undefined,
+    );
+  for (const [payload, field, constraint] of [
+    [{ ...draft(), plan: 7 }, "plan", "string-type"],
+    [draft(" \n "), "plan", "non-empty"],
+    [draft("x".repeat(100_001)), "plan", "maximum-100000-characters"],
+    [productDecision({ plan: PLAN }), "plan", "empty-for-product-decision"],
+    [
+      productDecision({ plan: "", evidence: ["First line\nSecond line."] }),
+      "evidence[0]",
+      "plain-text",
+    ],
+    [
+      { ...draft(), whyBlocked: "Not applicable.", options: ["A"] },
+      "whyBlocked",
+      "empty-for-status",
+    ],
+    [draft("x".repeat(2 * 1024 * 1024)), "result", "maximum-2-mebibytes"],
+  ])
+    rejects(payload, { field, constraint });
+  for (const payload of [[draft()], { ...draft(), extra: 1n }])
+    rejects(payload, undefined);
+  for (const result of [draft(), productDecision()])
+    assert.equal(normalizePlannerResult(result).status, result.status);
+});
+
+test("Planner revision pause contracts refuse forged checkpoints", async (t) => {
+  const saved = await createFixture(t, {
+    planner: [ready(), draft(), invalidRevision()],
+    reviewer: [findings("scope-a")],
+  });
+  await saved.run({ maxRevisionRounds: 1, stagnationWindowRounds: 10 });
+  planAuthoringPipeline.workflow.validateRun(saved.currentRun);
+  for (const mutate of [
+    (run) => (run.pause.role = "reviewer"),
+    (run) => (run.pause.resumeState = "REVIEW"),
+    (run) => {
+      run.pipelineState.blockerKind = null;
+      run.pipelineState.findings = [];
+    },
+    (run) => (run.counters = { ...run.counters, revisionRounds: 1 }),
+    (run) => (run.activeTurn = { role: "planner", phase: "revision" }),
+    (run) =>
+      (run.pause.diagnostics = [revisionDiagnostic("findings", "item-count")]),
+    (run) =>
+      (run.pause.diagnostics = [
+        {
+          ...revisionDiagnostic("status", "allowed-value"),
+          contract: "review",
+        },
+      ]),
+  ]) {
+    const invalid = structuredClone(saved.currentRun);
+    mutate(invalid);
+    assert.throws(() => planAuthoringPipeline.workflow.validateRun(invalid));
+    assert.deepEqual(
+      planAuthoringPipeline.projections.pause(invalid).nextActions,
+      [],
+    );
+  }
+
+  const initial = await createFixture(t, {
+    planner: [ready(), invalidRevision()],
+    reviewer: [],
+  });
+  await assert.rejects(initial.run(), {
+    code: "ERR_INVALID_PLAN_AUTHORING_OUTPUT",
+  });
+  assert.equal(initial.currentRun.pipelineState.workflowState, "FAILED");
+  const historical = planAuthoringPipeline.projections.pause(
+    initial.currentRun,
+  );
+  assert.deepEqual(historical.nextActions, []);
+  assert.equal(historical.resumeState, null);
 });
 
 test("routes product decisions through the transcript and invalidates inputs", async (t) => {

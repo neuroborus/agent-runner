@@ -30,3 +30,9 @@ settled custody, no active turn or observation, and the preserved unapproved
 `REVIEW` draft. Its identity version-10 migration preserves every draft,
 counter, pause and historical `FAILED` record unchanged, and makes a version-10
 runtime refuse the attributed record as version skew.
+
+Plan authoring state version 12 admits the closed Planner revision output pause
+`revision_output_invalid` at `REVISE`. Its identity version-11 migration
+preserves every draft, finding, counter, lineage, pause and terminal disposition
+unchanged, including historical `FAILED` runs, and makes a version-11 runtime
+refuse the new pause as version skew.

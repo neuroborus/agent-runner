@@ -14,6 +14,7 @@ import {
 } from "../src/index.js";
 import {
   customAuthoringInstructions,
+  PLANNER_DRAFT_RESULT_RULES_INSTRUCTIONS,
   ROLE_RESULT_RULES_INSTRUCTIONS,
 } from "../src/prompts.js";
 
@@ -47,7 +48,8 @@ Use contiguous \`## Commit N: type(scope)[!]: imperative summary\` sections star
 Do not modify the repository or artifact files.
 ${PRODUCT_DECISION_INSTRUCTIONS}
 For DRAFT, provide plan; set question and whyBlocked to "", and options and evidence to [].
-For PRODUCT_DECISION_REQUIRED, set plan to ""; use the product-decision fields.`,
+For PRODUCT_DECISION_REQUIRED, set plan to ""; use the product-decision fields.
+${PLANNER_DRAFT_RESULT_RULES_INSTRUCTIONS}`,
   );
 });
 
@@ -110,7 +112,8 @@ Use contiguous \`## Commit N: type(scope)[!]: imperative summary\` sections star
 Do not modify the repository or artifact files.
 ${PRODUCT_DECISION_INSTRUCTIONS}
 For DRAFT, provide plan; set question and whyBlocked to "", and options and evidence to [].
-For PRODUCT_DECISION_REQUIRED, set plan to ""; use the product-decision fields.`,
+For PRODUCT_DECISION_REQUIRED, set plan to ""; use the product-decision fields.
+${PLANNER_DRAFT_RESULT_RULES_INSTRUCTIONS}`,
   );
 });
 
@@ -126,26 +129,53 @@ ${ROLE_RESULT_RULES_INSTRUCTIONS}`,
   );
 });
 
-test("only Reviewer and Arbiter instructions state the enforced result rules", () => {
-  assert.match(
+test("each role's instructions state only its enforced result rules", () => {
+  for (const rules of [
     ROLE_RESULT_RULES_INSTRUCTIONS,
-    /2 MiB \(2,097,152 bytes\) of serialized UTF-8 JSON/u,
-  );
-  assert.ok(
-    customAuthoringInstructions("REVIEW").endsWith(
-      `\n${ROLE_RESULT_RULES_INSTRUCTIONS}`,
-    ),
-  );
-  for (const instructions of [
-    CLARIFICATION_INSTRUCTIONS,
+    PLANNER_DRAFT_RESULT_RULES_INSTRUCTIONS,
+  ])
+    assert.match(rules, /2 MiB \(2,097,152 bytes\) of serialized UTF-8 JSON/u);
+  for (const units of [
+    /at most 100,000 JavaScript string length units \(UTF-16 code units\)/u,
+    /at most 4,000 UTF-16 code units/u,
+  ])
+    assert.match(PLANNER_DRAFT_RESULT_RULES_INSTRUCTIONS, units);
+  const reviewRoles = [
+    REVIEW_INSTRUCTIONS,
+    STAGNATION_INSTRUCTIONS,
+    customAuthoringInstructions("REVIEW"),
+  ];
+  const plannerDrafts = [
     DRAFT_INSTRUCTIONS,
+    FINDING_RESOLUTION_INSTRUCTIONS,
+    customAuthoringInstructions("DRAFT"),
+    customAuthoringInstructions("REVISE"),
+  ];
+  const others = [
+    CLARIFICATION_INSTRUCTIONS,
     CHECK_AND_FIX_INSTRUCTIONS,
     CLEAN_CONFIRM_INSTRUCTIONS,
-    FINDING_RESOLUTION_INSTRUCTIONS,
     LAZY_CHECKPOINT_CORRECTION_INSTRUCTIONS,
-    ...["CLARIFY", "DRAFT", "REVISE", "CHECK_AND_FIX", "CLEAN_CONFIRM"].map(
+    ...["CLARIFY", "CHECK_AND_FIX", "CLEAN_CONFIRM"].map(
       customAuthoringInstructions,
     ),
-  ])
-    assert.ok(!instructions.includes(ROLE_RESULT_RULES_INSTRUCTIONS));
+  ];
+  for (const instructions of [...reviewRoles, ...plannerDrafts, ...others]) {
+    assert.equal(
+      instructions.endsWith(`\n${ROLE_RESULT_RULES_INSTRUCTIONS}`),
+      reviewRoles.includes(instructions),
+    );
+    assert.equal(
+      instructions.endsWith(`\n${PLANNER_DRAFT_RESULT_RULES_INSTRUCTIONS}`),
+      plannerDrafts.includes(instructions),
+    );
+    assert.ok(
+      !instructions.includes(ROLE_RESULT_RULES_INSTRUCTIONS) ||
+        reviewRoles.includes(instructions),
+    );
+    assert.ok(
+      !instructions.includes(PLANNER_DRAFT_RESULT_RULES_INSTRUCTIONS) ||
+        plannerDrafts.includes(instructions),
+    );
+  }
 });

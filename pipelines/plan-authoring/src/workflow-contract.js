@@ -17,7 +17,7 @@ import {
   sameCorrectionScope,
 } from "./review-policy.js";
 
-export const PLAN_AUTHORING_STATE_VERSION = 11;
+export const PLAN_AUTHORING_STATE_VERSION = 12;
 export const MAX_CLARIFICATION_ROUNDS = 3;
 
 export const WORKFLOW_STATES = Object.freeze([
@@ -153,13 +153,15 @@ export const RETRYABLE_PAUSE_REASONS = Object.freeze([
   "lazy_output_invalid",
   "review_output_invalid",
   "arbitration_output_invalid",
+  "revision_output_invalid",
 ]);
 
-// Reviewer and Arbiter rejections name one closed field/constraint identity;
-// Planner call sites supply no field and keep their existing diagnostics.
+// Reviewer, Arbiter and Planner REVISE rejections name one closed
+// field/constraint identity; other Planner call sites keep their diagnostics.
 const OUTPUT_FIELDS = Object.freeze({
   result: "result",
   status: "status",
+  plan: "plan",
   direction: "direction",
   rationale: "rationale",
   findings: "findings",
@@ -188,6 +190,7 @@ const OUTPUT_CONSTRAINTS = Object.freeze({
   emptyForDirection: "empty-for-direction",
   currentOpenFindings: "current-open-findings",
   maximumResult: "maximum-2-mebibytes",
+  maximumPlan: `maximum-${MAX_PLAN_LENGTH}-characters`,
   semanticContract: "semantic-contract",
 });
 const TEXT_CONSTRAINTS = Object.freeze([
@@ -292,6 +295,20 @@ const ARBITER_OUTPUT_CATALOG = Object.freeze([
   ]),
   ...DECISION_CATALOG,
 ]);
+const PLANNER_REVISION_OUTPUT_CATALOG = Object.freeze([
+  ...RESULT_CATALOG,
+  [OUTPUT_FIELDS.status, [OUTPUT_CONSTRAINTS.allowedValue]],
+  [
+    OUTPUT_FIELDS.plan,
+    [
+      OUTPUT_CONSTRAINTS.stringType,
+      OUTPUT_CONSTRAINTS.nonEmpty,
+      OUTPUT_CONSTRAINTS.maximumPlan,
+      OUTPUT_CONSTRAINTS.emptyForProductDecision,
+    ],
+  ],
+  ...DECISION_CATALOG,
+]);
 
 function diagnosticIdentity({ field, constraint }) {
   return `${field}\0${constraint}`;
@@ -318,10 +335,16 @@ export const REVIEW_OUTPUT_CONTEXTS = Object.freeze({
     phase: "arbitration",
     contract: "stagnation",
   }),
+  planner: Object.freeze({
+    role: "planner",
+    phase: "revise",
+    contract: "revise",
+  }),
 });
 const REVIEW_OUTPUT_IDENTITIES = Object.freeze({
   reviewer: catalogIdentities(REVIEWER_OUTPUT_CATALOG),
   arbiter: catalogIdentities(ARBITER_OUTPUT_CATALOG),
+  planner: catalogIdentities(PLANNER_REVISION_OUTPUT_CATALOG),
 });
 const REVIEW_OUTPUT_PAUSES = Object.freeze({
   review_output_invalid: Object.freeze({
@@ -330,6 +353,10 @@ const REVIEW_OUTPUT_PAUSES = Object.freeze({
   }),
   arbitration_output_invalid: Object.freeze({
     role: "arbiter",
+    resumeState: "REVISE",
+  }),
+  revision_output_invalid: Object.freeze({
+    role: "planner",
     resumeState: "REVISE",
   }),
 });
@@ -464,7 +491,7 @@ export function isReviewOutputDiagnostic(diagnostic, role) {
   );
 }
 
-// Attaches a closed diagnostic only for opted-in Reviewer and Arbiter fields.
+// Attaches a closed diagnostic only for opted-in independent-output fields.
 function roleDiagnostic(field, code, constraint) {
   return field !== undefined && code === INVALID_OUTPUT_CODE
     ? { field, constraint }
@@ -490,15 +517,16 @@ function emptyDecision(payload) {
   );
 }
 
-// Names the first decision field that made emptyDecision fail.
+// Names the first decision field that made emptyDecision fail, in its order.
 function inapplicableDecisionField(payload) {
   if (payload.question !== "") return OUTPUT_FIELDS.question;
+  if (payload.whyBlocked !== "") return OUTPUT_FIELDS.whyBlocked;
   if (!Array.isArray(payload.options) || payload.options.length !== 0)
     return OUTPUT_FIELDS.options;
-  if (payload.whyBlocked !== "") return OUTPUT_FIELDS.whyBlocked;
   return OUTPUT_FIELDS.evidence;
 }
 
+// Attributes only a measured overflow; an unmeasurable result stays unknown.
 function assertStructuredResultSize(payload) {
   let serialized;
   try {
@@ -509,10 +537,13 @@ function assertStructuredResultSize(payload) {
       { cause, code: INVALID_OUTPUT_CODE },
     );
   }
-  if (
-    typeof serialized !== "string" ||
-    Buffer.byteLength(serialized) > MAX_STRUCTURED_RESULT_BYTES
-  ) {
+  if (typeof serialized !== "string") {
+    throw workflowError(
+      "Structured role result must be serializable.",
+      INVALID_OUTPUT_CODE,
+    );
+  }
+  if (Buffer.byteLength(serialized) > MAX_STRUCTURED_RESULT_BYTES) {
     throw workflowError(
       "Structured role result is too large.",
       INVALID_OUTPUT_CODE,
@@ -718,29 +749,46 @@ export function normalizeQuestions(payload, { custom = false } = {}) {
 }
 
 export function normalizePlannerResult(payload) {
-  if (
-    !isRecord(payload) ||
-    !["DRAFT", "PRODUCT_DECISION_REQUIRED"].includes(payload.status)
-  ) {
+  if (!isRecord(payload)) {
     throw outputError("Planner returned an invalid draft result.");
+  }
+  if (!["DRAFT", "PRODUCT_DECISION_REQUIRED"].includes(payload.status)) {
+    throw outputError("Planner returned an invalid draft result.", {
+      field: OUTPUT_FIELDS.status,
+      constraint: OUTPUT_CONSTRAINTS.allowedValue,
+    });
   }
   assertStructuredResultSize(payload);
   if (payload.status === "PRODUCT_DECISION_REQUIRED") {
     if (payload.plan !== "") {
-      throw outputError("A product-decision result must not include a plan.");
+      throw outputError("A product-decision result must not include a plan.", {
+        field: OUTPUT_FIELDS.plan,
+        constraint: OUTPUT_CONSTRAINTS.emptyForProductDecision,
+      });
     }
     return Object.freeze({
       status: payload.status,
-      decision: normalizeProductDecision(payload),
+      decision: normalizeProductDecision(payload, { diagnose: true }),
     });
   }
-  if (
-    typeof payload.plan !== "string" ||
-    payload.plan.trim().length === 0 ||
-    payload.plan.length > MAX_PLAN_LENGTH ||
-    !emptyDecision(payload)
-  ) {
-    throw outputError("Planner returned an invalid plan draft.");
+  const planConstraint =
+    typeof payload.plan !== "string"
+      ? OUTPUT_CONSTRAINTS.stringType
+      : payload.plan.trim().length === 0
+        ? OUTPUT_CONSTRAINTS.nonEmpty
+        : payload.plan.length > MAX_PLAN_LENGTH
+          ? OUTPUT_CONSTRAINTS.maximumPlan
+          : null;
+  if (planConstraint !== null || !emptyDecision(payload)) {
+    throw outputError(
+      "Planner returned an invalid plan draft.",
+      planConstraint === null
+        ? {
+            field: inapplicableDecisionField(payload),
+            constraint: OUTPUT_CONSTRAINTS.emptyForStatus,
+          }
+        : { field: OUTPUT_FIELDS.plan, constraint: planConstraint },
+    );
   }
   return Object.freeze({ status: payload.status, plan: payload.plan });
 }
@@ -1857,6 +1905,12 @@ export function reviewOutputPauseValid(run) {
       ...state,
       workflowState: expected.resumeState,
     });
+    if (expected.role === "planner")
+      return (
+        restored.blockerKind !== null &&
+        correctionDecision(restored, normalizedCounters(run.counters)) ===
+          "continue"
+      );
     return (
       expected.resumeState === "REVIEW" ||
       (!restored.arbitrationUsed &&

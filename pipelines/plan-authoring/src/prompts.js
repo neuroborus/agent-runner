@@ -1,3 +1,5 @@
+import { MAX_PLAN_LENGTH } from "./plan-contract.js";
+
 export const CLARIFICATION_INSTRUCTIONS = `Study the task, existing clarifications, and repository before planning. Ask only questions whose answers could materially change the required behavior, scope, or commit plan. If the available evidence resolves them, return READY without questions.
 
 Do not modify the repository.
@@ -19,6 +21,11 @@ export const ROLE_RESULT_RULES_INSTRUCTIONS =
   "Arbiter findingIds has at most 32 unique IDs. " +
   'Fields inactive for the selected status keep their explicit empty values ("" or []).';
 
+export const PLANNER_DRAFT_RESULT_RULES_INSTRUCTIONS =
+  "Result rules: the full result is at most 2 MiB (2,097,152 bytes) of serialized UTF-8 JSON. " +
+  `For DRAFT, plan is the complete nonblank plan of at most ${MAX_PLAN_LENGTH.toLocaleString("en-US")} JavaScript string length units (UTF-16 code units), and the decision fields keep their explicit empty values ("" or []). ` +
+  'For PRODUCT_DECISION_REQUIRED, plan is ""; question, whyBlocked, each option and each evidence item are nonblank single-line plain text of at most 4,000 UTF-16 code units, with no line breaks or control characters; evidence has 1-32 items and options has at most 16 items.';
+
 const PLAN_FORMAT_INSTRUCTIONS =
   "Use contiguous `## Commit N: type(scope)[!]: imperative summary` sections " +
   "starting at 1, with no preamble. Use feat, fix, refactor, perf, test, docs, " +
@@ -39,7 +46,8 @@ ${PLAN_FORMAT_INSTRUCTIONS}
 Do not modify the repository or artifact files.
 ${PRODUCT_DECISION_INSTRUCTIONS}
 For DRAFT, provide plan; set question and whyBlocked to "", and options and evidence to [].
-For PRODUCT_DECISION_REQUIRED, set plan to ""; use the product-decision fields.`;
+For PRODUCT_DECISION_REQUIRED, set plan to ""; use the product-decision fields.
+${PLANNER_DRAFT_RESULT_RULES_INSTRUCTIONS}`;
 
 export const REVIEW_INSTRUCTIONS = `Review the plan and verify that it is correct, idiomatic, minimal, consistent with the project's conventions, and free of contradictions.
 
@@ -81,7 +89,8 @@ ${PLAN_FORMAT_INSTRUCTIONS}
 Do not modify the repository or artifact files.
 ${PRODUCT_DECISION_INSTRUCTIONS}
 For DRAFT, provide plan; set question and whyBlocked to "", and options and evidence to [].
-For PRODUCT_DECISION_REQUIRED, set plan to ""; use the product-decision fields.`;
+For PRODUCT_DECISION_REQUIRED, set plan to ""; use the product-decision fields.
+${PLANNER_DRAFT_RESULT_RULES_INSTRUCTIONS}`;
 
 export const STAGNATION_INSTRUCTIONS = `Diagnose why the plan revision loop is not converging and choose the minimal valid next direction using the provided schema.
 Always provide rationale.
@@ -109,7 +118,9 @@ export function customAuthoringInstructions(phase) {
       'Assess the complete custom plan independently, including criterion satisfaction and feasibility; prior Planner confirmation cannot substitute for review. Return APPROVED with findings: [] or FINDINGS with stable IDs, descriptions and evidence. Set question and whyBlocked to "", and options and evidence to [].',
   };
   const instructions = `${actions[phase]}\n\n${CUSTOM_FORMAT}\n\n${PRODUCT_DECISION_INSTRUCTIONS}\nFor PRODUCT_DECISION_REQUIRED, set plan to "" or findings to [] as required by the schema; use the product-decision fields.`;
-  return phase === "REVIEW"
-    ? `${instructions}\n${ROLE_RESULT_RULES_INSTRUCTIONS}`
+  if (phase === "REVIEW")
+    return `${instructions}\n${ROLE_RESULT_RULES_INSTRUCTIONS}`;
+  return ["DRAFT", "REVISE"].includes(phase)
+    ? `${instructions}\n${PLANNER_DRAFT_RESULT_RULES_INSTRUCTIONS}`
     : instructions;
 }

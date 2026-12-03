@@ -123,6 +123,8 @@ const PUBLIC_PAUSE_EXPLANATIONS = Object.freeze({
     "The Reviewer result violated its contract. The frozen draft, blockers and budgets are preserved; a null resume retries the same read-only review checkpoint.",
   arbitration_output_invalid:
     "The Arbiter result violated its contract. The frozen draft, blockers and budgets are preserved; a null resume retries the same read-only arbitration checkpoint.",
+  revision_output_invalid:
+    "The Planner revision result violated its contract. The draft, findings and budgets are preserved; a null resume retries the same read-only revision checkpoint.",
 });
 const REVIEWER_PERMISSION_FAILURE_EXPLANATION =
   "The read-only Reviewer turn ended with a terminal provider permission diagnostic. The saved draft was preserved without Reviewer approval and no plan was written; this run cannot resume, so start a new run.";
@@ -132,6 +134,7 @@ const REVIEW_OUTPUT_EVIDENCE_ROLES = Object.freeze({
     role: "arbiter",
     label: "Arbiter",
   }),
+  revision_output_invalid: Object.freeze({ role: "planner", label: "Planner" }),
 });
 
 function publicCode(value) {
@@ -446,6 +449,9 @@ export const planAuthoringPipeline = Object.freeze({
     // Admits the attributed Reviewer permission failure; a version-10 runtime
     // must refuse it as skew. Historical runs keep their outcome.
     10: (run) => Object.freeze({ ...run.pipelineState }),
+    // Admits the closed Planner revision output pause; a version-11 runtime
+    // must refuse it as skew. Historical FAILED runs stay terminal.
+    11: (run) => Object.freeze({ ...run.pipelineState }),
   }),
   roles: ROLES,
   roleAccess: ROLE_ACCESS,

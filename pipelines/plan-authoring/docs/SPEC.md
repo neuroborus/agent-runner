@@ -278,7 +278,8 @@ longer matches its inspected candidate cannot advance.
 The descriptor projects each pause as bounded public data for both CLI and MCP:
 its finite reason, optional validated bounded error code, a deterministic
 explanation, empty evidence except for redacted lazy-correction or finite
-role-scoped Reviewer/Arbiter field-and-constraint violations or the attributed
+role-scoped Reviewer, Arbiter or Planner `REVISE` field-and-constraint
+violations ([output recovery](output-recovery.md)) or the attributed
 Reviewer failure's fixed role, class and preserved-draft lines, a validated retry
 state when present, and only the applicable input-response or null-resume
 action. It never projects the stored input request itself, authorization
@@ -344,7 +345,7 @@ workflow state, a deterministic fingerprint of pipeline state, input hashes,
 counters and source lineage, and the existing or newly consumed Arbiter marker.
 Unknown fields, noncanonical payloads, competing editor windows, stale numbers,
 changed checkpoint bindings and unsupported re-entry states reject.
-Versions 10 and 11 are owned by [Plan-Authoring Migrations](../../../docs/architecture/migrations/plan-authoring.md).
+Versions 10–12 are owned by [Plan-Authoring Migrations](../../../docs/architecture/migrations/plan-authoring.md).
 
 ## Operator Pause And Cancellation
 
@@ -551,7 +552,7 @@ CLEAN_CONFIRM ── CLEAN ──▶ REVIEW
 REVIEW ── findings ──▶ REVISE → CHECK_AND_FIX
 REVIEW ── approved ──▶ VALIDATE → WRITE_PLAN → DONE
 VALIDATE ── invalid ──▶ CHECK_AND_FIX
-invalid Reviewer/Arbiter result ──▶ WAITING_FOR_USER ── null retry ──▶ REVIEW/REVISE
+invalid Reviewer/Arbiter/Planner REVISE result ──▶ WAITING_FOR_USER ── null retry ──▶ REVIEW/REVISE
 
 lazy:
 CLARIFY → ANALYZE → DRAFT → CHECK_AND_FIX
@@ -752,18 +753,15 @@ an explicit null retry. Resume reconstructs the same correction without
 recounting its automatic attempt, replaying accepted progress, or writing
 `plan.md` early.
 
-A completed independent Reviewer or Arbiter result that fails normalization pauses
-at once, without automatic correction, as `review_output_invalid` (`REVIEW`) or
-`arbitration_output_invalid` (`REVISE`) with at most 32 finite diagnostics, changing
-no draft, budget or allowance. Only a valid restored checkpoint is admitted; lost
-pause or resume acknowledgements never become `FAILED`.
+A completed independent Reviewer, Arbiter or Planner `REVISE` result that fails
+normalization pauses for an explicit retry under
+[independent output recovery](output-recovery.md).
 
 The pipeline owns strict schemas for clarification readiness, Planner drafts or
 blocking product decisions, Reviewer approval or stable-ID findings, and
 stagnation directions. Fields that do not apply to the selected status remain
 present and empty so every object schema is strict and deterministic. The
 pipeline validates status-specific invariants after adapter validation.
-Reviewer and Arbiter prompts state the enforced text and list bounds.
 
 For commit plans, only the Planner proposes the exact subject in each commit heading. The shared
 `@agent-runner/commit-plan` package parses and validates every proposed subject

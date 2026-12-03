@@ -621,11 +621,11 @@ polishing `resolution_output_invalid`. Polishing stagnation Arbiters get one
 read-only correction before `arbitration_output_invalid`; lost ones pause
 directly (latest validated diagnostic, findings, candidate, spent allowances kept;
 not `output_exhausted`). Execution pauses there on repeated proven rejection;
-interrupted retries rebuild read-only. Invalid authoring Reviewer/Arbiter results
-pause as `review_output_invalid`/`arbitration_output_invalid`, keeping role,
-checkpoint, draft, findings, budgets, unspent allowance; Reviewer permission
-`FAILED` is terminal, draft unapproved: start a new run. Each offered null resume
-grants one read-only retry (authoring: that role, Arbiter fresh; none automatic);
+interrupted retries rebuild read-only. Invalid Reviewer, Arbiter or Planner
+`REVISE` output pauses authoring as `{review,arbitration,revision}_output_invalid`.
+Draft, findings, budgets and Arbiter allowance survive. Each offered null resume
+retries the same read-only checkpoint once (fresh Arbiter). Reviewer permission
+`FAILED` leaves an unapproved draft and requires a new run.
 `finding_repair_required` grants one repair, `fix_limit_reached` needs its budget
 grant. Never renew attempts, invent dispositions, replay effects, edit state.
 Resolve `environment_blocked` prerequisites first. Candidate edits, input/config

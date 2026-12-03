@@ -48,6 +48,7 @@ import {
   createPlanAuthoringState,
   isOutputDiagnostic,
   isRecord,
+  isReviewOutputDiagnostic,
   normalizeArbiterResult,
   normalizeCheckAndFixResult,
   normalizeCleanConfirmationResult,
@@ -93,14 +94,17 @@ const INPUT_DRIFT_ERROR_CODES = new Set([
 ]);
 const ADAPTER_DIAGNOSTIC_CLASS_PATTERN = /^[a-z][a-z0-9_]{0,63}$/u;
 const STRUCTURED_OUTPUT_FAILURE_CLASS = "structured-output";
-// Rejected completed Reviewer or Arbiter results pause for an explicit retry.
+// Rejected completed Reviewer, Arbiter or Planner REVISE results pause for an
+// explicit retry.
 const REVIEW_OUTPUT_PAUSE_REASONS = Object.freeze({
   reviewer: "review_output_invalid",
   arbiter: "arbitration_output_invalid",
+  planner: "revision_output_invalid",
 });
 const REVIEW_OUTPUT_RESUME_STATES = Object.freeze({
   reviewer: "REVIEW",
   arbiter: "REVISE",
+  planner: "REVISE",
 });
 
 function activity(actor, phase, kind, message) {
@@ -1319,18 +1323,32 @@ ${evidence.inputs.criteria ? `User criteria (${evidence.inputs.criteria.path}):\
   }
 
   // The rejected turn is already retired; nothing else in the run changes.
+  // Uncatalogued identities fall back so only an admissible pause persists.
   async function pauseInvalidReviewOutput(cause, role) {
     if (cause?.code !== "ERR_INVALID_PLAN_AUTHORING_OUTPUT") {
       throw cause;
     }
+    const context = REVIEW_OUTPUT_CONTEXTS[role];
+    const fallback = Object.freeze({
+      ...context,
+      field: "result",
+      constraint: "semantic-contract",
+    });
+    const diagnostics = outputDiagnostics(cause, context).map((candidate) =>
+      isReviewOutputDiagnostic(candidate, role) ? candidate : fallback,
+    );
     return pause(REVIEW_OUTPUT_PAUSE_REASONS[role], {
       code: cause.code,
       resumeState: REVIEW_OUTPUT_RESUME_STATES[role],
       role,
-      diagnostics: outputDiagnostics(cause, REVIEW_OUTPUT_CONTEXTS[role]).slice(
-        0,
-        MAX_DIAGNOSTIC_ITEMS,
-      ),
+      diagnostics: diagnostics
+        .filter(
+          (diagnostic, index) =>
+            diagnostics.findIndex((candidate) =>
+              isDeepStrictEqual(candidate, diagnostic),
+            ) === index,
+        )
+        .slice(0, MAX_DIAGNOSTIC_ITEMS),
     });
   }
 
@@ -2101,7 +2119,12 @@ ${findingPrompt(pipelineState())}`,
         if (output === null) {
           return currentRun;
         }
-        const result = normalizePlannerResult(output);
+        let result;
+        try {
+          result = normalizePlannerResult(output);
+        } catch (cause) {
+          return await pauseInvalidReviewOutput(cause, "planner");
+        }
         if (result.status === "PRODUCT_DECISION_REQUIRED") {
           if (!(await productDecision(result.decision))) {
             return currentRun;

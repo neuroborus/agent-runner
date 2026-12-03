@@ -497,10 +497,12 @@ checks or infrastructure entries, and always requires fresh terminal confirmatio
 Ordinary non-rejection evidence reuse remains as specified above.
 
 Malformed structured output has separate fixed protocol bounds. Plan authoring
-allows one automatic correction at each draft-bound primary checkpoint; an
-invalid independent Reviewer or Arbiter result gets none and pauses at once with
-finite field-and-constraint evidence, its draft, budgets and Arbiter allowance
-intact, until an explicit null resume retries that read-only role. Plan
+allows one automatic correction at each draft-bound lazy or combined primary
+`CHECK_AND_FIX` and `CLEAN_CONFIRM` checkpoint. A semantically rejected Planner
+`REVISE` response, like an invalid independent Reviewer or Arbiter result, gets
+none: it pauses at once with finite field-and-constraint evidence, its draft,
+findings, budgets and Arbiter allowance intact, until an explicit null resume
+retries that read-only role. Plan
 execution and polishing allow one at each bootstrap, validation-migration,
 candidate-review, terminal-confirmation, or lazy checkpoint scope; polishing
 also allows one for malformed Worker finalization output. Plan execution alone

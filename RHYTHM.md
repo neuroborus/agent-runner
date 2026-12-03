@@ -28,6 +28,20 @@ remain in the owning documentation.
   its report and requires a fresh audit in a separate task directory. Envelope
   31 protects this checkpoint from older readers.
 
+- **Rejected Planner revisions pause instead of failing.** A retired Planner
+  `REVISE` result that failed semantic normalization ended the run as
+  `FAILED`/`internal_failure` with no evidence or next action, although its
+  draft and findings survived. It now pauses as `revision_output_invalid` at
+  `REVISE` with a finite field-and-constraint diagnostic, keeping the draft,
+  findings, budgets and Arbiter allowance; only an explicit null resume retries
+  the same read-only checkpoint. Diagnostics name only observed failures, and
+  an unmeasurable result falls back to `result`/`semantic-contract`. Shared
+  attribution now follows the checks' own order. Planner draft prompts state
+  their enforced bounds in UTF-8 bytes and UTF-16 code units. The identity
+  state version 12 admits the pause, historical `FAILED` runs stay terminal,
+  and the published compatibility metadata moves with it. The field rejected
+  in the recorded incident remains unknown.
+
 ## 2026-12-02
 
 - **Durable writable native loss ends plan execution without redispatch.**

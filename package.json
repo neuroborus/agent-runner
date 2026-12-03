@@ -31,7 +31,7 @@
     "pipelines": {
       "audit": 12,
       "init": 4,
-      "plan-authoring": 11,
+      "plan-authoring": 12,
       "plan-execution": 47,
       "polishing": 27
     }
