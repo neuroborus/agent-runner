@@ -44,6 +44,31 @@ observed reporting, not complete historical token consumption. Batches contain
 only the normalized payload-free adapter contract. Persistence errors cannot
 replace an established provider, safety, ownership, or effect failure.
 
+## Writable native loss proof
+
+Envelope 30 adds optional `writableTurnLoss` to version-2 observations. The
+plan-execution descriptor opts in. Runner records the exact writable checkpoint
+at turn start. Admission and replay accept it only when the registered pipeline
+derives that exact writable checkpoint from the persisted turn-start state
+under its live dispatch rules, including fix-budget guards and a reservation
+bound to the current workflow phase. A store without that authority, another
+pipeline, a read-only role, or a read-only Worker restatement, correction,
+exhausted-budget, waiting or confirmation turn binds no proof. Its observation records the start revision, attempt ID,
+role, actual workspace-write access, checkpoint and closed, registry-validated
+native loss record. The failure must be a `turn` with `ambiguous` outcome,
+`possible` effects and `terminal` retry eligibility. The proof carries no
+native status, stderr or arbitrary error text.
+
+Only the turn's own sole attempt can receive the field. Its status must be
+`failed` or `interrupted`. An interrupted write requires loss evidence
+independent of abort or stop cleanup. A proof may be flushed with a pending
+stop because the diagnostic write changes no workflow authority. A guarded
+settlement can interrupt and retire the open attempt with its held proof
+in the event that clears the turn and publishes `FAILED`. Admission and
+replay enforce the same binding and terminal immutability. Earlier envelopes
+reject the field, and legacy absence grants no proof. Public attempt
+projections omit it.
+
 ## Byte Measurements
 
 Common run-envelope version 19 adds an optional closed `measurements` object

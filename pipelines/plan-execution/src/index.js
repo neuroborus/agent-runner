@@ -14,6 +14,7 @@ import {
   matchesWritableCatalogReservation,
   prepareWritableResultRecovery,
   upgradeLegacyWritableResult,
+  writableLossCheckpoint,
   writableResultDiagnostic,
 } from "./writable-result.js";
 import { assertCustomOutputPreparation } from "./custom-results.js";
@@ -2135,6 +2136,8 @@ export const planExecutionPipeline = Object.freeze({
   // Only the Git BOOTSTRAP pre-turn read of the frozen transcript may
   // reacquire controls once after a timestamp-only listing race.
   clarificationBootstrapReacquisition: true,
+  writableTurnLoss: true,
+  writableLossCheckpoint,
   resolveWorkspace: resolveExecutionWorkspace,
   initialRoleAccess: ({ workspacePolicy }) =>
     workspacePolicy ? ["read-only"] : undefined,

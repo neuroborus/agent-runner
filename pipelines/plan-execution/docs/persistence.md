@@ -132,6 +132,14 @@ Persist at least:
   for any terminal role turn or retired pre-effect `commit_failed` pause,
   without native provider data.
 
+Envelope 30 persists optional
+[writable native loss proof](../../../docs/architecture/state/observations.md#writable-native-loss-proof)
+on the producing attempt. The turn-start binding and terminal attempt survive
+restart and stop reconciliation. Clearing the active turn and any writable
+reservation for a proven loss publishes `FAILED` and its reconciled state in
+one event. This uses the common envelope and leaves the pipeline version
+unchanged.
+
 The common envelope also persists an optional opaque source-session reference,
 its resolved trusted profile when known, and every direct Worker, Reviewer, or
 Arbiter child session ID with its

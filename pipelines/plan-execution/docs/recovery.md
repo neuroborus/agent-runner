@@ -78,9 +78,10 @@ A still-prepared reservation with no published active turn proves invocation
 never began. After unchanged-input, content and authority checks, resume uses
 that same original reservation without consuming result-correction allowance.
 Once invocation is published, recovery cannot infer that native work was absent
-and uses read-only restatement. The only exception is the initial `IMPLEMENT`
-reservation after a durable [catalog miss](#explicit-model-catalog-recovery)
-proves that the Worker never started. Legacy interrupted writable turns retain their
+and normally uses read-only restatement. A durable
+[catalog miss](#explicit-model-catalog-recovery) can prove that initial
+`IMPLEMENT` never started. [Proven native loss](#proven-writable-native-loss)
+settles terminally. Legacy interrupted writable turns retain their
 existing continuation contract: persist the safely reconciled baseline and any
 pending fix charge before creating a new result checkpoint, keeping the original
 step-start implementation evidence and blocker ownership unchanged.
@@ -137,6 +138,57 @@ Publication failures preserve recovery authority. Resume and operator-stop
 reconciliation preserve candidate bytes, prior accepted commits and receipts,
 fix/dispute accounting and consumed effect authority; they never renew a budget,
 transfer an approval, skip a blocker or duplicate a commit.
+
+## Proven writable native loss
+
+An eligible loss requires a registered native-loss class, a normalized
+`turn`/`ambiguous`/`possible`/`terminal` failure and actual
+workspace-write access. Envelope-30 observations bind it to the producing
+turn and attempt. This checkpoint grants no read-only restatement, acceptance
+of the lost result, or new invocation. COMMIT uses its own executor proof and
+Git verification.
+
+Warm failure routes the held proof to settlement before ordinary writable
+retirement. Cold recovery checks the durable proof after the existing
+separation, input and plan-position guards. Runner reads the certified proof
+before provider readiness probing and bypasses trusted-capability
+preflight for settlement. The same rule covers ordinary
+writable `FINALIZE` and `CHECK_AND_FIX` without a reservation.
+When project-configuration drift is already known, Runner records the
+configuration blocker before reconciling a proven loss. Cold resume and
+stop reconciliation retain the saved baseline, reservation and accounting.
+Drift first detected after settlement, including beneath an operator pause,
+cannot replace the settled `FAILED` checkpoint. Null resume restores it
+without provider work.
+After custody retires, Runner checks inputs and repository controls, disallows
+index changes, and reconciles retained edits. One guarded event publishes
+`FAILED`, clears the active turn, retires its reservation, advances the
+baseline and invalidates dependent approvals.
+Confirmed directory drift during reconciliation requires a revised plan.
+The pause retains the baseline, reservation and accounting. Runner saves any
+held loss proof before clearing the active turn.
+
+With a reservation, reconciliation retains failed-finalization evidence and its
+saved finalized fingerprint. Changed rework or qualifying finding resolution
+without a pending charge consumes one fix round. Without a reservation,
+content changes clear finalization evidence as part of ordinary gate
+invalidation. Only changed check/fix or finding resolution can charge, under
+the existing availability, lazy-correction and pending-correction guards.
+Initial implementation and ordinary finalization do not charge a fix round.
+
+After an observation acknowledgement fails, Runner reads the authoritative
+journal. If the attempt proof is unpublished and the owner still holds the
+lease, the guarded failure settlement records it on the cleared attempt as
+`interrupted`. A lost `FAILED` acknowledgement is resolved against the
+journal. A rejected settlement append can retry under the same revision guard.
+[Operator stops](operator-stops.md#operator-pause-and-cancellation) preserve the
+proof and wrap the reconciled failure after existing blocker precedence.
+
+If the owner disappears before either write is durable, the loss stays
+unproven. Ordinary interrupted reservations may receive read-only
+restatement. Ordinary reservationless `FINALIZE` and `CHECK_AND_FIX`
+may invoke a later writable turn after reconciliation. Legacy absence follows
+the same policy.
 
 ## Unfinished repair continuation
 

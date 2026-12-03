@@ -93,6 +93,15 @@ which reconciliation wraps once as `operator_canceled` without provider work.
 Writable partial changes advance the baseline only after index, history/ref,
 remote, identity, and input checks pass. They invalidate dependent candidate,
 finalization, and confirmation evidence and charge actual correction work once.
+A stop racing a
+[proven writable native loss](recovery.md#proven-writable-native-loss)
+retains the independent evidence on the interrupted attempt before generic
+attempt retirement, including when the live execution owner first discovers
+the stop during lease release. Certified history settles the underlying `FAILED`
+checkpoint using the same baseline, reservation and accounting rules, before
+restatement or redispatch. Saved snapshot-race and workspace blockers and
+stop-boundary failures keep precedence. An operator pause wraps `FAILED`
+and its action-free resume restores that terminal checkpoint.
 A consumed commit remains verification-only during reconciliation, even when
 its effect races the request. A verified commit SHA and step advancement are
 recorded atomically with the stop outcome; resume never reinvokes that consumed

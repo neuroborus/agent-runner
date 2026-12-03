@@ -71,6 +71,25 @@ export function isAdapterDiagnosticClass(value, providers = PROVIDER_REGISTRY) {
   return providers.isDiagnosticClass(value);
 }
 
+// Recovery needs the bounded loss classification without native process facts.
+export function normalizeNativeTurnLoss(
+  backend,
+  value,
+  providers = PROVIDER_REGISTRY,
+) {
+  const failureClass = value?.failureClass;
+  if (!providers.isNativeLossClass(backend, failureClass)) return null;
+  const { checkpoint, outcome, effect, retry } = normalizeFailureRecord(value, [
+    failureClass,
+  ]);
+  return checkpoint === "turn" &&
+    outcome === "ambiguous" &&
+    effect === "possible" &&
+    retry === "terminal"
+    ? { failureClass, checkpoint, outcome, effect, retry }
+    : null;
+}
+
 // Only an actual normalized turn failure can supply a durable diagnosis.
 export function terminalAdapterDiagnostic(
   cause,

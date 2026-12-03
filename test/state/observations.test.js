@@ -334,7 +334,12 @@ test("measurement extensions preserve legacy absence and immutable source and te
   assert.throws(() => assertObservationContinuity(completed, rewritten));
 });
 
-async function fixture(t, options = {}) {
+// The bare store binds a native loss only with affirmative authorization.
+const workerLoss = Object.freeze({
+  allowsWritableTurnLoss: (_run, { role }) => role === "worker",
+});
+
+async function fixture(t, { writableLossCheckpoint, ...options } = {}) {
   const root = await mkdtemp(join(tmpdir(), "observations-"));
   let lease;
   t.after(async () => {
@@ -355,10 +360,11 @@ async function fixture(t, options = {}) {
     pipelineState: { workflowState: "IMPLEMENT" },
   });
   lease = created.lease;
-  await store.startAgentTurn(
+  const turnStart = await store.startAgentTurn(
     created.lease,
     { role: "worker", phase: "implement" },
     {
+      writableLossCheckpoint,
       activity: {
         actor: "worker",
         phase: "implement",
@@ -367,8 +373,172 @@ async function fixture(t, options = {}) {
       },
     },
   );
-  return { store, stateRoot, ...created };
+  return { store, stateRoot, turnStart, ...created };
 }
+
+test("writable-loss turn starts require affirmative authorization", async (t) => {
+  for (const options of [{}, { allowsWritableTurnLoss: () => false }]) {
+    await assert.rejects(
+      fixture(t, { writableLossCheckpoint: selected.checkpoint, ...options }),
+      { code: "ERR_INVALID_EVENT_LOG" },
+    );
+  }
+});
+
+test("writable-loss evidence is closed, bound, immutable, and version-gated even during a stop", async (t) => {
+  const f = await fixture(t, {
+    writableLossCheckpoint: selected.checkpoint,
+    ...workerLoss,
+  });
+  const { runId } = f.state;
+  assert.equal((await f.store.loadRunHistory(runId)).writableTurnLoss, null);
+  const opened = await f.store.startObservationAttempt(f.lease, selected);
+  const attempt = identity(opened);
+  const proof = {
+    turnStartRevision: f.turnStart.revision,
+    attemptId: attempt.id,
+    ...selected,
+    access: "workspace-write",
+    failure: {
+      failureClass: "app_server_unexpected_close",
+      checkpoint: "turn",
+      outcome: "ambiguous",
+      effect: "possible",
+      retry: "terminal",
+    },
+  };
+  const record = (
+    writableTurnLoss,
+    { status = "failed", selectedAttempt = attempt } = {},
+  ) =>
+    f.store.recordObservationBatch(f.lease, selectedAttempt, [], {
+      status,
+      writableTurnLoss,
+    });
+  for (const invalid of [
+    { turnStartRevision: proof.turnStartRevision - 1 },
+    { attemptId: attempt.id - 1 },
+    { role: "reviewer" },
+    { checkpoint: "implement:workspace-write:2" },
+    { access: "read-only" },
+    { unknown: true },
+    { failure: { ...proof.failure, effect: "started" } },
+    { failure: { ...proof.failure, failureClass: "operation_remote_write" } },
+    { failure: { ...proof.failure, processOutcome: { exitCode: 23 } } },
+  ]) {
+    await assert.rejects(
+      record({ ...proof, ...invalid }),
+      /observations are invalid/u,
+    );
+  }
+  await assert.rejects(
+    record(proof, { status: "completed" }),
+    /observations are invalid/u,
+  );
+  await assert.rejects(
+    record(proof, { selectedAttempt: { ...attempt, id: attempt.id - 1 } }),
+    /observations are invalid/u,
+  );
+
+  await f.store.requestOperatorStop({
+    runId,
+    expectedRevision: opened.revision,
+    kind: "pause_requested",
+    idempotencyKey: "writable-loss-stop",
+  });
+  const recorded = await record(proof, { status: "interrupted" });
+  const cold = createRunStore({ stateRoot: f.stateRoot, ...workerLoss });
+  await assert.rejects(
+    createRunStore({ stateRoot: f.stateRoot }).loadRunHistory(runId),
+    { code: "ERR_INVALID_EVENT_LOG" },
+  );
+  assert.deepEqual((await cold.loadRunHistory(runId)).writableTurnLoss, proof);
+  assert.deepEqual(
+    recorded.observations.attempts.at(-1).writableTurnLoss,
+    proof,
+  );
+  assert.equal(
+    projectObservations(recorded).attempts.at(-1).writableTurnLoss,
+    undefined,
+  );
+  await assert.rejects(
+    f.store.startObservationAttempt(f.lease, selected),
+    /observations are invalid/u,
+  );
+  await assert.rejects(
+    record({
+      ...proof,
+      failure: { ...proof.failure, failureClass: "app_server_stdout_fault" },
+    }),
+    /observations are invalid/u,
+  );
+  assert.throws(
+    () => normalizeObservationState({ ...recorded, schemaVersion: 29 }),
+    /observations are invalid/u,
+  );
+  const forged = structuredClone(recorded);
+  forged.observations.attempts.at(-1).writableTurnLoss.failure.failureClass =
+    "app_server_stdout_fault";
+  assert.throws(
+    () => assertObservationContinuity(recorded, forged),
+    /observations are invalid/u,
+  );
+
+  const settleStop = (workflowState, pause) =>
+    f.store.settleCheckpoint(f.lease, (current) => ({
+      patch: {
+        activeTurn: null,
+        pipelineState: {
+          ...current.pipelineState,
+          workflowState: "WAITING_FOR_USER",
+        },
+        pause: {
+          reason: "operator_paused",
+          resumeAction: null,
+          operatorResume: {
+            workflowState,
+            pause,
+            activeTurn: null,
+          },
+        },
+      },
+      activity: {
+        actor: "runner",
+        phase: "stop",
+        kind: "reconciled",
+        message: "Test pause reconciled.",
+      },
+    }));
+  const eventsPath = join(f.directoryPath, "events.jsonl");
+  const prefix = await readFile(eventsPath, "utf8");
+  await assert.rejects(settleStop("IMPLEMENT", null), {
+    code: "ERR_INVALID_EVENT_LOG",
+  });
+  assert.equal(await readFile(eventsPath, "utf8"), prefix);
+  const stopped = await settleStop("WAITING_FOR_USER", {
+    reason: "workspace_changed",
+    code: "ERR_WORKSPACE_DRIFT",
+  });
+  assert.equal(stopped.activeTurn, null);
+  assert.equal(stopped.pause.operatorResume.pause.reason, "workspace_changed");
+
+  const original = await readFile(eventsPath, "utf8");
+  const forgedEvent = JSON.parse(original.slice(prefix.length));
+  forgedEvent.state.pause.operatorResume.workflowState = "IMPLEMENT";
+  forgedEvent.state.pause.operatorResume.pause = null;
+  await writeFile(eventsPath, `${prefix}${JSON.stringify(forgedEvent)}\n`);
+  const statePath = join(f.directoryPath, "state.json");
+  await writeFile(statePath, JSON.stringify(forgedEvent.state));
+  try {
+    await assert.rejects(
+      createRunStore({ stateRoot: f.stateRoot, ...workerLoss }).loadRun(runId),
+      { code: "ERR_INVALID_EVENT_LOG" },
+    );
+  } finally {
+    await writeFile(eventsPath, original);
+    await writeFile(statePath, JSON.stringify(stopped));
+  }
+});
 
 test("runner identities reject stale callbacks and retain failed and interrupted evidence across replacement", async (t) => {
   const f = await fixture(t);

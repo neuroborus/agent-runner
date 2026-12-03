@@ -348,7 +348,7 @@ function isFailureClassList(value) {
   );
 }
 
-function normalizeProcessOutcome(value) {
+export function normalizeProcessOutcome(value) {
   if (
     !isRecord(value) ||
     !hasExactFields(value, PROCESS_OUTCOME_FIELDS, []) ||

@@ -1,23 +1,232 @@
 import assert from "node:assert/strict";
+import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import test from "node:test";
 
 import {
   createClarificationService,
+  createGitService,
   createMcpControlPlane,
+  createRunStore,
+  createWorkspaceService,
 } from "../../src/index.js";
 import { CodexAdapterError } from "../../src/agents/index.js";
+import {
+  CHECK_AND_FIX_SCHEMA,
+  FINALIZATION_SCHEMA,
+  FINDING_RESOLUTION_SCHEMA,
+  IMPLEMENTATION_SCHEMA,
+} from "../../pipelines/plan-execution/src/schemas.js";
 import {
   appendReadFailure,
   clarificationAppendFixture,
   createExecutionAdapter,
+  customExecutionFixture,
+  RUNNER_CONFIGURATION,
+  runnerFor,
   transcriptHash,
 } from "../support/index.js";
 import {
   createBackend,
   fixture,
+  gitOutput,
   ONE_STEP_PLAN,
   runtime,
 } from "./support/index.js";
+
+const nativeLoss = (diagnosticClass = "app_server_unexpected_close") =>
+  new CodexAdapterError("Private synthetic provider frame.", {
+    code: "ERR_CODEX_TURN_INTERRUPTED",
+    diagnosticClass,
+    ambiguous: true,
+  });
+
+test("post-turn safety blockers retire the exact native-loss attempt without replay", async (t) => {
+  for (const [kind, blocker] of [
+    ["configuration", "project_configuration_changed"],
+    ["workspace", "workspace_changed"],
+  ]) {
+    for (const rejectObservation of [false, true]) {
+      await t.test(
+        `${kind}, rejected observation: ${rejectObservation}`,
+        async (t) => {
+          let writes = 0;
+          const f = await customExecutionFixture(t, "lazy", {
+            durable: true,
+            projectConfiguration: { schemaVersion: 1 },
+            async beforeTurn({ saved, request }) {
+              if (request.access !== "workspace-write") return;
+              assert.equal(saved.activeTurn.phase, "implement");
+              if (kind === "configuration") {
+                await writeFile(
+                  saved.projectConfigurationProtection.path,
+                  '{"schemaVersion":1,"defaultModel":"changed"}\n',
+                );
+              } else {
+                await writeFile(
+                  join(request.cwd, "source.md"),
+                  "Changed frozen evidence.\n",
+                );
+              }
+              throw nativeLoss();
+            },
+            wrapRunStore: (store) => ({
+              ...store,
+              recordObservationBatch(lease, identity, records, options) {
+                if (options.writableTurnLoss !== undefined) {
+                  writes++;
+                  if (rejectObservation && writes === 1)
+                    throw new Error("Initial observation append rejected.");
+                }
+                return store.recordObservationBatch(
+                  lease,
+                  identity,
+                  records,
+                  options,
+                );
+              },
+            }),
+          });
+          const { run } = await f.run();
+          assert.equal(run.pipelineState.workflowState, "WAITING_FOR_USER");
+          assert.equal(run.pause.reason, blocker);
+          assert.equal(run.activeTurn, null);
+          assert.equal(run.pipelineState.writableResult.stage, "invoking");
+          assert.equal(writes, rejectObservation ? 2 : 1);
+          const { events } = await f.store.loadRunHistory(f.runId);
+          const attempt = run.observations.attempts.at(-1);
+          const proof = attempt.writableTurnLoss;
+          assert.equal(proof.attemptId, attempt.id);
+          assert.equal(
+            attempt.status,
+            rejectObservation ? "interrupted" : "failed",
+          );
+          assert.equal(
+            proof.failure.failureClass,
+            "app_server_unexpected_close",
+          );
+          assert.equal(
+            events.find(({ revision }) => revision === proof.turnStartRevision)
+              .state.activeTurn.phase,
+            "implement",
+          );
+          assert.deepEqual((await f.run({ cold: true })).run, run);
+          assert.equal(
+            f.calls.filter(
+              ({ request }) => request.access === "workspace-write",
+            ).length,
+            1,
+          );
+        },
+      );
+    }
+  }
+});
+
+test("directory drift during native-loss reconciliation preserves the attempt and checkpoint", async (t) => {
+  for (const stopping of [false, true]) {
+    await t.test(stopping ? "operator pause" : "warm failure", async (t) => {
+      const workspace = createWorkspaceService();
+      let before;
+      let checkedAfterTurn = false;
+      let reconcilingStop = false;
+      let checkedForStop = false;
+      let drifted = false;
+      let proofWrites = 0;
+      const f = await customExecutionFixture(t, "lazy", {
+        durable: true,
+        async beforeTurn({ saved, request }) {
+          if (request.access !== "workspace-write") return;
+          assert.equal(before, undefined);
+          before = saved;
+          if (stopping)
+            await f.runner.requestOperatorStop({
+              runId: f.runId,
+              expectedRevision: saved.revision,
+              kind: "pause_requested",
+              idempotencyKey: "pause-during-native-loss",
+            });
+          throw nativeLoss();
+        },
+        workspace: {
+          ...workspace,
+          assertUnchanged(request) {
+            workspace.assertUnchanged(request);
+            if (before !== undefined && request.allowOutputs)
+              checkedAfterTurn = true;
+          },
+          async snapshot(request) {
+            if ((stopping ? checkedForStop : checkedAfterTurn) && !drifted) {
+              drifted = true;
+              await writeFile(
+                join(request.inspection.workspacePath, "source.md"),
+                "Changed frozen evidence during reconciliation.\n",
+              );
+            }
+            const snapshot = await workspace.snapshot(request);
+            if (reconcilingStop) checkedForStop = true;
+            return snapshot;
+          },
+        },
+        wrapRunStore: (store) => ({
+          ...store,
+          async recordStopActivity(lease, activity) {
+            const run = await store.recordStopActivity(lease, activity);
+            if (activity.kind === "reconciling") reconcilingStop = true;
+            return run;
+          },
+          recordObservationBatch(lease, identity, records, options) {
+            if (options.writableTurnLoss !== undefined && ++proofWrites === 1)
+              throw new Error("Initial observation append rejected.");
+            return store.recordObservationBatch(
+              lease,
+              identity,
+              records,
+              options,
+            );
+          },
+        }),
+      });
+
+      const { run } = await f.run();
+      assert.equal(drifted, true);
+      assert.equal(proofWrites, 2);
+      assert.equal(run.pipelineState.workflowState, "WAITING_FOR_USER");
+      if (stopping) assert.equal(run.pause.reason, "operator_paused");
+      const pause = stopping ? run.pause.operatorResume.pause : run.pause;
+      assert.equal(pause.reason, "plan_revision_required");
+      assert.equal(pause.code, "ERR_WORKSPACE_DRIFT");
+      assert.equal(pause.resumeState, undefined);
+      assert.equal(run.activeTurn, null);
+      assert.deepEqual(
+        run.pipelineState.writableResult,
+        before.pipelineState.writableResult,
+      );
+      assert.deepEqual(
+        run.pipelineState.repositoryBaseline,
+        before.pipelineState.repositoryBaseline,
+      );
+      assert.deepEqual(run.counters, before.counters);
+
+      const coldStore = createRunStore({ stateRoot: f.store.rootPath });
+      const { run: reloaded, events } = await coldStore.loadRunHistory(f.runId);
+      assert.deepEqual(reloaded, run);
+      const attempt = reloaded.observations.attempts.at(-1);
+      assert.equal(attempt.status, "interrupted");
+      assert.equal(attempt.writableTurnLoss.attemptId, attempt.id);
+      assert.equal(
+        attempt.writableTurnLoss.failure.failureClass,
+        "app_server_unexpected_close",
+      );
+      const proofEvent = events.find(
+        ({ state }) =>
+          state.observations?.attempts.at(-1)?.writableTurnLoss !== undefined,
+      );
+      assert.deepEqual(proofEvent.state.activeTurn, before.activeTurn);
+      assert.ok(proofEvent.revision < run.revision);
+    });
+  }
+});
 
 function deferred() {
   let resolvePromise;
@@ -278,4 +487,718 @@ test("continues one detached MCP execution after client replacement", async (t) 
   const canceled = await reconnected.runStatus({ runId: execution.runId });
   assert.equal(canceled.status, "CANCELED");
   assert.equal(canceled.completedCommits.length, 0);
+});
+
+test("cold MCP projects a terminal read-only authoring loss without a retry", async (t) => {
+  const paths = await fixture(t, { plan: null });
+  const delegate = createBackend("codex");
+  let taskBefore;
+  let draftCalls = 0;
+  const taskFiles = async () => {
+    const files = await readdir(paths.taskPath);
+    return Promise.all(
+      files
+        .sort()
+        .map(async (name) => [
+          name,
+          await readFile(join(paths.taskPath, name), "utf8"),
+        ]),
+    );
+  };
+  const adapters = {
+    codex: {
+      ...delegate,
+      async run(request) {
+        if (!request.prompt.includes("Write a concise commit-by-commit plan"))
+          return delegate.run(request);
+        assert.equal(request.access, "read-only");
+        draftCalls++;
+        taskBefore = await taskFiles();
+        throw nativeLoss();
+      },
+    },
+  };
+  const configuration = { schemaVersion: 1, defaultBackend: "codex" };
+  const initial = runtime(paths, adapters, configuration);
+  const {
+    run: { runId },
+  } = await initial.runner.create({
+    pipelineId: "plan-authoring",
+    projectPath: paths.projectPath,
+    taskPath: paths.taskPath,
+  });
+  await assert.rejects(initial.runner.resume({ runId, action: null }), {
+    code: "ERR_CODEX_TURN_INTERRUPTED",
+  });
+  const { runner, runStore } = runtime(paths, adapters, configuration);
+  const control = createMcpControlPlane({
+    runner,
+    runStore,
+    launchRun: assert.fail,
+  });
+  const status = await control.runStatus({ runId });
+  assert.equal(status.status, "FAILED");
+  assert.match(status.pause.explanation, /app_server_unexpected_close/u);
+  assert.deepEqual(status.pause.nextActions, []);
+  const activity = await control.runActivity({ runId, cursor: 0, limit: 100 });
+  assert.ok(
+    activity.activities.some(({ message }) =>
+      message.includes("app_server_unexpected_close"),
+    ),
+  );
+  assert.doesNotMatch(
+    JSON.stringify({ status, activity }),
+    /Private synthetic provider frame/u,
+  );
+  await assert.rejects(
+    control.runResume({
+      runId,
+      action: null,
+      idempotencyKey: "retry-draft-loss",
+      expectedRevision: status.revision,
+    }),
+    /resume/iu,
+  );
+  assert.equal(status.observations.attempts.at(-1).status, "failed");
+  assert.equal(draftCalls, 1);
+  assert.equal(
+    await gitOutput(paths.projectPath, ["status", "--porcelain"]),
+    "",
+  );
+  assert.deepEqual(await taskFiles(), taskBefore);
+});
+
+const LOSS_TRUSTED_CONFIGURATION = {
+  ...RUNNER_CONFIGURATION,
+  trustedCommands: {
+    hygiene: {
+      command: "git diff --check HEAD",
+      executable: "git",
+      arguments: ["diff", "--check", "HEAD"],
+    },
+  },
+  pipelines: { "plan-execution": { trustedChecks: ["hygiene"] } },
+};
+
+async function writableLossFixture(
+  t,
+  { phase, fault, unavailable = false, safetyBlocker, protectConfiguration },
+) {
+  const paths = await fixture(t, { plan: ONE_STEP_PLAN });
+  const store = createRunStore({ stateRoot: paths.stateRoot });
+  const git = createGitService();
+  let projectConfigurationPath;
+  if (protectConfiguration) {
+    const root = join(paths.projectPath, "LOCAL_ARTIFACTS");
+    await mkdir(root, { recursive: true });
+    projectConfigurationPath = join(root, "fixture-config.json");
+    await writeFile(projectConfigurationPath, '{"schemaVersion":1}\n');
+  }
+  const delegate = createExecutionAdapter();
+  const schemas = {
+    implement: IMPLEMENTATION_SCHEMA,
+    finalize: FINALIZATION_SCHEMA,
+    "check-and-fix": CHECK_AND_FIX_SCHEMA,
+    "resolve-findings": FINDING_RESOLUTION_SCHEMA,
+  };
+  let calls = 0;
+  let restatements = 0;
+  let observations = 0;
+  let settlements = 0;
+  let before;
+  let postTurnReadFails = false;
+  let postTurnReadFailures = 0;
+  const interruptedRead = fault === "reject-post-observation-history";
+  const interrupted = new Error("Synthetic owner interruption.");
+  const adapters = {
+    codex: {
+      ...delegate,
+      async run(request) {
+        if (
+          phase === "resolve-findings" &&
+          request.schema === FINALIZATION_SCHEMA
+        ) {
+          const response = await delegate.run(request);
+          const result = response.structured.result ?? response.structured;
+          result.status = "FAIL";
+          result.summary = "The fixture check failed.";
+          result.checks[0].status = "FAIL";
+          result.checks[0].evidence = [
+            "The fixture check found a blocking error.",
+          ];
+          result.issues = [
+            {
+              id: "F1",
+              command: result.checks[0].command,
+              problem: "The fixture requires a correction.",
+              evidence: result.checks[0].evidence,
+            },
+          ];
+          return response;
+        }
+        if (
+          request.prompt.startsWith(
+            "Restate the result of the retired Worker turn",
+          )
+        ) {
+          restatements++;
+          assert.equal(request.access, "read-only");
+          throw Object.assign(
+            new Error("Fixture stops during ordinary restatement."),
+            { code: "ERR_EXECUTION_PROCESS_UNVERIFIABLE" },
+          );
+        }
+        if (
+          request.schema !== schemas[phase] ||
+          request.access !== "workspace-write"
+        )
+          return delegate.run(request);
+        calls++;
+        assert.equal(calls, 1);
+        before = await store.loadRun(runId);
+        await writeFile(
+          join(paths.projectPath, "retained.js"),
+          "export const retained = true;\n",
+        );
+        if (safetyBlocker === "task_input_changed")
+          await writeFile(join(paths.taskPath, "task.md"), "Changed task.\n");
+        throw nativeLoss(
+          phase === "implement"
+            ? "app_server_unexpected_close"
+            : "app_server_stdout_fault",
+        );
+      },
+    },
+  };
+  const warmStore = {
+    ...store,
+    async loadRun(runId) {
+      if (postTurnReadFails) {
+        postTurnReadFails = false;
+        postTurnReadFailures++;
+        throw new Error("Synthetic post-observation state read failure.");
+      }
+      return store.loadRun(runId);
+    },
+    async loadRunHistory(runId, options) {
+      if (interruptedRead && postTurnReadFailures === 1 && settlements === 0)
+        throw interrupted;
+      return store.loadRunHistory(runId, options);
+    },
+    async recordObservationBatch(lease, identity, records, options) {
+      if (options.writableTurnLoss === undefined)
+        return store.recordObservationBatch(lease, identity, records, options);
+      observations++;
+      if (
+        fault === "reject-both" ||
+        (fault === "reject-observation" && observations === 1)
+      )
+        throw interrupted;
+      const next = await store.recordObservationBatch(
+        lease,
+        identity,
+        records,
+        options,
+      );
+      if (fault === "reject-post-observation-read" || interruptedRead)
+        postTurnReadFails = true;
+      if (fault === "lose-observation-ack") throw interrupted;
+      return next;
+    },
+    async transitionRun(lease, patch, options, guard) {
+      if (patch.pause?.code !== "ERR_NATIVE_WRITABLE_TURN_LOST")
+        return store.transitionRun(lease, patch, options, guard);
+      settlements++;
+      assert.equal(guard.retireTurnObservation, true);
+      assert.ok(Number.isSafeInteger(options.expectedRevision));
+      if (fault === "interrupt-before-failed" || fault === "reject-both")
+        throw interrupted;
+      const state = await store.transitionRun(lease, patch, options, guard);
+      if (fault === "lose-failed-ack") throw interrupted;
+      return state;
+    },
+  };
+  const trusted = {
+    async preflight() {},
+    async inspectRequirements() {
+      return { status: "READY", blockers: [] };
+    },
+    execute() {
+      assert.fail("This fixture stops before trusted command execution.");
+    },
+  };
+  const configuration = unavailable
+    ? LOSS_TRUSTED_CONFIGURATION
+    : RUNNER_CONFIGURATION;
+  const warm = runnerFor(paths, adapters, {
+    runStore: warmStore,
+    configuration,
+    ...(safetyBlocker
+      ? {
+          git: {
+            ...git,
+            async inspectHead(options) {
+              const head = await git.inspectHead(options);
+              return safetyBlocker === "plan_revision_required" && calls > 0
+                ? { ...head, head: "a".repeat(40) }
+                : head;
+            },
+            reconcileInterrupted(...args) {
+              if (safetyBlocker === "unexpected_remote_configuration_change")
+                throw Object.assign(
+                  new Error("Fixture remote control drift."),
+                  {
+                    code: "ERR_INTERRUPTED_REPOSITORY_CONTROL_CHANGED",
+                    changes: ["remote-configuration"],
+                  },
+                );
+              return git.reconcileInterrupted(...args);
+            },
+          },
+        }
+      : {}),
+    ...(unavailable ? { trustedValidation: trusted } : {}),
+  });
+  const {
+    run: { runId },
+  } = await warm.create({
+    pipelineId: "plan-execution",
+    projectPath: paths.projectPath,
+    taskPath: paths.taskPath,
+    ...(projectConfigurationPath === undefined
+      ? {}
+      : { projectConfigurationPath }),
+    ...(phase === "check-and-fix"
+      ? { settingOverrides: { mode: "lazy" } }
+      : {}),
+  });
+  const head = await gitOutput(paths.projectPath, ["rev-parse", "HEAD"]);
+  const index = await gitOutput(paths.projectPath, ["ls-files", "--stage"]);
+  const execution = warm.resume({ runId, action: null });
+  const ownerInterrupted =
+    fault === "interrupt-before-failed" ||
+    fault === "reject-both" ||
+    interruptedRead;
+  if (ownerInterrupted)
+    await assert.rejects(execution, (cause) => cause === interrupted);
+  else if (safetyBlocker)
+    assert.equal((await execution).run.pause.reason, safetyBlocker);
+  else
+    assert.equal((await execution).run.pipelineState.workflowState, "FAILED");
+  assert.equal(observations, safetyBlocker ? 2 : 1);
+  assert.equal(
+    postTurnReadFailures,
+    Number(fault === "reject-post-observation-read" || interruptedRead),
+  );
+  assert.equal(
+    settlements,
+    interruptedRead || safetyBlocker ? 0 : ownerInterrupted ? 2 : 1,
+  );
+  const coldStore = createRunStore({ stateRoot: paths.stateRoot });
+  const coldAdapters =
+    ownerInterrupted && fault !== "reject-both"
+      ? {
+          codex: {
+            ...adapters.codex,
+            probe() {
+              assert.fail("Cold recovery of a bound loss cannot probe Codex.");
+            },
+          },
+        }
+      : adapters;
+  const cold = runnerFor(paths, coldAdapters, {
+    runStore: coldStore,
+    configuration,
+    ...(protectConfiguration
+      ? {
+          git: {
+            ...git,
+            reconcileInterrupted() {
+              assert.fail(
+                "Configuration drift must precede loss reconciliation.",
+              );
+            },
+          },
+        }
+      : {}),
+    ...(unavailable
+      ? {
+          trustedValidation: {
+            ...trusted,
+            preflight() {
+              throw Object.assign(
+                new Error("Fixture trusted execution is unavailable."),
+                {
+                  code: "ERR_TRUSTED_VALIDATION_ISOLATION_UNAVAILABLE",
+                },
+              );
+            },
+          },
+        }
+      : {}),
+  });
+  return {
+    paths,
+    coldStore,
+    cold,
+    runId,
+    head,
+    index,
+    before,
+    projectConfigurationPath,
+    calls: () => calls,
+    restatements: () => restatements,
+  };
+}
+
+test("input and Git blockers retain the unpublished proof before retiring the lost turn", async (t) => {
+  for (const safetyBlocker of [
+    "task_input_changed",
+    "plan_revision_required",
+    "unexpected_remote_configuration_change",
+  ]) {
+    await t.test(safetyBlocker, async (t) => {
+      const { cold, coldStore, runId, calls } = await writableLossFixture(t, {
+        phase: "implement",
+        fault: "reject-observation",
+        safetyBlocker,
+      });
+      const { run } = await cold.status(runId);
+      assert.equal(run.pause.reason, safetyBlocker);
+      assert.equal(run.activeTurn, null);
+      assert.equal(run.pause.resumeState, undefined);
+      const attempt = run.observations.attempts.at(-1);
+      assert.equal(attempt.status, "interrupted");
+      assert.equal(attempt.writableTurnLoss.attemptId, attempt.id);
+      assert.equal(
+        attempt.writableTurnLoss.failure.failureClass,
+        "app_server_unexpected_close",
+      );
+      const { events } = await coldStore.loadRunHistory(runId);
+      const proofEvent = events.find(
+        ({ state }) =>
+          state.observations?.attempts.at(-1)?.writableTurnLoss !== undefined,
+      );
+      assert.equal(proofEvent.state.activeTurn.phase, "implement");
+      assert.equal(
+        proofEvent.state.pipelineState.writableResult.stage,
+        "invoking",
+      );
+      assert.equal(calls(), 1);
+    });
+  }
+});
+
+test("cold configuration drift takes precedence over a proven loss with or without a pending stop", async (t) => {
+  for (const stopping of [false, true]) {
+    await t.test(stopping ? "operator pause" : "ordinary resume", async (t) => {
+      const { cold, coldStore, runId, projectConfigurationPath, calls } =
+        await writableLossFixture(t, {
+          phase: "implement",
+          fault: "interrupt-before-failed",
+          protectConfiguration: true,
+        });
+      const { run: before, writableTurnLoss } =
+        await coldStore.loadRunHistory(runId);
+      assert.ok(writableTurnLoss);
+      await writeFile(
+        projectConfigurationPath,
+        '{"schemaVersion":1,"defaultModel":"changed"}\n',
+      );
+      if (stopping) {
+        await coldStore.requestOperatorStop({
+          runId,
+          expectedRevision: before.revision,
+          kind: "pause_requested",
+          idempotencyKey: "pause-with-configuration-drift",
+        });
+      }
+      const { run } = await cold.resume({ runId, action: null });
+      const pause = stopping ? run.pause.operatorResume.pause : run.pause;
+      assert.equal(
+        run.pause.reason,
+        stopping ? "operator_paused" : "project_configuration_changed",
+      );
+      assert.equal(pause.code, "ERR_PROJECT_CONFIGURATION_CHANGED");
+      assert.equal(run.activeTurn, null);
+      assert.equal(run.pipelineState.workflowState, "WAITING_FOR_USER");
+      assert.deepEqual(
+        run.pipelineState.repositoryBaseline,
+        before.pipelineState.repositoryBaseline,
+      );
+      assert.deepEqual(
+        run.pipelineState.writableResult,
+        before.pipelineState.writableResult,
+      );
+      assert.deepEqual(run.counters, before.counters);
+      assert.deepEqual(run.observations, before.observations);
+      const { events } = await coldStore.loadRunHistory(runId);
+      assert.ok(
+        events.every(
+          ({ state }) => state.pipelineState.workflowState !== "FAILED",
+        ),
+      );
+      assert.equal(calls(), 1);
+    });
+  }
+});
+
+test("configuration drift after settlement retains the native loss checkpoint", async (t) => {
+  for (const ending of ["resume", "pause", "cancel"]) {
+    await t.test(ending, async (t) => {
+      const stopping = ending !== "resume";
+      const { paths, coldStore, runId, projectConfigurationPath, calls } =
+        await writableLossFixture(t, {
+          phase: "implement",
+          fault: "interrupt-before-failed",
+          protectConfiguration: true,
+        });
+      const adapters = {
+        codex: {
+          ...createExecutionAdapter(),
+          probe() {
+            assert.fail("A settled loss cannot probe Codex.");
+          },
+          run() {
+            assert.fail("A settled loss cannot dispatch Codex.");
+          },
+        },
+      };
+      const requestStop = async (kind) => {
+        const { run } = await coldStore.loadRunHistory(runId);
+        await coldStore.requestOperatorStop({
+          runId,
+          expectedRevision: run.revision,
+          kind,
+          idempotencyKey: `${kind}-around-configuration-drift`,
+        });
+      };
+      const resume = async () =>
+        (
+          await runnerFor(paths, adapters, { runStore: coldStore }).resume({
+            runId,
+            action: null,
+          })
+        ).run;
+      if (stopping) await requestStop("pause_requested");
+      const settled = await resume();
+      const checkpoint = stopping
+        ? settled.pause.operatorResume
+        : { workflowState: settled.pipelineState.workflowState, ...settled };
+      assert.equal(
+        settled.pause.reason,
+        stopping ? "operator_paused" : "internal_failure",
+      );
+      assert.equal(checkpoint.workflowState, "FAILED");
+      const failure = checkpoint.pause;
+      assert.equal(failure.code, "ERR_NATIVE_WRITABLE_TURN_LOST");
+      await writeFile(
+        projectConfigurationPath,
+        '{"schemaVersion":1,"defaultModel":"changed"}\n',
+      );
+      if (ending === "cancel") await requestStop("cancel_requested");
+      const run = await resume();
+      if (ending === "cancel") {
+        assert.equal(run.pipelineState.workflowState, "CANCELED");
+        assert.equal(run.pause.reason, "operator_canceled");
+        assert.deepEqual(run.pause.operatorResume, {
+          workflowState: "FAILED",
+          pause: failure,
+          activeTurn: null,
+        });
+      } else {
+        assert.equal(run.pipelineState.workflowState, "FAILED");
+        assert.deepEqual(run.pause, failure);
+      }
+      assert.equal(run.activeTurn, null);
+      assert.deepEqual(run.counters, settled.counters);
+      assert.deepEqual(run.observations, settled.observations);
+      const { events } = await coldStore.loadRunHistory(runId);
+      assert.ok(
+        events.every(
+          ({ state }) =>
+            (state.pause?.operatorResume?.pause ?? state.pause)?.reason !==
+            "project_configuration_changed",
+        ),
+      );
+      assert.equal(calls(), 1);
+    });
+  }
+});
+
+test("MCP native writable loss settles both turn timings without restatement", async (t) => {
+  for (const phase of ["implement", "finalize"]) {
+    for (const fault of [
+      "reject-observation",
+      "lose-observation-ack",
+      "reject-post-observation-read",
+      "reject-post-observation-history",
+      "lose-failed-ack",
+      "interrupt-before-failed",
+      "unavailable-trusted-execution",
+    ])
+      await t.test(`${phase} with ${fault}`, async (t) => {
+        const unavailable = fault === "unavailable-trusted-execution";
+        const scenario = await writableLossFixture(t, {
+          phase,
+          fault: unavailable ? "interrupt-before-failed" : fault,
+          unavailable,
+        });
+        const { paths, coldStore, cold, runId, head, index, before } = scenario;
+        if (phase === "finalize")
+          assert.ok(before.pipelineState.candidateReviewedFingerprint);
+        const { run: interruptedRun, writableTurnLoss } =
+          await coldStore.loadRunHistory(runId);
+        const pipelineProcess = detached(cold);
+        t.after(() => pipelineProcess.settle());
+        const control = createMcpControlPlane({
+          runner: cold,
+          runStore: coldStore,
+          launchRun: pipelineProcess.launchRun,
+        });
+        if (interruptedRun.activeTurn !== null) {
+          assert.equal(interruptedRun.activeTurn.phase, phase);
+          assert.ok(writableTurnLoss);
+          await control.runResume({
+            runId,
+            action: null,
+            expectedRevision: interruptedRun.revision,
+            idempotencyKey: "settle-proven-loss",
+          });
+          await pipelineProcess.settle();
+        }
+        const status = await control.runStatus({ runId });
+        assert.equal(status.status, "FAILED");
+        assert.equal(status.pause.code, "ERR_NATIVE_WRITABLE_TURN_LOST");
+        assert.equal(status.pause.resumeState, null);
+        assert.deepEqual(status.pause.nextActions, []);
+        await assert.rejects(
+          control.runResume({
+            runId,
+            action: null,
+            expectedRevision: status.revision,
+            idempotencyKey: "reject-terminal-retry",
+          }),
+          /Only a persisted paused run/u,
+        );
+        const { run: failed, events } = await coldStore.loadRunHistory(runId);
+        const last = failed.observations.attempts.at(-1);
+        assert.equal(
+          last.status,
+          fault === "reject-observation" ? "interrupted" : "failed",
+        );
+        const failureEvent = events.find(
+          ({ state }) => state.pipelineState.workflowState === "FAILED",
+        );
+        assert.equal(failureEvent.state.activeTurn, null);
+        assert.equal(failureEvent.state.pipelineState.writableResult, null);
+        assert.equal(failed.pipelineState.candidateReviewedFingerprint, null);
+        assert.equal(
+          failed.pipelineState.candidateConfirmationFingerprint,
+          null,
+        );
+        assert.equal(failed.pipelineState.reviewedFingerprint, null);
+        assert.equal(failed.pipelineState.finalizedFingerprint, null);
+        assert.equal(failed.pipelineState.finalizationResult, null);
+        assert.deepEqual(failed.pipelineState.completedCommits, []);
+        assert.deepEqual(
+          failed.pipelineState.stepImplementation,
+          before.pipelineState.stepImplementation,
+        );
+        assert.equal(failed.counters.fixRounds, 0);
+        assert.notEqual(
+          failed.pipelineState.repositoryBaseline.contentFingerprint,
+          before.pipelineState.repositoryBaseline.contentFingerprint,
+        );
+        assert.equal(
+          failed.pipelineState.repositoryBaseline.indexFingerprint,
+          before.pipelineState.repositoryBaseline.indexFingerprint,
+        );
+        for (const { state } of events.filter(
+          ({ revision }) =>
+            revision >= last.writableTurnLoss.turnStartRevision &&
+            revision < failureEvent.revision,
+        )) {
+          assert.equal(
+            state.pipelineState.writableResult?.stage,
+            phase === "implement" ? "invoking" : undefined,
+          );
+          assert.equal(state.activeTurn.phase, phase);
+        }
+        assert.equal(
+          await readFile(join(paths.projectPath, "retained.js"), "utf8"),
+          "export const retained = true;\n",
+        );
+        assert.equal(
+          await gitOutput(paths.projectPath, ["rev-parse", "HEAD"]),
+          head,
+        );
+        assert.equal(
+          await gitOutput(paths.projectPath, ["ls-files", "--stage"]),
+          index,
+        );
+        assert.equal(scenario.calls(), 1);
+        assert.equal(scenario.restatements(), 0);
+      });
+  }
+});
+
+test("cold CHECK_AND_FIX loss charges retained correction work once", async (t) => {
+  const f = await writableLossFixture(t, {
+    phase: "check-and-fix",
+    fault: "interrupt-before-failed",
+  });
+  assert.equal(f.before.counters.fixRounds, 0);
+  const { run } = await f.cold.resume({ runId: f.runId, action: null });
+  assert.equal(run.pipelineState.workflowState, "FAILED");
+  assert.equal(run.counters.fixRounds, 1);
+  const reopened = createRunStore({ stateRoot: f.paths.stateRoot });
+  assert.equal((await reopened.loadRun(f.runId)).counters.fixRounds, 1);
+  assert.equal(f.calls(), 1);
+});
+
+test("reservation-backed finding loss retains failed-check evidence while retiring approvals", async (t) => {
+  const f = await writableLossFixture(t, {
+    phase: "resolve-findings",
+    fault: "interrupt-before-failed",
+  });
+  const before = f.before.pipelineState;
+  assert.equal(before.finalizationResult.status, "FAIL");
+  assert.ok(before.candidateReviewedFingerprint);
+  const { run } = await f.cold.resume({ runId: f.runId, action: null });
+  assert.equal(run.pipelineState.workflowState, "FAILED");
+  assert.equal(run.pipelineState.writableResult, null);
+  assert.equal(run.pipelineState.candidateReviewedFingerprint, null);
+  assert.deepEqual(
+    run.pipelineState.finalizationResult,
+    before.finalizationResult,
+  );
+  assert.equal(
+    run.pipelineState.finalizedFingerprint,
+    before.finalizedFingerprint,
+  );
+  assert.equal(run.counters.fixRounds, 1);
+  assert.equal(f.calls(), 1);
+});
+
+test("a loss without either durable write recovers as an ordinary interruption", async (t) => {
+  const f = await writableLossFixture(t, {
+    phase: "implement",
+    fault: "reject-both",
+  });
+  const { run, writableTurnLoss } = await f.coldStore.loadRunHistory(f.runId);
+  const { id } = run.observations.attempts.at(-1);
+  assert.equal(writableTurnLoss, null);
+  assert.equal(run.observations.attempts.at(-1).status, "active");
+  await assert.rejects(f.cold.resume({ runId: f.runId, action: null }), {
+    code: "ERR_EXECUTION_PROCESS_UNVERIFIABLE",
+  });
+  const recovered = await f.coldStore.loadRun(f.runId);
+  const attempt = recovered.observations.attempts.find(
+    (entry) => entry.id === id,
+  );
+  assert.equal(attempt.status, "interrupted");
+  assert.equal(attempt.writableTurnLoss, undefined);
+  assert.equal(f.calls(), 1);
+  assert.equal(f.restatements(), 1);
 });

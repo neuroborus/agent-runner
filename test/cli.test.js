@@ -6,6 +6,7 @@ import { createAuditState } from "@agent-runner/audit";
 import packageMetadata from "../package.json" with { type: "json" };
 import {
   ClaudeAdapterError,
+  CodexAdapterError,
   normalizeAdapterFailure,
 } from "../src/agents/index.js";
 import {
@@ -1138,7 +1139,7 @@ test("renders bounded finalization correction activity without rejected content"
 
 test("run reports a classified agent failure with only its bounded diagnosis", async () => {
   const marker = "PRIVATE_NATIVE_FRAME";
-  for (const [code, diagnosticClass] of [
+  for (const [code, diagnosticClass, backend = "claude"] of [
     ["ERR_CLAUDE_PROTOCOL", "protocol_assistant_after_result"],
     ["ERR_CLAUDE_PROTOCOL", "protocol_user_after_result"],
     ["ERR_CLAUDE_PROTOCOL", "protocol_stream_event_after_result"],
@@ -1149,6 +1150,7 @@ test("run reports a classified agent failure with only its bounded diagnosis", a
       "ERR_CLAUDE_PERMISSION_DENIED",
       "permission_reason_auto_mode_stop_no_verdict",
     ],
+    ["ERR_CODEX_TURN_INTERRUPTED", "app_server_stdin_fault", "codex"],
   ]) {
     const stdout = createSink();
     const stderr = createSink();
@@ -1160,12 +1162,15 @@ test("run reports a classified agent failure with only its bounded diagnosis", a
         stderr: stderr.stream,
         runner: fakeRunner({
           async run() {
+            const AdapterError =
+              backend === "codex" ? CodexAdapterError : ClaudeAdapterError;
             throw normalizeAdapterFailure(
-              "claude",
-              new ClaudeAdapterError(marker, {
+              backend,
+              new AdapterError(marker, {
                 cause: new Error(marker),
                 code,
                 diagnosticClass,
+                ambiguous: backend === "codex",
               }),
             );
           },
@@ -1523,33 +1528,39 @@ test("status renders bounded pause details without private provider data", async
   );
 });
 
-test("status explains a terminal forbidden-delegation diagnostic", async () => {
-  const stdout = createSink();
-  const result = commandResult({ state: "FAILED" });
-  result.run.pause = {
-    reason: "internal_failure",
-    code: "ERR_CODEX_ISOLATION",
-    diagnosticClass: "operation_multi_agent",
-  };
+test("status explains terminal adapter diagnoses without provider details", async (t) => {
+  for (const [code, diagnosticClass] of [
+    ["ERR_CODEX_ISOLATION", "operation_multi_agent"],
+    ["ERR_NATIVE_WRITABLE_TURN_LOST", "app_server_unexpected_close"],
+  ]) {
+    await t.test(diagnosticClass, async () => {
+      const stdout = createSink();
+      const result = commandResult({ state: "FAILED" });
+      result.run.pause = { reason: "internal_failure", code, diagnosticClass };
 
-  assert.equal(
-    await main(["status", "--run", RUN_ID], {
-      stdout: stdout.stream,
-      stderr: createSink().stream,
-      runner: fakeRunner({
-        async status() {
-          return result;
-        },
-      }),
-    }),
-    0,
-  );
-
-  assert.match(stdout.read(), /Pause code: ERR_CODEX_ISOLATION/u);
-  assert.match(
-    stdout.read(),
-    /Plan execution failed\. Adapter diagnostic: operation_multi_agent\./u,
-  );
+      assert.equal(
+        await main(["status", "--run", RUN_ID], {
+          stdout: stdout.stream,
+          stderr: createSink().stream,
+          runner: fakeRunner({
+            async status() {
+              return result;
+            },
+          }),
+        }),
+        0,
+      );
+      assert.ok(stdout.read().includes(`Pause code: ${code}`));
+      assert.ok(
+        stdout
+          .read()
+          .includes(
+            `Plan execution failed. Adapter diagnostic: ${diagnosticClass}.`,
+          ),
+      );
+      assert.doesNotMatch(stdout.read(), /agent-run resume|processOutcome/u);
+    });
+  }
 });
 
 test("status renders input and fresh-run pause actions", async () => {

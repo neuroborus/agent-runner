@@ -165,6 +165,16 @@ function mayRetireConfigurationGuard(run) {
   );
 }
 
+// Only an opted-in pipeline can bind a native loss, and only at the exact
+// writable checkpoint that it derives from the persisted turn-start state.
+function allowsWritableTurnLoss(run, turn, checkpoint) {
+  const pipeline = getPipeline(run.pipelineId);
+  return (
+    pipeline?.writableTurnLoss === true &&
+    pipeline.writableLossCheckpoint?.(run, turn) === checkpoint
+  );
+}
+
 export function createRunStore(options) {
   return createStateRunStore({
     ...options,
@@ -176,6 +186,7 @@ export function createRunStore(options) {
     assertInitialRun,
     assertProposedTransition,
     mayRetireConfigurationGuard,
+    allowsWritableTurnLoss,
   });
 }
 

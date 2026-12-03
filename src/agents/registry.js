@@ -13,6 +13,7 @@ import {
 import {
   CODEX_BACKEND_ID,
   CODEX_FAILURE_CLASSES,
+  CODEX_NATIVE_LOSS_CLASSES,
   assertCodexWorkspaceReady,
   classifyCodexFailure,
   createCodexAdapter,
@@ -119,6 +120,7 @@ const BUILTIN_PROVIDER_DESCRIPTORS = Object.freeze([
     sourceSession: Object.freeze({ fork: true }),
     failures: Object.freeze({
       classes: new Set(CODEX_FAILURE_CLASSES),
+      nativeLossClasses: new Set(CODEX_NATIVE_LOSS_CLASSES),
       classify: classifyCodexFailure,
     }),
   }),
@@ -178,7 +180,9 @@ function normalizeDescriptor(value, index) {
     !isRecord(value.sourceSession) ||
     typeof value.sourceSession.fork !== "boolean" ||
     !isRecord(value.failures) ||
-    Reflect.ownKeys(value.failures).length !== 2 ||
+    Reflect.ownKeys(value.failures).some(
+      (field) => !["classes", "classify", "nativeLossClasses"].includes(field),
+    ) ||
     !Object.hasOwn(value.failures, "classes") ||
     !Object.hasOwn(value.failures, "classify") ||
     !(value.failures.classes instanceof Set) ||
@@ -188,6 +192,11 @@ function normalizeDescriptor(value, index) {
         typeof failureClass !== "string" ||
         !FAILURE_CLASS_PATTERN.test(failureClass),
     ) ||
+    (Object.hasOwn(value.failures, "nativeLossClasses") &&
+      (!(value.failures.nativeLossClasses instanceof Set) ||
+        [...value.failures.nativeLossClasses].some(
+          (entry) => !value.failures.classes.has(entry),
+        ))) ||
     typeof value.failures.classify !== "function"
   ) {
     throw new ProviderRegistryError(`${path} is invalid.`);
@@ -218,6 +227,9 @@ function normalizeDescriptor(value, index) {
     sourceSession: Object.freeze({ fork: value.sourceSession.fork }),
     failures: Object.freeze({
       classes: readonlySet(value.failures.classes),
+      ...(value.failures.nativeLossClasses === undefined
+        ? {}
+        : { nativeLossClasses: readonlySet(value.failures.nativeLossClasses) }),
       classify: value.failures.classify,
     }),
   });
@@ -350,6 +362,9 @@ export function createProviderRegistry(
         PROVIDER_NEUTRAL_LAUNCH_FAILURE_CLASSES.includes(value) ||
         normalized.some((descriptor) => descriptor.failures.classes.has(value))
       );
+    },
+    isNativeLossClass(backend, value) {
+      return get(backend)?.failures.nativeLossClasses?.has(value) === true;
     },
   });
 }

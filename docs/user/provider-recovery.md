@@ -26,6 +26,17 @@ attempt, and recovery status. Trusted commands, constrained commit execution,
 runner-owned handoff, usage limits, operator stops, and availability backoff
 retain their separate policies. See the provider contract (`docs/product/PROVIDER_MODEL.md#provider-inactivity`).
 
+## Codex App Server loss
+
+CLI status and MCP expose a bounded diagnosis for an unexpected App Server
+close, stream fault, incomplete drain, close timeout, or unsuccessful
+explicit-model settlement. When a native turn may already have started, the
+loss is terminal and offers no provider retry. In plan execution, durable
+evidence for the exact writable attempt lets Runner retain safe edits and
+settle `FAILED` without invoking the lost turn or requesting restatement.
+An operator pause that wraps that failure returns to `FAILED` when resumed.
+An interruption without durable loss evidence follows ordinary recovery.
+
 ## Model catalog misses
 
 A complete Codex catalog miss can pause an exercised explicit model for resume at

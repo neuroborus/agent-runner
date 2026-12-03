@@ -33,7 +33,7 @@ import {
   validStopSettlement,
 } from "./stop-contract.js";
 
-export const RUN_STATE_SCHEMA_VERSION = 29;
+export const RUN_STATE_SCHEMA_VERSION = 30;
 export const RUNTIME_COMPATIBILITY_VERSION = 1;
 export const RUNTIME_COMPATIBILITY = Object.freeze({
   runnerVersion: RUNTIME_COMPATIBILITY_VERSION,
@@ -77,6 +77,7 @@ const SUPPORTED_RUN_STATE_SCHEMA_VERSIONS = new Set([
   26,
   27,
   28,
+  29,
   RUN_STATE_SCHEMA_VERSION,
 ]);
 

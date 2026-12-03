@@ -7,6 +7,16 @@ remain in the owning documentation.
 
 ## 2026-12-02
 
+- **Durable writable native loss ends plan execution without redispatch.**
+  Codex reports bounded transport or settlement diagnoses and records only
+  ordered target exit evidence. Plan execution binds an ambiguous terminal
+  loss to the exact writable attempt and reconciles retained edits before one
+  guarded `FAILED` settlement. Lost acknowledgements use the certified
+  journal. Operator pauses can retain the underlying failure and restore it
+  without another turn. If neither proof write survives owner loss, ordinary
+  interruption policy applies. Envelope 30 protects the proof across runtime
+  versions. The three historical causes remain unknown.
+
 - **Audit snapshot races retain a bounded diagnosis.** Workspace guards identify
   the failed check and declaration scopes without exposing checked paths. Audit
   treats adapter capture failures and baseline blockers as distinct outcomes and

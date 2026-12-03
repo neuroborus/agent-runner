@@ -80,6 +80,7 @@ import {
   interruptObservations,
   recordObservations,
   observationActivity,
+  writableTurnLossAttempt,
 } from "./observations.js";
 import { inspectProcessOwner, readProcessIdentity } from "./process-owner.js";
 import { createPreservationStore } from "./preservation.js";
@@ -323,6 +324,7 @@ export function createRunStore({
   assertInitialRun = null,
   assertProposedTransition = null,
   mayRetireConfigurationGuard = null,
+  allowsWritableTurnLoss = null,
   ownerProbeIntervalMs = 1000,
 } = {}) {
   if (typeof stateRoot !== "string" || !isAbsolute(stateRoot)) {
@@ -348,6 +350,8 @@ export function createRunStore({
       typeof assertProposedTransition !== "function") ||
     (mayRetireConfigurationGuard !== null &&
       typeof mayRetireConfigurationGuard !== "function") ||
+    (allowsWritableTurnLoss !== null &&
+      typeof allowsWritableTurnLoss !== "function") ||
     typeof clock !== "function" ||
     typeof runIdFactory !== "function" ||
     typeof leaseTokenFactory !== "function" ||
@@ -415,6 +419,7 @@ export function createRunStore({
     assertInitialRun,
     assertProposedTransition,
     mayRetireConfigurationGuard,
+    allowsWritableTurnLoss,
   });
   const mutate = createMutationBoundary({
     hostName,
@@ -983,6 +988,9 @@ export function createRunStore({
       run: snapshot.state,
       activeTurnStart: snapshot.activeTurnStart,
       events: stream ? events : await Array.fromAsync(events),
+      writableTurnLoss:
+        writableTurnLossAttempt(snapshot.state, snapshot.activeTurnStart)
+          ?.writableTurnLoss ?? null,
       hasWritableCatalogRejection:
         writableCatalogAttempt(snapshot.state, snapshot.activeTurnStart) !==
         null,
@@ -1361,6 +1369,7 @@ export function createRunStore({
         snapshot.state,
         identity,
         measurements,
+        snapshot.activeTurnStart,
       );
       return persistObservations(
         runDirectory,
@@ -1385,6 +1394,7 @@ export function createRunStore({
       writableRetryEligible,
       readOnlyRejection,
       commitRejection,
+      writableTurnLoss,
     } = {},
   ) {
     return runLeases.runExclusive(lease, async ({ record, runDirectory }) => {
@@ -1405,6 +1415,8 @@ export function createRunStore({
           writableRetryEligible,
           readOnlyRejection,
           commitRejection,
+          writableTurnLoss,
+          turnStart: snapshot.activeTurnStart,
         },
       );
       return persistObservations(
@@ -1581,10 +1593,16 @@ export function createRunStore({
       activity,
       expectedRevision,
       catalogCheckpoint,
+      writableLossCheckpoint,
       writableCatalogRejection,
       commitCatalogRejection,
     } = {},
-    { preparePipelineState, validate, retireTurnObservation = false } = {},
+    {
+      preparePipelineState,
+      validate,
+      retireTurnObservation = false,
+      writableTurnLoss,
+    } = {},
   ) {
     if (
       expectedRevision !== undefined &&
@@ -1641,7 +1659,30 @@ export function createRunStore({
         );
       const next = { ...current, ...normalizedPatch };
       // A guarded settlement retires only the cleared turn's own open attempt.
-      if (
+      if (writableTurnLoss !== undefined) {
+        const attempt = retireTurnObservation
+          ? activeTurnAttempt(current, snapshot.activeTurnStart)
+          : null;
+        if (
+          attempt === null ||
+          next.pipelineState.workflowState !== "FAILED" ||
+          expectedRevision === undefined ||
+          typeof validate !== "function"
+        )
+          throw new RunStoreError(
+            "Writable loss requires a guarded failed turn settlement.",
+            { code: "ERR_INVALID_AGENT_TURN" },
+          );
+        const { id, role, checkpoint } = attempt;
+        next.observations = recordObservations(
+          current,
+          { id, role, checkpoint },
+          [],
+          "interrupted",
+          true,
+          { writableTurnLoss, turnStart: snapshot.activeTurnStart },
+        );
+      } else if (
         retireTurnObservation &&
         activeTurnAttempt(current, snapshot.activeTurnStart) !== null
       )
@@ -1696,7 +1737,12 @@ export function createRunStore({
         nextState,
         snapshot,
         normalizedActivity,
-        { catalogCheckpoint, writableCatalogRejection, commitCatalogRejection },
+        {
+          catalogCheckpoint,
+          writableLossCheckpoint,
+          writableCatalogRejection,
+          commitCatalogRejection,
+        },
       );
       return deepFreeze(nextState);
     });
@@ -2280,6 +2326,7 @@ export function createRunStore({
       pipelineState,
       preparePipelineState,
       catalogCheckpoint,
+      writableLossCheckpoint,
       validate,
     } = {},
   ) {
@@ -2301,7 +2348,11 @@ export function createRunStore({
     return transitionRun(
       lease,
       normalizedPatch,
-      { activity: normalizedActivity, catalogCheckpoint },
+      {
+        activity: normalizedActivity,
+        catalogCheckpoint,
+        writableLossCheckpoint,
+      },
       { preparePipelineState, validate },
     );
   }

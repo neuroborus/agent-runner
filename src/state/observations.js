@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 
 import {
   MODEL_UNAVAILABLE_DIAGNOSTIC,
+  normalizeNativeTurnLoss,
   normalizeProviderObservation,
 } from "../agents/index.js";
 import { normalizeOwnershipDiagnostic } from "../platform/index.js";
@@ -9,8 +10,25 @@ import { normalizeOwnershipDiagnostic } from "../platform/index.js";
 const MAX_ATTEMPTS = 32;
 const MAX_OBSERVATIONS = 9;
 const STATUSES = ["active", "completed", "failed", "interrupted"];
+const CHECKPOINT_PATTERN = /^[A-Za-z][A-Za-z0-9:._-]{0,127}$/u;
 const count = (value) => Number.isSafeInteger(value) && value >= 0;
 const CATALOG_REJECTION_SCHEMA_VERSION = 28;
+const WRITABLE_LOSS_SCHEMA_VERSION = 30;
+const WRITABLE_LOSS_FIELDS = [
+  "turnStartRevision",
+  "attemptId",
+  "role",
+  "access",
+  "checkpoint",
+  "failure",
+];
+const NATIVE_LOSS_FIELDS = [
+  "failureClass",
+  "checkpoint",
+  "outcome",
+  "effect",
+  "retry",
+];
 const TURN_CATALOG_REJECTION = Object.freeze({
   failureClass: MODEL_UNAVAILABLE_DIAGNOSTIC,
   checkpoint: "turn",
@@ -46,6 +64,78 @@ function exact(value, fields) {
 
 function invalid() {
   throw new TypeError("Run observations are invalid.");
+}
+
+export function assertWritableLossTurnStart(event, allowsWritableTurnLoss) {
+  const { writableLossCheckpoint, state, activity } = event;
+  if (writableLossCheckpoint === undefined) return;
+  const turn = state.activeTurn;
+  if (
+    state.schemaVersion < WRITABLE_LOSS_SCHEMA_VERSION ||
+    turn === null ||
+    allowsWritableTurnLoss?.(state, turn, writableLossCheckpoint) !== true ||
+    activity?.kind !== "turn-started" ||
+    activity.actor !== turn.role ||
+    activity.phase !== turn.phase ||
+    typeof writableLossCheckpoint !== "string" ||
+    !CHECKPOINT_PATTERN.test(writableLossCheckpoint) ||
+    !writableLossCheckpoint.startsWith(`${turn.phase}:workspace-write:`) ||
+    (event.catalogCheckpoint !== undefined &&
+      event.catalogCheckpoint !== writableLossCheckpoint)
+  )
+    invalid();
+}
+
+function normalizeWritableTurnLoss(state, attempt) {
+  const proof = attempt.writableTurnLoss;
+  if (
+    state.schemaVersion < WRITABLE_LOSS_SCHEMA_VERSION ||
+    state.observations?.schemaVersion !== 2 ||
+    !["failed", "interrupted"].includes(attempt.status) ||
+    ["writableRejection", "readOnlyRejection", "commitRejection"].some(
+      (field) => Object.hasOwn(attempt, field),
+    ) ||
+    !exact(proof, WRITABLE_LOSS_FIELDS) ||
+    Reflect.ownKeys(proof).length !== WRITABLE_LOSS_FIELDS.length ||
+    !count(proof.turnStartRevision) ||
+    proof.turnStartRevision < 1 ||
+    proof.turnStartRevision >= attempt.id ||
+    proof.attemptId !== attempt.id ||
+    proof.role !== attempt.role ||
+    proof.access !== "workspace-write" ||
+    proof.checkpoint !== attempt.checkpoint ||
+    proof.checkpoint.split(":")[1] !== proof.access ||
+    !exact(proof.failure, NATIVE_LOSS_FIELDS) ||
+    Reflect.ownKeys(proof.failure).length !== NATIVE_LOSS_FIELDS.length
+  )
+    invalid();
+  const failure = normalizeNativeTurnLoss(
+    state.roles[attempt.role].backend,
+    proof.failure,
+  );
+  if (failure === null) invalid();
+  return { ...proof, failure };
+}
+
+function boundWritableTurnLoss(attempt, turn, turnStart) {
+  const proof = attempt?.writableTurnLoss;
+  return (
+    proof !== undefined &&
+    turn != null &&
+    turnStart != null &&
+    proof.turnStartRevision === turnStart.previousRevision + 1 &&
+    proof.checkpoint === turnStart.writableLossCheckpoint &&
+    proof.role === turn.role
+  );
+}
+
+export function writableTurnLossAttempt(state, turnStart) {
+  const attempts = state.observations?.attempts;
+  const attempt = attempts?.at(-1);
+  return boundWritableTurnLoss(attempt, state.activeTurn, turnStart) &&
+    (attempts.at(-2)?.id ?? 0) <= attempt.writableTurnLoss.turnStartRevision
+    ? attempt
+    : null;
 }
 
 const recordsCatalogRejection = (state, observations) =>
@@ -158,6 +248,9 @@ export function normalizeObservationState(state) {
         ...(attempt != null && Object.hasOwn(attempt, "commitRejection")
           ? ["commitRejection"]
           : []),
+        ...(attempt != null && Object.hasOwn(attempt, "writableTurnLoss")
+          ? ["writableTurnLoss"]
+          : []),
       ]) ||
       !count(attempt.id) ||
       attempt.id <= previousId ||
@@ -165,7 +258,7 @@ export function normalizeObservationState(state) {
       typeof attempt.role !== "string" ||
       !Object.hasOwn(state.roles, attempt.role) ||
       typeof attempt.checkpoint !== "string" ||
-      !/^[A-Za-z][A-Za-z0-9:._-]{0,127}$/u.test(attempt.checkpoint) ||
+      !CHECKPOINT_PATTERN.test(attempt.checkpoint) ||
       !STATUSES.includes(attempt.status) ||
       (attempt.status === "active" && index !== value.attempts.length - 1) ||
       typeof attempt.incomplete !== "boolean" ||
@@ -237,6 +330,9 @@ export function normalizeObservationState(state) {
       ...(Object.hasOwn(attempt, "commitRejection")
         ? { commitRejection: { ...COMMIT_CATALOG_REJECTION } }
         : {}),
+      ...(Object.hasOwn(attempt, "writableTurnLoss")
+        ? { writableTurnLoss: normalizeWritableTurnLoss(state, attempt) }
+        : {}),
     };
   });
   return { ...value, attempts };
@@ -276,12 +372,18 @@ export function activeTurnAttempt(state, turnStart) {
     : null;
 }
 
-export function beginObservationAttempt(state, identity, measurements) {
+export function beginObservationAttempt(
+  state,
+  identity,
+  measurements,
+  turnStart,
+) {
   if (
     !exact(identity, ["role", "checkpoint"]) ||
     state.schemaVersion < 18 ||
     (state.schemaVersion < 19 && measurements !== undefined) ||
     state.activeTurn?.role !== identity.role ||
+    writableTurnLossAttempt(state, turnStart) !== null ||
     measurements?.resultBytes != null ||
     measurements?.structuredResultBytes != null
   )
@@ -331,6 +433,8 @@ export function recordObservations(
     writableRetryEligible,
     readOnlyRejection,
     commitRejection,
+    writableTurnLoss,
+    turnStart,
   } = {},
 ) {
   if (
@@ -383,8 +487,10 @@ export function recordObservations(
     ["id", "role", "checkpoint"].some(
       (field) => current[field] !== identity[field],
     )
-  )
+  ) {
+    if (writableTurnLoss !== undefined) invalid();
     return value;
+  }
   const observations = [...current.observations];
   for (const record of records.map(normalizeProviderObservation)) {
     if (observations.some((prior) => key(prior) === key(record))) continue;
@@ -411,6 +517,17 @@ export function recordObservations(
     if (commitRejection !== undefined)
       next.commitRejection = { ...COMMIT_CATALOG_REJECTION };
   }
+  if (writableTurnLoss !== undefined) {
+    next.writableTurnLoss = normalizeWritableTurnLoss(state, {
+      ...next,
+      writableTurnLoss,
+    });
+    if (
+      activeTurnAttempt(state, turnStart) === null ||
+      !boundWritableTurnLoss(next, state.activeTurn, turnStart)
+    )
+      invalid();
+  }
   if (current.measurements !== undefined)
     next.measurements = {
       ...current.measurements,
@@ -421,7 +538,7 @@ export function recordObservations(
   return { ...value, attempts: [...value.attempts.slice(0, -1), next] };
 }
 
-export function assertObservationContinuity(previous, current) {
+export function assertObservationContinuity(previous, current, turnStart) {
   const before = previous.observations;
   const after = current.observations;
   if (isDeepStrictEqual(before, after)) return;
@@ -436,6 +553,7 @@ export function assertObservationContinuity(previous, current) {
         checkpoint: latest.checkpoint,
       },
       latest.measurements,
+      turnStart,
     );
     if (!isDeepStrictEqual(expected, after)) invalid();
     return;
@@ -454,6 +572,23 @@ export function assertObservationContinuity(previous, current) {
       (field) => prior[field] !== next[field],
     ) ||
     (prior.incomplete && !next.incomplete) ||
+    (next.writableTurnLoss !== undefined &&
+      (activeTurnAttempt(previous, turnStart) === null ||
+        !boundWritableTurnLoss(next, previous.activeTurn, turnStart) ||
+        current.preparation !== null ||
+        current.executionProcess !== null ||
+        current.executionResource !== null ||
+        (current.activeTurn === null
+          ? next.status !== "interrupted" ||
+            current.pipelineState.workflowState !== "FAILED"
+          : !isDeepStrictEqual(previous.activeTurn, current.activeTurn) ||
+            !isDeepStrictEqual(previous.pause, current.pause) ||
+            !isDeepStrictEqual(previous.hashes, current.hashes) ||
+            !isDeepStrictEqual(previous.counters, current.counters) ||
+            !isDeepStrictEqual(
+              previous.pipelineState,
+              current.pipelineState,
+            )))) ||
     (prior.ownershipDiagnostic !== undefined &&
       !isDeepStrictEqual(
         prior.ownershipDiagnostic,

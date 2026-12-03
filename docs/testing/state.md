@@ -157,6 +157,16 @@ MCP control-plane suite composes the real launcher, IPC admission, CLI diagnosti
 publication, restart with unknown exit facts, ownership exclusion and identical-key
 receipt recovery. It retains the existing STDIO protocol-cleanliness coverage.
 
+## Writable native loss
+
+Fast state observation and persistence tests cover exact turn/attempt binding,
+status and access restrictions, legacy absence, envelope-29 rejection of the
+new field, immutable private evidence and writes during a pending stop. They
+verify that guarded retirement validates the carried proof before append and
+records it with `FAILED`, and that the 29→30 migration preserves the saved
+audit snapshot-race pause. Forward skew refuses status, stop and resume before
+writing state.
+
 ## Explicit-model catalog recovery
 
 Fast regressions cover journal recovery between resume acceptance and turn

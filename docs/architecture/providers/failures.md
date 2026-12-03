@@ -173,6 +173,34 @@ unavailable continuation instead of a compacted continuation or a fresh
 session. Classification of the single failure is unchanged, and pipelines add
 no provider branch.
 
+## Codex App Server loss
+
+The adapter registers six bounded diagnoses: `app_server_unexpected_close`,
+`app_server_stdin_fault`, `app_server_stdout_fault`,
+`app_server_incomplete_drain`, `app_server_close_timeout`, and
+`app_server_model_settlement`. They distinguish transport close, input and
+output faults, incomplete output drain, exhausted close waiting, and
+unsuccessful explicit-model settlement. Catalog failures keep their own class.
+An exit during a pending catalog page or settlement of a provisional miss
+retains `model_catalog_invalid`.
+
+A failure may carry one normalized `processOutcome` containing an exit code
+or signal when the supervised target outcome or direct-child exit ties it to
+that failure and establishes ordering before Runner termination. A launcher
+exit, missing target status, or a status known only from cleanup supplies no
+such evidence. The diagnosis survives without a process outcome.
+
+Loss after a native turn may have started, including before acknowledgement,
+while awaiting completion, during hydration, or during compaction, carries
+`ambiguous`/`possible`/`terminal`. It grants neither native reconstruction
+nor Runner availability retry. Before any native turn can start the loss
+remains rejected. Forking, continuing, and naming preserve their session
+codes and retry eligibility alongside the transport diagnosis. COMMIT
+retains its separate executor proof and Git
+verification. Public workflow diagnostics retain only the bounded class.
+Only opted-in plan execution can bind this normalized classification to a
+[private writable attempt](../state/observations.md#writable-native-loss-proof).
+
 ## Explicit-Model Catalog Misses
 
 Codex emits the redacted `model_unavailable` class only after a well-formed

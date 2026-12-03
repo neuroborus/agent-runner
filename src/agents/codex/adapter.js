@@ -2,7 +2,7 @@ import { execFile as executeFileCallback, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 
 import {
   executeOwnedProcess,
@@ -25,11 +25,12 @@ import {
   MODEL_CATALOG_INVALID_DIAGNOSTIC,
   MODEL_UNAVAILABLE_DIAGNOSTIC,
   normalizeClientAttribution,
+  normalizeProcessOutcome,
   sessionName,
   OUTPUT_EXHAUSTED_DISPOSITION,
   STRUCTURED_OUTPUT_FAILURE_CLASS,
 } from "../adapter-contract.js";
-import { createCodexAppServerClient } from "./app-server.js";
+import { APP_SERVER_LOSS, createCodexAppServerClient } from "./app-server.js";
 import { createCodexProgress } from "./progress.js";
 import { createCodexObservations } from "./observations.js";
 import { codexAvailabilityEvidence } from "./availability.js";
@@ -128,7 +129,11 @@ const CLIENT_ERROR_CODES = new Set([
 ]);
 const AUTHENTICATION_ERROR_CODES = new Set(["invalid_api_key"]);
 const REQUEST_ERROR_FIELDS = new Set(["code", "message", "data"]);
+export const CODEX_NATIVE_LOSS_CLASSES = Object.freeze(
+  Object.values(APP_SERVER_LOSS),
+);
 const CODEX_DIAGNOSTIC_CLASSES = new Set([
+  ...CODEX_NATIVE_LOSS_CLASSES,
   EFFORT_DIAGNOSTIC_CLASS,
   MODEL_CATALOG_INVALID_DIAGNOSTIC,
   MODEL_UNAVAILABLE_DIAGNOSTIC,
@@ -391,6 +396,9 @@ function codexFailureRecord(cause) {
       : {}),
     ...(cause instanceof CodexAdapterError && cause.disposition !== undefined
       ? { disposition: cause.disposition }
+      : {}),
+    ...(cause instanceof CodexAdapterError && cause.processOutcome !== undefined
+      ? { processOutcome: cause.processOutcome }
       : {}),
     ...(checkpoint === "commit" && cause?.effectStarted === false
       ? { commitExecutor: "not_started" }
@@ -838,11 +846,57 @@ function assertThreadResponse(value) {
   return value.thread.id;
 }
 
-function invalidModelCatalogResponse() {
+function invalidModelCatalogResponse(cause) {
   return new CodexAdapterError("Codex model catalog response is invalid.", {
     code: "ERR_CODEX_PROTOCOL",
     diagnosticClass: MODEL_CATALOG_INVALID_DIAGNOSTIC,
+    cause,
   });
+}
+
+function isNativeLoss(cause) {
+  return (
+    cause instanceof CodexAdapterError &&
+    CODEX_NATIVE_LOSS_CLASSES.includes(cause.diagnosticClass)
+  );
+}
+
+function settleNativeLoss(cause, client, outcome, turnMayHaveStarted) {
+  const nativeLoss = isNativeLoss(cause);
+  if (
+    !nativeLoss &&
+    !(
+      cause?.diagnosticClass === MODEL_CATALOG_INVALID_DIAGNOSTIC &&
+      isNativeLoss(cause.cause)
+    )
+  )
+    return;
+
+  if (
+    nativeLoss &&
+    turnMayHaveStarted &&
+    cause.stopDriven !== true &&
+    cause.cause?.stopDriven !== true
+  ) {
+    cause.ambiguous = true;
+    cause.recoverable = false;
+  }
+  if (
+    outcome?.type === "close" &&
+    isDeepStrictEqual(outcome, client.orderedExit)
+  ) {
+    const { exitCode, signal } = outcome;
+    if ((exitCode !== null) !== (signal !== null)) {
+      try {
+        cause.processOutcome = normalizeProcessOutcome(
+          signal === null ? { exitCode } : { signal },
+        );
+      } catch {
+        // Unbounded status supplies no process evidence.
+      }
+    }
+  }
+  cause.failure = codexFailureRecord(cause);
 }
 
 async function validateModel(
@@ -880,7 +934,7 @@ async function validateModel(
         cause.ownershipDiagnostic === null &&
         signal?.aborted !== true
       )
-        throw invalidModelCatalogResponse();
+        throw invalidModelCatalogResponse(cause);
       throw cause;
     }
     const isModelName = (value) =>
@@ -1007,6 +1061,9 @@ async function selectThread(client, request, fresh) {
       throw new CodexAdapterError("Codex source session is unavailable.", {
         cause,
         code: "ERR_CODEX_SOURCE_SESSION_UNAVAILABLE",
+        diagnosticClass: isNativeLoss(cause)
+          ? cause.diagnosticClass
+          : undefined,
       });
     }
   }
@@ -1039,6 +1096,7 @@ async function selectThread(client, request, fresh) {
     throw new CodexAdapterError("Codex session cannot be continued.", {
       cause,
       code: "ERR_CODEX_SESSION_UNAVAILABLE",
+      diagnosticClass: isNativeLoss(cause) ? cause.diagnosticClass : undefined,
       recoverable: true,
     });
   }
@@ -1073,15 +1131,19 @@ async function nameCreatedThread(client, request, threadId) {
     }
   }
   await request.onSessionNaming?.({ status });
-  if (status === "unavailable" || !client.usable)
+  if (status === "unavailable" || !client.usable) {
+    const cause = isNativeLoss(client.failure) ? client.failure : undefined;
     throw new CodexAdapterError(
       "Codex session naming requires request recovery.",
       {
+        cause,
         code: "ERR_CODEX_SESSION_NAMING_UNAVAILABLE",
+        diagnosticClass: cause?.diagnosticClass,
         method: "thread/name/set",
         recoverable: true,
       },
     );
+  }
 }
 
 function isContextWindowExceeded(turn) {
@@ -1335,7 +1397,8 @@ async function resolveCompletedTurn(client, value, threadId, turnId) {
       itemsView: "full",
     });
   } catch (cause) {
-    if (isAuthenticationRequiredError(cause)) throw cause;
+    if (isAuthenticationRequiredError(cause) || isNativeLoss(cause))
+      throw cause;
     throw invalidCompletedTurn(cause);
   }
   if (
@@ -1362,15 +1425,11 @@ async function startTurn(client, request, threadId, prompt, workspaceStorage) {
       turnOptions(request, threadId, prompt, workspaceStorage),
     );
   } catch (cause) {
-    if (
-      cause instanceof CodexAdapterError &&
-      cause.code === "ERR_CODEX_PROCESS_EXITED"
-    ) {
+    if (isNativeLoss(cause) && client.turnMayHaveStarted) {
       throw new CodexAdapterError("Codex turn outcome is ambiguous.", {
-        ambiguous: true,
         cause,
         code: "ERR_CODEX_TURN_INTERRUPTED",
-        recoverable: true,
+        diagnosticClass: cause.diagnosticClass,
       });
     }
     throw cause;
@@ -1401,11 +1460,13 @@ async function startTurn(client, request, threadId, prompt, workspaceStorage) {
       (cause.method === "progress" || cause.method === "model/rerouted")
     )
       throw cause;
+    const nativeLoss = isNativeLoss(cause);
     throw new CodexAdapterError("Codex turn outcome is ambiguous.", {
-      ambiguous: true,
+      ambiguous: !nativeLoss,
       cause,
       code: "ERR_CODEX_TURN_INTERRUPTED",
-      recoverable: true,
+      diagnosticClass: nativeLoss ? cause.diagnosticClass : undefined,
+      recoverable: !nativeLoss,
     });
   }
   return resolveCompletedTurn(client, completion, threadId, response.turn.id);
@@ -1438,7 +1499,8 @@ async function compactThread(client, threadId) {
     }
     client.confirmCompaction(threadId, turn.id);
   } catch (cause) {
-    if (isAuthenticationRequiredError(cause)) throw cause;
+    if (isAuthenticationRequiredError(cause) || isNativeLoss(cause))
+      throw cause;
     throw new CodexAdapterError("Codex context compaction failed.", {
       cause,
       code: "ERR_CODEX_CONTEXT_RECOVERY_FAILED",
@@ -2204,6 +2266,9 @@ export function createCodexAdapter(options = {}) {
     const workspaceStorage = await prepareWorkspaceStorage(request);
     let processRetired = true;
     let attemptFailed = false;
+    let child;
+    let client;
+    let supervision;
     try {
       await assertCodexWorkspaceReady({
         ...request,
@@ -2219,7 +2284,6 @@ export function createCodexAdapter(options = {}) {
                 request.directoryBoundary.permissions(workspaceStorage),
             });
       const launch = await appServerLaunch(attemptRequest, workspaceStorage);
-      let child;
       try {
         request.signal?.throwIfAborted();
         const launchProcess =
@@ -2256,7 +2320,7 @@ export function createCodexAdapter(options = {}) {
         attempt,
         recovery,
       );
-      const client = createCodexAppServerClient(
+      client = createCodexAppServerClient(
         child,
         CodexAdapterError,
         request.signal,
@@ -2377,11 +2441,11 @@ export function createCodexAdapter(options = {}) {
               canRecover())
           ) {
             operationFailed = true;
-            if (catalogMiss) throw invalidModelCatalogResponse();
+            if (catalogMiss) throw invalidModelCatalogResponse(cause);
             throw cause;
           }
         } finally {
-          const supervision = await ownedCompletion;
+          supervision = await ownedCompletion;
           if (
             client.exitOutcome !== undefined &&
             child.ownedContainmentRetained !== true
@@ -2422,12 +2486,18 @@ export function createCodexAdapter(options = {}) {
               outcome.exitCode !== 0 ||
               outcome.signal !== null
             ) {
-              // An unsettled miss keeps a terminal catalog diagnosis.
-              if (catalogMiss) throw invalidModelCatalogResponse();
-              throw new CodexAdapterError(
+              const loss = new CodexAdapterError(
                 "Codex app-server did not exit successfully.",
-                { code: "ERR_CODEX_PROCESS_EXITED" },
+                {
+                  code: "ERR_CODEX_PROCESS_EXITED",
+                  diagnosticClass: APP_SERVER_LOSS.modelSettlement,
+                },
               );
+              if (request.signal?.aborted && client.orderedExit === undefined)
+                loss.stopDriven = true;
+              // An unsettled miss keeps a terminal catalog diagnosis.
+              if (catalogMiss) throw invalidModelCatalogResponse(loss);
+              throw loss;
             }
           }
         }
@@ -2442,6 +2512,17 @@ export function createCodexAdapter(options = {}) {
       return result;
     } catch (cause) {
       attemptFailed = true;
+      if (client !== undefined) {
+        settlement.turnMayHaveStarted ||= client.turnMayHaveStarted;
+        settleNativeLoss(
+          cause,
+          client,
+          child.ownedCompletion === undefined
+            ? client.exitOutcome
+            : supervision?.outcome,
+          settlement.turnMayHaveStarted,
+        );
+      }
       if (
         cause instanceof CodexAdapterError &&
         cause.code === "ERR_CODEX_PROTOCOL" &&
@@ -2492,7 +2573,7 @@ export function createCodexAdapter(options = {}) {
         ? normalized
         : Object.freeze({ ...normalized, directoryBoundary });
     let attempt = 0;
-    const settlement = { directoryVerified: false };
+    const settlement = { directoryVerified: false, turnMayHaveStarted: false };
     const observedAttempt = (options = {}) =>
       runAttempt(request, { ...options, attempt: ++attempt, settlement });
     try {
@@ -2516,10 +2597,11 @@ export function createCodexAdapter(options = {}) {
           // Stop settlement still needs a diagnosed terminal model rejection.
           if (
             cause instanceof CodexAdapterError &&
-            [
-              MODEL_CATALOG_INVALID_DIAGNOSTIC,
-              EFFORT_DIAGNOSTIC_CLASS,
-            ].includes(cause.diagnosticClass)
+            (isNativeLoss(cause) ||
+              [
+                MODEL_CATALOG_INVALID_DIAGNOSTIC,
+                EFFORT_DIAGNOSTIC_CLASS,
+              ].includes(cause.diagnosticClass))
           ) {
             cause.setEffectStarted(false);
             throw cause;

@@ -591,6 +591,23 @@ migration adds empty authority without inferring approval or touching pending
 effects; the durable legacy-migration and runner-orchestration suites own
 persisted migration composition.
 
+## Writable native loss
+
+Fast Codex adapter tests cover the transport classes, direct child exit
+evidence, supervised target and launcher distinctions, cleanup ordering,
+catalog precedence and propagation through native turn recovery. Fast Runner
+observations test the descriptor opt-in and actual request access. CLI and MCP
+control-plane tests cover redacted public diagnoses.
+
+Slow MCP workflow tests cover a cold read-only authoring failure, both writable
+loss timings, rejected and unacknowledged writes, cold settlement before
+capability preflight, and ordinary interruption when both writes are absent.
+They verify retained content and exact repository control, invalidated
+approvals, failed-check retention for a reservation-backed finding repair, and
+once-only correction accounting. Runner operator-stop tests cover a held
+loss across abort, a rejected observation append, and restoration of the
+underlying `FAILED` checkpoint without a second writable invocation.
+
 ## Refinement progress publication
 
 Its progress cases also cover proposed/accepted/executing/completed refinement,

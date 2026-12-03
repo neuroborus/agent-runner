@@ -27,6 +27,7 @@ import {
   main,
 } from "../src/index.js";
 import { spawnOwnedProcess } from "../src/platform/index.js";
+import { CodexAdapterError } from "../src/agents/index.js";
 import { CLAUDE_STORAGE_IDENTITY } from "../src/agents/claude/index.js";
 import { resolveStopBoundary } from "../src/pipeline-registry.js";
 import {
@@ -1137,6 +1138,258 @@ test("runner fails closed when operator stop monitoring fails", async (t) => {
 
   await assert.rejects(executing, { code: "ERR_STOP_MONITOR_FAILED" });
   assert.equal(await store.runIsLeased(prepared.run.runId), false);
+});
+
+test("operator pause retains an independently held writable loss even after a rejected attempt write", async (t) => {
+  for (const rejectObservation of [false, true]) {
+    await t.test(
+      rejectObservation
+        ? "rejected observation append"
+        : "durable observation append",
+      async () => {
+        const fixture = await executionLifecycle.preImplementation.restore();
+        const store = createRunStore({ stateRoot: fixture.stateRoot });
+        const { runId } = fixture;
+        const head = await executeFile("git", [
+          "-C",
+          fixture.projectPath,
+          "rev-parse",
+          "HEAD",
+        ]);
+        const delegate = createExecutionAdapter();
+        let writableCalls = 0;
+        let proofWrites = 0;
+        let runner;
+        const adapters = {
+          codex: {
+            ...delegate,
+            async run(request) {
+              if (request.access !== "workspace-write")
+                return delegate.run(request);
+              writableCalls++;
+              assert.equal(writableCalls, 1);
+              await writeFile(join(request.cwd, "partial.txt"), "preserved\n");
+              const loss = new CodexAdapterError(
+                "Private synthetic provider failure.",
+                {
+                  code: "ERR_CODEX_TURN_INTERRUPTED",
+                  diagnosticClass: "app_server_stdin_fault",
+                  ambiguous: true,
+                },
+              );
+              const stopped = Promise.withResolvers();
+              request.signal.addEventListener("abort", stopped.resolve, {
+                once: true,
+              });
+              const current = await store.loadRun(runId);
+              await runner.requestOperatorStop({
+                runId,
+                kind: "pause_requested",
+                expectedRevision: current.revision,
+                idempotencyKey: "pause-during-native-loss",
+              });
+              await stopped.promise;
+              throw loss;
+            },
+          },
+        };
+        runner = runnerFor(fixture, adapters, {
+          runStore: {
+            ...store,
+            recordObservationBatch(lease, identity, records, options) {
+              if (options.writableTurnLoss !== undefined) {
+                proofWrites++;
+                assert.equal(options.status, "interrupted");
+                if (rejectObservation && proofWrites === 1)
+                  throw new Error("Synthetic observation append rejection.");
+              }
+              return store.recordObservationBatch(
+                lease,
+                identity,
+                records,
+                options,
+              );
+            },
+          },
+        });
+        const { run: paused } = await runner.resume({ runId, action: null });
+        assert.equal(proofWrites, rejectObservation ? 2 : 1);
+        assert.equal(paused.pause.reason, "operator_paused");
+        assert.equal(paused.pause.operatorResume.workflowState, "FAILED");
+        assert.equal(
+          paused.pause.operatorResume.pause.code,
+          "ERR_NATIVE_WRITABLE_TURN_LOST",
+        );
+        assert.equal(
+          paused.pause.operatorResume.pause.diagnosticClass,
+          "app_server_stdin_fault",
+        );
+        const attempt = paused.observations.attempts.at(-1);
+        assert.equal(attempt.status, "interrupted");
+        assert.deepEqual(attempt.writableTurnLoss.failure, {
+          failureClass: "app_server_stdin_fault",
+          checkpoint: "turn",
+          outcome: "ambiguous",
+          effect: "possible",
+          retry: "terminal",
+        });
+        const { events } = await store.loadRunHistory(runId);
+        const proofEvent = events.find(
+          ({ state }) =>
+            state.observations?.attempts.at(-1)?.writableTurnLoss !== undefined,
+        );
+        assert.equal(
+          proofEvent.state.pipelineState.writableResult.stage,
+          "invoking",
+        );
+        assert.equal(proofEvent.state.activeTurn.phase, "implement");
+        assert.equal(paused.pipelineState.writableResult, null);
+        assert.equal(paused.activeTurn, null);
+        assert.equal(paused.counters.fixRounds, 0);
+        const cold = runnerFor(fixture, adapters);
+        assert.equal(
+          (await cold.status(runId)).run.pause.reason,
+          "operator_paused",
+        );
+        const { run: restored } = await cold.resume({ runId, action: null });
+        assert.equal(restored.pipelineState.workflowState, "FAILED");
+        assert.deepEqual(restored.pause, paused.pause.operatorResume.pause);
+        assert.deepEqual(restored.observations.attempts.at(-1), attempt);
+        assert.equal(writableCalls, 1);
+        assert.equal(
+          await readFile(join(fixture.projectPath, "partial.txt"), "utf8"),
+          "preserved\n",
+        );
+        assert.equal(
+          (
+            await executeFile("git", [
+              "-C",
+              fixture.projectPath,
+              "rev-parse",
+              "HEAD",
+            ])
+          ).stdout,
+          head.stdout,
+        );
+      },
+    );
+  }
+});
+
+test("a stop first accepted at worktree release still settles the held native loss", async () => {
+  const fixture = await executionLifecycle.preImplementation.restore();
+  const store = createRunStore({ stateRoot: fixture.stateRoot });
+  const { runId } = fixture;
+  const interrupted = new Error("Initial loss publication did not complete.");
+  let observationWrites = 0;
+  let settlementWrites = 0;
+  let writableCalls = 0;
+  let stopAccepted = false;
+  const worktreeHandles = new WeakMap();
+  const delegate = createExecutionAdapter();
+  const adapters = {
+    codex: {
+      ...delegate,
+      async run(request) {
+        if (request.access !== "workspace-write") return delegate.run(request);
+        assert.equal(++writableCalls, 1);
+        await writeFile(join(request.cwd, "partial.txt"), "preserved\n");
+        throw new CodexAdapterError("Synthetic lost writable turn.", {
+          code: "ERR_CODEX_TURN_INTERRUPTED",
+          diagnosticClass: "app_server_stdin_fault",
+          ambiguous: true,
+        });
+      },
+    },
+  };
+  const runner = runnerFor(fixture, adapters, {
+    runStore: {
+      ...store,
+      async acquireWorktreeLease(...args) {
+        const lease = await store.acquireWorktreeLease(...args);
+        const handle = {
+          runId: lease.runId,
+          async release() {
+            if (!stopAccepted && settlementWrites === 2) {
+              const current = await store.loadRun(runId);
+              assert.equal(current.stopRequest, null);
+              assert.equal(current.activeTurn.phase, "implement");
+              assert.equal(
+                current.pipelineState.writableResult.stage,
+                "invoking",
+              );
+              const attempt = current.observations.attempts.at(-1);
+              assert.equal(attempt.status, "active");
+              assert.equal(attempt.writableTurnLoss, undefined);
+              await store.requestOperatorStop({
+                runId,
+                kind: "pause_requested",
+                expectedRevision: current.revision,
+                idempotencyKey: "late-pause-held-native-loss",
+              });
+              stopAccepted = true;
+            }
+            await lease.release();
+          },
+        };
+        worktreeHandles.set(handle, lease);
+        return handle;
+      },
+      assertWorkspaceLease(lease, worktreeLease, path) {
+        return store.assertWorkspaceLease(
+          lease,
+          worktreeHandles.get(worktreeLease),
+          path,
+        );
+      },
+      recordObservationBatch(lease, identity, records, options) {
+        if (options.writableTurnLoss !== undefined) {
+          observationWrites++;
+          if (!stopAccepted) throw interrupted;
+          assert.equal(options.status, "interrupted");
+        }
+        return store.recordObservationBatch(lease, identity, records, options);
+      },
+      transitionRun(lease, patch, options, guard) {
+        if (
+          guard?.retireTurnObservation &&
+          patch.pause?.code === "ERR_NATIVE_WRITABLE_TURN_LOST"
+        ) {
+          settlementWrites++;
+          throw interrupted;
+        }
+        return store.transitionRun(lease, patch, options, guard);
+      },
+    },
+  });
+  await assert.rejects(
+    runner.resume({ runId, action: null }),
+    (cause) => cause === interrupted,
+  );
+  assert.equal(stopAccepted, true);
+  assert.equal(observationWrites, 2);
+  assert.equal(settlementWrites, 2);
+  assert.equal(await store.runIsLeased(runId), false);
+  assert.equal(await store.worktreeIsLeased(fixture.projectPath, runId), false);
+  const cold = runnerFor(fixture, adapters);
+  const { run: paused } = await cold.status(runId);
+  assert.equal(paused.pause.reason, "operator_paused");
+  assert.equal(paused.pause.operatorResume.workflowState, "FAILED");
+  const attempt = paused.observations.attempts.at(-1);
+  assert.equal(attempt.status, "interrupted");
+  assert.equal(
+    attempt.writableTurnLoss.failure.failureClass,
+    "app_server_stdin_fault",
+  );
+  assert.equal(paused.pipelineState.writableResult, null);
+  const { run: restored } = await cold.resume({ runId, action: null });
+  assert.equal(restored.pipelineState.workflowState, "FAILED");
+  assert.deepEqual(restored.observations.attempts.at(-1), attempt);
+  assert.equal(writableCalls, 1);
+  assert.equal(
+    await readFile(join(fixture.projectPath, "partial.txt"), "utf8"),
+    "preserved\n",
+  );
 });
 
 test("operator stop contains native provider work and preserves writable content", async (t) => {

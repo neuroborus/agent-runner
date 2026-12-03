@@ -1578,6 +1578,9 @@ export function spawnOwnedProcess(file, argumentsList = [], options = {}) {
         // Native samples cross the boundary only in validated diagnostics.
         const { inspection: _inspection, ...outcomeFrame } = message;
         supervision = outcomeFrame;
+        // A later termination request cannot reclassify this target status.
+        if (startRequested && !terminationRequested)
+          child.ownedOutcomeBeforeTermination = outcomeFrame.outcome;
         if (message.inspectionComplete !== true) {
           failure ??= ownedError(
             "Owned process descendants are unverifiable.",

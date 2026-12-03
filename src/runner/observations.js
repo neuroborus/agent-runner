@@ -5,7 +5,9 @@ import {
   AgentBoundaryError,
   MODEL_UNAVAILABLE_DIAGNOSTIC,
   normalizeFailureRecord,
+  normalizeNativeTurnLoss,
   normalizeProviderObservation,
+  PROVIDER_REGISTRY,
 } from "../agents/index.js";
 import { observationActivity } from "../state/index.js";
 import { RunnerError } from "./input.js";
@@ -51,6 +53,70 @@ function catalogRejectionFrom(cause, { access, session }) {
     : { readOnlyRejection: failure };
 }
 
+function writableTurnLossFrom(cause, request, identity, started, options) {
+  if (
+    options === undefined ||
+    request.access !== "workspace-write" ||
+    options.checkpoint !== identity.checkpoint ||
+    !(cause instanceof AgentBoundaryError)
+  )
+    return undefined;
+  const { providers = PROVIDER_REGISTRY, turnStartRevision } = options;
+  const backend = started.roles[identity.role]?.backend;
+  let failure;
+  try {
+    failure = normalizeNativeTurnLoss(backend, cause.failure, providers);
+  } catch {
+    return undefined;
+  }
+  if (failure === null) return undefined;
+  return {
+    turnStartRevision,
+    attemptId: identity.id,
+    role: identity.role,
+    access: request.access,
+    checkpoint: identity.checkpoint,
+    failure,
+  };
+}
+
+// A safety blocker or stop can retire the active turn without publishing a
+// native-loss settlement. Save the independently established proof first.
+export async function persistHeldWritableLoss(runStore, lease, run, held) {
+  if (held === undefined || !isDeepStrictEqual(held.turn, run.activeTurn))
+    return run;
+  const { proof, turn } = held;
+  const readHistory = () =>
+    runStore.loadRunHistory(run.runId, { stream: true });
+  const history = await readHistory();
+  if (
+    history.activeTurnStart?.previousRevision !== proof.turnStartRevision - 1 ||
+    history.activeTurnStart.writableLossCheckpoint !== proof.checkpoint ||
+    !isDeepStrictEqual(history.run.activeTurn, turn) ||
+    history.writableTurnLoss !== null
+  )
+    return history.run;
+  const identity = {
+    id: proof.attemptId,
+    role: proof.role,
+    checkpoint: proof.checkpoint,
+  };
+  const record = () =>
+    runStore.recordObservationBatch(lease, identity, [], {
+      status: "interrupted",
+      incomplete: true,
+      writableTurnLoss: proof,
+    });
+  try {
+    return await record();
+  } catch {
+    const latest = await readHistory();
+    return isDeepStrictEqual(latest.writableTurnLoss, proof)
+      ? latest.run
+      : await record();
+  }
+}
+
 // Adapters publish sealed native turns synchronously. Batch their bounded facts
 // at fallback and terminal boundaries rather than writing per notification.
 export async function runObservedAttempt({
@@ -63,6 +129,7 @@ export async function runObservedAttempt({
   persist = (write) => write(),
   publish = async () => {},
   isInterrupted = () => request.signal?.aborted === true,
+  writableLoss,
 }) {
   const bytes = (value) =>
     typeof value === "string" ? Buffer.byteLength(value, "utf8") : null;
@@ -101,6 +168,7 @@ export async function runObservedAttempt({
   let incomplete = false;
   let closed = false;
   let failure;
+  let writableTurnLoss;
   let response;
   function onObservation(value) {
     if (closed) return;
@@ -118,20 +186,39 @@ export async function runObservedAttempt({
       : null;
     const catalogRejection =
       status === "failed" ? catalogRejectionFrom(failure, request) : undefined;
-    const next = await persist(() =>
-      runStore.recordObservationBatch(lease, identity, [...records.values()], {
-        status,
-        incomplete,
-        ...(ownershipDiagnostic === null ? {} : { ownershipDiagnostic }),
-        ...catalogRejection,
-        ...(status === "completed"
-          ? {
-              resultBytes: bytes(response?.output),
-              structuredResultBytes: jsonBytes(response?.structured),
-            }
-          : {}),
-      }),
-    );
+    let next;
+    try {
+      next = await persist(() =>
+        runStore.recordObservationBatch(
+          lease,
+          identity,
+          [...records.values()],
+          {
+            status,
+            incomplete,
+            ...(ownershipDiagnostic === null ? {} : { ownershipDiagnostic }),
+            ...catalogRejection,
+            ...(writableTurnLoss === undefined ? {} : { writableTurnLoss }),
+            ...(status === "completed"
+              ? {
+                  resultBytes: bytes(response?.output),
+                  structuredResultBytes: jsonBytes(response?.structured),
+                }
+              : {}),
+          },
+        ),
+      );
+    } catch (cause) {
+      if (writableTurnLoss === undefined) throw cause;
+      // The journal can lead state.json or the observation acknowledgement.
+      // A rejected append leaves the proof with the original held failure.
+      const history = await runStore
+        .loadRunHistory(started.runId, { stream: true })
+        .catch(() => null);
+      if (!isDeepStrictEqual(history?.writableTurnLoss, writableTurnLoss))
+        throw cause;
+      next = history.run;
+    }
     const latest = next?.observations.attempts.at(-1);
     if (
       latest?.id === id &&
@@ -158,6 +245,15 @@ export async function runObservedAttempt({
     });
   } catch (cause) {
     failure = cause;
+    writableTurnLoss = writableTurnLossFrom(
+      cause,
+      request,
+      identity,
+      started,
+      writableLoss,
+    );
+    if (writableTurnLoss !== undefined)
+      writableLoss.hold(cause, writableTurnLoss);
   } finally {
     closed = true;
     try {

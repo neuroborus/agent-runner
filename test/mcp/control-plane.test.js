@@ -25,6 +25,56 @@ import {
 
 const RUN_ID = "11111111-1111-4111-8111-111111111111";
 
+test("terminal native process loss projects only the bounded MCP diagnosis", async () => {
+  const run = {
+    runId: RUN_ID,
+    revision: 5,
+    pipelineId: "plan-execution",
+    taskPath: "/task",
+    activeTurn: null,
+    executionProcess: null,
+    pipelineState: { workflowState: "FAILED", completedCommits: [] },
+    pause: {
+      reason: "internal_failure",
+      code: "ERR_NATIVE_WRITABLE_TURN_LOST",
+      diagnosticClass: "app_server_unexpected_close",
+    },
+    observations: {
+      omittedAttempts: 0,
+      attempts: [
+        {
+          role: "worker",
+          checkpoint: "implement:workspace-write:commit:1",
+          id: 3,
+          status: "failed",
+          accounting: "incomplete",
+          incomplete: true,
+          observations: [],
+          writableTurnLoss: {
+            failure: { failureClass: "app_server_unexpected_close" },
+          },
+        },
+      ],
+    },
+    processOutcome: { exitCode: 23 },
+    providerMessage: "private frame",
+  };
+  const control = createMcpControlPlane({
+    runner: { status: async () => ({ run, directoryPath: "/state/run" }) },
+    runStore: { inspectRunLeaseOwner: async () => ({ status: "none" }) },
+  });
+  const status = await control.runStatus({ runId: RUN_ID });
+  assert.equal(status.status, "FAILED");
+  assert.equal(status.pause.code, "ERR_NATIVE_WRITABLE_TURN_LOST");
+  assert.match(status.pause.explanation, /app_server_unexpected_close/u);
+  assert.deepEqual(status.pause.nextActions, []);
+  assert.equal(status.pause.resumeState, null);
+  assert.doesNotMatch(
+    JSON.stringify(status),
+    /writableTurnLoss|processOutcome|private frame/u,
+  );
+});
+
 test("MCP exposes only proved observation exhaustion as a retryable tool result", async (t) => {
   let failure;
   let calls = 0;

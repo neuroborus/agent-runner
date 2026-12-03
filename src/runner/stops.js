@@ -15,6 +15,7 @@ import {
 } from "../workspace/index.js";
 
 import { RunnerError } from "./input.js";
+import { persistHeldWritableLoss } from "./observations.js";
 
 export function stopPending(run) {
   return (
@@ -223,6 +224,20 @@ export function hasSubmittedClarificationDrift(run, pause = run.pause) {
   );
 }
 
+// A settled native writable loss is terminal, even beneath an operator pause.
+// Later configuration drift cannot replace that checkpoint.
+export function retainsWritableLoss(pipeline, run) {
+  const checkpoint =
+    run.pause?.reason === "operator_paused"
+      ? run.pause.operatorResume
+      : { workflowState: run.pipelineState.workflowState, pause: run.pause };
+  return (
+    pipeline?.writableTurnLoss === true &&
+    checkpoint?.workflowState === "FAILED" &&
+    checkpoint.pause?.code === "ERR_NATIVE_WRITABLE_TURN_LOST"
+  );
+}
+
 // Wrap a pipeline-owned checkpoint without losing its underlying blocker.
 export function stopSettlement(
   current,
@@ -368,6 +383,7 @@ export async function reconcileOperatorStop({
   publish,
   preEffectRejection = null,
   writableNoEffectTurn = null,
+  heldWritableTurnLoss,
   configurationFailure = null,
   boundaryFailure = null,
   compatibleWorkspaceState = null,
@@ -399,8 +415,21 @@ export async function reconcileOperatorStop({
   onRecoveryStage("state-recovery");
   if (migrateAfterRetirement !== null)
     current = await migrateAfterRetirement(current);
+  if (
+    current.pause?.snapshotRace === undefined &&
+    pipeline.writableTurnLoss === true
+  ) {
+    // The classified loss preceded stop-driven cleanup. Publish it before
+    // generic recovery can retire the open attempt without that evidence.
+    current = await persistHeldWritableLoss(
+      runStore,
+      lease,
+      current,
+      heldWritableTurnLoss,
+    );
+  }
   // A known boundary failure settles with the stop in one journal event once
-  // ownership is quiescent. There is no earlier observation-only retirement.
+  // ownership is quiescent. Ordinary attempts do not retire separately.
   if (boundaryFailure === null && current.pause?.snapshotRace === undefined) {
     if (current.observations?.attempts.at(-1).status === "active")
       current = await runStore.recoverRun(lease);
@@ -490,9 +519,22 @@ export async function reconcileOperatorStop({
       ].includes(current.pause?.reason));
   const pipelineState =
     compatibleWorkspaceState?.pipelineState ?? current.pipelineState;
+  // Configuration drift blocks even loss reconciliation. Keep the saved
+  // baseline, reservation and accounting for stopSettlement to wrap.
+  const configurationBlocksLoss =
+    configurationFailure !== null &&
+    history?.writableTurnLoss != null &&
+    workspaceFailure === null &&
+    isDeepStrictEqual(current.activeTurn, history.run.activeTurn);
   let reconciled =
-    current.workspacePreparation != null || workspaceBlocked
-      ? { ...current, pipelineState }
+    current.workspacePreparation != null ||
+    workspaceBlocked ||
+    configurationBlocksLoss
+      ? {
+          ...current,
+          pipelineState,
+          ...(history?.writableTurnLoss != null ? { activeTurn: null } : {}),
+        }
       : workspaceFailure === null
         ? await pipeline.workflow.run({
             action: null,
@@ -550,11 +592,12 @@ export async function reconcileOperatorStop({
           activeTurn: canceledRestatement ? null : checkpoint.activeTurn,
         },
         null,
-        // A retained workspace blocker or a consumed restatement's published
-        // safety stop, including contamination, keeps precedence over
-        // configuration.
+        // A retained workspace blocker, a consumed restatement's published
+        // safety stop, including contamination, or a settled native loss
+        // keeps precedence over configuration.
         retainedBlocker ||
-          pipeline.retainsRestatementStop?.(checkpoint) === true
+          pipeline.retainsRestatementStop?.(checkpoint) === true ||
+          retainsWritableLoss(pipeline, checkpoint)
           ? null
           : configurationFailure,
         false,

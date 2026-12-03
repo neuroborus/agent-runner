@@ -68,12 +68,23 @@ Common envelope version 29 protects the audit-owned
 from older readers that could otherwise overwrite or unwrap it. Version 28
 has identity envelope normalization and upgrades through the leased runtime
 migration. Audit state version 10 also migrates by identity to 11.
-Release compatibility metadata records envelope 29 and audit 11. Both
-versions contribute to the detached token, and the common runtime compatibility
-token is `1:29`. An older reader fails with
+The release recorded envelope 29 and audit 11, with common runtime token
+`1:29`. An older reader fails with
 `ERR_RUNTIME_VERSION_SKEW` on load, before status, an operator stop,
 detached stop reconciliation or a cold-resume configuration pause can
-interpret or write the checkpoint.
+interpret or write the checkpoint. The barrier remains in
+[envelope 30](#writable-native-loss-barrier).
+
+## Writable native loss barrier
+
+Common envelope version 30 admits attempt-bound
+[writable native loss proof](../state/observations.md#writable-native-loss-proof).
+Envelope 29 remains a supported predecessor and upgrades by identity in
+the leased runtime migration, retaining saved audit snapshot-race pauses.
+Historical attempts gain no proof. Pipeline versions stay unchanged.
+Release compatibility metadata records envelope 30 and common token
+`1:30`. A version-29 reader fails with `ERR_RUNTIME_VERSION_SKEW`
+before status, stop or resume can interpret or write the checkpoint.
 
 ## Catalog recovery evidence
 

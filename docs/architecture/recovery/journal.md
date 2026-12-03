@@ -219,7 +219,7 @@ have an incomplete tail; leased recovery truncates that tail and republishes
 lagging state and derived progress. Existing single-file journals load without
 migration of their records on read. Common-envelope version 21 established the
 segmented format. New runs use the
-[current common envelope](../migrations/common-envelope.md#audit-snapshot-race-barrier).
+[current common envelope](../migrations/common-envelope.md#writable-native-loss-barrier).
 Legacy runs require an explicit leased migration publishing a
 version-21-or-newer record in the original journal before rollover is permitted.
 Even if state replacement is interrupted, older readers reject that original
@@ -256,6 +256,38 @@ only their generic form. Cursor-based readers expose this projection without
 returning private pipeline state, model output, credentials, or unhashed remote
 and identity values. Persist concise structured decisions and summaries, never
 raw model transcripts or chain-of-thought.
+
+## Durable writable native loss settlement
+
+For opted-in plan execution, the certified prefix binds
+[writable native loss proof](../state/observations.md#writable-native-loss-proof)
+to the active turn's own closed attempt. When the observation append loses
+its acknowledgement, the execution owner rereads the journal under the lease.
+A durable proof needs no second observation write. If publication was rejected,
+the owner can carry the held proof into a guarded `transitionRun` settlement
+that validates and retires the open attempt with `FAILED`. That event also
+clears the active turn, retires the reservation, and records the reconciled
+baseline and correction accounting.
+If the post-invocation state read fails, Runner retains the held failure
+and verifies custody against certified history before attempting settlement.
+The exact turn binding also survives a post-turn configuration, workspace,
+frozen-input, plan-position or Git-control failure. Runner records held
+proof before a safety blocker retires the turn, and the blocker keeps
+precedence.
+
+Append validation and replay reject an intervening turn start or retirement
+into a resumable checkpoint. Retirement requires the matching terminal
+settlement, a stop wrapping it, or a non-resumable safety blocker with
+precedence over the loss.
+
+If publication of `FAILED` loses its acknowledgement, the owner rereads
+the certified journal and accepts a matching durable settlement. It can retry
+a rejected append only under the same lease and revision guard. Pending stop
+reconciliation records a still-held proof on the interrupted attempt before
+generic retirement. The live execution lease keeps the proof available for a
+stop first discovered during lease release. After owner loss, certified history
+grants settlement authority only when the attempt proof was durable. Earlier
+or unproven interruptions follow the owning pipeline's ordinary recovery.
 
 ## Explicit-model catalog recovery
 

@@ -3,7 +3,11 @@ import { readdir } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 
 import { assertInactivityContinuity } from "./inactivity.js";
-import { assertObservationContinuity } from "./observations.js";
+import {
+  assertObservationContinuity,
+  assertWritableLossTurnStart,
+  writableTurnLossAttempt,
+} from "./observations.js";
 import { assertPreservationContinuity } from "./preservation-contract.js";
 import { assertWorkspacePreparationContinuity } from "./workspace-preparation.js";
 import {
@@ -85,6 +89,7 @@ const EVENT_FIELDS = new Set([
   "state",
   "activity",
   "catalogCheckpoint",
+  "writableLossCheckpoint",
   "writableCatalogRejection",
   "commitCatalogRejection",
   "completedReportFingerprint",
@@ -200,6 +205,7 @@ function normalizeEvent(value, runId, lineNumber) {
         26,
         27,
         28,
+        29,
         RUN_STATE_SCHEMA_VERSION,
       ].includes(value.schemaVersion)
     ) {
@@ -266,6 +272,9 @@ function normalizeEvent(value, runId, lineNumber) {
       ...(Object.hasOwn(value, "catalogCheckpoint")
         ? { catalogCheckpoint: value.catalogCheckpoint }
         : {}),
+      ...(Object.hasOwn(value, "writableLossCheckpoint")
+        ? { writableLossCheckpoint: value.writableLossCheckpoint }
+        : {}),
       ...(Object.hasOwn(value, "writableCatalogRejection")
         ? { writableCatalogRejection: value.writableCatalogRejection }
         : {}),
@@ -308,6 +317,7 @@ function assertInitialEvent(event, assertInitialRun) {
     Object.keys(event.state.modelCompletionReceipts).length > 0 ||
     event.state.modelCatalogResume !== null ||
     event.catalogCheckpoint !== undefined ||
+    event.writableLossCheckpoint !== undefined ||
     event.writableCatalogRejection !== undefined ||
     event.commitCatalogRejection !== undefined ||
     event.state.preparation != null ||
@@ -374,6 +384,7 @@ function assertEventContinuity(
   migratePipelineState,
   activeTurnStart,
   pipelineProof,
+  allowsWritableTurnLoss,
 ) {
   const previousState = previous.state;
   const state = event.state;
@@ -452,7 +463,20 @@ function assertEventContinuity(
       event.activity,
       activeTurnStart,
     );
-    assertObservationContinuity(previousState, state);
+    assertWritableLossTurnStart(event, allowsWritableTurnLoss);
+    assertObservationContinuity(previousState, state, activeTurnStart);
+    const recordedLoss = writableTurnLossAttempt(
+      previousState,
+      activeTurnStart,
+    )?.writableTurnLoss;
+    const carriedLoss =
+      state.activeTurn === null &&
+      previousState.observations?.attempts.at(-1)?.status === "active"
+        ? state.observations?.attempts.at(-1)?.writableTurnLoss
+        : undefined;
+    const loss = recordedLoss ?? carriedLoss;
+    if (loss !== undefined)
+      assertWritableLossDisposition(previousState, event, loss);
     assertPreservationContinuity(previousState, state, event.activity);
   } catch {
     throw new RunStoreError("Run recovery history is inconsistent.", {
@@ -859,6 +883,72 @@ function assertStopContinuity(
   return { checkpoint, accepted };
 }
 
+function assertWritableLossDisposition(previous, event, proof) {
+  const { state, activity } = event;
+  const invalid = () => {
+    throw new TypeError(
+      "Proven writable loss cannot change its turn without settlement.",
+    );
+  };
+  if (activity?.kind === "turn-started") invalid();
+  if (state.activeTurn !== null) {
+    if (
+      !isDeepStrictEqual(state.activeTurn, previous.activeTurn) ||
+      !isDeepStrictEqual(state.pipelineState, previous.pipelineState) ||
+      !isDeepStrictEqual(state.counters, previous.counters) ||
+      !isDeepStrictEqual(state.hashes, previous.hashes) ||
+      !isDeepStrictEqual(state.pause, previous.pause)
+    )
+      invalid();
+    return;
+  }
+
+  let { workflowState } = state.pipelineState;
+  let { pause } = state;
+  if (["operator_paused", "operator_canceled"].includes(pause?.reason)) {
+    const checkpoint = pause.operatorResume;
+    if (
+      checkpoint?.activeTurn !== null ||
+      state.stopRequest?.reconciledRevision !== state.revision ||
+      activity?.actor !== "runner" ||
+      !(
+        (activity.phase === "stop" && activity.kind === "reconciled") ||
+        (activity.phase === "runtime" && activity.kind === "migrated")
+      )
+    )
+      invalid();
+    ({ pause, workflowState } = checkpoint);
+  }
+  if (
+    workflowState === "FAILED" &&
+    pause?.reason === "internal_failure" &&
+    pause.code === "ERR_NATIVE_WRITABLE_TURN_LOST" &&
+    pause.diagnosticClass === proof.failure.failureClass &&
+    pause.resumeState === undefined &&
+    state.pipelineState.writableResult === null &&
+    !hasExecutionCustody(state)
+  )
+    return;
+  // Input, repository and workspace guards can take precedence, but cannot
+  // convert the proven loss into retry or restatement authority.
+  if (
+    workflowState === "WAITING_FOR_USER" &&
+    pause?.resumeState === undefined &&
+    [
+      "clarifications_changed",
+      "plan_revision_required",
+      "project_configuration_changed",
+      "task_input_changed",
+      "unexpected_git_identity_change",
+      "unexpected_git_ref_change",
+      "unexpected_remote_configuration_change",
+      "workspace_changed",
+    ].includes(pause?.reason)
+  )
+    return;
+  invalid();
+}
+
 function retainsOperatorTurn(previous, event) {
   const { state, activity } = event;
   if (activity?.actor !== "runner" || activity.phase !== "stop") return false;
@@ -1044,6 +1134,9 @@ async function* readEvents(
                 previousRevision: event.revision - 1,
                 pipelineStateVersion: event.state.pipelineStateVersion,
                 catalogCheckpoint: event.catalogCheckpoint,
+                ...(event.writableLossCheckpoint === undefined
+                  ? {}
+                  : { writableLossCheckpoint: event.writableLossCheckpoint }),
                 // Only a start after retirement can prove a restatement.
                 pipelineState:
                   previous.state.activeTurn === null
@@ -1364,6 +1457,7 @@ export function createStateJournal({
   assertInitialRun = null,
   assertProposedTransition = null,
   mayRetireConfigurationGuard = null,
+  allowsWritableTurnLoss = null,
 }) {
   function assertContinuity(
     previous,
@@ -1411,6 +1505,7 @@ export function createStateJournal({
       migratePipelineState,
       activeTurnStart,
       pipelineProof,
+      allowsWritableTurnLoss,
     );
     return { stopProof, pipelineProof: nextProof };
   }
@@ -1666,6 +1761,7 @@ export function createStateJournal({
     activity,
     {
       catalogCheckpoint,
+      writableLossCheckpoint,
       writableCatalogRejection,
       commitCatalogRejection,
       completedReportFingerprint,
@@ -1725,6 +1821,9 @@ export function createStateJournal({
       state,
       activity,
       ...(catalogCheckpoint === undefined ? {} : { catalogCheckpoint }),
+      ...(writableLossCheckpoint === undefined
+        ? {}
+        : { writableLossCheckpoint }),
       ...(writableCatalogRejection === undefined
         ? {}
         : { writableCatalogRejection }),

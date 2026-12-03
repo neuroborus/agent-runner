@@ -1,6 +1,14 @@
 import { createInterface } from "node:readline";
 
 const MAX_PROTOCOL_LINE_BYTES = 16 * 1024 * 1024;
+export const APP_SERVER_LOSS = Object.freeze({
+  unexpectedClose: "app_server_unexpected_close",
+  stdinFault: "app_server_stdin_fault",
+  stdoutFault: "app_server_stdout_fault",
+  incompleteDrain: "app_server_incomplete_drain",
+  closeTimeout: "app_server_close_timeout",
+  modelSettlement: "app_server_model_settlement",
+});
 
 function isRecord(value) {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
@@ -55,6 +63,11 @@ export function createCodexAppServerClient(
   let closedError;
   let closing = false;
   let exitOutcome;
+  let exitBeforeTermination;
+  let exitBeforeFailedCleanup;
+  let cleaningFailedTransport = false;
+  let terminationRequested = false;
+  let turnMayHaveStarted = false;
   let hasModelReroute = false;
   let catalogLookupActive = false;
   const pending = new Map();
@@ -71,7 +84,19 @@ export function createCodexAppServerClient(
     if (closedError !== undefined) {
       throw closedError;
     }
-    child.stdin.write(`${JSON.stringify(message)}\n`);
+    const line = `${JSON.stringify(message)}\n`;
+    if (message.method === "turn/start") turnMayHaveStarted = true;
+    try {
+      child.stdin.write(line);
+    } catch (cause) {
+      rejectAll(stdinFault("Cannot write to Codex app-server.", cause));
+      throw closedError;
+    }
+  }
+
+  function terminate(signal) {
+    terminationRequested = true;
+    child.kill(signal);
   }
 
   function rejectAll(error) {
@@ -89,7 +114,7 @@ export function createCodexAppServerClient(
 
   const abort = () => {
     rejectAll(signal.reason ?? new Error("Execution stopped."));
-    child.kill();
+    terminate();
   };
   signal?.addEventListener("abort", abort, { once: true });
   if (signal?.aborted) abort();
@@ -106,7 +131,7 @@ export function createCodexAppServerClient(
           method: "progress",
         }),
       );
-      child.kill();
+      terminate();
       return;
     }
     const waiterIndex = waiters.findIndex(
@@ -127,7 +152,7 @@ export function createCodexAppServerClient(
           code: "ERR_CODEX_PROTOCOL",
         }),
       );
-      child.kill();
+      terminate();
       return;
     }
     let source;
@@ -142,7 +167,7 @@ export function createCodexAppServerClient(
           code: "ERR_CODEX_PROTOCOL",
         }),
       );
-      child.kill();
+      terminate();
       return;
     }
     if (!isRecord(message)) {
@@ -151,7 +176,7 @@ export function createCodexAppServerClient(
           code: "ERR_CODEX_PROTOCOL",
         }),
       );
-      child.kill();
+      terminate();
       return;
     }
     const operation = pending.get(message.id);
@@ -183,7 +208,7 @@ export function createCodexAppServerClient(
               : operation?.method,
         }),
       );
-      child.kill();
+      terminate();
       return;
     }
     if (isModelReroute) hasModelReroute = true;
@@ -194,7 +219,7 @@ export function createCodexAppServerClient(
             code: "ERR_CODEX_PROTOCOL",
           }),
         );
-        child.kill();
+        terminate();
         return;
       }
       write({
@@ -265,7 +290,7 @@ export function createCodexAppServerClient(
           code: "ERR_CODEX_PROTOCOL",
         }),
       );
-      child.kill();
+      terminate();
     }
   }
 
@@ -273,11 +298,22 @@ export function createCodexAppServerClient(
     return trackModelReroutes && !child.stdout.readableEnded;
   }
 
-  function rejectOutput(cause) {
+  function stdinFault(message, cause) {
+    const error = new AdapterError(message, {
+      cause,
+      code: "ERR_CODEX_PROCESS_EXITED",
+      diagnosticClass: APP_SERVER_LOSS.stdinFault,
+    });
+    if (signal?.aborted) error.stopDriven = true;
+    return error;
+  }
+
+  function rejectOutput(cause, diagnosticClass) {
     rejectAll(
       new AdapterError("Cannot read from Codex app-server.", {
         cause,
         code: "ERR_CODEX_PROCESS_EXITED",
+        diagnosticClass,
       }),
     );
   }
@@ -289,18 +325,14 @@ export function createCodexAppServerClient(
   lines.on("line", handleLine);
   lines.on("error", () => {});
   child.stdout.on("error", (cause) => {
-    if (!closing || needsOutputDrain()) rejectOutput(cause);
+    if (!closing || needsOutputDrain())
+      rejectOutput(cause, APP_SERVER_LOSS.stdoutFault);
   });
   child.stderr.on("error", () => {});
   child.stderr.resume();
   child.stdin.on("error", (cause) => {
     if (!closing) {
-      rejectAll(
-        new AdapterError("Cannot write to Codex app-server.", {
-          cause,
-          code: "ERR_CODEX_PROCESS_EXITED",
-        }),
-      );
+      rejectAll(stdinFault("Cannot write to Codex app-server.", cause));
     }
   });
   child.once("error", (cause) => {
@@ -311,8 +343,15 @@ export function createCodexAppServerClient(
       }),
     );
   });
+  function observeExit(exitCode, signal) {
+    if (!terminationRequested)
+      exitBeforeTermination ??= { type: "close", exitCode, signal };
+  }
+  child.once("exit", observeExit);
   child.once("close", (exitCode, exitSignal) => {
-    if (closing && needsOutputDrain()) rejectOutput();
+    observeExit(exitCode, exitSignal);
+    if (closing && needsOutputDrain())
+      rejectOutput(undefined, APP_SERVER_LOSS.incompleteDrain);
     lines.close();
     signal?.removeEventListener("abort", abort);
     exitOutcome = { type: "close", exitCode, signal: exitSignal };
@@ -320,6 +359,7 @@ export function createCodexAppServerClient(
       rejectAll(
         new AdapterError("Codex app-server exited unexpectedly.", {
           code: "ERR_CODEX_PROCESS_EXITED",
+          diagnosticClass: APP_SERVER_LOSS.unexpectedClose,
         }),
       );
     }
@@ -385,20 +425,25 @@ export function createCodexAppServerClient(
     });
   }
 
+  function orderedExit() {
+    return child.ownedCompletion === undefined
+      ? exitBeforeTermination
+      : child.ownedOutcomeBeforeTermination;
+  }
+
   async function close({ retainProcess = false } = {}) {
     if (closing) {
       return closed;
     }
     closing = true;
+    cleaningFailedTransport = closedError !== undefined;
+    if (cleaningFailedTransport) exitBeforeFailedCleanup = orderedExit();
     if (observations === undefined && !trackModelReroutes) lines.close();
     let streamError;
     try {
       child.stdin.end();
     } catch (cause) {
-      streamError = new AdapterError("Cannot close Codex app-server input.", {
-        cause,
-        code: "ERR_CODEX_PROCESS_EXITED",
-      });
+      streamError = stdinFault("Cannot close Codex app-server input.", cause);
     }
     if (retainProcess) {
       lines.close();
@@ -413,8 +458,9 @@ export function createCodexAppServerClient(
       return;
     }
     // EOF caused by termination cannot prove that pending reroutes drained.
-    if (needsOutputDrain()) rejectOutput();
-    child.kill();
+    if (needsOutputDrain())
+      rejectOutput(undefined, APP_SERVER_LOSS.incompleteDrain);
+    terminate();
     if (await waitForExit(1_000)) {
       if (streamError !== undefined) {
         throw streamError;
@@ -422,11 +468,14 @@ export function createCodexAppServerClient(
       if (closedError !== undefined) throw closedError;
       return;
     }
-    child.kill("SIGKILL");
+    terminate("SIGKILL");
     if (!(await waitForExit(1_000))) {
-      throw new AdapterError("Codex app-server did not exit.", {
+      const error = new AdapterError("Codex app-server did not exit.", {
         code: "ERR_CODEX_PROCESS_EXITED",
+        diagnosticClass: APP_SERVER_LOSS.closeTimeout,
       });
+      if (signal?.aborted) error.stopDriven = true;
+      throw error;
     }
     if (streamError !== undefined) {
       throw streamError;
@@ -435,11 +484,20 @@ export function createCodexAppServerClient(
   }
 
   return Object.freeze({
+    get failure() {
+      return closedError;
+    },
     get usable() {
       return closedError === undefined && !closing && exitOutcome === undefined;
     },
     get exitOutcome() {
       return exitOutcome;
+    },
+    get orderedExit() {
+      return cleaningFailedTransport ? exitBeforeFailedCleanup : orderedExit();
+    },
+    get turnMayHaveStarted() {
+      return turnMayHaveStarted;
     },
     get hasModelReroute() {
       return hasModelReroute;

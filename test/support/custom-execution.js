@@ -21,7 +21,7 @@ import {
   PROJECT_CONFIG_FILENAME,
 } from "../../src/config/index.js";
 import { createRunner } from "../../src/runner/index.js";
-import { createRunStore } from "../../src/state/index.js";
+import { createRunStore } from "../../src/pipeline-registry.js";
 
 import { runPlanExecution } from "@agent-runner/plan-execution";
 import { directorySafety } from "../../src/runner/workspace.js";

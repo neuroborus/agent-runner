@@ -1,6 +1,7 @@
 export {
   CODEX_BACKEND_ID,
   CODEX_FAILURE_CLASSES,
+  CODEX_NATIVE_LOSS_CLASSES,
   assertCodexWorkspaceReady,
   CodexAdapterError,
   classifyCodexFailure,

@@ -11,7 +11,11 @@ import {
   legacyWritableExpiryStart,
   matchesWritableRestatementCatalogAttempt,
   originalWritableCheckpoint,
+  recoveredWritableTurnLoss,
   rebindWritableRepair,
+  checkAndFixBudgetExhausted,
+  implementationBudgetExhausted,
+  writableLossCheckpoint,
   writableResultDiagnostic,
 } from "./writable-result.js";
 import { customWorkspace } from "./custom-workspace.js";
@@ -837,6 +841,8 @@ export async function runPlanExecution({
   let customCheckpointSettlement = false;
   let replacementCheckpoint = false;
   let writableCheckpointPersistence = false;
+  let writableLossSettlementPending = false;
+  const interruptedWritableLoss = recoveredWritableTurnLoss(run);
   let writableDecisionSettlement = false;
   let clarificationAppendInProgress = false;
   // Journal publication can succeed before its caller observes completion.
@@ -1029,6 +1035,8 @@ Include every listed command exactly once in requiredChecks with its actual cano
       expectedRevision,
       nextActiveTurn,
       retainProviderRecovery,
+      retireTurnObservation,
+      writableTurnLoss,
     } = {},
   ) {
     if (workReportPublicationFailure !== null)
@@ -1090,10 +1098,21 @@ Include every listed command exactly once in requiredChecks with its actual cano
       nextPipelineState.workReports,
     );
     try {
+      // Safety retirement clears the original attempt binding. Save its held
+      // proof first, while ordinary loss settlement still carries it atomically.
+      const safetyCheckpoint =
+        writableLossSettlementPending &&
+        nextActiveTurn === null &&
+        nextPipelineState.workflowState === "WAITING_FOR_USER"
+          ? await runtime.writableLoss?.persist(currentRun)
+          : undefined;
       currentRun = await runtime.transition(patch, {
         activity: publicActivity,
-        expectedRevision,
+        expectedRevision: safetyCheckpoint?.revision ?? expectedRevision,
         retainProviderRecovery,
+        ...(retireTurnObservation
+          ? { validate: assertRun, retireTurnObservation, writableTurnLoss }
+          : {}),
       });
     } catch (cause) {
       if (publishesWorkReports) workReportPublicationFailure = { cause };
@@ -1141,6 +1160,22 @@ Include every listed command exactly once in requiredChecks with its actual cano
     );
     dispositionPausePersistence = false;
     return currentRun;
+  }
+
+  function pauseForCustomWorkspaceDrift(cause, options) {
+    return pause(
+      "plan_revision_required",
+      {
+        code: cause.code,
+        explanation:
+          "Frozen custom inputs or earlier accepted outputs changed. Preserve the work, revise the plan and start a new run.",
+        evidence: [
+          "Custom acceptance bindings no longer match the inspected workspace.",
+        ],
+      },
+      {},
+      options,
+    );
   }
 
   async function validationPolicyBlocked(result) {
@@ -1395,6 +1430,10 @@ Include every listed command exactly once in requiredChecks with its actual cano
           ...(code === undefined ? {} : { code }),
           ...(snapshotChanges === null ? {} : { snapshotChanges }),
         },
+        ...(writableLossSettlementPending ||
+        interruptedWritableLoss !== undefined
+          ? { nextActiveTurn: null }
+          : {}),
         publicActivity: activity("runner", phase, "changed", message),
       },
     );
@@ -1577,6 +1616,10 @@ Include every listed command exactly once in requiredChecks with its actual cano
             "The runner-selected plan step conflicts with the observed HEAD. Revise the plan and start a new run.",
           evidence,
         },
+        ...(writableLossSettlementPending ||
+        interruptedWritableLoss !== undefined
+          ? { nextActiveTurn: null }
+          : {}),
         publicActivity: activity(
           "runner",
           "plan",
@@ -1839,6 +1882,13 @@ Include every listed command exactly once in requiredChecks with its actual cano
       return false;
     }
     if (!(await ensurePlanPosition())) return false;
+    if (
+      interruptedWritableLoss !== undefined &&
+      interruptedTurn === run.activeTurn
+    ) {
+      await settleWritableTurnLoss(interruptedWritableLoss);
+      return false;
+    }
     const hasNoEffectProof =
       interruptedWritableNoEffect && interruptedTurn === run.activeTurn;
     if (state().writableResult !== null) {
@@ -2534,6 +2584,7 @@ Include every listed command exactly once in requiredChecks with its actual cano
     let outputExhausted = false;
     let exhaustedWorkspace;
     let retireFailedWritable = false;
+    let provenWritableLoss = false;
     async function persistReconciledWorkspace(nextState, options = {}) {
       if (retireFailedWritable)
         nextState = { ...nextState, writableResult: null };
@@ -2567,8 +2618,25 @@ Include every listed command exactly once in requiredChecks with its actual cano
     }
     writableCheckpointPersistence = originalWritableTurn || resultRestatement;
     if (catalogResume) dispositionPausePersistence = true;
+    // Bind only the checkpoint that the persisted turn-start state authorizes.
+    const lossCheckpoint =
+      access === "workspace-write"
+        ? writableLossCheckpoint(
+            {
+              ...currentRun,
+              pipelineState:
+                invocationResult === null
+                  ? state()
+                  : { ...state(), writableResult: invocationResult },
+            },
+            turn,
+          )
+        : null;
     currentRun = await runtime.startAgentTurn(turn, {
       ...(catalogResume ? { catalogCheckpoint } : {}),
+      ...(lossCheckpoint === turnCheckpoint
+        ? { writableLossCheckpoint: turnCheckpoint }
+        : {}),
       ...(resultRestatement
         ? {
             preparePipelineState: (pipelineState, revision) => ({
@@ -2596,6 +2664,7 @@ Include every listed command exactly once in requiredChecks with its actual cano
     if (catalogResume) dispositionPausePersistence = false;
     writableCheckpointPersistence = false;
     assertRun(currentRun);
+    const turnStartRevision = currentRun.revision;
     interruptedTurn = null;
     interruptedRepositoryReconciled = false;
     try {
@@ -2605,6 +2674,22 @@ Include every listed command exactly once in requiredChecks with its actual cano
         response = await runtime.adapters[role].run(request);
       } catch (cause) {
         agentError = cause;
+        const heldLoss = runtime.writableLoss?.forTurn(turn, turnStartRevision);
+        if (heldLoss !== undefined) {
+          provenWritableLoss = true;
+          writableLossSettlementPending = true;
+          // A post-turn safety or custody failure outranks the native error.
+          // Leave its proven invocation intact for the owning disposition.
+          if (cause !== heldLoss.cause || isOwnershipFailure(cause))
+            throw cause;
+          if (
+            (await readCurrentInputs()) !== null &&
+            (await ensurePlanPosition())
+          )
+            await settleWritableTurnLoss(heldLoss.proof);
+          writableLossSettlementPending = false;
+          return null;
+        }
         writableNoEffect =
           access === "workspace-write" &&
           runtime.catalogRetry?.hasWritableNoEffect(turn) === true;
@@ -2980,6 +3065,7 @@ Include every listed command exactly once in requiredChecks with its actual cano
     } finally {
       if (
         !dispositionPausePersistence &&
+        !provenWritableLoss &&
         !writableCheckpointPersistence &&
         !configurationChangedWithoutEffect &&
         currentRun.activeTurn != null &&
@@ -5944,33 +6030,73 @@ ${plannedStepContext(step)}${
     });
   }
 
-  async function reconcileWritableResult(repositoryBaseline) {
-    const current = state();
-    const checkpoint = current.writableResult;
+  function reconciledWritableWork(
+    current,
+    repositoryBaseline,
+    { reservation, phase, retainFailedChecks },
+  ) {
     const changed =
-      checkpoint.originalContentFingerprint !==
+      (reservation?.originalContentFingerprint ??
+        current.repositoryBaseline.contentFingerprint) !==
       repositoryBaseline.contentFingerprint;
+    const hasReservation = reservation !== null;
+    const lazyFix = phase === "check-and-fix";
+    const resolving = phase === "resolve-findings";
+    const fixing = lazyFix || resolving;
     const charge =
       changed &&
-      (checkpoint.rework ||
-        (checkpoint.phase === "RESOLVE_FINDINGS" &&
-          !current.pendingCorrection));
+      (hasReservation
+        ? reservation.rework ||
+          (reservation.phase === "RESOLVE_FINDINGS" &&
+            !current.pendingCorrection)
+        : lazyFix
+          ? !current.availabilityCorrectionCharged &&
+            current.pendingLazyCorrection?.fixRoundCharged !== true
+          : resolving && !current.pendingCorrection);
     const next = {
       ...current,
+      repositoryBaseline,
       ...(changed ? clearedCandidateAndTerminalGate() : {}),
-      // A failed check is still a blocker, never an approval. Retain its
-      // ownership while invalidating every successful gate after mutation.
-      ...(changed && current.finalizationResult?.status === "FAIL"
+      // Only a reservation-backed caller retains evidence of failed checks.
+      ...(changed &&
+      retainFailedChecks &&
+      current.finalizationResult?.status === "FAIL"
         ? {
             finalizationResult: current.finalizationResult,
             finalizedFingerprint: current.finalizedFingerprint,
           }
         : {}),
-      repositoryBaseline,
       pendingCorrection:
         current.pendingCorrection ||
-        (charge && checkpoint.phase === "RESOLVE_FINDINGS"),
+        (hasReservation
+          ? charge && reservation.phase === "RESOLVE_FINDINGS"
+          : fixing && changed),
     };
+    if (changed && !hasReservation) {
+      Object.assign(next, {
+        finalizationRecovery: {
+          ...current.finalizationRecovery,
+          pending: false,
+        },
+        ...(lazyFix ? markPendingLazyCorrectionCharged(current) : {}),
+        previousFindings: current.findings.length
+          ? current.findings
+          : current.previousFindings,
+        findings: [],
+        reviewReconsideration: [],
+      });
+    }
+    return { next, charge, changed };
+  }
+
+  async function reconcileWritableResult(repositoryBaseline) {
+    const current = state();
+    const checkpoint = current.writableResult;
+    const { next, charge } = reconciledWritableWork(
+      current,
+      repositoryBaseline,
+      { reservation: checkpoint, retainFailedChecks: true },
+    );
     next.writableResult = {
       ...checkpoint,
       stage: "ready",
@@ -5980,9 +6106,127 @@ ${plannedStepContext(step)}${
     await transition(next, {
       nextCounters: {
         ...counters(),
-        fixRounds: counters().fixRounds + (charge ? 1 : 0),
+        fixRounds: counters().fixRounds + Number(charge),
       },
     });
+  }
+
+  async function settleWritableTurnLoss(proof) {
+    const readHistory = runtime.writableLoss?.read;
+    writableLossSettlementPending = !operatorStop;
+    const history = operatorStop ? null : await readHistory();
+    if (history !== null) {
+      const latest = history.run;
+      if (
+        history.activeTurnStart?.previousRevision !==
+          proof.turnStartRevision - 1 ||
+        !isDeepStrictEqual(latest.activeTurn, currentRun.activeTurn) ||
+        !isDeepStrictEqual(latest.pipelineState, currentRun.pipelineState) ||
+        !isDeepStrictEqual(latest.hashes, currentRun.hashes) ||
+        !isDeepStrictEqual(latest.counters, currentRun.counters) ||
+        latest.preparation !== null ||
+        latest.executionProcess !== null ||
+        latest.executionResource !== null ||
+        (history.writableTurnLoss !== null &&
+          !isDeepStrictEqual(history.writableTurnLoss, proof))
+      )
+        throw new PlanExecutionWorkflowError(
+          "Writable loss checkpoint changed before settlement.",
+          { code: "ERR_RUN_REVISION_CHANGED" },
+        );
+      currentRun = latest;
+    }
+    let inspected;
+    try {
+      inspected = await safety.reconcileInterrupted(
+        state().repositoryBaseline,
+        { allowWorkspaceChanges: true, allowIndexChanges: false },
+      );
+    } catch (cause) {
+      if (custom && cause?.code === "ERR_WORKSPACE_DRIFT") {
+        await pauseForCustomWorkspaceDrift(cause, { nextActiveTurn: null });
+      } else if (cause?.code === "ERR_INTERRUPTED_REPOSITORY_CONTROL_CHANGED") {
+        await pause(
+          interruptedControlChange(cause),
+          { code: cause.code },
+          {},
+          { nextActiveTurn: null },
+        );
+      } else {
+        throw cause;
+      }
+      writableLossSettlementPending = false;
+      return;
+    }
+    const current = state();
+    const { next, charge } = reconciledWritableWork(current, inspected, {
+      reservation: current.writableResult,
+      phase: currentRun.activeTurn.phase,
+      retainFailedChecks: current.writableResult !== null,
+    });
+    const failurePause = {
+      reason: "internal_failure",
+      code: "ERR_NATIVE_WRITABLE_TURN_LOST",
+      diagnosticClass: proof.failure.failureClass,
+    };
+    const expectedRevision = currentRun.revision;
+    const settle = () =>
+      transition(
+        { ...next, workflowState: "FAILED", writableResult: null },
+        {
+          expectedRevision,
+          nextCounters: {
+            ...counters(),
+            fixRounds: counters().fixRounds + Number(charge),
+          },
+          nextActiveTurn: null,
+          pause: failurePause,
+          publicActivity: activity(
+            "runner",
+            "plan-execution",
+            "failed",
+            `Writable native turn was lost (${failurePause.diagnosticClass}).`,
+          ),
+          retireTurnObservation: true,
+          ...(history?.writableTurnLoss === null
+            ? { writableTurnLoss: proof }
+            : {}),
+        },
+      );
+    if (operatorStop) {
+      await settle();
+    } else {
+      // Both rejected appends and lost acknowledgements are possible. Only
+      // the same guarded revision may retry an unpublished settlement.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          await settle();
+          break;
+        } catch (cause) {
+          const { run: latest } = await readHistory();
+          if (
+            latest.pipelineState.workflowState === "FAILED" &&
+            latest.activeTurn === null &&
+            isDeepStrictEqual(latest.pause, failurePause) &&
+            isDeepStrictEqual(
+              latest.observations?.attempts.at(-1)?.writableTurnLoss,
+              proof,
+            )
+          ) {
+            currentRun = latest;
+            break;
+          }
+          if (
+            attempt === 1 ||
+            latest.revision !== expectedRevision ||
+            latest.stopRequest?.reconciledRevision === null
+          )
+            throw cause;
+        }
+      }
+    }
+    writableLossSettlementPending = false;
+    interruptedTurn = null;
   }
 
   function normalizeWritableOutput(output, schema) {
@@ -6397,8 +6641,9 @@ ${plannedStepContext(step)}${
 
   async function runImplementationTurn() {
     const current = state();
-    const correction = current.implementationDirection !== null;
-    if (correction && counters().fixRounds >= fixBudget()) {
+    if (
+      implementationBudgetExhausted({ ...currentRun, pipelineState: current })
+    ) {
       await pause("fix_limit_reached", {
         fixRounds: counters().fixRounds,
         resumeState: "IMPLEMENT",
@@ -7131,13 +7376,7 @@ ${JSON.stringify(current.finalizationResult, null, 2)}`;
 
   async function runCheckAndFixTurn() {
     let current = state();
-    if (
-      currentRun.availabilityRetry == null &&
-      currentRun.inactivityRecovery?.expiryRevision == null &&
-      !current.availabilityCorrectionCharged &&
-      current.pendingLazyCorrection === null &&
-      counters().fixRounds >= fixBudget()
-    ) {
+    if (checkAndFixBudgetExhausted({ ...currentRun, pipelineState: current })) {
       await pause("fix_limit_reached", {
         fixRounds: counters().fixRounds,
         resumeState: "CHECK_AND_FIX",
@@ -9772,6 +10011,7 @@ ${step.subject}`),
   // before changing journal-proven legacy recovery or active-turn evidence.
   if (
     !operatorStop &&
+    interruptedWritableLoss === undefined &&
     state().pendingCommit?.status !== "consumed" &&
     (canRecoverLegacyConfirmation(currentRun) ||
       (interruptedTurn !== null &&
@@ -9787,6 +10027,10 @@ ${step.subject}`),
     return currentRun;
 
   try {
+    if (!operatorStop && interruptedWritableLoss !== undefined) {
+      await recoverInterruptedTurn();
+      return currentRun;
+    }
     if (state().pendingClarificationAppend !== null) {
       if (NON_RESUMABLE_APPEND_PAUSES.has(currentRun.pause?.reason))
         return currentRun;
@@ -9901,6 +10145,11 @@ ${step.subject}`),
         await runCommitTurn();
         return currentRun;
       }
+      if (interruptedWritableLoss !== undefined) {
+        if ((await readCurrentInputs()) !== null)
+          await settleWritableTurnLoss(interruptedWritableLoss);
+        return currentRun;
+      }
       if (state().writableResult !== null) {
         if (interruptedTurn !== null) {
           if ((await readCurrentInputs()) === null) return currentRun;
@@ -9965,49 +10214,30 @@ ${step.subject}`),
           (await readCurrentInputs()) === null
         )
           return currentRun;
-        if (
-          inspected.contentFingerprint !==
-          current.repositoryBaseline.contentFingerprint
-        ) {
-          const fixing = ["check-and-fix", "resolve-findings"].includes(
-            interruptedTurn?.phase,
-          );
+        const { next, charge, changed } = reconciledWritableWork(
+          current,
+          inspected,
+          {
+            reservation: null,
+            phase: interruptedTurn?.phase,
+            retainFailedChecks: false,
+          },
+        );
+        if (changed) {
           const samePhase =
             current.workflowState === "IMPLEMENT" ||
             current.workflowState === "CHECK_AND_FIX";
-          const workflowState = samePhase
-            ? current.workflowState
-            : candidateCheckpoint(current.settings);
-          const alreadyCharged =
-            interruptedTurn?.phase === "check-and-fix"
-              ? current.availabilityCorrectionCharged ||
-                current.pendingLazyCorrection?.fixRoundCharged === true
-              : current.pendingCorrection;
           await transition(
             {
-              ...current,
-              ...clearedCandidateAndTerminalGate(),
-              workflowState,
-              repositoryBaseline: inspected,
-              finalizationRecovery: {
-                ...current.finalizationRecovery,
-                pending: false,
-              },
-              ...(interruptedTurn?.phase === "check-and-fix"
-                ? markPendingLazyCorrectionCharged(current)
-                : {}),
-              previousFindings: current.findings.length
-                ? current.findings
-                : current.previousFindings,
-              findings: [],
-              reviewReconsideration: [],
-              pendingCorrection: fixing || current.pendingCorrection,
+              ...next,
+              workflowState: samePhase
+                ? current.workflowState
+                : candidateCheckpoint(current.settings),
             },
             {
               nextCounters: {
                 ...counters(),
-                fixRounds:
-                  counters().fixRounds + (fixing && !alreadyCharged ? 1 : 0),
+                fixRounds: counters().fixRounds + Number(charge),
               },
             },
           );
@@ -10466,6 +10696,7 @@ ${step.subject}`),
       throw workReportPublicationFailure.cause;
     if (
       dispositionPausePersistence ||
+      writableLossSettlementPending ||
       [
         "ERR_AVAILABILITY_RECOVERY",
         "ERR_INACTIVITY_RECOVERY",
@@ -10489,14 +10720,7 @@ ${step.subject}`),
       custom &&
       ["ERR_CUSTOM_RESULT_DRIFT", "ERR_WORKSPACE_DRIFT"].includes(cause?.code)
     ) {
-      return pause("plan_revision_required", {
-        code: cause.code,
-        explanation:
-          "Frozen custom inputs or earlier accepted outputs changed. Preserve the work, revise the plan and start a new run.",
-        evidence: [
-          "Custom acceptance bindings no longer match the inspected workspace.",
-        ],
-      });
+      return pauseForCustomWorkspaceDrift(cause);
     }
     if (custom && cause?.code === "ERR_CUSTOM_BASELINE_CAPACITY") {
       return pause("plan_revision_required", {

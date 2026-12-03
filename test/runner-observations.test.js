@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { AgentBoundaryError } from "../src/agents/index.js";
 import { createOwnershipDiagnostic } from "../src/platform/index.js";
 import { runObservedAttempt } from "../src/runner/observations.js";
 import { createInactivityCoordinator } from "../src/runner/inactivity.js";
@@ -36,6 +37,7 @@ function fixture() {
         starts.push(measurements);
         return {
           revision: 3,
+          roles: { worker: { backend: "codex" } },
           observations: {
             attempts: [
               {
@@ -57,6 +59,71 @@ function fixture() {
     },
   };
 }
+
+test("records a native loss only for an opted-in actual writable request", async () => {
+  const failure = {
+    failureClass: "app_server_stdin_fault",
+    checkpoint: "turn",
+    outcome: "ambiguous",
+    effect: "possible",
+    retry: "terminal",
+  };
+  for (const [access, optedIn, record, expected] of [
+    ["workspace-write", true, failure, true],
+    ["workspace-write", false, failure, false],
+    ["read-only", true, failure, false],
+    ["workspace-write", true, { ...failure, outcome: "rejected" }, false],
+    ["workspace-write", true, { ...failure, checkpoint: "commit" }, false],
+    [
+      "workspace-write",
+      true,
+      { ...failure, failureClass: "operation_remote_write" },
+      false,
+    ],
+  ]) {
+    const f = fixture();
+    const cause = new AgentBoundaryError(
+      { code: "ERR_CODEX_TURN_INTERRUPTED" },
+      { ...record, processOutcome: { exitCode: 23 } },
+    );
+    const held = [];
+    await assert.rejects(
+      runObservedAttempt({
+        ...f,
+        request: { access },
+        operation() {
+          throw cause;
+        },
+        ...(optedIn
+          ? {
+              writableLoss: {
+                checkpoint: f.checkpoint,
+                turnStartRevision: 2,
+                hold: (...args) => held.push(args),
+              },
+            }
+          : {}),
+      }),
+      (error) => error === cause,
+    );
+    const { status, writableTurnLoss } = f.writes[0].options;
+    assert.equal(status, "failed");
+    if (expected) {
+      assert.deepEqual(writableTurnLoss, {
+        attemptId: 3,
+        turnStartRevision: 2,
+        role: f.role,
+        access,
+        checkpoint: f.checkpoint,
+        failure,
+      });
+      assert.deepEqual(held, [[cause, writableTurnLoss]]);
+    } else {
+      assert.equal(writableTurnLoss, undefined);
+      assert.deepEqual(held, []);
+    }
+  }
+});
 
 test("observations coalesce until fallback and terminal boundaries, reject payloads, and ignore late callbacks", async () => {
   const f = fixture();

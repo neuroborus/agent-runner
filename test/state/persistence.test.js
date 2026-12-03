@@ -74,7 +74,15 @@ function runInput(projectPath, taskPath) {
   };
 }
 
-async function createFixture(t, { taskInsideProject = false, effort } = {}) {
+// The bare store binds a native loss only with affirmative authorization.
+const workerLoss = Object.freeze({
+  allowsWritableTurnLoss: (_run, { role }) => role === "worker",
+});
+
+async function createFixture(
+  t,
+  { taskInsideProject = false, effort, storeOptions = {} } = {},
+) {
   const workspace = await mkdtemp(join(tmpdir(), "agent-runner-state-"));
   const projectPath = join(workspace, "project");
   const taskPath = taskInsideProject
@@ -87,7 +95,7 @@ async function createFixture(t, { taskInsideProject = false, effort } = {}) {
   ]);
   t.after(() => rm(workspace, { recursive: true, force: true }));
 
-  const store = createRunStore({ stateRoot });
+  const store = createRunStore({ stateRoot, ...storeOptions });
   const input = runInput(projectPath, taskPath);
   if (effort !== undefined) input.roles.worker.effort = effort;
   const created = await store.createRun(input);
@@ -3147,8 +3155,11 @@ test("audit version-10 pauses replay and migrate through the version-28 envelope
           },
         },
       );
-      assert.equal(migrated.schemaVersion, 29);
-      assert.equal(migrated.runtimeCompatibility.runStateVersion, 29);
+      assert.equal(migrated.schemaVersion, RUN_STATE_SCHEMA_VERSION);
+      assert.equal(
+        migrated.runtimeCompatibility.runStateVersion,
+        RUN_STATE_SCHEMA_VERSION,
+      );
       assert.equal(migrated.pipelineStateVersion, 11);
       assert.deepEqual(migrated.pipelineState, loaded.pipelineState);
       assert.deepEqual(migrated.pause, pause);
@@ -3157,6 +3168,364 @@ test("audit version-10 pauses replay and migrate through the version-28 envelope
     } finally {
       await locked.release();
     }
+  }
+});
+
+test("envelope 29 migrates by identity with a saved audit snapshot-race pause", async (t) => {
+  const { store, projectPath, taskPath } = await createFixture(t);
+  const pause = {
+    reason: "workspace_changed",
+    resumeState: "CLARIFY",
+    code: "ERR_WORKSPACE_SNAPSHOT_RACE",
+    auditSnapshotRace: {
+      guard: "audit-workflow",
+      checkpoint: "audit-pre-turn-baseline",
+    },
+  };
+  const { state, directoryPath, lease } = await store.createRun({
+    ...runInput(projectPath, taskPath),
+    pipelineId: "audit",
+    pipelineStateVersion: auditPipeline.stateVersion,
+    roles: { auditor: { backend: "codex" }, reviewer: { backend: "codex" } },
+    pipelineState: { ...createAuditState(), workflowState: "WAITING_FOR_USER" },
+    pause,
+  });
+  await lease.release();
+  const eventsPath = join(directoryPath, "events.jsonl");
+  const statePath = join(directoryPath, "state.json");
+  const event = JSON.parse(await readFile(eventsPath, "utf8"));
+  const predecessor = {
+    ...state,
+    schemaVersion: 29,
+    runtimeCompatibility: {
+      ...state.runtimeCompatibility,
+      runStateVersion: 29,
+    },
+  };
+  const prefix = `${JSON.stringify({ ...event, schemaVersion: 29, state: predecessor })}\n`;
+  await writeFile(eventsPath, prefix);
+  await writeFile(statePath, JSON.stringify(predecessor));
+  assert.deepEqual(await store.loadRun(state.runId), predecessor);
+  const locked = await store.acquireRunLease(state.runId);
+  try {
+    const migrated = await store.migrateRun(
+      locked,
+      {
+        pipelineState: state.pipelineState,
+        pipelineStateVersion: state.pipelineStateVersion,
+      },
+      {
+        activity: {
+          actor: "runner",
+          phase: "runtime",
+          kind: "migrated",
+          message:
+            "Migrated the envelope without changing the saved audit pause.",
+        },
+      },
+    );
+    assert.equal(migrated.runtimeCompatibility.runStateVersion, 30);
+    assert.equal(migrated.pipelineStateVersion, state.pipelineStateVersion);
+    assert.deepEqual(migrated.pause, pause);
+    assert.deepEqual(migrated.pipelineState, state.pipelineState);
+    assert.ok((await readFile(eventsPath, "utf8")).startsWith(prefix));
+  } finally {
+    await locked.release();
+  }
+});
+
+test("guarded failed settlement validates its carried observation before append", async (t) => {
+  const {
+    store,
+    created: { lease, directoryPath, state },
+    stateRoot,
+  } = await createFixture(t, { storeOptions: workerLoss });
+  const turn = { role: "worker", phase: "implement" };
+  const checkpoint = "implement:workspace-write:commit:1";
+  const started = await store.startAgentTurn(lease, turn, {
+    pipelineState: { ...state.pipelineState, workflowState: "IMPLEMENT" },
+    activity: {
+      actor: turn.role,
+      phase: turn.phase,
+      kind: "turn-started",
+      message: "Worker started.",
+    },
+    writableLossCheckpoint: checkpoint,
+  });
+  const attempted = await store.startObservationAttempt(lease, {
+    role: turn.role,
+    checkpoint,
+  });
+  const writableTurnLoss = {
+    attemptId: attempted.revision,
+    turnStartRevision: started.revision,
+    role: turn.role,
+    access: "workspace-write",
+    checkpoint,
+    failure: {
+      failureClass: "app_server_stdin_fault",
+      checkpoint: "turn",
+      outcome: "ambiguous",
+      effect: "possible",
+      retry: "terminal",
+    },
+  };
+  const eventsPath = join(directoryPath, "events.jsonl");
+  const prefix = await readFile(eventsPath, "utf8");
+  const patch = {
+    pipelineState: {
+      ...attempted.pipelineState,
+      workflowState: "FAILED",
+      writableResult: null,
+    },
+    activeTurn: null,
+    pause: {
+      reason: "internal_failure",
+      code: "ERR_NATIVE_WRITABLE_TURN_LOST",
+      diagnosticClass: writableTurnLoss.failure.failureClass,
+    },
+  };
+  const settle = (options = {}) =>
+    store.transitionRun(
+      lease,
+      patch,
+      { expectedRevision: attempted.revision },
+      {
+        retireTurnObservation: true,
+        writableTurnLoss,
+        validate() {},
+        ...options,
+      },
+    );
+  await assert.rejects(
+    settle({ writableTurnLoss: { ...writableTurnLoss, turnStartRevision: 1 } }),
+    /observations are invalid/u,
+  );
+  await assert.rejects(
+    settle({
+      validate(next, prior) {
+        assert.equal(next.activeTurn, null);
+        assert.deepEqual(
+          next.observations.attempts.at(-1).writableTurnLoss,
+          writableTurnLoss,
+        );
+        assert.equal(prior.observations.attempts.at(-1).status, "active");
+        throw new Error("test validator rejected candidate");
+      },
+    }),
+    /test validator rejected candidate/u,
+  );
+  assert.equal(await readFile(eventsPath, "utf8"), prefix);
+  const failed = await settle();
+  const cold = createRunStore({ stateRoot, ...workerLoss });
+  assert.deepEqual(await cold.loadRun(state.runId), failed);
+  assert.equal(failed.revision, attempted.revision + 1);
+  assert.equal(failed.observations.attempts.at(-1).status, "interrupted");
+  assert.deepEqual(
+    failed.observations.attempts.at(-1).writableTurnLoss,
+    writableTurnLoss,
+  );
+});
+
+test("separately retiring a durable writable loss leaves the authoritative attempt intact", async (t) => {
+  const {
+    store,
+    created: { lease, state, directoryPath },
+  } = await createFixture(t, { storeOptions: workerLoss });
+  const turn = { role: "worker", phase: "implement" };
+  const checkpoint = "implement:workspace-write:commit:1";
+  const started = await store.startAgentTurn(lease, turn, {
+    writableLossCheckpoint: checkpoint,
+    activity: {
+      actor: turn.role,
+      phase: turn.phase,
+      kind: "turn-started",
+      message: "Worker started.",
+    },
+    pipelineState: { ...state.pipelineState, workflowState: "IMPLEMENT" },
+  });
+  const { revision: id } = await store.startObservationAttempt(lease, {
+    role: turn.role,
+    checkpoint,
+  });
+  const recorded = await store.recordObservationBatch(
+    lease,
+    { id, role: turn.role, checkpoint },
+    [],
+    {
+      status: "failed",
+      writableTurnLoss: {
+        turnStartRevision: started.revision,
+        attemptId: id,
+        role: turn.role,
+        access: "workspace-write",
+        checkpoint,
+        failure: {
+          failureClass: "app_server_stdin_fault",
+          checkpoint: "turn",
+          outcome: "ambiguous",
+          effect: "possible",
+          retry: "terminal",
+        },
+      },
+    },
+  );
+  const eventsPath = join(directoryPath, "events.jsonl");
+  const prefix = await readFile(eventsPath, "utf8");
+  await assert.rejects(store.finishAgentTurn(lease, turn), {
+    code: "ERR_INVALID_EVENT_LOG",
+  });
+  assert.equal(await readFile(eventsPath, "utf8"), prefix);
+  assert.deepEqual(await store.loadRun(state.runId), recorded);
+});
+
+test("registered writable-loss authority binds only the exact writable checkpoint", async (t) => {
+  const { projectPath, taskPath, stateRoot } = await createFixture(t);
+  const store = createRegistryRunStore({ stateRoot });
+  // Bypasses pipeline authority to append history that replay must refuse.
+  const permissive = createRunStore({
+    stateRoot,
+    allowsWritableTurnLoss: () => true,
+  });
+  const reservation = (phase, budgetExhausted = false) => ({
+    stage: "invoking",
+    phase,
+    step: 1,
+    budgetExhausted,
+  });
+  const implement = {
+    role: "worker",
+    phase: "implement",
+    checkpoint: "commit:1",
+    state: { writableResult: reservation("IMPLEMENT") },
+  };
+  const checkAndFix = {
+    role: "worker",
+    phase: "check-and-fix",
+    checkpoint: "lazy-commit:1",
+    state: { workflowState: "CHECK_AND_FIX", settings: { mode: "lazy" } },
+  };
+  for (const [label, scenario, accepted] of [
+    ["implementation", implement, true],
+    ["reviewer", { ...implement, role: "reviewer" }, false],
+    ["polishing", { ...implement, pipelineId: "polishing" }, false],
+    [
+      "exhausted rework",
+      {
+        ...implement,
+        fixRounds: 1,
+        state: { ...implement.state, implementationDirection: "Rework." },
+      },
+      false,
+    ],
+    [
+      "waiting reservation",
+      {
+        ...implement,
+        state: { ...implement.state, workflowState: "WAITING_FOR_USER" },
+      },
+      false,
+    ],
+    [
+      "exhausted resolution",
+      {
+        ...implement,
+        phase: "resolve-findings",
+        state: {
+          workflowState: "RESOLVE_FINDINGS",
+          writableResult: reservation("RESOLVE_FINDINGS", true),
+        },
+      },
+      false,
+    ],
+    [
+      "finalization",
+      { ...implement, phase: "finalize", state: { workflowState: "FINALIZE" } },
+      true,
+    ],
+    [
+      "finalization correction",
+      {
+        ...implement,
+        phase: "finalize",
+        state: {
+          workflowState: "FINALIZE",
+          pendingFinalizationCorrection: { step: 1 },
+        },
+      },
+      false,
+    ],
+    ["check and fix", checkAndFix, true],
+    ["exhausted check and fix", { ...checkAndFix, fixRounds: 1 }, false],
+    [
+      "clean confirmation",
+      {
+        ...implement,
+        phase: "clean-confirm",
+        checkpoint: "primary:1",
+        state: { workflowState: "CLEAN_CONFIRM" },
+      },
+      false,
+    ],
+  ]) {
+    await t.test(label, async () => {
+      const { pipelineId = "plan-execution", role, phase } = scenario;
+      const input = runInput(projectPath, taskPath);
+      const { state: created, lease } = await store.createRun({
+        ...input,
+        pipelineId,
+        counters: { fixRounds: scenario.fixRounds ?? 0 },
+      });
+      const start = (owner, ownerLease) =>
+        owner.startAgentTurn(
+          ownerLease,
+          { role, phase },
+          {
+            writableLossCheckpoint: `${phase}:workspace-write:${scenario.checkpoint}`,
+            pipelineState: {
+              ...input.pipelineState,
+              workflowState: "IMPLEMENT",
+              currentStep: 1,
+              writableResult: null,
+              implementationDirection: null,
+              pendingFinalizationCorrection: null,
+              pendingLazyCorrection: null,
+              availabilityCorrectionCharged: false,
+              additionalFixRounds: 0,
+              ...scenario.state,
+              settings: { maxFixRoundsPerStep: 1, ...scenario.state.settings },
+            },
+            activity: {
+              actor: role,
+              phase,
+              kind: "turn-started",
+              message: "Started.",
+            },
+          },
+        );
+      try {
+        if (accepted) await start(store, lease);
+        else
+          await assert.rejects(start(store, lease), {
+            code: "ERR_INVALID_EVENT_LOG",
+          });
+      } finally {
+        await lease.release();
+      }
+      const reader = () =>
+        createRegistryRunStore({ stateRoot }).loadRun(created.runId);
+      if (accepted) {
+        assert.equal((await reader()).activeTurn.phase, phase);
+        return;
+      }
+      const forged = await permissive.acquireRunLease(created.runId);
+      try {
+        await start(permissive, forged);
+      } finally {
+        await forged.release();
+      }
+      await assert.rejects(reader(), { code: "ERR_INVALID_EVENT_LOG" });
+    });
   }
 });
 

@@ -77,6 +77,7 @@ import { createDispositionPolicy } from "./dispositions.js";
 import { createModelCatalogRecovery } from "./model-catalog.js";
 import { createAuthenticationPolicy } from "./authentication.js";
 import { createInactivityCoordinator } from "./inactivity.js";
+import { persistHeldWritableLoss } from "./observations.js";
 import { createAvailabilityCoordinator } from "./availability.js";
 import {
   pipelineForRun as resolvePipelineForRun,
@@ -100,6 +101,7 @@ import {
   hasSubmittedClarificationDrift,
   reconcileOperatorStop,
   restoreOperatorPause,
+  retainsWritableLoss,
   stopPending,
   stopSettlement,
 } from "./stops.js";
@@ -351,6 +353,9 @@ export function createRunner(options = {}) {
   const heldWorktreeLeases = new Map();
   const heldInfrastructureLeases = new Map();
   const retainedRunLeases = new Map();
+  // The execution lease outlives the stop monitor and can discover a later stop
+  // during release. A new execution owner cannot inherit unpublished proof.
+  const heldWritableLosses = new WeakMap();
   const defaultAdapterSets = new Map();
   if (
     (adapters !== undefined && !isRecord(adapters)) ||
@@ -525,7 +530,8 @@ export function createRunner(options = {}) {
       run.pause?.reason === "project_configuration_changed" ||
       (run.pause?.reason === "workspace_changed" &&
         run.pause.snapshotRace === undefined) ||
-      retainsRestatementStop(run)
+      retainsRestatementStop(run) ||
+      retainsWritableLoss(getPipeline(run.pipelineId), run)
     )
       return run;
     const activity = {
@@ -1205,6 +1211,7 @@ export function createRunner(options = {}) {
     let completedReportRole = null;
     let completedRestatementFingerprint;
     let startedTurnPhase;
+    let writableLossTurn;
     const custom =
       run.workspace?.kind === "directory" &&
       run.pipelineState.planKind === "custom";
@@ -1310,6 +1317,12 @@ export function createRunner(options = {}) {
           if (failure !== null) throw failure;
         }
       } catch (cause) {
+        const held = heldWritableLosses.get(lease);
+        if (
+          held !== undefined &&
+          cause?.code === "ERR_PROJECT_CONFIGURATION_CHANGED"
+        )
+          held.configurationFailure = cause;
         onConfigurationFailure(cause);
         throw cause;
       }
@@ -1336,6 +1349,27 @@ export function createRunner(options = {}) {
           : guardProjectConfiguration(run),
       terminalAdapterDiagnostic: (cause) =>
         terminalAdapterDiagnostic(cause, providers),
+      ...(pipeline.writableTurnLoss === true && monitor !== undefined
+        ? {
+            writableLoss: Object.freeze({
+              forTurn: (turn, revision) => {
+                const held = heldWritableLosses.get(lease);
+                return held?.proof.turnStartRevision === revision &&
+                  isDeepStrictEqual(held.turn, turn)
+                  ? { cause: held.cause, proof: held.proof }
+                  : undefined;
+              },
+              read: () => runStore.loadRunHistory(run.runId, { stream: true }),
+              persist: (current) =>
+                persistHeldWritableLoss(
+                  runStore,
+                  lease,
+                  current,
+                  heldWritableLosses.get(lease),
+                ),
+            }),
+          }
+        : {}),
       ...(pipeline.setup
         ? {
             setup: createSetupRuntime({
@@ -1503,6 +1537,13 @@ export function createRunner(options = {}) {
                     let response;
                     let turnResult = "failed";
                     let inFlight;
+                    let heldLossCause;
+                    const readPostTurn = () =>
+                      runStore.loadRun(run.runId).catch((cause) => {
+                        // Preserve the classified failure for the guarded
+                        // settlement, which verifies custody from the journal.
+                        throw heldLossCause ?? cause;
+                      });
                     try {
                       response = await monitor.invoke(
                         (value) =>
@@ -1510,6 +1551,10 @@ export function createRunner(options = {}) {
                             role,
                             (attempt) => selectedAdapters[role].run(attempt),
                             value,
+                            request.access === "workspace-write" &&
+                              writableLossTurn?.role === role
+                              ? writableLossTurn
+                              : undefined,
                           ),
                         {
                           ...request,
@@ -1524,6 +1569,8 @@ export function createRunner(options = {}) {
                       turnResult = "completed";
                     } catch (cause) {
                       inFlight = cause;
+                      if (heldWritableLosses.get(lease)?.cause === cause)
+                        heldLossCause = cause;
                       if (
                         authentication.eligible(cause) ||
                         outputExhaustion.eligible(cause)
@@ -1532,7 +1579,7 @@ export function createRunner(options = {}) {
                       }
                       // Keep stronger provider failures intact while preventing
                       // fingerprints or turn settlement over retained storage.
-                      const current = await runStore.loadRun(run.runId);
+                      const current = await readPostTurn();
                       if (current.executionResource !== null) {
                         cause.executionResourceRetained = true;
                         try {
@@ -1564,9 +1611,7 @@ export function createRunner(options = {}) {
                             : cause;
                         }
                       } else await checkConfiguration();
-                      const retired = directory
-                        ? await runStore.loadRun(run.runId)
-                        : null;
+                      const retired = directory ? await readPostTurn() : null;
                       if (
                         directory &&
                         retired.executionResource === null &&
@@ -1596,6 +1641,15 @@ export function createRunner(options = {}) {
                             after,
                             allowOutputs: request.access === "workspace-write",
                           });
+                        }).catch((cause) => {
+                          const held = heldWritableLosses.get(lease);
+                          if (
+                            held !== undefined &&
+                            held.cause === heldLossCause &&
+                            cause?.code?.startsWith("ERR_WORKSPACE_")
+                          )
+                            held.workspaceFailure = cause;
+                          throw cause;
                         });
                       }
                     }
@@ -1996,7 +2050,12 @@ export function createRunner(options = {}) {
         ),
       async startAgentTurn(
         activeTurn,
-        { pipelineState, preparePipelineState, catalogCheckpoint } = {},
+        {
+          pipelineState,
+          preparePipelineState,
+          catalogCheckpoint,
+          writableLossCheckpoint,
+        } = {},
       ) {
         try {
           await monitor?.check();
@@ -2011,12 +2070,31 @@ export function createRunner(options = {}) {
           const next = await runStore.startAgentTurn(lease, activeTurn, {
             activity,
             catalogCheckpoint,
+            writableLossCheckpoint,
             pipelineState,
             preparePipelineState,
             validate: pipeline.workflow.validateRun,
           });
           startedTurnPhase = next.activeTurn?.phase;
           monitor?.recordWritableNoEffect(null);
+          if (pipeline.writableTurnLoss === true && monitor !== undefined) {
+            heldWritableLosses.delete(lease);
+            writableLossTurn =
+              writableLossCheckpoint === undefined
+                ? undefined
+                : {
+                    role: activeTurn.role,
+                    checkpoint: writableLossCheckpoint,
+                    turnStartRevision: next.revision,
+                    providers,
+                    hold: (cause, proof) =>
+                      heldWritableLosses.set(lease, {
+                        cause,
+                        proof,
+                        turn: next.activeTurn,
+                      }),
+                  };
+          }
           await publish(activity, next);
           return next;
         } catch (cause) {
@@ -2152,12 +2230,15 @@ export function createRunner(options = {}) {
           retainProviderRecovery,
           validate,
           retireTurnObservation,
+          writableTurnLoss,
         } = {},
       ) {
         // Recovery completion appends bypass the validator, so a guarded
         // settlement never combines with pending response reconciliation.
         if (
-          (validate !== undefined || retireTurnObservation !== undefined) &&
+          (validate !== undefined ||
+            retireTurnObservation !== undefined ||
+            writableTurnLoss !== undefined) &&
           (providerResponseRole !== null || retainProviderRecovery)
         )
           throw new RunnerError(
@@ -2184,7 +2265,7 @@ export function createRunner(options = {}) {
               patch.pipelineState?.pendingCommit,
             ),
           },
-          { validate, retireTurnObservation },
+          { validate, retireTurnObservation, writableTurnLoss },
         );
         await publish(activity, next);
         return next;
@@ -2550,8 +2631,36 @@ export function createRunner(options = {}) {
         selected = selectedRoleAdapters(pipeline, run, lease);
       }
     }
+    const readHistory = async () => {
+      const history = await runStore.loadRunHistory(run.runId, {
+        stream: true,
+      });
+      if (!isDeepStrictEqual(history.run, run))
+        throw new RunnerError("Run changed before checkpoint continuation.", {
+          code: "ERR_RUN_REVISION_CHANGED",
+        });
+      return history;
+    };
+    const lossHistory =
+      pipeline.writableTurnLoss === true &&
+      run.activeTurn !== null &&
+      runStore.loadRunHistory !== undefined
+        ? await readHistory()
+        : null;
+    if (
+      configurationFailure !== null &&
+      lossHistory?.writableTurnLoss != null &&
+      !stopPending(run)
+    )
+      return pauseForProjectConfiguration(run, lease);
+    // A proven loss only reconciles the saved effects. Provider readiness
+    // cannot block settlement or restoration of its terminal checkpoint.
+    const settlesWritableLoss =
+      lossHistory?.writableTurnLoss != null ||
+      retainsWritableLoss(pipeline, run);
     if (
       verifyProviderPolicies &&
+      !settlesWritableLoss &&
       run.pause?.reason !== "environment_blocked" &&
       // The pipeline runs these probes itself after consuming its offer.
       pipeline.defersProviderProbes?.(run) !== true
@@ -2570,14 +2679,10 @@ export function createRunner(options = {}) {
       run = await runStore.recordRecoveryDispatch(lease, dispatch, true);
     let interruptedWritableNoEffect = false;
     if (pipeline.prepareRecovery !== undefined && runStore.loadRunHistory) {
-      const history = await runStore.loadRunHistory(run.runId, {
-        stream: true,
-      });
-      if (!isDeepStrictEqual(history.run, run)) {
-        throw new RunnerError("Run changed before checkpoint continuation.", {
-          code: "ERR_RUN_REVISION_CHANGED",
-        });
-      }
+      const history =
+        lossHistory?.run.revision === run.revision
+          ? lossHistory
+          : await readHistory();
       await pipeline.prepareRecovery(run, history);
       interruptedWritableNoEffect =
         history.hasWritableCatalogRejection === true;
@@ -2590,6 +2695,7 @@ export function createRunner(options = {}) {
     });
     let completed;
     let inspectionFailure = null;
+    let workspaceFailure = null;
     try {
       await monitor.check();
       await publishPlanProgress(
@@ -2620,6 +2726,11 @@ export function createRunner(options = {}) {
       } else if (isUnconfirmedConfigurationRefusal(cause)) {
         // A stopped attempt cannot retire while its refusal is unconfirmed.
         throw cause;
+      } else if (
+        cause !== undefined &&
+        heldWritableLosses.get(lease)?.workspaceFailure === cause
+      ) {
+        workspaceFailure = cause;
       } else {
         const latest = await runStore.loadRun(run.runId);
         if (pipeline.inspectionFailure?.(latest, cause, null) != null)
@@ -2629,7 +2740,8 @@ export function createRunner(options = {}) {
     } finally {
       await monitor.close();
     }
-    const latest = await runStore.loadRun(run.runId);
+    let latest = await runStore.loadRun(run.runId);
+    const heldLoss = heldWritableLosses.get(lease);
     if (inspectionFailure !== null) {
       const diagnosed = await pauseForInspectionFailure(
         pipeline,
@@ -2640,6 +2752,12 @@ export function createRunner(options = {}) {
       if (diagnosed === null) throw inspectionFailure;
       return diagnosed;
     }
+    if (
+      heldLoss !== undefined &&
+      !stopPending(latest) &&
+      (configurationFailure !== null || workspaceFailure !== null)
+    )
+      latest = await persistHeldWritableLoss(runStore, lease, latest, heldLoss);
     if (stopPending(latest)) {
       // Reconcile any saved observation before stop settlement can retire
       // the turn, even if project configuration has since been restored.
@@ -2656,9 +2774,15 @@ export function createRunner(options = {}) {
         publish,
         preEffectRejection: monitor.preEffectRejection,
         writableNoEffectTurn: monitor.writableNoEffectTurn,
+        heldWritableTurnLoss: heldLoss,
+        boundaryFailure: workspaceFailure,
         configurationFailure,
       });
     }
+    if (workspaceFailure !== null)
+      return pauseForWorkspaceDrift(latest, lease, workspaceFailure, {
+        configurationFailure,
+      });
     if (
       configurationFailure !== null &&
       latest.pipelineState.workflowState !== "CANCELED" &&
@@ -2699,6 +2823,13 @@ export function createRunner(options = {}) {
     } = {},
   ) {
     let current = await runStore.loadRun(runId);
+    const held = heldWritableLosses.get(lease);
+    const heldLoss =
+      held !== undefined && isDeepStrictEqual(current.activeTurn, held.turn)
+        ? held
+        : undefined;
+    boundaryFailure ??= heldLoss?.workspaceFailure ?? null;
+    configurationFailure ??= heldLoss?.configurationFailure ?? null;
     const { pipeline, run: compatible } = pipelineForRun(current, undefined, {
       allowMigration: isCustomDirectoryRun(current),
     });
@@ -2751,6 +2882,7 @@ export function createRunner(options = {}) {
           : null,
       configurationFailure,
       boundaryFailure,
+      heldWritableTurnLoss: heldLoss,
       ...(combinedMigration
         ? { compatibleWorkspaceState: compatible }
         : migrationNeeded
@@ -2771,6 +2903,7 @@ export function createRunner(options = {}) {
     for (let attempt = 0; attempt < 5; attempt += 1) {
       try {
         await lease.release();
+        heldWritableLosses.delete(lease);
         return;
       } catch (cause) {
         if (
@@ -2790,6 +2923,7 @@ export function createRunner(options = {}) {
           // release still rejects any pending stop or uncertain execution.
           try {
             await lease.release();
+            heldWritableLosses.delete(lease);
           } catch {}
           throw reconciliationCause;
         }
@@ -3383,8 +3517,13 @@ export function createRunner(options = {}) {
     ) {
       ({ run: storedRun, failure: configurationFailure } =
         await checkProjectConfiguration(lease, storedRun));
-      // A published restatement safety stop retains its own evidence.
-      if (configurationFailure !== null && retainsRestatementStop(storedRun))
+      // A published restatement safety stop or a settled native writable
+      // loss retains its own evidence.
+      if (
+        configurationFailure !== null &&
+        (retainsRestatementStop(storedRun) ||
+          retainsWritableLoss(getPipeline(storedRun.pipelineId), storedRun))
+      )
         configurationFailure = null;
       if (
         configurationFailure !== null &&

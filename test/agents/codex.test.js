@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import {
   access,
@@ -278,6 +279,7 @@ function createFixture({
   ownedOutcome,
   retainedOwnedContainment = false,
   spawnError = false,
+  spawnNative,
   storageCleanupError = false,
   storagePreparationError = false,
   unresponsiveFirstProcess = false,
@@ -374,6 +376,8 @@ function createFixture({
       }
       closed = true;
       stdout.once("close", () => {
+        if (ownedOutcome !== undefined && killCalls === 0)
+          child.ownedOutcomeBeforeTermination = ownedOutcome;
         child.emit("close", ...closeStatus);
         ownedExit?.resolve({ outcome: ownedOutcome });
         retire();
@@ -489,6 +493,12 @@ function createFixture({
         });
         return;
       }
+      if (response?.stdinError === true) {
+        setImmediate(() =>
+          child.stdin.emit("error", new Error("test stdin fault")),
+        );
+        return;
+      }
       if (response?.close === true) {
         close();
         return;
@@ -507,6 +517,7 @@ function createFixture({
       }
       if (response?.result !== undefined) {
         send({ id: message.id, result: response.result });
+        if (response.closeAfterResult === true) setImmediate(close);
         if (response.notification !== undefined) {
           const notifications = Array.isArray(response.notification)
             ? response.notification
@@ -603,7 +614,7 @@ function createFixture({
       ...(clientAttribution === undefined ? {} : { clientAttribution }),
       env,
       execute,
-      spawnProcess,
+      spawnProcess: spawnNative ?? spawnProcess,
       workspaceStorageFactory,
     }),
     executeCalls,
@@ -801,6 +812,12 @@ test("Codex naming transport loss retains the child and stops before model or co
           const failure = normalizeAdapterFailure("codex", cause);
           assert.equal(failure.launchRecovery, undefined);
           assert.equal(failure.failure.availabilityReason, undefined);
+          assert.equal(
+            failure.failure.failureClass,
+            "app_server_unexpected_close",
+          );
+          assert.equal(failure.failure.outcome, "rejected");
+          assert.deepEqual(failure.failure.processOutcome, { exitCode: 0 });
           if (access === "local-commit")
             assert.equal(cause.effectStarted, false);
           assert.doesNotMatch(JSON.stringify(failure), /thread-0/u);
@@ -836,10 +853,60 @@ test("Codex stops if its transport closes while the naming diagnosis is recorded
           assert.fail("Closing transport cannot replay naming"),
       }),
     ),
-    hasCode("ERR_CODEX_SESSION_NAMING_UNAVAILABLE"),
+    (cause) => {
+      assert.equal(cause.code, "ERR_CODEX_SESSION_NAMING_UNAVAILABLE");
+      assert.equal(cause.failure.failureClass, "app_server_unexpected_close");
+      assert.deepEqual(cause.failure.processOutcome, { exitCode: 0 });
+      return true;
+    },
   );
   assert.deepEqual(diagnoses, [{ status: "named" }]);
   assert.equal(fixture.processes.length, 1);
+});
+
+test("Codex preserves pre-turn fork and resume loss without changing session retry eligibility", async (t) => {
+  for (const [mode, method, code, transient] of [
+    ["fork", "thread/fork", "ERR_CODEX_SOURCE_SESSION_UNAVAILABLE", false],
+    ["continue", "thread/resume", "ERR_CODEX_SESSION_UNAVAILABLE", true],
+  ]) {
+    await t.test(mode, async () => {
+      let reconstructions = 0;
+      const fixture = createFixture({
+        closeStatus: [17, null],
+        handle({ message }) {
+          if (message.method === method) return { close: true };
+          if (message.method === "turn/start")
+            assert.fail("The lost session transport cannot start a turn.");
+        },
+      });
+      await assert.rejects(
+        fixture.adapter.run(
+          request({
+            session: { mode, id: "synthetic-session" },
+            onFreshSession() {
+              reconstructions++;
+              return false;
+            },
+          }),
+        ),
+        (cause) => {
+          const error = normalizeAdapterFailure("codex", cause);
+          assert.equal(error.code, code);
+          assert.deepEqual(error.failure, {
+            failureClass: "app_server_unexpected_close",
+            checkpoint: "turn",
+            outcome: "rejected",
+            effect: "possible",
+            retry: transient ? "transient" : "terminal",
+            processOutcome: { exitCode: 17 },
+          });
+          return true;
+        },
+      );
+      assert.equal(reconstructions, Number(transient));
+      assert.equal(fixture.processes.length, 1);
+    });
+  }
 });
 
 test("Codex metadata rejection preserves one authorized commit readiness and effect", async () => {
@@ -2463,10 +2530,136 @@ test("normalizes app-server stdout failures", async () => {
     },
   });
 
-  await assert.rejects(
-    fixture.adapter.run(request()),
-    hasCode("ERR_CODEX_PROCESS_EXITED"),
-  );
+  await assert.rejects(fixture.adapter.run(request()), (error) => {
+    assert.equal(error.code, "ERR_CODEX_PROCESS_EXITED");
+    assert.equal(error.failure.failureClass, "app_server_stdout_fault");
+    assert.equal(error.failure.outcome, "rejected");
+    assert.equal(error.failure.processOutcome, undefined);
+    return true;
+  });
+});
+
+test("records a real abnormal target exit on the normalized failure", async (t) => {
+  let child;
+  t.after(() => child?.kill());
+  const fixture = createFixture({
+    spawnNative(_file, _args, options) {
+      child = spawn(process.execPath, ["--eval", "process.exit(23)"], options);
+      return child;
+    },
+  });
+  await assert.rejects(fixture.adapter.run(request()), (cause) => {
+    const error = normalizeAdapterFailure("codex", cause);
+    assert.equal(error.code, "ERR_CODEX_PROCESS_EXITED");
+    assert.deepEqual(error.failure, {
+      failureClass: "app_server_unexpected_close",
+      checkpoint: "turn",
+      outcome: "rejected",
+      effect: "possible",
+      retry: "terminal",
+      processOutcome: { exitCode: 23 },
+    });
+    return true;
+  });
+});
+
+test("keeps stdin and stdout faults distinct after cleanup", async (t) => {
+  for (const stream of ["stdin", "stdout"]) {
+    await t.test(stream, async () => {
+      const fixture = createFixture({
+        closeError: true,
+        closeStatus: [null, "SIGTERM"],
+        handle({ message }) {
+          if (message.method === "turn/start")
+            return { [`${stream}Error`]: true };
+        },
+      });
+      await assert.rejects(
+        fixture.adapter.run(request({ access: "workspace-write" })),
+        (cause) => {
+          const { failure } = normalizeAdapterFailure("codex", cause);
+          assert.equal(failure.failureClass, `app_server_${stream}_fault`);
+          assert.equal(failure.outcome, "ambiguous");
+          assert.equal(failure.retry, "terminal");
+          assert.equal(failure.processOutcome, undefined);
+          return true;
+        },
+      );
+      assert.equal(fixture.processes.length, 1);
+      assert.equal(fixture.workspaceStorages[0].cleanupCalls, 1);
+    });
+  }
+});
+
+test("retains terminal process loss through acknowledgement, completion, hydration and compaction", async (t) => {
+  for (const phase of [
+    "acknowledgement",
+    "completion",
+    "hydration",
+    "compaction",
+  ]) {
+    await t.test(phase, async () => {
+      const fixture = createFixture({
+        closeStatus: [7, null],
+        handle({ message }) {
+          if (
+            ["thread/turns/list", "thread/compact/start"].includes(
+              message.method,
+            )
+          )
+            return { close: true };
+          if (message.method !== "turn/start") return;
+          if (phase === "acknowledgement") return { close: true };
+          const turnId = "synthetic-turn";
+          const result = { turn: { id: turnId } };
+          if (phase === "completion") return { result, closeAfterResult: true };
+          const { threadId } = message.params;
+          const notification =
+            phase === "compaction"
+              ? failedTurn(threadId, turnId, {
+                  codexErrorInfo: "contextWindowExceeded",
+                })
+              : completedTurn(threadId, turnId);
+          if (phase === "hydration")
+            notification.params.turn.itemsView = "summary";
+          return { result, notification };
+        },
+      });
+      await assert.rejects(fixture.adapter.run(request()), (error) => {
+        assert.equal(error.failure.failureClass, "app_server_unexpected_close");
+        assert.deepEqual(error.failure.processOutcome, { exitCode: 7 });
+        assert.equal(error.failure.outcome, "ambiguous");
+        assert.equal(error.failure.effect, "possible");
+        assert.equal(error.failure.retry, "terminal");
+        return true;
+      });
+      assert.equal(fixture.processes.length, 1);
+    });
+  }
+});
+
+test("reports final close-timeout exhaustion without inventing target status", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const closing = Promise.withResolvers();
+  const fixture = createFixture({
+    unresponsiveFirstProcess: true,
+    onClose: closing.resolve,
+  });
+  t.after(() => fixture.processes.forEach(({ close }) => close()));
+  const result = assert.rejects(fixture.adapter.run(request()), (error) => {
+    assert.equal(error.failure.failureClass, "app_server_close_timeout");
+    assert.equal(error.failure.processOutcome, undefined);
+    assert.equal(error.failure.outcome, "ambiguous");
+    assert.equal(error.failure.retry, "terminal");
+    return true;
+  });
+  await closing.promise;
+  for (let wait = 0; wait < 3; wait++) {
+    t.mock.timers.tick(1_000);
+    await Promise.resolve();
+  }
+  await result;
+  assert.equal(fixture.processes[0].killCalls(), 2);
 });
 
 test("preserves a two-mebibyte result through escaped protocol envelopes and recovery context", async () => {
@@ -4647,11 +4840,12 @@ test("rejects substitution of an explicit model", async (t) => {
 });
 
 test("requires a drained output stream to settle an explicit model", async () => {
-  for (const [closeOutput, options] of [
-    ["error", {}],
-    ["error", { onObservation() {} }],
+  for (const [closeOutput, expected, options] of [
+    ["error", "app_server_stdout_fault", {}],
+    ["error", "app_server_stdout_fault", { onObservation() {} }],
     [
       "error",
+      "app_server_stdout_fault",
       {
         access: "local-commit",
         authorizationId: "authorization-1",
@@ -4665,7 +4859,7 @@ test("requires a drained output stream to settle an explicit model", async () =>
         },
       },
     ],
-    ["truncated", {}],
+    ["truncated", "app_server_incomplete_drain", {}],
   ]) {
     const fixture = createFixture({
       closeOutput,
@@ -4687,6 +4881,9 @@ test("requires a drained output stream to settle an explicit model", async () =>
       fixture.adapter.run(request({ model: "gpt-test", ...options })),
       (error) => {
         assert.equal(error.code, "ERR_CODEX_PROCESS_EXITED");
+        assert.equal(error.failure.failureClass, expected);
+        assert.deepEqual(error.failure.processOutcome, { exitCode: 0 });
+        assert.equal(error.failure.outcome, "ambiguous");
         if (options.access === "local-commit") {
           assert.equal(error.failure.commitExecutor, "not_started");
         }
@@ -4729,6 +4926,7 @@ test("an exit before the next catalog page keeps the lookup terminal", async () 
       (error) => {
         assert.equal(error.code, "ERR_CODEX_PROTOCOL");
         assert.equal(error.failure.failureClass, "model_catalog_invalid");
+        assert.deepEqual(error.failure.processOutcome, { exitCode: 0 });
         if (access === "local-commit")
           assert.equal(error.failure.commitExecutor, "not_started");
         return true;
@@ -4769,6 +4967,7 @@ test("an interrupted output drain keeps a provisional COMMIT miss terminal", asy
       assert.equal(error.code, "ERR_CODEX_PROTOCOL");
       assert.equal(error.failure.failureClass, "model_catalog_invalid");
       assert.equal(error.failure.commitExecutor, "not_started");
+      assert.deepEqual(error.failure.processOutcome, { exitCode: 0 });
       return true;
     },
   );
@@ -4784,7 +4983,12 @@ test("forced shutdown cannot establish an explicit model completion from EOF", a
   t.after(() => fixture.processes.forEach(({ close }) => close()));
   const outcome = assert.rejects(
     fixture.adapter.run(request({ model: "gpt-test" })),
-    hasCode("ERR_CODEX_PROCESS_EXITED"),
+    (error) => {
+      assert.equal(error.failure.failureClass, "app_server_incomplete_drain");
+      assert.equal(error.failure.processOutcome, undefined);
+      assert.equal(error.failure.outcome, "ambiguous");
+      return true;
+    },
   );
   await closing;
   t.mock.timers.tick(1_000);
@@ -4802,6 +5006,12 @@ test("explicit model settlement requires a successful provider exit", async (t) 
     ["supervised completion", killed, [0, null], "completion"],
     ["supervised recoverable turn failure", killed, [0, null], "recovery"],
     ["supervised commit", killed, [0, null], "commit"],
+    [
+      "launcher-only status",
+      { type: "close", exitCode: null, signal: null },
+      [2, null],
+      "completion",
+    ],
     ["direct exit with nonzero code", undefined, [1, null], "completion"],
     ["direct exit by signal", undefined, [null, "SIGKILL"], "completion"],
     ["clean provider with nonzero launcher exit", clean, [1, null], "success"],
@@ -4869,11 +5079,31 @@ test("explicit model settlement requires a successful provider exit", async (t) 
           assert.equal(error.failure.failureClass, "model_catalog_invalid");
         } else {
           assert.equal(error.code, "ERR_CODEX_PROCESS_EXITED");
-          assert.notEqual(error.failure?.failureClass, "model_unavailable");
+          assert.equal(
+            error.failure.failureClass,
+            "app_server_model_settlement",
+          );
+          assert.equal(error.failure.outcome, "ambiguous");
+          assert.equal(error.failure.retry, "terminal");
         }
+        const [exitCode, signal] =
+          ownedOutcome === undefined
+            ? closeStatus
+            : [ownedOutcome.exitCode, ownedOutcome.signal];
+        assert.deepEqual(
+          error.failure.processOutcome,
+          signal !== null
+            ? { signal }
+            : exitCode !== null
+              ? { exitCode }
+              : undefined,
+        );
         if (expected.startsWith("commit")) {
           assert.equal(error.failure.commitExecutor, "not_started");
-          assert.equal(error.failure.effect, "none");
+          assert.equal(
+            error.failure.effect,
+            expected === "commit" ? "possible" : "none",
+          );
         }
         return true;
       });
