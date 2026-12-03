@@ -1,24 +1,39 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import * as filesystem from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readlink,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
 import { auditPipeline } from "@agent-runner/audit";
 
+import { publicationContent } from "../pipelines/audit/src/publication-contract.js";
 import {
   READY,
   complete,
   decision,
   finding,
   recheck,
+  withLegacyOverlap,
 } from "../pipelines/audit/test/support/index.js";
 import { CodexAdapterError } from "../src/agents/index.js";
 import { createClarificationService } from "../src/clarifications/index.js";
 import { parseRunnerConfiguration } from "../src/config/index.js";
 import { main } from "../src/index.js";
 import { createMcpControlPlane } from "../src/mcp/index.js";
+import { createRunStore as createRegistryRunStore } from "../src/pipeline-registry.js";
 import { createRunner } from "../src/runner/index.js";
 import { createRunStore } from "../src/state/index.js";
 import {
@@ -1124,3 +1139,549 @@ test("cold audit replay recovers atomic race settlements and distinguishes a rej
     );
   }
 });
+
+async function saveLegacyOverlap(
+  f,
+  {
+    stage = "DISCOVERY_CLEAN",
+    custody = null,
+    withIntent = true,
+    withReceipt = true,
+    projectConfigurationPath,
+    migrate = false,
+  } = {},
+) {
+  const interruption = new Error("Controlled legacy checkpoint interruption");
+  const witness = f.open().store;
+  let runId;
+  let stopped = false;
+  const store = createRegistryRunStore({
+    stateRoot: f.stateRoot,
+    async onTransitionBoundary(point) {
+      if (!runId || stopped || point !== "event-appended") return;
+      const saved = await witness.loadRun(runId);
+      if (saved.pipelineState.workflowState === stage) {
+        stopped = true;
+        throw interruption;
+      }
+    },
+  });
+  const initial = f.open({ runStore: store }).runner;
+  const { run, directoryPath } = await initial.create({
+    ...f.input,
+    projectConfigurationPath,
+  });
+  runId = run.runId;
+  await assert.rejects(
+    initial.resume({ runId }),
+    (cause) => cause === interruption,
+  );
+  assert.equal(stopped, true);
+  const original = await witness.loadRun(runId);
+  assert.equal(original.activeTurn, null);
+  const path = join(f.taskPath, "audit.md");
+  const temporaryPath = join(f.taskPath, ".audit.md.tmp");
+  const state = withLegacyOverlap(original.pipelineState);
+  const { content, binding } = publicationContent(state);
+  const priorBytes = withReceipt ? await f.report() : null;
+  let temporary = null;
+  if (!withReceipt) await rm(path);
+  if (custody !== null) {
+    await writeFile(temporaryPath, content, { mode: 0o600 });
+    const stat = await lstat(temporaryPath, { bigint: true });
+    temporary = {
+      phase: "prepared",
+      identity: {
+        device: String(stat.dev),
+        inode: String(stat.ino),
+        mode: String(stat.mode),
+        birthtimeNs: String(stat.birthtimeNs),
+      },
+    };
+    if (custody === "destination") await rename(temporaryPath, path);
+  }
+
+  const cold = f.open().store;
+  const lease = await cold.acquireRunLease(runId);
+  const publication = {
+    pending: withIntent ? binding : null,
+    published: withReceipt ? state.publication.published : null,
+    temporary,
+  };
+  let saved;
+  try {
+    saved = await cold.transitionRun(
+      lease,
+      { pipelineState: { ...state, publication } },
+      {},
+      { validate: auditPipeline.workflow.validateRun },
+    );
+  } finally {
+    await lease.release();
+  }
+  let prefix = null;
+  const eventsPath = join(directoryPath, "events.jsonl");
+  if (migrate) {
+    const predecessor = (current) => ({
+      ...current,
+      schemaVersion: 30,
+      pipelineStateVersion: 11,
+      runtimeCompatibility: { runnerVersion: 1, runStateVersion: 30 },
+    });
+    prefix = `${(await readFile(eventsPath, "utf8"))
+      .trimEnd()
+      .split("\n")
+      .map(JSON.parse)
+      .map((event) =>
+        JSON.stringify({
+          ...event,
+          schemaVersion: 30,
+          state: predecessor(event.state),
+        }),
+      )
+      .join("\n")}\n`;
+    await writeFile(eventsPath, prefix);
+    saved = predecessor(saved);
+    await writeFile(join(directoryPath, "state.json"), JSON.stringify(saved));
+  }
+  return {
+    saved,
+    runId,
+    path,
+    temporaryPath,
+    priorBytes,
+    content,
+    binding,
+    eventsPath,
+    prefix,
+  };
+}
+
+const combinedDiscovery = [
+  READY,
+  batch([finding()]),
+  recheck,
+  recheck,
+  clean,
+  clean,
+];
+const identityActions = [
+  { type: "start-new-run", requirement: "separate-task-directory" },
+];
+const readOptionalArtifact = (path) =>
+  readFile(path, "utf8").catch((error) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+
+test("cold audit refuses an unreproducible legacy report before artifact inspection", async (t) => {
+  const f = await fixture(t, "independent");
+  f.outputs.push(READY, batch([finding()]), recheck, clean);
+  const { runId, path, temporaryPath, saved, priorBytes } =
+    await saveLegacyOverlap(f, { stage: "DONE", withIntent: false });
+  const state = saved.pipelineState;
+  const lastBytes = priorBytes.replace(
+    "**Status:** Complete",
+    "**Status:** Completed",
+  );
+  const publication = {
+    ...state.publication,
+    published: {
+      ...state.publication.published,
+      contentHash: createHash("sha256").update(lastBytes).digest("hex"),
+    },
+  };
+  assert.notEqual(
+    publication.published.contentHash,
+    state.publication.published.contentHash,
+  );
+  await writeFile(path, lastBytes);
+  await symlink(path, temporaryPath);
+  const calls = f.calls.length;
+  const probes = f.probes.length;
+  const workspace = createWorkspaceService({
+    fileSystem: {
+      ...filesystem,
+      lstat(path, ...args) {
+        assert.doesNotMatch(path, /\/(?:audit\.md|\.audit\.md\.tmp)$/u);
+        return filesystem.lstat(path, ...args);
+      },
+    },
+  });
+  for (const stage of ["DONE", "DISCOVERY_CLEAN"]) {
+    const { store, runner } = f.open({ workspace });
+    const lease = await store.acquireRunLease(runId);
+    try {
+      await store.transitionRun(lease, {
+        pipelineState: { ...state, workflowState: stage, publication },
+        pause: null,
+      });
+    } finally {
+      await lease.release();
+    }
+    const paused = (await runner.resume({ runId })).run;
+    assert.deepEqual(paused.pause, {
+      reason: "audit_report_rendering_changed",
+      resumeState: stage,
+      code: "ERR_AUDIT_REPORT_RENDERING_CHANGED",
+    });
+    assert.deepEqual(paused.pipelineState, {
+      ...state,
+      workflowState: "WAITING_FOR_USER",
+      publication,
+    });
+    assert.equal(await readFile(path, "utf8"), lastBytes);
+    assert.equal(await readlink(temporaryPath), path);
+  }
+  assert.equal(f.calls.length, calls);
+  assert.equal(f.probes.length, probes);
+});
+
+test("cold audit refuses an unsupported probe before charging a recheck pass", async (t) => {
+  const f = await fixture(t, "independent");
+  f.outputs.push(READY, batch([finding()]));
+  const legacy = await saveLegacyOverlap(f, {
+    stage: "VERIFY_FINDINGS",
+    custody: "temporary",
+  });
+  const { runId, saved } = legacy;
+  let atProbe;
+  let nativeTurns = 0;
+  const cold = f.open({
+    adapters: {
+      codex: {
+        async probe() {
+          atProbe = await cold.store.loadRun(runId);
+          return { version: "fixture", readOnly: false };
+        },
+        run() {
+          nativeTurns++;
+          assert.fail("Unsupported capability cannot invoke a role");
+        },
+      },
+    },
+  });
+  await assert.rejects(cold.runner.resume({ runId }), {
+    code: "ERR_UNSUPPORTED_BACKEND",
+  });
+
+  const checkpoint = {
+    ...saved.pipelineState,
+    publication: { pending: null, published: legacy.binding, temporary: null },
+  };
+  assert.equal(nativeTurns, 0);
+  assert.equal(atProbe.activeTurn, null);
+  assert.deepEqual(atProbe.pipelineState, checkpoint);
+  assert.deepEqual(await cold.store.loadRun(runId), atProbe);
+  assert.equal(await f.report(), legacy.content);
+  assert.equal(await readOptionalArtifact(legacy.temporaryPath), null);
+
+  f.outputs.push((request) => {
+    assert.deepEqual(evidence(request).batch, checkpoint.pendingBatch);
+    return recheck(request, { status: "INCOMPLETE" });
+  });
+  const resumed = (await f.open().runner.resume({ runId })).run;
+  assert.equal(resumed.pause.reason, "recheck_incomplete");
+  assert.equal(resumed.pipelineState.recheckHistory.length, 1);
+  assert.deepEqual(resumed.pipelineState.pendingBatch, checkpoint.pendingBatch);
+  await assert.rejects(cold.runner.resume({ runId }), {
+    code: "ERR_UNSUPPORTED_BACKEND",
+  });
+  assert.equal(nativeTurns, 0);
+  assert.deepEqual(atProbe, resumed);
+  assert.deepEqual(await cold.store.loadRun(runId), resumed);
+});
+
+test("cold audit settles prepared report custody and verifies the exact legacy batch before correction", async (t) => {
+  for (const custody of ["temporary", "destination"]) {
+    await t.test(custody, async (t) => {
+      const f = await fixture(t, "independent");
+      f.outputs.push(READY, batch([finding()]));
+      const legacy = await saveLegacyOverlap(f, {
+        stage: "VERIFY_FINDINGS",
+        custody,
+        migrate: true,
+      });
+      const { runId, saved } = legacy;
+      assert.deepEqual(await f.open().store.loadRun(runId), saved);
+      const cold = f.open();
+      const checkpoint = saved.pipelineState.pendingBatch;
+      const before = f.calls.length;
+      f.outputs.push(
+        async (request) => {
+          assert.deepEqual(evidence(request).batch, checkpoint);
+          const { pipelineState, schemaVersion, pipelineStateVersion } =
+            await cold.store.loadRun(runId);
+          assert.equal(schemaVersion, 31);
+          assert.equal(pipelineStateVersion, 12);
+          assert.deepEqual(pipelineState.publication, {
+            pending: null,
+            published: legacy.binding,
+            temporary: null,
+          });
+          assert.equal(await f.report(), legacy.content);
+          assert.equal(await readOptionalArtifact(legacy.temporaryPath), null);
+          return recheck(request);
+        },
+        async (request) => {
+          const { pipelineState } = await cold.store.loadRun(runId);
+          assert.equal(pipelineState.pendingBatch, null);
+          assert.deepEqual(
+            pipelineState.acceptedBatches[0].batch.entries,
+            checkpoint.entries,
+          );
+          assert.equal(await f.report(), legacy.content);
+          return clean(request);
+        },
+        clean,
+      );
+      const done = (await cold.runner.resume({ runId })).run;
+      assert.equal(done.pipelineState.workflowState, "DONE");
+      assert.deepEqual(done.pipelineState.report.hypotheses, []);
+      assert.deepEqual(done.pipelineState.ledger, saved.pipelineState.ledger);
+      assert.deepEqual(
+        done.pipelineState.history[0],
+        saved.pipelineState.history[0],
+      );
+      assert.equal(f.calls.length, before + 3);
+      assert.match(await f.report(), /\*\*Status:\*\* Complete/u);
+      const history = await cold.store.loadRunHistory(runId);
+      const firstNew = history.events.find(
+        ({ state }) => state.schemaVersion === 31,
+      );
+      assert.equal(firstNew.activity.kind, "migrated");
+      assert.deepEqual(firstNew.state.pipelineState, saved.pipelineState);
+      assert.ok(
+        (await readFile(legacy.eventsPath, "utf8")).startsWith(legacy.prefix),
+      );
+    });
+  }
+});
+
+for (const [variant, reason] of [
+  ["baseline", "audit_report_identity_conflict"],
+  ["absent baseline", "audit_report_identity_conflict"],
+  ["temporary", "audit_report_temporary_conflict"],
+  ["intended destination", "audit_report_temporary_conflict"],
+  ["foreign destination", "audit_report_changed"],
+  ["missing destination", "audit_report_changed"],
+  ["destination and temporary race", "audit_report_changed"],
+]) {
+  test(`cold audit unrecorded intent: ${variant}`, async (t) => {
+    const f = await fixture(t, "combined");
+    f.outputs.push(...combinedDiscovery);
+    const legacy = await saveLegacyOverlap(f, {
+      withReceipt: variant !== "absent baseline",
+    });
+    const { runId, path, temporaryPath, saved } = legacy;
+    const racing = variant === "destination and temporary race";
+    const foreign = "Foreign report bytes\n";
+    if (variant === "temporary" || racing)
+      await writeFile(temporaryPath, "unowned\n");
+    if (variant === "intended destination")
+      await writeFile(path, legacy.content);
+    if (variant === "foreign destination") await writeFile(path, foreign);
+    if (variant === "missing destination") await rm(path);
+    let observing = false;
+    let destinationReads = 0;
+    let interleaved = false;
+    const workspace = createWorkspaceService({
+      fileSystem: {
+        ...filesystem,
+        open(candidate, flags, ...options) {
+          if (observing) {
+            assert.equal(typeof flags, "number");
+            assert.equal(
+              flags &
+                (constants.O_CREAT | constants.O_WRONLY | constants.O_RDWR),
+              0,
+            );
+          }
+          return filesystem.open(candidate, flags, ...options);
+        },
+        rename(...options) {
+          assert.equal(observing, false, "Recovery must not rename");
+          return filesystem.rename(...options);
+        },
+        async lstat(candidate, ...options) {
+          if (racing && observing && candidate.startsWith("/proc/self/fd/")) {
+            if (candidate.endsWith("/audit.md")) destinationReads++;
+            if (candidate.endsWith("/.audit.md.tmp") && !interleaved) {
+              assert.equal(destinationReads, 1);
+              interleaved = true;
+              await writeFile(path, foreign);
+              await rm(temporaryPath);
+            }
+          }
+          return lstat(candidate, ...options);
+        },
+      },
+    });
+    const cold = f.open({
+      workspace: {
+        ...workspace,
+        async reportArtifact(request, options) {
+          assert.equal(options.inspectOnly, true, "Recovery must not publish");
+          try {
+            return await workspace.reportArtifact(request, {
+              ...options,
+              async assertAuthorized() {
+                await options.assertAuthorized?.();
+                // The preliminary workspace snapshot has already finished.
+                observing = true;
+              },
+            });
+          } finally {
+            observing = false;
+          }
+        },
+      },
+    });
+    const before = f.calls.length;
+    const probes = f.probes.length;
+    const destination = await readOptionalArtifact(path);
+    const temporary = await readOptionalArtifact(temporaryPath);
+    const paused = (await cold.runner.resume({ runId })).run;
+    assert.equal(interleaved, racing);
+    if (racing) assert.equal(destinationReads, 2);
+    assert.equal(paused.pause.reason, reason);
+    assert.equal(paused.pause.resumeState, "DISCOVERY_CLEAN");
+    assert.equal(f.calls.length, before);
+    assert.equal(f.probes.length, probes);
+    assert.equal(
+      await readOptionalArtifact(path),
+      racing ? foreign : destination,
+    );
+    assert.equal(
+      await readOptionalArtifact(temporaryPath),
+      racing ? null : temporary,
+    );
+    const { publication, ...checkpoint } = saved.pipelineState;
+    assert.deepEqual(paused.pipelineState, {
+      ...checkpoint,
+      workflowState: "WAITING_FOR_USER",
+      publication:
+        reason === "audit_report_identity_conflict"
+          ? { ...publication, pending: null }
+          : publication,
+    });
+    if (reason === "audit_report_identity_conflict") {
+      assert.equal(await readOptionalArtifact(path), legacy.priorBytes);
+      assert.equal(await readOptionalArtifact(temporaryPath), null);
+      const history = await cold.store.loadRunHistory(runId);
+      assert.deepEqual(history.events.at(-2).state.pipelineState, {
+        ...saved.pipelineState,
+        publication: { ...publication, pending: null },
+      });
+    }
+  });
+}
+
+test("cold legacy audit refuses a no-intent baseline change before pending verification or provider probes", async (t) => {
+  const f = await fixture(t, "independent");
+  f.outputs.push(READY, batch([finding()]));
+  const legacy = await saveLegacyOverlap(f, {
+    stage: "VERIFY_FINDINGS",
+    withIntent: false,
+  });
+  const { runId, saved } = legacy;
+  await rm(legacy.path);
+  const before = f.calls.length;
+  const probes = f.probes.length;
+  const result = (await f.open().runner.resume({ runId })).run;
+  assert.equal(result.pause.reason, "audit_report_changed");
+  assert.equal(result.pause.resumeState, "VERIFY_FINDINGS");
+  assert.deepEqual(result.pipelineState, {
+    ...saved.pipelineState,
+    workflowState: "WAITING_FOR_USER",
+  });
+  assert.equal(await readOptionalArtifact(legacy.path), null);
+  assert.equal(await readOptionalArtifact(legacy.temporaryPath), null);
+  assert.equal(f.calls.length, before);
+  assert.equal(f.probes.length, probes);
+});
+
+for (const sourceScope of ["directory", "git"]) {
+  test(`cold ${sourceScope} audit projects the sole direct and operator-retained identity action`, async (t) => {
+    const f = await fixture(t, "combined", sourceScope);
+    const projectConfigurationPath = join(f.projectPath, "project.json");
+    await writeFile(projectConfigurationPath, '{"schemaVersion":1}\n');
+    f.outputs.push(...combinedDiscovery);
+    const legacy = await saveLegacyOverlap(f, {
+      withIntent: false,
+      projectConfigurationPath,
+      migrate: true,
+    });
+    const { runId } = legacy;
+    const store = createRegistryRunStore({ stateRoot: f.stateRoot });
+    const { runner } = f.open({ runStore: store });
+    const control = createMcpControlPlane({ runner, runStore: store });
+    const before = f.calls.length;
+    const probes = f.probes.length;
+    const direct = (await runner.resume({ runId })).run;
+    assert.equal(direct.schemaVersion, 31);
+    assert.equal(direct.pipelineStateVersion, 12);
+    assert.deepEqual(direct.pause, {
+      reason: "audit_report_identity_conflict",
+      resumeState: "DISCOVERY_CLEAN",
+    });
+    const atPause = (await readFile(legacy.eventsPath, "utf8"))
+      .trimEnd()
+      .split("\n")
+      .map(JSON.parse);
+    assert.equal(atPause.at(-2).activity.kind, "migrated");
+    assert.equal(atPause.at(-2).state.schemaVersion, 31);
+    await writeFile(
+      projectConfigurationPath,
+      '{"schemaVersion":1,"defaultModel":"changed"}\n',
+    );
+    for (const retained of [false, true]) {
+      let paused = direct;
+      if (retained) {
+        await runner.requestOperatorStop({
+          runId,
+          kind: "pause_requested",
+          idempotencyKey: "retain-identity-checkpoint",
+          expectedRevision: direct.revision,
+        });
+        paused = (await runner.resume({ runId })).run;
+        assert.equal(paused.pause.reason, "operator_paused");
+        assert.deepEqual(paused.pause.operatorResume, {
+          workflowState: "WAITING_FOR_USER",
+          activeTurn: null,
+          pause: direct.pause,
+        });
+      }
+      const status = await control.runStatus({ runId });
+      assert.deepEqual(status.pause.nextActions, identityActions);
+      assert.match(
+        JSON.stringify(status.pause),
+        /Preserve the original report and start a fresh audit in a separate task directory/u,
+      );
+      let output = "";
+      assert.equal(
+        await main(["status", "--run", runId], {
+          runner,
+          stdout: {
+            write: (value) => {
+              output += value;
+            },
+          },
+          stderr: { write: (value) => assert.fail(value) },
+        }),
+        0,
+      );
+      assert.match(
+        output,
+        /Preserve the original report and start a fresh audit in a separate task directory/u,
+      );
+      await assert.rejects(runner.resume({ runId }), {
+        code: "ERR_INAPPLICABLE_RESUME_ACTION",
+      });
+      assert.deepEqual(await store.loadRun(runId), paused);
+      assert.equal(await f.report(), legacy.priorBytes);
+    }
+    assert.equal(f.calls.length, before);
+    assert.equal(f.probes.length, probes);
+  });
+}

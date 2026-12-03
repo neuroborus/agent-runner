@@ -159,6 +159,10 @@ function assertInitialRun(run) {
   getPipeline(run.pipelineId)?.assertInitialRun?.(run);
 }
 
+function validatePipelineCheckpoint(run) {
+  getPipeline(run.pipelineId)?.validateCheckpoint?.(run);
+}
+
 function mayRetireConfigurationGuard(run) {
   return (
     getPipeline(run.pipelineId)?.mayRetireConfigurationGuard?.(run) === true
@@ -186,6 +190,7 @@ export function createRunStore(options) {
     assertInitialRun,
     assertProposedTransition,
     mayRetireConfigurationGuard,
+    validatePipelineCheckpoint,
     allowsWritableTurnLoss,
   });
 }

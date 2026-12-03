@@ -324,6 +324,7 @@ export function createRunStore({
   assertInitialRun = null,
   assertProposedTransition = null,
   mayRetireConfigurationGuard = null,
+  validatePipelineCheckpoint = null,
   allowsWritableTurnLoss = null,
   ownerProbeIntervalMs = 1000,
 } = {}) {
@@ -350,6 +351,8 @@ export function createRunStore({
       typeof assertProposedTransition !== "function") ||
     (mayRetireConfigurationGuard !== null &&
       typeof mayRetireConfigurationGuard !== "function") ||
+    (validatePipelineCheckpoint !== null &&
+      typeof validatePipelineCheckpoint !== "function") ||
     (allowsWritableTurnLoss !== null &&
       typeof allowsWritableTurnLoss !== "function") ||
     typeof clock !== "function" ||
@@ -419,6 +422,7 @@ export function createRunStore({
     assertInitialRun,
     assertProposedTransition,
     mayRetireConfigurationGuard,
+    validatePipelineCheckpoint,
     allowsWritableTurnLoss,
   });
   const mutate = createMutationBoundary({

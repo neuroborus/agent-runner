@@ -82,9 +82,25 @@ Common envelope version 30 admits attempt-bound
 Envelope 29 remains a supported predecessor and upgrades by identity in
 the leased runtime migration, retaining saved audit snapshot-race pauses.
 Historical attempts gain no proof. Pipeline versions stay unchanged.
-Release compatibility metadata records envelope 30 and common token
+The release recorded envelope 30 and common token
 `1:30`. A version-29 reader fails with `ERR_RUNTIME_VERSION_SKEW`
 before status, stop or resume can interpret or write the checkpoint.
+
+## Audit report identity barrier
+
+Envelope 31 and audit state 12 admit the direct and operator-retained
+[`audit_report_identity_conflict` pause](../../../pipelines/audit/docs/SPEC.md#legacy-report-identity-overlap).
+Both minimum versions are checked before append and during snapshot load and
+journal replay, before stop admission can write. The leased identity upgrades
+from envelope 30 and audit state 11 retain existing evidence and journal bytes.
+Envelopes 29 and 30 remain readable with their snapshot-race and writable loss
+evidence. The writable loss proof still requires envelope 30 and its owning
+descriptor's exact turn and attempt bindings.
+
+Release compatibility metadata records envelope 31, audit state 12 and token
+`1:31`. An envelope-30 reader refuses a version-31 snapshot or journal event
+with `ERR_RUNTIME_VERSION_SKEW`, including when the snapshot still records
+version 30 and the journal has already advanced.
 
 ## Catalog recovery evidence
 

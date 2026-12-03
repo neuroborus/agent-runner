@@ -157,6 +157,10 @@ operator pause, resume checks the saved blocker and returns the descriptor's
 refusal without appending. A pending stop takes the normal reconciliation path.
 The [audit specification](../../pipelines/audit/docs/SPEC.md#workspace-snapshot-races)
 owns the diagnostic and disposition.
+After custody retirement and before frozen workspace inspection, Runner can
+persist a descriptor-owned `preInspectionPause` derived solely from saved state.
+Audit uses it to refuse an unreproducible report rendering before artifact
+inspection or provider work. Canonical boundary and lease checks remain in force.
 
 Directory bindings freeze normalized local inputs (including criterion files
 when declared), sources, outputs, configuration, infrastructure and artifact
@@ -265,8 +269,9 @@ Public next actions are concrete descriptor-owned operations. `respond`
 identifies the exact pending request; `resume` carries either the validated
 null retry or one valid extra-round or finding-override payload; and
 `start-new-run` identifies a `revised-plan`, `uncontaminated-worktree`,
-`resolved-finalization-blockers`, `resolved-commit-readiness`, or
-`resolved-finalization-guidance` requirement. `resolved-finalization-blockers`
+`resolved-finalization-blockers`, `resolved-commit-readiness`,
+`resolved-finalization-guidance`, or `separate-task-directory` requirement.
+`resolved-finalization-blockers`
 applies when correction has stopped with unresolved finalization failures and
 no validated retry applies; it requires resolving the reported blockers,
 restoring a clean baseline, and preparing a plan for the remaining work before
@@ -280,7 +285,10 @@ invalid, or changed; it requires repairing that guidance before a fresh run of
 the same pipeline and is not an environment-recovery retry. The owning
 [plan-execution](../../pipelines/plan-execution/docs/SPEC.md) and
 [polishing](../../pipelines/polishing/docs/SPEC.md) specifications define the
-exact conditions. A submitted input awaiting detached continuation exposes no
+exact conditions. Audit projects `separate-task-directory` as the sole action
+for a direct or operator-retained report identity conflict. Preserve the
+original report and use a separate task directory for the fresh audit of
+either workspace kind. A submitted input awaiting detached continuation exposes no
 second action. Plan revision never projects resume of the stale run, and a
 read-only repository mutation never projects acceptance of contaminated or
 hybrid changes. This is a read-only projection of existing durable state and

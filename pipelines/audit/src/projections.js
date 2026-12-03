@@ -8,7 +8,9 @@ import {
 } from "./diagnostics.js";
 import { projectAuditReport, REPORT_FILENAME } from "./publication-contract.js";
 import {
+  AUDIT_IDENTITY_CONFLICT,
   AUDIT_SNAPSHOT_RACE_CODE,
+  isAuditIdentityConflict,
   isAuditRaceStop,
 } from "./verification-contract.js";
 
@@ -57,6 +59,8 @@ const EXPLANATIONS = Object.freeze({
     "Audit report temporary custody cannot be verified; preserve audit.md and any remaining .audit.md.tmp, then start a new audit.",
   audit_report_binding_required:
     "This legacy run has no frozen report artifact bindings; start a new audit.",
+  [AUDIT_IDENTITY_CONFLICT]:
+    "A saved discovery hypothesis shares a finding ID after the combined discovery gate closed. Preserve the original report and start a fresh audit in a separate task directory.",
   input_changed:
     "Frozen task or clarification content changed; start a new audit.",
   workspace_changed:
@@ -131,6 +135,8 @@ export function validateResumeAction(run, action) {
       "Audit report temporary custody cannot be verified; this audit cannot resume.",
     );
   if (isAuditRaceStop(retainedPause(run))) throw new Error(RACE_REFUSAL);
+  if (isAuditIdentityConflict(retainedPause(run)))
+    throw new Error(EXPLANATIONS[AUDIT_IDENTITY_CONFLICT]);
   if (
     [
       "input_changed",
@@ -175,6 +181,24 @@ export const auditProjections = Object.freeze({
       feedback != null &&
       CORRECTION_STATES[feedback.phase] === run.pause.resumeState;
     const blocker = retainedPause(run);
+    if (isAuditIdentityConflict(blocker))
+      return Object.freeze({
+        reason: run.pause.reason,
+        code: null,
+        explanation: EXPLANATIONS[run.pause.reason],
+        evidence: Object.freeze(
+          blocker === run.pause
+            ? []
+            : [`Retained blocker: ${EXPLANATIONS[AUDIT_IDENTITY_CONFLICT]}`],
+        ),
+        resumeState: null,
+        nextActions: Object.freeze([
+          Object.freeze({
+            type: "start-new-run",
+            requirement: "separate-task-directory",
+          }),
+        ]),
+      });
     const racePause = isAuditRaceStop(blocker)
       ? blocker
       : run.pipelineState.workflowState === "FAILED" &&

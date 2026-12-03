@@ -109,12 +109,16 @@ Auditor's clean first discovery pass. Each batch converges with its discovering
 Auditor before fresh clean-first finding review; correcting Reviewers finish
 their own series before replacement. Reconstruction creates no fresh opportunity.
 
-Runner publishes an in-progress report after accepted updates. Only exact
-rechecked versions appear confirmed; pending candidates and hypotheses remain
-explicitly unverified. Complete publication requires the selected clean gate,
-no pending verification and unchanged bindings. Zero or Critical findings can
-both accompany success. Findings create no automatic issues or repair authority;
-fixes require a separately authorized workflow. The
+Runner publishes an in-progress report after accepted updates. A legacy
+hypothesis and finding ID overlap blocks new publication and completion until
+discovery corrects it, even after pending finding verification accepts a batch.
+See [legacy report identity recovery](../../pipelines/audit/docs/SPEC.md#legacy-report-identity-overlap)
+for publication custody, correction and the closed combined discovery gate.
+Only exact rechecked versions appear confirmed. Pending candidates and
+hypotheses remain explicitly unverified. Complete publication requires the
+selected clean gate, no pending verification and unchanged bindings. Zero or
+Critical findings can both accompany success. Findings create no automatic
+issues or repair authority. Fixes require a separately authorized workflow. The
 [audit specification](../../pipelines/audit/docs/SPEC.md) owns report shape,
 classification, cycle/session rules and recoverable publication.
 

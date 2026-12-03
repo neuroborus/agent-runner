@@ -324,6 +324,9 @@ function pauseActionLine(run, action) {
     if (action.requirement === "resolved-commit-readiness") {
       return "  Preserve the reviewed candidate and resolve readiness through separately authorized follow-up before starting a fresh run. This run cannot retry COMMIT.";
     }
+    if (action.requirement === "separate-task-directory") {
+      return "  Preserve the original report and start a fresh audit in a separate task directory.";
+    }
     return "  Abandon this run and start a fresh run from an uncontaminated worktree.";
   }
   if (action.action === null) {

@@ -206,6 +206,7 @@ function normalizeEvent(value, runId, lineNumber) {
         27,
         28,
         29,
+        30,
         RUN_STATE_SCHEMA_VERSION,
       ].includes(value.schemaVersion)
     ) {
@@ -1457,8 +1458,19 @@ export function createStateJournal({
   assertInitialRun = null,
   assertProposedTransition = null,
   mayRetireConfigurationGuard = null,
+  validatePipelineCheckpoint = null,
   allowsWritableTurnLoss = null,
 }) {
+  function assertCheckpoint(state) {
+    try {
+      validatePipelineCheckpoint?.(state);
+    } catch (cause) {
+      throw new RunStoreError("Pipeline checkpoint is invalid.", {
+        cause,
+        code: "ERR_INVALID_RUN_STATE",
+      });
+    }
+  }
   function assertContinuity(
     previous,
     event,
@@ -1467,6 +1479,7 @@ export function createStateJournal({
     pipelineProof,
     live = false,
   ) {
+    assertCheckpoint(event.state);
     if (previous === null) {
       assertInitialEvent(event, assertInitialRun);
       return { stopProof, pipelineProof };
@@ -1767,6 +1780,7 @@ export function createStateJournal({
       completedReportFingerprint,
     } = {},
   ) {
+    assertCheckpoint(state);
     const previous = snapshot.state;
     if (
       previous?.activeTurn != null &&

@@ -10,7 +10,9 @@ import {
   decision,
   finding,
   fixture,
+  hypothesis,
   recheck,
+  withLegacyOverlap,
 } from "./support/index.js";
 
 for (const mode of ["lazy", "independent", "combined"]) {
@@ -264,8 +266,12 @@ test("source drift and forged completion cannot turn a saved ledger into complet
   const f = fixture([READY, complete()]);
   await f.executePublic();
   const saved = structuredClone(f.run());
-  saved.pipelineState.publication.published.contentHash = "0".repeat(64);
-  assert.throws(() => auditPipeline.workflow.validateRun(saved));
+  const { published } = saved.pipelineState.publication;
+  published.reportFingerprint = "0".repeat(64);
+  assert.throws(
+    () => auditPipeline.workflow.validateRun(saved),
+    /exact published projection/u,
+  );
   const count = f.publications.length;
   f.drift();
   await assert.rejects(f.executePublic(), /Workspace changed/u);
@@ -396,4 +402,282 @@ test("legacy source-scope migration preserves complete report bytes, receipts an
     result.pipelineState.recheckHistory,
     legacy.pipelineState.recheckHistory,
   );
+});
+
+test("discovery rejects an indexed ledger collision and accepts correction with held identities", async () => {
+  const hypotheses = [hypothesis("unused"), hypothesis()];
+  const f = fixture([
+    READY,
+    complete({ candidates: [finding(), finding()] }),
+    recheck,
+    complete({ hypotheses }),
+    (request) => {
+      assert.match(request.prompt, /Remove any discovery hypothesis/u);
+      return complete({ hypotheses: [hypotheses[0]] });
+    },
+    complete({ hypotheses: [hypotheses[0]] }),
+  ]);
+  const paused = await f.executePublic();
+  assert.deepEqual(paused.pipelineState.correctionFeedback.diagnostics, [
+    { field: "discovery.hypotheses[1].id", code: "identity-mismatch" },
+  ]);
+  const { evidence } = auditPipeline.projections.pause(paused);
+  assert.equal(evidence.length, 1);
+  assert.match(
+    evidence[0],
+    /identity-mismatch.*Remove the conflicting hypothesis or use an unused ID/u,
+  );
+  assert.doesNotMatch(evidence[0], /negative-count|unchecked-count/u);
+  const completed = await f.executePublic();
+  assert.equal(completed.pipelineState.workflowState, "DONE");
+  assert.deepEqual(completed.pipelineState.ledger, paused.pipelineState.ledger);
+  assert.deepEqual(completed.pipelineState.report.hypotheses, [hypotheses[0]]);
+});
+
+test("discovery diagnoses a hypothesis sharing an ID with a same-pass candidate", async () => {
+  const f = fixture([
+    READY,
+    complete({ candidates: [finding()], hypotheses: [hypothesis()] }),
+  ]);
+  const paused = await f.execute();
+  assert.deepEqual(paused.pipelineState.correctionFeedback.diagnostics, [
+    { field: "discovery.hypotheses[0].id", code: "identity-mismatch" },
+  ]);
+  assert.deepEqual(paused.pipelineState.ledger, []);
+});
+
+test("recheck rejects a new addition's collision and keeps exact duplicates", async () => {
+  const occupied = hypothesis("hypothesis-only");
+  const extra = finding({ id: occupied.id, causeId: "another-cause" });
+  const corrected = finding({ id: "unused-finding", causeId: extra.causeId });
+  const f = fixture([
+    READY,
+    complete({ candidates: [finding()], hypotheses: [occupied] }),
+    (request) => recheck(request, { additions: [finding(), extra] }),
+    (request) => {
+      assert.match(
+        request.prompt,
+        /Choose an ID outside the report's hypotheses/u,
+      );
+      return recheck(request, { additions: [finding(), corrected] });
+    },
+    recheck,
+    complete({ hypotheses: [occupied] }),
+  ]);
+  const paused = await f.executePublic();
+  assert.deepEqual(paused.pipelineState.correctionFeedback.diagnostics, [
+    { field: "recheck.additions[1].id", code: "identity-mismatch" },
+  ]);
+  const { evidence } = auditPipeline.projections.pause(paused);
+  assert.equal(evidence.length, 1);
+  assert.match(
+    evidence[0],
+    /identity-mismatch.*Choose an ID outside the report's hypotheses/u,
+  );
+  assert.doesNotMatch(evidence[0], /hypothesis-only|another-cause/u);
+  const result = await f.executePublic();
+  assert.equal(result.pipelineState.workflowState, "DONE");
+  assert.deepEqual(
+    result.pipelineState.ledger.map(({ finding }) => finding),
+    [finding(), corrected],
+  );
+});
+
+test("legacy recheck accepts stable ID correction, a duplicate, and the finding's own hypothesis disposition", async () => {
+  const original = finding();
+  const revised = finding({ impact: "The operation stops before allocation" });
+  const disposition = decision(original.id, {
+    kind: "hypothesis",
+    hypothesis: hypothesis(),
+  });
+  const f = fixture([
+    READY,
+    complete({ candidates: [original] }),
+    (request) =>
+      recheck(request, {
+        decisions: [
+          decision(original.id, { kind: "correct", finding: revised }),
+        ],
+        additions: [revised],
+      }),
+    (request) => recheck(request, { decisions: [disposition] }),
+    recheck,
+    complete(),
+    complete(),
+  ]);
+  f.stopAt("VERIFY_FINDINGS");
+  await assert.rejects(f.execute(), /gate response loss/u);
+  f.run().pipelineState = withLegacyOverlap(f.run().pipelineState);
+
+  const { pipelineState } = await f.executePublic();
+  assert.equal(pipelineState.workflowState, "DONE");
+  assert.equal(pipelineState.ledger[0].version, 2);
+  assert.deepEqual(pipelineState.ledger[0].finding, revised);
+  assert.deepEqual(pipelineState.acceptedBatches[0].batch.dispositions, [
+    disposition,
+  ]);
+  assert.deepEqual(pipelineState.report.hypotheses, []);
+  assert.match(f.publications.at(-1), /Allocation behavior is uncertain/u);
+});
+
+for (const mode of ["lazy", "independent"]) {
+  test(`${mode} corrects a legacy clean checkpoint within the original discovery budget`, async () => {
+    const f = fixture(
+      [READY, complete({ candidates: [finding()] }), recheck, complete()],
+      { mode },
+    );
+    f.stopAfterAcceptance();
+    await assert.rejects(f.executePublic(), /acceptance response loss/u);
+    const legacy = f.run();
+    legacy.pipelineState = withLegacyOverlap(legacy.pipelineState);
+    const { history, recheckHistory, acceptedBatches } = legacy.pipelineState;
+    const exhausted = structuredClone(legacy);
+    exhausted.pipelineState.settings.maxDiscoveryPasses = history.length;
+    const g = fixture([], { saved: exhausted });
+    const waiting = await g.executePublic();
+    assert.deepEqual(waiting.pause, {
+      reason: "discovery_limit_reached",
+      resumeState: "DISCOVERY_CLEAN",
+    });
+    assert.equal(g.calls.length, 0);
+    assert.deepEqual(waiting.pipelineState.history, history);
+    assert.deepEqual(
+      waiting.pipelineState.publication,
+      exhausted.pipelineState.publication,
+    );
+
+    const correction = fixture([complete(), complete()], { saved: legacy });
+    const result = await correction.executePublic();
+    assert.equal(result.pipelineState.workflowState, "DONE");
+    assert.deepEqual(result.pipelineState.report.hypotheses, []);
+    assert.deepEqual(
+      result.pipelineState.history.slice(0, history.length),
+      history,
+    );
+    assert.deepEqual(result.pipelineState.recheckHistory, recheckHistory);
+    assert.deepEqual(result.pipelineState.acceptedBatches, acceptedBatches);
+    assert.equal(correction.calls.length, 2);
+    assert.ok(correction.calls.every(({ access }) => access === "read-only"));
+  });
+}
+
+test("completed legacy overlap only verifies its historical projection and exact receipt", async () => {
+  const f = fixture([
+    READY,
+    complete({ candidates: [finding()] }),
+    recheck,
+    complete(),
+  ]);
+  const completed = await f.executePublic();
+  const saved = structuredClone(completed);
+  saved.pipelineState = withLegacyOverlap(saved.pipelineState);
+  const g = fixture([], { saved });
+  const inspect = g.runtime.workspace.reportArtifact;
+  let observed = 0;
+  g.runtime.workspace.reportArtifact = async (request, options) => {
+    assert.equal(options.inspectOnly, true);
+    observed++;
+    return inspect(request, options);
+  };
+  assert.deepEqual(await g.executePublic(), saved);
+  assert.equal(g.calls.length, 0);
+  assert.equal(observed, 1);
+  assert.equal(g.publications.length, 0);
+});
+
+test("legacy rendering refusal precedes all artifact inspection and provider work", async () => {
+  const f = fixture([
+    READY,
+    complete({ candidates: [finding()] }),
+    recheck,
+    complete({ status: "INCOMPLETE" }),
+  ]);
+  const paused = await f.executePublic();
+  const saved = structuredClone(paused);
+  saved.pipelineState = withLegacyOverlap(saved.pipelineState);
+  saved.pipelineState.publication.published.contentHash = "9".repeat(64);
+  const g = fixture([], { saved });
+  g.runtime.workspace.reportArtifact = () =>
+    assert.fail("Artifact was inspected");
+  const blocked = await g.executePublic();
+  assert.equal(blocked.pause.reason, "audit_report_rendering_changed");
+  assert.equal(blocked.pause.resumeState, paused.pause.resumeState);
+  assert.deepEqual(
+    blocked.pipelineState.publication,
+    saved.pipelineState.publication,
+  );
+  assert.equal(g.calls.length, 0);
+});
+
+test("combined identity conflict requires overlap, exact successor and a quiescent checkpoint", async () => {
+  const f = fixture(
+    [
+      READY,
+      complete({ candidates: [finding()] }),
+      recheck,
+      recheck,
+      complete(),
+      complete(),
+    ],
+    { mode: "combined" },
+  );
+  f.stopAfterAcceptance();
+  await assert.rejects(f.executePublic(), /acceptance response loss/u);
+  f.run().pipelineState = withLegacyOverlap(f.run().pipelineState);
+  const direct = await f.executePublic();
+  assert.deepEqual(direct.pause, {
+    reason: "audit_report_identity_conflict",
+    resumeState: "DISCOVERY_CLEAN",
+  });
+  const retained = {
+    ...direct,
+    pause: {
+      reason: "operator_paused",
+      operatorResume: {
+        workflowState: "WAITING_FOR_USER",
+        pause: direct.pause,
+        activeTurn: null,
+      },
+    },
+  };
+  for (const saved of [direct, retained]) {
+    assert.doesNotThrow(() => auditPipeline.workflow.validateRun(saved));
+    assert.deepEqual(auditPipeline.projections.pause(saved).nextActions, [
+      { type: "start-new-run", requirement: "separate-task-directory" },
+    ]);
+    assert.throws(
+      () => auditPipeline.validateResumeAction(saved, null),
+      /separate task directory/u,
+    );
+    for (const corrupt of [
+      (run) => {
+        run.pipelineState.report.hypotheses = [];
+      },
+      (run) => {
+        run.pipelineState.history.at(-1).reportFingerprint = "b".repeat(64);
+      },
+      (run) => {
+        run.pipelineState.history.at(-2).reportFingerprint = "b".repeat(64);
+      },
+      (run) => {
+        run.pipelineState.history.pop();
+      },
+      (run) => {
+        run.pipelineState.publication.pending = publicationContent(
+          run.pipelineState,
+        ).binding;
+      },
+      (run) => {
+        run.activeTurn = { role: "auditor", phase: "discovery" };
+      },
+      (run) => {
+        const blocker = run.pause.operatorResume?.pause ?? run.pause;
+        blocker.resumeState = "DISCOVER";
+      },
+    ]) {
+      const malformed = structuredClone(saved);
+      corrupt(malformed);
+      assert.throws(() => auditPipeline.workflow.validateRun(malformed));
+    }
+  }
 });

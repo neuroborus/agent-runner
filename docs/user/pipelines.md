@@ -453,6 +453,11 @@ fail closed. A saved rendering the current runtime cannot reproduce, or report
 temporary custody that cannot be verified, pauses with no continuation while the
 durable checkpoint is retained; preserve `audit.md` and any remaining
 `.audit.md.tmp`. Repository-local task artifacts must already be ignored and untracked.
+If a legacy combined audit already closed discovery with a hypothesis ID that
+matches a finding, `audit_report_identity_conflict` preserves that checkpoint.
+CLI and MCP direct you to preserve the original report and start a fresh audit
+in a separate task directory, for Git and ordinary workspaces alike. An
+operator stop retains the same action.
 
 The Git/state boundaries preserve unfinished work outside the repository and
 transient validation storage. Newly eligible execution runs use their verified

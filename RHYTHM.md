@@ -5,6 +5,15 @@ sections are added immediately below this introduction. Entries describe the
 resulting behavior, rationale, and important consequences; current contracts
 remain in the owning documentation.
 
+## 2026-12-03
+
+- **Audit report hypotheses and ledger findings use distinct IDs.** Recovery
+  settles recorded report custody, or retires an unowned intent after proving
+  the last verified baseline. Read-only discovery can correct historical
+  overlaps within its original budget. A closed combined discovery gate retains
+  its report and requires a fresh audit in a separate task directory. Envelope
+  31 protects this checkpoint from older readers.
+
 ## 2026-12-02
 
 - **Durable writable native loss ends plan execution without redispatch.**

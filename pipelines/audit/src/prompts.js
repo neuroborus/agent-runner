@@ -42,6 +42,7 @@ A finding-producing COMPLETE pass may finish one coherent, usable batch before t
 Finish the batch with supported evidence and all required fields. Impose no finding quota or additional numeric batch bound; preserve the existing result and collection constraints.
 A no-finding clean result requires complete agreed-scope inspection, no candidates and no substantive report correction. Repeated or later rejected candidates cannot make this pass clean.
 Return complete current limitations and explicitly unverified hypotheses, retaining prior entries unless substantively corrected. List substantive report corrections; a report change prevents clean evidence.
+Remove any discovery hypothesis that shares an ID with an accumulated or proposed finding, or use an unused ID for the hypothesis. Preserve established finding and cause IDs.
 Use INCOMPLETE when the pass cannot finish usable work, rather than merely because later passes must continue scope inspection.
 INCOMPLETE candidates and report updates are not adopted. Never claim clean evidence from partial work.`;
 
@@ -53,6 +54,7 @@ Consolidate all supporting material into the retained target through correction;
 Only hypothesis carries explicitly unverified content with its original ID and concrete uncertainty. Other payload fields must be null.
 Check prior decisions, especially dismissals: reject requires evidence that the claimed defect is unsupported or irrelevant. Do not silently drop rejected decisions.
 Return newly discovered or materially revised other findings as additions; they require their own subsequent recheck.
+Choose an ID outside the report's hypotheses for every new addition. Keep established finding and cause IDs for revisions.
 When agreeing with an existing disposition, return it unchanged, including rationale and payload. Any substantive correction, disposition change or addition requires another recheck.
 Copy snapshotFingerprint, reportFingerprint and batchFingerprint from the request exactly. COMPLETE describes this batch recheck only.
 Use INCOMPLETE when verification is unfinished. Recheck cleanliness cannot clean discovery, finish a discovery cycle or complete an audit.

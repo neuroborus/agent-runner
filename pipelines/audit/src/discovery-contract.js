@@ -669,6 +669,12 @@ export function assertDiscoveryRun(run) {
   }
 }
 
+export function hasIdentityOverlap({ report, ledger }) {
+  if (!report?.hypotheses.length) return false;
+  const ids = new Set(ledger.map(({ finding }) => finding.id));
+  return report.hypotheses.some(({ id }) => ids.has(id));
+}
+
 /** Normalize each candidate before duplicate comparison; conflicting shared causes fail closed. */
 export function acceptDiscovery(state, value) {
   exact(
@@ -719,6 +725,18 @@ export function acceptDiscovery(state, value) {
   const candidates = value.candidates.map((finding, index) =>
     normalizeFinding(finding, `discovery.candidates[${index}]`),
   );
+  const findingIds = new Set([
+    ...state.ledger.map(({ finding }) => finding.id),
+    ...candidates.map(({ id }) => id),
+  ]);
+  // The report normalizer has validated these IDs. Use response order because
+  // the normalized report sorts hypotheses by ID.
+  for (const [index, { id }] of value.hypotheses.entries())
+    assertAuditResult(
+      !findingIds.has(id),
+      `discovery.hypotheses[${index}].id`,
+      "identity-mismatch",
+    );
   // Deduplicate exact repeats, but never silently merge conflicting accounts.
   const unique = [
     ...new Map(

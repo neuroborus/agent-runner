@@ -417,15 +417,34 @@ export async function runAuditDiscovery({
     }
   }
   const retry = Symbol("retry");
-  async function turn(phase, evidence) {
+  const nextPassNumber = (history) =>
+    history.length + (history.at(-1)?.outcome === "running" ? 0 : 1);
+
+  async function probePausedPass(stage) {
+    const stateAtPause = state();
+    const { history, recheckHistory, settings } = stateAtPause;
+    if (stage === "VERIFY_FINDINGS") {
+      const number = nextPassNumber(recheckHistory);
+      if (number <= settings.maxFindingRecheckPasses) {
+        const role = recheckRole(stateAtPause, number);
+        await runtime.adapters[role]?.probe?.();
+      }
+    } else if (
+      stage === "DISCOVER" &&
+      nextPassNumber(history) <= settings.maxDiscoveryPasses
+    ) {
+      await runtime.adapters.auditor.probe?.();
+    }
+  }
+
+  async function turn(phase, evidence, role = "auditor") {
     for (;;) {
-      const result = await attempt(phase, evidence);
+      const result = await attempt(phase, evidence, role);
       if (result !== retry) return result;
     }
   }
-  async function attempt(phase, evidence) {
+  async function attempt(phase, evidence, role) {
     const recheck = phase === "recheck";
-    const role = recheck ? recheckRole(state()) : "auditor";
     const resumeState = CORRECTION_STATES[phase];
     // A clarification turn without output recovery holds no reservation.
     const unreserved = () =>
@@ -943,6 +962,8 @@ export async function runAuditDiscovery({
       ].includes(current.pause?.reason)
     )
       return current;
+    // Keep the existing pause and any retry evidence until the role can run.
+    await probePausedPass(current.pause.resumeState);
     await save(
       { ...state(), workflowState: current.pause.resumeState },
       { pause: null },
@@ -1014,6 +1035,7 @@ export async function runAuditDiscovery({
     }
     const evidence = await inspectInputs();
     if (evidence === null) return current;
+    await runtime.adapters.auditor.probe?.();
     const result = await turn("clarify", {
       task: evidence.inputs.task.content,
       context: evidence.inputs.context?.content ?? "",
@@ -1075,28 +1097,28 @@ export async function runAuditDiscovery({
 
   while (["DISCOVER", "VERIFY_FINDINGS"].includes(state().workflowState)) {
     if (state().workflowState === "VERIFY_FINDINGS") {
-      if (
-        recheckRole(state(), state().recheckHistory.length + 1) ===
-          "reviewer" &&
-        current.roles.reviewer === undefined
-      )
+      const history = state().recheckHistory;
+      const reserved = history.at(-1)?.outcome === "running";
+      const role = recheckRole(state(), nextPassNumber(history));
+      if (role === "reviewer" && current.roles.reviewer === undefined)
         return pause("audit_reviewer_required", "VERIFY_FINDINGS", {
           code: "ERR_AUDIT_REVIEWER_REQUIRED",
           explanation:
             "This run has no frozen finding Reviewer. Start a new independent audit run to verify findings.",
         });
-      const reserved = state().recheckHistory.at(-1)?.outcome === "running";
       if (
         !reserved &&
-        state().recheckHistory.length >=
-          state().settings.maxFindingRecheckPasses
+        history.length >= state().settings.maxFindingRecheckPasses
       )
         return pause("finding_recheck_limit_reached");
       const evidence = await inspectInputs();
       if (evidence === null) return current;
+      // Publication recovery has already run. Prove the selected role's
+      // capability before charging a pass or journaling a turn.
+      await runtime.adapters[role].probe?.();
       if (!reserved)
         await save(reserveOutputRecovery(current, reserveRecheck(current)));
-      const result = await turn("recheck", {
+      const recheckEvidence = {
         task: evidence.inputs.task.content,
         context: evidence.inputs.context?.content ?? "",
         clarifications: evidence.clarification.content,
@@ -1113,7 +1135,8 @@ export async function runAuditDiscovery({
         priorDecisions: state().recheckHistory.filter(({ outcome }) =>
           ["corrected", "clean"].includes(outcome),
         ),
-      });
+      };
+      const result = await turn("recheck", recheckEvidence, role);
       if (result.paused) return current;
       if (result.failure)
         return pause(
@@ -1151,6 +1174,7 @@ export async function runAuditDiscovery({
       return pause("discovery_limit_reached");
     const evidence = await inspectInputs();
     if (evidence === null) return current;
+    await runtime.adapters.auditor.probe?.();
     const number = state().history.length + 1;
     const contextKey = sessionContextKey(current, "discovery", number);
     // Write-ahead reservation charges interrupted launches exactly once.

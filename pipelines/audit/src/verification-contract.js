@@ -1,4 +1,8 @@
-import { acceptsCleanRecheck, recheckRole } from "./cycles.js";
+import {
+  acceptsCleanDiscovery,
+  acceptsCleanRecheck,
+  recheckRole,
+} from "./cycles.js";
 import {
   assertCorrectionFeedback,
   CORRECTION_STATES,
@@ -9,6 +13,7 @@ import {
   assertDiscoveryRun,
   exact,
   fingerprint,
+  hasIdentityOverlap,
   isHash,
   same,
   sessionContextKey,
@@ -120,6 +125,43 @@ export function isAuditRaceStop(pause) {
     Object.values(CORRECTION_STATES).includes(pause.resumeState) &&
     pause.code === AUDIT_SNAPSHOT_RACE_CODE &&
     validRace(pause.auditSnapshotRace, "workspace_changed")
+  );
+}
+
+export const AUDIT_IDENTITY_CONFLICT = "audit_report_identity_conflict";
+export const isAuditIdentityConflict = (pause) =>
+  pause?.reason === AUDIT_IDENTITY_CONFLICT;
+
+function assertAuditIdentityConflict(run) {
+  const { pause, activeTurn, pipelineState: state } = run;
+  const checkpoint = pause?.operatorResume;
+  const blocker = checkpoint?.pause ?? pause;
+  if (!isAuditIdentityConflict(blocker)) return;
+  // The fresh successor and the convergence pass it follows close the gate
+  // only when both cleanly bind the current report.
+  const [converged, last] = state.history.slice(-2);
+  const stage =
+    pause.reason === "operator_canceled" ? "CANCELED" : "WAITING_FOR_USER";
+  assertAudit(
+    hasFields(blocker, ["reason", "resumeState"]) &&
+      blocker.resumeState === "DISCOVERY_CLEAN" &&
+      state.workflowState === stage &&
+      (checkpoint === undefined ||
+        (checkpoint.workflowState === "WAITING_FOR_USER" &&
+          checkpoint.activeTurn === null)) &&
+      activeTurn === null &&
+      state.pendingBatch === null &&
+      state.publication.pending === null &&
+      state.publication.temporary === null &&
+      state.settings.mode === "combined" &&
+      [converged, last].every(
+        (pass) =>
+          pass?.outcome === "clean" &&
+          pass.reportFingerprint === state.reportFingerprint,
+      ) &&
+      acceptsCleanDiscovery(state) &&
+      hasIdentityOverlap(state),
+    "Audit identity conflict must retain its settled combined discovery checkpoint.",
   );
 }
 
@@ -308,6 +350,7 @@ export function assertAuditRun(run) {
   assertCorrectionFeedback(run);
   assertOutputRecovery(run);
   assertPublication(run);
+  assertAuditIdentityConflict(run);
   assertAudit(
     state.recheckHistory.length <= state.settings.maxFindingRecheckPasses &&
       (state.inputs !== null || state.recheckHistory.length === 0),
@@ -532,6 +575,14 @@ export function acceptRecheck(state, value) {
   const additions = value.additions.map((finding, index) =>
     normalizeFinding(finding, `recheck.additions[${index}]`),
   );
+  const hypothesisIds = new Set(state.report.hypotheses.map(({ id }) => id));
+  const establishedIds = new Set(state.ledger.map(({ finding }) => finding.id));
+  for (const [index, { id }] of additions.entries())
+    assertAuditResult(
+      establishedIds.has(id) || !hypothesisIds.has(id),
+      `recheck.additions[${index}].id`,
+      "identity-mismatch",
+    );
   if (value.status !== "COMPLETE") return finishRecheck(state, "incomplete");
 
   const ledger = [...state.ledger];

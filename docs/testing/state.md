@@ -28,7 +28,7 @@ the admission state fingerprint across cold reload. It preserves all source,
 input, policy, role and accounting declarations and rejects attempted changes,
 including workflow advancement or rebinding without increasing the version.
 The Runner preparation suite's legacy pending-audit case exercises the actual
-audit migrations through version 11, including the nullable recovery defaults,
+audit migrations through version 12, including the nullable recovery defaults,
 before capture. These focused cases retain the complete slow release gate for
 persisted/lifecycle changes.
 

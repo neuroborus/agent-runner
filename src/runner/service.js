@@ -2530,6 +2530,15 @@ export function createRunner(options = {}) {
     }
     // Capture already verified this exact complete binding under both owners.
     if (run.workspace?.kind === "directory" && !workspaceCaptured) {
+      // This refusal uses persisted evidence and grants no workspace effects.
+      const refusal = pipeline.preInspectionPause?.(run);
+      if (refusal != null)
+        return runStore.transitionRun(
+          lease,
+          refusal,
+          { expectedRevision: run.revision },
+          { validate: pipeline.workflow.validateRun },
+        );
       try {
         await validatePersistedBoundary(run);
       } catch (cause) {
@@ -2658,8 +2667,11 @@ export function createRunner(options = {}) {
     const settlesWritableLoss =
       lossHistory?.writableTurnLoss != null ||
       retainsWritableLoss(pipeline, run);
+    // A cold audit can finish report recovery without provider work. Its
+    // workflow checks the frozen role policy before reserving another pass.
     if (
       verifyProviderPolicies &&
+      (workspaceCaptured || !pipeline.deferResumeProviderProbes?.(run)) &&
       !settlesWritableLoss &&
       run.pause?.reason !== "environment_blocked" &&
       // The pipeline runs these probes itself after consuming its offer.
@@ -3360,10 +3372,21 @@ export function createRunner(options = {}) {
         { guard: "persisted-boundary", checkpoint: "resume-boundary" },
         operation,
       );
+    // A saved rendering refusal with nothing to retire needs only canonical
+    // paths and the exclusion key, so it stops before walking any artifact.
+    // Any recorded custody keeps control confinement before its retirement.
+    const deferred =
+      run.workspacePreparation != null ||
+      (run.workspace?.kind === "directory" &&
+        run.activeTurn == null &&
+        run.preparation == null &&
+        run.executionProcess == null &&
+        run.executionResource == null &&
+        getPipeline(run.pipelineId)?.preInspectionPause?.(run) != null);
     const boundary = await inspectBoundary(() =>
       validateBoundary(
         run,
-        run.workspacePreparation != null
+        deferred
           ? { kind: "directory", preparation: "deferred" }
           : (run.workspace ?? { kind: "git" }),
       ),

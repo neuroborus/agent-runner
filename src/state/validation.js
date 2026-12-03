@@ -33,7 +33,7 @@ import {
   validStopSettlement,
 } from "./stop-contract.js";
 
-export const RUN_STATE_SCHEMA_VERSION = 30;
+export const RUN_STATE_SCHEMA_VERSION = 31;
 export const RUNTIME_COMPATIBILITY_VERSION = 1;
 export const RUNTIME_COMPATIBILITY = Object.freeze({
   runnerVersion: RUNTIME_COMPATIBILITY_VERSION,
@@ -78,6 +78,7 @@ const SUPPORTED_RUN_STATE_SCHEMA_VERSIONS = new Set([
   27,
   28,
   29,
+  30,
   RUN_STATE_SCHEMA_VERSION,
 ]);
 
@@ -2044,6 +2045,16 @@ export function normalizeRunState(value, expectedRunId) {
   }
 
   const pause = value.pause === null ? null : normalizePause(value.pause);
+  if (
+    (pause?.operatorResume?.pause ?? pause)?.reason ===
+      "audit_report_identity_conflict" &&
+    (pipelineId !== "audit" ||
+      value.schemaVersion < 31 ||
+      value.pipelineStateVersion < 12)
+  )
+    fail(
+      "Audit identity conflict requires envelope 31 and audit state 12 or later.",
+    );
   if (
     !CAPABILITY_DIAGNOSTIC_PIPELINES.has(pipelineId) &&
     [pause, pause?.operatorResume?.pause].some((item) =>

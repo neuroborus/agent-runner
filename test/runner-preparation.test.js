@@ -1046,3 +1046,64 @@ test("legacy pending audit resumes whole-directory capture without changing froz
   assert.equal(resumed.pipelineState.history.length, 1);
   assert.equal(resumed.pipelineState.recheckHistory.length, 0);
 });
+
+test("cold resume migrates a version-3 directory audit report that predates publication evidence", async (t) => {
+  const f = await fixture(t);
+  const { run } = await f.runner().create(f.input);
+  const done = (await f.runner().resume({ runId: run.runId })).run;
+  assert.equal(done.pipelineState.workflowState, "DONE");
+  const pipelineState = structuredClone(done.pipelineState);
+  for (const field of [
+    "publication",
+    "proactiveClarification",
+    "proactiveClarificationComplete",
+    "correctionFeedback",
+    "outputRecovery",
+    "pendingClarificationAppend",
+  ])
+    delete pipelineState[field];
+  delete pipelineState.settings.sourceScope;
+  delete pipelineState.settings.excludePaths;
+  pipelineState.workflowState = "DISCOVER";
+  const { state, directoryPath, lease } = await f.store.createRun({
+    pipelineId: "audit",
+    pipelineStateVersion: auditPipeline.stateVersion,
+    projectPath: f.projectPath,
+    taskPath: f.taskPath,
+    workspace: done.workspace,
+    roles: done.roles,
+    hashes: done.hashes,
+    childSessions: done.sessionLineage.children,
+    pipelineState,
+  });
+  await lease.release();
+  const eventsPath = join(directoryPath, "events.jsonl");
+  const event = JSON.parse((await readFile(eventsPath, "utf8")).trim());
+  const legacy = event.state;
+  event.schemaVersion =
+    legacy.schemaVersion =
+    legacy.runtimeCompatibility.runStateVersion =
+      25;
+  legacy.pipelineStateVersion = 3;
+  assert.equal(auditPipeline.preInspectionPause(legacy), null);
+  await writeFile(eventsPath, `${JSON.stringify(event)}\n`);
+  await writeFile(join(directoryPath, "state.json"), JSON.stringify(legacy));
+  const reportPath = join(f.taskPath, "audit.md");
+  const reportBytes = await readFile(reportPath, "utf8");
+  const calls = f.calls.length;
+  const cold = createRunStore({ stateRoot: f.stateRoot });
+  // Without publication evidence there is no rendering refusal; the leased
+  // migration runs and the existing changed-report refusal keeps the file.
+  const resumed = (
+    await f.runner({ runStore: cold }).resume({ runId: state.runId })
+  ).run;
+  assert.equal(resumed.pipelineStateVersion, auditPipeline.stateVersion);
+  assert.deepEqual(resumed.pause, {
+    reason: "audit_report_changed",
+    resumeState: "DISCOVER",
+    code: "ERR_WORKSPACE_REPORT_CHANGED",
+  });
+  assert.equal(resumed.pipelineState.publication.published, null);
+  assert.equal(await readFile(reportPath, "utf8"), reportBytes);
+  assert.equal(f.calls.length, calls);
+});

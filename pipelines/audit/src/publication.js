@@ -1,10 +1,66 @@
 import { join } from "node:path";
 
-import { AuditWorkflowError, same } from "./discovery-contract.js";
-import { publicationContent, reportPaths } from "./publication-contract.js";
+import {
+  AuditWorkflowError,
+  hasIdentityOverlap,
+  same,
+} from "./discovery-contract.js";
+import {
+  publicationContent,
+  reportPaths,
+  samePublicationProjection,
+} from "./publication-contract.js";
 import { validateResumeAction } from "./projections.js";
-import { assertAuditRun } from "./verification-contract.js";
+import {
+  assertAuditRun,
+  AUDIT_IDENTITY_CONFLICT,
+} from "./verification-contract.js";
 import { runAuditDiscovery } from "./workflow.js";
+
+const RENDERING_CHANGED = "ERR_AUDIT_REPORT_RENDERING_CHANGED";
+
+function renderingChanged(state, binding) {
+  const { pending, published } = state.publication;
+  if (pending !== null || published === null) return false;
+  binding ??= publicationContent(state).binding;
+  return (
+    samePublicationProjection(published, binding) &&
+    published.contentHash !== binding.contentHash
+  );
+}
+
+function publicationPause(run, reason, code) {
+  const state = run.pipelineState;
+  return {
+    pipelineState: { ...state, workflowState: "WAITING_FOR_USER" },
+    pause: {
+      reason,
+      resumeState:
+        state.workflowState === "WAITING_FOR_USER"
+          ? (run.pause?.resumeState ?? null)
+          : state.workflowState,
+      code,
+    },
+  };
+}
+
+/** Refuse an unreproducible receipt using durable state alone. */
+export function renderingResumePause(run) {
+  const state = run.pipelineState;
+  // Saved state before audit version 4 has no publication evidence to refuse.
+  if (
+    state.publication === undefined ||
+    state.report === null ||
+    ["FAILED", "CANCELED"].includes(state.workflowState) ||
+    !renderingChanged(state)
+  )
+    return null;
+  return publicationPause(
+    run,
+    "audit_report_rendering_changed",
+    RENDERING_CHANGED,
+  );
+}
 
 /** Persist intent before Runner publication; recover it before any further discovery. */
 export async function runAudit({ run, runtime, operatorStop = false }) {
@@ -40,44 +96,60 @@ export async function runAudit({ run, runtime, operatorStop = false }) {
       "ERR_AUDIT_INPUT_CHANGED",
     );
   }
-  async function publish() {
+  async function proveBaseline(prior, pending) {
+    const expected = prior?.contentHash ?? null;
+    const inspected = await runtime.workspace.reportArtifact(
+      {
+        path,
+        temporaryPath,
+        expectedHash: expected,
+        intendedHash: pending?.contentHash,
+      },
+      { inspectOnly: true },
+    );
+    requireBinding(
+      inspected.path === path && inspected.contentHash === expected,
+      "Report destination does not match the last verified publication.",
+    );
+  }
+  async function publish({ recovery = false } = {}) {
     const state = current.pipelineState;
     if (
       state.report === null ||
       ["FAILED", "CANCELED"].includes(state.workflowState)
     )
       return;
-    await inspectBindings();
+    const overlap = hasIdentityOverlap(state);
+    if (!recovery && overlap) return;
     const { content, binding } = publicationContent(state);
-    if (
-      same(state.publication.published, binding) &&
-      state.publication.pending === null
-    ) {
-      const inspected = await runtime.workspace.reportArtifact(
-        { path, temporaryPath },
-        { inspectOnly: true },
-      );
-      requireBinding(
-        inspected.contentHash === binding.contentHash,
-        "Published audit report changed.",
-      );
-      return;
-    }
-    const prior = state.publication.published;
+    const { pending, published: prior, temporary } = state.publication;
+    const alreadyPublished = same(prior, binding);
     // The same accepted projection must reproduce its published bytes; a new
     // rendering is a runtime incompatibility, never a fresh publication.
     requireBinding(
-      state.publication.pending !== null ||
-        prior === null ||
-        !(
-          prior.snapshotFingerprint === binding.snapshotFingerprint &&
-          prior.reportFingerprint === binding.reportFingerprint &&
-          prior.complete === binding.complete
-        ),
+      !renderingChanged(state, binding),
       "Audit report rendering changed for an unchanged projection.",
-      "ERR_AUDIT_REPORT_RENDERING_CHANGED",
+      RENDERING_CHANGED,
     );
-    if (state.publication.pending === null)
+    await inspectBindings();
+    if (recovery && pending !== null && temporary === null) {
+      // No allocation was journaled. Retire only intent, even if its bytes are
+      // already at the baseline. Further work uses the last verified receipt.
+      await proveBaseline(prior, pending);
+      await inspectBindings();
+      await save({
+        pipelineState: {
+          ...state,
+          publication: { ...state.publication, pending: null },
+        },
+      });
+      return;
+    }
+    if (pending === null && (alreadyPublished || overlap)) {
+      await proveBaseline(prior, null);
+      return;
+    }
+    if (pending === null)
       await save({
         pipelineState: {
           ...state,
@@ -133,8 +205,31 @@ export async function runAudit({ run, runtime, operatorStop = false }) {
         "ERR_AUDIT_REPORT_BINDING_REQUIRED",
       );
     // Settle pending publication before a subsequent pass changes its ledger.
-    await publish();
-    if (current.pipelineState.workflowState === "DONE") return current;
+    await publish({ recovery: true });
+    const state = current.pipelineState;
+    if (state.workflowState === "DONE") return current;
+    if (
+      state.workflowState === "DISCOVERY_CLEAN" &&
+      hasIdentityOverlap(state)
+    ) {
+      // A combined successor has already closed the discovery gate. Other
+      // modes can reopen discovery only within the original run-wide budget.
+      const combined = state.settings.mode === "combined";
+      if (combined || state.history.length >= state.settings.maxDiscoveryPasses)
+        return save(
+          {
+            pipelineState: { ...state, workflowState: "WAITING_FOR_USER" },
+            pause: {
+              reason: combined
+                ? AUDIT_IDENTITY_CONFLICT
+                : "discovery_limit_reached",
+              resumeState: "DISCOVERY_CLEAN",
+            },
+          },
+          combined ? { validate: assertAuditRun } : undefined,
+        );
+      await save({ pipelineState: { ...state, workflowState: "DISCOVER" } });
+    }
     current = await runAuditDiscovery({
       run: current,
       runtime: {
@@ -154,6 +249,7 @@ export async function runAudit({ run, runtime, operatorStop = false }) {
           if (
             state.report !== null &&
             state.workflowState !== "WAITING_FOR_USER" &&
+            !hasIdentityOverlap(state) &&
             !same(
               publicationContent(state).binding,
               state.publication.published,
@@ -164,7 +260,10 @@ export async function runAudit({ run, runtime, operatorStop = false }) {
         },
       },
     });
-    if (current.pipelineState.workflowState === "DISCOVERY_CLEAN") {
+    if (
+      current.pipelineState.workflowState === "DISCOVERY_CLEAN" &&
+      !hasIdentityOverlap(current.pipelineState)
+    ) {
       await publish();
       await save({
         pipelineState: { ...current.pipelineState, workflowState: "DONE" },
@@ -177,7 +276,7 @@ export async function runAudit({ run, runtime, operatorStop = false }) {
     const reason = {
       ERR_AUDIT_REPORT_CHANGED: "audit_report_changed",
       ERR_WORKSPACE_REPORT_CHANGED: "audit_report_changed",
-      ERR_AUDIT_REPORT_RENDERING_CHANGED: "audit_report_rendering_changed",
+      [RENDERING_CHANGED]: "audit_report_rendering_changed",
       ERR_WORKSPACE_REPORT_TEMPORARY_CONFLICT:
         "audit_report_temporary_conflict",
       ERR_AUDIT_REPORT_BINDING_REQUIRED: "audit_report_binding_required",
@@ -185,21 +284,6 @@ export async function runAudit({ run, runtime, operatorStop = false }) {
       ERR_WORKSPACE_DRIFT: "workspace_changed",
     }[cause?.code];
     if (!reason) throw cause;
-    const { workflowState } = current.pipelineState;
-    // A refusal during resume keeps the suspended checkpoint, not the pause.
-    return save({
-      pipelineState: {
-        ...current.pipelineState,
-        workflowState: "WAITING_FOR_USER",
-      },
-      pause: {
-        reason,
-        resumeState:
-          workflowState === "WAITING_FOR_USER"
-            ? (current.pause?.resumeState ?? null)
-            : workflowState,
-        code: cause.code,
-      },
-    });
+    return save(publicationPause(current, reason, cause.code));
   }
 }

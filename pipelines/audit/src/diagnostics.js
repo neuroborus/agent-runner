@@ -91,7 +91,15 @@ export function auditDiagnostic(field, code) {
 }
 
 export function diagnosticIssues(diagnostic) {
-  return Object.freeze([
-    `${diagnostic.field} ${AUDIT_DIAGNOSTIC_MESSAGES[diagnostic.code]}`,
-  ]);
+  const { field, code } = diagnostic;
+  let message = AUDIT_DIAGNOSTIC_MESSAGES[code];
+  if (code === "identity-mismatch") {
+    if (/^discovery\.hypotheses\[\d+\]\.id$/u.test(field))
+      message =
+        "conflicts with a finding ID. Remove the conflicting hypothesis or use an unused ID.";
+    if (/^recheck\.additions\[\d+\]\.id$/u.test(field))
+      message =
+        "conflicts with a hypothesis ID. Choose an ID outside the report's hypotheses for a new addition.";
+  }
+  return Object.freeze([`${field} ${message}`]);
 }
