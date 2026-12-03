@@ -33,7 +33,7 @@ import {
   validStopSettlement,
 } from "./stop-contract.js";
 
-export const RUN_STATE_SCHEMA_VERSION = 31;
+export const RUN_STATE_SCHEMA_VERSION = 33;
 export const RUNTIME_COMPATIBILITY_VERSION = 1;
 export const RUNTIME_COMPATIBILITY = Object.freeze({
   runnerVersion: RUNTIME_COMPATIBILITY_VERSION,
@@ -79,6 +79,8 @@ const SUPPORTED_RUN_STATE_SCHEMA_VERSIONS = new Set([
   28,
   29,
   30,
+  31,
+  // Version 32 was withdrawn and is not readable.
   RUN_STATE_SCHEMA_VERSION,
 ]);
 
@@ -544,6 +546,8 @@ function normalizePauseFields(source, pause, hasCheckpoint) {
     isOperatorReason(pause.reason) !== hasCheckpoint
   )
     fail(INVALID_OPERATOR_RESUME);
+  if (hasCheckpoint && Object.hasOwn(pause, "proposalFingerprint"))
+    fail("An operator pause cannot carry a proposal fingerprint.");
 
   if (Object.hasOwn(pause, "launchRecovery")) {
     if (pause.reason !== "backend_unavailable") {
@@ -2031,6 +2035,12 @@ export function normalizeRunState(value, expectedRunId) {
   ) {
     fail("run.pipelineStateVersion must be a positive safe integer.");
   }
+  if (pipelineId === "plan-execution" && value.pipelineStateVersion === 48) {
+    fail(
+      "Plan-execution state version 48 is reserved and cannot be loaded.",
+      "ERR_RUNTIME_VERSION_SKEW",
+    );
+  }
   for (const [field, path] of [
     [value.projectPath, "run.projectPath"],
     [value.taskPath, "run.taskPath"],
@@ -2045,15 +2055,24 @@ export function normalizeRunState(value, expectedRunId) {
   }
 
   const pause = value.pause === null ? null : normalizePause(value.pause);
+  const checkpointPause = pause?.operatorResume?.pause ?? pause;
   if (
-    (pause?.operatorResume?.pause ?? pause)?.reason ===
-      "audit_report_identity_conflict" &&
+    checkpointPause?.reason === "audit_report_identity_conflict" &&
     (pipelineId !== "audit" ||
       value.schemaVersion < 31 ||
       value.pipelineStateVersion < 12)
   )
     fail(
       "Audit identity conflict requires envelope 31 and audit state 12 or later.",
+    );
+  if (
+    Object.hasOwn(checkpointPause ?? {}, "proposalFingerprint") &&
+    (pipelineId !== "plan-execution" ||
+      value.schemaVersion < 33 ||
+      value.pipelineStateVersion < 49)
+  )
+    fail(
+      "A fingerprint-bound replacement repair pause requires envelope 33 and execution state 49 or later.",
     );
   if (
     !CAPABILITY_DIAGNOSTIC_PIPELINES.has(pipelineId) &&

@@ -30,7 +30,9 @@ import {
 import {
   assertEffectivePlanRevisions,
   createEffectivePlanRevisions,
+  effectivePlanRepairPauseValid,
   effectivePlanRevisionCheckpoint,
+  isEffectivePlanRepairPause,
 } from "./effective-plan.js";
 import {
   validCapabilityReports,
@@ -231,7 +233,7 @@ export function resolveActiveRoles(settings) {
 const MAX_STRUCTURED_RESULT_BYTES = 2 * 1024 * 1024;
 const INVALID_OUTPUT_CODE = "ERR_INVALID_PLAN_EXECUTION_OUTPUT";
 export const INVALID_EXECUTION_INPUT_CODE = "ERR_INVALID_EXECUTION_INPUT";
-export const PLAN_EXECUTION_STATE_VERSION = 47;
+export const PLAN_EXECUTION_STATE_VERSION = 49;
 const OUTPUT_DIAGNOSTIC_FIELDS = Object.freeze([
   "role",
   "phase",
@@ -7211,6 +7213,10 @@ export function assertRun(run) {
   ) {
     throw workflowError("Plan-execution pause state is invalid.");
   }
+  const proposalRepairPause = isEffectivePlanRepairPause(run.pause);
+  if (proposalRepairPause && !effectivePlanRepairPauseValid(run)) {
+    throw workflowError("Invalid exhausted replacement proposal pause.");
+  }
   if (
     Object.hasOwn(run.pause ?? {}, "snapshotChanges") &&
     (run.pause.reason !== "read_only_agent_mutated_repository" ||
@@ -7550,7 +7556,8 @@ export function assertRun(run) {
         run.pause.code !== "ERR_FINALIZATION_MODIFIED_BEFORE_VALIDATION");
     if (
       (hasResumeState &&
-        (!allowedResumeStates?.includes(run.pause.resumeState) ||
+        ((!proposalRepairPause &&
+          !allowedResumeStates?.includes(run.pause.resumeState)) ||
           !state.preflightComplete)) ||
       (requiresResumeState && !hasResumeState)
     ) {

@@ -33,6 +33,10 @@ import {
   replacementCorrectionConsumed,
 } from "./replacement-execution.js";
 import {
+  effectivePlanRepairGrant,
+  isEffectivePlanRepairPause,
+} from "./effective-plan.js";
+import {
   retainReplacementFindingAccounting,
   replacementSameFindingRounds,
 } from "./replacement-findings.js";
@@ -814,6 +818,15 @@ export async function runPlanExecution({
       ? operation()
       : snapshotRace.observe(checkpoint, operation);
   const resumeAction = normalizeResumeAction(action);
+  const proposalRepairPause = isEffectivePlanRepairPause(run.pause);
+  const proposalRepairGrant = proposalRepairPause
+    ? effectivePlanRepairGrant(run, resumeAction)
+    : null;
+  if (!operatorStop && proposalRepairPause && proposalRepairGrant === null) {
+    throw workflowError(
+      "Replacement proposal repair requires an applicable positive extra-fix-rounds grant.",
+    );
+  }
   if (!operatorStop && run.pause?.reason === "validation_policy_blocked")
     throw workflowError(
       "A validation-policy stop has no retry or override under frozen authority.",
@@ -5753,14 +5766,16 @@ The runner will derive validation inventories from the independently accepted ro
     }
     if (resumeAction.type === "extra-fix-rounds") {
       if (
-        currentRun.pause.reason !== "fix_limit_reached" ||
-        !["IMPLEMENT", "CHECK_AND_FIX", "RESOLVE_FINDINGS"].includes(
-          currentRun.pause.resumeState,
-        )
+        !proposalRepairPause &&
+        (currentRun.pause.reason !== "fix_limit_reached" ||
+          !["IMPLEMENT", "CHECK_AND_FIX", "RESOLVE_FINDINGS"].includes(
+            currentRun.pause.resumeState,
+          ))
       ) {
         throw workflowError("Additional fix rounds are not applicable.");
       }
       const additionalFixRounds =
+        proposalRepairGrant ??
         state().additionalFixRounds + resumeAction.amount;
       if (
         !Number.isSafeInteger(additionalFixRounds) ||

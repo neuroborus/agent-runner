@@ -17,6 +17,10 @@ import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { auditPipeline, createAuditState } from "@agent-runner/audit";
+import {
+  createPlanExecutionState,
+  planExecutionPipeline,
+} from "@agent-runner/plan-execution";
 
 import {
   READY,
@@ -3243,7 +3247,7 @@ test("envelope 29 migrates by identity with a saved audit snapshot-race pause", 
         },
       },
     );
-    assert.equal(migrated.runtimeCompatibility.runStateVersion, 31);
+    assert.equal(migrated.runtimeCompatibility.runStateVersion, 33);
     assert.equal(migrated.pipelineStateVersion, state.pipelineStateVersion);
     assert.deepEqual(migrated.pause, pause);
     assert.deepEqual(migrated.pipelineState, state.pipelineState);
@@ -3734,7 +3738,7 @@ test("envelope 30 writable loss proof survives an identity migration and cold jo
       },
     },
   );
-  assert.equal(migrated.schemaVersion, 31);
+  assert.equal(migrated.schemaVersion, 33);
   assert.deepEqual(migrated.observations, predecessor.observations);
   assert.ok((await readFile(eventsPath, "utf8")).startsWith(prefix));
   await writeFile(statePath, JSON.stringify(predecessor));
@@ -3839,59 +3843,176 @@ async function legacyCombinedAudit(t) {
   };
 }
 
-test("an envelope-30 reader rejects envelope 31 before stop admission or drifted resume", async (t) => {
-  const f = await legacyCombinedAudit(t);
-  // Use the real store and runner with the predecessor's reader ceiling.
+async function copyEnvelopeReader(workspace, ceiling) {
   const source = fileURLToPath(new URL("../../src", import.meta.url));
-  const reader = join(f.workspace, "envelope-30", "src");
+  const reader = join(workspace, `envelope-${ceiling}`, "src");
   await cp(source, reader, { recursive: true });
   await symlink(
     fileURLToPath(new URL("../../node_modules", import.meta.url)),
     join(reader, "../node_modules"),
   );
   await writeFile(join(reader, "../package.json"), '{"type":"module"}\n');
-  const validation = join(reader, "state/validation.js");
-  const code = await readFile(validation, "utf8");
-  assert.ok(code.includes("RUN_STATE_SCHEMA_VERSION = 31"));
-  await writeFile(
-    validation,
-    code.replace(
-      "RUN_STATE_SCHEMA_VERSION = 31",
-      "RUN_STATE_SCHEMA_VERSION = 30",
+  for (const filename of ["validation.js", "journal.js"]) {
+    const path = join(reader, "state", filename);
+    const code = await readFile(path, "utf8");
+    const predecessor = code.replace(/^ +31,\n/mu, "");
+    assert.notEqual(predecessor, code);
+    await writeFile(
+      path,
+      predecessor.replace(
+        "RUN_STATE_SCHEMA_VERSION = 33",
+        `RUN_STATE_SCHEMA_VERSION = ${ceiling}`,
+      ),
+    );
+  }
+  const state = await import(pathToFileURL(join(reader, "state/index.js")));
+  const runner = await import(pathToFileURL(join(reader, "runner/index.js")));
+  assert.equal(state.RUN_STATE_SCHEMA_VERSION, ceiling);
+  return { oldStore: state.createRunStore, oldRunner: runner.createRunner };
+}
+
+async function assertEnvelopeSkewBeforeWrites(
+  f,
+  { oldStore, oldRunner },
+  { stateBytes, eventBytes, runId, expectedRevision },
+) {
+  const store = oldStore({ stateRoot: f.stateRoot });
+  const runner = oldRunner({
+    runStore: store,
+    loadConfiguration: async () => f.configuration,
+  });
+  const skew = { code: "ERR_RUNTIME_VERSION_SKEW" };
+  await assert.rejects(store.loadRun(runId), skew);
+  await assert.rejects(
+    store.requestOperatorStop({
+      runId,
+      expectedRevision,
+      kind: "pause_requested",
+      idempotencyKey: "envelope-skew",
+    }),
+    skew,
+  );
+  await assert.rejects(runner.resume({ runId, action: null }), skew);
+  assert.equal(await readFile(f.statePath, "utf8"), stateBytes);
+  assert.equal(await readFile(f.eventsPath, "utf8"), eventBytes);
+  await assert.rejects(access(join(f.stateRoot, "actions")), {
+    code: "ENOENT",
+  });
+}
+
+test("an envelope-30 reader rejects envelope 31 before stop admission or drifted resume", async (t) => {
+  const f = await legacyCombinedAudit(t);
+  const reader = await copyEnvelopeReader(f.workspace, 30);
+  // Use real envelope-31 records for both the snapshot and journal witnesses.
+  const state = atEnvelope(f.paused, 31);
+  const eventBytes = f.exactEvents.replace(/[^\n]+/gu, (line) => {
+    const event = JSON.parse(line);
+    return event.schemaVersion === 30
+      ? line
+      : JSON.stringify({
+          ...event,
+          schemaVersion: 31,
+          state: atEnvelope(event.state, 31),
+        });
+  });
+  await writeFile(f.eventsPath, eventBytes);
+  await writeFile(f.statePath, JSON.stringify(state));
+  assert.deepEqual(
+    await createRegistryRunStore({ stateRoot: f.stateRoot }).loadRun(
+      state.runId,
     ),
+    state,
   );
-  const { createRunStore: oldStore, RUN_STATE_SCHEMA_VERSION: ceiling } =
-    await import(pathToFileURL(join(reader, "state/index.js")));
-  const { createRunner: oldRunner } = await import(
-    pathToFileURL(join(reader, "runner/index.js"))
-  );
-  assert.equal(ceiling, 30);
   await writeFile(
     f.configurationPath,
     '{"schemaVersion":1,"defaultModel":"changed"}\n',
   );
-  for (const stateBytes of [f.exactState, JSON.stringify(f.predecessor)]) {
+  for (const stateBytes of [
+    JSON.stringify(state),
+    JSON.stringify(f.predecessor),
+  ]) {
     await writeFile(f.statePath, stateBytes);
-    const store = oldStore({ stateRoot: f.stateRoot });
-    const runner = oldRunner({
-      runStore: store,
-      loadConfiguration: async () => f.configuration,
+    await assertEnvelopeSkewBeforeWrites(f, reader, {
+      stateBytes,
+      eventBytes,
+      runId: state.runId,
+      expectedRevision: state.revision,
     });
-    const { runId, revision: expectedRevision } = f.paused;
-    const skew = { code: "ERR_RUNTIME_VERSION_SKEW" };
-    await assert.rejects(store.loadRun(runId), skew);
-    await assert.rejects(
-      store.requestOperatorStop({
-        runId,
-        expectedRevision,
-        kind: "pause_requested",
-        idempotencyKey: "identity-skew",
-      }),
-      skew,
-    );
-    await assert.rejects(runner.resume({ runId, action: null }), skew);
-    assert.equal(await readFile(f.statePath, "utf8"), stateBytes);
-    assert.equal(await readFile(f.eventsPath, "utf8"), f.exactEvents);
+  }
+});
+
+test("the released envelope-31 reader fences 33/49 and the current reader refuses reserved versions 32 and 48", async (t) => {
+  const { projectPath, taskPath, stateRoot, workspace } =
+    await createFixture(t);
+  const input = runInput(projectPath, taskPath);
+  const store = createRegistryRunStore({ stateRoot });
+  const { directoryPath, lease, state } = await store.createRun({
+    ...input,
+    pipelineStateVersion: 47,
+    roles: { ...input.roles, arbiter: { backend: "codex" } },
+    hashes: {},
+    pipelineState: createPlanExecutionState(),
+  });
+  t.after(() => lease.release().catch(() => {}));
+  const { runId } = state;
+  const statePath = join(directoryPath, "state.json");
+  const eventsPath = join(directoryPath, "events.jsonl");
+  const first = JSON.parse(await readFile(eventsPath, "utf8"));
+  const predecessor = atEnvelope(state, 31, 47);
+  const predecessorBytes = JSON.stringify(predecessor);
+  const prefix = `${JSON.stringify({
+    ...first,
+    schemaVersion: 31,
+    state: predecessor,
+  })}\n`;
+  await writeFile(statePath, predecessorBytes);
+  await writeFile(eventsPath, prefix);
+  const current = await store.migrateRun(
+    lease,
+    { pipelineState: predecessor.pipelineState, pipelineStateVersion: 49 },
+    {
+      activity: {
+        actor: "runner",
+        phase: "runtime",
+        kind: "migrated",
+        message: "Migrated the execution checkpoint.",
+      },
+    },
+  );
+  await lease.release();
+  planExecutionPipeline.workflow.validateRun(current);
+  const currentEvents = await readFile(eventsPath, "utf8");
+  const currentState = await readFile(statePath, "utf8");
+  const f = { stateRoot, statePath, eventsPath };
+  const reader = await copyEnvelopeReader(workspace, 31);
+  assert.equal(current.schemaVersion, 33);
+  for (const stateBytes of [currentState, predecessorBytes]) {
+    await writeFile(statePath, stateBytes);
+    await assertEnvelopeSkewBeforeWrites(f, reader, {
+      stateBytes,
+      eventBytes: currentEvents,
+      runId,
+      expectedRevision: current.revision,
+    });
+  }
+
+  const last = JSON.parse(currentEvents.trimEnd().split("\n").at(-1));
+  for (const schemaVersion of [32, 33]) {
+    const withdrawn = atEnvelope(current, schemaVersion, 48);
+    const eventBytes = `${prefix}${JSON.stringify({
+      ...last,
+      schemaVersion,
+      state: withdrawn,
+    })}\n`;
+    await writeFile(eventsPath, eventBytes);
+    for (const stateBytes of [JSON.stringify(withdrawn), predecessorBytes]) {
+      await writeFile(statePath, stateBytes);
+      await assertEnvelopeSkewBeforeWrites(
+        f,
+        { oldStore: createRegistryRunStore, oldRunner: createRunner },
+        { stateBytes, eventBytes, runId, expectedRevision: withdrawn.revision },
+      );
+    }
   }
 });
 

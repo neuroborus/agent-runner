@@ -7,6 +7,19 @@ remain in the owning documentation.
 
 ## 2026-12-03
 
+- **Replacement repair pauses require compatibility fences at load.** Envelope
+  33 stops older readers before stop admission can write. Execution state 49
+  validates the repair checkpoint on append and replay, including operator
+  retention. The released 31/47 history remains readable, and the leased
+  migration preserves its paused checkpoint and spent allowances.
+
+- **Replacement plan repair preserves its suspended checkpoint.** An exhausted
+  proposal allowance persists the actual content checkpoint and binds the latest
+  rejected proposal. A positive additional-round grant within the original
+  step's safe proposal limit resumes the same read-only repair with its findings,
+  assessment and spent allowances intact. Ordinary fix-limit pauses retain
+  their applicable fingerprint-bound overrides.
+
 - **Polishing completes proved empty results without staging.** Terminal
   acceptance uses literal HEAD and the original index bytes. A positive
   stageability witness guards native add. Version 28 preserves prior staging

@@ -7,17 +7,19 @@ import { parseCommitPlan } from "@agent-runner/commit-plan";
 import {
   COMMIT_SIZE_ASSESSMENT_INSTRUCTIONS,
   COMMIT_SIZE_ASSESSMENT_SCHEMA,
-  MAX_SIZE_ASSESSMENTS,
   createCommitSizeBinding,
   recordCommitSizeDecision,
   reserveCommitSizeAssessment,
 } from "./commit-size-assessment.js";
 import {
   acceptEffectivePlanRevision,
+  EFFECTIVE_PLAN_CHECKPOINTS,
+  EFFECTIVE_PLAN_REPAIR_EXHAUSTED,
   EFFECTIVE_PLAN_REVIEW_INSTRUCTIONS,
   EFFECTIVE_PLAN_REVIEW_SCHEMA,
   effectivePlanRevisionCheckpoint,
   effectivePlanReviewPhases,
+  exhaustedEffectivePlanProposal,
   proposeEffectivePlanRevision,
   recordEffectivePlanReview,
 } from "./effective-plan.js";
@@ -593,22 +595,14 @@ export function createReplacementCoordinator({
   }
 
   async function reviewProposal() {
-    let revision = latestRevision();
+    const revision = latestRevision();
     const binding = revision.binding.assessment;
     if (revision.reports.some(({ status }) => status !== "CLEAN")) {
-      const limit =
-        state().settings.maxFixRoundsPerStep +
-        state().additionalFixRounds +
-        MAX_SIZE_ASSESSMENTS;
-      if (
-        state().effectivePlanRevisions.revisions.filter(
-          (item) => item.originalStep === revision.originalStep,
-        ).length >= limit
-      ) {
+      if (exhaustedEffectivePlanProposal(state()) !== null) {
         await pause("fix_limit_reached", {
-          explanation:
-            "The bounded effective-plan correction allowance is exhausted.",
-          resumeState: "IMPLEMENT",
+          explanation: EFFECTIVE_PLAN_REPAIR_EXHAUSTED,
+          resumeState: state().workflowState,
+          proposalFingerprint: revision.fingerprint,
         });
         return false;
       }
@@ -620,6 +614,15 @@ export function createReplacementCoordinator({
         { checkpoint: `effective-plan:${revision.number}:repair` },
       );
       if (draft === null) return false;
+      // A budget grant cannot make a rejected draft eligible for fresh review.
+      if (draft.replacementPlan === revision.replacementPlan) {
+        await pause("effective_plan_output_invalid", {
+          explanation:
+            "The replacement-plan repair is unchanged and still has unresolved review findings. Retry the same read-only repair without retiring its findings or renewing its allowances.",
+          resumeState: state().workflowState,
+        });
+        return false;
+      }
       await transition(
         proposeEffectivePlanRevision(
           state(),
@@ -630,15 +633,6 @@ export function createReplacementCoordinator({
           boundary(binding),
         ),
       );
-      revision = latestRevision();
-      if (revision.reports.some(({ status }) => status !== "CLEAN")) {
-        await pause("effective_plan_output_invalid", {
-          explanation:
-            "The replacement-plan repair is unchanged and still has unresolved review findings. Retry the same read-only repair without retiring its findings or renewing its allowances.",
-          resumeState: state().workflowState,
-        });
-        return false;
-      }
     }
     for (let request; (request = effectivePlanRevisionCheckpoint(state()));) {
       const output = await runRole(
@@ -670,13 +664,7 @@ export function createReplacementCoordinator({
       !current.commitSizeAssessment.eligible ||
       current.pendingCommit !== null ||
       run().activeTurn !== null ||
-      ![
-        "CHECK_AND_FIX",
-        "CLEAN_CONFIRM",
-        "REVIEW",
-        "IMPLEMENT",
-        "CONFIRM",
-      ].includes(current.workflowState) ||
+      !EFFECTIVE_PLAN_CHECKPOINTS.includes(current.workflowState) ||
       current.resolvedSummary === null
     )
       return "continue";

@@ -1263,6 +1263,7 @@ async function createFixture(
     prepareProject,
     proactiveClarification = false,
     repository = "memory",
+    runId = "run-1",
     reviewer = [
       bootstrapReady(
         "Reviewer",
@@ -1290,7 +1291,6 @@ async function createFixture(
 ) {
   const projectPath = await mkdtemp(join(tmpdir(), "agent-runner-execution-"));
   const taskPath = join(projectPath, "task");
-  const runId = "run-1";
   const clarificationPath = join(
     projectPath,
     artifactRoot,

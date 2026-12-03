@@ -102,6 +102,26 @@ Release compatibility metadata records envelope 31, audit state 12 and token
 with `ERR_RUNTIME_VERSION_SKEW`, including when the snapshot still records
 version 30 and the journal has already advanced.
 
+## Replacement proposal repair barrier
+
+Envelope 33 and execution state 49 are the minimum versions for a replacement
+repair pause carrying a proposal fingerprint, including a pause retained by an
+operator stop. The common store enforces both minimums on snapshot load and
+journal replay and before append. A reader capped at envelope 31 fails with
+`ERR_RUNTIME_VERSION_SKEW` before it can record a stop intent or resume, even
+when its readable snapshot lags an envelope-33 journal event.
+An operator wrapper may only retain the fingerprint inside its underlying
+repair pause. Stop admission preserves the saved compatibility pair for
+execution predecessors from envelope 23 onward awaiting the leased upgrade.
+
+Envelope 31 remains readable in both snapshots and journal events. Envelope 32
+is reserved for the withdrawn `363e991` package and is unsupported. Its
+recorded delivery run remained at 31/47 at revision 819. Release compatibility
+metadata records envelope 33 and token `1:33`. The
+[execution migration](plan-execution.md#replacement-proposal-repair-pauses)
+publishes the new pair under the execution lease and preserves the journal
+prefix.
+
 ## Catalog recovery evidence
 
 Common envelope version 28 adds the private per-role completion receipts of

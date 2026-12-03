@@ -187,18 +187,30 @@ export function createStopService({
               },
           reconciledRevision: null,
         };
+        // Replacement repair pauses date to envelope 23. The execution lease
+        // publishes the paired 33/49 upgrade.
+        const retainExecutionPair =
+          current.schemaVersion >= 23 &&
+          current.pipelineId === "plan-execution" &&
+          current.pipelineStateVersion < 49;
+        const migrating =
+          current.schemaVersion !== RUN_STATE_SCHEMA_VERSION &&
+          !retainExecutionPair;
         const next = normalizeRunState(
           {
             ...current,
-            schemaVersion: RUN_STATE_SCHEMA_VERSION,
-            runtimeCompatibility: RUNTIME_COMPATIBILITY,
+            ...(migrating
+              ? {
+                  schemaVersion: RUN_STATE_SCHEMA_VERSION,
+                  runtimeCompatibility: RUNTIME_COMPATIBILITY,
+                }
+              : {}),
             revision: stopRequest.acceptedRevision,
             updatedAt: stopRequest.requestedAt,
             stopRequest,
           },
           runId,
         );
-        const migrating = current.schemaVersion !== RUN_STATE_SCHEMA_VERSION;
         await preparation.revoke(directory, current, stopRequest);
         await journal.appendTransition(directory, next, snapshot, {
           actor: "runner",

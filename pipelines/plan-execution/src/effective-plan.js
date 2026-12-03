@@ -12,6 +12,15 @@ import { candidateCheckpoint, executionPolicy } from "./mode-policy.js";
 
 const HASH = /^[a-f0-9]{64}$/u;
 const HEAD = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u;
+export const EFFECTIVE_PLAN_CHECKPOINTS = Object.freeze([
+  "IMPLEMENT",
+  "CHECK_AND_FIX",
+  "CLEAN_CONFIRM",
+  "REVIEW",
+  "CONFIRM",
+]);
+export const EFFECTIVE_PLAN_REPAIR_EXHAUSTED =
+  "The bounded effective-plan correction allowance is exhausted.";
 const SEMANTICS = [
   "requirements",
   "dependencies",
@@ -174,6 +183,106 @@ function lineageAdditionalFixRounds(state, originalStep) {
         : rounds,
     state.additionalFixRounds,
   );
+}
+
+function proposalAllowance(state, additionalFixRounds) {
+  return (
+    state.settings.maxFixRoundsPerStep +
+    additionalFixRounds +
+    MAX_SIZE_ASSESSMENTS
+  );
+}
+
+export function exhaustedEffectivePlanProposal(state) {
+  const revisions = state.effectivePlanRevisions.revisions;
+  const proposal = revisions.at(-1);
+  if (
+    !proposal ||
+    proposal.accepted ||
+    proposal.step !== state.currentStep ||
+    !proposal.reports.some(({ status }) => status === "FINDINGS")
+  )
+    return null;
+  const originalStep = proposal.originalStep;
+  const allowance = proposalAllowance(
+    state,
+    lineageAdditionalFixRounds(state, originalStep),
+  );
+  return Number.isSafeInteger(allowance) &&
+    revisions.filter((entry) => entry.originalStep === originalStep).length >=
+      allowance
+    ? proposal
+    : null;
+}
+
+export function isEffectivePlanRepairPause(pause) {
+  return (
+    pause != null &&
+    (Object.hasOwn(pause, "proposalFingerprint") ||
+      (pause.reason === "fix_limit_reached" &&
+        pause.explanation === EFFECTIVE_PLAN_REPAIR_EXHAUSTED))
+  );
+}
+
+function pausedEffectivePlanProposal({
+  pipelineState: state,
+  pause,
+  activeTurn,
+}) {
+  if (
+    !isEffectivePlanRepairPause(pause) ||
+    pause.reason !== "fix_limit_reached" ||
+    pause.explanation !== EFFECTIVE_PLAN_REPAIR_EXHAUSTED ||
+    !EFFECTIVE_PLAN_CHECKPOINTS.includes(pause.resumeState) ||
+    state.workflowState !== "WAITING_FOR_USER" ||
+    !state.preflightComplete ||
+    !state.commitSizeAssessment.eligible ||
+    state.resolvedSummary === null ||
+    state.pendingCommit !== null ||
+    state.pendingEdit !== null ||
+    state.pendingClarificationAppend !== null ||
+    state.writableResult !== null ||
+    state.compatibilityCheckRequired ||
+    state.validationMigrationPending ||
+    state.candidateMigrationPending ||
+    activeTurn !== null
+  )
+    return null;
+  const proposal = exhaustedEffectivePlanProposal(state);
+  if (proposal === null) return null;
+
+  const fields = ["reason", "explanation", "resumeState"];
+  if (exact(pause, [...fields, "proposalFingerprint"]))
+    return pause.proposalFingerprint === proposal.fingerprint ? proposal : null;
+
+  // The earlier producer always recorded IMPLEMENT and omitted the fingerprint.
+  return exact(pause, fields) && pause.resumeState === "IMPLEMENT"
+    ? proposal
+    : null;
+}
+
+export function effectivePlanRepairPauseValid(run) {
+  return pausedEffectivePlanProposal(run) !== null;
+}
+
+export function effectivePlanRepairGrant(run, action) {
+  if (
+    !exact(action, ["type", "amount"]) ||
+    action.type !== "extra-fix-rounds" ||
+    !positive(action.amount)
+  )
+    return null;
+  const proposal = pausedEffectivePlanProposal(run);
+  if (proposal === null) return null;
+  const state = run.pipelineState;
+  const additionalFixRounds =
+    lineageAdditionalFixRounds(state, proposal.originalStep) + action.amount;
+  const fixBudget = state.settings.maxFixRoundsPerStep + additionalFixRounds;
+  return Number.isSafeInteger(additionalFixRounds) &&
+    Number.isSafeInteger(fixBudget) &&
+    Number.isSafeInteger(proposalAllowance(state, additionalFixRounds))
+    ? additionalFixRounds
+    : null;
 }
 
 // Splice only the active unfinished step. Later bodies and exact subjects are
@@ -375,10 +484,7 @@ export function assertEffectivePlanRevisions(state) {
       count: 0,
       additionalFixRounds: 0,
     };
-    const allowance =
-      state.settings.maxFixRoundsPerStep +
-      binding.additionalFixRounds +
-      MAX_SIZE_ASSESSMENTS;
+    const allowance = proposalAllowance(state, binding.additionalFixRounds);
     if (
       !Number.isSafeInteger(binding.additionalFixRounds) ||
       binding.additionalFixRounds < consumed.additionalFixRounds ||
@@ -576,11 +682,13 @@ export function proposeEffectivePlanRevision(
     assertCurrentProposal(state, boundary);
     return state;
   }
+  const allowance = proposalAllowance(
+    state,
+    revision.binding.additionalFixRounds,
+  );
   if (
-    previous.length >=
-      state.settings.maxFixRoundsPerStep +
-        revision.binding.additionalFixRounds +
-        MAX_SIZE_ASSESSMENTS ||
+    !Number.isSafeInteger(allowance) ||
+    previous.length >= allowance ||
     previous.some(
       (entry) =>
         entry.accepted && entry.assessmentAttempt === lineage.attempts.length,

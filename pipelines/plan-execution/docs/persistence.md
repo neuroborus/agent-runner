@@ -67,6 +67,12 @@ are lock-free and acquire neither lease.
 
 Machine-readable current state.
 
+Fingerprint-bound replacement proposal repair pauses require common envelope
+33 and execution state 49, including when retained inside an operator pause.
+The [compatibility migration](../../../docs/architecture/migrations/plan-execution.md#replacement-proposal-repair-pauses)
+preserves released 31/47 fingerprint-free pauses at `IMPLEMENT` and skips
+publication of the withdrawn 32/48 pair.
+
 Persist at least:
 
 - run ID;

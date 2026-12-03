@@ -34,7 +34,13 @@ import {
 } from "./validation-schedule.js";
 
 import { prepareImplementationRecovery } from "./implementation-evidence.js";
-import { createEffectivePlanRevisions } from "./effective-plan.js";
+import {
+  createEffectivePlanRevisions,
+  EFFECTIVE_PLAN_REPAIR_EXHAUSTED,
+  effectivePlanRepairGrant,
+  effectivePlanRepairPauseValid,
+  isEffectivePlanRepairPause,
+} from "./effective-plan.js";
 import { projectPlanProgress, renderPlanProgress } from "./plan-progress.js";
 import {
   clearedCandidateAndTerminalGate,
@@ -92,6 +98,7 @@ import {
   sha256,
   snapshotChangeEvidence,
   stagnationOutputPauseValid,
+  workflowError,
 } from "./workflow-contract.js";
 
 export {
@@ -350,6 +357,11 @@ function publicCode(value) {
 }
 
 function publicResumeState(run) {
+  if (
+    isEffectivePlanRepairPause(run.pause) &&
+    !effectivePlanRepairPauseValid(run)
+  )
+    return null;
   if (run.pause?.reason === "clarification_append_interrupted")
     return (
       run.pipelineState.pendingClarificationAppend?.checkpoint.workflowState ??
@@ -369,6 +381,7 @@ function publicResumeState(run) {
 
 function publicExplanation(pause, fallback) {
   if (isCapabilityPause(pause)) return CAPABILITY_PAUSE_EXPLANATION;
+  if (isEffectivePlanRepairPause(pause)) return EFFECTIVE_PLAN_REPAIR_EXHAUSTED;
   if (pause.reason === "validation_policy_blocked")
     return `${pause.checkpoint}: ${pause.explanation} Preserve the disclosure and safe work. The operator must assess a separately authorized task-compatible disposition or cancel; retry, finding override and a new run cannot waive the cited policy.`;
   const readinessConstraint = commitReadinessConstraint(pause.diagnosticClass);
@@ -736,6 +749,12 @@ function projectStatus(run) {
 }
 
 function validateResumeAction(run, action) {
+  if (isEffectivePlanRepairPause(run.pause)) {
+    if (effectivePlanRepairGrant(run, action) !== null) return;
+    throw new Error(
+      "Replacement proposal repair requires an applicable positive extra-fix-rounds grant.",
+    );
+  }
   if (run.pause?.reason === "validation_policy_blocked")
     throw new Error(
       "A validation-policy stop has no retry or override under frozen authority.",
@@ -1795,6 +1814,96 @@ function migratePlanExecutionStateV45(run) {
   });
 }
 
+function migrateRecoveryCheckpoint(run) {
+  let current = run;
+  while (current.pipelineStateVersion < planExecutionPipeline.stateVersion) {
+    const version = current.pipelineStateVersion;
+    current = {
+      ...current,
+      pipelineState: planExecutionPipeline.migrations[version](current),
+      pipelineStateVersion: version + 1,
+    };
+  }
+  validateRun(current);
+  return current;
+}
+
+const REPAIR_STOP_SAFETY_CODES = new Map([
+  ["project_configuration_changed", "ERR_PROJECT_CONFIGURATION_CHANGED"],
+  ["workspace_changed", "ERR_WORKSPACE_DRIFT"],
+  ["read_only_agent_mutated_repository", "ERR_READ_ONLY_REPOSITORY_CHANGED"],
+  ["unexpected_git_ref_change", "ERR_INTERRUPTED_REPOSITORY_CONTROL_CHANGED"],
+  [
+    "unexpected_remote_configuration_change",
+    "ERR_INTERRUPTED_REPOSITORY_CONTROL_CHANGED",
+  ],
+  [
+    "unexpected_git_identity_change",
+    "ERR_INTERRUPTED_REPOSITORY_CONTROL_CHANGED",
+  ],
+  ["task_input_changed", undefined],
+  ["clarifications_changed", undefined],
+]);
+
+function repairStopSafetySupersedes(next, activity) {
+  const checkpoint = next.pause?.operatorResume;
+  const pause = checkpoint?.pause ?? next.pause;
+  if (
+    !REPAIR_STOP_SAFETY_CODES.has(pause?.reason) ||
+    REPAIR_STOP_SAFETY_CODES.get(pause.reason) !== pause.code ||
+    pause.resumeState !== undefined ||
+    pause.inputRequest !== undefined ||
+    (checkpoint?.workflowState ?? next.pipelineState.workflowState) !==
+      "WAITING_FOR_USER" ||
+    (checkpoint == null ? next.activeTurn : checkpoint.activeTurn) !== null ||
+    !next.pipelineState.preflightComplete
+  )
+    return false;
+  if (activity?.actor !== "runner") return false;
+  if (checkpoint != null)
+    return (
+      activity.phase === "stop" &&
+      activity.kind === "reconciled" &&
+      next.stopRequest?.reconciledRevision === next.revision
+    );
+  // Configuration and workspace guards can supersede an operator pause
+  // before the runner attempts to restore its underlying checkpoint.
+  return (
+    activity.kind === "changed" &&
+    ((pause.reason === "project_configuration_changed" &&
+      activity.phase === "configuration") ||
+      (pause.reason === "workspace_changed" && activity.phase === "workspace"))
+  );
+}
+
+function assertRepairPauseTransition(previous, next, activity) {
+  // Only saved predecessor history can introduce a fingerprint-free pause.
+  if (next.pipelineStateVersion < 49) return;
+  const beforeStop = previous?.pause?.operatorResume;
+  const afterStop = next.pause?.operatorResume;
+  const before = beforeStop?.pause ?? previous?.pause;
+  const after = afterStop?.pause ?? next.pause;
+  const afterIsRepair = isEffectivePlanRepairPause(after);
+  if (isEffectivePlanRepairPause(before)) {
+    if (isDeepStrictEqual(before, after)) return;
+    if (
+      !afterIsRepair &&
+      ((beforeStop == null && afterStop == null) ||
+        repairStopSafetySupersedes(next, activity))
+    )
+      return;
+  } else if (
+    !afterIsRepair ||
+    (after.proposalFingerprint !== undefined &&
+      afterStop == null &&
+      after.resumeState === previous?.pipelineState.workflowState)
+  )
+    return;
+  throw workflowError(
+    "Replacement proposal repair pause changed its suspended checkpoint.",
+  );
+}
+
 // Compare catalog reservations in the same representation during migration.
 function catalogTransitionPredecessor(previous, next) {
   if (
@@ -2129,6 +2238,9 @@ export const planExecutionPipeline = Object.freeze({
     },
     45: migratePlanExecutionStateV45,
     46: ({ pipelineState }) => pipelineState,
+    // Cross the withdrawn version only in memory.
+    47: ({ pipelineState }) => pipelineState,
+    48: ({ pipelineState }) => pipelineState,
   }),
   roles: ROLES,
   roleAccess: planKindPolicy("commit").roleAccess,
@@ -2158,25 +2270,27 @@ export const planExecutionPipeline = Object.freeze({
     status: projectStatus,
   }),
   validateResumeAction,
+  assertInitialRun(run) {
+    assertRepairPauseTransition(null, run);
+  },
+  assertProposedTransition: assertRepairPauseTransition,
+  validateCheckpoint(run) {
+    if (
+      isEffectivePlanRepairPause(run.pause?.operatorResume?.pause ?? run.pause)
+    )
+      migrateRecoveryCheckpoint(run);
+  },
   async prepareRecovery(run, history) {
-    const migrate = (historicalRun) => {
-      let current = historicalRun;
-      while (
-        current.pipelineStateVersion < planExecutionPipeline.stateVersion
-      ) {
-        const migration =
-          planExecutionPipeline.migrations[current.pipelineStateVersion];
-        current = {
-          ...current,
-          pipelineState: migration(current),
-          pipelineStateVersion: current.pipelineStateVersion + 1,
-        };
-      }
-      validateRun(current);
-      return current;
-    };
-    await prepareLegacyConfirmationRecovery(run, history, migrate);
-    await prepareImplementationRecovery(run, history, migrate);
+    await prepareLegacyConfirmationRecovery(
+      run,
+      history,
+      migrateRecoveryCheckpoint,
+    );
+    await prepareImplementationRecovery(
+      run,
+      history,
+      migrateRecoveryCheckpoint,
+    );
     await prepareWritableResultRecovery(run, history);
   },
   workflow: Object.freeze({

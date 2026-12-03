@@ -133,6 +133,14 @@ run. It grants no extra correction round, finding override, or stagnation-histor
 reset. Reviewer-backed `no_progress` continues to expose only public Reviewer
 findings and exact actions accepted by resume validation, including applicable
 fingerprint-bound overrides in independent mode.
+
+When replacement-plan repair exhausts its proposal allowance, `fix_limit_reached`
+shows the suspended checkpoint and offers only `--extra-fix-rounds 1` when that
+grant fits. The grant must be positive and keep the added rounds, total fix
+budget, and proposal limit with its three-slot offset within safe integer bounds.
+It resumes read-only repair of the latest rejected proposal. Ordinary fix-limit
+pauses retain applicable fingerprint-bound finding overrides.
+
 This read-only projection does not itself change the pipeline state version.
 CLI status and MCP status, wait, and activity also expose the persisted resolved
 mode, while `pipelines_list` exposes descriptor-owned values, default, and

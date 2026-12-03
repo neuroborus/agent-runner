@@ -3,6 +3,28 @@
 Read the affected sections before changing this contract. Use the [topic map](README.md)
 for related owners and required reading routes.
 
+## Replacement proposal repair pauses
+
+Execution state 49 adds the compatibility boundary for exhaustion pauses that
+bind the latest rejected replacement proposal to the suspended content
+checkpoint. The descriptor validates direct and operator-retained repair
+pauses on append and cold replay. A new pause in state 49 must name the preceding
+journal checkpoint's content phase and carry the latest exhausted proposal's
+fingerprint. Operator wrapping and restoration retain the exact repair pause
+unless input, repository, or configuration safety supersedes it. Supported
+fingerprint-free predecessors are validated after the existing ordered in-memory
+migration. A released 31/47 fingerprint-free pause remains valid at `IMPLEMENT`
+and retains that checkpoint through migration.
+
+Execution versions 47 and 48 migrate by identity. The withdrawn 32/48 pair
+reserved version 48, which the migration crosses only in memory. The public
+load gate refuses a persisted execution state 48 under any envelope. The runner
+publishes [envelope 33](common-envelope.md#replacement-proposal-repair-barrier)
+and execution state 49 together for a legacy continuation under the execution
+lease. Historical journal bytes, pending effects, receipts and consumed
+allowances are preserved. An applicable positive additional-fix-round grant
+resumes the same read-only repair at its saved checkpoint.
+
 ## Commit-effect compatibility
 
 Plan execution persists each prepared or consumed one-shot commit authorization

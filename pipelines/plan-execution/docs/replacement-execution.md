@@ -52,6 +52,14 @@ An unchanged repair retains its rejected proposal and findings, pausing at
 `effective_plan_output_invalid` for an explicit retry of the same read-only
 repair. It cannot attempt acceptance or retire the rejected report.
 
+When distinct rejected proposals exhaust the original step's allowance, the
+`fix_limit_reached` pause binds the latest rejected proposal fingerprint and
+the actual suspended checkpoint (`IMPLEMENT`, `CHECK_AND_FIX`, `CLEAN_CONFIRM`,
+`REVIEW`, or `CONFIRM` under the existing mode rules). A positive additional-round
+grant is the sole continuation. The grant extends the existing lineage allowance
+and resumes the same read-only repair with its assessment binding, findings,
+pending correction and spent allowances intact.
+
 Output exhaustion retains the exact read-only assessment, plan-review/repair or
 revision-discovery checkpoint, independently of the suspended content phase.
 Resume reconstructs that checkpoint without reserving another assessment or

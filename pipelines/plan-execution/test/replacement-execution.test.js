@@ -1,9 +1,15 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
+import { createRunStore as createRegistryRunStore } from "../../../src/pipeline-registry.js";
+import { preparePipelineMigration } from "../../../src/runner/migration.js";
+import {
+  restoreOperatorPause,
+  stopSettlement,
+} from "../../../src/runner/stops.js";
 import { createRunStore } from "../../../src/state/index.js";
 
 import {
@@ -79,6 +85,8 @@ async function fixture(
     exhaustPhase,
     mutatePhase,
     unchangedPlanRepair = false,
+    exhaustPlanRepairs = false,
+    runId,
     stopAfterPreparation = false,
     revisionDiscovery,
     decisionRole,
@@ -118,6 +126,7 @@ async function fixture(
   );
   const f = await createFixture(t, {
     mode,
+    runId,
     workWorker: worker,
     workReviewer: [
       decisionRole === "reviewer"
@@ -153,6 +162,26 @@ async function fixture(
       }
     },
     onTransition(run) {
+      const state = run.pipelineState;
+      if (
+        exhaustPlanRepairs &&
+        state.workflowState === "REVIEW" &&
+        state.pendingCorrection &&
+        state.effectivePlanRevisions.revisions.length === 0
+      ) {
+        const fingerprint = state.repositoryBaseline.contentFingerprint;
+        const { findings } = reviewFindings("R1");
+        f.persistPipelineState({
+          ...state,
+          findings,
+          candidateReviewedFingerprint: fingerprint,
+          candidateReviewResult: {
+            status: "FINDINGS",
+            findingIds: ["R1"],
+            fingerprint,
+          },
+        });
+      }
       if (
         ownedFinding &&
         !boundFinding &&
@@ -356,22 +385,24 @@ async function fixture(
         await writeFile(join(request.cwd, "source.js"), "Unexpected edit.\n");
       }
       if (
-        unchangedPlanRepair &&
+        (unchangedPlanRepair || exhaustPlanRepairs) &&
         request.schema?.properties?.replacementPlan &&
         !request.schema.properties.bindingFingerprint
       ) {
         turns.push([role, f.currentRun.activeTurn.phase, request.access]);
         planRepairs++;
+        const unchanged = planRepairs === (exhaustPlanRepairs ? 4 : 1);
+        const repair = exhaustPlanRepairs
+          ? `Implement the reader with dependency detail ${planRepairs}.`
+          : "Implement the reader while preserving dependencies.";
+        const latest =
+          f.currentRun.pipelineState.effectivePlanRevisions.revisions.at(-1);
         return {
           sessionId: `${role}-${turns.length}`,
           structured: {
-            replacementPlan:
-              planRepairs === 1
-                ? replacementPlan
-                : replacementPlan.replace(
-                    "Implement the reader.",
-                    "Implement the reader while preserving dependencies.",
-                  ),
+            replacementPlan: unchanged
+              ? latest.replacementPlan
+              : replacementPlan.replace("Implement the reader.", repair),
           },
         };
       }
@@ -409,7 +440,7 @@ async function fixture(
               findings: true,
             },
           };
-          if (unchangedPlanRepair && !rejectedPlan) {
+          if (exhaustPlanRepairs || (unchangedPlanRepair && !rejectedPlan)) {
             rejectedPlan = true;
             structured.status = "FINDINGS";
             structured.reason = "State the dependency-preservation obligation.";
@@ -1810,6 +1841,625 @@ test("an unchanged rejected plan repair pauses without losing findings or accept
     resumed.pipelineState.commitSizeAssessment.lineages[0].attempts.length,
     1,
   );
+});
+
+function atRepairVersions(run, schemaVersion, pipelineStateVersion) {
+  return {
+    ...run,
+    schemaVersion,
+    pipelineStateVersion,
+    runtimeCompatibility: {
+      ...run.runtimeCompatibility,
+      runStateVersion: schemaVersion,
+    },
+  };
+}
+
+async function repairPauseStore(t, saved, pipelineStateVersion) {
+  const stateRoot = await mkdtemp(join(tmpdir(), "repair-pause-store-"));
+  t.after(() => rm(stateRoot, { recursive: true, force: true }));
+  const open = () => createRegistryRunStore({ stateRoot });
+  const store = open();
+  const { directoryPath, lease, state } = await store.createRun({
+    runId: saved.runId,
+    pipelineId: saved.pipelineId,
+    pipelineStateVersion,
+    projectPath: saved.projectPath,
+    taskPath: saved.taskPath,
+    roles: saved.roles,
+    hashes: saved.hashes,
+    counters: saved.counters,
+    childSessions: saved.sessionLineage.children,
+    pipelineState: {
+      ...saved.pipelineState,
+      workflowState: saved.pause.resumeState,
+    },
+  });
+  t.after(() => lease.release().catch(() => {}));
+  const statePath = join(directoryPath, "state.json");
+  const eventsPath = join(directoryPath, "events.jsonl");
+  const readBytes = () =>
+    Promise.all([readFile(statePath, "utf8"), readFile(eventsPath, "utf8")]);
+  return {
+    store,
+    open,
+    lease,
+    state,
+    stateRoot,
+    statePath,
+    eventsPath,
+    readBytes,
+  };
+}
+
+function invalidRepairPause(message) {
+  return (error) =>
+    (error.code === "ERR_INVALID_RUN_STATE" ||
+      (error.code === "ERR_INVALID_EVENT_LOG" &&
+        error.cause?.code === "ERR_INVALID_RUN_STATE")) &&
+    (error.cause?.message ?? error.message).includes(message);
+}
+
+async function roundTripRepairPause(t, saved) {
+  const f = await repairPauseStore(t, saved, 49);
+  const { store, lease, stateRoot, statePath, eventsPath, readBytes } = f;
+  const { runId } = f.state;
+  const patch = { pipelineState: saved.pipelineState, pause: saved.pause };
+  const { proposalFingerprint, ...unbound } = saved.pause;
+  const invalidPauses = [
+    { ...unbound, proposalFingerprint: "0".repeat(proposalFingerprint.length) },
+    unbound,
+  ];
+  const invalid = invalidRepairPause(
+    "Invalid exhausted replacement proposal pause.",
+  );
+  const before = await readBytes();
+  for (const pause of invalidPauses) {
+    await assert.rejects(
+      store.transitionRun(lease, { ...patch, pause }),
+      invalid,
+    );
+    assert.deepEqual(await readBytes(), before);
+  }
+  const direct = await store.transitionRun(lease, patch);
+  assert.equal(direct.schemaVersion, 33);
+  assert.equal(direct.pipelineStateVersion, 49);
+  const request = await store.requestOperatorStop({
+    runId,
+    expectedRevision: direct.revision,
+    kind: "pause_requested",
+    idempotencyKey: "retain-repair-pause",
+  });
+  const pending = await store.loadRun(runId);
+  const { patch: settled } = stopSettlement(pending, patch, null);
+  const pendingBytes = await readBytes();
+  const misplacedFingerprint = invalidRepairPause(
+    "An operator pause cannot carry a proposal fingerprint.",
+  );
+  const invalidRetained = invalidPauses.map((pause) => [
+    {
+      ...settled.pause,
+      operatorResume: { ...settled.pause.operatorResume, pause },
+    },
+    invalid,
+  ]);
+  invalidRetained.push([
+    { ...settled.pause, proposalFingerprint },
+    misplacedFingerprint,
+  ]);
+  for (const [pause, refused] of invalidRetained) {
+    await assert.rejects(
+      store.completeOperatorStop(lease, {
+        requestId: request.requestId,
+        patch: { ...settled, pause },
+      }),
+      refused,
+    );
+    assert.deepEqual(await readBytes(), pendingBytes);
+  }
+  const retained = await store.completeOperatorStop(lease, {
+    requestId: request.requestId,
+    patch: settled,
+  });
+  await lease.release();
+  const cold = f.open();
+  assert.deepEqual(await cold.loadRun(runId), retained);
+  assert.deepEqual(retained.pause.operatorResume.pause, saved.pause);
+  const restorationLease = await cold.acquireRunLease(runId);
+  let restored;
+  try {
+    restored = await cold.transitionRun(
+      restorationLease,
+      restoreOperatorPause(retained),
+    );
+  } finally {
+    await restorationLease.release();
+  }
+  assert.deepEqual(restored.pause, direct.pause);
+  assert.deepEqual(restored.pipelineState, direct.pipelineState);
+  assert.deepEqual(restored.counters, direct.counters);
+
+  const [, exactEvents] = await readBytes();
+  const events = exactEvents.trimEnd().split("\n");
+  const actionsPath = join(stateRoot, "actions");
+  const existingActions = await readdir(actionsPath);
+  const floor = invalidRepairPause(
+    "requires envelope 33 and execution state 49",
+  );
+  const belowMinimum = [
+    [31, 49],
+    [33, 47],
+  ];
+  const first = JSON.parse(events[0]);
+  for (const [envelope, execution] of belowMinimum) {
+    const predecessor = atRepairVersions(first.state, envelope, execution);
+    const stateBytes = JSON.stringify(predecessor);
+    const eventBytes = `${JSON.stringify({
+      ...first,
+      schemaVersion: envelope,
+      state: predecessor,
+    })}\n`;
+    await writeFile(statePath, stateBytes);
+    await writeFile(eventsPath, eventBytes);
+    const writer = f.open();
+    const lease = await writer.acquireRunLease(runId);
+    try {
+      for (const pause of [direct.pause, retained.pause]) {
+        await assert.rejects(
+          writer.transitionRun(lease, { ...patch, pause }),
+          floor,
+        );
+        assert.deepEqual(await readBytes(), [stateBytes, eventBytes]);
+      }
+    } finally {
+      await lease.release();
+    }
+  }
+
+  for (const checkpoint of [direct, retained]) {
+    const index = checkpoint.revision - 1;
+    const event = JSON.parse(events[index]);
+    const invalidCheckpoints =
+      checkpoint === direct
+        ? invalidPauses.map((pause) => [pause, invalid])
+        : invalidRetained;
+    for (const [bad, refused] of [
+      ...belowMinimum.map(([envelope, execution]) => [
+        atRepairVersions(checkpoint, envelope, execution),
+        floor,
+      ]),
+      ...invalidCheckpoints.map(([pause, refused]) => [
+        { ...checkpoint, pause },
+        refused,
+      ]),
+    ]) {
+      const eventBytes = [
+        ...events.slice(0, index),
+        JSON.stringify({
+          ...event,
+          schemaVersion: bad.schemaVersion,
+          state: bad,
+        }),
+        "",
+      ].join("\n");
+      await writeFile(eventsPath, eventBytes);
+      for (const stateBytes of [
+        JSON.stringify(bad),
+        JSON.stringify(JSON.parse(events[index - 1]).state),
+      ]) {
+        await writeFile(statePath, stateBytes);
+        const reader = f.open();
+        await assert.rejects(
+          reader.requestOperatorStop({
+            runId,
+            expectedRevision: checkpoint.revision,
+            kind: "cancel_requested",
+            idempotencyKey: "refuse-invalid-repair-pause",
+          }),
+          refused,
+        );
+        assert.deepEqual(await readBytes(), [stateBytes, eventBytes]);
+        assert.deepEqual(await readdir(actionsPath), existingActions);
+      }
+    }
+  }
+  return restored;
+}
+
+async function assertRepairPausePhaseBinding(t, saved) {
+  const { store, open, lease, state, statePath, eventsPath, readBytes } =
+    await repairPauseStore(t, saved, 49);
+  assert.equal(saved.pause.resumeState, "REVIEW");
+  const pause = { ...saved.pause, resumeState: "IMPLEMENT" };
+  const unbound = { ...pause };
+  delete unbound.proposalFingerprint;
+  const ordinary = { reason: "fix_limit_reached", resumeState: "IMPLEMENT" };
+  // Both phases are valid for this state in isolation. Only the journal can
+  // distinguish the phase that was suspended.
+  for (const candidate of [pause, unbound, ordinary])
+    planExecutionPipeline.workflow.validateRun({ ...saved, pause: candidate });
+  const refused = (error) =>
+    (error.cause ?? error).code === "ERR_INVALID_PLAN_EXECUTION_STATE" &&
+    (error.cause ?? error).message ===
+      "Replacement proposal repair pause changed its suspended checkpoint.";
+  const patch = { pipelineState: saved.pipelineState, pause: saved.pause };
+  const before = await readBytes();
+  for (const candidate of [pause, unbound]) {
+    await assert.rejects(
+      store.transitionRun(lease, { ...patch, pause: candidate }),
+      refused,
+    );
+    assert.deepEqual(await readBytes(), before);
+  }
+  const direct = await store.transitionRun(lease, patch);
+  const request = await store.requestOperatorStop({
+    runId: state.runId,
+    expectedRevision: direct.revision,
+    kind: "pause_requested",
+    idempotencyKey: "retain-suspended-phase",
+  });
+  const pending = await store.loadRun(state.runId);
+  const { patch: settled } = stopSettlement(pending, patch, null);
+  const wrap = (candidate) => ({
+    ...settled.pause,
+    operatorResume: { ...settled.pause.operatorResume, pause: candidate },
+  });
+  const pendingBytes = await readBytes();
+  for (const candidate of [pause, ordinary]) {
+    await assert.rejects(
+      store.completeOperatorStop(lease, {
+        requestId: request.requestId,
+        patch: { ...settled, pause: wrap(candidate) },
+      }),
+      refused,
+    );
+    assert.deepEqual(await readBytes(), pendingBytes);
+  }
+  const retained = await store.completeOperatorStop(lease, {
+    requestId: request.requestId,
+    patch: settled,
+  });
+  const restore = restoreOperatorPause(retained);
+  const retainedBytes = await readBytes();
+  for (const candidate of [pause, ordinary]) {
+    await assert.rejects(
+      store.transitionRun(lease, { ...restore, pause: candidate }),
+      refused,
+    );
+    assert.deepEqual(await readBytes(), retainedBytes);
+  }
+  const restored = await store.transitionRun(lease, restore);
+
+  await store.requestOperatorStop({
+    runId: state.runId,
+    expectedRevision: restored.revision,
+    kind: "cancel_requested",
+    idempotencyKey: "cancel-during-configuration-drift",
+  });
+  const canceled = await store.settleCheckpoint(
+    lease,
+    (current) =>
+      stopSettlement(current, patch, null, {
+        code: "ERR_PROJECT_CONFIGURATION_CHANGED",
+      }),
+    { validate: planExecutionPipeline.workflow.validateRun },
+  );
+  await lease.release();
+  assert.deepEqual(await open().loadRun(state.runId), canceled);
+  assert.deepEqual(canceled.pause.operatorResume.pause, {
+    reason: "project_configuration_changed",
+    code: "ERR_PROJECT_CONFIGURATION_CHANGED",
+  });
+
+  const [, journal] = await readBytes();
+  const events = journal.trimEnd().split("\n");
+  for (const [checkpoint, wrongPause] of [
+    [direct, pause],
+    [direct, unbound],
+    [retained, wrap(pause)],
+    [retained, wrap(ordinary)],
+    [restored, pause],
+    [restored, ordinary],
+  ]) {
+    const index = checkpoint.revision - 1;
+    const event = JSON.parse(events[index]);
+    const bad = JSON.stringify({
+      ...event,
+      state: { ...checkpoint, pause: wrongPause },
+    });
+    const journalBytes = `${[...events.slice(0, index), bad].join("\n")}\n`;
+    const stateBytes = JSON.stringify(JSON.parse(events[index - 1]).state);
+    await writeFile(eventsPath, journalBytes);
+    await writeFile(statePath, stateBytes);
+    await assert.rejects(open().loadRun(state.runId), refused);
+    assert.deepEqual(await readBytes(), [stateBytes, journalBytes]);
+  }
+}
+
+async function migrateLegacyRepairPause(t, saved, grant, envelope) {
+  const f = await repairPauseStore(t, saved, 47);
+  const { store, lease, statePath, eventsPath, readBytes } = f;
+  const legacyPause = { ...saved.pause, resumeState: "IMPLEMENT" };
+  delete legacyPause.proposalFingerprint;
+  const written = await store.transitionRun(lease, {
+    pipelineState: saved.pipelineState,
+    pause: legacyPause,
+  });
+  await lease.release();
+  const [, journal] = await readBytes();
+  const prefix = journal.replace(/[^\n]+/gu, (line) => {
+    const event = JSON.parse(line);
+    return JSON.stringify({
+      ...event,
+      schemaVersion: envelope,
+      state: atRepairVersions(event.state, envelope, 47),
+    });
+  });
+  const predecessor = atRepairVersions(written, envelope, 47);
+  const snapshot = JSON.stringify(predecessor);
+  await writeFile(eventsPath, prefix);
+  await writeFile(statePath, snapshot);
+
+  const cold = f.open();
+  const { runId } = predecessor;
+  assert.deepEqual(await cold.loadRun(runId), predecessor);
+  assert.deepEqual(await readBytes(), [snapshot, prefix]);
+  const compatible = preparePipelineMigration(
+    predecessor,
+    planExecutionPipeline,
+  );
+  assert.deepEqual(compatible.pipelineState, predecessor.pipelineState);
+  assert.deepEqual(
+    planExecutionPipeline.projections.pause(compatible).nextActions,
+    [{ type: "resume", action: grant }],
+  );
+  assert.throws(
+    () => planExecutionPipeline.validateResumeAction(compatible, null),
+    /extra-fix-rounds/u,
+  );
+  planExecutionPipeline.validateResumeAction(compatible, grant);
+  const stopInput = {
+    runId,
+    expectedRevision: predecessor.revision,
+    kind: "pause_requested",
+    idempotencyKey: "pause-before-repair-migration",
+  };
+  const request = await cold.requestOperatorStop(stopInput);
+  const pending = await f.open().loadRun(runId);
+  assert.deepEqual(pending, {
+    ...predecessor,
+    revision: request.revision,
+    updatedAt: pending.updatedAt,
+    stopRequest: pending.stopRequest,
+  });
+  assert.deepEqual(await cold.loadStopCheckpoint(runId), predecessor);
+  const [, stopPrefix] = await readBytes();
+  assert.ok(stopPrefix.startsWith(prefix));
+  const migrationLease = await cold.acquireRunLease(runId);
+  let migrated;
+  try {
+    migrated = await cold.migrateRun(migrationLease, compatible, {
+      activity: {
+        actor: "runner",
+        phase: "runtime",
+        kind: "migrated",
+        message: "Migrated the repair pause.",
+      },
+    });
+    assert.equal(migrated.schemaVersion, 33);
+    assert.equal(migrated.pipelineStateVersion, 49);
+    assert.equal(migrated.revision, request.revision + 1);
+    assert.deepEqual(migrated.stopRequest, pending.stopRequest);
+    const { patch } = stopSettlement(
+      migrated,
+      { pipelineState: migrated.pipelineState, pause: migrated.pause },
+      null,
+    );
+    const settled = await cold.completeOperatorStop(migrationLease, {
+      requestId: request.requestId,
+      patch,
+    });
+    assert.deepEqual(settled.pause.operatorResume.pause, legacyPause);
+    migrated = await cold.transitionRun(
+      migrationLease,
+      restoreOperatorPause(settled),
+    );
+  } finally {
+    await migrationLease.release();
+  }
+  assert.deepEqual(migrated.pause, legacyPause);
+  assert.deepEqual(migrated.pipelineState, predecessor.pipelineState);
+  assert.deepEqual(migrated.counters, predecessor.counters);
+  assert.ok((await readFile(eventsPath, "utf8")).startsWith(stopPrefix));
+  await writeFile(statePath, snapshot);
+  const replay = f.open();
+  assert.deepEqual(await replay.loadRun(runId), migrated);
+  assert.deepEqual(await replay.requestOperatorStop(stopInput), request);
+  planExecutionPipeline.validateResumeAction(migrated, grant);
+  return migrated;
+}
+
+const exhaustedRepairOptions = {
+  mode: "independent",
+  exhaustPlanRepairs: true,
+  runId: "11111111-1111-4111-8111-111111111111",
+};
+
+test("the released fingerprint-free IMPLEMENT repair pause migrates without renewing allowances", async (t) => {
+  const { f, turns, commits } = await fixture(t, exhaustedRepairOptions);
+  const settings = { ...SETTINGS, maxFixRoundsPerStep: 1 };
+  const paused = await f.run(settings);
+  assert.equal(paused.pause.reason, "fix_limit_reached");
+  await t.test(
+    "current repair pauses retain their journal binding",
+    async (t) => {
+      await assertRepairPausePhaseBinding(t, paused);
+    },
+  );
+  const grant = { type: "extra-fix-rounds", amount: 1 };
+  await t.test("envelope 30 before stop admission", async (t) => {
+    await migrateLegacyRepairPause(t, paused, grant, 30);
+  });
+  const migrated = await migrateLegacyRepairPause(t, paused, grant, 31);
+  const before = turns.length;
+  const resumed = await runPlanExecution({
+    action: grant,
+    run: migrated,
+    runtime: f.runtime,
+    settings,
+  });
+  assert.equal(resumed.pause.reason, "effective_plan_output_invalid");
+  assert.equal(resumed.pause.resumeState, "IMPLEMENT");
+  assert.deepEqual(resumed.pipelineState, {
+    ...paused.pipelineState,
+    additionalFixRounds: 1,
+  });
+  assert.deepEqual(resumed.counters, paused.counters);
+  assert.deepEqual(turns.slice(before), [
+    ["worker", "effective-plan", "read-only"],
+  ]);
+  assert.equal(commits(), 0);
+});
+
+test("an exhausted replacement repair reloads at REVIEW and a grant retries only the read-only proposal", async (t) => {
+  const { f, turns, captured, restored, commits } = await fixture(t, {
+    ...exhaustedRepairOptions,
+    boundaryLines: 2700,
+    repairGrowth: true,
+  });
+  const settings = { ...SETTINGS, maxFixRoundsPerStep: 1 };
+  const paused = await f.run(settings);
+  const saved = JSON.parse(JSON.stringify(paused));
+  planExecutionPipeline.workflow.validateRun(saved);
+  const state = saved.pipelineState;
+  assert.equal(saved.pause?.reason, "fix_limit_reached");
+  assert.equal(state.pendingCorrection, true);
+  assert.equal(saved.counters.fixRounds, 1);
+  const { revisions } = state.effectivePlanRevisions;
+  assert.equal(revisions.length, 4);
+  assert.equal(
+    new Set(revisions.map(({ replacementPlan }) => replacementPlan)).size,
+    4,
+  );
+  assert.ok(
+    revisions.every(
+      ({ accepted, reports }) => !accepted && reports[0]?.status === "FINDINGS",
+    ),
+  );
+
+  const grant = { type: "extra-fix-rounds", amount: 1 };
+  const restoredCheckpoint = await roundTripRepairPause(t, saved);
+  const override = { type: "override-finding", findingId: "R1" };
+  const ordinaryFixPause = {
+    ...saved,
+    pause: {
+      reason: "fix_limit_reached",
+      resumeState: "RESOLVE_FINDINGS",
+      fixRounds: 1,
+    },
+  };
+  planExecutionPipeline.workflow.validateRun(ordinaryFixPause);
+  planExecutionPipeline.validateResumeAction(ordinaryFixPause, override);
+
+  const projected = planExecutionPipeline.projections.pause(restoredCheckpoint);
+  assert.equal(projected.resumeState, "REVIEW");
+  assert.deepEqual(projected.nextActions, [{ type: "resume", action: grant }]);
+  planExecutionPipeline.validateResumeAction(restoredCheckpoint, grant);
+  const run = (action) =>
+    runPlanExecution({
+      action,
+      run: restoredCheckpoint,
+      runtime: f.runtime,
+      settings,
+    });
+  const before = turns.length;
+  for (const action of [
+    null,
+    override,
+    { ...grant, amount: 0 },
+    { ...grant, amount: Number.MAX_SAFE_INTEGER },
+    { ...grant, amount: Number.MAX_SAFE_INTEGER - 1 },
+  ]) {
+    assert.throws(
+      () =>
+        planExecutionPipeline.validateResumeAction(restoredCheckpoint, action),
+      /extra-fix-rounds/u,
+    );
+    await assert.rejects(
+      run(action),
+      /extra-fix-rounds|resume action is invalid/u,
+    );
+  }
+  assert.equal(f.currentRun, paused);
+  assert.equal(turns.length, before);
+  for (const invalid of [
+    {
+      ...saved,
+      pause: { ...saved.pause, proposalFingerprint: revisions[0].fingerprint },
+    },
+    { ...saved, pipelineState: { ...state, additionalFixRounds: 1 } },
+  ]) {
+    assert.throws(
+      () => planExecutionPipeline.workflow.validateRun(invalid),
+      /Invalid exhausted replacement proposal pause/u,
+    );
+    assert.deepEqual(
+      planExecutionPipeline.projections.pause(invalid).nextActions,
+      [],
+    );
+  }
+
+  const snapshot = await f.runtime.git.snapshot({ allowedPaths: [] });
+  const firstResumeTransition = f.transitions.length;
+  const unchanged = await run(grant);
+  const grantTransition = f.transitions
+    .slice(firstResumeTransition)
+    .find(({ patch }) => patch.pipelineState?.additionalFixRounds === 1);
+  assert.equal(grantTransition.patch.pause, null);
+  assert.deepEqual(grantTransition.patch.pipelineState, {
+    ...state,
+    workflowState: "REVIEW",
+    additionalFixRounds: 1,
+  });
+  planExecutionPipeline.workflow.validateRun(unchanged);
+  assert.equal(unchanged.pause?.reason, "effective_plan_output_invalid");
+  assert.equal(unchanged.pause.resumeState, "REVIEW");
+  assert.deepEqual(unchanged.pipelineState, {
+    ...state,
+    additionalFixRounds: 1,
+  });
+  assert.deepEqual(unchanged.counters, saved.counters);
+  assert.deepEqual(turns.slice(before), [
+    ["worker", "effective-plan", "read-only"],
+  ]);
+
+  const beforeRetry = turns.length;
+  const resumed = await f.run();
+  planExecutionPipeline.workflow.validateRun(resumed);
+  assert.equal(resumed.pause?.reason, "fix_limit_reached");
+  assert.equal(resumed.pause.resumeState, "REVIEW");
+  const after = resumed.pipelineState;
+  assert.equal(after.additionalFixRounds, 1);
+  assert.equal(after.pendingCorrection, true);
+  assert.deepEqual(after.findings, state.findings);
+  assert.deepEqual(resumed.counters, saved.counters);
+  assert.deepEqual(after.commitSizeAssessment, state.commitSizeAssessment);
+  assert.deepEqual(
+    after.effectivePlanRevisions.revisions.slice(0, -1),
+    revisions,
+  );
+  const retry = after.effectivePlanRevisions.revisions.at(-1);
+  assert.equal(retry.number, 5);
+  assert.equal(retry.accepted, false);
+  assert.equal(retry.reports[0].status, "FINDINGS");
+  assert.deepEqual(turns.slice(beforeRetry), [
+    ["worker", "effective-plan", "read-only"],
+    ["reviewer", "effective-plan", "read-only"],
+  ]);
+  await f.runtime.git.assertUnchanged(snapshot);
+  assert.equal(captured.size, 0);
+  assert.equal(restored.size, 0);
+  assert.equal(commits(), 0);
 });
 
 test("selecting complete revision validation retains amendment proof while retiring its work units", async (t) => {

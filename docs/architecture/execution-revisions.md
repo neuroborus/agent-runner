@@ -178,3 +178,9 @@ than treating its read-only phase as the suspended content phase. Reconstruction
 retains assessment reservations and correction accounting.
 An unchanged repair of a rejected plan preserves its report and offers an
 explicit read-only repair retry through the shared CLI/MCP pause projection.
+An exhausted proposal repair persists the suspended content checkpoint and the
+latest rejected proposal fingerprint. Strict reload checks the rejected proposal
+against the current step and its original-step proposal allowance. The descriptor
+and workflow accept only a positive additional-round grant that fits the fix
+budget and the three-slot proposal offset. Resume retains the assessment and
+proposal history and dispatches the same read-only repair.
