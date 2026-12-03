@@ -45,7 +45,8 @@ which reconciliation wraps once as `operator_canceled` without provider work.
 
 Writable partial changes advance the baseline only after the unchanged-index
 and Git-control checks pass. They invalidate candidate, finalization, and
-confirmation evidence and charge actual correction work once. A request racing
+confirmation evidence, clear a spent or pending finalization correction bound
+to the earlier content, and charge actual correction work once. A request racing
 `HANDOFF` performs inspection only: a fully staged accepted result is accounted
 as completed, a fully staged result that fails the late staged hygiene check
 takes the terminal `handoff_whitespace_rejected` disposition, an untouched

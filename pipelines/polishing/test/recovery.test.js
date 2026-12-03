@@ -4,6 +4,10 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 
 import {
+  attachAvailability,
+  availabilityFailure,
+} from "../../../test/support/availability.js";
+import {
   attachOutputExhaustion,
   outputExhaustion,
 } from "../../../test/support/output-exhaustion.js";
@@ -1383,6 +1387,167 @@ test("invalidates retained finalization after content-changing interrupted termi
       .length,
     2,
   );
+});
+
+for (const [failure, changed] of [
+  ["availability", true],
+  ["availability", false],
+  ["output exhaustion", true],
+]) {
+  test(`${failure} ${changed ? "clears" : "keeps"} a spent finalization correction for ${changed ? "changed" : "unchanged"} repair content`, async (t) => {
+    let spent;
+    const fixture = await createFixture(t, {
+      worker: [
+        clarificationReady(),
+        bootstrapReady("Worker"),
+        reconciliationResolved(),
+        polishingCompleted(),
+        invalidProductionFinalization(),
+        finalizationFailed(),
+        resolution("FIX"),
+        finalizationPassed(),
+      ],
+      async onRoleRun(_role, request, _turn, { projectPath }) {
+        if (
+          spent === undefined &&
+          request.schema === FINDING_RESOLUTION_SCHEMA &&
+          request.access === "workspace-write"
+        ) {
+          spent = fixture.currentRun.pipelineState.finalizationCorrection;
+          if (changed) {
+            await writeFile(join(projectPath, "tracked.txt"), "partial fix\n");
+          }
+          throw failure === "availability"
+            ? availabilityFailure()
+            : outputExhaustion();
+        }
+      },
+    });
+
+    if (failure === "availability") {
+      const retry = attachAvailability(fixture);
+      const completed = await fixture.run();
+      const scheduled = retry.scheduled[0];
+      const { pipelineState } = scheduled;
+      assert.notEqual(spent, null);
+      polishingPipeline.workflow.validateRun(scheduled);
+      assert.equal(pipelineState.workflowState, "RESOLVE_FINDINGS");
+      if (changed) {
+        assert.equal(pipelineState.finalizationCorrection, null);
+        assert.equal(pipelineState.pendingFinalizationCorrection, null);
+        assert.equal(
+          scheduled.availabilityRetry.contentFingerprint,
+          pipelineState.repositoryBaseline.contentFingerprint,
+        );
+        assert.notEqual(
+          pipelineState.repositoryBaseline.contentFingerprint,
+          spent.contentFingerprint,
+        );
+        assert.equal(pipelineState.finalizationResult.status, "FAIL");
+        assert.equal(pipelineState.pendingCorrection, true);
+      } else {
+        assert.deepEqual(pipelineState.finalizationCorrection, spent);
+        assert.equal(
+          pipelineState.repositoryBaseline.contentFingerprint,
+          spent.contentFingerprint,
+        );
+      }
+      assert.equal(completed.pipelineState.workflowState, "DONE");
+      assert.equal(completed.counters.fixRounds, 1);
+      return;
+    }
+
+    attachOutputExhaustion(fixture);
+    const paused = await fixture.run();
+    polishingPipeline.workflow.validateRun(paused);
+    assert.equal(paused.pause.reason, "output_exhausted");
+    assert.equal(paused.pause.resumeState, "RESOLVE_FINDINGS");
+    assert.equal(paused.activeTurn, null);
+    assert.equal(paused.pipelineState.finalizationCorrection, null);
+    assert.equal(paused.pipelineState.pendingFinalizationCorrection, null);
+    assert.equal(paused.pipelineState.finalizationResult.status, "FAIL");
+    assert.equal(
+      await readFile(join(fixture.projectPath, "tracked.txt"), "utf8"),
+      "partial fix\n",
+    );
+    const completed = await fixture.run();
+    assert.equal(completed.pipelineState.workflowState, "DONE");
+    assert.equal(completed.counters.fixRounds, paused.counters.fixRounds);
+  });
+}
+
+test("operator stop clears a spent lazy finalization correction for changed repair content", async (t) => {
+  const interruption = Object.assign(
+    new Error("Execution process ownership is unverifiable."),
+    { code: "ERR_EXECUTION_PROCESS_UNVERIFIABLE" },
+  );
+  let interrupted = false;
+  const fixture = await createFixture(t, {
+    mode: "lazy",
+    worker: [
+      clarificationReady(),
+      bootstrapReady("Worker"),
+      polishingCompleted(),
+      checkAndFix(),
+      candidateClean(),
+      invalidProductionFinalization(),
+      finalizationFailed(),
+      checkAndFix(),
+      candidateClean(),
+      finalizationPassed(),
+      cleanConfirmation(),
+    ],
+    async onRoleRun(_role, request, _turn, { projectPath }) {
+      if (
+        !interrupted &&
+        request.schema === FINDING_RESOLUTION_SCHEMA &&
+        request.access === "workspace-write"
+      ) {
+        interrupted = true;
+        await writeFile(join(projectPath, "tracked.txt"), "stopped fix\n");
+        throw interruption;
+      }
+    },
+  });
+
+  await assert.rejects(fixture.run(), (error) => error === interruption);
+  const before = fixture.currentRun;
+  assert.deepEqual(before.activeTurn, {
+    role: "worker",
+    phase: "resolve-findings",
+  });
+  assert.notEqual(before.pipelineState.finalizationCorrection, null);
+
+  const stopped = await runPolishing({
+    run: before,
+    runtime: fixture.runtime,
+    operatorStop: true,
+  });
+  polishingPipeline.workflow.validateRun(stopped);
+  assert.equal(stopped.pipelineState.workflowState, "CHECK_AND_FIX");
+  assert.equal(stopped.pipelineState.finalizationCorrection, null);
+  assert.equal(stopped.pipelineState.pendingFinalizationCorrection, null);
+  assert.equal(stopped.pipelineState.pendingCorrection, true);
+  assert.equal(stopped.activeTurn, null);
+  assert.equal(
+    await readFile(join(fixture.projectPath, "tracked.txt"), "utf8"),
+    "stopped fix\n",
+  );
+  assert.equal(
+    stopped.pipelineState.repositoryBaseline.indexFingerprint,
+    before.pipelineState.repositoryBaseline.indexFingerprint,
+  );
+  assert.equal(stopped.counters.fixRounds, before.counters.fixRounds + 1);
+
+  const repeated = await runPolishing({
+    run: stopped,
+    runtime: fixture.runtime,
+    operatorStop: true,
+  });
+  assert.deepEqual(repeated.counters, stopped.counters);
+
+  const completed = await fixture.run();
+  assert.equal(completed.pipelineState.workflowState, "DONE");
 });
 
 test("clears a legacy reconciled correction marker without replaying the turn", async (t) => {

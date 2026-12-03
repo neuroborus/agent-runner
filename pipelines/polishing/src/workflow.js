@@ -2460,9 +2460,6 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
                   inactivityFailure
                     ? {
                         workflowState: current.workflowState,
-                        finalizationCorrection: current.finalizationCorrection,
-                        pendingFinalizationCorrection:
-                          current.pendingFinalizationCorrection,
                         findings: current.findings,
                         primaryFindings: current.primaryFindings,
                         lazyCorrections: current.lazyCorrections,
@@ -8951,6 +8948,8 @@ ${JSON.stringify(checkpoint.diagnostics, null, 2)}`,
             {
               ...current,
               ...clearedCandidateAndTerminalGate(),
+              finalizationCorrection: null,
+              pendingFinalizationCorrection: null,
               workflowState,
               repositoryBaseline: inspected,
               finalizationRecovery: {

@@ -74,7 +74,9 @@ turn retirement, and the exhaustion pause are persisted together. Content-changi
 check/fix and finding-resolution work is charged once across explicit retries;
 repairs require candidate convergence and fresh dependent gate evidence. A failed
 finalization preserves its safe content without accepting a finalization result;
-terminal confirmation remains distinct and read-only.
+terminal confirmation remains distinct and read-only. Adopting changed content
+clears a spent or pending finalization correction bound to the earlier content;
+unchanged content keeps it exactly.
 
 ## Provider inactivity recovery
 
@@ -92,6 +94,8 @@ marker before aborting the invocation. This pipeline reconciles its repository
 boundary before requesting a fresh reconstruction. It retains the same logical
 checkpoint and complete durable prompt, never reforks the source, and preserves
 partial-content correction accounting while invalidating stale approvals.
+Adopted changed content clears a spent or pending finalization correction bound
+to the earlier content; unchanged content keeps it exactly.
 Native fresh fallback and inactivity share one durably consumed allowance.
 Common-envelope version 20 distinguishes `reconstructionRevision` from proven
 `expiryRevision`. Generic and legacy reconstruction markers consume the same
