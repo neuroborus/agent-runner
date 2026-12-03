@@ -10009,10 +10009,13 @@ ${step.subject}`),
 
   // Reconfirmation requires new provider work. Check its saved capabilities
   // before changing journal-proven legacy recovery or active-turn evidence.
+  const interruptedResumeState =
+    currentRun.pause?.resumeState ?? state().workflowState;
   if (
     !operatorStop &&
     interruptedWritableLoss === undefined &&
     state().pendingCommit?.status !== "consumed" &&
+    !(custom && interruptedResumeState === "ACCEPT") &&
     (canRecoverLegacyConfirmation(currentRun) ||
       (interruptedTurn !== null &&
         !["DONE", "FAILED", "CANCELED"].includes(state().workflowState) &&
@@ -10021,7 +10024,7 @@ ${step.subject}`),
     !(await ensureTrustedCapabilities(
       canRecoverLegacyConfirmation(currentRun)
         ? "CONFIRM"
-        : (currentRun.pause?.resumeState ?? state().workflowState),
+        : interruptedResumeState,
     ))
   )
     return currentRun;
@@ -10413,6 +10416,7 @@ ${step.subject}`),
         !["DONE", "FAILED", "WAITING_FOR_USER", "CANCELED"].includes(
           current.workflowState,
         ) &&
+        !(custom && current.workflowState === "ACCEPT") &&
         !(
           current.workflowState === "COMMIT" &&
           current.pendingCommit?.status === "consumed"

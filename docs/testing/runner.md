@@ -449,6 +449,12 @@ and require result repair and fresh combined gates without invented checks.
 Unselected external-guidance labels in custom bootstrap and finalization
 inventories receive bounded field diagnostics before workspace inspection.
 Root creation still proves descriptor selection, configuration and declared permissions.
+The fast custom execution outage case settles step 1 before pausing step 2
+at `IMPLEMENT`, with no new provider work or check inspection, and verifies
+that `ACCEPT` is an invalid pause target. The pipeline-local
+`custom-results.test.js` reconciliation case rejects a structurally valid
+receipt carrying stale validation evidence and retains the pending ledger
+and cursor.
 Boundary validation and creation cover a project commit-kind override of a
 runner custom default before plan parsing.
 Focused reconstruction coverage rejects writable provider-policy drift before
@@ -473,6 +479,15 @@ composition and accepted-result recovery without Git, plus a durable lazy
 candidate-review diagnostic through its cold null retry; run it when changing public
 custom selection, directory role probing, custom orchestration, settlement, or
 candidate-review correction diagnostics and recovery.
+Its trusted-outage cases use fresh Runner instances and a real journal to
+recover pending and already accepted second-step receipts, proving once-only
+publication, promotion and cursor advancement without replay or extra charges.
+`test/runner-effects.slow.test.js` owns the consumed and already published
+second Git commit cases, preserving the first SHA and original-step mapping
+through verification-only recovery with zero trusted calls or provider turns.
+The fast pipeline `commit-safety.test.js` keeps the consumed-commit control.
+`test/runner-orchestration.slow.test.js` keeps the prepared-commit capability
+pause control.
 
 Model-free snapshot-race regressions cover transient directory edits with an
 equal compact recapture, failed capture after read-only invocation and two

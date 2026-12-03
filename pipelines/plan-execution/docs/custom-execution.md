@@ -30,6 +30,15 @@ Git operation. Earlier accepted outputs remain immutable; changed frozen
 criteria/inputs or invalidated earlier results require revised planning and a
 new execution run.
 
+Custom `ACCEPT` skips Runner's general trusted-capability preflight in both
+interrupted-turn recovery and normal dispatch. Output-root preflight still
+applies. Receipt verification binds current content, outputs, clarifications,
+validation infrastructure and mode-specific gate evidence. Runner journals receipt
+settlement and cursor advancement separately. Acceptance leaves any unchecked
+capability cache unset. If another step follows, normal preflight runs at its
+`IMPLEMENT` checkpoint before provider work or check inspection. An outage
+can pause that next step; `ACCEPT` remains an invalid pause-resume target.
+
 Authorized product-decision answers still require the read-only plan-compatibility
 gate and fresh candidate/finalization/confirmation evidence. Execution clarification
 versions are bound in active result fingerprints and per result receipt,

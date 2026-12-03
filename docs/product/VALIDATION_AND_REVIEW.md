@@ -617,7 +617,9 @@ failures are resumable environment blockers, never check passes or permission to
 change the declaration; retries acquire fresh files after cleanup. Preflight
 checks storage and isolation without downloading. Capability inspection is not
 check execution or validation evidence. Verification-only recovery of a consumed
-commit or completed handoff remains available without those capabilities.
+commit, custom result at acceptance, or completed handoff remains available
+during a trusted-capability outage. Settlement verifies the saved evidence,
+and later validation-dependent work still requires the frozen capabilities.
 
 Source projection is configuration-frozen boolean authority, never an agent-
 chosen path. After journaling the private allocation, the Git boundary

@@ -358,6 +358,28 @@ test("interrupted acceptance reconciles its exact record and retains drift or st
   });
   assert.deepEqual(f.run.pipelineState.customResults.pending, pending);
   delete f.run.hashes.executionClarifications;
+
+  const state = f.run.pipelineState;
+  const ledger = state.customResults;
+  const { receipt: originalReceipt, ...body } = pending;
+  body.validationFingerprint = digest("stale validation");
+  const stale = { ...body, receipt: digest(body) };
+  assert.notEqual(stale.receipt, originalReceipt);
+  ledger.pending = stale;
+  assert.deepEqual(normalizeCustomResults(ledger, state.canonicalPlan), ledger);
+  const cursor = {
+    step: state.currentStep,
+    workflowState: state.workflowState,
+  };
+  await assert.rejects(f.checkpoint().reconcile(), {
+    code: "ERR_CUSTOM_RESULT_GATE",
+  });
+  assert.deepEqual(f.run.pipelineState.customResults.pending, stale);
+  assert.deepEqual(f.run.pipelineState.customResults.accepted, []);
+  assert.equal(f.run.pipelineState.currentStep, cursor.step);
+  assert.equal(f.run.pipelineState.workflowState, cursor.workflowState);
+
+  ledger.pending = pending;
   const accepted = await f.checkpoint().reconcile();
   assert.deepEqual(accepted.accepted, [pending]);
   assert.equal(accepted.pending, null);

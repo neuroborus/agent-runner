@@ -2024,6 +2024,122 @@ test("post-publication snapshot diagnostics use the retired publisher revision w
   }
 });
 
+test("cold custom acceptance settles a pending or accepted receipt during a trusted outage", async (t) => {
+  for (const boundary of ["pending", "accepted"]) {
+    await t.test(boundary, async (t) => {
+      const interruption = new Error("Custom acceptance acknowledgement lost");
+      let interrupted = false;
+      let unavailable = false;
+      const calls = [];
+      const f = await customExecutionFixture(t, "combined", {
+        durable: true,
+        trusted: true,
+        afterTransition({ pipelineState: state }) {
+          if (
+            !interrupted &&
+            state.workflowState === "ACCEPT" &&
+            state.currentStep === 2 &&
+            (boundary === "pending"
+              ? state.customResults.pending?.step === 2
+              : state.customResults.accepted.length === 2)
+          ) {
+            interrupted = true;
+            throw interruption;
+          }
+        },
+        trustedValidation: {
+          async preflight() {
+            if (!unavailable) return;
+            calls.push("preflight");
+            throw Object.assign(new Error("Fixture capability unavailable"), {
+              code: "ERR_TRUSTED_VALIDATION_CAPABILITY_UNAVAILABLE",
+            });
+          },
+          async inspectRequirements() {
+            if (unavailable) calls.push("inspect");
+            return { status: "READY", blockers: [] };
+          },
+        },
+      });
+      await assert.rejects(f.run(), (error) => error === interruption);
+      const saved = await f.store.loadRun(f.runId);
+      const ledger = saved.pipelineState.customResults;
+      const [first, second] = ledger.accepted;
+      const record = boundary === "pending" ? ledger.pending : second;
+      assert.equal(saved.pipelineState.workflowState, "ACCEPT");
+      assert.equal(saved.pipelineState.currentStep, 2);
+      assert.equal(ledger.accepted.length, boundary === "pending" ? 1 : 2);
+      assert.equal(ledger.pending === null, boundary === "accepted");
+      assert.ok(record);
+      assert.equal(first.step, 1);
+      assert.equal(record.step, 2);
+      assert.equal(record.previous, first.receipt);
+      const providerCalls = f.calls.length;
+      assert.equal(f.trustedCalls.length, 2);
+
+      unavailable = true;
+      const { run } = await f.run({ cold: true });
+      assert.equal(run.pipelineState.workflowState, "DONE");
+      assert.equal(run.pipelineState.currentStep, null);
+      assert.equal(run.pipelineState.customResults.pending, null);
+      assert.equal(
+        JSON.stringify(run.pipelineState.customResults.accepted),
+        JSON.stringify([first, record]),
+      );
+      assert.deepEqual(run.counters, saved.counters);
+
+      const { events } = await f.store.loadRunHistory(f.runId);
+      const settlement = events.flatMap(({ revision, state }, index) => {
+        const previous = events[index - 1]?.state.pipelineState;
+        const current = state.pipelineState;
+        const priorLedger = previous?.customResults;
+        const nextLedger = current.customResults;
+        if (nextLedger?.pending?.step === 2 && priorLedger?.pending === null) {
+          assert.deepEqual(nextLedger.pending, record);
+          return [{ kind: "pending", revision }];
+        }
+        if (
+          priorLedger?.accepted.length === 1 &&
+          nextLedger?.accepted.length === 2
+        ) {
+          assert.deepEqual(priorLedger.pending, record);
+          assert.equal(nextLedger.pending, null);
+          assert.deepEqual(nextLedger.accepted, [first, record]);
+          assert.equal(current.workflowState, "ACCEPT");
+          assert.equal(current.currentStep, 2);
+          return [{ kind: "accepted", revision }];
+        }
+        if (
+          previous?.workflowState === "ACCEPT" &&
+          current.workflowState === "DONE"
+        ) {
+          assert.deepEqual(priorLedger.accepted, [first, record]);
+          assert.deepEqual(nextLedger, priorLedger);
+          return [{ kind: "advanced", revision }];
+        }
+        return [];
+      });
+      assert.deepEqual(
+        settlement.map(({ kind }) => kind),
+        ["pending", "accepted", "advanced"],
+      );
+      assert.deepEqual(
+        settlement
+          .filter(({ revision }) => revision > saved.revision)
+          .map(({ kind }) => kind),
+        boundary === "pending" ? ["accepted", "advanced"] : ["advanced"],
+      );
+
+      const again = await f.run({ cold: true });
+      assert.deepEqual(again.run, run);
+      assert.deepEqual((await f.store.loadRunHistory(f.runId)).events, events);
+      assert.deepEqual(calls, []);
+      assert.equal(f.calls.length, providerCalls);
+      assert.equal(f.trustedCalls.length, 2);
+    });
+  }
+});
+
 test("durable custom authoring and execution settle reviewed steps across interrupted confirmation", async (t) => {
   let interrupt = true;
   let preparationInterrupted = false;

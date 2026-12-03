@@ -681,6 +681,96 @@ test("interrupted accepted-result publication advances without repeating impleme
   assert.equal(resumed.run.pipelineState.customResults.accepted.length, 2);
 });
 
+test("custom acceptance settles before an outage pauses the next implementation", async (t) => {
+  const interruption = new Error("Output readiness interrupted acceptance");
+  let interrupt = true;
+  let unavailable = false;
+  const preflights = [];
+  let inspections = 0;
+  const f = await fixture(t, "combined", {
+    trusted: true,
+    assertOutputReady(request) {
+      if (interrupt && f.currentRun.pipelineState.workflowState === "ACCEPT") {
+        interrupt = false;
+        throw interruption;
+      }
+      return PROVIDER_REGISTRY.get("codex").assertWorkspaceReady(request);
+    },
+    trustedValidation: {
+      async preflight() {
+        if (!unavailable) return;
+        const { workflowState, currentStep } = f.currentRun.pipelineState;
+        preflights.push([workflowState, currentStep]);
+        throw Object.assign(new Error("Fixture capability unavailable"), {
+          code: "ERR_TRUSTED_VALIDATION_CAPABILITY_UNAVAILABLE",
+        });
+      },
+      async inspectRequirements() {
+        inspections += 1;
+        return { status: "READY", blockers: [] };
+      },
+    },
+  });
+  await assert.rejects(f.run(), (error) => error === interruption);
+  const saved = f.currentRun;
+  assert.equal(saved.pipelineState.workflowState, "ACCEPT");
+  assert.equal(saved.pipelineState.currentStep, 1);
+  assert.equal(saved.pipelineState.customResults.pending, null);
+  assert.deepEqual(saved.pipelineState.customResults.accepted, []);
+  const calls = f.calls.length;
+  const checked = inspections;
+  assert.equal(f.trustedCalls.length, 1);
+
+  unavailable = true;
+  const { run: paused } = await f.run();
+  assert.equal(paused.pipelineState.workflowState, "WAITING_FOR_USER");
+  assert.equal(paused.pipelineState.currentStep, 2);
+  assert.equal(paused.pause.reason, "environment_blocked");
+  assert.equal(
+    paused.pause.code,
+    "ERR_TRUSTED_VALIDATION_CAPABILITY_UNAVAILABLE",
+  );
+  assert.equal(paused.pause.resumeState, "IMPLEMENT");
+  assert.equal(paused.pipelineState.customResults.pending, null);
+  assert.deepEqual(
+    paused.pipelineState.customResults.accepted.map(({ step }) => step),
+    [1],
+  );
+  assert.deepEqual(preflights, [["IMPLEMENT", 2]]);
+  assert.equal(f.calls.length, calls);
+  assert.equal(inspections, checked);
+  assert.equal(f.trustedCalls.length, 1);
+  assert.deepEqual(paused.counters, {
+    ...saved.counters,
+    fixRounds: 0,
+    correctionRounds: 0,
+  });
+
+  const { validateRun } = getPipeline("plan-execution").workflow;
+  validateRun(paused);
+  assert.throws(
+    () =>
+      validateRun({
+        ...paused,
+        pause: { ...paused.pause, resumeState: "ACCEPT" },
+      }),
+    { message: "Plan-execution pause resume state is invalid." },
+  );
+
+  unavailable = false;
+  const { run: completed } = await f.run();
+  assert.equal(completed.pipelineState.workflowState, "DONE");
+  assert.ok(f.calls.slice(calls).every(({ step }) => step === 2));
+  assert.deepEqual(
+    completed.pipelineState.customResults.accepted.map(({ step }) => step),
+    [1, 2],
+  );
+  assert.deepEqual(
+    completed.pipelineState.customResults.accepted[0],
+    paused.pipelineState.customResults.accepted[0],
+  );
+});
+
 test("output preparation saves its verified baseline with the identity before interrupted recovery", async (t) => {
   let interrupted = false;
   const failure = new Error("Prepared identity response lost");

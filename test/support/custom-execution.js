@@ -25,7 +25,7 @@ import { createRunStore } from "../../src/pipeline-registry.js";
 
 import { runPlanExecution } from "@agent-runner/plan-execution";
 import { directorySafety } from "../../src/runner/workspace.js";
-import { createTrustedValidationSnapshot } from "../../src/trusted-validation/index.js";
+import { trustedValidationFailureEvidence } from "../../src/trusted-validation/index.js";
 import { createWorkspaceService } from "../../src/workspace/index.js";
 import { PROVIDER_REGISTRY } from "../../src/agents/index.js";
 import { executeFile } from "./runner.js";
@@ -46,6 +46,7 @@ export async function customExecutionFixture(
     afterTransition,
     author = false,
     trusted = false,
+    trustedValidation: trustedOverrides,
     durable = false,
     contained = false,
     finalization = "auto",
@@ -367,9 +368,37 @@ export async function customExecutionFixture(
       };
     },
   };
+  const trustedValidation = {
+    failureEvidence: trustedValidationFailureEvidence,
+    async preflight() {},
+    async inspectRequirements() {
+      return { status: "READY", blockers: [] };
+    },
+    async execute(request) {
+      assert.ok(trusted, "Unexpected automatic coding check");
+      if (!durable) {
+        assert.equal(
+          request.bindings.contentFingerprint,
+          (await lightweight.snapshot()).contentFingerprint,
+        );
+        assert.equal(memoryRun.activeTurn, null);
+      }
+      trustedCalls.push(request);
+      return {
+        status: "PASS",
+        commandIdentity: request.commandIdentity,
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        evidence: ["The selected exact fixture vector passed."],
+      };
+    },
+    ...trustedOverrides,
+  };
   const runnerOptions = {
     adapters: { codex: adapter },
     runStore: store,
+    ...(trusted ? { trustedValidation } : {}),
     ...(workspace === undefined ? {} : { workspace }),
     git: new Proxy(
       {},
@@ -385,8 +414,24 @@ export async function customExecutionFixture(
         JSON.stringify({
           schemaVersion: 1,
           defaultBackend: "codex",
+          ...(trusted
+            ? {
+                trustedCommands: {
+                  verify: {
+                    command: "node verify-result.js",
+                    executable: "node",
+                    arguments: ["verify-result.js"],
+                  },
+                },
+              }
+            : {}),
           pipelines: {
-            "plan-execution": { planKind: "custom", mode, finalization },
+            "plan-execution": {
+              planKind: "custom",
+              mode,
+              finalization,
+              ...(trusted ? { trustedChecks: ["verify"] } : {}),
+            },
             "plan-authoring": {
               planKind: "custom",
               mode,
@@ -605,29 +650,7 @@ export async function customExecutionFixture(
     ),
     clarifications: createClarificationService({ interactive: false }),
     workspace: lightweight,
-    trustedValidation: {
-      async preflight() {},
-      async inspectRequirements() {
-        return { status: "READY", blockers: [] };
-      },
-      async execute(request) {
-        assert.ok(trusted, "Unexpected automatic coding check");
-        assert.equal(
-          request.bindings.contentFingerprint,
-          (await lightweight.snapshot()).contentFingerprint,
-        );
-        assert.equal(memoryRun.activeTurn, null);
-        trustedCalls.push(request);
-        return {
-          status: "PASS",
-          commandIdentity: request.commandIdentity,
-          exitCode: 0,
-          signal: null,
-          timedOut: false,
-          evidence: ["The selected exact fixture vector passed."],
-        };
-      },
-    },
+    trustedValidation,
     async readInputs() {
       const entries = await Promise.all(
         Object.entries({
@@ -681,20 +704,6 @@ export async function customExecutionFixture(
     writeRunArtifact: async ({ path }) => join(root, "state", path),
   };
   if (!durable) memoryRun = structuredClone(created.run);
-  if (trusted) {
-    assert.equal(durable, false);
-    memoryRun.pipelineState.trustedValidation = createTrustedValidationSnapshot(
-      {
-        verify: {
-          command: "node verify-result.js",
-          executable: "node",
-          arguments: ["verify-result.js"],
-        },
-      },
-      ["verify"],
-    );
-    memoryRun.pipelineState.settings.trustedChecks = ["verify"];
-  }
   return {
     runner,
     store,
