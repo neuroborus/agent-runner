@@ -47,7 +47,17 @@ include interrupted parent sync after replacement or deletion,
 temporary creation before identity publication and interrupted writes after
 identity publication, with content and inode substitution rejection. Parent
 creation is covered before and after durable identity publication, including a
-failed blob read before temporary preparation. The slow
+failed blob read before temporary preparation. Restoration record coverage
+proves 3N+2 publications with logarithmic head, batch, byte and metadata bounds
+for N of 2, 4, 8 and 16, receipt replay without reapplication and its
+rejection of a receipt substituted during the linked intent read, intent-only
+deletion recovery, settlement across refused, journaled-then-interrupted and
+changed candidate publications, rejection of substituted intent, head and batch
+records and in-place rewrites, a changed missing-parent checkpoint rejected
+before parent creation, and an injected store harness for legacy v1
+recovery, intent pin checks on both sides of publication, retention of a
+refused batch, and malformed checkpoint rejection. `repository-safety.test.js` covers
+the pure `assertGitSnapshot` validator. The slow
 `runner-orchestration.slow.test.js` suite covers public Runner resume with
 unsettled and settled version-22 preparation custody before envelope migration
 and pending-stop settlement, without new agent or check work.

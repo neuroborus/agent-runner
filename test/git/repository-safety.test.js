@@ -18,6 +18,7 @@ import { promisify } from "node:util";
 import test from "node:test";
 
 import {
+  assertGitSnapshot,
   createGitService,
   GitSafetyError,
   normalizeReadOnlySnapshotChanges,
@@ -228,6 +229,12 @@ test("preflights clean repositories and records branch or detached state", async
   const detached = await service.snapshot({ projectPath: repositoryPath });
   assert.equal(detached.branch, null);
   assert.equal(detached.detached, true);
+  assert.equal(assertGitSnapshot(detached), detached);
+  assert.throws(
+    () =>
+      assertGitSnapshot({ ...detached, contentFingerprint: "0".repeat(63) }),
+    isGitError("ERR_INVALID_GIT_SNAPSHOT"),
+  );
 
   const nonWorkingTree = join(workspace, "bare.git");
   await runGit(workspace, env, "init", "--bare", "-q", nonWorkingTree);

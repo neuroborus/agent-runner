@@ -193,6 +193,9 @@ function assertSnapshot(value) {
   return value;
 }
 
+// Shape-only validation; it never inspects the live repository.
+export { assertSnapshot as assertGitSnapshot };
+
 export function createGitService(options = {}) {
   assertOptions(options, "Git-service options");
   const {

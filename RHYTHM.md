@@ -7,6 +7,20 @@ remain in the owning documentation.
 
 ## 2026-12-03
 
+- **Restoration checkpoints persist logarithmic record volume.** Every restore
+  checkpoint used to republish the whole operation, so a restoration of N files
+  wrote, read back and retained Θ(N²) record bytes. The intent is now written
+  once. Compact heads link it and at most ⌈log₂N⌉ immutable settled batches, and
+  completion publishes a compact receipt whose result is checked by the pure
+  `assertGitSnapshot` validator. Recovery reads each dependency once by hash and
+  validates the links, batch shape and entry folding. Read-bound metadata pins
+  are rechecked around saved-blob reads, before record writes, immediately
+  before and after each publication and after checkpoint and `restored`
+  boundaries. A change detected before publication keeps the prior head; a
+  failure after journaling stops the live call, and recovery resumes from the
+  new head. Legacy v1 records still recover, and the state envelope, journal
+  and reference schema are unchanged.
+
 - **Audit report hypotheses and ledger findings use distinct IDs.** Recovery
   settles recorded report custody, or retires an unowned intent after proving
   the last verified baseline. Read-only discovery can correct historical

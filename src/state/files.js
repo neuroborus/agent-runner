@@ -376,6 +376,11 @@ export async function readOptionalPublishedText(filePath, options) {
 
 // Compact authority reads must bind the opened bytes to the current path.
 export async function readStableText(filePath, maxBytes) {
+  return (await readStableFile(filePath, maxBytes)).text;
+}
+
+// Returns the path metadata proven to describe the inode whose bytes were read.
+export async function readStableFile(filePath, maxBytes) {
   const handle = await openRegularFile(filePath, constants.O_RDONLY);
   try {
     const before = await handle.stat({ bigint: true });
@@ -424,7 +429,7 @@ export async function readStableText(filePath, maxBytes) {
       throw new RunStoreError("Compact state changed during inspection.", {
         code: "ERR_UNSAFE_STATE_FILE",
       });
-    return source;
+    return { text: source, metadata: path };
   } finally {
     await handle.close();
   }
