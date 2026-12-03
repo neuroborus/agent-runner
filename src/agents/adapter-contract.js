@@ -24,6 +24,7 @@ const REQUEST_FIELDS = Object.freeze([
   "session",
   "sessionNaming",
   "signal",
+  "singleNativeTurn",
   "onProcess",
   "onProgress",
   "onObservation",
@@ -955,6 +956,11 @@ export function createAdapterContract({
       throw optionsError("Execution cancellation boundary is invalid.");
     }
     if (
+      value.singleNativeTurn !== undefined &&
+      typeof value.singleNativeTurn !== "boolean"
+    )
+      throw optionsError(`${backendName} single-turn limit is invalid.`);
+    if (
       typeof value.cwd !== "string" ||
       !isAbsolute(value.cwd) ||
       isFilesystemRoot(value.cwd) ||
@@ -987,6 +993,9 @@ export function createAdapterContract({
             ),
       schema: normalizeSchema(value.schema),
       session: normalizeSession(value.session),
+      // Limits the invocation to one native turn: no compaction continuation
+      // or fresh-session recovery.
+      ...(value.singleNativeTurn === true ? { singleNativeTurn: true } : {}),
       ...(value.requiredCheckCommands === undefined
         ? {}
         : {

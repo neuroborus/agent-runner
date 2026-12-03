@@ -53,6 +53,14 @@ handoff remains pending, and an ambiguous index
 retains a safety blocker. Stop reconciliation never stages or commits; resume
 never restages an already verified handoff.
 
+A stop over a restatement offer retains it unconsumed; over a consumed
+[restatement](workflow.md#completion-report-restatement) it keeps existing
+contamination, reconciles and retires an active turn read-only, checks inputs
+and publishes recorded configuration refusal evidence, without dispatching.
+Settlement keeps a safety stop published there, such as changed inputs, ahead
+of a configuration failure observed by the same stop. A cleanup failure keeps
+custody and the pending stop recoverable under the retained lease.
+
 ## Clarification Freeze Checks
 
 A failed READY freeze or refreeze precheck is a `FAILED` `internal_failure`

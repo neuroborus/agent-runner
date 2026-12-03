@@ -134,6 +134,18 @@ remain in the owning documentation.
   keep the same literal ancestor coverage without scanning every pair.
   `outputBaseline` keeps the lexical guard for caller-supplied output roots.
 
+- **A rejected first polishing report can be restated once, read-only.** A
+  supported semantic rejection of the first normally settled `POLISH`
+  `COMPLETED` report pauses with one explicit offer. Resume durably consumes the
+  offer before deferred probes. The fresh read-only Worker is limited to one
+  native turn, and its start records `startedAfter` atomically. Valid completion
+  evidence advances only the bound candidate to ordinary review. Recovery
+  preserves safety stops and otherwise ends the attempt with its retained
+  diagnostic. Lost acknowledgements grant no second turn. Polishing state moves
+  to v27 with stable v26 digests and live and replay certification. The state
+  store owns a replay-certified configuration-refusal marker, and consumed
+  restatement safety stops retain precedence during operator settlement.
+
 - **Codex 0.171.0 directory profiles accept unset transparent TCP metadata.**
   The adapter treats `transparent_tcp: null` in `config/read` as unset. Omission
   remains compatible, and non-null values, including `false`, cause rejection.

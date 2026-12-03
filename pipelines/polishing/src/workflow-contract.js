@@ -104,6 +104,8 @@ const PIPELINE_STATE_FIELDS = new Set([
   "cleanConfirmationFingerprint",
   "lazySourceForkConsumed",
   "authenticationSourceForkRecovery",
+  "polishStarted",
+  "polishReportRestatement",
   "polishSummary",
   "finalizationResult",
   "finalizedFingerprint",
@@ -392,6 +394,7 @@ const PAUSE_RESUME_STATES = Object.freeze({
     "RESOLVE_FINDINGS",
   ]),
   no_progress: Object.freeze(["CHECK_AND_FIX", "RESOLVE_FINDINGS"]),
+  polish_report_rejected: Object.freeze(["POLISH"]),
 });
 
 export class PolishingWorkflowError extends Error {
@@ -946,6 +949,537 @@ export function polishDiagnostic(value) {
   return constraints?.has(value.constraint)
     ? outputConstraint(value.field, value.constraint)
     : outputConstraint("result", "semantic-contract");
+}
+
+// A published safety stop closes the consumed attempt.
+const RESTATEMENT_STOP_REASONS = new Set([
+  "read_only_agent_mutated_repository",
+  "task_input_changed",
+  "clarifications_changed",
+  "unsafe_git_state",
+  "finalization_skill_invalid",
+  "finalization_skill_missing",
+  "project_configuration_changed",
+]);
+
+// The supported bounded rejections of a structurally valid COMPLETED report
+// that one read-only restatement may correct.
+export const POLISH_RESTATEMENT_PAIRS = Object.freeze(
+  [
+    ["summary", "concise-markdown-up-to-20000-characters"],
+    ["reason", "empty-string"],
+    ["question", "empty-string"],
+    ["whyBlocked", "empty-string"],
+    ["options", "empty-array"],
+    ["evidence", "empty-array"],
+  ].map(([field, constraint]) => Object.freeze({ field, constraint })),
+);
+export const POLISH_RESTATEMENT_CHECKPOINT = "completion-report-restatement";
+const POLISH_RESTATEMENT_STAGES = Object.freeze([
+  "offered",
+  "consumed",
+  "settled",
+]);
+const POLISH_RESTATEMENT_FIELDS = Object.freeze([
+  "stage",
+  "diagnostic",
+  "infrastructureFingerprint",
+  "bindingFingerprint",
+  "startedAfter",
+]);
+const POLISH_RESTATEMENT_TURN = Object.freeze({
+  role: "worker",
+  phase: "polish",
+});
+const POLISH_OFFER_FIELDS = Object.freeze([
+  "reason",
+  "code",
+  "diagnostic",
+  "resumeState",
+]);
+
+function restatementPair(value) {
+  return POLISH_RESTATEMENT_PAIRS.find((pair) =>
+    isDeepStrictEqual({ ...value }, { ...pair }),
+  );
+}
+
+// Pure eligibility of a rejected first ordinary POLISH report for the one
+// restatement offer; returns the supported diagnostic pair or null.
+export function polishRestatementEligible({
+  firstStart,
+  output,
+  cause,
+  state,
+  counters,
+  source,
+}) {
+  if (
+    firstStart !== true ||
+    !isRecord(output) ||
+    output.status !== "COMPLETED" ||
+    cause?.code !== INVALID_OUTPUT_CODE ||
+    !polishRestatementScopeEligible(state, counters, source)
+  )
+    return null;
+  return restatementPair(polishDiagnostic(cause.diagnostic)) ?? null;
+}
+
+export function polishRestatementScopeEligible(state, counters, source) {
+  return (
+    !state.pendingCorrection &&
+    state.polishSummary === null &&
+    state.findings.length === 0 &&
+    state.previousFindings.length === 0 &&
+    state.stagnationDirection === null &&
+    normalizedCounters(counters).fixRounds === 0 &&
+    state.polishReportRestatement === null &&
+    source === null
+  );
+}
+
+export function polishRestatementFailure(record) {
+  return new PolishingWorkflowError(
+    "The completion-report restatement did not supply a valid completed report.",
+    {
+      code: INVALID_OUTPUT_CODE,
+      diagnostic: { ...POLISH_OUTPUT_CONTEXT, ...record.diagnostic },
+    },
+  );
+}
+
+export function isPolishRestatementOffer(pause, record) {
+  return (
+    record?.stage === "offered" &&
+    pause?.reason === "polish_report_rejected" &&
+    hasExactFields(pause, POLISH_OFFER_FIELDS) &&
+    pause.code === INVALID_OUTPUT_CODE &&
+    pause.resumeState === "POLISH" &&
+    isDeepStrictEqual(
+      { ...pause.diagnostic },
+      { ...POLISH_OUTPUT_CONTEXT, ...record.diagnostic },
+    )
+  );
+}
+
+function effectivePause(run) {
+  return ["operator_paused", "operator_canceled"].includes(run.pause?.reason)
+    ? (run.pause.operatorResume?.pause ?? null)
+    : run.pause;
+}
+
+function effectiveWorkflowState(run) {
+  return (
+    run.pause?.operatorResume?.workflowState ?? run.pipelineState.workflowState
+  );
+}
+
+function isUnpausedPolishCheckpoint(run) {
+  return (
+    effectivePause(run) === null && effectiveWorkflowState(run) === "POLISH"
+  );
+}
+
+// The consumed attempt settles without another turn at these checkpoints.
+export function settlesConsumedAttempt(run) {
+  return (
+    run.pipelineState?.polishReportRestatement?.stage === "consumed" &&
+    ["POLISH", "WAITING_FOR_USER"].includes(run.pipelineState.workflowState)
+  );
+}
+
+// The workflow runs dispatch probes itself only after consuming the offer.
+export function defersProviderProbes(run) {
+  return (
+    settlesConsumedAttempt(run) ||
+    (run.pipelineState?.workflowState === "WAITING_FOR_USER" &&
+      isPolishRestatementOffer(
+        run.pause,
+        run.pipelineState.polishReportRestatement,
+      ))
+  );
+}
+
+export function retainsRestatementContamination(run) {
+  return (
+    run.pipelineState?.polishReportRestatement?.stage === "consumed" &&
+    effectivePause(run)?.reason === "read_only_agent_mutated_repository"
+  );
+}
+
+export function retainsRestatementStop(run) {
+  return (
+    run.pipelineState?.polishReportRestatement?.stage === "consumed" &&
+    RESTATEMENT_STOP_REASONS.has(effectivePause(run)?.reason)
+  );
+}
+
+function normalizePolishRestatement(value) {
+  if (value === null) return;
+  if (
+    !hasExactFields(value, POLISH_RESTATEMENT_FIELDS) ||
+    !POLISH_RESTATEMENT_STAGES.includes(value.stage) ||
+    !hasExactFields(value.diagnostic, ["field", "constraint"]) ||
+    restatementPair(value.diagnostic) === undefined ||
+    typeof value.infrastructureFingerprint !== "string" ||
+    !HASH_PATTERN.test(value.infrastructureFingerprint) ||
+    typeof value.bindingFingerprint !== "string" ||
+    !HASH_PATTERN.test(value.bindingFingerprint) ||
+    (value.startedAfter === null
+      ? value.stage === "settled"
+      : value.stage === "offered" ||
+        !Number.isSafeInteger(value.startedAfter) ||
+        value.startedAfter < 0)
+  )
+    throw workflowError("Polishing report restatement is invalid.");
+}
+
+// Run-level restatement invariants; the effective operator checkpoint is
+// validated after assertRun unwraps an operator stop.
+function assertPolishRestatement(run, state) {
+  const record = state.polishReportRestatement;
+  if (
+    run.pause?.reason === "polish_report_rejected" &&
+    (state.workflowState !== "WAITING_FOR_USER" ||
+      run.activeTurn !== null ||
+      !isPolishRestatementOffer(run.pause, record))
+  )
+    throw workflowError("Polishing report restatement offer is invalid.");
+  if (record === null) return;
+  const states =
+    record.stage === "offered"
+      ? ["WAITING_FOR_USER", "CANCELED", "FAILED"]
+      : record.stage === "consumed"
+        ? ["POLISH", "WAITING_FOR_USER", "CANCELED", "FAILED"]
+        : WORKFLOW_STATES;
+  if (
+    run.revision === 1 ||
+    !state.polishStarted ||
+    run.sessionLineage.source !== null ||
+    (record.stage !== "settled" &&
+      (state.pendingCorrection || state.polishSummary !== null)) ||
+    !states.includes(state.workflowState) ||
+    (record.startedAfter !== null && record.startedAfter >= run.revision)
+  )
+    throw workflowError("Polishing report restatement is inconsistent.");
+}
+
+function sameExcept(left, right, fields) {
+  const omit = (value) =>
+    Object.fromEntries(
+      Object.entries(value).filter(([field]) => !fields.includes(field)),
+    );
+  return isDeepStrictEqual(omit(left), omit(right));
+}
+
+export function completedPolishState(
+  current,
+  summary,
+  restatement = current.polishReportRestatement,
+) {
+  return {
+    ...current,
+    workflowState: candidateCheckpoint(current.settings),
+    polishReportRestatement: restatement,
+    polishSummary: summary,
+    workReports: retainWorkReport(current.workReports, {
+      phase: "POLISH",
+      summary,
+    }),
+    ...clearedCandidateAndTerminalGate(),
+    previousFindings:
+      current.findings.length === 0
+        ? current.previousFindings
+        : current.findings,
+    findings: [],
+    pendingDisputes: [],
+    reviewReconsideration: [],
+    availabilityCorrectionCharged:
+      current.pendingCorrection && current.availabilityCorrectionCharged,
+  };
+}
+
+export function assertInitialPolishRestatement(run) {
+  if (
+    run.pipelineStateVersion >= 27 &&
+    run.revision === 1 &&
+    (run.pipelineState.polishStarted !== false ||
+      run.pipelineState.polishReportRestatement !== null)
+  )
+    throw workflowError(
+      "A new polishing run cannot carry a POLISH start or report restatement.",
+    );
+}
+
+export function assertPolishOfferProof(previous, next, proof) {
+  if (
+    next.pipelineStateVersion >= 27 &&
+    previous.pipelineState.polishReportRestatement == null &&
+    next.pipelineState.polishReportRestatement?.stage === "offered" &&
+    proof !== "retired"
+  )
+    throw workflowError(
+      "Polishing report restatement has no eligible retired turn.",
+    );
+}
+
+// Keep completion evidence in the certified journal prefix.
+export function certifyPolishReportHistory(
+  previous,
+  next,
+  activity,
+  proof,
+  completedReportRetired,
+) {
+  const before = previous.pipelineState;
+  const after = next.pipelineState;
+  assertPolishOfferProof(previous, next, proof);
+  const record = before.polishReportRestatement;
+  if (previous.pipelineStateVersion >= 27 && record?.stage === "consumed") {
+    if (after.polishReportRestatement?.stage === "settled") {
+      if (proof !== sha256(JSON.stringify(after.polishSummary)))
+        throw workflowError(
+          "Polishing restatement has no matching completed report.",
+        );
+      return null;
+    }
+    const atRestatementCheckpoint =
+      record.startedAfter !== null &&
+      before.workflowState === "POLISH" &&
+      after.workflowState === "POLISH" &&
+      previous.pause === null &&
+      next.pause === null &&
+      next.stopRequest?.reconciledRevision !== null &&
+      next.activeTurn === null;
+    if (typeof completedReportRetired === "string") {
+      if (
+        !atRestatementCheckpoint ||
+        !isDeepStrictEqual(previous.activeTurn, POLISH_RESTATEMENT_TURN) ||
+        previous.observations?.attempts.at(-1)?.checkpoint !==
+          `polish:read-only:${POLISH_RESTATEMENT_CHECKPOINT}`
+      )
+        throw workflowError(
+          "Completed report does not belong to the restatement turn.",
+        );
+      return completedReportRetired;
+    }
+    return atRestatementCheckpoint && previous.activeTurn === null
+      ? proof
+      : null;
+  }
+  if (typeof completedReportRetired === "string")
+    throw workflowError(
+      "Completed report does not belong to the restatement turn.",
+    );
+
+  // Neither migration nor a later writable start can certify the offer.
+  if (
+    previous.pipelineStateVersion < 27 ||
+    !isUnpausedPolishCheckpoint(previous) ||
+    !isUnpausedPolishCheckpoint(next) ||
+    previous.pause !== null ||
+    next.pause !== null ||
+    next.stopRequest?.reconciledRevision === null ||
+    !polishRestatementScopeEligible(
+      after,
+      next.counters,
+      next.sessionLineage.source,
+    )
+  )
+    return null;
+  if (activity?.kind === "turn-started")
+    return before.polishStarted === false &&
+      after.polishStarted === true &&
+      polishRestatementScopeEligible(
+        before,
+        previous.counters,
+        previous.sessionLineage.source,
+      )
+      ? "active"
+      : null;
+  if (proof === "active") {
+    if (!isDeepStrictEqual(previous.activeTurn, POLISH_RESTATEMENT_TURN))
+      return null;
+    if (next.activeTurn === null)
+      return completedReportRetired === true &&
+        previous.observations?.attempts.at(-1)?.checkpoint ===
+          "polish:workspace-write:work"
+        ? "retired"
+        : null;
+    return isDeepStrictEqual(next.activeTurn, POLISH_RESTATEMENT_TURN)
+      ? proof
+      : null;
+  }
+  if (proof === "retired" && next.activeTurn !== null) return null;
+  return proof;
+}
+
+// Certifies restatement records and their dispatch checkpoints on live writes
+// and replay.
+// `activity` is the event's public activity.
+export function assertPolishRestatementTransition(previous, next, activity) {
+  if (!(next.pipelineStateVersion >= 27)) return;
+  const fail = () => {
+    throw workflowError(
+      "Polishing report restatement history is inconsistent.",
+      "ERR_INVALID_POLISHING_STATE",
+    );
+  };
+  const beforeState = previous.pipelineState;
+  const afterState = next.pipelineState;
+  const after = afterState.polishReportRestatement;
+  // Every migration into v27 grants no restatement authority, including a
+  // legacy predecessor replayed without reconstruction.
+  if (!(previous.pipelineStateVersion >= 27)) {
+    if (afterState.polishStarted !== true || after !== null) fail();
+    return;
+  }
+  const before = beforeState.polishReportRestatement;
+  const workerPolishStart =
+    activity?.kind === "turn-started" &&
+    activity.actor === POLISH_RESTATEMENT_TURN.role &&
+    activity.phase === POLISH_RESTATEMENT_TURN.phase;
+  const firstPolishStart =
+    before === null &&
+    after === null &&
+    workerPolishStart &&
+    beforeState.workflowState === "POLISH" &&
+    !beforeState.validationMigrationPending &&
+    afterState.workflowState === "POLISH" &&
+    previous.pause === null &&
+    next.pause === null &&
+    previous.activeTurn === null &&
+    isDeepStrictEqual(next.activeTurn, POLISH_RESTATEMENT_TURN);
+  if (
+    afterState.polishStarted !== (beforeState.polishStarted || firstPolishStart)
+  )
+    fail();
+  if (
+    retainsRestatementStop(previous) &&
+    (!isDeepStrictEqual(effectivePause(previous), effectivePause(next)) ||
+      effectiveWorkflowState(next) !== "WAITING_FOR_USER")
+  )
+    fail();
+  const unchangedAccounting =
+    isDeepStrictEqual(
+      normalizedCounters(previous.counters),
+      normalizedCounters(next.counters),
+    ) && isDeepStrictEqual(previous.hashes, next.hashes);
+  if (before?.stage === "consumed" && activity?.kind === "turn-started") {
+    // The single restatement start, from an unpaused POLISH checkpoint.
+    if (
+      !workerPolishStart ||
+      before.startedAfter !== null ||
+      !isDeepStrictEqual(after, {
+        ...before,
+        startedAfter: previous.revision,
+      }) ||
+      beforeState.workflowState !== "POLISH" ||
+      previous.pause !== null ||
+      previous.activeTurn !== null ||
+      next.pause !== null ||
+      !isDeepStrictEqual(next.activeTurn, POLISH_RESTATEMENT_TURN) ||
+      !sameExcept(beforeState, afterState, ["polishReportRestatement"]) ||
+      !unchangedAccounting
+    )
+      fail();
+    return;
+  }
+  // Operator reconciliation retires a consumed attempt before wrapping the
+  // checkpoint. Neither an ordinary transition nor a stop can grant a turn.
+  if (
+    before?.stage === "consumed" &&
+    ((next.activeTurn !== null &&
+      !isDeepStrictEqual(previous.activeTurn, next.activeTurn)) ||
+      next.pause?.operatorResume?.activeTurn != null)
+  )
+    fail();
+  if (isDeepStrictEqual(before, after)) {
+    if (
+      (isPolishRestatementOffer(effectivePause(next), after) &&
+        !isPolishRestatementOffer(effectivePause(previous), before)) ||
+      (before?.stage === "consumed" &&
+        isUnpausedPolishCheckpoint(next) &&
+        !isUnpausedPolishCheckpoint(previous))
+    )
+      fail();
+    return;
+  }
+  if (
+    before !== null &&
+    after !== null &&
+    ["diagnostic", "infrastructureFingerprint", "bindingFingerprint"].some(
+      (field) => !isDeepStrictEqual(before[field], after[field]),
+    )
+  )
+    fail();
+  if (before === null) {
+    if (
+      after?.stage !== "offered" ||
+      beforeState.workflowState !== "POLISH" ||
+      previous.pause !== null ||
+      previous.activeTurn !== null ||
+      beforeState.polishStarted !== true ||
+      afterState.workflowState !== "WAITING_FOR_USER" ||
+      next.activeTurn !== null ||
+      !isPolishRestatementOffer(next.pause, after) ||
+      !sameExcept(beforeState, afterState, [
+        "polishReportRestatement",
+        "workflowState",
+      ]) ||
+      !unchangedAccounting ||
+      polishRestatementBindingFingerprint(previous) !== after.bindingFingerprint
+    )
+      fail();
+    return;
+  }
+  if (before.stage === "offered") {
+    if (
+      after?.stage !== "consumed" ||
+      after.startedAfter !== null ||
+      beforeState.workflowState !== "WAITING_FOR_USER" ||
+      !isPolishRestatementOffer(previous.pause, before) ||
+      previous.activeTurn !== null ||
+      afterState.workflowState !== "POLISH" ||
+      next.pause !== null ||
+      next.activeTurn !== null ||
+      !sameExcept(beforeState, afterState, [
+        "polishReportRestatement",
+        "workflowState",
+      ]) ||
+      !unchangedAccounting
+    )
+      fail();
+    return;
+  }
+  if (
+    before.stage !== "consumed" ||
+    after?.stage !== "settled" ||
+    before.startedAfter === null ||
+    after.startedAfter !== before.startedAfter ||
+    beforeState.workflowState !== "POLISH" ||
+    previous.pause !== null ||
+    previous.activeTurn !== null ||
+    previous.executionProcess != null ||
+    previous.executionResource != null ||
+    previous.preparation != null ||
+    !(previous.revision > before.startedAfter + 1) ||
+    next.activeTurn !== null ||
+    next.pause !== null ||
+    !unchangedAccounting ||
+    polishRestatementBindingFingerprint(previous) !==
+      before.bindingFingerprint ||
+    afterState.polishSummary !==
+      normalizeSummary(
+        afterState.polishSummary,
+        "Restated polishing summary",
+      ) ||
+    !isDeepStrictEqual(
+      afterState,
+      completedPolishState(beforeState, afterState.polishSummary, after),
+    )
+  )
+    fail();
 }
 
 function hasExactFields(value, fields) {
@@ -2232,6 +2766,17 @@ export function normalizePolishResult(payload) {
       outputConstraint("summary", "concise-markdown-up-to-20000-characters"),
     ),
   });
+}
+
+export function completedRestatementFingerprint(payload) {
+  try {
+    const report = normalizePolishResult(payload);
+    if (report.status === "COMPLETED")
+      return sha256(JSON.stringify(report.summary));
+  } catch {
+    // The workflow owns the disposition of a rejected response.
+  }
+  return undefined;
 }
 
 export function normalizeCheckAndFixResult(payload) {
@@ -4224,6 +4769,21 @@ export const STAGNATION_PAUSE_DETAILS = Object.freeze({
   resumeState: "RESOLVE_FINDINGS",
 });
 
+// Binds the restatement to the verified candidate's inputs, counters,
+// settings, guidance, validation, baseline and Worker configuration.
+export function polishRestatementBindingFingerprint(run) {
+  return appendCheckpointFingerprint(
+    {
+      ...run,
+      sessionLineage: {
+        source: run.sessionLineage.source,
+        worker: run.roles.worker,
+      },
+    },
+    "POLISH",
+  );
+}
+
 function stagnationBindingFingerprint(run) {
   return appendCheckpointFingerprint(
     {
@@ -4638,7 +5198,7 @@ export function assertStagnationTransition(
   activity,
   turnStart,
 ) {
-  if (next.pipelineStateVersion !== 26) return;
+  if (next.pipelineStateVersion < 26) return;
   const append = next.pipelineState.pendingClarificationAppend;
   if (previous.pipelineStateVersion < 26) {
     if (isStagnationAppend(append))
@@ -6315,6 +6875,7 @@ export function normalizePipelineState(value) {
     "pendingCorrection",
     "availabilityCorrectionCharged",
     "stagnationArbitrationUsed",
+    "polishStarted",
   ]) {
     if (typeof value[field] !== "boolean") {
       throw workflowError(`Polishing state field ${field} is invalid.`);
@@ -7350,17 +7911,24 @@ export function normalizePipelineState(value) {
   if (!validResolutionCorrection(value)) {
     throw workflowError("Polishing finding-resolution correction is invalid.");
   }
+  normalizePolishRestatement(value.polishReportRestatement);
   assertClarificationAppend(value);
   return value;
 }
 
 // Bind recovery to the complete producing checkpoint, independent of a native session.
 export function appendCheckpointFingerprint(run, workflowState) {
+  // v27 restatement fields are omitted so earlier digests stay byte-stable.
+  const {
+    polishStarted: _polishStarted,
+    polishReportRestatement: _polishReportRestatement,
+    ...state
+  } = run.pipelineState;
   return sha256(
     JSON.stringify(
       {
         state: {
-          ...run.pipelineState,
+          ...state,
           workflowState,
           pendingClarificationAppend: null,
         },
@@ -7572,6 +8140,8 @@ export function createPolishingState({
       cleanConfirmationFingerprint: null,
       lazySourceForkConsumed: false,
       authenticationSourceForkRecovery: null,
+      polishStarted: false,
+      polishReportRestatement: null,
       polishSummary: null,
       finalizationResult: null,
       finalizedFingerprint: null,
@@ -7730,7 +8300,7 @@ export function assertRun(run) {
     typeof run.runId !== "string" ||
     !RUN_ID_PATTERN.test(run.runId) ||
     run.pipelineId !== "polishing" ||
-    run.pipelineStateVersion !== 26 ||
+    run.pipelineStateVersion !== 27 ||
     typeof run.projectPath !== "string" ||
     !isAbsolute(run.projectPath) ||
     resolve(run.projectPath) !== run.projectPath ||
@@ -7889,7 +8459,9 @@ export function assertRun(run) {
     state.workflowState === "FAILED" &&
     run.pause?.reason === "internal_failure" &&
     run.pause.code === INVALID_OUTPUT_CODE;
-  const hasOutputDiagnostic = Object.hasOwn(run.pause ?? {}, "diagnostic");
+  const hasOutputDiagnostic =
+    Object.hasOwn(run.pause ?? {}, "diagnostic") &&
+    run.pause.reason !== "polish_report_rejected";
   if (
     (hasOutputDiagnostic &&
       (!outputFailure ||
@@ -8214,6 +8786,7 @@ export function assertRun(run) {
       "Invalid clarification append interruption diagnostic.",
     );
   assertStagnationCheckpoint(run, state);
+  assertPolishRestatement(run, state);
   const counters = normalizedCounters(run.counters);
   const correction = state.resolutionCorrection;
   if (
@@ -8376,6 +8949,7 @@ export function assertRuntime(runtime, activeRoles = ROLES) {
     }
   }
   for (const name of [
+    "checkConfiguration",
     "finishAgentTurn",
     "readInputs",
     "recordChildSession",

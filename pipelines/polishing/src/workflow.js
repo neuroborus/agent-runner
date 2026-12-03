@@ -24,6 +24,7 @@ import {
 } from "./mode-policy.js";
 import {
   hasLegacyResolutionBackoff,
+  hasRecordedConfigurationRefusal,
   legacyResolutionExpiryStart,
   legacyStagnationStart,
 } from "./resolution-recovery.js";
@@ -51,6 +52,7 @@ import {
   LAZY_CHECKPOINT_CORRECTION_INSTRUCTIONS,
   NO_DELEGATION_INSTRUCTIONS,
   POLISH_INSTRUCTIONS,
+  POLISH_RESTATEMENT_INSTRUCTIONS,
   PRODUCT_DECISION_INSTRUCTIONS,
   RESOLUTION_CORRECTION_INSTRUCTIONS,
   REVIEW_INSTRUCTIONS,
@@ -80,6 +82,7 @@ import {
   appendCheckpointFingerprint,
   applyStagnationDirection,
   activity,
+  assertPolishRestatementTransition,
   assertRun,
   assertRuntime,
   assertSettings,
@@ -90,6 +93,7 @@ import {
   CATALOG_RESOLUTION_DIAGNOSTIC,
   CLARIFICATION_CHECKS,
   classifyResolutionResult,
+  completedPolishState,
   createFinalizationGuidanceDecision,
   createPolishingState,
   finalizationFeedbackFindings,
@@ -105,6 +109,7 @@ import {
   INTERRUPTED_STAGNATION_DIAGNOSTIC,
   INVALID_POLISHING_INPUT_CODE,
   isOutputDiagnostic,
+  isPolishRestatementOffer,
   isRecord,
   LAZY_OUTPUT_RETRY_EXPLANATION,
   LEGACY_ARBITRATION_CHECKPOINT,
@@ -138,7 +143,12 @@ import {
   originalResolutionCheckpoint,
   PolishingWorkflowError,
   POLISH_OUTPUT_CONTEXT,
+  POLISH_RESTATEMENT_CHECKPOINT,
   polishDiagnostic,
+  polishRestatementBindingFingerprint,
+  polishRestatementEligible,
+  polishRestatementFailure,
+  polishRestatementScopeEligible,
   productDecisionInputRequest,
   RESOLUTION_CANDIDATE_REPOSITORY_FIELDS,
   RESOLUTION_CORRECTION_CHECKPOINT,
@@ -149,6 +159,7 @@ import {
   resolutionNonDisputableIds,
   resolutionFactsFingerprint,
   resolutionFixBudgetExhausted,
+  retainsRestatementStop,
   selectResolutionRoute,
   STAGNATION_CHECKPOINT,
   STAGNATION_OUTPUT_CONTEXT,
@@ -221,6 +232,12 @@ const RETRYABLE_CHECKPOINT_PAUSES = new Set([
 const STRUCTURED_OUTPUT_FAILURE_CLASS = "structured-output";
 const CATALOG_WORKSPACE_CHANGED = "ERR_MODEL_CATALOG_WORKSPACE_CHANGED";
 const ADAPTER_DIAGNOSTIC_CLASS_PATTERN = /^[a-z][a-z0-9_]{0,63}$/u;
+
+function unsettledRestatement(pipelineState) {
+  return ["offered", "consumed"].includes(
+    pipelineState.polishReportRestatement?.stage,
+  );
+}
 
 function rolePrompt(prompt) {
   return `${prompt}\n\n${NO_DELEGATION_INSTRUCTIONS}`;
@@ -309,6 +326,13 @@ function contextKeyFor(role, checkpoint, context) {
   }
   return sha256(`${role}\0${checkpoint}\0${context}`);
 }
+
+// The restatement child never becomes the Worker's continued session.
+const POLISH_RESTATEMENT_CONTEXT_KEY = contextKeyFor(
+  "worker",
+  POLISH_RESTATEMENT_CHECKPOINT,
+  "",
+);
 
 function outputDiagnostic(cause, context) {
   if (context.contract === "finalization")
@@ -720,6 +744,8 @@ export async function runPolishing({
   // An unacknowledged checkpoint write may already be durable.
   let protectedPublicationFailure = null;
   let clarificationAppendInProgress = false;
+  // Set only after this process durably consumed the restatement offer.
+  let restatementConsumedHere = false;
 
   function state() {
     return normalizePipelineState(currentRun.pipelineState);
@@ -974,12 +1000,20 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
       pipelineState: nextPipelineState,
       ...(nextActiveTurn === undefined ? {} : { activeTurn: nextActiveTurn }),
     };
-    assertRun({
+    const candidate = {
       ...currentRun,
       ...patch,
       revision: currentRun.revision + 1,
-    });
+    };
+    assertRun(candidate);
+    assertPolishRestatementTransition(
+      currentRun,
+      candidate,
+      publicActivity ?? null,
+    );
     const publishesProtectedState =
+      unsettledRestatement(state()) ||
+      unsettledRestatement(nextPipelineState) ||
       state().stagnationCorrection !== null ||
       nextPipelineState.stagnationCorrection !== null ||
       !isDeepStrictEqual(state().workReports, nextPipelineState.workReports) ||
@@ -1111,10 +1145,15 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
     throw cause;
   }
 
-  async function invalidateInputs(reason, message) {
+  async function invalidateInputs(
+    reason,
+    message,
+    { retireTurn = false } = {},
+  ) {
     // Unsettled checkpoints retain their bindings and accounting;
     // the input stop still requires a new run.
     const retained =
+      unsettledRestatement(state()) ||
       state().resolutionCorrection !== null ||
       state().stagnationCorrection !== null ||
       state().pendingClarificationAppend !== null;
@@ -1137,6 +1176,7 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
               correctionRounds: 0,
             },
         pause: { reason },
+        nextActiveTurn: retireTurn ? null : undefined,
         publicActivity: activity("runner", "inputs", "changed", message),
       },
     );
@@ -1150,7 +1190,8 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
     );
   }
 
-  async function readCurrentInputs({
+  // Non-publishing input inspection; drift is returned, never published.
+  async function inspectCurrentInputs({
     allowProductDecisionAppend = false,
     allowPendingAppend = false,
   } = {}) {
@@ -1164,11 +1205,7 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
       ) {
         throw cause;
       }
-      await invalidateInputs(
-        "task_input_changed",
-        "Polishing task input changed outside an authorized window.",
-      );
-      return null;
+      return Object.freeze({ drift: "task_input_changed" });
     }
     let clarification;
     try {
@@ -1185,11 +1222,7 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
       ) {
         throw cause;
       }
-      await invalidateInputs(
-        "clarifications_changed",
-        "Polishing clarification changed outside an authorized window.",
-      );
-      return null;
+      return Object.freeze({ drift: "clarifications_changed" });
     }
     const nextHashes = {
       task: inputs.task.hash,
@@ -1212,18 +1245,27 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
           nextHashes[field] === appendedHash
         ),
     );
-    if (changed !== undefined) {
-      await invalidateInputs(
-        changed === "executionClarifications"
-          ? "clarifications_changed"
-          : "task_input_changed",
-        changed === "executionClarifications"
-          ? "Polishing clarification changed outside an authorized window."
-          : "Polishing task input changed outside an authorized window.",
-      );
-      return null;
-    }
+    if (changed !== undefined)
+      return Object.freeze({
+        drift:
+          changed === "executionClarifications"
+            ? "clarifications_changed"
+            : "task_input_changed",
+      });
     return Object.freeze({ inputs, clarification });
+  }
+
+  async function readCurrentInputs({ retireTurn = false, ...options } = {}) {
+    const inspected = await inspectCurrentInputs(options);
+    if (inspected.drift === undefined) return inspected;
+    await invalidateInputs(
+      inspected.drift,
+      inspected.drift === "clarifications_changed"
+        ? "Polishing clarification changed outside an authorized window."
+        : "Polishing task input changed outside an authorized window.",
+      { retireTurn },
+    );
+    return null;
   }
 
   async function verifyPersistedRepository() {
@@ -1296,7 +1338,8 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
     } catch (cause) {
       if (
         state().resolutionCorrection?.repair != null ||
-        state().stagnationCorrection !== null
+        state().stagnationCorrection !== null ||
+        state().polishReportRestatement?.stage === "consumed"
       )
         protectedPublicationFailure = { cause };
       throw cause;
@@ -1316,6 +1359,7 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
       const correction = state().resolutionCorrection;
       if (
         state().stagnationCorrection !== null ||
+        state().polishReportRestatement?.stage === "consumed" ||
         correction?.repair != null ||
         correction?.stage === "ready" ||
         (expiredRestatement && correction?.stage === "correcting")
@@ -1861,6 +1905,8 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
       reserveResolution,
       reserveStagnation,
       classifyResult,
+      markPolishStart = false,
+      singleAttempt = false,
     } = {},
   ) {
     if (state().preflightComplete && !(await verifyFinalizationGuidance())) {
@@ -1870,6 +1916,14 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
     if (access === "workspace-write" && !(await ensureCheckRequirements()))
       return null;
     const turn = activeTurn(role, state().workflowState);
+    const firstEligiblePolish =
+      markPolishStart &&
+      state().polishStarted === false &&
+      polishRestatementScopeEligible(
+        state(),
+        counters(),
+        currentRun.sessionLineage.source,
+      );
     const retrying = currentRun.availabilityRetry != null;
     const recovering =
       interruptedTurn !== null ||
@@ -1911,7 +1965,10 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
       durableContext(evidenceContext, checkpointContext),
       workReportContext(),
     );
-    const contextKey = contextKeyFor(role, checkpoint, evidenceContext);
+    const contextKey =
+      checkpoint === POLISH_RESTATEMENT_CHECKPOINT
+        ? POLISH_RESTATEMENT_CONTEXT_KEY
+        : contextKeyFor(role, checkpoint, evidenceContext);
     const availabilityCheckpoint = `${turn.phase}:${access}:${checkpoint}`;
     const isResolutionRestatement =
       checkpoint === "finding-resolution-correction";
@@ -1928,10 +1985,10 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
     )
       ? originalCheckpoint
       : availabilityCheckpoint;
-    const catalogResume = runtime.catalogRetry?.claimResume(
-      role,
-      availabilityCheckpoint,
-    );
+    // A single restatement attempt never claims catalog continuation.
+    const catalogResume =
+      !singleAttempt &&
+      runtime.catalogRetry?.claimResume(role, availabilityCheckpoint);
     if (retrying && runtime.availability !== undefined) {
       currentRun = await runtime.availability.before({
         role,
@@ -1950,7 +2007,7 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
         repository: turnSnapshot,
         authorizedRetry: stagnationRetry === "authorize",
         continueEpisode:
-          catalogResume ||
+          (!singleAttempt && catalogResume) ||
           stagnationRetry === "continue" ||
           (reserveStagnation !== undefined &&
             (matchesStagnationBackoff(currentRun) ||
@@ -1964,7 +2021,11 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
     }
     const latestSession = [...currentRun.sessionLineage.children]
       .reverse()
-      .find((child) => child.role === role);
+      .find(
+        (child) =>
+          child.role === role &&
+          child.contextKey !== POLISH_RESTATEMENT_CONTEXT_KEY,
+      );
     const selectedSession = selectRoleSession({
       settings: state().settings,
       role,
@@ -2032,6 +2093,7 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
       schema,
       ...executionPreferences,
       ...(session === undefined ? {} : { session }),
+      ...(singleAttempt ? { singleNativeTurn: true } : {}),
       // Diagnostic-only: lets the adapter label denials of exact inventory commands.
       ...(Array.isArray(state().requiredChecks)
         ? {
@@ -2047,6 +2109,7 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
     let writableNoEffect = false;
     let configurationChangedWithoutEffect = false;
     let repositoryReconciled = false;
+    let restatementNeedsRepositoryProof = false;
     let inactivityFailure = false;
     let expiredRestatement = false;
     let availabilityFailure = false;
@@ -2099,7 +2162,7 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
         currentRun.activeTurn !== null)
     )
       throw workflowError("Finding repair invocation authority was consumed.");
-    const preparePipelineState =
+    const prepareCheckpointState =
       reserveStagnation !== undefined
         ? (pipelineState, revision) => ({
             ...pipelineState,
@@ -2120,6 +2183,47 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
               },
             })
           : undefined;
+    const turnStarted = activity(
+      role,
+      turn.phase,
+      "turn-started",
+      `${role} ${turn.phase} turn started.`,
+    );
+    // The first ordinary POLISH start and the single restatement start are
+    // published atomically with the turn they record.
+    const preparePipelineState =
+      markPolishStart || singleAttempt
+        ? (pipelineState, revision) => {
+            let next =
+              prepareCheckpointState?.(pipelineState, revision) ??
+              pipelineState;
+            if (markPolishStart) next = { ...next, polishStarted: true };
+            if (singleAttempt)
+              next = {
+                ...next,
+                polishReportRestatement: {
+                  ...next.polishReportRestatement,
+                  startedAfter: revision,
+                },
+              };
+            assertPolishRestatementTransition(
+              { ...currentRun, pipelineState, revision },
+              {
+                ...currentRun,
+                pipelineState: next,
+                activeTurn: turn,
+                revision: revision + 1,
+              },
+              turnStarted,
+            );
+            return next;
+          }
+        : prepareCheckpointState;
+    if (preparePipelineState === undefined && unsettledRestatement(state()))
+      throw workflowError(
+        "An unsettled report restatement permits no other agent turn.",
+        "ERR_INVALID_POLISHING_STATE",
+      );
     if (
       reserveStagnation !== undefined &&
       !(await verifyStagnationInfrastructure(reserveStagnation))
@@ -2144,6 +2248,7 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
     } catch (cause) {
       // Invocation may already be durable; never restore unstarted authority.
       if (
+        singleAttempt ||
         catalogResume ||
         reserveStagnation !== undefined ||
         isResolutionRestatement ||
@@ -2162,13 +2267,23 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
     let currentInactivityFailure = false;
     let nextRepositoryBaseline;
     try {
-      if (verifyCandidateScope !== undefined && !(await verifyCandidateScope()))
-        return null;
+      if (verifyCandidateScope !== undefined) {
+        let inScope;
+        try {
+          inScope = await verifyCandidateScope();
+        } catch (cause) {
+          // Ownership remains with the started turn for recovery.
+          if (isOwnershipFailure(cause)) agentError = cause;
+          throw cause;
+        }
+        if (!inScope) return null;
+      }
       if (
         reserveStagnation !== undefined &&
         !(await verifyStagnationScope(reserveStagnation))
       )
         return null;
+      restatementNeedsRepositoryProof = singleAttempt;
       try {
         response = await runtime.adapters[role].run(request);
       } catch (cause) {
@@ -2182,6 +2297,10 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
         // The Runner owns retirement with the configuration pause.
         if (configurationChangedWithoutEffect) throw cause;
         if (isOwnershipFailure(cause)) throw cause;
+      }
+      // A single attempt has no provider disposition: any failure settles.
+      if (agentError !== undefined && !singleAttempt) {
+        const cause = agentError;
         const inactivityExpired = runtime.inactivity?.eligible(cause) === true;
         const inactivityPending =
           (await runtime.inactivity?.pending()) === true;
@@ -2193,9 +2312,10 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
           runtime.authentication?.eligible(cause) === true;
         outputExhausted = runtime.outputExhaustion?.eligible(cause) === true;
       }
-      const catalogMiss = runtime.catalogRetry?.eligible(agentError) === true;
+      const catalogMiss =
+        !singleAttempt && runtime.catalogRetry?.eligible(agentError) === true;
       const lostCatalogResult =
-        runtime.catalogRetry?.hasPossibleEffect(agentError);
+        !singleAttempt && runtime.catalogRetry?.hasPossibleEffect(agentError);
       const reportReturned =
         reservation !== null &&
         (agentError === undefined ||
@@ -2222,7 +2342,27 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
       retireReservation =
         reservation !== null && !reportReturned && !reportLost;
       nextRepositoryBaseline = baseline;
-      if (access === "read-only") {
+      if (access === "read-only" && singleAttempt) {
+        // Contamination is published with retirement in one transition.
+        try {
+          await runtime.git.assertUnchanged(turnSnapshot);
+          await runtime.git.assertUnchanged(baseline);
+        } catch (cause) {
+          if (cause?.code !== "ERR_READ_ONLY_REPOSITORY_CHANGED") throw cause;
+          const snapshotChanges = readOnlySnapshotChanges(runtime.git, cause);
+          await pause(
+            "read_only_agent_mutated_repository",
+            {
+              code: cause.code,
+              ...(snapshotChanges === null ? {} : { snapshotChanges }),
+            },
+            {},
+            { nextActiveTurn: null },
+          );
+          return null;
+        }
+        restatementNeedsRepositoryProof = false;
+      } else if (access === "read-only") {
         await runtime.git.assertUnchanged(turnSnapshot);
         await runtime.git.assertUnchanged(baseline);
       } else {
@@ -2561,15 +2701,46 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
         protectedPublicationFailure === null &&
         !dispositionPausePersistence &&
         !configurationChangedWithoutEffect &&
+        !restatementNeedsRepositoryProof &&
         currentRun.activeTurn != null &&
         !isOwnershipFailure(agentError)
       ) {
+        const completedFirstPolish =
+          firstEligiblePolish &&
+          repositoryReconciled &&
+          agentError === undefined &&
+          response?.structured?.status === "COMPLETED";
         currentRun = await finishAgentTurn(turn, {
           repositoryReconciled,
           expiredRestatement,
+          completedReport: completedFirstPolish,
         });
         assertRun(currentRun);
       }
+    }
+    if (singleAttempt) {
+      if (agentError?.code === "ERR_PROJECT_CONFIGURATION_CHANGED")
+        throw agentError;
+      if (
+        agentError !== undefined ||
+        !isRecord(response) ||
+        !isRecord(response.structured)
+      )
+        return Object.freeze({ output: null });
+      const sessionId = response.sessionId;
+      if (!acknowledgedSessions.has(sessionId)) {
+        if (
+          typeof sessionId !== "string" ||
+          sessionId.length === 0 ||
+          sessionId === currentRun.sessionLineage.source ||
+          currentRun.sessionLineage.children.some(
+            (child) => child.sessionId === sessionId,
+          )
+        )
+          return Object.freeze({ output: null });
+        await recordSession(role, sessionId, undefined, contextKey);
+      }
+      return Object.freeze({ output: response.structured });
     }
     if (agentError !== undefined) {
       failedSourceForkLaunchRecovery =
@@ -2894,6 +3065,7 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
 
   async function inspectEffectiveInfrastructure({
     preserveCheckpoint = true,
+    nextActiveTurn,
   } = {}) {
     const current = state();
     if (current.validationInfrastructure === null) return null;
@@ -2906,9 +3078,12 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
       ]);
     } catch (cause) {
       if (!preserveCheckpoint) throw cause;
-      await pause("unsafe_git_state", {
-        code: "ERR_REVIEW_VALIDATION_INFRASTRUCTURE_CHANGED",
-      });
+      await pause(
+        "unsafe_git_state",
+        { code: "ERR_REVIEW_VALIDATION_INFRASTRUCTURE_CHANGED" },
+        {},
+        { nextActiveTurn },
+      );
       return undefined;
     }
   }
@@ -3829,12 +4004,83 @@ ${JSON.stringify(
     return createFinalizationGuidanceDecision({ configuredPolicy: policy });
   }
 
+  // Non-publishing frozen-guidance inspection; returns the drift stop or null.
+  async function inspectFrozenGuidance(
+    projectPath = state().repositoryBaseline?.projectPath,
+  ) {
+    const guidance = state().finalizationGuidance;
+    if (!["skill", "file"].includes(guidance?.selection)) return null;
+    const guidanceDrift = (reason, details) =>
+      Object.freeze({ reason, details });
+    let inspection;
+    try {
+      inspection = await inspectValidationPath(guidance.skillPath, projectPath);
+    } catch (cause) {
+      return guidanceDrift("finalization_skill_invalid", {
+        code: diagnosticCode(cause, "ERR_FINALIZATION_GUIDANCE_INVALID"),
+        explanation:
+          "The frozen finalization guidance path is no longer safe or canonical. Repair it and start a new run.",
+        evidence: [guidance.skillPath],
+        skillPath: guidance.skillPath,
+      });
+    }
+    if (
+      inspection.exists !== true ||
+      inspection.kind !== "file" ||
+      inspection.relativePath !== guidance.skillPath
+    ) {
+      const missing = inspection.exists !== true;
+      return guidanceDrift(
+        missing ? "finalization_skill_missing" : "finalization_skill_invalid",
+        {
+          code: missing
+            ? "ERR_FINALIZATION_GUIDANCE_MISSING"
+            : "ERR_FINALIZATION_GUIDANCE_INVALID",
+          explanation: missing
+            ? "The frozen finalization guidance file is missing. Restore it and start a new run."
+            : "The frozen finalization guidance path is no longer a canonical regular file. Repair it and start a new run.",
+          evidence: [guidance.skillPath],
+          skillPath: guidance.skillPath,
+        },
+      );
+    }
+    let fingerprint;
+    try {
+      fingerprint =
+        guidance.selection === "file"
+          ? inspection.fingerprint
+          : await validationInfrastructureFingerprint(
+              [guidance.skillPath],
+              projectPath,
+            );
+    } catch (cause) {
+      return guidanceDrift("finalization_skill_invalid", {
+        code: diagnosticCode(cause, "ERR_FINALIZATION_GUIDANCE_INVALID"),
+        explanation:
+          "The frozen finalization guidance could not be fingerprinted safely. Repair it and start a new run.",
+        evidence: [guidance.skillPath],
+        skillPath: guidance.skillPath,
+      });
+    }
+    if (fingerprint !== guidance.selectedFileFingerprint) {
+      return guidanceDrift("finalization_skill_invalid", {
+        code: "ERR_FINALIZATION_GUIDANCE_CHANGED",
+        explanation:
+          "The frozen finalization guidance content changed. Start a new run to resolve and review the updated guidance.",
+        evidence: [guidance.skillPath],
+        skillPath: guidance.skillPath,
+      });
+    }
+    return null;
+  }
+
   async function verifyFinalizationGuidance({
     projectPath = state().repositoryBaseline?.projectPath,
     repositoryBaseline,
+    nextActiveTurn,
   } = {}) {
-    const guidance = state().finalizationGuidance;
-    if (!["skill", "file"].includes(guidance?.selection)) return true;
+    const drift = await inspectFrozenGuidance(projectPath);
+    if (drift === null) return true;
     const pauseForGuidance = async (reason, details) => {
       const current = state();
       // An unsettled finding-resolution checkpoint keeps its original baseline,
@@ -3868,6 +4114,7 @@ ${JSON.stringify(
         },
         {
           pause: { ...details, reason },
+          nextActiveTurn,
           publicActivity: activity(
             "runner",
             "polishing",
@@ -3878,66 +4125,7 @@ ${JSON.stringify(
       );
       return false;
     };
-    let inspection;
-    try {
-      inspection = await inspectValidationPath(guidance.skillPath, projectPath);
-    } catch (cause) {
-      return pauseForGuidance("finalization_skill_invalid", {
-        code: diagnosticCode(cause, "ERR_FINALIZATION_GUIDANCE_INVALID"),
-        explanation:
-          "The frozen finalization guidance path is no longer safe or canonical. Repair it and start a new run.",
-        evidence: [guidance.skillPath],
-        skillPath: guidance.skillPath,
-      });
-    }
-    if (
-      inspection.exists !== true ||
-      inspection.kind !== "file" ||
-      inspection.relativePath !== guidance.skillPath
-    ) {
-      const missing = inspection.exists !== true;
-      return pauseForGuidance(
-        missing ? "finalization_skill_missing" : "finalization_skill_invalid",
-        {
-          code: missing
-            ? "ERR_FINALIZATION_GUIDANCE_MISSING"
-            : "ERR_FINALIZATION_GUIDANCE_INVALID",
-          explanation: missing
-            ? "The frozen finalization guidance file is missing. Restore it and start a new run."
-            : "The frozen finalization guidance path is no longer a canonical regular file. Repair it and start a new run.",
-          evidence: [guidance.skillPath],
-          skillPath: guidance.skillPath,
-        },
-      );
-    }
-    let fingerprint;
-    try {
-      fingerprint =
-        guidance.selection === "file"
-          ? inspection.fingerprint
-          : await validationInfrastructureFingerprint(
-              [guidance.skillPath],
-              projectPath,
-            );
-    } catch (cause) {
-      return pauseForGuidance("finalization_skill_invalid", {
-        code: diagnosticCode(cause, "ERR_FINALIZATION_GUIDANCE_INVALID"),
-        explanation:
-          "The frozen finalization guidance could not be fingerprinted safely. Repair it and start a new run.",
-        evidence: [guidance.skillPath],
-        skillPath: guidance.skillPath,
-      });
-    }
-    if (fingerprint !== guidance.selectedFileFingerprint) {
-      return pauseForGuidance("finalization_skill_invalid", {
-        code: "ERR_FINALIZATION_GUIDANCE_CHANGED",
-        explanation:
-          "The frozen finalization guidance content changed. Start a new run to resolve and review the updated guidance.",
-        evidence: [guidance.skillPath],
-        skillPath: guidance.skillPath,
-      });
-    }
-    return true;
+    return pauseForGuidance(drift.reason, drift.details);
   }
 
   async function prepareFinalizationGuidance() {
@@ -5131,6 +5319,20 @@ The runner will derive validation inventories from the independently accepted ro
 
   async function runPolishTurn() {
     const current = state();
+    const restatement = current.polishReportRestatement;
+    if (restatement?.stage === "consumed") {
+      if (
+        !restatementConsumedHere ||
+        restatement.startedAfter !== null ||
+        currentRun.pause !== null ||
+        currentRun.activeTurn !== null
+      )
+        throw workflowError(
+          "The consumed report restatement cannot be dispatched again.",
+          "ERR_INVALID_POLISHING_STATE",
+        );
+      return runPolishRestatement();
+    }
     if (current.pendingCorrection && counters().fixRounds >= fixBudget()) {
       await pause("fix_limit_reached", {
         fixRounds: counters().fixRounds,
@@ -5138,6 +5340,9 @@ The runner will derive validation inventories from the independently accepted ro
       });
       return false;
     }
+    // Only the first ordinary invocation, settled normally, may be restated.
+    let firstStart = current.polishStarted === false;
+    const indexBefore = current.repositoryBaseline.indexFingerprint;
     const output = await runRole(
       "worker",
       POLISH_SCHEMA,
@@ -5156,12 +5361,30 @@ ${evidence}${
         access: "workspace-write",
         checkpoint: "work",
         recoveryContext: workContext(),
+        markPolishStart: true,
+        onAvailabilityRetry: () => {
+          firstStart = false;
+        },
       },
     );
     if (output === null) {
       return false;
     }
-    const result = normalizePolishRoleOutput(output);
+    let result;
+    try {
+      result = normalizePolishRoleOutput(output);
+    } catch (cause) {
+      const pair = polishRestatementEligible({
+        firstStart,
+        output,
+        cause,
+        state: state(),
+        counters: counters(),
+        source: currentRun.sessionLineage.source,
+      });
+      if (pair === null) throw cause;
+      return offerPolishRestatement(cause, pair, indexBefore);
+    }
     if (result.status === "VALIDATION_POLICY_BLOCKED")
       return validationPolicyBlocked(result);
     if (result.status === "PRODUCT_DECISION_REQUIRED") {
@@ -5184,25 +5407,13 @@ ${evidence}${
       );
       return false;
     }
+    return completePolish(result);
+  }
+
+  async function completePolish(result, restatement) {
+    const current = state();
     await transition(
-      {
-        ...state(),
-        workflowState: candidateCheckpoint(state().settings),
-        polishSummary: result.summary,
-        workReports: retainWorkReport(state().workReports, {
-          phase: "POLISH",
-          summary: result.summary,
-        }),
-        ...clearedCandidateAndTerminalGate(),
-        previousFindings:
-          current.findings.length === 0
-            ? current.previousFindings
-            : current.findings,
-        findings: [],
-        pendingDisputes: [],
-        pendingCorrection: current.pendingCorrection,
-        reviewReconsideration: [],
-      },
+      completedPolishState(current, result.summary, restatement),
       {
         nextCounters: current.pendingCorrection
           ? { ...counters(), fixRounds: counters().fixRounds + 1 }
@@ -5216,6 +5427,272 @@ ${evidence}${
       },
     );
     return true;
+  }
+
+  // Re-proves the frozen context without publishing before the one offer.
+  // Any failed proof keeps the original terminal rejection.
+  async function offerPolishRestatement(cause, pair, indexBefore) {
+    let infrastructureFingerprint;
+    try {
+      await runtime.checkConfiguration({ report: false });
+      if ((await inspectCurrentInputs()).drift !== undefined) throw cause;
+      if (state().repositoryBaseline.indexFingerprint !== indexBefore)
+        throw cause;
+      await runtime.git.assertUnchanged(state().repositoryBaseline);
+      if ((await inspectFrozenGuidance()) !== null) throw cause;
+      infrastructureFingerprint = await inspectEffectiveInfrastructure({
+        preserveCheckpoint: false,
+      });
+    } catch {
+      throw cause;
+    }
+    if (typeof infrastructureFingerprint !== "string") throw cause;
+    await pause(
+      "polish_report_rejected",
+      {
+        code: "ERR_INVALID_POLISHING_OUTPUT",
+        diagnostic: { ...POLISH_OUTPUT_CONTEXT, ...pair },
+        resumeState: "POLISH",
+      },
+      {
+        polishReportRestatement: {
+          stage: "offered",
+          diagnostic: { ...pair },
+          infrastructureFingerprint,
+          bindingFingerprint: polishRestatementBindingFingerprint(currentRun),
+          startedAfter: null,
+        },
+      },
+    );
+    return false;
+  }
+
+  async function verifyPolishRestatementInfrastructure(options) {
+    return (
+      (await verifyFinalizationGuidance(options)) &&
+      verifyStagnationInfrastructure(
+        state().polishReportRestatement.infrastructureFingerprint,
+        options,
+      )
+    );
+  }
+
+  // Exactly three outcomes: true when every check passed, false after a
+  // durably published safety stop, or a thrown existing or terminal error.
+  async function verifyPolishRestatementScope() {
+    await runtime.checkConfiguration({
+      recordRefusal: state().polishReportRestatement.stage === "consumed",
+    });
+    if ((await readCurrentInputs()) === null) return false;
+    if (!(await verifyPersistedRepository())) return false;
+    if (!(await verifyPolishRestatementInfrastructure())) return false;
+    const record = state().polishReportRestatement;
+    if (
+      polishRestatementBindingFingerprint(currentRun) !==
+      record.bindingFingerprint
+    )
+      throw polishRestatementFailure(state().polishReportRestatement);
+    return true;
+  }
+
+  async function consumePolishRestatement() {
+    if (currentRun.activeTurn !== null)
+      throw workflowError(
+        "A restatement offer cannot have an active turn.",
+        "ERR_INVALID_POLISHING_STATE",
+      );
+    if (!(await verifyPolishRestatementScope())) return false;
+    await transition(
+      {
+        ...state(),
+        workflowState: "POLISH",
+        polishReportRestatement: {
+          ...state().polishReportRestatement,
+          stage: "consumed",
+          startedAfter: null,
+        },
+      },
+      {
+        pause: null,
+        publicActivity: activity(
+          "runner",
+          "polishing",
+          "restatement",
+          "Operator authorized one read-only completion-report restatement.",
+        ),
+      },
+    );
+    restatementConsumedHere = true;
+    // Dispatch probes run only after consumption is durable.
+    for (const role of Object.keys(currentRun.roles)) {
+      if (role === "arbiter") continue;
+      try {
+        await runtime.adapters[role].probe();
+      } catch (cause) {
+        if (
+          isOwnershipFailure(cause) ||
+          cause?.code === "ERR_PROJECT_CONFIGURATION_CHANGED"
+        )
+          throw cause;
+        if (runtime.authentication?.eligible(cause)) {
+          await pause("authentication_required", {
+            code: "ERR_AUTHENTICATION_REQUIRED",
+            resumeState: "POLISH",
+          });
+          return false;
+        }
+        if (runtime.outputExhaustion?.eligible(cause)) {
+          await pause("output_exhausted", {
+            code: "ERR_OUTPUT_EXHAUSTED",
+            resumeState: "POLISH",
+            role,
+            checkpoint: `polish:read-only:${POLISH_RESTATEMENT_CHECKPOINT}`,
+          });
+          return false;
+        }
+        if (cause?.recoverable === true) throw cause;
+        if (!(await verifyPolishRestatementScope())) return false;
+        throw polishRestatementFailure(state().polishReportRestatement);
+      }
+    }
+    return true;
+  }
+
+  async function runPolishRestatement() {
+    const record = state().polishReportRestatement;
+    const result = await runRole(
+      "worker",
+      POLISH_SCHEMA,
+      (evidence) => `${POLISH_RESTATEMENT_INSTRUCTIONS}
+
+Rejected report diagnostic:
+${JSON.stringify(record.diagnostic, null, 2)}
+
+${evidence}`,
+      {
+        access: "read-only",
+        checkpoint: POLISH_RESTATEMENT_CHECKPOINT,
+        freshSession: true,
+        singleAttempt: true,
+        recoveryContext: workContext(),
+        verifyCandidateScope: () => verifyPolishRestatementScope(),
+      },
+    );
+    if (result === null) return false;
+    // Classify against the current persisted record, never the dispatch copy.
+    const current = state().polishReportRestatement;
+    if (current?.stage !== "consumed" || current.startedAfter === null)
+      throw workflowError(
+        "The report restatement has no recorded start.",
+        "ERR_INVALID_POLISHING_STATE",
+      );
+    if (!(await verifyPolishRestatementScope())) return false;
+    let normalized = null;
+    if (result.output !== null) {
+      try {
+        normalized = normalizePolishResult(result.output);
+      } catch {}
+    }
+    if (normalized?.status !== "COMPLETED") {
+      if (currentRun.activeTurn !== null)
+        throw workflowError(
+          "The report restatement turn was not retired.",
+          "ERR_INVALID_POLISHING_STATE",
+        );
+      throw polishRestatementFailure(current);
+    }
+    return completePolish(normalized, {
+      ...current,
+      stage: "settled",
+    });
+  }
+
+  // Read-only reconciliation and retirement of the consumed attempt's turn.
+  async function retireConsumedRestatementTurn() {
+    const turn = currentRun.activeTurn;
+    try {
+      await runtime.git.reconcileInterrupted(state().repositoryBaseline, {
+        allowWorkspaceChanges: false,
+        allowIndexChanges: false,
+      });
+    } catch (cause) {
+      if (cause?.code !== "ERR_READ_ONLY_REPOSITORY_CHANGED") throw cause;
+      if (!retainsRestatementStop(currentRun)) {
+        const snapshotChanges = readOnlySnapshotChanges(runtime.git, cause);
+        await pause(
+          "read_only_agent_mutated_repository",
+          {
+            code: cause.code,
+            ...(snapshotChanges === null ? {} : { snapshotChanges }),
+          },
+          {},
+          { nextActiveTurn: null },
+        );
+        return false;
+      }
+    }
+    // Frozen binding drift can settle a turn whose guard outcome is unknown.
+    // Publish the safety stop with retirement before trying to retire alone.
+    if (
+      !retainsRestatementStop(currentRun) &&
+      ((await readCurrentInputs({ retireTurn: true })) === null ||
+        !(await verifyPolishRestatementInfrastructure({
+          nextActiveTurn: null,
+        })))
+    )
+      return false;
+    currentRun = await finishAgentTurn(turn);
+    assertRun(currentRun);
+    interruptedTurn = null;
+    return true;
+  }
+
+  function assertConsumedCustodyRetired() {
+    if (
+      currentRun.executionResource != null ||
+      currentRun.executionProcess != null
+    )
+      throw workflowError(
+        "Restatement execution custody is still recorded.",
+        "ERR_EXECUTION_RESOURCE_UNVERIFIABLE",
+      );
+  }
+
+  // Settles an already consumed attempt without another turn.
+  async function settleConsumedPolishRestatement() {
+    assertConsumedCustodyRetired();
+    if (
+      currentRun.activeTurn !== null &&
+      !(await retireConsumedRestatementTurn())
+    )
+      return false;
+    if (retainsRestatementStop(currentRun)) return false;
+    if (hasRecordedConfigurationRefusal(run)) {
+      await pause(
+        "project_configuration_changed",
+        { code: "ERR_PROJECT_CONFIGURATION_CHANGED" },
+        {},
+        { nextActiveTurn: null },
+      );
+      return false;
+    }
+    if (!(await verifyPolishRestatementScope())) return false;
+    throw polishRestatementFailure(state().polishReportRestatement);
+  }
+
+  async function stopConsumedPolishRestatement() {
+    assertConsumedCustodyRetired();
+    const hadActiveTurn = currentRun.activeTurn !== null;
+    if (hadActiveTurn && !(await retireConsumedRestatementTurn())) return;
+    if (retainsRestatementStop(currentRun)) return;
+    if (!hadActiveTurn && (await readCurrentInputs()) === null) return;
+    if (hasRecordedConfigurationRefusal(run))
+      await pause(
+        "project_configuration_changed",
+        { code: "ERR_PROJECT_CONFIGURATION_CHANGED" },
+        {},
+        { nextActiveTurn: null },
+      );
   }
 
   async function runFinalizationTurn() {
@@ -7222,13 +7699,21 @@ ${JSON.stringify(priorFindingDecisions([dispute.findingId]), null, 2)}`,
     return true;
   }
 
-  async function verifyStagnationInfrastructure(expectedInfrastructure) {
-    const infrastructure = await inspectEffectiveInfrastructure();
+  async function verifyStagnationInfrastructure(
+    expectedInfrastructure,
+    { nextActiveTurn } = {},
+  ) {
+    const infrastructure = await inspectEffectiveInfrastructure({
+      nextActiveTurn,
+    });
     if (infrastructure === expectedInfrastructure) return true;
     if (infrastructure !== undefined)
-      await pause("unsafe_git_state", {
-        code: "ERR_REVIEW_VALIDATION_INFRASTRUCTURE_CHANGED",
-      });
+      await pause(
+        "unsafe_git_state",
+        { code: "ERR_REVIEW_VALIDATION_INFRASTRUCTURE_CHANGED" },
+        {},
+        { nextActiveTurn },
+      );
     return false;
   }
 
@@ -8395,6 +8880,10 @@ ${JSON.stringify(checkpoint.diagnostics, null, 2)}`,
         await runHandoff(true);
         return currentRun;
       }
+      if (state().polishReportRestatement?.stage === "consumed") {
+        await stopConsumedPolishRestatement();
+        return currentRun;
+      }
       if (
         state().stagnationCorrection !== null ||
         legacyStagnationStart(run) !== undefined
@@ -8494,6 +8983,26 @@ ${JSON.stringify(checkpoint.diagnostics, null, 2)}`,
       }
       return currentRun;
     }
+    if (["DONE", "FAILED"].includes(state().workflowState)) {
+      if (resumeAction !== null) {
+        throw workflowError("Polishing resume action is not applicable.");
+      }
+      return currentRun;
+    }
+    const restatement = state().polishReportRestatement;
+    if (
+      resumeAction === null &&
+      state().workflowState === "WAITING_FOR_USER" &&
+      isPolishRestatementOffer(currentRun.pause, restatement)
+    ) {
+      if (!(await consumePolishRestatement())) return currentRun;
+    } else if (
+      restatement?.stage === "consumed" &&
+      !restatementConsumedHere &&
+      ["POLISH", "WAITING_FOR_USER"].includes(state().workflowState)
+    ) {
+      if (!(await settleConsumedPolishRestatement())) return currentRun;
+    }
     if (
       state().resolutionCorrection?.productDecision != null &&
       state().workflowState === "RESOLVE_FINDINGS" &&
@@ -8513,12 +9022,6 @@ ${JSON.stringify(checkpoint.diagnostics, null, 2)}`,
     const candidateResumeSuperseded = await prepareCandidateMigrationResume();
     const resumeActionSuperseded =
       validationResumeSuperseded || candidateResumeSuperseded;
-    if (["DONE", "FAILED"].includes(state().workflowState)) {
-      if (resumeAction !== null) {
-        throw workflowError("Polishing resume action is not applicable.");
-      }
-      return currentRun;
-    }
     if (!resumeActionSuperseded) {
       if ((await applyResumeAction()) === false) return currentRun;
     }
@@ -8851,6 +9354,13 @@ ${evidence}`,
   } catch (cause) {
     if (protectedPublicationFailure !== null)
       throw protectedPublicationFailure.cause;
+    // An active restatement must be reconciled before recording a terminal
+    // workflow failure. Keep the turn recoverable if inspection fails.
+    if (
+      currentRun.activeTurn !== null &&
+      currentRun.pipelineState.polishReportRestatement?.stage === "consumed"
+    )
+      throw cause;
     if (
       dispositionPausePersistence ||
       ["ERR_AVAILABILITY_RECOVERY", "ERR_INACTIVITY_RECOVERY"].includes(
@@ -8860,6 +9370,7 @@ ${evidence}`,
       throw cause;
     if (isOwnershipFailure(cause)) {
       if (
+        state().polishReportRestatement?.stage !== "consumed" &&
         cause.executionResourceRetained === true &&
         cause.failure?.retry === "terminal" &&
         ![

@@ -47,12 +47,14 @@ import {
 } from "../workspace/index.js";
 import { createRuntimeAdmission } from "../runtime/index.js";
 import {
+  COMPLETED_REPORT_RETIREMENT_ACTIVITY,
   deepFreeze,
   matchesObservedInactivityExpiry,
   normalizeRunMigration,
   projectObservations,
   RUNTIME_COMPATIBILITY,
   RUNTIME_COMPATIBILITY_TOKEN,
+  RunStoreError,
   RUN_STATE_SCHEMA_VERSION,
 } from "../state/index.js";
 import {
@@ -262,10 +264,29 @@ function isResourceOwnershipFailure(cause) {
 }
 
 const unverifiedCustodyBoundaries = new WeakSet();
+const unconfirmedConfigurationRefusals = new WeakSet();
+
+function configurationRefusalUnconfirmed(cause) {
+  const error = new RunnerError(
+    "Configuration guard outcome could not be confirmed. The active turn remains recoverable.",
+    { code: "ERR_EXECUTION_RECEIPT_UNPUBLISHED", cause },
+  );
+  unconfirmedConfigurationRefusals.add(error);
+  return error;
+}
+
+function isUnconfirmedConfigurationRefusal(cause) {
+  return (
+    unconfirmedConfigurationRefusals.has(cause) ||
+    (cause instanceof RunStoreError &&
+      cause.code === "ERR_EXECUTION_RECEIPT_UNPUBLISHED")
+  );
+}
 
 function isExecutionOwnershipFailure(cause) {
   return (
     unverifiedCustodyBoundaries.has(cause) ||
+    isUnconfirmedConfigurationRefusal(cause) ||
     isResourceOwnershipFailure(cause) ||
     [
       "ERR_EXECUTION_PROCESS_ACTIVE",
@@ -445,6 +466,56 @@ export function createRunner(options = {}) {
     );
   }
 
+  function recordsConfigurationRefusal(run) {
+    return (
+      run.activeTurn !== null &&
+      run.projectConfigurationProtection != null &&
+      getPipeline(run.pipelineId)?.settlesConsumedAttempt?.(run) === true
+    );
+  }
+
+  async function recoverConfigurationRefusal(lease, run) {
+    if (!recordsConfigurationRefusal(run)) return run;
+    try {
+      return (await runStore.recoverConfigurationRefusal(lease)) ?? run;
+    } catch (cause) {
+      throw configurationRefusalUnconfirmed(cause);
+    }
+  }
+
+  // Open custody before inspecting. A lost outcome cannot be inferred from a
+  // later clean read, but a newly observed refusal can resolve that custody.
+  async function checkProjectConfiguration(lease, run) {
+    const recordsRefusal = recordsConfigurationRefusal(run);
+    let guard;
+    try {
+      if (recordsRefusal)
+        guard = await runStore.beginConfigurationGuard(lease, run.activeTurn);
+      try {
+        await guardProjectConfiguration(run);
+      } catch (failure) {
+        if (failure?.code !== "ERR_PROJECT_CONFIGURATION_CHANGED")
+          throw failure;
+        if (!recordsRefusal) return { run, failure };
+        const intent = await runStore.prepareConfigurationRefusal(
+          lease,
+          run.activeTurn,
+        );
+        run = await runStore.recordConfigurationRefusal(lease, intent);
+        return { run, failure };
+      }
+      if (guard != null) await runStore.finishConfigurationGuard(lease, guard);
+      return { run, failure: null };
+    } catch (cause) {
+      if (!recordsRefusal) throw cause;
+      throw configurationRefusalUnconfirmed(cause);
+    }
+  }
+
+  function retainsRestatementStop(run) {
+    return getPipeline(run.pipelineId)?.retainsRestatementStop?.(run) === true;
+  }
+
   async function pauseForProjectConfiguration(run, lease) {
     const savedPause = run.pause?.operatorResume?.pause ?? run.pause;
     // The common snapshot-race contract can give configuration precedence.
@@ -453,7 +524,8 @@ export function createRunner(options = {}) {
       retainsWorkspaceBlocker(run, savedPause) ||
       run.pause?.reason === "project_configuration_changed" ||
       (run.pause?.reason === "workspace_changed" &&
-        run.pause.snapshotRace === undefined)
+        run.pause.snapshotRace === undefined) ||
+      retainsRestatementStop(run)
     )
       return run;
     const activity = {
@@ -945,6 +1017,13 @@ export function createRunner(options = {}) {
         onResource: (value) => runStore.recordExecutionResource(lease, value),
       });
     } catch (cause) {
+      // A consumed restatement must be able to retry cleanup with the same
+      // lease if retirement is still unconfirmed.
+      if (
+        cause instanceof Error &&
+        getPipeline(run.pipelineId)?.settlesConsumedAttempt?.(run) === true
+      )
+        cause.executionResourceRetained = true;
       try {
         if (adapterRecovery !== undefined)
           await recordAdapterCleanupPending(
@@ -1123,6 +1202,8 @@ export function createRunner(options = {}) {
     onConfigurationFailure = () => {},
   ) {
     let providerResponseRole = null;
+    let completedReportRole = null;
+    let completedRestatementFingerprint;
     let startedTurnPhase;
     const custom =
       run.workspace?.kind === "directory" &&
@@ -1209,9 +1290,25 @@ export function createRunner(options = {}) {
       providerResponseRole = null;
       return next ?? recovered;
     }
-    async function checkConfiguration() {
+    async function checkConfiguration({ recordRefusal = false } = {}) {
       try {
-        await guardProjectConfiguration(run);
+        if (!recordRefusal) await guardProjectConfiguration(run);
+        else {
+          const check = async () => {
+            let current;
+            try {
+              current = await runStore.loadRun(run.runId);
+            } catch (cause) {
+              throw configurationRefusalUnconfirmed(cause);
+            }
+            return checkProjectConfiguration(lease, current);
+          };
+          const { failure } =
+            monitor === undefined
+              ? await check()
+              : await monitor.persist(check);
+          if (failure !== null) throw failure;
+        }
       } catch (cause) {
         onConfigurationFailure(cause);
         throw cause;
@@ -1231,6 +1328,12 @@ export function createRunner(options = {}) {
     }
     return Object.freeze({
       authentication,
+      // Reporting checks share the Runner's configuration stop; offer-time
+      // proofs only throw.
+      checkConfiguration: ({ report = true, recordRefusal = false } = {}) =>
+        report
+          ? checkConfiguration({ recordRefusal })
+          : guardProjectConfiguration(run),
       terminalAdapterDiagnostic: (cause) =>
         terminalAdapterDiagnostic(cause, providers),
       ...(pipeline.setup
@@ -1373,7 +1476,12 @@ export function createRunner(options = {}) {
                     return selectedAdapters[role].canReadFiles(request);
                   },
                   async run(request) {
-                    await checkConfiguration();
+                    // A single-native-turn restatement records refusal
+                    // evidence at its own adapter boundary.
+                    const singleNativeTurn = request.singleNativeTurn === true;
+                    await checkConfiguration({
+                      recordRefusal: singleNativeTurn,
+                    });
                     const directory = run.workspace?.kind === "directory";
                     const before = directory
                       ? await observeAdapterSnapshot(
@@ -1394,6 +1502,7 @@ export function createRunner(options = {}) {
                       );
                     let response;
                     let turnResult = "failed";
+                    let inFlight;
                     try {
                       response = await monitor.invoke(
                         (value) =>
@@ -1414,6 +1523,7 @@ export function createRunner(options = {}) {
                       );
                       turnResult = "completed";
                     } catch (cause) {
+                      inFlight = cause;
                       if (
                         authentication.eligible(cause) ||
                         outputExhaustion.eligible(cause)
@@ -1431,15 +1541,29 @@ export function createRunner(options = {}) {
                           throw cause;
                         }
                       }
-                      await catalogRetry.observeFailure(
-                        cause,
-                        role,
-                        request,
-                        current,
-                      );
+                      // The restatement never takes a catalog retry, and its
+                      // exit guard is the only configuration check before
+                      // retirement.
+                      if (!singleNativeTurn)
+                        await catalogRetry.observeFailure(
+                          cause,
+                          role,
+                          request,
+                          current,
+                        );
                       throw cause;
                     } finally {
-                      await checkConfiguration();
+                      if (singleNativeTurn) {
+                        try {
+                          await checkConfiguration({ recordRefusal: true });
+                        } catch (cause) {
+                          // Refusal evidence is journaled; ownership keeps
+                          // precedence over the configuration error.
+                          throw isExecutionOwnershipFailure(inFlight)
+                            ? inFlight
+                            : cause;
+                        }
+                      } else await checkConfiguration();
                       const retired = directory
                         ? await runStore.loadRun(run.runId)
                         : null;
@@ -1507,6 +1631,15 @@ export function createRunner(options = {}) {
                       modelCompletions.add(role);
                     }
                     providerResponseRole = role;
+                    completedReportRole =
+                      response?.structured?.status === "COMPLETED"
+                        ? role
+                        : null;
+                    if (singleNativeTurn && request.access === "read-only")
+                      completedRestatementFingerprint =
+                        pipeline.completedRestatementFingerprint?.(
+                          response?.structured,
+                        );
                     return response;
                   },
                 },
@@ -1867,6 +2000,8 @@ export function createRunner(options = {}) {
       ) {
         try {
           await monitor?.check();
+          completedReportRole = null;
+          completedRestatementFingerprint = undefined;
           const activity = {
             actor: activeTurn?.role,
             phase: activeTurn?.phase,
@@ -1899,9 +2034,40 @@ export function createRunner(options = {}) {
       },
       async finishAgentTurn(
         activeTurn,
-        { repositoryReconciled = true, repository, patch, activity } = {},
+        {
+          repositoryReconciled = true,
+          repository,
+          patch,
+          activity,
+          completedReport = false,
+        } = {},
       ) {
         await reconcileProviderResponse({ repositoryReconciled, repository });
+        const restatementFingerprint = completedRestatementFingerprint;
+        completedRestatementFingerprint = undefined;
+        if (
+          completedReport ||
+          (repositoryReconciled && restatementFingerprint !== undefined)
+        ) {
+          if (
+            completedReportRole !== activeTurn.role ||
+            patch !== undefined ||
+            activity !== undefined
+          )
+            throw new RunnerError(
+              "Completed report retirement does not match the returned response.",
+              { code: "ERR_INVALID_AGENT_TURN" },
+            );
+          const next = await runStore.finishCompletedReportTurn(
+            lease,
+            activeTurn,
+            restatementFingerprint,
+          );
+          completedReportRole = null;
+          await publish(COMPLETED_REPORT_RETIREMENT_ACTIVITY, next);
+          return next;
+        }
+        completedReportRole = null;
         if (patch === undefined)
           return runStore.finishAgentTurn(lease, activeTurn);
         const next = await runStore.finishAgentTurn(lease, activeTurn, {
@@ -2115,14 +2281,12 @@ export function createRunner(options = {}) {
       );
     }
     pipelineForRun(run, pipeline);
-    if (configurationFailure === null) {
-      try {
-        await guardProjectConfiguration(run);
-      } catch (cause) {
-        if (cause?.code !== "ERR_PROJECT_CONFIGURATION_CHANGED") throw cause;
-        configurationFailure = cause;
-      }
-    }
+    run = await recoverConfigurationRefusal(lease, run);
+    if (configurationFailure === null)
+      ({ run, failure: configurationFailure } = await checkProjectConfiguration(
+        lease,
+        run,
+      ));
     if (
       configurationFailure !== null &&
       !isNonResumable(run) &&
@@ -2169,12 +2333,9 @@ export function createRunner(options = {}) {
         { inspectSessionProcesses },
       );
       run = await runStore.recordExecutionProcess(lease, null);
-      try {
-        await guardProjectConfiguration(run);
-      } catch (cause) {
-        if (cause?.code !== "ERR_PROJECT_CONFIGURATION_CHANGED") throw cause;
-        configurationFailure = cause;
-      }
+      const checked = await checkProjectConfiguration(lease, run);
+      run = checked.run;
+      if (checked.failure !== null) configurationFailure = checked.failure;
     }
     onRecoveryStage("resource-recovery");
     run = await cleanupExecutionResource(run, lease);
@@ -2389,7 +2550,12 @@ export function createRunner(options = {}) {
         selected = selectedRoleAdapters(pipeline, run, lease);
       }
     }
-    if (verifyProviderPolicies && run.pause?.reason !== "environment_blocked") {
+    if (
+      verifyProviderPolicies &&
+      run.pause?.reason !== "environment_blocked" &&
+      // The pipeline runs these probes itself after consuming its offer.
+      pipeline.defersProviderProbes?.(run) !== true
+    ) {
       const migrationRequired = Object.entries(run.providerPolicies).some(
         ([role, receipt]) => role !== "arbiter" && receipt === null,
       );
@@ -2451,6 +2617,9 @@ export function createRunner(options = {}) {
     } catch (cause) {
       if (cause?.code === "ERR_PROJECT_CONFIGURATION_CHANGED") {
         configurationFailure = cause;
+      } else if (isUnconfirmedConfigurationRefusal(cause)) {
+        // A stopped attempt cannot retire while its refusal is unconfirmed.
+        throw cause;
       } else {
         const latest = await runStore.loadRun(run.runId);
         if (pipeline.inspectionFailure?.(latest, cause, null) != null)
@@ -2472,11 +2641,14 @@ export function createRunner(options = {}) {
       return diagnosed;
     }
     if (stopPending(latest)) {
+      // Reconcile any saved observation before stop settlement can retire
+      // the turn, even if project configuration has since been restored.
+      const current = await recoverConfigurationRefusal(lease, latest);
       return reconcileOperatorStop({
         onRecoveryStage,
         inspectSessionProcesses,
         cleanupResources: (current) => cleanupExecutionResource(current, lease),
-        run: latest,
+        run: current,
         pipeline,
         lease,
         runStore,
@@ -2526,7 +2698,7 @@ export function createRunner(options = {}) {
       onRecoveryStage = () => {},
     } = {},
   ) {
-    const current = await runStore.loadRun(runId);
+    let current = await runStore.loadRun(runId);
     const { pipeline, run: compatible } = pipelineForRun(current, undefined, {
       allowMigration: isCustomDirectoryRun(current),
     });
@@ -2542,14 +2714,10 @@ export function createRunner(options = {}) {
       }
       throw cause;
     }
-    if (configurationFailure === null) {
-      try {
-        await guardProjectConfiguration(current);
-      } catch (cause) {
-        if (cause?.code !== "ERR_PROJECT_CONFIGURATION_CHANGED") throw cause;
-        configurationFailure = cause;
-      }
-    }
+    current = await recoverConfigurationRefusal(lease, current);
+    if (configurationFailure === null)
+      ({ run: current, failure: configurationFailure } =
+        await checkProjectConfiguration(lease, current));
     const migrationNeeded = requiresRunMigration(current, compatible);
     const savedPause = current.pause?.operatorResume?.pause ?? current.pause;
     // Publish a newly observed boundary failure with the upgrade so that an
@@ -2823,7 +2991,9 @@ export function createRunner(options = {}) {
     } finally {
       try {
         await releaseWorktreeLease(ownership, executionLease, {
-          reconcileStop: !unverifiedCustodyBoundaries.has(operationFailure),
+          reconcileStop:
+            !unverifiedCustodyBoundaries.has(operationFailure) &&
+            !isUnconfirmedConfigurationRefusal(operationFailure),
         });
       } catch (cause) {
         if (isExecutionOwnershipFailure(operationFailure)) {
@@ -3198,7 +3368,8 @@ export function createRunner(options = {}) {
     runId,
     { validatePreparedRun, onRecoveryStage = () => {} } = {},
   ) {
-    const storedRun = await runStore.loadRun(runId);
+    let storedRun = await runStore.loadRun(runId);
+    storedRun = await recoverConfigurationRefusal(lease, storedRun);
     let configurationFailure = null;
     // Restoring a retained safety blocker grants no workspace access.
     const retained = storedRun.pause?.operatorResume?.pause;
@@ -3210,12 +3381,11 @@ export function createRunner(options = {}) {
         retained.snapshotRace !== undefined
       )
     ) {
-      try {
-        await guardProjectConfiguration(storedRun);
-      } catch (cause) {
-        if (cause?.code !== "ERR_PROJECT_CONFIGURATION_CHANGED") throw cause;
-        configurationFailure = cause;
-      }
+      ({ run: storedRun, failure: configurationFailure } =
+        await checkProjectConfiguration(lease, storedRun));
+      // A published restatement safety stop retains its own evidence.
+      if (configurationFailure !== null && retainsRestatementStop(storedRun))
+        configurationFailure = null;
       if (
         configurationFailure !== null &&
         !isNonResumable(storedRun) &&
@@ -4015,7 +4185,9 @@ export function createRunner(options = {}) {
     } finally {
       try {
         await releaseRunLease(lease, normalized.runId, {
-          reconcileStop: !unverifiedCustodyBoundaries.has(executionFailure),
+          reconcileStop:
+            !unverifiedCustodyBoundaries.has(executionFailure) &&
+            !isUnconfirmedConfigurationRefusal(executionFailure),
         });
       } catch (cause) {
         // Process or preparation ownership can prevent release before boundary

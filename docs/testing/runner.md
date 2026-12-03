@@ -117,6 +117,40 @@ unchanged journal bytes; legacy diagnostic-free failures still project none.
 The Runner-owned Codex schema preflight case uses a fake transport and is not
 native provider acceptance.
 
+Fast polishing `polish-report-restatement.test.js` covers the completion-report
+restatement policy. Memory fixtures and a focused real-Git offer case cover
+late offer proofs, deferred probe dispositions, fail-closed outcomes, scope
+stops, binding mismatches, contamination, and transition policy. A controlled
+inactivity deadline uses the actual coordinator. A memory case exercises a
+later writable `POLISH` under a settled record after a product decision and
+interruption.
+
+Slow polishing `polish-report-restatement.slow.test.js` covers real Runner
+and durable store composition, including deferred Runner probes and
+adapter-entry and adapter-exit refusal evidence that survives a lost
+retirement acknowledgement and restored configuration. A catalog
+rejection with exit drift skips catalog retry. The queued refusal read
+receives an injected failure during a consumed attempt, and both ordinary
+`POLISH` guards avoid the read and retain their configuration error.
+Detached MCP retry and settlement after refusals at admission and custody
+cleanup preserve the single Worker call. Pending stops retain refusal
+evidence through failed cleanup, and a cold cancellation preserves an
+unknown guard outcome. Input and contamination stops keep precedence
+through configuration drift, operator stop and resume. Lost consumption
+and child-session acknowledgements settle with zero and one total Worker
+calls, respectively. Live-store and cold-replay cases cover valid report
+proof, candidate binding, renewal and settlement rejection, retained
+safety pauses, and direct legacy migration.
+
+Fast
+`test/state/configuration-refusal.test.js` owns the reserved refusal marker,
+its custody preconditions, replay certification of the exact canonical
+activity, `inspectActiveTurnStart` and detached-dispatch retryability. Slow
+`test/mcp/control-plane.slow.test.js` proves that refusal evidence written by
+a detached child during admission or cleanup keeps the same idempotency key
+retryable. Runner effects keeps legacy polishing fixtures
+on the current descriptor version.
+
 Fast polishing `resolution-correction` owns finding-resolution report recovery
 in independent and combined modes: one fresh read-only restatement after an
 invalid, lost or interrupted report, once-only fix charges, operator-stop

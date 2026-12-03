@@ -23,7 +23,12 @@ import {
 } from "./workflow.js";
 import {
   appendCheckpointFingerprint,
+  assertInitialPolishRestatement,
+  assertPolishOfferProof,
+  certifyPolishReportHistory,
+  completedRestatementFingerprint,
   assertRun as validateRun,
+  assertPolishRestatementTransition,
   assertStagnationTransition,
   assertRestatementCatalogPause,
   assertDirectReadOnlyCatalogPause,
@@ -38,9 +43,14 @@ import {
   finalizationFeedbackFindings,
   finalizationDiagnostic,
   findingFingerprint,
+  defersProviderProbes,
   isFinalizationPolicy,
+  isPolishRestatementOffer,
   POLISH_OUTPUT_CONTEXT,
   polishDiagnostic,
+  retainsRestatementContamination,
+  retainsRestatementStop,
+  settlesConsumedAttempt,
   matchesResolutionAvailabilityRetirement,
   matchesStagnationAvailabilityRetirement,
   matchesStagnationCatalogReservation,
@@ -55,6 +65,9 @@ import {
   snapshotChangeEvidence,
   upgradeLegacyResolutionCorrection,
 } from "./workflow-contract.js";
+
+const CONSUMED_RESTATEMENT_EVIDENCE =
+  "The completion-report restatement was already consumed. Resume settles that attempt without another turn: it ends the run with the retained diagnostic, unless a configuration, input, repository or guidance check publishes its safety stop first.";
 
 export {
   BOOTSTRAP_ARBITRATION_INSTRUCTIONS,
@@ -77,7 +90,9 @@ export {
   FINDING_RESOLUTION_INSTRUCTIONS,
   LAZY_CHECKPOINT_CORRECTION_INSTRUCTIONS,
   NO_DELEGATION_INSTRUCTIONS,
+  POLISH_COMPLETED_RULES,
   POLISH_INSTRUCTIONS,
+  POLISH_RESTATEMENT_INSTRUCTIONS,
   PRODUCT_DECISION_INSTRUCTIONS,
   RESOLUTION_CORRECTION_INSTRUCTIONS,
   REVIEW_INSTRUCTIONS,
@@ -253,6 +268,8 @@ const PUBLIC_PAUSE_EXPLANATIONS = Object.freeze({
     "A material product decision is required before polishing can continue.",
   project_configuration_changed:
     "The resolved project configuration changed; this run cannot continue.",
+  polish_report_rejected:
+    "The initial completion report was rejected. Resume authorizes one read-only restatement for the verified candidate; it cannot accept or stage work.",
   read_only_agent_mutated_repository:
     "A read-only turn contaminated the repository; abandon this run and restart from an uncontaminated worktree.",
   task_input_changed: "A task input changed after the run began.",
@@ -280,6 +297,17 @@ const CLARIFICATION_CHECK_GUIDANCE = Object.freeze({
     "The transcript is tracked or no longer ignored by its enclosing worktree. Agent Runner never edits ignore rules: restore an ignore rule covering the artifact root and untrack the transcript, then start a new polishing run.",
   control_inspection:
     "Restore the protected controls, then start a new polishing run.",
+});
+// Retained offer explanations replace the generic retained-blocker line.
+const RETAINED_PAUSE_EXPLANATIONS = Object.freeze({
+  operator_paused: Object.freeze({
+    polish_report_rejected:
+      "A rejected initial completion report has a restatement offer; resume restores the offer without authorizing it.",
+  }),
+  operator_canceled: Object.freeze({
+    polish_report_rejected:
+      "The initial completion report was rejected; the restatement offer was not used.",
+  }),
 });
 const PUBLIC_DETAIL_REASONS = new Set([
   "validation_policy_blocked",
@@ -357,7 +385,7 @@ function publicEvidence(
     return Object.freeze([`finalization: ${field} (${constraint}).`]);
   }
   if (
-    pause.reason === "internal_failure" &&
+    ["internal_failure", "polish_report_rejected"].includes(pause.reason) &&
     pause.code === "ERR_INVALID_POLISHING_OUTPUT" &&
     pause.diagnostic?.role === POLISH_OUTPUT_CONTEXT.role &&
     pause.diagnostic?.phase === POLISH_OUTPUT_CONTEXT.phase &&
@@ -447,15 +475,41 @@ function projectPause(run, capabilities = {}) {
   if (["operator_paused", "operator_canceled"].includes(run.pause?.reason)) {
     const retained = run.pause.operatorResume?.pause;
     const explanation = PUBLIC_PAUSE_EXPLANATIONS[run.pause.reason];
+    const record = run.pipelineState.polishReportRestatement;
+    const retainedOffer = isPolishRestatementOffer(retained, record);
+    const retainedExplanation = retainedOffer
+      ? RETAINED_PAUSE_EXPLANATIONS[run.pause.reason].polish_report_rejected
+      : PUBLIC_PAUSE_EXPLANATIONS[retained?.reason ?? ""];
+    const evidence = [];
+    if (
+      Object.hasOwn(PUBLIC_PAUSE_EXPLANATIONS, retained?.reason ?? "") &&
+      retainedExplanation !== undefined
+    )
+      evidence.push(`Retained blocker: ${retainedExplanation}`);
+    if (retainedOffer)
+      evidence.push(
+        ...publicEvidence({ ...run, pause: retained }, capabilities),
+      );
+    // Restatement contamination keeps its bounded snapshot evidence.
+    if (retainsRestatementContamination(run))
+      evidence.push(
+        snapshotChangeEvidence(
+          typeof capabilities.readOnlySnapshotChanges === "function"
+            ? capabilities.readOnlySnapshotChanges(retained.snapshotChanges)
+            : null,
+        ),
+      );
+    if (
+      run.pause.reason === "operator_paused" &&
+      retained == null &&
+      record?.stage === "consumed"
+    )
+      evidence.push(CONSUMED_RESTATEMENT_EVIDENCE);
     return Object.freeze({
       reason: run.pause.reason,
       code: publicCode(retained?.code),
       explanation,
-      evidence: Object.freeze(
-        Object.hasOwn(PUBLIC_PAUSE_EXPLANATIONS, retained?.reason ?? "")
-          ? [`Retained blocker: ${PUBLIC_PAUSE_EXPLANATIONS[retained.reason]}`]
-          : [],
-      ),
+      evidence: Object.freeze(evidence),
       resumeState: null,
       nextActions: Object.freeze(
         run.pause.reason === "operator_paused"
@@ -533,11 +587,17 @@ function projectPause(run, capabilities = {}) {
       }
     }
   }
+  const evidence = publicEvidence(run, capabilities);
   return Object.freeze({
     reason,
     code: knownReason ? publicCode(run.pause.code) : null,
     explanation: publicExplanation(run.pause, explanation),
-    evidence: publicEvidence(run, capabilities),
+    evidence:
+      run.pipelineState.workflowState === "WAITING_FOR_USER" &&
+      run.pipelineState.polishReportRestatement?.stage === "consumed" &&
+      resumeActionApplies(run, null)
+        ? Object.freeze([...evidence, CONSUMED_RESTATEMENT_EVIDENCE])
+        : evidence,
     resumeState: publicResumeState(run),
     nextActions: Object.freeze(nextActions),
   });
@@ -585,6 +645,18 @@ function validateResumeAction(run, action) {
   if (state.workflowState !== "WAITING_FOR_USER") {
     throw new Error("Only a persisted paused run can be resumed.");
   }
+  const restatement = state.polishReportRestatement;
+  if (restatement?.stage === "offered" || restatement?.stage === "consumed") {
+    if (action !== null)
+      throw new Error(
+        "A completion-report restatement accepts no resume action.",
+      );
+    if (restatement.stage === "offered") {
+      if (isPolishRestatementOffer(run.pause, restatement)) return;
+      throw new Error("Only the exact restatement offer can be resumed.");
+    }
+  } else if (run.pause?.reason === "polish_report_rejected")
+    throw new Error("The restatement offer is not applicable.");
   if (state.pendingClarificationAppend !== null) {
     if (
       action === null &&
@@ -1355,17 +1427,36 @@ export function migratePolishingStateV25(run) {
   });
 }
 
-// Replays every supported migration step a published v26 transition skipped.
-function catalogTransitionPredecessor(previous, next) {
+export function migratePolishingStateV26(run) {
   if (
-    next.pipelineStateVersion !== 26 ||
-    previous.pipelineStateVersion >= 26 ||
+    Object.hasOwn(run.pipelineState, "polishStarted") ||
+    Object.hasOwn(run.pipelineState, "polishReportRestatement")
+  )
+    throw new PolishingWorkflowError(
+      "Legacy state cannot own a report restatement.",
+    );
+  // A legacy run has already started or may have started POLISH, so it never
+  // qualifies for the first-invocation restatement offer.
+  return rebindClarificationAppend(run, {
+    ...run.pipelineState,
+    polishStarted: true,
+    polishReportRestatement: null,
+  });
+}
+
+// Replays every supported migration step a published transition skipped, up
+// to that event's own pipeline state version.
+function catalogTransitionPredecessor(previous, next) {
+  const target = next.pipelineStateVersion;
+  if (
+    target < 26 ||
+    previous.pipelineStateVersion >= target ||
     (previous.pipelineStateVersion < 25 &&
       previous.pipelineState.pendingClarificationAppend == null)
   )
     return previous;
   let current = previous;
-  while (current.pipelineStateVersion < 26) {
+  while (current.pipelineStateVersion < target) {
     const version = current.pipelineStateVersion;
     current = {
       ...current,
@@ -1378,6 +1469,8 @@ function catalogTransitionPredecessor(previous, next) {
 
 export const polishingPipeline = Object.freeze({
   id: POLISHING_PIPELINE_ID,
+  assertInitialRun: assertInitialPolishRestatement,
+  completedRestatementFingerprint,
   assertCatalogTransition(
     previous,
     next,
@@ -1388,6 +1481,7 @@ export const polishingPipeline = Object.freeze({
     readOnlyAttempt,
     writableAttempt,
     normalizeRunMigration,
+    proof,
   ) {
     if (commitRejection !== undefined)
       throw new Error("Polishing has no COMMIT catalog proof.");
@@ -1401,6 +1495,8 @@ export const polishingPipeline = Object.freeze({
     )
       throw new Error("Polishing migration changed its saved checkpoint.");
     assertStagnationTransition(before, next, activity, turnStart);
+    assertPolishRestatementTransition(before, next, activity);
+    assertPolishOfferProof(before, next, proof);
     const restatement = assertRestatementCatalogPause(
       before,
       next,
@@ -1448,6 +1544,34 @@ export const polishingPipeline = Object.freeze({
       matchesResolutionAvailabilityRetirement(previous, next, turnStart)
     );
   },
+  // Live writes report restatement violations as ERR_INVALID_POLISHING_STATE.
+  assertProposedTransition(
+    previous,
+    next,
+    activity,
+    proof,
+    completedReportRetired,
+  ) {
+    assertPolishRestatementTransition(
+      catalogTransitionPredecessor(previous, next),
+      next,
+      activity,
+    );
+    return certifyPolishReportHistory(
+      previous,
+      next,
+      activity,
+      proof,
+      completedReportRetired,
+    );
+  },
+  mayRetireConfigurationGuard(run) {
+    return (
+      retainsRestatementStop(run) &&
+      (run.pause?.operatorResume?.pause ?? run.pause)?.reason !==
+        "project_configuration_changed"
+    );
+  },
   readRestatementStart: (state) =>
     state.resolutionCorrection?.restatementStartedAfter,
   matchesCatalogReservation(previous, next, binding) {
@@ -1459,7 +1583,7 @@ export const polishingPipeline = Object.freeze({
       matchesStagnationCatalogReservation(before, next, binding)
     );
   },
-  stateVersion: 26,
+  stateVersion: 27,
   migrations: Object.freeze({
     1: migratePolishingStateV1,
     2: migratePolishingStateV2,
@@ -1531,6 +1655,7 @@ export const polishingPipeline = Object.freeze({
       });
     },
     25: migratePolishingStateV25,
+    26: migratePolishingStateV26,
   }),
   roles: ROLES,
   roleAccess: ROLE_ACCESS,
@@ -1552,9 +1677,14 @@ export const polishingPipeline = Object.freeze({
   }),
   validateResumeAction,
   prepareRecovery: preparePolishingRecovery,
+  settlesConsumedAttempt,
+  defersProviderProbes,
+  retainsRestatementStop,
   workflow: Object.freeze({
     createState: createPolishingState,
     run: runPolishing,
     validateRun,
+    // Terminal reports are never re-entered; owned work is still retired.
+    nonResumableStates: Object.freeze(["FAILED"]),
   }),
 });

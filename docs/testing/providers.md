@@ -48,6 +48,10 @@ unregistered classes and native text; `test/cli.test.js` owns the printed line.
 `pipelines/polishing/test/recovery.test.js` owns cold persisted FINALIZE
 diagnosis, status and activity, classified and unclassified, without
 finalization acceptance, fingerprints, staging, retry or resume.
+Codex and Claude tests prove that a `singleNativeTurn` request rejects a
+non-boolean flag and makes exactly one native turn after context exhaustion,
+an interruption or unavailable continuation, without compaction or
+fresh-session recovery.
 
 ## Permission failure classification
 

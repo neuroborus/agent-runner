@@ -938,6 +938,7 @@ async function createFixture(
     interactive = false,
     mode = "independent",
     modeSettings = {},
+    onCheckConfiguration,
     onContentHygiene,
     onEdit,
     onRoleRun,
@@ -1528,6 +1529,10 @@ async function createFixture(
     finalization: {
       inspectFile: ({ path }) => inspectFinalizationFile({ path, projectPath }),
     },
+    // No-op configuration guard; tests inject drift through the hook.
+    async checkConfiguration({ report = true, recordRefusal = false } = {}) {
+      await onCheckConfiguration?.({ report, recordRefusal });
+    },
     adapters,
     clarifications,
     git,
@@ -1584,8 +1589,10 @@ async function createFixture(
         });
         return currentRun;
       };
-      runtime.finishAgentTurn = async (activeTurn) => {
-        currentRun = await store.finishAgentTurn(lease, activeTurn);
+      runtime.finishAgentTurn = async (activeTurn, { activity } = {}) => {
+        currentRun = await store.finishAgentTurn(lease, activeTurn, {
+          activity,
+        });
         return currentRun;
       };
       runtime.recordChildSession = async (child, options) => {
@@ -1688,8 +1695,10 @@ async function createFixture(
       });
       return currentRun;
     };
-    runtime.finishAgentTurn = async (activeTurn) => {
-      currentRun = await reopened.finishAgentTurn(lease, activeTurn);
+    runtime.finishAgentTurn = async (activeTurn, { activity } = {}) => {
+      currentRun = await reopened.finishAgentTurn(lease, activeTurn, {
+        activity,
+      });
       return currentRun;
     };
     runtime.recordChildSession = async (child, options) => {

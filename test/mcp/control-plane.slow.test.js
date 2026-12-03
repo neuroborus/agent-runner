@@ -2134,6 +2134,86 @@ test("an admitted dispatch cannot replay after another admission or CLI turn", a
   }
 });
 
+test("refusal evidence before readiness keeps a detached resume retryable", async (t) => {
+  for (const boundary of ["admission", "cleanup"]) {
+    await t.test(boundary, async (t) => {
+      const paths = await workspace(t, "agent-runner-dispatch-refusal-");
+      const store = createRunStore({ stateRoot: paths.stateRoot });
+      await createStoredRun(store, paths, {
+        roles: { planner: { backend: "codex" } },
+      });
+      const turn = { role: "planner", phase: "clarify" };
+      const lease = await store.acquireRunLease(RUN_ID);
+      const interrupted = await store.startAgentTurn(lease, turn, {
+        activity: {
+          actor: "planner",
+          phase: "clarify",
+          kind: "turn-started",
+          message: "Interrupted clarification.",
+        },
+      });
+      if (boundary === "cleanup")
+        await store.startObservationAttempt(lease, {
+          role: "planner",
+          checkpoint: "clarify:read-only:clarification",
+        });
+      await lease.release();
+      const input = {
+        runId: RUN_ID,
+        expectedRevision: (await store.loadRun(RUN_ID)).revision,
+        action: null,
+        idempotencyKey: `refusal-${boundary}`,
+      };
+      let launches = 0;
+      let dispatch;
+      const options = {
+        runner: storedRunner(store, paths),
+        runStore: store,
+        async launchRun(id, _action, launch) {
+          launches++;
+          dispatch = launch.dispatch;
+          if (launches > 1) {
+            await advanceMutatingStoredRun(store, id, launch.dispatch);
+            return;
+          }
+          // The detached child journals refusal evidence during admission or
+          // cleanup and exits before dispatch readiness.
+          const childLease = await store.acquireRunLease(id);
+          try {
+            await store.recordRecoveryDispatch(childLease, launch.dispatch);
+            if (boundary === "cleanup") await store.recoverRun(childLease);
+            await store.recordConfigurationRefusal(childLease, {
+              activeTurn: turn,
+              startRevision: interrupted.revision,
+            });
+          } finally {
+            await childLease.release();
+          }
+          throw new Error("Child exited before readiness.");
+        },
+      };
+      await assert.rejects(
+        createMcpControlPlane(options).runResume(input),
+        (error) =>
+          error.code === "ERR_DETACHED_START_FAILED" &&
+          !error.message.includes("Child exited"),
+      );
+      assert.deepEqual(await store.inspectRecoveryDispatch(RUN_ID, dispatch), {
+        started: true,
+        ready: false,
+        retryable: true,
+      });
+      assert.deepEqual(await createMcpControlPlane(options).runResume(input), {
+        runId: RUN_ID,
+      });
+      assert.deepEqual(await createMcpControlPlane(options).runResume(input), {
+        runId: RUN_ID,
+      });
+      assert.equal(launches, 2);
+    });
+  }
+});
+
 test("durable readiness repairs interrupted receipts after later input or stops", async (t) => {
   for (const [tool, method] of [
     ["run_start", "runStart"],

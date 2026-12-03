@@ -2006,6 +2006,8 @@ async function legacyResolutionEvents(fixture) {
     delete state.modelCatalogResume;
     state.pipelineStateVersion = 24;
     delete state.pipelineState.stagnationCorrection;
+    delete state.pipelineState.polishStarted;
+    delete state.pipelineState.polishReportRestatement;
     const correction = state.pipelineState.resolutionCorrection;
     if (correction !== null) {
       correction.schemaVersion = 1;
@@ -2044,16 +2046,19 @@ async function persistLegacyResolutionEvents(fixture, events) {
 async function migrateLegacyResolution(store, lease, legacy) {
   assert.equal(legacy.schemaVersion, 27);
   assert.equal(legacy.pipelineStateVersion, 24);
-  const v25 = {
-    ...legacy,
-    pipelineStateVersion: 25,
-    pipelineState: polishingPipeline.migrations[24](legacy),
-  };
+  let current = legacy;
+  while (current.pipelineStateVersion < polishingPipeline.stateVersion)
+    current = {
+      ...current,
+      pipelineStateVersion: current.pipelineStateVersion + 1,
+      pipelineState:
+        polishingPipeline.migrations[current.pipelineStateVersion](current),
+    };
   const run = await store.migrateRun(
     lease,
     {
-      pipelineState: polishingPipeline.migrations[25](v25),
-      pipelineStateVersion: polishingPipeline.stateVersion,
+      pipelineState: current.pipelineState,
+      pipelineStateVersion: current.pipelineStateVersion,
     },
     {
       activity: {

@@ -84,6 +84,7 @@ function assertCatalogTransition(
   commitRejection,
   readOnlyAttempt,
   writableAttempt,
+  proof,
 ) {
   const pipeline = getPipeline(previous.pipelineId);
   // Descriptors own exact pause mappings and their retained reservations.
@@ -103,6 +104,7 @@ function assertCatalogTransition(
     readOnlyAttempt,
     writableAttempt,
     normalizeRunMigration,
+    proof,
   );
 }
 
@@ -136,6 +138,33 @@ export function migratePipelineState(run, version) {
   return current.pipelineState;
 }
 
+// Descriptor checks of a proposed write that report their own live error.
+function assertProposedTransition(
+  previous,
+  next,
+  activity,
+  proof,
+  completedReportRetired,
+) {
+  return getPipeline(previous.pipelineId)?.assertProposedTransition?.(
+    previous,
+    next,
+    activity,
+    proof,
+    completedReportRetired,
+  );
+}
+
+function assertInitialRun(run) {
+  getPipeline(run.pipelineId)?.assertInitialRun?.(run);
+}
+
+function mayRetireConfigurationGuard(run) {
+  return (
+    getPipeline(run.pipelineId)?.mayRetireConfigurationGuard?.(run) === true
+  );
+}
+
 export function createRunStore(options) {
   return createStateRunStore({
     ...options,
@@ -144,6 +173,9 @@ export function createRunStore(options) {
     matchesAvailabilityRetirement,
     readRestatementStart,
     migratePipelineState,
+    assertInitialRun,
+    assertProposedTransition,
+    mayRetireConfigurationGuard,
   });
 }
 

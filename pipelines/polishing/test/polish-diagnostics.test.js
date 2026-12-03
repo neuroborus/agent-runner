@@ -50,6 +50,8 @@ const decision = () =>
     reason: "",
   });
 const invalidCompletion = () => completed({ evidence: [SENTINEL] });
+// A BLOCKED rejection is never eligible for the completion-report restatement.
+const invalidBlocked = () => blocked({ options: [SENTINEL] });
 const polishTurns = (fixture) =>
   fixture.calls.worker.filter(({ schema }) => schema === POLISH_SCHEMA);
 const assertRejected = (report, field, constraint) =>
@@ -278,7 +280,7 @@ test("a rejected initial report fails durably with bounded evidence and retained
       clarificationReady(),
       bootstrapReady("Worker"),
       reconciliationResolved(),
-      invalidCompletion(),
+      invalidBlocked(),
     ],
     reviewer: [bootstrapReady("Reviewer")],
     async onRoleRun(role, request, _count, { projectPath }) {
@@ -296,7 +298,7 @@ test("a rejected initial report fails durably with bounded evidence and retained
       error.message,
       "Structured polishing result violates its contract.",
     );
-    assert.deepEqual(error.diagnostic, contextual("evidence", "empty-array"));
+    assert.deepEqual(error.diagnostic, contextual("options", "empty-array"));
     assert.doesNotMatch(
       String(error) + JSON.stringify(error),
       SENTINEL_PATTERN,
@@ -310,7 +312,7 @@ test("a rejected initial report fails durably with bounded evidence and retained
   assert.deepEqual(failed.pause, {
     reason: "internal_failure",
     code: "ERR_INVALID_POLISHING_OUTPUT",
-    diagnostic: contextual("evidence", "empty-array"),
+    diagnostic: contextual("options", "empty-array"),
   });
   assert.equal(failed.activeTurn, null);
   assert.equal(
@@ -360,7 +362,7 @@ test("a rejected initial report fails durably with bounded evidence and retained
   const recovered = await fixture.recover();
   assert.deepEqual(recovered, failed);
   const projection = polishingPipeline.projections.pause(recovered);
-  assert.deepEqual(projection.evidence, ["polishing: evidence (empty-array)."]);
+  assert.deepEqual(projection.evidence, ["polishing: options (empty-array)."]);
   assert.deepEqual(projection.nextActions, []);
   assert.equal(projection.resumeState, null);
   const status = { run: recovered, directoryPath: fixture.directoryPath };
@@ -385,14 +387,14 @@ test("a rejected initial report fails durably with bounded evidence and retained
     }),
     0,
   );
-  assert.match(output, /polishing: evidence \(empty-array\)\./u);
+  assert.match(output, /polishing: options \(empty-array\)\./u);
   const journal = await readFile(
     join(fixture.directoryPath, "events.jsonl"),
     "utf8",
   );
   assert.ok(
     journal.includes(
-      "Polishing failed: ERR_INVALID_POLISHING_OUTPUT (worker/polishing evidence: empty-array).",
+      "Polishing failed: ERR_INVALID_POLISHING_OUTPUT (worker/polishing options: empty-array).",
     ),
   );
   assert.doesNotMatch(
@@ -407,7 +409,7 @@ test("saved unknown initial POLISH pairs stay readable with generic public evide
       clarificationReady(),
       bootstrapReady("Worker"),
       reconciliationResolved(),
-      invalidCompletion(),
+      invalidBlocked(),
     ],
     reviewer: [bootstrapReady("Reviewer")],
   });
@@ -466,7 +468,7 @@ test("persisted initial POLISH failures project redacted or legacy evidence", as
       clarificationReady(),
       bootstrapReady("Worker"),
       reconciliationResolved(),
-      invalidCompletion(),
+      invalidBlocked(),
     ],
     reviewer: [bootstrapReady("Reviewer")],
   });

@@ -21,7 +21,9 @@ import {
   FINDING_ARBITRATION_INSTRUCTIONS,
   FINDING_RESOLUTION_INSTRUCTIONS,
   LAZY_CHECKPOINT_CORRECTION_INSTRUCTIONS,
+  POLISH_COMPLETED_RULES,
   POLISH_INSTRUCTIONS,
+  POLISH_RESTATEMENT_INSTRUCTIONS,
   PRODUCT_DECISION_INSTRUCTIONS,
   REVIEW_INSTRUCTIONS,
   REVIEW_CORRECTION_INSTRUCTIONS,
@@ -280,6 +282,26 @@ test("polishing prompts preserve role and product-decision boundaries", () => {
     }),
     /repairing guidance requires a new run/u,
   );
+});
+
+test("the completion-report restatement is read-only and grants no product decision", () => {
+  assert.ok(POLISH_INSTRUCTIONS.includes(POLISH_COMPLETED_RULES));
+  assert.ok(POLISH_RESTATEMENT_INSTRUCTIONS.includes(POLISH_COMPLETED_RULES));
+  assert.match(POLISH_RESTATEMENT_INSTRUCTIONS, /repository-read-only/u);
+  assert.match(
+    POLISH_RESTATEMENT_INSTRUCTIONS,
+    /Do not edit files, stage or unstage changes, change the index or Git state, run validation, tests or the finalization procedure, or repair anything/u,
+  );
+  assert.match(
+    POLISH_RESTATEMENT_INSTRUCTIONS,
+    /Any status other than COMPLETED ends the run/u,
+  );
+  assert.match(POLISH_RESTATEMENT_INSTRUCTIONS, /do not quote the rejected/u);
+  assert.equal(
+    POLISH_RESTATEMENT_INSTRUCTIONS.includes(PRODUCT_DECISION_INSTRUCTIONS),
+    false,
+  );
+  assert.doesNotMatch(POLISH_RESTATEMENT_INSTRUCTIONS, /PRODUCT_DECISION/u);
 });
 
 test("polishing schemas are strict, bounded, and deeply frozen", () => {

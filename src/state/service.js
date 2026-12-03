@@ -1,6 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
 import { watch } from "node:fs";
-import { lstat, mkdir, readdir, realpath, rm, rmdir } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  readdir,
+  realpath,
+  rm,
+  rmdir,
+  unlink,
+} from "node:fs/promises";
 import { homedir, hostname } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -37,6 +45,7 @@ import {
   publishExclusiveFile,
   readOptionalPublishedText,
   resolveRunArtifactPath,
+  syncDirectory,
 } from "./files.js";
 import {
   DEFAULT_PROVIDER_INACTIVITY_TIMEOUT_MS,
@@ -51,7 +60,14 @@ import {
   readOnlyCatalogAttempt,
   writableCatalogAttempt,
 } from "./model-completion.js";
-import { createStateJournal } from "./journal.js";
+import {
+  configurationRefusalIntent,
+  configurationRefusalIntentPath,
+  createStateJournal,
+  hasCompletedReportAttempt,
+  isCompletedReportFingerprint,
+  readConfigurationRefusalIntent,
+} from "./journal.js";
 import { createLeaseManager } from "./lease.js";
 import { createMutationBoundary } from "./mutation.js";
 import {
@@ -84,8 +100,11 @@ import {
 } from "./stop-policy.js";
 import {
   assertRunId,
+  COMPLETED_REPORT_RETIREMENT_ACTIVITY,
+  CONFIGURATION_REFUSAL_ACTIVITY,
   deepFreeze,
   normalizeChildSession,
+  normalizeCallerActivity,
   normalizeExecutionResource,
   normalizePublicActivity,
   normalizeRunState,
@@ -301,6 +320,9 @@ export function createRunStore({
   matchesAvailabilityRetirement = null,
   readRestatementStart = null,
   migratePipelineState = null,
+  assertInitialRun = null,
+  assertProposedTransition = null,
+  mayRetireConfigurationGuard = null,
   ownerProbeIntervalMs = 1000,
 } = {}) {
   if (typeof stateRoot !== "string" || !isAbsolute(stateRoot)) {
@@ -321,6 +343,11 @@ export function createRunStore({
       typeof readRestatementStart !== "function") ||
     (migratePipelineState !== null &&
       typeof migratePipelineState !== "function") ||
+    (assertInitialRun !== null && typeof assertInitialRun !== "function") ||
+    (assertProposedTransition !== null &&
+      typeof assertProposedTransition !== "function") ||
+    (mayRetireConfigurationGuard !== null &&
+      typeof mayRetireConfigurationGuard !== "function") ||
     typeof clock !== "function" ||
     typeof runIdFactory !== "function" ||
     typeof leaseTokenFactory !== "function" ||
@@ -385,6 +412,9 @@ export function createRunStore({
     matchesAvailabilityRetirement,
     readRestatementStart,
     migratePipelineState,
+    assertInitialRun,
+    assertProposedTransition,
+    mayRetireConfigurationGuard,
   });
   const mutate = createMutationBoundary({
     hostName,
@@ -807,7 +837,7 @@ export function createRunStore({
         },
         runId,
       );
-      const activity = normalizePublicActivity(
+      const activity = normalizeCallerActivity(
         input.activity === undefined
           ? {
               actor: "runner",
@@ -1565,7 +1595,7 @@ export function createRunStore({
       });
     }
     const normalizedPatch = normalizeTransitionPatch(patch);
-    const normalizedActivity = normalizePublicActivity(activity);
+    const normalizedActivity = normalizeCallerActivity(activity);
     if (
       Object.keys(normalizedPatch).length === 0 &&
       normalizedActivity === null
@@ -1819,6 +1849,177 @@ export function createRunStore({
       );
       return deepFreeze(next);
     });
+  }
+
+  function configurationRefusalBinding(snapshot, activeTurn) {
+    if (
+      snapshot.state.activeTurn === null ||
+      !isDeepStrictEqual(snapshot.state.activeTurn, activeTurn) ||
+      snapshot.activeTurnStart == null
+    )
+      throw new RunStoreError(
+        "Configuration refusal requires the current certified agent turn.",
+        { code: "ERR_INVALID_AGENT_TURN" },
+      );
+    return {
+      activeTurn: snapshot.state.activeTurn,
+      startRevision: snapshot.activeTurnStart.previousRevision + 1,
+    };
+  }
+
+  function assertConfigurationRefusalIntent(source, runId, binding, checking) {
+    if (source !== configurationRefusalIntent(runId, binding, checking))
+      throw new RunStoreError(
+        "Configuration refusal intent does not match the current certified agent turn.",
+        { code: "ERR_EXECUTION_RECEIPT_UNPUBLISHED" },
+      );
+  }
+
+  const openConfigurationGuards = new WeakMap();
+
+  async function beginConfigurationGuard(lease, activeTurn) {
+    return runLeases.runExclusive(lease, async ({ record, runDirectory }) => {
+      const snapshot = await loadSnapshot(runDirectory, record.runId);
+      const binding = configurationRefusalBinding(snapshot, activeTurn);
+      const existing = await readConfigurationRefusalIntent(runDirectory);
+      if (existing !== null) {
+        assertConfigurationRefusalIntent(existing, record.runId, binding, true);
+        // A later matching configuration cannot prove an earlier guard passed.
+        return null;
+      }
+      await atomicWriteFile(
+        configurationRefusalIntentPath(runDirectory),
+        configurationRefusalIntent(record.runId, binding, true),
+      );
+      openConfigurationGuards.set(binding, lease);
+      return deepFreeze(binding);
+    });
+  }
+
+  async function clearConfigurationRefusalIntent(runDirectory) {
+    await unlink(configurationRefusalIntentPath(runDirectory));
+    await syncDirectory(runDirectory);
+  }
+
+  async function finishConfigurationGuard(lease, binding) {
+    if (openConfigurationGuards.get(binding) !== lease)
+      throw new RunStoreError(
+        "Only the guard that opened custody can confirm a clean outcome.",
+        { code: "ERR_EXECUTION_RECEIPT_UNPUBLISHED" },
+      );
+    openConfigurationGuards.delete(binding);
+    await runLeases.runExclusive(lease, async ({ record, runDirectory }) => {
+      const snapshot = await loadSnapshot(runDirectory, record.runId);
+      const current = configurationRefusalBinding(snapshot, binding.activeTurn);
+      const intent = await readConfigurationRefusalIntent(runDirectory);
+      assertConfigurationRefusalIntent(intent, record.runId, current, true);
+      if (!isDeepStrictEqual(current, binding))
+        throw new RunStoreError(
+          "Configuration guard belongs to a different turn.",
+          { code: "ERR_EXECUTION_RECEIPT_UNPUBLISHED" },
+        );
+      await clearConfigurationRefusalIntent(runDirectory);
+    });
+  }
+
+  // Persist the observation independently of the journal write it authorizes.
+  async function prepareConfigurationRefusal(lease, activeTurn) {
+    return runLeases.runExclusive(lease, async ({ record, runDirectory }) => {
+      const snapshot = await loadSnapshot(runDirectory, record.runId);
+      const binding = configurationRefusalBinding(snapshot, activeTurn);
+      const existing = await readConfigurationRefusalIntent(runDirectory);
+      if (
+        existing === null ||
+        existing === configurationRefusalIntent(record.runId, binding, true)
+      )
+        await atomicWriteFile(
+          configurationRefusalIntentPath(runDirectory),
+          configurationRefusalIntent(record.runId, binding),
+        );
+      else assertConfigurationRefusalIntent(existing, record.runId, binding);
+      return deepFreeze(binding);
+    });
+  }
+
+  // Evidence only: publication never advances the workflow.
+  async function appendConfigurationRefusal(runDirectory, snapshot, intent) {
+    const state = snapshot.state;
+    const next = normalizeRunState(
+      {
+        ...state,
+        revision: state.revision + 1,
+        updatedAt: timestamp(state.updatedAt),
+      },
+      state.runId,
+    );
+    await journal.appendTransition(
+      runDirectory,
+      next,
+      snapshot,
+      normalizePublicActivity(CONFIGURATION_REFUSAL_ACTIVITY),
+    );
+    if (intent !== null) await clearConfigurationRefusalIntent(runDirectory);
+    return deepFreeze(next);
+  }
+
+  async function recordConfigurationRefusal(
+    lease,
+    { activeTurn, startRevision } = {},
+  ) {
+    return runLeases.runExclusive(lease, async ({ record, runDirectory }) => {
+      const snapshot = await loadSnapshot(runDirectory, record.runId);
+      const binding = configurationRefusalBinding(snapshot, activeTurn);
+      if (binding.startRevision !== startRevision)
+        throw new RunStoreError(
+          "Configuration refusal requires the current certified agent turn.",
+          { code: "ERR_INVALID_AGENT_TURN" },
+        );
+      const intent = await readConfigurationRefusalIntent(runDirectory);
+      if (intent !== null)
+        assertConfigurationRefusalIntent(intent, record.runId, binding);
+      return appendConfigurationRefusal(runDirectory, snapshot, intent);
+    });
+  }
+
+  async function recoverConfigurationRefusal(lease) {
+    return runLeases.runExclusive(lease, async ({ record, runDirectory }) => {
+      const intent = await readConfigurationRefusalIntent(runDirectory);
+      if (intent === null) return null;
+      const snapshot = await loadSnapshot(runDirectory, record.runId);
+      const binding = configurationRefusalBinding(
+        snapshot,
+        snapshot.state.activeTurn,
+      );
+      if (intent === configurationRefusalIntent(record.runId, binding, true)) {
+        // A certified refusal for this turn already supplies the stop even
+        // if a subsequent guard was interrupted without a recorded outcome.
+        for await (const event of journal.replaySnapshot(
+          runDirectory,
+          snapshot,
+        )) {
+          if (
+            event.revision > binding.startRevision &&
+            isDeepStrictEqual(event.activity, CONFIGURATION_REFUSAL_ACTIVITY)
+          ) {
+            await clearConfigurationRefusalIntent(runDirectory);
+            return deepFreeze(snapshot.state);
+          }
+        }
+        return null;
+      }
+      assertConfigurationRefusalIntent(intent, record.runId, binding);
+      return appendConfigurationRefusal(runDirectory, snapshot, intent);
+    });
+  }
+
+  // Lock-free read of the certified start revision of the current turn.
+  async function inspectActiveTurnStart(runId) {
+    const runDirectory = await getRunDirectory(runId);
+    const snapshot = await loadSnapshot(runDirectory, runId);
+    return snapshot.state.activeTurn === null ||
+      snapshot.activeTurnStart == null
+      ? null
+      : snapshot.activeTurnStart.previousRevision + 1;
   }
 
   function completeAvailabilityTurn(lease, role, options) {
@@ -2086,7 +2287,7 @@ export function createRunStore({
       activeTurn,
       ...(pipelineState === undefined ? {} : { pipelineState }),
     });
-    const normalizedActivity = normalizePublicActivity(activity);
+    const normalizedActivity = normalizeCallerActivity(activity);
     if (
       normalizedPatch.activeTurn === null ||
       normalizedActivity?.actor !== normalizedPatch.activeTurn.role ||
@@ -2107,11 +2308,16 @@ export function createRunStore({
 
   // An optional settlement records only the workflow outcome of the retired
   // turn, in the same event that clears it.
-  async function finishAgentTurn(
+  async function retireAgentTurn(
     lease,
     activeTurn,
     { patch, activity, validate } = {},
+    completedReport = false,
+    completedReportFingerprint,
   ) {
+    const retirementActivity = completedReport
+      ? COMPLETED_REPORT_RETIREMENT_ACTIVITY
+      : normalizeCallerActivity(activity);
     const normalized = normalizeTransitionPatch({ activeTurn }).activeTurn;
     if (normalized === null) {
       throw new RunStoreError("Active agent turn is invalid.", {
@@ -2136,6 +2342,16 @@ export function createRunStore({
           code: "ERR_INVALID_AGENT_TURN",
         });
       }
+      if (
+        completedReport &&
+        (!hasCompletedReportAttempt(snapshot.state, snapshot.activeTurnStart) ||
+          (completedReportFingerprint !== undefined &&
+            !isCompletedReportFingerprint(completedReportFingerprint)))
+      )
+        throw new RunStoreError(
+          "Completed report retirement requires the current turn's completed response.",
+          { code: "ERR_INVALID_AGENT_TURN" },
+        );
       if (settled && snapshot.state.executionResource !== null)
         throw new RunStoreError(
           "Agent turn settlement requires a retired provider response.",
@@ -2169,15 +2385,24 @@ export function createRunStore({
         runDirectory,
         nextState,
         snapshot,
-        normalizePublicActivity(activity),
+        retirementActivity,
+        { completedReportFingerprint },
       );
       return deepFreeze(nextState);
     });
   }
 
+  function finishAgentTurn(lease, activeTurn, options) {
+    return retireAgentTurn(lease, activeTurn, options);
+  }
+
+  function finishCompletedReportTurn(lease, activeTurn, fingerprint) {
+    return retireAgentTurn(lease, activeTurn, undefined, true, fingerprint);
+  }
+
   async function recordChildSession(lease, childSession, { activity } = {}) {
     const normalizedChild = normalizeChildSession(childSession);
-    const normalizedActivity = normalizePublicActivity(activity);
+    const normalizedActivity = normalizeCallerActivity(activity);
 
     return runLeases.runExclusive(lease, async ({ record, runDirectory }) => {
       const snapshot = await loadSnapshot(runDirectory, record.runId);
@@ -2618,6 +2843,7 @@ export function createRunStore({
     createRun,
     getRunDirectory,
     finishAgentTurn,
+    finishCompletedReportTurn,
     loadRun,
     loadRunHistory,
     migrateRun,
@@ -2632,6 +2858,12 @@ export function createRunStore({
     completeAvailabilityTurn,
     completeInactivityTurn,
     recordInactivity,
+    beginConfigurationGuard,
+    finishConfigurationGuard,
+    prepareConfigurationRefusal,
+    recordConfigurationRefusal,
+    recoverConfigurationRefusal,
+    inspectActiveTurnStart,
     recoverRun,
     inspectRecoveryDispatch,
     recordRecoveryDispatch,

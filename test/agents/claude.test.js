@@ -3767,6 +3767,51 @@ test("preserves Claude effort during fresh reconstruction and compaction", async
   }
 });
 
+test("limits a single-native-turn Claude request to one native turn", async () => {
+  for (const [recovery, code] of [
+    ["fresh", "ERR_CLAUDE_CONTINUATION_SESSION_UNAVAILABLE"],
+    ["compact", "ERR_CLAUDE_CONTEXT_EXHAUSTED"],
+  ]) {
+    let turns = 0;
+    let freshSessions = 0;
+    const fixture = createFixture({
+      handle({ call }) {
+        if (call.file === "claude" && call.argumentsList.includes("-p")) {
+          turns += 1;
+          throw processFailure(
+            result({
+              error: true,
+              sessionId: SOURCE_SESSION,
+              output:
+                recovery === "fresh"
+                  ? "Session not found"
+                  : "Context window exceeded",
+            }),
+          );
+        }
+      },
+    });
+    await assert.rejects(
+      fixture.adapter.run(
+        request({
+          singleNativeTurn: true,
+          session: { id: SOURCE_SESSION, mode: "continue" },
+          onFreshSession: () => {
+            freshSessions += 1;
+          },
+        }),
+      ),
+      (error) => error.code === code,
+    );
+    assert.equal(turns, 1, recovery);
+    assert.equal(freshSessions, 0, recovery);
+  }
+  await assert.rejects(
+    createFixture().adapter.run(request({ singleNativeTurn: 1 })),
+    (error) => error.code === "ERR_INVALID_CLAUDE_OPTIONS",
+  );
+});
+
 test("normalizes Claude effort rejections without availability retry", async () => {
   for (const status of [undefined, 400, 422]) {
     for (const access of ["read-only", "workspace-write", "local-commit"]) {

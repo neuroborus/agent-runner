@@ -20,9 +20,14 @@ import {
   migratePolishingStateV17,
   migratePolishingStateV19,
   migratePolishingStateV25,
+  migratePolishingStateV26,
   polishingPipeline,
   runPolishing,
 } from "../src/index.js";
+import {
+  hasRecordedConfigurationRefusal,
+  preparePolishingRecovery,
+} from "../src/resolution-recovery.js";
 import {
   CANDIDATE_CLEAN_CONFIRM_SCHEMA,
   CANDIDATE_REVIEW_SCHEMA,
@@ -35,6 +40,7 @@ import {
 import {
   appendCheckpointFingerprint,
   assertRun,
+  assertRuntime,
   assertSettings,
   classifyResolutionResult,
   createFinalizationGuidanceDecision,
@@ -49,7 +55,9 @@ import {
   normalizePipelineState,
   normalizeResolutionResult,
   normalizeStagnationResult,
+  polishRestatementBindingFingerprint,
   resolutionCorrectionDiagnostic,
+  retainsRestatementContamination,
   RUNNER_HYGIENE_ISSUE_COMMAND,
 } from "../src/workflow-contract.js";
 import {
@@ -487,7 +495,7 @@ test("migrates version-2 state with empty trust and invalidates its active gate"
   assert.deepEqual(migrated.settings.trustedChecks, []);
   assert.deepEqual(migrated.trustedValidation.commands, []);
   assert.doesNotThrow(() => normalizePipelineState(migrated));
-  assert.equal(polishingPipeline.stateVersion, 26);
+  assert.equal(polishingPipeline.stateVersion, 27);
   const legacyAuthenticationState = { ...completed.pipelineState };
   delete legacyAuthenticationState.authenticationSourceForkRecovery;
   const authenticationMigration = polishingPipeline.migrations[17]({
@@ -2868,4 +2876,263 @@ test("clarification-check failures validate their fixed labels and project stati
       () => assertRun(failed(pause)),
       /Polishing (clarification check|output diagnostic) is invalid/u,
     );
+});
+
+async function restatementOffer(t) {
+  const fixture = await createFixture(t, {
+    worker: [
+      clarificationReady(),
+      bootstrapReady("Worker"),
+      reconciliationResolved(),
+      {
+        ...polishingCompleted(),
+        evidence: ["Completion detail placed in the wrong field."],
+      },
+      polishingCompleted(),
+      finalizationPassed(),
+    ],
+  });
+  const offered = await fixture.run();
+  assert.equal(offered.pause.reason, "polish_report_rejected");
+  return { fixture, offered };
+}
+
+test("v27 restatement state is initialized, bounded and bound to its offer", async (t) => {
+  const initial = createPolishingState({ settings: SETTINGS });
+  assert.equal(initial.polishStarted, false);
+  assert.equal(initial.polishReportRestatement, null);
+  const { offered } = await restatementOffer(t);
+  const record = offered.pipelineState.polishReportRestatement;
+  const withRecord = (patch, run = offered) => ({
+    ...run,
+    pipelineState: {
+      ...run.pipelineState,
+      polishReportRestatement: { ...record, ...patch },
+    },
+  });
+  for (const patch of [
+    { stage: "renewed" },
+    { startedAfter: 1 },
+    { diagnostic: { field: "summary", constraint: "empty-string" } },
+    { diagnostic: { ...record.diagnostic, extra: true } },
+    { infrastructureFingerprint: "not-a-hash" },
+    { bindingFingerprint: null },
+    { stage: "consumed", startedAfter: -1 },
+    { stage: "settled", startedAfter: null },
+  ])
+    assert.throws(
+      () => normalizePipelineState(withRecord(patch).pipelineState),
+      /restatement is invalid/u,
+      JSON.stringify(patch),
+    );
+  assert.throws(
+    () =>
+      normalizePipelineState({ ...offered.pipelineState, polishStarted: null }),
+    /polishStarted is invalid/u,
+  );
+  // Offered and consumed records stay at their checkpoints.
+  assert.throws(
+    () => assertRun(withRecord({ stage: "consumed" })),
+    /restatement offer is invalid/u,
+  );
+  for (const pause of [
+    {
+      ...offered.pause,
+      diagnostic: { ...offered.pause.diagnostic, field: "reason" },
+    },
+    { ...offered.pause, resumeState: "REVIEW" },
+    { ...offered.pause, explanation: "Extra." },
+  ])
+    assert.throws(() => assertRun({ ...offered, pause }));
+  assert.throws(() =>
+    assertRun({ ...offered, activeTurn: { role: "worker", phase: "polish" } }),
+  );
+  assert.throws(
+    () =>
+      assertRun({
+        ...withRecord({ stage: "consumed", startedAfter: offered.revision }),
+        pause: null,
+        pipelineState: {
+          ...withRecord({ stage: "consumed", startedAfter: offered.revision })
+            .pipelineState,
+          workflowState: "POLISH",
+        },
+      }),
+    /restatement is inconsistent/u,
+  );
+  assert.throws(() =>
+    assertRun({
+      ...withRecord({}),
+      sessionLineage: { ...offered.sessionLineage, source: "source-session" },
+    }),
+  );
+  const { pause: _pause, ...withoutOffer } = offered;
+  assert.throws(() =>
+    assertRun({
+      ...withoutOffer,
+      pause: offered.pause,
+      pipelineState: {
+        ...offered.pipelineState,
+        polishReportRestatement: null,
+      },
+    }),
+  );
+  // A settled record is inert beside later ordinary turns.
+  const { fixture } = await restatementOffer(t);
+  await fixture.run();
+  const settled = fixture.currentRun;
+  assert.equal(settled.pipelineState.polishReportRestatement.stage, "settled");
+  assert.doesNotThrow(() =>
+    assertRun({
+      ...settled,
+      activeTurn: { role: "reviewer", phase: "review" },
+    }),
+  );
+  assert.throws(
+    () => assertRuntime({ ...fixture.runtime, checkConfiguration: undefined }),
+    /checkConfiguration is invalid/u,
+  );
+});
+
+test("v26 runs migrate without restatement authority and keep their digests", async (t) => {
+  const { offered } = await restatementOffer(t);
+  const {
+    polishStarted: _started,
+    polishReportRestatement: _record,
+    ...legacyState
+  } = offered.pipelineState;
+  const legacy = {
+    ...offered,
+    pipelineStateVersion: 26,
+    pipelineState: legacyState,
+  };
+  const migrated = migratePolishingStateV26(legacy);
+  assert.equal(migrated.polishStarted, true);
+  assert.equal(migrated.polishReportRestatement, null);
+  assert.throws(() => migratePolishingStateV26(offered), /cannot own/u);
+  assert.equal(polishingPipeline.migrations[26], migratePolishingStateV26);
+  // Append and stagnation bindings exclude the v27 fields byte for byte.
+  assert.equal(
+    appendCheckpointFingerprint(legacy, "POLISH"),
+    appendCheckpointFingerprint(offered, "POLISH"),
+  );
+  assert.equal(
+    polishRestatementBindingFingerprint(offered),
+    offered.pipelineState.polishReportRestatement.bindingFingerprint,
+  );
+  // Each event replays to its own version: a v26 successor needs no v27
+  // fields, while a v27 successor is certified against the migrated state.
+  const assertEvent = (next) =>
+    polishingPipeline.assertCatalogTransition(
+      legacy,
+      next,
+      {
+        actor: "runner",
+        phase: "runtime",
+        kind: "migrated",
+        message: "Migrated.",
+      },
+      "ERR_MODEL_CATALOG_RETRY",
+      undefined,
+      undefined,
+      null,
+      null,
+      (_previous, _before, value) => value,
+    );
+  assert.doesNotThrow(() =>
+    assertEvent({ ...legacy, revision: legacy.revision + 1 }),
+  );
+  const current = {
+    ...legacy,
+    revision: legacy.revision + 1,
+    pipelineStateVersion: 27,
+    pipelineState: migrated,
+  };
+  assert.doesNotThrow(() => assertEvent(current));
+  assert.throws(
+    () =>
+      assertEvent({
+        ...current,
+        pipelineState: { ...migrated, polishStarted: false },
+      }),
+    { code: "ERR_INVALID_POLISHING_STATE" },
+  );
+});
+
+test("the restatement recovery scan trusts only started-turn refusal evidence", async () => {
+  const marker = {
+    actor: "runner",
+    phase: "configuration",
+    kind: "refused-during-custody",
+    message:
+      "Project configuration changed while execution custody was unresolved.",
+  };
+  const turn = { role: "worker", phase: "polish" };
+  const run = (revision, patch = {}) => ({
+    revision,
+    activeTurn: turn,
+    pipelineState: {
+      polishReportRestatement: { stage: "consumed", startedAfter: 10 },
+    },
+    ...patch,
+  });
+  const scan = async (events) => {
+    const current = run(20);
+    await preparePolishingRecovery(current, {
+      events: (async function* () {
+        yield* events;
+      })(),
+    });
+    return hasRecordedConfigurationRefusal(current);
+  };
+  assert.equal(
+    await scan([
+      { state: run(13), activity: null },
+      { state: run(14), activity: marker },
+    ]),
+    true,
+  );
+  for (const events of [
+    [
+      { state: run(10), activity: null },
+      { state: run(11), activity: marker },
+    ],
+    [
+      { state: run(13), activity: null },
+      { state: run(14, { activeTurn: null }), activity: marker },
+    ],
+    [
+      { state: run(13), activity: null },
+      { state: run(14, { pause: { reason: "changed" } }), activity: marker },
+    ],
+    [
+      { state: run(13), activity: null },
+      { state: run(14), activity: { ...marker, kind: "changed" } },
+    ],
+  ])
+    assert.equal(await scan(events), false);
+});
+
+test("restatement contamination is read from the effective pause", () => {
+  const contamination = { reason: "read_only_agent_mutated_repository" };
+  const run = (pause, stage = "consumed") => ({
+    pause,
+    pipelineState: { polishReportRestatement: { stage } },
+  });
+  assert.equal(retainsRestatementContamination(run(contamination)), true);
+  for (const reason of ["operator_paused", "operator_canceled"])
+    assert.equal(
+      retainsRestatementContamination(
+        run({ reason, operatorResume: { pause: contamination } }),
+      ),
+      true,
+    );
+  assert.equal(
+    retainsRestatementContamination(run(contamination, "settled")),
+    false,
+  );
+  assert.equal(
+    retainsRestatementContamination(run({ reason: "unsafe_git_state" })),
+    false,
+  );
 });

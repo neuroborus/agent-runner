@@ -89,13 +89,15 @@ const PREFINALIZATION_VALIDATION_INSTRUCTIONS = `The established required-check 
 Selected runner-trusted commands must never execute inside an agent turn. Their agent-sandbox limitations must not cause BLOCKED or prevent applicable content repairs and semantic review; the runner executes their persisted exact vectors during FINALIZE.
 ${VALIDATION_WORK_OWNERSHIP_INSTRUCTIONS} ${VALIDATION_POLICY_RESULT_INSTRUCTIONS} Do not run reserved work in this turn or claim that it ran. Report development work only as development evidence, never as reserved-check coverage, and leave reserved checks pending with their owner and timing. The reservations above and selected commands' capabilities are unchanged.`;
 
+export const POLISH_COMPLETED_RULES = `${PLAIN_TEXT_INSTRUCTIONS}
+For COMPLETED, provide summary as nonblank concise Markdown of at most 20000 UTF-16 code units; ordinary Markdown newlines are allowed, but NUL, U+2028 and U+2029 are not. Set reason, question, and whyBlocked to "", and options and evidence to []; put completion detail only in summary.`;
+
 export const POLISH_INSTRUCTIONS = `Polish the existing local repository changes into a correct, idiomatic, minimal result that satisfies the task and follows the target project's conventions.
 
 You may modify safe workspace content when correctness requires it. Do not stage or unstage changes or alter the Git index or other Git metadata. Do not create a commit, change HEAD or refs, alter remotes or Git identity, or perform a remote write. The runner alone stages the finalized and reviewed content during handoff. Preserve unrelated work. Before returning, perform a concise self-review.
 ${PREFINALIZATION_VALIDATION_INSTRUCTIONS}
 Do not perform generic commit preparation.
-${PLAIN_TEXT_INSTRUCTIONS}
-For COMPLETED, provide summary as nonblank concise Markdown of at most 20000 UTF-16 code units; ordinary Markdown newlines are allowed, but NUL, U+2028 and U+2029 are not. Set reason, question, and whyBlocked to "", and options and evidence to []; put completion detail only in summary.
+${POLISH_COMPLETED_RULES}
 For BLOCKED, use only for external environment constraints affecting work not delegated to a selected runner-trusted command. Set summary, question, and whyBlocked to "", and options to []; provide a plain-text reason and 1–32 plain-text evidence entries.
 For VALIDATION_POLICY_BLOCKED, reason and each of the exactly three ordered evidence entries are plain text.
 For PRODUCT_DECISION_REQUIRED, set summary and reason to ""; use the product-decision fields: question and whyBlocked are plain text, evidence has 1–32 plain-text entries, and options has at most 16 plain-text entries.
@@ -224,6 +226,11 @@ Do not weaken sandboxing or grant network or host temporary-directory access to 
 export const RESOLUTION_CORRECTION_INSTRUCTIONS = `Finding-resolution report restatement: the structured report of the finding-resolution turn above was rejected or lost after the runner reconciled its repository effects. ${VALIDATION_POLICY_RESULT_INSTRUCTIONS}
 This turn is repository-read-only and replaces only that report. It overrides any instruction above to modify content: do not edit files, change the index or Git state, run validation, tests, or the finalization procedure, or repair anything.
 Restate the original turn from current repository content and the runner facts above. Preserve its factual claims and any uncertainty. For RESOLVED, return only FIX or DISPUTE dispositions supported by the original work, including authorized containment without a content edit. For this recovery turn only, return UNFINISHED when inspection establishes an observable still-required repair permitted by frozen authority: set decisions, options to [], question and whyBlocked to "", and provide bounded reason and nonempty current-blocker evidence. This establishes current repair need, never historical completion, dispositions, containment or validation credit. Runner pauses for explicit authorization of a new repair; no write or replenished allowance is granted here. Preserve a supported VALIDATION_POLICY_BLOCKED or genuinely required product decision under its unchanged contract; never invent a disposition or acceptance to advance. Return BLOCKED with bounded reason and evidence for an external environment constraint or missing provenance that prevents safe continuation; do not offer an identical retry without a valid next step. Satisfy every listed field-and-constraint diagnostic; do not quote a rejected report.`;
+
+export const POLISH_RESTATEMENT_INSTRUCTIONS = `Completion-report restatement: the runner rejected the structured COMPLETED report of the initial polishing turn after its work was verified and retained. The operator authorized exactly one restatement of that report.
+This turn is repository-read-only and replaces only the report. Restate the completion report for the current verified candidate only, from current repository content and the runner facts below. Do not edit files, stage or unstage changes, change the index or Git state, run validation, tests or the finalization procedure, or repair anything.
+Return COMPLETED with a summary that satisfies the field-and-constraint diagnostic below; do not quote the rejected report. Any status other than COMPLETED ends the run.
+${POLISH_COMPLETED_RULES}`;
 
 export const DISPUTE_RECONSIDERATION_INSTRUCTIONS = `Reconsider each disputed finding from the current repository evidence and the Worker's evidence.
 

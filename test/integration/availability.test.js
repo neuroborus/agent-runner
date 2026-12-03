@@ -50,6 +50,45 @@ import {
   availabilityFailure,
 } from "../support/availability.js";
 
+async function createCatalogCheckpointRun(store, fixture, input) {
+  if (input.pipelineId !== polishingPipeline.id)
+    return (await store.createRun(input)).lease;
+
+  const { pipelineState } = input;
+  const { clarificationPath, repositoryBaseline } = pipelineState;
+  const initialCheckpoint = fixture.transitions.find(
+    ({ patch }) => patch.pipelineState?.workflowState === "POLISH",
+  );
+  assert.ok(initialCheckpoint, "Expected an initial POLISH checkpoint.");
+  const { lease } = await store.createRun({
+    ...input,
+    pipelineState: {
+      ...initialCheckpoint.patch.pipelineState,
+      clarificationPath,
+      repositoryBaseline,
+    },
+  });
+  try {
+    const turn = { role: "worker", phase: "polish" };
+    await store.startAgentTurn(lease, turn, {
+      activity: {
+        actor: turn.role,
+        phase: turn.phase,
+        kind: "turn-started",
+        message: "Started ordinary polishing.",
+      },
+      preparePipelineState: (state) => ({ ...state, polishStarted: true }),
+    });
+    // Ordinary retirement leaves completion-report offers uncertified.
+    await store.finishAgentTurn(lease, turn);
+    await store.transitionRun(lease, { pipelineState });
+    return lease;
+  } catch (cause) {
+    await lease.release();
+    throw cause;
+  }
+}
+
 test("catalog-paused initial implementation retries the same reservation", async (t) => {
   const miss = modelCatalogMiss();
   let attempts = 0;
@@ -803,7 +842,7 @@ for (const [support, workflow, pipelineId] of [
     const stateRoot = await mkdtemp(join(tmpdir(), "confirmation-retry-"));
     t.after(() => rm(stateRoot, { recursive: true, force: true }));
     const store = createRunStore({ stateRoot });
-    const { lease } = await store.createRun({
+    const lease = await createCatalogCheckpointRun(store, fixture, {
       runId,
       pipelineId,
       pipelineStateVersion: paused.pipelineStateVersion,
@@ -1025,7 +1064,7 @@ for (const [pipeline, support, phase, checkpoint, reservation] of [
       t.after(() => rm(stateRoot, { recursive: true, force: true }));
       const store = createRunStore({ stateRoot });
       const pipelineState = { ...saved, clarificationPath, repositoryBaseline };
-      const { lease } = await store.createRun({
+      const lease = await createCatalogCheckpointRun(store, fixture, {
         runId,
         pipelineId: pipeline.id,
         pipelineStateVersion: pipeline.stateVersion,
@@ -1289,7 +1328,7 @@ for (const [pipeline, support, reservation, phase, checkpoint, outcome] of [
       [reservation]: reserved,
     };
     const role = "worker";
-    const { lease } = await store.createRun({
+    const lease = await createCatalogCheckpointRun(store, fixture, {
       runId,
       pipelineId: pipeline.id,
       pipelineStateVersion: pipeline.stateVersion,

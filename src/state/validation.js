@@ -2251,6 +2251,53 @@ export function normalizePublicActivity(value) {
   };
 }
 
+// State-owned evidence that configuration changed while an active turn's
+// execution custody was unresolved. Only the store may journal it.
+export const CONFIGURATION_REFUSAL_ACTIVITY = Object.freeze({
+  actor: "runner",
+  phase: "configuration",
+  kind: "refused-during-custody",
+  message:
+    "Project configuration changed while execution custody was unresolved.",
+});
+
+export function isConfigurationRefusalActivity(activity) {
+  return (
+    activity?.phase === CONFIGURATION_REFUSAL_ACTIVITY.phase &&
+    activity.kind === CONFIGURATION_REFUSAL_ACTIVITY.kind
+  );
+}
+
+export const COMPLETED_REPORT_RETIREMENT_ACTIVITY = Object.freeze({
+  actor: "runner",
+  phase: "execution",
+  kind: "completed-report-retired",
+  message: "Agent turn retired after returning COMPLETED.",
+});
+
+export function isCompletedReportRetirementActivity(activity) {
+  return (
+    activity?.phase === COMPLETED_REPORT_RETIREMENT_ACTIVITY.phase &&
+    activity.kind === COMPLETED_REPORT_RETIREMENT_ACTIVITY.kind
+  );
+}
+
+// State-owned evidence is published only by its dedicated operation.
+export function normalizeCallerActivity(value) {
+  const activity = normalizePublicActivity(value);
+  if (isConfigurationRefusalActivity(activity))
+    fail(
+      "Configuration refusal activity is reserved for the state store.",
+      "ERR_INVALID_PUBLIC_ACTIVITY",
+    );
+  if (isCompletedReportRetirementActivity(activity))
+    fail(
+      "Completed report retirement activity is reserved for the state store.",
+      "ERR_INVALID_PUBLIC_ACTIVITY",
+    );
+  return activity;
+}
+
 export function deepFreeze(value) {
   if (value !== null && typeof value === "object" && !Object.isFrozen(value)) {
     Object.freeze(value);

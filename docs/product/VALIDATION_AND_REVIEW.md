@@ -537,10 +537,13 @@ changes acceptance. The [polishing contract](../../pipelines/polishing/docs/SPEC
 owns these rules.
 When deterministic validation rejects a returned initial `POLISH` structured
 report, the run fails with one recognized field and constraint as evidence,
-keeps safe Worker content and the index, and gains no retry or resume action;
-provider structured-output failures keep their existing recovery routes. The
+keeps safe Worker content and the index, and gains no retry or resume action
+unless it is an eligible first `COMPLETED` rejection, which offers one explicit
+read-only restatement that can only supply valid completion evidence for the
+already verified candidate; provider structured-output failures keep their
+existing recovery routes. The
 [Polish contract](../../pipelines/polishing/docs/workflow.md#polish) owns
-these field rules.
+these field and restatement rules.
 
 Two automatic semantic retries per execution step or polishing run are durable
 and separate from malformed-output and code-fix budgets. Pending retries survive

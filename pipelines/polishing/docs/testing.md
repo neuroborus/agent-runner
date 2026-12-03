@@ -63,6 +63,14 @@ semantics, and handoff behavior. Cover at least:
   field/constraint rejections, and a durable terminal failure that keeps safe
   Worker edits, the index and counters while projecting redacted CLI/MCP
   evidence after recovery;
+- the completion-report restatement: the eligibility table, the offer and its
+  late proofs, deferred probe dispositions, success with `startedAfter` in the
+  turn-start write, the lazy child's continuation, fail-closed outcomes,
+  scope stops that retire the started turn, binding mismatches, contamination
+  with retirement, transition policy, version-27 migration and digest stability,
+  operator-stop projections, the refusal recovery scan, and a settled record
+  under a later writable `POLISH` in the fast tier. The slow tier owns real-Runner
+  [dispatch, custody, live-store and cold-replay boundaries](../../../docs/testing/runner.md#runner-composition-coverage);
 - durable transitions, interrupted turns, and journal recovery;
 - action-free owner-loss continuation, input and Git-control drift rejection,
   read-only replay guards, preserved partial Worker content with rejected index drift,

@@ -3057,6 +3057,8 @@ for (const [workflowState, role] of [
       settings: { mode: "combined" },
       validationMigrationPending: true,
       validationMigrationDisagreement: null,
+      polishStarted: false,
+      polishReportRestatement: null,
       pendingLazyCorrection: null,
       pendingBootstrapCorrection: {
         attempt: 1,

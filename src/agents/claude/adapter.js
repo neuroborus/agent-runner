@@ -2319,6 +2319,8 @@ export function createClaudeAdapter(options = {}) {
         cause.setEffectStarted(false);
         throw cause;
       }
+      // One native turn: no compacted continuation or fresh-session recovery.
+      if (request.singleNativeTurn === true) throw cause;
       if (cause.code === "ERR_CLAUDE_CONTEXT_EXHAUSTED") {
         const forkSourceId =
           request.session?.mode === "fork" ? request.session.id : undefined;

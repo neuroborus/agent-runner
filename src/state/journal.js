@@ -9,6 +9,7 @@ import { assertWorkspacePreparationContinuity } from "./workspace-preparation.js
 import {
   assertCatalogPauseRetirement,
   assertModelCompletionContinuity,
+  hasCompletedModelAttempt,
   readOnlyCatalogAttempt,
   writableCatalogAttempt,
 } from "./model-completion.js";
@@ -40,8 +41,13 @@ import {
   hasExecutionCustody,
   hasSnapshotRaceBlocker,
   retainsCustodyWithRaceBlocker,
+  stopIsPending,
 } from "./stop-policy.js";
 import {
+  CONFIGURATION_REFUSAL_ACTIVITY,
+  COMPLETED_REPORT_RETIREMENT_ACTIVITY,
+  isCompletedReportRetirementActivity,
+  isConfigurationRefusalActivity,
   normalizePublicActivity,
   normalizeRunState,
   deepFreeze,
@@ -53,6 +59,24 @@ import {
 const STATE_FILENAME = "state.json";
 const EVENTS_FILENAME = "events.jsonl";
 const PROGRESS_FILENAME = "progress.md";
+// The custody prefix is reserved against ordinary run artifacts.
+export const configurationRefusalIntentPath = (directory) =>
+  join(directory, ".custody-configuration-refusal.json");
+
+export function readConfigurationRefusalIntent(directory) {
+  return readOptionalText(configurationRefusalIntentPath(directory), {
+    maxBytes: 512,
+  });
+}
+
+export function configurationRefusalIntent(runId, binding, checking = false) {
+  return `${JSON.stringify({
+    runId,
+    ...binding,
+    ...(checking ? { checking: true } : {}),
+  })}\n`;
+}
+
 const EVENT_FIELDS = new Set([
   "schemaVersion",
   "revision",
@@ -63,6 +87,7 @@ const EVENT_FIELDS = new Set([
   "catalogCheckpoint",
   "writableCatalogRejection",
   "commitCatalogRejection",
+  "completedReportFingerprint",
 ]);
 const IMMUTABLE_STATE_FIELDS = [
   "runId",
@@ -211,13 +236,33 @@ function normalizeEvent(value, runId, lineNumber) {
       throw new RunStoreError("Event state or timestamp is inconsistent.");
     }
 
+    const activity = normalizePublicActivity(value.activity);
+    if (
+      isConfigurationRefusalActivity(activity) &&
+      !isDeepStrictEqual(value.activity, CONFIGURATION_REFUSAL_ACTIVITY)
+    )
+      throw new RunStoreError("Configuration refusal activity is invalid.");
+    if (
+      isCompletedReportRetirementActivity(activity) &&
+      !isDeepStrictEqual(value.activity, COMPLETED_REPORT_RETIREMENT_ACTIVITY)
+    )
+      throw new RunStoreError(
+        "Completed report retirement activity is invalid.",
+      );
+    if (
+      Object.hasOwn(value, "completedReportFingerprint") &&
+      (!isCompletedReportRetirementActivity(activity) ||
+        !isCompletedReportFingerprint(value.completedReportFingerprint))
+    )
+      throw new RunStoreError("Completed report fingerprint is invalid.");
+
     return {
       schemaVersion: value.schemaVersion,
       revision: value.revision,
       runId,
       recordedAt: value.recordedAt,
       state,
-      activity: normalizePublicActivity(value.activity),
+      activity,
       ...(Object.hasOwn(value, "catalogCheckpoint")
         ? { catalogCheckpoint: value.catalogCheckpoint }
         : {}),
@@ -226,6 +271,9 @@ function normalizeEvent(value, runId, lineNumber) {
         : {}),
       ...(Object.hasOwn(value, "commitCatalogRejection")
         ? { commitCatalogRejection: value.commitCatalogRejection }
+        : {}),
+      ...(Object.hasOwn(value, "completedReportFingerprint")
+        ? { completedReportFingerprint: value.completedReportFingerprint }
         : {}),
     };
   } catch (cause) {
@@ -239,7 +287,15 @@ function normalizeEvent(value, runId, lineNumber) {
   }
 }
 
-function assertInitialEvent(event) {
+function assertInitialEvent(event, assertInitialRun) {
+  if (isConfigurationRefusalActivity(event.activity))
+    throw new RunStoreError("Initial run cannot carry refusal evidence.", {
+      code: "ERR_INVALID_EVENT_LOG",
+    });
+  if (isCompletedReportRetirementActivity(event.activity))
+    throw new RunStoreError("Initial run cannot retire a completed report.", {
+      code: "ERR_INVALID_EVENT_LOG",
+    });
   if (event.state.createdAt !== event.state.updatedAt) {
     throw new RunStoreError("Initial event timestamps are inconsistent.", {
       code: "ERR_INVALID_EVENT_LOG",
@@ -264,6 +320,46 @@ function assertInitialEvent(event) {
       },
     );
   }
+  try {
+    assertInitialRun?.(event.state);
+  } catch (cause) {
+    throw new RunStoreError("Initial pipeline state is invalid.", {
+      code: "ERR_INVALID_EVENT_LOG",
+      cause,
+    });
+  }
+}
+
+export function hasCompletedReportAttempt(run, turnStart) {
+  const attempts = run.observations?.attempts;
+  return (
+    hasCompletedModelAttempt(run, run.activeTurn?.role, turnStart) &&
+    attempts.at(-1).measurements?.structuredResultBytes > 0 &&
+    (attempts.at(-2)?.id ?? 0) <= turnStart.previousRevision + 1
+  );
+}
+
+export function isCompletedReportFingerprint(value) {
+  return typeof value === "string" && /^[a-f0-9]{64}$/u.test(value);
+}
+
+function certifiesCompletedReportRetirement(previous, event, turnStart) {
+  if (!isCompletedReportRetirementActivity(event.activity)) return false;
+  if (
+    !isDeepStrictEqual(event.activity, COMPLETED_REPORT_RETIREMENT_ACTIVITY) ||
+    !hasCompletedReportAttempt(previous, turnStart) ||
+    !isDeepStrictEqual(event.state, {
+      ...previous,
+      activeTurn: null,
+      revision: event.revision,
+      updatedAt: event.recordedAt,
+    })
+  )
+    throw new RunStoreError(
+      "Completed report retirement requires the current turn's completed response.",
+      { code: "ERR_INVALID_EVENT_LOG" },
+    );
+  return event.completedReportFingerprint ?? true;
 }
 
 function assertEventContinuity(
@@ -277,9 +373,23 @@ function assertEventContinuity(
   readRestatementStart,
   migratePipelineState,
   activeTurnStart,
+  pipelineProof,
 ) {
   const previousState = previous.state;
   const state = event.state;
+  if (
+    isConfigurationRefusalActivity(event.activity) &&
+    !isCertifiedConfigurationRefusal(
+      previousState,
+      state,
+      event.activity,
+      activeTurnStart,
+    )
+  )
+    throw new RunStoreError(
+      "Configuration refusal evidence has no current agent turn.",
+      { code: "ERR_INVALID_EVENT_LOG" },
+    );
   if (
     isRestatementReplacingActiveTurn(
       previousState,
@@ -326,6 +436,7 @@ function assertEventContinuity(
         ? null
         : readOnlyAttempt,
       writableAttempt?.writableRetryEligible === true ? writableAttempt : null,
+      pipelineProof,
     );
     assertCatalogPauseRetirement(previousState, state, verifiedCatalogPause);
     assertAvailabilityContinuity(
@@ -428,6 +539,24 @@ function assertEventContinuity(
     );
   }
   return nextStopProof;
+}
+
+// Refusal evidence is the exact state-owned marker and preserves every state
+// field of a certified active turn.
+function isCertifiedConfigurationRefusal(
+  previous,
+  current,
+  activity,
+  activeTurnStart,
+) {
+  const omit = ({ revision: _revision, updatedAt: _updatedAt, ...state }) =>
+    state;
+  return (
+    isDeepStrictEqual(activity, CONFIGURATION_REFUSAL_ACTIVITY) &&
+    current.activeTurn !== null &&
+    activeTurnStart != null &&
+    isDeepStrictEqual(omit(previous), omit(current))
+  );
 }
 
 function isWorkspaceReadRebinding(previous, current, activity) {
@@ -818,6 +947,7 @@ async function* readEvents(
   let previous = checkpoint?.lastEvent ?? null;
   let stopProof = checkpoint?.stopProof ?? null;
   let activeTurnStart = checkpoint?.activeTurnStart ?? null;
+  let pipelineProof = checkpoint?.pipelineProof ?? null;
   let versionBarrier = checkpoint?.versionBarrier ?? false;
   metadata.previousEvent = checkpoint?.previousEvent ?? null;
   const bindings = [];
@@ -895,14 +1025,13 @@ async function* readEvents(
           { code: "ERR_INVALID_EVENT_LOG" },
         );
       }
-      if (previous === null) assertInitialEvent(event);
-      else
-        stopProof = assertContinuity(
-          previous,
-          event,
-          stopProof,
-          activeTurnStart,
-        );
+      ({ stopProof, pipelineProof } = assertContinuity(
+        previous,
+        event,
+        stopProof,
+        activeTurnStart,
+        pipelineProof,
+      ));
       if (
         previous !== null &&
         event.state.activeTurn !== null &&
@@ -964,6 +1093,7 @@ async function* readEvents(
       versionBarrier,
       stopProof,
       activeTurnStart,
+      pipelineProof,
     });
   }
   // Directory timestamps include choosing/ready claims and derived files.
@@ -1231,9 +1361,45 @@ export function createStateJournal({
   matchesAvailabilityRetirement = null,
   readRestatementStart = null,
   migratePipelineState = null,
+  assertInitialRun = null,
+  assertProposedTransition = null,
+  mayRetireConfigurationGuard = null,
 }) {
-  const assertContinuity = (previous, event, stopProof, activeTurnStart) =>
-    assertEventContinuity(
+  function assertContinuity(
+    previous,
+    event,
+    stopProof,
+    activeTurnStart,
+    pipelineProof,
+    live = false,
+  ) {
+    if (previous === null) {
+      assertInitialEvent(event, assertInitialRun);
+      return { stopProof, pipelineProof };
+    }
+    let nextProof;
+    try {
+      const completedReportRetired = certifiesCompletedReportRetirement(
+        previous.state,
+        event,
+        activeTurnStart,
+      );
+      nextProof =
+        assertProposedTransition?.(
+          previous.state,
+          event.state,
+          event.activity,
+          pipelineProof,
+          completedReportRetired,
+        ) ?? null;
+    } catch (cause) {
+      if (live) throw cause;
+      throw new RunStoreError("Pipeline transition history is inconsistent.", {
+        cause,
+        code: "ERR_INVALID_EVENT_LOG",
+      });
+    }
+    stopProof = assertEventContinuity(
       previous,
       event,
       stopProof,
@@ -1244,7 +1410,10 @@ export function createStateJournal({
       readRestatementStart,
       migratePipelineState,
       activeTurnStart,
+      pipelineProof,
     );
+    return { stopProof, pipelineProof: nextProof };
+  }
   // Owned by this store instance, never a cache of historical state sequences.
   const checkpoints = new Map();
   let checkpointBytes = 0;
@@ -1499,8 +1668,53 @@ export function createStateJournal({
       catalogCheckpoint,
       writableCatalogRejection,
       commitCatalogRejection,
+      completedReportFingerprint,
     } = {},
   ) {
+    const previous = snapshot.state;
+    if (
+      previous?.activeTurn != null &&
+      (!isDeepStrictEqual(previous.activeTurn, state.activeTurn) ||
+        activity?.kind === "turn-started")
+    ) {
+      const intent = await readConfigurationRefusalIntent(runDirectory);
+      if (intent !== null) {
+        // A certified safety stop or quiescent cancellation may close a turn
+        // with an unknown guard outcome. Keep the original intent.
+        const checking =
+          snapshot.activeTurnStart != null &&
+          configurationRefusalIntent(
+            previous.runId,
+            {
+              activeTurn: previous.activeTurn,
+              startRevision: snapshot.activeTurnStart.previousRevision + 1,
+            },
+            true,
+          );
+        const cancelsQuiescentTurn =
+          stopIsPending(previous) &&
+          previous.stopRequest.kind === "cancel_requested" &&
+          previous.stopRequest.effectiveTiming === "immediate" &&
+          state.stopRequest?.reconciledRevision === state.revision &&
+          state.stopRequest.settlement?.kind === "quiescent" &&
+          state.pause?.reason === "operator_canceled" &&
+          state.pause.operatorResume?.pause?.reason !==
+            "project_configuration_changed" &&
+          activity?.actor === "runner" &&
+          activity.phase === "stop" &&
+          activity.kind === "reconciled";
+        if (
+          intent !== checking ||
+          state.activeTurn !== null ||
+          (!cancelsQuiescentTurn &&
+            mayRetireConfigurationGuard?.(state) !== true)
+        )
+          throw new RunStoreError(
+            "Configuration guard outcome is unconfirmed. The active turn remains recoverable.",
+            { code: "ERR_EXECUTION_RECEIPT_UNPUBLISHED" },
+          );
+      }
+    }
     snapshot = await removePartialEventTail(runDirectory, snapshot);
 
     const event = {
@@ -1517,14 +1731,24 @@ export function createStateJournal({
       ...(commitCatalogRejection === undefined
         ? {}
         : { commitCatalogRejection }),
+      ...(completedReportFingerprint === undefined
+        ? {}
+        : { completedReportFingerprint }),
     };
-    if (snapshot.lastEvent != null)
+    if (snapshot.lastEvent == null) {
+      assertInitialRun?.(state);
+    } else {
+      // Live writes surface the owning pipeline's own transition error;
+      // replay reports the same violation as an invalid event log.
       assertContinuity(
         snapshot.lastEvent,
         event,
         snapshot.stopProof,
         snapshot.activeTurnStart,
+        snapshot.pipelineProof,
+        true,
       );
+    }
     const serializedEvent = JSON.stringify(event);
     const eventBytes = Buffer.byteLength(serializedEvent) + 1;
     const rotate = snapshot.validByteLength + eventBytes > MAX_EVENT_LOG_BYTES;

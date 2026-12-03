@@ -162,6 +162,17 @@ the isolated executor as a proven pre-effect rejection.
 Executor outcomes remain on their verification-only path and are never
 replayed.
 
+## Single Native Turn
+
+The provider-neutral request accepts an optional boolean `singleNativeTurn`;
+non-boolean input is rejected and `true` is retained in the normalized request
+that adapters read. Such a request makes exactly one native turn. Codex throws
+its context-exhaustion error instead of compacting and starting a second turn,
+and never recovers with a fresh thread. Claude rethrows context exhaustion and
+unavailable continuation instead of a compacted continuation or a fresh
+session. Classification of the single failure is unchanged, and pipelines add
+no provider branch.
+
 ## Explicit-Model Catalog Misses
 
 Codex emits the redacted `model_unavailable` class only after a well-formed

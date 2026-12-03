@@ -23,6 +23,10 @@ the ordinary interrupted-turn input and Git reconciliation. Finalization then
 repeats at its saved checkpoint with fresh evidence. Begun handoff effects
 remain governed by their existing verification-only recovery rules.
 
+A consumed [completion-report restatement](workflow.md#completion-report-restatement)
+is never re-invoked by recovery: owner loss, a lost acknowledgement, a retried
+detached dispatch or a resumed provider pause settles it without a turn.
+
 CLI exact-revision resume and MCP action-free resume use that same recovery path.
 MCP journals child-correlated admission and readiness, waits through bounded
 state/ownership notifications, and retains retryable intents across disconnect

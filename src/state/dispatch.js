@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 
 import {
   assertRunId,
+  CONFIGURATION_REFUSAL_ACTIVITY,
   RunStoreError,
   validateProcessIdentity,
 } from "./validation.js";
@@ -25,6 +26,8 @@ const PREPARATION_FIELDS = new Map([
   ["execution/resource-recorded", ["executionResource"]],
   ["execution/resource-cleaned", ["executionResource"]],
   ["stop/resumed", ["pause", "activeTurn", "pipelineState"]],
+  // Certified refusal evidence preserves the complete state.
+  ["configuration/refused-during-custody", []],
 ]);
 
 // Only pre-continuation reconciliation may inherit an incomplete dispatch.
@@ -42,6 +45,11 @@ export function isRecoveryPreparation(previous, event) {
         interruptObservations(previous.observations),
         event.state.observations,
       ))
+  )
+    return false;
+  if (
+    event.activity.kind === CONFIGURATION_REFUSAL_ACTIVITY.kind &&
+    !isDeepStrictEqual(event.activity, CONFIGURATION_REFUSAL_ACTIVITY)
   )
     return false;
   if (

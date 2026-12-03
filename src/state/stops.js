@@ -14,6 +14,7 @@ import {
 import {
   assertRunId,
   deepFreeze,
+  normalizeCallerActivity,
   normalizeRunState,
   normalizePublicActivity,
   normalizeTransitionPatch,
@@ -441,7 +442,7 @@ export function createStopService({
       runDirectory,
       next,
       snapshot,
-      normalizePublicActivity(activity),
+      normalizeCallerActivity(activity),
     );
     return deepFreeze(next);
   }

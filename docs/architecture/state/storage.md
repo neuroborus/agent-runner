@@ -39,3 +39,43 @@ atomically replaced and protected by a same-host process lease; they never live
 inside the target or task directory. Read-only `readAction` accepts exact
 arguments or a synchronous resolver over frozen saved context; both forms
 require the same tool and canonical argument hash before returning the record.
+
+Pipeline descriptors can certify initial state before the first live append
+and on first-event replay. A rejected initial state prevents creation or
+causes replay to fail with `ERR_INVALID_EVENT_LOG`.
+
+## Configuration Refusal Evidence
+
+The write-ahead journal reserves the Runner activity
+`configuration/refused-during-custody` with the fixed message "Project
+configuration changed while execution custody was unresolved." Only
+`recordConfigurationRefusal(lease, { activeTurn, startRevision })` journals it,
+without advancing the workflow: it requires the current active turn and its
+certified start at `startRevision`, and appends a state identical to its
+predecessor apart from `revision` and `updatedAt`. Retained execution
+resources, processes and pending stops do not block it, and repeated
+observations may append more markers. Every caller-supplied activity carrying
+the reserved phase and kind is rejected. Replay rejects the marker on the first
+event and requires the exact canonical activity, a current certified turn start
+and a state-preserving event. Detached dispatch treats only the exact certified
+marker as recovery preparation, so a
+child that journals it and exits before readiness leaves the dispatch
+retryable under the same idempotency key. `inspectActiveTurnStart(runId)` is a
+lock-free read of the current turn's certified start revision, or `null`.
+
+Before inspection, the Runner opens a state-owned guard record bound to the
+current run, turn and certified start revision. The guard that opened it can
+clear it after a clean observation. An observed refusal replaces the record
+with a publication intent, which a replacement Runner can recover under its
+execution lease even if configuration has been restored. A lost outcome keeps
+turn retirement blocked until refusal evidence is confirmed or a certified
+safety stop or quiescent cancellation settles the turn. Either retains the
+guard record with its unknown outcome. Retrying an unacknowledged append
+may add another equivalent marker.
+
+Completed-report retirement is state-owned evidence. Its event preserves
+the current completed structured-response observation and changes only the
+active turn and event metadata. The observation must belong to the certified
+start and the turn must have no remaining execution custody. The retirement
+event may carry the owning pipeline's fingerprint of a validated report.
+Generic caller activity cannot supply this marker or its fingerprint.

@@ -123,3 +123,11 @@ allowing only the shared envelope migration and journal metadata, before using
 it for catalog continuity. Live verification and recovery run later under
 leases. Closed runs remain closed, and saved version-25
 catalog continuations keep their checkpoint through eligible dispatch.
+
+Polishing state version 27 adds `polishStarted` and a null completion-report
+restatement record to version-26 state. Migration rejects either field already
+present, sets `polishStarted` so no legacy run qualifies for the restatement
+offer, and rebinds a pending append through the same verification. Append and
+stagnation digests omit both fields, so version-26 digests stay byte-stable.
+Cold replay migrates each event's predecessor only to that event's own
+pipeline state version.

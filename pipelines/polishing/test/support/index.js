@@ -54,3 +54,11 @@ export {
   versionTwoFailedFinalizationState,
   versionTwoState,
 } from "./runtime.js";
+export {
+  REJECTED_POLISH_REPORT_DIAGNOSTIC,
+  REJECTED_POLISH_REPORT_CONTEXT,
+  REJECTED_POLISH_REPORT_FAILURE,
+  CONFIGURATION_REFUSAL_MARKER,
+  invalidPolishCompletion,
+  unconfirmedReportReceipt,
+} from "./report-restatement.js";

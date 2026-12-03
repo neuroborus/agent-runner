@@ -132,6 +132,93 @@ one bounded `worker/polishing` field and constraint, such as `evidence` and
 `empty-array`, and CLI/MCP evidence `polishing: evidence (empty-array).`. No
 rejected value is retained, and field and constraint pairs the normalizer
 cannot emit reduce to `result/semantic-contract`, including when a saved run
-is read. There is no resume action, retry or restatement.
+is read. Except for the one restatement below, there is no resume action,
+retry or restatement.
 Missing results and provider structured-output failures keep their existing
 classification and retry routes.
+
+#### Completion-report restatement
+
+One narrow rejection may be restated once. All of these must hold: the
+rejected report is from the first ordinary `POLISH` invocation
+(`polishStarted` was `false` before the turn and no availability retry
+intervened); the writable turn settled normally, retired and recorded its
+session; no repair is pending (`pendingCorrection` is false, `polishSummary`
+is `null`, findings and previous findings are empty, there is no stagnation
+direction, `fixRounds` is zero and no restatement record exists); no source
+session was supplied; the report passed the exact-field, size and status
+checks with status `COMPLETED`; and its bounded diagnostic is one of
+`summary/concise-markdown-up-to-20000-characters`, `reason/empty-string`,
+`question/empty-string`, `whyBlocked/empty-string`, `options/empty-array` or
+`evidence/empty-array`. Every other rejection, status, checkpoint, legacy run,
+provider or permission failure, malformed envelope and missing report keeps
+the terminal handling above.
+
+Before offering, the workflow re-proves the frozen context without publishing:
+a non-reporting configuration check, strict input inspection, an unchanged
+index fingerprint and repository baseline, unchanged frozen guidance and a
+readable effective validation infrastructure. Any failed proof keeps the
+original terminal `FAILED` with its diagnostic. Otherwise one transition pauses
+with `polish_report_rejected`, the bounded diagnostic and `resumeState`
+`POLISH`, and records an `offered` restatement bound to the infrastructure
+fingerprint and a binding fingerprint of the inputs, counters, settings,
+guidance, trusted validation, repository baseline and Worker configuration.
+Edits, the index and counters are unchanged; nothing is accepted or staged.
+
+The only action is the null resume of that exact offer; any other action, and
+any action for another pause over an offered or consumed record, is rejected.
+An operator pause over the offer restores it without authorizing it, and the
+Runner defers its pre-workflow provider probes for this resume. Entry order is
+fixed: a canceled run returns, an operator stop reconciles, a terminal run
+returns, then the offer is consumed or an already consumed attempt is settled,
+and only then does the existing flow run. A `settled` record is inert and later
+ordinary work, including a writable `POLISH` after a product decision, runs
+under it unchanged.
+
+Consumption first runs the bound scope check, then durably records the
+`consumed` record at an unpaused `POLISH` checkpoint, and only then runs the
+deferred dispatch probes for each active non-Arbiter role. Ownership and
+configuration failures propagate; authentication and output exhaustion pause
+for `POLISH`; a recoverable failure pauses as `backend_unavailable`; any other
+probe failure runs the bound scope check and then fails with the retained
+diagnostic. Every later resume of those pauses settles the consumed attempt and
+never dispatches.
+
+The bound scope check has three outcomes. It checks, in order, project
+configuration (recording refusal evidence while the consumed attempt holds its
+turn), inputs, the repository with its index and controls, frozen guidance and
+the offered infrastructure fingerprint. Each failed safety check publishes its
+existing stop and returns `false`; a configuration refusal throws the existing
+configuration error. Only after all pass does it compare the binding
+fingerprint: a mismatch throws the terminal report failure with the retained
+diagnostic, otherwise it returns `true`. A `false` result ends report handling:
+no dispatch, classification, further scope check or failure follows, so a
+published stop is never replaced by `FAILED`. Existing turn cleanup still
+retires a started turn after an acknowledged stop.
+
+The restatement is one fresh read-only Worker invocation limited to a single
+native turn. Its turn start publishes `startedAfter` in the same write that
+records the turn, the bound scope check runs immediately before the adapter
+call, and no catalog, authentication, output-exhaustion, availability or
+inactivity disposition applies. Once the call is attempted, an inconclusive
+Git comparison keeps the turn active for recovery. A verified repository
+write publishes `read_only_agent_mutated_repository` together with retirement.
+A valid `COMPLETED` report, re-checked after retirement, settles the record and enters
+the ordinary candidate checkpoint with all existing gates; anything else,
+including a provider failure, missing result or unusable session, fails
+terminally once with the retained diagnostic. The child is recorded under a
+fixed restatement context and never becomes the Worker's continued session.
+
+A consumed attempt that is resumed or recovered is never dispatched again. Owned
+execution must already be retired. Recovery reconciles an active turn read-only
+and checks frozen inputs, guidance, and infrastructure before retiring it.
+Verified drift publishes its safety stop in the retirement event, including
+when a configuration guard's outcome remains unknown. If recovery cannot
+complete reconciliation, it keeps the active turn and guard evidence for a
+later retry. A published safety stop retains its reason and evidence through
+configuration handling and operator reconciliation, even after the original
+drift is corrected. After quiescent reconciliation, cancellation may retire
+the turn while keeping an interrupted guard's outcome unknown. Without an
+existing stop, recorded configuration refusal evidence publishes
+`project_configuration_changed`. The bound scope check precedes the terminal
+report failure when there is no recorded refusal.

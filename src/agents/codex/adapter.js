@@ -1463,7 +1463,8 @@ function canRecoverWithFreshThread(cause, request) {
       cause.code,
     ) &&
     request.access !== "local-commit" &&
-    request.session?.mode !== "fork"
+    request.session?.mode !== "fork" &&
+    request.singleNativeTurn !== true
   );
 }
 
@@ -1493,6 +1494,11 @@ async function runTurn(
       );
     }
     if (client.hasModelReroute) throw modelReroutedError();
+    if (request.singleNativeTurn === true)
+      throw new CodexAdapterError(
+        "Codex context is full; the single native turn cannot continue.",
+        { code: "ERR_CODEX_CONTEXT_RECOVERY_FAILED" },
+      );
     await compactThread(client, threadId);
     turn = await startTurn(
       client,

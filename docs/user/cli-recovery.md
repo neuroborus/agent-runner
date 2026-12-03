@@ -325,12 +325,23 @@ applicable tracked-content checks to `HEAD` or explicit trees and reject index
 mutation, index-relative inspection, alternate-index workarounds, and commit
 preparation. Staging and staged inspection in selected guidance are deferred to
 the runner-owned handoff.
-When deterministic validation rejects a returned initial `POLISH` structured
-report, the run ends as failed with one `polishing: <field> (<constraint>)`
-evidence line in CLI and MCP status. Safe workspace edits stay in place and the
-index is unchanged, so staged changes that existed before the run are retained.
-No resume action is offered. Provider structured-output failures keep their
-existing recovery routes.
+CLI and MCP status show one `polishing: <field> (<constraint>)` evidence line
+when deterministic validation rejects a returned initial `POLISH` report.
+Safe workspace edits and pre-existing staging are retained. An ineligible
+rejection ends the run without a resume action. A supported rejection of the
+first `COMPLETED` report pauses with `polish_report_rejected`. One null
+resume consumes the offer and authorizes a single read-only restatement for
+the verified candidate. Deferred provider probes can pause before dispatch
+with `authentication_required`, `output_exhausted` or `backend_unavailable`.
+Configuration, input, repository or guidance drift can leave a safety stop
+with its own reason and evidence. A valid
+`COMPLETED` restatement advances to ordinary candidate review. A rejected,
+missing or otherwise unusable restatement ends the run with the original
+diagnostic once safety checks pass. Recovery of a consumed attempt never
+dispatches another turn. Provider structured-output failures on the original
+turn keep their existing recovery routes. For the exact contract, open
+`pipelines/polishing/docs/workflow.md` in the matching source checkout and read
+**Completion-report restatement**.
 
 ## Pipeline recovery
 

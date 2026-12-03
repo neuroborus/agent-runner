@@ -550,7 +550,13 @@ export async function reconcileOperatorStop({
           activeTurn: canceledRestatement ? null : checkpoint.activeTurn,
         },
         null,
-        retainedBlocker ? null : configurationFailure,
+        // A retained workspace blocker or a consumed restatement's published
+        // safety stop, including contamination, keeps precedence over
+        // configuration.
+        retainedBlocker ||
+          pipeline.retainsRestatementStop?.(checkpoint) === true
+          ? null
+          : configurationFailure,
         false,
         checkpoint.pause?.snapshotRace ??
           describeSnapshotRace(workspaceFailure)?.snapshotRace,

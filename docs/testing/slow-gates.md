@@ -84,6 +84,11 @@ it replaces no existing or separately selected Runner-trusted check.
 
 ## Affected runs and release gate
 
+Polishing `pipelines/polishing/test/polish-report-restatement.slow.test.js`
+owns real Runner and journal coverage for completion-report restatement.
+It applies to changes in report settlement, refusal and cancellation recovery,
+or restatement transition certification. The complete slow tier discovers it.
+
 Run the affected slow coverage once before handing off a change to the listed
 contracts. After the ordinary `npm run check` gate, run the complete
 `npm run test:slow` tier as the release gate. A documentation-only or unrelated

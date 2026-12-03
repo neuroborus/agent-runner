@@ -29,6 +29,7 @@ import {
   FINDING_RESOLUTION_SCHEMA as POLISHING_RESOLUTION,
   STAGNATION_SCHEMA,
 } from "../pipelines/polishing/src/schemas.js";
+import { polishingPipeline } from "../pipelines/polishing/src/index.js";
 import {
   appendCheckpointFingerprint,
   assertStagnationTransition,
@@ -2718,8 +2719,14 @@ async function legacyPolishingStagnation(t) {
   const base = await f.store.loadRun(runId);
   const stateRoot = join(f.fixture.workspace, "legacy-state");
   const store = createRunStore({ stateRoot });
-  const { stagnationCorrection: _, ...initial } = f.run.pipelineState;
-  const { stagnationCorrection: __, ...legacy } = base.pipelineState;
+  const omitCurrentFields = ({
+    stagnationCorrection: _stagnation,
+    polishStarted: _started,
+    polishReportRestatement: _restatement,
+    ...state
+  }) => state;
+  const initial = omitCurrentFields(f.run.pipelineState);
+  const legacy = omitCurrentFields(base.pipelineState);
   const { lease } = await store.createRun({
     runId,
     pipelineId: "polishing",
@@ -2764,7 +2771,7 @@ test("a v25 interrupted stagnation turn pauses after migration without dispatch"
   await f.lease.release();
 
   const { run: paused } = await f.open(f.cold()).resume({ runId });
-  assert.equal(paused.pipelineStateVersion, 26);
+  assert.equal(paused.pipelineStateVersion, polishingPipeline.stateVersion);
   assert.equal(paused.activeTurn, null);
   assert.equal(paused.pause.reason, "arbitration_output_invalid");
   const correction = paused.pipelineState.stagnationCorrection;
@@ -2820,7 +2827,7 @@ test("v25 operator-paused stagnation restores its recorded start before reconcil
   await f.lease.release();
 
   const { run: paused } = await f.open(f.cold()).resume({ runId });
-  assert.equal(paused.pipelineStateVersion, 26);
+  assert.equal(paused.pipelineStateVersion, polishingPipeline.stateVersion);
   assert.equal(paused.pause.reason, "arbitration_output_invalid");
   assert.equal(paused.activeTurn, null);
   assert.equal(
@@ -2859,7 +2866,7 @@ test("a durable v25 stagnation backoff requires explicit correction after migrat
   await f.lease.release();
 
   const { run: paused } = await f.open(f.cold()).resume({ runId });
-  assert.equal(paused.pipelineStateVersion, 26);
+  assert.equal(paused.pipelineStateVersion, polishingPipeline.stateVersion);
   assert.equal(paused.pause.reason, "arbitration_output_invalid");
   assert.equal(paused.activeTurn, null);
   assert.deepEqual(paused.availabilityRetry, scheduled.availabilityRetry);
@@ -2909,7 +2916,7 @@ test("a retired v25 stagnation inactivity expiry requires explicit correction af
   await f.lease.release();
 
   const { run: paused } = await f.open(f.cold()).resume({ runId });
-  assert.equal(paused.pipelineStateVersion, 26);
+  assert.equal(paused.pipelineStateVersion, polishingPipeline.stateVersion);
   assert.equal(paused.activeTurn, null);
   assert.equal(paused.pause.reason, "arbitration_output_invalid");
   assert.deepEqual(paused.inactivityRecovery, expired.inactivityRecovery);
@@ -2923,7 +2930,7 @@ test("a retired v25 stagnation inactivity expiry requires explicit correction af
   const history = await f.cold().loadRunHistory(runId);
   const correction = history.events.find(
     ({ state, activity }) =>
-      state.pipelineStateVersion === 26 &&
+      state.pipelineStateVersion === polishingPipeline.stateVersion &&
       activity?.kind === "turn-started" &&
       state.activeTurn?.role === "arbiter",
   );
@@ -3021,10 +3028,13 @@ for (const route of ["stagnation", "per-finding", "ineligible"]) {
       assert.equal(f.invocations.length, 1);
     }
     const history = await f.cold().loadRunHistory(runId);
-    assert.equal(history.run.pipelineStateVersion, 26);
+    assert.equal(
+      history.run.pipelineStateVersion,
+      polishingPipeline.stateVersion,
+    );
     const consumed = history.events.find(
       ({ state: eventState, catalogCheckpoint }) =>
-        eventState.pipelineStateVersion === 26 &&
+        eventState.pipelineStateVersion === polishingPipeline.stateVersion &&
         catalogCheckpoint === checkpoint,
     );
     assert.equal(Boolean(consumed), route !== "ineligible");
@@ -3101,7 +3111,10 @@ for (const mismatched of [false, true]) {
     });
     await f.lease.release();
     const { run: recovered } = await f.open(f.cold()).resume({ runId });
-    assert.equal(recovered.pipelineStateVersion, 26);
+    assert.equal(
+      recovered.pipelineStateVersion,
+      polishingPipeline.stateVersion,
+    );
     assert.equal(f.invocations.length, 0);
     if (mismatched) {
       assert.equal(recovered.pause.reason, "clarifications_changed");

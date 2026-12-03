@@ -1966,6 +1966,47 @@ test("preserves Codex effort during fresh reconstruction and compaction", async 
   }
 });
 
+test("limits a single-native-turn Codex request to one native turn", async () => {
+  for (const [error, code] of [
+    ["contextWindowExceeded", "ERR_CODEX_CONTEXT_RECOVERY_FAILED"],
+    ["serverOverloaded", "ERR_CODEX_TURN_INTERRUPTED"],
+  ]) {
+    const fixture = createFixture({
+      handle({ message }) {
+        if (message.method !== "turn/start") return undefined;
+        const notification = failedTurn(message.params.threadId, "single", {
+          codexErrorInfo: error,
+        });
+        if (error === "serverOverloaded")
+          notification.params.turn.status = "interrupted";
+        return { result: { turn: { id: "single" } }, notification };
+      },
+    });
+    let freshSessions = 0;
+    await assert.rejects(
+      fixture.adapter.run(
+        request({
+          singleNativeTurn: true,
+          session: { id: "source", mode: "continue" },
+          onFreshSession: () => {
+            freshSessions += 1;
+          },
+        }),
+      ),
+      hasCode(code),
+    );
+    assert.equal(fixture.processes.length, 1, error);
+    assert.equal(freshSessions, 0, error);
+    const methods = fixture.processes[0].messages.map(({ method }) => method);
+    assert.equal(methods.filter((method) => method === "turn/start").length, 1);
+    assert.ok(!methods.includes("thread/compact/start"));
+  }
+  await assert.rejects(
+    createFixture().adapter.run(request({ singleNativeTurn: "true" })),
+    hasCode("ERR_INVALID_CODEX_OPTIONS"),
+  );
+});
+
 test("defers effort support for an unlisted inherited Codex model", async () => {
   const fixture = createFixture({
     handle({ message }) {

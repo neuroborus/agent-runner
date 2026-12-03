@@ -19,6 +19,8 @@ export {
 export { projectOperatorStop } from "./stop-projection.js";
 export { projectObservations, observationActivity } from "./observations.js";
 export {
+  CONFIGURATION_REFUSAL_ACTIVITY,
+  COMPLETED_REPORT_RETIREMENT_ACTIVITY,
   deepFreeze,
   MAX_WORKSPACE_PREPARATION_BYTES,
   RUNTIME_COMPATIBILITY,
