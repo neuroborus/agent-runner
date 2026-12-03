@@ -444,11 +444,13 @@ export function createRunner(options = {}) {
     );
   }
 
-  async function guardProjectConfiguration(run) {
+  async function guardProjectConfiguration(run, proofInspection) {
     const directory =
       run.workspacePreparation != null || run.workspace?.kind === "directory";
     await assertProjectConfigurationProtected({
-      inspectPath: (input) => (directory ? workspace : git).inspectPath(input),
+      inspectPath:
+        proofInspection ??
+        ((input) => (directory ? workspace : git).inspectPath(input)),
       workspaceKind: directory ? "directory" : "git",
       projectPath: run.projectPath,
       protection: run.projectConfigurationProtection,
@@ -1207,6 +1209,11 @@ export function createRunner(options = {}) {
     monitor,
     onConfigurationFailure = () => {},
   ) {
+    const finalizationRoot = (policy) =>
+      policy === "auto"
+        ? run.projectPath
+        : (run.projectConfigurationProtection?.infrastructureRoot ??
+          run.projectPath);
     let providerResponseRole = null;
     let completedReportRole = null;
     let completedRestatementFingerprint;
@@ -1343,10 +1350,23 @@ export function createRunner(options = {}) {
       authentication,
       // Reporting checks share the Runner's configuration stop; offer-time
       // proofs only throw.
-      checkConfiguration: ({ report = true, recordRefusal = false } = {}) =>
+      checkConfiguration: ({
+        report = true,
+        recordRefusal = false,
+        proofInspection,
+      } = {}) =>
         report
           ? checkConfiguration({ recordRefusal })
-          : guardProjectConfiguration(run),
+          : guardProjectConfiguration(run, proofInspection),
+      protectedInputPaths: ({ guidancePath, policy }) => ({
+        guidance:
+          guidancePath === null
+            ? []
+            : [resolve(finalizationRoot(policy), guidancePath)],
+        configuration: run.projectConfigurationProtection
+          ? [run.projectConfigurationProtection.path]
+          : [],
+      }),
       terminalAdapterDiagnostic: (cause) =>
         terminalAdapterDiagnostic(cause, providers),
       ...(pipeline.writableTurnLoss === true && monitor !== undefined
@@ -1477,11 +1497,7 @@ export function createRunner(options = {}) {
           inspectFinalizationFile({
             path,
             projectPath: run.projectPath,
-            infrastructureRoot:
-              policy === "auto"
-                ? run.projectPath
-                : (run.projectConfigurationProtection?.infrastructureRoot ??
-                  run.projectPath),
+            infrastructureRoot: finalizationRoot(policy),
           }),
       },
       outputExhaustion,
@@ -1903,10 +1919,15 @@ export function createRunner(options = {}) {
             ? git
             : {
                 ...git,
-                stagePolishingHandoff: async (value) => {
+                stagePolishingHandoff: async (value, witness, scope) => {
                   await monitor.check();
-                  await checkConfiguration();
-                  return git.stagePolishingHandoff(value);
+                  return git.stagePolishingHandoff(value, witness, {
+                    ...scope,
+                    beforeAdd: () => monitor.check(),
+                    stopSignal: monitor.signal,
+                    checkConfiguration: (inspectPath) =>
+                      guardProjectConfiguration(run, inspectPath),
+                  });
                 },
                 prepareCommit: async (value) => {
                   await monitor.check();
@@ -2226,6 +2247,7 @@ export function createRunner(options = {}) {
         patch,
         {
           activity,
+          beforeAppend,
           expectedRevision,
           retainProviderRecovery,
           validate,
@@ -2236,7 +2258,8 @@ export function createRunner(options = {}) {
         // Recovery completion appends bypass the validator, so a guarded
         // settlement never combines with pending response reconciliation.
         if (
-          (validate !== undefined ||
+          (beforeAppend !== undefined ||
+            validate !== undefined ||
             retireTurnObservation !== undefined ||
             writableTurnLoss !== undefined) &&
           (providerResponseRole !== null || retainProviderRecovery)
@@ -2265,7 +2288,7 @@ export function createRunner(options = {}) {
               patch.pipelineState?.pendingCommit,
             ),
           },
-          { validate, retireTurnObservation, writableTurnLoss },
+          { beforeAppend, validate, retireTurnObservation, writableTurnLoss },
         );
         await publish(activity, next);
         return next;

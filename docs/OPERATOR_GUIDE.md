@@ -17,7 +17,7 @@ Choose one pipeline for the intended outcome:
 | ---------------- | -------------------------------------- | --------------------------------------------------------------- |
 | `plan-authoring` | A task and optional context            | A reviewed, validated `plan.md`; no implementation or commit    |
 | `plan-execution` | An explicitly selected validated plan  | One verified commit or criterion-bound accepted result per step |
-| `polishing`      | An existing non-empty local change set | Complete finalized, reviewed changes staged without a commit    |
+| `polishing`      | An existing non-empty local change set | Finalized, reviewed result staged or empty without a commit     |
 | `audit`          | An agreed Git or ordinary workspace    | A reviewed `audit.md`; sources remain read-only                 |
 
 Execution defaults to commit. Explicit `--plan-kind custom` (MCP
@@ -818,8 +818,8 @@ If a genuinely non-resumable run leaves valid dirty work, first establish that
 execution ownership is gone and reconcile inputs and the stopped run's
 requirements. Then use **polishing** to finalize and review that existing
 change set. Never start plan execution on a dirty tree or discard useful work
-to pass its clean-tree preflight. Polishing stages the accepted result
-and never commits; a later operator commit requires separate authority.
+to pass its clean-tree preflight. Polishing never commits. A later operator
+commit requires separate authority.
 If further planned implementation remains, prepare a clean base and revised
 remaining plan before execution.
 
@@ -858,10 +858,9 @@ a consumed authorization recovers only by verification. No body, footer,
 authorship trailer, identity change, or remote write is allowed.
 Custom execution instead settles the exact confirmed result and its receipt,
 preserving earlier receipts and output fingerprints without staging or committing.
-For polishing, only the runner's `HANDOFF` stages and verifies the complete
-accepted change set; `HEAD` stays unchanged. Wait for `DONE` and its verified
-outcome, not just a successful agent message or passing tests. Never replay
-an ambiguous commit or handoff manually.
+Polishing reports staged or empty [completion](user/pipelines.md#polishing).
+Only Runner stages at `HANDOFF`. `HEAD` stays unchanged. Wait for verified
+`DONE`; agent messages and tests cannot settle it. Never replay ambiguous effects.
 
 ## 7. Report defects and maintain useful local guidance
 

@@ -7,6 +7,12 @@ remain in the owning documentation.
 
 ## 2026-12-03
 
+- **Polishing completes proved empty results without staging.** Terminal
+  acceptance uses literal HEAD and the original index bytes. A positive
+  stageability witness guards native add. Version 28 preserves prior staging
+  across recovery, and a serialized journal append preserves the distinct
+  staged and no-change dispositions.
+
 - **Restoration checkpoints persist logarithmic record volume.** Every restore
   checkpoint used to republish the whole operation, so a restoration of N files
   wrote, read back and retained Θ(N²) record bytes. The intent is now written

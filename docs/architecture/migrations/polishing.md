@@ -131,3 +131,17 @@ offer, and rebinds a pending append through the same verification. Append and
 stagnation digests omit both fields, so version-26 digests stay byte-stable.
 Cold replay migrates each event's predecessor only to that event's own
 pipeline state version.
+
+### Polishing version 28
+
+Version 28 gives terminal completion an explicit no-change receipt and retains
+sticky prior-staging provenance. Historical versions cannot populate these
+fields. A migrated run has no initial index bytes or empty completion proof.
+Resolve operator wrappers and paused resume checkpoints before classifying
+legacy handoffs, staged completion, and possible earlier rediscovery. Rebind
+pending clarification appends during migration while retaining historical
+restatement and stagnation digests. Live migration and replay check all three
+completion fields against the descriptor-derived upgrade, including direct
+upgrades from old checkpoints without a pending append. Replay checks each
+event at its own version. The release compatibility descriptor advances with
+the pipeline.

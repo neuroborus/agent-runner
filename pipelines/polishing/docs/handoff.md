@@ -19,16 +19,79 @@ lazy: candidate and terminal clean-confirmation fingerprints are recorded
 HEAD and repository control fingerprints == recorded baseline
 ```
 
-After this staging-independent gate passes, the pipeline persists `HANDOFF`
-before any index effect. The root Git boundary first requires the current
-content fingerprint to equal both recorded fingerprints and verifies the
-expected index, `HEAD`, branch/detached state, refs, remotes, and Git identity.
-It then accepts only one of two recovery states: an already-complete verified
-handoff, or the exact unchanged pre-effect state on which it runs `git add -A`.
-Immediately before that add it repeats the staging-independent hygiene
-inspection with full control, content and index rebinding; whitespace rejects
-with `ERR_POLISHING_HANDOFF_UNSTAGED_WHITESPACE` and no index write.
-An incomplete or contaminated index fails closed.
+After the same gate in all three modes, Runner selects one completion.
+A proved literal match to HEAD publishes `DONE` with disposition `no_change`
+and no staging. An independently proved stageable difference permits a
+durable `HANDOFF`, which may settle as `DONE` with disposition `staged`.
+Before the first handoff, unavailable proof for both dispositions is terminal
+`completion_proof_unavailable`. Preflight still pauses an initially clean run
+with `no_changes`. An unchanged finding resolution reconverges through the
+candidate gate and a distinct terminal confirmation.
+
+#### Empty result
+
+Git compares raw bytes, kinds, modes, and absence for literal HEAD, index,
+and non-ignored untracked paths, including index-hidden paths and paths
+restored after a staged removal. Frozen artifact exclusions still apply.
+An unborn baseline needs an immediate branch target proved absent. Unresolved
+refs, missing objects, unsupported listing, and unsafe path bindings cannot
+prove emptiness. Raw observations bracket the existing read-only guard.
+The proof rehashes its exact selection from confined live entries without
+another worktree diff.
+
+Runner requires the original effective index byte digest or verified absence
+from preflight, with no possible earlier staging. Semantic equality cannot
+substitute for the byte proof. Split or ambiguous index storage cannot prove
+no-write completion. Any pre-existing cached differences remain outside the run’s acceptance and
+confer no operator commit eligibility. With a verified absent index, Git may
+report tracked paths as cached deletions.
+
+The final observation rechecks frozen inputs, guidance, configuration,
+validation infrastructure, membership, and Git controls, including applicable
+ignore sources. Runner revalidates the retained filesystem and Git bindings
+inside the serialized transition immediately before the write-ahead append.
+A proved mismatch follows its owning drift disposition. An unsupported
+initial binding leaves completion proof unavailable. If publication
+interrupts before append, resume repeats the read-only confirmation from
+`CONFIRM`. After append, replay preserves the one completed result.
+
+#### Stageable result and saved effects
+
+A positive witness binds the accepted selection, a live addition, deletion,
+mode change or check-in byte difference, and its Git controls, attributes and
+configuration. Raw inequality that converts back to HEAD cannot prove
+stageability. A witness requires supported attribute sources and may skip
+paths where strict line-ending policy can reject check-in. A changed hidden
+path prevents staging even when a sibling provides a stageable difference.
+After content hygiene and the durable stop check, Runner rechecks the frozen
+input and validation scope, the Git witness, and the handoff inspection's
+attribute bindings for all paths. An immediate stop observed during these
+reads prevents native `git add -A` at dispatch. A started add settles by
+verification.
+A split index can reach this path after a confined candidate difference is
+confirmed; there is no added index read to look for one on an empty result.
+
+Prior staging remains possible after entering `HANDOFF`, including across
+pauses, rediscovery, and renewed acceptance. Runner first inspects a saved
+effect. Verified complete staging on a changed semantic index settles without
+a new witness or add. Its recovery guard reuses the saved-effect inspector’s
+own path listings, including on split storage. It streams retained worktree
+digests and binds empty directories and effective ignore sources before
+listing untracked content. It retains effective external attribute files or
+their absence through staged hygiene. Complete staging on an unchanged index needs a fresh
+positive witness and settles without adding again. An untouched index remains
+pending during stop inspection. A resumed untouched effect needs a fresh
+positive witness and current trusted capabilities and check requirements
+after required legacy revalidation. Raw-empty or unproved work with a possible
+prior effect ends in `handoff_effect_uncertain`
+(`ERR_POLISHING_HANDOFF_EFFECT_UNCERTAIN`). Incomplete changed indexes remain
+contaminated.
+
+A paused legacy handoff retains its acceptance evidence until saved-effect
+inspection. An untouched legacy handoff returns to validation rediscovery.
+Before a fresh add, changes to frozen guidance or validation infrastructure
+follow their existing pause or finalization-invalidation rules and retain
+the prior-staging marker.
 
 Handoff-owned staging and direct Git inspection calls disable hooks with the
 fixed invocation prefix `-c core.hooksPath=/dev/null`. The runner never executes
@@ -45,19 +108,19 @@ or non-ignored untracked remnants, and runs staged-diff whitespace hygiene. The
 pipeline updates its baseline and enters `DONE` only after those postconditions
 pass. It never invokes `local-commit` access or creates a commit.
 
-A whitespace rejection at `HANDOFF` is terminal. This covers the pre-effect
-`ERR_POLISHING_HANDOFF_UNSTAGED_WHITESPACE` and the late
-`ERR_POLISHING_HANDOFF_WHITESPACE`, which means complete Runner staging exists
-and failed staged hygiene. The run enters `FAILED` with exactly
-`{ reason: "handoff_whitespace_rejected", code }` and otherwise unchanged state.
-Because handoff recovery is inspection-only, nothing is reset, unstaged,
-restaged or replayed and no role checkpoint reopens; an interrupted `HANDOFF`
-re-inspects and reaches the same disposition without staging. The shared
-CLI/MCP projection explains that the run cannot resume and states the index
-effect: none, or retained Runner staging. The operator repairs the whitespace
-and starts a new polishing run. Contamination, incompleteness and other causes
-keep `internal_failure`; legacy `internal_failure` whitespace histories remain
-valid and project unchanged.
+A whitespace rejection at `HANDOFF` is terminal. Pre-effect
+`ERR_POLISHING_HANDOFF_UNSTAGED_WHITESPACE` leaves the index untouched.
+`ERR_POLISHING_HANDOFF_WHITESPACE` carries a stable, complete staged
+inspection and its semantic index comparison. A verified late rejection
+retains staging. Saved effects use the same changed-index and positive-witness
+rules before crediting staged hygiene. On an unchanged index, raw-empty or
+unproved content takes the uncertainty disposition instead.
+
+CLI and MCP explain what the inspection verified. An unchanged index with
+verified staged content is described without attributing it to a Runner
+write. Terminal dispositions never reset, unstage, restage, or reopen role work.
+The operator can repair whitespace and start a new run. Legacy internal
+whitespace failures remain valid.
 
 Completeness uses the Git capability's shared compatible-domain proof: reproduce
 accepted confined worktree content, reject hidden flags across the staged/worktree

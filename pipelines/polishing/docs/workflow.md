@@ -24,7 +24,9 @@ current finalization only after both candidate gates reconverge. Neither primary
 exhaustion nor non-finding failures permit arbitration. Corrections use existing
 bounded ledgers and counters, including exact-once interrupted correction charging.
 Every agent still lacks index authority. The runner alone stages the accepted
-handoff and never creates a polishing commit.
+handoff and never creates a polishing commit. Proved empty accepted results
+complete directly from terminal confirmation with their original index bytes.
+See [the completion gate](handoff.md#handoff-and-completion-gate).
 
 State version 13 adds `primaryFindings`. The version-12 leased migration initializes
 it empty and preserves saved mode, budgets, approvals, and completed handoff

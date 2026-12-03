@@ -1773,6 +1773,7 @@ export function createStateJournal({
     snapshot,
     activity,
     {
+      beforeAppend,
       catalogCheckpoint,
       writableLossCheckpoint,
       writableCatalogRejection,
@@ -1878,6 +1879,7 @@ export function createStateJournal({
       });
     }
 
+    if (beforeAppend !== undefined) await beforeAppend();
     if (rotate) {
       // Publish a complete first record atomically before state replacement.
       // Readers can observe either prefix without a missing or partial segment.

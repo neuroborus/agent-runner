@@ -20,6 +20,7 @@ import {
   GitSafetyError,
 } from "../../../src/index.js";
 import { createMcpControlPlane } from "../../../src/mcp/index.js";
+import { migratePipelineState } from "../../../src/pipeline-registry.js";
 import { runObservedAttempt } from "../../../src/runner/observations.js";
 import { modelCatalogMiss } from "../../../test/support/model-catalog.js";
 import {
@@ -722,8 +723,9 @@ test("a live snapshot race keeps a journaled configuration refusal recoverable",
           ? { ...inspection, ignored: false }
           : inspection;
       },
-      async assertUnchanged(snapshot) {
-        if (!configurationRefused) return git.assertUnchanged(snapshot);
+      async assertUnchanged(snapshot, observeEntries) {
+        if (!configurationRefused)
+          return git.assertUnchanged(snapshot, observeEntries);
         assert.equal(await hasRefusalMarker(f), true);
         configurationRefused = false;
         throw race;
@@ -944,7 +946,13 @@ async function replayRejects(f, events, code = "ERR_INVALID_EVENT_LOG") {
   await assert.rejects(load, { code });
 }
 
-test("initial v27 state rejects a well-formed restatement offer before append and on replay", async (t) => {
+function omitCompletionFields(state) {
+  delete state.indexByteBaseline;
+  delete state.priorStaging;
+  delete state.noChangeCompletion;
+}
+
+test("the initial checkpoint rejects a well-formed restatement offer before append and on replay", async (t) => {
   const f = await restatementRunner(t);
   const { events } = await f.store.loadRunHistory(f.run.runId);
   assert.equal(events[0].state.pipelineState.polishStarted, false);
@@ -987,6 +995,7 @@ test("initial v27 state rejects a well-formed restatement offer before append an
   legacy.state.pipelineStateVersion = 26;
   delete legacy.state.pipelineState.polishStarted;
   delete legacy.state.pipelineState.polishReportRestatement;
+  omitCompletionFields(legacy.state.pipelineState);
   await replayRejects(f, [legacy], null);
   const { run: migrated } = await f.open(store).status(f.run.runId);
   assert.equal(migrated.revision, 1);
@@ -1366,6 +1375,7 @@ test("illegal transitions fail live and on cold replay", async (t) => {
     state.pipelineStateVersion = 26;
     delete state.pipelineState.polishStarted;
     delete state.pipelineState.polishReportRestatement;
+    omitCompletionFields(state.pipelineState);
   }
   await replayRejects(f, legacyV26, null);
   const legacyStore = createRunStore({ stateRoot: f.fixture.stateRoot });
@@ -1603,31 +1613,62 @@ test("illegal transitions fail live and on cold replay", async (t) => {
       "polishReportRestatement",
     ])
       delete legacyState.pipelineState[field];
+    omitCompletionFields(legacyState.pipelineState);
   }
   for (const event of legacy) event.schemaVersion = 27;
-  const migrated = (polishStarted) => {
-    const event = nextEvent(
-      legacy.at(-1),
-      {
-        actor: "runner",
-        phase: "runtime",
-        kind: "migrated",
-        message: "Migrated a legacy polishing run.",
-      },
-      (next) => {
-        Object.assign(next, structuredClone(events[index - 1].state), {
-          revision: next.revision,
-          updatedAt: next.updatedAt,
-        });
-        next.pipelineState.polishStarted = polishStarted;
-      },
-    );
-    event.schemaVersion = event.state.schemaVersion;
-    return event;
+  const saved = await replayRejects(f, legacy, null);
+  const pipelineStateVersion = polishingPipeline.stateVersion;
+  const pipelineState = migratePipelineState(saved, pipelineStateVersion);
+  assert.equal(pipelineState.polishStarted, true);
+  assert.equal(pipelineState.indexByteBaseline, null);
+  assert.equal(pipelineState.priorStaging, "possible");
+  assert.equal(pipelineState.noChangeCompletion, null);
+  const legacyMismatches = [
+    { indexByteBaseline: { kind: "absent", sha256: null } },
+    { priorStaging: null },
+  ];
+  const migrationActivity = {
+    actor: "runner",
+    phase: "runtime",
+    kind: "migrated",
+    message: "Migrated a legacy polishing run.",
   };
-  const accepted = await replayRejects(f, [...legacy, migrated(true)], null);
-  assert.equal(accepted.pipelineState.polishStarted, true);
-  await replayRejects(f, [...legacy, migrated(false)]);
+  const migrationStore = createRunStore({ stateRoot: f.fixture.stateRoot });
+  const migrationLease = await migrationStore.acquireRunLease(runId);
+  let migrationEvent;
+  try {
+    for (const mismatch of legacyMismatches) {
+      await assert.rejects(
+        migrationStore.migrateRun(
+          migrationLease,
+          {
+            pipelineStateVersion,
+            pipelineState: { ...pipelineState, ...mismatch },
+          },
+          { activity: migrationActivity },
+        ),
+        { code: "ERR_INVALID_POLISHING_STATE" },
+      );
+    }
+    assert.deepEqual(await migrationStore.loadRun(runId), saved);
+    await migrationStore.migrateRun(
+      migrationLease,
+      { pipelineStateVersion, pipelineState },
+      { activity: migrationActivity },
+    );
+    const { events: migratedHistory } =
+      await migrationStore.loadRunHistory(runId);
+    migrationEvent = migratedHistory.at(-1);
+  } finally {
+    await migrationLease.release();
+  }
+  const accepted = await replayRejects(f, [...legacy, migrationEvent], null);
+  assert.deepEqual(accepted.pipelineState, pipelineState);
+  for (const mismatch of [...legacyMismatches, { polishStarted: false }]) {
+    const forged = structuredClone(migrationEvent);
+    Object.assign(forged.state.pipelineState, mismatch);
+    await replayRejects(f, [...legacy, forged]);
+  }
 });
 
 test("consumed restatement attempts hold across Runner and store boundaries", async (t) => {

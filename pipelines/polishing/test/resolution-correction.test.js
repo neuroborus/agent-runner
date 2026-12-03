@@ -2008,6 +2008,9 @@ async function legacyResolutionEvents(fixture) {
     delete state.pipelineState.stagnationCorrection;
     delete state.pipelineState.polishStarted;
     delete state.pipelineState.polishReportRestatement;
+    delete state.pipelineState.indexByteBaseline;
+    delete state.pipelineState.priorStaging;
+    delete state.pipelineState.noChangeCompletion;
     const correction = state.pipelineState.resolutionCorrection;
     if (correction !== null) {
       correction.schemaVersion = 1;

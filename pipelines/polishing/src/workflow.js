@@ -98,7 +98,10 @@ import {
   createPolishingState,
   finalizationFeedbackFindings,
   finalizationDiagnostic,
+  COMPLETION_PROOF_UNAVAILABLE,
+  HANDOFF_EFFECT_UNCERTAIN,
   HANDOFF_WHITESPACE_CODES,
+  effectivePolishingCheckpoint,
   findingFingerprint,
   MAX_SEMANTIC_FINALIZATION_RETRIES,
   CONVENTIONAL_FINALIZATION_SKILL_PATHS,
@@ -131,6 +134,7 @@ import {
   normalizeFinalizationResult,
   normalizeFindingArbitration,
   normalizeInputSnapshot,
+  POLISHING_TASK_INPUTS,
   normalizePipelineState,
   normalizePolishResult,
   normalizeReconciliationResult,
@@ -743,6 +747,7 @@ export async function runPolishing({
   let dispositionPausePersistence = false;
   // An unacknowledged checkpoint write may already be durable.
   let protectedPublicationFailure = null;
+  let acceptedHandoffWitness = null;
   let clarificationAppendInProgress = false;
   // Set only after this process durably consumed the restatement offer.
   let restatementConsumedHere = false;
@@ -799,6 +804,7 @@ ${JSON.stringify(reports)}`;
     const finalization = current.finalizationResult;
     if (
       finalizationGatePassed(current, fingerprint) &&
+      finalization.gitModeFingerprint !== undefined &&
       (await validationInfrastructureFingerprint(
         finalization.validationInfrastructure,
       )) === finalization.validationInfrastructureFingerprint
@@ -958,6 +964,7 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
       publicActivity,
       nextActiveTurn,
       retainProviderRecovery,
+      beforeAppend,
     } = {},
   ) {
     if (protectedPublicationFailure !== null)
@@ -1030,9 +1037,16 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
       currentRun = await runtime.transition(patch, {
         activity: publicActivity,
         retainProviderRecovery,
+        ...(beforeAppend === undefined
+          ? {}
+          : { beforeAppend, expectedRevision: currentRun.revision }),
       });
     } catch (cause) {
-      if (publishesProtectedState) protectedPublicationFailure = { cause };
+      if (
+        cause?.proofDrift === undefined &&
+        (publishesProtectedState || beforeAppend !== undefined)
+      )
+        protectedPublicationFailure = { cause };
       throw cause;
     }
     assertRun(currentRun);
@@ -1898,6 +1912,9 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
       checkpoint,
       candidateInfrastructureFingerprint,
       verifyCandidateScope,
+      observeReadOnlyAcceptance,
+      observeRepositoryEntries,
+      expectedGitModeFingerprint,
       freshSession = false,
       recoveryContext = "",
       reportWorkspaceChange = false,
@@ -1946,10 +1963,36 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
       return null;
     }
     const baseline = state().repositoryBaseline;
-    const turnSnapshot = await runtime.git.snapshot({
-      allowedPaths: baseline.allowedPaths,
-      projectPath: baseline.projectPath,
-    });
+    let turnGitModeFingerprint;
+    const observeTurnMode =
+      expectedGitModeFingerprint !== undefined ||
+      (access === "read-only" && observeRepositoryEntries !== undefined);
+    const turnSnapshot = await runtime.git.snapshot(
+      {
+        allowedPaths: baseline.allowedPaths,
+        projectPath: baseline.projectPath,
+      },
+      observeTurnMode
+        ? (selection) => {
+            turnGitModeFingerprint = selection.gitModeFingerprint;
+          }
+        : undefined,
+    );
+    if (
+      expectedGitModeFingerprint !== undefined &&
+      expectedGitModeFingerprint !== turnGitModeFingerprint
+    ) {
+      if (checkpoint === "finalization-correction")
+        throw workflowError(
+          "Repository Git modes changed before finalization correction.",
+          "ERR_POLISHING_COMPLETION_DRIFT",
+        );
+      await pauseAfterConfirmationContentDrift(
+        state(),
+        "ERR_POLISHING_COMPLETION_DRIFT",
+      );
+      return null;
+    }
     const evidenceContext = inputEvidence(
       evidence.inputs,
       evidence.clarification,
@@ -2363,8 +2406,19 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
         }
         restatementNeedsRepositoryProof = false;
       } else if (access === "read-only") {
-        await runtime.git.assertUnchanged(turnSnapshot);
-        await runtime.git.assertUnchanged(baseline);
+        if (observeReadOnlyAcceptance) {
+          await observeReadOnlyAcceptance(turnSnapshot, baseline);
+        } else {
+          await runtime.git.assertUnchanged(turnSnapshot);
+          await runtime.git.assertUnchanged(
+            baseline,
+            observeRepositoryEntries &&
+              ((selection) => {
+                assertUnchangedGitMode(selection, turnGitModeFingerprint);
+                observeRepositoryEntries(selection);
+              }),
+          );
+        }
       } else {
         if (writableNoEffect) {
           try {
@@ -2383,10 +2437,13 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
             return null;
           }
         } else {
-          nextRepositoryBaseline = await runtime.git.snapshot({
-            allowedPaths: baseline.allowedPaths,
-            projectPath: baseline.projectPath,
-          });
+          nextRepositoryBaseline = await runtime.git.snapshot(
+            {
+              allowedPaths: baseline.allowedPaths,
+              projectPath: baseline.projectPath,
+            },
+            observeRepositoryEntries,
+          );
         }
         const reason = workspaceControlChange(
           turnSnapshot,
@@ -3235,7 +3292,7 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
     });
   }
 
-  async function inspectValidationPath(path, projectPath) {
+  async function inspectValidationPath(path, projectPath, git = runtime.git) {
     const guidance = state().finalizationGuidance;
     if (guidance?.selection === "file" && path === guidance.skillPath) {
       const inspection = await runtime.finalization.inspectFile({
@@ -3256,29 +3313,33 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
         "ERR_FINALIZATION_FILE_INVALID",
       );
     }
-    return runtime.git.inspectPath({ path, projectPath });
+    return git.inspectPath({ path, projectPath });
   }
 
   async function validationInfrastructureFingerprint(
     paths,
     projectPath = state().repositoryBaseline.projectPath,
+    git = runtime.git,
   ) {
     const guidance = state().finalizationGuidance;
     if (guidance?.selection === "file" && paths.includes(guidance.skillPath)) {
-      const file = await inspectValidationPath(guidance.skillPath, projectPath);
+      const file = await inspectValidationPath(
+        guidance.skillPath,
+        projectPath,
+        git,
+      );
       if (!file.exists) {
         throw workflowError("Frozen finalization guidance is missing.");
       }
-      const infrastructure =
-        await runtime.git.validationInfrastructureFingerprint({
-          paths: paths.filter((path) => path !== guidance.skillPath),
-          projectPath,
-        });
+      const infrastructure = await git.validationInfrastructureFingerprint({
+        paths: paths.filter((path) => path !== guidance.skillPath),
+        projectPath,
+      });
       return sha256(
         JSON.stringify({ infrastructure, finalizationFile: file.fingerprint }),
       );
     }
-    return runtime.git.validationInfrastructureFingerprint({
+    return git.validationInfrastructureFingerprint({
       paths,
       projectPath,
     });
@@ -3305,10 +3366,17 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
       : undefined;
   }
 
-  function finalizationCorrectionAttempt(context, fingerprint) {
+  function finalizationCorrectionAttempt(
+    context,
+    fingerprint,
+    gitModeFingerprint,
+  ) {
     const correction = state().finalizationCorrection;
     return correction !== null &&
       correction.contentFingerprint === fingerprint &&
+      (correction.gitModeFingerprint === undefined ||
+        gitModeFingerprint === undefined ||
+        correction.gitModeFingerprint === gitModeFingerprint) &&
       correctionMatchesContext(correction, context)
       ? correction
       : undefined;
@@ -3632,7 +3700,7 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
         bootstrapArbitrationUsed: false,
       });
     } else if (
-      current.workflowState === "HANDOFF" ||
+      effectivePolishingCheckpoint(currentRun) === "HANDOFF" ||
       interruptedTurn !== null
     ) {
       // Inspect consumed staging and reconcile interrupted permissions before
@@ -3657,6 +3725,7 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
     if (
       !current.validationMigrationPending ||
       current.workflowState !== "WAITING_FOR_USER" ||
+      effectivePolishingCheckpoint(currentRun) === "HANDOFF" ||
       current.pendingEdit !== null ||
       currentRun.modelCatalogResume != null ||
       (currentRun.pause?.code !== undefined &&
@@ -3705,6 +3774,7 @@ Include every listed command exactly once in requiredChecks. Do not execute thes
     if (
       !current.candidateMigrationPending ||
       current.workflowState !== "WAITING_FOR_USER" ||
+      effectivePolishingCheckpoint(currentRun) === "HANDOFF" ||
       current.pendingEdit !== null
     ) {
       return false;
@@ -4004,6 +4074,7 @@ ${JSON.stringify(
   // Non-publishing frozen-guidance inspection; returns the drift stop or null.
   async function inspectFrozenGuidance(
     projectPath = state().repositoryBaseline?.projectPath,
+    git = runtime.git,
   ) {
     const guidance = state().finalizationGuidance;
     if (!["skill", "file"].includes(guidance?.selection)) return null;
@@ -4011,7 +4082,11 @@ ${JSON.stringify(
       Object.freeze({ reason, details });
     let inspection;
     try {
-      inspection = await inspectValidationPath(guidance.skillPath, projectPath);
+      inspection = await inspectValidationPath(
+        guidance.skillPath,
+        projectPath,
+        git,
+      );
     } catch (cause) {
       return guidanceDrift("finalization_skill_invalid", {
         code: diagnosticCode(cause, "ERR_FINALIZATION_GUIDANCE_INVALID"),
@@ -4049,6 +4124,7 @@ ${JSON.stringify(
           : await validationInfrastructureFingerprint(
               [guidance.skillPath],
               projectPath,
+              git,
             );
     } catch (cause) {
       return guidanceDrift("finalization_skill_invalid", {
@@ -4129,7 +4205,9 @@ ${JSON.stringify(
     const current = state();
     if (
       !current.preflightComplete ||
-      ["DONE", "FAILED", "CANCELED", "HANDOFF"].includes(current.workflowState)
+      ["DONE", "FAILED", "CANCELED", "HANDOFF"].includes(
+        effectivePolishingCheckpoint(currentRun),
+      )
     ) {
       return true;
     }
@@ -4470,36 +4548,279 @@ ${JSON.stringify(
       );
   }
 
-  async function prepareHandoffIfReady() {
-    const current = state();
-    if (!handoffGatePassed(current)) {
-      return false;
-    }
-    if ((await contentFingerprint()) !== current.finalizedFingerprint) {
-      await transition({
-        ...current,
-        workflowState: candidateCheckpoint(current.settings),
-        ...clearedCandidateAndTerminalGate(),
-        previousFindings: current.previousFindings,
-        pendingCorrection: true,
-      });
-      return false;
-    }
-    if (!(await verifyPersistedRepository())) {
-      return false;
-    }
-    await transition(
-      { ...current, workflowState: "HANDOFF" },
-      {
-        publicActivity: activity(
-          "runner",
-          "handoff",
-          "prepared",
-          "Finalized and reviewed content is ready for runner staging.",
-        ),
-      },
+  function terminalProofPaths(current) {
+    const root = current.repositoryBaseline.projectPath;
+    const guidance = current.finalizationGuidance;
+    const selectedFile = guidance?.selection === "file";
+    const policy = selectedFile ? guidance.configuredPolicy : "auto";
+    const protectedPaths = runtime.protectedInputPaths({
+      guidancePath: selectedFile
+        ? policy === "auto"
+          ? guidance.skillPath
+          : policy
+        : null,
+      policy,
+    });
+    return {
+      task_input_changed: Object.values(POLISHING_TASK_INPUTS).map(
+        ({ filename }) => join(currentRun.taskPath, filename),
+      ),
+      clarifications_changed: [current.clarificationPath],
+      guidance:
+        guidance?.selection === "skill"
+          ? [resolve(root, guidance.skillPath)]
+          : protectedPaths.guidance,
+      project_configuration_changed: protectedPaths.configuration,
+      validation: current.finalizationResult.validationInfrastructure
+        .filter((path) => !path.startsWith("finalization://"))
+        .map((path) => resolve(root, path)),
+    };
+  }
+
+  function assertUnchangedGitMode(selection, expectedFingerprint) {
+    if (selection?.gitModeFingerprint !== expectedFingerprint)
+      throw workflowError(
+        "Repository Git modes changed during a read-only turn.",
+        "ERR_READ_ONLY_REPOSITORY_CHANGED",
+      );
+  }
+
+  async function captureTerminalAcceptance(current, turnSnapshot, baseline) {
+    const { discover, scopePaths } = completionScope(current);
+    const observation = await runtime.git.beginPolishingAcceptance({
+      expected: baseline,
+      scopePaths,
+    });
+    let selection;
+    await runtime.git.assertUnchanged(turnSnapshot);
+    await runtime.git.assertUnchanged(baseline, (entries) => {
+      selection = entries;
+    });
+    assertUnchangedGitMode(
+      selection,
+      current.finalizationResult.gitModeFingerprint,
     );
-    return true;
+    return { observation, discover, selection };
+  }
+
+  function completionScope(current) {
+    const root = current.repositoryBaseline.projectPath;
+    const checks = current.finalizationResult;
+    const paths = terminalProofPaths(current);
+    return {
+      scopePaths: Object.values(paths)
+        .flat()
+        .filter((path) => path !== root && isWithin(root, path))
+        .map((path) => relative(root, path)),
+      async discover(git, createBindings) {
+        const scope = {};
+        const guidanceDrift = () => ({
+          reason: "guidance",
+          details: {
+            reason: "finalization_skill_invalid",
+            details: {
+              code: "ERR_FINALIZATION_GUIDANCE_CHANGED",
+              explanation:
+                "The frozen finalization guidance changed. Start a new run to review the updated guidance.",
+              evidence: [current.finalizationGuidance.skillPath],
+              skillPath: current.finalizationGuidance.skillPath,
+            },
+          },
+        });
+        async function bind(reason) {
+          const binding = createBindings("ERR_POLISHING_COMPLETION_DRIFT");
+          for (const path of paths[reason])
+            await binding.bind(path, { bytes: true });
+          scope[reason] = binding;
+        }
+        try {
+          await bind("task_input_changed");
+          await bind("clarifications_changed");
+        } catch {
+          const input = await inspectCurrentInputs();
+          return { drift: { reason: input.drift ?? "task_input_changed" } };
+        }
+        const inputs = await inspectCurrentInputs();
+        if (inputs.drift) return { drift: { reason: inputs.drift } };
+        try {
+          await bind("guidance");
+        } catch {
+          return { drift: guidanceDrift() };
+        }
+        const guidance = await inspectFrozenGuidance(root, git);
+        if (guidance !== null)
+          return { drift: { reason: "guidance", details: guidance } };
+        try {
+          await bind("project_configuration_changed");
+          await runtime.checkConfiguration({
+            report: false,
+            proofInspection: git.inspectPath,
+          });
+        } catch (cause) {
+          if (
+            cause?.code !== "ERR_PROJECT_CONFIGURATION_CHANGED" &&
+            scope.project_configuration_changed !== undefined
+          )
+            throw cause;
+          return { drift: { reason: "project_configuration_changed" } };
+        }
+        try {
+          await bind("validation");
+          for (const path of paths.validation)
+            await git.inspectPath({ path, projectPath: root });
+          const fingerprint = await validationInfrastructureFingerprint(
+            checks.validationInfrastructure,
+            root,
+            git,
+          );
+          if (fingerprint !== checks.validationInfrastructureFingerprint)
+            return { drift: { reason: "validation" } };
+        } catch (cause) {
+          const validation = scope.validation;
+          if (
+            cause?.code === "ERR_POLISHING_COMPLETION_DRIFT" ||
+            (validation && !(await validation.verify()))
+          )
+            return { drift: { reason: "validation" } };
+          return { unavailable: true };
+        }
+        return {
+          async verify() {
+            for (const [reason, binding] of Object.entries(scope)) {
+              if (!(await binding.verify()))
+                return reason === "guidance" ? guidanceDrift() : { reason };
+            }
+            return null;
+          },
+        };
+      },
+    };
+  }
+
+  async function observeTerminalAcceptance(
+    current,
+    { observation, discover, selection },
+  ) {
+    return runtime.git.observePolishingAcceptance({
+      expected: current.repositoryBaseline,
+      indexBaseline: current.indexByteBaseline,
+      observation,
+      selection,
+      discover,
+    });
+  }
+
+  async function handleTerminalProofDrift(drift) {
+    switch (drift.reason) {
+      case "task_input_changed":
+      case "clarifications_changed":
+        await invalidateInputs(
+          drift.reason,
+          "Frozen polishing inputs changed during completion.",
+        );
+        return false;
+      case "guidance":
+        await pause(drift.details.reason, drift.details.details);
+        return false;
+      case "project_configuration_changed":
+        await pause(drift.reason, {
+          code: "ERR_PROJECT_CONFIGURATION_CHANGED",
+        });
+        return false;
+      case "validation":
+        return handleConfirmationScopeDrift(
+          state(),
+          "ERR_REVIEW_VALIDATION_INFRASTRUCTURE_CHANGED",
+        );
+      default:
+        await pauseAfterConfirmationContentDrift(
+          state(),
+          "ERR_POLISHING_COMPLETION_DRIFT",
+        );
+        return false;
+    }
+  }
+
+  async function completeAcceptedPolishing(
+    accepted,
+    proof,
+    confirmationActivity,
+  ) {
+    if (!handoffGatePassed(accepted))
+      throw workflowError(
+        "Polishing completion requires accepted gate evidence.",
+      );
+    if (proof.status === "positive") {
+      acceptedHandoffWitness = proof.witness;
+      await transition(
+        { ...accepted, workflowState: "HANDOFF", priorStaging: "possible" },
+        {
+          publicActivity: confirmationActivity,
+        },
+      );
+      return true;
+    }
+    if (proof.status === "empty" && accepted.priorStaging === null) {
+      const {
+        indexByteBaseline,
+        repositoryBaseline,
+        finalizedFingerprint,
+        reviewedFingerprint,
+      } = accepted;
+      try {
+        await transition(
+          {
+            ...accepted,
+            workflowState: "DONE",
+            noChangeCompletion: {
+              indexByteBaseline,
+              indexFingerprint: repositoryBaseline.indexFingerprint,
+              head: repositoryBaseline.head,
+              finalizedFingerprint,
+              reviewedFingerprint,
+              hasPreexistingStagedEntries: proof.hasPreexistingStagedEntries,
+            },
+            finalizationCorrection: null,
+            pendingFinalizationCorrection: null,
+            reviewCorrection: null,
+            pendingReviewCorrection: null,
+            confirmationCorrection: null,
+            pendingConfirmationCorrection: null,
+            pendingLazyCorrection: null,
+          },
+          {
+            async beforeAppend() {
+              const drift = await proof.verify();
+              if (drift) {
+                const cause = workflowError(
+                  "Polishing completion bindings changed.",
+                );
+                cause.proofDrift = drift;
+                throw cause;
+              }
+            },
+            publicActivity: activity(
+              "runner",
+              "handoff",
+              "no-change",
+              proof.hasPreexistingStagedEntries
+                ? "Polishing completed with no accepted changes. Pre-existing cached differences remain outside this run’s acceptance."
+                : "Polishing completed with no accepted changes and no staging.",
+            ),
+          },
+        );
+      } catch (cause) {
+        if (cause?.proofDrift === undefined) throw cause;
+        return handleTerminalProofDrift(cause.proofDrift);
+      }
+      return true;
+    }
+    return rejectHandoff(
+      accepted.priorStaging === "possible"
+        ? { code: HANDOFF_EFFECT_UNCERTAIN }
+        : { code: COMPLETION_PROOF_UNAVAILABLE },
+      accepted,
+    );
   }
 
   async function runHandoff(verificationOnly = false) {
@@ -4507,31 +4828,35 @@ ${JSON.stringify(
     if (!handoffGatePassed(current)) {
       throw workflowError("Polishing handoff requires accepted gate evidence.");
     }
-    const handoffOptions = {
-      expectedSnapshot: current.repositoryBaseline,
-      finalizedFingerprint: current.finalizedFingerprint,
-      reviewedFingerprint: current.reviewedFingerprint,
-    };
+    const handoffOptions = polishingHandoffOptions(current);
     let inspected;
     try {
-      inspected = await runtime.git.inspectPolishingHandoff(handoffOptions);
+      inspected = await runtime.git.inspectPolishingHandoff(handoffOptions, {
+        requireWitness: !verificationOnly,
+      });
     } catch (cause) {
-      return rejectHandoffWhitespace(cause);
+      return rejectHandoff(cause);
     }
     if (inspected.status === "untouched" && verificationOnly) return false;
     if (
       inspected.status === "untouched" &&
-      (!(await ensureTrustedCapabilities()) ||
+      ((await readCurrentInputs()) === null ||
+        !(await ensureTrustedCapabilities()) ||
         !(await ensureCheckRequirements()))
     )
       return false;
     let repositoryBaseline = inspected.snapshot;
     if (inspected.status !== "complete") {
       try {
-        repositoryBaseline =
-          await runtime.git.stagePolishingHandoff(handoffOptions);
+        repositoryBaseline = await runtime.git.stagePolishingHandoff(
+          handoffOptions,
+          acceptedHandoffWitness ?? inspected.witness,
+          completionScope(current),
+        );
       } catch (cause) {
-        return rejectHandoffWhitespace(cause);
+        if (cause?.proofDrift !== undefined)
+          return handleTerminalProofDrift(cause.proofDrift);
+        return rejectHandoff(cause);
       }
     }
     await transition(
@@ -4539,6 +4864,7 @@ ${JSON.stringify(
         ...current,
         workflowState: "DONE",
         repositoryBaseline,
+        validationMigrationPending: false,
         finalizationCorrection: null,
         pendingFinalizationCorrection: null,
         reviewCorrection: null,
@@ -4548,6 +4874,7 @@ ${JSON.stringify(
         pendingLazyCorrection: null,
       },
       {
+        pause: null,
         publicActivity: activity(
           "runner",
           "handoff",
@@ -4559,19 +4886,50 @@ ${JSON.stringify(
     return true;
   }
 
-  // Handoff recovery is inspection-only, so a whitespace rejection is terminal:
-  // nothing is reset, unstaged, restaged or routed back to a role checkpoint.
-  async function rejectHandoffWhitespace(cause) {
-    if (!HANDOFF_WHITESPACE_CODES.includes(cause?.code)) throw cause;
+  function polishingHandoffOptions(current) {
+    return {
+      expectedSnapshot: current.repositoryBaseline,
+      finalizedFingerprint: current.finalizedFingerprint,
+      reviewedFingerprint: current.reviewedFingerprint,
+      ...(current.finalizationResult?.gitModeFingerprint === undefined
+        ? {}
+        : {
+            gitModeFingerprint: current.finalizationResult.gitModeFingerprint,
+          }),
+    };
+  }
+
+  async function rejectHandoff(cause, current = state()) {
+    const whitespace = HANDOFF_WHITESPACE_CODES.includes(cause?.code);
+    const reason = whitespace
+      ? "handoff_whitespace_rejected"
+      : cause?.code === HANDOFF_EFFECT_UNCERTAIN
+        ? "handoff_effect_uncertain"
+        : cause?.code === COMPLETION_PROOF_UNAVAILABLE
+          ? "completion_proof_unavailable"
+          : null;
+    if (reason === null) throw cause;
     await transition(
-      { ...state(), workflowState: "FAILED" },
       {
-        pause: { reason: "handoff_whitespace_rejected", code: cause.code },
+        ...current,
+        workflowState: "FAILED",
+        ...(cause.inspection
+          ? { repositoryBaseline: cause.inspection.snapshot }
+          : {}),
+      },
+      {
+        pause: {
+          reason,
+          code: cause.code,
+          ...(cause.inspection
+            ? { indexChanged: cause.inspection.indexChanged }
+            : {}),
+        },
         publicActivity: activity(
           "runner",
           "handoff",
-          "whitespace-rejected",
-          `Polishing handoff rejected finalized content whitespace: ${cause.code}.`,
+          reason.replaceAll("_", "-"),
+          `Polishing stopped: ${cause.code}.`,
         ),
       },
     );
@@ -4582,13 +4940,12 @@ ${JSON.stringify(
     const current = state();
     let inspected;
     try {
-      inspected = await runtime.git.inspectPolishingHandoff({
-        expectedSnapshot: current.repositoryBaseline,
-        finalizedFingerprint: current.finalizedFingerprint,
-        reviewedFingerprint: current.reviewedFingerprint,
-      });
+      inspected = await runtime.git.inspectPolishingHandoff(
+        polishingHandoffOptions(current),
+        { requireWitness: true },
+      );
     } catch (cause) {
-      return rejectHandoffWhitespace(cause);
+      return rejectHandoff(cause);
     }
     if (inspected.status === "complete") {
       await transition(
@@ -4616,6 +4973,7 @@ ${JSON.stringify(
       );
       return true;
     }
+    if ((await readCurrentInputs()) === null) return false;
     await transition(
       {
         ...invalidatedLegacyValidation(current),
@@ -4936,6 +5294,7 @@ ${JSON.stringify(
         requireClean: false,
         requireIdentity: false,
         requiredIgnoredPaths: [],
+        captureIndexBytes: true,
       });
     } catch (cause) {
       if (SAFE_PREFLIGHT_PAUSE_CODES.has(cause?.code)) {
@@ -4994,6 +5353,7 @@ ${JSON.stringify(
         requireClean: false,
         requireIdentity: false,
         requiredIgnoredPaths: allowedPaths,
+        captureIndexBytes: true,
       });
     } catch (cause) {
       if (cause?.code === "ERR_REPOSITORY_ARTIFACT_NOT_IGNORED") {
@@ -5079,6 +5439,12 @@ ${JSON.stringify(
         settings: effectiveSettings,
         finalizationGuidance,
         repositoryBaseline: preflight.snapshot,
+        indexByteBaseline: isDeepStrictEqual(
+          discovery.indexByteBaseline,
+          preflight.indexByteBaseline,
+        )
+          ? (preflight.indexByteBaseline ?? null)
+          : null,
         backendVersions: Object.fromEntries(
           Object.keys(currentRun.roles).map((role) => [
             role,
@@ -5699,6 +6065,46 @@ ${evidence}`,
     if (guidance === null) {
       throw workflowError("Finalization guidance is missing.");
     }
+    let gitModeFingerprint;
+    const invalidated = Symbol("invalidated-finalization-correction");
+    async function invalidateCorrection(code) {
+      const current = state();
+      const cleared = {
+        ...clearedTerminalGate(),
+        pendingFinalizationCorrection: null,
+        finalizationRecovery: {
+          ...current.finalizationRecovery,
+          required: true,
+          pending: false,
+          feedback: null,
+        },
+      };
+      // An admitted read-only retry cannot be reused for a writable turn.
+      if (currentRun.modelCatalogResume != null || retryCheckpointEvidence()) {
+        await pause("unsafe_git_state", { code }, cleared, {
+          nextActiveTurn: null,
+        });
+        return null;
+      }
+      if (interruptedTurn !== null) {
+        currentRun = await finishAgentTurn(interruptedTurn);
+        assertRun(currentRun);
+        interruptedTurn = null;
+        interruptedRepositoryReconciled = false;
+      }
+      await transition(
+        { ...state(), ...cleared },
+        {
+          publicActivity: activity(
+            "runner",
+            "finalization",
+            "invalidated",
+            `Finalization correction lost its Git mode binding (${code}). Repeat complete finalization.`,
+          ),
+        },
+      );
+      return invalidated;
+    }
     async function requestFinalization(selectedGuidance, guidanceScope) {
       const context = finalizationOutputContext();
       let fingerprint = await contentFingerprint();
@@ -5709,6 +6115,11 @@ ${evidence}`,
           guidanceScope,
           fingerprint,
         );
+        if (
+          state().pendingFinalizationCorrection !== null &&
+          correction?.gitModeFingerprint === undefined
+        )
+          return invalidateCorrection(COMPLETION_PROOF_UNAVAILABLE);
         try {
           const output = await runRole(
             "worker",
@@ -5734,8 +6145,15 @@ ${establishedValidationPrompt(state())}${
                 correction === undefined ? "workspace-write" : "read-only",
               checkpoint:
                 correction === undefined ? "work" : "finalization-correction",
+              expectedGitModeFingerprint: correction?.gitModeFingerprint,
               freshSession: correction !== undefined,
               recoveryContext: workContext({ includePolishSummary: true }),
+              observeRepositoryEntries(selection) {
+                gitModeFingerprint =
+                  correction === undefined
+                    ? selection.gitModeFingerprint
+                    : correction.gitModeFingerprint;
+              },
             },
           );
           if (output === null) {
@@ -5866,6 +6284,11 @@ ${establishedValidationPrompt(state())}${
           }
           return result;
         } catch (cause) {
+          if (
+            correction !== undefined &&
+            cause?.code === "ERR_POLISHING_COMPLETION_DRIFT"
+          )
+            return invalidateCorrection(cause.code);
           if (cause?.code !== "ERR_INVALID_POLISHING_OUTPUT") throw cause;
           const failure = invalidRoleOutput(
             "Structured finalization result violates its contract.",
@@ -5875,22 +6298,29 @@ ${establishedValidationPrompt(state())}${
           if (!isOutputDiagnostic(cause.diagnostic)) throw failure;
           fingerprint = await contentFingerprint();
           if (
-            finalizationCorrectionAttempt(context, fingerprint) !== undefined
+            finalizationCorrectionAttempt(
+              context,
+              fingerprint,
+              gitModeFingerprint,
+            ) !== undefined
           ) {
             throw failure;
           }
+          if (gitModeFingerprint === undefined)
+            return invalidateCorrection(COMPLETION_PROOF_UNAVAILABLE);
           const diagnostic = failure.diagnostic;
-          const correction = {
+          const nextCorrection = {
             attempt: 1,
             guidance: guidanceScope,
             contentFingerprint: fingerprint,
+            gitModeFingerprint,
             ...diagnostic,
           };
           await transition(
             {
               ...state(),
-              finalizationCorrection: correction,
-              pendingFinalizationCorrection: correction,
+              finalizationCorrection: nextCorrection,
+              pendingFinalizationCorrection: nextCorrection,
             },
             {
               publicActivity: activity(
@@ -5908,6 +6338,7 @@ ${establishedValidationPrompt(state())}${
       guidance,
       persistedCorrection?.guidance ?? "resolved",
     );
+    if (result === invalidated) return true;
     if (result === null) {
       return false;
     }
@@ -6074,11 +6505,14 @@ ${establishedValidationPrompt(state())}${
       }
     }
     if (issues.length === 0) {
+      if (gitModeFingerprint === undefined)
+        throw workflowError("Finalization Git mode evidence is unavailable.");
       let hygiene;
       try {
         hygiene = await runtime.git.inspectContentHygiene({
           expectedSnapshot: state().repositoryBaseline,
           contentFingerprint: fingerprint,
+          gitModeFingerprint,
         });
       } catch (cause) {
         if (cause?.code !== "ERR_POLISHING_HANDOFF_CONTAMINATED") throw cause;
@@ -6116,6 +6550,7 @@ ${establishedValidationPrompt(state())}${
         state().trustedValidation.configurationFingerprint,
       validationChanged,
       fingerprint,
+      ...(finalStatus === "PASS" ? { gitModeFingerprint } : {}),
     };
     if (finalStatus === "FAIL") {
       const correction = correctionUpdate({
@@ -7053,6 +7488,11 @@ ${JSON.stringify(priorFindingDecisions(), null, 2)}${
     while (true) {
       if (!(await verifyFinalizationGuidance())) return false;
       const current = state();
+      if (current.finalizationResult.gitModeFingerprint === undefined)
+        return handleConfirmationScopeDrift(
+          current,
+          COMPLETION_PROOF_UNAVAILABLE,
+        );
       const correction = current.pendingConfirmationCorrection;
       const scope = confirmationCorrectionScope(current);
       const inspectedFingerprint = current.finalizedFingerprint;
@@ -7083,6 +7523,7 @@ ${JSON.stringify(priorFindingDecisions(), null, 2)}${
         );
       }
       try {
+        let acceptance;
         const output = await runRole(
           "worker",
           CLEAN_CONFIRM_SCHEMA,
@@ -7104,6 +7545,15 @@ ${JSON.stringify(current.previousFindings, null, 2)}${
           {
             checkpoint:
               correction === null ? "confirmation" : "confirmation-correction",
+            expectedGitModeFingerprint:
+              current.finalizationResult.gitModeFingerprint,
+            async observeReadOnlyAcceptance(turnSnapshot, baseline) {
+              acceptance = await captureTerminalAcceptance(
+                current,
+                turnSnapshot,
+                baseline,
+              );
+            },
             freshSession: correction !== null,
             recoveryContext: workContext({ includePolishSummary: true }),
           },
@@ -7117,11 +7567,19 @@ ${JSON.stringify(current.previousFindings, null, 2)}${
           current.finalizationResult.validationChanged,
           { clean: true },
         );
-        const confirmedFingerprint = await contentFingerprint();
+        const proof =
+          result.status === "CLEAN" && result.validationChange !== "REJECTED"
+            ? await observeTerminalAcceptance(current, acceptance)
+            : null;
+        if (proof?.drift) return handleTerminalProofDrift(proof.drift);
+        const confirmedFingerprint =
+          proof?.contentFingerprint ?? (await contentFingerprint());
         const confirmedValidationFingerprint =
-          await validationInfrastructureFingerprint(
-            current.finalizationResult.validationInfrastructure,
-          );
+          proof?.status === "empty"
+            ? inspectedValidationFingerprint
+            : await validationInfrastructureFingerprint(
+                current.finalizationResult.validationInfrastructure,
+              );
         if (confirmedFingerprint !== inspectedFingerprint) {
           await pauseAfterConfirmationContentDrift(
             state(),
@@ -7191,11 +7649,10 @@ ${JSON.stringify(current.previousFindings, null, 2)}${
           );
           return true;
         }
-        await transition(
+        return completeAcceptedPolishing(
           {
             ...state(),
             ...acceptedValidation,
-            workflowState: "HANDOFF",
             pendingConfirmationCorrection: null,
             reviewResult,
             reviewedFingerprint: confirmedFingerprint,
@@ -7205,16 +7662,14 @@ ${JSON.stringify(current.previousFindings, null, 2)}${
             previousFindings: [],
             pendingCorrection: false,
           },
-          {
-            publicActivity: activity(
-              "worker",
-              "confirmation",
-              "clean",
-              "Worker terminal confirmation accepted unchanged finalized content.",
-            ),
-          },
+          proof,
+          activity(
+            "worker",
+            "confirmation",
+            "clean",
+            "Worker terminal confirmation accepted unchanged finalized content.",
+          ),
         );
-        return true;
       } catch (cause) {
         if (
           cause?.code !== "ERR_INVALID_POLISHING_OUTPUT" ||
@@ -7264,9 +7719,15 @@ ${JSON.stringify(current.previousFindings, null, 2)}${
     const context = confirmationOutputContext("reviewer");
     let result;
     let fingerprint;
+    let acceptance;
     while (true) {
       if (!(await verifyFinalizationGuidance())) return false;
       const current = state();
+      if (current.finalizationResult.gitModeFingerprint === undefined)
+        return handleConfirmationScopeDrift(
+          current,
+          COMPLETION_PROOF_UNAVAILABLE,
+        );
       const correction = current.pendingConfirmationCorrection;
       const scope = confirmationCorrectionScope(current);
       fingerprint = await contentFingerprint();
@@ -7317,6 +7778,15 @@ ${JSON.stringify(priorFindingDecisions(), null, 2)}${
           {
             checkpoint:
               correction === null ? "review" : "confirmation-correction",
+            expectedGitModeFingerprint:
+              current.finalizationResult.gitModeFingerprint,
+            async observeReadOnlyAcceptance(turnSnapshot, baseline) {
+              acceptance = await captureTerminalAcceptance(
+                current,
+                turnSnapshot,
+                baseline,
+              );
+            },
             freshSession: correction !== null,
             recoveryContext: workContext({ includePolishSummary: true }),
           },
@@ -7387,7 +7857,21 @@ ${JSON.stringify(priorFindingDecisions(), null, 2)}${
     if (result.status === "PRODUCT_DECISION_REQUIRED") {
       return productDecision(result.decision, "BOOTSTRAP");
     }
-    const reviewedFingerprint = await contentFingerprint();
+    const acceptedFindings =
+      result.status === "APPROVED" ||
+      result.findings.every(({ id }) =>
+        findingOverrideApplies(id, fingerprint),
+      );
+    const acceptedValidationResult =
+      result.validationChange !== "REJECTED" ||
+      validationRejectionIsOverridden(result.findings, fingerprint);
+    const proof =
+      acceptedFindings && acceptedValidationResult
+        ? await observeTerminalAcceptance(current, acceptance)
+        : null;
+    if (proof?.drift) return handleTerminalProofDrift(proof.drift);
+    const reviewedFingerprint =
+      proof?.contentFingerprint ?? (await contentFingerprint());
     if (reviewedFingerprint !== fingerprint) {
       await pauseAfterConfirmationContentDrift(
         state(),
@@ -7396,9 +7880,11 @@ ${JSON.stringify(priorFindingDecisions(), null, 2)}${
       return false;
     }
     const reviewedValidationFingerprint =
-      await validationInfrastructureFingerprint(
-        current.finalizationResult.validationInfrastructure,
-      );
+      proof?.status === "empty"
+        ? current.finalizationResult.validationInfrastructureFingerprint
+        : await validationInfrastructureFingerprint(
+            current.finalizationResult.validationInfrastructure,
+          );
     if (
       reviewedValidationFingerprint !==
       current.finalizationResult.validationInfrastructureFingerprint
@@ -7466,11 +7952,10 @@ ${JSON.stringify(priorFindingDecisions(), null, 2)}${
       );
       return true;
     }
-    await transition(
+    return completeAcceptedPolishing(
       {
         ...state(),
         ...acceptedValidation,
-        workflowState: "HANDOFF",
         reviewResult,
         reviewedFingerprint,
         findings: [],
@@ -7481,16 +7966,14 @@ ${JSON.stringify(priorFindingDecisions(), null, 2)}${
         reviewReconsideration: [],
         pendingConfirmationCorrection: null,
       },
-      {
-        publicActivity: activity(
-          "reviewer",
-          "confirmation",
-          result.status === "APPROVED" ? "approved" : "overrides-applied",
-          "Reviewer confirmed the finalized content for runner handoff.",
-        ),
-      },
+      proof,
+      activity(
+        "reviewer",
+        "confirmation",
+        result.status === "APPROVED" ? "approved" : "overrides-applied",
+        "Reviewer confirmed the finalized content for runner handoff.",
+      ),
     );
-    return true;
   }
 
   async function reconsiderDisputes() {
@@ -8039,8 +8522,12 @@ ${JSON.stringify(
         "ERR_MODEL_CATALOG_CHECKPOINT_CHANGED",
       );
     switch (route.kind) {
-      case "handoff":
-        await prepareHandoffIfReady();
+      case "candidate-reconvergence":
+        await transition({
+          ...current,
+          ...clearedCandidateAndConfirmationGate(current),
+          workflowState: candidateCheckpoint(current.settings),
+        });
         return true;
       case "finding-arbitration":
         return arbitrateFinding(route.arbitration);
@@ -8873,7 +9360,7 @@ ${JSON.stringify(checkpoint.diagnostics, null, 2)}`,
         currentRun.pause.code === CATALOG_WORKSPACE_CHANGED
       )
         return currentRun;
-      if (state().workflowState === "HANDOFF") {
+      if (effectivePolishingCheckpoint(currentRun) === "HANDOFF") {
         await runHandoff(true);
         return currentRun;
       }
@@ -9102,10 +9589,10 @@ ${JSON.stringify(checkpoint.diagnostics, null, 2)}`,
     }
     if (
       state().preflightComplete &&
+      state().workflowState !== "HANDOFF" &&
       !interruptedRepositoryReconciled &&
       ((await readCurrentInputs()) === null ||
-        (state().workflowState !== "HANDOFF" &&
-          !(await verifyPersistedRepository())))
+        !(await verifyPersistedRepository()))
     ) {
       return currentRun;
     }
@@ -9128,7 +9615,8 @@ ${JSON.stringify(checkpoint.diagnostics, null, 2)}`,
 
       if (
         current.workflowState === "HANDOFF" &&
-        current.validationMigrationPending
+        (current.validationMigrationPending ||
+          current.finalizationResult?.gitModeFingerprint === undefined)
       ) {
         if (!(await reconcileLegacyHandoff())) {
           return currentRun;

@@ -400,3 +400,27 @@ resolved mode without inactive role or provider-private values.
 On resume, verify the canonical paths, task hashes, accepted clarification hash,
 repository baseline, `HEAD`, refs, remotes, identity, and current content.
 Unsafe or ambiguous reconciliation pauses rather than discarding user work.
+
+Polishing state version 28 binds `noChangeCompletion` to the preflight index
+byte baseline, the semantic index, literal HEAD, and both accepted content
+fingerprints. `priorStaging` becomes sticky on `HANDOFF` and survives effective
+checkpoints held inside pauses and operator-stop wrappers. Version 27
+migration starts without a byte baseline or a no-change receipt and keeps
+staging possible wherever a previous handoff cannot be ruled out. Existing
+staged completion remains staged. Pending clarification intent is rebound to
+the new state; historical restatement and stagnation fingerprints retain their
+original representation. See [the handoff contract](handoff.md).
+
+Passing finalization records a Git-mode fingerprint alongside the historical
+content fingerprint. Terminal confirmation and saved handoff verification
+reuse that binding. Legacy finalization evidence without it can still settle
+verified staged effects under the original comparison. New staging requires
+fresh finalization and confirmation.
+
+A pending read-only finalization correction retains the producing turn's
+Git-mode fingerprint alongside its content fingerprint. Missing or changed
+mode evidence invalidates the correction and requires complete finalization.
+The allowance uses both fingerprints when both are known. A fresh report
+for a different known mode can reserve one correction after the earlier
+reservation is retired. The journal retains the earlier reservation.
+No-change receipts require passing finalization evidence with that mode binding.

@@ -174,6 +174,13 @@ semantics, and handoff behavior. Cover at least:
   runner handoffs, version-5 complete, untouched, and contaminated handoff
   migration, correction turns that leave the index unchanged for both
   backends, and every staging postcondition;
+- literal empty and stageable completion, index-byte preservation and split
+  storage, helper-free Git evidence, late content and control drift, frozen
+  scope drift, saved effects and verified whitespace, journal interruption
+  before and after append, v27/v28 migration and replay, and public completion
+  dispositions;
+- immediate operator pause accepted during real Runner handoff preparation,
+  with the original index preserved, in `test/handoff-recovery.slow.test.js`;
 - the invariant that `HEAD` never changes and completion never commits.
 
 Root tests cover workspace imports and metadata, static registration,

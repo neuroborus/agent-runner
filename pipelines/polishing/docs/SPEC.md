@@ -8,7 +8,9 @@ for related owners and required reading routes.
 The `polishing` pipeline takes an existing non-empty set of local repository
 changes and brings it to a correct, idiomatic, minimal state that follows the
 target project's conventions. It finalizes and reviews the exact result, then
-stages the complete change set while leaving every change uncommitted.
+leaves verified stageable results staged and uncommitted. Proved empty results
+complete as `no_change` with the original index preserved. See the
+[handoff contract](handoff.md#handoff-and-completion-gate).
 
 The pipeline is independently owned. It reuses the root Agent Runner services
 for Git inspection, clarification files, agent adapters, external state,
@@ -102,8 +104,9 @@ refs, remotes, and identity. Mutation pauses without automatic rollback.
 Writable Worker turns may change safe repository content only. The runner
 rejects index drift as well as any `HEAD`, branch, ref, remote-configuration,
 or Git-identity change. The persisted `HANDOFF` transition is the only
-polishing owner allowed to stage; its pre-add and late staged whitespace checks
-never reset or restage, and a rejection is terminal. No role may push, mutate a
+polishing owner allowed to stage. A verified empty accepted result completes
+without entering `HANDOFF`. The handoff's pre-add and late staged whitespace
+checks never reset or restage, and a rejection is terminal. No role may push, mutate a
 remote ref, use a hosting API to write, alter a remote, change Git identity,
 create a commit, amend, reset,
 rebase, stash, switch branches, or create tags. `HEAD` must remain unchanged for

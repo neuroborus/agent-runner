@@ -81,6 +81,20 @@ async function createCatalogCheckpointRun(store, fixture, input) {
     });
     // Ordinary retirement leaves completion-report offers uncertified.
     await store.finishAgentTurn(lease, turn);
+    if (pipelineState.workflowState === "CONFIRM") {
+      // Record the prerequisite that owns publication of the finalization proof.
+      const finalizationCheckpoint = fixture.transitions.find(
+        ({ patch }) => patch.pipelineState?.workflowState === "FINALIZE",
+      );
+      assert.ok(finalizationCheckpoint, "Expected a FINALIZE checkpoint.");
+      await store.transitionRun(lease, {
+        pipelineState: {
+          ...finalizationCheckpoint.patch.pipelineState,
+          clarificationPath,
+          repositoryBaseline,
+        },
+      });
+    }
     await store.transitionRun(lease, { pipelineState });
     return lease;
   } catch (cause) {

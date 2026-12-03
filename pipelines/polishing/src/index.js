@@ -23,6 +23,10 @@ import {
 } from "./workflow.js";
 import {
   appendCheckpointFingerprint,
+  assertCompletionCheckpoint,
+  assertCompletionTransition,
+  COMPLETION_STATE_FIELDS,
+  effectivePolishingCheckpoint,
   assertInitialPolishRestatement,
   assertPolishOfferProof,
   certifyPolishReportHistory,
@@ -47,6 +51,7 @@ import {
   isFinalizationPolicy,
   isPolishRestatementOffer,
   POLISH_OUTPUT_CONTEXT,
+  POLISHING_TASK_INPUTS,
   polishDiagnostic,
   retainsRestatementContamination,
   retainsRestatementStop,
@@ -64,6 +69,7 @@ import {
   sha256,
   snapshotChangeEvidence,
   upgradeLegacyResolutionCorrection,
+  workflowError,
 } from "./workflow-contract.js";
 
 const CONSUMED_RESTATEMENT_EVIDENCE =
@@ -171,14 +177,6 @@ const SETTINGS = Object.freeze({
     validate: trustedCheckSelection,
   }),
 });
-const TASK_INPUTS = Object.freeze({
-  task: Object.freeze({ filename: "task.md", optional: false }),
-  taskClarifications: Object.freeze({
-    filename: "clarifications.md",
-    optional: true,
-  }),
-  context: Object.freeze({ filename: "context.md", optional: true }),
-});
 const RETRYABLE_PAUSE_REASONS = new Set([
   "authentication_required",
   "output_exhausted",
@@ -253,6 +251,10 @@ const PUBLIC_PAUSE_EXPLANATIONS = Object.freeze({
   review_output_invalid:
     "The bounded automatic candidate-review correction remains invalid.",
   fix_limit_reached: "Polishing reached its configured fix limit.",
+  handoff_effect_uncertain:
+    "The saved polishing handoff cannot be verified as complete or safely staged. Inspect the retained workspace and index before starting a new run.",
+  completion_proof_unavailable:
+    "The accepted polishing result could not be verified as empty or stageable. Inspect the workspace before starting a new run.",
   handoff_whitespace_rejected:
     "Finalized content failed Runner handoff whitespace hygiene; this run cannot resume. Repair the whitespace and start a new polishing run.",
   internal_failure: "Polishing failed.",
@@ -397,7 +399,11 @@ function publicEvidence(
   if (pause.reason === "handoff_whitespace_rejected") {
     return Object.freeze([
       pause.code === "ERR_POLISHING_HANDOFF_WHITESPACE"
-        ? "Index effect: Runner staging of the reviewed content is retained; nothing was reset or unstaged."
+        ? pause.indexChanged === false
+          ? "Index effect: verified staged content is retained on the unchanged index."
+          : pause.indexChanged === true
+            ? "Index effect: verified staged content is retained on the changed index."
+            : "Index effect: verified staged content is retained. The original index comparison is unavailable."
         : "Index effect: none.",
     ]);
   }
@@ -486,7 +492,7 @@ function projectPause(run, capabilities = {}) {
       retainedExplanation !== undefined
     )
       evidence.push(`Retained blocker: ${retainedExplanation}`);
-    if (retainedOffer)
+    if (retainedOffer || retained?.reason === "handoff_whitespace_rejected")
       evidence.push(
         ...publicEvidence({ ...run, pause: retained }, capabilities),
       );
@@ -612,6 +618,7 @@ function projectClarification(run) {
 
 function projectStatus(run) {
   const state = run.pipelineState;
+  const completed = effectivePolishingCheckpoint(run) === "DONE";
   return Object.freeze({
     currentStep: null,
     planPath: null,
@@ -622,6 +629,15 @@ function projectStatus(run) {
     ),
     completedCommits: Object.freeze([]),
     stagnationDirection: state.stagnationDirection?.direction ?? null,
+    ...(completed
+      ? {
+          completionDisposition: state.noChangeCompletion
+            ? "no_change"
+            : "staged",
+          hasPreexistingStagedEntries:
+            state.noChangeCompletion?.hasPreexistingStagedEntries ?? false,
+        }
+      : {}),
     finalizedFingerprint: state.finalizedFingerprint,
     reviewedFingerprint: state.reviewedFingerprint,
   });
@@ -1390,7 +1406,11 @@ export function migratePolishingStateV19(run) {
 }
 
 // Verifies a pending append against its original state, then binds the new shape.
-function rebindClarificationAppend(run, migrated) {
+function rebindClarificationAppend(
+  run,
+  migrated,
+  version = run.pipelineStateVersion + 1,
+) {
   const append = run.pipelineState.pendingClarificationAppend;
   if (append != null) {
     const { checkpoint } = append;
@@ -1407,7 +1427,7 @@ function rebindClarificationAppend(run, migrated) {
       checkpoint: {
         ...checkpoint,
         fingerprint: appendCheckpointFingerprint(
-          { ...run, pipelineState: migrated },
+          { ...run, pipelineState: migrated, pipelineStateVersion: version },
           checkpoint.workflowState,
         ),
       },
@@ -1444,17 +1464,27 @@ export function migratePolishingStateV26(run) {
   });
 }
 
+export function migratePolishingStateV27(run) {
+  const current = run.pipelineState;
+  if (COMPLETION_STATE_FIELDS.some((field) => Object.hasOwn(current, field)))
+    throw new PolishingWorkflowError(
+      "Legacy polishing state cannot own completion fields.",
+    );
+  const checkpoint = effectivePolishingCheckpoint(run);
+  const possible =
+    ["HANDOFF", "DONE"].includes(checkpoint) ||
+    (current.preflightComplete && current.polishStarted !== false);
+  return rebindClarificationAppend(run, {
+    ...current,
+    indexByteBaseline: null,
+    priorStaging: possible ? "possible" : null,
+    noChangeCompletion: null,
+  });
+}
+
 // Replays every supported migration step a published transition skipped, up
 // to that event's own pipeline state version.
-function catalogTransitionPredecessor(previous, next) {
-  const target = next.pipelineStateVersion;
-  if (
-    target < 26 ||
-    previous.pipelineStateVersion >= target ||
-    (previous.pipelineStateVersion < 25 &&
-      previous.pipelineState.pendingClarificationAppend == null)
-  )
-    return previous;
+function migrateTransitionPredecessor(previous, target) {
   let current = previous;
   while (current.pipelineStateVersion < target) {
     const version = current.pipelineStateVersion;
@@ -1467,9 +1497,22 @@ function catalogTransitionPredecessor(previous, next) {
   return current;
 }
 
+function catalogTransitionPredecessor(previous, next) {
+  const target = next.pipelineStateVersion;
+  if (
+    target < 26 ||
+    previous.pipelineStateVersion >= target ||
+    (previous.pipelineStateVersion < 25 &&
+      previous.pipelineState.pendingClarificationAppend == null)
+  )
+    return previous;
+  return migrateTransitionPredecessor(previous, target);
+}
+
 export const polishingPipeline = Object.freeze({
   id: POLISHING_PIPELINE_ID,
   assertInitialRun: assertInitialPolishRestatement,
+  validateCheckpoint: assertCompletionCheckpoint,
   completedRestatementFingerprint,
   assertCatalogTransition(
     previous,
@@ -1494,6 +1537,8 @@ export const polishingPipeline = Object.freeze({
       )
     )
       throw new Error("Polishing migration changed its saved checkpoint.");
+    if (before.pipelineStateVersion >= 28)
+      assertCompletionTransition(before, next, activity);
     assertStagnationTransition(before, next, activity, turnStart);
     assertPolishRestatementTransition(before, next, activity);
     assertPolishOfferProof(before, next, proof);
@@ -1552,11 +1597,29 @@ export const polishingPipeline = Object.freeze({
     proof,
     completedReportRetired,
   ) {
-    assertPolishRestatementTransition(
-      catalogTransitionPredecessor(previous, next),
-      next,
-      activity,
-    );
+    const before = catalogTransitionPredecessor(previous, next);
+    if (previous.pipelineStateVersion < 28 && next.pipelineStateVersion >= 28) {
+      // Older catalog transitions may retain the original predecessor. The
+      // completion fields still need the descriptor's migration evidence.
+      const { pipelineState } =
+        before.pipelineStateVersion >= 28
+          ? before
+          : migrateTransitionPredecessor(previous, 28);
+      if (
+        pipelineState.finalizationResult?.gitModeFingerprint !==
+          next.pipelineState.finalizationResult?.gitModeFingerprint ||
+        pipelineState.finalizationCorrection?.gitModeFingerprint !==
+          next.pipelineState.finalizationCorrection?.gitModeFingerprint ||
+        COMPLETION_STATE_FIELDS.some(
+          (field) =>
+            !isDeepStrictEqual(pipelineState[field], next.pipelineState[field]),
+        )
+      )
+        throw workflowError(
+          "Polishing migration changed completion provenance.",
+        );
+    }
+    assertPolishRestatementTransition(before, next, activity);
     return certifyPolishReportHistory(
       previous,
       next,
@@ -1583,7 +1646,7 @@ export const polishingPipeline = Object.freeze({
       matchesStagnationCatalogReservation(before, next, binding)
     );
   },
-  stateVersion: 27,
+  stateVersion: 28,
   migrations: Object.freeze({
     1: migratePolishingStateV1,
     2: migratePolishingStateV2,
@@ -1656,6 +1719,7 @@ export const polishingPipeline = Object.freeze({
     },
     25: migratePolishingStateV25,
     26: migratePolishingStateV26,
+    27: migratePolishingStateV27,
   }),
   roles: ROLES,
   roleAccess: ROLE_ACCESS,
@@ -1665,11 +1729,11 @@ export const polishingPipeline = Object.freeze({
   clarificationFreezeReacquisition: true,
   resolveActiveRoles,
   settings: SETTINGS,
-  taskInputs: TASK_INPUTS,
+  taskInputs: POLISHING_TASK_INPUTS,
   runOptions: Object.freeze(["project", "task", "mode", ...ROLES]),
   requiredRunOptions: Object.freeze(["project", "task"]),
   description:
-    "Polish, converge, finalize, confirm, and stage an existing dirty worktree without committing it.",
+    "Polish, finalize, and confirm an existing dirty worktree, then stage or complete with no changes.",
   projections: Object.freeze({
     clarification: projectClarification,
     pause: projectPause,

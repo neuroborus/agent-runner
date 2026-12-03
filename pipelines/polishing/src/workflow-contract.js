@@ -61,6 +61,19 @@ const COUNTER_FIELDS = Object.freeze([
   "fixRounds",
   "correctionRounds",
 ]);
+export const COMPLETION_STATE_FIELDS = Object.freeze([
+  "indexByteBaseline",
+  "priorStaging",
+  "noChangeCompletion",
+]);
+export const POLISHING_TASK_INPUTS = Object.freeze({
+  task: Object.freeze({ filename: "task.md", optional: false }),
+  taskClarifications: Object.freeze({
+    filename: "clarifications.md",
+    optional: true,
+  }),
+  context: Object.freeze({ filename: "context.md", optional: true }),
+});
 const PIPELINE_STATE_FIELDS = new Set([
   "workflowState",
   "artifactRoot",
@@ -254,6 +267,10 @@ const CLARIFICATION_FAILURE_FIELDS = Object.freeze([
 // whose checks all pass.
 export const RUNNER_HYGIENE_ISSUE_COMMAND =
   "Runner staging-independent whitespace hygiene";
+export const COMPLETION_PROOF_UNAVAILABLE =
+  "ERR_POLISHING_COMPLETION_PROOF_UNAVAILABLE";
+export const HANDOFF_EFFECT_UNCERTAIN =
+  "ERR_POLISHING_HANDOFF_EFFECT_UNCERTAIN";
 export const HANDOFF_WHITESPACE_CODES = Object.freeze([
   "ERR_POLISHING_HANDOFF_UNSTAGED_WHITESPACE",
   "ERR_POLISHING_HANDOFF_WHITESPACE",
@@ -1199,7 +1216,100 @@ export function completedPolishState(
   };
 }
 
+export function effectivePolishingCheckpoint(run) {
+  const wrapper = run.pause?.operatorResume;
+  const checkpoint = wrapper?.workflowState ?? run.pipelineState.workflowState;
+  return checkpoint === "WAITING_FOR_USER"
+    ? ((wrapper ? wrapper.pause : run.pause)?.resumeState ?? checkpoint)
+    : checkpoint;
+}
+
+export function assertCompletionTransition(previous, next, activity) {
+  if (next.pipelineStateVersion < 28) return;
+  const before = previous.pipelineState;
+  const after = next.pipelineState;
+  const checkpoint = effectivePolishingCheckpoint(next);
+  const oldCheckpoint = effectivePolishingCheckpoint(previous);
+  const beforeGitModes = before.finalizationResult?.gitModeFingerprint;
+  const afterGitModes = after.finalizationResult?.gitModeFingerprint;
+  const beforeCorrection = before.finalizationCorrection;
+  const afterCorrection = after.finalizationCorrection;
+  const updatesCorrectionForSameContent =
+    beforeCorrection != null &&
+    afterCorrection != null &&
+    afterCorrection.contentFingerprint ===
+      beforeCorrection.contentFingerprint &&
+    (afterCorrection.gitModeFingerprint !==
+      beforeCorrection.gitModeFingerprint ||
+      (before.pendingFinalizationCorrection === null &&
+        after.pendingFinalizationCorrection !== null));
+  if (
+    updatesCorrectionForSameContent &&
+    (beforeCorrection.gitModeFingerprint === undefined ||
+      afterCorrection.gitModeFingerprint === undefined ||
+      beforeCorrection.gitModeFingerprint ===
+        afterCorrection.gitModeFingerprint ||
+      before.pendingFinalizationCorrection !== null ||
+      !isDeepStrictEqual(
+        after.pendingFinalizationCorrection,
+        afterCorrection,
+      ) ||
+      oldCheckpoint !== "FINALIZE" ||
+      checkpoint !== "FINALIZE" ||
+      previous.activeTurn !== null ||
+      next.activeTurn !== null ||
+      activity?.actor !== "worker" ||
+      activity.phase !== "finalization" ||
+      activity.kind !== "finalization-correction")
+  )
+    throw workflowError(
+      "Polishing finalization correction provenance changed.",
+    );
+  if (
+    (beforeGitModes === undefined &&
+      afterGitModes !== undefined &&
+      (oldCheckpoint !== "FINALIZE" || checkpoint !== "CONFIRM")) ||
+    (beforeGitModes !== undefined &&
+      after.finalizationResult?.status === "PASS" &&
+      beforeGitModes !== afterGitModes) ||
+    (before.priorStaging === "possible" && after.priorStaging !== "possible") ||
+    (before.priorStaging === null &&
+      after.priorStaging === "possible" &&
+      checkpoint !== "HANDOFF") ||
+    (before.preflightComplete &&
+      !isDeepStrictEqual(before.indexByteBaseline, after.indexByteBaseline)) ||
+    (before.noChangeCompletion !== null
+      ? !isDeepStrictEqual(before.noChangeCompletion, after.noChangeCompletion)
+      : after.noChangeCompletion !== null &&
+        (oldCheckpoint !== "CONFIRM" ||
+          checkpoint !== "DONE" ||
+          beforeGitModes === undefined ||
+          previous.activeTurn !== null ||
+          next.activeTurn !== null ||
+          !isDeepStrictEqual(
+            before.repositoryBaseline,
+            after.repositoryBaseline,
+          ))) ||
+    (oldCheckpoint === "DONE" &&
+      (checkpoint !== "DONE" ||
+        !isDeepStrictEqual(
+          before.repositoryBaseline,
+          after.repositoryBaseline,
+        )))
+  )
+    throw workflowError("Polishing completion provenance changed.");
+}
+
 export function assertInitialPolishRestatement(run) {
+  if (
+    run.pipelineStateVersion >= 28 &&
+    run.revision === 1 &&
+    COMPLETION_STATE_FIELDS.some((field) => run.pipelineState[field] !== null)
+  )
+    throw workflowError(
+      "A new polishing run cannot carry completion provenance.",
+    );
+
   if (
     run.pipelineStateVersion >= 27 &&
     run.revision === 1 &&
@@ -4781,6 +4891,7 @@ export function polishRestatementBindingFingerprint(run) {
       },
     },
     "POLISH",
+    { includeCompletion: false },
   );
 }
 
@@ -4795,6 +4906,7 @@ function stagnationBindingFingerprint(run) {
       },
     },
     "RESOLVE_FINDINGS",
+    { includeCompletion: false },
   );
 }
 
@@ -5568,7 +5680,7 @@ export function matchesStagnationCatalogReservation(previous, next, binding) {
 
 export function selectResolutionRoute(current) {
   if (current.findings.length === 0 && finalizationGatePassed(current)) {
-    return { kind: "handoff" };
+    return { kind: "candidate-reconvergence" };
   }
   if (current.finalizationResult?.status !== "FAIL") {
     const arbitration = current.pendingDisputes.find(({ findingId }) => {
@@ -5920,15 +6032,28 @@ function normalizeBootstrapCorrections(value) {
   return value;
 }
 
-function normalizeFinalizationCorrection(value) {
+function normalizeFinalizationCorrection(value, version) {
   if (value === null) {
     return null;
   }
+  const hasGitModeFingerprint = Object.hasOwn(
+    value ?? {},
+    "gitModeFingerprint",
+  );
   if (
-    !hasExactFields(value, FINALIZATION_CORRECTION_FIELDS) ||
+    !hasExactFields(
+      value,
+      hasGitModeFingerprint
+        ? [...FINALIZATION_CORRECTION_FIELDS, "gitModeFingerprint"]
+        : FINALIZATION_CORRECTION_FIELDS,
+    ) ||
     value.attempt !== 1 ||
     !["resolved", "fallback"].includes(value.guidance) ||
-    !HASH_PATTERN.test(value.contentFingerprint)
+    !HASH_PATTERN.test(value.contentFingerprint) ||
+    (hasGitModeFingerprint &&
+      (version < 28 ||
+        typeof value.gitModeFingerprint !== "string" ||
+        !HASH_PATTERN.test(value.gitModeFingerprint)))
   ) {
     throw workflowError("Polishing finalization correction is invalid.");
   }
@@ -6412,6 +6537,9 @@ function normalizePersistedFinalization(value) {
       "trustedConfigurationFingerprint",
       "validationChanged",
       "fingerprint",
+      ...(Object.hasOwn(value ?? {}, "gitModeFingerprint")
+        ? ["gitModeFingerprint"]
+        : []),
     ],
     "Polishing finalization result",
   );
@@ -6817,15 +6945,117 @@ function assertSnapshot(value) {
   return value;
 }
 
-export function normalizePipelineState(value) {
+export function assertCompletionCheckpoint(run) {
+  assertCompletionState(
+    {
+      ...run.pipelineState,
+      workflowState: effectivePolishingCheckpoint(run),
+    },
+    run.pipelineStateVersion,
+  );
+}
+
+function assertCompletionState(state, version) {
+  const finalization = state.finalizationResult;
+  if (
+    Object.hasOwn(finalization ?? {}, "gitModeFingerprint") &&
+    (version < 28 ||
+      finalization.status !== "PASS" ||
+      typeof finalization.gitModeFingerprint !== "string" ||
+      !HASH_PATTERN.test(finalization.gitModeFingerprint))
+  )
+    throw workflowError("Polishing finalization Git mode evidence is invalid.");
+  const correction = state.finalizationCorrection;
+  const pendingCorrection = state.pendingFinalizationCorrection;
+  if (
+    correction?.gitModeFingerprint !== undefined ||
+    pendingCorrection?.gitModeFingerprint !== undefined
+  ) {
+    normalizeFinalizationCorrection(correction, version);
+    if (
+      pendingCorrection != null &&
+      !isDeepStrictEqual(pendingCorrection, correction)
+    )
+      throw workflowError(
+        "Polishing pending finalization correction is inconsistent.",
+      );
+  }
+  if (version < 28) {
+    if (COMPLETION_STATE_FIELDS.some((field) => Object.hasOwn(state, field)))
+      throw workflowError(
+        "Legacy polishing state cannot own completion fields.",
+      );
+    return;
+  }
+  const {
+    indexByteBaseline,
+    priorStaging,
+    noChangeCompletion,
+    repositoryBaseline,
+  } = state;
+  if (
+    (indexByteBaseline !== null &&
+      (!state.preflightComplete ||
+        !isRecord(indexByteBaseline) ||
+        !hasExactFields(indexByteBaseline, ["kind", "sha256"]) ||
+        (!(
+          indexByteBaseline.kind === "absent" &&
+          indexByteBaseline.sha256 === null
+        ) &&
+          !(
+            indexByteBaseline.kind === "file" &&
+            typeof indexByteBaseline.sha256 === "string" &&
+            HASH_PATTERN.test(indexByteBaseline.sha256)
+          )))) ||
+    ![null, "possible"].includes(priorStaging) ||
+    (!state.preflightComplete && priorStaging !== null) ||
+    (state.workflowState === "HANDOFF" && priorStaging !== "possible") ||
+    (state.workflowState === "DONE" &&
+      (noChangeCompletion === null) !== (priorStaging === "possible")) ||
+    (noChangeCompletion !== null &&
+      (state.workflowState !== "DONE" ||
+        indexByteBaseline === null ||
+        finalization?.gitModeFingerprint === undefined ||
+        !handoffGatePassed(state) ||
+        !isRecord(noChangeCompletion) ||
+        !hasExactFields(noChangeCompletion, [
+          "indexByteBaseline",
+          "indexFingerprint",
+          "head",
+          "finalizedFingerprint",
+          "reviewedFingerprint",
+          "hasPreexistingStagedEntries",
+        ]) ||
+        !isDeepStrictEqual(
+          noChangeCompletion.indexByteBaseline,
+          indexByteBaseline,
+        ) ||
+        noChangeCompletion.indexFingerprint !==
+          repositoryBaseline?.indexFingerprint ||
+        noChangeCompletion.head !== repositoryBaseline?.head ||
+        noChangeCompletion.finalizedFingerprint !==
+          state.finalizedFingerprint ||
+        noChangeCompletion.reviewedFingerprint !== state.reviewedFingerprint ||
+        typeof noChangeCompletion.hasPreexistingStagedEntries !== "boolean"))
+  )
+    throw workflowError("Polishing completion state is invalid.");
+}
+
+export function normalizePipelineState(value, version = 28) {
   if (isRecord(value) && !Object.hasOwn(value, "artifactRoot")) {
     value = { ...value, artifactRoot: "LOCAL_ARTIFACTS" };
   }
   if (!isRecord(value)) throw workflowError("Polishing state is invalid.");
   const { catalogReviewInfrastructureFingerprint, ...fields } = value;
+  const completionFields = version >= 28 ? COMPLETION_STATE_FIELDS : [];
+  assertCompletionState(value, version);
   if (
-    Object.keys(fields).length !== PIPELINE_STATE_FIELDS.size ||
-    Object.keys(fields).some((field) => !PIPELINE_STATE_FIELDS.has(field)) ||
+    Object.keys(fields).length !==
+      PIPELINE_STATE_FIELDS.size + completionFields.length ||
+    Object.keys(fields).some(
+      (field) =>
+        !PIPELINE_STATE_FIELDS.has(field) && !completionFields.includes(field),
+    ) ||
     (Object.hasOwn(value, "catalogReviewInfrastructureFingerprint") &&
       (typeof catalogReviewInfrastructureFingerprint !== "string" ||
         !HASH_PATTERN.test(catalogReviewInfrastructureFingerprint) ||
@@ -7098,9 +7328,11 @@ export function normalizePipelineState(value) {
   );
   const finalizationCorrection = normalizeFinalizationCorrection(
     value.finalizationCorrection,
+    version,
   );
   const pendingFinalizationCorrection = normalizeFinalizationCorrection(
     value.pendingFinalizationCorrection,
+    version,
   );
   if (
     pendingFinalizationCorrection !== null &&
@@ -7917,13 +8149,19 @@ export function normalizePipelineState(value) {
 }
 
 // Bind recovery to the complete producing checkpoint, independent of a native session.
-export function appendCheckpointFingerprint(run, workflowState) {
+export function appendCheckpointFingerprint(
+  run,
+  workflowState,
+  { includeCompletion = true } = {},
+) {
   // v27 restatement fields are omitted so earlier digests stay byte-stable.
   const {
     polishStarted: _polishStarted,
     polishReportRestatement: _polishReportRestatement,
     ...state
   } = run.pipelineState;
+  if (!includeCompletion || run.pipelineStateVersion < 28)
+    for (const field of COMPLETION_STATE_FIELDS) delete state[field];
   return sha256(
     JSON.stringify(
       {
@@ -8105,6 +8343,9 @@ export function createPolishingState({
             }),
       finalizationGuidance: null,
       repositoryBaseline: null,
+      indexByteBaseline: null,
+      priorStaging: null,
+      noChangeCompletion: null,
       backendVersions: null,
       proactiveClarification,
       proactiveClarificationComplete: !proactiveClarification,
@@ -8300,7 +8541,7 @@ export function assertRun(run) {
     typeof run.runId !== "string" ||
     !RUN_ID_PATTERN.test(run.runId) ||
     run.pipelineId !== "polishing" ||
-    run.pipelineStateVersion !== 27 ||
+    ![27, 28].includes(run.pipelineStateVersion) ||
     typeof run.projectPath !== "string" ||
     !isAbsolute(run.projectPath) ||
     resolve(run.projectPath) !== run.projectPath ||
@@ -8314,7 +8555,10 @@ export function assertRun(run) {
   ) {
     throw workflowError("Polishing run envelope is invalid.");
   }
-  const state = normalizePipelineState(run.pipelineState);
+  const state = normalizePipelineState(
+    run.pipelineState,
+    run.pipelineStateVersion,
+  );
   const activeRoles = resolveActiveRoles(state.settings);
   assertExactFields(run.roles, activeRoles, "Polishing roles");
   for (const role of activeRoles) {
@@ -8516,10 +8760,31 @@ export function assertRun(run) {
   ) {
     throw workflowError("Polishing adapter diagnostic is invalid.");
   }
+  const proofStop = {
+    handoff_effect_uncertain: HANDOFF_EFFECT_UNCERTAIN,
+    completion_proof_unavailable: COMPLETION_PROOF_UNAVAILABLE,
+  }[run.pause?.reason];
+  if (
+    proofStop !== undefined &&
+    (run.pipelineStateVersion < 28 ||
+      state.workflowState !== "FAILED" ||
+      !hasExactFields(run.pause, FAILURE_FIELDS) ||
+      run.pause.code !== proofStop ||
+      !handoffGatePassed(state) ||
+      (state.priorStaging === "possible") !==
+        (proofStop === HANDOFF_EFFECT_UNCERTAIN))
+  )
+    throw workflowError("Polishing completion refusal is invalid.");
   if (
     run.pause?.reason === "handoff_whitespace_rejected" &&
     (state.workflowState !== "FAILED" ||
-      !hasExactFields(run.pause, FAILURE_FIELDS) ||
+      !(
+        hasExactFields(run.pause, FAILURE_FIELDS) ||
+        (run.pipelineStateVersion >= 28 &&
+          hasExactFields(run.pause, [...FAILURE_FIELDS, "indexChanged"]) &&
+          typeof run.pause.indexChanged === "boolean" &&
+          run.pause.code === "ERR_POLISHING_HANDOFF_WHITESPACE")
+      ) ||
       !HANDOFF_WHITESPACE_CODES.includes(run.pause.code) ||
       state.finalizedFingerprint === null ||
       state.reviewedFingerprint !== state.finalizedFingerprint)
@@ -8720,10 +8985,13 @@ export function assertRun(run) {
       throw workflowError("Polishing launch recovery pause is invalid.");
     }
     if (hasResumeState && !state.candidateMigrationPending) {
-      normalizePipelineState({
-        ...state,
-        workflowState: run.pause.resumeState,
-      });
+      normalizePipelineState(
+        {
+          ...state,
+          workflowState: run.pause.resumeState,
+        },
+        run.pipelineStateVersion,
+      );
     }
   }
   assertInputRequest(run, state);
@@ -8750,11 +9018,14 @@ export function assertRun(run) {
   }
   const append = state.pendingClarificationAppend;
   if (append !== null) {
-    normalizePipelineState({
-      ...state,
-      pendingClarificationAppend: null,
-      workflowState: append.checkpoint.workflowState,
-    });
+    normalizePipelineState(
+      {
+        ...state,
+        pendingClarificationAppend: null,
+        workflowState: append.checkpoint.workflowState,
+      },
+      run.pipelineStateVersion,
+    );
     if (
       append.expectedHash !== run.hashes.executionClarifications ||
       append.number !==
@@ -8951,6 +9222,7 @@ export function assertRuntime(runtime, activeRoles = ROLES) {
   for (const name of [
     "checkConfiguration",
     "finishAgentTurn",
+    "protectedInputPaths",
     "readInputs",
     "recordChildSession",
     "startAgentTurn",
@@ -8967,6 +9239,8 @@ export function assertRuntime(runtime, activeRoles = ROLES) {
     "inspectPath",
     "preflight",
     "snapshot",
+    "beginPolishingAcceptance",
+    "observePolishingAcceptance",
     "stagePolishingHandoff",
     "validationInfrastructureFingerprint",
   ]) {

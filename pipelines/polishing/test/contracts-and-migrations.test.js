@@ -252,7 +252,7 @@ test("accepts only runner-owned hygiene failures and exact whitespace handoff st
     ["ERR_POLISHING_HANDOFF_UNSTAGED_WHITESPACE", "Index effect: none."],
     [
       "ERR_POLISHING_HANDOFF_WHITESPACE",
-      "Index effect: Runner staging of the reviewed content is retained; nothing was reset or unstaged.",
+      "Index effect: verified staged content is retained. The original index comparison is unavailable.",
     ],
   ]) {
     const run = stopped({ reason: "handoff_whitespace_rejected", code });
@@ -495,7 +495,7 @@ test("migrates version-2 state with empty trust and invalidates its active gate"
   assert.deepEqual(migrated.settings.trustedChecks, []);
   assert.deepEqual(migrated.trustedValidation.commands, []);
   assert.doesNotThrow(() => normalizePipelineState(migrated));
-  assert.equal(polishingPipeline.stateVersion, 27);
+  assert.equal(polishingPipeline.stateVersion, 28);
   const legacyAuthenticationState = { ...completed.pipelineState };
   delete legacyAuthenticationState.authenticationSourceForkRecovery;
   const authenticationMigration = polishingPipeline.migrations[17]({
@@ -1179,7 +1179,15 @@ test("migrates incomplete paused and terminal version-2 checks fail closed", asy
         migrated.validationMigrationPending,
         migrationCase.migrationPending,
       );
-      assert.doesNotThrow(() => normalizePipelineState(migrated));
+      assert.doesNotThrow(() => normalizePipelineState(migrated, 27));
+      const current = polishingPipeline.migrations[27]({
+        pipelineState: migrated,
+      });
+      assert.equal(current.indexByteBaseline, null);
+      assert.equal(current.priorStaging, "possible");
+      assert.equal(current.noChangeCompletion, null);
+      assert.deepEqual(current.finalizationResult, migrated.finalizationResult);
+      assert.doesNotThrow(() => normalizePipelineState(current));
     });
   }
 });
@@ -2519,6 +2527,9 @@ for (const version of [23, 24]) {
     const {
       stagnationCorrection: _,
       clarificationRoot,
+      indexByteBaseline: _indexBytes,
+      priorStaging: _priorStaging,
+      noChangeCompletion: _noChange,
       ...versionState
     } = fixture.currentRun.pipelineState;
     const legacyState =
@@ -2661,8 +2672,13 @@ test("v25 polishing append migration rebinds the exact intent for cold replay", 
   const fixture = await createFixture(t);
   const stateRoot = join(fixture.taskPath, "..", "migration-state");
   const store = createRunStore({ stateRoot });
-  const { stagnationCorrection: _, ...legacyState } =
-    fixture.currentRun.pipelineState;
+  const {
+    stagnationCorrection: _,
+    indexByteBaseline: _indexBytes,
+    priorStaging: _priorStaging,
+    noChangeCompletion: _noChange,
+    ...legacyState
+  } = fixture.currentRun.pipelineState;
   const {
     state: created,
     lease,
@@ -2999,6 +3015,9 @@ test("v26 runs migrate without restatement authority and keep their digests", as
   const {
     polishStarted: _started,
     polishReportRestatement: _record,
+    indexByteBaseline: _indexBytes,
+    priorStaging: _priorStaging,
+    noChangeCompletion: _noChange,
     ...legacyState
   } = offered.pipelineState;
   const legacy = {
@@ -3014,7 +3033,9 @@ test("v26 runs migrate without restatement authority and keep their digests", as
   // Append and stagnation bindings exclude the v27 fields byte for byte.
   assert.equal(
     appendCheckpointFingerprint(legacy, "POLISH"),
-    appendCheckpointFingerprint(offered, "POLISH"),
+    appendCheckpointFingerprint(offered, "POLISH", {
+      includeCompletion: false,
+    }),
   );
   assert.equal(
     polishRestatementBindingFingerprint(offered),

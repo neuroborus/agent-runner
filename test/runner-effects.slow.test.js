@@ -2893,6 +2893,9 @@ async function legacyPolishingStagnation(t) {
     stagnationCorrection: _stagnation,
     polishStarted: _started,
     polishReportRestatement: _restatement,
+    indexByteBaseline: _indexBytes,
+    priorStaging: _priorStaging,
+    noChangeCompletion: _noChange,
     ...state
   }) => state;
   const initial = omitCurrentFields(f.run.pipelineState);

@@ -148,3 +148,25 @@ safety facade offers that accessor. Root pause validation, including pauses
 retained by operator stops, rejects any value the normalizer would change, and
 pipeline validation accepts it only on that reason and code. Absent labels mean
 the diagnosis is unavailable, so state versions are unchanged.
+
+## Polishing Completion Proof
+
+The Git capability brackets the existing terminal read-only snapshot with
+confined literal observations. It retains and checks the snapshot’s exact
+selection without an added worktree diff. It
+binds effective Git paths, object and index storage, refs, configuration,
+attributes, ignore sources, and the filesystem inputs of final membership.
+Local-only reads disable replacement objects, lazy fetch, transports and
+optional locks. Added fingerprints use listings and confined reads. Literal
+and staged comparisons use Git's owner-execute mode. The persisted fingerprint
+retains its existing mode representation. Polishing records a separate
+Git-mode fingerprint at finalization and verifies it during confirmation and
+handoff. Owner-execute differences on hidden paths enter only that mode proof
+when they leave the historical content unchanged. Plan-execution staging
+verification retains the mode comparison of its authorized content fingerprint.
+When a symlink replaces a directory, the proof binds the symlink as a leaf and
+records its former descendants as absent without looking through the link.
+A proof-scoped metadata reader supplies tracking and ignore status to the
+existing confined configuration and guidance consumers. The retained guard
+reads only previously bound paths immediately before journal publication or
+native staging. See the [polishing handoff](../../pipelines/polishing/docs/handoff.md).

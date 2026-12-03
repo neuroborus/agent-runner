@@ -125,7 +125,7 @@ test("selects the polishing resolution route in priority order", () => {
       finalizedFingerprint: fingerprint,
       finalizationResult: { status: "PASS", fingerprint },
     }),
-    "handoff",
+    "candidate-reconvergence",
   );
   assert.equal(select({}), "finding-arbitration");
   assert.equal(select({ disputeHistory: [] }), "reconsider-disputes");

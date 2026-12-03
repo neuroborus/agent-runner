@@ -366,6 +366,8 @@ test("combined correction reconstructs actionable evidence without renewing its 
     guidance: "resolved",
     contentFingerprint:
       saved.pipelineState.repositoryBaseline.contentFingerprint,
+    gitModeFingerprint:
+      saved.pipelineState.repositoryBaseline.contentFingerprint,
     ...contextual("checks[0].evidence", "nonempty-array-up-to-32-items"),
   });
   fixture.runtime.transition = transition;
@@ -513,6 +515,43 @@ test("legacy unknown correction identities reconstruct generically without a new
     assert.match(prompt, /semantic-contract/u);
     assert.doesNotMatch(prompt, /legacyField|legacyConstraint/u);
   }
+});
+
+test("a legacy finalization correction without Git modes requires fresh finalization", async (t) => {
+  const fixture = await createFixture(t, {
+    worker: [...bootstrap(), malformedEvidence(), finalizationPassed()],
+    onRoleRun(_role, request) {
+      if (
+        request.schema === FINALIZATION_SCHEMA &&
+        request.access === "read-only"
+      )
+        throw Object.assign(new Error("Provider temporarily unavailable."), {
+          code: "ERR_POLISHING_BACKEND_UNAVAILABLE",
+          recoverable: true,
+        });
+    },
+  });
+  const paused = await fixture.run();
+  assert.equal(paused.pause.reason, "backend_unavailable");
+  const { gitModeFingerprint: _mode, ...correction } =
+    paused.pipelineState.pendingFinalizationCorrection;
+  await fixture.persistPipelineState({
+    ...paused.pipelineState,
+    finalizationCorrection: correction,
+    pendingFinalizationCorrection: correction,
+  });
+
+  const result = await fixture.run();
+  assert.equal(result.pipelineState.workflowState, "DONE");
+  assert.match(
+    result.pipelineState.finalizationResult.gitModeFingerprint,
+    /^[a-f0-9]{64}$/u,
+  );
+  assert.equal(result.pipelineState.finalizationRecovery.attempts, 1);
+  assert.deepEqual(
+    turns(fixture).map(({ access }) => access),
+    ["workspace-write", "read-only", "workspace-write"],
+  );
 });
 
 test("unknown diagnostic-like identities are reduced on errors, durable feedback and public output", async (t) => {

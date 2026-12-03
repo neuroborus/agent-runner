@@ -1602,6 +1602,7 @@ export function createRunStore({
       commitCatalogRejection,
     } = {},
     {
+      beforeAppend,
       preparePipelineState,
       validate,
       retireTurnObservation = false,
@@ -1746,6 +1747,7 @@ export function createRunStore({
           writableLossCheckpoint,
           writableCatalogRejection,
           commitCatalogRejection,
+          beforeAppend,
         },
       );
       return deepFreeze(nextState);

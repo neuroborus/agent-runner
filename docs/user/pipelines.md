@@ -1,12 +1,12 @@
 # Pipelines
 
-| Pipeline         | Purpose                                                                                         | Source checkout specification           |
-| ---------------- | ----------------------------------------------------------------------------------------------- | --------------------------------------- |
-| `plan-authoring` | Analyze a task, review a draft, and atomically write `plan.md`                                  | `pipelines/plan-authoring/docs/SPEC.md` |
-| `plan-execution` | Execute reviewed commit steps or criterion-driven custom results                                | `pipelines/plan-execution/docs/SPEC.md` |
-| `audit`          | Inspect an agreed Git or ordinary workspace read-only and publish reviewed `audit.md`           | `pipelines/audit/docs/SPEC.md`          |
-| `polishing`      | Polish, finalize, review, and stage existing dirty-worktree changes for a later commit workflow | `pipelines/polishing/docs/SPEC.md`      |
-| `init`           | Prepare reviewed integrated or external infrastructure without committing                       | `pipelines/init/docs/SPEC.md`           |
+| Pipeline         | Purpose                                                                               | Source checkout specification           |
+| ---------------- | ------------------------------------------------------------------------------------- | --------------------------------------- |
+| `plan-authoring` | Analyze a task, review a draft, and atomically write `plan.md`                        | `pipelines/plan-authoring/docs/SPEC.md` |
+| `plan-execution` | Execute reviewed commit steps or criterion-driven custom results                      | `pipelines/plan-execution/docs/SPEC.md` |
+| `audit`          | Inspect an agreed Git or ordinary workspace read-only and publish reviewed `audit.md` | `pipelines/audit/docs/SPEC.md`          |
+| `polishing`      | Polish, finalize, and review existing changes, then stage or complete with no changes | `pipelines/polishing/docs/SPEC.md`      |
+| `init`           | Prepare reviewed integrated or external infrastructure without committing             | `pipelines/init/docs/SPEC.md`           |
 
 Plan authoring and execution share the deterministic
 `@agent-runner/commit-plan` contract. The authoring pipeline produces that
@@ -186,15 +186,17 @@ flowchart TD
     T -->|"Content findings"| X
     X --> G
     T -->|"Evidence-only rejection"| F
-    T -->|"Accepted content and validation tuple"| H["Runner HANDOFF<br/>Stage and verify the complete result"]
+    T -->|"Proved stageable result"| H["Runner HANDOFF<br/>Stage and verify the complete result"]
+    T -->|"Proved empty result"| N["DONE: no_change with original index retained"]
     H --> Z["DONE: reviewed changes staged and uncommitted"]
 ```
 
 Finalization remains staging-independent. Its resulting fingerprint and evidence
 require terminal confirmation, including formatter output. Unchanged resolutions
 can reuse only current finalization after reconvergence; content repairs renew
-the gates. Runner alone stages at `HANDOFF`; `HEAD` stays unchanged and no commit
-is created.
+the gates. Runner alone stages at `HANDOFF`. `DONE` reports `staged` or
+`no_change`. With `no_change`, any pre-existing cached differences remain outside the
+run’s acceptance. `HEAD` stays unchanged.
 
 ### Audit: discovery and finding verification
 

@@ -150,6 +150,7 @@ export function createStopMonitor({ runId, lease, runStore, publish }) {
 
   return Object.freeze({
     persist: write,
+    signal: controller.signal,
     async wait(operation) {
       waiting = true;
       try {

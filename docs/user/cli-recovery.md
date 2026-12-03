@@ -296,6 +296,11 @@ ordinary resolution path; host check results never replace runner evidence.
 
 ### Polishing
 
+Completion reports `staged` or `no_change` through CLI and MCP. A
+`handoff_effect_uncertain` failure retains the workspace and index for
+inspection and cannot be resumed. See [polishing completion](pipelines.md#polishing)
+and the handoff contract in the linked specification from the source checkout.
+
 Polishing follows the same mode-specific, fingerprint-bound ordering and
 terminal evidence-rejection recovery, with two automatic semantic retries per
 run. Pure evidence rejection preserves candidate acceptance; mixed findings
@@ -309,8 +314,8 @@ binds the resulting content and exact validation evidence before `HANDOFF`.
 Confirmation findings return through candidate convergence; matching
 successful finalization evidence is reused for a fresh confirmation, while a
 content or validation-infrastructure change reruns the complete finalization
-gate. Agent turns change content only; the runner then stages the complete
-confirmed change set and leaves it uncommitted for a separate commit workflow.
+gate. Agent turns change content only. Runner stages a proved nonempty
+confirmed result and leaves it uncommitted for a separate commit workflow.
 Invalid lazy polishing checkpoints receive one fresh correction with the same
 schema and exact content and validation-infrastructure scope. Check/fix
 corrections remain content-writable and are reconciled and charged once;

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import {
+  chmod,
   mkdir,
   mkdtemp,
   rename,
@@ -436,6 +437,26 @@ test("recognizes full staging with split-index bookkeeping", async (t) => {
     assert.deepEqual(error.changes, ["index"]);
     return true;
   });
+});
+
+test("rejects an owner-execute mismatch in staging when HEAD is unchanged", async (t) => {
+  const fixture = await createFixture(t);
+  const { repositoryPath, env } = fixture;
+  const path = join(repositoryPath, "tracked.txt");
+  await writeFile(path, "reviewed\n");
+  await chmod(path, 0o755);
+  const snapshot = await fixture.createService().snapshot({
+    projectPath: repositoryPath,
+  });
+  const { authorization, service } = await prepareAndConsume(fixture, snapshot);
+  await chmod(path, 0o655);
+  await runGit(repositoryPath, env, "add", "tracked.txt");
+  await assert.rejects(
+    service.verifyCommit(authorization),
+    (error) =>
+      isGitError("ERR_COMMIT_CONTRACT_VIOLATED")(error) &&
+      error.changes.includes("index"),
+  );
 });
 
 test("rejects incomplete, mismatched and semantic index effects without a commit", async (t) => {

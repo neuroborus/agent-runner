@@ -598,6 +598,12 @@ function statusProjection({ directoryPath, run }, leaseOwner) {
     ...(status.auditReport ? { auditReport: status.auditReport } : {}),
     ...(status.auditSource ? { auditSource: status.auditSource } : {}),
     ...(status.setup ? { setup: status.setup } : {}),
+    ...(status.completionDisposition
+      ? {
+          completionDisposition: status.completionDisposition,
+          hasPreexistingStagedEntries: status.hasPreexistingStagedEntries,
+        }
+      : {}),
     refinementProgress: status.refinementProgress ?? null,
     pendingInput: pendingInput(run),
     findings: status.findings,
@@ -1112,12 +1118,17 @@ export function createMcpControlPlane(options = {}) {
       afterRevision: input.cursor,
       limit: input.limit,
     });
+    const status = getPipeline(run.pipelineId).projections.status(run);
     return {
       runId: input.runId,
       mode: resolvedMode(run),
-      refinementProgress:
-        getPipeline(run.pipelineId).projections.status(run)
-          .refinementProgress ?? null,
+      refinementProgress: status.refinementProgress ?? null,
+      ...(status.completionDisposition
+        ? {
+            completionDisposition: status.completionDisposition,
+            hasPreexistingStagedEntries: status.hasPreexistingStagedEntries,
+          }
+        : {}),
       refinementProgressRevision: run.revision,
       ...page,
     };

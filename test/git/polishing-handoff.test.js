@@ -1,14 +1,19 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import {
+import filesystem, {
+  chmod,
   mkdir,
   mkdtemp,
   readFile,
   readdir,
   rm,
+  stat,
+  symlink,
+  truncate,
   utimes,
   writeFile,
 } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -294,24 +299,28 @@ test("accepts an already-complete handoff after runner interruption", async (t) 
   await hook.assertUnchanged();
 });
 
-test("keeps an unchanged handoff incomplete without invoking hooks", async (t) => {
+test("refuses an empty saved handoff before native staging", async (t) => {
   const fixture = await createFixture(t);
   const hook = await configureHook(fixture);
   const baseline = await fixture.service.snapshot({
     projectPath: fixture.repositoryPath,
   });
 
+  const original = await indexBytes(fixture);
+  const recorded = await recordedService(fixture);
   await assert.rejects(
-    fixture.service.stagePolishingHandoff(handoffOptions(baseline)),
+    recorded.service.stagePolishingHandoff(handoffOptions(baseline)),
     (error) =>
       error instanceof GitSafetyError &&
-      error.code === "ERR_POLISHING_HANDOFF_INCOMPLETE",
+      error.code === "ERR_POLISHING_HANDOFF_EFFECT_UNCERTAIN",
   );
 
   assert.deepEqual(
     await fixture.service.snapshot({ projectPath: fixture.repositoryPath }),
     baseline,
   );
+  await recorded.assertNoStaging();
+  assert.deepEqual(await indexBytes(fixture), original);
   await hook.assertUnchanged();
 });
 
@@ -677,19 +686,56 @@ test("does not accept index-hidden content that git add cannot stage", async (t)
     projectPath: fixture.repositoryPath,
   });
 
-  await assert.rejects(
-    fixture.service.stagePolishingHandoff(handoffOptions(baseline)),
-    (error) =>
-      error instanceof GitSafetyError &&
-      error.code === "ERR_POLISHING_HANDOFF_INCOMPLETE",
-  );
-  assert.equal(
-    (
-      await runGit(fixture.repositoryPath, fixture.env, "rev-parse", "HEAD")
-    ).stdout.trim(),
-    baseline.head,
-  );
+  await assertHiddenHandoffRefused(fixture, baseline);
 });
+
+async function assertHiddenHandoffRefused(fixture, baseline) {
+  const original = await indexBytes(fixture);
+  const recorded = await recordedService(fixture);
+  await assert.rejects(
+    recorded.service.stagePolishingHandoff(handoffOptions(baseline)),
+    { code: "ERR_POLISHING_HANDOFF_EFFECT_UNCERTAIN" },
+  );
+  await recorded.assertNoStaging();
+  assert.deepEqual(await indexBytes(fixture), original);
+}
+
+for (const flag of ["--assume-unchanged", "--skip-worktree"]) {
+  test(`refuses ${flag} owner-execute drift even with a stageable sibling`, async (t) => {
+    const fixture = await createFixture(t);
+    const { repositoryPath, env, service } = fixture;
+    const tracked = join(repositoryPath, "tracked.txt");
+    await chmod(tracked, 0o755);
+    await runGit(repositoryPath, env, "add", "tracked.txt");
+    await runGit(
+      repositoryPath,
+      env,
+      "commit",
+      "-qm",
+      "record executable file",
+    );
+    await runGit(repositoryPath, env, "update-index", flag, "tracked.txt");
+    await writeFile(join(repositoryPath, "added.txt"), "added\n");
+    const before = await capturedPreflight(fixture);
+    await chmod(tracked, 0o655);
+    const { snapshot, indexByteBaseline } = await capturedPreflight(fixture);
+
+    assert.deepEqual(
+      await service.snapshot({ projectPath: repositoryPath }),
+      before.snapshot,
+    );
+    assert.deepEqual(snapshot, before.snapshot);
+    assert.notEqual(
+      observedSelections.get(snapshot).gitModeFingerprint,
+      observedSelections.get(before.snapshot).gitModeFingerprint,
+    );
+    assert.equal(
+      (await observeAcceptance(service, snapshot, indexByteBaseline)).status,
+      "unavailable",
+    );
+    await assertHiddenHandoffRefused(fixture, snapshot);
+  });
+}
 
 async function convertedChanges(fixture) {
   const { repositoryPath, env } = fixture;
@@ -1019,4 +1065,1356 @@ test("isolates hashing beneath an enclosing repository and rejects unsafe scratc
       );
     });
   }
+});
+
+const observedSelections = new WeakMap();
+
+async function acceptedSnapshot(service, projectPath) {
+  let selection;
+  const snapshot = await service.snapshot({ projectPath }, (entries) => {
+    selection = entries;
+  });
+  observedSelections.set(snapshot, selection);
+  return snapshot;
+}
+
+async function observeAcceptance(
+  service,
+  snapshot,
+  indexBaseline,
+  discover = async () => ({ verify: async () => null }),
+) {
+  return service.observePolishingAcceptance({
+    observation: await service.beginPolishingAcceptance({
+      expected: snapshot,
+      scopePaths: [],
+    }),
+    selection: observedSelections.get(snapshot),
+    indexBaseline,
+    discover,
+  });
+}
+
+async function indexBytes(fixture) {
+  try {
+    return await readFile(join(fixture.repositoryPath, ".git", "index"));
+  } catch (cause) {
+    if (cause.code === "ENOENT") return null;
+    throw cause;
+  }
+}
+
+async function capturedPreflight(fixture) {
+  let selection;
+  const preflight = await fixture.service.preflight(
+    {
+      projectPath: fixture.repositoryPath,
+      captureIndexBytes: true,
+    },
+    (entries) => {
+      selection = entries;
+    },
+  );
+  observedSelections.set(preflight.snapshot, selection);
+  return preflight;
+}
+
+for (const scenario of [
+  "untracked removal",
+  "restored staged edit",
+  "restored staged deletion",
+  "unborn absent index",
+]) {
+  test(`literal empty proof preserves the original index after ${scenario}`, async (t) => {
+    const unborn = scenario === "unborn absent index";
+    const fixture = await createFixture(t, { unborn });
+    const { env, repositoryPath } = fixture;
+    const tracked = join(repositoryPath, "tracked.txt");
+    const extra = join(repositoryPath, "extra.txt");
+    if (scenario === "restored staged edit") {
+      await writeFile(tracked, "staged change\n");
+      await runGit(repositoryPath, env, "add", "tracked.txt");
+    } else if (scenario === "restored staged deletion") {
+      await runGit(repositoryPath, env, "rm", "tracked.txt");
+    } else {
+      await writeFile(extra, "transient source\n");
+    }
+    const original = await indexBytes(fixture);
+    const preflight = await capturedPreflight(fixture);
+    assert.deepEqual(await indexBytes(fixture), original);
+    assert.equal(preflight.indexByteBaseline.kind, unborn ? "absent" : "file");
+    if (scenario.startsWith("restored")) await writeFile(tracked, "base\n");
+    else await rm(extra);
+    if (unborn) {
+      for (const name of [".gitignore", "tracked.txt", "deleted.txt"])
+        await rm(join(repositoryPath, name));
+    }
+    const accepted = await acceptedSnapshot(fixture.service, repositoryPath);
+    const recorded = await recordedService(fixture);
+    const proof = await observeAcceptance(
+      recorded.service,
+      accepted,
+      preflight.indexByteBaseline,
+    );
+
+    assert.equal(proof.status, "empty");
+    assert.equal(
+      proof.hasPreexistingStagedEntries,
+      scenario.startsWith("restored"),
+    );
+    assert.equal(await proof.verify(), null);
+    assert.deepEqual(await indexBytes(fixture), original);
+    await recorded.assertNoIndexWrites();
+  });
+}
+
+for (const whitespace of [false, true]) {
+  test(`literal CRLF equality with normalized pre-existing staging ${whitespace ? "with" : "without"} whitespace errors`, async (t) => {
+    const fixture = await createFixture(t);
+    const { env, repositoryPath } = fixture;
+    await writeFile(
+      join(repositoryPath, "tracked.txt"),
+      whitespace ? "value  \r\n" : "value\r\n",
+    );
+    await runGit(repositoryPath, env, "add", "tracked.txt");
+    await runGit(repositoryPath, env, "commit", "-qm", "record literal CRLF");
+    await writeFile(
+      join(repositoryPath, ".git", "info", "attributes"),
+      "tracked.txt text eol=lf\n",
+    );
+    await runGit(repositoryPath, env, "add", "--renormalize", "tracked.txt");
+    const before = await indexBytes(fixture);
+    const { snapshot, indexByteBaseline } = await capturedPreflight(fixture);
+    const recorded = await recordedService(fixture);
+
+    const proof = await observeAcceptance(
+      recorded.service,
+      snapshot,
+      indexByteBaseline,
+    );
+    assert.equal(proof.status, "empty");
+    assert.equal(proof.hasPreexistingStagedEntries, true);
+    await recorded.assertNoIndexWrites();
+    await assert.rejects(
+      recorded.service.inspectPolishingHandoff(handoffOptions(snapshot)),
+      {
+        code: "ERR_POLISHING_HANDOFF_EFFECT_UNCERTAIN",
+      },
+    );
+    assert.deepEqual(await indexBytes(fixture), before);
+    await recorded.assertNoStaging();
+  });
+}
+
+test("complete pre-existing staging with a positive witness settles without another add", async (t) => {
+  const fixture = await createFixture(t);
+  const { env, repositoryPath } = fixture;
+  await writeFile(join(repositoryPath, "tracked.txt"), "stageable work\n");
+  await runGit(repositoryPath, env, "add", "tracked.txt");
+  const { snapshot } = await capturedPreflight(fixture);
+  const before = await indexBytes(fixture);
+  const recorded = await recordedService(fixture);
+
+  assert.equal(
+    (await recorded.service.inspectPolishingHandoff(handoffOptions(snapshot)))
+      .status,
+    "complete",
+  );
+  assert.deepEqual(
+    await recorded.service.stagePolishingHandoff(handoffOptions(snapshot)),
+    snapshot,
+  );
+  assert.deepEqual(await indexBytes(fixture), before);
+  await recorded.assertNoIndexWrites();
+});
+
+test("stat-cache-only index rewrite invalidates original-byte proof", async (t) => {
+  const fixture = await createFixture(t);
+  const { env, repositoryPath } = fixture;
+  const { snapshot, indexByteBaseline } = await capturedPreflight(fixture);
+  const bytes = await indexBytes(fixture);
+  await utimes(join(repositoryPath, "tracked.txt"), 946684800, 946684800);
+  await runGit(repositoryPath, env, "update-index", "--refresh");
+  const accepted = await acceptedSnapshot(fixture.service, repositoryPath);
+  assert.equal(accepted.indexFingerprint, snapshot.indexFingerprint);
+  assert.notDeepEqual(await indexBytes(fixture), bytes);
+  assert.equal(
+    (await observeAcceptance(fixture.service, accepted, indexByteBaseline))
+      .status,
+    "unavailable",
+  );
+});
+
+test("final discovery and the retained leaf guard reject in-place drift", async (t) => {
+  const fixture = await createFixture(t);
+  const { repositoryPath, service } = fixture;
+  const { snapshot, indexByteBaseline } = await capturedPreflight(fixture);
+  const tracked = join(repositoryPath, "tracked.txt");
+
+  const bound = await observeAcceptance(service, snapshot, indexByteBaseline);
+  assert.equal(bound.status, "empty");
+  await writeFile(tracked, "late\n");
+  assert.deepEqual(await bound.verify(), { reason: "repository" });
+
+  await writeFile(tracked, "base\n");
+  const drift = await observeAcceptance(
+    service,
+    snapshot,
+    indexByteBaseline,
+    async () => {
+      await writeFile(tracked, "changed during discovery\n");
+      return { verify: async () => null };
+    },
+  );
+  assert.deepEqual(drift.drift, { reason: "repository" });
+});
+
+test("literal absence never treats a dangling symbolic branch as unborn", async (t) => {
+  const fixture = await createFixture(t, { unborn: true });
+  const { repositoryPath, env, service } = fixture;
+  for (const name of [".gitignore", "tracked.txt", "deleted.txt"])
+    await rm(join(repositoryPath, name));
+  const { snapshot, indexByteBaseline } = await capturedPreflight(fixture);
+  await runGit(
+    repositoryPath,
+    env,
+    "symbolic-ref",
+    "refs/heads/main",
+    "refs/heads/ghost",
+  );
+  const proof = await observeAcceptance(service, snapshot, indexByteBaseline);
+  assert.equal(proof.status, "unavailable");
+  assert.equal(await indexBytes(fixture), null);
+});
+
+test("missing literal HEAD blobs cannot supply empty or positive evidence", async (t) => {
+  const fixture = await createFixture(t);
+  const { repositoryPath, env, service } = fixture;
+  const { snapshot, indexByteBaseline } = await capturedPreflight(fixture);
+  const id = (
+    await runGit(repositoryPath, env, "rev-parse", "HEAD:tracked.txt")
+  ).stdout.trim();
+  await rm(
+    join(repositoryPath, ".git", "objects", id.slice(0, 2), id.slice(2)),
+  );
+  const proof = await observeAcceptance(service, snapshot, indexByteBaseline);
+  assert.equal(proof.status, "unavailable");
+});
+
+async function observeGitCalls(fixture, hook) {
+  const { workspace, env } = fixture;
+  const executable = join(workspace, "observe-git");
+  const calls = join(workspace, "observed-git");
+  await writeFile(
+    executable,
+    `#!${process.execPath}
+const fs = require("node:fs");
+const { spawnSync } = require("node:child_process");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify(args) + "\\n");
+const status = spawnSync("git", args, { stdio: "inherit" }).status;
+const override = (${hook})(args, fs, status);
+process.exit(override ?? status ?? 128);
+`,
+    { mode: 0o755 },
+  );
+  async function invocations() {
+    return (await readFile(calls, "utf8")).trim().split("\n").map(JSON.parse);
+  }
+  return {
+    service: createGitService({ env, gitBinary: executable }),
+    invocations,
+    async addCalls() {
+      return (await invocations()).filter(
+        (args) => args.includes("add") && args.includes("-A"),
+      ).length;
+    },
+  };
+}
+
+test("effective attributes changed after the last worktree read refuse native add", async (t) => {
+  const fixture = await createFixture(t);
+  const { env, repositoryPath, workspace } = fixture;
+  await runGit(repositoryPath, env, "config", "core.whitespace", "cr-at-eol");
+  await writeFile(join(repositoryPath, "tracked.txt"), "base\r\n");
+  const baseline = await fixture.service.snapshot({
+    projectPath: repositoryPath,
+  });
+  const original = await indexBytes(fixture);
+  const marker = join(workspace, "tracked-hygiene-read");
+  const attributes = join(repositoryPath, ".git", "info", "attributes");
+  await writeFile(attributes, "# No conversion\n");
+  const recorded = await observeGitCalls(
+    fixture,
+    `(args, fs) => {
+    if (args.includes("--check") && !args.includes("--cached"))
+      fs.writeFileSync(${JSON.stringify(marker)}, "checked");
+    if (args.includes("--cached") && args.includes("--raw") && fs.existsSync(${JSON.stringify(marker)}))
+      fs.writeFileSync(${JSON.stringify(attributes)}, "tracked.txt text eol=lf\\n");
+  }`,
+  );
+
+  await assert.rejects(
+    recorded.service.stagePolishingHandoff(handoffOptions(baseline)),
+    {
+      code: "ERR_POLISHING_HANDOFF_EFFECT_UNCERTAIN",
+    },
+  );
+  assert.equal(await recorded.addCalls(), 0);
+  assert.deepEqual(await indexBytes(fixture), original);
+  assert.equal(await readFile(attributes, "utf8"), "tracked.txt text eol=lf\n");
+});
+
+test("effective attributes changed during frozen-scope verification refuse native add", async (t) => {
+  const fixture = await createFixture(t);
+  const { env, repositoryPath } = fixture;
+  const attributes = join(repositoryPath, ".git", "info", "attributes");
+  await runGit(repositoryPath, env, "config", "core.whitespace", "cr-at-eol");
+  await writeFile(join(repositoryPath, "tracked.txt"), "base\r\n");
+  await writeFile(attributes, "# No conversion\n");
+  const baseline = await fixture.service.snapshot({
+    projectPath: repositoryPath,
+  });
+  const original = await indexBytes(fixture);
+  const recorded = await recordedService(fixture);
+  const result = await recorded.service
+    .stagePolishingHandoff(handoffOptions(baseline), undefined, {
+      async discover() {
+        return {
+          async verify() {
+            await writeFile(attributes, "tracked.txt text eol=lf\n");
+            return null;
+          },
+        };
+      },
+    })
+    .then(
+      () => null,
+      (cause) => cause,
+    );
+
+  await recorded.assertNoStaging();
+  assert.equal(result?.code, "ERR_POLISHING_HANDOFF_EFFECT_UNCERTAIN");
+  assert.deepEqual(await indexBytes(fixture), original);
+  assert.equal(await readFile(attributes, "utf8"), "tracked.txt text eol=lf\n");
+});
+
+test("a sibling's ignored attributes remain bound through the pre-add boundary", async (t) => {
+  const fixture = await createFixture(t);
+  const { env, repositoryPath } = fixture;
+  const sibling = join(repositoryPath, "sibling");
+  const attributes = join(sibling, ".gitattributes");
+  await mkdir(sibling);
+  await writeFile(attributes, "# no conversion\n");
+  await runGit(repositoryPath, env, "config", "core.whitespace", "cr-at-eol");
+  await writeFile(
+    join(repositoryPath, ".git", "info", "exclude"),
+    "sibling/.gitattributes\n",
+  );
+  await writeFile(join(repositoryPath, "tracked.txt"), "witness\n");
+  await writeFile(join(sibling, "added.txt"), "sibling\r\n");
+  const baseline = await fixture.service.snapshot({
+    projectPath: repositoryPath,
+  });
+  const original = await indexBytes(fixture);
+  const recorded = await recordedService(fixture);
+
+  await assert.rejects(
+    recorded.service.stagePolishingHandoff(
+      handoffOptions(baseline),
+      undefined,
+      {
+        async beforeAdd() {
+          await writeFile(attributes, "added.txt text eol=lf\n");
+        },
+      },
+    ),
+    { code: "ERR_POLISHING_HANDOFF_EFFECT_UNCERTAIN" },
+  );
+  await recorded.assertNoStaging();
+  assert.deepEqual(await indexBytes(fixture), original);
+});
+
+test("a stop observed during final handoff revalidation prevents native add", async (t) => {
+  const fixture = await createFixture(t);
+  const baseline = await prepareChanges(fixture);
+  const original = await indexBytes(fixture);
+  const recorded = await recordedService(fixture);
+  const controller = new AbortController();
+  const stop = new Error("Operator stop requested.");
+  let stopChecked = false;
+
+  await assert.rejects(
+    recorded.service.stagePolishingHandoff(
+      handoffOptions(baseline),
+      undefined,
+      {
+        stopSignal: controller.signal,
+        beforeAdd() {
+          stopChecked = true;
+        },
+        async discover() {
+          return {
+            async verify() {
+              if (stopChecked) controller.abort(stop);
+              return null;
+            },
+          };
+        },
+      },
+    ),
+    (cause) => cause === stop,
+  );
+  await recorded.assertNoStaging();
+  assert.deepEqual(await indexBytes(fixture), original);
+});
+
+test("stages and recovers a tracked directory replaced by a leaf symlink", async (t) => {
+  const fixture = await createFixture(t);
+  const { env, repositoryPath, service, workspace } = fixture;
+  const directory = join(repositoryPath, "directory");
+  const target = join(workspace, "target");
+  await mkdir(directory);
+  await mkdir(target);
+  await writeFile(join(directory, "tracked.txt"), "original\n");
+  await writeFile(join(directory, ".gitignore"), "ignored.txt\n");
+  await writeFile(join(target, "tracked.txt"), "outside\n");
+  await runGit(repositoryPath, env, "add", "directory");
+  await runGit(repositoryPath, env, "commit", "-qm", "record directory");
+  await rm(directory, { recursive: true });
+  await symlink(target, directory);
+  const { snapshot, indexByteBaseline } = await capturedPreflight(fixture);
+  const proof = await observeAcceptance(service, snapshot, indexByteBaseline);
+  assert.equal(proof.status, "positive");
+
+  const options = handoffOptions(snapshot);
+  const staged = await service.stagePolishingHandoff(options, proof.witness);
+  const original = await indexBytes(fixture);
+  const recorded = await recordedService(fixture);
+  assert.deepEqual(await recorded.service.inspectPolishingHandoff(options), {
+    status: "complete",
+    snapshot: staged,
+  });
+  await recorded.assertNoStaging();
+  assert.deepEqual(await indexBytes(fixture), original);
+  assert.match(
+    (await runGit(repositoryPath, env, "ls-files", "--stage", "directory"))
+      .stdout,
+    /^120000 [a-f0-9]+ 0\tdirectory\n$/u,
+  );
+});
+
+test("literal acceptance reads individually supported HEAD blobs whose total exceeds the command limit", async (t) => {
+  const fixture = await createFixture(t);
+  const { env, repositoryPath, service } = fixture;
+  const paths = ["first.bin", "second.bin"];
+  for (const path of paths) {
+    const file = join(repositoryPath, path);
+    await writeFile(file, path);
+    await truncate(file, 33 * 1024 * 1024);
+  }
+  await runGit(repositoryPath, env, "add", "--", ...paths);
+  await runGit(repositoryPath, env, "commit", "-qm", "record large blobs");
+  for (const path of paths)
+    await writeFile(join(repositoryPath, path), "accepted edit\n");
+  const { snapshot, indexByteBaseline } = await capturedPreflight(fixture);
+
+  const proof = await observeAcceptance(service, snapshot, indexByteBaseline);
+  assert.equal(proof.status, "positive");
+});
+
+test("literal HEAD root tree loss after the last worktree read refuses native add", async (t) => {
+  const fixture = await createFixture(t);
+  const { env, repositoryPath, workspace } = fixture;
+  await writeFile(join(repositoryPath, "tracked.txt"), "edited\n");
+  const baseline = await fixture.service.snapshot({
+    projectPath: repositoryPath,
+  });
+  const original = await indexBytes(fixture);
+  const tree = (
+    await runGit(repositoryPath, env, "rev-parse", "HEAD^{tree}")
+  ).stdout.trim();
+  const object = join(
+    repositoryPath,
+    ".git",
+    "objects",
+    tree.slice(0, 2),
+    tree.slice(2),
+  );
+  const marker = join(workspace, "tracked-hygiene-read");
+  const recorded = await observeGitCalls(
+    fixture,
+    `(args, fs) => {
+    if (args.includes("--check") && !args.includes("--cached"))
+      fs.writeFileSync(${JSON.stringify(marker)}, "checked");
+    if (args.includes("--cached") && args.includes("--raw") && fs.existsSync(${JSON.stringify(marker)}))
+      fs.rmSync(${JSON.stringify(object)}, { force: true });
+  }`,
+  );
+
+  await assert.rejects(
+    recorded.service.stagePolishingHandoff(handoffOptions(baseline)),
+    { code: "ERR_POLISHING_HANDOFF_EFFECT_UNCERTAIN" },
+  );
+  assert.equal(await recorded.addCalls(), 0);
+  assert.deepEqual(await indexBytes(fixture), original);
+  await assert.rejects(stat(object), { code: "ENOENT" });
+});
+
+test("first raw read drift refuses a positive witness after the bytes settle", async (t) => {
+  const fixture = await createFixture(t);
+  const { repositoryPath, service } = fixture;
+  const tracked = join(repositoryPath, "tracked.txt");
+  await writeFile(tracked, "accepted edit\n");
+  const { snapshot, indexByteBaseline } = await capturedPreflight(fixture);
+  const nativeOpen = filesystem.open;
+  let changed = false;
+  const mock = t.mock.method(filesystem, "open", async (path, ...args) => {
+    const handle = await nativeOpen(path, ...args);
+    if (path === tracked && !changed) {
+      await writeFile(tracked, "different bytes observed\n");
+      changed = true;
+    }
+    return handle;
+  });
+  syncBuiltinESMExports();
+  let observation;
+  try {
+    observation = await service.beginPolishingAcceptance({
+      expected: snapshot,
+      scopePaths: [],
+    });
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(changed, true);
+  await writeFile(tracked, "accepted edit\n");
+  const inspected = await acceptedSnapshot(service, repositoryPath);
+  assert.equal(inspected.contentFingerprint, snapshot.contentFingerprint);
+
+  const proof = await service.observePolishingAcceptance({
+    observation,
+    selection: observedSelections.get(inspected),
+    indexBaseline: indexByteBaseline,
+    discover: () => assert.fail("Observed drift must stop before discovery."),
+  });
+  assert.deepEqual(proof.drift, { reason: "repository" });
+});
+
+test("in-place effective exclude drift after final untracked listing refuses empty completion", async (t) => {
+  const fixture = await createFixture(t);
+  const { repositoryPath, workspace } = fixture;
+  const marker = join(workspace, "final-discovery");
+  const excludes = join(repositoryPath, ".git", "info", "exclude");
+  await writeFile(excludes, "protected.txt\n");
+  await writeFile(join(repositoryPath, "protected.txt"), "ignored source\n");
+  const { snapshot, indexByteBaseline } = await capturedPreflight(fixture);
+  const original = await indexBytes(fixture);
+  const recorded = await observeGitCalls(
+    fixture,
+    `(args, fs) => {
+    if (args.includes("--others") && fs.existsSync(${JSON.stringify(marker)}))
+      fs.writeFileSync(${JSON.stringify(excludes)}, "# exposed in place\\n");
+  }`,
+  );
+
+  const proof = await observeAcceptance(
+    recorded.service,
+    snapshot,
+    indexByteBaseline,
+    async () => {
+      await writeFile(marker, "discover");
+      return { verify: async () => null };
+    },
+  );
+  assert.deepEqual(proof.drift, { reason: "repository" });
+  assert.equal(await recorded.addCalls(), 0);
+  assert.deepEqual(await indexBytes(fixture), original);
+});
+
+test("split-index empty proof makes no added backing refresh while a positive addition can stage", async (t) => {
+  const fixture = await createFixture(t);
+  const { env, repositoryPath, workspace } = fixture;
+  await runGit(repositoryPath, env, "update-index", "--split-index");
+  const gitDir = join(repositoryPath, ".git");
+  const backing = join(
+    gitDir,
+    (await readdir(gitDir)).find((name) => name.startsWith("sharedindex.")),
+  );
+  const mainBytes = await indexBytes(fixture);
+  const backingBytes = await readFile(backing);
+  const { snapshot, indexByteBaseline } = await capturedPreflight(fixture);
+  assert.equal(indexByteBaseline, null);
+  const observedTime = join(workspace, "inspected-backing-time");
+  const recorded = await observeGitCalls(
+    fixture,
+    `(args, fs) => {
+    if (args.includes("ls-files") && args.includes("-v"))
+      fs.writeFileSync(${JSON.stringify(observedTime)}, String(fs.statSync(${JSON.stringify(backing)}, { bigint: true }).mtimeNs));
+  }`,
+  );
+
+  const selected = await acceptedSnapshot(recorded.service, repositoryPath);
+  const inspectedTime = await stat(backing, { bigint: true });
+  assert.equal(selected.contentFingerprint, snapshot.contentFingerprint);
+  assert.equal(
+    (await observeAcceptance(recorded.service, selected, indexByteBaseline))
+      .status,
+    "unavailable",
+  );
+  assert.equal(
+    (await stat(backing, { bigint: true })).mtimeNs,
+    inspectedTime.mtimeNs,
+  );
+  assert.deepEqual(await indexBytes(fixture), mainBytes);
+  assert.deepEqual(await readFile(backing), backingBytes);
+  assert.equal(await recorded.addCalls(), 0);
+
+  await writeFile(join(repositoryPath, "added.txt"), "stageable addition\n");
+  const accepted = await acceptedSnapshot(recorded.service, repositoryPath);
+  assert.equal(
+    (await observeAcceptance(recorded.service, accepted, null)).status,
+    "positive",
+  );
+  await recorded.service.stagePolishingHandoff(handoffOptions(accepted));
+  assert.equal(await recorded.addCalls(), 1);
+});
+
+test("a real mode change is stageable and a conversion-clean inequality is not", async (t) => {
+  const fixture = await createFixture(t);
+  const { env, repositoryPath, service } = fixture;
+  const { indexByteBaseline } = await capturedPreflight(fixture);
+  const tracked = join(repositoryPath, "tracked.txt");
+  await chmod(tracked, 0o755);
+  await runGit(repositoryPath, env, "config", "core.filemode", "yes");
+  const mode = await acceptedSnapshot(service, repositoryPath);
+  assert.equal(
+    (await observeAcceptance(service, mode, indexByteBaseline)).status,
+    "positive",
+  );
+  await runGit(repositoryPath, env, "config", "--unset", "core.filemode");
+  const defaultMode = await acceptedSnapshot(service, repositoryPath);
+  assert.equal(
+    (await observeAcceptance(service, defaultMode, indexByteBaseline)).status,
+    "positive",
+  );
+
+  await chmod(tracked, 0o644);
+  await writeFile(
+    join(repositoryPath, ".git", "info", "attributes"),
+    "tracked.txt text eol=lf\n",
+  );
+  await writeFile(tracked, "base\r\n");
+  const converted = await acceptedSnapshot(service, repositoryPath);
+  assert.equal(
+    (await observeAcceptance(service, converted, indexByteBaseline)).status,
+    "unavailable",
+  );
+});
+
+test("polishing stages an owner-only executable bit removal", async (t) => {
+  const fixture = await createFixture(t);
+  const { env, repositoryPath, service } = fixture;
+  const tracked = join(repositoryPath, "tracked.txt");
+  await chmod(tracked, 0o755);
+  await runGit(repositoryPath, env, "add", "tracked.txt");
+  await runGit(repositoryPath, env, "commit", "-qm", "record executable file");
+  const { indexByteBaseline } = await capturedPreflight(fixture);
+  await chmod(tracked, 0o655);
+
+  const accepted = await acceptedSnapshot(service, repositoryPath);
+  const { entries, gitModeFingerprint } = observedSelections.get(accepted);
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].mode, "100755");
+  const proof = await observeAcceptance(service, accepted, indexByteBaseline);
+  assert.equal(proof.status, "positive");
+  const options = { ...handoffOptions(accepted), gitModeFingerprint };
+  await service.stagePolishingHandoff(options, proof.witness);
+
+  const indexEntry = await runGit(
+    repositoryPath,
+    env,
+    "ls-files",
+    "--stage",
+    "--",
+    "tracked.txt",
+  );
+  assert.match(indexEntry.stdout, /^100644 [a-f0-9]+ 0\ttracked\.txt\n$/u);
+  assert.equal((await stat(tracked)).mode & 0o777, 0o655);
+  assert.equal(await readFile(tracked, "utf8"), "base\n");
+  assert.equal(
+    (await service.inspectPolishingHandoff(options)).status,
+    "complete",
+  );
+});
+
+test("an unused clean helper stays inactive while inspecting ignored configuration", async (t) => {
+  const fixture = await createFixture(t);
+  const { repositoryPath, workspace, env } = fixture;
+  const config = join(repositoryPath, "ignored.txt");
+  const receipt = join(workspace, "helper-receipt");
+  const helper = join(workspace, "clean-helper");
+  await writeFile(helper, '#!/bin/sh\ntouch "$PROOF_HELPER_RECEIPT"\ncat\n', {
+    mode: 0o755,
+  });
+  await runGit(repositoryPath, env, "config", "filter.proof.clean", helper);
+  await writeFile(
+    join(repositoryPath, ".git", "info", "attributes"),
+    "ignored.txt filter=proof\n",
+  );
+  await writeFile(config, "protected configuration\n");
+  const { snapshot, indexByteBaseline } = await capturedPreflight(fixture);
+  const spy = createGitService({
+    env: { ...env, PROOF_HELPER_RECEIPT: receipt },
+  });
+
+  const proof = await spy.observePolishingAcceptance({
+    observation: await spy.beginPolishingAcceptance({
+      expected: snapshot,
+      scopePaths: ["ignored.txt"],
+    }),
+    selection: observedSelections.get(snapshot),
+    indexBaseline: indexByteBaseline,
+    async discover(git, createBindings) {
+      const binding = createBindings();
+      await binding.bind(config, { bytes: true });
+      const metadata = await git.inspectPath({
+        path: config,
+        projectPath: repositoryPath,
+      });
+      assert.equal(metadata.exists, true);
+      assert.equal(metadata.ignored, true);
+      assert.equal(metadata.tracked, false);
+      return {
+        verify: async () =>
+          (await binding.verify()) ? null : { reason: "configuration" },
+      };
+    },
+  });
+  assert.equal(proof.status, "empty");
+  assert.equal(await proof.verify(), null);
+  await assert.rejects(readFile(receipt), { code: "ENOENT" });
+  await writeFile(config, "late configuration drift\n");
+  assert.deepEqual(await proof.verify(), { reason: "configuration" });
+});
+
+test("a replacement ref cannot turn literal worktree inequality into empty proof", async (t) => {
+  const fixture = await createFixture(t);
+  const { repositoryPath, env, service } = fixture;
+  const original = (
+    await runGit(repositoryPath, env, "rev-parse", "HEAD")
+  ).stdout.trim();
+  await writeFile(join(repositoryPath, "tracked.txt"), "replacement bytes\n");
+  await runGit(repositoryPath, env, "add", "tracked.txt");
+  const tree = (await runGit(repositoryPath, env, "write-tree")).stdout.trim();
+  const replacement = (
+    await runGit(
+      repositoryPath,
+      env,
+      "commit-tree",
+      tree,
+      "-m",
+      "replacement fixture",
+    )
+  ).stdout.trim();
+  await runGit(repositoryPath, env, "replace", original, replacement);
+  const { snapshot, indexByteBaseline } = await capturedPreflight(fixture);
+  assert.notEqual(
+    (await observeAcceptance(service, snapshot, indexByteBaseline)).status,
+    "empty",
+  );
+});
+
+test("unsupported unborn lookup and a broken branch leave the completion proof unavailable", async (t) => {
+  const fixture = await createFixture(t, { unborn: true });
+  const { repositoryPath, service } = fixture;
+  for (const name of [".gitignore", "tracked.txt", "deleted.txt"])
+    await rm(join(repositoryPath, name));
+  const { snapshot, indexByteBaseline } = await capturedPreflight(fixture);
+  const unsupported = await observeGitCalls(
+    fixture,
+    `(args) =>
+    args.includes("show-ref") && args.includes("--exists") ? 129 : undefined`,
+  );
+  assert.equal(
+    (await observeAcceptance(unsupported.service, snapshot, indexByteBaseline))
+      .status,
+    "unavailable",
+  );
+  await writeFile(
+    join(repositoryPath, ".git", "refs", "heads", "main"),
+    "broken\n",
+  );
+  assert.equal(
+    (await observeAcceptance(service, snapshot, indexByteBaseline)).status,
+    "unavailable",
+  );
+  assert.equal(await indexBytes(fixture), null);
+});
+
+test("a transient difference across acceptance cannot authorize staging", async (t) => {
+  const fixture = await createFixture(t);
+  const { repositoryPath, service } = fixture;
+  const { indexByteBaseline } = await capturedPreflight(fixture);
+  const file = join(repositoryPath, "tracked.txt");
+  await writeFile(file, "accepted difference\n");
+  const expected = await acceptedSnapshot(service, repositoryPath);
+  const original = await indexBytes(fixture);
+  const observed = await observeGitCalls(
+    fixture,
+    `(args, fs) => {
+    if (args.includes("--others"))
+      fs.writeFileSync(${JSON.stringify(file)}, "base\\n");
+  }`,
+  );
+  assert.equal(
+    (await observeAcceptance(observed.service, expected, indexByteBaseline))
+      .status,
+    "drift",
+  );
+  assert.equal(await observed.addCalls(), 0);
+  assert.deepEqual(await indexBytes(fixture), original);
+});
+
+test("the added acceptance proof never dispatches a newly effective clean driver", async (t) => {
+  const fixture = await createFixture(t);
+  const { repositoryPath, workspace, env } = fixture;
+  const helper = join(workspace, "late-clean");
+  const receipt = join(workspace, "late-clean-ran");
+  const attributes = join(repositoryPath, ".git", "info", "attributes");
+  await writeFile(helper, '#!/bin/sh\ntouch "$PROOF_HELPER_RECEIPT"\ncat\n', {
+    mode: 0o755,
+  });
+  await writeFile(join(repositoryPath, "tracked.txt"), "accepted work\n");
+  const { snapshot, indexByteBaseline } = await capturedPreflight(fixture);
+  await runGit(repositoryPath, env, "config", "filter.late.clean", helper);
+  await writeFile(attributes, "tracked.txt filter=late\n");
+  fixture.env.PROOF_HELPER_RECEIPT = receipt;
+  const recorded = await observeGitCalls(fixture, "() => undefined");
+
+  const proof = await observeAcceptance(
+    recorded.service,
+    snapshot,
+    indexByteBaseline,
+  );
+  assert.equal(proof.status, "unavailable");
+  assert.equal(await recorded.addCalls(), 0);
+  assert.ok(
+    (await recorded.invocations()).every(
+      (args) => !args.includes("diff") || args.includes("--cached"),
+    ),
+  );
+  await assert.rejects(readFile(receipt), { code: "ENOENT" });
+});
+
+test("normal Git exclude configuration remains bound when GIT_CONFIG redirects config queries", async (t) => {
+  const fixture = await createFixture(t);
+  const { repositoryPath, workspace, env } = fixture;
+  const effective = join(workspace, "effective-ignore");
+  const redirected = join(workspace, "redirected-config");
+  await writeFile(effective, "protected.txt\n");
+  await writeFile(
+    redirected,
+    '[core]\n\texcludesFile = unrelated-ignore\n[remote "redirected"]\n\turl = redirected-location\n',
+  );
+  await runGit(
+    repositoryPath,
+    env,
+    "config",
+    "remote.origin.url",
+    "native-location",
+  );
+  await runGit(repositoryPath, env, "config", "core.excludesFile", effective);
+  await writeFile(join(repositoryPath, "protected.txt"), "ignored source\n");
+  const native = await capturedPreflight(fixture);
+  env.GIT_CONFIG = redirected;
+  fixture.service = createGitService({ env });
+  const { snapshot, indexByteBaseline } = await capturedPreflight(fixture);
+  assert.notEqual(
+    snapshot.remoteConfigurationFingerprint,
+    native.snapshot.remoteConfigurationFingerprint,
+  );
+  assert.equal(
+    (await observeAcceptance(fixture.service, snapshot, indexByteBaseline))
+      .status,
+    "empty",
+  );
+  const marker = join(workspace, "redirected-config-discovery");
+  const recorded = await observeGitCalls(
+    fixture,
+    `(args, fs) => {
+    if (args.includes("--others") && fs.existsSync(${JSON.stringify(marker)}))
+      fs.writeFileSync(${JSON.stringify(effective)}, "# exposed in place\\n");
+  }`,
+  );
+
+  const proof = await observeAcceptance(
+    recorded.service,
+    snapshot,
+    indexByteBaseline,
+    async () => {
+      await writeFile(marker, "discover");
+      return { verify: async () => null };
+    },
+  );
+  assert.deepEqual(proof.drift, { reason: "repository" });
+  assert.equal(await recorded.addCalls(), 0);
+});
+
+test("literal text=unset does not prove that eol=lf preserves an accepted CRLF edit", async (t) => {
+  const fixture = await createFixture(t);
+  const { repositoryPath } = fixture;
+  // Retain a selected path from the existing observation, then introduce the
+  // effective conversion that would make its sole difference stage cleanly.
+  await writeFile(join(repositoryPath, "tracked.txt"), "base\r\n");
+  const { snapshot, indexByteBaseline } = await capturedPreflight(fixture);
+  const original = await indexBytes(fixture);
+  await writeFile(
+    join(repositoryPath, ".git", "info", "attributes"),
+    "tracked.txt text=unset eol=lf\n",
+  );
+  const recorded = await recordedService(fixture);
+
+  const proof = await observeAcceptance(
+    recorded.service,
+    snapshot,
+    indexByteBaseline,
+  );
+  assert.equal(proof.status, "unavailable");
+  await assert.rejects(
+    recorded.service.stagePolishingHandoff(handoffOptions(snapshot)),
+    {
+      code: /ERR_POLISHING_HANDOFF_(?:EFFECT_UNCERTAIN|CONTAMINATED)/u,
+    },
+  );
+  assert.deepEqual(await indexBytes(fixture), original);
+  await recorded.assertNoStaging();
+});
+
+test("saved staging refuses a previously unselected edit after the last content read", async (t) => {
+  const fixture = await createFixture(t);
+  const { repositoryPath, workspace, env } = fixture;
+  await writeFile(join(repositoryPath, "tracked.txt"), "fully staged result\n");
+  await runGit(repositoryPath, env, "add", "tracked.txt");
+  const { snapshot } = await capturedPreflight(fixture);
+  const before = await indexBytes(fixture);
+  const marker = join(workspace, "checked-staged-hygiene");
+  const unselected = join(repositoryPath, "deleted.txt");
+  const recorded = await observeGitCalls(
+    fixture,
+    `(args, fs) => {
+    if (args.includes("--cached") && args.includes("--check"))
+      fs.writeFileSync(${JSON.stringify(marker)}, "checked");
+    if (args.includes("--cached") && args.includes("--raw") && fs.existsSync(${JSON.stringify(marker)}))
+      fs.writeFileSync(${JSON.stringify(unselected)}, "late edit\\n");
+  }`,
+  );
+
+  await assert.rejects(
+    recorded.service.inspectPolishingHandoff(handoffOptions(snapshot)),
+    {
+      code: "ERR_POLISHING_HANDOFF_CONTAMINATED",
+    },
+  );
+  assert.equal(await readFile(unselected, "utf8"), "late edit\n");
+  assert.deepEqual(await indexBytes(fixture), before);
+  assert.equal(await recorded.addCalls(), 0);
+});
+
+test("literal HEAD equality can retain cached deletions while the index stays absent", async (t) => {
+  const fixture = await createFixture(t);
+  await rm(join(fixture.repositoryPath, ".git", "index"));
+  const { snapshot, indexByteBaseline } = await capturedPreflight(fixture);
+  const recorded = await recordedService(fixture);
+
+  const proof = await observeAcceptance(
+    recorded.service,
+    snapshot,
+    indexByteBaseline,
+  );
+  assert.deepEqual(indexByteBaseline, { kind: "absent", sha256: null });
+  assert.equal(proof.status, "empty");
+  assert.equal(proof.hasPreexistingStagedEntries, true);
+  assert.equal(await proof.verify(), null);
+  assert.equal(await indexBytes(fixture), null);
+  await recorded.assertNoIndexWrites();
+});
+
+test("an unsupported unchanged configuration source supplies no repository drift evidence", async (t) => {
+  const fixture = await createFixture(t);
+  const { repositoryPath, workspace, env } = fixture;
+  const target = join(workspace, "config-source");
+  const alias = join(workspace, "linked-config");
+  await writeFile(target, "");
+  await symlink(target, alias);
+  const { snapshot, indexByteBaseline } = await capturedPreflight(fixture);
+  const service = createGitService({
+    env: { ...env, GIT_CONFIG_GLOBAL: alias },
+  });
+
+  const proof = await observeAcceptance(service, snapshot, indexByteBaseline);
+  assert.equal(proof.status, "unavailable");
+  assert.equal(proof.drift, undefined);
+  assert.equal(
+    await readFile(join(repositoryPath, "tracked.txt"), "utf8"),
+    "base\n",
+  );
+});
+
+test("terminal snapshot is bracketed even when native selection omits the changing bytes", async (t) => {
+  const fixture = await createFixture(t);
+  const { repositoryPath, env, service } = fixture;
+  const tracked = join(repositoryPath, "tracked.txt");
+  await writeFile(
+    join(repositoryPath, ".git", "info", "attributes"),
+    "tracked.txt text eol=lf\n",
+  );
+  await writeFile(tracked, "base\r\n");
+  await runGit(repositoryPath, env, "add", "tracked.txt");
+  const { snapshot, indexByteBaseline } = await capturedPreflight(fixture);
+  assert.equal(observedSelections.get(snapshot).entries.length, 0);
+  const observation = await service.beginPolishingAcceptance({
+    expected: snapshot,
+    scopePaths: [],
+  });
+  const inspected = await acceptedSnapshot(service, repositoryPath);
+  assert.equal(observedSelections.get(inspected).entries.length, 0);
+  await writeFile(tracked, "base\n");
+
+  const proof = await service.observePolishingAcceptance({
+    observation,
+    selection: observedSelections.get(inspected),
+    indexBaseline: indexByteBaseline,
+    discover: () => assert.fail("Raw drift must stop before discovery."),
+  });
+  assert.deepEqual(proof.drift, { reason: "repository" });
+});
+
+test("empty split-index HANDOFF adds no native index loads or backing freshness", async (t) => {
+  const fixture = await createFixture(t);
+  const { repositoryPath, workspace, env } = fixture;
+  await runGit(repositoryPath, env, "update-index", "--split-index");
+  const gitDir = join(repositoryPath, ".git");
+  const sharedName = (await readdir(gitDir)).find((name) =>
+    name.startsWith("sharedindex."),
+  );
+  const shared = join(gitDir, sharedName);
+  const mainBytes = await indexBytes(fixture);
+  const sharedBytes = await readFile(shared);
+  await mkdir(join(repositoryPath, "empty"));
+  const { snapshot } = await capturedPreflight(fixture);
+  const lastOrdinaryRead = join(workspace, "last-ordinary-backing-time");
+  const recorded = await observeGitCalls(
+    fixture,
+    `(args, fs) => {
+    const mtime = String(fs.statSync(${JSON.stringify(shared)}, { bigint: true }).mtimeNs);
+    if (!args.includes("--no-pager"))
+      fs.writeFileSync(${JSON.stringify(lastOrdinaryRead)}, mtime);
+    if (args.includes("check-ignore") && mtime !== fs.readFileSync(${JSON.stringify(lastOrdinaryRead)}, "utf8"))
+      throw new Error("Indexless ignore discovery freshened the backing index");
+  }`,
+  );
+
+  await assert.rejects(
+    recorded.service.stagePolishingHandoff(handoffOptions(snapshot)),
+    {
+      code: "ERR_POLISHING_HANDOFF_EFFECT_UNCERTAIN",
+    },
+  );
+  const calls = await recorded.invocations();
+  assert.ok(calls.some((args) => args.includes("ls-files")));
+  assert.ok(
+    calls.some(
+      (args) => args.includes("check-ignore") && args.includes("--no-index"),
+    ),
+  );
+  assert.ok(
+    calls.every(
+      (args) =>
+        !(
+          args.includes("--no-pager") &&
+          (args.includes("ls-files") ||
+            args.includes("diff") ||
+            (args.includes("check-ignore") && !args.includes("--no-index")))
+        ),
+    ),
+  );
+  assert.equal(
+    (await stat(shared, { bigint: true })).mtimeNs,
+    BigInt(await readFile(lastOrdinaryRead, "utf8")),
+  );
+  assert.deepEqual(await indexBytes(fixture), mainBytes);
+  assert.deepEqual(await readFile(shared), sharedBytes);
+  assert.equal(await recorded.addCalls(), 0);
+});
+
+for (const whitespace of [false, true]) {
+  test(`changed-index recovery preserves ${whitespace ? "staged whitespace rejection" : "completion"} with a large unchanged tracked file and unsupported witness configuration`, async (t) => {
+    const fixture = await createFixture(t);
+    const { env, repositoryPath, workspace } = fixture;
+    const large = join(repositoryPath, "large.bin");
+    await writeFile(large, "");
+    await truncate(large, 64 * 1024 * 1024 + 1);
+    await runGit(repositoryPath, env, "add", "large.bin");
+    await runGit(repositoryPath, env, "commit", "-qm", "add large fixture");
+    const source = join(workspace, "global-config");
+    const link = join(workspace, "global-link");
+    await writeFile(source, "");
+    await symlink(source, link);
+    env.GIT_CONFIG_GLOBAL = link;
+    fixture.service = createGitService({ env });
+    await writeFile(
+      join(repositoryPath, "tracked.txt"),
+      whitespace ? "new bytes  \n" : "new bytes\n",
+    );
+    const { snapshot } = await capturedPreflight(fixture);
+    await runGit(repositoryPath, env, "add", "tracked.txt");
+    const retained = await indexBytes(fixture);
+    const recorded = await recordedService(fixture);
+
+    const inspected = recorded.service.inspectPolishingHandoff(
+      handoffOptions(snapshot),
+    );
+    if (whitespace) {
+      await assert.rejects(
+        inspected,
+        (error) =>
+          error.code === "ERR_POLISHING_HANDOFF_WHITESPACE" &&
+          error.inspection?.indexChanged === true,
+      );
+    } else {
+      assert.equal((await inspected).status, "complete");
+    }
+    await recorded.assertNoStaging();
+    assert.deepEqual(await indexBytes(fixture), retained);
+  });
+}
+
+test("alternate attribute sources cannot authorize add before or after losing their blob", async (t) => {
+  const fixture = await createFixture(t);
+  const { env, repositoryPath } = fixture;
+  const attributes = join(repositoryPath, ".gitattributes");
+  await writeFile(attributes, "tracked.txt text eol=lf\n");
+  await runGit(repositoryPath, env, "add", ".gitattributes");
+  const tree = (await runGit(repositoryPath, env, "write-tree")).stdout.trim();
+  const blob = (
+    await runGit(repositoryPath, env, "rev-parse", `${tree}:.gitattributes`)
+  ).stdout.trim();
+  await runGit(repositoryPath, env, "reset", "--", ".gitattributes");
+  await rm(attributes);
+  // A separate positive file exists even if the native Git version ignores attr.tree.
+  await writeFile(join(repositoryPath, "change.txt"), "added\n");
+  await runGit(repositoryPath, env, "config", "attr.tree", tree);
+  const { snapshot, indexByteBaseline } = await capturedPreflight(fixture);
+  const bytes = await indexBytes(fixture);
+  const recorded = await recordedService(fixture);
+
+  assert.equal(
+    (await observeAcceptance(recorded.service, snapshot, indexByteBaseline))
+      .status,
+    "unavailable",
+  );
+  await assert.rejects(
+    recorded.service.stagePolishingHandoff(handoffOptions(snapshot)),
+    {
+      code: "ERR_POLISHING_HANDOFF_EFFECT_UNCERTAIN",
+    },
+  );
+  await rm(
+    join(repositoryPath, ".git", "objects", blob.slice(0, 2), blob.slice(2)),
+  );
+  assert.equal(
+    (await observeAcceptance(recorded.service, snapshot, indexByteBaseline))
+      .status,
+    "unavailable",
+  );
+  assert.deepEqual(await indexBytes(fixture), bytes);
+  await recorded.assertNoIndexWrites();
+});
+
+test("a sole CRLF addition cannot enter handoff under strict line-ending policy", async (t) => {
+  const fixture = await createFixture(t);
+  const { env, repositoryPath } = fixture;
+  await runGit(repositoryPath, env, "config", "core.safecrlf", "true");
+  await writeFile(
+    join(repositoryPath, ".git", "info", "attributes"),
+    "added.txt text eol=lf\n",
+  );
+  await writeFile(join(repositoryPath, "added.txt"), "new CRLF file\r\n");
+  const { snapshot, indexByteBaseline } = await capturedPreflight(fixture);
+  const bytes = await indexBytes(fixture);
+  const recorded = await recordedService(fixture);
+
+  assert.equal(
+    (await observeAcceptance(recorded.service, snapshot, indexByteBaseline))
+      .status,
+    "unavailable",
+  );
+  await assert.rejects(
+    recorded.service.stagePolishingHandoff(handoffOptions(snapshot)),
+    {
+      code: "ERR_POLISHING_HANDOFF_EFFECT_UNCERTAIN",
+    },
+  );
+  await recorded.assertNoStaging();
+  assert.deepEqual(await indexBytes(fixture), bytes);
+});
+
+test("a missing promised blob leaves proof unavailable without starting a transport", async (t) => {
+  const fixture = await createFixture(t);
+  const { env, repositoryPath, workspace } = fixture;
+  const receipt = join(workspace, "transport-started");
+  const ssh = join(workspace, "fixture-ssh");
+  await writeFile(
+    ssh,
+    '#!/bin/sh\ntouch "$PROMISOR_TRANSPORT_RECEIPT"\nexit 1\n',
+    { mode: 0o755 },
+  );
+  await runGit(
+    repositoryPath,
+    env,
+    "config",
+    "remote.origin.url",
+    "ssh://example.invalid/fixture",
+  );
+  await runGit(repositoryPath, env, "config", "remote.origin.promisor", "true");
+  await runGit(
+    repositoryPath,
+    env,
+    "config",
+    "remote.origin.partialclonefilter",
+    "blob:none",
+  );
+  Object.assign(env, {
+    GIT_SSH: ssh,
+    GIT_SSH_VARIANT: "ssh",
+    PROMISOR_TRANSPORT_RECEIPT: receipt,
+  });
+  fixture.service = createGitService({ env });
+  const { snapshot, indexByteBaseline } = await capturedPreflight(fixture);
+  const blob = (
+    await runGit(repositoryPath, env, "rev-parse", "HEAD:tracked.txt")
+  ).stdout.trim();
+  await rm(
+    join(repositoryPath, ".git", "objects", blob.slice(0, 2), blob.slice(2)),
+  );
+  const bytes = await indexBytes(fixture);
+  const recorded = await observeGitCalls(fixture, "() => undefined");
+
+  const proof = await observeAcceptance(
+    recorded.service,
+    snapshot,
+    indexByteBaseline,
+  );
+  assert.equal(proof.status, "unavailable");
+  await assert.rejects(readFile(receipt), { code: "ENOENT" });
+  assert.ok(
+    (await recorded.invocations()).some(
+      (args) => args.includes("cat-file") && args.includes("--batch"),
+    ),
+  );
+  assert.equal(await recorded.addCalls(), 0);
+  assert.deepEqual(await indexBytes(fixture), bytes);
+});
+
+for (const cause of ["empty directory", "global excludes"]) {
+  test(`changed-index recovery rejects late membership drift from ${cause}`, async (t) => {
+    const fixture = await createFixture(t);
+    const { env, repositoryPath, workspace } = fixture;
+    const directory = join(repositoryPath, "empty");
+    const excludes = join(workspace, "global-ignore");
+    await mkdir(directory);
+    if (cause === "global excludes") {
+      await writeFile(excludes, "late.txt\n");
+      await runGit(
+        repositoryPath,
+        env,
+        "config",
+        "core.excludesFile",
+        excludes,
+      );
+      await writeFile(join(directory, "late.txt"), "already present\n");
+    }
+    await writeFile(join(repositoryPath, "tracked.txt"), "accepted change\n");
+    const { snapshot } = await capturedPreflight(fixture);
+    await runGit(repositoryPath, env, "add", "tracked.txt");
+    const index = await indexBytes(fixture);
+    const marker = join(workspace, "staged-hygiene-checked");
+    const driftPath =
+      cause === "global excludes" ? excludes : join(directory, "late.txt");
+    const recorded = await observeGitCalls(
+      fixture,
+      `(args, fs) => {
+      if (args.includes("--cached") && args.includes("--check"))
+        fs.writeFileSync(${JSON.stringify(marker)}, "checked");
+      if (args.includes("--others") && fs.existsSync(${JSON.stringify(marker)}))
+        fs.writeFileSync(${JSON.stringify(driftPath)}, "# late change\\n");
+    }`,
+    );
+
+    await assert.rejects(
+      recorded.service.inspectPolishingHandoff(handoffOptions(snapshot)),
+      {
+        code: "ERR_POLISHING_HANDOFF_CONTAMINATED",
+      },
+    );
+    assert.equal(await readFile(driftPath, "utf8"), "# late change\n");
+    assert.equal(await recorded.addCalls(), 0);
+    assert.deepEqual(await indexBytes(fixture), index);
+  });
+}
+
+test("Git false aliases preserve an exact-byte CRLF witness", async (t) => {
+  const fixture = await createFixture(t);
+  const { repositoryPath, env, service } = fixture;
+  await runGit(repositoryPath, env, "config", "core.autocrlf", "off");
+  await runGit(repositoryPath, env, "config", "core.safecrlf", "0");
+  await runGit(repositoryPath, env, "config", "core.whitespace", "cr-at-eol");
+  await writeFile(join(repositoryPath, "tracked.txt"), "base\r\n");
+  const { snapshot, indexByteBaseline } = await capturedPreflight(fixture);
+
+  const proof = await observeAcceptance(service, snapshot, indexByteBaseline);
+  assert.equal(proof.status, "positive");
+  await service.stagePolishingHandoff(handoffOptions(snapshot), proof.witness);
+  const staged = await runGit(repositoryPath, env, "show", ":tracked.txt");
+  assert.equal(staged.stdout, "base\r\n");
+});
+
+test("saved staging refuses stale whitespace evidence after global attribute drift", async (t) => {
+  const fixture = await createFixture(t);
+  const { repositoryPath, workspace, env } = fixture;
+  const attributes = join(workspace, "global-attributes");
+  await writeFile(attributes, "tracked.txt -whitespace\n");
+  await runGit(
+    repositoryPath,
+    env,
+    "config",
+    "core.attributesFile",
+    attributes,
+  );
+  await writeFile(
+    join(repositoryPath, "tracked.txt"),
+    "accepted bytes with a trailing space \n",
+  );
+  const { snapshot } = await capturedPreflight(fixture);
+  await runGit(repositoryPath, env, "add", "tracked.txt");
+  const index = await indexBytes(fixture);
+  const recorded = await observeGitCalls(
+    fixture,
+    `(args, fs, status) => {
+    if (status === 0 && args.includes("--cached") && args.includes("--check"))
+      fs.writeFileSync(${JSON.stringify(attributes)}, "tracked.txt whitespace\\n");
+  }`,
+  );
+
+  await assert.rejects(
+    recorded.service.inspectPolishingHandoff(handoffOptions(snapshot)),
+    {
+      code: "ERR_POLISHING_HANDOFF_CONTAMINATED",
+    },
+  );
+  assert.equal(await readFile(attributes, "utf8"), "tracked.txt whitespace\n");
+  assert.equal(await recorded.addCalls(), 0);
+  assert.deepEqual(await indexBytes(fixture), index);
 });

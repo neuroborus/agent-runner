@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { lstat } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 
 import {
@@ -14,17 +15,19 @@ import {
 } from "./command.js";
 import { createGitCommitService } from "./commit.js";
 import {
-  contentChangesAtRoot,
   contentFingerprintsAtRoot,
+  inspectContentChangesAtRoot,
   isFullStagingAtRoot,
   inspectPathAtRoot,
   inspectPathMetadataAtRoot,
   normalizeAllowedPaths,
+  normalizeRepositoryPath,
   pathsFingerprintAtRoot,
   stagedContentMatchesAtRoot,
 } from "./content.js";
 import { isolateGitEnvironment } from "./environment.js";
 import { createGitHandoffService } from "./handoff.js";
+import { createPolishingProofService } from "./polishing-proof.js";
 import { createSourceMaterializer } from "./materialization.js";
 import { measureChangesAtRoot } from "./measurement.js";
 import { createGitPreservationService } from "./preservation.js";
@@ -322,8 +325,12 @@ export function createGitService(options = {}) {
     return inspectPathMetadataAtRoot(contentContext, repositoryPath, path);
   }
 
-  async function refsFingerprints(repositoryPath, excludedRef = null) {
-    const result = await runGit(repositoryPath, [
+  async function refsFingerprints(
+    repositoryPath,
+    excludedRef = null,
+    execute = runGit,
+  ) {
+    const result = await execute(repositoryPath, [
       "for-each-ref",
       "--format=%(refname)%00%(objectname)%00%(symref)",
     ]);
@@ -346,7 +353,7 @@ export function createGitService(options = {}) {
     return Object.freeze({ all, excluding: hash.digest("hex") });
   }
 
-  async function indexFingerprint(repositoryPath, execute = runGit) {
+  async function inspectSemanticIndex(repositoryPath, execute = runGit) {
     const results = await Promise.allSettled([
       execute(repositoryPath, ["ls-files", "--stage", "--resolve-undo", "-z"]),
       execute(repositoryPath, ["ls-files", "-v", "-z"]),
@@ -366,17 +373,25 @@ export function createGitService(options = {}) {
     for (const result of results)
       if (result.status === "rejected") throw result.reason;
     const [entries, flags, cachedChanges] = results.map(({ value }) => value);
-    return createHash("sha256")
+    const fingerprint = createHash("sha256")
       .update(entries.stdout)
       .update("\0")
       .update(flags.stdout)
       .update("\0")
       .update(cachedChanges.stdout)
       .digest("hex");
+    return { fingerprint, hasStagedEntries: cachedChanges.stdout.length > 0 };
   }
 
-  async function remoteConfigurationFingerprint(repositoryPath) {
-    const remotesResult = await runGit(repositoryPath, ["remote"]);
+  async function indexFingerprint(repositoryPath, execute) {
+    return (await inspectSemanticIndex(repositoryPath, execute)).fingerprint;
+  }
+
+  async function remoteConfigurationFingerprint(
+    repositoryPath,
+    execute = runGit,
+  ) {
+    const remotesResult = await execute(repositoryPath, ["remote"]);
     const remotes = decodeUtf8(remotesResult.stdout, "Git remote names")
       .split(/\r?\n/u)
       .filter(Boolean)
@@ -388,12 +403,12 @@ export function createGitService(options = {}) {
           code: "ERR_UNSUPPORTED_GIT_CONFIGURATION",
         });
       }
-      const fetch = await runGit(
+      const fetch = await execute(
         repositoryPath,
         ["remote", "get-url", "--all", "--", remote],
         { allowedExitCodes: [0, 2] },
       );
-      const push = await runGit(
+      const push = await execute(
         repositoryPath,
         ["remote", "get-url", "--push", "--all", "--", remote],
         { allowedExitCodes: [0, 2] },
@@ -406,7 +421,7 @@ export function createGitService(options = {}) {
         .update(push.stdout)
         .update("\0");
     }
-    const configuration = await runGit(
+    const configuration = await execute(
       repositoryPath,
       ["config", "--null", "--get-regexp", "^(remote|url)\\."],
       { allowedExitCodes: [0, 1] },
@@ -415,22 +430,22 @@ export function createGitService(options = {}) {
     return hash.digest("hex");
   }
 
-  async function identitySnapshot(repositoryPath) {
+  async function identitySnapshot(repositoryPath, execute = runIdentityGit) {
     const fixedDates = {
       GIT_AUTHOR_DATE: "2000-01-01T00:00:00Z",
       GIT_COMMITTER_DATE: "2000-01-01T00:00:00Z",
     };
-    const author = await runIdentityGit(
+    const author = await execute(
       repositoryPath,
       ["-c", "user.useConfigOnly=true", "var", "GIT_AUTHOR_IDENT"],
       { allowedExitCodes: [0, 128], extraEnv: fixedDates },
     );
-    const committer = await runIdentityGit(
+    const committer = await execute(
       repositoryPath,
       ["-c", "user.useConfigOnly=true", "var", "GIT_COMMITTER_IDENT"],
       { allowedExitCodes: [0, 128], extraEnv: fixedDates },
     );
-    const configuration = await runIdentityGit(
+    const configuration = await execute(
       repositoryPath,
       ["config", "--null", "--get-regexp", "^user\\.(name|email)$"],
       { allowedExitCodes: [0, 1] },
@@ -473,7 +488,7 @@ export function createGitService(options = {}) {
     });
   }
 
-  async function snapshot(options) {
+  async function snapshot(options, observeEntries, observePaths) {
     assertOptions(options, "Git-snapshot options");
     const { allowedPaths = [], projectPath } = options;
     assertPathList(allowedPaths, "allowedPaths");
@@ -499,11 +514,24 @@ export function createGitService(options = {}) {
       "--untracked-files=all",
       "--ignore-submodules=all",
     ]);
-    const { changedPaths, ...content } = await contentChangesAtRoot(
+    const {
+      changedPaths,
+      entries,
+      gitModeFingerprint,
+      hasHiddenGitModeChanges,
+      ...content
+    } = await inspectContentChangesAtRoot(
       contentContext,
       repositoryPath,
       normalizedAllowedPaths,
+      { observePaths, includeGitMode: observeEntries !== undefined },
     );
+    observeEntries?.({
+      entries,
+      ...content,
+      gitModeFingerprint,
+      hasHiddenGitModeChanges,
+    });
     const identity = await identitySnapshot(repositoryPath);
     return Object.freeze({
       schemaVersion: GIT_SNAPSHOT_SCHEMA_VERSION,
@@ -571,12 +599,15 @@ export function createGitService(options = {}) {
     });
   }
 
-  async function validationInfrastructureFingerprint(options) {
+  async function validationInfrastructureFingerprint(
+    options,
+    context = contentContext,
+  ) {
     assertOptions(options, "Validation-infrastructure options");
     const { paths, projectPath } = options;
     assertPathList(paths, "paths", 512);
-    const repositoryPath = await resolveRepository(runGit, projectPath);
-    return pathsFingerprintAtRoot(contentContext, repositoryPath, paths);
+    const repositoryPath = await resolveRepository(context.runGit, projectPath);
+    return pathsFingerprintAtRoot(context, repositoryPath, paths);
   }
 
   async function materializeSource(options) {
@@ -630,7 +661,7 @@ export function createGitService(options = {}) {
     });
   }
 
-  async function preflight(options) {
+  async function preflight(options, observeEntries) {
     assertOptions(options, "Git-preflight options");
     const {
       allowedPaths = [],
@@ -638,12 +669,16 @@ export function createGitService(options = {}) {
       requireClean = false,
       requireIdentity = false,
       requiredIgnoredPaths = [],
+      captureIndexBytes = false,
     } = options;
     assertPathList(allowedPaths, "allowedPaths");
     assertBoolean(requireClean, "requireClean");
     assertBoolean(requireIdentity, "requireIdentity");
     assertPathList(requiredIgnoredPaths, "requiredIgnoredPaths");
     const repositoryPath = await resolveRepository(runGit, projectPath);
+    const indexBefore = captureIndexBytes
+      ? await proofService.capturePolishingIndex(repositoryPath)
+      : null;
     const ignoredPaths = [];
     for (const path of requiredIgnoredPaths) {
       const inspected = await inspectPathAtRoot(
@@ -659,10 +694,16 @@ export function createGitService(options = {}) {
       }
       ignoredPaths.push(inspected);
     }
-    const repositorySnapshot = await snapshot({
-      allowedPaths,
-      projectPath: repositoryPath,
-    });
+    const repositorySnapshot = await snapshot(
+      {
+        allowedPaths,
+        projectPath: repositoryPath,
+      },
+      observeEntries,
+    );
+    const indexAfter = captureIndexBytes
+      ? await proofService.capturePolishingIndex(repositoryPath)
+      : null;
     if (requireClean && !repositorySnapshot.clean) {
       throw new GitSafetyError("Repository must be clean before this run.", {
         code: "ERR_REPOSITORY_NOT_CLEAN",
@@ -677,15 +718,27 @@ export function createGitService(options = {}) {
     return Object.freeze({
       ignoredPaths: Object.freeze(ignoredPaths),
       snapshot: repositorySnapshot,
+      ...(captureIndexBytes
+        ? {
+            indexByteBaseline:
+              indexBefore?.kind === indexAfter?.kind &&
+              indexBefore?.sha256 === indexAfter?.sha256
+                ? indexBefore
+                : null,
+          }
+        : {}),
     });
   }
 
-  async function assertUnchanged(previousSnapshot) {
+  async function assertUnchanged(previousSnapshot, observeEntries) {
     assertSnapshot(previousSnapshot);
-    const currentSnapshot = await snapshot({
-      allowedPaths: previousSnapshot.allowedPaths,
-      projectPath: previousSnapshot.projectPath,
-    });
+    const currentSnapshot = await snapshot(
+      {
+        allowedPaths: previousSnapshot.allowedPaths,
+        projectPath: previousSnapshot.projectPath,
+      },
+      observeEntries,
+    );
     const changes = SNAPSHOT_COMPARISONS.filter(
       ([field]) => previousSnapshot[field] !== currentSnapshot[field],
     ).map(([, change]) => change);
@@ -762,14 +815,97 @@ export function createGitService(options = {}) {
     runGit,
     snapshot,
   });
+  const proofService = createPolishingProofService({
+    ...contentContext,
+    env,
+    identityGit: runIdentityGit,
+    async controls(root, context) {
+      const execute = context.runGit;
+      const projectPath = await resolveRepository(execute, root);
+      const head = await context.currentHead(root);
+      const result = await execute(root, ["symbolic-ref", "-q", "HEAD"], {
+        allowedExitCodes: [0, 1],
+      });
+      const branch =
+        result.exitCode === 0 ? decodeLine(result.stdout, "Git branch") : null;
+      const identity = await identitySnapshot(root, (path, args, options) =>
+        context.identityGit(path, args, {
+          ...options,
+          allowUnavailableIdentity: args[2] === "var",
+        }),
+      );
+      const index = await inspectSemanticIndex(root, execute);
+      return {
+        hasStagedEntries: index.hasStagedEntries,
+        controls: {
+          projectPath,
+          head,
+          branch,
+          detached: branch === null && head !== null,
+          refsFingerprint: (await refsFingerprints(root, null, execute)).all,
+          indexFingerprint: index.fingerprint,
+          remoteConfigurationFingerprint: await remoteConfigurationFingerprint(
+            root,
+            context.remoteGit,
+          ),
+          identityAvailable: identity.identityAvailable,
+          identityFingerprint: identity.identityFingerprint,
+        },
+      };
+    },
+    async inspectPath({ projectPath, path }, context) {
+      const location = await normalizeRepositoryPath(projectPath, path);
+      const metadata = await inspectPathMetadataAtRoot(
+        context,
+        projectPath,
+        path,
+      );
+      let file;
+      try {
+        file = await lstat(location.path);
+      } catch (cause) {
+        if (!["ENOENT", "ENOTDIR"].includes(cause?.code)) throw cause;
+      }
+      return Object.freeze({
+        ...location,
+        ...metadata,
+        exists: file !== undefined,
+        kind: file?.isFile()
+          ? "file"
+          : file?.isDirectory()
+            ? "directory"
+            : file
+              ? "other"
+              : null,
+      });
+    },
+    validationInfrastructureFingerprint,
+  });
+
+  function beginPolishingAcceptance({ expected, scopePaths }) {
+    return proofService.beginPolishingAcceptance(
+      assertSnapshot(expected),
+      scopePaths,
+    );
+  }
+
   const handoffService = createGitHandoffService({
     assertSnapshot,
-    stagedContentMatches: (repositoryPath, allowedPaths, fingerprint) =>
+    bindHandoffInspection: proofService.bindHandoffInspection,
+    proveWitness: proofService.witness,
+    proofGit: proofService.proofGit,
+    stagedContentMatches: (
+      repositoryPath,
+      allowedPaths,
+      fingerprint,
+      gitModeFingerprint,
+    ) =>
       stagedContentMatchesAtRoot(
         contentContext,
         repositoryPath,
         allowedPaths,
         fingerprint,
+        gitModeFingerprint,
       ),
     runGit,
     snapshot,
@@ -786,6 +922,8 @@ export function createGitService(options = {}) {
     }),
     ...commitService,
     ...handoffService,
+    beginPolishingAcceptance,
+    observePolishingAcceptance: proofService.observePolishingAcceptance,
     contentFingerprint,
     inspectPath,
     inspectPathMetadata,

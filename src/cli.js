@@ -479,6 +479,13 @@ function runSummary({ directoryPath, run }) {
   if (status.stagnationDirection !== null) {
     lines.push(`Stagnation direction: ${status.stagnationDirection}`);
   }
+  if (status.completionDisposition) {
+    lines.push(`Polishing completion: ${status.completionDisposition}`);
+    if (status.hasPreexistingStagedEntries)
+      lines.push(
+        "Pre-existing cached differences remain outside this run’s acceptance.",
+      );
+  }
   const finalized = shortFingerprint(status.finalizedFingerprint);
   const reviewed = shortFingerprint(status.reviewedFingerprint);
   if (finalized !== null) {

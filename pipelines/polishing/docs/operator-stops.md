@@ -46,13 +46,12 @@ which reconciliation wraps once as `operator_canceled` without provider work.
 Writable partial changes advance the baseline only after the unchanged-index
 and Git-control checks pass. They invalidate candidate, finalization, and
 confirmation evidence, clear a spent or pending finalization correction bound
-to the earlier content, and charge actual correction work once. A request racing
-`HANDOFF` performs inspection only: a fully staged accepted result is accounted
-as completed, a fully staged result that fails the late staged hygiene check
-takes the terminal `handoff_whitespace_rejected` disposition, an untouched
-handoff remains pending, and an ambiguous index
-retains a safety blocker. Stop reconciliation never stages or commits; resume
-never restages an already verified handoff.
+to the earlier content, and charge actual correction work once. A stop racing `HANDOFF` inspects saved effects only.
+It settles verified staged completion or a verified staged whitespace
+rejection, retains untouched work pending, and preserves uncertainty or
+contamination as safety blockers. A stop that wins before the serialized
+no-change append retains `CONFIRM`. An appended completion remains durable.
+See [the handoff contract](handoff.md) for proof and recovery rules.
 
 A stop over a restatement offer retains it unconsumed; over a consumed
 [restatement](workflow.md#completion-report-restatement) it keeps existing

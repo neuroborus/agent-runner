@@ -106,13 +106,13 @@ export function createGitCommandRunner({ env, gitBinary }) {
   return async function runGit(
     workingDirectory,
     argumentsList,
-    { allowedExitCodes = [0], extraEnv = {}, signal } = {},
+    { allowedExitCodes = [0], extraEnv = {}, signal, stdin } = {},
   ) {
     return executeGit(
       { env: { ...gitEnvironment, ...extraEnv }, gitBinary },
       workingDirectory,
       argumentsList,
-      { allowedExitCodes, signal },
+      { allowedExitCodes, signal, stdin },
     );
   };
 }

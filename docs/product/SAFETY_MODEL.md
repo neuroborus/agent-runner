@@ -57,7 +57,10 @@ identity during readiness with read-only `git var`; the readiness turn still
 cannot stage, commit, change configuration, rewrite history, mutate refs, or
 write to a remote.
 
-Polishing never commits and keeps `HEAD` unchanged. Its handoff stages the
+Polishing never commits and keeps `HEAD` unchanged. Proved empty accepted
+results preserve the original index, with pre-existing cached differences
+outside the run’s acceptance. Only verified staged completion qualifies
+for a separate operator commit. For nonempty results, handoff stages the
 complete finalized and reviewed change set, verifies that nothing accepted was
 left unstaged, and leaves the result for the operator. Handoff-owned staging and
 direct inspection disable hooks per invocation, so workspace hooks cannot run

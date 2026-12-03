@@ -1033,6 +1033,8 @@ test("corrects an invalid finalization inventory into an environment pause", asy
     guidance: "resolved",
     contentFingerprint:
       paused.pipelineState.repositoryBaseline.contentFingerprint,
+    gitModeFingerprint:
+      paused.pipelineState.repositoryBaseline.contentFingerprint,
     role: "worker",
     phase: "finalization",
     contract: "finalization",

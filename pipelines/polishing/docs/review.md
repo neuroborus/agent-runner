@@ -119,9 +119,10 @@ runner-computed infrastructure fingerprints, and exact per-check evidence. The
 request is reconstructed from durable state rather than depending on the
 candidate-review session. It records `UNCHANGED`, explicitly `ACCEPTED` for a
 complete task-authorized validation change, or `REJECTED` with a finding, all
-bound to the finalized content fingerprint. Approval enters `HANDOFF` directly;
-ordinary findings return to resolution, while evidence rejection follows the
-shared terminal recovery route above.
+bound to the finalized content fingerprint. Approval enters the
+[completion decision](handoff.md#handoff-and-completion-gate). Ordinary findings
+return to resolution, while evidence rejection follows the shared terminal
+recovery route above.
 
 The Worker resolves all current blockers in one batch by `FIX` or evidence-based
 `DISPUTE`. Fixes return through candidate review and then either reuse matching
