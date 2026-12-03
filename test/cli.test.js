@@ -14,6 +14,7 @@ import {
   createRunner,
   DETACHED_RUNTIME_COMPATIBILITY_ENV,
   DETACHED_RUNTIME_COMPATIBILITY_TOKEN,
+  DETACHED_STOP_CHECKPOINT_ENV,
   main,
   listPipelines,
   resolvePipelineConfiguration,
@@ -1730,6 +1731,10 @@ test("detached resume rejects runtime skew with a distinct exit code", async () 
     `${DETACHED_RUNTIME_COMPATIBILITY_TOKEN}-old`,
   );
   assert.match(stderr.read(), /The recovery runtime is incompatible/u);
+  assert.match(
+    stderr.read(),
+    /Restart the Agent Runner MCP server and retry the same idempotency key\./u,
+  );
   assert.doesNotMatch(stderr.read(), /Runtime mismatch/u);
 });
 
@@ -1792,6 +1797,136 @@ test("detached version-18 dispatch rejects before accessing run state", async ()
   });
   assert.equal(exitCode, RUNTIME_VERSION_SKEW_EXIT_CODE);
   assert.equal(accessed, false);
+});
+
+test("detached resume consumes its bindings before constructing the runner", async () => {
+  const environment = {
+    [DETACHED_RUNTIME_COMPATIBILITY_ENV]: DETACHED_RUNTIME_COMPATIBILITY_TOKEN,
+    [DETACHED_STOP_CHECKPOINT_ENV]: "7",
+  };
+  let request;
+  const exitCode = await main(["resume", "--run", RUN_ID], {
+    environment,
+    stdout: createSink().stream,
+    stderr: createSink().stream,
+    createCommandRunner() {
+      assert.equal(DETACHED_RUNTIME_COMPATIBILITY_ENV in environment, false);
+      assert.equal(DETACHED_STOP_CHECKPOINT_ENV in environment, false);
+      return fakeRunner({
+        async resume(input) {
+          request = input;
+          return commandResult();
+        },
+      });
+    },
+  });
+
+  assert.equal(exitCode, 0);
+  assert.deepEqual(request, {
+    runId: RUN_ID,
+    action: null,
+    stopCheckpointRevision: 7,
+    expectedRuntimeCompatibility: DETACHED_RUNTIME_COMPATIBILITY_TOKEN,
+  });
+});
+
+test("detached resume forwards an empty compatibility binding to the skew gate", async () => {
+  const environment = { [DETACHED_RUNTIME_COMPATIBILITY_ENV]: "" };
+  let request;
+  const exitCode = await main(["resume", "--run", RUN_ID], {
+    environment,
+    stdout: createSink().stream,
+    stderr: createSink().stream,
+    runner: fakeRunner({
+      async resume(input) {
+        request = input;
+        return commandResult();
+      },
+    }),
+  });
+
+  assert.equal(exitCode, 0);
+  assert.equal(request.expectedRuntimeCompatibility, "");
+  assert.deepEqual(environment, {});
+});
+
+test("detached resume rejects invalid stop checkpoints before recovery", async () => {
+  for (const binding of [
+    { compatibility: DETACHED_RUNTIME_COMPATIBILITY_TOKEN, checkpoint: "7a" },
+    { compatibility: DETACHED_RUNTIME_COMPATIBILITY_TOKEN, checkpoint: "0" },
+    {
+      compatibility: DETACHED_RUNTIME_COMPATIBILITY_TOKEN,
+      checkpoint: "9007199254740993",
+    },
+    { checkpoint: "7" },
+  ]) {
+    const environment = {
+      ...(binding.compatibility === undefined
+        ? {}
+        : { [DETACHED_RUNTIME_COMPATIBILITY_ENV]: binding.compatibility }),
+      [DETACHED_STOP_CHECKPOINT_ENV]: binding.checkpoint,
+    };
+    const stderr = createSink();
+    const exitCode = await main(["resume", "--run", RUN_ID], {
+      environment,
+      stdout: createSink().stream,
+      stderr: stderr.stream,
+      runner: fakeRunner({
+        async resume() {
+          assert.fail("Invalid checkpoint reached recovery.");
+        },
+      }),
+    });
+
+    assert.equal(exitCode, 1);
+    assert.equal(stderr.read(), "Detached stop checkpoint is invalid.\n");
+    assert.deepEqual(environment, {});
+  }
+});
+
+test("resume with only a compatibility binding reports unavailable recovery codes", async () => {
+  const stderr = createSink();
+  const exitCode = await main(["resume", "--run", RUN_ID], {
+    environment: {
+      [DETACHED_RUNTIME_COMPATIBILITY_ENV]:
+        DETACHED_RUNTIME_COMPATIBILITY_TOKEN,
+    },
+    stdout: createSink().stream,
+    stderr: stderr.stream,
+    runner: fakeRunner({
+      async resume() {
+        throw Object.assign(new Error("private native detail"), {
+          code: "ERR_SYNTHETIC_UNRECOGNIZED",
+        });
+      },
+    }),
+    createCommandRunStore() {
+      assert.fail("Non-IPC failure has no dispatch to publish.");
+    },
+  });
+
+  assert.equal(exitCode, 1);
+  assert.match(stderr.read(), /Recovery failed at \S+ \(unavailable\)/u);
+  assert.doesNotMatch(stderr.read(), /private native detail/u);
+});
+
+test("non-resume commands leave detached bindings untouched", async () => {
+  const environment = {
+    [DETACHED_RUNTIME_COMPATIBILITY_ENV]: DETACHED_RUNTIME_COMPATIBILITY_TOKEN,
+    [DETACHED_STOP_CHECKPOINT_ENV]: "7",
+  };
+  const exitCode = await main(["status", "--run", RUN_ID], {
+    environment,
+    stdout: createSink().stream,
+    stderr: createSink().stream,
+    runner: fakeRunner(),
+  });
+
+  assert.equal(exitCode, 0);
+  assert.deepEqual(environment, {
+    [DETACHED_RUNTIME_COMPATIBILITY_ENV]: DETACHED_RUNTIME_COMPATIBILITY_TOKEN,
+    [DETACHED_STOP_CHECKPOINT_ENV]: "7",
+  });
 });
 
 test("resume rejects conflicting or invalid fix actions", async () => {

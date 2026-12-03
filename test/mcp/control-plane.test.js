@@ -418,8 +418,17 @@ test("admits a detached child only after its identity is durable", async () => {
     },
   });
   const launch = createDetachedLauncher({
+    environment: {
+      [DETACHED_RUNTIME_COMPATIBILITY_ENV]: "stale-compatibility",
+      [DETACHED_STOP_CHECKPOINT_ENV]: "3",
+    },
     spawnProcess(_command, _args, options) {
       assert.deepEqual(options.stdio, ["ignore", "ignore", "ignore", "ipc"]);
+      assert.deepEqual(options.env, {
+        AGENT_RUNNER_PARENT_DISPATCH: "1",
+        [DETACHED_RUNTIME_COMPATIBILITY_ENV]:
+          DETACHED_RUNTIME_COMPATIBILITY_TOKEN,
+      });
       queueMicrotask(() => {
         child.emit("spawn");
         child.emit("message", { type: "dispatch-listening" });

@@ -681,17 +681,25 @@ function resumeAction(values) {
     : Object.freeze({ type: "override-finding", findingId });
 }
 
-function detachedStopCheckpoint(environment) {
-  const value = environment[DETACHED_STOP_CHECKPOINT_ENV];
-  if (value === undefined) return undefined;
+function consumeDetachedBinding(environment) {
+  const binding = {
+    runtimeCompatibility: environment[DETACHED_RUNTIME_COMPATIBILITY_ENV],
+    stopCheckpoint: environment[DETACHED_STOP_CHECKPOINT_ENV],
+  };
+  delete environment[DETACHED_RUNTIME_COMPATIBILITY_ENV];
+  delete environment[DETACHED_STOP_CHECKPOINT_ENV];
+  return binding;
+}
+
+function detachedStopCheckpoint({ runtimeCompatibility, stopCheckpoint }) {
   if (
-    environment[DETACHED_RUNTIME_COMPATIBILITY_ENV] === undefined ||
-    !/^[1-9][0-9]*$/u.test(value) ||
-    !Number.isSafeInteger(Number(value))
+    runtimeCompatibility === undefined ||
+    !/^[1-9][0-9]*$/u.test(stopCheckpoint) ||
+    !Number.isSafeInteger(Number(stopCheckpoint))
   ) {
     throw new Error("Detached stop checkpoint is invalid.");
   }
-  return Number(value);
+  return Number(stopCheckpoint);
 }
 
 export async function main(args = process.argv.slice(2), options = {}) {
@@ -956,6 +964,7 @@ async function runCommand(
   }
 
   let recoveryDispatch;
+  let detachedBinding;
   let recoveryStarted = false;
   let recoveryStage = "runtime-compatibility";
   try {
@@ -1060,6 +1069,8 @@ async function runCommand(
       return 0;
     }
     let lastRefinementProgress;
+    if (command === "resume")
+      detachedBinding = consumeDetachedBinding(environment);
     const commandRunner =
       runner ??
       createCommandRunner({
@@ -1118,16 +1129,16 @@ async function runCommand(
         action: resumeAction(values),
         ...(dispatch === undefined ? {} : { dispatch }),
         ...(expectedRevision === undefined ? {} : { expectedRevision }),
-        ...(environment[DETACHED_STOP_CHECKPOINT_ENV] === undefined
+        ...(detachedBinding.stopCheckpoint === undefined
           ? {}
           : {
-              stopCheckpointRevision: detachedStopCheckpoint(environment),
+              stopCheckpointRevision: detachedStopCheckpoint(detachedBinding),
             }),
-        ...(environment[DETACHED_RUNTIME_COMPATIBILITY_ENV] === undefined
+        ...(detachedBinding.runtimeCompatibility === undefined
           ? {}
           : {
               expectedRuntimeCompatibility:
-                environment[DETACHED_RUNTIME_COMPATIBILITY_ENV],
+                detachedBinding.runtimeCompatibility,
             }),
       };
       recoveryStarted = true;
@@ -1181,7 +1192,7 @@ async function runCommand(
       details !== null &&
       (details.code !== null ||
         recoveryDispatch !== undefined ||
-        environment[DETACHED_RUNTIME_COMPATIBILITY_ENV] !== undefined)
+        detachedBinding?.runtimeCompatibility !== undefined)
     ) {
       if (recoveryDispatch !== undefined) {
         try {

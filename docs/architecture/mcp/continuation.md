@@ -37,6 +37,14 @@ proof accepts these events only when the complete state is unchanged apart
 from revision and timestamp; it is rebuilt for the acknowledged snapshot. The detached compatibility token versions
 this admission protocol independently of the run envelope.
 
+CLI resume consumes the detached compatibility and stop-checkpoint bindings
+once, before it constructs the runner and therefore before dispatch admission,
+recovery, and any Git, provider, or validation child. Their captured values,
+not the inherited environment, drive the runtime-compatibility gate, stop
+settlement, and recovery diagnostics. The launcher contract is unchanged: with
+or without IPC it sets its own compatibility token, forwards a stop checkpoint
+only for stop continuation, and drops any ambient one.
+
 A restarted control plane adopts only matching journal evidence, never arbitrary
 revision movement or transient lease ownership. A live or unverifiable recorded
 child prevents redispatch. A dead/replaced child without a ready event permits
