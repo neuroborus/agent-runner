@@ -1580,6 +1580,7 @@ test("status renders input and fresh-run pause actions", async () => {
     pause,
     state,
     expected,
+    expectedExplanation,
     alsoExpected,
     notExpected,
   } of [
@@ -1607,7 +1608,10 @@ test("status renders input and fresh-run pause actions", async () => {
         snapshotChanges: ["head", "untracked-content"],
       },
       state: {},
-      expected: /Abandon this run and start a fresh run/u,
+      expected:
+        /^Next actions:\n  Abandon this run and start a fresh run from an uncontaminated worktree\.$/mu,
+      expectedExplanation:
+        /^Explanation: A read-only check detected repository changes since the saved snapshot\. A fresh run from an uncontaminated worktree is required\.$/mu,
       alsoExpected: /Changed snapshot domains: head, untracked-content\./u,
     },
     {
@@ -1684,6 +1688,9 @@ test("status renders input and fresh-run pause actions", async () => {
       0,
     );
     assert.match(stdout.read(), expected);
+    if (expectedExplanation !== undefined) {
+      assert.match(stdout.read(), expectedExplanation);
+    }
     if (alsoExpected !== undefined) {
       assert.match(stdout.read(), alsoExpected);
     }

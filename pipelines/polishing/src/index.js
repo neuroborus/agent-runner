@@ -273,7 +273,7 @@ const PUBLIC_PAUSE_EXPLANATIONS = Object.freeze({
   polish_report_rejected:
     "The initial completion report was rejected. Resume authorizes one read-only restatement for the verified candidate; it cannot accept or stage work.",
   read_only_agent_mutated_repository:
-    "A read-only turn contaminated the repository; abandon this run and restart from an uncontaminated worktree.",
+    "A read-only check detected repository changes since the saved snapshot. A fresh run from an uncontaminated worktree is required.",
   task_input_changed: "A task input changed after the run began.",
   task_input_overlaps_changes: "A task input overlaps the writable change set.",
   unexpected_git_identity_change:

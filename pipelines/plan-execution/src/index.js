@@ -322,7 +322,7 @@ const PUBLIC_PAUSE_EXPLANATIONS = Object.freeze({
   project_configuration_changed:
     "The resolved project configuration changed; this run cannot continue.",
   read_only_agent_mutated_repository:
-    "A read-only turn contaminated the repository; abandon this run and restart from an uncontaminated worktree.",
+    "A read-only check detected repository changes since the saved snapshot. A fresh run from an uncontaminated worktree is required.",
   review_output_invalid:
     "The candidate Reviewer result remains invalid and requires an explicit read-only retry.",
   effective_plan_output_invalid:

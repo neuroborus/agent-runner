@@ -458,27 +458,42 @@ test("the Runner records refusal evidence only for the consumed attempt", async 
           .open()
           .resume({ runId: contaminated.runId });
         assert.equal(stopped.pause.reason, "operator_paused");
-        const status = async () =>
-          (
-            await createMcpControlPlane({
-              runner: f.open(),
-              runStore: f.store,
-            }).runStatus({ runId: contaminated.runId })
-          ).pause;
-        const pause = await status();
-        assert.equal(pause.evidence.length, 2);
-        assert.match(pause.evidence[0], /^Retained blocker: A read-only turn/u);
+        const explanation =
+          "A read-only check detected repository changes since the saved snapshot. A fresh run from an uncontaminated worktree is required.";
+        const evidence = "Changed snapshot domains: untracked-content.";
+        const control = createMcpControlPlane({
+          runner: f.open(),
+          runStore: f.store,
+        });
+        const publicPause = async ({ runId, revision }) => {
+          const status = await control.runStatus({ runId });
+          const waited = await control.runWait({
+            runId,
+            cursor: revision,
+            timeoutMs: 0,
+          });
+          assert.equal(waited.timedOut, false);
+          assert.deepEqual(waited.pause, status.pause);
+          return status.pause;
+        };
+        const pause = await publicPause(stopped);
+        assert.deepEqual(pause.evidence, [
+          `Retained blocker: ${explanation}`,
+          evidence,
+        ]);
         assert.deepEqual(pause.nextActions, [{ type: "resume", action: null }]);
         const { run: restored } = await f
           .open()
           .resume({ runId: contaminated.runId });
         assert.deepEqual(restored.pause, contaminated.pause);
         assert.equal(f.restatements.length, 1);
-        const restoredPause = await status();
+        const restoredPause = await publicPause(restored);
         assert.equal(
           restoredPause.reason,
           "read_only_agent_mutated_repository",
         );
+        assert.equal(restoredPause.explanation, explanation);
+        assert.deepEqual(restoredPause.evidence, [evidence]);
         assert.deepEqual(restoredPause.nextActions, [
           { type: "start-new-run", requirement: "uncontaminated-worktree" },
         ]);

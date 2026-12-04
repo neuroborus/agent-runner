@@ -413,7 +413,7 @@ test("plan-execution pause projection distinguishes fresh-run requirements", () 
       reason: "read_only_agent_mutated_repository",
       code: "ERR_READ_ONLY_REPOSITORY_CHANGED",
       explanation:
-        "A read-only turn contaminated the repository; abandon this run and restart from an uncontaminated worktree.",
+        "A read-only check detected repository changes since the saved snapshot. A fresh run from an uncontaminated worktree is required.",
       evidence: ["Changed snapshot domains: unavailable."],
       resumeState: null,
       nextActions: [
@@ -427,6 +427,8 @@ test("plan-execution pause projection distinguishes fresh-run requirements", () 
 });
 
 test("contamination pauses publish only Git-normalized snapshot domains", () => {
+  const explanation =
+    "A read-only check detected repository changes since the saved snapshot. A fresh run from an uncontaminated worktree is required.";
   const contamination = (snapshotChanges) =>
     pausedRun({
       reason: "read_only_agent_mutated_repository",
@@ -448,11 +450,11 @@ test("contamination pauses publish only Git-normalized snapshot domains", () => 
     assert.notEqual(composed, descriptor);
     assert.equal(composed.workflow, descriptor.workflow);
 
-    const projected = composed.projections.pause(
-      contamination(["head", "index"]),
-    );
+    const run = contamination(["head", "index", "refs"]);
+    const projected = composed.projections.pause(run);
+    assert.equal(projected.explanation, explanation);
     assert.deepEqual(projected.evidence, [
-      "Changed snapshot domains: head, index.",
+      "Changed snapshot domains: head, refs, index.",
     ]);
     assert.equal(projected.reason, "read_only_agent_mutated_repository");
     assert.equal(projected.code, "ERR_READ_ONLY_REPOSITORY_CHANGED");
@@ -461,8 +463,23 @@ test("contamination pauses publish only Git-normalized snapshot domains", () => 
       { type: "start-new-run", requirement: "uncontaminated-worktree" },
     ]);
 
+    const retained = composed.projections.pause(
+      pausedRun({
+        reason: "operator_paused",
+        operatorResume: {
+          workflowState: "WAITING_FOR_USER",
+          pause: run.pause,
+          activeTurn: null,
+        },
+      }),
+    );
+    assert.deepEqual(retained.evidence, [`Retained blocker: ${explanation}`]);
+
+    const legacy = composed.projections.pause(contamination());
+    assert.equal(legacy.explanation, explanation);
+    assert.deepEqual(legacy.evidence, unavailable);
+
     for (const snapshotChanges of [
-      undefined,
       ["unknown-domain"],
       ["head", "unknown-domain"],
       ["head", "head"],
@@ -474,10 +491,7 @@ test("contamination pauses publish only Git-normalized snapshot domains", () => 
         unavailable,
       );
     }
-    assert.deepEqual(
-      descriptor.projections.pause(contamination(["head", "index"])).evidence,
-      unavailable,
-    );
+    assert.deepEqual(descriptor.projections.pause(run).evidence, unavailable);
   }
 });
 
