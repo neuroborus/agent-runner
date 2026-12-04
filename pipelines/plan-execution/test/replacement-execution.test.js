@@ -1,9 +1,17 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
+import { inspectFinalizationFile } from "../../../src/config/index.js";
 import {
   createRunStore as createRegistryRunStore,
   migratePipelineState,
@@ -121,6 +129,7 @@ async function fixture(
     mixedDispute = false,
     reconsiderOwnedFinding = false,
     futureContent = "retained future work\n",
+    candidatePackageJson,
   } = {},
 ) {
   let failed = false;
@@ -164,8 +173,14 @@ async function fixture(
       if (
         request.schema === IMPLEMENTATION_SCHEMA &&
         !f.currentRun.pipelineState.effectivePlanRevisions.revisions.length
-      )
+      ) {
         await writeFile(join(request.cwd, "future.txt"), futureContent);
+        if (candidatePackageJson !== undefined)
+          await writeFile(
+            join(request.cwd, "package.json"),
+            candidatePackageJson,
+          );
+      }
       if (
         request.schema === IMPLEMENTATION_SCHEMA &&
         f.currentRun.pipelineState.currentStep === 2
@@ -310,6 +325,12 @@ async function fixture(
       }
     },
   });
+  const baselinePackageJson =
+    candidatePackageJson === undefined
+      ? null
+      : await readFile(join(f.projectPath, "package.json"));
+  const candidatePaths = ["future.txt", "implementation-1.txt"];
+  if (baselinePackageJson !== null) candidatePaths.push("package.json");
   f.runtime.git.measureChanges = async ({
     baseHead,
     expectedContentFingerprint,
@@ -317,7 +338,7 @@ async function fixture(
     baseHead,
     contentFingerprint: expectedContentFingerprint,
     changedLines: captured.size ? 1 : boundaryLines,
-    changedPaths: ["implementation-1.txt", "future.txt"],
+    changedPaths: candidatePaths,
     additions: boundaryLines,
     deletions: 0,
     binaryPaths: [],
@@ -506,15 +527,16 @@ async function fixture(
       );
       if (!captured.has(preservationId)) {
         const changes = [];
-        for (const path of ["future.txt", "implementation-1.txt"]) {
+        for (const path of candidatePaths) {
           const content = await readFile(join(f.projectPath, path));
+          const before = path === "package.json" ? baselinePackageJson : null;
           changes.push({
             before: {
               path,
-              kind: "deleted",
-              hash: null,
-              mode: null,
-              size: 0,
+              kind: before === null ? "deleted" : "file",
+              hash: before === null ? null : hash(before),
+              mode: before === null ? null : "100644",
+              size: before?.length ?? 0,
             },
             after: {
               path,
@@ -552,7 +574,11 @@ async function fixture(
         captured.get(preservationId).changes.map(({ before }) => before.path),
       );
       if (!restored.has(operationId)) {
-        for (const path of paths) await rm(join(f.projectPath, path));
+        for (const path of paths) {
+          if (path === "package.json")
+            await writeFile(join(f.projectPath, path), baselinePackageJson);
+          else await rm(join(f.projectPath, path));
+        }
         restored.set(operationId, {
           complete: true,
           result: await f.runtime.git.snapshot({ allowedPaths: [] }),
@@ -3489,6 +3515,215 @@ for (const crash of ["assessment", "acceptance", "restore", "commit"]) {
   });
 }
 
+const candidatePackageJson = ' {"scripts":{"test":"node --test"}}\n';
+
+test("ready binds restored validation before reconstruction and confirmation detects later edits", async (t) => {
+  const { f, commits } = await fixture(t, {
+    crash: "restore",
+    candidatePackageJson,
+  });
+  await assert.rejects(f.run(), /Interrupted restoration/u);
+  const before = f.currentRun.pipelineState;
+  const bootstrap = f.transitions.find(
+    ({ patch }) => patch?.pipelineState?.validationInfrastructureFingerprint,
+  ).patch.pipelineState;
+  const { validationInfrastructureFingerprint: restoredFingerprint } =
+    bootstrap;
+  assert.deepEqual(
+    bootstrap.validationInfrastructure,
+    before.validationInfrastructure,
+  );
+  assert.notEqual(
+    before.validationInfrastructureFingerprint,
+    restoredFingerprint,
+  );
+  const restoredBaseline = await f.runtime.git.snapshot({
+    allowedPaths: before.repositoryBaseline.allowedPaths,
+  });
+  assert.equal(restoredBaseline.clean, true);
+  assert.equal(
+    restoredBaseline.head,
+    before.replacementExecution.separations[0].snapshot.head,
+  );
+
+  const worker = f.runtime.adapters.worker;
+  const run = worker.run;
+  worker.run = async (request) => {
+    if (request.schema === IMPLEMENTATION_SCHEMA) {
+      const ready = f.transitions.find(
+        ({ patch }) =>
+          patch?.pipelineState?.replacementExecution.separations[0]?.phase ===
+          "ready",
+      ).patch.pipelineState;
+      assert.deepEqual(ready.repositoryBaseline, restoredBaseline);
+      assert.equal(
+        ready.validationInfrastructureFingerprint,
+        restoredFingerprint,
+      );
+      for (const field of [
+        "validationInfrastructure",
+        "validationSchedule",
+        "requiredChecks",
+        "effectiveValidation",
+        "commitSizeAssessment",
+      ])
+        assert.deepEqual(ready[field], before[field]);
+      await writeFile(join(request.cwd, "package.json"), candidatePackageJson);
+    }
+    return run(request);
+  };
+
+  const result = await f.run();
+  assert.equal(result.pipelineState.finalizationResult.validationChanged, true);
+  assert.equal(
+    result.pipelineState.finalizationResult.validationInfrastructureFingerprint,
+    before.validationInfrastructureFingerprint,
+  );
+  assert.equal(result.pause.reason, "confirmation_output_invalid");
+  assert.deepEqual(result.pause.evidence, [
+    "Reviewer field validationChange violated matches-finalization-change.",
+  ]);
+  assert.equal(commits(), 0);
+});
+
+for (const failure of ["receipt", "fingerprint read", "snapshot recheck"]) {
+  test(`failed ${failure} leaves the prior validation binding at restore`, async (t) => {
+    const { f, commits } = await fixture(t, {
+      crash: "restore",
+      candidatePackageJson,
+    });
+    await assert.rejects(f.run(), /Interrupted restoration/u);
+    const before = f.currentRun.pipelineState;
+    const packagePath = join(f.projectPath, "package.json");
+    if (failure === "receipt")
+      await writeFile(packagePath, candidatePackageJson);
+
+    const git = f.runtime.git;
+    const fingerprint = git.validationInfrastructureFingerprint;
+    let reads = 0;
+    git.validationInfrastructureFingerprint = async (options) => {
+      reads++;
+      if (failure === "fingerprint read")
+        throw new Error("Interrupted validation fingerprint read");
+      const digest = await fingerprint(options);
+      await writeFile(packagePath, candidatePackageJson);
+      return digest;
+    };
+
+    if (failure === "fingerprint read") {
+      await assert.rejects(f.run(), /Interrupted validation fingerprint read/u);
+    } else {
+      const paused = await f.run();
+      assert.equal(paused.pause.reason, "unsafe_git_state");
+      assert.equal(paused.pause.code, "ERR_READ_ONLY_REPOSITORY_CHANGED");
+    }
+    const after = f.currentRun.pipelineState;
+    assert.equal(reads, failure === "receipt" ? 0 : 1);
+    assert.equal(after.replacementExecution.separations[0].phase, "restore");
+    assert.deepEqual(after.repositoryBaseline, before.repositoryBaseline);
+    assert.equal(
+      after.validationInfrastructureFingerprint,
+      before.validationInfrastructureFingerprint,
+    );
+    assert.equal(commits(), 0);
+  });
+}
+
+async function restoreWithGuidanceDrift(t, guidanceProblem) {
+  const infrastructureRoot = await mkdtemp(join(tmpdir(), "finalization-"));
+  t.after(() => rm(infrastructureRoot, { recursive: true, force: true }));
+  const finalization = "finalization.md";
+  const guidancePath = join(infrastructureRoot, finalization);
+  await writeFile(guidancePath, "# Finalization\n");
+  const { f, captured, restored, turns } = await fixture(t, {
+    crash: "restore",
+    modeSettings: { finalization },
+    candidatePackageJson,
+  });
+  f.runtime.finalization.inspectFile = ({ path }) =>
+    inspectFinalizationFile({
+      path,
+      projectPath: f.projectPath,
+      infrastructureRoot,
+    });
+  await assert.rejects(f.run(), /Interrupted restoration/u);
+  const before = f.currentRun;
+  assert.ok(
+    before.pipelineState.validationInfrastructure.includes(
+      `finalization://${finalization}`,
+    ),
+  );
+  const { operationId, preservationId, phase } =
+    before.pipelineState.replacementExecution.separations[0];
+  assert.equal(phase, "restore");
+  const saved = structuredClone(captured.get(preservationId));
+  const receipt = restored.get(operationId);
+  assert.notEqual(
+    before.pipelineState.repositoryBaseline.contentFingerprint,
+    receipt.result.contentFingerprint,
+  );
+  const turnCount = turns.length;
+  await rm(guidancePath);
+  if (guidanceProblem === "invalid") await mkdir(guidancePath);
+  return {
+    f,
+    before,
+    async assertRestorationRetained() {
+      assert.equal(turns.length, turnCount);
+      assert.deepEqual(captured.get(preservationId), saved);
+      assert.equal(restored.get(operationId), receipt);
+      await f.runtime.git.assertUnchanged(receipt.result);
+    },
+  };
+}
+
+test("operator stop reconciles verified restoration with missing external finalization guidance", async (t) => {
+  const { f, before, assertRestorationRetained } =
+    await restoreWithGuidanceDrift(t, "missing");
+
+  const reconciled = await runPlanExecution({
+    run: before,
+    runtime: f.runtime,
+    settings: SETTINGS,
+    operatorStop: true,
+  });
+
+  assert.deepEqual(reconciled.pipelineState, before.pipelineState);
+  assert.equal(reconciled.pause, before.pause);
+  assert.equal(reconciled.activeTurn, null);
+  await assertRestorationRetained();
+});
+
+for (const [guidanceProblem, code] of [
+  ["missing", "ERR_FINALIZATION_GUIDANCE_MISSING"],
+  ["invalid", "ERR_FINALIZATION_FILE_INVALID"],
+]) {
+  test(`ordinary resume pauses at verified restoration with ${guidanceProblem} external finalization guidance`, async (t) => {
+    const { f, before, assertRestorationRetained } =
+      await restoreWithGuidanceDrift(t, guidanceProblem);
+
+    const result = await f.run();
+
+    assert.equal(result.pipelineState.workflowState, "WAITING_FOR_USER");
+    assert.equal(result.pause.reason, `finalization_skill_${guidanceProblem}`);
+    assert.equal(result.pause.code, code);
+    assert.equal(
+      result.pause.skillPath,
+      before.pipelineState.finalizationGuidance.skillPath,
+    );
+    assert.match(result.pause.explanation, /start a new run/u);
+    assert.throws(() =>
+      planExecutionPipeline.validateResumeAction(result, null),
+    );
+    assert.deepEqual(result.pipelineState, {
+      ...before.pipelineState,
+      workflowState: "WAITING_FOR_USER",
+    });
+    assert.equal(result.activeTurn, null);
+    await assertRestorationRetained();
+  });
+}
+
 for (const [change, checkpoint] of [
   ["frozen input", "ready"],
   ["frozen input", "restore"],
@@ -3560,6 +3795,11 @@ for (const [change, checkpoint] of [
         JSON.stringify(stopped.pause),
       );
       assert.equal(stopped.pipelineState.resolvedSummary, null);
+      assert.equal(stopped.pipelineState.validationInfrastructure, null);
+      assert.equal(
+        stopped.pipelineState.validationInfrastructureFingerprint,
+        null,
+      );
       assert.equal(stopped.pipelineState.workflowState, "WAITING_FOR_USER");
       assert.equal(
         stopped.pipelineState.replacementExecution.separations[0].phase,

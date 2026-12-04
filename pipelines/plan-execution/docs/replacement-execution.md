@@ -111,14 +111,31 @@ capture revision even when capability preparation has published events. The
 entire unfinished candidate is captured and every byte read back before any
 removal. One journaled restoration restores all captured paths to their saved
 accepted baseline without touching the index. Its verified clean snapshot is
-published before ordinary Worker implementation. Interrupted restoration settles
-through the same operation before generic repository-drift checks; substituted
-storage, controls or unrelated content cause a safety pause.
+published before ordinary Worker implementation. After verifying the restoration
+receipt and clean expected HEAD, Runner fingerprints the established validation
+infrastructure and rechecks the observed snapshot with the read-only guard.
+The first durable `ready` transition records the digest with the clean repository
+baseline and retains the reviewed inventory, schedule and historical receipts.
+When settling after input invalidation, the inventory and digest stay null.
+Finalization compares the candidate against this binding, and terminal confirmation
+evaluates any validation change made during reconstruction or later candidate work.
+
+Interrupted restoration settles through the same operation before generic
+repository-drift checks; substituted storage, controls or unrelated content cause
+a safety pause. A pending `restore` can establish the binding after verification.
+Existing `ready` records and their accepted evidence are retained because current
+workspace bytes cannot prove what was measured at their publication.
 Ready publication retires the former candidate's pending correction marker
 before entering `IMPLEMENT`, retaining consumed lineage budgets and owned findings.
 Immediate pause/cancellation recovery settles an already journaled restoration
 before inspecting generic drift. Recovery cannot start capture or a new
 restoration; unstarted operations remain suspended until an authorized resume.
+If fingerprinting fails during a stop, Runner rechecks the verified restored
+snapshot and can settle the stop at `restore`, retaining the prior binding and
+saved bytes. An authorized resume must verify the receipt again and establish
+the new binding before publishing `ready`. If resume confirms the frozen
+finalization file is missing or unsafe, Runner records the fresh-run pause at
+`restore`, retaining the receipt, prior binding and saved bytes.
 
 Worker reconstructs only the selected replacement from verified external
 manifest and content-addressed blob references. The state service verifies all

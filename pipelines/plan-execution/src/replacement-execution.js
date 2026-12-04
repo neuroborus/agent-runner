@@ -428,10 +428,62 @@ export function createReplacementCoordinator({
       throw new Error(
         "Replacement baseline is not the preserved accepted baseline.",
       );
+    const { validationInfrastructure } = state();
+    let validationInfrastructureFingerprint = null;
+    if (validationInfrastructure !== null) {
+      try {
+        validationInfrastructureFingerprint = await fingerprintInfrastructure(
+          validationInfrastructure,
+        );
+      } catch (cause) {
+        if (stopping) {
+          // Settle the verified effect without publishing ready. The saved
+          // baseline still describes the former candidate until resume rebinds it.
+          await runtime.git.assertUnchanged(baseline);
+          return false;
+        }
+        const guidance = state().finalizationGuidance;
+        const isInvalid = cause?.code === "ERR_FINALIZATION_FILE_INVALID";
+        if (
+          (!isInvalid && cause?.code !== "ERR_INVALID_PLAN_EXECUTION_STATE") ||
+          guidance?.selection !== "file" ||
+          !validationInfrastructure.includes(guidance.skillPath)
+        )
+          throw cause;
+        const { configuredPolicy, skillPath } = guidance;
+        if (!isInvalid) {
+          // A generic state error requires separate proof of absence.
+          const inspection = await runtime.finalization
+            .inspectFile({
+              path: configuredPolicy === "auto" ? skillPath : configuredPolicy,
+              policy: configuredPolicy,
+            })
+            .catch(() => null);
+          if (inspection?.exists !== false) throw cause;
+        }
+        await runtime.git.assertUnchanged(baseline);
+        await pause(
+          isInvalid
+            ? "finalization_skill_invalid"
+            : "finalization_skill_missing",
+          {
+            code: isInvalid ? cause.code : "ERR_FINALIZATION_GUIDANCE_MISSING",
+            explanation: isInvalid
+              ? "The frozen finalization guidance path is no longer safe or canonical. Repair it and start a new run."
+              : "The frozen finalization guidance file is missing. Restore it and start a new run.",
+            evidence: [skillPath],
+            skillPath,
+          },
+        );
+        return false;
+      }
+    }
+    await runtime.git.assertUnchanged(baseline);
     await saveSeparation(
       { ...entry, phase: "ready" },
       {
         repositoryBaseline: baseline,
+        validationInfrastructureFingerprint,
         ...(state().resolvedSummary === null
           ? {}
           : { workflowState: "IMPLEMENT" }),
