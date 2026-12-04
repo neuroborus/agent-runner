@@ -799,6 +799,7 @@ test("combined changed BLOCKED pauses atomically and cold-resumes without replay
     "completedCommits",
     "stepImplementation",
     "correctionHistory",
+    "primaryFindings",
     "sameFindingRounds",
     "disputeHistory",
     "findingArbitrations",
@@ -819,13 +820,16 @@ test("combined changed BLOCKED pauses atomically and cold-resumes without replay
     paused.counters.correctionRounds,
     beforeRepair.counters.correctionRounds,
   );
-  assert.deepEqual(paused.pipelineState.primaryFindings, []);
   const findingReport = paused.pipelineState.workReports.findLast(
     ({ phase }) => phase === "CLEAN_CONFIRM",
   );
   assert.deepEqual(
     findingReport.findings.map(({ id }) => id),
     ["R1", "R2"],
+  );
+  assert.deepEqual(
+    paused.pipelineState.primaryFindings,
+    findingReport.findings,
   );
   for (const field of [
     "candidateConfirmationFingerprint",

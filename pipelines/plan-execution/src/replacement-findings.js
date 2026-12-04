@@ -523,6 +523,32 @@ export function retainReplacementFindingAccounting(
     // Repair clears gate proof while retaining the payload behind each count.
     after = { ...after, primaryFindings: before.primaryFindings };
   }
+  const priorReviewFindings = reviewFindings(before);
+  const nextReviewFindings = reviewFindings(after);
+  const primaryIds = new Set(after.primaryFindings.map(({ id }) => id));
+  const reviewerIds = new Set(
+    [...priorReviewFindings, ...nextReviewFindings].map(({ id }) => id),
+  );
+  const tracksVersions = tracksReplacementFindingVersions(before);
+  const retiredPrimaryIds = new Set(
+    before.primaryFindings
+      .map(({ id }) => id)
+      .filter(
+        (id) => !primaryIds.has(id) && (tracksVersions || reviewerIds.has(id)),
+      ),
+  );
+  // Retire overlapping working counts with their Worker payloads before
+  // retaining Reviewer decisions.
+  if (retiredPrimaryIds.size > 0) {
+    after = {
+      ...after,
+      sameFindingRounds: Object.fromEntries(
+        Object.entries(after.sameFindingRounds).filter(
+          ([id]) => !retiredPrimaryIds.has(id),
+        ),
+      ),
+    };
+  }
   const records = new Map(
     after.replacementExecution.findingAccounting.map((entry) => [
       key(entry.id, entry.fingerprint),
@@ -701,13 +727,13 @@ export function retainReplacementFindingAccounting(
       currentStep: before.currentStep,
       effectivePlanRevisions: before.effectivePlanRevisions,
     },
-    new Set(reviewFindings(after).map(({ id }) => id)),
-    reviewFindings(before),
+    new Set(nextReviewFindings.map(({ id }) => id)),
+    priorReviewFindings,
     [],
   );
   // Completion can remove the last active payload in the same transition.
   // Retire its requests before losing that version binding.
-  for (const finding of reviewFindings(before)) {
+  for (const finding of priorReviewFindings) {
     const reference = ownedVersion(
       { ...after, currentStep: before.currentStep },
       finding.id,
@@ -755,29 +781,12 @@ export function retainReplacementFindingAccounting(
     );
   }
   const previous = new Map(
-    reviewFindings(before).map((finding) => [finding.id, finding]),
+    priorReviewFindings.map((finding) => [finding.id, finding]),
   );
-  const primaryIds = new Set(after.primaryFindings.map(({ id }) => id));
-  const retiredPrimaryIds = new Set(
-    tracksReplacementFindingVersions(before)
-      ? before.primaryFindings
-          .map(({ id }) => id)
-          .filter((id) => !primaryIds.has(id))
-      : [],
-  );
-  // The exact primary version retains its ledger count. Its working count
-  // must not become the independent Reviewer's count when the payload clears.
-  if (retiredPrimaryIds.size > 0) {
-    next.sameFindingRounds = Object.fromEntries(
-      Object.entries(next.sameFindingRounds).filter(
-        ([id]) => !retiredPrimaryIds.has(id),
-      ),
-    );
-  }
   const changed = new Set();
   const replacement = tracksReplacementFindingVersions(after);
   const savedLocalIds = new Set([...localRecords.values()].map(({ id }) => id));
-  for (const finding of reviewFindings(after)) {
+  for (const finding of nextReviewFindings) {
     const prior = previous.get(finding.id);
     const fingerprint = findingPayloadFingerprint(finding);
     if (prior && findingPayloadFingerprint(prior) === fingerprint) continue;

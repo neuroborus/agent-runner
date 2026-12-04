@@ -22,14 +22,13 @@ Finalization failures that require code changes consume fix rounds too.
 A blocked correction round is recorded after a completed fix when candidate
 review or finalization fails, or when terminal confirmation returns
 findings to its correction state. Persist its content fingerprint and exact
-finalization issue or review finding IDs. This diagnostic history is bounded and uses exact IDs;
-do not add fuzzy or semantic finding matching. Track consecutive exact-ID
-counts separately so the configured stable-finding limit remains enforceable
-beyond the retained diagnostic-history window.
+finalization issue or review finding IDs. This bounded diagnostic history uses
+exact IDs. Track consecutive counts separately so the configured stable-finding
+limit remains enforceable beyond the retained diagnostic-history window.
 
 No-progress detection in V1 is intentionally simple:
 
-- if the same stable finding ID remains open for `maxSameFindingRounds` consecutive rounds, pause;
+- if a finding reaches `maxSameFindingRounds` consecutive rounds, pause;
 - do not implement fuzzy/semantic similarity detection.
 
 Independent-mode disputes do not consume fix rounds. After `maxDisputesPerFinding` upheld
@@ -41,6 +40,21 @@ Lazy mode never invokes Reviewer or Arbiter and therefore has no dispute
 budget. Content confirmation findings return to `CHECK_AND_FIX`; the existing fix,
 stable-finding, and stagnation counters remain bounded, and
 `--extra-fix-rounds` extends only the fix allowance without resetting history.
+
+Combined primary convergence counts consecutive Worker reports of the same
+exact finding payload. Reusing an ID for a different payload starts a new
+count. Check/fix reconciliation preserves the active payload with its count
+while invalidating gate evidence for changed content. This includes partial
+repairs that return `BLOCKED`. When an ordinary pending-correction checkpoint
+lacks active primary findings, the saved count is eligible to carry forward if
+the latest correction names the ID and the saved independent findings contain
+no finding with that ID.
+Same-step finding reports must identify the exact payload unambiguously through
+`CLEAN_CONFIRM`. When the step has no finding reports, the saved ID-only count
+carries forward and the next finding confirmation binds the payload for
+subsequent rounds. A `CLEAN` result retires Worker-owned counts before independent
+`REVIEW`, including counts whose same-step reports establish Worker ownership
+but describe multiple payloads for the ID.
 
 Reaching any limit **never** means accept-and-continue.
 

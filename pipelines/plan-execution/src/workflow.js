@@ -2087,7 +2087,7 @@ Include every listed command exactly once in requiredChecks with its actual cano
             repositoryBaseline: reconciledRepository,
             ...(contentChanged
               ? {
-                  ...clearedCandidateAndTerminalGate(),
+                  ...clearedRepairGates(current),
                   previousFindings:
                     current.findings.length === 0
                       ? current.previousFindings
@@ -2120,7 +2120,7 @@ Include every listed command exactly once in requiredChecks with its actual cano
       await transition(
         {
           ...current,
-          ...clearedCandidateAndTerminalGate(),
+          ...clearedRepairGates(current),
           workflowState: "CHECK_AND_FIX",
           repositoryBaseline: reconciledRepository,
           previousFindings:
@@ -2891,7 +2891,7 @@ Include every listed command exactly once in requiredChecks with its actual cano
             changedCorrection || changedLazyCheck
               ? {
                   ...current,
-                  ...clearedCandidateAndTerminalGate(),
+                  ...clearedRepairGates(current),
                   workflowState: candidateCheckpoint(current.settings),
                   repositoryBaseline: nextRepositoryBaseline,
                   previousFindings:
@@ -3257,7 +3257,7 @@ Include every listed command exactly once in requiredChecks with its actual cano
           await transition(
             {
               ...current,
-              ...clearedCandidateAndTerminalGate(),
+              ...clearedRepairGates(current),
               customCandidate: candidate,
               ...(current.workflowState === "RESOLVE_FINDINGS"
                 ? {
@@ -3997,6 +3997,17 @@ Include every listed command exactly once in requiredChecks with its actual cano
     return state().lazyCorrections.find((correction) =>
       lazyCorrectionMatchesScope(correction, scope),
     );
+  }
+
+  function clearedRepairGates(current) {
+    return {
+      ...clearedCandidateAndTerminalGate(),
+      // The prior Worker payload owns its working count until the next clean
+      // confirmation, even when a repair invalidates gate proof.
+      ...(current.workflowState === "CHECK_AND_FIX"
+        ? { primaryFindings: current.primaryFindings }
+        : {}),
+    };
   }
 
   function markPendingLazyCorrectionCharged(current) {
@@ -5064,6 +5075,56 @@ ${JSON.stringify(
     return verifyFinalizationGuidance();
   }
 
+  function primaryCountPayloads(current) {
+    const payloads = new Map(
+      current.primaryFindings.map((finding) => [finding.id, finding]),
+    );
+    if (
+      payloads.size > 0 ||
+      !current.pendingCorrection ||
+      tracksReplacementFindingVersions(current)
+    )
+      return payloads;
+
+    // Older ordinary checkpoints may have cleared the active payload when
+    // publishing a repair. Reports are deduplicated, so their order cannot
+    // resolve conflicting evidence for an ID.
+    const reports = current.workReports.filter(
+      ({ step, findings }) =>
+        step === current.currentStep && findings?.length > 0,
+    );
+    const reviewerIds = new Set(
+      [...current.findings, ...current.previousFindings].map(({ id }) => id),
+    );
+    for (const id of current.correctionHistory.at(-1)?.findingIds ?? []) {
+      if (!Object.hasOwn(current.sameFindingRounds, id) || reviewerIds.has(id))
+        continue;
+      if (reports.length === 0) {
+        // A reportless checkpoint uses the saved ID until the next confirmation.
+        payloads.set(id, null);
+        continue;
+      }
+      const evidence = reports.flatMap(({ phase, findings }) =>
+        findings
+          .filter((finding) => finding.id === id)
+          .map((finding) => ({ phase, finding })),
+      );
+      const previous = evidence[0]?.finding;
+      if (
+        previous &&
+        evidence.every(({ phase }) => phase === "CLEAN_CONFIRM")
+      ) {
+        // Worker ownership is sufficient to retire the count on CLEAN, even
+        // when conflicting payloads prevent carrying it forward on FINDINGS.
+        const unambiguous = evidence.every(({ finding }) =>
+          isDeepStrictEqual(finding, previous),
+        );
+        payloads.set(id, unambiguous ? previous : undefined);
+      }
+    }
+    return payloads;
+  }
+
   function correctionUpdate({
     fingerprint,
     finalizationIssueIds,
@@ -5072,10 +5133,13 @@ ${JSON.stringify(
   }) {
     const current = state();
     const currentCounters = counters();
-    const matchesPrimaryFinding = (finding) =>
-      current.primaryFindings.some((previous) =>
-        isDeepStrictEqual(previous, finding),
-      );
+    const priorPrimaryPayloads = confirmedPrimaryFindings
+      ? primaryCountPayloads(current)
+      : null;
+    const matchesPrimaryFinding = (finding) => {
+      const previous = priorPrimaryPayloads?.get(finding.id);
+      return previous === null || isDeepStrictEqual(previous, finding);
+    };
     if (!current.pendingCorrection) {
       return Object.freeze({
         counters: currentCounters,
@@ -6123,7 +6187,7 @@ ${plannedStepContext(step)}${
     const next = {
       ...current,
       repositoryBaseline,
-      ...(changed ? clearedCandidateAndTerminalGate() : {}),
+      ...(changed ? clearedRepairGates(current) : {}),
       ...(reservation?.phase === "IMPLEMENT"
         ? { primaryFindings: current.primaryFindings }
         : {}),
@@ -7578,15 +7642,16 @@ ${JSON.stringify(primaryFindings(state()), null, 2)}${lazyCorrectionPrompt(corre
           summary: result.summary,
         });
         if (changed) {
+          const reconciled = state();
           const nextCounters =
             alreadyCharged || counters().fixRounds > fixRoundsBeforeTurn
               ? counters()
               : { ...counters(), fixRounds: counters().fixRounds + 1 };
           await transition(
             {
-              ...state(),
+              ...reconciled,
               availabilityCorrectionCharged: false,
-              ...clearedCandidateAndTerminalGate(),
+              ...clearedRepairGates(reconciled),
               workflowState: "CHECK_AND_FIX",
               workReports,
               previousFindings:
@@ -7739,9 +7804,7 @@ ${JSON.stringify(primaryFindings(state()), null, 2)}${lazyCorrectionPrompt(corre
         return false;
       }
       try {
-        const trackPrimaryVersions =
-          combinedReview(current.settings) &&
-          tracksReplacementFindingVersions(current);
+        const combined = combinedReview(current.settings);
         const output = await runRole(
           "worker",
           CANDIDATE_CLEAN_CONFIRM_SCHEMA,
@@ -7754,7 +7817,7 @@ ${plannedStepContext(step)}
 Inspected candidate fingerprint: ${inspectedFingerprint}
 
 Previous candidate-confirmation findings for this step:
-${JSON.stringify(combinedReview(current.settings) ? current.primaryFindings : current.previousFindings, null, 2)}${lazyCorrectionPrompt(correction)}`,
+${JSON.stringify(combined ? current.primaryFindings : current.previousFindings, null, 2)}${lazyCorrectionPrompt(correction)}`,
           {
             checkpoint: roleCheckpoint,
             candidateInfrastructureFingerprint: inspectedValidationFingerprint,
@@ -7772,9 +7835,7 @@ ${JSON.stringify(combinedReview(current.settings) ? current.primaryFindings : cu
           output,
           reviewFindingHistory(
             current,
-            combinedReview(current.settings)
-              ? current.primaryFindings
-              : current.previousFindings,
+            combined ? current.primaryFindings : current.previousFindings,
           ),
           { clean: true },
         );
@@ -7827,7 +7888,7 @@ ${JSON.stringify(combinedReview(current.settings) ? current.primaryFindings : cu
             fingerprint: confirmedFingerprint,
             finalizationIssueIds: [],
             findingIds: result.findings.map(({ id }) => id),
-            primaryFindings: trackPrimaryVersions ? result.findings : undefined,
+            primaryFindings: combined ? result.findings : undefined,
           });
           await transition(
             {
@@ -7839,7 +7900,7 @@ ${JSON.stringify(combinedReview(current.settings) ? current.primaryFindings : cu
                 findings: result.findings,
               }),
               pendingLazyCorrection: null,
-              ...(combinedReview(current.settings)
+              ...(combined
                 ? {
                     primaryFindings: result.findings,
                     candidateReviewResult: null,
@@ -7869,26 +7930,34 @@ ${JSON.stringify(combinedReview(current.settings) ? current.primaryFindings : cu
           );
           return true;
         }
-        const checkpoint = combinedReview(current.settings)
+        const checkpoint = combined
           ? { workflowState: "REVIEW" }
           : await checkpointAfterCandidateConvergence(confirmedFingerprint, {
               candidateReviewResult,
               candidateReviewedFingerprint: confirmedFingerprint,
               candidateConfirmationFingerprint: confirmedFingerprint,
             });
+        const primaryPayloads = combined ? primaryCountPayloads(current) : null;
         await transition(
           {
             ...state(),
             ...checkpoint,
             pendingLazyCorrection: null,
-            candidateReviewResult: combinedReview(current.settings)
-              ? null
-              : candidateReviewResult,
-            candidateReviewedFingerprint: combinedReview(current.settings)
+            candidateReviewResult: combined ? null : candidateReviewResult,
+            candidateReviewedFingerprint: combined
               ? null
               : confirmedFingerprint,
             candidateConfirmationFingerprint: confirmedFingerprint,
             primaryFindings: [],
+            ...(primaryPayloads?.size > 0
+              ? {
+                  sameFindingRounds: Object.fromEntries(
+                    Object.entries(current.sameFindingRounds).filter(
+                      ([id]) => !primaryPayloads.has(id),
+                    ),
+                  ),
+                }
+              : {}),
             findings: [],
             previousFindings: current.previousFindings,
             pendingCorrection: current.pendingCorrection,
