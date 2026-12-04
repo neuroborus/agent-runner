@@ -8,6 +8,7 @@ import {
 } from "../platform/index.js";
 import {
   clientAttributionFingerprint,
+  CODEX_STORAGE_IDENTITY,
   DEFAULT_CLIENT_ATTRIBUTION,
   isAdapterDiagnosticClass,
   normalizeClientAttribution,
@@ -27,13 +28,14 @@ import {
   normalizeModelCompletions,
 } from "./model-completion.js";
 import { normalizeObservationState } from "./observations.js";
+import { normalizeStorageCustody } from "./storage-custody.js";
 import {
   validStopBoundary,
   validStopTiming,
   validStopSettlement,
 } from "./stop-contract.js";
 
-export const RUN_STATE_SCHEMA_VERSION = 33;
+export const RUN_STATE_SCHEMA_VERSION = 34;
 export const RUNTIME_COMPATIBILITY_VERSION = 1;
 export const RUNTIME_COMPATIBILITY = Object.freeze({
   runnerVersion: RUNTIME_COMPATIBILITY_VERSION,
@@ -81,6 +83,7 @@ const SUPPORTED_RUN_STATE_SCHEMA_VERSIONS = new Set([
   30,
   31,
   // Version 32 was withdrawn and is not readable.
+  33,
   RUN_STATE_SCHEMA_VERSION,
 ]);
 
@@ -1619,6 +1622,8 @@ export function normalizeExecutionResource(
   if (value === null || (value === undefined && schemaVersion < 9)) return null;
   if (schemaVersion < 9) fail("Legacy runs cannot grant storage ownership.");
   assertRecord(value, "run.executionResource");
+  if (value.commandIdentity === CODEX_STORAGE_IDENTITY)
+    return normalizeStorageCustody(value, schemaVersion);
   const fields = [
     "id",
     "hostname",

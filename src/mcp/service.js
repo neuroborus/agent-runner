@@ -425,6 +425,19 @@ async function detachedResult(operation) {
   try {
     return result(await operation());
   } catch (error) {
+    if (
+      error instanceof RunStoreError &&
+      error.code === "ERR_RETAINED_SCRATCH_RETRY_BLOCKED"
+    )
+      return {
+        ...result({
+          code: error.code,
+          message: error.message,
+          retainedScratchFailure: error.retainedScratchFailure,
+          retryable: false,
+        }),
+        isError: true,
+      };
     if (!(error instanceof RunStoreError) || !error.dispatchFailure) {
       const ownershipFailure = ownershipFailureResult(error);
       if (ownershipFailure !== null) return ownershipFailure;
@@ -546,6 +559,7 @@ function executionProjection(run, leaseOwner) {
           !waitIsTerminal(run)) ||
         run.activeTurn !== null ||
         run.executionProcess !== null ||
+        run.executionResource != null ||
         run.preparation != null
       ? "interrupted"
       : "idle";
@@ -561,7 +575,10 @@ function executionProjection(run, leaseOwner) {
   };
 }
 
-function statusProjection({ directoryPath, run }, leaseOwner) {
+function statusProjection(
+  { directoryPath, run, storageCustody, retainedScratchFailure },
+  leaseOwner,
+) {
   const pipeline = getPipeline(run.pipelineId);
   const status = pipeline.projections.status(run);
   const clarification = pipeline.projections.clarification(run);
@@ -589,6 +606,8 @@ function statusProjection({ directoryPath, run }, leaseOwner) {
           }
         : null,
     execution: executionProjection(run, leaseOwner),
+    storageCustody: storageCustody ?? null,
+    ...(retainedScratchFailure === undefined ? {} : { retainedScratchFailure }),
     workspacePreparation:
       run.workspacePreparation == null ? null : { status: "pending" },
     currentStep: status.currentStep,
@@ -825,7 +844,9 @@ export function createMcpControlPlane(options = {}) {
       const remaining = Math.ceil(deadline - dispatchClock());
       if (!Number.isFinite(remaining) || remaining <= 0) break;
       const exitedBeforeInspection = childExit !== undefined;
-      const run = (await inspect(() => runner.status(runIdValue))).run;
+      const { run, retainedScratchFailure } = await inspect(() =>
+        runner.status(runIdValue),
+      );
       if (
         stopCheckpointRevision !== null &&
         (run.stopRequest === null ||
@@ -842,6 +863,17 @@ export function createMcpControlPlane(options = {}) {
           }),
         );
       if (proof.ready && stopCheckpointRevision === null) return;
+      if (
+        stopCheckpointRevision === null &&
+        retainedScratchFailure?.nextAction === "cancel"
+      )
+        throw Object.assign(
+          new RunStoreError(
+            "The retained Codex attempt cannot retry. Use run_cancel at the inspected revision to close the open checkpoint.",
+            { code: "ERR_RETAINED_SCRATCH_RETRY_BLOCKED" },
+          ),
+          { retainedScratchFailure },
+        );
       if (childExit !== undefined) {
         if (!exitedBeforeInspection) continue;
         const skew = childExit.exitCode === RUNTIME_VERSION_SKEW_EXIT_CODE;
@@ -1173,7 +1205,10 @@ export function createMcpControlPlane(options = {}) {
       }
       const leaseOwner = await runStore.inspectRunLeaseOwner(input.runId);
       const projection = await projectStatus(current, leaseOwner);
-      if (waitIsTerminal(run)) {
+      if (
+        waitIsTerminal(run) ||
+        projection.retainedScratchFailure?.nextAction === "cancel"
+      ) {
         return { ...projection, timedOut: false };
       }
       const { execution } = projection;

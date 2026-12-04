@@ -13,6 +13,7 @@ import {
   matchesWritableAvailabilityRetirement,
   matchesWritableCatalogReservation,
   prepareWritableResultRecovery,
+  retainedScratchRestatement,
   upgradeLegacyWritableResult,
   writableLossCheckpoint,
   writableResultDiagnostic,
@@ -2118,6 +2119,7 @@ export const planExecutionPipeline = Object.freeze({
   matchesAvailabilityRetirement: matchesWritableAvailabilityRetirement,
   readRestatementStart: (state) =>
     state.writableResult?.restatementStartedAfter,
+  retainedScratchRestatement,
   matchesCatalogReservation(previous, next, binding) {
     const before = catalogTransitionPredecessor(previous, next);
     return (

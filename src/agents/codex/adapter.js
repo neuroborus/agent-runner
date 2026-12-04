@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { isDeepStrictEqual, promisify } from "node:util";
 
 import {
+  createOwnershipDiagnostic,
   executeOwnedProcess,
   ownershipDiagnosticFrom,
   spawnOwnedProcess,
@@ -38,6 +39,7 @@ import { MAX_HTTP_ERROR_BYTES, parseHttpError } from "./http-error.js";
 import {
   executeCodexLocalCommit,
   probeCodexLocalCommit,
+  readCodexGitDirectories,
 } from "./local-commit.js";
 import { assertCodexSchema } from "./schema.js";
 import {
@@ -1866,6 +1868,7 @@ export function createCodexAdapter(options = {}) {
       "execute",
       "spawnProcess",
       "workspaceStorageFactory",
+      "executeOwnedDiscovery",
     ],
     "Codex adapter options",
   );
@@ -1876,6 +1879,9 @@ export function createCodexAdapter(options = {}) {
     execute = executeFile,
     spawnProcess = spawn,
     workspaceStorageFactory = createCodexWorkspaceStorage,
+    executeOwnedDiscovery = execute === executeFile
+      ? executeOwnedProcess
+      : undefined,
   } = options;
   if (
     typeof codexBinary !== "string" ||
@@ -1884,7 +1890,9 @@ export function createCodexAdapter(options = {}) {
     !isEnvironment(env) ||
     typeof execute !== "function" ||
     typeof spawnProcess !== "function" ||
-    typeof workspaceStorageFactory !== "function"
+    typeof workspaceStorageFactory !== "function" ||
+    (executeOwnedDiscovery !== undefined &&
+      typeof executeOwnedDiscovery !== "function")
   ) {
     throw new CodexAdapterError("Codex adapter options are invalid.", {
       code: "ERR_INVALID_CODEX_OPTIONS",
@@ -2062,13 +2070,58 @@ export function createCodexAdapter(options = {}) {
     });
   }
 
-  async function prepareWorkspaceStorage(request) {
+  function workspaceCustodyFailure(cause) {
+    const failure = new CodexAdapterError(
+      "Codex writable-attempt storage custody is held.",
+      {
+        cause,
+        code: "ERR_CODEX_ISOLATION",
+        diagnosticClass: "isolation_shell_environment",
+      },
+    );
+    failure.ownershipDiagnostic = createOwnershipDiagnostic(
+      "adapter-resource-custody",
+    );
+    return failure;
+  }
+
+  async function prepareWorkspaceStorage(
+    request,
+    beforeAllocationFailureSettlement,
+  ) {
     if (request.access !== "workspace-write") {
       return undefined;
     }
     try {
-      return assertCodexWorkspaceStorage(await workspaceStorageFactory());
+      if (request.onResource !== undefined && request.onProcess === undefined)
+        throw new Error(
+          "Managed Codex storage requires owned-process supervision.",
+        );
+      const storage = assertCodexWorkspaceStorage(
+        await workspaceStorageFactory({
+          beforeAllocationFailureSettlement: (cause) =>
+            beforeAllocationFailureSettlement(workspaceStorageFailure(cause)),
+          onResource: request.onResource,
+          signal: request.signal,
+          workspacePolicy: request.workspacePolicy,
+          workspacePath: request.cwd,
+          readGitDirectories: (signal) =>
+            readCodexGitDirectories({
+              cwd: request.cwd,
+              env: processEnvironment,
+              execute,
+              signal,
+            }),
+          storageForbiddenPaths: [
+            request.cwd,
+            ...(request.storageForbiddenPaths ?? []),
+          ],
+        }),
+      );
+      return storage;
     } catch (cause) {
+      if (request.onResource === undefined && cause?.unconfirmed === true)
+        throw workspaceCustodyFailure(cause);
       throw workspaceStorageFailure(cause);
     }
   }
@@ -2078,21 +2131,36 @@ export function createCodexAdapter(options = {}) {
       return;
     }
     try {
-      await workspaceStorage.cleanup();
+      return await workspaceStorage.cleanup();
     } catch (cause) {
       throw workspaceStorageFailure(cause);
     }
   }
 
-  async function appServerLaunch(request, workspaceStorage) {
-    let result;
+  async function discoverMcpServers(request) {
+    const managed = request.onProcess !== undefined;
+    const owned =
+      executeOwnedDiscovery !== undefined &&
+      (managed || process.platform === "linux");
     for (let attempt = 0; attempt < 2; attempt += 1) {
+      request.signal?.throwIfAborted();
+      const deadline =
+        process.hrtime.bigint() + BigInt(MCP_DISCOVERY_TIMEOUT_MS) * 1_000_000n;
+      const timeout = AbortSignal.timeout(MCP_DISCOVERY_TIMEOUT_MS);
+      const signal =
+        request.signal === undefined
+          ? timeout
+          : AbortSignal.any([request.signal, timeout]);
+      let retirementPending = false;
+      const record = async (pid, proof, admission) => {
+        if (pid !== null) retirementPending = true;
+        const recorded = await request.onProcess?.(pid, proof, admission);
+        if (pid === null) retirementPending = false;
+        return recorded;
+      };
+      let result;
       try {
-        result = await (
-          request.onProcess !== undefined && execute === executeFile
-            ? executeOwnedProcess
-            : execute
-        )(
+        result = await (owned ? executeOwnedDiscovery : execute)(
           codexBinary,
           nativeArguments(request, [
             "-C",
@@ -2102,46 +2170,74 @@ export function createCodexAdapter(options = {}) {
             "--json",
           ]),
           {
+            cwd: request.cwd,
             encoding: "utf8",
             env: processEnvironment,
             maxBuffer: 1024 * 1024,
-            timeout: MCP_DISCOVERY_TIMEOUT_MS,
-            ...(request.signal === undefined ? {} : { signal: request.signal }),
-            ...(request.onProcess === undefined
-              ? {}
-              : { onProcess: request.onProcess }),
+            ...(owned
+              ? {
+                  signal,
+                  onProcess: record,
+                  ownershipMode: managed
+                    ? "codex-mcp-discovery"
+                    : "standalone-codex-mcp-discovery",
+                  deadlineNs: String(deadline),
+                }
+              : {
+                  timeout: MCP_DISCOVERY_TIMEOUT_MS,
+                  ...(request.signal === undefined
+                    ? {}
+                    : { signal: request.signal }),
+                }),
           },
         );
-        break;
+        signal.throwIfAborted();
+        if (process.hrtime.bigint() >= deadline)
+          throw new Error("Configuration query deadline expired.");
       } catch (cause) {
-        request.signal?.throwIfAborted();
         if (
           [
             "ERR_EXECUTION_PROCESS_ACTIVE",
             "ERR_EXECUTION_PROCESS_UNVERIFIABLE",
+            "ERR_STOP_RECONCILIATION_REQUIRED",
           ].includes(cause?.code)
         )
           throw cause;
+        if (retirementPending)
+          throw processError(
+            "Codex MCP discovery retirement requires reconciliation.",
+            cause,
+            "ERR_EXECUTION_PROCESS_UNVERIFIABLE",
+          );
+        request.signal?.throwIfAborted();
         if (
           request.effort !== undefined &&
           (isEffortRejection(cause?.stderr) || isEffortRejection(cause?.stdout))
         )
           throw effortError();
-        if (attempt === 1) {
-          throw new CodexAdapterError(
-            "Codex MCP configuration is temporarily unavailable.",
-            {
-              cause,
-              code: "ERR_CODEX_UNAVAILABLE",
-              diagnosticClass: "isolation_mcp_discovery",
-              method: "mcp/list",
-              recoverable: true,
-            },
-          );
-        }
+        if (attempt === 0) continue;
+        throw new CodexAdapterError(
+          "Codex MCP configuration is temporarily unavailable.",
+          {
+            cause,
+            code: "ERR_CODEX_UNAVAILABLE",
+            diagnosticClass: "isolation_mcp_discovery",
+            method: "mcp/list",
+            recoverable: true,
+          },
+        );
       }
+      if (retirementPending)
+        throw processError(
+          "Codex MCP discovery retirement requires reconciliation.",
+          undefined,
+          "ERR_EXECUTION_PROCESS_UNVERIFIABLE",
+        );
+      return parseMcpServerNames(processOutput(result.stdout));
     }
-    const mcpServerNames = parseMcpServerNames(processOutput(result.stdout));
+  }
+
+  function appServerLaunch(request, workspaceStorage, mcpServerNames) {
     const shellEnvironment =
       workspaceStorage?.shellEnvironment ?? EMPTY_SHELL_ENVIRONMENT;
     const argumentsList = nativeArguments(
@@ -2261,15 +2357,48 @@ export function createCodexAdapter(options = {}) {
     { fresh = false, recovery = false, attempt, settlement } = {},
   ) {
     settlement.directoryVerified = false;
+    settlement.retired = false;
+    settlement.retained = false;
+    settlement.noWrite = false;
     request.signal?.throwIfAborted();
     await assertCodexWorkspaceReady({ ...request, preparableOutputPaths: [] });
-    const workspaceStorage = await prepareWorkspaceStorage(request);
+    const mcpServerNames = await discoverMcpServers(request);
+    let workspaceStorage;
+    let notified = false;
+    async function notifySettlement(failure) {
+      if (notified) return;
+      notified = true;
+      return request.onNativeAttemptSettled?.(attempt, failure);
+    }
     let processRetired = true;
-    let attemptFailed = false;
+    let attemptFailure;
     let child;
     let client;
     let supervision;
+    function recordPossibleWriteFailure(cause) {
+      if (
+        request.onResource === undefined ||
+        workspaceStorage?.recordPossibleWriteFailure === undefined ||
+        cause === undefined ||
+        client?.turnMayHaveStarted !== true
+      )
+        return;
+      const failure = codexFailureRecord(cause);
+      if (failure.checkpoint !== "turn" || failure.effect === "none") return;
+      workspaceStorage.recordPossibleWriteFailure({
+        code:
+          typeof cause?.code === "string" &&
+          /^[A-Z0-9_]{1,64}$/u.test(cause.code)
+            ? cause.code
+            : "ERR_CODEX_TURN_INTERRUPTED",
+        failure,
+      });
+    }
     try {
+      workspaceStorage = await prepareWorkspaceStorage(
+        request,
+        notifySettlement,
+      );
       await assertCodexWorkspaceReady({
         ...request,
         preparableOutputPaths: [],
@@ -2283,26 +2412,60 @@ export function createCodexAdapter(options = {}) {
               directoryPermissions:
                 request.directoryBoundary.permissions(workspaceStorage),
             });
-      const launch = await appServerLaunch(attemptRequest, workspaceStorage);
+      const launch = appServerLaunch(
+        attemptRequest,
+        workspaceStorage,
+        mcpServerNames,
+      );
       try {
         request.signal?.throwIfAborted();
+        const supervised =
+          request.onProcess !== undefined || workspaceStorage !== undefined;
         const launchProcess =
-          request.onProcess !== undefined && spawnProcess === spawn
+          supervised && spawnProcess === spawn
             ? spawnOwnedProcess
             : spawnProcess;
+        workspaceStorage?.verify?.();
         child = launchProcess(codexBinary, launch.argumentsList, {
           cwd: request.cwd,
           env: processEnvironment,
           stdio: ["pipe", "pipe", "pipe"],
-          ...(request.onProcess === undefined
+          ...(!supervised
             ? {}
             : {
                 signal: request.signal,
-                onProcess: request.onProcess,
-                ownershipMode: "native-sandbox-provider",
+                onProcess: async (pid, proof, admission) => {
+                  // Supervision calls clear only after retiring this child.
+                  // Keep that live proof even if journal acknowledgement is
+                  // lost. Scratch settlement still requires a clear slot.
+                  if (pid === null) {
+                    processRetired = true;
+                    workspaceStorage?.retired?.();
+                  }
+                  const recorded = await request.onProcess?.(
+                    pid,
+                    proof,
+                    admission,
+                  );
+                  if (pid !== null) {
+                    try {
+                      if (admission?.canRelease() === false) return false;
+                      workspaceStorage?.verify?.();
+                    } catch {
+                      // Let supervision retire the registered inert launcher.
+                      return false;
+                    }
+                  }
+                  return recorded;
+                },
+                ownershipMode:
+                  request.onProcess === undefined
+                    ? "standalone-native-sandbox-provider"
+                    : "native-sandbox-provider",
               }),
         });
         processRetired = false;
+        workspaceStorage?.launched?.();
       } catch (cause) {
         throw processError("Cannot start Codex app-server.", cause);
       }
@@ -2420,6 +2583,11 @@ export function createCodexAdapter(options = {}) {
           operationFailure.diagnosticClass === MODEL_UNAVAILABLE_DIAGNOSTIC;
         const canRecover = () =>
           !request.signal?.aborted &&
+          !(
+            request.access === "workspace-write" &&
+            client.turnMayHaveStarted &&
+            isNativeLoss(operationFailure)
+          ) &&
           canRecoverWithFreshThread(operationFailure, request);
         let transportSettled = false;
         try {
@@ -2445,12 +2613,25 @@ export function createCodexAdapter(options = {}) {
             throw cause;
           }
         } finally {
-          supervision = await ownedCompletion;
+          let supervisionFailed = false;
+          try {
+            supervision = await ownedCompletion;
+          } catch (cause) {
+            if (workspaceStorage === undefined) throw cause;
+            supervisionFailed = true;
+            transportSettled = false;
+            if (catalogMiss) throw invalidModelCatalogResponse(cause);
+            if (!operationFailed) throw cause;
+          }
           if (
             client.exitOutcome !== undefined &&
+            !supervisionFailed &&
+            (workspaceStorage === undefined || processRetired) &&
+            supervision?.descendantsActive !== true &&
             child.ownedContainmentRetained !== true
           ) {
             processRetired = true;
+            workspaceStorage?.retired?.();
             try {
               progress.retire();
             } catch {
@@ -2511,7 +2692,7 @@ export function createCodexAdapter(options = {}) {
       }
       return result;
     } catch (cause) {
-      attemptFailed = true;
+      attemptFailure = cause;
       if (client !== undefined) {
         settlement.turnMayHaveStarted ||= client.turnMayHaveStarted;
         settleNativeLoss(
@@ -2527,16 +2708,79 @@ export function createCodexAdapter(options = {}) {
         cause instanceof CodexAdapterError &&
         cause.code === "ERR_CODEX_PROTOCOL" &&
         cause.method === "model/list"
-      )
-        throw invalidModelCatalogResponse();
+      ) {
+        attemptFailure = invalidModelCatalogResponse();
+        throw attemptFailure;
+      }
       throw cause;
     } finally {
-      await cleanupWorkspaceStorage(workspaceStorage);
-      if (request.directoryBoundary !== undefined) {
+      recordPossibleWriteFailure(attemptFailure);
+      if (
+        !processRetired &&
+        child?.ownedLauncherRetiredBeforeRelease === true
+      ) {
+        processRetired = true;
+        workspaceStorage?.retired?.();
+      }
+      if (
+        workspaceStorage !== undefined &&
+        !processRetired &&
+        request.onResource === undefined
+      ) {
+        await workspaceStorage.abandon?.();
+        throw workspaceCustodyFailure(attemptFailure);
+      }
+      if (processRetired) {
+        settlement.noWrite = !settlement.turnMayHaveStarted;
+        // The awaited runner boundary is outside the resource-mutation gate.
+        try {
+          const expiry = await notifySettlement(attemptFailure);
+          // A pending expiry can win while the settlement callback drains it.
+          // The coordinator discards that result even though protocol completed.
+          if (
+            attemptFailure === undefined &&
+            ["ERR_PROVIDER_INACTIVE", "ERR_INACTIVITY_RECOVERY"].includes(
+              expiry?.code,
+            )
+          )
+            recordPossibleWriteFailure(expiry);
+        } catch (cause) {
+          if (
+            workspaceStorage === undefined ||
+            request.onResource !== undefined
+          )
+            throw cause;
+          await workspaceStorage.abandon?.();
+          throw workspaceCustodyFailure(attemptFailure ?? cause);
+        }
+      }
+      let cleanupSettled = false;
+      try {
+        if (workspaceStorage !== undefined && !processRetired)
+          throw workspaceStorageFailure();
+        settlement.retained =
+          (await cleanupWorkspaceStorage(workspaceStorage)) ===
+          "retained-without-removal";
+        if (settlement.retained && request.onResource === undefined)
+          process.stderr.write(
+            "Codex writable-attempt scratch retained without cleanup.\n",
+          );
+        cleanupSettled = true;
+      } catch (cleanupFailure) {
+        if (workspaceStorage !== undefined && request.onResource === undefined)
+          throw workspaceCustodyFailure(attemptFailure ?? cleanupFailure.cause);
+        if (attemptFailure === undefined) throw cleanupFailure;
+      }
+      settlement.retired = cleanupSettled && processRetired;
+      if (request.directoryBoundary !== undefined && cleanupSettled) {
         if (processRetired) {
-          await request.directoryBoundary.verify();
-          settlement.directoryVerified = true;
-        } else if (!attemptFailed)
+          try {
+            await request.directoryBoundary.verify();
+            settlement.directoryVerified = true;
+          } catch (cause) {
+            if (attemptFailure === undefined) throw cause;
+          }
+        } else if (attemptFailure === undefined)
           throw directoryPolicyError(CodexAdapterError);
       }
     }
@@ -2626,6 +2870,10 @@ export function createCodexAdapter(options = {}) {
         throw cause;
       }
       if (
+        settlement.retired &&
+        (!settlement.retained ||
+          request.access !== "workspace-write" ||
+          settlement.noWrite) &&
         canRecoverWithFreshThread(cause, request) &&
         (directoryBoundary === undefined || settlement.directoryVerified)
       ) {

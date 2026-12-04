@@ -10,7 +10,10 @@ import {
   restoreOperatorPause,
   stopSettlement,
 } from "../../../src/runner/stops.js";
-import { createRunStore } from "../../../src/state/index.js";
+import {
+  createRunStore,
+  RUN_STATE_SCHEMA_VERSION,
+} from "../../../src/state/index.js";
 
 import {
   attachOutputExhaustion,
@@ -1922,7 +1925,7 @@ async function roundTripRepairPause(t, saved) {
     assert.deepEqual(await readBytes(), before);
   }
   const direct = await store.transitionRun(lease, patch);
-  assert.equal(direct.schemaVersion, 33);
+  assert.equal(direct.schemaVersion, RUN_STATE_SCHEMA_VERSION);
   assert.equal(direct.pipelineStateVersion, 49);
   const request = await store.requestOperatorStop({
     runId,
@@ -2176,6 +2179,84 @@ async function assertRepairPausePhaseBinding(t, saved) {
   }
 }
 
+async function migrateCumulativeRepairPause(t, saved) {
+  const { store, open, lease, statePath, eventsPath, readBytes } =
+    await repairPauseStore(t, saved, 49);
+  const direct = await store.transitionRun(lease, {
+    pipelineState: saved.pipelineState,
+    pause: saved.pause,
+  });
+  await lease.release();
+  const [, journal] = await readBytes();
+  const prefix = journal.replace(/[^\n]+/gu, (line) => {
+    const event = JSON.parse(line);
+    return JSON.stringify({
+      ...event,
+      schemaVersion: 33,
+      state: atRepairVersions(event.state, 33, 49),
+    });
+  });
+  const predecessor = atRepairVersions(direct, 33, 49);
+  const snapshot = JSON.stringify(predecessor);
+  const { runId } = predecessor;
+  await writeFile(eventsPath, prefix);
+  await writeFile(statePath, snapshot);
+
+  const cold = open();
+  assert.deepEqual(await cold.loadRun(runId), predecessor);
+  assert.deepEqual(await readBytes(), [snapshot, prefix]);
+  const request = await cold.requestOperatorStop({
+    runId,
+    expectedRevision: predecessor.revision,
+    kind: "pause_requested",
+    idempotencyKey: "pause-before-scratch-envelope",
+  });
+  const pending = await open().loadRun(runId);
+  assert.equal(pending.schemaVersion, 33);
+  assert.equal(pending.pipelineStateVersion, 49);
+  assert.equal(pending.revision, request.revision);
+  assert.deepEqual(await cold.loadStopCheckpoint(runId), predecessor);
+  const [, stopPrefix] = await readBytes();
+  assert.ok(stopPrefix.startsWith(prefix));
+
+  const migrationLease = await cold.acquireRunLease(runId);
+  let retained;
+  try {
+    const migrated = await cold.migrateRun(
+      migrationLease,
+      preparePipelineMigration(pending, planExecutionPipeline),
+      {
+        activity: {
+          actor: "runner",
+          phase: "runtime",
+          kind: "migrated",
+          message: "Migrated the repair pause.",
+        },
+      },
+    );
+    assert.deepEqual(migrated, {
+      ...atRepairVersions(pending, RUN_STATE_SCHEMA_VERSION, 49),
+      revision: pending.revision + 1,
+      updatedAt: migrated.updatedAt,
+    });
+    const { patch } = stopSettlement(
+      migrated,
+      { pipelineState: migrated.pipelineState, pause: migrated.pause },
+      null,
+    );
+    retained = await cold.completeOperatorStop(migrationLease, {
+      requestId: request.requestId,
+      patch,
+    });
+  } finally {
+    await migrationLease.release();
+  }
+  assert.deepEqual(retained.pause.operatorResume.pause, predecessor.pause);
+  assert.ok((await readFile(eventsPath, "utf8")).startsWith(stopPrefix));
+  await writeFile(statePath, snapshot);
+  assert.deepEqual(await open().loadRun(runId), retained);
+}
+
 async function migrateLegacyRepairPause(t, saved, grant, envelope) {
   const f = await repairPauseStore(t, saved, 47);
   const { store, lease, statePath, eventsPath, readBytes } = f;
@@ -2246,7 +2327,7 @@ async function migrateLegacyRepairPause(t, saved, grant, envelope) {
         message: "Migrated the repair pause.",
       },
     });
-    assert.equal(migrated.schemaVersion, 33);
+    assert.equal(migrated.schemaVersion, RUN_STATE_SCHEMA_VERSION);
     assert.equal(migrated.pipelineStateVersion, 49);
     assert.equal(migrated.revision, request.revision + 1);
     assert.deepEqual(migrated.stopRequest, pending.stopRequest);
@@ -2348,6 +2429,12 @@ test("an exhausted replacement repair reloads at REVIEW and a grant retries only
   );
 
   const grant = { type: "extra-fix-rounds", amount: 1 };
+  await t.test(
+    "envelope 33 preserves the repair through stop, migration and cold replay",
+    async (t) => {
+      await migrateCumulativeRepairPause(t, saved);
+    },
+  );
   const restoredCheckpoint = await roundTripRepairPause(t, saved);
   const override = { type: "override-finding", findingId: "R1" };
   const ordinaryFixPause = {

@@ -20,11 +20,19 @@ import test from "node:test";
 
 import { planAuthoringPipeline } from "@agent-runner/plan-authoring";
 
-import { createCodexAdapter } from "../src/agents/codex/index.js";
+import {
+  CODEX_STORAGE_IDENTITY,
+  createCodexAdapter,
+} from "../src/agents/codex/index.js";
 import {
   CLAUDE_STORAGE_IDENTITY,
   recoverClaudeStorage,
 } from "../src/agents/claude/index.js";
+import {
+  createProviderRegistry,
+  PROVIDER_REGISTRY,
+} from "../src/agents/index.js";
+import { main } from "../src/index.js";
 import { createRunner } from "../src/runner/index.js";
 import { publishOutputDirectory } from "../src/runner/workspace.js";
 import { createMcpControlPlane } from "../src/mcp/index.js";
@@ -2241,4 +2249,277 @@ test("MCP workspace preflight and creation use the same resolved selection setti
   assert.equal(run.workspace.kind, "directory");
   assert.deepEqual(run.pipelineState.settings, expectedSettings);
   assert.ok(selections > preflightSelections);
+});
+
+test("cold Codex allocation intent holds the same run and excludes foreign work without a recovery hook", async (t) => {
+  const bootId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+  const identity = (pid) => ({ bootId, startTicks: String(pid) });
+  let firstOwnerAlive = true;
+  const f = await fixture(t, {
+    storeOptions: {
+      processId: 100,
+      processIsAlive: (pid) => firstOwnerAlive && pid === 100,
+      processIdentity: identity,
+    },
+  });
+  await mkdir(join(f.projectPath, "out"));
+  const loss = new Error("Owner lost before scratch allocation.");
+  const id = "11111111-1111-4111-8111-111111111111";
+  const parent = "/tmp/agent-runner-codex-1000";
+  let runId;
+  let issued = false;
+  f.adapter.run = async (request) => {
+    const intent = await request.onResource(
+      {
+        id,
+        hostname: hostname(),
+        commandIdentity: CODEX_STORAGE_IDENTITY,
+        phase: "allocating",
+        path: join(parent, `agent-runner-codex-workspace-${id}`),
+        root: { path: parent, device: "1", inode: "2" },
+        directory: null,
+        children: null,
+      },
+      {
+        kind: "intent",
+        cleanup: () =>
+          assert.fail("Unpublished live custody cannot cross owners."),
+      },
+    );
+    await request.onResource(intent, {
+      kind: "mkdir",
+      canIssue: () => true,
+      verify() {},
+      initiate() {
+        issued = true;
+      },
+    });
+    throw loss;
+  };
+  const writer = f.runner(async ({ run, runtime }) => {
+    runId = run.runId;
+    await turn(runtime, run, "workspace-write", "implement");
+  });
+  await assert.rejects(writer.run(f.input), { name: "AgentBoundaryError" });
+  firstOwnerAlive = false;
+  const runStore = createRunStore({
+    stateRoot: f.stateRoot,
+    processId: 200,
+    processIsAlive: (pid) => pid === 200,
+    processIdentity: identity,
+  });
+  const builtin = PROVIDER_REGISTRY.get("codex");
+  const { resources: _resources, ...withoutRecovery } = builtin;
+  const providers = createProviderRegistry([
+    withoutRecovery,
+    PROVIDER_REGISTRY.get("claude"),
+  ]);
+  const trustedValidation = {
+    ...createTrustedValidationService(),
+    recoverResources: () =>
+      assert.fail("A Codex reservation cannot reach trusted validation."),
+  };
+  const runner = f.runner(
+    () => assert.fail("A held resource cannot reenter the workflow."),
+    {
+      runStore,
+      providers,
+      trustedValidation,
+    },
+  );
+  const held = await runStore.loadRun(runId);
+  assert.equal(issued, true);
+  assert.equal(held.executionProcess, null);
+  assert.equal(held.executionResource.phase, "allocating");
+  const control = createMcpControlPlane({ runner, runStore });
+  const { storageCustody } = await control.runStatus({ runId });
+  assert.deepEqual(storageCustody, {
+    status: "held",
+    code: "ERR_EXECUTION_RESOURCE_UNVERIFIABLE",
+  });
+  let output = "";
+  assert.equal(
+    await main(["status", "--run", runId], {
+      runner,
+      stdout: {
+        write: (chunk) => {
+          output += chunk;
+        },
+      },
+      stderr: { write: (chunk) => assert.fail(chunk) },
+    }),
+    0,
+  );
+  assert.match(output, /Codex writable-attempt storage custody is held/u);
+  assert.match(output, /Resume the same run without an action/u);
+  assert.ok(!output.includes(parent));
+  await assert.rejects(runner.resume({ runId }), {
+    code: "ERR_EXECUTION_RESOURCE_UNVERIFIABLE",
+    message: "Codex writable-attempt storage custody is held.",
+  });
+  assert.deepEqual(
+    (await control.runStatus({ runId })).storageCustody,
+    storageCustody,
+  );
+  assert.deepEqual(
+    (await runStore.loadRun(runId)).executionResource,
+    held.executionResource,
+  );
+  await assert.rejects(
+    runStore.acquireWorktreeLease(
+      f.projectPath,
+      "22222222-2222-4222-8222-222222222222",
+    ),
+    { code: "ERR_WORKTREE_LEASED" },
+  );
+});
+
+async function assertScratchRecovery(t, failPreparation) {
+  const f = await fixture(t);
+  await mkdir(join(f.projectPath, "out"));
+  const id = "11111111-1111-4111-8111-111111111111";
+  const parent = "/tmp/agent-runner-codex-1000";
+  let runId;
+  let clearCalls = 0;
+  let removals = 0;
+  let nativeCalls = 0;
+  let liveStatus;
+  const runStore = {
+    ...f.store,
+    async recordStorageCustody(lease, scope, value, operation, role) {
+      if (operation.kind === "clear") clearCalls += 1;
+      const result = await f.store.recordStorageCustody(
+        lease,
+        scope,
+        value,
+        operation,
+        role,
+      );
+      if (!failPreparation && operation.kind === "clear" && clearCalls === 1)
+        throw new Error("Lost scratch clear acknowledgement.");
+      return result;
+    },
+  };
+  const observerStore = createRunStore({ stateRoot: f.stateRoot });
+  const observer = f.runner(
+    () => assert.fail("Status cannot enter the workflow."),
+    { runStore: observerStore },
+  );
+  const observerControl = createMcpControlPlane({
+    runner: observer,
+    runStore: observerStore,
+  });
+  f.adapter.run = async (request) => {
+    assert.equal(++nativeCalls, 1);
+    let value;
+    const cleanup = () =>
+      request.onResource(value, {
+        kind: "clear",
+        async prepare() {
+          if (clearCalls !== 1) return;
+          const current = await runStore.loadRun(runId);
+          assert.equal(current.executionResource.phase, "allocated");
+          assert.equal(current.executionProcess, null);
+          liveStatus = await observerControl.runStatus({ runId });
+          if (failPreparation)
+            throw new Error("Scratch helper could not settle.");
+        },
+        discardPreparation() {},
+        settle() {
+          removals += 1;
+          return "synced-removal";
+        },
+      });
+    value = await request.onResource(
+      {
+        id,
+        hostname: hostname(),
+        commandIdentity: CODEX_STORAGE_IDENTITY,
+        phase: "allocating",
+        path: join(parent, `agent-runner-codex-workspace-${id}`),
+        root: { path: parent, device: "1", inode: "2" },
+        directory: null,
+        children: null,
+      },
+      { kind: "intent", cleanup },
+    );
+    await request.onResource(value, {
+      kind: "mkdir",
+      canIssue: () => true,
+      verify() {},
+      initiate() {},
+    });
+    value = await request.onResource(value, {
+      kind: "allocated",
+      verify() {},
+      directory: { device: "1", inode: "3" },
+      children: {
+        tmp: { device: "1", inode: "4" },
+        cache: { device: "1", inode: "5" },
+        runtime: { device: "1", inode: "6" },
+      },
+    });
+    await cleanup();
+    assert.fail("Scratch preparation or acknowledgement must fail.");
+  };
+  const runner = f.runner(
+    async ({ run, runtime }) => {
+      runId = run.runId;
+      if (run.activeTurn === null) {
+        await turn(runtime, run, "workspace-write", "implement");
+        assert.fail("An unconfirmed clear cannot accept the attempt.");
+      }
+      assert.equal(clearCalls, 2);
+      assert.equal(removals, 1);
+      await runtime.finishAgentTurn(run.activeTurn);
+      return runtime.transition({
+        pipelineState: { ...run.pipelineState, workflowState: "DONE" },
+      });
+    },
+    { runStore },
+  );
+  const control = createMcpControlPlane({ runner, runStore });
+  await assert.rejects(runner.run(f.input), { name: "AgentBoundaryError" });
+  assert.deepEqual(liveStatus.storageCustody, { status: "active", code: null });
+  const expectedHold = {
+    status: "held",
+    code: "ERR_EXECUTION_RESOURCE_UNVERIFIABLE",
+  };
+  assert.deepEqual(
+    (await control.runStatus({ runId })).storageCustody,
+    expectedHold,
+  );
+  if (failPreparation) {
+    const observed = await observerControl.runStatus({ runId });
+    assert.equal(observed.execution.leaseOwner, "live");
+    assert.deepEqual(observed.storageCustody, expectedHold);
+    assert.equal((await observer.status(runId)).canReconcileStorage, false);
+    assert.equal((await runner.status(runId)).canReconcileStorage, true);
+    assert.equal(
+      (await observerStore.loadRun(runId)).executionResource.phase,
+      "allocated",
+    );
+  } else {
+    assert.equal((await f.store.loadRun(runId)).executionResource, null);
+  }
+  assert.equal(await f.store.runIsLeased(runId), true);
+  assert.equal(await f.store.worktreeIsLeased(f.projectPath, runId), true);
+  assert.equal(
+    (await runner.resume({ runId })).run.pipelineState.workflowState,
+    "DONE",
+  );
+  assert.equal(await f.store.runIsLeased(runId), false);
+  assert.equal(await f.store.worktreeIsLeased(f.projectPath, runId), false);
+  assert.equal(
+    (await observerControl.runStatus({ runId })).storageCustody,
+    null,
+  );
+}
+
+test("same-owner resume verifies an appended Codex clear before releasing custody", async (t) => {
+  await assertScratchRecovery(t, false);
+});
+
+test("a separate observer reports journaled scratch cleanup pending under a live lease", async (t) => {
+  await assertScratchRecovery(t, true);
 });

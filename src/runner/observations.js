@@ -83,19 +83,40 @@ function writableTurnLossFrom(cause, request, identity, started, options) {
 // A safety blocker or stop can retire the active turn without publishing a
 // native-loss settlement. Save the independently established proof first.
 export async function persistHeldWritableLoss(runStore, lease, run, held) {
-  if (held === undefined || !isDeepStrictEqual(held.turn, run.activeTurn))
+  if (
+    held === undefined &&
+    !(await runStore.hasPendingRetainedWritableLoss?.(run.runId))
+  )
     return run;
-  const { proof, turn } = held;
   const readHistory = () =>
     runStore.loadRunHistory(run.runId, { stream: true });
   const history = await readHistory();
+  const proof = history.pendingRetainedWritableLoss ?? held?.proof;
+  if (proof === undefined) return history.run;
+  const turn = held?.turn ?? history.run.activeTurn;
+  const matches = (current) =>
+    current.observations?.attempts.some(
+      (attempt) =>
+        attempt.id === proof.attemptId &&
+        isDeepStrictEqual(attempt.writableTurnLoss, proof),
+    ) === true;
+  const unavailable = () =>
+    new RunnerError("The held writable-loss proof is not confirmed.", {
+      code: "ERR_EXECUTION_RECEIPT_UNPUBLISHED",
+    });
+  if (matches(history.run)) return history.run;
   if (
     history.activeTurnStart?.previousRevision !== proof.turnStartRevision - 1 ||
     history.activeTurnStart.writableLossCheckpoint !== proof.checkpoint ||
     !isDeepStrictEqual(history.run.activeTurn, turn) ||
-    history.writableTurnLoss !== null
+    history.writableTurnLoss !== null ||
+    (held !== undefined && !isDeepStrictEqual(held.proof, proof)) ||
+    history.run.preparation != null ||
+    history.run.executionProcess !== null ||
+    history.run.executionResource !== null
   )
-    return history.run;
+    throw unavailable();
+
   const identity = {
     id: proof.attemptId,
     role: proof.role,
@@ -106,14 +127,20 @@ export async function persistHeldWritableLoss(runStore, lease, run, held) {
       status: "interrupted",
       incomplete: true,
       writableTurnLoss: proof,
+      confirmHeldLoss: true,
     });
-  try {
-    return await record();
-  } catch {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await record();
+    } catch (cause) {
+      const latest = await readHistory();
+      if (matches(latest.run)) return latest.run;
+      if (attempt === 1) throw cause;
+      continue;
+    }
     const latest = await readHistory();
-    return isDeepStrictEqual(latest.writableTurnLoss, proof)
-      ? latest.run
-      : await record();
+    if (matches(latest.run)) return latest.run;
+    throw unavailable();
   }
 }
 
@@ -233,6 +260,21 @@ export async function runObservedAttempt({
     response = await operation({
       ...request,
       onObservation,
+      async onNativeAttemptSettled(ordinal, cause) {
+        const expiry = await request.onNativeAttemptSettled?.(ordinal);
+        const proof = writableTurnLossFrom(
+          cause,
+          request,
+          identity,
+          started,
+          writableLoss,
+        );
+        if (proof !== undefined) {
+          writableTurnLoss = proof;
+          writableLoss.hold(cause, proof);
+        }
+        return expiry;
+      },
       onFreshSession: async () => {
         try {
           await flush("active");
@@ -245,15 +287,18 @@ export async function runObservedAttempt({
     });
   } catch (cause) {
     failure = cause;
-    writableTurnLoss = writableTurnLossFrom(
+    const proof = writableTurnLossFrom(
       cause,
       request,
       identity,
       started,
       writableLoss,
     );
-    if (writableTurnLoss !== undefined)
-      writableLoss.hold(cause, writableTurnLoss);
+    if (proof !== undefined) {
+      writableTurnLoss ??= proof;
+      if (isDeepStrictEqual(writableTurnLoss, proof))
+        writableLoss.hold(cause, proof);
+    }
   } finally {
     closed = true;
     try {

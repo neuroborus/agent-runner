@@ -632,16 +632,15 @@ Resolve `environment_blocked` prerequisites first. Candidate edits, input/config
 drift and read-only contamination keep safety stops and all gates
 (`docs/product/VALIDATION_AND_REVIEW.md`).
 
-New native sessions use `[<full Runner run UUID>] <bounded description>` on both
-providers. Codex names only a verified, durably acknowledged new child; Claude
-uses `--name` on its original fresh or forked launch after checking flag support.
-Continuation and compaction preserve existing names, including user edits. Do
-not rename historical sessions, edit native session storage or relaunch work to
-repair a title. A metadata pause retains any verified child and the original
-request; resolve provider compatibility and explicitly resume that request.
-Naming grants no turn, source-fork, commit or handoff replay. Model-free fixtures
-and flag/schema inspection prove no live-provider or additional platform acceptance.
-Publication stays disabled pending identity, approval and public-verification gates.
+New native sessions use `[<full Runner run UUID>] <bounded description>`. Codex
+names verified, durably acknowledged children; Claude checks `--name` support
+before using it on a fresh or forked launch. Continuation and compaction preserve
+names, including user edits. For a metadata pause, fix provider compatibility
+and explicitly resume the saved request, retaining any verified child. Keep
+historical names and provider storage intact. Naming grants no turn, fork, commit
+or handoff replay. Avoid relaunching work to repair a title.
+Live-provider and other platform acceptance require separate proof. Publication
+requires identity, approval and public verification.
 
 Model-free CLI, sandbox, commit-executor and containment probes have a 10-second
 deadline. Local-commit probes have a one-second network-denial observation
@@ -649,10 +648,12 @@ deadline; silent sockets fail isolation proof. Codex's pre-effect local-commit
 Git metadata lookup uses a 60-second bound; Claude's pre-effect local-commit
 Git metadata lookup retains the 10-second bound.
 Preparation deadlines do not cap the authorized commit effect.
-Codex MCP configuration discovery allows two attempts with a 30-second subprocess
-deadline each and no retry delay. Non-commit context exhaustion permits at most one
-in-session compaction retry with a usable session. Outside source forks, persistent
-pressure and recoverable work permit one fresh reconstruction before pausing.
+Scratch-free Codex MCP discovery allows at most two attempts with a 30-second
+subprocess deadline each and no retry delay. The monotonic deadline covers
+launcher selection, probes, admission and query. Verify retirement before retry
+or App Server launch. Non-commit context exhaustion permits at most one in-session
+compaction retry with a usable session. Persistent pressure on recoverable work
+outside source forks permits one fresh reconstruction before pausing.
 See the provider contract (`docs/product/PROVIDER_MODEL.md#isolation-and-effects`).
 
 Explicit resume after audit output exhaustion reconstructs the same checkpoint
@@ -667,17 +668,18 @@ proving no classifier defect or mutation; `COMMIT` resume remains. Never edit
 state or collect provider data; see
 commit recovery (`pipelines/plan-execution/docs/SPEC.md#137-commit`).
 
-For Claude on a capability-restricted Linux host, do not grant `CAP_SYS_ADMIN`,
-change user-namespace policy, or disable sandboxing. The adapter prefers full
-native isolation; only a proved nested-user-namespace denial permits its
-authenticated, access-specific Runner launcher. Model-issued commands remain
-isolated from host network, sockets, credentials, Git mutation, and outside
-writes; provider connectivity stays separate. Unsupported architecture, invalid
-arguments/filter, incomplete proof, launch, or cleanup failure leaves that access
-mode unavailable as `ERR_UNSUPPORTED_BACKEND`. Resume must reproduce the saved
-receipt. Repair Claude, bubblewrap, or the environment rather than weakening
-settings or editing state. Exact launcher/filter mechanics belong to
+On restricted Linux, Claude prefers full native isolation. Proved nested
+user-namespace denial alone permits the authenticated access-specific Runner
+launcher. It denies model commands host network, sockets, credentials, Git
+mutation and outside writes while preserving separate provider connectivity.
+Unsupported architecture, invalid arguments or filters, incomplete proof and
+launch or cleanup failure yield `ERR_UNSUPPORTED_BACKEND`. Repair Claude,
+bubblewrap or the environment and reproduce the saved receipt on resume. Leave
+`CAP_SYS_ADMIN`, user-namespace policy, sandbox settings and state intact. See
 provider isolation (`docs/product/SAFETY_MODEL.md#redaction-and-provider-isolation`).
+
+A Codex scratch hold preserves the workspace reservation. See [private record
+lookup and same-run recovery](user/provider-recovery.md#codex-writable-scratch-custody).
 
 Claude's HOME/config projections and temporary scaffolding stay outside project
 and task trees. Missing optional tooling must not appear in project Git status;

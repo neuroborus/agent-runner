@@ -21,6 +21,17 @@ Keepalives, bytes, liveness, unrelated notifications, and public observation do
 not count. Local tool lifecycle events are meaningful progress but do not
 suspend the deadline. Settlement drains timer persistence before returning.
 
+At verified Codex App Server settlement, the adapter invokes an awaited callback
+for that native attempt before scratch helper preparation. Runner disarms the
+provider watchdog outside the custody write gate and preserves any expiry already
+observed. Operator stop keeps its existing precedence. A separately authorized
+next native attempt starts a new interval. Scratch settlement has independent
+bounds.
+If an expiry is already being published when a writable Codex response settles,
+the callback drains it before scratch settlement. A retained allocation then
+records the expiry for that potentially writing invocation. Neither the live
+owner nor a replacement can use it to reconstruct the writable turn.
+
 Before aborting an inactive provider, the run store durably journals the bounded
 `inactivity/expired` activity and `inactivityRecovery`: exactly `role`,
 `checkpoint`, `attempt` (1 or 2), `status` (`expired` or `reconstructing`),

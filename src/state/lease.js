@@ -497,9 +497,10 @@ export function createLeaseManager({
         });
       metadata.busy = true;
       try {
-        await assertLeaseFile(metadata);
-        const result = await operation(metadata);
-        await assertLeaseFile(metadata);
+        const assertCurrent = () => assertLeaseFile(metadata);
+        await assertCurrent();
+        const result = await operation(metadata, assertCurrent);
+        await assertCurrent();
         return result;
       } finally {
         metadata.busy = false;

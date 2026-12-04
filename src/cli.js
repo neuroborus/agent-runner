@@ -348,7 +348,13 @@ function stopTimingLines(stop) {
   ];
 }
 
-function runSummary({ directoryPath, run }) {
+function runSummary({
+  directoryPath,
+  run,
+  storageCustody,
+  canReconcileStorage,
+  retainedScratchFailure,
+}) {
   const state = run.pipelineState;
   const pipeline = getPipeline(run.pipelineId);
   const status = pipeline.projections.status(run);
@@ -369,6 +375,24 @@ function runSummary({ directoryPath, run }) {
   }
   if (status.currentStep !== null) {
     lines.push(`Step: ${status.currentStep}`);
+  }
+  if (storageCustody?.status === "active")
+    lines.push("Codex writable-attempt storage is active.");
+  if (storageCustody?.status === "held")
+    lines.push(
+      canReconcileStorage
+        ? "Codex writable-attempt storage custody is held. Resume the same run without an action to reconcile custody."
+        : "Codex writable-attempt storage custody is held.",
+    );
+  if (retainedScratchFailure != null) {
+    const { providerCode, diagnosticClass, nextAction } =
+      retainedScratchFailure;
+    lines.push(
+      `Retained Codex attempt cannot retry (${providerCode}, ${diagnosticClass}).`,
+      nextAction === "cancel"
+        ? "Cancel the open checkpoint."
+        : "Resume the same run without an action to reconcile the pending stop.",
+    );
   }
   const stop = projectOperatorStop(run);
   if (stop !== null) {

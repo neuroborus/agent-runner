@@ -1739,7 +1739,8 @@ test("detached resume rejects runtime skew with a distinct exit code", async () 
 });
 
 test("resume reports the failed recovery boundary without native error content", async () => {
-  for (const stage of ["execution-lease", "state-recovery"]) {
+  for (const boundary of ["execution-lease", "initial-read", "recovery-read"]) {
+    const stage = boundary === "execution-lease" ? boundary : "state-recovery";
     const stdout = createSink();
     const stderr = createSink();
     const failure = Object.assign(new Error("private stderr and transcript"), {
@@ -1755,6 +1756,14 @@ test("resume reports the failed recovery boundary without native error content",
           return { async release() {} };
         },
         async loadRun() {
+          if (boundary === "recovery-read")
+            return {
+              ...commandResult({ state: "IMPLEMENT" }).run,
+              activeTurn: null,
+              get projectConfigurationProtection() {
+                throw failure;
+              },
+            };
           throw failure;
         },
       },

@@ -50,36 +50,87 @@ Codex repository workspace-write isolation exposes safe content writes
 without Git-metadata writes. Codex protects project-root `.agents` as
 provider metadata by default, so a workspace-write turn adds it as an explicit
 writable root only when it exists as a real directory. A missing or symlinked
-`.agents` stays protected, as do `.git` and `.codex`. For each Codex app-server
-attempt, the runner creates one canonical owner-only private root beneath the
-fixed platform temporary location without consulting ambient temporary
-variables. The effective writable set is the repository content, including an
-eligible `.agents`, and that private root. `TMPDIR`, `XDG_CACHE_HOME`, and
-`XDG_RUNTIME_DIR` project validated children of the root into command tooling
-through the effective shell policy. The policy starts from the full provider
-process environment, applies Codex's automatic secret-name exclusions and an
-empty custom exclusion list, overlays those explicit workspace values, and then
-keeps exactly Codex's standard core names (`HOME`, `LOGNAME`, `PATH`, `SHELL`,
-and `USER`), `AGENT_RUNNER_OWNED_PROCESS`, and the three workspace names. This
-preserves the dynamic ownership proof without exposing unrelated parent
-variables. The provider process environment remains unchanged, ambient
-`TMPDIR` and host `/tmp` remain excluded, shell profiles stay disabled, and
-command network access remains denied. In-session compaction retains the
-attempt's root. Every successful, failed, or freshly recovered attempt validates
-and removes its root before returning or retrying, and unsafe preparation or
-cleanup fails closed.
+`.agents` stays protected, as do `.git` and `.codex`. For each managed
+writable Codex App Server attempt, the adapter creates a private subtree beneath
+the Runner UID's canonical mode-0700 parent at the fixed platform scratch
+location. Before provisioning that parent the adapter checks for overlap with
+protected paths, including external Git controls. Ambient temporary variables
+do not select it. Runner holds both leases and journals the unique entry and
+pinned parent identity before the
+adapter issues its one-use `mkdir` under the stop mutation gate. Runner
+acknowledges the synced root and three child identities before launch. The
+adapter checks the exact allocation again before releasing the inert
+supervisor. Standalone turns allocate beneath the fixed platform scratch
+location and use supervised retirement without a Runner journal. The standalone
+session route works without system bubblewrap.
+
+The writable set includes the repository content, an eligible `.agents`, and
+the private scratch root. For directory requests, the workspace grant is
+limited to declared outputs. `TMPDIR`, `XDG_CACHE_HOME`, and
+`XDG_RUNTIME_DIR` project the validated children through the effective shell
+policy. That policy retains the provider environment and automatic secret-name
+exclusions and preserves the process association token. Ambient `TMPDIR`, the
+scratch parent and host `/tmp` remain outside the command's writable grants.
+The grants prevent renaming the attempt entry. Shell profiles and command
+network access remain disabled. In-session compaction retains the attempt's
+root. The boundary assumes the existing trusted local account.
+
+## Scratch Settlement
+
+The adapter proves App Server non-start or verified retirement before settling
+scratch. The same attempt callback runs on allocation failure, before any helper
+work. Optional helper preparation happens at settlement. The adapter verifies
+the packaged Linux x64 or arm64 helper and probes an unlinked, read-only copy on
+an available executable temporary mount outside current Git controls and other
+protected paths. The bounded probe receives no scratch descriptors. Named
+staging requires a parent that protects its entries and verified rollback under
+the original pinned parent. Helper preparation and teardown have independent
+deadlines. After expiry the adapter fences further staging and keeps custody
+held if outstanding effects or handles are unconfirmed.
+
+Both execution leases remain held during preparation. The stop mutation lock
+stays available during preparation and disposal of a helper refused by a stop.
+Before removal or retention, Runner reacquires the mutation lock and checks the
+certified prefix and current stop.
+
+Once preparation settles, the adapter checks current protected-path overlap
+and revalidates the parent, root and each recorded child. A clean helper
+refusal, or an observed stop that skips cleanup, can certify retention of the
+intact allocation. Launch requires no temporary executable mount, system
+`mv` or added executable service. Uncertain preparation or removal keeps
+custody held. A standalone custody failure is terminal. Confirmed standalone
+retention emits one fixed diagnostic.
+
+Live removal marks cleanup as potentially issued before touching contents
+through pinned handles. It rejects mount crossings and substitutions. The
+supervised helper uses Linux `renameat2(RENAME_NOREPLACE)` to move entries
+into the pinned retirement directory. Cleanup checks each moved identity,
+uses nonrecursive removal and proves unlinking. It certifies removal after
+syncing the affected directories. The reusable parent is preserved.
+
+Runner requires a confirmed journal clear before accepting success or requesting
+a fresh session. After retention a fresh writable retry requires proof
+that the preceding attempt could not write. A retained failure after possible
+writes preserves the bounded provider classification and bars retry after
+owner loss. The original owner can retry publication of a settled outcome under
+the same leases. A replacement owner
+cannot derive deletion authority from a matching pathname or process
+retirement. See [scratch journal recovery](../recovery/journal.md#codex-writable-scratch).
 
 ## App Server Retirement
 
 Codex observes owned-process completion as soon as the App Server starts and
 races only its rejection against the complete protocol operation. An ownership
-failure therefore starts bounded client and workspace cleanup promptly and
-retains precedence over client-cleanup failures, even when containment
-deliberately keeps protocol pipes open. Successful owned completion does not
-satisfy a protocol request; the adapter still requires the complete App Server
-result. App Server shutdown has up to three fixed one-second observation
-windows: natural protocol close, TERM, then KILL. These post-turn cleanup phases
-are containment invariants, not configurable provider-work deadlines.
+failure therefore starts bounded client shutdown promptly and retains precedence
+over client-cleanup failures, even when containment deliberately keeps protocol
+pipes open. Scratch removal still requires verified retirement. The adapter
+requires the complete App Server result alongside owned-process completion.
+App Server shutdown has three fixed one-second observation windows for natural
+protocol close, TERM and KILL. These cleanup bounds are independent of provider
+work deadlines. On a lost process-clear acknowledgement, Runner verifies the
+exact registered child's clear against the certified journal under both
+original leases. Confirmed retirement preserves the protocol result or its
+original failure. Scratch settlement still requires the certified clear.
 
 ## Named Profile Validation
 

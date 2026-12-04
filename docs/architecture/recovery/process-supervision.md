@@ -87,7 +87,11 @@ identity and namespace validation, live-owner exclusion and journaled retirement
 remain mandatory. Recovery rejects a current-boot
 namespace mismatch; a previous boot independently proves the old work absent.
 Parent loss before payload release retires the inert supervisor directly because
-no provider descendants can yet exist.
+no provider descendants can yet exist. A live parent may prove non-start after
+observing launcher close and draining registration and IPC, even if a stop
+refused registration. The proof requires that no release was sent, no frame
+indicated possible payload activity, and any acknowledged registration cleared.
+Codex uses it to settle scratch while preserving the original failure.
 
 Live and recovery scans share a 65,536-operation and 250-millisecond inspection
 budget covering reads, snapshot entries, retained associations and ancestry

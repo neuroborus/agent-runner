@@ -146,6 +146,31 @@ export async function probeCodexLocalCommit({ codexBinary, env, execute }) {
   return available && cleaned;
 }
 
+export async function readCodexGitDirectories({ cwd, env, execute, signal }) {
+  const gitResult = await execute(
+    "git",
+    ["-C", cwd, "rev-parse", "--absolute-git-dir", "--git-common-dir"],
+    {
+      encoding: "utf8",
+      env,
+      maxBuffer: 1024 * 1024,
+      timeout: 60_000,
+      ...(signal === undefined ? {} : { signal }),
+    },
+  );
+  const gitDirectories = processOutput(gitResult.stdout)
+    .replace(/\r?\n$/u, "")
+    .split(/\r?\n/u);
+  if (
+    gitDirectories.length !== 2 ||
+    !isAbsolute(gitDirectories[0]) ||
+    gitDirectories.some((path) => path.length === 0 || /[\0\r\n]/u.test(path))
+  ) {
+    throw new Error("Git returned an invalid directory.");
+  }
+  return gitDirectories.map((path) => resolve(cwd, path));
+}
+
 export async function executeCodexLocalCommit({
   codexBinary,
   cwd,
@@ -155,33 +180,7 @@ export async function executeCodexLocalCommit({
   message,
   beforeEffect = () => {},
 }) {
-  const gitResult = await execute(
-    "git",
-    ["-C", cwd, "rev-parse", "--absolute-git-dir", "--git-common-dir"],
-    {
-      encoding: "utf8",
-      env,
-      maxBuffer: 1024 * 1024,
-      timeout: 60_000,
-    },
-  );
-  const gitDirectories = processOutput(gitResult.stdout)
-    .trim()
-    .split(/\r?\n/u)
-    .map((gitDirectory) =>
-      isAbsolute(gitDirectory) ? gitDirectory : resolve(cwd, gitDirectory),
-    );
-  if (
-    gitDirectories.length !== 2 ||
-    gitDirectories.some(
-      (gitDirectory) =>
-        !isAbsolute(gitDirectory) ||
-        gitDirectory.length === 0 ||
-        /[\0\r\n]/u.test(gitDirectory),
-    )
-  ) {
-    throw new Error("Git returned an invalid directory.");
-  }
+  const gitDirectories = await readCodexGitDirectories({ cwd, env, execute });
   await beforeEffect();
   await execute(
     codexBinary,

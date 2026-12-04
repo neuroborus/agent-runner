@@ -35,7 +35,10 @@ import { main } from "../src/index.js";
 import { createMcpControlPlane } from "../src/mcp/index.js";
 import { createRunStore as createRegistryRunStore } from "../src/pipeline-registry.js";
 import { createRunner } from "../src/runner/index.js";
-import { createRunStore } from "../src/state/index.js";
+import {
+  RUN_STATE_SCHEMA_VERSION,
+  createRunStore,
+} from "../src/state/index.js";
 import {
   createWorkspaceService,
   SNAPSHOT_RACE_CODE,
@@ -1412,7 +1415,7 @@ test("cold audit settles prepared report custody and verifies the exact legacy b
           assert.deepEqual(evidence(request).batch, checkpoint);
           const { pipelineState, schemaVersion, pipelineStateVersion } =
             await cold.store.loadRun(runId);
-          assert.equal(schemaVersion, 33);
+          assert.equal(schemaVersion, RUN_STATE_SCHEMA_VERSION);
           assert.equal(pipelineStateVersion, 12);
           assert.deepEqual(pipelineState.publication, {
             pending: null,
@@ -1447,7 +1450,7 @@ test("cold audit settles prepared report custody and verifies the exact legacy b
       assert.match(await f.report(), /\*\*Status:\*\* Complete/u);
       const history = await cold.store.loadRunHistory(runId);
       const firstNew = history.events.find(
-        ({ state }) => state.schemaVersion === 33,
+        ({ state }) => state.schemaVersion === RUN_STATE_SCHEMA_VERSION,
       );
       assert.equal(firstNew.activity.kind, "migrated");
       assert.deepEqual(firstNew.state.pipelineState, saved.pipelineState);
@@ -1619,7 +1622,7 @@ for (const sourceScope of ["directory", "git"]) {
     const before = f.calls.length;
     const probes = f.probes.length;
     const direct = (await runner.resume({ runId })).run;
-    assert.equal(direct.schemaVersion, 33);
+    assert.equal(direct.schemaVersion, RUN_STATE_SCHEMA_VERSION);
     assert.equal(direct.pipelineStateVersion, 12);
     assert.deepEqual(direct.pause, {
       reason: "audit_report_identity_conflict",
@@ -1630,7 +1633,7 @@ for (const sourceScope of ["directory", "git"]) {
       .split("\n")
       .map(JSON.parse);
     assert.equal(atPause.at(-2).activity.kind, "migrated");
-    assert.equal(atPause.at(-2).state.schemaVersion, 33);
+    assert.equal(atPause.at(-2).state.schemaVersion, RUN_STATE_SCHEMA_VERSION);
     await writeFile(
       projectConfigurationPath,
       '{"schemaVersion":1,"defaultModel":"changed"}\n',

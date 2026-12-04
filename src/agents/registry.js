@@ -12,6 +12,8 @@ import {
 } from "./claude/index.js";
 import {
   CODEX_BACKEND_ID,
+  CODEX_STORAGE_IDENTITY,
+  recoverCodexWorkspaceStorage,
   CODEX_FAILURE_CLASSES,
   CODEX_NATIVE_LOSS_CLASSES,
   assertCodexWorkspaceReady,
@@ -109,6 +111,10 @@ const BUILTIN_PROVIDER_DESCRIPTORS = Object.freeze([
   Object.freeze({
     id: CODEX_BACKEND_ID,
     assertWorkspaceReady: assertCodexWorkspaceReady,
+    resources: Object.freeze({
+      identity: CODEX_STORAGE_IDENTITY,
+      recover: recoverCodexWorkspaceStorage,
+    }),
     createAdapter: createCodexAdapter,
     clientAttribution: Object.freeze({ supportsCustom: true }),
     validateExecutionOptions: validateCodexExecutionOptions,

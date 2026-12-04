@@ -187,12 +187,12 @@ export function createStopService({
               },
           reconciledRevision: null,
         };
-        // Replacement repair pauses date to envelope 23. The execution lease
-        // publishes the paired 33/49 upgrade.
+        // Keep the saved replacement-repair checkpoint until the execution
+        // owner can publish its migration.
         const retainExecutionPair =
           current.schemaVersion >= 23 &&
           current.pipelineId === "plan-execution" &&
-          current.pipelineStateVersion < 49;
+          (current.pipelineStateVersion < 49 || current.schemaVersion === 33);
         const migrating =
           current.schemaVersion !== RUN_STATE_SCHEMA_VERSION &&
           !retainExecutionPair;

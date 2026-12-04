@@ -9,6 +9,8 @@ export {
   validateCodexExecutionOptions,
 } from "./adapter.js";
 export {
+  CODEX_STORAGE_IDENTITY,
+  recoverCodexWorkspaceStorage,
   CodexWorkspaceStorageError,
   createCodexWorkspaceStorage,
 } from "./workspace-storage.js";

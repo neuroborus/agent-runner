@@ -4367,3 +4367,682 @@ for (const publication of [
     });
   });
 }
+
+async function codexCustodyFixture(
+  t,
+  options = {},
+  { publishIntent = true, writableLossCheckpoint } = {},
+) {
+  const f = await fixture(t, options);
+  const { lease } = f.created;
+  const scope = await f.store.acquireWorktreeLease(
+    f.input.projectPath,
+    f.created.state.runId,
+  );
+  t.after(() => scope.release().catch(() => {}));
+  const turn = { role: "worker", phase: "implement" };
+  const started = await f.store.startAgentTurn(lease, turn, {
+    writableLossCheckpoint,
+    activity: {
+      actor: turn.role,
+      phase: turn.phase,
+      kind: "turn-started",
+      message: "Worker turn started.",
+    },
+  });
+  const observed =
+    writableLossCheckpoint === undefined
+      ? null
+      : await f.store.startObservationAttempt(lease, {
+          role: turn.role,
+          checkpoint: writableLossCheckpoint,
+        });
+  const { CODEX_STORAGE_IDENTITY } = await import("../../src/agents/index.js");
+  const { hostname } = await import("node:os");
+  const id = "11111111-1111-4111-8111-111111111111";
+  const root = {
+    path: "/tmp/agent-runner-codex-1000",
+    device: "1",
+    inode: "2",
+  };
+  const record = (resource, operation) =>
+    f.store.recordStorageCustody(lease, scope, resource, operation, "worker");
+  const request = {
+    id,
+    hostname: hostname(),
+    commandIdentity: CODEX_STORAGE_IDENTITY,
+    phase: "allocating",
+    path: join(root.path, `agent-runner-codex-workspace-${id}`),
+    root,
+    directory: null,
+    children: null,
+  };
+  const intent = publishIntent
+    ? await record(request, { kind: "intent" })
+    : null;
+  return {
+    ...f,
+    record,
+    request,
+    intent,
+    scope,
+    lease,
+    started,
+    observed,
+    runId: f.created.state.runId,
+  };
+}
+
+test("the original leases fence scratch after intent preflight fails", async (t) => {
+  const f = await codexCustodyFixture(t, {}, { publishIntent: false });
+  const statePath = join(f.created.directoryPath, "state.json");
+  const stateBytes = await readFile(statePath);
+  const before = await f.store.loadRun(f.runId);
+  await writeFile(statePath, "{");
+  await assert.rejects(f.record(f.request, { kind: "intent" }), {
+    code: "ERR_INVALID_RUN_STATE",
+  });
+  await writeFile(statePath, stateBytes);
+  assert.deepEqual(await f.store.loadRun(f.runId), before);
+  const clear = { kind: "clear", settle: () => "fenced-non-issuance" };
+  await assert.rejects(
+    f.record(
+      { ...f.request, path: f.request.path + "-foreign" },
+      {
+        ...clear,
+        settle: () => assert.fail("A crossed request cannot settle."),
+      },
+    ),
+    { code: "ERR_EXECUTION_RESOURCE_UNVERIFIABLE" },
+  );
+  await f.record(f.request, clear);
+  assert.deepEqual(await f.store.loadRun(f.runId), before);
+  await f.scope.release();
+  await f.lease.release();
+});
+
+test("a replacement workspace lease cannot fence a failed scratch intent", async (t) => {
+  const f = await codexCustodyFixture(t, {}, { publishIntent: false });
+  const statePath = join(f.created.directoryPath, "state.json");
+  const stateBytes = await readFile(statePath);
+  await writeFile(statePath, "{");
+  await assert.rejects(f.record(f.request, { kind: "intent" }), {
+    code: "ERR_INVALID_RUN_STATE",
+  });
+  await writeFile(statePath, stateBytes);
+  await f.scope.release();
+  const replacement = await f.store.acquireWorktreeLease(
+    f.input.projectPath,
+    f.runId,
+  );
+  try {
+    await assert.rejects(
+      f.store.recordStorageCustody(
+        f.lease,
+        replacement,
+        f.request,
+        { kind: "clear", settle: assert.fail },
+        "worker",
+      ),
+      { code: "ERR_EXECUTION_RESOURCE_UNVERIFIABLE" },
+    );
+    assert.equal((await f.store.loadRun(f.runId)).executionResource, null);
+  } finally {
+    await replacement.release();
+    await f.lease.release();
+  }
+});
+
+test("scratch issuance and settlement reject recertified replacement journal bytes", async (t) => {
+  const f = await codexCustodyFixture(t);
+  const { directoryPath } = f.created;
+  const eventsPath = join(directoryPath, "events.jsonl");
+  const original = await readFile(eventsPath, "utf8");
+  const replacement = original.replace(
+    "Worker turn started.",
+    "Worker turn began.",
+  );
+  assert.notEqual(replacement, original);
+  try {
+    await writeFile(eventsPath, replacement);
+    // Both histories are structurally valid and agree on the latest state.
+    assert.deepEqual(
+      (await f.store.loadRun(f.runId)).executionResource,
+      f.intent,
+    );
+    await assert.rejects(
+      f.record(f.intent, {
+        kind: "mkdir",
+        canIssue: () => true,
+        verify: assert.fail,
+        initiate: assert.fail,
+      }),
+      { code: "ERR_INVALID_EVENT_LOG" },
+    );
+    await assert.rejects(
+      f.record(f.intent, { kind: "clear", settle: assert.fail }),
+      { code: "ERR_INVALID_EVENT_LOG" },
+    );
+  } finally {
+    await writeFile(eventsPath, original);
+  }
+  await f.record(f.intent, {
+    kind: "clear",
+    settle: () => "fenced-non-issuance",
+  });
+  await f.scope.release();
+  await f.lease.release();
+});
+
+test("a cold reader retains an interrupted scratch retirement process and its reservation", async (t) => {
+  const identity = {
+    bootId: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+    startTicks: "123",
+  };
+  const f = await codexCustodyFixture(t, {
+    processIdentity: async () => identity,
+  });
+  await f.record(f.intent, {
+    kind: "mkdir",
+    canIssue: () => true,
+    verify() {},
+    initiate() {},
+  });
+  const interrupted = new Error("Interrupted after retirement admission.");
+  await assert.rejects(
+    f.record(f.intent, {
+      kind: "clear",
+      async settle(onProcess) {
+        await onProcess(321, {
+          processIdentity: identity,
+          namespaceId: "pid:[4026531836]",
+        });
+        throw interrupted;
+      },
+    }),
+    (cause) => cause === interrupted,
+  );
+
+  const cold = createRunStore({ stateRoot: f.stateRoot });
+  const { run, events } = await cold.loadRunHistory(f.runId);
+  assert.equal(events.at(-1).activity.kind, "storage-retirement-started");
+  assert.equal(run.executionProcess.pid, 321);
+  assert.deepEqual(run.executionProcess.processIdentity, identity);
+  assert.deepEqual(run.executionResource, f.intent);
+  for (const handle of [f.scope, f.lease])
+    await assert.rejects(handle.release(), {
+      code: "ERR_EXECUTION_PROCESS_ACTIVE",
+    });
+  await assert.rejects(
+    f.record(f.intent, {
+      kind: "clear",
+      settle: () =>
+        assert.fail("Unretired scratch mover must prevent settlement."),
+    }),
+    { code: "ERR_EXECUTION_RESOURCE_UNVERIFIABLE" },
+  );
+
+  // Model recovery after verified process retirement. No scratch clear exists
+  // until the original owner confirms removal under the original leases.
+  await f.store.recordExecutionProcess(f.lease, null);
+  assert.deepEqual((await cold.loadRun(f.runId)).executionResource, f.intent);
+  await f.record(f.intent, { kind: "clear", settle: () => "synced-removal" });
+  assert.equal((await cold.loadRun(f.runId)).executionResource, null);
+});
+
+for (const rewrite of [false, true]) {
+  test(`scratch removal after the helper loses its stop acknowledgement ${rewrite ? "rejects a rewritten clear" : "finishes once"}`, async (t) => {
+    const identity = {
+      bootId: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+      startTicks: "123",
+    };
+    const lost = new Error("Lost the helper stop acknowledgement.");
+    let loseAcknowledgement = false;
+    let lostAcknowledgements = 0;
+    let eventsPath;
+    const f = await codexCustodyFixture(t, {
+      processIdentity: async () => identity,
+      async onTransitionBoundary(phase) {
+        if (loseAcknowledgement && phase === "event-appended") {
+          loseAcknowledgement = false;
+          lostAcknowledgements++;
+          if (rewrite) {
+            const original = await readFile(eventsPath, "utf8");
+            const replacement = original.replace(
+              "Owned execution process stopped.",
+              "Owned execution process retired.",
+            );
+            assert.notEqual(replacement, original);
+            await writeFile(eventsPath, replacement);
+          }
+          throw lost;
+        }
+      },
+    });
+    eventsPath = join(f.created.directoryPath, "events.jsonl");
+    await f.record(f.intent, {
+      kind: "mkdir",
+      canIssue: () => true,
+      verify() {},
+      initiate() {},
+    });
+    const resource = await f.record(f.intent, {
+      kind: "allocated",
+      directory: { device: "1", inode: "3" },
+      children: {
+        tmp: { device: "1", inode: "4" },
+        cache: { device: "1", inode: "5" },
+        runtime: { device: "1", inode: "6" },
+      },
+      verify() {},
+    });
+    let finished = 0;
+    const settle = f.record(resource, {
+      kind: "clear",
+      prepare() {},
+      discardPreparation() {},
+      async settle(onProcess) {
+        await onProcess(321, {
+          processIdentity: identity,
+          namespaceId: "pid:[4026531836]",
+        });
+        loseAcknowledgement = true;
+        await onProcess(null);
+        finished++;
+        return "synced-removal";
+      },
+    });
+    if (rewrite) {
+      await assert.rejects(settle, { code: "ERR_INVALID_EVENT_LOG" });
+      assert.equal(finished, 0);
+      assert.equal(lostAcknowledgements, 1);
+      const cold = createRunStore({ stateRoot: f.stateRoot });
+      const { run } = await cold.loadRunHistory(f.runId);
+      assert.equal(run.executionProcess, null);
+      assert.deepEqual(run.executionResource, resource);
+      return;
+    }
+    await settle;
+    assert.equal(lostAcknowledgements, 1);
+    assert.equal(finished, 1);
+    const cold = createRunStore({ stateRoot: f.stateRoot });
+    const { run, events } = await cold.loadRunHistory(f.runId);
+    const [registered, stopped, removed] = events.slice(-3);
+    assert.equal(registered.activity.kind, "storage-retirement-started");
+    assert.equal(registered.state.executionProcess.pid, 321);
+    assert.equal(stopped.activity.kind, "stopped");
+    assert.equal(stopped.state.executionProcess, null);
+    assert.deepEqual(stopped.state.executionResource, resource);
+    assert.equal(removed.resourceWitness.kind, "synced-removal");
+    assert.equal(run.executionResource, null);
+    await f.scope.release();
+    await f.lease.release();
+  });
+}
+
+for (const boundary of ["before append", "lost acknowledgement"]) {
+  test(`scratch clear confirms the exact obligation after ${boundary}`, async (t) => {
+    let fail = false;
+    const failure = new Error(boundary);
+    const f = await codexCustodyFixture(t, {
+      onStorageClearBoundary() {
+        if (fail && boundary === "before append") throw failure;
+      },
+      onTransitionBoundary(phase) {
+        if (
+          fail &&
+          boundary === "lost acknowledgement" &&
+          phase === "event-appended"
+        )
+          throw failure;
+      },
+    });
+    let issued = 0;
+    const issue = {
+      kind: "mkdir",
+      canIssue: () => true,
+      verify() {},
+      initiate() {
+        issued += 1;
+      },
+    };
+    await f.record(f.intent, issue);
+    await assert.rejects(f.record(f.intent, issue), {
+      code: "ERR_EXECUTION_RESOURCE_UNVERIFIABLE",
+    });
+    assert.equal(issued, 1);
+    const resource = await f.record(f.intent, {
+      kind: "allocated",
+      directory: { device: "1", inode: "3" },
+      children: {
+        tmp: { device: "1", inode: "4" },
+        cache: { device: "1", inode: "5" },
+        runtime: { device: "1", inode: "6" },
+      },
+      verify() {},
+    });
+    let removals = 0;
+    const remove = {
+      kind: "clear",
+      settle() {
+        removals += 1;
+        return "synced-removal";
+      },
+    };
+    fail = true;
+    await assert.rejects(
+      f.record(resource, remove),
+      (cause) => cause === failure,
+    );
+    const cold = createRunStore({ stateRoot: f.stateRoot });
+    const retained = (await cold.loadRun(f.runId)).executionResource;
+    assert.deepEqual(retained, boundary === "before append" ? resource : null);
+    fail = false;
+    await assert.rejects(
+      f.record(
+        { ...resource, id: "22222222-2222-4222-8222-222222222222" },
+        remove,
+      ),
+      { code: "ERR_EXECUTION_RESOURCE_UNVERIFIABLE" },
+    );
+    if (retained !== null) {
+      // An append-only observation extends the original removal predecessor.
+      await f.store.transitionRun(
+        f.lease,
+        {},
+        {
+          activity: {
+            actor: "runner",
+            phase: "environment",
+            kind: "cleanup-pending",
+            message: "Cleanup remains pending.",
+          },
+        },
+      );
+    }
+    await f.record(resource, remove);
+    assert.equal(removals, 1);
+    const { events, run } = await cold.loadRunHistory(f.runId);
+    assert.equal(run.executionResource, null);
+    const clears = events.filter(
+      (event) => event.resourceWitness !== undefined,
+    );
+    assert.equal(clears.length, 1);
+    assert.deepEqual(clears[0].resourceWitness.resource, resource);
+    assert.equal(
+      clears[0].resourceWitness.previousRevision,
+      clears[0].revision - 1,
+    );
+    const filename = join(f.created.directoryPath, "events.jsonl");
+    const journal = await readFile(filename, "utf8");
+    const crossed = {
+      ...clears[0],
+      resourceWitness: {
+        ...clears[0].resourceWitness,
+        resource: {
+          ...resource,
+          directory: { ...resource.directory, inode: "99" },
+        },
+      },
+    };
+    const invalidClears = [
+      crossed,
+      ...["fenced-non-issuance", ["fenced-non-issuance"]].map((kind) => ({
+        ...clears[0],
+        activity: { ...clears[0].activity, kind: "storage-creation-fenced" },
+        resourceWitness: { ...clears[0].resourceWitness, kind },
+      })),
+    ];
+    for (const invalid of invalidClears) {
+      const lines = journal.trimEnd().split("\n");
+      lines[invalid.revision - 1] = JSON.stringify(invalid);
+      await writeFile(filename, `${lines.join("\n")}\n`);
+      await assert.rejects(
+        createRunStore({ stateRoot: f.stateRoot }).loadRun(f.runId),
+        {
+          code: "ERR_INVALID_EVENT_LOG",
+        },
+      );
+    }
+    await writeFile(filename, journal);
+  });
+}
+
+for (const kind of ["pause_requested", "cancel_requested"]) {
+  test(`scratch intent is fenced when ${kind} precedes mkdir`, async (t) => {
+    const f = await codexCustodyFixture(t);
+    const state = await f.store.loadRun(f.runId);
+    await f.store.requestOperatorStop({
+      runId: f.runId,
+      expectedRevision: state.revision,
+      kind,
+      idempotencyKey: "stop-before-mkdir",
+    });
+    await assert.rejects(
+      f.record(f.intent, {
+        kind: "mkdir",
+        canIssue: () => true,
+        verify() {},
+        initiate() {
+          assert.fail("A stopped allocation must never issue.");
+        },
+      }),
+      { code: "ERR_STOP_RECONCILIATION_REQUIRED" },
+    );
+    await f.record(f.intent, {
+      kind: "clear",
+      settle: () => "fenced-non-issuance",
+    });
+    const { events } = await f.store.loadRunHistory(f.runId);
+    assert.equal(events.at(-1).resourceWitness.kind, "fenced-non-issuance");
+    assert.equal(events.at(-1).state.executionResource, null);
+  });
+}
+
+test(
+  "an operator stop accepted during scratch helper preparation fences removal",
+  { timeout: 5000 },
+  async (t) => {
+    const f = await codexCustodyFixture(t);
+    await f.record(f.intent, {
+      kind: "mkdir",
+      canIssue: () => true,
+      verify() {},
+      initiate() {},
+    });
+    const resource = await f.record(f.intent, {
+      kind: "allocated",
+      verify() {},
+      directory: { device: "1", inode: "3" },
+      children: {
+        tmp: { device: "1", inode: "4" },
+        cache: { device: "1", inode: "5" },
+        runtime: { device: "1", inode: "6" },
+      },
+    });
+    const current = await f.store.loadRun(f.runId);
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const discarding = Promise.withResolvers();
+    const discardDone = Promise.withResolvers();
+    let discarded = false;
+    const clearing = f.record(resource, {
+      kind: "clear",
+      async prepare() {
+        entered.resolve();
+        await release.promise;
+      },
+      async discardPreparation() {
+        discarding.resolve();
+        await discardDone.promise;
+        discarded = true;
+      },
+      settle(_onProcess, { skipPreparation }) {
+        assert.equal(skipPreparation, true);
+        assert.equal(discarded, true);
+        return {
+          kind: "retained-without-removal",
+          reason: "stopped-before-removal",
+        };
+      },
+    });
+    try {
+      await Promise.race([entered.promise, clearing]);
+      assert.equal(discarded, false);
+      await assert.rejects(f.scope.release(), { code: "ERR_RUN_LEASE_BUSY" });
+      await assert.rejects(f.lease.release(), { code: "ERR_RUN_LEASE_BUSY" });
+      const pause = await f.store.requestOperatorStop({
+        runId: f.runId,
+        expectedRevision: current.revision,
+        kind: "pause_requested",
+        idempotencyKey: "pause-during-scratch-preparation",
+      });
+      release.resolve();
+      await Promise.race([discarding.promise, clearing]);
+      const receipt = await f.store.requestOperatorStop({
+        runId: f.runId,
+        expectedRevision: pause.revision,
+        kind: "cancel_requested",
+        idempotencyKey: "cancel-during-scratch-disposal",
+      });
+      const stopped = await f.store.loadRun(f.runId);
+      assert.equal(stopped.revision, receipt.revision);
+      assert.equal(stopped.executionResource.id, resource.id);
+    } finally {
+      release.resolve();
+      discardDone.resolve();
+      await clearing;
+    }
+    const { run, events } = await f.store.loadRunHistory(f.runId);
+    assert.equal(run.executionResource, null);
+    assert.equal(
+      events.at(-1).resourceWitness.reason,
+      "stopped-before-removal",
+    );
+    assert.equal(run.stopRequest.kind, "cancel_requested");
+  },
+);
+
+test("a retained clear validates its exact resource, attempt, and custody-only transition", async (t) => {
+  const firstOwner = 41001;
+  let interrupt = false;
+  const checkpoint = "implement:workspace-write:1";
+  const options = {
+    processIdentity: async (pid) => ({
+      bootId: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+      startTicks: String(pid),
+    }),
+    processIsAlive: () => true,
+    allowsWritableTurnLoss: (_state, turn, value) =>
+      turn.role === "worker" &&
+      turn.phase === "implement" &&
+      value === checkpoint,
+  };
+  const f = await codexCustodyFixture(
+    t,
+    {
+      ...options,
+      processId: firstOwner,
+      onTransitionBoundary(phase) {
+        if (interrupt && phase === "event-appended") {
+          interrupt = false;
+          throw new Error("Owner lost before loss observation flush.");
+        }
+      },
+    },
+    { writableLossCheckpoint: checkpoint },
+  );
+  await f.record(f.intent, {
+    kind: "mkdir",
+    canIssue: () => true,
+    verify() {},
+    initiate() {},
+  });
+  const resource = await f.record(f.intent, {
+    kind: "allocated",
+    verify() {},
+    directory: { device: "1", inode: "3" },
+    children: {
+      tmp: { device: "1", inode: "4" },
+      cache: { device: "1", inode: "5" },
+      runtime: { device: "1", inode: "6" },
+    },
+  });
+  const before = await f.store.loadRun(f.runId);
+  const original = {
+    id: "22222222-2222-4222-8222-222222222222",
+    expectedRevision: before.revision,
+  };
+  await f.store.recordRecoveryDispatch(f.lease, original);
+  const proof = {
+    turnStartRevision: f.started.revision,
+    attemptId: f.observed.observations.attempts.at(-1).id,
+    role: "worker",
+    access: "workspace-write",
+    checkpoint,
+    failure: {
+      failureClass: "app_server_stdin_fault",
+      checkpoint: "turn",
+      outcome: "ambiguous",
+      effect: "possible",
+      retry: "terminal",
+    },
+  };
+  interrupt = true;
+  await assert.rejects(
+    f.record(resource, {
+      kind: "clear",
+      writableLoss: proof,
+      settle: () => ({
+        kind: "retained-without-removal",
+        reason: "helper-unavailable",
+      }),
+    }),
+    /Owner lost before loss observation flush/u,
+  );
+  const predecessor = await f.store.loadRunHistory(f.runId);
+  assert.deepEqual(predecessor.pendingRetainedWritableLoss, proof);
+  assert.equal(predecessor.run.executionResource, null);
+  await assert.rejects(f.store.recoverRun(f.lease), {
+    code: "ERR_EXECUTION_RECEIPT_UNPUBLISHED",
+  });
+  await assert.rejects(f.lease.release(), {
+    code: "ERR_EXECUTION_RECEIPT_UNPUBLISHED",
+  });
+  const journal = join(f.created.directoryPath, "events.jsonl");
+  const savedBytes = await readFile(journal, "utf8");
+  const clear = predecessor.events.at(-1);
+  for (const invalid of [
+    {
+      ...clear,
+      resourceWitness: {
+        ...clear.resourceWitness,
+        writableLoss: { ...proof, attemptId: proof.attemptId + 1 },
+      },
+    },
+    {
+      ...clear,
+      state: {
+        ...clear.state,
+        pipelineState: {
+          ...clear.state.pipelineState,
+          workflowState: "CLARIFY",
+        },
+      },
+    },
+  ]) {
+    const prefix = savedBytes.trimEnd().split("\n").slice(0, -1).join("\n");
+    await writeFile(journal, `${prefix}\n${JSON.stringify(invalid)}\n`);
+    await assert.rejects(
+      createRunStore({ ...options, stateRoot: f.stateRoot }).loadRun(f.runId),
+      { code: "ERR_INVALID_EVENT_LOG" },
+    );
+  }
+  await writeFile(journal, savedBytes);
+
+  assert.deepEqual(await f.store.inspectRecoveryDispatch(f.runId, original), {
+    started: true,
+    ready: false,
+    retryable: true,
+  });
+});

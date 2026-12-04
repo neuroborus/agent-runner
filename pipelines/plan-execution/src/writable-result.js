@@ -207,6 +207,74 @@ export function beginWritableRestatement(
   };
 }
 
+export function retainedScratchRestatement(previous, next, activity, binding) {
+  const saved = previous.pipelineState.writableResult;
+  if (binding === undefined)
+    return saved?.stage === "invoking" &&
+      previous.activeTurn?.role === "worker" &&
+      previous.activeTurn.phase ===
+        saved.phase.toLowerCase().replaceAll("_", "-")
+      ? saved.factsFingerprint
+      : null;
+  if (saved?.factsFingerprint !== binding) return null;
+  const proposed = next.pipelineState.writableResult;
+  if (activity?.kind === "turn-started")
+    return next.activeTurn?.role === "worker" &&
+      next.activeTurn.phase === "writable-result" &&
+      proposed?.factsFingerprint === binding &&
+      proposed.stage === "correcting" &&
+      proposed.attempts > 0 &&
+      proposed.restatementStartedAfter === previous.revision
+      ? "read-only"
+      : null;
+  const checkpoint = observedRestatementCheckpoint(previous, saved);
+  if (activity?.phase === "availability" || activity?.phase === "inactivity") {
+    const episode =
+      activity.phase === "availability"
+        ? next.availabilityRetry
+        : next.inactivityRecovery;
+    return saved.attempts > 0 &&
+      ["correcting", "retry-ready", "inactivity-ready"].includes(saved.stage) &&
+      saved.restatementStartedAfter !== undefined &&
+      episode?.role === "worker" &&
+      episode.checkpoint === checkpoint
+      ? "read-only"
+      : null;
+  }
+  const report = previous.observations?.attempts.at(-1);
+  const accepted =
+    proposed === null &&
+    next.pipelineState.workReports.some(
+      ({ phase, step }) => phase === saved.phase && step === saved.step,
+    ) &&
+    ((activity?.actor === "worker" &&
+      ((activity.phase === "implementation" &&
+        ["completed", "reworked"].includes(activity.kind)) ||
+        (activity.phase === "resolution" &&
+          ["fixed", "disputed"].includes(activity.kind)))) ||
+      (activity?.actor === "runner" &&
+        activity.phase === "resolution" &&
+        activity.kind === "paused" &&
+        next.pause?.reason === "fix_limit_reached"));
+  if (
+    saved.stage === "correcting" &&
+    previous.activeTurn === null &&
+    report?.status === "completed" &&
+    report.role === "worker" &&
+    [checkpoint, originalWritableCheckpoint(saved)].includes(
+      report.checkpoint,
+    ) &&
+    report.id > saved.restatementStartedAfter + 1 &&
+    (accepted ||
+      (proposed != null &&
+        proposed.factsFingerprint === binding &&
+        (["repair-required", "blocked"].includes(proposed.stage) ||
+          proposed.productDecision !== null)))
+  )
+    return "settled";
+  return null;
+}
+
 export function assertRestatementScopeContinuity(previous, next) {
   const before = previous.pipelineState.writableResult;
   const after = next.pipelineState.writableResult;

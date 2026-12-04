@@ -27,6 +27,7 @@ const REQUEST_FIELDS = Object.freeze([
   "singleNativeTurn",
   "onProcess",
   "onProgress",
+  "onNativeAttemptSettled",
   "onObservation",
   "onCommitExecution",
   "onFreshSession",
@@ -53,6 +54,9 @@ const WORKSPACE_POLICY_PATHS = Object.freeze([
 const MAX_WORKSPACE_PATHS = 256;
 // File selections match persisted directory policy capacity, not permission roots.
 const MAX_INSPECTION_PATHS = 10_000;
+// Include both complete inventories (bootstrap and retained finalization),
+// separately selected guidance, and the project, task, state and infrastructure roots.
+const MAX_GIT_STORAGE_PATHS = 4 * MAX_WORKSPACE_PATHS + 5;
 const MAX_DIRECTORY_STORAGE_PATHS =
   3 + WORKSPACE_POLICY_PATHS.length * MAX_WORKSPACE_PATHS;
 // Two disjoint maximum role inventories, matching pipeline validation capacity.
@@ -933,6 +937,8 @@ export function createAdapterContract({
         typeof value.onSessionNaming !== "function") ||
       (value.onCommitExecution !== undefined &&
         typeof value.onCommitExecution !== "function") ||
+      (value.onNativeAttemptSettled !== undefined &&
+        typeof value.onNativeAttemptSettled !== "function") ||
       (value.onProgress !== undefined &&
         typeof value.onProgress !== "function") ||
       (value.onObservation !== undefined &&
@@ -943,8 +949,11 @@ export function createAdapterContract({
         (!Array.isArray(value.storageForbiddenPaths) ||
           value.storageForbiddenPaths.length >
             (value.workspacePolicy === undefined
-              ? 256
-              : MAX_DIRECTORY_STORAGE_PATHS) ||
+              ? MAX_WORKSPACE_PATHS
+              : MAX_DIRECTORY_STORAGE_PATHS) +
+              (value.access === "workspace-write"
+                ? MAX_GIT_STORAGE_PATHS
+                : 0) ||
           value.storageForbiddenPaths.some(
             (path) =>
               typeof path !== "string" ||
@@ -1031,6 +1040,9 @@ export function createAdapterContract({
       ...(value.onCommitExecution === undefined
         ? {}
         : { onCommitExecution: value.onCommitExecution }),
+      ...(value.onNativeAttemptSettled === undefined
+        ? {}
+        : { onNativeAttemptSettled: value.onNativeAttemptSettled }),
       ...(value.onProgress === undefined
         ? {}
         : { onProgress: value.onProgress }),

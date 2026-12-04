@@ -55,6 +55,10 @@ const EXPLANATIONS = new Map([
   ],
   ["ERR_RUN_PATH_CHANGED", "A frozen run path changed."],
   ["ERR_PROVIDER_POLICY_CHANGED", "The frozen provider policy changed."],
+  [
+    "ERR_RETAINED_SCRATCH_RETRY_BLOCKED",
+    "A retained Codex attempt may have written. Inspect run status for its provider diagnosis and cancel the open checkpoint.",
+  ],
 ]);
 const UNAVAILABLE = "The recovery cause is unavailable.";
 const FIELDS = [

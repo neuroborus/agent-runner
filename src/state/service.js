@@ -87,6 +87,12 @@ import { createPreservationStore } from "./preservation.js";
 import { createRecoveryFailureStore } from "./recovery-failures.js";
 import { createStopService } from "./stops.js";
 import {
+  createStorageCustody,
+  hasStorageCustody,
+  storageCustodyError,
+  unconfirmedRetainedWritableLoss,
+} from "./storage-custody.js";
+import {
   createWorkspacePreparation,
   createWorkspacePreparationService,
   migrateWorkspacePreparation,
@@ -314,12 +320,14 @@ export function createRunStore({
   onPreservationBoundary = async () => {},
   onTransitionBoundary = async () => {},
   onPreparationBoundary = async () => {},
+  onStorageClearBoundary = async () => {},
   onRuntimeBoundary = async () => {},
   resolveStopBoundary = null,
   matchesCatalogReservation = null,
   assertCatalogTransition = null,
   matchesAvailabilityRetirement = null,
   readRestatementStart = null,
+  retainedScratchRestatement = null,
   migratePipelineState = null,
   assertInitialRun = null,
   assertProposedTransition = null,
@@ -344,6 +352,8 @@ export function createRunStore({
       typeof matchesAvailabilityRetirement !== "function") ||
     (readRestatementStart !== null &&
       typeof readRestatementStart !== "function") ||
+    (retainedScratchRestatement !== null &&
+      typeof retainedScratchRestatement !== "function") ||
     (migratePipelineState !== null &&
       typeof migratePipelineState !== "function") ||
     (assertInitialRun !== null && typeof assertInitialRun !== "function") ||
@@ -355,6 +365,7 @@ export function createRunStore({
       typeof validatePipelineCheckpoint !== "function") ||
     (allowsWritableTurnLoss !== null &&
       typeof allowsWritableTurnLoss !== "function") ||
+    typeof onStorageClearBoundary !== "function" ||
     typeof clock !== "function" ||
     typeof runIdFactory !== "function" ||
     typeof leaseTokenFactory !== "function" ||
@@ -418,6 +429,7 @@ export function createRunStore({
     assertCatalogTransition,
     matchesAvailabilityRetirement,
     readRestatementStart,
+    retainedScratchRestatement,
     migratePipelineState,
     assertInitialRun,
     assertProposedTransition,
@@ -446,7 +458,13 @@ export function createRunStore({
   async function beforeRelease(record) {
     let run;
     try {
-      run = await loadRun(record.runId);
+      const snapshot = await loadSnapshot(
+        await getRunDirectory(record.runId),
+        record.runId,
+      );
+      if (snapshot.pendingRetainedWritableLoss !== null)
+        throw unconfirmedRetainedWritableLoss();
+      run = snapshot.state;
     } catch (cause) {
       if (cause?.code === "ERR_RUN_NOT_FOUND") return;
       throw cause;
@@ -470,8 +488,14 @@ export function createRunStore({
     async canReclaim(record, requestingRunId) {
       if (record.runId === requestingRunId) return true;
       try {
-        const current = await loadRun(record.runId);
-        return !runRetainsOwnership(current);
+        const snapshot = await loadSnapshot(
+          await getRunDirectory(record.runId),
+          record.runId,
+        );
+        return (
+          snapshot.pendingRetainedWritableLoss === null &&
+          !runRetainsOwnership(snapshot.state)
+        );
       } catch (cause) {
         if (cause?.code === "ERR_RUN_NOT_FOUND") return true;
         throw cause;
@@ -991,6 +1015,9 @@ export function createRunStore({
     return deepFreeze({
       run: snapshot.state,
       activeTurnStart: snapshot.activeTurnStart,
+      pendingRetainedWritableLoss: snapshot.pendingRetainedWritableLoss,
+      retainedScratchFailure: snapshot.retainedScratchFailure,
+      storageCleanupPending: snapshot.storageCleanupPending,
       events: stream ? events : await Array.fromAsync(events),
       writableTurnLoss:
         writableTurnLossAttempt(snapshot.state, snapshot.activeTurnStart)
@@ -1011,11 +1038,25 @@ export function createRunStore({
     });
   }
 
+  async function hasPendingRetainedWritableLoss(runId) {
+    return (
+      (await loadSnapshot(await getRunDirectory(runId), runId))
+        .pendingRetainedWritableLoss !== null
+    );
+  }
+
+  async function loadRetainedScratchFailure(runId) {
+    const snapshot = await loadSnapshot(await getRunDirectory(runId), runId);
+    return deepFreeze(snapshot.retainedScratchFailure);
+  }
+
   async function runIsLeased(runId) {
     const runDirectory = await getRunDirectory(runId);
-    const current = (await loadSnapshot(runDirectory, runId)).state;
+    const snapshot = await loadSnapshot(runDirectory, runId);
     return (
-      runRetainsOwnership(current) || runLeases.isLeased(runDirectory, runId)
+      snapshot.pendingRetainedWritableLoss !== null ||
+      runRetainsOwnership(snapshot.state) ||
+      runLeases.isLeased(runDirectory, runId)
     );
   }
 
@@ -1331,6 +1372,8 @@ export function createRunStore({
         snapshot.state.executionResource !== null
       )
         return deepFreeze(snapshot.state);
+      if (snapshot.pendingRetainedWritableLoss !== null)
+        throw unconfirmedRetainedWritableLoss();
       return persistObservations(
         runDirectory,
         snapshot,
@@ -1369,6 +1412,8 @@ export function createRunStore({
   async function startObservationAttempt(lease, identity, measurements) {
     return runLeases.runExclusive(lease, async ({ record, runDirectory }) => {
       const snapshot = await loadSnapshot(runDirectory, record.runId);
+      if (snapshot.pendingRetainedWritableLoss !== null)
+        throw unconfirmedRetainedWritableLoss();
       const observations = beginObservationAttempt(
         snapshot.state,
         identity,
@@ -1399,6 +1444,7 @@ export function createRunStore({
       readOnlyRejection,
       commitRejection,
       writableTurnLoss,
+      confirmHeldLoss = false,
     } = {},
   ) {
     return runLeases.runExclusive(lease, async ({ record, runDirectory }) => {
@@ -1429,7 +1475,17 @@ export function createRunStore({
         observations,
         observations === null
           ? null
-          : observationActivity(observations.attempts.at(-1)),
+          : confirmHeldLoss &&
+              writableTurnLoss !== undefined &&
+              status === "interrupted"
+            ? {
+                actor: "runner",
+                phase: "runtime",
+                kind: "held-writable-loss-confirmed",
+                message:
+                  "Held writable-loss proof confirmed after custody settlement.",
+              }
+            : observationActivity(observations.attempts.at(-1)),
       );
     });
   }
@@ -2393,6 +2449,8 @@ export function createRunStore({
       });
     return runLeases.runExclusive(lease, async ({ record, runDirectory }) => {
       const snapshot = await loadSnapshot(runDirectory, record.runId);
+      if (snapshot.pendingRetainedWritableLoss !== null)
+        throw unconfirmedRetainedWritableLoss();
       assertRunCanAdvance(snapshot.state, resolveStopBoundary);
       if (!isDeepStrictEqual(snapshot.state.activeTurn, normalized)) {
         throw new RunStoreError("Active agent turn does not match.", {
@@ -2699,81 +2757,139 @@ export function createRunStore({
     runLeases,
     timestamp,
   });
+  const storageCustody = createStorageCustody({
+    runLeases,
+    mutate,
+    loadSnapshot,
+    journal,
+    timestamp,
+    hostName,
+    resolveStopBoundary,
+    beforeClear: onStorageClearBoundary,
+    recordRetirementProcess: (runDirectory, snapshot, pid, proof, certify) =>
+      writeExecutionProcess(runDirectory, snapshot, pid, proof, true, certify),
+    withWorkspace: (lease, run, operation) =>
+      worktreeLeases.holdCurrent(lease, async (owner, assertCurrent) => {
+        if (
+          owner.record.runId !== run.runId ||
+          owner.runDirectory !==
+            (await getWorktreeLeaseDirectory(
+              run.workspace?.leasePath ?? run.projectPath,
+              true,
+            ))
+        )
+          throw storageCustodyError();
+        return operation(assertCurrent);
+      }),
+  });
+
   async function inspectRunLeaseOwner(runId) {
     return runLeases.inspect(await getRunDirectory(runId), runId);
   }
   async function recordExecutionProcess(lease, pid, proof = null) {
     return runLeases.runExclusive(lease, async ({ record, runDirectory }) => {
       const snapshot = await loadSnapshot(runDirectory, record.runId);
-      if (pid !== null) {
+      return storageCustody.trackProcess(
+        lease,
+        runDirectory,
+        snapshot,
+        pid,
+        (certify) =>
+          writeExecutionProcess(
+            runDirectory,
+            snapshot,
+            pid,
+            proof,
+            false,
+            certify,
+          ),
+      );
+    });
+  }
+
+  async function writeExecutionProcess(
+    runDirectory,
+    snapshot,
+    pid,
+    proof = null,
+    retiringScratch = false,
+    onCertifiedAppend,
+  ) {
+    if (pid !== null) {
+      if (!retiringScratch)
         assertRunCanAdvance(snapshot.state, resolveStopBoundary);
-        if (snapshot.state.executionProcess !== null) {
-          throw new RunStoreError(
-            "The preceding execution process must stop first.",
-            {
-              ownershipDiagnostic: createOwnershipDiagnostic(
-                "state-process-active",
-              ),
-              code: "ERR_EXECUTION_PROCESS_ACTIVE",
-            },
-          );
-        }
-      } else if (snapshot.state.executionProcess === null)
-        return snapshot.state;
-      const identity = pid === null ? null : await processIdentity(pid);
-      const launchCutoff = identity === null ? null : { ...identity };
-      const ancestryBaseline =
-        pid === null ||
-        proof === null ||
-        !Object.hasOwn(proof, "ancestryBaseline")
-          ? null
-          : proof.ancestryBaseline;
-      if (
-        proof !== null &&
-        (!isDeepStrictEqual(identity, proof.processIdentity) ||
-          (Object.hasOwn(proof, "launchCutoff") &&
-            !isDeepStrictEqual(launchCutoff, proof.launchCutoff)))
-      ) {
+      if (snapshot.state.executionProcess !== null) {
         throw new RunStoreError(
-          "Execution identity changed before registration.",
+          "The preceding execution process must stop first.",
           {
-            code: "ERR_EXECUTION_PROCESS_UNVERIFIABLE",
-            ownershipDiagnostic:
-              createOwnershipDiagnostic("state-registration"),
+            ownershipDiagnostic: createOwnershipDiagnostic(
+              "state-process-active",
+            ),
+            code: "ERR_EXECUTION_PROCESS_ACTIVE",
           },
         );
       }
-      const next = normalizeRunState(
+    } else if (snapshot.state.executionProcess === null) return snapshot.state;
+    const identity = pid === null ? null : await processIdentity(pid);
+    const launchCutoff = identity === null ? null : { ...identity };
+    const ancestryBaseline =
+      pid === null ||
+      proof === null ||
+      !Object.hasOwn(proof, "ancestryBaseline")
+        ? null
+        : proof.ancestryBaseline;
+    if (
+      proof !== null &&
+      (!isDeepStrictEqual(identity, proof.processIdentity) ||
+        (Object.hasOwn(proof, "launchCutoff") &&
+          !isDeepStrictEqual(launchCutoff, proof.launchCutoff)))
+    ) {
+      throw new RunStoreError(
+        "Execution identity changed before registration.",
         {
-          ...snapshot.state,
-          executionProcess:
-            pid === null
-              ? null
-              : {
-                  pid,
-                  hostname: hostName,
-                  processIdentity: identity,
-                  namespaceId: proof?.namespaceId ?? null,
-                  launchCutoff,
-                  ancestryBaseline,
-                  controlGroup: proof?.controlGroup ?? null,
-                },
-          revision: snapshot.state.revision + 1,
-          updatedAt: timestamp(snapshot.state.updatedAt),
+          code: "ERR_EXECUTION_PROCESS_UNVERIFIABLE",
+          ownershipDiagnostic: createOwnershipDiagnostic("state-registration"),
         },
-        record.runId,
       );
-      await journal.appendTransition(runDirectory, next, snapshot, {
-        actor: "runner",
-        phase: "execution",
-        kind: pid === null ? "stopped" : "started",
-        message:
+    }
+    const next = normalizeRunState(
+      {
+        ...snapshot.state,
+        executionProcess:
           pid === null
-            ? "Owned execution process stopped."
-            : "Owned execution process recorded before launch.",
-      });
-      return deepFreeze(next);
+            ? null
+            : {
+                pid,
+                hostname: hostName,
+                processIdentity: identity,
+                namespaceId: proof?.namespaceId ?? null,
+                launchCutoff,
+                ancestryBaseline,
+                controlGroup: proof?.controlGroup ?? null,
+              },
+        revision: snapshot.state.revision + 1,
+        updatedAt: timestamp(snapshot.state.updatedAt),
+      },
+      snapshot.state.runId,
+    );
+    const activity = {
+      actor: "runner",
+      phase: "execution",
+      kind:
+        pid === null
+          ? "stopped"
+          : retiringScratch
+            ? "storage-retirement-started"
+            : "started",
+      message:
+        pid === null
+          ? "Owned execution process stopped."
+          : "Owned execution process recorded before launch.",
+    };
+    await journal.appendTransition(runDirectory, next, snapshot, activity, {
+      onCertifiedAppend,
     });
+    return deepFreeze(next);
   }
   async function recordExecutionResource(lease, resource) {
     const normalized = normalizeExecutionResource(resource);
@@ -2791,6 +2907,8 @@ export function createRunStore({
         );
       }
       const previous = snapshot.state.executionResource;
+      if (hasStorageCustody(previous) || hasStorageCustody(normalized))
+        throw storageCustodyError();
       const { owner: previousOwner, ...withoutOwner } = previous ?? {};
       const settlesAcquisition =
         previous?.phase === "acquiring" &&
@@ -2876,6 +2994,10 @@ export function createRunStore({
     startObservationAttempt,
     recordObservationBatch,
     recordExecutionResource,
+    recordStorageCustody: storageCustody.record,
+    confirmStorageProcessClear: storageCustody.confirmProcessClear,
+    hasPendingRetainedWritableLoss,
+    loadRetainedScratchFailure,
     recordExecutionProcess,
     inspectExecutionProcess,
     requestOperatorStop: stops.request,

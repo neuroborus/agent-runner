@@ -28,6 +28,20 @@ the original stop key. A non-null action, stale revision, live owner, or
 duplicate ownership race is rejected without weakening ordinary pause-action
 validation.
 
+A certified Codex scratch-retention clear counts as pre-continuation recovery
+only when it changes custody alone. If the dispatch owner dies before
+`dispatch-ready`, the same idempotency key may select a fresh dispatch ID at
+the certified revision. The replacement confirms any pending writable loss
+before continuation. [Scratch replay](../recovery/journal.md#codex-writable-scratch)
+owns witness validation.
+
+If the journal already rules out continuation of an open retained Codex
+attempt, `run_status` and `run_wait` expose the bounded provider diagnosis and
+the cancellation action. An exact-key replay preserves any acknowledged
+receipt. An incomplete dispatch reports `ERR_RETAINED_SCRATCH_RETRY_BLOCKED`
+without launching a replacement for the failed work. An applicable stop can
+still use its separately bound reconciliation path.
+
 ## Ownership and stop reconciliation
 
 An ordinary continuation child owns the existing per-run execution lease and,

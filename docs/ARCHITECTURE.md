@@ -114,6 +114,11 @@ Read [Agent Context Recovery](architecture/providers/sessions.md#agent-context-r
 
 Read [Preparation custody](architecture/validation/preparation.md#preparation-custody).
 
+### Codex writable scratch custody
+
+Read the [allocation and cleanup contract](architecture/providers/codex-isolation.md#workspace-writes-and-private-storage)
+and the [journal contract](architecture/recovery/journal.md#codex-writable-scratch).
+
 ## Clarification Lifecycle
 
 Read [Clarification Lifecycle](architecture/clarifications.md#clarification-lifecycle).

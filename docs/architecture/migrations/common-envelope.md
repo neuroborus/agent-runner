@@ -97,7 +97,7 @@ Envelopes 29 and 30 remain readable with their snapshot-race and writable loss
 evidence. The writable loss proof still requires envelope 30 and its owning
 descriptor's exact turn and attempt bindings.
 
-Release compatibility metadata records envelope 31, audit state 12 and token
+The release recorded envelope 31, audit state 12 and token
 `1:31`. An envelope-30 reader refuses a version-31 snapshot or journal event
 with `ERR_RUNTIME_VERSION_SKEW`, including when the snapshot still records
 version 30 and the journal has already advanced.
@@ -116,11 +116,24 @@ execution predecessors from envelope 23 onward awaiting the leased upgrade.
 
 Envelope 31 remains readable in both snapshots and journal events. Envelope 32
 is reserved for the withdrawn `363e991` package and is unsupported. Its
-recorded delivery run remained at 31/47 at revision 819. Release compatibility
-metadata records envelope 33 and token `1:33`. The
+recorded delivery run remained at 31/47 at revision 819. The cumulative
+replacement-repair change recorded envelope 33 and token `1:33`. See the
 [execution migration](plan-execution.md#replacement-proposal-repair-pauses)
-publishes the new pair under the execution lease and preserves the journal
-prefix.
+for the paired upgrade under the execution lease.
+
+## Codex writable scratch barrier
+
+Envelope 34 adds the Codex writable-attempt reservation and proof-bound
+journal clears. Compatibility metadata records envelope 34 and common
+runtime token `1:34`. It accepts supported predecessors, including deployed
+31/47 and cumulative 33/49 execution checkpoints. Stop admission preserves
+those saved execution pairs while the leased migration is pending. The
+migration appends the current envelope and any applicable pipeline upgrade
+while preserving the checkpoint and original journal prefix. The deployed
+envelope-31 reader rejects a version-34 snapshot or a version-34 journal tail
+over a version-31 snapshot before stop admission or resume can write.
+[Scratch recovery](../recovery/journal.md#codex-writable-scratch) owns the
+replay and clear requirements.
 
 ## Catalog recovery evidence
 

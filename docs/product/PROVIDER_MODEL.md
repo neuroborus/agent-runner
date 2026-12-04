@@ -433,13 +433,16 @@ deadline and fails closed when a silent socket cannot prove isolation. Codex's
 pre-effect local-commit Git metadata lookup uses a 60-second bound; Claude's
 pre-effect local-commit Git metadata lookup retains the 10-second bound.
 These preparation deadlines do not cap the authorized commit effect
-after it begins. Codex MCP configuration discovery needed to construct
-isolation gets at most two attempts with a 30-second subprocess deadline apiece
-and no added retry delay; exhaustion reports provider unavailability before a
-model turn. Codex model-catalog discovery makes at most 32 page requests, each
-asking for 100 entries, so a malformed or cyclic provider response cannot make
-discovery unbounded. These are protocol and safety bounds rather than user-work
-budgets, so they are intentionally not configuration settings.
+after it begins. Codex MCP configuration discovery for isolation is scratch-free
+and allows at most two attempts with a 30-second subprocess deadline each. This
+monotonic deadline covers launcher selection through the fixed query. Verified
+retirement precedes retry or App Server launch. Exhaustion reports recoverable
+provider unavailability before a model turn.
+[Codex scratch custody](../architecture/providers/codex-isolation.md#workspace-writes-and-private-storage)
+governs writable attempts on all supported Linux routes. Codex model-catalog
+discovery makes at most 32 page requests, each asking for 100 entries, so a
+malformed or cyclic provider response cannot make discovery unbounded. These
+protocol and safety bounds are fixed independently of user-work budgets.
 
 Structured role results have 2 MiB of serialized UTF-8 JSON headroom in every
 pipeline. This byte ceiling does not describe native output tokens, change

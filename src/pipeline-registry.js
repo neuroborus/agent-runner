@@ -120,6 +120,15 @@ function readRestatementStart(run) {
   return getPipeline(run.pipelineId)?.readRestatementStart?.(run.pipelineState);
 }
 
+function retainedScratchRestatement(previous, next, activity, binding) {
+  return getPipeline(previous.pipelineId)?.retainedScratchRestatement?.(
+    previous,
+    next,
+    activity,
+    binding,
+  );
+}
+
 // Replays descriptor migrations to the event's version, which may precede the
 // current descriptor validator's state shape.
 export function migratePipelineState(run, version) {
@@ -186,6 +195,7 @@ export function createRunStore(options) {
     assertCatalogTransition,
     matchesAvailabilityRetirement,
     readRestatementStart,
+    retainedScratchRestatement,
     migratePipelineState,
     assertInitialRun,
     assertProposedTransition,

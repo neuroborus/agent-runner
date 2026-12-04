@@ -171,7 +171,7 @@ export async function readJournalSegment(
     )
       return null;
     return {
-      source: source.toString("utf8"),
+      source,
       observation: stable ? after : null,
       // Retain the bytes actually consumed even when append or rotation makes
       // the closing observation unstable. This is capture evidence only; a

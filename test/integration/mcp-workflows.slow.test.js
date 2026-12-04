@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { hostname } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -10,7 +11,12 @@ import {
   createRunStore,
   createWorkspaceService,
 } from "../../src/index.js";
-import { CodexAdapterError } from "../../src/agents/index.js";
+import {
+  CODEX_STORAGE_IDENTITY,
+  CodexAdapterError,
+  normalizeAdapterFailure,
+  STRUCTURED_OUTPUT_FAILURE_CLASS,
+} from "../../src/agents/index.js";
 import {
   CHECK_AND_FIX_SCHEMA,
   FINALIZATION_SCHEMA,
@@ -40,6 +46,308 @@ const nativeLoss = (diagnosticClass = "app_server_unexpected_close") =>
     diagnosticClass,
     ambiguous: true,
   });
+
+async function retainScratch(request, failure) {
+  const id = "11111111-1111-4111-8111-111111111111";
+  const parent = "/tmp/agent-runner-codex-1000";
+  const intent = await request.onResource(
+    {
+      id,
+      hostname: hostname(),
+      commandIdentity: CODEX_STORAGE_IDENTITY,
+      phase: "allocating",
+      path: join(parent, `agent-runner-codex-workspace-${id}`),
+      root: { path: parent, device: "1", inode: "2" },
+      directory: null,
+      children: null,
+    },
+    { kind: "intent", cleanup: assert.fail },
+  );
+  await request.onResource(intent, {
+    kind: "mkdir",
+    canIssue: () => true,
+    verify() {},
+    initiate() {},
+  });
+  const resource = await request.onResource(intent, {
+    kind: "allocated",
+    verify() {},
+    directory: { device: "1", inode: "3" },
+    children: {
+      tmp: { device: "1", inode: "4" },
+      cache: { device: "1", inode: "5" },
+      runtime: { device: "1", inode: "6" },
+    },
+  });
+  await request.onResource(resource, {
+    kind: "clear",
+    possibleWriteFailure: failure,
+    settle: () => ({
+      kind: "retained-without-removal",
+      reason: "helper-unavailable",
+    }),
+  });
+}
+
+test("polishing preserves a retained post-start overload without a writable retry after restart", async (t) => {
+  const paths = await fixture(t, { plan: null });
+  const content = join(paths.projectPath, "candidate.js");
+  await writeFile(content, "export const value = 1;\n");
+  const store = createRunStore({ stateRoot: paths.stateRoot });
+  const delegate = createBackend("codex");
+  const overload = new CodexAdapterError("Private overload detail.", {
+    code: "ERR_CODEX_TURN_FAILED",
+    diagnosticClass: "turn_server_overloaded",
+    availabilityReason: "temporarily_overloaded",
+    recoverable: true,
+  });
+  const { code, failure } = normalizeAdapterFailure("codex", overload);
+  let writes = 0;
+  let retrySchedules = 0;
+  let failedPublications = 0;
+  const warm = runnerFor(
+    paths,
+    {
+      codex: {
+        ...delegate,
+        async run(request) {
+          if (request.access !== "workspace-write")
+            return delegate.run(request);
+          assert.equal(++writes, 1);
+          await writeFile(content, "export const value = 2;\n");
+          await retainScratch(request, { code, failure });
+          throw overload;
+        },
+      },
+    },
+    {
+      runStore: {
+        ...store,
+        scheduleAvailabilityRetry() {
+          retrySchedules++;
+          assert.fail(
+            "A possible write cannot schedule an availability retry.",
+          );
+        },
+        transitionRun(lease, patch, options, guard) {
+          if (patch.pipelineState?.workflowState === "FAILED") {
+            failedPublications++;
+            throw new Error("Synthetic loss before terminal publication.");
+          }
+          return store.transitionRun(lease, patch, options, guard);
+        },
+      },
+    },
+  );
+  const {
+    run: { runId },
+  } = await warm.create({
+    pipelineId: "polishing",
+    projectPath: paths.projectPath,
+    taskPath: paths.taskPath,
+  });
+  const terminal = {
+    code,
+    diagnosticClass: failure.failureClass,
+    recoverable: false,
+  };
+  await assert.rejects(warm.resume({ runId }), terminal);
+  assert.equal(failedPublications, 1);
+  assert.equal(retrySchedules, 0);
+
+  const replacement = createRunStore({ stateRoot: paths.stateRoot });
+  assert.deepEqual(await replacement.loadRetainedScratchFailure(runId), {
+    code,
+    failure,
+  });
+  const before = await replacement.loadRun(runId);
+  assert.equal(before.executionResource, null);
+  assert.equal(before.availabilityRetry, null);
+  const cold = runnerFor(
+    paths,
+    { codex: { probe: assert.fail, run: assert.fail } },
+    { runStore: replacement },
+  );
+  const blocked = "ERR_RETAINED_SCRATCH_RETRY_BLOCKED";
+  await assert.rejects(cold.resume({ runId }), { code: blocked });
+  const control = createMcpControlPlane({
+    runner: cold,
+    runStore: replacement,
+    launchRun: assert.fail,
+  });
+  const status = await control.runStatus({ runId });
+  const diagnosis = {
+    providerCode: code,
+    diagnosticClass: failure.failureClass,
+    nextAction: "cancel",
+  };
+  assert.deepEqual(status.retainedScratchFailure, diagnosis);
+  const waited = await control.runWait({
+    runId,
+    cursor: status.revision,
+    timeoutMs: 0,
+  });
+  assert.equal(waited.timedOut, false);
+  const resume = {
+    runId,
+    action: null,
+    expectedRevision: status.revision,
+    idempotencyKey: "resume-retained-failure",
+  };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await assert.rejects(control.runResume(resume), {
+      code: blocked,
+      retainedScratchFailure: diagnosis,
+    });
+  }
+  const { idempotencyKey, ...args } = resume;
+  const intent = await replacement.readAction({
+    key: idempotencyKey,
+    tool: "run_resume",
+    arguments: args,
+  });
+  assert.equal(intent.status, "intent");
+  assert.equal(intent.context.dispatch, undefined);
+  assert.equal((await replacement.loadRun(runId)).revision, status.revision);
+  const stop = detached(cold);
+  const stopControl = createMcpControlPlane({
+    runner: cold,
+    runStore: replacement,
+    launchRun: stop.launchRun,
+  });
+  try {
+    await stopControl.runCancel({
+      runId,
+      expectedRevision: status.revision,
+      idempotencyKey: "cancel-retained-failure",
+    });
+  } finally {
+    await stop.settle();
+  }
+  assert.equal((await stopControl.runStatus({ runId })).status, "CANCELED");
+  assert.equal(writes, 1);
+  assert.equal(await readFile(content, "utf8"), "export const value = 2;\n");
+});
+
+test("plan execution restates a retained malformed result read-only after restart", async (t) => {
+  const paths = await fixture(t, { plan: ONE_STEP_PLAN });
+  const store = createRunStore({ stateRoot: paths.stateRoot });
+  const delegate = createExecutionAdapter();
+  const malformed = new CodexAdapterError("Malformed synthetic output.", {
+    code: "ERR_CODEX_STRUCTURED_OUTPUT",
+    failureClass: STRUCTURED_OUTPUT_FAILURE_CLASS,
+  });
+  const { code, failure } = normalizeAdapterFailure("codex", malformed);
+  const lost = new Error("Synthetic loss before restatement reservation.");
+  const review = Object.assign(new Error("Fixture ends at candidate review."), {
+    code: "ERR_FIXTURE_REVIEW_BOUNDARY",
+  });
+  let writers = 0;
+  let restatements = 0;
+  let diagnostics = 0;
+  const adapters = {
+    codex: {
+      ...delegate,
+      async run(request) {
+        if (
+          request.prompt.startsWith(
+            "Restate the result of the retired Worker turn",
+          )
+        ) {
+          assert.equal(request.access, "read-only");
+          restatements++;
+          return {
+            sessionId: request.session?.id ?? "restated",
+            structured: {
+              result: {
+                status: "COMPLETED",
+                summary: "Retained implementation restated.",
+                reason: "",
+                question: "",
+                options: [],
+                whyBlocked: "",
+                evidence: [],
+              },
+            },
+          };
+        }
+        if (restatements !== 0) throw review;
+        if (request.access !== "workspace-write") return delegate.run(request);
+        assert.equal(++writers, 1);
+        await writeFile(
+          join(paths.projectPath, "retained.js"),
+          "export const value = 2;\n",
+        );
+        await retainScratch(request, { code, failure });
+        throw malformed;
+      },
+    },
+  };
+  const warm = runnerFor(paths, adapters, {
+    runStore: {
+      ...store,
+      transitionRun(lease, patch, options, guard) {
+        if (
+          patch.pipelineState?.writableResult?.diagnostic?.constraint ===
+          "provider-structured-output"
+        ) {
+          diagnostics++;
+          throw lost;
+        }
+        if (writers !== 0 && patch.pipelineState?.workflowState === "FAILED")
+          throw lost;
+        return store.transitionRun(lease, patch, options, guard);
+      },
+    },
+  });
+  const {
+    run: { runId },
+  } = await warm.create({
+    pipelineId: "plan-execution",
+    projectPath: paths.projectPath,
+    taskPath: paths.taskPath,
+  });
+  await assert.rejects(warm.resume({ runId }), (cause) => cause === lost);
+  assert.equal(diagnostics, 1);
+  const replacement = createRunStore({ stateRoot: paths.stateRoot });
+  const before = await replacement.loadRun(runId);
+  const retained = await replacement.loadRetainedScratchFailure(runId);
+  assert.equal(
+    retained.restatement,
+    before.pipelineState.writableResult.factsFingerprint,
+  );
+  const lease = await replacement.acquireRunLease(runId);
+  try {
+    await assert.rejects(
+      replacement.startAgentTurn(
+        lease,
+        { role: "worker", phase: "implement" },
+        {
+          activity: {
+            actor: "worker",
+            phase: "implement",
+            kind: "turn-started",
+            message: "Worker implementation resumed.",
+          },
+        },
+      ),
+      { code: "ERR_EXECUTION_RESOURCE_UNVERIFIABLE" },
+    );
+  } finally {
+    await lease.release();
+  }
+  const cold = runnerFor(paths, adapters, { runStore: replacement });
+  await assert.rejects(cold.resume({ runId }), { code: review.code });
+  const after = await replacement.loadRun(runId);
+  assert.equal(
+    after.pipelineState.workReports.at(-1)?.summary,
+    "Retained implementation restated.",
+    JSON.stringify(after.pause),
+  );
+  assert.equal(await replacement.loadRetainedScratchFailure(runId), null);
+  assert.equal(restatements, 1);
+  assert.equal(writers, 1);
+});
 
 test("post-turn safety blockers retire the exact native-loss attempt without replay", async (t) => {
   for (const [kind, blocker] of [
@@ -585,7 +893,23 @@ async function writableLossFixture(
   { phase, fault, unavailable = false, safetyBlocker, protectConfiguration },
 ) {
   const paths = await fixture(t, { plan: ONE_STEP_PLAN });
-  const store = createRunStore({ stateRoot: paths.stateRoot });
+  const losesOwner = fault === "reject-both";
+  const ownerPid = 41001;
+  let ownerAlive = true;
+  const ownerFacts = losesOwner
+    ? {
+        processIdentity: (pid) => ({
+          bootId: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+          startTicks: String(pid),
+        }),
+        processIsAlive: (pid) => pid !== ownerPid || ownerAlive,
+      }
+    : {};
+  const store = createRunStore({
+    stateRoot: paths.stateRoot,
+    ...ownerFacts,
+    ...(losesOwner ? { processId: ownerPid } : {}),
+  });
   const git = createGitService();
   let projectConfigurationPath;
   if (protectConfiguration) {
@@ -604,6 +928,7 @@ async function writableLossFixture(
   let calls = 0;
   let restatements = 0;
   let observations = 0;
+  let rejectedConfirmations = 0;
   let settlements = 0;
   let before;
   let postTurnReadFails = false;
@@ -688,11 +1013,12 @@ async function writableLossFixture(
     async recordObservationBatch(lease, identity, records, options) {
       if (options.writableTurnLoss === undefined)
         return store.recordObservationBatch(lease, identity, records, options);
+      if (losesOwner && options.confirmHeldLoss) {
+        rejectedConfirmations++;
+        throw interrupted;
+      }
       observations++;
-      if (
-        fault === "reject-both" ||
-        (fault === "reject-observation" && observations === 1)
-      )
+      if (losesOwner || (fault === "reject-observation" && observations === 1))
         throw interrupted;
       const next = await store.recordObservationBatch(
         lease,
@@ -776,9 +1102,7 @@ async function writableLossFixture(
   const index = await gitOutput(paths.projectPath, ["ls-files", "--stage"]);
   const execution = warm.resume({ runId, action: null });
   const ownerInterrupted =
-    fault === "interrupt-before-failed" ||
-    fault === "reject-both" ||
-    interruptedRead;
+    fault === "interrupt-before-failed" || losesOwner || interruptedRead;
   if (ownerInterrupted)
     await assert.rejects(execution, (cause) => cause === interrupted);
   else if (safetyBlocker)
@@ -794,7 +1118,22 @@ async function writableLossFixture(
     settlements,
     interruptedRead || safetyBlocker ? 0 : ownerInterrupted ? 2 : 1,
   );
-  const coldStore = createRunStore({ stateRoot: paths.stateRoot });
+  const coldStore = createRunStore({
+    stateRoot: paths.stateRoot,
+    ...ownerFacts,
+    ...(losesOwner ? { processId: 41002 } : {}),
+  });
+  if (losesOwner) {
+    assert.ok(rejectedConfirmations > 0);
+    await assert.rejects(coldStore.acquireRunLease(runId), {
+      code: "ERR_RUN_LEASED",
+    });
+    assert.equal(
+      await coldStore.worktreeIsLeased(paths.projectPath, runId),
+      true,
+    );
+    ownerAlive = false;
+  }
   const coldAdapters =
     ownerInterrupted && fault !== "reject-both"
       ? {

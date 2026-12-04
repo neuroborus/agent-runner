@@ -20,11 +20,16 @@ const PREPARATION_FIELDS = new Map([
   ],
   ["runtime/provider-policy-recorded", ["providerPolicies"]],
   ["runtime/observations-interrupted", ["observations"]],
+  ["runtime/held-writable-loss-confirmed", ["observations"]],
   ["execution/stopped", ["executionProcess"]],
+  ["execution/storage-retirement-started", ["executionProcess"]],
   ["preparation/settled", ["preparation"]],
   ["preparation/cleared", ["preparation"]],
   ["execution/resource-recorded", ["executionResource"]],
   ["execution/resource-cleaned", ["executionResource"]],
+  ["execution/storage-creation-fenced", ["executionResource"]],
+  ["execution/storage-removal-confirmed", ["executionResource"]],
+  ["execution/storage-retained", ["executionResource"]],
   ["stop/resumed", ["pause", "activeTurn", "pipelineState"]],
   // Certified refusal evidence preserves the complete state.
   ["configuration/refused-during-custody", []],
@@ -58,6 +63,24 @@ export function isRecoveryPreparation(previous, event) {
       previous.executionResource?.phase === "acquiring" &&
       event.state.executionResource?.phase === "allocated"
     )
+  )
+    return false;
+  if (
+    event.activity.kind === "held-writable-loss-confirmed" &&
+    (previous.observations?.attempts.at(-1)?.status !== "active" ||
+      event.state.observations?.attempts.at(-1)?.writableTurnLoss ===
+        undefined ||
+      event.state.observations.attempts.at(-1).status !== "interrupted")
+  )
+    return false;
+  if (
+    event.activity.kind === "storage-retained" &&
+    (event.resourceWitness?.kind !== "retained-without-removal" ||
+      !isDeepStrictEqual(
+        event.resourceWitness.resource,
+        previous.executionResource,
+      ) ||
+      event.state.executionResource !== null)
   )
     return false;
   const omit = (state) =>

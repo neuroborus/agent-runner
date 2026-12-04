@@ -43,3 +43,5 @@ export {
   matchesObservedInactivityExpiry,
   projectInactivityRecovery,
 } from "./inactivity.js";
+
+export { projectStorageCustody } from "./storage-custody.js";

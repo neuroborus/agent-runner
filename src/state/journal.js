@@ -1,7 +1,14 @@
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { readdir } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 
+import {
+  advanceRetainedScratchFailure,
+  advanceRetainedWritableLoss,
+  advanceStorageCleanupPending,
+  assertStorageContinuity,
+} from "./storage-custody.js";
 import { assertInactivityContinuity } from "./inactivity.js";
 import {
   assertObservationContinuity,
@@ -93,6 +100,7 @@ const EVENT_FIELDS = new Set([
   "writableCatalogRejection",
   "commitCatalogRejection",
   "completedReportFingerprint",
+  "resourceWitness",
 ]);
 const IMMUTABLE_STATE_FIELDS = [
   "runId",
@@ -208,6 +216,7 @@ function normalizeEvent(value, runId, lineNumber) {
         29,
         30,
         31,
+        33,
         RUN_STATE_SCHEMA_VERSION,
       ].includes(value.schemaVersion)
     ) {
@@ -282,6 +291,9 @@ function normalizeEvent(value, runId, lineNumber) {
         : {}),
       ...(Object.hasOwn(value, "commitCatalogRejection")
         ? { commitCatalogRejection: value.commitCatalogRejection }
+        : {}),
+      ...(Object.hasOwn(value, "resourceWitness")
+        ? { resourceWitness: value.resourceWitness }
         : {}),
       ...(Object.hasOwn(value, "completedReportFingerprint")
         ? { completedReportFingerprint: value.completedReportFingerprint }
@@ -1039,6 +1051,11 @@ async function* readEvents(
   let previous = checkpoint?.lastEvent ?? null;
   let stopProof = checkpoint?.stopProof ?? null;
   let activeTurnStart = checkpoint?.activeTurnStart ?? null;
+  let prefixDigest = checkpoint?.prefixDigest ?? "";
+  let pendingRetainedWritableLoss =
+    checkpoint?.pendingRetainedWritableLoss ?? null;
+  let retainedScratchFailure = checkpoint?.retainedScratchFailure ?? null;
+  let storageCleanupPending = checkpoint?.storageCleanupPending ?? false;
   let pipelineProof = checkpoint?.pipelineProof ?? null;
   let versionBarrier = checkpoint?.versionBarrier ?? false;
   metadata.previousEvent = checkpoint?.previousEvent ?? null;
@@ -1083,7 +1100,7 @@ async function* readEvents(
       throw new CheckpointInvalid();
     const { source, binding } = result;
     observations.push(result.observation);
-    const completeEnd = source.lastIndexOf("\n") + 1;
+    const completeEnd = source.lastIndexOf(10) + 1;
     const hasPartialTail = completeEnd !== source.length;
     if (index < filenames.length - 1 && hasPartialTail) {
       throw new RunStoreError("A sealed event segment is incomplete.", {
@@ -1098,9 +1115,9 @@ async function* readEvents(
     // Parse and validate one snapshot at a time. Only this finite segment's
     // source, adjacent states, and active ownership proofs survive a yield.
     for (let start = 0; start < completeEnd;) {
-      const end = source.indexOf("\n", start);
+      const end = source.indexOf(10, start);
       const revision = (previous?.revision ?? 0) + 1;
-      const line = source.slice(start, end);
+      const line = source.toString("utf8", start, end);
       if (line.length === 0) {
         throw new RunStoreError(`Event line ${revision} is empty.`, {
           code: "ERR_INVALID_EVENT_LOG",
@@ -1117,13 +1134,30 @@ async function* readEvents(
           { code: "ERR_INVALID_EVENT_LOG" },
         );
       }
-      ({ stopProof, pipelineProof } = assertContinuity(
+      ({
+        stopProof,
+        pipelineProof,
+        pendingRetainedWritableLoss,
+        retainedScratchFailure,
+      } = assertContinuity(
         previous,
         event,
         stopProof,
         activeTurnStart,
         pipelineProof,
+        prefixDigest,
+        pendingRetainedWritableLoss,
+        retainedScratchFailure,
       ));
+      storageCleanupPending = advanceStorageCleanupPending(
+        previous?.state,
+        event,
+        storageCleanupPending,
+      );
+      prefixDigest = createHash("sha256")
+        .update(prefixDigest)
+        .update(source.subarray(start, end + 1))
+        .digest("hex");
       if (
         previous !== null &&
         event.state.activeTurn !== null &&
@@ -1180,15 +1214,17 @@ async function* readEvents(
     }
     Object.assign(metadata, {
       hasPartialTail,
-      validByteLength:
-        (checkpoint ? (prefix?.length ?? 0) : 0) +
-        Buffer.byteLength(source.slice(0, completeEnd)),
+      validByteLength: (checkpoint ? (prefix?.length ?? 0) : 0) + completeEnd,
       eventFilename: filename,
       segmentCount: filenames.length,
       versionBarrier,
       stopProof,
       activeTurnStart,
       pipelineProof,
+      prefixDigest,
+      pendingRetainedWritableLoss,
+      retainedScratchFailure,
+      storageCleanupPending,
     });
   }
   // Directory timestamps include choosing/ready claims and derived files.
@@ -1455,6 +1491,7 @@ export function createStateJournal({
   assertCatalogTransition = null,
   matchesAvailabilityRetirement = null,
   readRestatementStart = null,
+  retainedScratchRestatement = null,
   migratePipelineState = null,
   assertInitialRun = null,
   assertProposedTransition = null,
@@ -1478,12 +1515,46 @@ export function createStateJournal({
     stopProof,
     activeTurnStart,
     pipelineProof,
+    prefixDigest,
+    pendingRetainedWritableLoss,
+    retainedScratchFailure,
     live = false,
   ) {
     assertCheckpoint(event.state);
+    try {
+      assertStorageContinuity(
+        previous,
+        event,
+        prefixDigest,
+        activeTurnStart,
+        resolveStopBoundary,
+      );
+      pendingRetainedWritableLoss = advanceRetainedWritableLoss(
+        previous,
+        event,
+        pendingRetainedWritableLoss,
+      );
+      retainedScratchFailure = advanceRetainedScratchFailure(
+        previous?.state,
+        event,
+        retainedScratchFailure,
+        retainedScratchRestatement,
+      );
+    } catch (cause) {
+      if (live) throw cause;
+      throw new RunStoreError("Codex storage history is inconsistent.", {
+        cause,
+        code: "ERR_INVALID_EVENT_LOG",
+      });
+    }
     if (previous === null) {
       assertInitialEvent(event, assertInitialRun);
-      return { stopProof, pipelineProof };
+      return {
+        stopProof,
+        pipelineProof,
+        pendingRetainedWritableLoss,
+        retainedScratchFailure,
+      };
     }
     let nextProof;
     try {
@@ -1521,7 +1592,12 @@ export function createStateJournal({
       pipelineProof,
       allowsWritableTurnLoss,
     );
-    return { stopProof, pipelineProof: nextProof };
+    return {
+      stopProof,
+      pipelineProof: nextProof,
+      pendingRetainedWritableLoss,
+      retainedScratchFailure,
+    };
   }
   // Owned by this store instance, never a cache of historical state sequences.
   const checkpoints = new Map();
@@ -1775,11 +1851,13 @@ export function createStateJournal({
     activity,
     {
       beforeAppend,
+      onCertifiedAppend,
       catalogCheckpoint,
       writableLossCheckpoint,
       writableCatalogRejection,
       commitCatalogRejection,
       completedReportFingerprint,
+      resourceWitness,
     } = {},
   ) {
     assertCheckpoint(state);
@@ -1846,11 +1924,13 @@ export function createStateJournal({
       ...(commitCatalogRejection === undefined
         ? {}
         : { commitCatalogRejection }),
+      ...(resourceWitness === undefined ? {} : { resourceWitness }),
       ...(completedReportFingerprint === undefined
         ? {}
         : { completedReportFingerprint }),
     };
     if (snapshot.lastEvent == null) {
+      assertStorageContinuity(null, event);
       assertInitialRun?.(state);
     } else {
       // Live writes surface the owning pipeline's own transition error;
@@ -1861,6 +1941,9 @@ export function createStateJournal({
         snapshot.stopProof,
         snapshot.activeTurnStart,
         snapshot.pipelineProof,
+        snapshot.prefixDigest,
+        snapshot.pendingRetainedWritableLoss,
+        snapshot.retainedScratchFailure,
         true,
       );
     }
@@ -1907,6 +1990,7 @@ export function createStateJournal({
     if (!isDeepStrictEqual(published.lastEvent, event))
       throw changedProjection();
     try {
+      onCertifiedAppend?.(published.certificate);
       await publicationBoundary(runDirectory, "event-appended", published);
       await writeState(runDirectory, state);
       await publicationBoundary(runDirectory, "state-replaced", published);

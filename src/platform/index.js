@@ -18,6 +18,7 @@ export {
 export {
   argumentCapacityFromAuxv,
   assertOwnedProcessLauncherProtected,
+  BUBBLEWRAP_CANDIDATES,
   executeOwnedProcess,
   inspectOwnedSessionProcesses,
   ownedArgumentCapacity,
@@ -34,6 +35,12 @@ export {
   resolveIsolationLauncher,
   verifyIsolationLauncher,
 } from "./linux-isolation.js";
+
+export { withScratchRetirement } from "./linux-directory-move.js";
+export {
+  bindScratchExecutable,
+  verifyScratchExecutable,
+} from "./linux-scratch-executable.js";
 
 // Process-group signalling is unavailable on Windows hosts.
 export const PROCESS_GROUPS_AVAILABLE = process.platform !== "win32";

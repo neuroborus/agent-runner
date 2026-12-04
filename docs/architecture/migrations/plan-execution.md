@@ -18,12 +18,15 @@ and retains that checkpoint through migration.
 
 Execution versions 47 and 48 migrate by identity. The withdrawn 32/48 pair
 reserved version 48, which the migration crosses only in memory. The public
-load gate refuses a persisted execution state 48 under any envelope. The runner
-publishes [envelope 33](common-envelope.md#replacement-proposal-repair-barrier)
-and execution state 49 together for a legacy continuation under the execution
-lease. Historical journal bytes, pending effects, receipts and consumed
-allowances are preserved. An applicable positive additional-fix-round grant
-resumes the same read-only repair at its saved checkpoint.
+load gate refuses a persisted execution state 48 under any envelope. The
+cumulative replacement-repair change paired
+[envelope 33](common-envelope.md#replacement-proposal-repair-barrier) with
+execution state 49. The current leased migration publishes
+[envelope 34](common-envelope.md#codex-writable-scratch-barrier) and execution
+state 49, retaining any fingerprint-bound repair checkpoint from 33/49.
+Historical journal bytes, pending effects, receipts and consumed allowances
+are preserved. An applicable positive additional-fix-round grant resumes the
+same read-only repair at its saved checkpoint.
 
 ## Commit-effect compatibility
 

@@ -450,3 +450,51 @@ backoff episode, reconstruction allowance or source refork. Retained
 [availability episodes](availability.md#catalog-restatement-episodes) and
 [inactivity continuations](inactivity.md#catalog-restatement-continuations)
 keep their existing owners.
+
+## Codex writable scratch
+
+The Codex reservation occupies the ordinary execution-resource slot. Its unique
+attempt entry, parent identity and active turn are fixed before the stop-gated
+creation. Live custody binds both original lease handles and the intent's
+certified prefix. Issuance, allocation acknowledgement, process registration
+and retirement, and first settlement require that prefix or a verified extension.
+The resource stays bound to its exact attempt through process retirement.
+Runner records one supervisor before admitting the scratch retirement helper.
+The same helper owns all moves for the cleanup, so the number of directories
+does not add process records. Recovery retires that exact supervisor before
+examining scratch custody. A process-slot clear only confirms retirement and
+leaves the resource hold in force. If the helper's clear loses its
+acknowledgement, the live owner verifies that exact certified event under both
+original leases before completing filesystem settlement.
+
+Clear events certify synced removal, fenced non-issuance of creation, or
+retention of an allocated tree without cleanup. Replay binds each witness to
+the exact resource, active turn, predecessor revision and certified journal
+prefix. A clear changes only custody. The live owner retains proof before the
+first append. Same-owner recovery verifies the original bytes and any
+extension preserving the obligation, then publishes from the retained proof
+or confirms an already appended clear without repeating effects. A cold hold
+preserves the resource when live proof is missing. When intent preflight failed
+before publication could begin, the same owner verifies the empty resource slot
+and fences non-issuance under both leases without adding a clear event.
+
+A retained clear carries any classified writable loss for the exact open
+observation. The proof stays private and pending until the matching
+observation is durable. Replay rejects crossed observations and unrelated
+checkpoint changes. Generic retirement, checkpoint continuation and lease
+release wait for confirmation. Both the original and a replacement owner use
+the existing observation settlement before normal or stop-driven recovery.
+When that writable-loss rule does not apply, a retained clear can carry a
+bounded provider failure for a possibly writing invocation, including an
+inactivity expiry already in progress when the response arrives. Replay bars
+retry of that writable invocation. For malformed plan-execution output, the
+owning pipeline can recover only the exact existing read-only restatement,
+under its original attempt accounting. Until that result settles, no writable
+replay is authorized. Otherwise, a cold owner reports the preserved failure
+before continuation. Status offers cancellation of the open checkpoint, and
+operator stop settlement retains its existing ownership rules.
+
+Certified custody-only retention is detached recovery preparation. After
+proof of owner loss, the same MCP action and idempotency key can dispatch a
+fresh ID at the current certified revision. See
+[detached dispatch](../mcp/dispatch.md).

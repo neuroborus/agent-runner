@@ -7,6 +7,16 @@ remain in the owning documentation.
 
 ## 2026-12-03
 
+- **Codex retains scratch when cleanup authority is unavailable.** Managed
+  writable attempts acknowledge the synced allocation before launch. Optional
+  helper preparation follows verified App Server retirement. A clean refusal
+  can leave the intact tree with a distinct journal witness. Uncertain effects
+  retain custody. The envelope 34 reader barrier protects settlement and the
+  pending writable-loss proof during replay and detached recovery. Live custody
+  keeps both original leases and its certified journal prefix. A retained
+  possible-write failure cannot authorize a retry. Standalone Linux discovery
+  supervises the fixed MCP query even without system bubblewrap.
+
 - **Replacement repair pauses require compatibility fences at load.** Envelope
   33 stops older readers before stop admission can write. Execution state 49
   validates the repair checkpoint on append and replay, including operator

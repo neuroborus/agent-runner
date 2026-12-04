@@ -13,8 +13,8 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import test from "node:test";
 
 import { auditPipeline, createAuditState } from "@agent-runner/audit";
 import {
@@ -3247,7 +3247,10 @@ test("envelope 29 migrates by identity with a saved audit snapshot-race pause", 
         },
       },
     );
-    assert.equal(migrated.runtimeCompatibility.runStateVersion, 33);
+    assert.equal(
+      migrated.runtimeCompatibility.runStateVersion,
+      RUN_STATE_SCHEMA_VERSION,
+    );
     assert.equal(migrated.pipelineStateVersion, state.pipelineStateVersion);
     assert.deepEqual(migrated.pause, pause);
     assert.deepEqual(migrated.pipelineState, state.pipelineState);
@@ -3738,7 +3741,7 @@ test("envelope 30 writable loss proof survives an identity migration and cold jo
       },
     },
   );
-  assert.equal(migrated.schemaVersion, 33);
+  assert.equal(migrated.schemaVersion, RUN_STATE_SCHEMA_VERSION);
   assert.deepEqual(migrated.observations, predecessor.observations);
   assert.ok((await readFile(eventsPath, "utf8")).startsWith(prefix));
   await writeFile(statePath, JSON.stringify(predecessor));
@@ -3748,7 +3751,7 @@ test("envelope 30 writable loss proof survives an identity migration and cold jo
   assert.deepEqual(history.writableTurnLoss, proof);
 });
 
-async function legacyCombinedAudit(t) {
+async function legacyCombinedAudit(t, predecessorEnvelope = 30) {
   const { store, workspace, projectPath, taskPath, stateRoot } =
     await createFixture(t);
   const f = auditFixture(
@@ -3788,8 +3791,8 @@ async function legacyCombinedAudit(t) {
   const eventsPath = join(directoryPath, "events.jsonl");
   const statePath = join(directoryPath, "state.json");
   const first = JSON.parse(await readFile(eventsPath, "utf8"));
-  const predecessor = atEnvelope(state, 30);
-  const prefix = `${JSON.stringify({ ...first, schemaVersion: 30, state: predecessor })}\n`;
+  const predecessor = atEnvelope(state, predecessorEnvelope);
+  const prefix = `${JSON.stringify({ ...first, schemaVersion: predecessorEnvelope, state: predecessor })}\n`;
   await writeFile(eventsPath, prefix);
   await writeFile(statePath, JSON.stringify(predecessor));
   const writer = createRegistryRunStore({ stateRoot });
@@ -3836,6 +3839,7 @@ async function legacyCombinedAudit(t) {
     statePath,
     eventsPath,
     predecessor,
+    prefix,
     pause,
     paused,
     exactState,
@@ -3855,12 +3859,12 @@ async function copyEnvelopeReader(workspace, ceiling) {
   for (const filename of ["validation.js", "journal.js"]) {
     const path = join(reader, "state", filename);
     const code = await readFile(path, "utf8");
-    const predecessor = code.replace(/^ +31,\n/mu, "");
+    const predecessor = code.replace(/^ +(?:31|33),\n/gmu, "");
     assert.notEqual(predecessor, code);
     await writeFile(
       path,
       predecessor.replace(
-        "RUN_STATE_SCHEMA_VERSION = 33",
+        `RUN_STATE_SCHEMA_VERSION = ${RUN_STATE_SCHEMA_VERSION}`,
         `RUN_STATE_SCHEMA_VERSION = ${ceiling}`,
       ),
     );
@@ -3982,23 +3986,40 @@ test("the released envelope-31 reader fences 33/49 and the current reader refuse
   await lease.release();
   planExecutionPipeline.workflow.validateRun(current);
   const currentEvents = await readFile(eventsPath, "utf8");
-  const currentState = await readFile(statePath, "utf8");
+  assert.equal(current.schemaVersion, RUN_STATE_SCHEMA_VERSION);
+  assert.ok(currentEvents.startsWith(prefix));
+  const last = JSON.parse(currentEvents.trimEnd().split("\n").at(-1));
+  const cumulative = atEnvelope(current, 33, 49);
+  const cumulativeState = JSON.stringify(cumulative);
+  const cumulativeEvents = `${prefix}${JSON.stringify({
+    ...last,
+    schemaVersion: 33,
+    state: cumulative,
+  })}\n`;
+  await writeFile(eventsPath, cumulativeEvents);
+  await writeFile(statePath, cumulativeState);
+  assert.deepEqual(
+    await createRegistryRunStore({ stateRoot }).loadRun(runId),
+    cumulative,
+  );
   const f = { stateRoot, statePath, eventsPath };
   const reader = await copyEnvelopeReader(workspace, 31);
-  assert.equal(current.schemaVersion, 33);
-  for (const stateBytes of [currentState, predecessorBytes]) {
+  for (const stateBytes of [cumulativeState, predecessorBytes]) {
     await writeFile(statePath, stateBytes);
     await assertEnvelopeSkewBeforeWrites(f, reader, {
       stateBytes,
-      eventBytes: currentEvents,
+      eventBytes: cumulativeEvents,
       runId,
       expectedRevision: current.revision,
     });
   }
 
-  const last = JSON.parse(currentEvents.trimEnd().split("\n").at(-1));
-  for (const schemaVersion of [32, 33]) {
-    const withdrawn = atEnvelope(current, schemaVersion, 48);
+  for (const [schemaVersion, executionVersion] of [
+    [32, 49],
+    [33, 48],
+    [RUN_STATE_SCHEMA_VERSION, 48],
+  ]) {
+    const withdrawn = atEnvelope(current, schemaVersion, executionVersion);
     const eventBytes = `${prefix}${JSON.stringify({
       ...last,
       schemaVersion,
@@ -4014,6 +4035,17 @@ test("the released envelope-31 reader fences 33/49 and the current reader refuse
       );
     }
   }
+});
+
+test("envelope 31 migrates directly with its original journal prefix", async (t) => {
+  const f = await legacyCombinedAudit(t, 31);
+  assert.equal(f.paused.schemaVersion, RUN_STATE_SCHEMA_VERSION);
+  assert.ok(f.exactEvents.startsWith(f.prefix));
+  await writeFile(f.statePath, JSON.stringify(f.predecessor));
+  const recovered = await createRegistryRunStore({
+    stateRoot: f.stateRoot,
+  }).loadRun(f.paused.runId);
+  assert.deepEqual(recovered, f.paused);
 });
 
 test("stop admission refuses direct and retained identity pauses below either saved minimum", async (t) => {

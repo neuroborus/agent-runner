@@ -27,7 +27,7 @@
     "schemaVersion": 1,
     "configurationVersion": 1,
     "runnerVersion": 1,
-    "runStateVersion": 33,
+    "runStateVersion": 34,
     "pipelines": {
       "audit": 12,
       "init": 4,
@@ -53,6 +53,10 @@
   "files": [
     "bin/agent-run.js",
     "src/**/*.js",
+    "src/platform/native/GO-LICENSE",
+    "src/platform/native/GO-PATENTS",
+    "src/platform/native/scratch-rename-x64",
+    "src/platform/native/scratch-rename-arm64",
     "docs/OPERATOR_GUIDE.md",
     "docs/user/README.md",
     "docs/user/candidates.md",

@@ -256,6 +256,16 @@ async function runAdapter(adapter, backend, request, providers, naming) {
       .filter((key) => typeof request[key] === "function")
       .map((key) => [key, guard(request[key])]),
   );
+  if (request.onNativeAttemptSettled !== undefined) {
+    const settled = guard(request.onNativeAttemptSettled);
+    callbacks.onNativeAttemptSettled = (attempt, failure) =>
+      settled(
+        attempt,
+        failure === undefined
+          ? undefined
+          : normalizeAdapterFailure(backend, failure, providers),
+      );
+  }
   const namedRequest = sessionNamingRequest(
     naming.run,
     naming.pipeline,

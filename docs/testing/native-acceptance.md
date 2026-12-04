@@ -30,6 +30,46 @@ skips and limits before installation/activation. This negative native witness
 must never become a PASS-required agent check. Neither mocked tests nor CLI
 version/help success grants native acceptance credit.
 
+## Codex writable scratch acceptance
+
+The affected validation inventory covers owned discovery and
+retirement, stop fences, held and retained scratch, inactivity disarm,
+writable-loss replay, publication uncertainty and detached recovery. Runner
+executes the selected checks at FINALIZE under the frozen validation policy.
+Installed native acceptance has a separate operator gate.
+
+After the reviewed handoff and local commit, the supervising operator runs the
+release pack and package-install checks and the complete slow gate. The slow
+gate includes the genuine deployed reader test for an envelope-34 snapshot and
+for a new journal tail over an envelope-31 snapshot.
+
+Use Node 24.14.0, installed stock Codex CLI 0.172.0 and the manifest-verified
+package. Set `AGENT_RUNNER_CANDIDATE_ARCHIVE` to the inspected tarball's absolute
+path and `AGENT_RUNNER_CANDIDATE_INTEGRITY` to its SHA-512 SRI value.
+
+```bash
+node scripts/accept-codex-storage.js --enable --candidate=/absolute/private/package --codex=/absolute/configured/cli --route=<route> --settlement=<expected>
+```
+
+Select `nested`, `enclosing` or `host` only where the matching managed launcher
+is selected naturally. Exercise managed Git and declared-output writes with
+`removed` on supporting hosts and `retained` with helper staging unavailable.
+Use `standalone` and `retained` on an executable read-only base with writable
+temporary storage mounted `noexec` and with every system bubblewrap path from
+the platform resolver absent. This case
+invokes the installed adapter directly without process or resource callbacks.
+
+The loopback fixture observes the supervisor and command consumers through
+`/proc` while the command is active. It correlates external retirement, the
+successful nonce, all three scratch markers, and command denial of parent writes
+and attempted rename. It records exact private allocation and settlement evidence.
+Removal controls verify the attempt and retirement entry are absent and pin the
+four original directory identities through unlink. The interrupted managed case
+kills only its fixture Runner after durable App Server retirement and before
+scratch settlement. Replacement recovery proves the same scratch-specific hold
+and intact tree. The fixture leaves those records and retained allocations
+available for operator inspection.
+
 ## Ownership diagnostic acceptance
 
 Focused deterministic development coverage lives in

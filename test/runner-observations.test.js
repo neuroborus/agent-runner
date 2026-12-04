@@ -125,6 +125,57 @@ test("records a native loss only for an opted-in actual writable request", async
   }
 });
 
+test("a retired native attempt makes its bound proof available before scratch settlement", async () => {
+  const f = fixture();
+  const cause = new AgentBoundaryError(
+    { code: "ERR_CODEX_TURN_INTERRUPTED" },
+    {
+      failureClass: "app_server_stdin_fault",
+      checkpoint: "turn",
+      outcome: "ambiguous",
+      effect: "possible",
+      retry: "terminal",
+    },
+  );
+  let held;
+  let disarmed = false;
+  await assert.rejects(
+    runObservedAttempt({
+      ...f,
+      request: {
+        access: "workspace-write",
+        onNativeAttemptSettled(ordinal) {
+          assert.equal(ordinal, 1);
+          disarmed = true;
+        },
+      },
+      writableLoss: {
+        checkpoint: f.checkpoint,
+        turnStartRevision: 2,
+        hold(_cause, proof) {
+          held = proof;
+        },
+      },
+      async operation(request) {
+        await request.onNativeAttemptSettled(1, cause);
+        assert.equal(disarmed, true);
+        assert.equal(f.writes.length, 0);
+        assert.deepEqual(held, {
+          attemptId: 3,
+          turnStartRevision: 2,
+          role: f.role,
+          access: "workspace-write",
+          checkpoint: f.checkpoint,
+          failure: cause.failure,
+        });
+        throw cause;
+      },
+    }),
+    (failure) => failure === cause,
+  );
+  assert.deepEqual(f.writes[0].options.writableTurnLoss, held);
+});
+
 test("observations coalesce until fallback and terminal boundaries, reject payloads, and ignore late callbacks", async () => {
   const f = fixture();
   let stale;

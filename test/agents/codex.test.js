@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
+import { lstatSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
 import {
   access,
   mkdir,
   lstat,
   mkdtemp,
   readFile,
+  readdir,
   realpath,
   rename,
   rm,
@@ -14,10 +16,19 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, parse } from "node:path";
+import { basename, join, parse } from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import test from "node:test";
-import { createOwnershipDiagnostic } from "../../src/platform/index.js";
+import {
+  bindScratchExecutable,
+  createOwnershipDiagnostic,
+} from "../../src/platform/index.js";
+import {
+  createInactivityCoordinator,
+  createInactivityWatchdog,
+} from "../../src/runner/inactivity.js";
+import { createStopMonitor } from "../../src/runner/stops.js";
+import { createRunStore } from "../../src/state/index.js";
 import { createWorkspaceService } from "../../src/workspace/index.js";
 
 import { largeFinalizationResult } from "../support/index.js";
@@ -267,12 +278,14 @@ function isolatedConfiguration(shellEnvironment = {}) {
 
 function createFixture({
   clientAttribution,
+  beforeOwnedCompletionFailure,
   closeError = false,
   closeOutput,
   closeStatus = [0, null],
   env,
   directoryPermissions,
   executeHandle,
+  executeOwnedDiscovery,
   handle,
   help = HELP,
   ownedCompletionFailure,
@@ -281,7 +294,11 @@ function createFixture({
   spawnError = false,
   spawnNative,
   storageCleanupError = false,
+  storageCleanupResult,
+  onStorageCleanup,
+  allocateWorkspaceStorage,
   storagePreparationError = false,
+  skipWorkspaceRetirementProof = false,
   unresponsiveFirstProcess = false,
   onClose,
   version = "0.147.0",
@@ -292,7 +309,11 @@ function createFixture({
   let pendingWorkspaceStorage;
   let nextTurn = 0;
 
-  async function workspaceStorageFactory() {
+  async function workspaceStorageFactory(options) {
+    if (allocateWorkspaceStorage !== undefined) {
+      pendingWorkspaceStorage = await allocateWorkspaceStorage(options);
+      return pendingWorkspaceStorage;
+    }
     if (storagePreparationError) {
       throw storagePreparationError instanceof Error
         ? storagePreparationError
@@ -306,6 +327,7 @@ function createFixture({
       XDG_RUNTIME_DIR: join(rootPath, "runtime"),
     });
     const record = {
+      abandonCalls: 0,
       cleanupCalls: 0,
       previousCleanupCalls: workspaceStorages.at(-1)?.cleanupCalls ?? null,
       rootPath,
@@ -314,13 +336,18 @@ function createFixture({
     const storage = Object.freeze({
       rootPath,
       shellEnvironment,
+      async abandon() {
+        record.abandonCalls += 1;
+      },
       async cleanup() {
         record.cleanupCalls += 1;
+        await onStorageCleanup?.();
         if (storageCleanupError) {
           throw storageCleanupError instanceof Error
             ? storageCleanupError
             : new Error("test workspace storage cleanup failure");
         }
+        return storageCleanupResult;
       },
     });
     record.storage = storage;
@@ -365,8 +392,15 @@ function createFixture({
     const stdout = new PassThrough();
     const stderr = new PassThrough();
     const messages = [];
+    const outcome =
+      ownedOutcome ??
+      (workspaceStorage !== undefined &&
+      !skipWorkspaceRetirementProof &&
+      ownedCompletionFailure === undefined
+        ? { type: "close", exitCode: closeStatus[0], signal: closeStatus[1] }
+        : undefined);
     const ownedExit =
-      ownedOutcome === undefined ? undefined : Promise.withResolvers();
+      outcome === undefined ? undefined : Promise.withResolvers();
     const { promise: retirement, resolve: retire } = Promise.withResolvers();
     let closed = false;
 
@@ -376,10 +410,10 @@ function createFixture({
       }
       closed = true;
       stdout.once("close", () => {
-        if (ownedOutcome !== undefined && killCalls === 0)
-          child.ownedOutcomeBeforeTermination = ownedOutcome;
+        if (outcome !== undefined && killCalls === 0)
+          child.ownedOutcomeBeforeTermination = outcome;
         child.emit("close", ...closeStatus);
-        ownedExit?.resolve({ outcome: ownedOutcome });
+        ownedExit?.resolve({ outcome });
         retire();
       });
       if (closeOutput === "error") {
@@ -584,6 +618,8 @@ function createFixture({
       child.ownedCompletion = Promise.resolve()
         .then(() => options.onProcess(987_654))
         .then(async () => {
+          if (beforeOwnedCompletionFailure !== undefined)
+            await beforeOwnedCompletionFailure();
           child.ownedContainmentRetained = retainedOwnedContainment;
           if (!retainedOwnedContainment) await options.onProcess(null);
           completionState.observedBeforeRejection = completionState.observed;
@@ -614,6 +650,7 @@ function createFixture({
       ...(clientAttribution === undefined ? {} : { clientAttribution }),
       env,
       execute,
+      ...(executeOwnedDiscovery === undefined ? {} : { executeOwnedDiscovery }),
       spawnProcess: spawnNative ?? spawnProcess,
       workspaceStorageFactory,
     }),
@@ -2267,6 +2304,34 @@ test(
   },
 );
 
+test("managed read-only shutdown reports unverified retirement after protocol failure", async () => {
+  const failure = Object.assign(
+    new Error("Retirement could not be verified."),
+    { code: "ERR_EXECUTION_PROCESS_UNVERIFIABLE" },
+  );
+  const shutdown = Promise.withResolvers();
+  const registrations = [];
+  const fixture = createFixture({
+    beforeOwnedCompletionFailure: () => shutdown.promise,
+    ownedCompletionFailure: failure,
+    retainedOwnedContainment: true,
+    handle({ message }) {
+      if (message.method === "initialize") return Buffer.from("invalid JSON\n");
+    },
+    onClose() {
+      void fixture.processes[0].close();
+      shutdown.resolve();
+    },
+  });
+  await assert.rejects(
+    fixture.adapter.run(
+      request({ onProcess: async (pid) => registrations.push(pid) }),
+    ),
+    (cause) => cause === failure,
+  );
+  assert.deepEqual(registrations, [987_654]);
+});
+
 test("creates and cleans owner-confined Codex workspace storage", async (t) => {
   const parentPath = await mkdtemp(
     join(tmpdir(), "agent-runner-codex-storage-parent-"),
@@ -2320,8 +2385,942 @@ test("rejects escaping preparation and unsafe workspace cleanup", async (t) => {
   await symlink(outsidePath, storage.shellEnvironment.TMPDIR);
 
   await assert.rejects(storage.cleanup(), hasStorageError);
-  await assert.rejects(access(storage.rootPath), { code: "ENOENT" });
+  await access(storage.rootPath);
+  await access(storage.shellEnvironment.TMPDIR);
   await access(outsidePath);
+});
+
+for (const target of ["root", "tmp"]) {
+  for (const withContents of [false, true]) {
+    test(`preserves a ${withContents ? "nonempty" : "empty"} replacement of the scratch ${target}`, async (t) => {
+      const parentPath = await mkdtemp(
+        join(tmpdir(), "codex-storage-substitution-"),
+      );
+      t.after(() => rm(parentPath, { recursive: true, force: true }));
+      let replacementInode;
+      const storage = await createCodexWorkspaceStorage({
+        parentPath,
+        beforeRetirementMove(entry) {
+          const name =
+            target === "root"
+              ? storage.rootPath
+              : storage.shellEnvironment.TMPDIR;
+          if (basename(entry) === basename(name)) {
+            renameSync(entry, join(parentPath, "displaced"));
+            mkdirSync(entry);
+            replacementInode = lstatSync(entry, { bigint: true }).ino;
+            if (withContents) writeFileSync(join(entry, "foreign"), "preserve");
+          }
+        },
+      });
+      await assert.rejects(storage.cleanup(), hasStorageError);
+      const preserved =
+        target === "root" ? storage.rootPath : storage.shellEnvironment.TMPDIR;
+      assert.equal(
+        (await lstat(preserved, { bigint: true })).ino,
+        replacementInode,
+      );
+      if (withContents)
+        assert.equal(
+          await readFile(join(preserved, "foreign"), "utf8"),
+          "preserve",
+        );
+      await access(join(parentPath, "displaced"));
+    });
+  }
+}
+
+test("scratch removal cannot be certified when the pinned attempt was displaced", async (t) => {
+  const parentPath = await mkdtemp(join(tmpdir(), "codex-storage-displaced-"));
+  t.after(() => rm(parentPath, { recursive: true, force: true }));
+  const displaced = join(parentPath, "displaced");
+  const storage = await createCodexWorkspaceStorage({
+    parentPath,
+    beforeRetirementMove(entry) {
+      if (basename(entry) === basename(storage.rootPath))
+        renameSync(entry, displaced);
+    },
+  });
+  await assert.rejects(storage.cleanup(), hasStorageError);
+  await assert.rejects(access(storage.rootPath), { code: "ENOENT" });
+  await access(displaced);
+});
+
+test("scratch removal preserves an empty directory arriving at the retirement destination", async (t) => {
+  const parentPath = await mkdtemp(
+    join(tmpdir(), "codex-storage-retirement-race-"),
+  );
+  t.after(() => rm(parentPath, { recursive: true, force: true }));
+  let destination;
+  let identity;
+  const storage = await createCodexWorkspaceStorage({
+    parentPath,
+    beforeRetirementMove(entry, parkedEntry) {
+      if (basename(entry) !== basename(storage.rootPath)) return;
+      mkdirSync(parkedEntry);
+      identity = lstatSync(parkedEntry, { bigint: true }).ino;
+      destination = join(
+        parentPath,
+        `.${basename(storage.rootPath)}.retiring`,
+        "entry",
+      );
+    },
+  });
+  const root = await lstat(storage.rootPath, { bigint: true });
+  await assert.rejects(storage.cleanup(), hasStorageError);
+  assert.equal((await lstat(storage.rootPath, { bigint: true })).ino, root.ino);
+  assert.equal((await lstat(destination, { bigint: true })).ino, identity);
+});
+
+test("scratch cleanup preserves a newly overlapping Git control directory", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "codex-storage-git-controls-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const workspacePath = join(root, "checkout");
+  const parentPath = join(root, "scratch");
+  await Promise.all([mkdir(workspacePath), mkdir(parentPath)]);
+  let controls = [];
+  const storage = await createCodexWorkspaceStorage({
+    parentPath,
+    workspacePath,
+    storageForbiddenPaths: [workspacePath],
+    readGitDirectories: async () => controls,
+  });
+  const control = storage.shellEnvironment.TMPDIR;
+  await writeFile(join(control, "HEAD"), "keep the control");
+  await writeFile(join(workspacePath, ".git"), `gitdir: ${control}\n`);
+  controls = [control, control];
+  await assert.rejects(storage.cleanup(), hasStorageError);
+  assert.equal(
+    await readFile(join(control, "HEAD"), "utf8"),
+    "keep the control",
+  );
+});
+
+test("managed scratch refuses to create its parent in protected storage", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "codex-scratch-parent-overlap-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const worktree = join(root, "checkout");
+  const gitCommon = join(root, "common");
+  await Promise.all([mkdir(worktree), mkdir(gitCommon)]);
+  const marker = join(worktree, ".git");
+  await writeFile(marker, `gitdir: ${gitCommon}\n`);
+
+  for (const [parentPath, expectedEntries] of [
+    [worktree, [".git"]],
+    [gitCommon, []],
+  ]) {
+    await assert.rejects(
+      createCodexWorkspaceStorage({
+        parentPath,
+        workspacePath: worktree,
+        readGitDirectories: async () => [gitCommon, gitCommon],
+        onResource: () => assert.fail("Protected storage reached admission."),
+      }),
+      hasStorageError,
+    );
+    assert.deepEqual(await readdir(parentPath), expectedEntries);
+  }
+});
+
+test("managed scratch fences before mkdir and waits for proven retirement", async (t) => {
+  for (const stop of [false, true]) {
+    const parentPath = await mkdtemp(join(tmpdir(), "codex-managed-storage-"));
+    t.after(() => rm(parentPath, { recursive: true, force: true }));
+    const events = [];
+    const controller = new AbortController();
+    const create = createCodexWorkspaceStorage({
+      parentPath,
+      signal: controller.signal,
+      async onResource(value, operation) {
+        events.push(operation.kind);
+        if (operation.kind === "intent") {
+          await assert.rejects(access(value.path), { code: "ENOENT" });
+          if (stop) controller.abort();
+          return value;
+        }
+        if (operation.kind === "mkdir") {
+          assert.equal(operation.canIssue(), !stop);
+          operation.verify();
+          return operation.initiate();
+        }
+        if (operation.kind === "allocated") {
+          operation.verify();
+          return { ...value, phase: "allocated" };
+        }
+        if (operation.kind === "clear") {
+          await operation.prepare();
+          events.push(await operation.settle(async () => {}));
+          await assert.rejects(access(value.path), { code: "ENOENT" });
+        }
+      },
+    });
+    if (stop) {
+      await assert.rejects(create, hasStorageError);
+      assert.deepEqual(events, [
+        "intent",
+        "mkdir",
+        "clear",
+        "fenced-non-issuance",
+      ]);
+    } else {
+      const storage = await create;
+      assert.deepEqual(events, ["intent", "mkdir", "allocated"]);
+      await writeFile(
+        join(storage.shellEnvironment.TMPDIR, "payload"),
+        "owned",
+      );
+      storage.launched();
+      await assert.rejects(storage.cleanup(), hasStorageError);
+      await access(storage.shellEnvironment.TMPDIR);
+      storage.retired();
+      await storage.cleanup();
+      assert.deepEqual(events, [
+        "intent",
+        "mkdir",
+        "allocated",
+        "clear",
+        "clear",
+        "synced-removal",
+      ]);
+    }
+  }
+});
+
+async function managedScratchTurn(t) {
+  const directory = await mkdtemp(join(tmpdir(), "codex-managed-attempt-"));
+  const projectPath = join(directory, "project");
+  const taskPath = join(directory, "task");
+  const parentPath = join(directory, "scratch");
+  await Promise.all([mkdir(projectPath), mkdir(taskPath), mkdir(parentPath)]);
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const store = createRunStore({
+    stateRoot: join(directory, "state"),
+    processIdentity: async (pid) => ({
+      bootId: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+      startTicks: String(pid),
+    }),
+  });
+  const repository = {
+    projectPath,
+    allowedPaths: [],
+    contentFingerprint: "a".repeat(64),
+  };
+  const { state: run, lease } = await store.createRun({
+    pipelineId: "plan-execution",
+    pipelineStateVersion: 1,
+    projectPath,
+    taskPath,
+    roles: { worker: { backend: "codex" } },
+    pipelineState: {
+      workflowState: "IMPLEMENT",
+      repositoryBaseline: repository,
+    },
+    providerInactivityTimeoutMs: 100,
+  });
+  const workspace = await store.acquireWorktreeLease(projectPath, run.runId);
+  await store.startAgentTurn(
+    lease,
+    { role: "worker", phase: "implement" },
+    {
+      activity: {
+        actor: "worker",
+        phase: "implement",
+        kind: "turn-started",
+        message: "Worker started.",
+      },
+    },
+  );
+  return {
+    load: () => store.loadRun(run.runId),
+    run,
+    store,
+    lease,
+    workspace,
+    repository,
+    parentPath,
+    localPath(resource) {
+      return join(
+        parentPath,
+        basename(resource.root.path),
+        basename(resource.path),
+      );
+    },
+    async onResource(resource, operation) {
+      // The runtime uses a fixed managed path. Give the fixture that journal
+      // spelling while keeping real allocation effects inside its private root.
+      const journalParent = join("/tmp", basename(resource.root.path));
+      const journalResource = {
+        ...resource,
+        path: join(journalParent, basename(resource.path)),
+        root: { ...resource.root, path: journalParent },
+      };
+      const recorded = await store.recordStorageCustody(
+        lease,
+        workspace,
+        journalResource,
+        operation,
+        "worker",
+      );
+      return operation.kind === "clear" || recorded == null
+        ? recorded
+        : {
+            ...recorded,
+            path: resource.path,
+            root: { ...recorded.root, path: resource.root.path },
+          };
+    },
+    onProcess(pid) {
+      return store.recordExecutionProcess(lease, pid);
+    },
+  };
+}
+
+test("same-owner scratch settlement survives a lost App Server clear acknowledgement", async (t) => {
+  const f = await managedScratchTurn(t);
+  const lost = new Error("Lost App Server retirement acknowledgement.");
+  let recover;
+  let clears = 0;
+  const fixture = createFixture({
+    allocateWorkspaceStorage: (options) =>
+      createCodexWorkspaceStorage({
+        ...options,
+        parentPath: f.parentPath,
+        prepareRetirement: async () => null,
+      }),
+  });
+  await assert.rejects(
+    fixture.adapter.run(
+      request({
+        access: "workspace-write",
+        cwd: f.run.projectPath,
+        async onProcess(pid) {
+          const recorded = await f.onProcess(pid);
+          if (pid === null) throw lost;
+          return recorded;
+        },
+        onResource(resource, operation) {
+          if (operation.kind === "intent") recover = operation.cleanup;
+          if (operation.kind === "clear" && ++clears === 1) throw lost;
+          return f.onResource(resource, operation);
+        },
+      }),
+    ),
+    (cause) => cause === lost,
+  );
+  const held = await f.load();
+  assert.equal(held.executionProcess, null);
+  assert.equal(held.executionResource.phase, "allocated");
+  assert.equal(await recover(), "retained-without-removal");
+  assert.equal((await f.load()).executionResource, null);
+  assert.equal(fixture.processes.length, 1);
+  await f.workspace.release();
+  await f.lease.release();
+});
+
+test("certified App Server retirement preserves the result after acknowledgement loss", async (t) => {
+  const f = await managedScratchTurn(t);
+  let lostAcknowledgements = 0;
+  const monitor = createStopMonitor({
+    runId: f.run.runId,
+    lease: f.lease,
+    publish: async () => {},
+    runStore: {
+      ...f.store,
+      async recordExecutionProcess(...args) {
+        const recorded = await f.store.recordExecutionProcess(...args);
+        if (args[1] === null) {
+          lostAcknowledgements++;
+          throw new Error("Lost the durable process clear acknowledgement.");
+        }
+        return recorded;
+      },
+    },
+  });
+  const fixture = createFixture({
+    allocateWorkspaceStorage: (options) =>
+      createCodexWorkspaceStorage({
+        ...options,
+        parentPath: f.parentPath,
+        prepareRetirement: async () => null,
+      }),
+  });
+  try {
+    const result = await monitor.invoke(
+      (value) => fixture.adapter.run(value),
+      request({
+        access: "workspace-write",
+        cwd: f.run.projectPath,
+        onResource: f.onResource,
+      }),
+    );
+    assert.equal(result.output, "done");
+    assert.equal(fixture.processes.length, 1);
+    assert.equal(lostAcknowledgements, 1);
+    const { run, events } = await f.store.loadRunHistory(f.run.runId);
+    const retained = events.find(({ resourceWitness }) => resourceWitness);
+    assert.equal(retained.resourceWitness.kind, "retained-without-removal");
+    assert.equal(retained.resourceWitness.possibleWriteFailure, undefined);
+    assert.equal(run.executionResource, null);
+    assert.equal(run.executionProcess, null);
+  } finally {
+    await monitor.close();
+    await f.workspace.release();
+    await f.lease.release();
+  }
+});
+
+test("a retained scratch witness records an overload after Codex starts the turn", async (t) => {
+  const f = await managedScratchTurn(t);
+  const fixture = createFixture({
+    allocateWorkspaceStorage: (options) =>
+      createCodexWorkspaceStorage({
+        ...options,
+        parentPath: f.parentPath,
+        prepareRetirement: async () => null,
+      }),
+    handle({ message }) {
+      if (message.method !== "turn/start") return;
+      const turnId = "overloaded-turn";
+      return {
+        result: { turn: { id: turnId } },
+        notification: failedTurn(message.params.threadId, turnId, {
+          message: "Private provider detail.",
+          codexErrorInfo: "serverOverloaded",
+        }),
+      };
+    },
+  });
+  let classified;
+  await assert.rejects(
+    fixture.adapter.run(
+      request({
+        access: "workspace-write",
+        cwd: f.run.projectPath,
+        onResource: f.onResource,
+        onProcess: f.onProcess,
+        onFreshSession: assert.fail,
+      }),
+    ),
+    (cause) => {
+      classified = normalizeAdapterFailure("codex", cause);
+      assert.equal(
+        classified.failure.availabilityReason,
+        "temporarily_overloaded",
+      );
+      return true;
+    },
+  );
+  const { events, run } = await f.store.loadRunHistory(f.run.runId);
+  const { resourceWitness: witness } = events.find(
+    ({ resourceWitness }) => resourceWitness !== undefined,
+  );
+  assert.equal(witness.kind, "retained-without-removal");
+  assert.deepEqual(witness.possibleWriteFailure, {
+    code: classified.code,
+    failure: classified.failure,
+  });
+  assert.equal(run.executionResource, null);
+  await f.workspace.release();
+  await f.lease.release();
+});
+
+test("a durable stop rejects App Server registration and clears the intact scratch allocation", async (t) => {
+  const f = await managedScratchTurn(t);
+  let launchRequests = 0;
+  let helperRequests = 0;
+  let settlementNotice = 0;
+  const fixture = createFixture({
+    allocateWorkspaceStorage(options) {
+      return createCodexWorkspaceStorage({
+        ...options,
+        parentPath: f.parentPath,
+        prepareRetirement() {
+          helperRequests++;
+          assert.fail("A stop fences helper preparation.");
+        },
+      });
+    },
+    spawnNative(_file, _args, options) {
+      const launcher = new EventEmitter();
+      launcher.stdin = new Writable({
+        write(_bytes, _encoding, done) {
+          done();
+        },
+      });
+      launcher.stdout = new PassThrough();
+      launcher.stderr = new PassThrough();
+      launcher.kill = () => false;
+      launcher.ownedCompletion = Promise.resolve()
+        .then(() => options.onProcess(987_654))
+        .then(
+          () => {
+            launchRequests++;
+            assert.fail(
+              "Registration refusal must leave App Server unstarted.",
+            );
+          },
+          (failure) => {
+            launcher.stdout.end();
+            launcher.stderr.end();
+            launcher.emit("close", null, "SIGKILL");
+            launcher.ownedLauncherRetiredBeforeRelease = true;
+            throw failure;
+          },
+        );
+      return launcher;
+    },
+  });
+  let registrationRejections = 0;
+  await assert.rejects(
+    fixture.adapter.run(
+      request({
+        access: "workspace-write",
+        cwd: f.run.projectPath,
+        onResource: f.onResource,
+        async onProcess(pid) {
+          assert.notEqual(
+            pid,
+            null,
+            "A rejected registration cannot publish a retirement.",
+          );
+          const current = await f.load();
+          assert.equal(current.executionResource.phase, "allocated");
+          await f.store.requestOperatorStop({
+            runId: current.runId,
+            expectedRevision: current.revision,
+            kind: "cancel_requested",
+            idempotencyKey: "stop-before-registration",
+          });
+          try {
+            return await f.onProcess(pid);
+          } catch (failure) {
+            assert.equal(failure.code, "ERR_STOP_RECONCILIATION_REQUIRED");
+            registrationRejections++;
+            throw failure;
+          }
+        },
+        onNativeAttemptSettled(ordinal) {
+          assert.equal(ordinal, 1);
+          settlementNotice++;
+        },
+      }),
+    ),
+  );
+  const { run, events } = await f.store.loadRunHistory(f.run.runId);
+  const clears = events.filter(
+    ({ resourceWitness }) => resourceWitness !== undefined,
+  );
+  assert.equal(clears.length, 1);
+  const { resourceWitness: witness } = clears[0];
+  assert.equal(witness.kind, "retained-without-removal");
+  assert.equal(witness.reason, "stopped-before-removal");
+  const allocation = f.localPath(witness.resource);
+  assert.deepEqual((await readdir(allocation)).sort(), [
+    "cache",
+    "runtime",
+    "tmp",
+  ]);
+  for (const [name, identity] of Object.entries(witness.resource.children)) {
+    const path = join(allocation, name);
+    const metadata = await lstat(path, { bigint: true });
+    assert.equal(String(metadata.ino), identity.inode);
+    assert.deepEqual(await readdir(path), []);
+  }
+  assert.ok(
+    !events.some(
+      ({ activity }) =>
+        activity?.phase === "execution" && activity.kind === "started",
+    ),
+  );
+  assert.equal(run.executionResource, null);
+  assert.equal(run.executionProcess, null);
+  assert.equal(registrationRejections, 1);
+  assert.equal(settlementNotice, 1);
+  assert.equal(helperRequests, 0);
+  assert.equal(launchRequests, 0);
+});
+
+test("successful App Server retirement disarms Runner inactivity before slow helper preparation", async (t) => {
+  const f = await managedScratchTurn(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const activities = [];
+  const coordinator = createInactivityCoordinator({
+    runId: f.run.runId,
+    lease: f.lease,
+    runStore: f.store,
+    initialRun: f.run,
+    git: { snapshot: async () => f.repository },
+    monitor: { persist: (write) => write() },
+    publish: async (activity) => activities.push(activity),
+  });
+  await coordinator.before({
+    role: "worker",
+    checkpoint: "implement:workspace-write:1",
+    repository: f.repository,
+  });
+  let attemptSignal;
+  let preparations = 0;
+  let reconstructionRequests = 0;
+  const fixture = createFixture({
+    allocateWorkspaceStorage(options) {
+      return createCodexWorkspaceStorage({
+        ...options,
+        parentPath: f.parentPath,
+        async prepareRetirement() {
+          preparations++;
+          const current = await f.load();
+          assert.equal(current.executionProcess, null);
+          assert.equal(current.executionResource.phase, "allocated");
+          assert.equal(
+            fixture.processes[0].messages.at(-1).method,
+            "turn/start",
+          );
+          t.mock.timers.tick(1000);
+          await Promise.resolve();
+          assert.equal(attemptSignal.aborted, false);
+          return null;
+        },
+      });
+    },
+  });
+  const response = await coordinator.invoke(
+    "worker",
+    (value) => {
+      attemptSignal = value.signal;
+      return fixture.adapter.run({
+        ...value,
+        onFreshSession() {
+          reconstructionRequests++;
+          return value.onFreshSession();
+        },
+      });
+    },
+    request({
+      access: "workspace-write",
+      cwd: f.run.projectPath,
+      onResource: f.onResource,
+      onProcess: f.onProcess,
+    }),
+  );
+  assert.equal(response.output, "done");
+  assert.equal(response.sessionId, "thread-0");
+  assert.equal(attemptSignal.aborted, false);
+  assert.equal(preparations, 1);
+  assert.equal(reconstructionRequests, 0);
+  assert.equal(fixture.processes.length, 1);
+  const { run, events } = await f.store.loadRunHistory(f.run.runId);
+  const retired = events.findIndex(
+    ({ activity }) =>
+      activity?.phase === "execution" && activity.kind === "stopped",
+  );
+  const retained = events.findIndex(
+    ({ resourceWitness }) =>
+      resourceWitness?.kind === "retained-without-removal",
+  );
+  assert.ok(retired >= 0 && retained > retired);
+  assert.equal(run.inactivityRecovery, null);
+  assert.ok(!activities.some(({ phase }) => phase === "inactivity"));
+  assert.ok(!events.some(({ activity }) => activity?.phase === "inactivity"));
+  await f.workspace.release();
+  await f.lease.release();
+});
+
+test("expiry already being published at successful retirement cannot retry retained writable work", async (t) => {
+  const f = await managedScratchTurn(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const publishing = Promise.withResolvers();
+  const finishPublication = Promise.withResolvers();
+  const settling = Promise.withResolvers();
+  const coordinator = createInactivityCoordinator({
+    runId: f.run.runId,
+    lease: f.lease,
+    runStore: {
+      ...f.store,
+      async recordInactivity(...args) {
+        publishing.resolve();
+        await finishPublication.promise;
+        return f.store.recordInactivity(...args);
+      },
+    },
+    initialRun: f.run,
+    git: {
+      snapshot: async () => f.repository,
+      assertUnchanged: async () => {},
+    },
+    monitor: { persist: (write) => write(), async check() {} },
+    publish: async () => {},
+  });
+  await coordinator.before({
+    role: "worker",
+    checkpoint: "implement:workspace-write:1",
+    repository: f.repository,
+  });
+  const fixture = createFixture({
+    onClose() {
+      t.mock.timers.tick(100);
+    },
+    allocateWorkspaceStorage: (options) =>
+      createCodexWorkspaceStorage({
+        ...options,
+        parentPath: f.parentPath,
+        prepareRetirement: assert.fail,
+      }),
+  });
+  const invocation = coordinator.invoke(
+    "worker",
+    (value) =>
+      fixture.adapter.run({
+        ...value,
+        onNativeAttemptSettled(...args) {
+          settling.resolve();
+          return value.onNativeAttemptSettled(...args);
+        },
+      }),
+    request({
+      access: "workspace-write",
+      cwd: f.run.projectPath,
+      onResource: f.onResource,
+      onProcess: f.onProcess,
+    }),
+  );
+  const rejected = assert.rejects(invocation, {
+    code: "ERR_PROVIDER_INACTIVE",
+  });
+  try {
+    await Promise.all([publishing.promise, settling.promise]);
+  } finally {
+    finishPublication.resolve();
+  }
+  await rejected;
+  const { run, retainedScratchFailure } = await f.store.loadRunHistory(
+    f.run.runId,
+  );
+  assert.equal(run.inactivityRecovery.status, "expired");
+  assert.equal(retainedScratchFailure.code, "ERR_PROVIDER_INACTIVE");
+  assert.equal(await coordinator.retry({ repository: f.repository }), false);
+  assert.equal(fixture.processes.length, 1);
+  await f.workspace.release();
+  await f.lease.release();
+  const replacement = createRunStore({ stateRoot: f.store.rootPath });
+  const lease = await replacement.acquireRunLease(f.run.runId);
+  try {
+    await assert.rejects(
+      replacement.recordInactivity(
+        lease,
+        { ...run.inactivityRecovery, attempt: 2, status: "reconstructing" },
+        "reconstructing",
+      ),
+      { code: "ERR_EXECUTION_RESOURCE_UNVERIFIABLE" },
+    );
+  } finally {
+    await lease.release();
+  }
+});
+
+test("stop after allocation acknowledgement skips helper preparation and keeps the scratch tree", async (t) => {
+  const parentPath = await mkdtemp(join(tmpdir(), "codex-stop-scratch-"));
+  t.after(() => rm(parentPath, { recursive: true, force: true }));
+  const controller = new AbortController();
+  const clears = [];
+  const storage = await createCodexWorkspaceStorage({
+    parentPath,
+    signal: controller.signal,
+    prepareRetirement() {
+      assert.fail("A stopped attempt must skip helper preparation.");
+    },
+    async onResource(value, operation) {
+      switch (operation.kind) {
+        case "intent":
+          return value;
+        case "mkdir":
+          return operation.initiate();
+        case "allocated":
+          controller.abort();
+          return { ...value, phase: "allocated" };
+        case "clear":
+          await operation.prepare();
+          clears.push(await operation.settle(async () => {}));
+          break;
+      }
+    },
+  });
+  assert.equal(await storage.cleanup(), "retained-without-removal");
+  assert.deepEqual(clears, [
+    { kind: "retained-without-removal", reason: "stopped-before-removal" },
+  ]);
+  assert.deepEqual((await readdir(storage.rootPath)).sort(), [
+    "cache",
+    "runtime",
+    "tmp",
+  ]);
+});
+
+test("lost allocation acknowledgement settles the adapter attempt before helper preparation", async (t) => {
+  const parentPath = await mkdtemp(join(tmpdir(), "codex-allocation-ack-"));
+  t.after(() => rm(parentPath, { recursive: true, force: true }));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const signal = new AbortController();
+  const watchdog = createInactivityWatchdog({
+    timeoutMs: 100,
+    expire: () => signal.abort(),
+  });
+  t.after(() => watchdog.close());
+  const lost = new Error("Lost allocation acknowledgement.");
+  const events = [];
+  let allocation;
+  const fixture = createFixture({
+    allocateWorkspaceStorage(options) {
+      return createCodexWorkspaceStorage({
+        ...options,
+        parentPath,
+        prepareRetirement() {
+          events.push("prepare");
+          t.mock.timers.tick(1000);
+          assert.equal(signal.signal.aborted, false);
+          return null;
+        },
+      });
+    },
+  });
+  await assert.rejects(
+    fixture.adapter.run(
+      request({
+        access: "workspace-write",
+        signal: signal.signal,
+        onProcess() {
+          assert.fail("App Server never started.");
+        },
+        async onResource(resource, operation) {
+          if (operation.kind === "intent") return resource;
+          if (operation.kind === "mkdir") return operation.initiate();
+          if (operation.kind === "allocated") {
+            operation.verify();
+            allocation = resource.path;
+            events.push("acknowledgement-lost");
+            throw lost;
+          }
+          await operation.prepare();
+          assert.equal(
+            (await operation.settle(async () => {})).kind,
+            "retained-without-removal",
+          );
+          events.push("clear");
+        },
+        async onNativeAttemptSettled(ordinal, failure) {
+          assert.equal(ordinal, 1);
+          assert.equal(failure.cause, lost);
+          events.push("disarm");
+          await watchdog.settleProvider();
+        },
+      }),
+    ),
+    (failure) => failure.cause?.cause === lost,
+  );
+  assert.deepEqual(events, [
+    "acknowledgement-lost",
+    "disarm",
+    "prepare",
+    "clear",
+  ]);
+  assert.deepEqual((await readdir(allocation)).sort(), [
+    "cache",
+    "runtime",
+    "tmp",
+  ]);
+  assert.equal(fixture.processes.length, 0);
+});
+
+test("scratch helper staging refuses the external Git and common directories", async (t) => {
+  const fixturePath = await mkdtemp(
+    join(tmpdir(), "codex-helper-git-controls-"),
+  );
+  t.after(() => rm(fixturePath, { recursive: true, force: true }));
+  const workspacePath = join(fixturePath, "checkout");
+  const parentPath = join(fixturePath, "scratch");
+  const gitDir = join(fixturePath, "external-git");
+  const commonDir = join(fixturePath, "external-common");
+  await Promise.all(
+    [workspacePath, parentPath, gitDir, commonDir].map((path) => mkdir(path)),
+  );
+  await writeFile(join(workspacePath, ".git"), `gitdir: ${gitDir}\n`);
+  let checked = 0;
+  let staging = 0;
+  const storage = await createCodexWorkspaceStorage({
+    workspacePath,
+    parentPath,
+    readGitDirectories: async () => [gitDir, commonDir],
+    prepareRetirement(options) {
+      return bindScratchExecutable({
+        ...options,
+        roots: [gitDir, commonDir],
+        async assertOutside(entry) {
+          checked++;
+          return options.assertOutside(entry);
+        },
+        openTemporary() {
+          staging++;
+          throw new Error("The control path reached staging.");
+        },
+        probeExecutable() {
+          assert.fail("No helper may launch from a control path.");
+        },
+      });
+    },
+  });
+  assert.equal(await storage.cleanup(), "retained-without-removal");
+  assert.equal(checked, 2);
+  assert.equal(staging, 0);
+  assert.deepEqual(await readdir(gitDir), []);
+  assert.deepEqual(await readdir(commonDir), []);
+});
+
+test("a clean helper refusal cannot certify a substituted scratch child", async (t) => {
+  const parentPath = await mkdtemp(join(tmpdir(), "codex-refused-scratch-"));
+  t.after(() => rm(parentPath, { recursive: true, force: true }));
+  const storage = await createCodexWorkspaceStorage({
+    parentPath,
+    async prepareRetirement() {
+      const child = storage.shellEnvironment.TMPDIR;
+      await rename(child, join(parentPath, "displaced"));
+      await mkdir(child, { mode: 0o700 });
+      await writeFile(join(child, "replacement"), "keep");
+      return null;
+    },
+  });
+  await assert.rejects(storage.cleanup(), hasStorageError);
+  assert.equal(
+    await readFile(
+      join(storage.shellEnvironment.TMPDIR, "replacement"),
+      "utf8",
+    ),
+    "keep",
+  );
+});
+
+test("a failure after the first unlink cannot settle as retained scratch", async (t) => {
+  const parentPath = await mkdtemp(join(tmpdir(), "codex-partial-removal-"));
+  t.after(() => rm(parentPath, { recursive: true, force: true }));
+  const interrupted = new Error("Retirement interrupted before first rename.");
+  let preparation = 0;
+  const storage = await createCodexWorkspaceStorage({
+    parentPath,
+    prepareRetirement(options) {
+      preparation++;
+      return bindScratchExecutable(options);
+    },
+    beforeRetirementMove() {
+      throw interrupted;
+    },
+  });
+  const first = join(storage.shellEnvironment.TMPDIR, "payload");
+  await writeFile(first, "payload");
+  await assert.rejects(
+    storage.cleanup(),
+    (cause) => cause.cause === interrupted,
+  );
+  await assert.rejects(access(first), { code: "ENOENT" });
+  await assert.rejects(storage.cleanup(), hasStorageError);
+  assert.equal(preparation, 1);
 });
 
 test("constructs with the native environment and probes capabilities", async () => {
@@ -3834,6 +4833,172 @@ test("uses exact scoped directory output permissions across reconstruction and r
   );
 });
 
+test("standalone unconfirmed cleanup wraps a recoverable writable failure as terminal custody", async () => {
+  let requested = 0;
+  const fixture = createFixture({
+    storageCleanupError: true,
+    handle({ message }) {
+      if (message.method !== "turn/start") return;
+      return {
+        result: { turn: { id: "failed" } },
+        notification: failedTurn(message.params.threadId, "failed", {
+          codexErrorInfo: "other",
+        }),
+      };
+    },
+  });
+  await assert.rejects(
+    fixture.adapter.run(
+      request({
+        access: "workspace-write",
+        onFreshSession() {
+          requested += 1;
+        },
+      }),
+    ),
+    (failure) => {
+      assert.ok(
+        hasDiagnostic(
+          "ERR_CODEX_ISOLATION",
+          "isolation_shell_environment",
+        )(failure),
+      );
+      assert.equal(failure.recoverable, false);
+      assert.equal(
+        normalizeAdapterFailure("codex", failure).failure.retry,
+        "terminal",
+      );
+      assert.ok(
+        hasDiagnostic("ERR_CODEX_TURN_FAILED", "turn_other")(failure.cause),
+      );
+      assert.equal(failure.cause.recoverable, true);
+      assert.deepEqual(
+        failure.ownershipDiagnostic,
+        createOwnershipDiagnostic("adapter-resource-custody"),
+      );
+      return true;
+    },
+  );
+  assert.equal(requested, 0);
+  assert.equal(fixture.processes.length, 1);
+  assert.equal(fixture.workspaceStorages[0].cleanupCalls, 1);
+});
+
+for (const managed of [false, true]) {
+  test(`writable ${managed ? "managed" : "standalone"} launch needs no cleanup helper`, async (t) => {
+    const order = [];
+    const diagnostics = [];
+    const diagnostic =
+      "Codex writable-attempt scratch retained without cleanup.\n";
+    const originalWrite = process.stderr.write.bind(process.stderr);
+    t.mock.method(process.stderr, "write", (chunk, ...args) => {
+      if (chunk !== diagnostic) return originalWrite(chunk, ...args);
+      diagnostics.push(chunk);
+      return true;
+    });
+    const fixture = createFixture({
+      storageCleanupResult: "retained-without-removal",
+      onStorageCleanup() {
+        order.push("cleanup");
+      },
+    });
+    const response = await fixture.adapter.run(
+      request({
+        access: "workspace-write",
+        ...(managed
+          ? {
+              onProcess(pid) {
+                if (pid === null) order.push("retired");
+              },
+              onResource() {},
+            }
+          : {}),
+        onNativeAttemptSettled(ordinal, failure) {
+          assert.equal(ordinal, 1);
+          assert.equal(failure, undefined);
+          order.push("settled");
+        },
+      }),
+    );
+    assert.ok(response.sessionId);
+    assert.deepEqual(order, [
+      ...(managed ? ["retired"] : []),
+      "settled",
+      "cleanup",
+    ]);
+    assert.equal(
+      fixture.processes[0].options.ownershipMode,
+      managed
+        ? "native-sandbox-provider"
+        : "standalone-native-sandbox-provider",
+    );
+    assert.deepEqual(diagnostics, managed ? [] : [diagnostic]);
+  });
+}
+
+test("confirmed retention after a possible write returns the original failure without reconstruction", async () => {
+  let requested = 0;
+  const settled = [];
+  const fixture = createFixture({
+    storageCleanupResult: "retained-without-removal",
+    handle({ message }) {
+      if (message.method !== "turn/start") return;
+      return {
+        result: { turn: { id: "failed" } },
+        notification: failedTurn(message.params.threadId, "failed", {
+          codexErrorInfo: "other",
+        }),
+      };
+    },
+  });
+  await assert.rejects(
+    fixture.adapter.run(
+      request({
+        access: "workspace-write",
+        onProcess() {},
+        onResource() {},
+        onFreshSession() {
+          requested++;
+        },
+        onNativeAttemptSettled(ordinal, failure) {
+          assert.equal(ordinal, 1);
+          assert.equal(fixture.workspaceStorages[0].cleanupCalls, 0);
+          settled.push(failure);
+        },
+      }),
+    ),
+    (failure) => {
+      assert.ok(hasDiagnostic("ERR_CODEX_TURN_FAILED", "turn_other")(failure));
+      assert.equal(failure, settled[0]);
+      assert.equal(failure.recoverable, true);
+      return true;
+    },
+  );
+  assert.equal(requested, 0);
+  assert.equal(fixture.processes.length, 1);
+  assert.equal(fixture.workspaceStorages[0].cleanupCalls, 1);
+});
+
+test("standalone writable App Server close alone cannot authorize scratch removal", async () => {
+  const fixture = createFixture({ skipWorkspaceRetirementProof: true });
+  await assert.rejects(
+    fixture.adapter.run(request({ access: "workspace-write" })),
+    {
+      code: "ERR_CODEX_ISOLATION",
+      message: "Codex writable-attempt storage custody is held.",
+      ownershipDiagnostic: createOwnershipDiagnostic(
+        "adapter-resource-custody",
+      ),
+    },
+  );
+  assert.equal(
+    fixture.processes[0].options.ownershipMode,
+    "standalone-native-sandbox-provider",
+  );
+  assert.equal(fixture.workspaceStorages[0].abandonCalls, 1);
+  assert.equal(fixture.workspaceStorages[0].cleanupCalls, 0);
+});
+
 test("preserves a recoverable directory failure without reconstruction when retirement is uncertain", async (t) => {
   const directory = await directoryWorkspace(t);
   t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -4413,7 +5578,10 @@ test("fails closed on unsafe workspace storage preparation and cleanup", async (
           "isolation_shell_environment",
         )(error),
       );
-      assert.equal(error.message, "Codex workspace storage is unsafe.");
+      assert.equal(
+        error.message,
+        "Codex writable-attempt storage custody is held.",
+      );
       assert.equal(
         error.cause.message,
         "test workspace storage cleanup failure",
@@ -4448,7 +5616,9 @@ test("workspace storage refusals preserve validated ownership diagnostics and fa
           );
           assert.equal(error.cause, cause);
           const expected =
-            ownershipDiagnostic === diagnostic ? diagnostic : null;
+            phase === "Cleanup" || ownershipDiagnostic === diagnostic
+              ? diagnostic
+              : null;
           assert.deepEqual(error.ownershipDiagnostic, expected);
           const normalized = normalizeAdapterFailure("codex", error);
           assert.deepEqual(normalized.ownershipDiagnostic, expected);
@@ -5224,6 +6394,62 @@ test("retries transient MCP discovery before forking a source", async () => {
   );
 });
 
+test("managed discovery leaves scratch and App Server unstarted when query retirement is uncertain", async () => {
+  let queries = 0;
+  const processes = [];
+  const fixture = createFixture({
+    async executeOwnedDiscovery(_file, argumentsList, options) {
+      queries += 1;
+      assert.deepEqual(argumentsList, [
+        "-C",
+        PROJECT_PATH,
+        "mcp",
+        "list",
+        "--json",
+      ]);
+      assert.equal(options.ownershipMode, "codex-mcp-discovery");
+      assert.ok(BigInt(options.deadlineNs) > process.hrtime.bigint());
+      await options.onProcess(123);
+      throw new Error("Query retirement could not be verified.");
+    },
+  });
+  await assert.rejects(
+    fixture.adapter.run(
+      request({
+        access: "workspace-write",
+        onProcess(pid) {
+          processes.push(pid);
+        },
+        onResource() {
+          assert.fail("Unretired discovery cannot reserve scratch.");
+        },
+      }),
+    ),
+    hasCode("ERR_EXECUTION_PROCESS_UNVERIFIABLE"),
+  );
+  assert.equal(queries, 1);
+  assert.deepEqual(processes, [123]);
+  assert.equal(fixture.workspaceStorages.length, 0);
+  assert.equal(fixture.processes.length, 0);
+});
+
+test("standalone discovery also requires verified query retirement", async () => {
+  const fixture = createFixture({
+    async executeOwnedDiscovery(_file, _args, options) {
+      assert.equal(options.ownershipMode, "standalone-codex-mcp-discovery");
+      assert.ok(BigInt(options.deadlineNs) > process.hrtime.bigint());
+      await options.onProcess(123);
+      return { stdout: "[]" };
+    },
+  });
+  await assert.rejects(
+    fixture.adapter.run(request({ access: "workspace-write" })),
+    hasCode("ERR_EXECUTION_PROCESS_UNVERIFIABLE"),
+  );
+  assert.equal(fixture.workspaceStorages.length, 0);
+  assert.equal(fixture.processes.length, 0);
+});
+
 test("reports persistent MCP discovery failure as recoverable", async () => {
   const diagnostic = createOwnershipDiagnostic("launcher-setup");
   for (const ownershipDiagnostic of [
@@ -5274,7 +6500,7 @@ test("reports persistent MCP discovery failure as recoverable", async () => {
     );
     assert.equal(discoveryCalls, 2);
     assert.equal(fixture.processes.length, 0);
-    assert.equal(fixture.workspaceStorages[0].cleanupCalls, 1);
+    assert.equal(fixture.workspaceStorages.length, 0);
   }
 });
 

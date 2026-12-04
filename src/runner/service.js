@@ -5,9 +5,12 @@ import { isDeepStrictEqual } from "node:util";
 
 import { createOwnershipDiagnostic } from "../platform/index.js";
 import {
+  AgentBoundaryError,
   CATALOG_VALIDATED_MODEL,
+  CODEX_STORAGE_IDENTITY,
   OUTPUT_EXHAUSTED_DISPOSITION,
   PROVIDER_REGISTRY,
+  STRUCTURED_OUTPUT_FAILURE_CLASS,
   terminalAdapterDiagnostic,
 } from "../agents/index.js";
 import {
@@ -52,6 +55,7 @@ import {
   matchesObservedInactivityExpiry,
   normalizeRunMigration,
   projectObservations,
+  projectStorageCustody,
   RUNTIME_COMPATIBILITY,
   RUNTIME_COMPATIBILITY_TOKEN,
   RunStoreError,
@@ -258,8 +262,20 @@ export function pipelineRequiresWorktreeLease(pipelineId, workspace) {
   );
 }
 
+const retainedResourceFailures = new WeakSet();
+
+function markResourceRetained(cause) {
+  if (!(cause instanceof Error)) return;
+  retainedResourceFailures.add(cause);
+  // Existing pipeline consumers still accept the marker on their own errors.
+  try {
+    if (Object.isExtensible(cause)) cause.executionResourceRetained = true;
+  } catch {}
+}
+
 function isResourceOwnershipFailure(cause) {
   return (
+    retainedResourceFailures.has(cause) ||
     cause?.executionResourceRetained === true ||
     cause?.code === "ERR_EXECUTION_RESOURCE_UNVERIFIABLE"
   );
@@ -294,6 +310,16 @@ function isExecutionOwnershipFailure(cause) {
       "ERR_EXECUTION_PROCESS_ACTIVE",
       "ERR_EXECUTION_PROCESS_UNVERIFIABLE",
     ].includes(cause?.code)
+  );
+}
+
+function retainedScratchFailure({ code, failure }) {
+  const { availabilityReason, disposition, ...terminal } = failure;
+  return new AgentBoundaryError(
+    code === "ERR_CODEX_STRUCTURED_OUTPUT"
+      ? { code, failureClass: STRUCTURED_OUTPUT_FAILURE_CLASS }
+      : { code },
+    { ...terminal, retry: "terminal" },
   );
 }
 
@@ -356,6 +382,7 @@ export function createRunner(options = {}) {
   // The execution lease outlives the stop monitor and can discover a later stop
   // during release. A new execution owner cannot inherit unpublished proof.
   const heldWritableLosses = new WeakMap();
+  const heldScratch = new WeakMap();
   const defaultAdapterSets = new Map();
   if (
     (adapters !== undefined && !isRecord(adapters)) ||
@@ -600,7 +627,19 @@ export function createRunner(options = {}) {
       const retainExecutionCustody =
         current.preparation != null ||
         current.executionProcess !== null ||
-        current.executionResource !== null;
+        current.executionResource !== null ||
+        heldScratch.has(lease);
+      if (heldWritableLosses.has(lease) || heldScratch.has(lease)) {
+        if (stopPending(current)) return reconcileRace();
+        await verifyCustodyBoundary(current, lease);
+        current = await retirePreparation(current, lease, onRecoveryStage);
+        current = await retireRecordedCustody(current, lease, onRecoveryStage);
+        current = await confirmHeldWritableLoss(lease, current);
+        if (stopPending(current)) return reconcileRace();
+        return pauseForWorkspaceDrift(current, lease, cause, {
+          configurationFailure,
+        });
+      }
       if (stopPending(current) && !retainExecutionCustody)
         return reconcileRace();
       // Verified configuration drift governs; the race labels stay secondary.
@@ -670,6 +709,7 @@ export function createRunner(options = {}) {
         () => runStore.inspectExecutionProcess(recovered.runId),
         { inspectSessionProcesses },
       );
+      noteScratchRetirement(lease, recovered);
       recovered = await runStore.recordExecutionProcess(lease, null);
     }
     onRecoveryStage("resource-recovery");
@@ -912,21 +952,47 @@ export function createRunner(options = {}) {
       : withStopReconciliationLease(run, settle, lease);
   }
 
-  function storageForbiddenPaths(run) {
+  function frozenFinalizationPaths(run) {
+    const state = run.pipelineState;
+    const guidance = state?.finalizationGuidance;
+    const selected = guidance?.skillPath;
+    const infrastructure =
+      run.projectConfigurationProtection?.infrastructureRoot;
+    const labels = new Set([
+      ...(state?.validationInfrastructure ?? []),
+      ...(state?.finalizationResult?.validationInfrastructure ?? []),
+    ]);
+    labels.delete(selected);
+    const paths = [...labels].map((path) => resolve(run.projectPath, path));
+    if (typeof selected === "string") {
+      paths.push(
+        guidance.selection === "file" && guidance.configuredPolicy !== "auto"
+          ? resolve(
+              infrastructure ?? run.projectPath,
+              guidance.configuredPolicy,
+            )
+          : resolve(run.projectPath, selected),
+      );
+    }
+    return paths;
+  }
+
+  function storageForbiddenPaths(run, includeFinalization = false) {
     const base = [
       run.projectPath,
       run.taskPath,
       runStore.rootPath,
       run.projectConfigurationProtection?.infrastructureRoot,
+      ...(includeFinalization ? frozenFinalizationPaths(run) : []),
     ].filter((path) => typeof path === "string");
-    if (run.workspace?.policy == null) return base;
+    if (run.workspace?.policy == null) return [...new Set(base)];
     // Relative inspection exclusions are already protected by the workspace root.
     const roots = [
       ...new Set(
         [
           ...base,
-          ...Object.values(run.workspace.policy).flatMap((value) =>
-            Array.isArray(value) ? value : [],
+          ...Object.entries(run.workspace.policy).flatMap(([field, value]) =>
+            field !== "inspectionPaths" && Array.isArray(value) ? value : [],
           ),
         ].filter(
           (path) =>
@@ -936,6 +1002,7 @@ export function createRunner(options = {}) {
         ),
       ),
     ];
+    if (includeFinalization) return roots;
     return roots.filter(
       (path) =>
         !roots.some((root) => {
@@ -971,13 +1038,81 @@ export function createRunner(options = {}) {
     await publish(activity, next);
   }
 
+  function codexCustodyFailure(cause) {
+    return new RunnerError("Codex writable-attempt storage custody is held.", {
+      code: "ERR_EXECUTION_RESOURCE_UNVERIFIABLE",
+      cause,
+    });
+  }
+
+  async function recordAdapterResource(
+    lease,
+    runId,
+    role,
+    resource,
+    operation,
+  ) {
+    if (operation === undefined)
+      return runStore.recordExecutionResource(lease, resource);
+    if (operation.kind === "intent") {
+      if (heldScratch.has(lease)) throw codexCustodyFailure();
+      heldScratch.set(lease, { id: resource.id, cleanup: operation.cleanup });
+    }
+    const result = await runStore.recordStorageCustody(
+      lease,
+      heldWorktreeLeases.get(runId)?.lease,
+      resource,
+      operation.kind === "clear"
+        ? { ...operation, writableLoss: heldWritableLosses.get(lease)?.proof }
+        : operation,
+      role,
+    );
+    if (operation.kind === "clear") heldScratch.delete(lease);
+    return result;
+  }
+
+  function noteScratchRetirement(lease, run) {
+    const held = heldScratch.get(lease);
+    if (held !== undefined && run.executionResource?.id === held.id)
+      held.retired = true;
+  }
+
   async function cleanupExecutionResource(run, lease) {
-    if (run.executionResource == null) return run;
+    const held = heldScratch.get(lease);
+    const resource = run.executionResource;
+    if (
+      resource?.commandIdentity === CODEX_STORAGE_IDENTITY ||
+      held !== undefined
+    ) {
+      const owner = PROVIDER_REGISTRY.list().find(
+        ({ resources }) => resources?.identity === CODEX_STORAGE_IDENTITY,
+      );
+      const selected = providers.get(owner.id)?.resources;
+      if (
+        selected?.identity !== CODEX_STORAGE_IDENTITY ||
+        selected.recover !== owner.resources.recover ||
+        run.preparation != null ||
+        run.executionProcess !== null
+      )
+        throw codexCustodyFailure();
+      try {
+        if (
+          held !== undefined &&
+          (resource === null || resource.id === held.id)
+        ) {
+          await held.cleanup(held.retired === true);
+          return await runStore.loadRun(run.runId);
+        }
+        await selected.recover();
+      } catch (cause) {
+        throw codexCustodyFailure(cause);
+      }
+      throw codexCustodyFailure();
+    }
+    if (resource === null) return run;
     const adapterRecovery = providers.ids
       .map((id) => providers.get(id).resources)
-      .find(
-        (owner) => owner?.identity === run.executionResource.commandIdentity,
-      )?.recover;
+      .find((owner) => owner?.identity === resource.commandIdentity)?.recover;
     const recover = adapterRecovery ?? trustedValidation.recoverResources;
     if (
       run.preparation != null ||
@@ -1031,7 +1166,7 @@ export function createRunner(options = {}) {
         cause instanceof Error &&
         getPipeline(run.pipelineId)?.settlesConsumedAttempt?.(run) === true
       )
-        cause.executionResourceRetained = true;
+        markResourceRetained(cause);
       try {
         if (adapterRecovery !== undefined)
           await recordAdapterCleanupPending(
@@ -1341,8 +1476,7 @@ export function createRunner(options = {}) {
         // Post-operation drift checks may replace a cleanup failure. Preserve
         // durable ownership on the final error so lease handles remain usable.
         const current = await runStore.loadRun(run.runId);
-        if (current.executionResource !== null)
-          cause.executionResourceRetained = true;
+        if (current.executionResource !== null) markResourceRetained(cause);
         throw cause;
       }
     }
@@ -1401,7 +1535,7 @@ export function createRunner(options = {}) {
               loadConfiguration,
               executionLease: lease,
               withInfrastructureOwnership: (path, operation) =>
-                withInfrastructureLease(run.runId, path, operation),
+                withInfrastructureLease(run.runId, path, operation, lease),
               getRun: () => run,
               extendReadScope: async (roots) => {
                 const latest = await runStore.loadRun(run.runId);
@@ -1550,15 +1684,26 @@ export function createRunner(options = {}) {
                         "Directory workflows cannot request Git effects.",
                         { code: "ERR_UNSAFE_WORKSPACE_ACCESS" },
                       );
+                    const codexScratch =
+                      request.access === "workspace-write" &&
+                      providers.get(run.roles[role].backend)?.resources
+                        ?.identity === CODEX_STORAGE_IDENTITY;
+                    const storageRun = codexScratch
+                      ? await runStore.loadRun(run.runId)
+                      : run;
                     let response;
                     let turnResult = "failed";
                     let inFlight;
                     let heldLossCause;
+                    let scratchFailure;
                     const readPostTurn = () =>
                       runStore.loadRun(run.runId).catch((cause) => {
-                        // Preserve the classified failure for the guarded
-                        // settlement, which verifies custody from the journal.
-                        throw heldLossCause ?? cause;
+                        // An unavailable snapshot cannot discharge custody.
+                        const scratchHeld = heldScratch.has(lease);
+                        const heldFailure =
+                          heldLossCause ?? (scratchHeld ? inFlight : undefined);
+                        if (scratchHeld) markResourceRetained(heldFailure);
+                        throw heldFailure ?? cause;
                       });
                     try {
                       response = await monitor.invoke(
@@ -1577,33 +1722,53 @@ export function createRunner(options = {}) {
                           ...(directory
                             ? { workspacePolicy: run.workspace.policy }
                             : {}),
-                          storageForbiddenPaths: storageForbiddenPaths(run),
-                          onResource: (value) =>
-                            runStore.recordExecutionResource(lease, value),
+                          storageForbiddenPaths: storageForbiddenPaths(
+                            storageRun,
+                            codexScratch,
+                          ),
+                          async onResource(value, operation) {
+                            const recorded = await recordAdapterResource(
+                              lease,
+                              run.runId,
+                              role,
+                              value,
+                              operation,
+                            );
+                            if (operation?.kind === "clear")
+                              scratchFailure = recorded;
+                            return recorded;
+                          },
                         },
                       );
+                      if (heldScratch.has(lease)) throw codexCustodyFailure();
                       turnResult = "completed";
                     } catch (cause) {
                       inFlight = cause;
                       if (heldWritableLosses.get(lease)?.cause === cause)
                         heldLossCause = cause;
                       if (
-                        authentication.eligible(cause) ||
-                        outputExhaustion.eligible(cause)
+                        scratchFailure === undefined &&
+                        (authentication.eligible(cause) ||
+                          outputExhaustion.eligible(cause))
                       ) {
                         providerResponseRole = role;
                       }
                       // Keep stronger provider failures intact while preventing
                       // fingerprints or turn settlement over retained storage.
                       const current = await readPostTurn();
-                      if (current.executionResource !== null) {
-                        cause.executionResourceRetained = true;
+                      if (
+                        current.executionResource !== null ||
+                        heldScratch.has(lease)
+                      ) {
+                        markResourceRetained(cause);
                         try {
                           await recordAdapterCleanupPending(current, lease);
                         } finally {
                           throw cause;
                         }
                       }
+                      if (scratchFailure !== undefined)
+                        throw retainedScratchFailure(scratchFailure);
                       // The restatement never takes a catalog retry, and its
                       // exit guard is the only configuration check before
                       // retirement.
@@ -1622,14 +1787,31 @@ export function createRunner(options = {}) {
                         } catch (cause) {
                           // Refusal evidence is journaled; ownership keeps
                           // precedence over the configuration error.
-                          throw isExecutionOwnershipFailure(inFlight)
-                            ? inFlight
-                            : cause;
+                          throw (
+                            heldLossCause ??
+                            (isExecutionOwnershipFailure(inFlight)
+                              ? inFlight
+                              : cause)
+                          );
                         }
-                      } else await checkConfiguration();
-                      const retired = directory ? await readPostTurn() : null;
+                      } else {
+                        try {
+                          await checkConfiguration();
+                        } catch (cause) {
+                          throw (
+                            heldLossCause ??
+                            (isExecutionOwnershipFailure(inFlight)
+                              ? inFlight
+                              : cause)
+                          );
+                        }
+                      }
+                      const retired =
+                        directory && !heldScratch.has(lease)
+                          ? await readPostTurn()
+                          : null;
                       if (
-                        directory &&
+                        retired !== null &&
                         retired.executionResource === null &&
                         retired.executionProcess === null &&
                         retired.preparation == null
@@ -2080,6 +2262,12 @@ export function createRunner(options = {}) {
       ) {
         try {
           await monitor?.check();
+          if (heldScratch.has(lease)) throw codexCustodyFailure();
+          if (heldWritableLosses.has(lease))
+            await confirmHeldWritableLoss(
+              lease,
+              await runStore.loadRun(run.runId),
+            );
           completedReportRole = null;
           completedRestatementFingerprint = undefined;
           const activity = {
@@ -2417,6 +2605,7 @@ export function createRunner(options = {}) {
       return reconcileOperatorStop({
         onRecoveryStage,
         inspectSessionProcesses,
+        onRetiredProcess: (current) => noteScratchRetirement(lease, current),
         cleanupResources: (current) => cleanupExecutionResource(current, lease),
         run,
         pipeline,
@@ -2425,10 +2614,12 @@ export function createRunner(options = {}) {
         runtime: baseRuntime,
         publish,
         configurationFailure,
+        heldWritableTurnLoss: heldWritableLosses.get(lease),
       });
     // Recover an orphaned supervised process before examining or replaying work.
     run = await retirePreparation(run, lease, onRecoveryStage);
-    if (run.executionProcess !== null) {
+    const hadProcess = run.executionProcess !== null;
+    if (hadProcess) {
       onRecoveryStage("process-recovery");
       const owner = await runStore.inspectExecutionProcess(run.runId);
       await terminateOwnedProcess(
@@ -2436,6 +2627,7 @@ export function createRunner(options = {}) {
         () => runStore.inspectExecutionProcess(run.runId),
         { inspectSessionProcesses },
       );
+      noteScratchRetirement(lease, run);
       run = await runStore.recordExecutionProcess(lease, null);
       const checked = await checkProjectConfiguration(lease, run);
       run = checked.run;
@@ -2444,6 +2636,7 @@ export function createRunner(options = {}) {
     onRecoveryStage("resource-recovery");
     run = await cleanupExecutionResource(run, lease);
     onRecoveryStage("state-recovery");
+    run = await confirmHeldWritableLoss(lease, run);
     if (run.observations?.attempts.at(-1).status === "active")
       run = await runStore.recoverRun(lease);
     // Terminal pipeline states still retire owned work, but grant no new work.
@@ -2472,6 +2665,21 @@ export function createRunner(options = {}) {
     ) {
       return pauseForProjectConfiguration(run, lease);
     }
+    const scratchFailure = await runStore.loadRetainedScratchFailure?.(
+      run.runId,
+    );
+    if (
+      scratchFailure != null &&
+      scratchFailure.restatement === undefined &&
+      !stopPending(run)
+    )
+      throw new RunnerError(
+        "The retained writable attempt cannot be retried.",
+        {
+          code: "ERR_RETAINED_SCRATCH_RETRY_BLOCKED",
+          cause: retainedScratchFailure(scratchFailure),
+        },
+      );
     if (run.workspacePreparation != null) {
       // Detached readiness acknowledges durable, exclusively owned preparation;
       // it never waits for recursive capture or grants provider authority.
@@ -2522,6 +2730,7 @@ export function createRunner(options = {}) {
         return reconcileOperatorStop({
           onRecoveryStage,
           inspectSessionProcesses,
+          onRetiredProcess: (current) => noteScratchRetirement(lease, current),
           cleanupResources: (current) =>
             cleanupExecutionResource(current, lease),
           run,
@@ -2731,6 +2940,7 @@ export function createRunner(options = {}) {
     let completed;
     let inspectionFailure = null;
     let workspaceFailure = null;
+    let executionFailure;
     try {
       await monitor.check();
       await publishPlanProgress(
@@ -2756,6 +2966,7 @@ export function createRunner(options = {}) {
         ),
       });
     } catch (cause) {
+      executionFailure = cause;
       if (cause?.code === "ERR_PROJECT_CONFIGURATION_CHANGED") {
         configurationFailure = cause;
       } else if (isUnconfirmedConfigurationRefusal(cause)) {
@@ -2767,13 +2978,32 @@ export function createRunner(options = {}) {
       ) {
         workspaceFailure = cause;
       } else {
-        const latest = await runStore.loadRun(run.runId);
+        const latest = await runStore
+          .loadRun(run.runId)
+          .catch((readFailure) => {
+            if (heldWritableLosses.get(lease)?.cause === cause) {
+              if (heldScratch.has(lease)) markResourceRetained(cause);
+              throw cause;
+            }
+            throw readFailure;
+          });
         if (pipeline.inspectionFailure?.(latest, cause, null) != null)
           inspectionFailure = cause;
         else if (!stopPending(latest)) throw cause;
       }
     } finally {
-      await monitor.close();
+      try {
+        await monitor.close();
+      } catch (cause) {
+        const established = isExecutionOwnershipFailure(executionFailure)
+          ? executionFailure
+          : heldScratch.has(lease)
+            ? (heldWritableLosses.get(lease)?.cause ?? executionFailure)
+            : undefined;
+        if (established === undefined) throw cause;
+        markResourceRetained(established);
+        throw established;
+      }
     }
     let latest = await runStore.loadRun(run.runId);
     const heldLoss = heldWritableLosses.get(lease);
@@ -2800,6 +3030,7 @@ export function createRunner(options = {}) {
       return reconcileOperatorStop({
         onRecoveryStage,
         inspectSessionProcesses,
+        onRetiredProcess: (current) => noteScratchRetirement(lease, current),
         cleanupResources: (current) => cleanupExecutionResource(current, lease),
         run: current,
         pipeline,
@@ -2858,11 +3089,7 @@ export function createRunner(options = {}) {
     } = {},
   ) {
     let current = await runStore.loadRun(runId);
-    const held = heldWritableLosses.get(lease);
-    const heldLoss =
-      held !== undefined && isDeepStrictEqual(current.activeTurn, held.turn)
-        ? held
-        : undefined;
+    const heldLoss = heldWritableLosses.get(lease);
     boundaryFailure ??= heldLoss?.workspaceFailure ?? null;
     configurationFailure ??= heldLoss?.configurationFailure ?? null;
     const { pipeline, run: compatible } = pipelineForRun(current, undefined, {
@@ -2900,6 +3127,7 @@ export function createRunner(options = {}) {
     return reconcileOperatorStop({
       onRecoveryStage,
       inspectSessionProcesses,
+      onRetiredProcess: (current) => noteScratchRetirement(lease, current),
       cleanupResources: (current) => cleanupExecutionResource(current, lease),
       run: current,
       pipeline,
@@ -2934,9 +3162,76 @@ export function createRunner(options = {}) {
     });
   }
 
+  async function confirmHeldWritableLoss(lease, run) {
+    return persistHeldWritableLoss(
+      runStore,
+      lease,
+      run,
+      heldWritableLosses.get(lease),
+    );
+  }
+
+  async function assertHeldCustodyConfirmed(
+    lease,
+    runId,
+    { reconcileStop = false } = {},
+  ) {
+    if (heldScratch.has(lease)) {
+      const run = await runStore.loadRun(runId);
+      if (reconcileStop && stopPending(run))
+        throw new RunnerError("Storage settlement precedes lease release.", {
+          code: "ERR_STOP_RECONCILIATION_REQUIRED",
+        });
+      throw codexCustodyFailure();
+    }
+    const held = heldWritableLosses.get(lease);
+    let needsStop;
+    try {
+      // The store's lease also guards durable custody on release. A minimal
+      // injected store can expose only that release boundary on early failure.
+      if (
+        held === undefined &&
+        !(await runStore.hasPendingRetainedWritableLoss?.(runId))
+      )
+        return;
+      const run = await runStore.loadRun(runId);
+      needsStop =
+        reconcileStop &&
+        stopPending(run) &&
+        (run.preparation != null ||
+          run.executionProcess !== null ||
+          run.executionResource !== null);
+      const alreadyConfirmed =
+        held !== undefined &&
+        run.observations?.attempts.some(({ writableTurnLoss }) =>
+          isDeepStrictEqual(writableTurnLoss, held.proof),
+        );
+      if (!needsStop && !alreadyConfirmed)
+        await confirmHeldWritableLoss(lease, run);
+    } catch (cause) {
+      const error = new RunnerError(
+        "The held writable-loss proof is not confirmed.",
+        {
+          cause,
+          code: "ERR_EXECUTION_RECEIPT_UNPUBLISHED",
+        },
+      );
+      error.executionResourceRetained = true;
+      throw error;
+    }
+    if (needsStop)
+      throw new RunnerError(
+        "Storage settlement precedes writable-loss confirmation.",
+        {
+          code: "ERR_STOP_RECONCILIATION_REQUIRED",
+        },
+      );
+  }
+
   async function releaseRunLease(lease, runId, { reconcileStop = true } = {}) {
     for (let attempt = 0; attempt < 5; attempt += 1) {
       try {
+        await assertHeldCustodyConfirmed(lease, runId, { reconcileStop });
         await lease.release();
         heldWritableLosses.delete(lease);
         return;
@@ -2957,6 +3252,7 @@ export function createRunner(options = {}) {
           // Publication may fail after durable settlement. The state-owned
           // release still rejects any pending stop or uncertain execution.
           try {
+            await assertHeldCustodyConfirmed(lease, runId);
             await lease.release();
             heldWritableLosses.delete(lease);
           } catch {}
@@ -3023,7 +3319,9 @@ export function createRunner(options = {}) {
   ) {
     for (let attempt = 0; ; attempt += 1) {
       try {
-        await releaseHeldWorktreeLease(ownership);
+        await releaseHeldWorktreeLease(ownership, executionLease, {
+          reconcileStop,
+        });
         return;
       } catch (cause) {
         if (
@@ -3041,7 +3339,9 @@ export function createRunner(options = {}) {
           // Release only if durable state now permits it, then retain the
           // reconciliation failure as the operation's primary result.
           try {
-            await releaseHeldWorktreeLease(ownership);
+            await releaseHeldWorktreeLease(ownership, executionLease, {
+              reconcileStop: false,
+            });
           } catch {}
           throw reconciliationCause;
         }
@@ -3049,7 +3349,14 @@ export function createRunner(options = {}) {
     }
   }
 
-  async function releaseHeldWorktreeLease(ownership) {
+  async function releaseHeldWorktreeLease(
+    ownership,
+    executionLease,
+    { reconcileStop },
+  ) {
+    await assertHeldCustodyConfirmed(executionLease, ownership.runId, {
+      reconcileStop,
+    });
     const infrastructure = heldInfrastructureLeases.get(ownership.runId);
     if (infrastructure !== undefined)
       await releaseInfrastructureLease(infrastructure);
@@ -3065,7 +3372,12 @@ export function createRunner(options = {}) {
       heldInfrastructureLeases.delete(ownership.runId);
   }
 
-  async function withInfrastructureLease(runId, projectPath, operation) {
+  async function withInfrastructureLease(
+    runId,
+    projectPath,
+    operation,
+    executionLease,
+  ) {
     const ownership = heldInfrastructureLeases.get(runId) ?? {
       lease: await runStore.acquireInfrastructureLease(projectPath, runId),
       projectPath,
@@ -3079,8 +3391,13 @@ export function createRunner(options = {}) {
     try {
       return await operation(ownership.lease);
     } finally {
-      // A failed release retains this exact handle for recovery or stop settlement.
-      await releaseInfrastructureLease(ownership);
+      // The enclosing workspace release will confirm any retained loss before
+      // releasing either reservation.
+      if (
+        !heldWritableLosses.has(executionLease) &&
+        !heldScratch.has(executionLease)
+      )
+        await releaseInfrastructureLease(ownership);
     }
   }
 
@@ -3143,7 +3460,7 @@ export function createRunner(options = {}) {
         const name =
           typeof root === "string" ? relative(ownership.projectPath, root) : "";
         return isAbsolute(name) || name === ".." || name.startsWith(`..${sep}`)
-          ? withInfrastructureLease(run.runId, root, operation)
+          ? withInfrastructureLease(run.runId, root, operation, executionLease)
           : operation();
       },
       executionLease,
@@ -3165,7 +3482,12 @@ export function createRunner(options = {}) {
             !isUnconfirmedConfigurationRefusal(operationFailure),
         });
       } catch (cause) {
-        if (isExecutionOwnershipFailure(operationFailure)) {
+        if (
+          isExecutionOwnershipFailure(operationFailure) ||
+          (operationFailure != null &&
+            cause?.code === "ERR_EXECUTION_RECEIPT_UNPUBLISHED" &&
+            cause.cause === operationFailure)
+        ) {
           throw operationFailure;
         }
         throw cause;
@@ -3502,11 +3824,12 @@ export function createRunner(options = {}) {
       );
   }
 
-  async function result(run) {
+  async function result(run, status = {}) {
     return Object.freeze({
       directoryPath: await runStore.getRunDirectory(run.runId),
       run,
       observations: deepFreeze(projectObservations(run)),
+      ...status,
     });
   }
 
@@ -3549,6 +3872,8 @@ export function createRunner(options = {}) {
     { validatePreparedRun, onRecoveryStage = () => {} } = {},
   ) {
     let storedRun = await runStore.loadRun(runId);
+    if (await runStore.hasPendingRetainedWritableLoss?.(runId))
+      storedRun = await confirmHeldWritableLoss(lease, storedRun);
     storedRun = await recoverConfigurationRefusal(lease, storedRun);
     let configurationFailure = null;
     // Restoring a retained safety blocker grants no workspace access.
@@ -3722,7 +4047,20 @@ export function createRunner(options = {}) {
         await migrateCompatibleRun(lease, prepared.pipeline, prepared.run);
       }
     }
-    const run = await runStore.recoverRun(lease);
+    let run = await runStore.loadRun(runId);
+    const held =
+      heldWritableLosses.has(lease) ||
+      (await runStore.hasPendingRetainedWritableLoss?.(runId));
+    const custody =
+      run.preparation != null ||
+      run.executionProcess !== null ||
+      run.executionResource !== null;
+    // The workspace- or stop-owned path must settle custody before the
+    // compatible-run probe can publish or supersede held loss evidence.
+    if (!heldScratch.has(lease) && !(held && (custody || stopPending(run)))) {
+      run = await confirmHeldWritableLoss(lease, run);
+      run = await runStore.recoverRun(lease);
+    }
     pipelineForRun(run, prepared.pipeline, { allowMigration: deferMigration });
     return Object.freeze({
       pipeline: prepared.pipeline,
@@ -4057,6 +4395,8 @@ export function createRunner(options = {}) {
         // Process, preparation or resource ownership can prevent release even
         // when another failure replaced the original ownership diagnosis.
         if (
+          heldWritableLosses.has(created.lease) ||
+          heldScratch.has(created.lease) ||
           isExecutionOwnershipFailure(executionFailure) ||
           isExecutionOwnershipFailure(cause) ||
           (await runStore.loadRun(created.state.runId)).executionResource !==
@@ -4360,12 +4700,14 @@ export function createRunner(options = {}) {
       executionFailure = cause;
       // Directory boundary inspection can fail before cleanup marks retained
       // storage. Preserve its owner for same-instance recovery in that case.
-      const current = await runStore.loadRun(normalized.runId);
+      const current = await runStore
+        .loadRun(normalized.runId)
+        .catch(() => null);
       if (
-        current.workspace?.kind === "directory" &&
+        current?.workspace?.kind === "directory" &&
         current.executionResource !== null
       )
-        cause.executionResourceRetained = true;
+        markResourceRetained(cause);
       throw cause;
     } finally {
       try {
@@ -4379,6 +4721,8 @@ export function createRunner(options = {}) {
         // inspection reaches cleanup. Keep the handle and the original failure.
         if (
           retained !== undefined ||
+          heldWritableLosses.has(lease) ||
+          heldScratch.has(lease) ||
           isExecutionOwnershipFailure(executionFailure) ||
           isExecutionOwnershipFailure(cause)
         ) {
@@ -4400,7 +4744,40 @@ export function createRunner(options = {}) {
       allowMigration: true,
     });
     await pipeline.prepareRecovery?.(run, history);
-    return result(run);
+    const failure = history.retainedScratchFailure;
+    const retainedFailure =
+      failure != null &&
+      failure.restatement === undefined &&
+      !isNonResumable(run)
+        ? {
+            retainedScratchFailure: {
+              providerCode: failure.code,
+              diagnosticClass: failure.failure.failureClass,
+              nextAction: stopPending(run) ? "resume-stop" : "cancel",
+            },
+          }
+        : {};
+    const retainedLease = retainedRunLeases.get(runId);
+    if (
+      run.executionResource?.commandIdentity !== CODEX_STORAGE_IDENTITY &&
+      !heldScratch.has(retainedLease)
+    )
+      return result(run, retainedFailure);
+    const leaseOwner = await runStore.inspectRunLeaseOwner(runId);
+    // The execution lease covers allocation and settlement between processes.
+    // A recorded cleanup hold is visible even to observers without its handle.
+    const storageCustody = projectStorageCustody(
+      leaseOwner,
+      retainedLease !== undefined || history.storageCleanupPending === true,
+    );
+    return result(run, {
+      ...retainedFailure,
+      storageCustody,
+      canReconcileStorage:
+        storageCustody.status === "held" &&
+        leaseOwner?.status !== "unverifiable" &&
+        (leaseOwner?.status !== "live" || retainedLease !== undefined),
+    });
   }
 
   // A descriptor can require fresh slots or restrict a window to an editor close.

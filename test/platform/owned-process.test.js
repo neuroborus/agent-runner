@@ -1,9 +1,32 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { EventEmitter, once } from "node:events";
-import { readFileSync, readlinkSync, realpathSync } from "node:fs";
-import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  constants,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
+import {
+  access,
+  chmod,
+  copyFile,
+  lstat,
+  mkdir,
+  mkdtemp,
+  open,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { constants as osConstants, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -13,6 +36,7 @@ import { runInNewContext } from "node:vm";
 import {
   argumentCapacityFromAuxv,
   assertOwnedProcessLauncherProtected,
+  bindScratchExecutable,
   createOwnershipDiagnostic,
   executeOwnedProcess,
   inspectOwnedSessionProcesses,
@@ -20,6 +44,7 @@ import {
   ownedArgumentVectorBytes,
   readProcessIdentity,
   resolveOwnedProcessLauncher,
+  withScratchRetirement,
   spawnOwnedProcess,
   terminateOwnedProcess,
 } from "../../src/platform/index.js";
@@ -474,6 +499,13 @@ test("allows failed nesting only for provider or enclosing sessions", () => {
   assert.equal(provider.isolatedNamespace, false);
   assert.equal(provider.hostSession, true);
   assert.deepEqual(provider.arguments.slice(-1), ["session"]);
+
+  const standalone = resolveOwnedProcessLauncher(process.cwd(), {
+    bubblewrap: null,
+    namespaceId: INITIAL_PID_NAMESPACE,
+    ownershipMode: "standalone-native-sandbox-provider",
+  });
+  assert.deepEqual(standalone, provider);
 
   assert.throws(
     () =>
@@ -2341,6 +2373,8 @@ test("embedded diagnostics distinguish failing supervisor branches and preserve 
 function diagnosticParent({
   inspect = () => [],
   identityAvailable = true,
+  register,
+  closeOnKill = true,
   deadlineNs,
   monotonicNow,
 } = {}) {
@@ -2355,7 +2389,7 @@ function diagnosticParent({
     kill(signal) {
       signals.push(signal);
       child.signalCode = signal;
-      child.emit("close");
+      if (closeOnKill) child.emit("close");
       return true;
     },
     send(message, complete) {
@@ -2398,6 +2432,7 @@ function diagnosticParent({
     inspectSessionProcesses: inspect,
     onProcess: async (pid) => {
       registrations.push(pid);
+      return register?.(pid);
     },
     resolveLauncher: () => ({
       file: "unused",
@@ -2408,6 +2443,30 @@ function diagnosticParent({
   child.emit("message", { type: "ready" });
   return { child, started: started.promise, registrations, signals };
 }
+
+test("an inert launcher proves retirement after closure despite rejected registration", async () => {
+  const refused = new Error("A durable stop refused registration.");
+  const attempted = Promise.withResolvers();
+  const f = diagnosticParent({
+    closeOnKill: false,
+    register(pid) {
+      assert.equal(pid, 44);
+      attempted.resolve();
+      throw refused;
+    },
+  });
+  const result = assert.rejects(
+    f.child.ownedCompletion,
+    (cause) => cause === refused,
+  );
+  await attempted.promise;
+  assert.equal(f.child.ownedLauncherRetiredBeforeRelease, false);
+  f.child.emit("close");
+  await result;
+  assert.equal(f.child.ownedLauncherRetiredBeforeRelease, true);
+  assert.equal(f.child.ownedPayloadRequested, false);
+  assert.deepEqual(f.registrations, [44]);
+});
 
 test("parent accepts supervisor expiry when a requested start reaches its deadline before target spawn", async () => {
   const f = diagnosticParent({
@@ -2470,6 +2529,7 @@ test("parent accepts supervisor expiry when a requested start reaches its deadli
   );
   f.child.emit("close");
   const result = structuredClone(await f.child.ownedCompletion);
+  assert.equal(f.child.ownedLauncherRetiredBeforeRelease, false);
   assert.deepEqual(result, {
     outcome: { type: "close", exitCode: null, signal: null },
     descendantsStopped: false,
@@ -2805,3 +2865,409 @@ test("owned launch fails with E2BIG only above the per-string capacity", async (
   });
   assert.deepEqual(await once(child, "close"), [0, null]);
 });
+
+test(
+  "the managed Codex query deadline retires an already started silent command",
+  { timeout: 5_000 },
+  async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), "owned-codex-discovery-"));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const cwd = `${directory}/`;
+    const executable = join(directory, "codex");
+    await writeFile(
+      executable,
+      '#!/bin/sh\nprintf "started\\n" >&2\nexec sleep 60\n',
+      { mode: 0o700 },
+    );
+    const start = process.hrtime.bigint();
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const processes = [];
+    const child = spawnOwnedProcess(
+      executable,
+      ["-C", cwd, "mcp", "list", "--json"],
+      {
+        cwd,
+        ownershipMode: "codex-mcp-discovery",
+        resolveLauncher: hostSessionLauncher,
+        deadlineNs: String(start + 30_000_000_000n),
+        monotonicNow: () => start,
+        onProcess: async (pid) => {
+          processes.push(pid);
+        },
+      },
+    );
+    t.after(() => child.kill("SIGKILL"));
+    const [started] = await Promise.race([
+      once(child.stderr, "data"),
+      child.ownedCompletion.then(() =>
+        assert.fail("Query exited before its deadline."),
+      ),
+    ]);
+    assert.equal(String(started), "started\n");
+    assert.deepEqual(processes, [child.ownedPid]);
+    t.mock.timers.tick(30_000);
+    await child.ownedCompletion;
+    assert.deepEqual(processes, [child.ownedPid, null]);
+  },
+);
+
+test("the standalone Codex query retires without bubblewrap or a canonical cwd spelling", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "standalone-codex-query-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const executable = join(directory, "codex");
+  await writeFile(executable, "#!/bin/sh\nprintf '[]\\n'\n", { mode: 0o700 });
+  const cwd = `${directory}/.`;
+  const registrations = [];
+  const result = await executeOwnedProcess(
+    executable,
+    ["-C", cwd, "mcp", "list", "--json"],
+    {
+      cwd,
+      ownershipMode: "standalone-codex-mcp-discovery",
+      deadlineNs: String(process.hrtime.bigint() + 30_000_000_000n),
+      resolveLauncher: (cwd, options) =>
+        resolveOwnedProcessLauncher(cwd, { ...options, bubblewrap: null }),
+      async onProcess(pid) {
+        registrations.push(pid);
+      },
+    },
+  );
+  assert.deepEqual(result, { stdout: "[]\n", stderr: "" });
+  assert.equal(registrations.length, 2);
+  assert.ok(Number.isSafeInteger(registrations[0]));
+  assert.equal(registrations[1], null);
+});
+
+test("scratch moves use the executable bound before the writable checkout changed", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "owned-scratch-move-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const attemptName =
+    "agent-runner-codex-workspace-11111111-1111-4111-8111-111111111111";
+  const attempt = join(directory, attemptName);
+  const retirement = join(directory, "retirement");
+  const parked = join(retirement, "entry");
+  const checkout = join(directory, "checkout");
+  await Promise.all([mkdir(attempt), mkdir(retirement), mkdir(checkout)]);
+  const runtimeHelper = join(checkout, "scratch-rename");
+  await copyFile(
+    new URL(
+      `../../src/platform/native/scratch-rename-${process.arch}`,
+      import.meta.url,
+    ),
+    runtimeHelper,
+  );
+  // Model a runtime path that can be read but cannot be directly executed.
+  await chmod(runtimeHelper, 0o400);
+  await assert.rejects(access(runtimeHelper, constants.X_OK), {
+    code: "EACCES",
+  });
+  const options = {
+    source: runtimeHelper,
+    roots: [directory],
+    assertOutside(path) {
+      assert.equal(dirname(path), directory);
+    },
+  };
+  const executable = await bindScratchExecutable(options);
+  t.after(() => executable.close());
+  const replacement = join(checkout, "replacement");
+  await writeFile(replacement, "#!/bin/sh\nexit 87\n", { mode: 0o700 });
+  await rename(replacement, runtimeHelper);
+  assert.equal(await bindScratchExecutable(options), null);
+  const handles = await Promise.all(
+    [directory, attempt, retirement].map((path) => open(path)),
+  );
+  t.after(() => Promise.all(handles.map((handle) => handle.close())));
+  const [parent, root, slot] = handles.map(({ fd }) => fd);
+  const owner = await handles[1].stat({ bigint: true });
+  const registrations = [];
+  await withScratchRetirement(
+    {
+      attemptName,
+      parent,
+      root,
+      retirement: slot,
+      executable,
+      async onProcess(pid) {
+        registrations.push(pid);
+      },
+    },
+    async (move) => {
+      for (const name of ["first", "second"]) {
+        const source = join(attempt, name);
+        await mkdir(source);
+        await writeFile(join(source, "payload"), name);
+        const original = await lstat(source, { bigint: true });
+        const request = {
+          root: false,
+          parent: [],
+          name,
+          device: String(owner.dev),
+          inode: String(owner.ino),
+        };
+        if (name === "first") {
+          await mkdir(parked);
+          const existing = await lstat(parked, { bigint: true });
+          await assert.rejects(move(request), /rename was refused/u);
+          assert.equal(
+            (await lstat(parked, { bigint: true })).ino,
+            existing.ino,
+          );
+          assert.equal(
+            (await lstat(source, { bigint: true })).ino,
+            original.ino,
+          );
+          assert.equal(await readFile(join(source, "payload"), "utf8"), name);
+          await rm(parked, { recursive: true });
+        }
+        await move(request);
+        await assert.rejects(lstat(source), { code: "ENOENT" });
+        assert.equal((await lstat(parked, { bigint: true })).ino, original.ino);
+        await rm(parked, { recursive: true });
+      }
+    },
+    {
+      spawn(file, args, options) {
+        assert.equal(file, "/proc/self/fd/6");
+        assert.deepEqual(options.env, {});
+        return spawnOwnedProcess(file, args, options);
+      },
+    },
+  );
+  assert.equal(registrations.length, 2);
+  assert.ok(Number.isSafeInteger(registrations[0]));
+  assert.equal(registrations[1], null);
+});
+
+test("scratch helper refusal leaves no named preparation entries", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "scratch-helper-refusal-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  let probes = 0;
+  let staged;
+  const binding = await bindScratchExecutable({
+    roots: [directory],
+    openTemporary() {
+      throw Object.assign(new Error("Anonymous files unsupported"), {
+        code: "EOPNOTSUPP",
+      });
+    },
+    beforeUnlink(entry) {
+      staged = entry;
+    },
+    probeExecutable() {
+      probes++;
+      assert.throws(() => lstatSync(staged), { code: "ENOENT" });
+      return {
+        status: null,
+        error: Object.assign(new Error("No execution"), { code: "EACCES" }),
+      };
+    },
+  });
+  assert.equal(binding, null);
+  assert.equal(probes, 1);
+  assert.deepEqual(await readdir(directory), []);
+});
+
+test("scratch helper deadline fences named staging after a late anonymous open", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "scratch-deadline-open-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const opening = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const staging = bindScratchExecutable({
+    roots: [directory],
+    async openTemporary() {
+      opening.resolve();
+      await finish.promise;
+      throw Object.assign(new Error("Anonymous files unsupported"), {
+        code: "EOPNOTSUPP",
+      });
+    },
+    beforeUnlink() {
+      assert.fail("Expired staging cannot issue a named fallback.");
+    },
+    probeExecutable() {
+      assert.fail("Expired staging cannot launch a probe.");
+    },
+  });
+  const rejected = assert.rejects(staging, /preparation did not settle/u);
+  try {
+    await opening.promise;
+    t.mock.timers.tick(10_000);
+    await rejected;
+  } finally {
+    finish.resolve();
+  }
+  assert.deepEqual(await readdir(directory), []);
+});
+
+test("scratch helper teardown rejects an unconfirmed descriptor close", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "scratch-deadline-close-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const closing = Promise.withResolvers();
+  const closed = Promise.withResolvers();
+  const staging = bindScratchExecutable({
+    roots: [directory],
+    openTemporary() {
+      return {
+        stat() {
+          throw new Error("Cannot verify the anonymous copy.");
+        },
+        close() {
+          closing.resolve();
+          return closed.promise;
+        },
+      };
+    },
+    probeExecutable() {
+      assert.fail("Uncertain teardown cannot launch a probe.");
+    },
+  });
+  const rejected = assert.rejects(staging, /teardown did not settle/u);
+  try {
+    await closing.promise;
+    t.mock.timers.tick(5_000);
+    await rejected;
+  } finally {
+    closed.resolve();
+  }
+});
+
+test("named scratch staging uses a protected parent and leaves it empty", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "scratch-helper-staging-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const shared = join(directory, "shared");
+  const privateRoot = join(directory, "private");
+  await Promise.all([mkdir(shared), mkdir(privateRoot, { mode: 0o700 })]);
+  await chmod(shared, 0o777);
+  const staged = [];
+  const executable = await bindScratchExecutable({
+    roots: [shared, privateRoot],
+    openTemporary() {
+      throw Object.assign(new Error("Anonymous files unsupported"), {
+        code: "EOPNOTSUPP",
+      });
+    },
+    beforeUnlink(entry) {
+      staged.push(dirname(entry));
+    },
+  });
+  t.after(() => executable.close());
+  assert.deepEqual(staged, [privateRoot]);
+  assert.deepEqual(await readdir(shared), []);
+  assert.deepEqual(await readdir(privateRoot), []);
+});
+
+test("scratch executable cleanup does not unlink through a substituted private directory name", async (t) => {
+  const directory = await mkdtemp(
+    join(tmpdir(), "scratch-helper-substitution-"),
+  );
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  await chmod(directory, 0o1777);
+  const displaced = join(directory, "displaced");
+  let replacement;
+  await assert.rejects(
+    bindScratchExecutable({
+      roots: [directory],
+      openTemporary() {
+        throw Object.assign(new Error("Anonymous files unsupported"), {
+          code: "EOPNOTSUPP",
+        });
+      },
+      beforeUnlink(entry) {
+        renameSync(entry, displaced);
+        mkdirSync(entry);
+        replacement = join(entry, "helper");
+        writeFileSync(replacement, "unrelated");
+      },
+    }),
+    /Scratch executable staging directory changed/u,
+  );
+  assert.equal(await readFile(replacement, "utf8"), "unrelated");
+  await access(join(displaced, "helper"));
+});
+
+test(
+  "owner loss retires an in-flight scratch move",
+  { timeout: 8_000 },
+  async (t) => {
+    const directory = await mkdtemp(
+      join(tmpdir(), "owned-scratch-owner-loss-"),
+    );
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const attemptName =
+      "agent-runner-codex-workspace-11111111-1111-4111-8111-111111111111";
+    const attempt = join(directory, attemptName);
+    const source = join(attempt, "source");
+    const retirement = join(directory, "retirement");
+    const started = join(directory, "started");
+    const preload = join(directory, "mover.cjs");
+    await Promise.all([mkdir(source, { recursive: true }), mkdir(retirement)]);
+    const original = await lstat(source, { bigint: true });
+    // Hold a synthetic move through the real supervisor until the owner dies.
+    const payload = `
+    process.stdin.once("data", () => {
+      require("node:fs").writeFileSync(${JSON.stringify(started)}, String(process.pid));
+      setTimeout(() => {}, 4_000);
+    });
+  `;
+    await writeFile(
+      preload,
+      `
+    if (process.argv[1] === "session") {
+      const child = require("node:child_process");
+      const spawn = child.spawn;
+      child.spawn = (file, args, options) => file === "/proc/self/fd/6"
+        ? spawn(process.execPath, ["-e", ${JSON.stringify(payload)}], options)
+        : spawn(file, args, options);
+    }
+  `,
+    );
+    const script = `
+    import { open } from "node:fs/promises";
+    import { bindScratchExecutable, withScratchRetirement, spawnOwnedProcess } from ${JSON.stringify(pathToFileURL(OWNED_PROCESS_MODULE).href)};
+    const parent = await open(${JSON.stringify(directory)});
+    const root = await open(${JSON.stringify(attempt)});
+    const retirement = await open(${JSON.stringify(retirement)});
+    const { dev, ino } = await root.stat({ bigint: true });
+    const executable = await bindScratchExecutable({ roots: [${JSON.stringify(directory)}] });
+    await withScratchRetirement({
+      attemptName: ${JSON.stringify(attemptName)}, parent: parent.fd,
+      root: root.fd, retirement: retirement.fd, executable,
+      onProcess: async (pid, proof) => {
+        if (pid !== null) process.send({ pid, identity: proof.processIdentity });
+      },
+    }, (move) => move({ root: false, parent: [], name: "source", device: String(dev), inode: String(ino) }), {
+      spawn: (file, args, options) => spawnOwnedProcess(file, args, {
+        ...options, descendantGraceMs: 100,
+        env: { NODE_OPTIONS: ${JSON.stringify(`--require="${preload}"`)} },
+      }),
+    });
+  `;
+    const owner = spawn(
+      process.execPath,
+      ["--input-type=module", "-e", script],
+      {
+        stdio: ["ignore", "ignore", "ignore", "ipc"],
+      },
+    );
+    t.after(() => owner.kill("SIGKILL"));
+    const exit = once(owner, "exit");
+    const [{ pid, identity }] = await Promise.race([
+      once(owner, "message"),
+      exit.then(() => assert.fail("Scratch owner exited before registration.")),
+    ]);
+    const moverPid = Number(await waitForFile(started, 3_000));
+    const moverIdentity = await readProcessIdentity(moverPid);
+    assert.ok(moverIdentity);
+    owner.kill("SIGKILL");
+    assert.deepEqual(await exit, [null, "SIGKILL"]);
+    await Promise.all([
+      waitForProcessRetirement(pid, identity, 3_000),
+      waitForProcessRetirement(moverPid, moverIdentity, 3_000),
+    ]);
+    assert.equal((await lstat(source, { bigint: true })).ino, original.ino);
+    await assert.rejects(lstat(join(retirement, "entry")), { code: "ENOENT" });
+  },
+);

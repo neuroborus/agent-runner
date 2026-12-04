@@ -184,17 +184,37 @@ export function createStopMonitor({ runId, lease, runStore, publish }) {
       try {
         await detect();
         controller.signal.throwIfAborted();
+        let processRegistration;
         return await operation({
           ...request,
           signal,
           ...(request.onResource === undefined
             ? {}
             : {
-                onResource: (resource) =>
-                  write(() => request.onResource(resource)),
+                onResource: (...args) =>
+                  write(() => request.onResource(...args)),
               }),
-          onProcess: (pid, proof) =>
-            write(() => runStore.recordExecutionProcess(lease, pid, proof)),
+          onProcess: (pid, proof, admission) =>
+            write(async () => {
+              let recorded;
+              try {
+                recorded = await runStore.recordExecutionProcess(
+                  lease,
+                  pid,
+                  proof,
+                );
+              } catch (cause) {
+                if (pid !== null || processRegistration == null) throw cause;
+                recorded = await runStore
+                  .confirmStorageProcessClear?.(lease, processRegistration)
+                  .catch(() => null);
+                if (recorded == null) throw cause;
+              }
+              processRegistration = recorded?.executionProcess;
+              if (pid !== null && admission?.canRelease() === false)
+                return false;
+              return recorded;
+            }),
         });
       } catch (cause) {
         if (committing) rejectBeforeCommit(request.authorizationId, cause);
@@ -390,6 +410,7 @@ export async function reconcileOperatorStop({
   compatibleWorkspaceState = null,
   migrateAfterRetirement = null,
   cleanupResources = async (run) => run,
+  onRetiredProcess = () => {},
   inspectSessionProcesses,
   onRecoveryStage = () => {},
 }) {
@@ -409,6 +430,7 @@ export async function reconcileOperatorStop({
       () => runStore.inspectExecutionProcess(current.runId),
       { inspectSessionProcesses },
     );
+    onRetiredProcess(current);
     current = await runStore.recordExecutionProcess(lease, null);
   }
   onRecoveryStage("resource-recovery");
@@ -416,10 +438,7 @@ export async function reconcileOperatorStop({
   onRecoveryStage("state-recovery");
   if (migrateAfterRetirement !== null)
     current = await migrateAfterRetirement(current);
-  if (
-    current.pause?.snapshotRace === undefined &&
-    pipeline.writableTurnLoss === true
-  ) {
+  if (pipeline.writableTurnLoss === true) {
     // The classified loss preceded stop-driven cleanup. Publish it before
     // generic recovery can retire the open attempt without that evidence.
     current = await persistHeldWritableLoss(
