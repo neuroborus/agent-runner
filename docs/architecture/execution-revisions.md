@@ -150,9 +150,12 @@ by reviewed version and ownership; sibling-local IDs cannot inherit an unrelated
 finding's arbitration, dispute counts or exact override. Active version changes
 retain the original version's decisions and pending requests separately, without
 relabeling them or renewing lineage budgets. Owned pending disputes, their counts
-and reconsideration requests stay in the ledger during reconstruction and return
-at candidate convergence. Dispositions retain their final history even when
-they remove the last active payload.
+and reconsideration requests stay in the ledger during reconstruction,
+`IMPLEMENT` compatibility and interrupted compatibility pauses. An active
+reconsideration request retires on changed answer consumption. Only the exact
+accepted revision finding ID, payload fingerprint and step mapping allow a
+saved reconsideration request to return at candidate convergence. Dispositions
+retain their final history even when they remove the last active payload.
 Revision discovery
 routes capacity, product-decision and plan-revision outcomes through their owning
 workflow handlers without discarding structured details or suspended authority.
@@ -161,6 +164,9 @@ retains the suspended content checkpoint separately from the `IMPLEMENT`
 compatibility route, preserves historical plan approval and role receipts, and requires fresh mode
 approval and additive discovery before reuse. Assessment bindings follow only
 that authorized chain without replacing history or renewing lineage allowances.
+Consumption publishes the answer hash, clears the edit and pause, and selects
+compatibility in one transition. Read-only Worker compatibility and a transcript
+freeze precede refinement and ordinary work.
 Rediscovery preserves parent amendment correspondence and exact replacement
 targets for amendments accepted within the current revision.
 Review normalization includes owned sibling payloads when enforcing stable IDs.

@@ -29,6 +29,10 @@ publication. The checkpoint alone advances no workflow cursor and invokes no
 Git operation. Earlier accepted outputs remain immutable; changed frozen
 criteria/inputs or invalidated earlier results require revised planning and a
 new execution run.
+An execution-state migration can annotate preserved review decisions without
+changing the pending receipt. Recovery still checks the current gates and uses
+the [certified predecessor representation](../../../docs/architecture/migrations/plan-execution.md#scoped-finding-evidence)
+to verify its original gate digest.
 
 Custom `ACCEPT` skips Runner's general trusted-capability preflight in both
 interrupted-turn recovery and normal dispatch. Output-root preflight still

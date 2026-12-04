@@ -61,6 +61,7 @@ export async function customExecutionFixture(
     workspace,
     wrapRunStore = (runStore) => runStore,
     executionOverrides,
+    maxFixRoundsPerStep,
     projectConfiguration,
     syntheticEntries = () => [],
     writablePolicy = () => "fixture",
@@ -430,6 +431,9 @@ export async function customExecutionFixture(
               planKind: "custom",
               mode,
               finalization,
+              ...(maxFixRoundsPerStep === undefined
+                ? {}
+                : { maxFixRoundsPerStep }),
               ...(trusted ? { trustedChecks: ["verify"] } : {}),
             },
             "plan-authoring": {

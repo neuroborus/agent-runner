@@ -85,6 +85,9 @@ through `replacement-inputs.js`. Authorized answer consumption records the new
 binding and archives any completed revision receipts without rewriting them.
 Phase-local pending correction markers retire before implementation resumes;
 consumed counters, correction history and versioned finding obligations remain.
+Answer consumption retires active reconsideration even on an assessed lineage
+with zero accepted revisions. Read-only compatibility and transcript freezing
+precede fresh plan approval, rediscovery or ordinary step work.
 The unchanged accepted plan requires fresh mode-specific read-only plan approval
 against the answer, followed by complete role rediscovery; earlier role additions
 remain mandatory. Pending work units retire while correction and subdivision
@@ -151,16 +154,61 @@ Reviewer reconsideration requests, stable-finding consumption and exact override
 are stored against the reviewed payload fingerprint and
 ownership. Sibling working IDs start empty; only the same owned version can
 inherit those records. Reusing an ID for another finding grants no prior decision
-or consumption. Reconstruction suspends owned pending disputes, their counts
-and Reviewer reconsideration requests in the versioned ledger and restores them
-at candidate convergence; `IMPLEMENT` does not project those requests or resolve
-them. A disposition that removes the last active payload retains its final
-history entry against that version. Review and clean-confirmation normalization checks stable IDs
-against applicable owned payloads as well as the sibling's current findings;
-renaming an unchanged owned finding is invalid output. Switching the active payload also retires its old ID-only working
-records before binding the new version. Any correction newly charged by that
-transition belongs to the new version; earlier version consumption and lineage
-totals remain preserved. Siblings retain lineage fix/stagnation budgets,
+or consumption. Reconstruction and authorized answer consumption suspend owned
+pending disputes, their counts and Reviewer reconsideration requests in the
+versioned ledger throughout `IMPLEMENT` and any compatibility pause. Exact
+request ownership requires the accepted revision's finding ID, payload
+fingerprint and mapping to the selected step. A sibling-local dispute and its
+count survive resumed implementation and retain their Reviewer payload when an
+owned primary finding shares the ID. A conflicting candidate report leaves the
+earlier dispute active for independent disposition before review reconverges.
+When a candidate report and deferred disputes exceed the finding limit together,
+Runner settles the existing disputes and then obtains a fresh candidate review.
+One pending correction accounts for the complete batch of unresolved findings,
+including any deferred dispute omitted from the report. The resulting counts
+remain available during dispute settlement and fresh review.
+Primary repairs keep the exact local payload behind its stable-finding count
+even when a replacement-owned finding shares the ID. An authorized product
+answer keeps that payload and count through compatibility and implementation
+without preserving primary approval. Repairs continue counting the same payload
+after an answer on an assessed lineage with no accepted revision. An override
+applies only to the exact reviewed payload and content fingerprint, including
+after an answer on an assessed lineage with no accepted revision. An unchanged
+repair retains the payload behind each still-applicable candidate override
+when resolution replaces the working findings.
+The saved previous-finding batch gives priority to the 32 findings from
+review or resolution. A separate allowance of up to 32 supplemental payloads
+is limited to retained candidate overrides, keeping deferred disputes available
+for independent reconsideration when the batch is full.
+Restoring an owned grant keeps the working override list bounded. New grants and
+grants needed by the saved candidate review take priority. The ledger keeps
+up to 32 grants per exact finding, giving priority to applicable fingerprints
+and then to recent grants. Retired grants remain in the journal and do not
+retire consumed dispute counts for that owned version.
+Candidate review and terminal confirmation keep independently applicable
+grants, including for different payloads that share an ID. Displaced grants for
+the inspected content remain in bounded step-scoped history while the gates
+reconverge. That history also keeps exact decisions for findings local to the
+selected step and revision.
+After final commit verification, the completed step's provenance supplies
+ownership for any ledger-backed grants in the retained gates.
+Evidence findings stay in terminal feedback and work reports, including when
+the IDs match. Explicit terminal evidence overrides add the exact terminal
+finding fingerprint and apply only to terminal evidence. Fresh terminal
+confirmation retains its findings separately from the candidate payloads. The
+[leased migration](../../../docs/architecture/migrations/plan-execution.md#scoped-finding-evidence)
+binds predecessor terminal overrides when the journal identifies their scope.
+Reconsideration survives primary repairs
+until the independent Reviewer processes it or an authorized disposition closes
+the exact finding. A disposition that removes the last active payload retains
+its final history entry against that version. Review and clean-confirmation
+normalization checks stable IDs against applicable owned payloads and the
+sibling's current findings. Renaming an unchanged owned finding is invalid
+output. Switching the active payload also
+retires its old ID-only working records before binding the new version. Any
+correction newly charged by that transition belongs to the new version. Earlier
+version consumption and lineage totals remain preserved. Siblings retain lineage
+fix/stagnation budgets,
 lineage output-correction consumption and semantic-finalization retry allowances;
 these inherited correction records apply only to their refined original step.
 Later unsplit steps retain their ordinary scoped correction rules. Content

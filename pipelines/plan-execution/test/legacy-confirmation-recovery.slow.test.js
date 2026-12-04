@@ -63,6 +63,69 @@ test("legacy confirmation recovers through one verified commit", async (t) => {
   );
 });
 
+test("cold legacy confirmation recovery retains a journal-scoped terminal override", async (t) => {
+  const fixture = await createLegacyRecoveryFixture(t, {
+    mode: "independent",
+    pendingCorrection: false,
+    steps: 1,
+    terminalOverride: true,
+  });
+  const [scope] = fixture.failed.pipelineState.findingOverrides;
+  assert.ok(scope.findingFingerprint);
+  await fixture.rewrite(({ events }) => {
+    for (const event of events) {
+      event.schemaVersion = event.state.schemaVersion = 33;
+      event.state.runtimeCompatibility = {
+        runnerVersion: 1,
+        runStateVersion: 33,
+      };
+      event.state.pipelineStateVersion = 49;
+      event.state.pipelineState.findingOverrides =
+        event.state.pipelineState.findingOverrides.map(
+          ({ findingId, fingerprint }) => ({ findingId, fingerprint }),
+        );
+    }
+  });
+  assert.deepEqual(await fixture.recoveryAction(), [
+    { type: "resume", action: null },
+  ]);
+  const callsBefore = fixture.calls.length;
+  const store = fixture.openStore();
+  const lost = new Error("Migration acknowledgment lost");
+  await assert.rejects(
+    fixture
+      .openRunner({
+        ...store,
+        async migrateRun(...args) {
+          await store.migrateRun(...args);
+          throw lost;
+        },
+      })
+      .resume({ runId: fixture.runId }),
+    (error) => error === lost,
+  );
+  const migrated = await fixture.openStore().loadRun(fixture.runId);
+  assert.equal(migrated.schemaVersion, 34);
+  assert.equal(migrated.pipelineStateVersion, 50);
+  assert.equal(migrated.pipelineState.workflowState, "FAILED");
+  assert.deepEqual(migrated.pipelineState.findingOverrides, [scope]);
+  assert.equal(fixture.calls.length, callsBefore);
+  assert.deepEqual(await fixture.recoveryAction(), [
+    { type: "resume", action: null },
+  ]);
+  const { run } = await fixture.openRunner().resume({ runId: fixture.runId });
+  assert.equal(run.pipelineState.workflowState, "DONE");
+  assert.deepEqual(
+    fixture.calls.slice(callsBefore).map(({ access }) => access),
+    ["read-only", "local-commit"],
+  );
+  assert.equal(fixture.calls[callsBefore].schema, REVIEW_SCHEMA);
+  assert.deepEqual(
+    run.pipelineState.finalizationResult,
+    migrated.pipelineState.finalizationResult,
+  );
+});
+
 test("legacy confirmation rejects ineligible failures and invalid journal proof", async (t) => {
   const fixture = await createLegacyRecoveryFixture(t, {
     pendingCorrection: false,

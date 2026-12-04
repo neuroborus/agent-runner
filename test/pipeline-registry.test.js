@@ -134,6 +134,26 @@ function pausedRun(pause, pipelineState = {}) {
   };
 }
 
+function reviewerPauseState(...problems) {
+  const { effectivePlanRevisions, replacementExecution } =
+    planExecutionApi.createPlanExecutionState();
+  return {
+    effectivePlanRevisions,
+    replacementExecution,
+    additionalFixRounds: 0,
+    settings: { mode: "independent", maxFixRoundsPerStep: 5 },
+    reviewedFingerprint: "a".repeat(64),
+    findings: problems.map((problem, index) => ({
+      id: `R${index + 1}`,
+      file: "example.js",
+      problem,
+      reason: "The error path is missing.",
+      suggestedAction: "Review the error path.",
+    })),
+    findingOverrides: [],
+  };
+}
+
 test("pipeline pause projections preserve bounded details and redact private fields", () => {
   const pipeline = getPipeline("plan-execution");
   const projected = pipeline.projections.pause(
@@ -308,14 +328,7 @@ test("plan-execution preserves valid no-progress recovery and Reviewer actions",
 
   const reviewerRun = pausedRun(
     { reason: "no_progress", resumeState: "RESOLVE_FINDINGS" },
-    {
-      finalizationResult: { status: "PASS" },
-      findings: [{ id: "R1", problem: "Review remains incomplete." }],
-      findingOverrides: [],
-      reviewedFingerprint: "a".repeat(64),
-      settings: { mode: "independent", maxFixRoundsPerStep: 5 },
-      validationMigrationPending: false,
-    },
+    reviewerPauseState("Review remains incomplete."),
   );
   assert.deepEqual(pipeline.projections.pause(reviewerRun), {
     reason: "no_progress",
@@ -486,19 +499,11 @@ test("pipeline pause projections expose only applicable response and resume acti
     [{ type: "respond", requestId: "edit-1" }],
   );
 
-  const findingState = {
-    additionalFixRounds: 0,
-    settings: { maxFixRoundsPerStep: 5 },
-    finalizationResult: { status: "PASS" },
-    reviewedFingerprint: "a".repeat(64),
-    findings: [{ id: "R1" }, { id: "R2" }],
-    findingOverrides: [],
-  };
   assert.deepEqual(
     executionPause(
       pausedRun(
         { reason: "fix_limit_reached", resumeState: "IMPLEMENT" },
-        findingState,
+        reviewerPauseState("Missing timeout.", "Missing cleanup."),
       ),
     ).nextActions,
     [

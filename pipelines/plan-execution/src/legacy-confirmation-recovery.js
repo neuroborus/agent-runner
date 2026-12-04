@@ -203,10 +203,15 @@ async function proveHistory(run, history, migrate) {
     ]);
     if (migration) {
       // The explicit migration functions may preserve old proof, never invent
-      // a candidate transition. Reject any extra change hidden in a migration.
+      // a candidate transition. Use scope proof only at its published boundary.
+      const expected =
+        event.migrationProof != null &&
+        event.state.pipelineStateVersion === current.pipelineStateVersion
+          ? migrate(previousRaw, event.migrationProof)
+          : previous;
       if (
         !isActivity(event, "runner", "runtime", ["migrated"]) ||
-        !unchangedExcept(previous, current, [
+        !unchangedExcept(expected, current, [
           "revision",
           "updatedAt",
           "schemaVersion",
@@ -214,6 +219,7 @@ async function proveHistory(run, history, migrate) {
         ])
       )
         return false;
+      if (candidate !== null) candidate = candidateTuple(state);
       previous = current;
       previousRaw = event.state;
       continue;

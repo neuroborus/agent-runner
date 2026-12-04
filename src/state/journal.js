@@ -63,9 +63,9 @@ import {
   normalizePublicActivity,
   normalizeRunState,
   deepFreeze,
-  RUNTIME_COMPATIBILITY,
   RUN_STATE_SCHEMA_VERSION,
   RunStoreError,
+  runRuntimeCompatibility,
 } from "./validation.js";
 
 const STATE_FILENAME = "state.json";
@@ -500,7 +500,12 @@ function assertEventContinuity(
   }
   assertPreparationContinuity(previousState, state, event.activity);
   assertCustodyRaceBlocker(previousState, state);
-  assertQuiescentRaceBlocker(previousState, state, migratePipelineState);
+  assertQuiescentRaceBlocker(
+    previousState,
+    state,
+    migratePipelineState,
+    pipelineProof,
+  );
   let workspaceCaptured;
   try {
     workspaceCaptured = assertWorkspacePreparationContinuity(
@@ -538,7 +543,7 @@ function assertEventContinuity(
     state.schemaVersion >= previousState.schemaVersion &&
     state.pipelineStateVersion >= previousState.pipelineStateVersion &&
     state.runtimeCompatibility?.runnerVersion ===
-      RUNTIME_COMPATIBILITY.runnerVersion &&
+      runRuntimeCompatibility(state).runnerVersion &&
     state.runtimeCompatibility?.runStateVersion === state.schemaVersion;
   const nextStopProof = assertStopContinuity(
     previousState,
@@ -716,7 +721,12 @@ const QUIESCENT_BLOCKER_FIXED_FIELDS = [
 
 // Without custody, a newly saved race blocker may retire the turn, settle a
 // pending stop or migrate the checkpoint. It changes no other progress.
-function assertQuiescentRaceBlocker(previous, current, migratePipelineState) {
+function assertQuiescentRaceBlocker(
+  previous,
+  current,
+  migratePipelineState,
+  pipelineProof,
+) {
   const previousPause = previous.pause?.operatorResume?.pause ?? previous.pause;
   const pause = current.pause?.operatorResume?.pause ?? current.pause;
   if (
@@ -743,7 +753,11 @@ function assertQuiescentRaceBlocker(previous, current, migratePipelineState) {
   if (previous.pipelineStateVersion !== current.pipelineStateVersion) {
     if (migratePipelineState === null) return;
     try {
-      expected = migratePipelineState(previous, current.pipelineStateVersion);
+      expected = migratePipelineState(
+        previous,
+        current.pipelineStateVersion,
+        pipelineProof,
+      );
     } catch {
       invalid();
     }
@@ -1061,6 +1075,7 @@ async function* readEvents(
   let retainedScratchFailure = checkpoint?.retainedScratchFailure ?? null;
   let storageCleanupPending = checkpoint?.storageCleanupPending ?? false;
   let pipelineProof = checkpoint?.pipelineProof ?? null;
+  let migrationProofs = checkpoint?.migrationProofs ?? {};
   let versionBarrier = checkpoint?.versionBarrier ?? false;
   metadata.previousEvent = checkpoint?.previousEvent ?? null;
   const bindings = [];
@@ -1138,6 +1153,7 @@ async function* readEvents(
           { code: "ERR_INVALID_EVENT_LOG" },
         );
       }
+      const predecessorProof = pipelineProof;
       ({
         stopProof,
         pipelineProof,
@@ -1153,6 +1169,13 @@ async function* readEvents(
         pendingRetainedWritableLoss,
         retainedScratchFailure,
       ));
+      if (
+        predecessorProof !== null &&
+        previous !== null &&
+        previous.state.pipelineStateVersion < event.state.pipelineStateVersion
+      ) {
+        migrationProofs = { ...migrationProofs, [revision]: predecessorProof };
+      }
       storageCleanupPending = advanceStorageCleanupPending(
         previous?.state,
         event,
@@ -1225,6 +1248,7 @@ async function* readEvents(
       stopProof,
       activeTurnStart,
       pipelineProof,
+      migrationProofs,
       prefixDigest,
       pendingRetainedWritableLoss,
       retainedScratchFailure,
@@ -1351,9 +1375,28 @@ async function* streamCertifiedSnapshot(
 
 // Replays a validated snapshot's exact prefix. Later append-only publications
 // cannot change its meaning; inconsistent or replaced history grants no proof.
-async function* replaySnapshot(runDirectory, snapshot, assertContinuity) {
-  if (snapshot.detached) {
-    yield* streamCertifiedSnapshot(runDirectory, snapshot, normalizeEvent);
+async function* replaySnapshot(
+  runDirectory,
+  snapshot,
+  assertContinuity,
+  includeMigrationProof,
+) {
+  if (snapshot.detached || includeMigrationProof) {
+    // Both detached observations and recovery proofs must stay bound to the
+    // exact semantically validated prefix, even if a writer appends more.
+    yield* streamCertifiedSnapshot(
+      runDirectory,
+      snapshot,
+      (value, id, revision) => {
+        const event = normalizeEvent(value, id, revision);
+        const migrationProof = includeMigrationProof
+          ? snapshot.migrationProofs[revision]
+          : undefined;
+        return migrationProof === undefined
+          ? event
+          : { ...event, migrationProof };
+      },
+    );
     return;
   }
   for await (const event of readEvents(
@@ -2139,8 +2182,17 @@ export function createStateJournal({
         observe: true,
         requireAdvance: false,
       }),
-    replaySnapshot: (directory, snapshot) =>
-      replaySnapshot(directory, snapshot, assertContinuity),
+    async *replaySnapshot(directory, snapshot, includeMigrationProof = false) {
+      const source = includeMigrationProof
+        ? await certifiedSnapshot(directory, snapshot)
+        : snapshot;
+      yield* replaySnapshot(
+        directory,
+        source,
+        assertContinuity,
+        includeMigrationProof,
+      );
+    },
     publicActivities,
     recover: async (directory, snapshot) => {
       try {

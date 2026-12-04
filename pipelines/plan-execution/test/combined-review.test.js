@@ -9,6 +9,7 @@ import {
 } from "../src/index.js";
 import { normalizePipelineState } from "../src/workflow-contract.js";
 import { candidateGatePassed, commitGatePassed } from "../src/gate-evidence.js";
+import { createContentFindingOverride } from "../src/replacement-findings.js";
 import {
   CANDIDATE_CLEAN_CONFIRM_SCHEMA,
   CANDIDATE_REVIEW_SCHEMA,
@@ -424,10 +425,28 @@ test("combined exact finding override still requires both candidate gates", asyn
   );
   assert.equal(result.pipelineState.workflowState, "DONE");
   assert.deepEqual(result.pipelineState.findingOverrides, [
-    { findingId: "R1", fingerprint: result.pipelineState.reviewedFingerprint },
+    createContentFindingOverride(
+      paused.pipelineState.findings[0],
+      result.pipelineState.reviewedFingerprint,
+    ),
   ]);
   assert.equal(result.pipelineState.candidateReviewResult.status, "FINDINGS");
   assert.equal(candidateGatePassed(result.pipelineState), true);
+  assert.equal(
+    candidateGatePassed({
+      ...result.pipelineState,
+      findingOverrides: [
+        createContentFindingOverride(
+          {
+            ...paused.pipelineState.findings[0],
+            problem: "A different finding.",
+          },
+          result.pipelineState.reviewedFingerprint,
+        ),
+      ],
+    }),
+    false,
+  );
   assert.ok(result.counters.fixRounds >= counters.fixRounds);
   assert.equal(
     fixture.calls.worker.filter(

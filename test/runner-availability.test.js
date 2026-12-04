@@ -14,6 +14,7 @@ import { planAuthoringPipeline } from "@agent-runner/plan-authoring";
 import { planExecutionPipeline } from "@agent-runner/plan-execution";
 import { polishingPipeline } from "@agent-runner/polishing";
 
+import { createFixture as createExecutionFixture } from "../pipelines/plan-execution/test/support/index.js";
 import { createFinalizationGuidanceDecision } from "../pipelines/plan-execution/src/workflow-contract.js";
 import {
   AgentBoundaryError,
@@ -30,7 +31,7 @@ import {
   recordReadOnlyCatalogMiss,
 } from "./support/model-catalog.js";
 import { outputExhaustion } from "./support/output-exhaustion.js";
-import { getPipeline } from "../src/pipeline-registry.js";
+import { getPipeline, migratePipelineState } from "../src/pipeline-registry.js";
 import { createRunner } from "../src/runner/index.js";
 import { parseRunnerConfiguration } from "../src/config/index.js";
 import { createModelCatalogRecovery } from "../src/runner/model-catalog.js";
@@ -100,13 +101,15 @@ async function fixture(
     pipelineStateVersion = 1,
     pipelineState = { workflowState: "IMPLEMENT" },
     role = "worker",
+    checkpoint,
   } = {},
 ) {
   const root = await mkdtemp(join(tmpdir(), "runner-availability-"));
 
-  const projectPath = join(root, "project");
-  const taskPath = join(root, "task");
-  await Promise.all([mkdir(projectPath), mkdir(taskPath)]);
+  const projectPath = checkpoint?.projectPath ?? join(root, "project");
+  const taskPath = checkpoint?.taskPath ?? join(root, "task");
+  if (checkpoint === undefined)
+    await Promise.all([mkdir(projectPath), mkdir(taskPath)]);
   let now = Date.parse("2026-09-29T10:00:00.000Z");
   const options = {
     stateRoot: join(root, "state"),
@@ -128,7 +131,17 @@ async function fixture(
     pipelineStateVersion,
     projectPath,
     taskPath,
-    roles: { [role]: { backend, ...(model === undefined ? {} : { model }) } },
+    roles: {
+      ...checkpoint?.roles,
+      [role]: { backend, ...(model === undefined ? {} : { model }) },
+    },
+    ...(checkpoint === undefined
+      ? {}
+      : {
+          runId: checkpoint.runId,
+          hashes: checkpoint.hashes,
+          counters: checkpoint.counters,
+        }),
     pipelineState,
     availabilityPolicy: { initialDelayMs: 5_000, maxDelayMs: 7_000 },
   });
@@ -199,6 +212,22 @@ async function fixture(
       changed = true;
     },
   };
+}
+
+async function executionCheckpoints(t) {
+  const reachedCommit = new Error("Reached the saved COMMIT checkpoint.");
+  const checkpoints = {};
+  const execution = await createExecutionFixture(t, {
+    runId: "11111111-1111-4111-8111-111111111111",
+    onTransition(run) {
+      const { workflowState } = run.pipelineState;
+      if (["REVIEW", "CONFIRM", "COMMIT"].includes(workflowState))
+        checkpoints[workflowState] = run;
+      if (workflowState === "COMMIT") throw reachedCommit;
+    },
+  });
+  await assert.rejects(execution.run(), (cause) => cause === reachedCommit);
+  return checkpoints;
 }
 
 test("catalog eligibility uses the current receipt, frozen selection and strict effect record", async () => {
@@ -1436,6 +1465,84 @@ function recordWritableCatalogAttempt(f, role, checkpoint) {
   });
 }
 
+test("execution state 50 refuses terminal approval and progress added by migration", async (t) => {
+  const { CONFIRM: predecessor, COMMIT: approved } =
+    await executionCheckpoints(t);
+  const f = await fixture(t, "codex", undefined, {
+    pipelineStateVersion: 49,
+    pipelineState: predecessor.pipelineState,
+    checkpoint: predecessor,
+  });
+  const before = f.run;
+  const pipelineStateVersion = planExecutionPipeline.stateVersion;
+  const activity = {
+    actor: "runner",
+    phase: "runtime",
+    kind: "migrated",
+    message: "Migrated the saved confirmation checkpoint.",
+  };
+  const forgeApproval = {
+    ...before.pipelineState,
+    workflowState: "COMMIT",
+    reviewResult: approved.pipelineState.reviewResult,
+    reviewedFingerprint: approved.pipelineState.reviewedFingerprint,
+  };
+  // The missing provenance is the defect. The terminal state itself passes
+  // structural validation and binds the already saved finalization.
+  planExecutionPipeline.workflow.validateRun({
+    ...before,
+    pipelineStateVersion,
+    pipelineState: forgeApproval,
+  });
+  const migrate = (pipelineState) =>
+    f.store.migrateRun(
+      f.lease,
+      { pipelineState, pipelineStateVersion },
+      { activity },
+    );
+  const paths = ["state.json", "events.jsonl"].map((name) =>
+    join(f.directoryPath, name),
+  );
+  const bytes = () => Promise.all(paths.map((path) => readFile(path, "utf8")));
+  const original = await bytes();
+  const migrationMetadata = {
+    pipelineStateVersion,
+    runtimeCompatibility: { runnerVersion: 2, runStateVersion: 34 },
+  };
+  for (const pipelineState of [
+    forgeApproval,
+    {
+      ...before.pipelineState,
+      additionalFixRounds: before.pipelineState.additionalFixRounds + 1,
+    },
+  ]) {
+    await assert.rejects(
+      migrate(pipelineState),
+      /Execution migration must preserve its predecessor checkpoint/u,
+    );
+    assert.deepEqual(await bytes(), original);
+    await assertRejectedJournalTransition(
+      f,
+      before,
+      { ...migrationMetadata, pipelineState },
+      activity,
+    );
+  }
+  await assertRejectedJournalTransition(
+    f,
+    before,
+    {
+      ...migrationMetadata,
+      counters: { ...before.counters, fixRounds: 1 },
+    },
+    activity,
+  );
+  const migrated = await migrate(before.pipelineState);
+  assert.deepEqual(migrated.pipelineState, before.pipelineState);
+  assert.deepEqual(migrated.counters, before.counters);
+  assert.deepEqual(await f.reopen().loadRun(before.runId), migrated);
+});
+
 test("plan-authoring catalog retry preserves the draft and revision budget", async (t) => {
   const model = "test-model";
   const turn = { role: "planner", phase: "check-and-fix" };
@@ -2067,6 +2174,10 @@ for (const scenario of [
       skillPath: "finalize.md",
       selectedFileFingerprint: fingerprint,
     };
+    const saved =
+      scenario === "commit"
+        ? (await executionCheckpoints(t)).COMMIT
+        : undefined;
     let pipelineState = audit
       ? {
           workflowState,
@@ -2098,12 +2209,18 @@ for (const scenario of [
           reviewCorrection,
           pendingReviewCorrection: reviewCorrection,
         };
+    if (saved !== undefined) {
+      const { validationMigrationDisagreement: _, ...legacy } =
+        saved.pipelineState;
+      pipelineState = legacy;
+    }
     const model = "test-model";
     const f = await fixture(t, "codex", model, {
       pipelineId,
       ...(scenario === "commit" ? { pipelineStateVersion: 45 } : {}),
       pipelineState,
       role,
+      checkpoint: saved,
     });
     const turn = {
       role,
@@ -2499,7 +2616,10 @@ for (const scenario of [
       const migrated = await f.store.migrateRun(
         f.lease,
         {
-          pipelineState: planExecutionPipeline.migrations[45](paused),
+          pipelineState: migratePipelineState(
+            paused,
+            planExecutionPipeline.stateVersion,
+          ),
           pipelineStateVersion: planExecutionPipeline.stateVersion,
         },
         {
@@ -2854,31 +2974,35 @@ for (const [checkpoint, observed, reviewPhase] of [
     const model = "test-model";
     const role = "arbiter";
     const phase = "validation-migration";
+    const saved = (await executionCheckpoints(t)).REVIEW;
+    const correction = {
+      attempt: 1,
+      diagnostics: [
+        {
+          role,
+          phase,
+          contract: "bootstrap-arbitration",
+          field: "direction",
+          constraint: "validation-migration-direction",
+        },
+      ],
+    };
     const pipelineState = {
-      workflowState: "REVIEW",
+      ...saved.pipelineState,
       validationMigrationPending: true,
       validationMigrationDisagreement: {
         description: "Validation requirements differ.",
         evidence: ["The roles assigned different steps to a check."],
       },
-      pendingBootstrapCorrection: {
-        attempt: 1,
-        diagnostics: [
-          {
-            role,
-            phase,
-            contract: "bootstrap-arbitration",
-            field: "direction",
-            constraint: "validation-migration-direction",
-          },
-        ],
-      },
+      bootstrapCorrections: [correction],
+      pendingBootstrapCorrection: correction,
     };
     const f = await fixture(t, "codex", model, {
       pipelineState,
       pipelineStateVersion:
         reviewPhase === phase ? 46 : planExecutionPipeline.stateVersion,
       role,
+      checkpoint: saved,
     });
     const turn = { role, phase };
     const activity = {
@@ -2942,7 +3066,10 @@ for (const [checkpoint, observed, reviewPhase] of [
         kind: "migrated",
         message: "Migrated the arbitration checkpoint.",
       };
-      const migrated = planExecutionPipeline.migrations[46](paused);
+      const migrated = migratePipelineState(
+        paused,
+        planExecutionPipeline.stateVersion,
+      );
       const migrate = (pipelineState) =>
         f.store.migrateRun(
           f.lease,
@@ -2960,7 +3087,7 @@ for (const [checkpoint, observed, reviewPhase] of [
             evidence: ["A different disagreement."],
           },
         }),
-        { code: "ERR_INVALID_EVENT_LOG" },
+        /Execution migration must preserve its predecessor checkpoint/u,
       );
       await migrate(migrated);
       await f.restart();

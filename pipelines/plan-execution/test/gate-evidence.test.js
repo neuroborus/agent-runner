@@ -4,6 +4,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { normalizePipelineState } from "../src/workflow-contract.js";
+import { createContentFindingOverride } from "../src/replacement-findings.js";
 import { FINALIZATION_SCHEMA } from "../src/schemas.js";
 import {
   bootstrapReady,
@@ -13,6 +14,7 @@ import {
   finalizationPassed,
   implementationCompleted,
   reconciliationResolved,
+  reviewFindings,
 } from "./support/index.js";
 
 function modeOptions(mode) {
@@ -160,14 +162,19 @@ for (const mode of ["independent", "lazy"]) {
     ];
     if (mode === "independent") {
       const overridden = structuredClone(authorized);
+      const {
+        findings: [finding],
+      } = reviewFindings("R1");
+      const grant = createContentFindingOverride(
+        finding,
+        candidate.candidateReviewedFingerprint,
+      );
       overridden.candidateReviewResult.status = "FINDINGS";
       overridden.candidateReviewResult.findingIds = ["R1"];
-      overridden.findingOverrides = [
-        {
-          findingId: "R1",
-          fingerprint: candidate.candidateReviewedFingerprint,
-        },
+      overridden.candidateReviewResult.findingFingerprints = [
+        grant.contentFindingFingerprint,
       ];
+      overridden.findingOverrides = [grant];
       assert.doesNotThrow(() => normalizePipelineState(overridden));
       overridden.findingOverrides[0].fingerprint =
         finalized.finalizedFingerprint;

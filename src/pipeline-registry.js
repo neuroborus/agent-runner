@@ -10,6 +10,7 @@ import { normalizeReadOnlySnapshotChanges } from "./git/index.js";
 import {
   createRunStore as createStateRunStore,
   MODEL_CATALOG_RETRY_CODE,
+  matchesRunMigration,
   normalizeRunMigration,
   RUNTIME_COMPATIBILITY,
 } from "./state/index.js";
@@ -131,7 +132,7 @@ function retainedScratchRestatement(previous, next, activity, binding) {
 
 // Replays descriptor migrations to the event's version, which may precede the
 // current descriptor validator's state shape.
-export function migratePipelineState(run, version) {
+export function migratePipelineState(run, version, proof) {
   const migrations = getPipeline(run.pipelineId)?.migrations;
   let current = run;
   while (current.pipelineStateVersion < version) {
@@ -144,7 +145,18 @@ export function migratePipelineState(run, version) {
       pipelineStateVersion: current.pipelineStateVersion + 1,
     };
   }
-  return current.pipelineState;
+  return bindPipelineMigration(run, current.pipelineState, version, proof);
+}
+
+function bindPipelineMigration(previous, state, version, proof) {
+  return (
+    getPipeline(previous.pipelineId)?.bindMigrationState?.(
+      previous,
+      state,
+      version,
+      proof,
+    ) ?? state
+  );
 }
 
 // Descriptor checks of a proposed write that report their own live error.
@@ -161,6 +173,7 @@ function assertProposedTransition(
     activity,
     proof,
     completedReportRetired,
+    matchesRunMigration,
   );
 }
 
@@ -197,6 +210,7 @@ export function createRunStore(options) {
     readRestatementStart,
     retainedScratchRestatement,
     migratePipelineState,
+    bindPipelineMigration,
     assertInitialRun,
     assertProposedTransition,
     mayRetireConfigurationGuard,

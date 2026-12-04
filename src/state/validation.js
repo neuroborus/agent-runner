@@ -41,6 +41,20 @@ export const RUNTIME_COMPATIBILITY = Object.freeze({
   runnerVersion: RUNTIME_COMPATIBILITY_VERSION,
   runStateVersion: RUN_STATE_SCHEMA_VERSION,
 });
+const SCOPED_FINDING_RUNTIME_COMPATIBILITY = Object.freeze({
+  runnerVersion: 2,
+  runStateVersion: RUN_STATE_SCHEMA_VERSION,
+});
+const usesScopedFindingEvidence = ({ pipelineId, pipelineStateVersion }) =>
+  pipelineId === "plan-execution" && pipelineStateVersion >= 50;
+
+// Execution 50 needs a fence that readers of the same envelope already check.
+export function runRuntimeCompatibility(run) {
+  return usesScopedFindingEvidence(run)
+    ? SCOPED_FINDING_RUNTIME_COMPATIBILITY
+    : RUNTIME_COMPATIBILITY;
+}
+
 export const RUNTIME_COMPATIBILITY_TOKEN =
   `${RUNTIME_COMPATIBILITY.runnerVersion}:` +
   `${RUNTIME_COMPATIBILITY.runStateVersion}`;
@@ -779,7 +793,8 @@ function normalizeTimestamp(value, path) {
   return value;
 }
 
-function normalizeRuntimeCompatibility(value, schemaVersion) {
+function normalizeRuntimeCompatibility(value, run) {
+  const { schemaVersion } = run;
   if (schemaVersion === LEGACY_RUN_STATE_SCHEMA_VERSION) {
     if (value !== undefined && value !== null) {
       fail(
@@ -806,7 +821,7 @@ function normalizeRuntimeCompatibility(value, schemaVersion) {
     fail("run.runtimeCompatibility is invalid.");
   }
   if (
-    value.runnerVersion !== RUNTIME_COMPATIBILITY.runnerVersion ||
+    value.runnerVersion !== runRuntimeCompatibility(run).runnerVersion ||
     value.runStateVersion !== schemaVersion
   ) {
     fail(
@@ -2046,6 +2061,12 @@ export function normalizeRunState(value, expectedRunId) {
       "ERR_RUNTIME_VERSION_SKEW",
     );
   }
+  if (usesScopedFindingEvidence(value) && value.schemaVersion < 34) {
+    fail(
+      "Execution state 50 or later requires envelope 34 or later.",
+      "ERR_RUNTIME_VERSION_SKEW",
+    );
+  }
   for (const [field, path] of [
     [value.projectPath, "run.projectPath"],
     [value.taskPath, "run.taskPath"],
@@ -2109,7 +2130,7 @@ export function normalizeRunState(value, expectedRunId) {
     pipelineStateVersion: value.pipelineStateVersion,
     runtimeCompatibility: normalizeRuntimeCompatibility(
       value.runtimeCompatibility,
-      value.schemaVersion,
+      value,
     ),
     projectPath: value.projectPath,
     taskPath: value.taskPath,

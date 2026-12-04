@@ -31,6 +31,7 @@ import {
   reconciliationResolved,
   reviewApproved,
   reviewFindings,
+  reviewRejected,
   cleanConfirmationFindings,
   resolution,
 } from "./runtime.js";
@@ -49,6 +50,7 @@ export async function createLegacyRecoveryFixture(
     ignoredInfrastructure = false,
     trusted = false,
     pendingConfirmation = false,
+    terminalOverride = false,
   } = {},
 ) {
   const root = await mkdtemp(
@@ -102,6 +104,7 @@ export async function createLegacyRecoveryFixture(
   let terminalFindings = false;
   let trustedExecutions = 0;
   let invalidConfirmation = false;
+  let evidenceRejections = 0;
   const adapter = {
     async probe() {
       return {
@@ -258,7 +261,17 @@ export async function createLegacyRecoveryFixture(
         schema === schemas.CLEAN_CONFIRM_SCHEMA
       ) {
         await onConfirmation?.(request);
-        if (step === steps && pendingConfirmation && !invalidConfirmation) {
+        if (step === steps && terminalOverride && evidenceRejections < 3) {
+          evidenceRejections += 1;
+          structured = {
+            ...reviewRejected("R1"),
+            finalizationFindingIds: ["R1"],
+          };
+        } else if (
+          step === steps &&
+          pendingConfirmation &&
+          !invalidConfirmation
+        ) {
           invalidConfirmation = true;
           structured = { status: "INVALID" };
         } else if (step === steps && reuseFinalization && !terminalFindings) {
@@ -355,7 +368,13 @@ export async function createLegacyRecoveryFixture(
       : {}),
   });
   const runId = created.run.runId;
-  await assert.rejects(runner.resume({ runId }), {
+  let action;
+  if (terminalOverride) {
+    const { run } = await runner.resume({ runId });
+    assert.equal(run.pause.reason, "finalization_evidence_rejected");
+    action = { type: "override-finding", findingId: "R1" };
+  }
+  await assert.rejects(runner.resume({ runId, action }), {
     code: "ERR_CODEX_TURN_FAILED",
   });
   const failed = await store.loadRun(runId);

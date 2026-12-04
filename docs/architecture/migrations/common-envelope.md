@@ -126,14 +126,30 @@ for the paired upgrade under the execution lease.
 Envelope 34 adds the Codex writable-attempt reservation and proof-bound
 journal clears. Compatibility metadata records envelope 34 and common
 runtime token `1:34`. It accepts supported predecessors, including deployed
-31/47 and cumulative 33/49 execution checkpoints. Stop admission preserves
-those saved execution pairs while the leased migration is pending. The
+31/47, 33/49 and 34/49 execution checkpoints. Stop admission preserves those
+saved execution pairs while the leased migration is pending. The
 migration appends the current envelope and any applicable pipeline upgrade
 while preserving the checkpoint and original journal prefix. The deployed
 envelope-31 reader rejects a version-34 snapshot or a version-34 journal tail
 over a version-31 snapshot before stop admission or resume can write.
 [Scratch recovery](../recovery/journal.md#codex-writable-scratch) owns the
 replay and clear requirements.
+
+## Replacement finding evidence barrier
+
+Envelope 34 also fences [execution state 50](plan-execution.md#scoped-finding-evidence).
+This guard requires the persisted runtime tuple `2:34` for Execution 50.
+The common store rejects a mismatched tuple or envelope. A generation-1 reader,
+including the cumulative 34/49 reader, returns `ERR_RUNTIME_VERSION_SKEW`
+before stop intent or journal writes when either the snapshot or its journal
+tail records the new tuple. The Codex scratch guard continues to use the common
+envelope version independently.
+
+Stop admission preserves 33/49 and 34/49 checkpoints under generation 1 until
+the execution lease appends the 34/50 upgrade with generation 2. A 34/49
+upgrade changes the pipeline version and runtime tuple within envelope 34.
+Release compatibility retains the common `1:34` tuple and records Execution 50
+separately. Polishing 28 continues to use `1:34`.
 
 ## Catalog recovery evidence
 

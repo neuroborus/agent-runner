@@ -4,7 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { createRunStore as createRegistryRunStore } from "../../../src/pipeline-registry.js";
+import {
+  createRunStore as createRegistryRunStore,
+  migratePipelineState,
+} from "../../../src/pipeline-registry.js";
 import { preparePipelineMigration } from "../../../src/runner/migration.js";
 import {
   restoreOperatorPause,
@@ -36,6 +39,11 @@ import {
   createReplacementCoordinator,
 } from "../src/replacement-execution.js";
 import {
+  createContentFindingOverride,
+  findingDisputeState,
+  findingOverrideApplies,
+  findingPayloadFingerprint,
+  MAX_FINDING_OVERRIDES,
   retainReplacementFindingAccounting,
   replacementSameFindingRounds,
 } from "../src/replacement-findings.js";
@@ -43,12 +51,18 @@ import { normalizeResolutionResult } from "../src/workflow-contract.js";
 import { COMMIT_SIZE_ASSESSMENT_SCHEMA } from "../src/commit-size-assessment.js";
 import { EFFECTIVE_PLAN_REVIEW_SCHEMA } from "../src/effective-plan.js";
 import { effectivePlanAuthority } from "../src/plan-position.js";
+import { commitGatePassed } from "../src/gate-evidence.js";
+import { selectResolutionRoute } from "../src/mode-policy.js";
 import {
+  CANDIDATE_CLEAN_CONFIRM_SCHEMA,
   CANDIDATE_REVIEW_SCHEMA,
   CHECK_AND_FIX_SCHEMA,
+  DISPUTE_RECONSIDERATION_SCHEMA,
   FINALIZATION_SCHEMA,
   FINDING_RESOLUTION_SCHEMA,
   IMPLEMENTATION_SCHEMA,
+  PLAN_COMPATIBILITY_SCHEMA,
+  REVIEW_SCHEMA,
 } from "../src/schemas.js";
 import {
   bootstrapReady,
@@ -58,12 +72,16 @@ import {
   compatibilityReady,
   createFixture,
   finalizationPassed,
+  findingArbitration,
   hash,
+  implementationBlocked,
   implementationCompleted,
   reconsideration,
+  reconsiderationProductDecision,
   resolution,
   reviewFindings,
   reviewProductDecision,
+  reviewRejected,
   SETTINGS,
 } from "./support/index.js";
 
@@ -82,6 +100,8 @@ async function fixture(
   t,
   {
     mode = "combined",
+    modeSettings,
+    atomicAssessment = false,
     crash,
     boundaryLines = 2701,
     amendment = false,
@@ -129,6 +149,7 @@ async function fixture(
   );
   const f = await createFixture(t, {
     mode,
+    modeSettings,
     runId,
     workWorker: worker,
     workReviewer: [
@@ -181,6 +202,7 @@ async function fixture(
           candidateReviewResult: {
             status: "FINDINGS",
             findingIds: ["R1"],
+            findingFingerprints: findings.map(findingPayloadFingerprint),
             fingerprint,
           },
         });
@@ -423,9 +445,11 @@ async function fixture(
           );
           structured = {
             bindingFingerprint: data.bindingFingerprint,
-            decision: "SPLIT",
-            reason: "Separate reader introduction from integration.",
-            replacementPlan,
+            decision: atomicAssessment ? "ATOMIC" : "SPLIT",
+            reason: atomicAssessment
+              ? "The declarations implement one behavior."
+              : "Separate reader introduction from integration.",
+            replacementPlan: atomicAssessment ? "" : replacementPlan,
           };
         } else {
           const data = JSON.parse(
@@ -920,6 +944,133 @@ test("sibling findings reuse IDs without inheriting unrelated versioned decision
   );
 });
 
+test("restored finding overrides cannot displace a new grant or candidate approval", () => {
+  const [owned, approved, newlyOverridden] = reviewFindings(
+    "R1",
+    "R2",
+    "R3",
+  ).findings;
+  const fingerprint = hash("current candidate");
+  const oldGrant = createContentFindingOverride(owned, fingerprint);
+  const approvedGrant = createContentFindingOverride(approved, fingerprint);
+  const newGrant = createContentFindingOverride(newlyOverridden, fingerprint);
+  const current = {
+    ...createPlanExecutionState({ settings: SETTINGS }),
+    workflowState: "RESOLVE_FINDINGS",
+    currentStep: 1,
+    previousFindings: [owned, approved, newlyOverridden],
+    disputeCounts: { [owned.id]: 1 },
+    candidateReviewResult: {
+      status: "FINDINGS",
+      fingerprint,
+      findingIds: [approved.id],
+      findingFingerprints: [approvedGrant.contentFindingFingerprint],
+    },
+    findingOverrides: [
+      oldGrant,
+      approvedGrant,
+      ...Array.from({ length: MAX_FINDING_OVERRIDES - 2 }, (_, index) => ({
+        findingId: `R${index + 4}`,
+        fingerprint: hash("earlier candidate"),
+      })),
+    ],
+    effectivePlanRevisions: {
+      revisions: [
+        {
+          number: 1,
+          accepted: true,
+          findingOwners: [
+            {
+              id: owned.id,
+              fingerprint: hash(JSON.stringify(owned)),
+              steps: [1],
+            },
+          ],
+        },
+      ],
+    },
+  };
+  const before = retainReplacementFindingAccounting(current, current);
+  const after = retainReplacementFindingAccounting(before, {
+    ...before,
+    findingOverrides: [
+      ...before.findingOverrides.filter((entry) => entry !== oldGrant),
+      newGrant,
+    ],
+  });
+  assert.equal(after.findingOverrides.length, MAX_FINDING_OVERRIDES);
+  assert.ok(!after.findingOverrides.includes(oldGrant));
+  assert.ok(after.findingOverrides.includes(approvedGrant));
+  assert.ok(after.findingOverrides.includes(newGrant));
+  assert.deepEqual(
+    after.replacementExecution.findingAccounting[0].findingOverrides,
+    [oldGrant],
+  );
+  assert.deepEqual(after.disputeCounts, {});
+  assert.deepEqual(
+    after.replacementExecution.findingAccounting[0].disputeCounts,
+    { [owned.id]: 1 },
+  );
+  assert.equal(findingOverrideApplies(after, owned, fingerprint), true);
+});
+
+test("repeated grants for one owned finding keep both override projections bounded", () => {
+  const [finding] = reviewFindings("R1").findings;
+  const activeFingerprint = hash("approved candidate");
+  const approved = createContentFindingOverride(finding, activeFingerprint);
+  let state = {
+    ...createPlanExecutionState({ settings: SETTINGS }),
+    workflowState: "RESOLVE_FINDINGS",
+    currentStep: 1,
+    previousFindings: [finding],
+    candidateReviewedFingerprint: activeFingerprint,
+    candidateReviewResult: {
+      status: "FINDINGS",
+      fingerprint: activeFingerprint,
+      findingIds: [finding.id],
+      findingFingerprints: [approved.contentFindingFingerprint],
+    },
+    findingOverrides: [approved],
+    effectivePlanRevisions: {
+      revisions: [
+        {
+          number: 1,
+          accepted: true,
+          findingOwners: [
+            {
+              id: finding.id,
+              fingerprint: approved.contentFindingFingerprint,
+              steps: [1],
+            },
+          ],
+        },
+      ],
+    },
+  };
+  for (let index = 1; index <= MAX_FINDING_OVERRIDES; index++) {
+    const fingerprint = hash(`content ${index}`);
+    const grant = createContentFindingOverride(finding, fingerprint);
+    state = retainReplacementFindingAccounting(state, {
+      ...state,
+      repositoryBaseline: { contentFingerprint: fingerprint },
+      findingOverrides: [...state.findingOverrides, grant],
+    });
+    const [accounting] = state.replacementExecution.findingAccounting;
+    assert.equal(
+      accounting.findingOverrides.length,
+      Math.min(index + 1, MAX_FINDING_OVERRIDES),
+    );
+    assert.deepEqual(state.findingOverrides, accounting.findingOverrides);
+    assert.ok(accounting.findingOverrides.includes(grant));
+    assert.ok(accounting.findingOverrides.includes(approved));
+  }
+  assert.equal(
+    findingOverrideApplies(state, finding, hash("content 1")),
+    false,
+  );
+  assert.equal(findingOverrideApplies(state, finding, hash("content 2")), true);
+});
+
 test("switching owned versions with the same ID cannot relabel decisions or renew consumption", () => {
   const first = reviewFindings("R1").findings[0];
   const second = {
@@ -930,6 +1081,7 @@ test("switching owned versions with the same ID cannot relabel decisions or rene
   for (const pending of [false, true]) {
     const current = {
       ...createPlanExecutionState({ settings: SETTINGS }),
+      workflowState: "REVIEW",
       currentStep: 1,
       findings: [first],
       previousFindings: [first],
@@ -1022,6 +1174,37 @@ test("switching owned versions with the same ID cannot relabel decisions or rene
     assert.deepEqual(returned.reviewReconsideration, []);
     assert.deepEqual(returned.disputeCounts, current.disputeCounts);
     assert.equal(replacementSameFindingRounds(returned, first), 3);
+
+    if (pending) {
+      const unowned = { ...second, problem: "A new sibling-local defect." };
+      const waiting = {
+        ...bound,
+        workflowState: "WAITING_FOR_USER",
+        findings: [],
+        previousFindings: [unowned],
+        pendingDisputes: [
+          {
+            findingId: unowned.id,
+            reason: "The sibling-local defect is disputed.",
+            evidence: ["Inspected the sibling implementation."],
+          },
+        ],
+      };
+      const compatibility = retainReplacementFindingAccounting(waiting, {
+        ...waiting,
+        workflowState: "IMPLEMENT",
+        compatibilityCheckRequired: true,
+        reviewReconsideration: [],
+      });
+      assert.deepEqual(compatibility.pendingDisputes, waiting.pendingDisputes);
+      assert.deepEqual(compatibility.disputeCounts, waiting.disputeCounts);
+      assert.deepEqual(compatibility.reviewReconsideration, []);
+      assert.deepEqual(
+        compatibility.replacementExecution.findingAccounting,
+        bound.replacementExecution.findingAccounting,
+      );
+    }
+
     const later = { ...bound, currentStep: 3 };
     const ordinary = retainReplacementFindingAccounting(later, {
       ...later,
@@ -1029,8 +1212,249 @@ test("switching owned versions with the same ID cannot relabel decisions or rene
       previousFindings: [second],
       sameFindingRounds: { R1: 4 },
     });
-    assert.deepEqual(ordinary.findingArbitrations, later.findingArbitrations);
-    assert.equal(replacementSameFindingRounds(ordinary, second), 4);
+    assert.deepEqual(ordinary.findingArbitrations, []);
+    assert.equal(replacementSameFindingRounds(ordinary, second), 1);
+  }
+});
+
+test("step-local findings that share an ID keep separate correction and dispute decisions", () => {
+  const [candidate] = reviewFindings("R1").findings;
+  const terminal = { ...candidate, problem: "A distinct terminal issue." };
+  const original = {
+    ...createPlanExecutionState({
+      settings: { ...SETTINGS, maxSameFindingRounds: 3 },
+    }),
+    workflowState: "CONFIRM",
+    currentStep: 1,
+    previousFindings: [candidate],
+    sameFindingRounds: { R1: 3 },
+    findingArbitrations: [
+      {
+        findingId: candidate.id,
+        direction: "REVIEWER_CORRECT",
+        rationale: "Only the candidate finding was upheld.",
+      },
+    ],
+    disputeCounts: { R1: 1 },
+  };
+  const next = retainReplacementFindingAccounting(original, {
+    ...original,
+    workflowState: "RESOLVE_FINDINGS",
+    findings: [terminal],
+    previousFindings: [terminal],
+    sameFindingRounds: { R1: 4 },
+  });
+  assert.equal(replacementSameFindingRounds(next, terminal), 1);
+  assert.deepEqual(selectResolutionRoute(next), { kind: "finding-resolution" });
+  assert.deepEqual(next.findingArbitrations, []);
+  assert.deepEqual(next.disputeCounts, {});
+  const reloaded = JSON.parse(JSON.stringify(next));
+  assert.deepEqual(
+    findingDisputeState(reloaded, candidate).findingArbitrations,
+    original.findingArbitrations,
+  );
+  const returned = retainReplacementFindingAccounting(reloaded, {
+    ...reloaded,
+    findings: [candidate],
+    previousFindings: [candidate],
+    sameFindingRounds: {},
+  });
+  assert.equal(replacementSameFindingRounds(returned, candidate), 3);
+  assert.deepEqual(selectResolutionRoute(returned), {
+    kind: "stable-findings",
+    findingIds: [candidate.id],
+  });
+  assert.deepEqual(returned.findingArbitrations, original.findingArbitrations);
+  assert.deepEqual(returned.disputeCounts, original.disputeCounts);
+});
+
+test("append and cold replay protect historical finding decisions", async (t) => {
+  const findings = reviewFindings("R1");
+  const fix = resolution({ id: "R1", decision: "FIX" });
+  const f = await createFixture(t, {
+    runId: "11111111-1111-4111-8111-111111111111",
+    arbiter: [findingArbitration("REVIEWER_CORRECT")],
+    workReviewer: [findings, findings, reconsideration("UPHOLD", "R1")],
+    workWorker: [
+      implementationCompleted(),
+      finalizationPassed(),
+      fix,
+      resolution({ id: "R1", decision: "DISPUTE" }),
+      fix,
+    ],
+  });
+  const transition = f.runtime.transition.bind(f.runtime);
+  f.runtime.transition = (patch, options) => {
+    const before = f.currentRun;
+    planExecutionPipeline.assertProposedTransition(
+      before,
+      { ...before, ...patch },
+      options.activity,
+    );
+    return transition(patch, options);
+  };
+  const paused = await f.run({
+    maxFixRoundsPerStep: 1,
+    maxDisputesPerFinding: 1,
+  });
+  assert.equal(paused.pause?.reason, "fix_limit_reached");
+  const pipelineState = paused.pipelineState;
+  const [recorded] = pipelineState.findingHistory.decisions;
+  assert.deepEqual(recorded.sameFindingRounds, { R1: 1 });
+  assert.deepEqual(recorded.disputeCounts, { R1: 1 });
+  assert.equal(recorded.disputeHistory[0].direction, "UPHOLD");
+  assert.equal(recorded.findingArbitrations[0].direction, "REVIEWER_CORRECT");
+
+  await t.test(
+    "a returning finding restores its decisions at working capacity",
+    async (t) => {
+      const { findings: batch } = reviewFindings(
+        ...Array.from({ length: 32 }, (_, index) => `R${index + 2}`),
+      );
+      const [pending] = batch;
+      const [returning] = pipelineState.findings;
+      const { store, open, lease, state } = await repairPauseStore(
+        t,
+        { ...paused, pipelineState: withoutFindingHistory(pipelineState) },
+        50,
+      );
+      await store.transitionRun(lease, { pipelineState, pause: paused.pause });
+      const full = {
+        ...pipelineState,
+        findings: [pending],
+        previousFindings: batch,
+        pendingDisputes: [
+          {
+            findingId: pending.id,
+            reason: "The active dispute remains open.",
+            evidence: ["Inspected the relevant source."],
+          },
+        ],
+        disputeCounts: Object.fromEntries(batch.map(({ id }) => [id, 1])),
+        disputeHistory: batch.map(({ id }) => ({
+          ...recorded.disputeHistory[0],
+          findingId: id,
+        })),
+        findingArbitrations: batch.map(({ id }) => ({
+          ...recorded.findingArbitrations[0],
+          findingId: id,
+        })),
+      };
+      const before = await store.transitionRun(lease, { pipelineState: full });
+      const projected = retainReplacementFindingAccounting(
+        before.pipelineState,
+        {
+          ...before.pipelineState,
+          findings: [returning, pending],
+          previousFindings: [returning, pending],
+        },
+      );
+      for (const entries of [
+        Object.keys(projected.disputeCounts),
+        projected.disputeHistory.map(({ findingId }) => findingId),
+        projected.findingArbitrations.map(({ findingId }) => findingId),
+      ]) {
+        assert.equal(entries.length, 32);
+        assert.ok(entries.includes(returning.id));
+        assert.ok(entries.includes(pending.id));
+      }
+      const displaced = batch.find(
+        ({ id }) => !Object.hasOwn(projected.disputeCounts, id),
+      );
+      assert.ok(displaced);
+      assert.equal(
+        findingDisputeState(projected, displaced).disputeCounts[displaced.id],
+        1,
+      );
+      assert.deepEqual(projected.pendingDisputes, full.pendingDisputes);
+      const accepted = await store.transitionRun(lease, {
+        pipelineState: projected,
+      });
+      planExecutionPipeline.workflow.validateRun(accepted);
+      await lease.release();
+      assert.deepEqual(await open().loadRun(state.runId), accepted);
+    },
+  );
+
+  const { store, open, lease, eventsPath, readBytes } = await repairPauseStore(
+    t,
+    { ...paused, pipelineState: withoutFindingHistory(pipelineState) },
+    50,
+  );
+  const saved = await store.transitionRun(lease, {
+    pipelineState,
+    pause: paused.pause,
+  });
+  const invalid =
+    /Historical finding decisions require matching recorded dispositions/u;
+  const unsupported = [
+    {
+      ...recorded,
+      id: "R2",
+      sameFindingRounds: { R2: 1 },
+      disputeCounts: {},
+      disputeHistory: [],
+      findingArbitrations: [],
+    },
+    { ...recorded, fingerprint: hash("another finding payload") },
+    { ...recorded, sameFindingRounds: { R1: 2 } },
+    {
+      ...recorded,
+      disputeHistory: [
+        { ...recorded.disputeHistory[0], direction: "WITHDRAW" },
+      ],
+    },
+    {
+      ...recorded,
+      findingArbitrations: [
+        {
+          findingId: "R1",
+          direction: "REVIEWER_CORRECT",
+          rationale: "Unrecorded arbitration.",
+        },
+      ],
+    },
+    { ...recorded, sameFindingRounds: {} },
+    { ...recorded, disputeHistory: [] },
+    { ...recorded, findingArbitrations: [] },
+  ].map((decision) => ({
+    ...pipelineState,
+    findingHistory: { ...pipelineState.findingHistory, decisions: [decision] },
+  }));
+  unsupported.push(withoutFindingHistory(pipelineState));
+  const before = await readBytes();
+  for (const proposed of unsupported) {
+    await assert.rejects(
+      store.transitionRun(lease, { pipelineState: proposed }),
+      invalid,
+    );
+    assert.deepEqual(await readBytes(), before);
+  }
+  await lease.release();
+  assert.deepEqual(await open().loadRun(saved.runId), saved);
+
+  const last = JSON.parse(before[1].trimEnd().split("\n").at(-1));
+  const recordedAt = new Date(Date.parse(last.recordedAt) + 1).toISOString();
+  for (const proposed of unsupported) {
+    const revision = saved.revision + 1;
+    const event = {
+      ...last,
+      recordedAt,
+      revision,
+      state: {
+        ...saved,
+        pipelineState: proposed,
+        updatedAt: recordedAt,
+        revision,
+      },
+    };
+    await writeFile(eventsPath, `${before[1]}${JSON.stringify(event)}\n`);
+    await assert.rejects(
+      open().loadRun(saved.runId),
+      (error) =>
+        error.code === "ERR_INVALID_EVENT_LOG" &&
+        invalid.test(error.cause?.message),
+    );
   }
 });
 
@@ -1039,10 +1463,79 @@ test("versioned finding decisions survive replacement execution and strict reloa
   const { f } = await fixture(t, {
     ownedFinding: finding,
     reconsiderOwnedFinding: true,
+    decisionRole: "worker",
     crash: "restore",
   });
-  await assert.rejects(f.run(), /Interrupted restoration/u);
+  const decision = await f.run();
+  assert.equal(decision.pause.reason, "product_decision_required");
+  const [owned] = decision.pipelineState.replacementExecution.findingAccounting;
+  assert.equal(owned.fingerprint, hash(JSON.stringify(finding)));
+  assert.deepEqual(owned.reviewReconsideration, [finding.id]);
+
+  attachOutputExhaustion(f);
+  let compatibilityTurns = 0;
+  let repaired = false;
+  let reviewed = false;
+  const runWorker = f.runtime.adapters.worker.run;
+  f.runtime.adapters.worker.run = async (request) => {
+    if (request.schema === PLAN_COMPATIBILITY_SCHEMA) {
+      assert.equal(request.access, "read-only");
+      const state = f.currentRun.pipelineState;
+      assert.equal(state.workflowState, "IMPLEMENT");
+      assert.equal(state.clarificationFrozen, false);
+      assert.equal(state.pendingEdit, null);
+      assert.deepEqual(state.effectiveValidation, []);
+      assert.deepEqual(
+        state.replacementExecution.inputChanges.at(-1).reports,
+        [],
+      );
+      assert.deepEqual(state.reviewReconsideration, []);
+      assert.deepEqual(state.replacementExecution.findingAccounting[0], owned);
+      if (++compatibilityTurns === 1)
+        throw outputExhaustion({ effect: "none" });
+    }
+    if (request.schema === CHECK_AND_FIX_SCHEMA && !repaired) {
+      assert.equal(compatibilityTurns, 2);
+      repaired = true;
+      const response = await runWorker(request);
+      await writeFile(join(request.cwd, "repair.txt"), "Candidate repair.\n");
+      return { ...response, structured: checkAndFix("CHANGED") };
+    }
+    return runWorker(request);
+  };
+  const runReviewer = f.runtime.adapters.reviewer.run;
+  f.runtime.adapters.reviewer.run = async (request) => {
+    if (request.schema === CANDIDATE_REVIEW_SCHEMA) {
+      if (f.currentRun.pipelineState.currentStep === 1) {
+        assert.ok(repaired);
+        assert.match(request.prompt, /as requested by the Arbiter:\nR1/u);
+        reviewed = true;
+      } else {
+        assert.doesNotMatch(request.prompt, /as requested by the Arbiter/u);
+      }
+    }
+    return runReviewer(request);
+  };
+  f.writeClarification(`${f.readClarification()}Behavior A.\n`);
+
+  const interrupted = await f.run();
+  const reloaded = JSON.parse(JSON.stringify(interrupted));
+  planExecutionPipeline.workflow.validateRun(reloaded);
+  assert.equal(reloaded.pause.reason, "output_exhausted");
+  assert.equal(reloaded.pause.resumeState, "IMPLEMENT");
+  assert.equal(reloaded.pipelineState.compatibilityCheckRequired, true);
+  assert.deepEqual(reloaded.pipelineState.reviewReconsideration, []);
+  assert.deepEqual(
+    reloaded.pipelineState.replacementExecution.findingAccounting,
+    [owned],
+  );
+  await assert.rejects(
+    runPlanExecution({ run: reloaded, runtime: f.runtime, settings: SETTINGS }),
+    /Interrupted restoration/u,
+  );
   const result = await f.run();
+  assert.equal(compatibilityTurns, 2);
+  assert.ok(reviewed);
   assert.equal(
     result.pipelineState.workflowState,
     "DONE",
@@ -1052,6 +1545,7 @@ test("versioned finding decisions survive replacement execution and strict reloa
   assert.equal(saved.fingerprint, hash(JSON.stringify(finding)));
   assert.equal(saved.disputeCounts.R1, 1);
   assert.equal(saved.findingArbitrations[0].direction, "REVIEWER_CORRECT");
+  assert.deepEqual(saved.reviewReconsideration, []);
   const ready = f.transitions.find(
     ({ patch }) =>
       patch?.pipelineState?.replacementExecution.separations[0]?.phase ===
@@ -1085,6 +1579,1323 @@ test("versioned finding decisions survive replacement execution and strict reloa
     assert.throws(() => normalizeExecutionState(forged));
   }
 });
+
+for (const fullBatch of [false, true]) {
+  test(
+    fullBatch
+      ? "a full candidate override batch survives a separate terminal grant"
+      : "operator grants for distinct same-ID findings survive replacement reconvergence",
+    async (t) => {
+      const ids = Array.from(
+        { length: fullBatch ? MAX_FINDING_OVERRIDES : 1 },
+        (_, index) => `R${index + 1}`,
+      );
+      const { findings: candidate } = reviewFindings(...ids);
+      const terminalReview = reviewFindings(fullBatch ? "R33" : "R1");
+      const terminal = {
+        ...terminalReview.findings[0],
+        problem: "A distinct issue in the finalized content.",
+      };
+      const { f, commits } = await fixture(t, {
+        mode: "independent",
+        runId: "11111111-1111-4111-8111-111111111111",
+      });
+      let seededCandidate = false;
+      const review = f.runtime.adapters.reviewer.run;
+      f.runtime.adapters.reviewer.run = async (request) => {
+        const response = await review(request);
+        const state = f.currentRun.pipelineState;
+        if (state.currentStep !== 2) return response;
+        if (request.schema === CANDIDATE_REVIEW_SCHEMA) {
+          if (fullBatch && !seededCandidate) {
+            seededCandidate = true;
+            f.persistPipelineState({
+              ...state,
+              previousFindings: candidate.slice(0, -1),
+              findingOverrides: candidate
+                .slice(0, -1)
+                .map((finding) =>
+                  createContentFindingOverride(
+                    finding,
+                    state.repositoryBaseline.contentFingerprint,
+                  ),
+                ),
+            });
+          }
+          return {
+            ...response,
+            structured: {
+              ...response.structured,
+              status: "FINDINGS",
+              findings: candidate,
+            },
+          };
+        }
+        if (request.schema === REVIEW_SCHEMA)
+          return {
+            ...response,
+            structured: { ...terminalReview, findings: [terminal] },
+          };
+        return response;
+      };
+      const work = f.runtime.adapters.worker.run;
+      f.runtime.adapters.worker.run = (request) =>
+        request.schema === FINDING_RESOLUTION_SCHEMA
+          ? {
+              sessionId: request.session?.id ?? "resolution-worker",
+              structured: {
+                result: resolution(
+                  ...f.currentRun.pipelineState.findings.map(({ id }) => ({
+                    id,
+                    decision: "FIX",
+                  })),
+                ),
+              },
+            }
+          : request.schema === FINALIZATION_SCHEMA
+            ? {
+                sessionId: request.session?.id ?? "finalization-worker",
+                structured: finalizationPassed(),
+              }
+            : work(request);
+
+      let paused = await f.run({
+        maxFixRoundsPerStep: 1,
+        maxSameFindingRounds: 10,
+        stagnationWindowRounds: 10,
+      });
+      const override = (findingId) =>
+        f.run({}, { type: "override-finding", findingId });
+      assert.equal(paused.pause?.reason, "fix_limit_reached");
+      assert.deepEqual(paused.pipelineState.findings, candidate.slice(-1));
+      paused = await override(ids.at(-1));
+      assert.equal(paused.pause?.reason, "fix_limit_reached");
+      assert.deepEqual(paused.pipelineState.findings, [terminal]);
+      assert.equal(commits(), 1);
+      const fingerprint = paused.pipelineState.finalizedFingerprint;
+      assert.ok(
+        candidate.every((finding) =>
+          findingOverrideApplies(paused.pipelineState, finding, fingerprint),
+        ),
+      );
+      const transitionOffset = f.transitions.length;
+      const completed = await override(terminal.id);
+      const state = completed.pipelineState;
+      assert.equal(
+        state.workflowState,
+        "DONE",
+        JSON.stringify(completed.pause),
+      );
+      assert.equal(commits(), 2);
+      assert.equal(
+        state.findingOverrides.length <= MAX_FINDING_OVERRIDES,
+        true,
+      );
+      assert.equal(state.findingHistory.overrides.length > 0, true);
+      assert.ok(
+        [...candidate, terminal].every((finding) =>
+          findingOverrideApplies(state, finding, fingerprint),
+        ),
+      );
+      assert.equal(commitGatePassed(state), true);
+
+      if (fullBatch) {
+        const {
+          store,
+          open,
+          lease,
+          state: before,
+        } = await repairPauseStore(
+          t,
+          {
+            ...paused,
+            pipelineState: withoutFindingHistory(paused.pipelineState),
+          },
+          50,
+        );
+        await store.transitionRun(lease, {
+          pipelineState: paused.pipelineState,
+          pause: paused.pause,
+        });
+        const { patch, options } = f.transitions
+          .slice(transitionOffset)
+          .find(
+            ({ options }) => options.activity?.kind === "finding-overridden",
+          );
+        const forged = structuredClone(patch);
+        forged.pipelineState.findingHistory.overrides[0].fingerprint =
+          hash("unreviewed content");
+        await assert.rejects(
+          store.transitionRun(lease, forged, options),
+          /Retained finding grants require saved dispositions/u,
+        );
+        const appended = await store.transitionRun(lease, patch, options);
+        await lease.release();
+        assert.deepEqual(await open().loadRun(before.runId), appended);
+      }
+    },
+  );
+}
+
+test("separate same-ID grants survive replacement confirmation and cold final commit verification", async (t) => {
+  const {
+    findings: [terminal],
+  } = reviewFindings("R1");
+  const candidate = { ...terminal, problem: "A distinct candidate finding." };
+  const { f, commits } = await fixture(t, {
+    mode: "independent",
+    ownedFinding: terminal,
+    runId: "11111111-1111-4111-8111-111111111111",
+  });
+  let candidateGrant;
+  let terminalGrant;
+  const review = f.runtime.adapters.reviewer.run;
+  f.runtime.adapters.reviewer.run = async (request) => {
+    const response = await review(request);
+    const state = f.currentRun.pipelineState;
+    if (state.currentStep !== 2) return response;
+    if (request.schema === CANDIDATE_REVIEW_SCHEMA) {
+      const fingerprint = state.repositoryBaseline.contentFingerprint;
+      candidateGrant = createContentFindingOverride(candidate, fingerprint);
+      terminalGrant = createContentFindingOverride(terminal, fingerprint);
+      f.persistPipelineState({
+        ...state,
+        previousFindings: [candidate],
+        findingOverrides: [candidateGrant, terminalGrant],
+      });
+      return {
+        ...response,
+        structured: {
+          ...response.structured,
+          status: "FINDINGS",
+          findings: [candidate],
+        },
+      };
+    }
+    if (request.schema === REVIEW_SCHEMA) {
+      const fingerprint = state.finalizedFingerprint;
+      assert.equal(findingOverrideApplies(state, candidate, fingerprint), true);
+      assert.equal(findingOverrideApplies(state, terminal, fingerprint), true);
+      return {
+        ...response,
+        structured: { ...reviewFindings(terminal.id), findings: [terminal] },
+      };
+    }
+    return response;
+  };
+  const verify = f.runtime.git.verifyCommit.bind(f.runtime.git);
+  let finalVerifications = 0;
+  f.runtime.git.verifyCommit = async (authorization) => {
+    if (
+      f.currentRun.pipelineState.currentStep === 2 &&
+      ++finalVerifications === 1
+    )
+      throw new Error("Interrupted after the final commit effect.");
+    return verify(authorization);
+  };
+  const paused = await f.run();
+  assert.equal(paused.pause?.reason, "commit_failed");
+  assert.equal(paused.pipelineState.pendingCommit.status, "consumed");
+  assert.equal(commits(), 2);
+  assert.deepEqual(paused.pipelineState.previousFindings, [terminal]);
+  assert.ok(
+    paused.pipelineState.findingOverrides.some(
+      (entry) =>
+        entry.contentFindingFingerprint ===
+        candidateGrant.contentFindingFingerprint,
+    ),
+  );
+  assert.ok(
+    paused.pipelineState.replacementExecution.findingAccounting.some(
+      ({ fingerprint, findingOverrides }) =>
+        fingerprint === terminalGrant.contentFindingFingerprint &&
+        findingOverrides.some(
+          (entry) => entry.fingerprint === terminalGrant.fingerprint,
+        ),
+    ),
+  );
+
+  // Reload the consumed effect with terminal authority present only in its
+  // exact-owned ledger, as it can be after the working override list is capped.
+  const pending = {
+    ...paused.pipelineState,
+    previousFindings: [],
+    findingOverrides: [candidateGrant],
+  };
+  const { store, open, lease, state } = await repairPauseStore(
+    t,
+    { ...paused, pipelineState: pending },
+    50,
+  );
+  const saved = await store.transitionRun(lease, {
+    pipelineState: pending,
+    pause: paused.pause,
+  });
+  await lease.release();
+  const cold = await open().loadRun(state.runId);
+  assert.deepEqual(cold, saved);
+  f.persistPipelineState(cold.pipelineState, { pause: cold.pause });
+  const completed = await f.run();
+  assert.equal(completed.pipelineState.workflowState, "DONE");
+  assert.equal(completed.pipelineState.currentStep, null);
+  assert.deepEqual(completed.pipelineState.findingOverrides, [candidateGrant]);
+  assert.equal(commitGatePassed(completed.pipelineState), true);
+  const siblingOnly = structuredClone(completed.pipelineState);
+  const owner = siblingOnly.effectivePlanRevisions.revisions
+    .at(-1)
+    .findingOwners.find(
+      ({ fingerprint }) =>
+        fingerprint === terminalGrant.contentFindingFingerprint,
+    );
+  owner.steps = [1];
+  assert.equal(commitGatePassed(siblingOnly), false);
+  assert.equal(commits(), 2);
+  assert.equal(finalVerifications, 2);
+
+  await t.test(
+    "migration retains the predecessor's unchanged terminal receipt",
+    async (t) => {
+      const predecessor = structuredClone(completed);
+      const prior = predecessor.pipelineState;
+      delete prior.candidateReviewResult.findingFingerprints;
+      delete prior.reviewResult.findingReview;
+      prior.findingOverrides = [
+        { findingId: candidate.id, fingerprint: candidateGrant.fingerprint },
+      ];
+      for (const entry of prior.replacementExecution.findingAccounting)
+        entry.findingOverrides = entry.findingOverrides.map(
+          ({ findingId, fingerprint }) => ({ findingId, fingerprint }),
+        );
+      const { store, open, lease, state } = await repairPauseStore(
+        t,
+        predecessor,
+        49,
+      );
+      const migrated = await store.migrateRun(
+        lease,
+        preparePipelineMigration(state, planExecutionPipeline),
+        {
+          activity: {
+            actor: "runner",
+            phase: "runtime",
+            kind: "migrated",
+            message: "Preserved legacy finding receipts.",
+          },
+        },
+      );
+      assert.deepEqual(migrated.pipelineState.candidateReviewResult, {
+        ...prior.candidateReviewResult,
+        legacyOverrideFindingIds: [candidate.id],
+      });
+      assert.deepEqual(migrated.pipelineState.reviewResult, {
+        ...prior.reviewResult,
+        findingReview: { legacy: true },
+      });
+      assert.equal(commitGatePassed(migrated.pipelineState), true);
+      const retained = await store.transitionRun(
+        lease,
+        { pipelineState: migrated.pipelineState },
+        {
+          activity: {
+            actor: "runner",
+            phase: "runtime",
+            kind: "checkpoint-retained",
+            message: "Retained the migrated checkpoint.",
+          },
+        },
+      );
+      await lease.release();
+      assert.deepEqual(await open().loadRun(state.runId), retained);
+    },
+  );
+
+  await t.test(
+    "append and cold replay refuse a downgrade to legacy receipts",
+    async (t) => {
+      const { store, open, lease, state, eventsPath, readBytes } =
+        await repairPauseStore(t, completed, 50);
+      function withoutCandidateScope() {
+        const { findingFingerprints, ...receipt } =
+          state.pipelineState.candidateReviewResult;
+        return { ...state.pipelineState, candidateReviewResult: receipt };
+      }
+      function withoutTerminalScope(validationChange) {
+        const { findingReview, ...receipt } = state.pipelineState.reviewResult;
+        return {
+          ...state.pipelineState,
+          reviewResult: {
+            ...receipt,
+            validationChange,
+            validationEvidence:
+              validationChange === "ACCEPTED"
+                ? ["The plan authorizes the inventory change."]
+                : [],
+          },
+        };
+      }
+      const downgrades = [
+        [
+          withoutCandidateScope(),
+          /Legacy candidate approval requires its saved predecessor/u,
+        ],
+        [
+          withoutTerminalScope("UNCHANGED"),
+          /Legacy terminal finding evidence requires its saved predecessor/u,
+        ],
+        [
+          withoutTerminalScope("ACCEPTED"),
+          /Legacy terminal finding evidence requires its saved predecessor/u,
+        ],
+      ];
+      const before = await readBytes();
+      for (const [pipelineState, diagnostic] of downgrades) {
+        await assert.rejects(
+          store.transitionRun(lease, { pipelineState }),
+          diagnostic,
+        );
+        assert.deepEqual(await readBytes(), before);
+      }
+      await lease.release();
+      const initial = JSON.parse(before[1]);
+      const updatedAt = new Date(Date.parse(state.updatedAt) + 1).toISOString();
+      for (const [pipelineState, diagnostic] of downgrades) {
+        const event = {
+          ...initial,
+          revision: state.revision + 1,
+          recordedAt: updatedAt,
+          state: {
+            ...state,
+            revision: state.revision + 1,
+            updatedAt,
+            pipelineState,
+          },
+          activity: null,
+        };
+        await writeFile(eventsPath, `${before[1]}${JSON.stringify(event)}\n`);
+        await assert.rejects(
+          open().loadRun(state.runId),
+          (error) =>
+            error.code === "ERR_INVALID_EVENT_LOG" &&
+            diagnostic.test(error.cause?.message),
+        );
+      }
+    },
+  );
+});
+
+test("answer recovery keeps a sibling-local dispute through combined primary convergence", async (t) => {
+  const owned = reviewFindings("R1").findings[0];
+  const local = {
+    ...owned,
+    file: "future.txt",
+    problem: "A different issue in the sibling.",
+  };
+  const { f } = await fixture(t, {
+    runId: "11111111-1111-4111-8111-111111111111",
+    ownedFinding: owned,
+    modeSettings: { maxFixRoundsPerStep: 8 },
+  });
+  attachOutputExhaustion(f);
+  let requested = false;
+  let repaired = false;
+  let reportedPrimary = false;
+  let compatibilityInterrupted = false;
+  let implementationPaused = false;
+  let workerTurns = 0;
+  const runWorker = f.runtime.adapters.worker.run;
+  f.runtime.adapters.worker.run = async (request) => {
+    const sessionId = request.session?.id ?? `sibling-worker-${++workerTurns}`;
+    if (
+      requested &&
+      request.schema === PLAN_COMPATIBILITY_SCHEMA &&
+      !compatibilityInterrupted
+    ) {
+      compatibilityInterrupted = true;
+      throw outputExhaustion({ effect: "none" });
+    }
+    if (requested && request.schema === IMPLEMENTATION_SCHEMA) {
+      if (!implementationPaused) {
+        implementationPaused = true;
+        return { structured: { result: implementationBlocked() }, sessionId };
+      }
+      return { structured: { result: implementationCompleted() }, sessionId };
+    }
+    if (requested && request.schema === CHECK_AND_FIX_SCHEMA) {
+      if (repaired) return { structured: checkAndFix(), sessionId };
+      repaired = true;
+      await writeFile(join(request.cwd, "repair.txt"), "Candidate repair.\n");
+      return { structured: checkAndFix("CHANGED"), sessionId };
+    }
+    if (request.schema === FINDING_RESOLUTION_SCHEMA) {
+      if (requested) throw outputExhaustion({ effect: "none" });
+      return {
+        structured: {
+          result: resolution({ id: local.id, decision: "DISPUTE" }),
+        },
+        sessionId,
+      };
+    }
+    const response = await runWorker(request);
+    if (
+      request.schema === CANDIDATE_CLEAN_CONFIRM_SCHEMA &&
+      requested &&
+      !reportedPrimary
+    ) {
+      assert.equal(f.currentRun.pipelineState.clarificationFrozen, true);
+      assert.deepEqual(f.currentRun.pipelineState.pendingDisputes, disputes);
+      assert.deepEqual(f.currentRun.pipelineState.disputeCounts, { R1: 1 });
+      reportedPrimary = true;
+      return {
+        ...response,
+        structured: {
+          ...response.structured,
+          status: "FINDINGS",
+          findings: [owned],
+        },
+      };
+    }
+    return response;
+  };
+  const runReviewer = f.runtime.adapters.reviewer.run;
+  let reportedLocal = false;
+  let conflictReviews = 0;
+  f.runtime.adapters.reviewer.run = async (request) => {
+    if (request.schema === DISPUTE_RECONSIDERATION_SCHEMA) {
+      const currentFindings =
+        /Current findings:\n([\s\S]+?)\n\nWorker disputes:/u.exec(
+          request.prompt,
+        );
+      assert.deepEqual(JSON.parse(currentFindings[1]), [local]);
+      const structured = requested
+        ? reconsideration("WITHDRAW", local.id)
+        : reconsiderationProductDecision();
+      if (requested) {
+        assert.equal(conflictReviews, 1);
+        assert.deepEqual(f.currentRun.pipelineState.pendingDisputes, disputes);
+        assert.deepEqual(f.currentRun.pipelineState.disputeCounts, { R1: 1 });
+      }
+      requested = true;
+      return {
+        structured,
+        sessionId: request.session?.id ?? "sibling-reconsideration",
+      };
+    }
+    const response = await runReviewer(request);
+    if (
+      request.schema === CANDIDATE_REVIEW_SCHEMA &&
+      f.currentRun.pipelineState.currentStep === 2 &&
+      (!reportedLocal || requested)
+    ) {
+      const finding = reportedLocal ? owned : local;
+      if (reportedLocal) conflictReviews++;
+      reportedLocal = true;
+      return {
+        ...response,
+        structured: {
+          ...response.structured,
+          status: "FINDINGS",
+          findings: [finding],
+        },
+      };
+    }
+    return response;
+  };
+
+  const paused = await f.run();
+  assert.equal(paused.pause?.reason, "product_decision_required");
+  const disputes = paused.pipelineState.pendingDisputes;
+  assert.equal(disputes[0].findingId, local.id);
+  assert.deepEqual(paused.pipelineState.disputeCounts, { R1: 1 });
+  f.writeClarification(`${f.readClarification()}Behavior A.\n`);
+
+  for (const compatibilityCheckRequired of [true, false]) {
+    const saved = await f.run();
+    assert.equal(
+      saved.pause?.reason,
+      compatibilityCheckRequired ? "output_exhausted" : "environment_blocked",
+    );
+    assert.equal(saved.pause.resumeState, "IMPLEMENT");
+    assert.equal(
+      saved.pipelineState.compatibilityCheckRequired,
+      compatibilityCheckRequired,
+    );
+    assert.equal(
+      saved.pipelineState.clarificationFrozen,
+      !compatibilityCheckRequired,
+    );
+    assert.deepEqual(saved.pipelineState.pendingDisputes, disputes);
+    assert.deepEqual(saved.pipelineState.primaryFindings, []);
+    await assertAnswerCancellation(t, saved, { predecessorEnvelopes: [33] });
+  }
+
+  const result = await f.run();
+  assert.equal(
+    result.pause?.reason,
+    "output_exhausted",
+    JSON.stringify(result.pause),
+  );
+  assert.equal(result.pause.resumeState, "RESOLVE_FINDINGS");
+  assert.ok(reportedPrimary);
+  assert.equal(conflictReviews, 2);
+  assert.deepEqual(result.pipelineState.findings, [owned]);
+  assert.deepEqual(result.pipelineState.pendingDisputes, []);
+  const withdrawal = result.pipelineState.workReports.find(
+    ({ phase }) => phase === "RECONSIDER_DISPUTES",
+  );
+  assert.equal(withdrawal.decisions[0].direction, "WITHDRAW");
+  const confirmation = f.transitions.find(({ patch }) =>
+    patch?.pipelineState?.primaryFindings.some(
+      ({ problem }) => problem === owned.problem,
+    ),
+  ).patch.pipelineState;
+  assert.deepEqual(confirmation.pendingDisputes, disputes);
+  assert.deepEqual(confirmation.disputeCounts, { R1: 1 });
+  assert.deepEqual(confirmation.reviewReconsideration, []);
+  assert.deepEqual(confirmation.previousFindings, [local]);
+  assert.deepEqual(confirmation.sameFindingRounds, { R1: 1 });
+  const [record] = confirmation.replacementExecution.findingAccounting;
+  assert.deepEqual(record.pendingDisputes, []);
+  assert.deepEqual(record.sameFindingRounds, { R1: 1 });
+});
+
+async function assertFullBatchDispute(t, direction) {
+  const { f } = await fixture(t, { mode: "independent" });
+  const full = reviewFindings(
+    "R2",
+    ...Array.from({ length: 31 }, (_, index) => `R${index + 4}`),
+  );
+  const reports = [
+    reviewFindings("R2", "R3"),
+    reviewFindings("R2", "R3"),
+    full,
+    reviewFindings("R2"),
+  ];
+  let reviewCount = 0;
+  let resolutions = 0;
+  const runReviewer = f.runtime.adapters.reviewer.run;
+  f.runtime.adapters.reviewer.run = async (request) => {
+    if (f.currentRun.pipelineState.currentStep === 2) {
+      if (request.schema === CANDIDATE_REVIEW_SCHEMA) {
+        assert.ok(reviewCount < 4);
+        const { findings } = reports[reviewCount++];
+        return {
+          sessionId: request.session?.id ?? "sibling-review",
+          structured: {
+            status: "FINDINGS",
+            findings,
+            question: "",
+            options: [],
+            whyBlocked: "",
+            evidence: [],
+          },
+        };
+      }
+      if (request.schema === DISPUTE_RECONSIDERATION_SCHEMA) {
+        const { pipelineState, counters } = f.currentRun;
+        assert.deepEqual(pipelineState.findings, [reports[1].findings.at(-1)]);
+        assert.deepEqual(pipelineState.previousFindings, full.findings);
+        assert.equal(pipelineState.sameFindingRounds.R2, 2);
+        assert.equal(pipelineState.sameFindingRounds.R3, 2);
+        assert.equal(Object.keys(pipelineState.sameFindingRounds).length, 33);
+        assert.throws(
+          () =>
+            planExecutionPipeline.validateCheckpoint(
+              atRepairVersions(f.currentRun, 33, 49),
+            ),
+          /Scoped finding evidence requires execution state 50/u,
+        );
+        assert.equal(counters.correctionRounds, 2);
+        return {
+          sessionId: request.session.id,
+          structured: reconsideration(direction, "R3"),
+        };
+      }
+    }
+    return runReviewer(request);
+  };
+  const runWorker = f.runtime.adapters.worker.run;
+  f.runtime.adapters.worker.run = async (request) => {
+    if (request.schema === FINDING_RESOLUTION_SCHEMA) {
+      assert.ok(++resolutions <= 2);
+      return {
+        sessionId: request.session?.id ?? "sibling-resolution",
+        structured: {
+          result: resolution(
+            { id: "R2", decision: "FIX" },
+            { id: "R3", decision: resolutions === 2 ? "DISPUTE" : "FIX" },
+          ),
+        },
+      };
+    }
+    return runWorker(request);
+  };
+
+  const run = await f.run({ maxSameFindingRounds: 2 });
+  assert.equal(run.pause?.reason, "no_progress", JSON.stringify(run.pause));
+  const upheld = direction === "UPHOLD";
+  assert.deepEqual(run.pause.findingIds, [upheld ? "R3" : "R2"]);
+  assert.equal(reviewCount, upheld ? 3 : 4);
+  assert.equal(run.counters.correctionRounds, 2);
+  assert.equal(run.pipelineState.sameFindingRounds.R2, 2);
+  if (upheld) {
+    assert.deepEqual(run.pipelineState.findings, [reports[1].findings[1]]);
+    assert.equal(run.pipelineState.sameFindingRounds.R3, 2);
+  }
+  assert.deepEqual(run.pipelineState.pendingDisputes, []);
+}
+
+for (const direction of ["UPHOLD", "WITHDRAW"]) {
+  test(`a full batch preserves spent rounds when a deferred dispute returns ${direction}`, (t) =>
+    assertFullBatchDispute(t, direction));
+}
+
+for (const atomicAssessment of [false, true]) {
+  test(`primary repairs retain the stable count across a compatible answer on ${atomicAssessment ? "an atomic" : "a replacement"} lineage`, async (t) => {
+    const owned = reviewFindings("R1").findings[0];
+    const local = { ...owned, problem: "A different issue in the sibling." };
+    const { f } = await fixture(t, {
+      runId: "11111111-1111-4111-8111-111111111111",
+      ownedFinding: owned,
+      atomicAssessment,
+      modeSettings: { maxSameFindingRounds: 3, maxFixRoundsPerStep: 8 },
+    });
+    attachOutputExhaustion(f);
+    let repairs = 0;
+    let confirmations = 0;
+    let workerTurns = 0;
+    let asked = false;
+    let implementationPaused = false;
+    let compatibilityTurns = 0;
+    const { question, options, whyBlocked, evidence } = reviewProductDecision();
+    const runWorker = f.runtime.adapters.worker.run;
+    f.runtime.adapters.worker.run = async (request) => {
+      const state = f.currentRun.pipelineState;
+      const ready = atomicAssessment
+        ? state.commitSizeAssessment.lineages.length > 0
+        : state.replacementExecution.separations[0]?.phase === "ready";
+      const sessionId =
+        request.session?.id ?? `primary-repair-${++workerTurns}`;
+      if (asked && request.schema === PLAN_COMPATIBILITY_SCHEMA) {
+        assert.deepEqual(state.primaryFindings, [local]);
+        assert.deepEqual(state.sameFindingRounds, { R1: 1 });
+        assert.equal(state.clarificationFrozen, false);
+        assert.throws(
+          () => normalizeExecutionState({ ...state, primaryFindings: [owned] }),
+          /primary findings are inapplicable/u,
+        );
+        if (++compatibilityTurns === 1)
+          throw outputExhaustion({ effect: "none" });
+      }
+      if (asked && request.schema === IMPLEMENTATION_SCHEMA) {
+        assert.ok(compatibilityTurns >= 2);
+        assert.equal(state.clarificationFrozen, true);
+        if (!atomicAssessment && !implementationPaused) {
+          implementationPaused = true;
+          return { structured: { result: implementationBlocked() }, sessionId };
+        }
+        await writeFile(
+          join(request.cwd, "answer.txt"),
+          "Compatible answer.\n",
+        );
+        return { structured: { result: implementationCompleted() }, sessionId };
+      }
+      if (ready && request.schema === CHECK_AND_FIX_SCHEMA) {
+        if (confirmations === 1 && !asked) {
+          asked = true;
+          return {
+            sessionId,
+            structured: {
+              status: "PRODUCT_DECISION_REQUIRED",
+              summary: "",
+              reason: "",
+              question,
+              options,
+              whyBlocked,
+              evidence,
+            },
+          };
+        }
+        if (repairs === confirmations) {
+          await writeFile(
+            join(request.cwd, "repair.txt"),
+            `Repair ${++repairs}\n`,
+          );
+          return {
+            structured: checkAndFix("CHANGED"),
+            sessionId,
+          };
+        }
+        return {
+          structured: checkAndFix(),
+          sessionId,
+        };
+      }
+      const response = await runWorker(request);
+      if (ready && request.schema === CANDIDATE_CLEAN_CONFIRM_SCHEMA) {
+        confirmations++;
+        return {
+          ...response,
+          structured: {
+            ...response.structured,
+            status: "FINDINGS",
+            findings: [local],
+          },
+        };
+      }
+      return response;
+    };
+
+    const paused = await f.run();
+    assert.equal(paused.pause?.reason, "product_decision_required");
+    assert.deepEqual(paused.pipelineState.primaryFindings, [local]);
+    assert.deepEqual(paused.pipelineState.sameFindingRounds, { R1: 1 });
+    const predecessor = atRepairVersions(structuredClone(paused), 33, 49);
+    delete predecessor.pipelineState.findingHistory;
+    const migrated = preparePipelineMigration(
+      predecessor,
+      planExecutionPipeline,
+    );
+    assert.equal(migrated.pipelineStateVersion, 50);
+    assert.deepEqual(migrated.pipelineState, predecessor.pipelineState);
+    assert.deepEqual(migrated.pause, paused.pause);
+    f.writeClarification(`${f.readClarification()}Behavior A.\n`);
+
+    const interrupted = JSON.parse(JSON.stringify(await f.run()));
+    assert.equal(interrupted.pause?.reason, "output_exhausted");
+    assert.equal(interrupted.pipelineStateVersion, 50);
+    assert.equal(interrupted.pipelineState.compatibilityCheckRequired, true);
+    planExecutionPipeline.workflow.validateRun(interrupted);
+    assert.throws(
+      () =>
+        planExecutionPipeline.validateCheckpoint(
+          atRepairVersions(interrupted, 33, 49),
+        ),
+      /Scoped finding evidence requires execution state 50/u,
+    );
+    if (!atomicAssessment) {
+      const saved = await f.run();
+      assert.equal(saved.pause?.reason, "environment_blocked");
+      assert.equal(saved.pause.resumeState, "IMPLEMENT");
+      assert.equal(saved.pipelineState.compatibilityCheckRequired, false);
+      assert.deepEqual(saved.pipelineState.primaryFindings, [local]);
+      await assertImplementationPauseVersion(t, saved);
+      await assertAnswerCancellation(t, saved);
+    }
+    const result = await f.run();
+    assert.equal(
+      result.pause?.reason,
+      "no_progress",
+      JSON.stringify(result.pause),
+    );
+    assert.equal(result.pause.resumeState, "CHECK_AND_FIX");
+    assert.deepEqual(result.pause.findingIds, [local.id]);
+    assert.equal(repairs, 3);
+    assert.equal(confirmations, 3);
+    assert.deepEqual(result.pipelineState.primaryFindings, [local]);
+    assert.deepEqual(result.pipelineState.sameFindingRounds, { R1: 3 });
+    if (atomicAssessment) {
+      assert.deepEqual(
+        result.pipelineState.effectivePlanRevisions.revisions,
+        [],
+      );
+    } else {
+      assert.deepEqual(
+        result.pipelineState.replacementExecution.findingAccounting[0]
+          .sameFindingRounds,
+        {},
+      );
+      await assertAnswerCancellation(
+        t,
+        {
+          ...result,
+          pause: null,
+          pipelineState: {
+            ...result.pipelineState,
+            workflowState: "CHECK_AND_FIX",
+          },
+        },
+        { predecessorEnvelopes: [33, 34] },
+      );
+    }
+  });
+}
+
+for (const [checkpoint, atomicAssessment, evidenceOnly, unchangedRepair] of [
+  ["REVIEW", false, false],
+  ["CONFIRM", false, false],
+  ["REVIEW", true, false],
+  ["REVIEW", true, false, true],
+  ["CONFIRM", false, "retry"],
+  ["CONFIRM", false, "override"],
+  ["CONFIRM", true, "mixed"],
+  ["CONFIRM", true, "bounded"],
+]) {
+  const behavior =
+    evidenceOnly === "override"
+      ? "terminal evidence can be overridden after exhaustion without replacing the candidate override"
+      : evidenceOnly === "mixed"
+        ? "mixed evidence rejection preserves the exact candidate override through repair on an atomic lineage"
+        : evidenceOnly === "bounded"
+          ? "mixed fix and dispute retains its deferred payload with 32 candidate overrides"
+          : evidenceOnly
+            ? "evidence-only rejection retains exact candidate approval"
+            : unchangedRepair
+              ? "an unchanged repair after a compatible answer retains the exact candidate override"
+              : `a same-ID finding after a compatible answer needs its own override at ${checkpoint}${atomicAssessment ? " on an atomic lineage" : ""}`;
+  test(behavior, async (t) => {
+    const owned = reviewFindings("R1").findings[0];
+    const replacement = {
+      ...owned,
+      problem: "A different issue in the sibling.",
+    };
+    const bounded = evidenceOnly === "bounded";
+    const mixed = evidenceOnly === "mixed" || bounded;
+    const content = reviewFindings("R2").findings[0];
+    const disputed = reviewFindings("R34").findings[0];
+    const candidateFindings = bounded
+      ? [
+          owned,
+          ...reviewFindings(
+            ...Array.from({ length: 31 }, (_, index) => `R${index + 3}`),
+          ).findings,
+        ]
+      : [owned];
+    const { f, commits } = await fixture(t, {
+      mode: "independent",
+      ownedFinding: owned,
+      atomicAssessment,
+      ...(evidenceOnly === "override" && {
+        runId: "11111111-1111-4111-8111-111111111111",
+      }),
+    });
+    attachOutputExhaustion(f);
+    let reviews = 0;
+    let answerAccepted = false;
+    let evidenceRejections = 0;
+    let evidenceFinalizations = 0;
+    let unchangedRepairs = 0;
+    let workerTurns = 0;
+    let consumed;
+    const verifyCommit = f.runtime.git.verifyCommit;
+    f.runtime.git.verifyCommit = (authorization) => {
+      if (f.currentRun.pipelineState.reviewResult?.findingReview !== undefined)
+        consumed = structuredClone(f.currentRun);
+      return verifyCommit(authorization);
+    };
+    const runWorker = f.runtime.adapters.worker.run;
+    f.runtime.adapters.worker.run = async (request) => {
+      const sessionId =
+        request.session?.id ?? `override-worker-${++workerTurns}`;
+      if (answerAccepted && request.schema === IMPLEMENTATION_SCHEMA)
+        return { structured: { result: implementationCompleted() }, sessionId };
+      if (
+        answerAccepted &&
+        (evidenceOnly || unchangedRepair) &&
+        request.schema === FINALIZATION_SCHEMA
+      ) {
+        evidenceFinalizations++;
+        return { structured: finalizationPassed(), sessionId };
+      }
+      if (request.schema === FINDING_RESOLUTION_SCHEMA) {
+        if (answerAccepted && unchangedRepair) {
+          unchangedRepairs++;
+          assert.deepEqual(f.currentRun.pipelineState.findings, [content]);
+          return {
+            structured: {
+              result: resolution({ id: content.id, decision: "FIX" }),
+            },
+            sessionId,
+          };
+        }
+        if (answerAccepted && mixed)
+          return {
+            structured: {
+              result: resolution(
+                { id: content.id, decision: "FIX" },
+                ...(bounded ? [{ id: disputed.id, decision: "DISPUTE" }] : []),
+              ),
+            },
+            sessionId,
+          };
+        if (answerAccepted) throw outputExhaustion({ effect: "none" });
+        return {
+          structured: { result: resolution({ id: owned.id, decision: "FIX" }) },
+          sessionId,
+        };
+      }
+      return runWorker(request);
+    };
+    const runReviewer = f.runtime.adapters.reviewer.run;
+    f.runtime.adapters.reviewer.run = async (request) => {
+      if (
+        bounded &&
+        request.schema === CANDIDATE_REVIEW_SCHEMA &&
+        f.currentRun.pipelineState.pendingDisputes.some(
+          ({ findingId }) => findingId === disputed.id,
+        )
+      )
+        throw outputExhaustion({ effect: "none" });
+      const response = await runReviewer(request);
+      if (f.currentRun.pipelineState.currentStep !== (atomicAssessment ? 1 : 2))
+        return response;
+      if (request.schema === CANDIDATE_REVIEW_SCHEMA) {
+        if (++reviews === 3) {
+          const {
+            finalizationFindingIds: _,
+            validationChange: __,
+            validationEvidence: ___,
+            ...structured
+          } = reviewProductDecision();
+          return { ...response, structured };
+        }
+        if (answerAccepted && unchangedRepair) {
+          const current = f.currentRun.pipelineState;
+          const fingerprint = current.repositoryBaseline.contentFingerprint;
+          assert.equal(
+            findingOverrideApplies(current, owned, fingerprint),
+            true,
+          );
+          assert.equal(
+            findingOverrideApplies(current, replacement, fingerprint),
+            false,
+          );
+          return {
+            ...response,
+            structured: {
+              ...response.structured,
+              status: "FINDINGS",
+              findings: unchangedRepairs === 0 ? [owned, content] : [owned],
+            },
+          };
+        }
+        return {
+          ...response,
+          structured: {
+            ...response.structured,
+            status: "FINDINGS",
+            findings: !answerAccepted
+              ? [owned]
+              : checkpoint === "REVIEW"
+                ? [replacement]
+                : candidateFindings,
+          },
+        };
+      }
+      if (answerAccepted && request.schema === REVIEW_SCHEMA) {
+        if (unchangedRepair) return response;
+        assert.equal(checkpoint, "CONFIRM");
+        if (evidenceOnly) {
+          if ((evidenceOnly === "retry" || mixed) && evidenceRejections > 0)
+            return response;
+          evidenceRejections++;
+          return {
+            ...response,
+            structured: {
+              ...reviewRejected(owned.id),
+              findings: mixed
+                ? [replacement, content, ...(bounded ? [disputed] : [])]
+                : [replacement],
+              finalizationFindingIds: [owned.id],
+            },
+          };
+        }
+        return {
+          ...response,
+          structured: { ...reviewFindings(owned.id), findings: [replacement] },
+        };
+      }
+      return response;
+    };
+
+    const settings = { maxSameFindingRounds: 1 };
+    const blocked = await f.run(settings);
+    assert.equal(blocked.pause?.reason, "no_progress");
+    const fingerprint = blocked.pipelineState.candidateReviewedFingerprint;
+    const action = { type: "override-finding", findingId: owned.id };
+    const paused = await f.run(settings, action);
+    assert.equal(paused.pause?.reason, "product_decision_required");
+    assert.deepEqual(paused.pipelineState.findingOverrides, [
+      createContentFindingOverride(owned, fingerprint),
+    ]);
+    if (bounded)
+      f.persistPipelineState({
+        ...paused.pipelineState,
+        previousFindings: candidateFindings,
+        findingOverrides: candidateFindings.map((finding) =>
+          createContentFindingOverride(finding, fingerprint),
+        ),
+      });
+    f.writeClarification(`${f.readClarification()}Behavior A.\n`);
+    answerAccepted = true;
+
+    const result = await f.run(settings);
+    if (unchangedRepair) {
+      assert.equal(result.pipelineState.workflowState, "DONE");
+      assert.equal(unchangedRepairs, 1);
+      assert.equal(commits(), 1);
+      assert.deepEqual(result.pipelineState.findingOverrides, [
+        createContentFindingOverride(owned, fingerprint),
+      ]);
+      return;
+    }
+    if (bounded) {
+      assert.equal(result.pause?.reason, "output_exhausted");
+      assert.equal(result.pause.resumeState, "REVIEW");
+      const saved = JSON.parse(JSON.stringify(result));
+      planExecutionPipeline.workflow.validateRun(saved);
+      const state = saved.pipelineState;
+      assert.deepEqual(
+        state.pendingDisputes.map(({ findingId }) => findingId),
+        [disputed.id],
+      );
+      assert.deepEqual(state.previousFindings, [
+        content,
+        disputed,
+        ...candidateFindings,
+      ]);
+      assert.equal(state.findingOverrides.length, 32);
+      assert.ok(
+        candidateFindings.every((finding) =>
+          findingOverrideApplies(state, finding, fingerprint),
+        ),
+      );
+      assert.throws(
+        () =>
+          normalizeExecutionState({
+            ...state,
+            findingOverrides: state.findingOverrides.slice(0, -1),
+          }),
+        /Supplemental previous findings require candidate overrides/u,
+      );
+      assert.throws(
+        () =>
+          planExecutionPipeline.validateCheckpoint(
+            atRepairVersions(saved, 33, 49),
+          ),
+        /Scoped finding evidence requires execution state 50/u,
+      );
+      assert.equal(commits(), 0);
+      return;
+    }
+    if (mixed) {
+      assert.equal(result.pipelineState.workflowState, "DONE");
+      assert.equal(commits(), 1);
+      assert.equal(evidenceFinalizations, 2);
+      assert.deepEqual(
+        result.pipelineState.effectivePlanRevisions.revisions,
+        [],
+      );
+      assert.deepEqual(result.pipelineState.candidateReviewResult.findingIds, [
+        owned.id,
+      ]);
+      assert.deepEqual(result.pipelineState.findingOverrides, [
+        createContentFindingOverride(owned, fingerprint),
+      ]);
+      const { patch } = f.transitions.find(
+        ({ options }) => options.activity?.kind === "evidence-rejected",
+      );
+      assert.deepEqual(patch.pipelineState.previousFindings, [content, owned]);
+      assert.deepEqual(patch.pipelineState.findings, [content]);
+      assert.deepEqual(
+        patch.pipelineState.finalizationRecovery.feedback.findings,
+        [replacement, content],
+      );
+      assert.equal(commitGatePassed(result.pipelineState), true);
+      return;
+    }
+    if (evidenceOnly) {
+      assert.ok(evidenceRejections > 0);
+      const { patch } = f.transitions.find(
+        ({ options }) => options.activity?.kind === "evidence-rejected",
+      );
+      const recovery = patch.pipelineState;
+      assert.equal(recovery.workflowState, "FINALIZE");
+      assert.deepEqual(recovery.previousFindings, [owned]);
+      assert.deepEqual(recovery.findingOverrides, [
+        createContentFindingOverride(owned, fingerprint),
+      ]);
+      assert.deepEqual(recovery.finalizationRecovery.feedback.findings, [
+        replacement,
+      ]);
+      assert.equal(recovery.candidateReviewedFingerprint, fingerprint);
+      let completed = result;
+      if (evidenceOnly === "override") {
+        assert.equal(result.pause?.reason, "finalization_evidence_rejected");
+        assert.equal(evidenceFinalizations, 3);
+        assert.equal(commits(), 1);
+        const predecessor = atRepairVersions(
+          JSON.parse(JSON.stringify(result)),
+          33,
+          49,
+        );
+        delete predecessor.pipelineState.candidateReviewResult
+          .findingFingerprints;
+        predecessor.pipelineState.findingOverrides =
+          predecessor.pipelineState.findingOverrides.map(
+            ({ findingId, fingerprint }) => ({ findingId, fingerprint }),
+          );
+        for (const entry of predecessor.pipelineState.replacementExecution
+          .findingAccounting)
+          entry.findingOverrides = entry.findingOverrides.map(
+            ({ findingId, fingerprint }) => ({ findingId, fingerprint }),
+          );
+        const saved = preparePipelineMigration(
+          predecessor,
+          planExecutionPipeline,
+        );
+        assert.deepEqual(saved.pipelineState, {
+          ...predecessor.pipelineState,
+          candidateReviewResult: {
+            ...predecessor.pipelineState.candidateReviewResult,
+            legacyOverrideFindingIds: [owned.id],
+          },
+        });
+        assert.deepEqual(saved.pause, result.pause);
+        planExecutionPipeline.workflow.validateRun(saved);
+        planExecutionPipeline.validateResumeAction(saved, action);
+        assert.ok(
+          planExecutionPipeline.projections
+            .pause(saved)
+            .nextActions.some(
+              ({ action }) =>
+                action?.type === "override-finding" &&
+                action.findingId === owned.id,
+            ),
+        );
+        await assertEvictedLegacyEvidenceOverrideMigration(
+          t,
+          result,
+          owned,
+          fingerprint,
+        );
+        completed = await f.run(settings, action);
+        assert.equal(evidenceFinalizations, 4);
+        assert.equal(evidenceRejections, 4);
+        assert.equal(
+          completed.pipelineState.reviewResult.validationChange,
+          "REJECTED",
+        );
+        assert.deepEqual(completed.pipelineState.previousFindings, [owned]);
+        assert.deepEqual(completed.pipelineState.reviewResult.findingReview, {
+          findings: [replacement],
+          finalizationFindingIds: [owned.id],
+        });
+        assert.deepEqual(completed.pipelineState.findingOverrides, [
+          createContentFindingOverride(owned, fingerprint),
+          {
+            findingId: owned.id,
+            fingerprint,
+            findingFingerprint: hash(JSON.stringify(replacement)),
+          },
+        ]);
+        assert.throws(
+          () =>
+            planExecutionPipeline.validateCheckpoint(
+              atRepairVersions(completed, 33, 49),
+            ),
+          /Scoped finding evidence requires execution state 50/u,
+        );
+        const missingTerminalOverride = structuredClone(completed);
+        missingTerminalOverride.pipelineState.findingOverrides.pop();
+        assert.throws(() =>
+          planExecutionPipeline.workflow.validateRun(missingTerminalOverride),
+        );
+        const missingCandidateOverride = structuredClone(completed);
+        missingCandidateOverride.pipelineState.findingOverrides.shift();
+        for (const entry of missingCandidateOverride.pipelineState
+          .replacementExecution.findingAccounting)
+          entry.findingOverrides = entry.findingOverrides.filter(
+            (grant) =>
+              grant.contentFindingFingerprint !== hash(JSON.stringify(owned)),
+          );
+        assert.throws(() =>
+          planExecutionPipeline.workflow.validateRun(missingCandidateOverride),
+        );
+        const missingTerminalFindings = structuredClone(completed);
+        delete missingTerminalFindings.pipelineState.reviewResult.findingReview;
+        missingTerminalFindings.pipelineState.findingOverrides.pop();
+        assert.equal(
+          commitGatePassed(missingTerminalFindings.pipelineState),
+          false,
+        );
+        assert.throws(() =>
+          planExecutionPipeline.workflow.validateRun(missingTerminalFindings),
+        );
+        assert.throws(
+          () =>
+            planExecutionPipeline.validateCheckpoint(missingTerminalFindings),
+          /Rejected terminal review requires finding evidence/u,
+        );
+
+        // A saved predecessor used its ordinary override for the terminal result.
+        const legacy = atRepairVersions(structuredClone(consumed), 33, 49);
+        assert.equal(legacy.pipelineState.pendingCommit.status, "consumed");
+        delete legacy.pipelineState.reviewResult.findingReview;
+        delete legacy.pipelineState.candidateReviewResult.findingFingerprints;
+        legacy.pipelineState.findingOverrides.pop();
+        legacy.pipelineState.findingOverrides = [
+          { findingId: owned.id, fingerprint },
+        ];
+        for (const entry of legacy.pipelineState.replacementExecution
+          .findingAccounting)
+          entry.findingOverrides = entry.findingOverrides.map(
+            ({ findingId, fingerprint }) => ({ findingId, fingerprint }),
+          );
+        legacy.pipelineState.previousFindings = [replacement];
+        const migrated = preparePipelineMigration(
+          legacy,
+          planExecutionPipeline,
+        );
+        assert.deepEqual(migrated.pipelineState.reviewResult.findingReview, {
+          legacy: true,
+        });
+        assert.deepEqual(
+          migrated.pipelineState.pendingCommit,
+          legacy.pipelineState.pendingCommit,
+        );
+        assert.equal(commitGatePassed(migrated.pipelineState), true);
+        await assertLegacyFindingReviewMigration(
+          t,
+          legacy,
+          migrated.pipelineState,
+        );
+      }
+      assert.equal(completed.pipelineState.workflowState, "DONE");
+      assert.equal(commits(), 2);
+      return;
+    }
+    assert.equal(
+      result.pause?.reason,
+      "output_exhausted",
+      JSON.stringify(result.pause),
+    );
+    assert.equal(result.pause.resumeState, "RESOLVE_FINDINGS");
+    assert.equal(
+      result.pipelineState.repositoryBaseline.contentFingerprint,
+      fingerprint,
+    );
+    assert.deepEqual(result.pipelineState.findings, [replacement]);
+    assert.deepEqual(result.pipelineState.findingOverrides, []);
+    if (atomicAssessment) {
+      assert.deepEqual(
+        result.pipelineState.effectivePlanRevisions.revisions,
+        [],
+      );
+      assert.equal(
+        result.pipelineState.replacementExecution.inputChanges[0].revision,
+        0,
+      );
+      assert.equal(commits(), 0);
+    } else {
+      assert.deepEqual(
+        result.pipelineState.replacementExecution.findingAccounting[0]
+          .findingOverrides,
+        [createContentFindingOverride(owned, fingerprint)],
+      );
+      assert.equal(commits(), 1);
+    }
+  });
+}
 
 test("a sibling cannot rename an unchanged owned finding to bypass its prior decisions", async (t) => {
   const { f, commits } = await fixture(t, {
@@ -1853,9 +3664,20 @@ function atRepairVersions(run, schemaVersion, pipelineStateVersion) {
     pipelineStateVersion,
     runtimeCompatibility: {
       ...run.runtimeCompatibility,
+      runnerVersion: pipelineStateVersion >= 50 ? 2 : 1,
       runStateVersion: schemaVersion,
     },
   };
+}
+
+function withoutFindingHistory({ findingHistory: _history, ...state }) {
+  return state;
+}
+
+function withoutCandidateFindingScope(pipelineState) {
+  const { findingFingerprints: _scope, ...candidateReviewResult } =
+    pipelineState.candidateReviewResult;
+  return { ...pipelineState, candidateReviewResult };
 }
 
 async function repairPauseStore(t, saved, pipelineStateVersion) {
@@ -1875,7 +3697,8 @@ async function repairPauseStore(t, saved, pipelineStateVersion) {
     childSessions: saved.sessionLineage.children,
     pipelineState: {
       ...saved.pipelineState,
-      workflowState: saved.pause.resumeState,
+      workflowState:
+        saved.pause?.resumeState ?? saved.pipelineState.workflowState,
     },
   });
   t.after(() => lease.release().catch(() => {}));
@@ -1903,8 +3726,470 @@ function invalidRepairPause(message) {
     (error.cause?.message ?? error.message).includes(message);
 }
 
+test("a journaled legacy content grant migrates with only its original payload", async (t) => {
+  const review = reviewFindings("R1");
+  const fix = resolution({ id: "R1", decision: "FIX" });
+  const f = await createFixture(t, {
+    runId: "11111111-1111-4111-8111-111111111111",
+    workReviewer: [review, review],
+    workWorker: [
+      implementationCompleted(),
+      finalizationPassed(),
+      fix,
+      finalizationPassed(),
+      fix,
+    ],
+  });
+  const paused = await f.run({ maxFixRoundsPerStep: 1 });
+  assert.equal(paused.pause?.reason, "fix_limit_reached");
+  const [finding] = paused.pipelineState.findings;
+  const fingerprint = paused.pipelineState.candidateReviewedFingerprint;
+  await f.run({}, { type: "override-finding", findingId: finding.id });
+  const disposition = f.transitions.find(
+    ({ options }) => options.activity?.kind === "finding-overridden",
+  );
+  const predecessor = structuredClone(paused);
+  delete predecessor.pipelineState.findingHistory;
+  delete predecessor.pipelineState.candidateReviewResult.findingFingerprints;
+  const { store, open, lease, state } = await repairPauseStore(
+    t,
+    predecessor,
+    49,
+  );
+  await store.transitionRun(lease, {
+    pipelineState: predecessor.pipelineState,
+    pause: predecessor.pause,
+  });
+  const saved = await store.transitionRun(
+    lease,
+    {
+      ...disposition.patch,
+      pipelineState: {
+        ...withoutFindingHistory(disposition.patch.pipelineState),
+        findingOverrides: [{ findingId: finding.id, fingerprint }],
+      },
+    },
+    { activity: disposition.options.activity },
+  );
+  const migrated = await store.migrateRun(
+    lease,
+    preparePipelineMigration(saved, planExecutionPipeline),
+    {
+      activity: {
+        actor: "runner",
+        phase: "runtime",
+        kind: "migrated",
+        message: "Upgrade content finding evidence.",
+      },
+    },
+  );
+  await lease.release();
+  const reloaded = await open().loadRun(state.runId);
+  assert.deepEqual(reloaded, migrated);
+  assert.deepEqual(reloaded.pipelineState.findingOverrides, [
+    createContentFindingOverride(finding, fingerprint),
+  ]);
+  assert.equal(
+    findingOverrideApplies(reloaded.pipelineState, finding, fingerprint),
+    true,
+  );
+  assert.equal(
+    findingOverrideApplies(
+      reloaded.pipelineState,
+      { ...finding, problem: "A distinct finding with the same ID." },
+      fingerprint,
+    ),
+    false,
+  );
+});
+
+async function assertImplementationPauseVersion(t, saved) {
+  const { store, open, lease, state, statePath, eventsPath, readBytes } =
+    await repairPauseStore(t, saved, planExecutionPipeline.stateVersion);
+  const { runId } = state;
+  const patch = { pipelineState: saved.pipelineState, pause: saved.pause };
+  const direct = await store.transitionRun(lease, patch);
+  const request = await store.requestOperatorStop({
+    runId,
+    expectedRevision: direct.revision,
+    kind: "pause_requested",
+    idempotencyKey: "retain-implementation-pause",
+  });
+  const pending = await store.loadRun(runId);
+  const retained = await store.completeOperatorStop(lease, {
+    requestId: request.requestId,
+    patch: stopSettlement(pending, patch, null).patch,
+  });
+  await lease.release();
+  assert.deepEqual(await open().loadRun(runId), retained);
+
+  const [, journal] = await readBytes();
+  const events = journal
+    .trimEnd()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  const refused = invalidRepairPause(
+    "Scoped finding evidence requires execution state 50.",
+  );
+  for (const checkpoint of [direct, retained]) {
+    const predecessor = (event, last) => ({
+      ...event,
+      schemaVersion: 33,
+      state: atRepairVersions(
+        {
+          ...event.state,
+          pipelineState: {
+            ...withoutFindingHistory(event.state.pipelineState),
+            // Present the scoped payload only at the checkpoint under test.
+            primaryFindings: last ? saved.pipelineState.primaryFindings : [],
+          },
+        },
+        33,
+        49,
+      ),
+    });
+    const prefix = events
+      .slice(0, checkpoint.revision - 1)
+      .map((event) => predecessor(event, false));
+    const last = predecessor(events[checkpoint.revision - 1], true);
+    const encode = (values) =>
+      `${values.map((entry) => JSON.stringify(entry)).join("\n")}\n`;
+    await writeFile(eventsPath, encode(prefix));
+    await writeFile(statePath, JSON.stringify(prefix.at(-1).state));
+    assert.deepEqual(await open().loadRun(runId), prefix.at(-1).state);
+    await writeFile(eventsPath, encode([...prefix, last]));
+    await assert.rejects(open().loadRun(runId), refused);
+    await writeFile(statePath, JSON.stringify(last.state));
+    await assert.rejects(open().loadRun(runId), refused);
+  }
+}
+
+async function assertAnswerCancellation(
+  t,
+  saved,
+  { predecessorEnvelopes = [] } = {},
+) {
+  const { store, open, lease, state, statePath, eventsPath, readBytes } =
+    await repairPauseStore(
+      t,
+      { ...saved, pipelineState: withoutFindingHistory(saved.pipelineState) },
+      planExecutionPipeline.stateVersion,
+    );
+  const patch = { pipelineState: saved.pipelineState, pause: saved.pause };
+  const checkpoint =
+    saved.pause === null && saved.pipelineState.findingHistory === undefined
+      ? state
+      : await store.transitionRun(lease, patch);
+  await store.requestOperatorStop({
+    runId: state.runId,
+    expectedRevision: checkpoint.revision,
+    kind: "cancel_requested",
+    idempotencyKey: "cancel-after-compatible-answer",
+  });
+  const canceled = await store.settleCheckpoint(
+    lease,
+    (pending) => stopSettlement(pending, patch, null),
+    { validate: planExecutionPipeline.workflow.validateRun },
+  );
+  await lease.release();
+  const reloaded = await open().loadRun(state.runId);
+  assert.deepEqual(reloaded, canceled);
+  assert.equal(reloaded.pipelineState.workflowState, "CANCELED");
+  assert.equal(reloaded.pause.reason, "operator_canceled");
+  assert.equal(
+    reloaded.pause.operatorResume.workflowState,
+    saved.pipelineState.workflowState,
+  );
+  assert.deepEqual(reloaded.pause.operatorResume.pause, saved.pause);
+  assert.deepEqual(reloaded.hashes, saved.hashes);
+  planExecutionPipeline.workflow.validateRun(reloaded);
+  const history = normalizeExecutionState(reloaded.pipelineState);
+  assert.deepEqual(history, {
+    ...saved.pipelineState,
+    workflowState: "CANCELED",
+  });
+  if (history.primaryFindings.length > 0)
+    assert.throws(
+      () => normalizeExecutionState({ ...history, workReports: [] }),
+      /primary findings are inapplicable/u,
+    );
+
+  for (const envelope of predecessorEnvelopes) {
+    const [, journal] = await readBytes();
+    const events = journal
+      .trimEnd()
+      .split("\n")
+      .map((line) => {
+        const event = JSON.parse(line);
+        return {
+          ...event,
+          schemaVersion: envelope,
+          state: atRepairVersions(
+            {
+              ...event.state,
+              pipelineState: withoutFindingHistory(event.state.pipelineState),
+            },
+            envelope,
+            49,
+          ),
+        };
+      });
+    const prefix = events.slice(0, -1);
+    const encode = (records) => records.map(JSON.stringify).join("\n") + "\n";
+    await writeFile(eventsPath, encode(prefix));
+    await writeFile(statePath, JSON.stringify(prefix.at(-1).state));
+    assert.deepEqual(await open().loadRun(state.runId), prefix.at(-1).state);
+    await writeFile(eventsPath, encode(events));
+    const predecessor = events.at(-1).state;
+    const cold = open();
+    assert.deepEqual(
+      await cold.loadRun(state.runId, { observe: true }),
+      predecessor,
+    );
+    await writeFile(statePath, JSON.stringify(predecessor));
+    const compatible = preparePipelineMigration(
+      predecessor,
+      planExecutionPipeline,
+    );
+    const migrationLease = await cold.acquireRunLease(state.runId);
+    try {
+      const migrated = await cold.migrateRun(migrationLease, compatible, {
+        activity: {
+          actor: "runner",
+          phase: "runtime",
+          kind: "migrated",
+          message: "Migrated the canceled checkpoint.",
+        },
+      });
+      assert.equal(migrated.pipelineStateVersion, 50);
+      assert.deepEqual(migrated.pipelineState, predecessor.pipelineState);
+      assert.deepEqual(migrated.pause, predecessor.pause);
+      assert.deepEqual(migrated.counters, predecessor.counters);
+      assert.deepEqual(await open().loadRun(state.runId), migrated);
+    } finally {
+      await migrationLease.release();
+      await writeFile(eventsPath, journal);
+      await writeFile(statePath, JSON.stringify(canceled));
+    }
+  }
+}
+
+async function assertEvictedLegacyEvidenceOverrideMigration(
+  t,
+  saved,
+  finding,
+  fingerprint,
+) {
+  const { pipelineState } = saved;
+  const grant = { findingId: finding.id, fingerprint };
+  const feedback = {
+    ...pipelineState.finalizationRecovery.feedback,
+    findings: [finding],
+  };
+  const predecessor = {
+    ...pipelineState,
+    findingOverrides: [],
+    candidateReviewResult: {
+      status: "APPROVED",
+      findingIds: [],
+      fingerprint: pipelineState.candidateReviewResult.fingerprint,
+    },
+    finalizationRecovery: { ...pipelineState.finalizationRecovery, feedback },
+    replacementExecution: {
+      ...pipelineState.replacementExecution,
+      findingAccounting:
+        pipelineState.replacementExecution.findingAccounting.map((entry) => ({
+          ...entry,
+          findingOverrides: [],
+        })),
+    },
+  };
+  const { store, open, lease, state, statePath, eventsPath, readBytes } =
+    await repairPauseStore(t, { ...saved, pipelineState: predecessor }, 49);
+  const [, journal] = await readBytes();
+  const initial = atRepairVersions(state, 33, 49);
+  await writeFile(statePath, JSON.stringify(initial));
+  const first = { ...JSON.parse(journal), schemaVersion: 33, state: initial };
+  await writeFile(eventsPath, `${JSON.stringify(first)}\n`);
+
+  await store.transitionRun(lease, {
+    pipelineState: predecessor,
+    pause: saved.pause,
+  });
+  const accounting = predecessor.replacementExecution.findingAccounting;
+  assert.ok(accounting.some(({ id }) => id === finding.id));
+  const overridden = {
+    ...predecessor,
+    workflowState: "FINALIZE",
+    findingOverrides: [grant],
+    finalizationRecovery: {
+      ...predecessor.finalizationRecovery,
+      feedback: { ...feedback, findings: [], finalizationFindingIds: [] },
+    },
+    replacementExecution: {
+      ...predecessor.replacementExecution,
+      findingAccounting: accounting.map((entry) =>
+        entry.id === finding.id
+          ? { ...entry, findingOverrides: [grant] }
+          : entry,
+      ),
+    },
+  };
+  await store.transitionRun(
+    lease,
+    { pipelineState: overridden, pause: null },
+    {
+      activity: {
+        actor: "runner",
+        phase: "finalization",
+        kind: "finding-overridden",
+        message: "Terminal evidence finding explicitly overridden.",
+      },
+    },
+  );
+  const subsequentOverrides = Array.from({ length: 32 }, (_, index) => ({
+    findingId: `R${index + 2}`,
+    fingerprint,
+  }));
+  await store.transitionRun(lease, {
+    pipelineState: { ...overridden, findingOverrides: subsequentOverrides },
+  });
+  await lease.release();
+
+  const cold = open();
+  const evicted = await cold.loadRun(state.runId);
+  assert.deepEqual(
+    evicted.pipelineState.replacementExecution.findingAccounting.find(
+      ({ id }) => id === finding.id,
+    ).findingOverrides,
+    [grant],
+  );
+  const coldLease = await cold.acquireRunLease(state.runId);
+  try {
+    await cold.migrateRun(
+      coldLease,
+      preparePipelineMigration(evicted, planExecutionPipeline),
+      {
+        activity: {
+          actor: "runner",
+          phase: "runtime",
+          kind: "migrated",
+          message: "Upgrade terminal finding evidence.",
+        },
+      },
+    );
+  } finally {
+    await coldLease.release();
+  }
+  const reloaded = await open().loadRun(state.runId);
+  assert.equal(reloaded.schemaVersion, 34);
+  assert.deepEqual(
+    reloaded.pipelineState.findingOverrides,
+    subsequentOverrides,
+  );
+  assert.deepEqual(
+    reloaded.pipelineState.replacementExecution.findingAccounting,
+    accounting,
+  );
+  assert.equal(
+    findingOverrideApplies(reloaded.pipelineState, finding, fingerprint),
+    false,
+  );
+  const { events } = await cold.loadRunHistory(state.runId, {
+    includeMigrationProof: true,
+  });
+  assert.ok(
+    events.some(({ activity }) => activity?.kind === "finding-overridden"),
+  );
+
+  // Replay the alternative predecessor continuation where the ledger projects
+  // its saved grant into working state again before migration.
+  const restored = { ...evicted, pipelineState: overridden };
+  const proof = planExecutionPipeline.assertProposedTransition(
+    evicted,
+    restored,
+    null,
+    events.at(-1).migrationProof,
+  );
+  const migrated = migratePipelineState(restored, 50, proof);
+  assert.equal(findingOverrideApplies(migrated, finding, fingerprint), false);
+  assert.equal(
+    findingOverrideApplies(migrated, finding, fingerprint, true),
+    true,
+  );
+
+  const [, migratedJournal] = await readBytes();
+  const unprovenJournal = migratedJournal
+    .trimEnd()
+    .split("\n")
+    .map((line) => {
+      const event = JSON.parse(line);
+      return event.activity?.kind === "finding-overridden"
+        ? JSON.stringify({ ...event, activity: null })
+        : line;
+    })
+    .join("\n");
+  await writeFile(eventsPath, `${unprovenJournal}\n`);
+  await assert.rejects(
+    open().loadRun(state.runId),
+    (error) =>
+      error.cause?.message ===
+      "Migrated finding authority must match the predecessor and its journaled dispositions.",
+  );
+  await writeFile(eventsPath, migratedJournal);
+}
+
+async function assertLegacyFindingReviewMigration(t, legacy, pipelineState) {
+  const { store, open, lease, state, statePath, eventsPath, readBytes } =
+    await repairPauseStore(
+      t,
+      { ...legacy, pause: { resumeState: "COMMIT" } },
+      49,
+    );
+  const predecessor = atRepairVersions(state, 33, 49);
+  const [, journal] = await readBytes();
+  const event = {
+    ...JSON.parse(journal),
+    schemaVersion: 33,
+    state: predecessor,
+  };
+  await writeFile(eventsPath, `${JSON.stringify(event)}\n`);
+  await writeFile(statePath, JSON.stringify(predecessor));
+
+  const migrated = await store.migrateRun(
+    lease,
+    {
+      pipelineStateVersion: planExecutionPipeline.stateVersion,
+      pipelineState,
+    },
+    {
+      activity: {
+        actor: "runner",
+        phase: "runtime",
+        kind: "migrated",
+        message: "Upgrade terminal finding evidence.",
+      },
+    },
+  );
+  assert.equal(migrated.schemaVersion, 34);
+  const before = await readBytes();
+  await assert.rejects(
+    store.transitionRun(lease, {
+      pipelineState: { ...pipelineState, previousFindings: [] },
+    }),
+    /requires its saved predecessor/u,
+  );
+  assert.deepEqual(await readBytes(), before);
+  await lease.release();
+  assert.deepEqual(await open().loadRun(state.runId), migrated);
+}
+
 async function roundTripRepairPause(t, saved) {
-  const f = await repairPauseStore(t, saved, 49);
+  const f = await repairPauseStore(
+    t,
+    saved,
+    planExecutionPipeline.stateVersion,
+  );
   const { store, lease, stateRoot, statePath, eventsPath, readBytes } = f;
   const { runId } = f.state;
   const patch = { pipelineState: saved.pipelineState, pause: saved.pause };
@@ -1926,7 +4211,7 @@ async function roundTripRepairPause(t, saved) {
   }
   const direct = await store.transitionRun(lease, patch);
   assert.equal(direct.schemaVersion, RUN_STATE_SCHEMA_VERSION);
-  assert.equal(direct.pipelineStateVersion, 49);
+  assert.equal(direct.pipelineStateVersion, planExecutionPipeline.stateVersion);
   const request = await store.requestOperatorStop({
     runId,
     expectedRevision: direct.revision,
@@ -1995,7 +4280,14 @@ async function roundTripRepairPause(t, saved) {
   ];
   const first = JSON.parse(events[0]);
   for (const [envelope, execution] of belowMinimum) {
-    const predecessor = atRepairVersions(first.state, envelope, execution);
+    const predecessor = atRepairVersions(
+      {
+        ...first.state,
+        pipelineState: withoutCandidateFindingScope(first.state.pipelineState),
+      },
+      envelope,
+      execution,
+    );
     const stateBytes = JSON.stringify(predecessor);
     const eventBytes = `${JSON.stringify({
       ...first,
@@ -2009,7 +4301,10 @@ async function roundTripRepairPause(t, saved) {
     try {
       for (const pause of [direct.pause, retained.pause]) {
         await assert.rejects(
-          writer.transitionRun(lease, { ...patch, pause }),
+          writer.transitionRun(lease, {
+            pipelineState: withoutCandidateFindingScope(patch.pipelineState),
+            pause,
+          }),
           floor,
         );
         assert.deepEqual(await readBytes(), [stateBytes, eventBytes]);
@@ -2028,7 +4323,16 @@ async function roundTripRepairPause(t, saved) {
         : invalidRetained;
     for (const [bad, refused] of [
       ...belowMinimum.map(([envelope, execution]) => [
-        atRepairVersions(checkpoint, envelope, execution),
+        atRepairVersions(
+          {
+            ...checkpoint,
+            pipelineState: withoutCandidateFindingScope(
+              checkpoint.pipelineState,
+            ),
+          },
+          envelope,
+          execution,
+        ),
         floor,
       ]),
       ...invalidCheckpoints.map(([pause, refused]) => [
@@ -2071,7 +4375,7 @@ async function roundTripRepairPause(t, saved) {
 
 async function assertRepairPausePhaseBinding(t, saved) {
   const { store, open, lease, state, statePath, eventsPath, readBytes } =
-    await repairPauseStore(t, saved, 49);
+    await repairPauseStore(t, saved, planExecutionPipeline.stateVersion);
   assert.equal(saved.pause.resumeState, "REVIEW");
   const pause = { ...saved.pause, resumeState: "IMPLEMENT" };
   const unbound = { ...pause };
@@ -2179,11 +4483,12 @@ async function assertRepairPausePhaseBinding(t, saved) {
   }
 }
 
-async function migrateCumulativeRepairPause(t, saved) {
+async function migrateCumulativeRepairPause(t, saved, envelope) {
+  const pipelineState = withoutCandidateFindingScope(saved.pipelineState);
   const { store, open, lease, statePath, eventsPath, readBytes } =
-    await repairPauseStore(t, saved, 49);
+    await repairPauseStore(t, { ...saved, pipelineState }, 49);
   const direct = await store.transitionRun(lease, {
-    pipelineState: saved.pipelineState,
+    pipelineState,
     pause: saved.pause,
   });
   await lease.release();
@@ -2192,11 +4497,11 @@ async function migrateCumulativeRepairPause(t, saved) {
     const event = JSON.parse(line);
     return JSON.stringify({
       ...event,
-      schemaVersion: 33,
-      state: atRepairVersions(event.state, 33, 49),
+      schemaVersion: envelope,
+      state: atRepairVersions(event.state, envelope, 49),
     });
   });
-  const predecessor = atRepairVersions(direct, 33, 49);
+  const predecessor = atRepairVersions(direct, envelope, 49);
   const snapshot = JSON.stringify(predecessor);
   const { runId } = predecessor;
   await writeFile(eventsPath, prefix);
@@ -2209,10 +4514,10 @@ async function migrateCumulativeRepairPause(t, saved) {
     runId,
     expectedRevision: predecessor.revision,
     kind: "pause_requested",
-    idempotencyKey: "pause-before-scratch-envelope",
+    idempotencyKey: "pause-before-scoped-finding-evidence",
   });
   const pending = await open().loadRun(runId);
-  assert.equal(pending.schemaVersion, 33);
+  assert.equal(pending.schemaVersion, envelope);
   assert.equal(pending.pipelineStateVersion, 49);
   assert.equal(pending.revision, request.revision);
   assert.deepEqual(await cold.loadStopCheckpoint(runId), predecessor);
@@ -2235,7 +4540,11 @@ async function migrateCumulativeRepairPause(t, saved) {
       },
     );
     assert.deepEqual(migrated, {
-      ...atRepairVersions(pending, RUN_STATE_SCHEMA_VERSION, 49),
+      ...atRepairVersions(
+        pending,
+        RUN_STATE_SCHEMA_VERSION,
+        planExecutionPipeline.stateVersion,
+      ),
       revision: pending.revision + 1,
       updatedAt: migrated.updatedAt,
     });
@@ -2328,7 +4637,10 @@ async function migrateLegacyRepairPause(t, saved, grant, envelope) {
       },
     });
     assert.equal(migrated.schemaVersion, RUN_STATE_SCHEMA_VERSION);
-    assert.equal(migrated.pipelineStateVersion, 49);
+    assert.equal(
+      migrated.pipelineStateVersion,
+      planExecutionPipeline.stateVersion,
+    );
     assert.equal(migrated.revision, request.revision + 1);
     assert.deepEqual(migrated.stopRequest, pending.stopRequest);
     const { patch } = stopSettlement(
@@ -2429,12 +4741,12 @@ test("an exhausted replacement repair reloads at REVIEW and a grant retries only
   );
 
   const grant = { type: "extra-fix-rounds", amount: 1 };
-  await t.test(
-    "envelope 33 preserves the repair through stop, migration and cold replay",
-    async (t) => {
-      await migrateCumulativeRepairPause(t, saved);
-    },
-  );
+  for (const envelope of [33, 34]) {
+    await t.test(
+      `envelope ${envelope} preserves the repair through stop, migration and cold replay`,
+      (t) => migrateCumulativeRepairPause(t, saved, envelope),
+    );
+  }
   const restoredCheckpoint = await roundTripRepairPause(t, saved);
   const override = { type: "override-finding", findingId: "R1" };
   const ordinaryFixPause = {

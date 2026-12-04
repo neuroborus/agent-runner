@@ -24,6 +24,10 @@ incrementally and require the final replayed state to match the inspected run.
 When operator-stop recovery needs journal history, Runner prepares it against
 the certified stop snapshot, which can include a cancellation accepted during
 reconciliation activity publication.
+When a pipeline version advances, replay retains any predecessor pipeline
+proof at that migration revision. Recovery requests it through the same
+byte-certified event stream in strict reads and detached observations. The
+proof stays private and authorizes no mutation.
 Plan execution binds legacy terminal confirmation eligibility to the inspected
 run object and revision; no history or recovery authorization is serialized
 into public run data. Status may project supported migrations in memory, while
@@ -77,9 +81,10 @@ number of segments, and no authoritative record is removed to save memory.
 
 Each store instance may retain at most eight validated journal checkpoints with
 a combined 16 MiB serialized footprint (counting shared references conservatively).
-A checkpoint contains only the last two adjacent events, the current stop's
-continuity proof, segment bindings, snapshot metadata, and bounded public
-projection records. Each stable validated scan produces an operation-local prefix
+A checkpoint contains only the last two adjacent events, current stop and
+pipeline continuity proofs, predecessor proofs for pipeline migrations,
+segment bindings, snapshot metadata, and bounded public projection records.
+Each stable validated scan produces an operation-local prefix
 certificate independently of optional checkpoint admission. It binds the run,
 first and last revisions, directory identity, ordered contiguous segment names,
 and each segment's revision endpoints, file identity, and exact `[0, length)`

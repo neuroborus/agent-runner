@@ -23,6 +23,7 @@ test("legacy confirmation proof crosses authentic persisted migration history", 
     );
     // A migration marks old context provisional; it cannot synthesize a review.
     for (const event of events) {
+      event.state.runtimeCompatibility.runnerVersion = 1;
       delete event.state.pipelineState.pendingClarificationAppend;
       delete event.state.pipelineState.clarificationRoot;
       delete event.state.pipelineState.validationMigrationDisagreement;

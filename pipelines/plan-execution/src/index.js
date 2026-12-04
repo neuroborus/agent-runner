@@ -2,6 +2,7 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
 import {
+  completedStepCount,
   planKindPolicy,
   PLAN_KIND_SETTING,
   resolveExecutionWorkspace,
@@ -44,6 +45,18 @@ import {
 } from "./effective-plan.js";
 import { projectPlanProgress, renderPlanProgress } from "./plan-progress.js";
 import {
+  bindLegacyFindingOverrides,
+  certifyLegacyFindingOverrides,
+  migrateLegacyFindingReviews,
+} from "./legacy-finding-overrides.js";
+import {
+  findingHistoryScope,
+  findingOverrideApplies,
+  historicalFindingDecisionsMatch,
+  isScopedFindingOverride,
+} from "./replacement-findings.js";
+import { preservesProductDecisionLineage } from "./replacement-inputs.js";
+import {
   clearedCandidateAndTerminalGate,
   finalizationGatePassed,
 } from "./gate-evidence.js";
@@ -83,18 +96,22 @@ import {
   CLARIFICATION_CHECKS,
   DEFAULT_FINALIZATION_POLICY,
   EMPTY_TRUSTED_VALIDATION,
+  MAX_ITEMS,
   MAX_SEMANTIC_FINALIZATION_RETRIES,
   PLAN_EXECUTION_STATE_VERSION,
   appendCheckpointFingerprint,
+  assertFindingHistory,
   createFinalizationRecovery,
   commitLaunchConstraint,
   commitModelSelectionConstraint,
   commitReadinessConstraint,
   finalizationFeedbackFindings,
-  findingFingerprint,
+  findingOverrideTarget,
   isFinalizationPolicy,
   isOutputDiagnostic,
   matchesRefinementOutputCheckpoint,
+  normalizePersistedCandidateReview,
+  normalizePersistedReview,
   resolveActiveRoles,
   sha256,
   snapshotChangeEvidence,
@@ -540,15 +557,16 @@ function resumeActionApplies(run, action) {
 }
 
 function publicFindings(state) {
-  return [
-    ...new Map(
-      [
-        ...(Array.isArray(state.findings) ? state.findings : []),
-        ...(Array.isArray(state.primaryFindings) ? state.primaryFindings : []),
-        ...finalizationFeedbackFindings(state),
-      ].map((finding) => [finding.id, finding]),
-    ).values(),
-  ];
+  const findings = Array.isArray(state.findings) ? state.findings : [];
+  const projected = new Map(
+    [
+      ...findings,
+      ...(Array.isArray(state.primaryFindings) ? state.primaryFindings : []),
+      ...finalizationFeedbackFindings(state),
+    ].map((finding) => [finding.id, finding]),
+  );
+  for (const finding of findings) projected.set(finding.id, finding);
+  return [...projected.values()];
 }
 
 function hasUnboundMigrationArbiterRetry(run) {
@@ -878,8 +896,10 @@ function validateResumeAction(run, action) {
     return;
   }
   if (action?.type === "override-finding") {
+    const target = findingOverrideTarget(state, run.pause, action.findingId);
     if (
       !executionPolicy(state.settings).independentReview ||
+      state.validationMigrationPending ||
       (combinedReview(state.settings) &&
         run.pause?.resumeState === "CHECK_AND_FIX") ||
       ![
@@ -888,14 +908,12 @@ function validateResumeAction(run, action) {
         "dispute_limit_reached",
         "finalization_evidence_rejected",
       ].includes(run.pause?.reason) ||
-      findingFingerprint(state) === null ||
-      ![...state.findings, ...finalizationFeedbackFindings(state)].some(
-        ({ id }) => id === action.findingId,
-      ) ||
-      state.findingOverrides.some(
-        ({ findingId, fingerprint }) =>
-          findingId === action.findingId &&
-          fingerprint === findingFingerprint(state),
+      target === null ||
+      findingOverrideApplies(
+        state,
+        target.finding,
+        target.fingerprint,
+        target.finalizationEvidence,
       )
     ) {
       throw new Error("Finding override is not applicable.");
@@ -1803,6 +1821,16 @@ function rebindClarificationAppend(run, migrated) {
   return Object.freeze(migrated);
 }
 
+function bindFindingEvidenceMigration(previous, migrated, version, proof) {
+  const bound = bindLegacyFindingOverrides(previous, migrated, version, proof);
+  return bound === migrated
+    ? migrated
+    : rebindClarificationAppend(
+        { ...previous, pipelineState: migrated },
+        bound,
+      );
+}
+
 function migratePlanExecutionStateV45(run) {
   const current = run.pipelineState;
   if (Object.hasOwn(current, "validationMigrationDisagreement"))
@@ -1815,7 +1843,7 @@ function migratePlanExecutionStateV45(run) {
   });
 }
 
-function migrateRecoveryCheckpoint(run) {
+function migrateRecoveryCheckpoint(run, proof) {
   let current = run;
   while (current.pipelineStateVersion < planExecutionPipeline.stateVersion) {
     const version = current.pipelineStateVersion;
@@ -1825,8 +1853,241 @@ function migrateRecoveryCheckpoint(run) {
       pipelineStateVersion: version + 1,
     };
   }
+  if (current !== run && proof != null)
+    current = {
+      ...current,
+      pipelineState: bindFindingEvidenceMigration(
+        run,
+        current.pipelineState,
+        current.pipelineStateVersion,
+        proof,
+      ),
+    };
   validateRun(current);
   return current;
+}
+
+function assertFindingEvidenceVersion(run) {
+  const state = run.pipelineState;
+  if (run.pipelineStateVersion >= 50) {
+    assertFindingHistory(state);
+    const candidate = state.candidateReviewResult;
+    if (
+      candidate?.status === "FINDINGS" ||
+      Object.hasOwn(candidate ?? {}, "findingFingerprints") ||
+      Object.hasOwn(candidate ?? {}, "legacyOverrideFindingIds")
+    )
+      normalizePersistedCandidateReview(candidate);
+    if (
+      state.reviewResult?.status === "FINDINGS" ||
+      state.reviewResult?.validationChange === "REJECTED" ||
+      Object.hasOwn(state.reviewResult ?? {}, "findingReview")
+    )
+      normalizePersistedReview(state.reviewResult);
+    return;
+  }
+  // Operator stops keep the original workflow phase inside their wrapper.
+  const pause = run.pause?.operatorResume?.pause ?? run.pause;
+  const workflowState =
+    run.pause?.operatorResume?.workflowState ?? state.workflowState;
+  if (
+    Object.hasOwn(state, "findingHistory") ||
+    Object.hasOwn(
+      state.candidateReviewResult ?? {},
+      "legacyOverrideFindingIds",
+    ) ||
+    Object.hasOwn(state.candidateReviewResult ?? {}, "findingFingerprints") ||
+    Object.hasOwn(state.reviewResult ?? {}, "findingReview") ||
+    state.previousFindings?.length > MAX_ITEMS ||
+    Object.keys(state.sameFindingRounds ?? {}).length > MAX_ITEMS ||
+    (Array.isArray(state.correctionHistory) &&
+      state.correctionHistory.some(
+        (entry) => entry?.findingIds?.length > MAX_ITEMS,
+      )) ||
+    (Array.isArray(state.findingOverrides) &&
+      state.findingOverrides.some(
+        (entry) => entry != null && isScopedFindingOverride(entry),
+      )) ||
+    state.replacementExecution?.findingAccounting?.some((entry) =>
+      entry.findingOverrides?.some(
+        (override) => override != null && isScopedFindingOverride(override),
+      ),
+    ) ||
+    ((workflowState === "IMPLEMENT" ||
+      (workflowState === "WAITING_FOR_USER" &&
+        (pause?.resumeState === "IMPLEMENT" ||
+          pause?.checkpoint === "IMPLEMENT")) ||
+      state.compatibilityCheckRequired) &&
+      state.primaryFindings?.length > 0)
+  )
+    throw workflowError("Scoped finding evidence requires execution state 50.");
+}
+
+function authorizesFindingDecisionReset(previous, next) {
+  const prior = previous.pipelineState;
+  const state = next.pipelineState;
+  const append = prior.pendingClarificationAppend;
+  const intent =
+    append?.kind === "product-decision"
+      ? append
+      : prior.writableResult?.productDecision;
+  const authorization = state.pendingEdit;
+  const pause = next.pause?.operatorResume?.pause ?? next.pause;
+  return (
+    typeof intent?.resultHash === "string" &&
+    intent.expectedHash === previous.hashes.executionClarifications &&
+    intent.resultHash !== intent.expectedHash &&
+    intent.resultHash === next.hashes.executionClarifications &&
+    intent.number === (previous.counters.productDecisions ?? 0) + 1 &&
+    intent.number === next.counters.productDecisions &&
+    (append == null ||
+      (!append.checkpoint.preserveLineage &&
+        append.checkpoint.fingerprint ===
+          appendCheckpointFingerprint(
+            previous,
+            append.checkpoint.workflowState,
+          ))) &&
+    !preservesProductDecisionLineage(prior) &&
+    state.pendingClarificationAppend === null &&
+    state.writableResult === null &&
+    authorization?.action === "product-decision" &&
+    authorization.preEditorHash === intent.resultHash &&
+    authorization.suspendedState ===
+      (append?.checkpoint.suspendedState ?? "IMPLEMENT") &&
+    pause?.reason === "product_decision_required" &&
+    pause.authorizationId === authorization.id
+  );
+}
+
+function assertFindingEvidenceTransition(
+  previous,
+  next,
+  activity,
+  proof,
+  matchesRunMigration,
+) {
+  if (next.pipelineStateVersion < 50) return;
+  const state = next.pipelineState;
+  const source = previous?.pipelineState;
+  if (state.findingHistory || source?.findingHistory) {
+    const sameFindingScope =
+      previous?.pipelineStateVersion >= 50 &&
+      isDeepStrictEqual(
+        findingHistoryScope(state),
+        findingHistoryScope(source),
+      );
+    const grants = sameFindingScope
+      ? [
+          ...source.findingOverrides,
+          ...(source.findingHistory?.overrides ?? []),
+        ]
+      : [];
+    if (
+      state.findingHistory?.overrides.some(
+        (grant) => !grants.some((entry) => isDeepStrictEqual(grant, entry)),
+      )
+    )
+      throw workflowError(
+        "Retained finding grants require saved dispositions.",
+      );
+    if (
+      !historicalFindingDecisionsMatch(
+        sameFindingScope ? previous : null,
+        next,
+        sameFindingScope &&
+          source.findingHistory?.decisions.length > 0 &&
+          authorizesFindingDecisionReset(previous, next),
+      )
+    )
+      throw workflowError(
+        "Historical finding decisions require matching recorded dispositions.",
+      );
+  }
+  const candidate = state.candidateReviewResult;
+  const findingReview = state.reviewResult?.findingReview;
+  // Only a certified predecessor can carry an unscoped receipt forward.
+  const legacyCandidate =
+    candidate?.status === "FINDINGS" &&
+    candidate.findingFingerprints === undefined;
+  const legacyTerminal =
+    state.reviewResult?.status === "FINDINGS" &&
+    (findingReview === undefined || findingReview.legacy === true);
+  const upgrading = previous?.pipelineStateVersion < 50;
+  const migrating =
+    upgrading &&
+    activity?.actor === "runner" &&
+    activity.phase === "runtime" &&
+    activity.kind === "migrated";
+  const preserveTerminal =
+    legacyTerminal ||
+    (migrating &&
+      (findingReview !== undefined ||
+        previous.pipelineState.reviewResult?.status === "FINDINGS"));
+  if (!legacyCandidate && !preserveTerminal && !upgrading) return;
+  const migrated = upgrading
+    ? migrateRecoveryCheckpoint(previous, proof)
+    : null;
+  const prior = (migrated ?? previous)?.pipelineState;
+  const sameStep =
+    prior !== undefined &&
+    (state.currentStep === prior.currentStep ||
+      (state.currentStep === null &&
+        completedStepCount(state) === prior.currentStep));
+  if (
+    legacyCandidate &&
+    (!sameStep ||
+      (upgrading && !migrating) ||
+      !isDeepStrictEqual(candidate, prior.candidateReviewResult))
+  )
+    throw workflowError(
+      "Legacy candidate approval requires its saved predecessor.",
+    );
+  if (
+    preserveTerminal &&
+    (!sameStep ||
+      (upgrading && !migrating) ||
+      ![
+        "reviewResult",
+        "finalizationResult",
+        "previousFindings",
+        "findingOverrides",
+      ].every((field) => isDeepStrictEqual(state[field], prior[field])))
+  )
+    throw workflowError(
+      "Legacy terminal finding evidence requires its saved predecessor.",
+    );
+  if (!upgrading) return;
+  if (
+    ![
+      "candidateReviewResult",
+      "findingOverrides",
+      "findings",
+      "previousFindings",
+    ].every((field) => isDeepStrictEqual(state[field], prior[field])) ||
+    !isDeepStrictEqual(
+      state.replacementExecution.findingAccounting,
+      prior.replacementExecution.findingAccounting,
+    )
+  )
+    throw workflowError(
+      "Migrated finding authority must match the predecessor and its journaled dispositions.",
+    );
+  if (
+    !isDeepStrictEqual(
+      state.customResults?.pending,
+      prior.customResults?.pending,
+    )
+  )
+    throw workflowError(
+      "Migration changed the pending custom acceptance receipt.",
+    );
+  const matches =
+    matchesRunMigration?.(previous, migrated, next, activity) ??
+    isDeepStrictEqual(next, migrated);
+  if (!migrating || !matches)
+    throw workflowError(
+      "Execution migration must preserve its predecessor checkpoint.",
+    );
 }
 
 const REPAIR_STOP_SAFETY_CODES = new Map([
@@ -1906,7 +2167,7 @@ function assertRepairPauseTransition(previous, next, activity) {
 }
 
 // Compare catalog reservations in the same representation during migration.
-function catalogTransitionPredecessor(previous, next) {
+function catalogTransitionPredecessor(previous, next, proof) {
   if (
     previous.pipelineStateVersion < 43 ||
     next.pipelineStateVersion > planExecutionPipeline.stateVersion ||
@@ -1923,7 +2184,17 @@ function catalogTransitionPredecessor(previous, next) {
       pipelineStateVersion: version + 1,
     };
   }
-  return current;
+  return current === previous
+    ? previous
+    : {
+        ...current,
+        pipelineState: bindFindingEvidenceMigration(
+          previous,
+          current.pipelineState,
+          current.pipelineStateVersion,
+          proof,
+        ),
+      };
 }
 
 function assertReadOnlyCatalogPause(
@@ -2026,8 +2297,10 @@ export const planExecutionPipeline = Object.freeze({
     commitRejection,
     readOnlyAttempt,
     writableAttempt,
+    _normalizeRunMigration,
+    proof,
   ) {
-    const before = catalogTransitionPredecessor(previous, next);
+    const before = catalogTransitionPredecessor(previous, next, proof);
     assertRestatementScopeContinuity(before, next);
     if (
       before !== previous &&
@@ -2243,6 +2516,13 @@ export const planExecutionPipeline = Object.freeze({
     // Cross the withdrawn version only in memory.
     47: ({ pipelineState }) => pipelineState,
     48: ({ pipelineState }) => pipelineState,
+    49: (run) => {
+      assertFindingEvidenceVersion(run);
+      const state = migrateLegacyFindingReviews(run.pipelineState);
+      return state === run.pipelineState
+        ? state
+        : rebindClarificationAppend(run, state);
+    },
   }),
   roles: ROLES,
   roleAccess: planKindPolicy("commit").roleAccess,
@@ -2274,9 +2554,29 @@ export const planExecutionPipeline = Object.freeze({
   validateResumeAction,
   assertInitialRun(run) {
     assertRepairPauseTransition(null, run);
+    assertFindingEvidenceTransition(null, run);
   },
-  assertProposedTransition: assertRepairPauseTransition,
+  bindMigrationState: bindFindingEvidenceMigration,
+  assertProposedTransition(
+    previous,
+    next,
+    activity,
+    proof,
+    _completedReportRetired,
+    matchesRunMigration,
+  ) {
+    assertRepairPauseTransition(previous, next, activity);
+    assertFindingEvidenceTransition(
+      previous,
+      next,
+      activity,
+      proof,
+      matchesRunMigration,
+    );
+    return certifyLegacyFindingOverrides(previous, next, activity, proof);
+  },
   validateCheckpoint(run) {
+    assertFindingEvidenceVersion(run);
     if (
       isEffectivePlanRepairPause(run.pause?.operatorResume?.pause ?? run.pause)
     )

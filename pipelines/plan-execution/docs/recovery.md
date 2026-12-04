@@ -225,8 +225,7 @@ stagnation, disputes or any other budget. An exhausted read-only turn gains no
 write permission without that grant. Repairs still return through independent
 review or combined/lazy convergence and every original terminal/effect gate.
 Polishing supports its own [unfinished finding repair](../../polishing/docs/review.md#unfinished-repair-continuation).
-Clarification reconsideration retirement and stale polishing finalization
-markers remain separate pending scope.
+Stale polishing finalization markers remain separate pending scope.
 
 ## Resume
 

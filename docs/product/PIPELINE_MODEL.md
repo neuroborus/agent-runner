@@ -229,6 +229,16 @@ without a genuinely unresolved choice between materially different product
 requirements. Technical preferences, naming, implementation difficulty, and
 ordinary findings do not qualify.
 
+For execution, Runner consumes a changed authorized answer in one transition
+that publishes the answer hash and closes the edit. An initial clarification
+decision returns to `CLARIFY`, where Runner freezes the transcript when the
+normal Worker clarification turn returns `READY`. Answers that resume
+`BOOTSTRAP` or `IMPLEMENT` require a dedicated read-only Worker compatibility
+turn and a transcript freeze before work resumes. Entering compatibility for an
+active step retires unowned Reviewer reconsideration requests. Exact
+replacement-owned requests stay in the ledger through interruption and return
+at the applicable candidate checkpoint.
+
 When a decision would invalidate a validated plan or completed commit, the
 current execution run stops. The operator carries the recorded decision into a
 revised plan and a new run instead of letting the runner invent requirements or

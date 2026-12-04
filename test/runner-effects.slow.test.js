@@ -44,7 +44,9 @@ import {
   stagnationDirection,
 } from "../pipelines/polishing/test/support/index.js";
 import { resolveStopBoundary } from "../src/pipeline-registry.js";
+import { normalizeExecutionState } from "../pipelines/plan-execution/src/bootstrap-progress.js";
 import { REPOSITORY_DISCOVERY_SCHEMA } from "../pipelines/plan-execution/src/bootstrap-unit-schemas.js";
+import { COMMIT_SIZE_ASSESSMENT_SCHEMA } from "../pipelines/plan-execution/src/commit-size-assessment.js";
 import { effectivePlanAuthority } from "../pipelines/plan-execution/src/plan-position.js";
 import {
   CHECK_AND_FIX_SCHEMA,
@@ -52,6 +54,8 @@ import {
   CANDIDATE_REVIEW_SCHEMA,
   FINALIZATION_SCHEMA,
   FINDING_RESOLUTION_SCHEMA as EXECUTION_RESOLUTION,
+  IMPLEMENTATION_SCHEMA,
+  PLAN_COMPATIBILITY_SCHEMA,
   REVIEW_SCHEMA,
   STAGNATION_SCHEMA as EXECUTION_STAGNATION,
 } from "../pipelines/plan-execution/src/schemas.js";
@@ -61,6 +65,7 @@ import {
   cleanConfirmationFindings,
   resolution as executionResolution,
   reviewFindings,
+  reviewProductDecision,
   stagnation as executionStagnation,
 } from "../pipelines/plan-execution/test/support/index.js";
 import {
@@ -2060,7 +2065,12 @@ test("version-18 consumed-commit recovery retires interrupted observations witho
   assert.equal(commits, 1);
   for (const event of interruptedEvents) {
     event.schemaVersion = event.state.schemaVersion = 18;
-    event.state.runtimeCompatibility.runStateVersion = 18;
+    event.state.runtimeCompatibility = {
+      runnerVersion: 1,
+      runStateVersion: 18,
+    };
+    // Keep the synthetic execution shape readable under the legacy envelope.
+    event.state.pipelineStateVersion = 49;
     delete event.writableLossCheckpoint;
     if (event.state.observations !== null) {
       event.state.observations.schemaVersion = 1;
@@ -3699,6 +3709,258 @@ const executionStagnationDecision = () => ({
   options: ["Keep the current behavior", "Adopt the reviewed behavior"],
   whyBlocked: "Both behaviors satisfy the plan but are incompatible.",
   evidence: ["The plan does not select either behavior."],
+});
+
+test("Runner consumes a product answer with unowned reconsideration before read-only compatibility", async (t) => {
+  const fixture = await operatorFixture(t, "plan-execution");
+  const store = createRunStore({ stateRoot: fixture.stateRoot });
+  const git = createGitService();
+  const configuration = {
+    ...RUNNER_CONFIGURATION,
+    pipelines: {
+      "plan-execution": {
+        automaticCommitSplitting: true,
+        preferredCommitLineLimit: 1,
+        commitSizeAssessmentMultiplier: 1,
+        stagnationWindowRounds: 1,
+      },
+    },
+  };
+  const adapter = createExecutionAdapter();
+  const fallback = adapter.run;
+  let reviewCount = 0;
+  let compatibilityTurns = 0;
+  adapter.run = async (request) => {
+    if (request.schema === COMMIT_SIZE_ASSESSMENT_SCHEMA) {
+      assert.equal(request.access, "read-only");
+      const { bindingFingerprint } = JSON.parse(
+        /Assessment binding \(data\):\n([^\n]+)/u.exec(request.prompt)[1],
+      );
+      return {
+        structured: {
+          bindingFingerprint,
+          decision: "ATOMIC",
+          reason: "Both declarations implement the same behavior.",
+          replacementPlan: "",
+        },
+        sessionId: "atomic-assessment",
+      };
+    }
+    if (request.schema === EXECUTION_RESOLUTION)
+      return {
+        structured: {
+          result: executionResolution({ id: "R1", decision: "FIX" }),
+        },
+        sessionId: request.session?.id ?? "resolve-first-finding",
+      };
+    if (request.schema === EXECUTION_STAGNATION) {
+      assert.equal(request.access, "read-only");
+      return {
+        structured: {
+          ...executionStagnation("RECONSIDER_FINDINGS", ["R2"]),
+          stepAssessment: requestedStepAssessment(request),
+        },
+        sessionId: "reconsideration",
+      };
+    }
+    if (request.schema === PLAN_COMPATIBILITY_SCHEMA) {
+      assert.equal(request.access, "read-only");
+      compatibilityTurns++;
+      return {
+        structured: {
+          stepAssessment: requestedStepAssessment(request),
+          status: "READY",
+          reason: "",
+          evidence: [],
+        },
+        sessionId: request.session?.id ?? "answer-compatibility",
+      };
+    }
+    assert.ok(
+      request.schema !== FINALIZATION_SCHEMA &&
+        request.access !== "local-commit",
+    );
+    const response = await fallback(request);
+    if (request.schema === IMPLEMENTATION_SCHEMA)
+      await writeFile(
+        join(request.cwd, "feature.js"),
+        "export const value = 1;\nexport const enabled = true;\n",
+      );
+    if (request.schema === CANDIDATE_REVIEW_SCHEMA) {
+      assert.ok(++reviewCount <= 3);
+      if (reviewCount === 3)
+        assert.match(request.prompt, /as requested by the Arbiter:\nR2/u);
+      const {
+        validationChange: _,
+        finalizationFindingIds: __,
+        validationEvidence: ___,
+        ...review
+      } = reviewCount === 3
+        ? reviewProductDecision()
+        : reviewFindings(`R${reviewCount}`);
+      Object.assign(response.structured.result ?? response.structured, review);
+    }
+    return response;
+  };
+  const lost = Object.assign(new Error("Lost clarification acknowledgement."), {
+    code: "ERR_RUN_REVISION_CHANGED",
+  });
+  const open = (runStore) =>
+    runnerFor(fixture, { codex: adapter }, { configuration, git, runStore });
+  const interruptAfter = (kind) =>
+    open({
+      ...store,
+      async transitionRun(lease, patch, options) {
+        const next = await store.transitionRun(lease, patch, options);
+        if (
+          options?.activity?.phase === "clarification" &&
+          options.activity.kind === kind
+        )
+          throw lost;
+        return next;
+      },
+    });
+  const { run: created } = await open().create({
+    pipelineId: "plan-execution",
+    projectPath: fixture.projectPath,
+    taskPath: fixture.taskPath,
+  });
+  const { runId } = created;
+  const { run: paused } = await open().resume({ runId });
+  const { run: saved } = await open().status(runId);
+  assert.deepEqual(saved, paused);
+  assert.equal(saved.pause.reason, "product_decision_required");
+  assert.deepEqual(saved.pipelineState.reviewReconsideration, ["R2"]);
+  const assessment = saved.pipelineState.commitSizeAssessment;
+  assert.equal(assessment.lineages[0].attempts[0].result.decision, "ATOMIC");
+  assert.deepEqual(saved.pipelineState.effectivePlanRevisions.revisions, []);
+  const [change] = saved.pipelineState.replacementExecution.inputChanges;
+  assert.equal(change.checkpoint, "REVIEW");
+  assert.equal(change.after, null);
+
+  const input = {
+    runId,
+    requestId: saved.pause.inputRequest.id,
+    expectedRevision: saved.revision,
+    answers: [{ questionId: "decision", answer: "Use behavior A." }],
+  };
+  const responder = open();
+  const { responseHash } = await responder.previewInput(input);
+  const { run: submitted } = await responder.submitInput({
+    ...input,
+    responseHash,
+  });
+  assert.equal(submitted.pause.inputResponse.transcriptHash, responseHash);
+  await assert.rejects(
+    interruptAfter("accepted").resume({ runId }),
+    (error) => error === lost,
+  );
+
+  const cold = open();
+  const { run: consumed } = await cold.status(runId);
+  assert.equal(consumed.pipelineState.workflowState, "IMPLEMENT");
+  assert.equal(consumed.pipelineState.compatibilityCheckRequired, true);
+  assert.equal(consumed.pipelineState.clarificationFrozen, false);
+  assert.equal(consumed.pipelineState.pendingEdit, null);
+  assert.equal(consumed.pause, null);
+  assert.equal(consumed.hashes.executionClarifications, responseHash);
+  assert.deepEqual(consumed.pipelineState.reviewReconsideration, []);
+  assert.deepEqual(
+    consumed.pipelineState.replacementExecution.findingAccounting,
+    [],
+  );
+  assert.deepEqual(consumed.pipelineState.commitSizeAssessment, assessment);
+  assert.deepEqual(consumed.counters, saved.counters);
+  for (const field of [
+    "previousFindings",
+    "stagnationDirection",
+    "disputeHistory",
+    "correctionHistory",
+    "additionalFixRounds",
+  ])
+    assert.deepEqual(consumed.pipelineState[field], saved.pipelineState[field]);
+  const [acceptedChange] =
+    consumed.pipelineState.replacementExecution.inputChanges;
+  assert.deepEqual(acceptedChange, { ...change, after: acceptedChange.after });
+  assert.match(acceptedChange.after, /^[a-f0-9]{64}$/u);
+  assert.equal(compatibilityTurns, 0);
+  const history = await store.loadRunHistory(runId);
+  const previous = history.events.at(-2).state;
+  assert.deepEqual(
+    previous.pipelineState.pendingEdit,
+    submitted.pipelineState.pendingEdit,
+  );
+  assert.deepEqual(previous.pause, submitted.pause);
+  assert.equal(
+    previous.hashes.executionClarifications,
+    saved.hashes.executionClarifications,
+  );
+  assert.equal(history.events.at(-1).activity.kind, "accepted");
+
+  const directory = await store.getRunDirectory(runId);
+  const paths = [
+    join(directory, "state.json"),
+    join(directory, "events.jsonl"),
+    consumed.pipelineState.clarificationPath,
+  ];
+  const readBytes = () => Promise.all(paths.map((path) => readFile(path)));
+  const bytes = await readBytes();
+  assert.equal(transcriptHash(bytes[2]), responseHash);
+  await assert.rejects(
+    cold.submitInput({
+      ...input,
+      responseHash,
+      expectedRevision: consumed.revision,
+    }),
+    { code: "ERR_STALE_INPUT_REQUEST" },
+  );
+  assert.deepEqual(await readBytes(), bytes);
+
+  const before = await git.snapshot({ projectPath: fixture.projectPath });
+  await assert.rejects(
+    interruptAfter("compatible").resume({ runId }),
+    (error) => error === lost,
+  );
+  const { run: frozen } = await open().status(runId);
+  assert.equal(compatibilityTurns, 1);
+  assert.equal(frozen.pipelineState.workflowState, "IMPLEMENT");
+  assert.equal(frozen.pipelineState.compatibilityCheckRequired, false);
+  assert.equal(frozen.pipelineState.clarificationFrozen, true);
+  assert.equal(frozen.hashes.executionClarifications, responseHash);
+  assert.deepEqual(await readFile(paths[2]), bytes[2]);
+  assert.deepEqual(
+    await git.snapshot({ projectPath: fixture.projectPath }),
+    before,
+  );
+  await store.requestOperatorStop({
+    runId,
+    kind: "cancel_requested",
+    expectedRevision: frozen.revision,
+    idempotencyKey: "cancel-after-unowned-reconsideration",
+  });
+  const { run: canceled } = await open().resume({ runId, action: null });
+  const reopened = createRunStore({ stateRoot: fixture.stateRoot });
+  const reloaded = await reopened.loadRun(runId);
+  assert.deepEqual(reloaded, canceled);
+  assert.equal(reloaded.pipelineState.workflowState, "CANCELED");
+  assert.equal(reloaded.pause.reason, "operator_canceled");
+  assert.equal(reloaded.pause.operatorResume.workflowState, "IMPLEMENT");
+  assert.equal(reloaded.stopRequest.reconciledRevision, reloaded.revision);
+  assert.deepEqual(reloaded.hashes, frozen.hashes);
+  const state = normalizeExecutionState(reloaded.pipelineState);
+  assert.equal(state.stagnationArbitrationUsed, true);
+  assert.equal(state.stagnationDirection.direction, "RECONSIDER_FINDINGS");
+  assert.deepEqual(
+    state.stagnationDirection,
+    frozen.pipelineState.stagnationDirection,
+  );
+  assert.deepEqual(state.reviewReconsideration, []);
+  assert.equal(compatibilityTurns, 1);
+  assert.deepEqual(await readFile(paths[2]), bytes[2]);
+  assert.deepEqual(
+    await git.snapshot({ projectPath: fixture.projectPath }),
+    before,
+  );
 });
 
 test("execution stagnation-output pause retries its spent correction from a fresh Runner", async (t) => {

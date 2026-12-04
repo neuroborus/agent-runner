@@ -23,6 +23,11 @@ import {
 } from "../src/workspace/index.js";
 import { customExecutionFixture } from "./support/index.js";
 import {
+  resolution,
+  reviewFindings,
+  reviewRejected,
+} from "../pipelines/plan-execution/test/support/index.js";
+import {
   recordCompletedModelTurn,
   recordReadOnlyCatalogMiss,
 } from "./support/model-catalog.js";
@@ -52,7 +57,10 @@ async function useVersion46Journal(store, runId) {
     .trimEnd()
     .split("\n")
     .map(JSON.parse);
-  for (const event of events) event.state.pipelineStateVersion = 46;
+  for (const { state } of events) {
+    state.pipelineStateVersion = 46;
+    state.runtimeCompatibility.runnerVersion = 1;
+  }
   await writeFile(
     path,
     events.map((event) => JSON.stringify(event)).join("\n") + "\n",
@@ -64,6 +72,17 @@ async function useVersion46Journal(store, runId) {
 }
 
 test("cold workspace races block journaled turns, recorded custody, and accepted catalog retries", async (t) => {
+  function rejectsChangedMigration(error) {
+    assert.equal(error.code, "ERR_INVALID_EVENT_LOG");
+    assert.equal(error.message, "Pipeline transition history is inconsistent.");
+    assert.equal(error.cause?.code, "ERR_INVALID_PLAN_EXECUTION_STATE");
+    assert.equal(
+      error.cause.message,
+      "Execution migration must preserve its predecessor checkpoint.",
+    );
+    return true;
+  }
+
   for (const scenario of [
     "journaled turn",
     "journaled turn with changed configuration",
@@ -333,6 +352,7 @@ test("cold workspace races block journaled turns, recorded custody, and accepted
               ...previous.state,
               revision,
               pipelineStateVersion: 46,
+              runtimeCompatibility: { ...previous.state.runtimeCompatibility },
               pipelineState: {
                 ...previous.state.pipelineState,
                 validationMigrationDisagreement: null,
@@ -348,12 +368,14 @@ test("cold workspace races block journaled turns, recorded custody, and accepted
           const migration = events.at(-1);
           migration.state.pipelineStateVersion =
             planExecutionPipeline.stateVersion;
+          migration.state.runtimeCompatibility.runnerVersion = 2;
           await writeJournal(directory, events);
           await assert.rejects(coldJournal.loadRun(f.runId), {
             code: "ERR_INVALID_EVENT_LOG",
             message: "Custody blocker history is inconsistent.",
           });
           migration.state.pipelineStateVersion = 46;
+          migration.state.runtimeCompatibility.runnerVersion = 1;
         }
         await writeJournal(directory, events);
       }
@@ -635,6 +657,7 @@ test("cold workspace races block journaled turns, recorded custody, and accepted
         // Use the identity migration so no unrelated change masks bad custody.
         for (const { state } of prefix) {
           state.pipelineStateVersion = 46;
+          state.runtimeCompatibility.runnerVersion = 1;
           state.pipelineState.validationMigrationDisagreement = null;
         }
         const previous = prefix.at(-1);
@@ -667,9 +690,13 @@ test("cold workspace races block journaled turns, recorded custody, and accepted
           code: "ERR_INVALID_EVENT_LOG",
           message: "Custody blocker history is inconsistent.",
         });
+        // Pair the current versions to exercise the exact migration guard.
+        settlement.schemaVersion = settledStop.schemaVersion;
         settlement.state = {
           ...state,
-          pipelineStateVersion: planExecutionPipeline.stateVersion,
+          schemaVersion: settledStop.schemaVersion,
+          runtimeCompatibility: settledStop.runtimeCompatibility,
+          pipelineStateVersion: settledStop.pipelineStateVersion,
         };
         settlement.activity = {
           ...settlement.activity,
@@ -677,10 +704,7 @@ test("cold workspace races block journaled turns, recorded custody, and accepted
           kind: "migrated",
         };
         await writeJournal(directory, [...prefix, settlement]);
-        await assert.rejects(replay(), {
-          code: "ERR_INVALID_EVENT_LOG",
-          message: "Custody blocker history is inconsistent.",
-        });
+        await assert.rejects(replay(), rejectsChangedMigration);
         return;
       }
       if (scenario === "journaled turn") {
@@ -734,23 +758,24 @@ test("cold workspace races block journaled turns, recorded custody, and accepted
       );
       assert.equal(prefix.at(-1).activity.kind, "blocked");
       assert.notEqual(prefix.at(-1).state.executionProcess, null);
-      for (const { state } of prefix) state.pipelineStateVersion = 46;
+      for (const { state } of prefix) {
+        state.pipelineStateVersion = 46;
+        state.runtimeCompatibility.runnerVersion = 1;
+      }
       await writeJournal(directory, prefix);
       const replayed = await replay();
       assert.equal(replayed.pipelineStateVersion, 46);
       assert.deepEqual(replayed.pause, blocked.pause);
       prefix.at(-1).state.pipelineStateVersion =
         planExecutionPipeline.stateVersion;
+      prefix.at(-1).state.runtimeCompatibility.runnerVersion = 2;
       prefix.at(-1).activity = {
         ...prefix.at(-1).activity,
         phase: "runtime",
         kind: "migrated",
       };
       await writeJournal(directory, prefix);
-      await assert.rejects(replay(), {
-        code: "ERR_INVALID_EVENT_LOG",
-        message: "Custody blocker history is inconsistent.",
-      });
+      await assert.rejects(replay(), rejectsChangedMigration);
     });
   }
 });
@@ -782,6 +807,7 @@ function usePredecessorVersions(events, { envelope = true } = {}) {
       state.runtimeCompatibility.runStateVersion = 27;
     }
     state.pipelineStateVersion = 45;
+    state.runtimeCompatibility.runnerVersion = 1;
     delete state.pipelineState.validationMigrationDisagreement;
   }
   return events;
@@ -1376,10 +1402,13 @@ test("operator stops retain cold workspace diagnoses and verified drift", async 
       assert.deepEqual((await replay()).pause, stopped.pause);
       prefix.at(-1).state.pipelineState.customResults.preparation = null;
       await writeJournal(directory, prefix);
-      await assert.rejects(replay(), {
-        code: "ERR_INVALID_EVENT_LOG",
-        message: "Workspace blocker history is inconsistent.",
-      });
+      await assert.rejects(
+        replay(),
+        (error) =>
+          error.code === "ERR_INVALID_EVENT_LOG" &&
+          error.cause?.message ===
+            "Execution migration must preserve its predecessor checkpoint.",
+      );
     });
   }
 });
@@ -2138,6 +2167,207 @@ test("cold custom acceptance settles a pending or accepted receipt during a trus
       assert.equal(f.trustedCalls.length, 2);
     });
   }
+});
+
+test("analysis-only repair retires stale terminal feedback before a candidate override", async (t) => {
+  const action = { type: "override-finding", findingId: "R3" };
+  const rejection = {
+    ...reviewRejected("R1", "R2"),
+    finalizationFindingIds: ["R2"],
+  };
+  let firstConfirmation = true;
+  let original;
+  let newCandidateReviewed = false;
+  let overrideSaved;
+  const f = await customExecutionFixture(t, "independent", {
+    durable: true,
+    maxFixRoundsPerStep: 1,
+    beforeTurn({ saved }) {
+      const state = saved.pipelineState;
+      if (state.currentStep !== 1) return;
+      switch (saved.activeTurn.phase) {
+        case "confirm":
+          if (firstConfirmation) {
+            firstConfirmation = false;
+            return { ...rejection, findings: [rejection.findings[1]] };
+          }
+          if (original) return;
+          original = state;
+          return rejection;
+        case "review":
+          if (!original || newCandidateReviewed) return;
+          newCandidateReviewed = true;
+          const {
+            validationChange,
+            validationEvidence,
+            finalizationFindingIds,
+            ...candidateReview
+          } = reviewFindings("R3");
+          return candidateReview;
+        case "resolve-findings":
+          return {
+            ...resolution({
+              id: state.findings[0].id,
+              decision: "FIX",
+            }),
+            customResult: newCandidateReviewed
+              ? state.customCandidate
+              : {
+                  ...state.customCandidate,
+                  analysis: "Revised source analysis.",
+                },
+          };
+      }
+    },
+    afterTransition({ pipelineState: state }) {
+      if (state.findingOverrides.some(({ findingId }) => findingId === "R3"))
+        overrideSaved ??= state.findingOverrides;
+    },
+  });
+  const { run: paused } = await f.run();
+  assert.equal(paused.pause?.reason, "fix_limit_reached");
+  const state = paused.pipelineState;
+  assert.equal(
+    state.repositoryBaseline.contentFingerprint,
+    original.repositoryBaseline.contentFingerprint,
+  );
+  assert.notEqual(
+    state.candidateReviewedFingerprint,
+    original.finalizedFingerprint,
+  );
+  assert.equal(original.finalizationRecovery.attempts, 1);
+  assert.deepEqual(state.finalizationRecovery, {
+    ...original.finalizationRecovery,
+    required: true,
+  });
+  assert.ok(
+    state.workReports.some(
+      ({ phase, findings }) =>
+        phase === "CONFIRM" && findings?.some(({ id }) => id === "R2"),
+    ),
+  );
+  const control = createMcpControlPlane({
+    runner: f.runner,
+    runStore: f.store,
+  });
+  const { pause } = await control.runStatus({ runId: f.runId });
+  assert.deepEqual(
+    pause.nextActions.filter(
+      (entry) => entry.action?.type === "override-finding",
+    ),
+    [{ type: "resume", action }],
+  );
+  assert.match(await statusText(f.runner, f.runId), /--override-finding R3/u);
+  const { run: completed } = await f.runner.resume({ runId: f.runId, action });
+  assert.equal(completed.pipelineState.workflowState, "DONE");
+  assert.deepEqual(overrideSaved, [
+    {
+      findingId: "R3",
+      fingerprint: state.candidateReviewedFingerprint,
+      contentFindingFingerprint: createHash("sha256")
+        .update(JSON.stringify(state.findings[0]))
+        .digest("hex"),
+    },
+  ]);
+});
+
+test("cold custom acceptance settles the original receipt after a legacy gate migration", async (t) => {
+  const interrupted = new Error("Pending receipt acknowledged late");
+  const f = await customExecutionFixture(t, "independent", {
+    durable: true,
+    afterTransition({ pipelineState }) {
+      if (pipelineState.customResults?.pending?.step === 2) throw interrupted;
+    },
+  });
+  await assert.rejects(f.run(), (error) => error === interrupted);
+  const directory = await f.store.getRunDirectory(f.runId);
+  const journalPath = join(directory, "events.jsonl");
+  const events = (await readFile(journalPath, "utf8"))
+    .trimEnd()
+    .split("\n")
+    .map(JSON.parse);
+  const digest = (value) =>
+    createHash("sha256").update(JSON.stringify(value)).digest("hex");
+  const { findings } = reviewFindings("R1");
+  for (const event of events) {
+    event.schemaVersion = event.state.schemaVersion = 33;
+    event.state.runtimeCompatibility = {
+      runnerVersion: 1,
+      runStateVersion: 33,
+    };
+    event.state.pipelineStateVersion = 49;
+    const state = event.state.pipelineState;
+    if (state.workflowState !== "ACCEPT" || state.currentStep !== 2) continue;
+    state.reviewResult = {
+      ...state.reviewResult,
+      status: "FINDINGS",
+      validationChange: "REJECTED",
+      validationEvidence: ["The legacy terminal concern required disposition."],
+    };
+    state.previousFindings = findings;
+    state.findingOverrides = [
+      { findingId: "R1", fingerprint: state.reviewedFingerprint },
+    ];
+    if (event.activity?.phase === "confirmation") {
+      event.activity.kind = "overrides-applied";
+      event.activity.message =
+        "Legacy terminal review used an explicit override.";
+    }
+    if (state.customResults.pending === null) continue;
+    const { receipt: _, ...body } = state.customResults.pending;
+    body.gateFingerprint = digest({
+      mode: state.settings.mode,
+      candidate: state.candidateReviewResult,
+      primary: state.candidateConfirmationFingerprint,
+      finalization: state.finalizationResult,
+      confirmation: state.reviewResult,
+    });
+    state.customResults.pending = { ...body, receipt: digest(body) };
+  }
+  const predecessor = events.at(-1).state;
+  const record = predecessor.pipelineState.customResults.pending;
+  assert.equal(record.step, 2);
+  const prefix = events.map(JSON.stringify).join("\n") + "\n";
+  await writeFile(journalPath, prefix);
+  await writeFile(join(directory, "state.json"), JSON.stringify(predecessor));
+
+  const providerCalls = f.calls.length;
+  const { run } = await f.run({ cold: true });
+  assert.equal(run.pipelineState.workflowState, "DONE");
+  assert.equal(run.pipelineStateVersion, 50);
+  assert.deepEqual(run.pipelineState.reviewResult.findingReview, {
+    legacy: true,
+  });
+  assert.deepEqual(run.pipelineState.customResults.accepted, [
+    predecessor.pipelineState.customResults.accepted[0],
+    record,
+  ]);
+  assert.equal(run.pipelineState.customResults.pending, null);
+  assert.equal(f.calls.length, providerCalls);
+  const migratedJournal = await readFile(journalPath, "utf8");
+  assert.ok(migratedJournal.startsWith(prefix));
+  const forgedJournal = migratedJournal
+    .trimEnd()
+    .split("\n")
+    .map((line) => {
+      const event = JSON.parse(line);
+      if (event.activity?.kind !== "migrated") return line;
+      const ledger = event.state.pipelineState.customResults;
+      assert.deepEqual(ledger.pending, record);
+      const { receipt: _, ...body } = ledger.pending;
+      body.gateFingerprint = digest("changed receipt");
+      ledger.pending = { ...body, receipt: digest(body) };
+      return JSON.stringify(event);
+    })
+    .join("\n");
+  await writeFile(journalPath, forgedJournal + "\n");
+  await assert.rejects(
+    createRunStore({ stateRoot: f.store.rootPath }).loadRun(f.runId),
+    (error) =>
+      error.cause?.message ===
+      "Migration changed the pending custom acceptance receipt.",
+  );
+  await writeFile(journalPath, migratedJournal);
 });
 
 test("durable custom authoring and execution settle reviewed steps across interrupted confirmation", async (t) => {

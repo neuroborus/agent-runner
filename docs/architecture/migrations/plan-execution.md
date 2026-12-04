@@ -13,20 +13,65 @@ journal checkpoint's content phase and carry the latest exhausted proposal's
 fingerprint. Operator wrapping and restoration retain the exact repair pause
 unless input, repository, or configuration safety supersedes it. Supported
 fingerprint-free predecessors are validated after the existing ordered in-memory
-migration. A released 31/47 fingerprint-free pause remains valid at `IMPLEMENT`
-and retains that checkpoint through migration.
+migration. A fingerprint-free pause from the deployed 31/47 release remains valid
+at `IMPLEMENT` and retains that checkpoint through migration.
 
 Execution versions 47 and 48 migrate by identity. The withdrawn 32/48 pair
 reserved version 48, which the migration crosses only in memory. The public
 load gate refuses a persisted execution state 48 under any envelope. The
-cumulative replacement-repair change paired
-[envelope 33](common-envelope.md#replacement-proposal-repair-barrier) with
-execution state 49. The current leased migration publishes
-[envelope 34](common-envelope.md#codex-writable-scratch-barrier) and execution
-state 49, retaining any fingerprint-bound repair checkpoint from 33/49.
-Historical journal bytes, pending effects, receipts and consumed allowances
-are preserved. An applicable positive additional-fix-round grant resumes the
-same read-only repair at its saved checkpoint.
+[33/49 pair](common-envelope.md#replacement-proposal-repair-barrier) and
+[34/49 scratch checkpoints](common-envelope.md#codex-writable-scratch-barrier)
+remain supported predecessors. Migration preserves historical journal bytes,
+pending effects, receipts and consumed allowances. An
+applicable positive additional-fix-round grant resumes the same read-only
+repair at its saved checkpoint.
+
+## Scoped finding evidence
+
+Execution state 50 permits exact content and terminal finding overrides, scoped
+review receipts, and retained primary findings during answer compatibility
+and resumed implementation, including direct and operator-retained pauses.
+Canceled runs keep the suspended checkpoint in their operator wrapper.
+The version fence evaluates it in that saved phase so existing cancellations
+remain readable with their primary history, deferred disputes and spent
+allowances. Answer-bound primary findings in `IMPLEMENT` still require state 50.
+One correction round can retain counts for both a full candidate batch and its deferred
+disputes. The leased migration publishes
+[34/50 with runtime tuple `2:34`](common-envelope.md#replacement-finding-evidence-barrier)
+together before new execution writes. The migration marks retained terminal
+finding receipts and records which saved candidate findings were covered by
+the predecessor's overrides. A journaled override that removes a finding
+from the active review or terminal feedback supplies its scope, payload and
+content fingerprint even when the disposition predates state 47. Leased
+migration binds those proofs to surviving grants, including
+during clarification recovery. If a grant has left the working array, migration
+still removes any certified copy from candidate accounting. A saved legacy
+candidate approval expires when its receipt is cleared. Append and replay
+require exact finding evidence for fresh receipts regardless of activity
+labels. Legacy receipts can only carry their certified predecessor forward.
+The journal retains the original disposition. Migration verifies and
+recomputes a pending append's
+producing-checkpoint fingerprint with the scoped grants. It preserves the
+append intent, transcript hashes and editor authorization. Response recovery
+compares the complete migrated checkpoint using the same journal proof.
+Legacy confirmation recovery uses that proof at the published migration to
+compare the whole predecessor checkpoint without losing its read-only retry.
+Pending custom acceptance keeps its original receipt and verifies the
+predecessor gate digest by omitting only the certified migration annotations.
+Settlement still requires the current gates and live snapshot verification.
+Append and replay reject finding evidence that needs state 50 when a record
+advertises an earlier version. Step-scoped finding history also requires state 50. Displaced grants in that history must come from saved dispositions for
+the same step and effective revision. Changes to historical decisions require
+matching correction, dispute, or arbitration evidence for the exact finding.
+Within the same scope, append and replay preserve spent allowances and saved
+decisions. An authorized product-decision checkpoint can start a new local
+dispute episode when the step has no lineage to preserve.
+Every upgrade to state 50 checks the whole checkpoint against the deterministic
+predecessor, preserving the workflow
+position, terminal evidence, spent allowances and consumed effects. For a
+quiescent custom safety blocker, the migration may also publish the blocking
+pause and settle a pending operator stop in the same event. That exception
+changes only the safety and stop disposition.
 
 ## Commit-effect compatibility
 

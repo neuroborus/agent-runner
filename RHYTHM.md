@@ -17,11 +17,31 @@ remain in the owning documentation.
   possible-write failure cannot authorize a retry. Standalone Linux discovery
   supervises the fixed MCP query even without system bubblewrap.
 
+- **Scoped execution finding evidence requires envelope 34 and state 50.**
+  The execution-specific runtime tuple `2:34` fences generation-1 readers
+  before stop or resume writes, including the cumulative 34/49 reader. The
+  leased upgrade preserves 33/49 history and 34/49 checkpoint authority.
+  Fresh overrides bind the exact finding payload and reviewed fingerprint.
+  Step-scoped history preserves displaced grants through candidate and terminal
+  reconvergence and keeps local correction and dispute decisions bound to the
+  exact finding.
+  The working and replacement ledgers stay bounded while the journal retains
+  retired decisions and their spent accounting.
+  Polishing stays at state 28 with `1:34`.
+
 - **Replacement repair pauses require compatibility fences at load.** Envelope
   33 stops older readers before stop admission can write. Execution state 49
   validates the repair checkpoint on append and replay, including operator
   retention. The released 31/47 history remains readable, and the leased
   migration preserves its paused checkpoint and spent allowances.
+
+- **Execution retires unowned reconsideration when consuming a product answer.**
+  Answer consumption records the new transcript hash and enters read-only
+  compatibility atomically. An assessed lineage without an accepted
+  replacement cannot carry an active reconsideration request into
+  `IMPLEMENT`. Exact replacement-owned requests survive compatibility pauses
+  in the versioned ledger and return at candidate convergence. Compatible
+  answers freeze before further work, with spent allowances intact.
 
 - **Replacement plan repair preserves its suspended checkpoint.** An exhausted
   proposal allowance persists the actual content checkpoint and binds the latest

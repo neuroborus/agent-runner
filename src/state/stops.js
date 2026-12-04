@@ -7,6 +7,7 @@ import { interruptObservations } from "./observations.js";
 import {
   resolveCommitBoundary,
   assertRunCanAdvance,
+  hasExecutionCustody,
   hasSnapshotRaceBlocker,
   retainsCustodyWithRaceBlocker,
   stopIsPending,
@@ -18,9 +19,9 @@ import {
   normalizeRunState,
   normalizePublicActivity,
   normalizeTransitionPatch,
-  RUNTIME_COMPATIBILITY,
   RUN_STATE_SCHEMA_VERSION,
   RunStoreError,
+  runRuntimeCompatibility,
 } from "./validation.js";
 
 const KINDS = new Map([
@@ -50,6 +51,90 @@ function receipt(runId, request) {
   };
 }
 
+function retainsMigrationBlocker(current, blocker) {
+  return (
+    stopIsPending(current) &&
+    [
+      "workspace_changed",
+      "project_configuration_changed",
+      "validation_policy_blocked",
+    ].includes(blocker?.reason) &&
+    isDeepStrictEqual(
+      blocker,
+      current.pause?.operatorResume?.pause ?? current.pause,
+    )
+  );
+}
+
+// Only the safety disposition may differ from an otherwise exact migration.
+// The journal separately verifies the stop's recorded request and custody.
+export function matchesCheckpointSafetyMigration(previous, migrated, next) {
+  const pending = stopIsPending(previous);
+  const wrapper = next.pause?.operatorResume;
+  const blocker = wrapper?.pause ?? next.pause;
+  const retained = retainsMigrationBlocker(previous, blocker);
+  if (
+    previous.workspace?.kind !== "directory" ||
+    previous.pipelineState.planKind !== "custom" ||
+    hasExecutionCustody(previous) ||
+    (!pending && previous.schemaVersion !== next.schemaVersion) ||
+    (!retained &&
+      (!hasSnapshotRaceBlocker(blocker) ||
+        Object.keys(blocker).some(
+          (field) =>
+            ![
+              "reason",
+              "code",
+              "snapshotRace",
+              "workspaceDriftVerified",
+            ].includes(field),
+        )))
+  )
+    return false;
+
+  const operatorResume = {
+    workflowState: "WAITING_FOR_USER",
+    pause: blocker,
+    activeTurn:
+      retained && wrapper?.activeTurn != null
+        ? (previous.pause?.operatorResume?.activeTurn ?? previous.activeTurn)
+        : null,
+  };
+  const canceled = pending && previous.stopRequest.kind === "cancel_requested";
+  const settled = {
+    ...migrated,
+    pipelineState: {
+      ...migrated.pipelineState,
+      workflowState: canceled ? "CANCELED" : "WAITING_FOR_USER",
+    },
+    activeTurn: null,
+    observations: interruptObservations(migrated.observations),
+    pause: pending
+      ? {
+          reason: canceled ? "operator_canceled" : "operator_paused",
+          resumeAction: null,
+          operatorResume,
+        }
+      : previous.pause?.reason === "operator_paused"
+        ? { ...previous.pause, operatorResume }
+        : blocker,
+    stopRequest: pending
+      ? {
+          ...migrated.stopRequest,
+          reconciledRevision: migrated.revision,
+          settlement:
+            migrated.stopRequest.identityVersion === 2
+              ? { kind: "quiescent", commit: null }
+              : null,
+        }
+      : migrated.stopRequest,
+  };
+  return isDeepStrictEqual(next, {
+    ...settled,
+    modelCatalogResume: nextCatalogResume(previous, settled),
+  });
+}
+
 export function createStopService({
   actions,
   getRunDirectory,
@@ -60,6 +145,7 @@ export function createStopService({
   timestamp,
   resolveStopBoundary,
   preparation,
+  bindPipelineMigration,
 }) {
   async function request(input) {
     if (
@@ -187,12 +273,12 @@ export function createStopService({
               },
           reconciledRevision: null,
         };
-        // Keep the saved replacement-repair checkpoint until the execution
-        // owner can publish its migration.
+        // Keep supported execution predecessors paired until the execution
+        // lease publishes their envelope and pipeline migration together.
         const retainExecutionPair =
           current.schemaVersion >= 23 &&
           current.pipelineId === "plan-execution" &&
-          (current.pipelineStateVersion < 49 || current.schemaVersion === 33);
+          current.pipelineStateVersion < 50;
         const migrating =
           current.schemaVersion !== RUN_STATE_SCHEMA_VERSION &&
           !retainExecutionPair;
@@ -202,7 +288,7 @@ export function createStopService({
             ...(migrating
               ? {
                   schemaVersion: RUN_STATE_SCHEMA_VERSION,
-                  runtimeCompatibility: RUNTIME_COMPATIBILITY,
+                  runtimeCompatibility: runRuntimeCompatibility(current),
                 }
               : {}),
             revision: stopRequest.acceptedRevision,
@@ -360,17 +446,6 @@ export function createStopService({
       upgradesEnvelope || nextVersion !== current.pipelineStateVersion;
     if (migrating) {
       const blocker = patch.pause?.operatorResume?.pause ?? patch.pause;
-      const retainedBlocker =
-        stopIsPending(current) &&
-        [
-          "workspace_changed",
-          "project_configuration_changed",
-          "validation_policy_blocked",
-        ].includes(blocker?.reason) &&
-        isDeepStrictEqual(
-          blocker,
-          current.pause?.operatorResume?.pause ?? current.pause,
-        );
       if (
         !Number.isSafeInteger(nextVersion) ||
         nextVersion < current.pipelineStateVersion ||
@@ -378,7 +453,8 @@ export function createStopService({
           (!stopIsPending(current) || retainExecutionCustody)) ||
         current.workspace?.kind !== "directory" ||
         current.pipelineState.planKind !== "custom" ||
-        (!hasSnapshotRaceBlocker(blocker) && !retainedBlocker)
+        (!hasSnapshotRaceBlocker(blocker) &&
+          !retainsMigrationBlocker(current, blocker))
       ) {
         reject(
           "Workspace blocker migration is invalid.",
@@ -420,14 +496,22 @@ export function createStopService({
       ...patch,
       activeTurn: null,
       pipelineStateVersion: nextVersion,
+      ...(migrating && {
+        pipelineState: bindPipelineMigration(
+          current,
+          patch.pipelineState,
+          nextVersion,
+          snapshot.pipelineProof,
+        ),
+      }),
     };
     const next = normalizeRunState(
       {
         ...reconciled,
-        ...(upgradesEnvelope
+        ...(migrating
           ? {
               schemaVersion: RUN_STATE_SCHEMA_VERSION,
-              runtimeCompatibility: RUNTIME_COMPATIBILITY,
+              runtimeCompatibility: runRuntimeCompatibility(reconciled),
             }
           : {}),
         modelCatalogResume: nextCatalogResume(current, reconciled),

@@ -609,7 +609,12 @@ async function writeVersion22Preparation(directory, runId) {
     .map(JSON.parse);
   for (const event of events) {
     event.schemaVersion = event.state.schemaVersion = 22;
-    event.state.runtimeCompatibility.runStateVersion = 22;
+    event.state.runtimeCompatibility = {
+      runnerVersion: 1,
+      runStateVersion: 22,
+    };
+    if (event.state.pipelineId === "plan-execution")
+      event.state.pipelineStateVersion = 49;
     if (event.state.observations !== null) {
       event.state.observations.schemaVersion = 1;
       for (const attempt of event.state.observations.attempts)

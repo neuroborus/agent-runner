@@ -1,5 +1,9 @@
 import { completedStepCount } from "./step-policy.js";
 import { executionPolicy } from "./mode-policy.js";
+import {
+  findingOverrideApplies,
+  hasContentFindingOverride,
+} from "./replacement-findings.js";
 import { validationEvidenceFingerprint } from "./validation-schedule.js";
 
 // These predicates consume normalized state, not provider output. Candidate
@@ -7,12 +11,6 @@ import { validationEvidenceFingerprint } from "./validation-schedule.js";
 // before the separate terminal confirmation approves the resulting fingerprint.
 function hasFingerprint(value) {
   return typeof value === "string" && /^[a-f0-9]{64}$/u.test(value);
-}
-
-function overridden(overrides, id, fingerprint) {
-  return overrides.some(
-    (entry) => entry.findingId === id && entry.fingerprint === fingerprint,
-  );
 }
 
 function candidateEvidenceBound(
@@ -48,8 +46,15 @@ function independentCandidateGatePassed(
     result.status === "APPROVED" ||
     (result.status === "FINDINGS" &&
       result.findingIds.length > 0 &&
-      result.findingIds.every((id) =>
-        overridden(state.findingOverrides, id, fingerprint),
+      result.findingIds.every((id, index) =>
+        result.findingFingerprints === undefined
+          ? result.legacyOverrideFindingIds?.includes(id)
+          : hasContentFindingOverride(
+              state,
+              id,
+              fingerprint,
+              result.findingFingerprints[index],
+            ),
       ))
   );
 }
@@ -103,13 +108,35 @@ function terminalConfirmationGatePassed(
       state.reviewResult.status !== "APPROVED")
   )
     return false;
-  if (["UNCHANGED", "ACCEPTED"].includes(state.reviewResult.validationChange))
-    return true;
+  const { findingReview } = state.reviewResult;
+  if (findingReview == null)
+    return (
+      state.reviewResult.status === "APPROVED" &&
+      state.reviewResult.validationChange !== "REJECTED"
+    );
+  if (findingReview.legacy === true) {
+    if (state.reviewResult.validationChange !== "REJECTED") return true;
+    // Replay preserves this accepted predecessor result under its ID-based
+    // contract, including any grants subsequently scoped during migration.
+    return (
+      state.previousFindings.length > 0 &&
+      state.previousFindings.every(({ id }) =>
+        state.findingOverrides.some(
+          (entry) =>
+            entry.findingId === id && entry.fingerprint === fingerprint,
+        ),
+      )
+    );
+  }
   return (
-    state.reviewResult.validationChange === "REJECTED" &&
-    state.previousFindings.length > 0 &&
-    state.previousFindings.every(({ id }) =>
-      overridden(state.findingOverrides, id, fingerprint),
+    findingReview.findings.length > 0 &&
+    findingReview.findings.every((finding) =>
+      findingOverrideApplies(
+        state,
+        finding,
+        fingerprint,
+        findingReview.finalizationFindingIds.includes(finding.id),
+      ),
     )
   );
 }

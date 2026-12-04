@@ -1,5 +1,8 @@
 import { isDeepStrictEqual } from "node:util";
-import { replacementSameFindingRounds } from "./replacement-findings.js";
+import {
+  findingDisputeState,
+  replacementSameFindingRounds,
+} from "./replacement-findings.js";
 
 // Private execution decisions; the descriptor still validates supported modes.
 const INDEPENDENT = Object.freeze({
@@ -400,15 +403,13 @@ export function isStagnationSemanticDiagnostic(diagnostic) {
   return isDeepStrictEqual(diagnostic, STAGNATION_SEMANTIC_DIAGNOSTIC);
 }
 
-function disputeNeedsArbitration(state, dispute) {
-  const count = state.disputeCounts[dispute.findingId] ?? 0;
-  const latest = state.disputeHistory.findLast(
+function disputeNeedsArbitration(scoped, dispute, limit) {
+  const count = scoped?.disputeCounts[dispute.findingId] ?? 0;
+  const latest = scoped?.disputeHistory.findLast(
     (entry) => entry.findingId === dispute.findingId,
   );
   return (
-    count >= state.settings.maxDisputesPerFinding &&
-    latest?.attempt === count &&
-    latest.direction === "UPHOLD"
+    count >= limit && latest?.attempt === count && latest.direction === "UPHOLD"
   );
 }
 
@@ -416,12 +417,35 @@ function disputeNeedsArbitration(state, dispute) {
 export function selectResolutionRoute(state) {
   const policy = executionPolicy(state.settings);
   if (policy.arbitration && state.finalizationResult?.status !== "FAIL") {
-    const dispute = state.pendingDisputes.find((entry) =>
-      disputeNeedsArbitration(state, entry),
+    const unresolved = state.pendingDisputes
+      .map((dispute) => {
+        const { findingId } = dispute;
+        const finding =
+          state.findings.find(({ id }) => id === findingId) ??
+          state.previousFindings.find(({ id }) => id === findingId);
+        return { dispute, scoped: findingDisputeState(state, finding) };
+      })
+      .filter(
+        ({ dispute, scoped }) =>
+          !scoped?.findingArbitrations.some(
+            ({ findingId }) => findingId === dispute.findingId,
+          ),
+      );
+    if (unresolved.length !== state.pendingDisputes.length)
+      return {
+        kind: "retire-adjudicated-disputes",
+        pendingDisputes: unresolved.map(({ dispute }) => dispute),
+      };
+    const next = unresolved.find(({ dispute, scoped }) =>
+      disputeNeedsArbitration(
+        scoped,
+        dispute,
+        state.settings.maxDisputesPerFinding,
+      ),
     );
-    if (dispute !== undefined) return { kind: "finding-arbitration", dispute };
-    if (state.pendingDisputes.length > 0)
-      return { kind: "dispute-reconsideration" };
+    if (next !== undefined)
+      return { kind: "finding-arbitration", dispute: next.dispute };
+    if (unresolved.length > 0) return { kind: "dispute-reconsideration" };
   }
   const findingIds = state.findings
     .filter(

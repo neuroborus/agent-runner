@@ -26,6 +26,11 @@ import {
   REVIEW_SCHEMA,
 } from "../src/schemas.js";
 import { selectResolutionRoute } from "../src/mode-policy.js";
+import {
+  createContentFindingOverride,
+  MAX_FINDING_OVERRIDES,
+  MAX_WORKING_FINDING_DECISIONS,
+} from "../src/replacement-findings.js";
 import { normalizePipelineState } from "../src/workflow-contract.js";
 import {
   PLAN,
@@ -2986,6 +2991,106 @@ test("retains finalization evidence after unchanged independent terminal resolut
     assertEvidenceDelivery(request);
 });
 
+test("terminal review keeps an exact Arbiter decision after working capacity is reached", async (t) => {
+  const candidate = reviewFindings("R1", "R2");
+  const terminal = reviewFindings("R1");
+  const ruling = {
+    findingId: "R1",
+    direction: "REVIEWER_CORRECT",
+    rationale: "The issue still requires a fix.",
+  };
+  const dispute = (findingId) => ({
+    findingId,
+    reason: "The implementation already addresses the issue.",
+    evidence: ["Inspected the implementation."],
+  });
+  const priorDispute = dispute("R1");
+  const filler = Array.from(
+    { length: MAX_WORKING_FINDING_DECISIONS - 1 },
+    (_, index) => ({ ...ruling, findingId: `R${index + 3}` }),
+  );
+  const fixture = await createFixture(t, {
+    arbiter: [findingArbitration("REVIEWER_CORRECT")],
+    workReviewer: [
+      candidate,
+      reconsideration("UPHOLD", "R2"),
+      reviewApproved(),
+      terminalConfirmation(terminal),
+    ],
+    workWorker: [
+      implementationCompleted(),
+      finalizationPassed(),
+      resolution({ id: "R1", decision: "FIX" }, { id: "R2", decision: "FIX" }),
+    ],
+    onTransition(run, _patch, { activity }) {
+      const state = run.pipelineState;
+      if (activity?.phase === "review" && activity.kind === "findings") {
+        fixture.persistPipelineState({
+          ...state,
+          pendingDisputes: [dispute("R2")],
+          disputeCounts: { R1: 1, R2: 1 },
+          disputeHistory: [
+            {
+              findingId: "R1",
+              attempt: 1,
+              direction: "UPHOLD",
+              workerReason: priorDispute.reason,
+              workerEvidence: priorDispute.evidence,
+              reviewerReason: "The issue still applies.",
+              reviewerEvidence: [],
+            },
+          ],
+          findingArbitrations: [ruling, ...filler],
+        });
+      } else if (activity?.kind === "finding-arbitrated") {
+        assert.equal(
+          state.findingArbitrations.length,
+          MAX_WORKING_FINDING_DECISIONS,
+        );
+        assert.deepEqual(
+          state.findingArbitrations.find(({ findingId }) => findingId === "R1"),
+          ruling,
+        );
+        assert.ok(
+          state.findingArbitrations.some(({ findingId }) => findingId === "R2"),
+        );
+      } else if (
+        activity?.phase === "confirmation" &&
+        activity.kind === "findings"
+      ) {
+        assert.deepEqual(state.pendingDisputes, []);
+        // A resumed checkpoint can still carry a request from the older router.
+        fixture.persistPipelineState({
+          ...state,
+          pendingDisputes: [priorDispute],
+        });
+      } else if (state.workflowState === "CONFIRM") {
+        // Simulate an older bounded working view. The adjudication remains
+        // available in exact history while terminal review runs.
+        const findingArbitrations = state.findingArbitrations.filter(
+          ({ findingId }) => findingId !== "R1",
+        );
+        fixture.persistPipelineState({
+          ...state,
+          findingArbitrations: [
+            ...findingArbitrations,
+            { ...ruling, findingId: "R34" },
+          ],
+        });
+      }
+    },
+  });
+  const paused = await fixture.run({
+    maxDisputesPerFinding: 1,
+    maxFixRoundsPerStep: 1,
+  });
+  const state = paused.pipelineState;
+  assert.equal(paused.pause?.reason, "fix_limit_reached");
+  assert.deepEqual(state.findings, terminal.findings);
+  assert.deepEqual(state.pendingDisputes, []);
+  assert.equal(fixture.calls.arbiter.length, 1);
+});
+
 test("reruns finalization when retained candidate-review correction scope drifts", async (t) => {
   let drifted = false;
   const fixture = await createFixture(t, {
@@ -4369,9 +4474,11 @@ test("selects resolution routes in their existing order", () => {
     },
     finalizationResult: null,
     findings: [{ id: "R1" }, { id: "R2" }],
+    previousFindings: [],
     pendingDisputes: [],
     disputeCounts: {},
     disputeHistory: [],
+    findingArbitrations: [],
     sameFindingRounds: {},
     blockedSinceStagnation: 0,
     stagnationArbitrationUsed: false,
@@ -4484,10 +4591,10 @@ test("overrides one current finding only for its reviewed fingerprint", async (t
 
   assert.equal(result.pipelineState.workflowState, "DONE");
   assert.deepEqual(result.pipelineState.findingOverrides, [
-    {
-      findingId: "R1",
-      fingerprint: result.pipelineState.reviewedFingerprint,
-    },
+    createContentFindingOverride(
+      paused.pipelineState.findings[0],
+      result.pipelineState.reviewedFingerprint,
+    ),
   ]);
 });
 
@@ -4542,10 +4649,10 @@ test("requires replacement finalization before resolving a rejected validation c
     VALIDATION_INFRASTRUCTURE,
   );
   assert.deepEqual(completed.pipelineState.findingOverrides, [
-    {
-      findingId: "R1",
-      fingerprint: completed.pipelineState.reviewedFingerprint,
-    },
+    createContentFindingOverride(
+      paused.pipelineState.findings[0],
+      completed.pipelineState.reviewedFingerprint,
+    ),
   ]);
   assert.equal(
     fixture.calls.reviewer.filter(({ prompt }) =>
@@ -4571,10 +4678,10 @@ test("does not store or offer an applicable override twice", async (t) => {
     maxSameFindingRounds: 10,
     stagnationWindowRounds: 10,
   });
-  const override = {
-    findingId: "R1",
-    fingerprint: paused.pipelineState.candidateReviewedFingerprint,
-  };
+  const override = createContentFindingOverride(
+    paused.pipelineState.findings[0],
+    paused.pipelineState.candidateReviewedFingerprint,
+  );
   fixture.persistPipelineState({
     ...paused.pipelineState,
     findingOverrides: [override],
@@ -4618,10 +4725,10 @@ test("suppresses a regenerated exact finding without recording approval", async 
     maxSameFindingRounds: 10,
     stagnationWindowRounds: 10,
   });
-  const override = {
-    findingId: "R1",
-    fingerprint: paused.pipelineState.candidateReviewedFingerprint,
-  };
+  const override = createContentFindingOverride(
+    paused.pipelineState.findings[0],
+    paused.pipelineState.candidateReviewedFingerprint,
+  );
   fixture.persistPipelineState(
     {
       ...paused.pipelineState,
@@ -4662,6 +4769,62 @@ test("suppresses a regenerated exact finding without recording approval", async 
       ({ options }) => options.activity?.kind === "overrides-applied",
     ),
   );
+});
+
+test("a candidate override cannot suppress a different terminal finding with the same ID", async (t) => {
+  const candidateReview = reviewFindings("R1");
+  const [candidate] = candidateReview.findings;
+  const terminal = {
+    ...candidate,
+    problem: "A distinct issue in the final result.",
+  };
+  const confirmation = terminalConfirmation({
+    ...candidateReview,
+    findings: [terminal],
+  });
+  const fix = resolution({ id: "R1", decision: "FIX" });
+  const fixture = await createFixture(t, {
+    workReviewer: [
+      candidateReview,
+      candidateReview,
+      candidateReview,
+      confirmation,
+      confirmation,
+    ],
+    workWorker: [
+      implementationCompleted(),
+      finalizationPassed(),
+      fix,
+      finalizationPassed(),
+      fix,
+      fix,
+    ],
+  });
+  const first = await fixture.run({
+    maxFixRoundsPerStep: 1,
+    maxSameFindingRounds: 10,
+    stagnationWindowRounds: 10,
+  });
+  const fingerprint = first.pipelineState.candidateReviewedFingerprint;
+  const action = { type: "override-finding", findingId: "R1" };
+  const second = await fixture.run({}, action);
+  assert.equal(second.pause?.reason, "fix_limit_reached");
+  assert.equal(second.pipelineState.finalizedFingerprint, fingerprint);
+  assert.deepEqual(second.pipelineState.findings, [terminal]);
+  assert.deepEqual(second.pipelineState.completedCommits, []);
+  assert.deepEqual(second.pipelineState.findingOverrides, [
+    createContentFindingOverride(candidate, fingerprint),
+  ]);
+  const completed = await fixture.run({}, action);
+  assert.equal(completed.pipelineState.workflowState, "DONE");
+  assert.deepEqual(completed.pipelineState.reviewResult.findingReview, {
+    findings: [terminal],
+    finalizationFindingIds: [],
+  });
+  assert.deepEqual(completed.pipelineState.findingOverrides, [
+    createContentFindingOverride(candidate, fingerprint),
+    createContentFindingOverride(terminal, fingerprint),
+  ]);
 });
 
 test("does not carry an override across a content fingerprint change", async (t) => {
@@ -4728,7 +4891,10 @@ test("does not carry an override across a content fingerprint change", async (t)
     overriddenFingerprint,
   );
   assert.deepEqual(changed.pipelineState.findingOverrides, [
-    { findingId: "R1", fingerprint: overriddenFingerprint },
+    createContentFindingOverride(
+      paused.pipelineState.findings[0],
+      overriddenFingerprint,
+    ),
   ]);
 });
 
@@ -4767,12 +4933,37 @@ test("preserves an unresolved dispute count when its finding is overridden", asy
   assert.equal(result.pipelineState.workflowState, "WAITING_FOR_USER");
   assert.equal(result.pause.reason, "fix_limit_reached");
   assert.equal(result.pipelineState.disputeCounts.R2, 1);
-  assert.deepEqual(result.pipelineState.findingOverrides, [
-    {
-      findingId: "R2",
-      fingerprint: overriddenFingerprint,
-    },
+  const retired = createContentFindingOverride(
+    paused.pipelineState.findings.find(({ id }) => id === "R2"),
+    overriddenFingerprint,
+  );
+  assert.deepEqual(result.pipelineState.findingOverrides, [retired]);
+  const historical = Array.from(
+    { length: MAX_FINDING_OVERRIDES - 1 },
+    (_, index) =>
+      createContentFindingOverride(
+        reviewFindings(`R${index + 3}`).findings[0],
+        overriddenFingerprint,
+      ),
+  );
+  fixture.persistPipelineState({
+    ...result.pipelineState,
+    findingOverrides: [retired, ...historical],
+  });
+  const completed = await fixture.run(
+    {},
+    { type: "override-finding", findingId: "R1" },
+  );
+  assert.equal(completed.pipelineState.workflowState, "DONE");
+  assert.deepEqual(completed.pipelineState.disputeCounts, {});
+  assert.deepEqual(completed.pipelineState.findingOverrides, [
+    ...historical,
+    createContentFindingOverride(
+      result.pipelineState.findings[0],
+      overriddenFingerprint,
+    ),
   ]);
+  assert.equal(result.pipelineState.disputeCounts.R2, 1);
 });
 
 test("checks plan compatibility after a post-start product decision", async (t) => {
@@ -4872,6 +5063,16 @@ test("starts a new dispute episode after a product decision", async (t) => {
     ],
   });
 
+  const transition = fixture.runtime.transition.bind(fixture.runtime);
+  fixture.runtime.transition = (patch, options) => {
+    const prior = fixture.currentRun;
+    planExecutionPipeline.assertProposedTransition(
+      prior,
+      { ...prior, ...patch },
+      options.activity,
+    );
+    return transition(patch, options);
+  };
   const paused = await fixture.run();
   assert.equal(paused.pause.reason, "product_decision_required");
   assert.deepEqual(paused.pipelineState.disputeCounts, {});

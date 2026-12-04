@@ -37,11 +37,18 @@ import {
   isEffectivePlanRepairPause,
 } from "./effective-plan.js";
 import {
+  createContentFindingOverride,
+  createFinalizationFindingOverride,
+  findingDisputeState,
+  findingOverrideApplies,
+  findingPayloadFingerprint,
   retainReplacementFindingAccounting,
   replacementSameFindingRounds,
+  tracksReplacementFindingVersions,
 } from "./replacement-findings.js";
 import {
   acceptReplacementInputs,
+  preservesProductDecisionLineage,
   suspendReplacementInputs,
 } from "./replacement-inputs.js";
 
@@ -51,7 +58,6 @@ import {
 } from "./implementation-evidence.js";
 import {
   effectivePlanAuthority,
-  effectiveStepPosition,
   selectedPlanPosition,
   validStepAssessment,
   matchesPlanPosition,
@@ -168,6 +174,7 @@ import {
   INVALID_EXECUTION_INPUT_CODE,
   MAX_CLARIFICATION_ROUNDS,
   MAX_DIAGNOSTIC_ITEMS,
+  MAX_ITEMS,
   MAX_FINALIZATION_CORRECTION_ATTEMPTS,
   MAX_SEMANTIC_FINALIZATION_RETRIES,
   MAX_VALIDATION_ITEMS,
@@ -179,7 +186,7 @@ import {
   createFinalizationGuidanceDecision,
   createFinalizationRecovery,
   finalizationFeedbackFindings,
-  findingFingerprint,
+  findingOverrideTarget,
   createPersistedFinalizationEvidence,
   createPlanExecutionState,
   hasExactFields,
@@ -941,6 +948,16 @@ ${JSON.stringify(state().customResults?.accepted.map(({ step, result, receipt })
     return [...replacementFindings(current), ...findings];
   }
 
+  function terminalFindingHistory(current) {
+    const report = current.workReports.findLast(
+      ({ step, phase, findings }) =>
+        step === current.currentStep &&
+        phase === "CONFIRM" &&
+        findings !== undefined,
+    );
+    return [...reviewFindingHistory(current), ...(report?.findings ?? [])];
+  }
+
   function prefinalizationTrustedCommands() {
     const commands = state().trustedValidation.commands.map(
       ({ command }) => command,
@@ -1050,6 +1067,7 @@ Include every listed command exactly once in requiredChecks with its actual cano
       retainProviderRecovery,
       retireTurnObservation,
       writableTurnLoss,
+      resetLocalDecisions,
     } = {},
   ) {
     if (workReportPublicationFailure !== null)
@@ -1073,8 +1091,9 @@ Include every listed command exactly once in requiredChecks with its actual cano
         finalizationRecovery: createFinalizationRecovery(),
       };
     } else if (
-      nextPipelineState.repositoryBaseline?.contentFingerprint !==
-      state().repositoryBaseline?.contentFingerprint
+      nextPipelineState.finalizationRecovery.feedback !== null &&
+      executionContentFingerprint(nextPipelineState) !==
+        executionContentFingerprint(state())
     ) {
       nextPipelineState = {
         ...nextPipelineState,
@@ -1094,6 +1113,11 @@ Include every listed command exactly once in requiredChecks with its actual cano
     nextPipelineState = retainReplacementFindingAccounting(
       state(),
       nextPipelineState,
+      MAX_ITEMS,
+      {
+        resetLocalDecisions,
+        inspectedFingerprint: executionContentFingerprint(nextPipelineState),
+      },
     );
     const patch = {
       counters: nextCounters,
@@ -3280,6 +3304,7 @@ Include every listed command exactly once in requiredChecks with its actual cano
       nextCounters = counters(),
       nextHashes = currentRun.hashes,
       inputRequest: requestedInputRequest,
+      resetLocalDecisions,
       publicActivity = activity(
         "runner",
         "clarification",
@@ -3306,6 +3331,7 @@ Include every listed command exactly once in requiredChecks with its actual cano
       {
         nextCounters,
         nextHashes,
+        resetLocalDecisions,
         pause: { reason, authorizationId: authorization.id, inputRequest },
         publicActivity,
       },
@@ -3367,6 +3393,10 @@ Include every listed command exactly once in requiredChecks with its actual cano
             : current.proactiveClarificationComplete,
         clarificationFrozen: false,
         pendingCorrection: productDecision ? false : current.pendingCorrection,
+        reviewReconsideration:
+          productDecision && result.suspendedState === "IMPLEMENT"
+            ? []
+            : current.reviewReconsideration,
         workerSummary: bootstrapDecision ? null : current.workerSummary,
         reviewerSummary: bootstrapDecision ? null : current.reviewerSummary,
         resolvedSummary: bootstrapDecision ? null : current.resolvedSummary,
@@ -3494,13 +3524,7 @@ Include every listed command exactly once in requiredChecks with its actual cano
     const inputFingerprint = validationEvidenceFingerprint(currentRun.hashes);
     const current = state();
     const bootstrapDecision = suspendedState === "BOOTSTRAP";
-    preserveLineage ||=
-      current.currentStep !== null &&
-      current.commitSizeAssessment.lineages.some(
-        ({ originalStep }) =>
-          originalStep ===
-          effectiveStepPosition(current, current.currentStep).originalStep,
-      );
+    preserveLineage ||= preservesProductDecisionLineage(current);
     return prepareEdit(
       "product-decision",
       suspendedState,
@@ -3600,8 +3624,12 @@ Include every listed command exactly once in requiredChecks with its actual cano
                 ].map((field) => [field, current[field]]),
               )
             : {}),
+          ...(preserveLineage && suspendedState === "IMPLEMENT"
+            ? { primaryFindings: current.primaryFindings }
+            : {}),
         },
         nextCounters: { ...counters(), productDecisions: count },
+        resetLocalDecisions: !preserveLineage,
         nextHashes: {
           ...currentRun.hashes,
           executionClarifications: transcript.hash,
@@ -5036,14 +5064,35 @@ ${JSON.stringify(
     return verifyFinalizationGuidance();
   }
 
-  function correctionUpdate({ fingerprint, finalizationIssueIds, findingIds }) {
+  function correctionUpdate({
+    fingerprint,
+    finalizationIssueIds,
+    findingIds,
+    primaryFindings: confirmedPrimaryFindings,
+  }) {
     const current = state();
     const currentCounters = counters();
+    const matchesPrimaryFinding = (finding) =>
+      current.primaryFindings.some((previous) =>
+        isDeepStrictEqual(previous, finding),
+      );
     if (!current.pendingCorrection) {
       return Object.freeze({
         counters: currentCounters,
         history: current.correctionHistory,
-        sameFindingRounds: current.sameFindingRounds,
+        sameFindingRounds:
+          confirmedPrimaryFindings === undefined
+            ? current.sameFindingRounds
+            : Object.fromEntries(
+                Object.entries(current.sameFindingRounds).filter(([id]) => {
+                  const finding = confirmedPrimaryFindings.find(
+                    (entry) => entry.id === id,
+                  );
+                  return (
+                    finding === undefined || matchesPrimaryFinding(finding)
+                  );
+                }),
+              ),
         blockedSinceStagnation: current.blockedSinceStagnation,
       });
     }
@@ -5063,18 +5112,24 @@ ${JSON.stringify(
         },
       ].slice(-MAX_DIAGNOSTIC_ITEMS),
       sameFindingRounds: Object.fromEntries(
-        findingIds.map((id) => [
-          id,
-          replacementSameFindingRounds(
-            current,
-            [
+        findingIds.map((id) => {
+          const finding = (
+            confirmedPrimaryFindings ?? [
               ...current.findings,
               ...current.primaryFindings,
               ...current.previousFindings,
-            ].find((finding) => finding.id === id),
+            ]
+          ).find((finding) => finding.id === id);
+          return [
             id,
-          ) + 1,
-        ]),
+            replacementSameFindingRounds(current, finding, id, {
+              includeWorking:
+                confirmedPrimaryFindings === undefined ||
+                matchesPrimaryFinding(finding),
+              includeLocal: confirmedPrimaryFindings === undefined,
+            }) + 1,
+          ];
+        }),
       ),
       blockedSinceStagnation: current.blockedSinceStagnation + 1,
     });
@@ -5084,16 +5139,11 @@ ${JSON.stringify(
     return findings
       .filter(
         (finding) =>
-          replacementSameFindingRounds(state(), finding) >=
-          state().settings.maxSameFindingRounds,
+          replacementSameFindingRounds(state(), finding, finding.id, {
+            includeLocal: false,
+          }) >= state().settings.maxSameFindingRounds,
       )
       .map(({ id }) => id);
-  }
-
-  function latestDispute(findingId) {
-    return [...state().disputeHistory]
-      .reverse()
-      .find((entry) => entry.findingId === findingId);
   }
 
   function priorFindingDecisions(findingIds) {
@@ -5111,37 +5161,31 @@ ${JSON.stringify(
     };
   }
 
-  function findingOverrideApplies(
-    findingId,
+  function terminalFindingOverrideApplies(
+    current,
+    result,
+    finding,
     fingerprint,
-    overrides = state().findingOverrides,
   ) {
-    return overrides.some(
-      (entry) =>
-        entry.findingId === findingId && entry.fingerprint === fingerprint,
-    );
-  }
-
-  function validationRejectionIsOverridden(
-    findings,
-    fingerprint,
-    overrides = state().findingOverrides,
-  ) {
-    return (
-      findings.length > 0 &&
-      findings.every(({ id }) =>
-        findingOverrideApplies(id, fingerprint, overrides),
-      )
+    return findingOverrideApplies(
+      current,
+      finding,
+      fingerprint,
+      result.finalizationFindingIds.includes(finding.id),
     );
   }
 
   function terminalDisputes(findings, current) {
-    return findings.flatMap(({ id }) => {
-      const latest = latestDispute(id);
+    return findings.flatMap((finding) => {
+      const { id } = finding;
+      const scoped = findingDisputeState(current, finding);
+      const latest = scoped?.disputeHistory.findLast(
+        ({ findingId }) => findingId === id,
+      );
       return latest?.direction === "UPHOLD" &&
-        latest.attempt === current.disputeCounts[id] &&
-        current.disputeCounts[id] >= current.settings.maxDisputesPerFinding &&
-        !current.findingArbitrations.some(({ findingId }) => findingId === id)
+        latest.attempt === scoped.disputeCounts[id] &&
+        scoped.disputeCounts[id] >= current.settings.maxDisputesPerFinding &&
+        !scoped.findingArbitrations.some(({ findingId }) => findingId === id)
         ? [
             {
               findingId: id,
@@ -5155,18 +5199,13 @@ ${JSON.stringify(
 
   async function routeFinalizationRejection(result, fingerprint) {
     const current = state();
-    if (
-      result.validationChange !== "REJECTED" ||
-      (executionPolicy(current.settings).independentReview &&
-        validationRejectionIsOverridden(result.findings, fingerprint))
-    ) {
-      return false;
-    }
+    if (result.validationChange !== "REJECTED") return false;
     const findings = result.findings.filter(
-      ({ id }) =>
+      (finding) =>
         !executionPolicy(current.settings).independentReview ||
-        !findingOverrideApplies(id, fingerprint),
+        !terminalFindingOverrideApplies(current, result, finding, fingerprint),
     );
+    if (findings.length === 0) return false;
     const evidenceIds = result.finalizationFindingIds.filter((id) =>
       findings.some((finding) => finding.id === id),
     );
@@ -5204,7 +5243,10 @@ ${JSON.stringify(
           feedback,
         },
         findings: contentFindings,
-        previousFindings: result.findings,
+        // Evidence findings belong to feedback and the terminal work report.
+        previousFindings: result.findings.filter(
+          ({ id }) => !result.finalizationFindingIds.includes(id),
+        ),
         workReports: reviewReportHistory(result),
         pendingDisputes:
           pure || !executionPolicy(current.settings).independentReview
@@ -5830,54 +5872,56 @@ The runner will derive validation inventories from the independently accepted ro
         "no_progress",
         "dispute_limit_reached",
         "finalization_evidence_rejected",
-      ].includes(currentRun.pause.reason) ||
-      findingFingerprint(state()) === null
+      ].includes(currentRun.pause.reason)
     ) {
       throw workflowError("Finding override is not applicable.");
     }
-    const fingerprint = findingFingerprint(state());
     const recovery = state().finalizationRecovery;
-    const finding = [
-      ...state().findings,
-      ...finalizationFeedbackFindings(state()),
-    ].find(({ id }) => id === resumeAction.findingId);
+    const target = findingOverrideTarget(
+      state(),
+      currentRun.pause,
+      resumeAction.findingId,
+    );
+    if (target === null)
+      throw workflowError("Finding override is stale or inapplicable.");
+    const { finding, fingerprint, finalizationEvidence } = target;
     if (
-      finding === undefined ||
       (await contentFingerprint()) !== fingerprint ||
-      findingOverrideApplies(resumeAction.findingId, fingerprint)
+      findingOverrideApplies(
+        state(),
+        finding,
+        fingerprint,
+        finalizationEvidence,
+      )
     ) {
       throw workflowError("Finding override is stale or inapplicable.");
     }
-    const findings = state().findings.filter(
-      ({ id }) => id !== resumeAction.findingId,
-    );
     const feedback =
-      recovery.feedback === null
-        ? null
+      recovery.feedback === null ||
+      (!finalizationEvidence &&
+        recovery.feedback.finalizationFindingIds.includes(finding.id))
+        ? recovery.feedback
         : {
             ...recovery.feedback,
             findings: recovery.feedback.findings.filter(
-              ({ id }) => id !== resumeAction.findingId,
+              (entry) => !isDeepStrictEqual(entry, finding),
             ),
             finalizationFindingIds:
               recovery.feedback.finalizationFindingIds.filter(
-                (id) => id !== resumeAction.findingId,
+                (id) => id !== finding.id,
               ),
           };
-    const pendingDisputes = state().pendingDisputes.filter(
-      ({ findingId }) => findingId !== resumeAction.findingId,
-    );
     const findingOverrides = [
       ...state().findingOverrides,
-      {
-        findingId: resumeAction.findingId,
-        fingerprint,
-      },
-    ].slice(-MAX_DIAGNOSTIC_ITEMS);
-    const blockersResolved =
-      findings.length === 0 && pendingDisputes.length === 0;
-    if (currentRun.pause.reason === "finalization_evidence_rejected") {
-      const resolved = feedback.finalizationFindingIds.length === 0;
+      finalizationEvidence
+        ? createFinalizationFindingOverride(finding, fingerprint)
+        : createContentFindingOverride(finding, fingerprint),
+    ];
+    if (finalizationEvidence) {
+      const exhausted =
+        currentRun.pause.reason === "finalization_evidence_rejected";
+      const resolved =
+        exhausted && feedback.finalizationFindingIds.length === 0;
       await transition(
         {
           ...state(),
@@ -5893,13 +5937,15 @@ The runner will derive validation inventories from the independently accepted ro
         {
           pause: resolved
             ? null
-            : {
-                ...currentRun.pause,
-                evidence: feedback.finalizationFindingIds.map(
-                  (id) =>
-                    `Finalization evidence finding ${id} remains unresolved.`,
-                ),
-              },
+            : exhausted
+              ? {
+                  ...currentRun.pause,
+                  evidence: feedback.finalizationFindingIds.map(
+                    (id) =>
+                      `Finalization evidence finding ${id} remains unresolved.`,
+                  ),
+                }
+              : currentRun.pause,
           publicActivity: activity(
             "runner",
             "finalization",
@@ -5910,6 +5956,12 @@ The runner will derive validation inventories from the independently accepted ro
       );
       return resolved;
     }
+    const findings = state().findings.filter(({ id }) => id !== finding.id);
+    const pendingDisputes = state().pendingDisputes.filter(
+      ({ findingId }) => findingId !== finding.id,
+    );
+    const blockersResolved =
+      findings.length === 0 && pendingDisputes.length === 0;
     await transition(
       {
         ...state(),
@@ -6072,6 +6124,9 @@ ${plannedStepContext(step)}${
       ...current,
       repositoryBaseline,
       ...(changed ? clearedCandidateAndTerminalGate() : {}),
+      ...(reservation?.phase === "IMPLEMENT"
+        ? { primaryFindings: current.primaryFindings }
+        : {}),
       // Only a reservation-backed caller retains evidence of failed checks.
       ...(changed &&
       retainFailedChecks &&
@@ -6715,9 +6770,12 @@ ${plannedStepContext(step)}${
         stepImplementation: custom ? null : { ...evidence, accepted: true },
         implementationDirection: null,
         ...clearedCandidateAndTerminalGate(),
+        primaryFindings: current.primaryFindings,
         lazyCorrections: [],
         findings: [],
-        pendingDisputes: correction ? current.pendingDisputes : [],
+        // The authorized answer can leave independent disputes deferred even
+        // when this implementation is not an Arbiter-directed rework.
+        pendingDisputes: current.pendingDisputes,
         pendingCorrection: correction,
         reviewReconsideration: [],
       },
@@ -7681,6 +7739,9 @@ ${JSON.stringify(primaryFindings(state()), null, 2)}${lazyCorrectionPrompt(corre
         return false;
       }
       try {
+        const trackPrimaryVersions =
+          combinedReview(current.settings) &&
+          tracksReplacementFindingVersions(current);
         const output = await runRole(
           "worker",
           CANDIDATE_CLEAN_CONFIRM_SCHEMA,
@@ -7753,12 +7814,20 @@ ${JSON.stringify(combinedReview(current.settings) ? current.primaryFindings : cu
               ? result.findings.map(({ id }) => id)
               : [],
           fingerprint: confirmedFingerprint,
+          ...(result.status === "FINDINGS"
+            ? {
+                findingFingerprints: result.findings.map(
+                  findingPayloadFingerprint,
+                ),
+              }
+            : {}),
         };
         if (result.status === "FINDINGS") {
           const progress = correctionUpdate({
             fingerprint: confirmedFingerprint,
             finalizationIssueIds: [],
             findingIds: result.findings.map(({ id }) => id),
+            primaryFindings: trackPrimaryVersions ? result.findings : undefined,
           });
           await transition(
             {
@@ -7926,7 +7995,7 @@ ${JSON.stringify(state().previousFindings, null, 2)}${
         }
         const result = normalizeConfirmationRoleOutput(
           output,
-          reviewFindingHistory(current),
+          terminalFindingHistory(current),
           current.finalizationResult.validationChanged,
           { clean: true },
         );
@@ -8340,20 +8409,45 @@ User overrides are runner-owned audit decisions. Do not describe an override as 
       findingIds:
         result.status === "FINDINGS" ? result.findings.map(({ id }) => id) : [],
       fingerprint: reviewedFingerprint,
+      ...(result.status === "FINDINGS"
+        ? {
+            findingFingerprints: result.findings.map(findingPayloadFingerprint),
+          }
+        : {}),
     };
-    const reportedFindings =
-      result.status === "FINDINGS"
-        ? result.findings.filter(
-            ({ id }) => !findingOverrideApplies(id, reviewedFingerprint),
-          )
-        : [];
-    const deferredFindings = state().previousFindings.filter(
-      ({ id }) =>
-        state().pendingDisputes.some(({ findingId }) => findingId === id) &&
-        !reportedFindings.some((finding) => finding.id === id),
+    const current = state();
+    const deferredFindings = new Map(
+      current.previousFindings
+        .filter(({ id }) =>
+          current.pendingDisputes.some(({ findingId }) => findingId === id),
+        )
+        .map((finding) => [finding.id, finding]),
     );
-    const findings = [...reportedFindings, ...deferredFindings];
+    const reportedFindings = result.findings ?? [];
+    // A conflicting candidate report cannot dispose of the earlier dispute.
+    // Settle its exact payload, then review the candidate again as usual.
+    const reportBlockers = reportedFindings.flatMap((finding) => {
+      const deferred = deferredFindings.get(finding.id);
+      if (deferred) return [deferred];
+      return findingOverrideApplies(current, finding, reviewedFingerprint)
+        ? []
+        : [finding];
+    });
+    const findings = [
+      ...reportBlockers,
+      ...[...deferredFindings.values()].filter(
+        ({ id }) => !reportedFindings.some((finding) => finding.id === id),
+      ),
+    ];
     if (findings.length > 0) {
+      // Resolve the existing disputes first if the combined batch would exceed
+      // the resolution contract. Fresh candidate review follows disposition.
+      const settleDisputesFirst = findings.length > MAX_ITEMS;
+      const blockers = settleDisputesFirst
+        ? [...deferredFindings.values()]
+        : findings;
+      // Account for every unresolved payload even when the resolution queue
+      // can act only on deferred disputes before a fresh review.
       const correction = correctionUpdate({
         fingerprint: reviewedFingerprint,
         finalizationIssueIds: [],
@@ -8366,8 +8460,10 @@ User overrides are runner-owned audit decisions. Do not describe an override as 
           candidateReviewResult,
           workReports: reviewReportHistory(result),
           candidateReviewedFingerprint: reviewedFingerprint,
-          findings,
-          previousFindings: result.findings,
+          findings: blockers,
+          previousFindings: reportedFindings.map(
+            (finding) => deferredFindings.get(finding.id) ?? finding,
+          ),
           pendingDisputes: state().pendingDisputes,
           correctionHistory: correction.history,
           sameFindingRounds: correction.sameFindingRounds,
@@ -8383,7 +8479,9 @@ User overrides are runner-owned audit decisions. Do not describe an override as 
             "reviewer",
             "review",
             "findings",
-            `Candidate review left ${findings.length} blocking findings.`,
+            settleDisputesFirst
+              ? "Candidate review deferred its new findings until existing disputes are settled."
+              : `Candidate review left ${blockers.length} blocking findings.`,
           ),
         },
       );
@@ -8563,7 +8661,7 @@ User overrides are runner-owned audit decisions. Do not describe an override as 
         }
         result = normalizeConfirmationRoleOutput(
           output,
-          reviewFindingHistory(current),
+          terminalFindingHistory(current),
           current.finalizationResult.validationChanged,
         );
         scope = await verifiedReviewScope(true);
@@ -8662,11 +8760,25 @@ User overrides are runner-owned audit decisions. Do not describe an override as 
         current.finalizationResult,
       ),
       fingerprint: reviewedFingerprint,
+      ...(result.status === "FINDINGS"
+        ? {
+            findingReview: {
+              findings: result.findings,
+              finalizationFindingIds: result.finalizationFindingIds,
+            },
+          }
+        : {}),
     };
     const findings =
       result.status === "FINDINGS"
         ? result.findings.filter(
-            ({ id }) => !findingOverrideApplies(id, reviewedFingerprint),
+            (finding) =>
+              !terminalFindingOverrideApplies(
+                current,
+                result,
+                finding,
+                reviewedFingerprint,
+              ),
           )
         : [];
     if (findings.length > 0) {
@@ -8717,7 +8829,12 @@ User overrides are runner-owned audit decisions. Do not describe an override as 
         reviewResult,
         reviewedFingerprint,
         findings: [],
-        previousFindings: result.status === "FINDINGS" ? result.findings : [],
+        previousFindings:
+          result.validationChange === "REJECTED"
+            ? current.previousFindings
+            : result.status === "FINDINGS"
+              ? result.findings
+              : [],
         workReports: reviewReportHistory(result),
         pendingDisputes: [],
         pendingCorrection: false,
@@ -8839,7 +8956,12 @@ ${JSON.stringify(current.pendingDisputes, null, 2)}`,
   async function arbitrateFinding(dispute) {
     const current = state();
     const finding = current.findings.find(({ id }) => id === dispute.findingId);
-    const reviewerResponse = latestDispute(dispute.findingId);
+    const reviewerResponse = findingDisputeState(
+      current,
+      finding,
+    )?.disputeHistory.findLast(
+      ({ findingId }) => findingId === dispute.findingId,
+    );
     const result = await runBootstrapContract({
       role: "arbiter",
       schema: FINDING_ARBITRATION_SCHEMA,
@@ -8905,7 +9027,7 @@ ${JSON.stringify(priorFindingDecisions([dispute.findingId]), null, 2)}`,
             direction: result.direction,
             rationale: result.rationale,
           },
-        ].slice(-MAX_DIAGNOSTIC_ITEMS),
+        ],
         workReports: retainWorkReport(current.workReports, {
           step: current.currentStep,
           phase: "ARBITRATE_FINDING",
@@ -9137,6 +9259,20 @@ ${JSON.stringify(
   async function runResolutionTurn() {
     const current = state();
     const route = selectResolutionRoute(current);
+    if (route.kind === "retire-adjudicated-disputes") {
+      const { pendingDisputes } = route;
+      const blockersResolved =
+        current.findings.length === 0 && pendingDisputes.length === 0;
+      await transition({
+        ...current,
+        ...(blockersResolved ? clearedGateAfterResolvedFindings(current) : {}),
+        workflowState: blockersResolved
+          ? candidateCheckpoint(current.settings)
+          : "RESOLVE_FINDINGS",
+        pendingDisputes,
+      });
+      return true;
+    }
     if (route.kind === "finding-arbitration")
       return arbitrateFinding(route.dispute);
     if (route.kind === "dispute-reconsideration") return reconsiderDisputes();

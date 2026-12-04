@@ -85,7 +85,10 @@ import {
 import { inspectProcessOwner, readProcessIdentity } from "./process-owner.js";
 import { createPreservationStore } from "./preservation.js";
 import { createRecoveryFailureStore } from "./recovery-failures.js";
-import { createStopService } from "./stops.js";
+import {
+  createStopService,
+  matchesCheckpointSafetyMigration,
+} from "./stops.js";
 import {
   createStorageCustody,
   hasStorageCustody,
@@ -118,12 +121,10 @@ import {
   normalizeRoles,
   normalizeTransitionPatch,
   validateProcessIdentity,
-  RUNTIME_COMPATIBILITY,
-  RUNTIME_COMPATIBILITY_TOKEN,
-  RUNTIME_VERSION_SKEW_EXIT_CODE,
   RUN_STATE_SCHEMA_VERSION,
   RunObservationBusyError,
   RunStoreError,
+  runRuntimeCompatibility,
 } from "./validation.js";
 
 export {
@@ -132,7 +133,7 @@ export {
   RUNTIME_VERSION_SKEW_EXIT_CODE,
   RUN_STATE_SCHEMA_VERSION,
   RunStoreError,
-};
+} from "./validation.js";
 
 const RUNS_DIRECTORY = "runs";
 const WORKTREES_DIRECTORY = "worktrees";
@@ -305,6 +306,14 @@ export function normalizeRunMigration(previous, migrated, metadata, activity) {
   );
 }
 
+export function matchesRunMigration(previous, migrated, next, activity) {
+  const expected = normalizeRunMigration(previous, migrated, next, activity);
+  return (
+    isDeepStrictEqual(next, expected) ||
+    matchesCheckpointSafetyMigration(previous, expected, next)
+  );
+}
+
 export function createRunStore({
   stateRoot = resolveStateRoot(),
   clock = () => new Date(),
@@ -329,6 +338,7 @@ export function createRunStore({
   readRestatementStart = null,
   retainedScratchRestatement = null,
   migratePipelineState = null,
+  bindPipelineMigration = (_previous, state) => state,
   assertInitialRun = null,
   assertProposedTransition = null,
   mayRetireConfigurationGuard = null,
@@ -356,6 +366,7 @@ export function createRunStore({
       typeof retainedScratchRestatement !== "function") ||
     (migratePipelineState !== null &&
       typeof migratePipelineState !== "function") ||
+    typeof bindPipelineMigration !== "function" ||
     (assertInitialRun !== null && typeof assertInitialRun !== "function") ||
     (assertProposedTransition !== null &&
       typeof assertProposedTransition !== "function") ||
@@ -812,7 +823,7 @@ export function createRunStore({
           runId,
           pipelineId: input.pipelineId,
           pipelineStateVersion: input.pipelineStateVersion,
-          runtimeCompatibility: RUNTIME_COMPATIBILITY,
+          runtimeCompatibility: runRuntimeCompatibility(input),
           projectPath,
           taskPath,
           workspace: input.workspace ?? null,
@@ -1015,7 +1026,7 @@ export function createRunStore({
   // replay rather than retaining complete historical state copies in memory.
   async function loadRunHistory(
     runId,
-    { stream = false, observe = false } = {},
+    { stream = false, observe = false, includeMigrationProof = false } = {},
   ) {
     const runDirectory = await getRunDirectory(runId);
     const snapshot = await loadSnapshot(runDirectory, runId, observe);
@@ -1028,6 +1039,7 @@ export function createRunStore({
         for await (const event of journal.replaySnapshot(
           runDirectory,
           snapshot,
+          includeMigrationProof,
         ))
           yield deepFreeze(event);
       },
@@ -1640,10 +1652,6 @@ export function createRunStore({
         pipelineStateVersion < current.pipelineStateVersion ||
         pipelineStateVersion < 1 ||
         (current.schemaVersion === RUN_STATE_SCHEMA_VERSION &&
-          current.runtimeCompatibility?.runnerVersion ===
-            RUNTIME_COMPATIBILITY.runnerVersion &&
-          current.runtimeCompatibility?.runStateVersion ===
-            RUNTIME_COMPATIBILITY.runStateVersion &&
           pipelineStateVersion === current.pipelineStateVersion)
       ) {
         throw new RunStoreError("Run migration target is invalid.", {
@@ -1652,11 +1660,23 @@ export function createRunStore({
       }
       const nextState = normalizeRunMigration(
         current,
-        { ...current, pipelineStateVersion, pipelineState },
+        {
+          ...current,
+          pipelineStateVersion,
+          pipelineState: bindPipelineMigration(
+            current,
+            pipelineState,
+            pipelineStateVersion,
+            snapshot.pipelineProof,
+          ),
+        },
         {
           schemaVersion: RUN_STATE_SCHEMA_VERSION,
           revision: current.revision + 1,
-          runtimeCompatibility: RUNTIME_COMPATIBILITY,
+          runtimeCompatibility: runRuntimeCompatibility({
+            pipelineId: current.pipelineId,
+            pipelineStateVersion,
+          }),
           updatedAt: timestamp(current.updatedAt),
         },
         normalizedActivity,
@@ -2778,6 +2798,7 @@ export function createRunStore({
   });
   const stops = createStopService({
     preparation,
+    bindPipelineMigration,
     resolveStopBoundary,
     actions,
     getRunDirectory,

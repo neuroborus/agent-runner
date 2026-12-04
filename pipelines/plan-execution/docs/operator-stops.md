@@ -89,6 +89,11 @@ terminal and inspectable, and every resume path rejects it. A settled pause
 accepts only a fresh cancellation at its current revision; until reconciliation
 validation accepts that pending cancellation over the preserved pause checkpoint,
 which reconciliation wraps once as `operator_canceled` without provider work.
+If a compatible answer returned execution to `IMPLEMENT`, cancellation retains
+the primary finding payloads backed by that step's clean-confirmation history.
+Cancellation during answer recovery also preserves the transcript binding,
+pending compatibility state, deferred disputes, and any spent Arbiter direction
+for inspection.
 
 Writable partial changes advance the baseline only after index, history/ref,
 remote, identity, and input checks pass. They invalidate dependent candidate,

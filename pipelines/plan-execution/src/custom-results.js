@@ -591,14 +591,38 @@ export function createCustomResultCheckpoint({
     });
     return ledger;
   }
-  function gateFingerprint(state) {
+  function gateFingerprint(
+    state,
+    candidate = state.candidateReviewResult,
+    confirmation = state.reviewResult,
+  ) {
     return hash({
       mode: state.settings.mode,
-      candidate: state.candidateReviewResult,
+      candidate,
       primary: state.candidateConfirmationFingerprint,
       finalization: state.finalizationResult,
-      confirmation: state.reviewResult,
+      confirmation,
     });
+  }
+  function matchesGateFingerprint(state, expected) {
+    if (gateFingerprint(state) === expected) return true;
+    // Migration certifies these annotations on saved results. Omit only their
+    // added fields when checking a predecessor's unchanged receipt.
+    const { legacyOverrideFindingIds, ...candidate } =
+      state.candidateReviewResult;
+    const { findingReview, ...confirmation } = state.reviewResult;
+    const legacyCandidate = legacyOverrideFindingIds !== undefined;
+    const legacyConfirmation = findingReview?.legacy === true;
+    if (findingReview !== undefined && !legacyConfirmation) return false;
+    return (
+      (legacyCandidate || legacyConfirmation) &&
+      expected ===
+        gateFingerprint(
+          state,
+          legacyCandidate ? candidate : state.candidateReviewResult,
+          legacyConfirmation ? confirmation : state.reviewResult,
+        )
+    );
   }
   function assertGates(resultFingerprint, record) {
     const state = run.pipelineState;
@@ -610,7 +634,7 @@ export function createCustomResultCheckpoint({
         (!record ||
           (record.clarificationFingerprint ===
             hash(run.hashes.executionClarifications ?? null) &&
-            record.gateFingerprint === gateFingerprint(state) &&
+            matchesGateFingerprint(state, record.gateFingerprint) &&
             record.validationFingerprint ===
               validationEvidenceFingerprint(state.finalizationResult))),
       "Custom acceptance requires current candidate, finalization and terminal confirmation evidence.",

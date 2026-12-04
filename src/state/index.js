@@ -1,5 +1,6 @@
 export {
   createRunStore,
+  matchesRunMigration,
   normalizeRunMigration,
   resolveStateRoot,
 } from "./service.js";
@@ -29,6 +30,7 @@ export {
   RUN_STATE_SCHEMA_VERSION,
   RunObservationBusyError,
   RunStoreError,
+  runRuntimeCompatibility,
 } from "./validation.js";
 
 export { normalizeRecoveryDispatch } from "./dispatch.js";

@@ -196,13 +196,35 @@ Both resume actions are valid only for an applicable paused run. The override
 removes only the named finding, does not approve any other finding, and becomes
 stale as soon as the reviewed content fingerprint changes.
 
-Override audit entries are unique by finding ID and reviewed fingerprint. A
-complete re-review deterministically suppresses only an exact applicable
-override; unrelated findings remain blocking. When a rejected validation
-change is represented only by overridden findings for that same fingerprint,
-the override resolves that blocker without changing the persisted Reviewer
-decision to `ACCEPTED`. The same applicable override is neither offered nor
-stored again.
+Every fresh override binds the finding ID, exact payload and reviewed content
+fingerprint. A later report that reuses the ID for a different payload requires
+its own disposition. Terminal evidence overrides apply only to terminal
+evidence, including findings selected from mixed rejection feedback.
+Each override uses the fingerprint of the selected finding's review scope.
+A custom result repair can change that scope without changing workspace files.
+It retires active terminal feedback and keeps the historical report and spent
+semantic retry allowance.
+Overriding evidence in a mixed pause leaves its content blockers and allowances
+in place. A complete re-review suppresses only an exact applicable override.
+The persisted candidate and terminal decisions retain exact finding evidence
+when findings are reported. When every finding in a validation rejection is
+overridden for that fingerprint, the terminal decision remains `REJECTED`.
+An applicable override is offered and stored once.
+
+Candidate and terminal findings can each need a full batch of content grants.
+Runner keeps displaced exact grants for the inspected content in separate
+step-scoped history so the two gates can reconverge without losing either
+disposition. Correction counts and dispute decisions follow the exact finding
+payload. A different payload starts with its own accounting even when it reuses
+an ID. The earlier payload retains its spent allowance if it returns.
+An evicted working grant retires any working dispute count that depended on it
+alone. The journal and exact finding history retain the spent count.
+When a finding returns, Runner restores its exact decisions while keeping the
+working dispute counts, Reviewer responses, and Arbiter decisions bounded.
+Pending disputes and active findings take priority. Displaced decisions stay in
+exact finding history. Terminal review and resolution consult that history
+before opening or routing a dispute. A pending request for an already adjudicated
+payload is retired before further finding resolution.
 
 A user override must be explicitly recorded in the event journal and `progress.md`.
 

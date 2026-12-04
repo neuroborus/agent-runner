@@ -50,6 +50,14 @@ import {
 } from "./mode-policy.js";
 import { replacementInputReview } from "./replacement-inputs.js";
 import {
+  findingHistoryScope,
+  isFinalizationFindingOverride,
+  MAX_FINDING_OVERRIDES,
+  MAX_RETAINED_FINDING_OVERRIDES,
+  MAX_WORKING_FINDING_DECISIONS,
+  workingDisputeIds,
+} from "./replacement-findings.js";
+import {
   deriveValidationSchedule,
   scheduledChecks,
   validationCatalog,
@@ -225,6 +233,7 @@ export const MAX_BOOTSTRAP_ITEMS = 256;
 export const MAX_VALIDATION_ITEMS = MAX_BOOTSTRAP_ITEMS * 2;
 export const MAX_OPTIONS = 16;
 export const MAX_DIAGNOSTIC_ITEMS = 32;
+const MAX_CORRECTION_FINDINGS = MAX_ITEMS * 2;
 
 export function resolveActiveRoles(settings) {
   return executionPolicy(settings).activeRoles;
@@ -233,7 +242,7 @@ export function resolveActiveRoles(settings) {
 const MAX_STRUCTURED_RESULT_BYTES = 2 * 1024 * 1024;
 const INVALID_OUTPUT_CODE = "ERR_INVALID_PLAN_EXECUTION_OUTPUT";
 export const INVALID_EXECUTION_INPUT_CODE = "ERR_INVALID_EXECUTION_INPUT";
-export const PLAN_EXECUTION_STATE_VERSION = 49;
+export const PLAN_EXECUTION_STATE_VERSION = 50;
 const OUTPUT_DIAGNOSTIC_FIELDS = Object.freeze([
   "role",
   "phase",
@@ -2307,12 +2316,16 @@ function normalizeReviewFinding(value, code, index) {
   });
 }
 
-function normalizeReviewFindings(value, code = INVALID_OUTPUT_CODE) {
-  if (!Array.isArray(value) || value.length > MAX_ITEMS) {
+export function normalizeReviewFindings(
+  value,
+  code = INVALID_OUTPUT_CODE,
+  maximum = MAX_ITEMS,
+) {
+  if (!Array.isArray(value) || value.length > maximum) {
     throw workflowError(
       "Reviewer findings have an invalid number of items.",
       code,
-      outputConstraint("findings", "array-up-to-32-items"),
+      outputConstraint("findings", `array-up-to-${maximum}-items`),
     );
   }
   const findings = Object.freeze(
@@ -2936,17 +2949,6 @@ export function createFinalizationRecovery() {
   });
 }
 
-export function findingFingerprint(state) {
-  return (
-    state.finalizationRecovery?.feedback?.contentFingerprint ??
-    state.reviewedFingerprint ??
-    state.candidateReviewedFingerprint ??
-    (state.finalizationResult?.status === "PASS"
-      ? state.finalizedFingerprint
-      : null)
-  );
-}
-
 export function finalizationFeedbackFindings(state) {
   const feedback = state.finalizationRecovery?.feedback ?? null;
   return feedback === null
@@ -2954,6 +2956,40 @@ export function finalizationFeedbackFindings(state) {
     : feedback.findings.filter(({ id }) =>
         feedback.finalizationFindingIds.includes(id),
       );
+}
+
+export function findingOverrideTarget(state, pause, id) {
+  const savedFeedback = state.finalizationRecovery?.feedback;
+  const feedback =
+    savedFeedback != null &&
+    savedFeedback.contentFingerprint === executionContentFingerprint(state)
+      ? savedFeedback
+      : null;
+  if (pause?.reason !== "finalization_evidence_rejected") {
+    const finding = state.findings.find((entry) => entry.id === id);
+    if (finding !== undefined) {
+      const fromTerminalFeedback =
+        feedback !== null &&
+        !feedback.finalizationFindingIds.includes(id) &&
+        feedback.findings.some((entry) => isDeepStrictEqual(entry, finding));
+      const fingerprint =
+        state.reviewedFingerprint ??
+        state.candidateReviewedFingerprint ??
+        (fromTerminalFeedback ? feedback.contentFingerprint : null) ??
+        (state.finalizationResult?.status === "PASS"
+          ? state.finalizedFingerprint
+          : null);
+      return fingerprint == null
+        ? null
+        : { finding, fingerprint, finalizationEvidence: false };
+    }
+  }
+  if (!feedback?.finalizationFindingIds.includes(id)) return null;
+  return {
+    finding: feedback.findings.find((entry) => entry.id === id),
+    fingerprint: feedback.contentFingerprint,
+    finalizationEvidence: true,
+  };
 }
 
 function normalizeFinalizationFindingIds(
@@ -4277,9 +4313,17 @@ export function retainWorkReport(reports, report) {
   return normalizeWorkReports(next);
 }
 
-function normalizePersistedFindings(value, name = "Plan-execution findings") {
+function normalizePersistedFindings(
+  value,
+  name = "Plan-execution findings",
+  maximum = MAX_ITEMS,
+) {
   try {
-    return normalizeReviewFindings(value, "ERR_INVALID_PLAN_EXECUTION_STATE");
+    return normalizeReviewFindings(
+      value,
+      "ERR_INVALID_PLAN_EXECUTION_STATE",
+      maximum,
+    );
   } catch (cause) {
     throw new PlanExecutionWorkflowError(`${name} are invalid.`, {
       cause,
@@ -4624,10 +4668,12 @@ function validateValidationSchedule(state, planSteps, validations) {
   }
 }
 
-function normalizePersistedReview(value) {
+export function normalizePersistedReview(value) {
   if (value === null) {
     return null;
   }
+  const hasFindingReview =
+    isRecord(value) && Object.hasOwn(value, "findingReview");
   assertExactFields(
     value,
     [
@@ -4636,6 +4682,7 @@ function normalizePersistedReview(value) {
       "validationEvidence",
       "fingerprint",
       "validationTupleFingerprint",
+      ...(hasFindingReview ? ["findingReview"] : []),
     ],
     "Plan-execution review result",
   );
@@ -4652,19 +4699,53 @@ function normalizePersistedReview(value) {
     allowEmpty: value.validationChange === "UNCHANGED",
     code: "ERR_INVALID_PLAN_EXECUTION_STATE",
   });
-  if (value.status === "APPROVED" && value.validationChange === "REJECTED") {
+  const rejected = value.validationChange === "REJECTED";
+  if (rejected && !hasFindingReview)
+    throw workflowError("Rejected terminal review requires finding evidence.");
+  if (value.status === "APPROVED" && (rejected || hasFindingReview)) {
     throw workflowError("Plan-execution review result is inconsistent.");
+  }
+  if (hasFindingReview) {
+    const report = value.findingReview;
+    if (report?.legacy === true) {
+      assertExactFields(report, ["legacy"], "Legacy terminal finding review");
+      return value;
+    }
+    assertExactFields(
+      report,
+      ["findings", "finalizationFindingIds"],
+      "Terminal finding review",
+    );
+    const code = "ERR_INVALID_PLAN_EXECUTION_STATE";
+    const findings = normalizeReviewFindings(report.findings, code);
+    if (findings.length === 0 || !isDeepStrictEqual(findings, report.findings))
+      throw workflowError("Terminal finding review is inconsistent.");
+    normalizeFinalizationFindingIds(
+      report.finalizationFindingIds,
+      findings,
+      rejected,
+      code,
+    );
   }
   return value;
 }
 
-function normalizePersistedCandidateReview(value) {
+export function normalizePersistedCandidateReview(value) {
   if (value === null) {
     return null;
   }
+  const legacy =
+    isRecord(value) && Object.hasOwn(value, "legacyOverrideFindingIds");
+  const scoped = isRecord(value) && Object.hasOwn(value, "findingFingerprints");
   assertExactFields(
     value,
-    ["status", "findingIds", "fingerprint"],
+    [
+      "status",
+      "findingIds",
+      "fingerprint",
+      ...(legacy ? ["legacyOverrideFindingIds"] : []),
+      ...(scoped ? ["findingFingerprints"] : []),
+    ],
     "Plan-execution candidate-review result",
   );
   if (
@@ -4674,15 +4755,35 @@ function normalizePersistedCandidateReview(value) {
     value.findingIds.some((id) => !REVIEW_FINDING_ID_PATTERN.test(id)) ||
     new Set(value.findingIds).size !== value.findingIds.length ||
     (value.status === "APPROVED") !== (value.findingIds.length === 0) ||
-    !HASH_PATTERN.test(value.fingerprint)
+    !HASH_PATTERN.test(value.fingerprint) ||
+    (scoped &&
+      (legacy ||
+        value.status !== "FINDINGS" ||
+        !Array.isArray(value.findingFingerprints) ||
+        value.findingFingerprints.length !== value.findingIds.length ||
+        value.findingFingerprints.some(
+          (fingerprint) => !HASH_PATTERN.test(fingerprint),
+        ))) ||
+    (legacy &&
+      (!Array.isArray(value.legacyOverrideFindingIds) ||
+        value.legacyOverrideFindingIds.length === 0 ||
+        new Set(value.legacyOverrideFindingIds).size !==
+          value.legacyOverrideFindingIds.length ||
+        value.legacyOverrideFindingIds.some(
+          (id) => !value.findingIds.includes(id),
+        )))
   ) {
     throw workflowError("Plan-execution candidate-review result is invalid.");
   }
   return value;
 }
 
-function normalizeStringCountRecord(value, name) {
-  if (!isRecord(value) || Object.keys(value).length > MAX_DIAGNOSTIC_ITEMS) {
+function normalizeStringCountRecord(
+  value,
+  name,
+  maximum = MAX_DIAGNOSTIC_ITEMS,
+) {
+  if (!isRecord(value) || Object.keys(value).length > maximum) {
     throw workflowError(`${name} is invalid.`);
   }
   for (const [id, count] of Object.entries(value)) {
@@ -4726,7 +4827,7 @@ function normalizePendingDisputes(value) {
 }
 
 function normalizeDisputeHistory(value) {
-  if (!Array.isArray(value) || value.length > MAX_DIAGNOSTIC_ITEMS) {
+  if (!Array.isArray(value) || value.length > MAX_WORKING_FINDING_DECISIONS) {
     throw workflowError("Plan-execution dispute history is invalid.");
   }
   for (const entry of value) {
@@ -4762,7 +4863,7 @@ function normalizeDisputeHistory(value) {
 }
 
 function normalizeFindingArbitrations(value) {
-  if (!Array.isArray(value) || value.length > MAX_DIAGNOSTIC_ITEMS) {
+  if (!Array.isArray(value) || value.length > MAX_WORKING_FINDING_DECISIONS) {
     throw workflowError("Plan-execution finding arbitrations are invalid.");
   }
   for (const entry of value) {
@@ -4801,6 +4902,7 @@ function normalizeCorrectionHistory(value) {
       !HASH_PATTERN.test(entry.fingerprint) ||
       !Array.isArray(entry.finalizationIssueIds) ||
       !Array.isArray(entry.findingIds) ||
+      entry.findingIds.length > MAX_CORRECTION_FINDINGS ||
       entry.finalizationIssueIds.some(
         (id) => !FINALIZATION_ISSUE_ID_PATTERN.test(id),
       ) ||
@@ -4831,30 +4933,145 @@ function normalizeDirection(value, name, directions) {
   return value;
 }
 
-function normalizeFindingOverrides(value) {
-  if (!Array.isArray(value) || value.length > MAX_DIAGNOSTIC_ITEMS) {
+function normalizeFindingOverrides(
+  value,
+  { allowEvidence = false, contentLimit = MAX_FINDING_OVERRIDES } = {},
+) {
+  if (
+    !Array.isArray(value) ||
+    value.length > contentLimit + (allowEvidence ? MAX_FINDING_OVERRIDES : 0)
+  ) {
     throw workflowError("Plan-execution finding overrides are invalid.");
   }
   const identities = new Set();
+  let evidenceCount = 0;
   for (const entry of value) {
+    const evidence =
+      isRecord(entry) && Object.hasOwn(entry, "findingFingerprint");
+    const content =
+      isRecord(entry) && Object.hasOwn(entry, "contentFindingFingerprint");
     assertExactFields(
       entry,
-      ["findingId", "fingerprint"],
+      [
+        "findingId",
+        "fingerprint",
+        ...(evidence ? ["findingFingerprint"] : []),
+        ...(content ? ["contentFindingFingerprint"] : []),
+      ],
       "Plan-execution finding override",
     );
     if (
       !REVIEW_FINDING_ID_PATTERN.test(entry.findingId) ||
-      !HASH_PATTERN.test(entry.fingerprint)
+      !HASH_PATTERN.test(entry.fingerprint) ||
+      (evidence &&
+        (!allowEvidence ||
+          content ||
+          !HASH_PATTERN.test(entry.findingFingerprint))) ||
+      (content && !HASH_PATTERN.test(entry.contentFindingFingerprint))
     ) {
       throw workflowError("Plan-execution finding override is invalid.");
     }
-    const identity = `${entry.findingId}\0${entry.fingerprint}`;
+    const identity = `${entry.findingId}\0${entry.fingerprint}\0${evidence ? "evidence" : "content"}\0${entry.findingFingerprint ?? entry.contentFindingFingerprint ?? ""}`;
     if (identities.has(identity)) {
       throw workflowError("Plan-execution finding overrides must be unique.");
     }
     identities.add(identity);
+    if (evidence) evidenceCount++;
   }
+  if (
+    evidenceCount > MAX_FINDING_OVERRIDES ||
+    value.length - evidenceCount > contentLimit
+  )
+    throw workflowError("Plan-execution finding overrides are invalid.");
   return value;
+}
+
+export function assertFindingHistory(state) {
+  if (!Object.hasOwn(state, "findingHistory")) return;
+  const history = state.findingHistory;
+  assertExactFields(
+    history,
+    ["step", "revisionFingerprint", "overrides", "decisions"],
+    "Finding history",
+  );
+  normalizeFindingOverrides(history.overrides, {
+    contentLimit: MAX_RETAINED_FINDING_OVERRIDES,
+  });
+  const scope = findingHistoryScope(state);
+  const independent = executionPolicy(state.settings).independentReview;
+  if (
+    !state.preflightComplete ||
+    !Number.isSafeInteger(history.step) ||
+    history.step < 1 ||
+    history.step !== scope.step ||
+    history.revisionFingerprint !== scope.revisionFingerprint ||
+    (!independent && history.overrides.length > 0) ||
+    history.overrides.some(
+      (entry) => !Object.hasOwn(entry, "contentFindingFingerprint"),
+    ) ||
+    !Array.isArray(history.decisions) ||
+    (history.overrides.length === 0 && history.decisions.length === 0)
+  )
+    throw workflowError("Plan-execution finding history is invalid.");
+
+  const versions = new Set();
+  for (const decision of history.decisions) {
+    assertExactFields(
+      decision,
+      [
+        "id",
+        "fingerprint",
+        "disputeCounts",
+        "disputeHistory",
+        "findingArbitrations",
+        "sameFindingRounds",
+      ],
+      "Finding history decision",
+    );
+    const {
+      id,
+      fingerprint,
+      disputeCounts,
+      disputeHistory,
+      findingArbitrations,
+      sameFindingRounds,
+    } = decision;
+    normalizeStringCountRecord(disputeCounts, "Historical dispute count", 1);
+    normalizeStringCountRecord(
+      sameFindingRounds,
+      "Historical finding rounds",
+      1,
+    );
+    normalizeDisputeHistory(disputeHistory);
+    normalizeFindingArbitrations(findingArbitrations);
+    const version = `${id}:${fingerprint}`;
+    if (
+      !REVIEW_FINDING_ID_PATTERN.test(id) ||
+      !HASH_PATTERN.test(fingerprint) ||
+      versions.has(version) ||
+      [disputeCounts, sameFindingRounds].some((counts) =>
+        Object.keys(counts).some((entry) => entry !== id),
+      ) ||
+      disputeHistory.length > 1 ||
+      disputeHistory.some(
+        ({ findingId, attempt }) =>
+          findingId !== id || attempt > (disputeCounts[id] ?? 0),
+      ) ||
+      findingArbitrations.some(({ findingId }) => findingId !== id) ||
+      (disputeCounts[id] ?? 0) > state.settings.maxDisputesPerFinding ||
+      (!independent &&
+        (Object.keys(disputeCounts).length > 0 ||
+          findingArbitrations.length > 0))
+    )
+      throw workflowError(
+        "Plan-execution historical finding decision is invalid.",
+      );
+    versions.add(version);
+  }
+  if (!independent && history.overrides.length > 0)
+    throw workflowError(
+      "Plan-execution historical overrides are inapplicable.",
+    );
 }
 
 function normalizePendingCommit(value) {
@@ -5033,7 +5250,11 @@ export function normalizePipelineState(value) {
   if (!Object.hasOwn(value, "artifactRoot")) {
     value = { ...value, artifactRoot: "LOCAL_ARTIFACTS" };
   }
-  const { catalogReviewInfrastructureFingerprint, ...fields } = value;
+  const {
+    catalogReviewInfrastructureFingerprint,
+    findingHistory: _findingHistory,
+    ...fields
+  } = value;
   if (
     Object.keys(fields).length !== PIPELINE_STATE_FIELDS.size ||
     Object.keys(fields).some((field) => !PIPELINE_STATE_FIELDS.has(field)) ||
@@ -5173,18 +5394,32 @@ export function normalizePipelineState(value) {
     );
   }
   const policy = executionPolicy(value.settings);
-  normalizeWorkReports(value.workReports);
+  const workReports = normalizeWorkReports(value.workReports);
   const primaryFindings = normalizePersistedFindings(value.primaryFindings);
+  const inputChanges = value.replacementExecution?.inputChanges;
+  const retainsPrimaryFindingsAfterAnswer =
+    ["IMPLEMENT", "CANCELED"].includes(value.workflowState) &&
+    Array.isArray(inputChanges) &&
+    inputChanges.at(-1)?.after != null &&
+    primaryFindings.every((finding) =>
+      workReports.some(
+        (report) =>
+          report.step === value.currentStep &&
+          report.phase === "CLEAN_CONFIRM" &&
+          report.findings?.some((item) => isDeepStrictEqual(item, finding)),
+      ),
+    );
   if (
     primaryFindings.length > 0 &&
     (value.candidateConfirmationFingerprint !== null ||
       !combinedReview(value.settings) ||
-      ![
-        "CHECK_AND_FIX",
-        "CLEAN_CONFIRM",
-        "WAITING_FOR_USER",
-        "FAILED",
-      ].includes(value.workflowState))
+      (!retainsPrimaryFindingsAfterAnswer &&
+        ![
+          "CHECK_AND_FIX",
+          "CLEAN_CONFIRM",
+          "WAITING_FOR_USER",
+          "FAILED",
+        ].includes(value.workflowState)))
   ) {
     throw workflowError("Plan-execution primary findings are inapplicable.");
   }
@@ -5618,9 +5853,13 @@ export function normalizePipelineState(value) {
   }
   if (
     value.compatibilityCheckRequired &&
-    (!["BOOTSTRAP", "IMPLEMENT", "WAITING_FOR_USER", "FAILED"].includes(
-      value.workflowState,
-    ) ||
+    (![
+      "BOOTSTRAP",
+      "IMPLEMENT",
+      "WAITING_FOR_USER",
+      "FAILED",
+      "CANCELED",
+    ].includes(value.workflowState) ||
       value.clarificationFrozen ||
       disagreement !== null ||
       (value.currentStep === null
@@ -5881,14 +6120,17 @@ export function normalizePipelineState(value) {
     throw workflowError("Plan-execution lazy correction is inapplicable.");
   }
   const findings = normalizePersistedFindings(value.findings);
+  assertFindingHistory(value);
   const previousFindings = normalizePersistedFindings(
     value.previousFindings,
     "Plan-execution previous findings",
+    MAX_ITEMS + MAX_FINDING_OVERRIDES,
   );
   const pendingDisputes = normalizePendingDisputes(value.pendingDisputes);
   const disputeCounts = normalizeStringCountRecord(
     value.disputeCounts,
     "Plan-execution dispute counts",
+    MAX_WORKING_FINDING_DECISIONS,
   );
   normalizeDisputeHistory(value.disputeHistory);
   const findingArbitrations = normalizeFindingArbitrations(
@@ -5898,6 +6140,7 @@ export function normalizePipelineState(value) {
   const sameFindingRounds = normalizeStringCountRecord(
     value.sameFindingRounds,
     "Plan-execution same-finding rounds",
+    MAX_CORRECTION_FINDINGS,
   );
   const stagnationDirection = normalizeDirection(
     value.stagnationDirection,
@@ -5944,7 +6187,24 @@ export function normalizePipelineState(value) {
   ) {
     throw workflowError("Plan-execution review reconsideration is invalid.");
   }
-  const findingOverrides = normalizeFindingOverrides(value.findingOverrides);
+  const findingOverrides = normalizeFindingOverrides(value.findingOverrides, {
+    allowEvidence: true,
+  });
+  if (previousFindings.length > MAX_ITEMS) {
+    const overriddenIds = new Set(
+      findingOverrides
+        .filter((entry) => !isFinalizationFindingOverride(entry))
+        .map(({ findingId }) => findingId),
+    );
+    if (
+      previousFindings.slice(MAX_ITEMS).some(({ id }) => !overriddenIds.has(id))
+    )
+      throw workflowError(
+        "Supplemental previous findings require candidate overrides.",
+      );
+  }
+  if (reviewResult?.findingReview !== undefined && !policy.independentReview)
+    throw workflowError("Scoped terminal finding evidence is inapplicable.");
   const accounting = value.replacementExecution?.findingAccounting;
   if (!Array.isArray(accounting))
     throw workflowError("Invalid replacement finding accounting.");
@@ -5980,6 +6240,11 @@ export function normalizePipelineState(value) {
     if (
       [entry.disputeCounts, entry.sameFindingRounds].some((record) =>
         Object.keys(record).some((id) => id !== entry.id),
+      ) ||
+      entry.findingOverrides.some(
+        ({ contentFindingFingerprint }) =>
+          contentFindingFingerprint !== undefined &&
+          contentFindingFingerprint !== entry.fingerprint,
       ) ||
       [
         entry.pendingDisputes,
@@ -6150,9 +6415,11 @@ export function normalizePipelineState(value) {
       "CONFIRM",
       "WAITING_FOR_USER",
       "FAILED",
+      "CANCELED",
     ].includes(value.workflowState) ||
       (value.workflowState === "RESOLVE_FINDINGS" &&
         finalizationResult?.status === "FAIL"));
+  const validWorkingDisputes = workingDisputeIds(gateState);
   if (
     (pendingDisputes.some(
       ({ findingId }) => !currentFindingIds.has(findingId),
@@ -6164,13 +6431,7 @@ export function normalizePipelineState(value) {
     value.reviewReconsideration.some(
       (id) => !reconsiderableFindingIds.has(id),
     ) ||
-    Object.keys(disputeCounts).some(
-      (id) =>
-        !currentFindingIds.has(id) &&
-        !pendingDisputes.some(({ findingId }) => findingId === id) &&
-        !value.disputeHistory.some((entry) => entry.findingId === id) &&
-        !value.findingOverrides.some((entry) => entry.findingId === id),
-    )
+    Object.keys(disputeCounts).some((id) => !validWorkingDisputes.has(id))
   ) {
     throw workflowError("Plan-execution finding progress is inconsistent.");
   }
@@ -6288,6 +6549,7 @@ export function normalizePipelineState(value) {
       "DONE",
       "WAITING_FOR_USER",
       "FAILED",
+      "CANCELED",
     ].includes(value.workflowState)
   ) {
     throw workflowError("Plan-execution stagnation direction is inapplicable.");

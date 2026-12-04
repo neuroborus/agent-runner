@@ -468,7 +468,10 @@ export async function reconcileOperatorStop({
     current.workspacePreparation == null &&
     pipeline.prepareRecovery !== undefined &&
     runStore.loadRunHistory
-      ? await runStore.loadRunHistory(current.runId, { stream: true })
+      ? await runStore.loadRunHistory(current.runId, {
+          stream: true,
+          includeMigrationProof: true,
+        })
       : null;
   // A cancellation can supersede the pause while activity is published.
   // Give recovery the same quiescent checkpoint as its certified history.

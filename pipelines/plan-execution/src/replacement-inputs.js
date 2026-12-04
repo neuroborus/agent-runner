@@ -4,9 +4,21 @@ import {
   assertEffectivePlanReport,
   effectivePlanReviewPhases,
 } from "./effective-plan.js";
+import { effectiveStepPosition } from "./plan-position.js";
 import { validationEvidenceFingerprint as fingerprint } from "./validation-schedule.js";
 
 const HASH = /^[a-f0-9]{64}$/u;
+
+export function preservesProductDecisionLineage(state) {
+  return (
+    state.currentStep !== null &&
+    state.commitSizeAssessment.lineages.some(
+      ({ originalStep }) =>
+        originalStep ===
+        effectiveStepPosition(state, state.currentStep).originalStep,
+    )
+  );
+}
 
 // Retain the binding from before the question was appended. Only the authorized
 // editor's consumption can complete this transition; old receipts stay intact.

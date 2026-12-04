@@ -1365,20 +1365,46 @@ test("cold public status rejects a different directory with the same snapshot an
   assert.equal(race.replacements, 1);
 });
 
-test("history from a detached snapshot retains the original journal binding", async (t) => {
-  const f = await fixture(t);
+test("history from a detached snapshot binds migration proof to the original journal", async (t) => {
+  const proof = { checkpoint: "recorded predecessor" };
+  const assertProposedTransition = (_previous, _next, activity) =>
+    activity?.kind === concurrentActivity.kind ? proof : null;
+  const f = await fixture(t, { assertProposedTransition });
   const { store, created, stateRoot } = f;
   const { runId } = created.state;
   const path = join(created.directoryPath, "events.jsonl");
+  await publishActivity(store, created, 1);
   const race = replaceOnSnapshotStat(t, f, () =>
-    publishActivity(store, created, 1),
+    store.migrateRun(
+      created.lease,
+      {
+        pipelineStateVersion: 2,
+        pipelineState: created.state.pipelineState,
+      },
+      {
+        activity: {
+          actor: "runner",
+          phase: "runtime",
+          kind: "migrated",
+          message: "Migrated the saved checkpoint.",
+        },
+      },
+    ),
   );
   race.arm();
-  const history = await createRunStore({ stateRoot }).loadRunHistory(runId, {
+  const history = await createRunStore({
+    stateRoot,
+    assertProposedTransition,
+  }).loadRunHistory(runId, {
     observe: true,
     stream: true,
+    includeMigrationProof: true,
   });
-  assert.equal(history.run.revision, 2);
+  assert.equal(race.replacements, 1);
+  assert.equal(history.run.revision, 3);
+  const events = await Array.fromAsync(history.events);
+  assert.equal(events.at(-2).migrationProof, undefined);
+  assert.deepEqual(events.at(-1).migrationProof, proof);
   await copyFile(path, path + ".replacement");
   await rename(path + ".replacement", path);
   await assert.rejects(Array.fromAsync(history.events), {

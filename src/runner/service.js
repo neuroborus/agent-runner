@@ -56,10 +56,9 @@ import {
   normalizeRunMigration,
   projectObservations,
   projectStorageCustody,
-  RUNTIME_COMPATIBILITY,
-  RUNTIME_COMPATIBILITY_TOKEN,
   RunStoreError,
   RUN_STATE_SCHEMA_VERSION,
+  runRuntimeCompatibility,
 } from "../state/index.js";
 import {
   createTrustedValidationService,
@@ -2562,10 +2561,7 @@ export function createRunner(options = {}) {
     if (run.pipelineState.workflowState === "CANCELED") return run;
     if (
       run.schemaVersion !== RUN_STATE_SCHEMA_VERSION ||
-      run.runtimeCompatibility?.runnerVersion !==
-        RUNTIME_COMPATIBILITY.runnerVersion ||
-      run.runtimeCompatibility?.runStateVersion !==
-        RUNTIME_COMPATIBILITY.runStateVersion
+      !isDeepStrictEqual(run.runtimeCompatibility, runRuntimeCompatibility(run))
     ) {
       throw new RunnerError(
         `Run ${run.runId} requires a persisted runtime migration.`,
@@ -2875,6 +2871,7 @@ export function createRunner(options = {}) {
     const readHistory = async () => {
       const history = await runStore.loadRunHistory(run.runId, {
         stream: true,
+        includeMigrationProof: true,
       });
       if (!isDeepStrictEqual(history.run, run))
         throw new RunnerError("Run changed before checkpoint continuation.", {
@@ -3836,22 +3833,27 @@ export function createRunner(options = {}) {
   function requiresRunMigration(stored, compatible) {
     return (
       stored.schemaVersion !== RUN_STATE_SCHEMA_VERSION ||
-      stored.runtimeCompatibility?.runnerVersion !==
-        RUNTIME_COMPATIBILITY.runnerVersion ||
-      stored.runtimeCompatibility?.runStateVersion !==
-        RUNTIME_COMPATIBILITY.runStateVersion ||
+      !isDeepStrictEqual(
+        stored.runtimeCompatibility,
+        runRuntimeCompatibility({
+          pipelineId: stored.pipelineId,
+          pipelineStateVersion: compatible.pipelineStateVersion,
+        }),
+      ) ||
       stored.pipelineStateVersion !== compatible.pipelineStateVersion
     );
   }
 
   async function migrateCompatibleRun(lease, pipeline, compatible) {
+    const { runnerVersion, runStateVersion } =
+      runRuntimeCompatibility(compatible);
     const activity = {
       actor: "runner",
       phase: "runtime",
       kind: "migrated",
       message:
         `Migrated run state for ${pipeline.id} to runtime ` +
-        `${RUNTIME_COMPATIBILITY_TOKEN} and pipeline state ` +
+        `${runnerVersion}:${runStateVersion} and pipeline state ` +
         `${compatible.pipelineStateVersion}.`,
     };
     const run = await runStore.migrateRun(
@@ -4738,7 +4740,11 @@ export function createRunner(options = {}) {
   async function status(runId, { observe = false } = {}) {
     assertNonEmptyString(runId, "runId");
     const history = runStore.loadRunHistory
-      ? await runStore.loadRunHistory(runId, { stream: true, observe })
+      ? await runStore.loadRunHistory(runId, {
+          stream: true,
+          observe,
+          includeMigrationProof: true,
+        })
       : { run: await runStore.loadRun(runId, { observe }), events: [] };
     const { pipeline, run } = pipelineForRun(history.run, undefined, {
       allowMigration: true,
@@ -4871,10 +4877,18 @@ export function createRunner(options = {}) {
   }
 
   async function assertInputCheckpointHistory(pipeline, run, input, receipt) {
-    const history = await runStore.loadRunHistory(run.runId, { stream: true });
+    const history = await runStore.loadRunHistory(run.runId, {
+      stream: true,
+      includeMigrationProof: true,
+    });
     let previous = null;
     let submitted = false;
-    for await (const { revision, activity, state } of history.events) {
+    for await (const {
+      revision,
+      activity,
+      state,
+      migrationProof,
+    } of history.events) {
       if (revision < input.expectedRevision) continue;
       if (revision === input.expectedRevision) {
         if (
@@ -4939,6 +4953,7 @@ export function createRunner(options = {}) {
             pipelineState: migratePipelineState(
               previous,
               state.pipelineStateVersion,
+              migrationProof,
             ),
           },
           {

@@ -203,12 +203,23 @@ all of these are true:
 That outcome enters `WAITING_FOR_USER` and appends the question, options, and
 evidence to the execution transcript. The user edits the transcript in the
 authorized editor window. The runner persists the updated artifact hash, and
-the edit invalidates all dependent context, finalization, and review. Before
-re-entry, a read-only Worker compatibility check returns `READY` or
-`PLAN_REVISION_REQUIRED` without asking questions. Resume at `BOOTSTRAP` if the
-question arose there; otherwise resume the current step at `IMPLEMENT`, but only
-when the answer leaves completed commits and the validated plan intact. If it
-affects completed work, plan scope, or commit boundaries, pause with
+the edit invalidates all dependent context, finalization, and review. In the
+same transition, Runner clears the editor authorization and pause and resumes
+`CLARIFY` for an initial clarification decision, `BOOTSTRAP` for a bootstrap
+decision, or `IMPLEMENT` for an active step.
+
+At `CLARIFY`, the Worker resumes the normal read-only clarification turn.
+Runner freezes the transcript when that turn returns `READY`, then enters
+`BOOTSTRAP`. For answers consumed into `BOOTSTRAP` or `IMPLEMENT`, a dedicated
+read-only Worker compatibility turn returns `READY` or
+`PLAN_REVISION_REQUIRED` without asking questions. Runner freezes a compatible
+transcript before refinement or ordinary work resumes.
+
+Entering `IMPLEMENT` retires the active Reviewer reconsideration request.
+[Replacement-owned requests](replacement-execution.md) remain in the versioned
+ledger until candidate convergence.
+
+If the answer affects completed work, plan scope, or commit boundaries, pause with
 `plan_revision_required`; do not reinterpret the plan or rewrite completed
 commits. The current run remains paused: create a revised validated plan and
 start a new execution run, carrying forward the recorded decision as task

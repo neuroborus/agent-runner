@@ -3,6 +3,7 @@ import test from "node:test";
 
 import { createOwnershipDiagnostic } from "../src/platform/index.js";
 import { createAuditState } from "@agent-runner/audit";
+import { createPlanExecutionState } from "@agent-runner/plan-execution";
 import packageMetadata from "../package.json" with { type: "json" };
 import {
   ClaudeAdapterError,
@@ -125,6 +126,7 @@ function commandResult({ pipelineId = "plan-execution", state = "DONE" } = {}) {
           ? { reason: "fix_limit_reached", resumeState: "IMPLEMENT" }
           : null,
       pipelineState: {
+        ...(pipelineId === "plan-execution" ? createPlanExecutionState() : {}),
         workflowState: state,
         pendingEdit: null,
         preflightComplete: state === "WAITING_FOR_USER",
@@ -137,7 +139,15 @@ function commandResult({ pipelineId = "plan-execution", state = "DONE" } = {}) {
           state === "WAITING_FOR_USER" ? { status: "PASS" } : null,
         findings:
           state === "WAITING_FOR_USER"
-            ? [{ id: "R1", problem: "Review is incomplete." }]
+            ? [
+                {
+                  id: "R1",
+                  file: "example.js",
+                  problem: "Review is incomplete.",
+                  reason: "The error path is missing.",
+                  suggestedAction: "Review the error path.",
+                },
+              ]
             : [],
         findingOverrides: [],
         finalizedFingerprint: "a".repeat(64),

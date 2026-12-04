@@ -20,6 +20,7 @@ import {
 } from "../src/index.js";
 import { normalizePipelineState } from "../src/workflow-contract.js";
 import { validationEvidenceFingerprint } from "../src/validation-schedule.js";
+import { reviewFindings } from "./support/index.js";
 
 const digest = (value) =>
   createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -380,6 +381,67 @@ test("interrupted acceptance reconciles its exact record and retains drift or st
   assert.equal(f.run.pipelineState.workflowState, cursor.workflowState);
 
   ledger.pending = pending;
+  const accepted = await f.checkpoint().reconcile();
+  assert.deepEqual(accepted.accepted, [pending]);
+  assert.equal(accepted.pending, null);
+});
+
+test("legacy receipt verification strips only migration annotations and still requires current gates", async () => {
+  const f = fixture();
+  await f.approve();
+  const lost = new Error("Pending receipt acknowledged late");
+  f.onTransition = (run) => {
+    if (run.pipelineState.customResults.pending) throw lost;
+  };
+  await assert.rejects(
+    f.checkpoint().accept(result()),
+    (error) => error === lost,
+  );
+  f.onTransition = () => {};
+  const state = f.run.pipelineState;
+  const fingerprint = state.reviewedFingerprint;
+  const { findings } = reviewFindings("R1");
+  const candidate = { status: "FINDINGS", findingIds: ["R1"], fingerprint };
+  const confirmation = {
+    ...state.reviewResult,
+    status: "FINDINGS",
+    validationChange: "REJECTED",
+    validationEvidence: ["The evidence concern was explicitly overridden."],
+  };
+  const { receipt: _, ...body } = state.customResults.pending;
+  body.gateFingerprint = digest({
+    mode: state.settings.mode,
+    candidate,
+    primary: state.candidateConfirmationFingerprint,
+    finalization: state.finalizationResult,
+    confirmation,
+  });
+  const pending = { ...body, receipt: digest(body) };
+  state.customResults.pending = pending;
+  state.candidateReviewResult = {
+    ...candidate,
+    legacyOverrideFindingIds: ["R1"],
+  };
+  state.reviewResult = { ...confirmation, findingReview: { legacy: true } };
+  state.previousFindings = findings;
+  state.findingOverrides = [
+    { findingId: "R1", fingerprint, findingFingerprint: digest(findings[0]) },
+  ];
+
+  const { validationEvidence } = state.reviewResult;
+  state.reviewResult.validationEvidence = ["A different evidence decision."];
+  await assert.rejects(f.checkpoint().reconcile(), {
+    code: "ERR_CUSTOM_RESULT_GATE",
+  });
+  state.reviewResult.validationEvidence = validationEvidence;
+
+  delete state.candidateReviewResult.legacyOverrideFindingIds;
+  await assert.rejects(f.checkpoint().reconcile(), {
+    code: "ERR_CUSTOM_RESULT_GATE",
+  });
+  assert.deepEqual(state.customResults.pending, pending);
+  state.candidateReviewResult.legacyOverrideFindingIds = ["R1"];
+
   const accepted = await f.checkpoint().reconcile();
   assert.deepEqual(accepted.accepted, [pending]);
   assert.equal(accepted.pending, null);
