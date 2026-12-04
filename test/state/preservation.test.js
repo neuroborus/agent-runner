@@ -744,7 +744,13 @@ test("resumes prepared and partially applied restorations without replaying comp
     const inode = (await lstat(join(f.projectPath, "first.txt"))).ino;
     await f.retry(request);
     assert.equal((await lstat(join(f.projectPath, "first.txt"))).ino, inode);
+    let appends = 0;
+    f.transitionBoundary((phase) => {
+      if (phase === "event-appended") appends += 1;
+    });
     await f.restore(["first.txt", "script.sh"], "after");
+    f.transitionBoundary(() => {});
+    assert.equal(appends, 8);
   }
 });
 
@@ -1148,10 +1154,12 @@ test("rejects substituted durable storage and escaping workspace parents", async
 
 test("rejects storage substitution before applying a prepared replacement", async (t) => {
   const f = await fixture(t);
-  await f.write("first.txt", "unfinished\n");
-  await f.write("new.txt", "new work\n");
+  const substitutions = ["manifest", "content", "record", "record-content"];
+  const files = await changedFiles(f, substitutions.length);
+  const newPath = "new.txt";
+  await f.write(newPath, "new work\n");
   const record = await f.capture();
-  await f.restore(["new.txt"], "before");
+  await f.restore([newPath], "before");
   const storageRoot = join(
     f.created.directoryPath,
     `.preservation-${record.directoryId}`,
@@ -1167,22 +1175,17 @@ test("rejects storage substitution before applying a prepared replacement", asyn
   const reference = state.preservationRecords.find(
     ({ id }) => id === f.preservationId,
   );
-  const recordPath = join(
-    f.created.directoryPath,
-    `.preservation-record-${reference.fileId}.json`,
-  );
-  const recordBytes = await readFile(recordPath);
-  for (const substitution of [
-    "directory",
-    "manifest",
-    "content",
-    "record",
-    "record-content",
+  const capturePath = recordPath(f.created.directoryPath, reference.fileId);
+  const recordBytes = await readFile(capturePath);
+  const expected = contentsOf(files, false);
+  for (const [substitution, path] of [
+    ["directory", newPath],
+    ...substitutions.map((substitution, index) => [substitution, files[index]]),
   ]) {
     const request = {
       preservationId: f.preservationId,
       operationId: randomUUID(),
-      paths: [substitution === "directory" ? "new.txt" : "first.txt"],
+      paths: [path],
       target: substitution === "directory" ? "after" : "before",
       expectedSnapshot: await f.git.snapshot({ projectPath: f.projectPath }),
     };
@@ -1199,10 +1202,10 @@ test("rejects storage substitution before applying a prepared replacement", asyn
         await rename(manifestPath, `${manifestPath}.original`);
         await writeFile(manifestPath, manifestBytes, { mode: 0o600 });
       } else if (substitution === "record") {
-        await rename(recordPath, `${recordPath}.original`);
-        await writeFile(recordPath, recordBytes, { mode: 0o600 });
+        await rename(capturePath, `${capturePath}.original`);
+        await writeFile(capturePath, recordBytes, { mode: 0o600 });
       } else if (substitution === "record-content") {
-        await writeFile(recordPath, "{}\n");
+        await writeFile(capturePath, "{}\n");
       } else {
         const changed = Buffer.from(manifestBytes);
         changed[0] = 0x5b;
@@ -1212,12 +1215,9 @@ test("rejects storage substitution before applying a prepared replacement", asyn
     await assert.rejects(f.retry(request), {
       code: "ERR_INVALID_PRESERVATION",
     });
-    assert.equal(
-      await readFile(join(f.projectPath, "first.txt"), "utf8"),
-      "unfinished\n",
-    );
+    await assertContents(f, expected);
     if (substitution === "directory")
-      await assert.rejects(lstat(join(f.projectPath, "new.txt")), {
+      await assert.rejects(lstat(join(f.projectPath, newPath)), {
         code: "ENOENT",
       });
     f.boundary(() => {});
@@ -1232,16 +1232,17 @@ test("rejects storage substitution before applying a prepared replacement", asyn
       await rm(manifestPath);
       await rename(`${manifestPath}.original`, manifestPath);
     } else if (substitution === "record") {
-      await rm(recordPath);
-      await rename(`${recordPath}.original`, recordPath);
+      await rm(capturePath);
+      await rename(`${capturePath}.original`, capturePath);
     } else if (substitution === "record-content") {
-      await writeFile(recordPath, recordBytes);
+      await writeFile(capturePath, recordBytes);
     } else {
       await writeFile(manifestPath, manifestBytes);
     }
     await f.restart();
     assert.equal((await f.retry(request)).complete, true);
-    if (substitution !== "directory") await f.restore(["first.txt"], "after");
+    expected[path] = substitution === "directory" ? "new work\n" : "baseline\n";
+    await assertContents(f, expected);
   }
 });
 
@@ -1447,7 +1448,8 @@ for (const path of ["new.txt", "first.txt"]) {
 }
 
 test("bounds restoration record volume by logarithmic checkpoint dependencies", async (t) => {
-  const f = await fixture(t);
+  const h = await harness(t);
+  const { f, runDirectory } = h;
   const names = Array.from(
     { length: 16 },
     (_, index) => `f-${String(index).padStart(2, "0")}.txt`,
@@ -1458,7 +1460,7 @@ test("bounds restoration record volume by logarithmic checkpoint dependencies", 
   await f.command("commit", "-qm", "volume fixture");
   for (const [index, name] of names.entries())
     await f.write(name, `modified ${String(index).padStart(2, "0")}\n`);
-  await f.capture();
+  await h.capture();
   const work = new Map();
   const usage = (path) => {
     const fileId = /\.preservation-record-([0-9a-f-]{36})\.json/u.exec(
@@ -1501,9 +1503,9 @@ test("bounds restoration record volume by logarithmic checkpoint dependencies", 
   });
   // Unmeasured: same-byte rewrites and substitutions change stable metadata.
   const retained = async () => {
-    const files = await recordFiles(f.created.directoryPath);
+    const files = await recordFiles(runDirectory);
     for (const [name, bytes] of files) {
-      const stat = await nativeLstat(join(f.created.directoryPath, name), {
+      const stat = await nativeLstat(join(runDirectory, name), {
         bigint: true,
       });
       const fields = ["dev", "ino", "mode", "nlink", "size", "mtimeNs"];
@@ -1518,13 +1520,10 @@ test("bounds restoration record volume by logarithmic checkpoint dependencies", 
     const paths = names.slice(0, count);
     const levels = Math.ceil(Math.log2(count));
     const earlier = await retained();
-    let publications = 0;
+    const request = await h.request(paths, "before");
+    const publicationsBefore = h.published.length;
     work.clear();
-    f.transitionBoundary((phase) => {
-      if (phase === "event-appended") publications += 1;
-    });
-    await f.restore(paths, "before");
-    f.transitionBoundary(() => {});
+    await h.restore(request);
     const measured = structuredClone(work);
     const current = await retained();
     for (const [name, state] of earlier)
@@ -1547,7 +1546,7 @@ test("bounds restoration record volume by logarithmic checkpoint dependencies", 
       [...current.keys()].map((name) => RECORD_NAME.exec(name)[1]),
     );
     assert.ok([...measured.keys()].every((fileId) => known.has(fileId)));
-    assert.equal(publications, 3 * count + 2);
+    assert.equal(h.published.length - publicationsBefore, 3 * count + 2);
     const [intent, ...others] = Object.values(records).flat();
     assert.equal(records.restore.length, 1);
     assert.equal(intent.record.operation.sourceEntries.length, 16);
@@ -1590,7 +1589,7 @@ test("bounds restoration record volume by logarithmic checkpoint dependencies", 
 
 // Distinct committed paths let each case restore without resetting another.
 async function changedFiles(f, count) {
-  const files = ["first.txt", "script.sh", "removed.txt"];
+  const files = ["first.txt", "script.sh", "removed.txt"].slice(0, count);
   const extra = Array.from(
     { length: Math.max(0, count - files.length) },
     (_, index) => `extra-${index}.txt`,
@@ -1602,7 +1601,7 @@ async function changedFiles(f, count) {
   }
   files.push(...extra);
   for (const path of files) await f.write(path, `unfinished ${path}\n`);
-  return files.slice(0, count);
+  return files;
 }
 
 const contentsOf = (paths, restored) =>
@@ -1675,73 +1674,114 @@ test("replays a journaled completion receipt without reapplying restoration", as
   assert.deepEqual(await recordFiles(f.created.directoryPath), listing);
 });
 
-test("rejects in-place record rewrites before further effects and recovers by hash", async (t) => {
+test("recovers a rewritten journaled checkpoint by hash after reopening the store", async (t) => {
   const f = await fixture(t);
-  const cases = ["predecessor", "published", "receipt", "restored"];
-  const files = await changedFiles(f, cases.length);
+  const files = await changedFiles(f, 1);
   await f.capture();
+  const request = {
+    preservationId: f.preservationId,
+    operationId: randomUUID(),
+    paths: files,
+    target: "before",
+    expectedSnapshot: await f.git.snapshot({ projectPath: f.projectPath }),
+  };
+  const phases = [];
+  let listing;
+  let rewrittenPath;
+  f.boundary(async ({ phase }) => {
+    phases.push(phase);
+    if (phase === "path-preparing")
+      listing = await recordFiles(f.created.directoryPath);
+  });
+  f.transitionBoundary(async (phase) => {
+    if (phase !== "event-appended" || listing === undefined) return;
+    const records = await recordFiles(f.created.directoryPath);
+    const created = [...records.keys()].filter((name) => !listing.has(name));
+    assert.equal(created.length, 1);
+    const [name] = created;
+    assert.equal(JSON.parse(records.get(name)).kind, "restore-checkpoint");
+    rewrittenPath = join(f.created.directoryPath, name);
+    listing = undefined;
+    await rewriteInPlace(rewrittenPath);
+  });
+  await assert.rejects(f.retry(request), {
+    code: "ERR_INVALID_PRESERVATION",
+  });
+  assert.ok(rewrittenPath);
+  assert.equal(phases.includes("path-created"), false);
+  await assertContents(f, contentsOf(files, false));
+  f.boundary(() => {});
+  f.transitionBoundary(() => {});
+  await f.restart();
+  const { path, reference } = await f.published(request.operationId);
+  assert.equal(path, rewrittenPath);
+  assert.equal(
+    createHash("sha256")
+      .update(await readFile(path))
+      .digest("hex"),
+    reference.hash,
+  );
+  assert.equal((await f.retry(request)).complete, true);
+  await assertContents(f, contentsOf(files, true));
+});
+
+test("rejects in-place predecessor and receipt rewrites before further effects", async (t) => {
+  const h = await harness(t);
+  const cases = ["predecessor", "receipt", "restored"];
+  const files = await changedFiles(h.f, cases.length);
+  await h.capture();
   for (const [position, rewritten] of cases.entries()) {
     const path = files[position];
-    const request = {
-      preservationId: f.preservationId,
-      operationId: randomUUID(),
-      paths: [path],
-      target: "before",
-      expectedSnapshot: await f.git.snapshot({ projectPath: f.projectPath }),
-    };
-    const receipt = ["receipt", "restored"].includes(rewritten);
-    const phases = [];
-    let armed = null;
-    f.boundary(async ({ phase }) => {
-      phases.push(phase);
-      if (rewritten === "restored" && phase === "restored")
-        await rewriteInPlace((await f.published(request.operationId)).path);
-      else if (phase === (receipt ? "path-applied" : "path-preparing"))
-        armed = {
-          listing: await recordFiles(f.created.directoryPath),
-          predecessor: (await f.published(request.operationId)).path,
-        };
+    const request = await h.request([path], "before");
+    const receipt = rewritten !== "predecessor";
+    h.phases.length = 0;
+    let predecessor = null;
+    let armed = false;
+    h.boundary(async ({ phase }) => {
+      if (rewritten === "predecessor" && phase === "path-preparing") {
+        predecessor = h.head(request.operationId);
+        armed = true;
+      } else if (rewritten === "receipt" && phase === "path-applied") {
+        armed = true;
+      } else if (rewritten === "restored" && phase === "restored") {
+        const { fileId } = h.head(request.operationId);
+        await rewriteInPlace(recordPath(h.runDirectory, fileId));
+      }
     });
-    f.transitionBoundary(async (phase) => {
-      if (phase !== "event-appended" || armed === null) return;
-      const { listing, predecessor } = armed;
-      armed = null;
-      if (rewritten === "restored") return;
-      const created = [
-        ...(await recordFiles(f.created.directoryPath)).keys(),
-      ].filter((name) => !listing.has(name));
-      assert.equal(created.length, 1);
+    h.afterPublish(async (reference) => {
+      if (!armed) return;
+      armed = false;
       await rewriteInPlace(
-        rewritten === "predecessor"
-          ? predecessor
-          : join(f.created.directoryPath, created[0]),
+        recordPath(h.runDirectory, (predecessor ?? reference).fileId),
       );
     });
-    await assert.rejects(f.retry(request), {
+    await assert.rejects(h.restore(request), {
       code: "ERR_INVALID_PRESERVATION",
     });
-    f.boundary(() => {});
-    f.transitionBoundary(() => {});
+    h.boundary(() => {});
+    h.afterPublish(() => {});
     if (!receipt) {
-      assert.equal(phases.includes("path-created"), false);
-      await assertContents(f, contentsOf([path], false));
-    } else if (rewritten === "receipt")
-      assert.equal(phases.includes("restored"), false);
-    await f.restart();
+      assert.equal(h.phases.includes("path-created"), false);
+      await assertContents(h.f, contentsOf([path], false));
+    } else {
+      assert.equal(h.phases.includes("restored"), rewritten === "restored");
+      await assertContents(h.f, contentsOf([path], true));
+    }
     assert.equal(
       (
-        await f.retry(request, {
-          git: receipt ? withoutApplication(f.git) : f.git,
-        })
+        await h.restore(
+          request,
+          receipt ? withoutApplication(h.f.git) : h.f.git,
+        )
       ).complete,
       true,
     );
-    await assertContents(f, contentsOf([path], true));
+    await assertContents(h.f, contentsOf([path], true));
   }
 });
 
 test("rejects substituted restoration dependencies before pending replacement", async (t) => {
-  const f = await fixture(t);
+  const h = await harness(t);
   const cases = [
     [2, "path-prepared", 0, "intent"],
     [2, "path-prepared", 0, "head"],
@@ -1749,62 +1789,48 @@ test("rejects substituted restoration dependencies before pending replacement", 
     [1, "path-prepared", 0, "intent"],
   ];
   const files = await changedFiles(
-    f,
+    h.f,
     cases.reduce((total, [count]) => total + count, 0),
   );
-  await f.capture();
+  await h.capture();
   // Every changed path, so an unexpected write elsewhere also fails.
   const expected = contentsOf(files, false);
   for (const [count, phase, index, dependency] of cases) {
     const paths = files.splice(0, count);
-    const request = {
-      preservationId: f.preservationId,
-      operationId: randomUUID(),
-      paths,
-      target: "before",
-      expectedSnapshot: await f.git.snapshot({ projectPath: f.projectPath }),
-    };
+    const request = await h.request(paths, "before");
     let records;
     let original;
     let writes;
-    f.boundary(async (event) => {
+    h.boundary(async (event) => {
       if (event.phase !== phase || event.index !== index || original) return;
-      records = (await f.store.loadRun(f.created.state.runId))
-        .preservationRecords;
-      const { path, record } = await f.published(request.operationId);
-      writes = JSON.parse(
-        await readFile(
-          recordPath(f.created.directoryPath, record.intent.fileId),
-        ),
-      ).operation.writes.map(({ to }) => to.path);
-      if (dependency === "head") original = await substitute(path);
+      records = structuredClone(h.state.preservationRecords);
+      const { fileId } = h.head(request.operationId);
+      const record = await h.read(fileId);
+      const intent = await h.read(record.intent.fileId);
+      writes = intent.operation.writes.map(({ to }) => to.path);
+      if (dependency === "head")
+        original = await substitute(recordPath(h.runDirectory, fileId));
       else {
         const link =
           dependency === "intent" ? record.intent : record.batches[0];
-        const linked = recordPath(f.created.directoryPath, link.fileId);
         if (dependency === "batch")
-          assert.ok(
-            Object.hasOwn(JSON.parse(await readFile(linked)).entries, "0"),
-          );
-        original = await substitute(linked);
+          assert.ok(Object.hasOwn((await h.read(link.fileId)).entries, "0"));
+        original = await substitute(recordPath(h.runDirectory, link.fileId));
       }
     });
-    await assert.rejects(f.retry(request), {
+    await assert.rejects(h.restore(request), {
       code: "ERR_INVALID_PRESERVATION",
     });
-    f.boundary(() => {});
-    assert.deepEqual(
-      (await f.store.loadRun(f.created.state.runId)).preservationRecords,
-      records,
-    );
+    h.boundary(() => {});
+    assert.deepEqual(h.state.preservationRecords, records);
     // Only writes before the interrupted index were applied.
     assert.deepEqual(writes.toSorted(), paths.toSorted());
     Object.assign(expected, contentsOf(writes.slice(0, index), true));
-    await assertContents(f, expected);
+    await assertContents(h.f, expected);
     await original();
-    assert.equal((await f.retry(request)).complete, true);
+    assert.equal((await h.restore(request)).complete, true);
     Object.assign(expected, contentsOf(paths, true));
-    await assertContents(f, expected);
+    await assertContents(h.f, expected);
   }
 });
 
@@ -1900,6 +1926,7 @@ async function harness(t) {
   const phases = [];
   let refuse = () => false;
   let boundary = () => {};
+  let afterPublish = () => {};
   const store = createPreservationStore({
     getRunDirectory: async () => runDirectory,
     loadRun: async () => structuredClone(state),
@@ -1921,6 +1948,7 @@ async function harness(t) {
           ];
           state.revision += 1;
           published.push(reference);
+          await afterPublish(reference);
         },
       }),
   });
@@ -1940,6 +1968,9 @@ async function harness(t) {
     },
     boundary(callback) {
       boundary = callback;
+    },
+    afterPublish(callback) {
+      afterPublish = callback;
     },
     async capture() {
       await store.capture(null, {

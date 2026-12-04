@@ -106,44 +106,101 @@ async function configureHook(fixture) {
   };
 }
 
-async function recordedService(fixture, drift) {
-  const recorderPath = join(fixture.workspace, "record-git");
-  const recordPath = join(fixture.workspace, "git-calls");
-  await writeFile(recordPath, "");
-  // An optional drift command runs before each new-file hygiene check.
+function shellQuote(value) {
+  return "'" + value.replaceAll("'", "'\\''") + "'";
+}
+
+function nodeHook(source) {
+  return `${shellQuote(process.execPath)} -e ${shellQuote(source)} -- "$@" || exit $?`;
+}
+
+async function observeGitCalls(fixture, { before = "", after = "" } = {}) {
+  const { workspace, env } = fixture;
+  const directory = await mkdtemp(join(workspace, "git-recorder-"));
+  const executable = join(directory, "record-git");
   await writeFile(
-    recorderPath,
-    '#!/bin/sh\nprintf "%s\\n" "$@" >> "$HANDOFF_GIT_RECORD"\ncase " $* " in *" --no-index "*) [ -z "$HANDOFF_GIT_DRIFT" ] || sh -c "$HANDOFF_GIT_DRIFT" ;; esac\nexec git "$@"\n',
+    executable,
+    `#!/bin/sh
+has_arg() {
+  expected=$1
+  shift
+  for argument do
+    if [ "$argument" = "$expected" ]; then return 0; fi
+  done
+  return 1
+}
+
+run_git() {
+  if [ -z "$git_status" ]; then
+    git "$@"
+    git_status=$?
+  fi
+}
+
+# Keep arguments together and preserve earlier records when a PID is reused.
+record=${shellQuote(join(directory, "call-"))}"$$"
+set -C
+if ! { true > "$record"; } 2>/dev/null; then
+  record=$(mktemp "$record.XXXXXX") || exit 1
+fi
+set +C
+printf '%s\\000' "$@" > "$record" || exit 1
+git_status=
+${before}
+${after}
+if [ -n "$git_status" ]; then exit "$git_status"; fi
+exec git "$@"
+`,
     { mode: 0o755 },
   );
-  const calls = async () =>
-    (await readFile(recordPath, "utf8")).trim().split("\n");
+
+  async function invocations() {
+    const records = (await readdir(directory)).filter((name) =>
+      name.startsWith("call-"),
+    );
+    return Promise.all(
+      records.map(async (name) =>
+        (await readFile(join(directory, name), "utf8"))
+          .split("\0")
+          .slice(0, -1),
+      ),
+    );
+  }
+
   return {
-    calls,
-    service: createGitService({
-      env: {
-        ...fixture.env,
-        HANDOFF_GIT_RECORD: recordPath,
-        ...(drift === undefined ? {} : { HANDOFF_GIT_DRIFT: drift }),
-      },
-      gitBinary: recorderPath,
-    }),
+    service: createGitService({ env, gitBinary: executable }),
+    invocations,
+    async addCalls() {
+      return (await invocations()).filter(
+        (args) => args.includes("add") && args.includes("-A"),
+      ).length;
+    },
+  };
+}
+
+async function recordedService(fixture, drift) {
+  // An optional drift command runs before each new-file hygiene check.
+  const { service, invocations } = await observeGitCalls(fixture, {
+    before:
+      drift === undefined
+        ? ""
+        : `if has_arg --no-index "$@"; then ${drift}; fi`,
+  });
+  const calls = async () => (await invocations()).flat();
+  return {
+    service,
     async assertNoIndexWrites() {
       const recorded = await calls();
       for (const command of ["add", "update-index", "reset", "hash-object"])
         assert.ok(!recorded.includes(command), command);
     },
     async assertNoHashing() {
-      assert.ok(
-        !(await readFile(recordPath, "utf8"))
-          .split("\n")
-          .includes("hash-object"),
-      );
+      assert.ok(!(await calls()).includes("hash-object"));
     },
     async assertNoStaging() {
-      const calls = (await readFile(recordPath, "utf8")).trim().split("\n");
-      assert.ok(calls.includes("diff"));
-      assert.ok(!calls.includes("add"));
+      const recorded = await calls();
+      assert.ok(recorded.includes("diff"));
+      assert.ok(!recorded.includes("add"));
     },
   };
 }
@@ -622,10 +679,14 @@ test("rejects staged whitespace errors after the runner effect", async (t) => {
 
 test("keeps drift during hygiene inspection distinct from whitespace", async (t) => {
   for (const [name, drift, change] of [
-    ["content", (path) => `printf drift >> '${path}/new.txt'`, "content"],
+    [
+      "content",
+      (path) => `printf drift >> ${shellQuote(join(path, "new.txt"))}`,
+      "content",
+    ],
     [
       "control",
-      (path) => `git -C '${path}' update-ref refs/heads/drift HEAD`,
+      (path) => `git -C ${shellQuote(path)} update-ref refs/heads/drift HEAD`,
       "refs",
     ],
   ]) {
@@ -1301,37 +1362,6 @@ test("missing literal HEAD blobs cannot supply empty or positive evidence", asyn
   assert.equal(proof.status, "unavailable");
 });
 
-async function observeGitCalls(fixture, hook) {
-  const { workspace, env } = fixture;
-  const executable = join(workspace, "observe-git");
-  const calls = join(workspace, "observed-git");
-  await writeFile(
-    executable,
-    `#!${process.execPath}
-const fs = require("node:fs");
-const { spawnSync } = require("node:child_process");
-const args = process.argv.slice(2);
-fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify(args) + "\\n");
-const status = spawnSync("git", args, { stdio: "inherit" }).status;
-const override = (${hook})(args, fs, status);
-process.exit(override ?? status ?? 128);
-`,
-    { mode: 0o755 },
-  );
-  async function invocations() {
-    return (await readFile(calls, "utf8")).trim().split("\n").map(JSON.parse);
-  }
-  return {
-    service: createGitService({ env, gitBinary: executable }),
-    invocations,
-    async addCalls() {
-      return (await invocations()).filter(
-        (args) => args.includes("add") && args.includes("-A"),
-      ).length;
-    },
-  };
-}
-
 test("effective attributes changed after the last worktree read refuse native add", async (t) => {
   const fixture = await createFixture(t);
   const { env, repositoryPath, workspace } = fixture;
@@ -1344,15 +1374,16 @@ test("effective attributes changed after the last worktree read refuse native ad
   const marker = join(workspace, "tracked-hygiene-read");
   const attributes = join(repositoryPath, ".git", "info", "attributes");
   await writeFile(attributes, "# No conversion\n");
-  const recorded = await observeGitCalls(
-    fixture,
-    `(args, fs) => {
-    if (args.includes("--check") && !args.includes("--cached"))
-      fs.writeFileSync(${JSON.stringify(marker)}, "checked");
-    if (args.includes("--cached") && args.includes("--raw") && fs.existsSync(${JSON.stringify(marker)}))
-      fs.writeFileSync(${JSON.stringify(attributes)}, "tracked.txt text eol=lf\\n");
-  }`,
-  );
+  const recorded = await observeGitCalls(fixture, {
+    after: `if has_arg --check "$@" && ! has_arg --cached "$@"; then
+  run_git "$@"
+  printf '%s' checked > ${shellQuote(marker)} || exit 1
+fi
+if has_arg --cached "$@" && has_arg --raw "$@" && [ -e ${shellQuote(marker)} ]; then
+  run_git "$@"
+  printf '%s\\n' 'tracked.txt text eol=lf' > ${shellQuote(attributes)} || exit 1
+fi`,
+  });
 
   await assert.rejects(
     recorded.service.stagePolishingHandoff(handoffOptions(baseline)),
@@ -1542,15 +1573,16 @@ test("literal HEAD root tree loss after the last worktree read refuses native ad
     tree.slice(2),
   );
   const marker = join(workspace, "tracked-hygiene-read");
-  const recorded = await observeGitCalls(
-    fixture,
-    `(args, fs) => {
-    if (args.includes("--check") && !args.includes("--cached"))
-      fs.writeFileSync(${JSON.stringify(marker)}, "checked");
-    if (args.includes("--cached") && args.includes("--raw") && fs.existsSync(${JSON.stringify(marker)}))
-      fs.rmSync(${JSON.stringify(object)}, { force: true });
-  }`,
-  );
+  const recorded = await observeGitCalls(fixture, {
+    after: `if has_arg --check "$@" && ! has_arg --cached "$@"; then
+  run_git "$@"
+  printf '%s' checked > ${shellQuote(marker)} || exit 1
+fi
+if has_arg --cached "$@" && has_arg --raw "$@" && [ -e ${shellQuote(marker)} ]; then
+  run_git "$@"
+  rm -f -- ${shellQuote(object)} || exit 1
+fi`,
+  });
 
   await assert.rejects(
     recorded.service.stagePolishingHandoff(handoffOptions(baseline)),
@@ -1611,13 +1643,12 @@ test("in-place effective exclude drift after final untracked listing refuses emp
   await writeFile(join(repositoryPath, "protected.txt"), "ignored source\n");
   const { snapshot, indexByteBaseline } = await capturedPreflight(fixture);
   const original = await indexBytes(fixture);
-  const recorded = await observeGitCalls(
-    fixture,
-    `(args, fs) => {
-    if (args.includes("--others") && fs.existsSync(${JSON.stringify(marker)}))
-      fs.writeFileSync(${JSON.stringify(excludes)}, "# exposed in place\\n");
-  }`,
-  );
+  const recorded = await observeGitCalls(fixture, {
+    after: `if has_arg --others "$@" && [ -e ${shellQuote(marker)} ]; then
+  run_git "$@"
+  printf '%s\\n' '# exposed in place' > ${shellQuote(excludes)} || exit 1
+fi`,
+  });
 
   const proof = await observeAcceptance(
     recorded.service,
@@ -1647,13 +1678,15 @@ test("split-index empty proof makes no added backing refresh while a positive ad
   const { snapshot, indexByteBaseline } = await capturedPreflight(fixture);
   assert.equal(indexByteBaseline, null);
   const observedTime = join(workspace, "inspected-backing-time");
-  const recorded = await observeGitCalls(
-    fixture,
-    `(args, fs) => {
-    if (args.includes("ls-files") && args.includes("-v"))
-      fs.writeFileSync(${JSON.stringify(observedTime)}, String(fs.statSync(${JSON.stringify(backing)}, { bigint: true }).mtimeNs));
-  }`,
-  );
+  const recorded = await observeGitCalls(fixture, {
+    after: `if has_arg ls-files "$@" && has_arg -v "$@"; then
+  run_git "$@"
+  ${nodeHook(`const fs = require("node:fs");
+    const time = fs.statSync(${JSON.stringify(backing)}, { bigint: true }).mtimeNs;
+    fs.writeFileSync(${JSON.stringify(observedTime)}, String(time));
+  `)}
+fi`,
+  });
 
   const selected = await acceptedSnapshot(recorded.service, repositoryPath);
   const inspectedTime = await stat(backing, { bigint: true });
@@ -1832,11 +1865,12 @@ test("unsupported unborn lookup and a broken branch leave the completion proof u
   for (const name of [".gitignore", "tracked.txt", "deleted.txt"])
     await rm(join(repositoryPath, name));
   const { snapshot, indexByteBaseline } = await capturedPreflight(fixture);
-  const unsupported = await observeGitCalls(
-    fixture,
-    `(args) =>
-    args.includes("show-ref") && args.includes("--exists") ? 129 : undefined`,
-  );
+  const unsupported = await observeGitCalls(fixture, {
+    after: `if has_arg show-ref "$@" && has_arg --exists "$@"; then
+  run_git "$@"
+  exit 129
+fi`,
+  });
   assert.equal(
     (await observeAcceptance(unsupported.service, snapshot, indexByteBaseline))
       .status,
@@ -1861,13 +1895,12 @@ test("a transient difference across acceptance cannot authorize staging", async 
   await writeFile(file, "accepted difference\n");
   const expected = await acceptedSnapshot(service, repositoryPath);
   const original = await indexBytes(fixture);
-  const observed = await observeGitCalls(
-    fixture,
-    `(args, fs) => {
-    if (args.includes("--others"))
-      fs.writeFileSync(${JSON.stringify(file)}, "base\\n");
-  }`,
-  );
+  const observed = await observeGitCalls(fixture, {
+    after: `if has_arg --others "$@"; then
+  run_git "$@"
+  printf '%s\\n' base > ${shellQuote(file)} || exit 1
+fi`,
+  });
   assert.equal(
     (await observeAcceptance(observed.service, expected, indexByteBaseline))
       .status,
@@ -1891,7 +1924,7 @@ test("the added acceptance proof never dispatches a newly effective clean driver
   await runGit(repositoryPath, env, "config", "filter.late.clean", helper);
   await writeFile(attributes, "tracked.txt filter=late\n");
   fixture.env.PROOF_HELPER_RECEIPT = receipt;
-  const recorded = await observeGitCalls(fixture, "() => undefined");
+  const recorded = await observeGitCalls(fixture);
 
   const proof = await observeAcceptance(
     recorded.service,
@@ -1941,13 +1974,12 @@ test("normal Git exclude configuration remains bound when GIT_CONFIG redirects c
     "empty",
   );
   const marker = join(workspace, "redirected-config-discovery");
-  const recorded = await observeGitCalls(
-    fixture,
-    `(args, fs) => {
-    if (args.includes("--others") && fs.existsSync(${JSON.stringify(marker)}))
-      fs.writeFileSync(${JSON.stringify(effective)}, "# exposed in place\\n");
-  }`,
-  );
+  const recorded = await observeGitCalls(fixture, {
+    after: `if has_arg --others "$@" && [ -e ${shellQuote(marker)} ]; then
+  run_git "$@"
+  printf '%s\\n' '# exposed in place' > ${shellQuote(effective)} || exit 1
+fi`,
+  });
 
   const proof = await observeAcceptance(
     recorded.service,
@@ -2001,15 +2033,16 @@ test("saved staging refuses a previously unselected edit after the last content 
   const before = await indexBytes(fixture);
   const marker = join(workspace, "checked-staged-hygiene");
   const unselected = join(repositoryPath, "deleted.txt");
-  const recorded = await observeGitCalls(
-    fixture,
-    `(args, fs) => {
-    if (args.includes("--cached") && args.includes("--check"))
-      fs.writeFileSync(${JSON.stringify(marker)}, "checked");
-    if (args.includes("--cached") && args.includes("--raw") && fs.existsSync(${JSON.stringify(marker)}))
-      fs.writeFileSync(${JSON.stringify(unselected)}, "late edit\\n");
-  }`,
-  );
+  const recorded = await observeGitCalls(fixture, {
+    after: `if has_arg --cached "$@" && has_arg --check "$@"; then
+  run_git "$@"
+  printf '%s' checked > ${shellQuote(marker)} || exit 1
+fi
+if has_arg --cached "$@" && has_arg --raw "$@" && [ -e ${shellQuote(marker)} ]; then
+  run_git "$@"
+  printf '%s\\n' 'late edit' > ${shellQuote(unselected)} || exit 1
+fi`,
+  });
 
   await assert.rejects(
     recorded.service.inspectPolishingHandoff(handoffOptions(snapshot)),
@@ -2105,16 +2138,19 @@ test("empty split-index HANDOFF adds no native index loads or backing freshness"
   await mkdir(join(repositoryPath, "empty"));
   const { snapshot } = await capturedPreflight(fixture);
   const lastOrdinaryRead = join(workspace, "last-ordinary-backing-time");
-  const recorded = await observeGitCalls(
-    fixture,
-    `(args, fs) => {
+  const recorded = await observeGitCalls(fixture, {
+    after: `if ! has_arg --no-pager "$@" || has_arg check-ignore "$@"; then
+  run_git "$@"
+  ${nodeHook(`const fs = require("node:fs");
+    const args = process.argv.slice(1);
     const mtime = String(fs.statSync(${JSON.stringify(shared)}, { bigint: true }).mtimeNs);
     if (!args.includes("--no-pager"))
       fs.writeFileSync(${JSON.stringify(lastOrdinaryRead)}, mtime);
     if (args.includes("check-ignore") && mtime !== fs.readFileSync(${JSON.stringify(lastOrdinaryRead)}, "utf8"))
       throw new Error("Indexless ignore discovery freshened the backing index");
-  }`,
-  );
+  `)}
+fi`,
+  });
 
   await assert.rejects(
     recorded.service.stagePolishingHandoff(handoffOptions(snapshot)),
@@ -2300,7 +2336,7 @@ test("a missing promised blob leaves proof unavailable without starting a transp
     join(repositoryPath, ".git", "objects", blob.slice(0, 2), blob.slice(2)),
   );
   const bytes = await indexBytes(fixture);
-  const recorded = await observeGitCalls(fixture, "() => undefined");
+  const recorded = await observeGitCalls(fixture);
 
   const proof = await observeAcceptance(
     recorded.service,
@@ -2343,15 +2379,16 @@ for (const cause of ["empty directory", "global excludes"]) {
     const marker = join(workspace, "staged-hygiene-checked");
     const driftPath =
       cause === "global excludes" ? excludes : join(directory, "late.txt");
-    const recorded = await observeGitCalls(
-      fixture,
-      `(args, fs) => {
-      if (args.includes("--cached") && args.includes("--check"))
-        fs.writeFileSync(${JSON.stringify(marker)}, "checked");
-      if (args.includes("--others") && fs.existsSync(${JSON.stringify(marker)}))
-        fs.writeFileSync(${JSON.stringify(driftPath)}, "# late change\\n");
-    }`,
-    );
+    const recorded = await observeGitCalls(fixture, {
+      after: `if has_arg --cached "$@" && has_arg --check "$@"; then
+  run_git "$@"
+  printf '%s' checked > ${shellQuote(marker)} || exit 1
+fi
+if has_arg --others "$@" && [ -e ${shellQuote(marker)} ]; then
+  run_git "$@"
+  printf '%s\\n' '# late change' > ${shellQuote(driftPath)} || exit 1
+fi`,
+    });
 
     await assert.rejects(
       recorded.service.inspectPolishingHandoff(handoffOptions(snapshot)),
@@ -2400,13 +2437,14 @@ test("saved staging refuses stale whitespace evidence after global attribute dri
   const { snapshot } = await capturedPreflight(fixture);
   await runGit(repositoryPath, env, "add", "tracked.txt");
   const index = await indexBytes(fixture);
-  const recorded = await observeGitCalls(
-    fixture,
-    `(args, fs, status) => {
-    if (status === 0 && args.includes("--cached") && args.includes("--check"))
-      fs.writeFileSync(${JSON.stringify(attributes)}, "tracked.txt whitespace\\n");
-  }`,
-  );
+  const recorded = await observeGitCalls(fixture, {
+    after: `if has_arg --cached "$@" && has_arg --check "$@"; then
+  run_git "$@"
+  if [ "$git_status" -eq 0 ]; then
+    printf '%s\\n' 'tracked.txt whitespace' > ${shellQuote(attributes)} || exit 1
+  fi
+fi`,
+  });
 
   await assert.rejects(
     recorded.service.inspectPolishingHandoff(handoffOptions(snapshot)),

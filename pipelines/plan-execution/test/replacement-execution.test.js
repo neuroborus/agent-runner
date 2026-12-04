@@ -41,6 +41,7 @@ import {
   resolveStopBoundary,
   verifiedCommitCheckpoint,
 } from "../src/commit-checkpoint.js";
+import { implementationEvidence } from "../src/implementation-evidence.js";
 import {
   retainReplacementCorrections,
   replacementCorrectionConsumed,
@@ -55,12 +56,23 @@ import {
   retainReplacementFindingAccounting,
   replacementSameFindingRounds,
 } from "../src/replacement-findings.js";
-import { normalizeResolutionResult } from "../src/workflow-contract.js";
+import {
+  createFinalizationGuidanceDecision,
+  normalizeResolutionResult,
+} from "../src/workflow-contract.js";
 import { COMMIT_SIZE_ASSESSMENT_SCHEMA } from "../src/commit-size-assessment.js";
 import { EFFECTIVE_PLAN_REVIEW_SCHEMA } from "../src/effective-plan.js";
 import { effectivePlanAuthority } from "../src/plan-position.js";
 import { commitGatePassed } from "../src/gate-evidence.js";
-import { selectResolutionRoute } from "../src/mode-policy.js";
+import {
+  candidateCheckpoint,
+  selectResolutionRoute,
+} from "../src/mode-policy.js";
+import { canonicalExecutionPlan } from "../src/step-policy.js";
+import {
+  deriveValidationSchedule,
+  scheduledChecks,
+} from "../src/validation-schedule.js";
 import {
   CANDIDATE_CLEAN_CONFIRM_SCHEMA,
   CANDIDATE_REVIEW_SCHEMA,
@@ -84,6 +96,7 @@ import {
   hash,
   implementationBlocked,
   implementationCompleted,
+  reconciliationResolved,
   reconsideration,
   reconsiderationProductDecision,
   resolution,
@@ -5118,67 +5131,241 @@ test("selecting complete revision validation retains amendment proof while retir
   assert.equal(result.pipelineState.bootstrapProgress.reviewer.work, null);
 });
 
-test("the exact threshold does not assess, separate or grant revision authority", async (t) => {
-  const { f, turns, captured, commits } = await fixture(t, {
-    boundaryLines: 2700,
+async function createReplacementGuardFixture(t, settings) {
+  const { mode, finalization: policy } = settings;
+  const finalization = finalizationPassed();
+  const f = await createFixture(t, {
+    mode,
+    worker: [],
+    reviewer: [],
+    workWorker: [implementationCompleted(), checkAndFix(), finalization],
   });
-  const result = await f.run();
-  assert.equal(result.pipelineState.workflowState, "DONE");
-  assert.equal(commits(), 1);
-  assert.equal(captured.size, 0);
-  assert.equal(
-    turns.some(([, phase]) => phase === "commit-size"),
-    false,
+  const { clarificationPath, projectPath, runtime } = f;
+  const transcript = {
+    artifactRoot: projectPath,
+    transcriptPath: clarificationPath,
+  };
+  const initial = await runtime.clarifications.ensureTranscript(transcript);
+  const frozen = await runtime.clarifications.freezeTranscript({
+    ...transcript,
+    expectedHash: initial.hash,
+  });
+  const { task, plan, taskClarifications, context } =
+    await runtime.readInputs();
+  const {
+    summary: workerSummary,
+    requiredChecks,
+    validationInfrastructure,
+    capabilityRequirements,
+    environmentBlockers,
+  } = bootstrapReady("Worker");
+  const workerValidation = {
+    requiredChecks,
+    validationInfrastructure,
+    capabilityRequirements,
+    environmentBlockers,
+  };
+  const reviewerValidation = mode === "lazy" ? null : workerValidation;
+  const validationSchedule = deriveValidationSchedule(
+    [workerValidation, reviewerValidation],
+    1,
   );
-  assert.deepEqual(result.pipelineState.effectivePlanRevisions.revisions, []);
+  const { skillPath } = finalization;
+  const guidance = await runtime.finalization.inspectFile({
+    path: skillPath,
+    policy,
+  });
+  const infrastructure = await runtime.git.validationInfrastructureFingerprint({
+    paths: validationInfrastructure.filter((path) => path !== skillPath),
+  });
+  const backendVersions = {
+    worker: (await runtime.adapters.worker.probe()).version,
+  };
+  if (mode !== "lazy") {
+    backendVersions.reviewer = (
+      await runtime.adapters.reviewer.probe()
+    ).version;
+    backendVersions.arbiter = null;
+  }
+  const repositoryBaseline = await runtime.git.snapshot({
+    allowedPaths: [clarificationPath],
+  });
+  const checkpoint = await runtime.transition(
+    {
+      hashes: {
+        task: task.hash,
+        plan: plan.hash,
+        taskClarifications: taskClarifications?.hash ?? null,
+        context: context?.hash ?? null,
+        executionClarifications: frozen.hash,
+      },
+      pipelineState: {
+        ...createPlanExecutionState({ settings }),
+        workflowState: "IMPLEMENT",
+        currentStep: 1,
+        preflightComplete: true,
+        repositoryBaseline,
+        backendVersions,
+        clarificationRoot: projectPath,
+        clarificationPath,
+        clarificationFrozen: true,
+        canonicalPlan: canonicalExecutionPlan(plan.content),
+        workerSummary,
+        reviewerSummary:
+          mode === "lazy" ? null : bootstrapReady("Reviewer").summary,
+        resolvedSummary:
+          mode === "lazy" ? workerSummary : reconciliationResolved().summary,
+        workerValidation,
+        reviewerValidation,
+        finalizationGuidance: createFinalizationGuidanceDecision({
+          configuredPolicy: policy,
+          skillPath,
+          selectedFileFingerprint: guidance.fingerprint,
+          selection: "file",
+        }),
+        requiredChecks: scheduledChecks({ validationSchedule }, 1),
+        validationSchedule,
+        validationInfrastructure,
+        validationInfrastructureFingerprint: hash(
+          JSON.stringify({
+            infrastructure,
+            finalizationFile: guidance.fingerprint,
+          }),
+        ),
+      },
+    },
+    {},
+  );
+  planExecutionPipeline.workflow.validateRun(checkpoint);
+  runtime.preservation = {
+    async capture() {
+      assert.fail("Unsplit candidate attempted preservation capture.");
+    },
+  };
+  return f;
+}
+
+async function assertUnsplitCommit(f, result, expectedTurns) {
+  const state = result.pipelineState;
+  assert.equal(state.workflowState, "DONE", JSON.stringify(result.pause));
+  const { head, subject } = await f.runtime.git.inspectHead();
+  assert.equal(subject, "feat(test): add behavior");
+  assert.deepEqual(state.completedCommits, [head]);
+  assert.deepEqual(state.effectivePlanRevisions.revisions, []);
+  assert.deepEqual(
+    effectivePlanAuthority(state).steps.map(({ subject }) => subject),
+    [subject],
+  );
+  assert.deepEqual(state.replacementExecution.separations, []);
+  for (const { schema } of Object.values(f.calls).flat()) {
+    assert.notEqual(schema, COMMIT_SIZE_ASSESSMENT_SCHEMA);
+    assert.notEqual(schema, EFFECTIVE_PLAN_REVIEW_SCHEMA);
+  }
+  assert.deepEqual(
+    f.transitions
+      .filter(({ kind }) => kind === "turn-started")
+      .map(({ activeTurn: { role, phase } }) => [role, phase]),
+    expectedTurns,
+  );
+}
+
+test("the exact threshold does not assess, separate or grant revision authority", async (t) => {
+  const f = await createReplacementGuardFixture(t, {
+    ...SETTINGS,
+    mode: "combined",
+  });
+  const start = f.currentRun.pipelineState;
+  const candidatePath = "implementation-1.txt";
+  await writeFile(join(f.projectPath, candidatePath), "implemented step 1\n");
+  const candidate = await f.runtime.git.snapshot({
+    allowedPaths: start.repositoryBaseline.allowedPaths,
+  });
+  f.persistPipelineState({
+    ...start,
+    workflowState: candidateCheckpoint(start.settings),
+    repositoryBaseline: candidate,
+    stepImplementation: { ...implementationEvidence(start), accepted: true },
+    workReports: [
+      {
+        step: 1,
+        phase: "IMPLEMENT",
+        summary: implementationCompleted().summary,
+      },
+    ],
+  });
+  let measured = false;
+  f.runtime.git.measureChanges = async ({
+    baseHead,
+    expectedContentFingerprint,
+  }) => {
+    assert.equal(baseHead, start.repositoryBaseline.head);
+    assert.equal(expectedContentFingerprint, candidate.contentFingerprint);
+    measured = true;
+    return {
+      baseHead,
+      contentFingerprint: expectedContentFingerprint,
+      changedLines: 2700,
+      changedPaths: [candidatePath],
+      additions: 2700,
+      deletions: 0,
+      binaryPaths: [],
+      gitlinkPaths: [],
+    };
+  };
+  const result = await f.run({ mode: "combined" });
+  await assertUnsplitCommit(f, result, [
+    ["worker", "check-and-fix"],
+    ["worker", "clean-confirm"],
+    ["reviewer", "review"],
+    ["worker", "finalize"],
+    ["reviewer", "confirm"],
+    ["worker", "commit"],
+  ]);
+  assert.equal(measured, true);
+  assert.deepEqual(result.pipelineState.commitSizeAssessment, {
+    eligible: true,
+    lineages: [],
+  });
+  assert.equal(
+    result.pipelineState.finalizedFingerprint,
+    candidate.contentFingerprint,
+  );
+  assert.equal(
+    result.pipelineState.reviewedFingerprint,
+    candidate.contentFingerprint,
+  );
 });
 
 for (const mode of ["lazy", "independent", "combined"]) {
-  test(`${mode} disabled splitting executes the large predefined commit through ordinary gates`, async (t) => {
-    const { f, turns, captured, commits } = await fixture(t, { mode });
-    f.persistPipelineState(
-      createPlanExecutionState({
-        settings: { ...SETTINGS, mode, automaticCommitSplitting: false },
-      }),
-    );
+  test(`${mode} frozen-disabled splitting executes the predefined commit through ordinary gates`, async (t) => {
+    const f = await createReplacementGuardFixture(t, {
+      ...SETTINGS,
+      mode,
+      automaticCommitSplitting: false,
+    });
     f.runtime.git.measureChanges = async () => {
-      throw new Error("Disabled splitting measured changes.");
+      assert.fail("Disabled splitting measured changes.");
     };
-    for (const adapter of Object.values(f.runtime.adapters)) {
-      const original = adapter.run;
-      adapter.run = async (request) => {
-        assert.notEqual(request.schema, COMMIT_SIZE_ASSESSMENT_SCHEMA);
-        assert.notEqual(request.schema, EFFECTIVE_PLAN_REVIEW_SCHEMA);
-        return original(request);
-      };
-    }
     // A changed runtime setting cannot enable the frozen disabled run.
-    const result = await f.run({ automaticCommitSplitting: true });
-    assert.equal(
-      result.pipelineState.workflowState,
-      "DONE",
-      JSON.stringify(result.pause),
-    );
+    const result = await f.run({ mode, automaticCommitSplitting: true });
+    await assertUnsplitCommit(f, result, [
+      ["worker", "implement"],
+      ...(mode === "independent"
+        ? []
+        : [
+            ["worker", "check-and-fix"],
+            ["worker", "clean-confirm"],
+          ]),
+      ...(mode === "lazy" ? [] : [["reviewer", "review"]]),
+      ["worker", "finalize"],
+      [mode === "lazy" ? "worker" : "reviewer", "confirm"],
+      ["worker", "commit"],
+    ]);
     assert.equal(result.pipelineState.settings.automaticCommitSplitting, false);
     assert.deepEqual(result.pipelineState.commitSizeAssessment, {
       eligible: false,
       lineages: [],
     });
-    assert.deepEqual(result.pipelineState.effectivePlanRevisions.revisions, []);
-    assert.equal(commits(), 1);
-    assert.equal(captured.size, 0);
-    assert.deepEqual(
-      effectivePlanAuthority(result.pipelineState).steps.map(
-        ({ subject }) => subject,
-      ),
-      ["feat(test): add behavior"],
-    );
-    assert.equal(turns.filter(([, phase]) => phase === "finalize").length, 1);
-    assert.equal(turns.filter(([, phase]) => phase === "confirm").length, 1);
-    assert.equal(
-      turns.filter(([, phase]) => phase === "review").length,
-      mode === "lazy" ? 0 : 1,
-    );
   });
 }
 

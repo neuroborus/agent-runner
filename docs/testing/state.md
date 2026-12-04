@@ -47,17 +47,36 @@ include interrupted parent sync after replacement or deletion,
 temporary creation before identity publication and interrupted writes after
 identity publication, with content and inode substitution rejection. Parent
 creation is covered before and after durable identity publication, including a
-failed blob read before temporary preparation. Restoration record coverage
-proves 3N+2 publications with logarithmic head, batch, byte and metadata bounds
-for N of 2, 4, 8 and 16, receipt replay without reapplication and its
-rejection of a receipt substituted during the linked intent read, intent-only
-deletion recovery, settlement across refused, journaled-then-interrupted and
-changed candidate publications, rejection of substituted intent, head and batch
-records and in-place rewrites, a changed missing-parent checkpoint rejected
-before parent creation, and an injected store harness for legacy v1
-recovery, intent pin checks on both sides of publication, retention of a
-refused batch, and malformed checkpoint rejection. `repository-safety.test.js` covers
-the pure `assertGitSnapshot` validator. The slow
+failed blob read before temporary preparation.
+
+The injected matrix shares one 16-source capture and uses real Git restoration
+and durable record I/O with in-memory publication. For N of 2, 4, 8 and 16 it
+proves `3N + 2` publication calls, operation data stored only in the intent,
+logarithmic checkpoint and batch bounds, exact per-record read and written
+bytes, aggregate byte and metadata bounds, earlier-record immutability and
+restored workspace bytes. The public-store resume test counts eight real
+journal appends for a fresh, uninterrupted two-file `after` restore, excluding
+setup, interruption and replay.
+
+The real RunStore also checks a same-byte rewrite of a newly published
+checkpoint after the journal append and before state replacement. The live
+restore stops before further writes, and a cold reopen recovers by the
+journaled hash. Journaled batch settlement and completion receipt replay also
+use the real RunStore. Receipt replay rejects substitution during the linked
+intent read and returns the original result without reapplying effects.
+
+The injected publication harness keeps real Git and record I/O for rewrites
+of a predecessor, a just-published receipt and a receipt at the `restored`
+boundary, and for intent, head and batch substitutions. It verifies that
+pending effects stop and recovery succeeds. Five prepared-storage substitution
+cases use distinct saved paths from one capture and verify rejection before
+replacement and successful retry after reopening the store. Other restoration
+coverage includes intent-only deletion recovery, refused and changed candidate
+publications, a changed missing-parent checkpoint rejected before parent
+creation, legacy v1 recovery, intent pin checks on both sides of publication,
+retention of a refused batch, and malformed checkpoint rejection.
+
+`repository-safety.test.js` covers the pure `assertGitSnapshot` validator. The slow
 `runner-orchestration.slow.test.js` suite covers public Runner resume with
 unsettled and settled version-22 preparation custody before envelope migration
 and pending-stop settlement, without new agent or check work.

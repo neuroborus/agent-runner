@@ -14,7 +14,16 @@ import { join, relative } from "node:path";
 import test from "node:test";
 
 import {
+  BOOTSTRAP_LIMITS,
+  bootstrapScopeFor,
+} from "../pipelines/plan-execution/src/bootstrap-progress.js";
+import { createBootstrapWork } from "../pipelines/plan-execution/src/bootstrap-units.js";
+import { canonicalExecutionPlan } from "../pipelines/plan-execution/src/step-policy.js";
+import { validationEvidenceFingerprint } from "../pipelines/plan-execution/src/validation-schedule.js";
+import { createFinalizationGuidanceDecision } from "../pipelines/plan-execution/src/workflow-contract.js";
+import {
   createClarificationService,
+  createGitService,
   createMcpControlPlane,
   createRunStore,
   createWorkspaceService,
@@ -644,6 +653,7 @@ test("clarification freeze prechecks reacquire controls once only for Git Polish
 const BOOTSTRAP_CONTROL_CASES = [
   {
     name: "a transient project race",
+    discover: true,
     race: (c) => c.traversals.length === 1,
     traversals: ["record", "bind"],
     guardedReads: 1,
@@ -669,7 +679,7 @@ const BOOTSTRAP_CONTROL_CASES = [
   },
   {
     name: "a provider alias found before the retry",
-    arm: (f) =>
+    beforeRecord: (f) =>
       symlink("LOCAL_ARTIFACTS", join(f.projectPath, ".codex"), "dir"),
     race: () => true,
     traversals: ["record"],
@@ -690,6 +700,128 @@ const BOOTSTRAP_CONTROL_CASES = [
     paused: true,
   },
 ];
+
+async function seedReviewerApplicability(
+  run,
+  { store, clarifications, adapter },
+) {
+  const { runId, projectPath, taskPath, pipelineState: initial } = run;
+  const clarificationPath = join(
+    initial.clarificationRoot,
+    initial.artifactRoot,
+    "agent-runner",
+    runId,
+    "clarifications.md",
+  );
+  const git = createGitService();
+  const transcript = {
+    artifactRoot: initial.clarificationRoot,
+    transcriptPath: clarificationPath,
+  };
+  const validationInfrastructure = [];
+  const lease = await store.acquireRunLease(runId);
+  try {
+    const [{ snapshot }, task, plan, { version }, infrastructureFingerprint] =
+      await Promise.all([
+        git.preflight({
+          projectPath,
+          allowedPaths: [clarificationPath],
+          requiredIgnoredPaths: [clarificationPath],
+          requireClean: true,
+          requireIdentity: true,
+        }),
+        readFile(join(taskPath, "task.md"), "utf8"),
+        readFile(join(taskPath, "plan.md"), "utf8"),
+        adapter.probe(),
+        git.validationInfrastructureFingerprint({
+          projectPath,
+          paths: validationInfrastructure,
+        }),
+      ]);
+    const { hash } = await clarifications.ensureTranscript(transcript);
+    const frozen = await clarifications.freezeTranscript({
+      ...transcript,
+      expectedHash: hash,
+    });
+    const hashes = {
+      task: transcriptHash(task),
+      plan: transcriptHash(plan),
+      taskClarifications: null,
+      context: null,
+      executionClarifications: frozen.hash,
+    };
+    const requiredChecks = [{ id: "C1", command: "git diff --check HEAD" }];
+    const inventory = {
+      validationInfrastructure,
+      capabilityRequirements: [],
+      environmentBlockers: [],
+    };
+    const pipelineState = {
+      ...initial,
+      workflowState: "BOOTSTRAP",
+      preflightComplete: true,
+      repositoryBaseline: snapshot,
+      backendVersions: { worker: version, reviewer: version, arbiter: null },
+      clarificationPath,
+      clarificationFrozen: true,
+      canonicalPlan: canonicalExecutionPlan(plan),
+      finalizationGuidance: createFinalizationGuidanceDecision({
+        configuredPolicy: initial.settings.finalization,
+      }),
+      workerSummary: "Worker discovered the validation inventory.",
+      workerValidation: {
+        ...inventory,
+        requiredChecks: requiredChecks.map((check) => ({
+          ...check,
+          steps: [1],
+        })),
+      },
+    };
+    const scope = bootstrapScopeFor(
+      pipelineState,
+      "reviewer",
+      validationEvidenceFingerprint(hashes),
+      infrastructureFingerprint,
+    );
+    const { step, subject } = scope.binding;
+    pipelineState.bootstrapProgress = {
+      ...initial.bootstrapProgress,
+      reviewer: {
+        ...initial.bootstrapProgress.reviewer,
+        work: createBootstrapWork(
+          scope,
+          {
+            ...inventory,
+            stepAssessment: {
+              step,
+              subject,
+              disposition: "CURRENT",
+              evidence: [],
+            },
+            summary: "Reviewer discovered the validation inventory.",
+            requiredChecks,
+          },
+          BOOTSTRAP_LIMITS,
+          0,
+        ),
+      },
+    };
+    const { validateRun } = getPipeline(run.pipelineId).workflow;
+    await store.writeRunArtifact(
+      lease,
+      "context/worker.md",
+      `${pipelineState.workerSummary}\n`,
+    );
+    return await store.transitionRun(
+      lease,
+      { hashes, pipelineState },
+      {},
+      { validate: validateRun },
+    );
+  } finally {
+    await lease.release();
+  }
+}
 
 function providerTurn(request) {
   if (request.prompt.startsWith("Validate the proposed context"))
@@ -742,6 +874,14 @@ test(
             requests: [],
             retired: null,
           };
+          async function arm(run) {
+            const { clarificationPath, bootstrapProgress } = run.pipelineState;
+            c.unitId = bootstrapProgress.reviewer.work.units[0].id;
+            c.transcriptPath = clarificationPath;
+            c.transcript = await f.transcript(run);
+            c.baseline = await gitBaseline();
+            c.armed = true;
+          }
           const service = createWorkspaceService({
             fileSystem: {
               ...fs,
@@ -795,12 +935,7 @@ test(
                 reviewer?.units.length > 0 &&
                 reviewer.accepted.length === 0
               ) {
-                c.unitId = reviewer.units[0].id;
-                c.transcriptPath = run.pipelineState.clarificationPath;
-                c.transcript = await f.transcript(run);
-                c.baseline = await gitBaseline();
-                await scenario.arm?.(f);
-                c.armed = true;
+                await arm(run);
               }
               return run;
             },
@@ -863,8 +998,19 @@ test(
                     : request.reacquisition === null
                       ? "record"
                       : "bind";
+                if (
+                  !scenario.discover &&
+                  kind === "record" &&
+                  c.traversals.length === 0
+                ) {
+                  const pending = (await base.loadRun(c.runId)).pipelineState
+                    .bootstrapProgress.reviewer.work;
+                  c.pendingUnitId = pending?.units[pending.accepted.length]?.id;
+                }
                 if (kind !== "plain") c.traversals.push(kind);
                 c.events.push(kind);
+                // Introduce the alias after the resumed run's plain input read.
+                if (kind === "record") await scenario.beforeRecord?.(f);
                 if (kind === "bind") await scenario.beforeBind?.(f);
                 c.injecting = kind !== "plain" && scenario.race(c);
                 try {
@@ -882,13 +1028,28 @@ test(
               },
             },
           });
-          c.runId = (await runner.create(f.input)).run.runId;
+          const created = (await runner.create(f.input)).run;
+          c.runId = created.runId;
+          if (!scenario.discover)
+            await arm(
+              await seedReviewerApplicability(created, {
+                store: base,
+                clarifications,
+                adapter,
+              }),
+            );
           const rejection = await runner.resume({ runId: c.runId }).then(
             () => null,
             (cause) => cause,
           );
           const run = await base.loadRun(c.runId);
           assert.equal(c.armed, true);
+          if (!scenario.discover)
+            assert.equal(
+              c.pendingUnitId,
+              c.unitId,
+              "The saved Reviewer applicability unit must still be pending at the first guarded traversal.",
+            );
           assert.deepEqual(c.traversals, scenario.traversals);
           // The guarded read directly follows routed traversals; stop
           // reconciliation reads follow a plain traversal.

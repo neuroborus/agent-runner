@@ -27,11 +27,15 @@ import {
   POLISH_SCHEMA,
   REVIEW_SCHEMA,
 } from "../src/schemas.js";
-import { MAX_DISPUTE_HISTORY_BYTES } from "../src/workflow-contract.js";
+import {
+  createFinalizationGuidanceDecision,
+  MAX_DISPUTE_HISTORY_BYTES,
+} from "../src/workflow-contract.js";
 import {
   REQUIRED_CHECKS,
   SOURCE_SESSION,
   SETTINGS,
+  VALIDATION_INFRASTRUCTURE,
   bootstrapReady,
   arbitrationResolved,
   reconciliationDisagreement,
@@ -1142,56 +1146,142 @@ test("persists terminal Claude finalization diagnoses without acceptance", async
     });
 });
 
-test("recovers an ownerless writable turn with content-only changes", async (t) => {
-  let interrupt = true;
-  let recovering = false;
+async function createOwnerlessPolishFixture(t, onRoleRun) {
   const fixture = await createIntegrationFixture(t, {
-    async onRoleRun(role, request, _turn, { projectPath }) {
-      if (
-        role === "worker" &&
-        /Polish the existing local/u.test(request.prompt)
-      ) {
-        if (interrupt) {
-          interrupt = false;
-          const error = new Error("Provider interrupted.");
-          error.recoverable = true;
-          throw error;
-        }
-        if (recovering) {
-          assert.equal(request.session, undefined);
-          assert.equal(request.prompt, request.recoveryPrompt);
-          assert.equal(
-            await readFile(join(projectPath, "partial.txt"), "utf8"),
-            "partial polish\n",
-          );
-          const staged = await runGit(
-            projectPath,
-            "diff",
-            "--cached",
-            "--name-only",
-          );
-          assert.doesNotMatch(staged.stdout, /^partial\.txt$/mu);
-          recovering = false;
-        }
-      }
+    onRoleRun,
+    worker: [polishingCompleted(), finalizationPassed()],
+    reviewer: [candidateApproved(), reviewApproved()],
+  });
+  const { currentRun, projectPath, runtime, taskPath } = fixture;
+  const { pipelineState, runId } = currentRun;
+  const clarificationPath = join(
+    projectPath,
+    pipelineState.artifactRoot,
+    "agent-runner",
+    runId,
+    "clarifications.md",
+  );
+  const transcript = {
+    artifactRoot: projectPath,
+    transcriptPath: clarificationPath,
+  };
+  const { snapshot, indexByteBaseline } = await runtime.git.preflight({
+    projectPath,
+    allowedPaths: [clarificationPath],
+    requiredIgnoredPaths: [clarificationPath],
+    captureIndexBytes: true,
+  });
+  const initialClarifications =
+    await runtime.clarifications.ensureTranscript(transcript);
+  const clarification = await runtime.clarifications.freezeTranscript({
+    ...transcript,
+    expectedHash: initialClarifications.hash,
+  });
+  const { task } = await runtime.readInputs({ taskPath });
+  const policy = pipelineState.settings.finalization;
+  const [skillPath] = VALIDATION_INFRASTRUCTURE;
+  const guidance = await runtime.finalization.inspectFile({
+    path: skillPath,
+    policy,
+  });
+  const infrastructure = await runtime.git.validationInfrastructureFingerprint({
+    projectPath,
+    paths: [],
+  });
+  const validation = {
+    requiredChecks: REQUIRED_CHECKS,
+    validationInfrastructure: VALIDATION_INFRASTRUCTURE,
+    capabilityRequirements: [],
+    environmentBlockers: [],
+  };
+  const worker = await runtime.adapters.worker.probe();
+  const reviewer = await runtime.adapters.reviewer.probe();
+  const checkpoint = await runtime.transition({
+    hashes: {
+      task: task.hash,
+      taskClarifications: null,
+      context: null,
+      executionClarifications: clarification.hash,
+    },
+    pipelineState: {
+      ...pipelineState,
+      workflowState: "POLISH",
+      preflightComplete: true,
+      repositoryBaseline: snapshot,
+      indexByteBaseline,
+      backendVersions: {
+        worker: worker.version,
+        reviewer: reviewer.version,
+        arbiter: null,
+      },
+      clarificationRoot: projectPath,
+      clarificationPath,
+      clarificationFrozen: true,
+      finalizationGuidance: createFinalizationGuidanceDecision({
+        configuredPolicy: policy,
+        skillPath,
+        selectedFileFingerprint: guidance.fingerprint,
+        selection: "file",
+      }),
+      workerSummary: bootstrapReady("Worker").summary,
+      reviewerSummary: bootstrapReady("Reviewer").summary,
+      workerValidation: validation,
+      reviewerValidation: validation,
+      resolvedSummary: reconciliationResolved().summary,
+      requiredChecks: validation.requiredChecks,
+      validationInfrastructure: validation.validationInfrastructure,
+      validationInfrastructureFingerprint: hash(
+        JSON.stringify({
+          infrastructure,
+          finalizationFile: guidance.fingerprint,
+        }),
+      ),
     },
   });
-
-  const paused = await fixture.run();
-  assert.equal(paused.pause.resumeState, "POLISH");
-  await fixture.persistPipelineState(
-    { ...paused.pipelineState, workflowState: "POLISH" },
-    paused.counters,
-    null,
+  polishingPipeline.workflow.validateRun(checkpoint);
+  await runtime.startAgentTurn(
+    { role: "worker", phase: "polish" },
+    { pipelineState: { ...checkpoint.pipelineState, polishStarted: true } },
   );
-  await fixture.runtime.startAgentTurn({ role: "worker", phase: "polish" });
+  return fixture;
+}
+
+test("recovers an ownerless writable turn with content-only changes", async (t) => {
+  const fixture = await createOwnerlessPolishFixture(
+    t,
+    async (role, request, _turn, { projectPath }) => {
+      if (role !== "worker" || request.schema !== POLISH_SCHEMA) return;
+      assert.equal(request.session, undefined);
+      assert.equal(request.prompt, request.recoveryPrompt);
+      assert.equal(
+        await readFile(join(projectPath, "partial.txt"), "utf8"),
+        "partial polish\n",
+      );
+      const staged = await runGit(
+        projectPath,
+        "diff",
+        "--cached",
+        "--name-only",
+      );
+      assert.doesNotMatch(staged.stdout, /^partial\.txt$/mu);
+    },
+  );
+
   await writeFile(join(fixture.projectPath, "partial.txt"), "partial polish\n");
   await fixture.recover();
-  recovering = true;
+  assert.deepEqual(fixture.currentRun.activeTurn, {
+    role: "worker",
+    phase: "polish",
+  });
 
   const completed = await fixture.run();
   assert.equal(completed.pipelineState.workflowState, "DONE");
   assert.equal(completed.activeTurn, null);
+  assert.equal(
+    fixture.calls.worker.filter(({ schema }) => schema === POLISH_SCHEMA)
+      .length,
+    1,
+  );
   const staged = await runGit(
     fixture.projectPath,
     "diff",
@@ -1202,32 +1292,10 @@ test("recovers an ownerless writable turn with content-only changes", async (t) 
 });
 
 test("rejects ownerless writable-turn index drift before replay", async (t) => {
-  let interrupt = true;
-  const fixture = await createIntegrationFixture(t, {
-    onRoleRun(role, request) {
-      if (
-        role === "worker" &&
-        /Polish the existing local/u.test(request.prompt) &&
-        interrupt
-      ) {
-        interrupt = false;
-        const error = new Error("Provider interrupted.");
-        error.recoverable = true;
-        throw error;
-      }
-    },
-  });
-  const paused = await fixture.run();
-  await fixture.persistPipelineState(
-    { ...paused.pipelineState, workflowState: "POLISH" },
-    paused.counters,
-    null,
-  );
-  await fixture.runtime.startAgentTurn({ role: "worker", phase: "polish" });
+  const fixture = await createOwnerlessPolishFixture(t);
   await writeFile(join(fixture.projectPath, "partial.txt"), "partial polish\n");
   await runGit(fixture.projectPath, "add", "partial.txt");
   await fixture.recover();
-  const calls = fixture.calls.worker.length;
 
   const rejected = await fixture.run();
 
@@ -1236,32 +1304,11 @@ test("rejects ownerless writable-turn index drift before replay", async (t) => {
     role: "worker",
     phase: "polish",
   });
-  assert.equal(fixture.calls.worker.length, calls);
+  assert.deepEqual(fixture.calls, { worker: [], reviewer: [], arbiter: [] });
 });
 
 test("rejects Git-control drift before recovering an interrupted writable turn", async (t) => {
-  let interrupt = true;
-  const fixture = await createIntegrationFixture(t, {
-    onRoleRun(role, request) {
-      if (
-        role === "worker" &&
-        /Polish the existing local/u.test(request.prompt) &&
-        interrupt
-      ) {
-        interrupt = false;
-        const error = new Error("Provider interrupted.");
-        error.recoverable = true;
-        throw error;
-      }
-    },
-  });
-  const paused = await fixture.run();
-  await fixture.persistPipelineState(
-    { ...paused.pipelineState, workflowState: "POLISH" },
-    paused.counters,
-    null,
-  );
-  await fixture.runtime.startAgentTurn({ role: "worker", phase: "polish" });
+  const fixture = await createOwnerlessPolishFixture(t);
   await runGit(
     fixture.projectPath,
     "remote",
@@ -1270,7 +1317,6 @@ test("rejects Git-control drift before recovering an interrupted writable turn",
     "https://example.invalid/repository.git",
   );
   await fixture.recover();
-  const calls = fixture.calls.worker.length;
 
   const rejected = await fixture.run();
   assert.equal(rejected.pause.reason, "unexpected_remote_configuration_change");
@@ -1278,7 +1324,7 @@ test("rejects Git-control drift before recovering an interrupted writable turn",
     role: "worker",
     phase: "polish",
   });
-  assert.equal(fixture.calls.worker.length, calls);
+  assert.deepEqual(fixture.calls, { worker: [], reviewer: [], arbiter: [] });
 });
 
 test("accounts for a content-changing interrupted correction before recovery", async (t) => {

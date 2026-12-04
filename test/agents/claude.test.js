@@ -906,6 +906,29 @@ function createFixture({
   return { adapter, calls, ownedCalls, socketServers };
 }
 
+function createSerialTurnFixture() {
+  let respondToTurn;
+  const { adapter, calls } = createFixture({
+    handle({ call }) {
+      if (claudeArguments(call)?.includes("-p")) return respondToTurn(call);
+    },
+  });
+  return {
+    calls,
+    probe: adapter.probe,
+    async run(turnRequest, respond) {
+      assert.equal(respondToTurn, undefined);
+      calls.length = 0;
+      respondToTurn = respond;
+      try {
+        return await adapter.run(turnRequest);
+      } finally {
+        respondToTurn = undefined;
+      }
+    },
+  };
+}
+
 function request(overrides = {}) {
   return {
     access: "read-only",
@@ -3147,6 +3170,7 @@ test("streams Claude progress before completion without exposing payloads or los
 });
 
 test("rejects malformed, duplicate, mismatched, missing, and oversized Claude stream results", async (t) => {
+  const fixture = createSerialTurnFixture();
   const init = JSON.stringify({
     type: "system",
     subtype: "init",
@@ -3231,33 +3255,31 @@ test("rejects malformed, duplicate, mismatched, missing, and oversized Claude st
     ["tracking-limit", `${init}\n${blockStarts}\n${final}\n`, "tracking_limit"],
   ])
     await t.test(name, async () => {
-      const fixture = createFixture({
-        handle({ call }) {
-          if (call.file !== "claude" || !call.argumentsList.includes("-p"))
-            return;
+      await assert.rejects(
+        fixture.run(request(), (call) => {
           if (typeof stdout === "function") stdout(call.options.onStdout);
           else call.options.onStdout(stdout);
           if (failed) throw processFailure();
           return { stdout: "", stderr: "" };
+        }),
+        (error) => {
+          assert.ok(
+            hasDiagnostic(
+              "ERR_CLAUDE_PROTOCOL",
+              `protocol_${diagnosticClass}`,
+            )(error),
+          );
+          assert.deepEqual(error.failure, {
+            failureClass: `protocol_${diagnosticClass}`,
+            checkpoint: "turn",
+            outcome: "rejected",
+            effect: "possible",
+            retry: "terminal",
+          });
+          assert.equal(error.recoverable, false);
+          return true;
         },
-      });
-      await assert.rejects(fixture.adapter.run(request()), (error) => {
-        assert.ok(
-          hasDiagnostic(
-            "ERR_CLAUDE_PROTOCOL",
-            `protocol_${diagnosticClass}`,
-          )(error),
-        );
-        assert.deepEqual(error.failure, {
-          failureClass: `protocol_${diagnosticClass}`,
-          checkpoint: "turn",
-          outcome: "rejected",
-          effect: "possible",
-          retry: "terminal",
-        });
-        assert.equal(error.recoverable, false);
-        return true;
-      });
+      );
       assert.equal(turnCalls(fixture).length, 1);
     });
   for (const [name, trailing, diagnosticClass] of [
@@ -3266,18 +3288,10 @@ test("rejects malformed, duplicate, mismatched, missing, and oversized Claude st
   ])
     await t.test(`local-commit readiness ${name}`, async () => {
       let commitExecutions = 0;
-      const fixture = createFixture({
-        handle({ call }) {
-          if (call.file !== "claude" || !call.argumentsList.includes("-p"))
-            return;
-          call.options.onStdout(
-            `${JSON.stringify(result({ structured: { ready: true } }))}\n${trailing}\n`,
-          );
-          return { stdout: "", stderr: "" };
-        },
-      });
+      // Separate capability probes from the readiness turn's sandbox calls.
+      await fixture.probe();
       await assert.rejects(
-        fixture.adapter.run(
+        fixture.run(
           request({
             access: "local-commit",
             authorizationId: "authorization-1",
@@ -3289,6 +3303,12 @@ test("rejects malformed, duplicate, mismatched, missing, and oversized Claude st
               commitExecutions += 1;
             },
           }),
+          (call) => {
+            call.options.onStdout(
+              `${JSON.stringify(result({ structured: { ready: true } }))}\n${trailing}\n`,
+            );
+            return { stdout: "", stderr: "" };
+          },
         ),
         (error) => {
           assert.ok(
@@ -3308,7 +3328,7 @@ test("rejects malformed, duplicate, mismatched, missing, and oversized Claude st
       );
       assert.equal(turnCalls(fixture).length, 1);
       assert.equal(commitExecutions, 0);
-      assert.equal(localCommitSandboxCalls(fixture).length, 1); // Capability probe only.
+      assert.equal(localCommitSandboxCalls(fixture).length, 0);
     });
 });
 
@@ -3417,6 +3437,7 @@ test("Claude post-result families cannot supply progress or command evidence", (
 });
 
 test("classifies Claude results that contradict a failed process exit", async (t) => {
+  const fixture = createSerialTurnFixture();
   for (const [name, payload, diagnosticClass] of [
     [
       "denied without session",
@@ -3435,19 +3456,19 @@ test("classifies Claude results that contradict a failed process exit", async (t
     ],
   ])
     await t.test(name, async () => {
-      const fixture = createFixture({
-        handle({ call }) {
-          if (call.file !== "claude" || !call.argumentsList.includes("-p"))
-            return;
+      await assert.rejects(
+        fixture.run(request(), () => {
           throw processFailure(payload);
+        }),
+        (error) => {
+          assert.ok(
+            hasDiagnostic("ERR_CLAUDE_PROTOCOL", diagnosticClass)(error),
+          );
+          assert.equal(error.failure.retry, "terminal");
+          assert.equal(error.recoverable, false);
+          return true;
         },
-      });
-      await assert.rejects(fixture.adapter.run(request()), (error) => {
-        assert.ok(hasDiagnostic("ERR_CLAUDE_PROTOCOL", diagnosticClass)(error));
-        assert.equal(error.failure.retry, "terminal");
-        assert.equal(error.recoverable, false);
-        return true;
-      });
+      );
       assert.equal(turnCalls(fixture).length, 1);
     });
 });
@@ -3587,6 +3608,7 @@ test("Claude streaming preserves permission precedence and retires unfinished co
 });
 
 test("redacts Claude retirement observer errors without replacing provider failures", async (t) => {
+  const fixture = createSerialTurnFixture();
   for (const [observer, failed] of [
     ["onProgress", false],
     ["onProgress", true],
@@ -3596,37 +3618,33 @@ test("redacts Claude retirement observer errors without replacing provider failu
     await t.test(
       `${observer}: ${failed ? "provider failure" : "successful result"}`,
       async () => {
-        const fixture = createFixture({
-          handle({ call }) {
-            if (call.file !== "claude" || !call.argumentsList.includes("-p"))
-              return;
-            for (const record of [
-              { type: "system", subtype: "init" },
-              {
-                type: "assistant",
-                message: {
-                  id: "message",
-                  role: "assistant",
-                  content: [
-                    {
-                      type: "tool_use",
-                      id: "command",
-                      name: "Bash",
-                      input: { command: "inspection" },
-                    },
-                  ],
-                },
+        const respond = (call) => {
+          for (const record of [
+            { type: "system", subtype: "init" },
+            {
+              type: "assistant",
+              message: {
+                id: "message",
+                role: "assistant",
+                content: [
+                  {
+                    type: "tool_use",
+                    id: "command",
+                    name: "Bash",
+                    input: { command: "inspection" },
+                  },
+                ],
               },
-              result(failed ? { error: true, api_error_status: 429 } : {}),
-            ])
-              call.options.onStdout(
-                `${JSON.stringify({ session_id: FRESH_SESSION, ...record })}\n`,
-              );
-            return { stdout: "", stderr: "" };
-          },
-        });
+            },
+            result(failed ? { error: true, api_error_status: 429 } : {}),
+          ])
+            call.options.onStdout(
+              `${JSON.stringify({ session_id: FRESH_SESSION, ...record })}\n`,
+            );
+          return { stdout: "", stderr: "" };
+        };
         await assert.rejects(
-          fixture.adapter.run(
+          fixture.run(
             request({
               [observer]({ kind }) {
                 if (
@@ -3636,6 +3654,7 @@ test("redacts Claude retirement observer errors without replacing provider failu
                   throw new Error("private-observer-error");
               },
             }),
+            respond,
           ),
           (error) => {
             assert.ok(
@@ -5765,19 +5784,12 @@ test("validates requests, strict schemas, and structured results", async () => {
     ),
     hasCode("ERR_INVALID_CLAUDE_SCHEMA"),
   );
-  const invalidOutput = createFixture({
-    handle({ call }) {
-      if (call.file === "claude" && call.argumentsList.includes("-p")) {
-        return {
-          stdout: JSON.stringify(result({ structured: [true] })),
-          stderr: "",
-        };
-      }
-      return undefined;
-    },
-  });
+  const results = createSerialTurnFixture();
   await assert.rejects(
-    invalidOutput.adapter.run(request({ schema: STRICT_SCHEMA })),
+    results.run(request({ schema: STRICT_SCHEMA }), () => ({
+      stdout: JSON.stringify(result({ structured: [true] })),
+      stderr: "",
+    })),
     hasFailureClass(
       "ERR_CLAUDE_STRUCTURED_OUTPUT",
       STRUCTURED_OUTPUT_FAILURE_CLASS,
@@ -5788,46 +5800,33 @@ test("validates requests, strict schemas, and structured results", async () => {
     result({ subtype: "error_during_execution" }),
     result({ permission_denials: "invalid" }),
     result({ sessionId: "invalid-session" }),
-  ]) {
-    const invalidProtocol = createFixture({
-      handle({ call }) {
-        if (call.file === "claude" && call.argumentsList.includes("-p")) {
-          return { stdout: JSON.stringify(payload), stderr: "" };
-        }
-        return undefined;
-      },
-    });
+  ])
     await assert.rejects(
-      invalidProtocol.adapter.run(request()),
+      results.run(request(), () => ({
+        stdout: JSON.stringify(payload),
+        stderr: "",
+      })),
       hasCode("ERR_CLAUDE_TURN_FAILED"),
     );
-  }
 
-  const nullableOutput = createFixture({
-    handle({ call }) {
-      if (call.file === "claude" && call.argumentsList.includes("-p")) {
-        return {
-          stdout: JSON.stringify(
-            result({
-              output: null,
-              permission_denials: null,
-              structured: { ok: true },
-            }),
-          ),
-          stderr: "",
-        };
-      }
-      return undefined;
-    },
-  });
-  assert.equal(
-    (await nullableOutput.adapter.run(request({ schema: STRICT_SCHEMA })))
-      .output,
-    '{"ok":true}',
+  const nullableOutput = await results.run(
+    request({ schema: STRICT_SCHEMA }),
+    () => ({
+      stdout: JSON.stringify(
+        result({
+          output: null,
+          permission_denials: null,
+          structured: { ok: true },
+        }),
+      ),
+      stderr: "",
+    }),
   );
+  assert.equal(nullableOutput.output, '{"ok":true}');
 });
 
 test("classifies Claude permission denials only by facts established at the guard", async (t) => {
+  const fixture = createSerialTurnFixture();
   const unknownBash = {
     tool_name: "Bash",
     tool_input: {
@@ -5992,17 +5991,9 @@ test("classifies Claude permission denials only by facts established at the guar
       await t.test(`${name} (${failed ? "failed" : "completed"})`, async () => {
         let commitExecutions = 0;
         const payload = result({ error: failed, permission_denials: denials });
-        const fixture = createFixture({
-          handle({ call }) {
-            if (call.file !== "claude" || !call.argumentsList.includes("-p"))
-              return;
-            if (failed) throw processFailure(payload);
-            return { stdout: JSON.stringify(payload), stderr: "" };
-          },
-        });
         const commit = access === "local-commit";
         await assert.rejects(
-          fixture.adapter.run(
+          fixture.run(
             request({
               access: access ?? "workspace-write",
               ...(requiredChecks === undefined
@@ -6021,6 +6012,10 @@ test("classifies Claude permission denials only by facts established at the guar
                   }
                 : {}),
             }),
+            () => {
+              if (failed) throw processFailure(payload);
+              return { stdout: JSON.stringify(payload), stderr: "" };
+            },
           ),
           (error) => {
             assert.ok(
@@ -6102,6 +6097,7 @@ test("accepts a bounded required-check inventory unchanged", async () => {
 });
 
 test("classifies Claude permission denials by uniquely matched native reasons", async (t) => {
+  const fixture = createSerialTurnFixture();
   const bash = (command, id) => ({
     tool_name: "Bash",
     tool_use_id: id,
@@ -6311,20 +6307,8 @@ test("classifies Claude permission denials by uniquely matched native reasons", 
             typeof record === "string" ? record : JSON.stringify(record),
           )
           .join("\n");
-        const fixture = createFixture({
-          handle({ call }) {
-            if (call.file !== "claude" || !call.argumentsList.includes("-p"))
-              return;
-            if (failed)
-              throw Object.assign(new Error("process failed"), {
-                stdout,
-                stderr: "",
-              });
-            return { stdout, stderr: "" };
-          },
-        });
         await assert.rejects(
-          fixture.adapter.run(
+          fixture.run(
             request({
               access: "workspace-write",
               onProgress: (event) => events.push(event),
@@ -6336,6 +6320,14 @@ test("classifies Claude permission denials by uniquely matched native reasons", 
                 ? {}
                 : { requiredCheckCommands: options.requiredCheckCommands }),
             }),
+            () => {
+              if (failed)
+                throw Object.assign(new Error("process failed"), {
+                  stdout,
+                  stderr: "",
+                });
+              return { stdout, stderr: "" };
+            },
           ),
           (error) => {
             assert.ok(
@@ -6467,6 +6459,7 @@ test("rejects permission fallback and explicit model rerouting", async (t) => {
       )(error) && error.recoverable === true,
   );
 
+  const forbidden = createSerialTurnFixture();
   for (const forbiddenCommand of [
     "git branch release",
     "git clean -fd",
@@ -6480,38 +6473,33 @@ test("rejects permission fallback and explicit model rerouting", async (t) => {
     "curl https://provider-secret-value.invalid",
   ]) {
     await t.test(`fails closed for ${forbiddenCommand}`, async () => {
-      const forbidden = createFixture({
-        handle({ call }) {
-          if (call.file === "claude" && call.argumentsList.includes("-p")) {
-            return {
-              stdout: JSON.stringify(
-                result({
-                  permission_denials: [
-                    {
-                      tool_input: { command: forbiddenCommand },
-                      tool_name: "Bash",
-                    },
-                  ],
-                }),
-              ),
-              stderr: "",
-            };
-          }
-          return undefined;
+      await assert.rejects(
+        forbidden.run(request(), () => ({
+          stdout: JSON.stringify(
+            result({
+              permission_denials: [
+                {
+                  tool_input: { command: forbiddenCommand },
+                  tool_name: "Bash",
+                },
+              ],
+            }),
+          ),
+          stderr: "",
+        })),
+        (error) => {
+          assert.ok(
+            hasDiagnostic(
+              "ERR_CLAUDE_PERMISSION_DENIED",
+              "permission_bash_unclassified",
+            )(error),
+          );
+          assert.equal(error.recoverable, false);
+          assert.doesNotMatch(error.message, /provider-secret-value/u);
+          assert.equal(error.cause, undefined);
+          return true;
         },
-      });
-      await assert.rejects(forbidden.adapter.run(request()), (error) => {
-        assert.ok(
-          hasDiagnostic(
-            "ERR_CLAUDE_PERMISSION_DENIED",
-            "permission_bash_unclassified",
-          )(error),
-        );
-        assert.equal(error.recoverable, false);
-        assert.doesNotMatch(error.message, /provider-secret-value/u);
-        assert.equal(error.cause, undefined);
-        return true;
-      });
+      );
     });
   }
 
@@ -7255,14 +7243,17 @@ test("fails instead of replacing an unavailable fork source", async () => {
 });
 
 test("rejects Claude observations outside the selected session lineage", async () => {
+  const fixture = createSerialTurnFixture();
   for (const mode of ["continue", "fork"]) {
     const observations = [];
     const sessionId = mode === "continue" ? FRESH_SESSION : SOURCE_SESSION;
-    const fixture = createFixture({
-      handle({ call }) {
-        if (call.file !== "claude" || !call.argumentsList.includes("-p"))
-          return;
-        return {
+    await assert.rejects(
+      fixture.run(
+        request({
+          session: { id: SOURCE_SESSION, mode },
+          onObservation: (value) => observations.push(value),
+        }),
+        () => ({
           stdout: [
             { type: "system", subtype: "init", session_id: sessionId },
             {
@@ -7280,14 +7271,6 @@ test("rejects Claude observations outside the selected session lineage", async (
             .map((record) => JSON.stringify(record))
             .join("\n"),
           stderr: "",
-        };
-      },
-    });
-    await assert.rejects(
-      fixture.adapter.run(
-        request({
-          session: { id: SOURCE_SESSION, mode },
-          onObservation: (value) => observations.push(value),
         }),
       ),
       hasDiagnostic(
@@ -8638,6 +8621,7 @@ test(
 );
 
 test("expanded pipeline inventory schemas preserve strict Claude preflight and sandboxing", async (t) => {
+  const baselineTurns = new Map();
   for (const [name, schema, access] of [
     ["execution bootstrap", EXECUTION_BOOTSTRAP_SCHEMA, "read-only"],
     [
@@ -8653,8 +8637,11 @@ test("expanded pipeline inventory schemas preserve strict Claude preflight and s
     ],
   ]) {
     await t.test(name, async () => {
-      const baseline = createFixture();
-      await baseline.adapter.run(request({ access, schema: STRICT_SCHEMA }));
+      if (!baselineTurns.has(access)) {
+        const baseline = createFixture();
+        await baseline.adapter.run(request({ access, schema: STRICT_SCHEMA }));
+        baselineTurns.set(access, turnCalls(baseline)[0]);
+      }
       const fixture = createFixture();
       await fixture.adapter.run(request({ access, schema }));
       const turn = turnCalls(fixture)[0];
@@ -8663,7 +8650,7 @@ test("expanded pipeline inventory schemas preserve strict Claude preflight and s
         schema,
       );
       const settings = JSON.parse(option(turn.argumentsList, "--settings"));
-      const baselineTurn = turnCalls(baseline)[0];
+      const baselineTurn = baselineTurns.get(access);
       const baselineSettings = JSON.parse(
         option(baselineTurn.argumentsList, "--settings"),
       );
