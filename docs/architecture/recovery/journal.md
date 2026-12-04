@@ -109,6 +109,26 @@ including any populated by publication callbacks. No checkpoint is authoritative
 or persisted. Certificates retain no historical state sequence. Full history
 and recovery-proof APIs continue canonical replay.
 
+CLI `status` and MCP `run_status`, `run_activity`, and `run_wait` opt in to an
+advisory snapshot read. If atomic replacement unlinks an open `state.json`
+descriptor before its first handle stat, it may supply bytes only when it is
+the regular single-link file observed at the canonical path before open.
+Observation opens are read-only, nonblocking, and no-follow, and keep the
+five-attempt bound. Single-link snapshots use ordinary replay. Admission,
+resume, stop monitoring, recovery, progress publication, and other file reads
+keep their strict snapshot and file rules.
+
+For the detached case, both the opened predecessor and the canonical successor
+must pass snapshot validation and match their exact journal events. The journal
+must certify the consumed bytes, namespace, and endpoint against the run
+directory observed before probing `state.json`. Replay holds the successor
+open and checks its regular single-link identity, ownership, size, and
+nanosecond modification and change times across the read and through the final
+handle and path checks. It also rechecks the run-directory identity.
+Recertification, history reads, and any custody reload retain the original
+journal bindings. After the state-root and custody checks, the read returns the
+journal endpoint without publishing a snapshot or progress.
+
 Cold validation and validated suffixes collect public activities with their
 revision, timestamp, redacted dispatch message, event-specific public stop
 summary, and the event's own capability diagnostic and check associations.

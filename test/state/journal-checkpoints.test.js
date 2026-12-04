@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { ChildProcess } from "node:child_process";
+import { ChildProcess, execFile } from "node:child_process";
 import crypto from "node:crypto";
 import nativeFilesystem, {
   constants,
@@ -13,6 +13,7 @@ import nativeFilesystem, {
 import {
   appendFile,
   copyFile,
+  cp,
   link,
   mkdir,
   mkdtemp,
@@ -30,6 +31,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { promisify } from "node:util";
 
 import {
   createPlanAuthoringState,
@@ -993,6 +995,549 @@ async function readCanonicalFiles(directory) {
   );
 }
 
+function authoringFixture(t, options = {}) {
+  return fixture(t, {
+    ...options,
+    pipelineId: "plan-authoring",
+    runInput: {
+      pipelineStateVersion: planAuthoringPipeline.stateVersion,
+      roles: Object.fromEntries(
+        planAuthoringPipeline.roles.map((role) => [role, { backend: "codex" }]),
+      ),
+      pipelineState: createPlanAuthoringState(),
+    },
+  });
+}
+
+test("public lease observations leave an in-flight publication to its owner", async (t) => {
+  const linked = Promise.withResolvers();
+  const settle = Promise.withResolvers();
+  let leasePath;
+  const { store, created, stateRoot } = await authoringFixture(t, {
+    async onLeasePublicationBoundary({ filePath, phase }) {
+      if (filePath === leasePath && phase === "published") {
+        linked.resolve();
+        await settle.promise;
+      }
+    },
+  });
+  const { directoryPath } = created;
+  const { runId } = created.state;
+  await created.lease.release();
+  leasePath = join(directoryPath, ".lease");
+  const acquisition = store.acquireRunLease(runId);
+  const observer = createRunStore({ stateRoot });
+  const probe = Promise.withResolvers();
+  let watching = false;
+  const control = createMcpControlPlane({
+    runner: createRunner({ runStore: observer }),
+    runStore: {
+      ...observer,
+      waitForRunChange(...args) {
+        watching = true;
+        return observer.waitForRunChange(...args);
+      },
+    },
+  });
+  const abort = new AbortController();
+  let waiting;
+  try {
+    await Promise.race([linked.promise, acquisition]);
+    const temporaryName = (await readdir(directoryPath)).find((name) =>
+      name.startsWith("..lease.publish."),
+    );
+    assert.ok(temporaryName);
+    const temporaryPath = join(directoryPath, temporaryName);
+    const unexpected = join(directoryPath, "unexpected-lease-link");
+    const lstat = filesystem.lstat;
+    let addLink;
+    const inspection = t.mock.method(
+      filesystem,
+      "lstat",
+      async (path, ...args) => {
+        if (path === temporaryPath && addLink === "before") {
+          addLink = undefined;
+          await link(leasePath, unexpected);
+        }
+        const stats = await lstat(path, ...args);
+        if (path === temporaryPath && addLink === "after") {
+          addLink = undefined;
+          await link(leasePath, unexpected);
+        }
+        if (watching && path === temporaryPath) probe.resolve();
+        return stats;
+      },
+    );
+    syncBuiltinESMExports();
+    t.after(() => {
+      inspection.mock.restore();
+      syncBuiltinESMExports();
+    });
+
+    const before = await stat(leasePath, { bigint: true });
+    assert.equal(before.nlink, 2n);
+    const status = await control.runStatus({ runId });
+    assert.equal(status.execution.leaseOwner, "unverifiable");
+    const timedOut = await control.runWait({ runId, cursor: 1, timeoutMs: 0 });
+    assert.equal(timedOut.timedOut, true);
+    assert.equal(timedOut.execution.leaseOwner, "unverifiable");
+    waiting = control.runWait(
+      { runId, cursor: 1, timeoutMs: 10_000 },
+      { signal: abort.signal },
+    );
+    await Promise.race([probe.promise, waiting]);
+    abort.abort();
+    await assert.rejects(waiting, { name: "AbortError" });
+    for (const path of [leasePath, temporaryPath]) {
+      const after = await stat(path, { bigint: true });
+      assert.equal(after.ino, before.ino);
+      assert.equal(after.nlink, 2n);
+    }
+
+    for (const timing of ["before", "after"]) {
+      addLink = timing;
+      try {
+        await assert.rejects(
+          control.runStatus({ runId }),
+          { code: "ERR_UNSAFE_STATE_FILE" },
+          `Added a third link ${timing} the temporary path observation.`,
+        );
+        for (const path of [leasePath, temporaryPath, unexpected]) {
+          const after = await stat(path, { bigint: true });
+          assert.equal(after.ino, before.ino);
+          assert.equal(after.nlink, 3n);
+        }
+      } finally {
+        addLink = undefined;
+        await rm(unexpected, { force: true });
+      }
+    }
+
+    settle.resolve();
+    await acquisition;
+    await assert.rejects(stat(temporaryPath), { code: "ENOENT" });
+    const settled = await control.runStatus({ runId });
+    assert.equal(settled.execution.leaseOwner, "live");
+    await link(leasePath, unexpected);
+    try {
+      await assert.rejects(control.runStatus({ runId }), {
+        code: "ERR_UNSAFE_STATE_FILE",
+      });
+      assert.equal((await stat(unexpected)).nlink, 2);
+    } finally {
+      await rm(unexpected);
+    }
+  } finally {
+    abort.abort();
+    await waiting?.catch(() => {});
+    settle.resolve();
+    await (await acquisition).release();
+  }
+});
+
+function interceptOpen(t, intercept) {
+  const nativeOpen = filesystem.open;
+  const mocked = t.mock.method(filesystem, "open", (path, flags, mode) =>
+    intercept(path, flags, () => nativeOpen(path, flags, mode)),
+  );
+  syncBuiltinESMExports();
+  t.after(() => {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+  });
+}
+
+function replaceOnSnapshotStat(t, { created }, replace, afterOpen = () => {}) {
+  const path = join(created.directoryPath, "state.json");
+  let pending = 0;
+  let replacing = false;
+  let replacements = 0;
+  interceptOpen(t, async (filePath, _flags, openFile) => {
+    const handle = await openFile();
+    if (replacing) return handle;
+    afterOpen(filePath, handle);
+    if (filePath === path && pending > 0) {
+      const handleStat = handle.stat.bind(handle);
+      const readFile = handle.readFile.bind(handle);
+      let detached = false;
+      t.mock.method(handle, "stat", async (...args) => {
+        if (detached || replacing || pending === 0) return handleStat(...args);
+        pending -= 1;
+        replacing = true;
+        try {
+          await replace(++replacements, handle);
+          const observed = await handleStat(...args);
+          assert.equal(Number(observed.nlink), 0);
+          detached = true;
+          return observed;
+        } finally {
+          replacing = false;
+        }
+      });
+      t.mock.method(handle, "readFile", (...args) => {
+        // A successful predecessor read leaves the real successor in place.
+        if (detached) pending = 0;
+        return readFile(...args);
+      });
+    }
+    return handle;
+  });
+  return {
+    arm: (count = 1) => {
+      pending = count;
+    },
+    get replacements() {
+      return replacements;
+    },
+  };
+}
+
+test("public snapshot observations retain a publication that exhausts strict admission", async (t) => {
+  const f = await authoringFixture(t);
+  const { store, created, stateRoot } = f;
+  const { runId } = created.state;
+  const path = join(created.directoryPath, "state.json");
+  const observer = createRunStore({ stateRoot });
+  let published;
+  let canonical;
+  const race = replaceOnSnapshotStat(t, f, async (count) => {
+    published = await store.transitionRun(
+      created.lease,
+      {
+        counters: { revisionRounds: count },
+        ...(count === 8
+          ? {
+              pause: {
+                reason: "workspace_changed",
+                code: "ERR_WORKSPACE_DRIFT",
+              },
+              pipelineState: {
+                ...created.state.pipelineState,
+                workflowState: "WAITING_FOR_USER",
+              },
+            }
+          : {}),
+      },
+      { activity: concurrentActivity },
+    );
+    canonical = await readCanonicalFiles(created.directoryPath);
+  });
+  const names = (await readdir(stateRoot, { recursive: true })).sort();
+  race.arm(5);
+  await assert.rejects(observer.acquireRunLease(runId), {
+    code: "ERR_UNSAFE_STATE_FILE",
+    message: `Managed state path is not a regular file: ${path}.`,
+  });
+  assert.equal(race.replacements, 5);
+  assert.equal(published.revision, 6);
+
+  const runner = createRunner({ runStore: observer });
+  const control = createMcpControlPlane({ runner, runStore: observer });
+  const progress = [];
+  race.arm(5);
+  const waited = await control.runWait(
+    { runId, cursor: 5, timeoutMs: 0, progress: true },
+    {
+      progressToken: "test-wait",
+      notify: async ({ params }) => progress.push(params.progress),
+    },
+  );
+  assert.equal(race.replacements, 6);
+  assert.equal(waited.revision, published.revision);
+  assert.equal(waited.activityCursor, 7);
+  assert.deepEqual(progress, [6, 7]);
+
+  const activityControl = createMcpControlPlane({
+    runner,
+    runStore: {
+      ...observer,
+      readPublicActivity(...args) {
+        race.arm();
+        return observer.readPublicActivity(...args);
+      },
+    },
+  });
+  const page = await activityControl.runActivity({
+    runId,
+    cursor: 7,
+    limit: 1,
+  });
+  assert.equal(race.replacements, 7);
+  assert.equal(page.cursor, published.revision);
+  assert.deepEqual(pageEntries(page), [
+    { revision: 8, message: concurrentActivity.message },
+  ]);
+
+  race.arm();
+  let output = "";
+  assert.equal(
+    await main(["status", "--run", runId], {
+      runner,
+      stdout: { write: (chunk) => (output += chunk) },
+      stderr: { write: (chunk) => assert.fail(chunk) },
+    }),
+    0,
+  );
+  assert.equal(race.replacements, 8);
+  assert.match(output, /State: WAITING_FOR_USER\n/u);
+  assert.deepEqual(await readCanonicalFiles(created.directoryPath), canonical);
+  assert.deepEqual(
+    (await readdir(stateRoot, { recursive: true })).sort(),
+    names,
+  );
+});
+
+for (const timing of ["wake", "deadline"]) {
+  test(`an observation wait reads a detached snapshot on ${timing}`, async (t) => {
+    const f = await fixture(t);
+    const { store, created, stateRoot } = f;
+    const { runId } = created.state;
+    const observer = createRunStore({ stateRoot });
+    const race = replaceOnSnapshotStat(t, f, () =>
+      publishActivity(store, created, 1),
+    );
+    const inspected = Promise.withResolvers();
+    const watch = nativeFilesystem.watch;
+    const lstat = filesystem.lstat;
+    const custody = join(created.directoryPath, ".preparation-custody.jsonl");
+    let reads = 0;
+    // Let the initial read and the post-registration check see revision one.
+    // Drive the subsequent wake or clock deadline after the latter has replayed.
+    const stats = t.mock.method(filesystem, "lstat", (path, ...args) => {
+      if (path === custody && ++reads === 2) inspected.resolve();
+      return lstat(path, ...args);
+    });
+    let wake;
+    const watches = t.mock.method(
+      nativeFilesystem,
+      "watch",
+      (path, options, onChange) => {
+        wake = onChange;
+        return watch(path, options, () => {});
+      },
+    );
+    syncBuiltinESMExports();
+    t.after(() => {
+      stats.mock.restore();
+      watches.mock.restore();
+      syncBuiltinESMExports();
+    });
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const abort = new AbortController();
+    const waiting = observer.waitForRunChange(runId, {
+      afterRevision: 1,
+      timeoutMs: 1000,
+      signal: abort.signal,
+      observe: true,
+    });
+    t.after(async () => {
+      abort.abort();
+      await waiting.catch(() => {});
+    });
+    await Promise.race([inspected.promise, waiting]);
+    race.arm(5);
+    if (timing === "wake") wake("rename", "state.json");
+    else t.mock.timers.tick(1000);
+    assert.equal((await waiting).revision, 2);
+    assert.equal(race.replacements, 1);
+  });
+}
+
+test("cold public status rejects a different directory with the same snapshot and history", async (t) => {
+  const f = await authoringFixture(t);
+  const { store, created, stateRoot } = f;
+  const directory = created.directoryPath;
+  const observer = createRunStore({ stateRoot });
+  const control = createMcpControlPlane({
+    runner: createRunner({ runStore: observer }),
+    runStore: observer,
+  });
+  const race = replaceOnSnapshotStat(t, f, async () => {
+    await publishActivity(store, created, 1);
+    await cp(directory, directory + ".copy", { recursive: true });
+    await rename(directory, directory + ".original");
+    await rename(directory + ".copy", directory);
+  });
+  race.arm();
+  await assert.rejects(control.runStatus({ runId: created.state.runId }), {
+    code: "ERR_INVALID_EVENT_LOG",
+  });
+  assert.equal(race.replacements, 1);
+});
+
+test("history from a detached snapshot retains the original journal binding", async (t) => {
+  const f = await fixture(t);
+  const { store, created, stateRoot } = f;
+  const { runId } = created.state;
+  const path = join(created.directoryPath, "events.jsonl");
+  const race = replaceOnSnapshotStat(t, f, () =>
+    publishActivity(store, created, 1),
+  );
+  race.arm();
+  const history = await createRunStore({ stateRoot }).loadRunHistory(runId, {
+    observe: true,
+    stream: true,
+  });
+  assert.equal(history.run.revision, 2);
+  await copyFile(path, path + ".replacement");
+  await rename(path + ".replacement", path);
+  await assert.rejects(Array.fromAsync(history.events), {
+    code: "ERR_INVALID_EVENT_LOG",
+  });
+});
+
+for (const change of ["rewrite", "replacement", "predecessor", "successor"]) {
+  test(`detached observation rejects snapshot ${change} during certification`, async (t) => {
+    const f = await fixture(t);
+    const { store, created, stateRoot } = f;
+    const path = join(created.directoryPath, "state.json");
+    const { runId } = created.state;
+    const changed = (state) =>
+      `${JSON.stringify({ ...state, counters: { rounds: 9 } }, null, 2)}\n`;
+    let duringReplay;
+    let mutated;
+    if (change === "rewrite") {
+      const lstat = filesystem.lstat;
+      const observed = t.mock.method(
+        filesystem,
+        "lstat",
+        async (filePath, ...args) => {
+          const stats = await lstat(filePath, ...args);
+          if (filePath === path && args[0]?.bigint && mutated)
+            stats.ctimeNs = 2n;
+          return stats;
+        },
+      );
+      syncBuiltinESMExports();
+      t.after(() => {
+        observed.mock.restore();
+        syncBuiltinESMExports();
+      });
+    }
+    const race = replaceOnSnapshotStat(
+      t,
+      f,
+      async () => {
+        const published = await publishActivity(store, created, 1);
+        if (change === "predecessor") {
+          await predecessor.writeFile(changed(created.state));
+        } else if (change === "successor") {
+          await writeFile(path, changed(published));
+        } else {
+          await utimes(path, 10, 10);
+          duringReplay = async () => {
+            if (change === "replacement") {
+              await copyFile(path, path + ".replacement");
+              await rename(path + ".replacement", path);
+              return;
+            }
+            const before = await stat(path, { bigint: true });
+            await writeFile(path, changed(published));
+            await utimes(path, 10, 10);
+            const after = await stat(path, { bigint: true });
+            for (const field of [
+              "dev",
+              "ino",
+              "nlink",
+              "mode",
+              "size",
+              "mtimeNs",
+            ])
+              assert.equal(after[field], before[field]);
+          };
+        }
+      },
+      (filePath, handle) => {
+        if (filePath === path && change === "rewrite" && duringReplay) {
+          // Keep the real rewrite and filesystem identity. Control only the
+          // observed change time so filesystem clock granularity cannot race it.
+          const stat = handle.stat.bind(handle);
+          t.mock.method(handle, "stat", async (...args) => {
+            const stats = await stat(...args);
+            stats.ctimeNs = mutated ? 2n : 1n;
+            return stats;
+          });
+        }
+        if (
+          !duringReplay ||
+          filePath !== join(created.directoryPath, "events.jsonl")
+        )
+          return;
+        const read = handle.read.bind(handle);
+        t.mock.method(handle, "read", async (...args) => {
+          if (duringReplay) {
+            const changeFile = duringReplay;
+            duringReplay = null;
+            await changeFile();
+            mutated = true;
+          }
+          return read(...args);
+        });
+      },
+    );
+    const predecessor =
+      change === "predecessor" ? await open(path, "r+") : null;
+    try {
+      race.arm();
+      await assert.rejects(
+        createRunStore({ stateRoot }).loadRun(runId, { observe: true }),
+        {
+          code: ["predecessor", "successor"].includes(change)
+            ? "ERR_INVALID_RUN_STATE"
+            : "ERR_UNSAFE_STATE_FILE",
+        },
+      );
+      assert.equal(race.replacements, 1);
+      if (["rewrite", "replacement"].includes(change))
+        assert.equal(mutated, true);
+    } finally {
+      await predecessor?.close();
+    }
+  });
+}
+
+for (const substitute of ["fifo", "hard link", "unmatched zero-link file"]) {
+  test(`observation rejects a substituted ${substitute} before reading bytes`, async (t) => {
+    const { created, stateRoot } = await fixture(t);
+    const path = join(created.directoryPath, "state.json");
+    const source = await readFile(path);
+    let opens = 0;
+    interceptOpen(t, async (filePath, flags, openFile) => {
+      if (filePath !== path) return openFile();
+      opens += 1;
+      assert.equal(
+        flags,
+        constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW,
+      );
+      // Substitute after the canonical path's lstat and before the actual open.
+      if (substitute === "fifo") {
+        await rename(path, path + ".original");
+        await promisify(execFile)("mkfifo", [path]);
+      } else {
+        await writeFile(path + ".replacement", source);
+        await rename(path + ".replacement", path);
+        if (substitute === "hard link") await link(path, path + ".link");
+      }
+      const handle = await openFile();
+      const read = () => assert.fail("Unsafe snapshot bytes read.");
+      t.mock.method(handle, "readFile", read);
+      t.mock.method(handle, "read", read);
+      if (substitute === "unmatched zero-link file") {
+        await writeFile(path + ".canonical", source);
+        await rename(path + ".canonical", path);
+      }
+      return handle;
+    });
+    await assert.rejects(
+      createRunStore({ stateRoot }).loadRun(created.state.runId, {
+        observe: true,
+      }),
+      { code: "ERR_UNSAFE_STATE_FILE" },
+    );
+    assert.equal(opens, substitute === "unmatched zero-link file" ? 5 : 1);
+  });
+}
+
 test("an unstable full scan retains its consumed prefix without granting mutation authority", async (t) => {
   const { store, created } = await fixture(t);
   const directory = created.directoryPath;
@@ -1060,7 +1605,7 @@ for (const mode of ["cold", "evicted"]) {
       () => publishActivity(store, created, 1),
       { afterRead: true },
     );
-    const page = await observer.readPublicActivity(runId);
+    const page = await observer.readPublicActivity(runId, { observe: true });
     assert.deepEqual(pageEntries(page), [
       { revision: 1, message: "Run created." },
       { revision: 2, message: concurrentActivity.message },
@@ -1359,19 +1904,7 @@ for (const mode of [
   "recertification",
 ]) {
   test(`MCP waits retain their activity proof through a second concurrent publication: ${mode}`, async (t) => {
-    const { store, created, input, stateRoot } = await fixture(t, {
-      pipelineId: "plan-authoring",
-      runInput: {
-        pipelineStateVersion: planAuthoringPipeline.stateVersion,
-        roles: Object.fromEntries(
-          planAuthoringPipeline.roles.map((role) => [
-            role,
-            { backend: "codex" },
-          ]),
-        ),
-        pipelineState: createPlanAuthoringState(),
-      },
-    });
+    const { store, created, input, stateRoot } = await authoringFixture(t);
     const { runId } = created.state;
     const held = mode === "held-cold";
     const observer = createRunStore({ stateRoot });
@@ -1480,6 +2013,7 @@ for (const mode of [
     });
     if (held) {
       await Promise.race([watching.promise, waiting]);
+      assert.deepEqual(await readdir(stateRoot), ["runs"]);
       try {
         await store.transitionRun(
           created.lease,

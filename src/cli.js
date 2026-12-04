@@ -1213,7 +1213,7 @@ async function runCommand(
       );
       return 0;
     }
-    const result = await commandRunner.status(values.run);
+    const result = await commandRunner.status(values.run, { observe: true });
     stdout.write(runSummary(result));
     return 0;
   } catch (error) {

@@ -31,12 +31,16 @@ no-replace publication primitive. It writes and syncs the complete JSON record
 to an isolated in-directory temporary file, atomically links that inode at the
 lease path only when the path is absent, removes the temporary link, and syncs
 the directory before acquisition returns. A lock-free reader therefore treats
-an unpublished lease as absent and parses only a complete record. If it meets
-the bounded internal link between publication and cleanup, including after an
-interrupted publisher, it removes only the matching same-directory temporary
-link to restore the isolated final file. Bounded retries cover replacement
-publication between inspection and opening; each read still requires an
-isolated regular file, and unrecognized or persistent hard links remain unsafe.
+an unpublished lease as absent and parses only a complete record. During
+mutation or recovery, a reader can remove the matching same-directory
+temporary link to restore the isolated final file, including after a publisher
+is interrupted. MCP status, wait, and the wait ownership probe leave both links
+intact and report a pending publication as an unverifiable owner only after
+checking that both names identify one regular inode with exactly two links.
+Observation rechecks the canonical path after inspecting the temporary link.
+Bounded retries cover replacement publication between inspection and opening.
+Reading lease bytes requires an isolated regular file, and unrecognized hard
+links are unsafe.
 Exclusive contention, dead-owner recovery, and release all use the published
 record and continue to verify its opaque owner token. A current same-host run
 or worktree lease with a complete boot/PID/start identity is reclaimable

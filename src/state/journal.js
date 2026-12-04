@@ -35,6 +35,7 @@ import {
   sameJournalIdentity,
   streamJournalPrefix,
   truncateJournalTail,
+  withObservedSnapshot,
 } from "./journal-files.js";
 import {
   collectProjection,
@@ -1031,8 +1032,11 @@ async function* readEvents(
   checkpoint = null,
   proof = checkpoint,
   captureAppend = false,
+  snapshotDirectory = null,
 ) {
   const directory = await observeJournalDirectory(runDirectory);
+  if (snapshotDirectory && !sameJournalIdentity(directory, snapshotDirectory))
+    throw new CheckpointInvalid();
   const filenames = await readJournalFilenames(runDirectory);
   const certificate = proof?.certificate;
   if (
@@ -1264,12 +1268,12 @@ async function* readEvents(
 }
 
 // The snapshot supplies certificates from complete semantic validation. Fresh
-// projection digests alone never certify new history. Consumers must drain this
-// iterator before returning a page or committing an atomic progress replacement.
-async function* streamSnapshotProjection(
+// digests alone never certify new history. Consumers must drain this iterator
+// before using its evidence or committing an atomic progress replacement.
+async function* streamCertifiedSnapshot(
   runDirectory,
   snapshot,
-  project = true,
+  mapEvent = projectCertifiedActivity,
   exactNamespace = false,
 ) {
   const invalid = () => {
@@ -1303,9 +1307,9 @@ async function* streamSnapshotProjection(
       binding,
       metadata,
       binding === bindings.at(-1),
-      project,
+      mapEvent !== null,
     )) {
-      if (!project) continue;
+      if (mapEvent === null) continue;
       const event = parseJson(
         line,
         "Projection event",
@@ -1314,22 +1318,22 @@ async function* streamSnapshotProjection(
       revision += 1;
       if (event?.runId !== snapshot.state.runId || event.revision !== revision)
         invalid();
-      let activity;
+      let value;
       try {
-        activity = projectCertifiedActivity(event);
+        value = mapEvent(event, snapshot.state.runId, revision);
       } catch (cause) {
         throw new RunStoreError("Invalid event during projection streaming.", {
           cause,
           code: "ERR_INVALID_EVENT_LOG",
         });
       }
-      if (activity !== null) yield activity;
+      if (value !== null) yield value;
     }
-    if (!project) revision = binding.lastRevision;
+    if (mapEvent === null) revision = binding.lastRevision;
     if (binding.lastRevision !== revision) invalid();
     observations.push(metadata.observation);
   }
-  if (project && revision !== snapshot.state.revision) invalid();
+  if (revision !== snapshot.state.revision) invalid();
   for (const [index, binding] of bindings.entries())
     if (
       !(await journalFileUnchanged(
@@ -1348,6 +1352,10 @@ async function* streamSnapshotProjection(
 // Replays a validated snapshot's exact prefix. Later append-only publications
 // cannot change its meaning; inconsistent or replaced history grants no proof.
 async function* replaySnapshot(runDirectory, snapshot, assertContinuity) {
+  if (snapshot.detached) {
+    yield* streamCertifiedSnapshot(runDirectory, snapshot, normalizeEvent);
+    return;
+  }
   for await (const event of readEvents(
     runDirectory,
     snapshot.state.runId,
@@ -1369,12 +1377,7 @@ async function* replaySnapshot(runDirectory, snapshot, assertContinuity) {
   });
 }
 
-async function readStoredState(runDirectory, runId) {
-  const source = await readOptionalText(join(runDirectory, STATE_FILENAME));
-  if (source === null) {
-    return null;
-  }
-
+function parseStoredState(source, runId) {
   try {
     return normalizeRunState(
       parseJson(source, "Run state", "ERR_INVALID_RUN_STATE"),
@@ -1391,35 +1394,37 @@ async function readStoredState(runDirectory, runId) {
   }
 }
 
-async function loadSnapshot(
+async function replayStoredStates(
   runDirectory,
   runId,
+  storedStates,
   assertContinuity,
-  checkpoint = null,
-  proof = checkpoint,
-  captureAppend = false,
+  checkpoint,
+  proof,
+  captureAppend,
+  snapshotDirectory,
 ) {
-  const storedState = await readStoredState(runDirectory, runId);
   // A lagging snapshot outside the adjacent retained pair needs canonical
   // replay to prove its exact event. Retain its byte proof through that scan;
   // different valid history cannot replace an operation's original prefix.
   if (
-    storedState &&
     checkpoint &&
-    storedState.revision <
-      (checkpoint.previousEvent?.revision ?? checkpoint.lastEvent.revision)
+    storedStates.some(
+      (state) =>
+        state.revision <
+        (checkpoint.previousEvent?.revision ?? checkpoint.lastEvent.revision),
+    )
   )
     checkpoint = null;
   const eventLog = { projection: createProjection(checkpoint?.projection) };
   let lastEvent = checkpoint?.lastEvent;
   let proofMatched = proof === null || checkpoint !== null;
-  let storedStateMatched =
-    storedState === null ||
-    [checkpoint?.previousEvent, lastEvent].some(
-      (event) =>
-        event?.revision === storedState?.revision &&
-        isDeepStrictEqual(storedState, event.state),
-    );
+  const matches = (state, event) =>
+    event?.revision === state.revision && isDeepStrictEqual(state, event.state);
+  let unmatched = storedStates.filter(
+    (state) =>
+      !matches(state, checkpoint?.previousEvent) && !matches(state, lastEvent),
+  );
   for await (const event of readEvents(
     runDirectory,
     runId,
@@ -1428,21 +1433,21 @@ async function loadSnapshot(
     checkpoint,
     proof,
     captureAppend,
+    snapshotDirectory,
   )) {
     if (event.revision === proof?.lastEvent.revision)
       proofMatched = isDeepStrictEqual(event, proof.lastEvent);
-    if (event.revision === storedState?.revision) {
-      storedStateMatched = isDeepStrictEqual(storedState, event.state);
-    }
+    if (unmatched.some((state) => state.revision === event.revision))
+      unmatched = unmatched.filter((state) => !matches(state, event));
     lastEvent = event;
   }
   if (!proofMatched) throw new CheckpointInvalid();
-  if (storedState !== null && storedState.revision > lastEvent.revision) {
+  if (unmatched.some((state) => state.revision > lastEvent.revision)) {
     throw new RunStoreError("Run state is ahead of its write-ahead log.", {
       code: "ERR_INVALID_RUN_STATE",
     });
   }
-  if (!storedStateMatched) {
+  if (unmatched.length > 0) {
     throw new RunStoreError("Run state does not match its write-ahead event.", {
       code: "ERR_INVALID_RUN_STATE",
     });
@@ -1451,9 +1456,87 @@ async function loadSnapshot(
     ...eventLog,
     lastEvent,
     state: lastEvent.state,
-    stateLagged:
-      storedState === null || storedState.revision < lastEvent.revision,
+    stateLagged: (storedStates.at(-1)?.revision ?? 0) < lastEvent.revision,
   };
+}
+
+async function verifyPrefix(directory, snapshot, exactNamespace = false) {
+  for await (const unused of streamCertifiedSnapshot(
+    directory,
+    snapshot,
+    null,
+    exactNamespace,
+  )) {
+    void unused;
+  }
+}
+
+async function certifyCapturedPrefix(directory, snapshot) {
+  if (snapshot.certificate !== null) return snapshot;
+  if (snapshot.capturedPrefix === null) return null;
+  const certified = {
+    ...snapshot,
+    certificate: snapshot.capturedPrefix,
+    capturedPrefix: null,
+  };
+  // An unvalidated rollover, including a newly sealed partial tail, cannot
+  // certify this scan. Verify the full captured namespace and exact prefix.
+  await verifyPrefix(directory, certified, true);
+  return certified;
+}
+
+async function loadSnapshot(
+  runDirectory,
+  runId,
+  assertContinuity,
+  checkpoint = null,
+  proof = checkpoint,
+  { captureAppend = false, observe = false } = {},
+) {
+  const path = join(runDirectory, STATE_FILENAME);
+  const replay = async (source, successor, snapshotDirectory = null) => {
+    const storedStates = [source, successor]
+      .filter((text) => text != null)
+      .map((text) => parseStoredState(text, runId));
+    try {
+      let snapshot = await replayStoredStates(
+        runDirectory,
+        runId,
+        storedStates,
+        assertContinuity,
+        checkpoint,
+        proof,
+        captureAppend || snapshotDirectory !== null,
+        snapshotDirectory,
+      );
+      if (snapshotDirectory !== null) {
+        snapshot = await certifyCapturedPrefix(runDirectory, snapshot);
+        if (
+          snapshot === null ||
+          !sameJournalIdentity(
+            snapshot.certificate.directory,
+            snapshotDirectory,
+          )
+        )
+          throw new CheckpointInvalid();
+      }
+      return snapshotDirectory !== null || proof?.detached
+        ? { ...snapshot, detached: true }
+        : snapshot;
+    } catch (cause) {
+      // Falling back to a cold snapshot would discard a detached observation's
+      // original directory and journal bindings.
+      if (snapshotDirectory === null || !(cause instanceof CheckpointInvalid))
+        throw cause;
+      throw new RunStoreError(
+        "Detached snapshot lacks a matching journal proof.",
+        { code: "ERR_INVALID_EVENT_LOG" },
+      );
+    }
+  };
+  return observe
+    ? withObservedSnapshot(runDirectory, path, replay)
+    : replay(await readOptionalText(path));
 }
 
 async function* renderProgress(state, activities) {
@@ -1629,23 +1712,22 @@ export function createStateJournal({
     checkpoints.set(directory, { snapshot: deepFreeze(snapshot), bytes });
     checkpointBytes += bytes;
   }
-  async function loadCheckpoint(directory, runId) {
+  async function loadCheckpoint(directory, runId, observe = false) {
     const checkpoint = checkpoints.get(directory)?.snapshot ?? null;
+    const load = (retained) =>
+      loadSnapshot(directory, runId, assertContinuity, retained, retained, {
+        observe,
+      });
     try {
       let snapshot;
       try {
-        snapshot = await loadSnapshot(
-          directory,
-          runId,
-          assertContinuity,
-          checkpoint,
-        );
+        snapshot = await load(checkpoint);
       } catch (cause) {
         if (!(cause instanceof CheckpointInvalid)) throw cause;
         forget(directory);
-        snapshot = await loadSnapshot(directory, runId, assertContinuity);
+        snapshot = await load(null);
       }
-      remember(directory, snapshot);
+      if (!snapshot.detached) remember(directory, snapshot);
       return snapshot;
     } catch (cause) {
       forget(directory);
@@ -1658,7 +1740,7 @@ export function createStateJournal({
     });
   }
 
-  async function certifiedSnapshot(directory, snapshot) {
+  async function certifiedSnapshot(directory, snapshot, observe = false) {
     if (snapshot.certificate !== null) return snapshot;
     // Missing stable observations do not erase the original consumed bytes.
     // Canonical validation must prove that capture, not substitute a later
@@ -1673,6 +1755,7 @@ export function createStateJournal({
         assertContinuity,
         null,
         proof,
+        { observe },
       );
     } catch (cause) {
       if (cause instanceof CheckpointInvalid) throw changedProjection();
@@ -1689,17 +1772,6 @@ export function createStateJournal({
   function capturedProof(snapshot) {
     const certificate = snapshot.certificate ?? snapshot.capturedPrefix;
     return certificate ? { ...snapshot, certificate } : null;
-  }
-
-  async function verifyPrefix(directory, snapshot, exactNamespace = false) {
-    for await (const unused of streamSnapshotProjection(
-      directory,
-      snapshot,
-      false,
-      exactNamespace,
-    )) {
-      void unused;
-    }
   }
 
   async function verifyRepairCapture(directory, snapshot) {
@@ -1759,15 +1831,20 @@ export function createStateJournal({
     return deepFreeze({ ...repaired, hasPartialTail: false });
   }
 
-  async function* publicActivities(directory, snapshot, afterRevision = 0) {
+  async function* publicActivities(
+    directory,
+    snapshot,
+    afterRevision = 0,
+    observe = false,
+  ) {
     try {
-      snapshot = await certifiedSnapshot(directory, snapshot);
+      snapshot = await certifiedSnapshot(directory, snapshot, observe);
       if (snapshot.projection.afterRevision <= afterRevision) {
         for (const activity of snapshot.projection.activities)
           if (activity.revision > afterRevision) yield activity;
         await verifyPrefix(directory, snapshot);
       } else {
-        for await (const activity of streamSnapshotProjection(
+        for await (const activity of streamCertifiedSnapshot(
           directory,
           snapshot,
         ))
@@ -1779,9 +1856,13 @@ export function createStateJournal({
     }
   }
 
-  // Certifies a later publication only through the original byte proof, as
-  // publication does. Changed prefix bytes, identities or namespace grant none.
-  async function extendSnapshot(directory, snapshot) {
+  // Custody reloads and activity continuations both retain the original byte
+  // proof. An activity continuation also needs an authorized later revision.
+  async function reloadObservation(
+    directory,
+    snapshot,
+    { observe, requireAdvance = true },
+  ) {
     const proof = capturedProof(snapshot);
     if (proof === null) return null;
     let extended;
@@ -1794,32 +1875,16 @@ export function createStateJournal({
         // cannot skip prior states like an already certified checkpoint.
         snapshot.certificate ? snapshot : null,
         proof,
-        true,
+        { captureAppend: true, observe },
       );
     } catch (cause) {
       // Only unavailable proof is classified; every other failure propagates.
       if (cause instanceof CheckpointInvalid) return null;
       throw cause;
     }
-    if (extended.state.revision <= snapshot.state.revision) return null;
-    if (extended.certificate === null) {
-      // An append during this scan can leave a validated capture rather than a
-      // certificate. Prove precisely those consumed bytes, not a replacement
-      // endpoint, before permitting continuation. The original prefix was
-      // matched by the scan; this proof therefore retains it transitively.
-      const captured = capturedProof(extended);
-      if (captured === null) return null;
-      // All captured segments must still describe the complete namespace; an
-      // unvalidated rollover (especially one sealing a partial tail) grants no
-      // recertification of this raced scan.
-      await verifyPrefix(directory, captured, true);
-      extended = {
-        ...extended,
-        certificate: captured.certificate,
-        capturedPrefix: null,
-      };
-    }
-    return extended;
+    if (requireAdvance && extended.state.revision <= snapshot.state.revision)
+      return null;
+    return certifyCapturedPrefix(directory, extended);
   }
 
   async function writeProgress(directory, snapshot) {
@@ -2067,7 +2132,13 @@ export function createStateJournal({
       }
     },
     loadSnapshot: loadCheckpoint,
-    extendSnapshot,
+    extendSnapshot: (directory, snapshot, observe = false) =>
+      reloadObservation(directory, snapshot, { observe }),
+    reloadObservedSnapshot: (directory, snapshot) =>
+      reloadObservation(directory, snapshot, {
+        observe: true,
+        requireAdvance: false,
+      }),
     replaySnapshot: (directory, snapshot) =>
       replaySnapshot(directory, snapshot, assertContinuity),
     publicActivities,

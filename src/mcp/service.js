@@ -725,7 +725,9 @@ export function createMcpControlPlane(options = {}) {
     return statusProjection(
       current,
       leaseOwner === undefined
-        ? await runStore.inspectRunLeaseOwner(current.run.runId)
+        ? await runStore.inspectRunLeaseOwner(current.run.runId, {
+            observe: true,
+          })
         : leaseOwner,
     );
   }
@@ -1141,14 +1143,15 @@ export function createMcpControlPlane(options = {}) {
   }
 
   async function runStatus(input) {
-    return projectStatus(await runner.status(input.runId));
+    return projectStatus(await runner.status(input.runId, { observe: true }));
   }
 
   async function runActivity(input) {
-    const { run } = await runner.status(input.runId);
+    const { run } = await runner.status(input.runId, { observe: true });
     const page = await runStore.readPublicActivity(input.runId, {
       afterRevision: input.cursor,
       limit: input.limit,
+      observe: true,
     });
     const status = getPipeline(run.pipelineId).projections.status(run);
     return {
@@ -1169,9 +1172,10 @@ export function createMcpControlPlane(options = {}) {
   async function runWait(input, context = {}) {
     const deadline = Date.now() + input.timeoutMs;
     let cursor = input.cursor;
+    const status = () => runner.status(input.runId, { observe: true });
 
     while (true) {
-      let current = await runner.status(input.runId);
+      let current = await status();
       let { run } = current;
       if (cursor > run.revision) {
         throw new Error("Public activity cursor is ahead of the run.");
@@ -1180,6 +1184,7 @@ export function createMcpControlPlane(options = {}) {
         const page = await runStore.readPublicActivity(input.runId, {
           afterRevision: cursor,
           limit: 100,
+          observe: true,
         });
         cursor = page.cursor;
         if (input.progress && context.progressToken !== undefined) {
@@ -1198,12 +1203,14 @@ export function createMcpControlPlane(options = {}) {
           break;
         }
       }
-      current = await runner.status(input.runId);
+      current = await status();
       ({ run } = current);
       if (cursor < run.revision) {
         continue;
       }
-      const leaseOwner = await runStore.inspectRunLeaseOwner(input.runId);
+      const leaseOwner = await runStore.inspectRunLeaseOwner(input.runId, {
+        observe: true,
+      });
       const projection = await projectStatus(current, leaseOwner);
       if (
         waitIsTerminal(run) ||
@@ -1232,6 +1239,7 @@ export function createMcpControlPlane(options = {}) {
         signal: context.signal,
         includeOwnership: true,
         ownerBaseline: execution.leaseOwner,
+        observe: true,
       });
     }
   }

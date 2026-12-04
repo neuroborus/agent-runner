@@ -4735,11 +4735,11 @@ export function createRunner(options = {}) {
     return result(await runStore.loadRun(normalized.runId));
   }
 
-  async function status(runId) {
+  async function status(runId, { observe = false } = {}) {
     assertNonEmptyString(runId, "runId");
     const history = runStore.loadRunHistory
-      ? await runStore.loadRunHistory(runId, { stream: true })
-      : { run: await runStore.loadRun(runId), events: [] };
+      ? await runStore.loadRunHistory(runId, { stream: true, observe })
+      : { run: await runStore.loadRun(runId, { observe }), events: [] };
     const { pipeline, run } = pipelineForRun(history.run, undefined, {
       allowMigration: true,
     });
@@ -4763,7 +4763,7 @@ export function createRunner(options = {}) {
       !heldScratch.has(retainedLease)
     )
       return result(run, retainedFailure);
-    const leaseOwner = await runStore.inspectRunLeaseOwner(runId);
+    const leaseOwner = await runStore.inspectRunLeaseOwner(runId, { observe });
     // The execution lease covers allocation and settlement between processes.
     // A recorded cleanup hold is visible even to observers without its handle.
     const storageCustody = projectStorageCustody(

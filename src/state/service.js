@@ -650,6 +650,10 @@ export function createRunStore({
         throw cause;
       }
     }
+    return inspectManagedDirectory(directoryPath, description);
+  }
+
+  async function inspectManagedDirectory(directoryPath, description) {
     const metadata = await lstat(directoryPath);
     if (metadata.isSymbolicLink() || !metadata.isDirectory()) {
       throw new RunStoreError(`${description} must be a real directory.`, {
@@ -659,7 +663,11 @@ export function createRunStore({
     return directoryPath;
   }
 
-  async function getWorktreeLeaseDirectory(projectPath, allowMissing = false) {
+  async function getWorktreeLeaseDirectory(
+    projectPath,
+    allowMissing = false,
+    readOnly = false,
+  ) {
     const [canonicalProjectPath, potentialStateRoot] = await Promise.all([
       allowMissing
         ? canonicalPotentialPath(projectPath)
@@ -671,21 +679,25 @@ export function createRunStore({
       canonicalProjectPath,
       canonicalProjectPath,
     );
-    const { rootPath } = await ensureRoot();
+    const { rootPath } = await (readOnly ? inspectRoot() : ensureRoot());
     assertDisjointStateRoot(
       rootPath,
       canonicalProjectPath,
       canonicalProjectPath,
     );
-    const worktreesPath = await ensureManagedDirectory(
-      join(rootPath, WORKTREES_DIRECTORY),
-      "State worktrees path",
-    );
+    const worktreesPath = join(rootPath, WORKTREES_DIRECTORY);
     const key = createHash("sha256").update(canonicalProjectPath).digest("hex");
-    return ensureManagedDirectory(
-      join(worktreesPath, key),
-      "Worktree lease path",
-    );
+    const leasePath = join(worktreesPath, key);
+    const managedDirectory = readOnly
+      ? inspectManagedDirectory
+      : ensureManagedDirectory;
+    try {
+      await managedDirectory(worktreesPath, "State worktrees path");
+      return await managedDirectory(leasePath, "Worktree lease path");
+    } catch (cause) {
+      if (readOnly && cause?.code === "ENOENT") return null;
+      throw cause;
+    }
   }
 
   async function getRunDirectory(runId) {
@@ -984,21 +996,29 @@ export function createRunStore({
     return snapshot;
   }
 
-  async function loadSnapshot(runDirectory, runId) {
-    const load = () => journal.loadSnapshot(runDirectory, runId);
-    return authorizeSnapshot(runDirectory, await load(), load);
+  async function loadSnapshot(runDirectory, runId, observe = false) {
+    const load = () => journal.loadSnapshot(runDirectory, runId, observe);
+    const snapshot = await load();
+    return authorizeSnapshot(runDirectory, snapshot, () =>
+      snapshot.detached
+        ? journal.reloadObservedSnapshot(runDirectory, snapshot)
+        : load(),
+    );
   }
 
-  async function loadRun(runId) {
+  async function loadRun(runId, { observe = false } = {}) {
     const runDirectory = await getRunDirectory(runId);
-    return deepFreeze((await loadSnapshot(runDirectory, runId)).state);
+    return deepFreeze((await loadSnapshot(runDirectory, runId, observe)).state);
   }
 
   // Internal runtime evidence from one validated prefix. Runtime recovery uses
   // replay rather than retaining complete historical state copies in memory.
-  async function loadRunHistory(runId, { stream = false } = {}) {
+  async function loadRunHistory(
+    runId,
+    { stream = false, observe = false } = {},
+  ) {
     const runDirectory = await getRunDirectory(runId);
-    const snapshot = await loadSnapshot(runDirectory, runId);
+    const snapshot = await loadSnapshot(runDirectory, runId, observe);
     const readOnlyAttempt = readOnlyCatalogAttempt(
       snapshot.state,
       snapshot.activeTurnStart,
@@ -1206,6 +1226,7 @@ export function createRunStore({
       signal,
       includeOwnership = false,
       ownerBaseline,
+      observe = false,
     } = {},
   ) {
     if (
@@ -1223,7 +1244,8 @@ export function createRunStore({
       });
     }
 
-    const initial = await loadRun(runId);
+    const read = () => loadRun(runId, { observe });
+    const initial = await read();
     if (initial.revision > afterRevision || timeoutMs === 0) {
       return initial;
     }
@@ -1232,14 +1254,15 @@ export function createRunStore({
     }
 
     const runDirectory = await getRunDirectory(runId);
-    const directories = includeOwnership
-      ? [
-          runDirectory,
-          await getWorktreeLeaseDirectory(
-            initial.workspace?.leasePath ?? initial.projectPath,
-          ),
-        ]
-      : [runDirectory];
+    const directories = [runDirectory];
+    if (includeOwnership) {
+      const worktreeDirectory = await getWorktreeLeaseDirectory(
+        initial.workspace?.leasePath ?? initial.projectPath,
+        false,
+        observe,
+      );
+      if (worktreeDirectory !== null) directories.push(worktreeDirectory);
+    }
     return new Promise((resolvePromise, rejectPromise) => {
       let settled = false;
       let timer;
@@ -1270,7 +1293,7 @@ export function createRunStore({
         }
         loading = true;
         try {
-          const current = await loadRun(runId);
+          const current = await read();
           if (current.revision > afterRevision || ownershipChanged) {
             finish(resolvePromise, current);
           }
@@ -1296,7 +1319,9 @@ export function createRunStore({
         if (settled || probing) return;
         probing = true;
         try {
-          const owner = await runLeases.inspect(runDirectory, runId);
+          const owner = await runLeases.inspect(runDirectory, runId, {
+            observe,
+          });
           const status = owner?.status ?? "none";
           baseline ??= status;
           if (["dead", "replaced"].includes(status) && status !== baseline) {
@@ -1346,7 +1371,7 @@ export function createRunStore({
       }
       timer = setTimeout(async () => {
         try {
-          finish(resolvePromise, await loadRun(runId));
+          finish(resolvePromise, await read());
         } catch (cause) {
           finish(rejectPromise, cause);
         }
@@ -2650,7 +2675,7 @@ export function createRunStore({
 
   async function readPublicActivity(
     runId,
-    { afterRevision = 0, limit = DEFAULT_ACTIVITY_LIMIT } = {},
+    { afterRevision = 0, limit = DEFAULT_ACTIVITY_LIMIT, observe = false } = {},
   ) {
     if (
       !Number.isSafeInteger(afterRevision) ||
@@ -2665,7 +2690,7 @@ export function createRunStore({
     }
 
     const runDirectory = await getRunDirectory(runId);
-    const snapshot = await loadSnapshot(runDirectory, runId);
+    const snapshot = await loadSnapshot(runDirectory, runId, observe);
     if (afterRevision > snapshot.state.revision) {
       throw new RunStoreError("Public activity cursor is ahead of the run.", {
         code: "ERR_INVALID_ACTIVITY_CURSOR",
@@ -2678,6 +2703,7 @@ export function createRunStore({
         runDirectory,
         source,
         afterRevision,
+        observe,
       )) {
         // Drain the certified prefix even after filling the bounded page.
         if (activities.length === limit) continue;
@@ -2704,12 +2730,16 @@ export function createRunStore({
         // A raced extension must finish its exact consumed-prefix certification
         // before authorization, another drain, or the existing exhaustion bound.
         // Error codes alone grant neither a retry nor a retryable outcome.
-        const extended = await journal.extendSnapshot(runDirectory, source);
+        const extended = await journal.extendSnapshot(
+          runDirectory,
+          source,
+          observe,
+        );
         if (extended === null) throw cause;
         // Custody published after this capture must retain the same proof on
         // its once-only authorization reload, rather than starting a cold read.
         source = await authorizeSnapshot(runDirectory, extended, () =>
-          journal.extendSnapshot(runDirectory, extended),
+          journal.extendSnapshot(runDirectory, extended, observe),
         );
         if (retries === MAX_ACTIVITY_PUBLICATION_RETRIES)
           throw new RunObservationBusyError();
@@ -2783,8 +2813,8 @@ export function createRunStore({
       }),
   });
 
-  async function inspectRunLeaseOwner(runId) {
-    return runLeases.inspect(await getRunDirectory(runId), runId);
+  async function inspectRunLeaseOwner(runId, options) {
+    return runLeases.inspect(await getRunDirectory(runId), runId, options);
   }
   async function recordExecutionProcess(lease, pid, proof = null) {
     return runLeases.runExclusive(lease, async ({ record, runDirectory }) => {
