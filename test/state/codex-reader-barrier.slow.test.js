@@ -17,17 +17,13 @@ import {
   createRunStore,
   RUN_STATE_SCHEMA_VERSION,
 } from "../../src/state/index.js";
+import { createRunStore as createRegistryRunStore } from "../../src/pipeline-registry.js";
 import { executeFile } from "../support/index.js";
+import { writableLossMigrationFixture } from "./writable-loss-migration-fixture.js";
 
-test("the deployed reader rejects envelope 34 before stop or resume can change its files", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "runner-predecessor-barrier-"));
-  t.after(() => rm(root, { force: true, recursive: true }));
-  const projectPath = join(root, "project");
-  const taskPath = join(root, "task");
-  const stateRoot = join(root, "state");
+async function archiveReader(root, sourceCommit) {
   const reader = join(root, "deployed");
-  await Promise.all([projectPath, taskPath, reader].map((path) => mkdir(path)));
-
+  await mkdir(reader);
   const archive = join(root, "deployed.tar");
   await executeFile("git", [
     "-C",
@@ -35,7 +31,7 @@ test("the deployed reader rejects envelope 34 before stop or resume can change i
     "archive",
     "--format=tar",
     `--output=${archive}`,
-    "9d1ec56f054c8ca4e91d3a50e98efcbc2771f392",
+    sourceCommit,
     "package.json",
     "src",
     "packages",
@@ -50,7 +46,20 @@ test("the deployed reader rejects envelope 34 before stop or resume can change i
       if (entry.isDirectory())
         await symlink(join(parent, entry.name), join(scope, entry.name));
   }
-  const load = (path) => import(pathToFileURL(join(reader, "src", path)));
+  return (path) => import(pathToFileURL(join(reader, "src", path)));
+}
+
+test("the deployed reader rejects envelope 34 before stop or resume can change its files", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "runner-predecessor-barrier-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const projectPath = join(root, "project");
+  const taskPath = join(root, "task");
+  const stateRoot = join(root, "state");
+  await Promise.all([projectPath, taskPath].map((path) => mkdir(path)));
+  const load = await archiveReader(
+    root,
+    "9d1ec56f054c8ca4e91d3a50e98efcbc2771f392",
+  );
   const {
     createRunStore: createDeployedStore,
     RUN_STATE_SCHEMA_VERSION: deployedVersion,
@@ -102,6 +111,9 @@ test("the deployed reader rejects envelope 34 before stop or resume can change i
   assert.deepEqual(migrated.pipelineState, predecessor.pipelineState);
   const newBytes = await readFile(statePath);
   const newJournal = await readFile(eventsPath, "utf8");
+  const progressPath = join(directoryPath, "progress.md");
+  const progress = await readFile(progressPath);
+  const files = (await readdir(stateRoot, { recursive: true })).sort();
   assert.ok(newJournal.startsWith(oldPrefix));
 
   for (const [bytes, message] of [
@@ -125,5 +137,84 @@ test("the deployed reader rejects envelope 34 before stop or resume can change i
     await assert.rejects(runner.resume({ runId, action: null }), { code });
     assert.deepEqual(await readFile(statePath), bytes);
     assert.equal(await readFile(eventsPath, "utf8"), newJournal);
+    assert.deepEqual(await readFile(progressPath), progress);
+    assert.deepEqual(
+      (await readdir(stateRoot, { recursive: true })).sort(),
+      files,
+    );
+  }
+});
+
+test("the exact base reader refuses writable-loss migrations before stop or resume writes", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "runner-writable-loss-reader-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const load = await archiveReader(
+    root,
+    "923fe01f7d6124e1a5b06c52b1012c283efc50d9",
+  );
+  const { createRunStore: createDeployedStore, getPipeline } = await load(
+    "pipeline-registry.js",
+  );
+  const { createRunner: createDeployedRunner } = await load("runner/index.js");
+  const { runRuntimeCompatibility } = await load("state/index.js");
+
+  for (const [disposition, message] of [
+    ["pending", "Codex storage history is inconsistent."],
+    ["recorded", "Run recovery history is inconsistent."],
+  ]) {
+    await t.test(disposition, async (t) => {
+      const f = await writableLossMigrationFixture(t, disposition);
+      try {
+        const { runId, stateRoot, statePath, eventsPath } = f;
+        const deployed = createDeployedStore({ stateRoot });
+        assert.deepEqual(await deployed.loadRun(runId), f.predecessor.run);
+        const migrated = await f.migrate();
+        assert.equal(
+          getPipeline(migrated.pipelineId).stateVersion,
+          migrated.pipelineStateVersion,
+        );
+        assert.deepEqual(
+          runRuntimeCompatibility(migrated),
+          migrated.runtimeCompatibility,
+        );
+        const currentBytes = await readFile(statePath);
+        const journal = await readFile(eventsPath);
+        const progressPath = join(
+          await deployed.getRunDirectory(runId),
+          "progress.md",
+        );
+        const progress = await readFile(progressPath);
+        const files = (await readdir(stateRoot, { recursive: true })).sort();
+        for (const bytes of [currentBytes, f.saved]) {
+          await writeFile(statePath, bytes);
+          const cold = createRegistryRunStore({ stateRoot });
+          assert.deepEqual(await cold.loadRun(runId), migrated);
+
+          const oldStore = createDeployedStore({ stateRoot });
+          const runner = createDeployedRunner({ runStore: oldStore });
+          const error = { code: "ERR_INVALID_EVENT_LOG", message };
+          await assert.rejects(oldStore.loadRun(runId), error);
+          await assert.rejects(
+            oldStore.requestOperatorStop({
+              runId,
+              expectedRevision: migrated.revision,
+              kind: "pause_requested",
+              idempotencyKey: "writable-loss-reader-barrier",
+            }),
+            error,
+          );
+          await assert.rejects(runner.resume({ runId, action: null }), error);
+          assert.deepEqual(await readFile(statePath), bytes);
+          assert.deepEqual(await readFile(eventsPath), journal);
+          assert.deepEqual(await readFile(progressPath), progress);
+          assert.deepEqual(
+            (await readdir(stateRoot, { recursive: true })).sort(),
+            files,
+          );
+        }
+      } finally {
+        await f.release();
+      }
+    });
   }
 });

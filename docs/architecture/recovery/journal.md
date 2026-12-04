@@ -305,6 +305,19 @@ into a resumable checkpoint. Retirement requires the matching terminal
 settlement, a stop wrapping it, or a non-resumable safety blocker with
 precedence over the loss.
 
+Leased append and cold replay use the same exact check for a version advance
+while the active turn holds a writable-loss proof, including a proof carried by
+a retained scratch clear and still awaiting observation publication. Both
+recompute the registered migration from the normalized predecessor and its
+certified pipeline proof, using the writer's descriptor binding and envelope
+normalization. A migration preserves the active checkpoint, process and
+resource custody, command inventory, counters, effect accounting and stop
+state. The proof stays with its original attempt and keeps its pending or
+recorded disposition. Preparation and custody restrictions still apply.
+Append validates the candidate before repairing an incomplete journal tail.
+Safety-stop settlement, confirmation, retirement and resume keep their
+existing gates.
+
 If publication of `FAILED` loses its acknowledgement, the owner rereads
 the certified journal and accepts a matching durable settlement. It can retry
 a rejected append only under the same lease and revision guard. Pending stop

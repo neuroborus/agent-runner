@@ -177,6 +177,16 @@ records it with `FAILED`, and that the 29→30 migration preserves the saved
 audit snapshot-race pause. Forward skew refuses status, stop and resume before
 writing state.
 
+The fast `writable-loss-migration.test.js` fixtures append a registered
+execution migration under lease and replay it over a lagging snapshot with
+either a pending scratch proof or a recorded attempt proof. Pure comparisons
+reject process and resource substitution during an identity migration. An
+altered inventory leaves even an incomplete journal tail untouched. The slow
+`codex-reader-barrier.slow.test.js` suite checks both the envelope-31 reader and
+the base reader that understands the target tuple. At current and lagging
+snapshot positions, both readers refuse load, stop, and resume while preserving
+state, journal, progress, and directory membership.
+
 ## Explicit-model catalog recovery
 
 Fast regressions cover journal recovery between resume acceptance and turn

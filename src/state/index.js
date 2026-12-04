@@ -1,9 +1,9 @@
 export {
   createRunStore,
   matchesRunMigration,
-  normalizeRunMigration,
   resolveStateRoot,
 } from "./service.js";
+export { normalizeRunMigration } from "./migration.js";
 export {
   availabilityActivity,
   availabilityDelayMs,

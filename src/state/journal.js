@@ -16,6 +16,7 @@ import {
   writableTurnLossAttempt,
 } from "./observations.js";
 import { assertPreservationContinuity } from "./preservation-contract.js";
+import { isMigrationActivity, matchesExactRunMigration } from "./migration.js";
 import { assertWorkspacePreparationContinuity } from "./workspace-preparation.js";
 import {
   assertCatalogPauseRetirement,
@@ -400,6 +401,7 @@ function assertEventContinuity(
   activeTurnStart,
   pipelineProof,
   allowsWritableTurnLoss,
+  exactWritableLossMigration,
 ) {
   const previousState = previous.state;
   const state = event.state;
@@ -490,7 +492,7 @@ function assertEventContinuity(
         ? state.observations?.attempts.at(-1)?.writableTurnLoss
         : undefined;
     const loss = recordedLoss ?? carriedLoss;
-    if (loss !== undefined)
+    if (loss !== undefined && !exactWritableLossMigration)
       assertWritableLossDisposition(previousState, event, loss);
     assertPreservationContinuity(previousState, state, event.activity);
   } catch {
@@ -536,9 +538,7 @@ function assertEventContinuity(
   );
   const migrationIsValid =
     versionChanged &&
-    event.activity?.actor === "runner" &&
-    event.activity.phase === "runtime" &&
-    event.activity.kind === "migrated" &&
+    isMigrationActivity(event.activity) &&
     state.schemaVersion <= RUN_STATE_SCHEMA_VERSION &&
     state.schemaVersion >= previousState.schemaVersion &&
     state.pipelineStateVersion >= previousState.pipelineStateVersion &&
@@ -1647,6 +1647,33 @@ export function createStateJournal({
     live = false,
   ) {
     assertCheckpoint(event.state);
+    const exactWritableLossMigration =
+      previous !== null &&
+      event.state.activeTurn !== null &&
+      isMigrationActivity(event.activity) &&
+      (pendingRetainedWritableLoss !== null ||
+        writableTurnLossAttempt(previous.state, activeTurnStart) !== null);
+    if (exactWritableLossMigration) {
+      try {
+        if (
+          !matchesExactRunMigration(
+            previous.state,
+            event.state,
+            event.activity,
+            migratePipelineState,
+            pipelineProof,
+          )
+        )
+          throw new TypeError(
+            "Migration changed the writable-loss checkpoint.",
+          );
+      } catch (cause) {
+        throw new RunStoreError("Writable-loss migration is inconsistent.", {
+          cause,
+          code: live ? "ERR_INVALID_RUN_MIGRATION" : "ERR_INVALID_EVENT_LOG",
+        });
+      }
+    }
     try {
       assertStorageContinuity(
         previous,
@@ -1659,6 +1686,7 @@ export function createStateJournal({
         previous,
         event,
         pendingRetainedWritableLoss,
+        exactWritableLossMigration,
       );
       retainedScratchFailure = advanceRetainedScratchFailure(
         previous?.state,
@@ -1717,6 +1745,7 @@ export function createStateJournal({
       activeTurnStart,
       pipelineProof,
       allowsWritableTurnLoss,
+      exactWritableLossMigration,
     );
     return {
       stopProof,
@@ -2013,8 +2042,6 @@ export function createStateJournal({
           );
       }
     }
-    snapshot = await removePartialEventTail(runDirectory, snapshot);
-
     const event = {
       schemaVersion: state.schemaVersion,
       revision: state.revision,
@@ -2071,6 +2098,7 @@ export function createStateJournal({
       });
     }
 
+    snapshot = await removePartialEventTail(runDirectory, snapshot);
     if (beforeAppend !== undefined) await beforeAppend();
     if (rotate) {
       // Publish a complete first record atomically before state replacement.

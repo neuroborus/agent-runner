@@ -98,13 +98,16 @@ import {
 import {
   createWorkspacePreparation,
   createWorkspacePreparationService,
-  migrateWorkspacePreparation,
 } from "./workspace-preparation.js";
+import {
+  canMigrateRun,
+  isMigrationActivity,
+  normalizeRunMigration,
+} from "./migration.js";
 import {
   assertRunCanAdvance,
   assertStopProgress,
   assertRunCanReleaseOwnership,
-  hasExecutionCustody,
   runRetainsOwnership,
   stopIsPending,
 } from "./stop-policy.js";
@@ -291,19 +294,6 @@ export function resolveStateRoot({
   }
 
   return location;
-}
-
-// Both admission and descriptor replay use the envelope's own migration rules.
-export function normalizeRunMigration(previous, migrated, metadata, activity) {
-  const { schemaVersion, revision, runtimeCompatibility, updatedAt } = metadata;
-  return normalizeRunState(
-    migrateWorkspacePreparation(
-      previous,
-      { ...migrated, schemaVersion, revision, runtimeCompatibility, updatedAt },
-      activity,
-    ),
-    previous.runId,
-  );
 }
 
 export function matchesRunMigration(previous, migrated, next, activity) {
@@ -1630,11 +1620,7 @@ export function createRunStore({
     { activity } = {},
   ) {
     const normalizedActivity = normalizePublicActivity(activity);
-    if (
-      normalizedActivity?.actor !== "runner" ||
-      normalizedActivity.phase !== "runtime" ||
-      normalizedActivity.kind !== "migrated"
-    ) {
+    if (!isMigrationActivity(normalizedActivity)) {
       throw new RunStoreError("Run migration activity is invalid.", {
         code: "ERR_INVALID_RUN_MIGRATION",
       });
@@ -1644,15 +1630,7 @@ export function createRunStore({
       const snapshot = await loadSnapshot(runDirectory, record.runId);
       const current = snapshot.state;
       if (
-        current.preparation != null ||
-        (current.workspace?.kind === "directory" &&
-          current.pipelineState.planKind === "custom" &&
-          hasExecutionCustody(current)) ||
-        !Number.isSafeInteger(pipelineStateVersion) ||
-        pipelineStateVersion < current.pipelineStateVersion ||
-        pipelineStateVersion < 1 ||
-        (current.schemaVersion === RUN_STATE_SCHEMA_VERSION &&
-          pipelineStateVersion === current.pipelineStateVersion)
+        !canMigrateRun(current, RUN_STATE_SCHEMA_VERSION, pipelineStateVersion)
       ) {
         throw new RunStoreError("Run migration target is invalid.", {
           code: "ERR_INVALID_RUN_MIGRATION",

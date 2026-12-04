@@ -362,8 +362,14 @@ function assertRetainedLoss(state, start, resource, proof) {
     throw storageCustodyError();
 }
 
-export function advanceRetainedWritableLoss(previous, event, pending) {
+export function advanceRetainedWritableLoss(
+  previous,
+  event,
+  pending,
+  exactWritableLossMigration,
+) {
   if (pending === null) return event.resourceWitness?.writableLoss ?? null;
+  if (exactWritableLossMigration) return pending;
   const { state, activity } = event;
   const before = previous.state;
   const preserves = (...fields) =>
