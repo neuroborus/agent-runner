@@ -97,6 +97,43 @@ import {
 } from "./support/index.js";
 import { customExecutionFixture } from "../../../test/support/index.js";
 
+test("bounds each normalized product-decision field in UTF-16 code units", () => {
+  const oversized = `${"😀".repeat(2_000)}a`;
+  const decision = implementationProductDecision();
+  for (const [field, replacement] of [
+    ["question", { question: oversized }],
+    ["whyBlocked", { whyBlocked: oversized }],
+    ["options[1]", { options: ["Option A", oversized] }],
+    ["evidence[1]", { evidence: ["Evidence A", oversized] }],
+  ]) {
+    assert.throws(
+      () => normalizeImplementationResult({ ...decision, ...replacement }),
+      {
+        code: "ERR_INVALID_PLAN_EXECUTION_OUTPUT",
+        diagnostic: {
+          field,
+          constraint: "normalized-text-up-to-4000-utf16-code-units",
+        },
+      },
+    );
+  }
+
+  const nonBmp = "😀".repeat(1_999);
+  const padded = ` ${nonBmp}   a `;
+  const exact = `${nonBmp} a`;
+  assert.equal(exact.length, 4_000);
+  assert.deepEqual(
+    normalizeImplementationResult({
+      ...decision,
+      question: padded,
+      whyBlocked: padded,
+      options: [padded],
+      evidence: [padded],
+    }).decision,
+    { question: exact, whyBlocked: exact, options: [exact], evidence: [exact] },
+  );
+});
+
 function writableResultContracts() {
   const { summary: _blockedSummary, ...blocked } = implementationBlocked();
   const { summary: _decisionSummary, ...decision } =

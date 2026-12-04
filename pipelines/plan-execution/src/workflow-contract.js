@@ -1315,6 +1315,26 @@ function normalizeProductDecision(payload) {
   });
 }
 
+function normalizeLiveProductDecision(payload) {
+  const decision = normalizeProductDecision(payload);
+  // Match the transcript writer's limit on normalized UTF-16 text.
+  const fields = [
+    ["question", decision.question],
+    ["whyBlocked", decision.whyBlocked],
+    ...decision.options.map((text, index) => [`options[${index}]`, text]),
+    ...decision.evidence.map((text, index) => [`evidence[${index}]`, text]),
+  ];
+  for (const [field, text] of fields) {
+    if (text.length > MAX_TEXT_LENGTH) {
+      throw outputError(
+        `Product decision ${field} must be at most ${MAX_TEXT_LENGTH} UTF-16 code units after normalization.`,
+        outputConstraint(field, "normalized-text-up-to-4000-utf16-code-units"),
+      );
+    }
+  }
+  return decision;
+}
+
 function normalizePlanRevision(payload, discriminator = "status") {
   if (!emptyDecision(payload, { ignoreEvidence: true })) {
     throw outputError(
@@ -1390,7 +1410,7 @@ export function normalizeClarificationResult(payload) {
     }
     return Object.freeze({
       status: payload.status,
-      decision: normalizeProductDecision(payload),
+      decision: normalizeLiveProductDecision(payload),
     });
   }
   if (payload.status === "PLAN_REVISION_REQUIRED") {
@@ -1522,7 +1542,7 @@ export function normalizeBootstrapResultCandidate(
     return Object.freeze({
       result: Object.freeze({
         status: payload.status,
-        decision: normalizeProductDecision(payload),
+        decision: normalizeLiveProductDecision(payload),
       }),
       diagnostics: Object.freeze([]),
     });
@@ -1646,7 +1666,7 @@ export function normalizeReconciliationResult(payload) {
     }
     return Object.freeze({
       status: payload.status,
-      decision: normalizeProductDecision(payload),
+      decision: normalizeLiveProductDecision(payload),
     });
   }
   if (payload.status === "PLAN_REVISION_REQUIRED") {
@@ -1750,7 +1770,7 @@ export function normalizeBootstrapArbitration(payload) {
     return Object.freeze({
       direction: payload.direction,
       rationale,
-      decision: normalizeProductDecision(payload),
+      decision: normalizeLiveProductDecision(payload),
     });
   }
   if (payload.direction === "PLAN_REVISION_REQUIRED") {
@@ -2507,7 +2527,7 @@ export function normalizeImplementationResult(payload) {
     assertEmptyOutputFields(payload, ["summary", "reason"]);
     return Object.freeze({
       status: payload.status,
-      decision: normalizeProductDecision(payload),
+      decision: normalizeLiveProductDecision(payload),
     });
   }
   if (payload.status === "BLOCKED") {
@@ -2579,7 +2599,7 @@ export function normalizeCheckAndFixResult(payload) {
     }
     return Object.freeze({
       status: payload.status,
-      decision: normalizeProductDecision(payload),
+      decision: normalizeLiveProductDecision(payload),
     });
   }
   if (payload.status === "BLOCKED") {
@@ -2652,7 +2672,7 @@ export function normalizeCandidateReviewResult(
     }
     return Object.freeze({
       status: payload.status,
-      decision: normalizeProductDecision(payload),
+      decision: normalizeLiveProductDecision(payload),
     });
   }
   if (!emptyDecision(payload)) {
@@ -2783,7 +2803,7 @@ export function normalizeFinalizationResult(
     );
     return complete({
       status: payload.status,
-      decision: inspect(() => normalizeProductDecision(payload)),
+      decision: inspect(() => normalizeLiveProductDecision(payload)),
     });
   }
   const unavailable = ["SKILL_MISSING", "SKILL_INVALID"].includes(
@@ -3156,7 +3176,7 @@ export function normalizeReviewResult(payload, previousFindings = []) {
     }
     return Object.freeze({
       status: payload.status,
-      decision: normalizeProductDecision(payload),
+      decision: normalizeLiveProductDecision(payload),
     });
   }
   if (!emptyDecision(payload)) {
@@ -3304,7 +3324,7 @@ export function normalizeResolutionResult(
     assertEmptyOutputFields(payload, ["reason"], ["decisions"]);
     return Object.freeze({
       status: payload.status,
-      decision: normalizeProductDecision(payload),
+      decision: normalizeLiveProductDecision(payload),
     });
   }
   if (["BLOCKED", "UNFINISHED"].includes(payload.status)) {
@@ -3427,7 +3447,7 @@ export function normalizeReconsiderationResult(payload, disputes) {
     }
     return Object.freeze({
       status: payload.status,
-      decision: normalizeProductDecision(payload),
+      decision: normalizeLiveProductDecision(payload),
     });
   }
   if (!emptyDecision(payload) || !Array.isArray(payload.decisions)) {
@@ -3491,7 +3511,7 @@ export function normalizeFindingArbitration(payload) {
     return Object.freeze({
       direction: payload.direction,
       rationale,
-      decision: normalizeProductDecision(payload),
+      decision: normalizeLiveProductDecision(payload),
     });
   }
   if (!emptyDecision(payload)) {
@@ -3526,7 +3546,7 @@ export function normalizeStagnationResult(payload, pipelineState) {
     return Object.freeze({
       direction: payload.direction,
       rationale,
-      decision: normalizeProductDecision(payload),
+      decision: normalizeLiveProductDecision(payload),
     });
   }
   if (payload.direction === "PLAN_REVISION_REQUIRED") {

@@ -200,6 +200,12 @@ all of these are true:
 }
 ```
 
+In live decision results, including finding arbitration, the normalized
+`question`, `whyBlocked`, each `options` item, and each `evidence` item may
+contain at most 4,000 UTF-16 code units. An oversized value yields
+`ERR_INVALID_PLAN_EXECUTION_OUTPUT` with the field name or zero-based item index
+before the runner accepts, journals, or appends the decision.
+
 That outcome enters `WAITING_FOR_USER` and appends the question, options, and
 evidence to the execution transcript. The user edits the transcript in the
 authorized editor window. The runner persists the updated artifact hash, and

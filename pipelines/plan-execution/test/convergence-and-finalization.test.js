@@ -3860,6 +3860,51 @@ test("arbitrates an upheld mixed dispute after the complete re-review", async (t
   assert.equal(fixture.calls.arbiter.length, 1);
 });
 
+test("rejects oversized finding-arbitration decision text before journaling or append", async (t) => {
+  const decision = {
+    ...findingArbitration("REQUIREMENT_AMBIGUOUS"),
+    question: "Which behavior should the plan require?",
+    whyBlocked: "The behaviors are incompatible.",
+    options: ["Behavior A", "Behavior B"],
+    evidence: ["The plan leaves both behaviors open."],
+  };
+  const fixture = await createFixture(t, {
+    arbiter: [{ ...decision, evidence: ["😀".repeat(2_001)] }, decision],
+    workReviewer: [reviewFindings("R1"), reconsideration("UPHOLD", "R1")],
+    workWorker: [
+      implementationCompleted(),
+      resolution({ id: "R1", decision: "DISPUTE" }),
+    ],
+  });
+  const appendedEvidence = [];
+  const { clarifications } = fixture.runtime;
+  fixture.runtime.clarifications = {
+    ...clarifications,
+    appendProductDecision(options) {
+      appendedEvidence.push(options.evidence);
+      return clarifications.appendProductDecision(options);
+    },
+  };
+
+  const paused = await fixture.run({ maxDisputesPerFinding: 1 });
+
+  assert.equal(paused.pause.reason, "product_decision_required");
+  assert.equal(paused.counters.productDecisions, 1);
+  assert.deepEqual(appendedEvidence, [decision.evidence]);
+  const intents = fixture.transitions.flatMap(({ patch }) => {
+    const intent = patch?.pipelineState?.pendingClarificationAppend;
+    return intent?.kind === "product-decision" ? [intent] : [];
+  });
+  assert.ok(intents.length > 0);
+  for (const { decision: journaled } of intents) {
+    assert.deepEqual(journaled.evidence, decision.evidence);
+  }
+  assert.match(
+    fixture.calls.arbiter[1].prompt,
+    /"field": "evidence\[0\]"[\s\S]*normalized-text-up-to-4000-utf16-code-units/u,
+  );
+});
+
 test("lets the Reviewer withdraw an evidenced Worker dispute", async (t) => {
   const fixture = await createFixture(t, {
     workReviewer: [reviewFindings("R1"), reconsideration("WITHDRAW", "R1")],
