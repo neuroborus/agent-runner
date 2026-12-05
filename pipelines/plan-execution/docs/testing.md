@@ -324,8 +324,19 @@ recorded operator stop and cold replay. The same fixture verifies that current
 phase binding rejects forged pauses at append and reload. An explicit grant
 retries only the read-only proposal with spent allowances intact and no commit
 effects.
+
+The same slow suite covers the separate exhausted `REVIEW` repair checkpoint.
+It preserves the proposals, operator stop and migration history through cold
+replay of envelopes 33 and 34 with Execution 49. It refuses forged pause
+bindings and the version pairs 31/49 and 33/47 for direct and operator-retained
+pauses at append and cold stop admission, with state, journal and action files
+unchanged. An explicit grant retries the saved read-only proposal without
+renewing spent rounds or restoring or committing content. The fast suite uses
+the same injected checkpoint to check action eligibility, unchanged content,
+spent rounds, and zero restoration or commit effects.
 Run `npm run test:slow -- pipelines/plan-execution/test/replacement-repair.slow.test.js`
-when changing replacement repair pause binding, legacy migration or recovery.
+when changing replacement repair pause binding, version floors, legacy migration
+or recovery.
 
 ## Validation scheduling and diagnostics
 

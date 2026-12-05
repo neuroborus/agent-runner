@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { outputExhaustion } from "../../../../test/support/output-exhaustion.js";
 import { COMMIT_SIZE_ASSESSMENT_SCHEMA } from "../../src/commit-size-assessment.js";
 import { EFFECTIVE_PLAN_REVIEW_SCHEMA } from "../../src/effective-plan.js";
+import { planExecutionPipeline } from "../../src/index.js";
 import {
   createContentFindingOverride,
   findingOverrideApplies,
@@ -32,6 +33,7 @@ import {
   resolution,
   reviewFindings,
   reviewProductDecision,
+  SETTINGS,
 } from "./runtime.js";
 
 export const replacementPlan = `## Commit 1: feat(reader): add the reader
@@ -533,6 +535,38 @@ export async function createReplacementWorkflowFixture(
     },
   };
   return { f, turns, captured, restored, commits: () => commits };
+}
+
+export async function createExhaustedReplacementReviewCheckpoint(t) {
+  const fixture = await createReplacementWorkflowFixture(t, {
+    mode: "independent",
+    exhaustPlanRepairs: true,
+    runId: "11111111-1111-4111-8111-111111111111",
+    boundaryLines: 2700,
+    repairGrowth: true,
+  });
+  const settings = { ...SETTINGS, maxFixRoundsPerStep: 1 };
+  const paused = await fixture.f.run(settings);
+  const saved = JSON.parse(JSON.stringify(paused));
+  planExecutionPipeline.workflow.validateRun(saved);
+  const state = saved.pipelineState;
+  assert.equal(saved.pause?.reason, "fix_limit_reached");
+  assert.equal(state.pendingCorrection, true);
+  assert.equal(saved.counters.fixRounds, 1);
+  const { revisions } = state.effectivePlanRevisions;
+  assert.equal(revisions.length, 4);
+  assert.equal(
+    new Set(revisions.map(({ replacementPlan }) => replacementPlan)).size,
+    4,
+  );
+  assert.ok(
+    revisions.every(
+      ({ accepted, reports }) => !accepted && reports[0]?.status === "FINDINGS",
+    ),
+  );
+
+  const grant = { type: "extra-fix-rounds", amount: 1 };
+  return { ...fixture, settings, paused, saved, grant };
 }
 
 // Capture the terminal grant's exact patch and activity for strict store replay.

@@ -17,6 +17,7 @@ export {
   withoutFindingHistory,
 } from "./replacement-history.js";
 export {
+  createExhaustedReplacementReviewCheckpoint,
   createFindingOverrideBatch,
   createReplacementWorkflowFixture,
   replacementPlan,

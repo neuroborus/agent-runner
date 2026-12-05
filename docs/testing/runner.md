@@ -687,7 +687,12 @@ owns the targeted invocation.
 settlement and cold replay of the released fingerprint-free `IMPLEMENT` repair
 pause from envelopes 30 and 31. It rejects forged changes to the current
 suspended phase and verifies that a grant retries only the read-only proposal
-with spent allowances intact and no commit effects. The
+with spent allowances intact and no commit effects. The exhausted `REVIEW`
+history preserves exact proposals, stops and migration through cold replay.
+It rejects forged bindings and version pairs 31/49 and 33/47 for direct and
+operator-retained pauses at append and cold stop admission without changing
+state, journal or action files. The restored checkpoint admits only the
+read-only proposal retry under the explicit grant. The
 [execution testing guide](../../pipelines/plan-execution/docs/testing.md#replacement-execution)
 owns the targeted invocation.
 
@@ -711,9 +716,11 @@ and suspended versioned reconsideration requests across reconstruction, mixed
 fix/dispute refinement in independent and combined modes through interrupted
 restoration and recorded withdrawal,
 read-only refinement contamination stops, exact output-exhaustion checkpoint
-reconstruction, unchanged rejected-plan repair pauses, and disabled legacy
-migration. Input-drift and read-only-contamination cases retain historical
-inventories after revision preparation, including pending restoration.
+reconstruction, unchanged rejected-plan repair pauses, exhausted `REVIEW` grant
+eligibility with unchanged content, spent rounds and zero restoration or commit
+effects, and disabled legacy migration. Input-drift and read-only-contamination
+cases retain historical inventories after revision preparation, including pending
+restoration.
 They also cover the interval after receipt archival and before rediscovery.
 Controlled effects keep it independent of native sessions. The fast state
 `preservation.test.js` suite covers verified manifest/blob references for saved
