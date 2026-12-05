@@ -114,15 +114,18 @@ partial-tail recovery, publication interruption and complete projection coverage
 Journal changes also require the state/operator-stop and legacy-confirmation
 slow coverage, plus the affected MCP workflow and control-plane composition
 in the [slow coverage inventory](slow-gates.md); focused namespace fixtures do not replace those durable gates.
-The same focused suite separates projection decoding from state normalization
-and exercises record-count and byte-tail eviction separately and together,
-checkpoint entry/combined-byte eviction, oversized unretained checkpoints,
-missing evidence before/during/after streaming, and repeated real control claims
-during overflow reads. Early-limit pages prove unread ranges; atomic progress,
-callback failure, historical tampering with snapshot rollback, partial tails,
-and legacy/redaction equivalence retain their original-prefix checks. A controlled
-historical edit during lagging-snapshot matching also proves that canonical
-validation cannot replace the original publication certificate. A one-shot
+The same fast suite drives production projection collection in memory at the
+1,024-record and 1 MiB UTF-8 byte limits, separately and in one mixed activity
+sequence. It checks the cursor immediately before eviction and the exact
+retained activities and last evicted revision after each crossing. Its real
+store cases retain checkpoint entry and combined-byte eviction, monitored
+oversized registration, missing evidence before/during/after streaming, and
+repeated real control claims during overflow reads. Early-limit pages prove
+unread ranges. Atomic progress, callback failure, historical tampering with
+snapshot rollback, partial tails, and legacy/redaction equivalence retain
+their original-prefix checks. A controlled historical edit during
+lagging-snapshot matching also proves that canonical validation cannot replace
+the original publication certificate. A one-shot
 file-handle hook awaits a real lease-owner transition after a drain's stream
 opens: retained and overflow pages continue with exact cursors. The real MCP
 wait and Runner status path also exercises two publications in successive drains
@@ -139,11 +142,19 @@ classification of an unproved failure. A negative table proves that
 runtime version skew, malformed state, a hard-linked state file and injected
 `EIO` and `TypeError` failures found by the extension propagate instead of the
 original read error, while the overflow hard-link case stays unavailable proof.
-The state slow suite's bounded-heap journal case also covers overflowed
-projections, complete progress, old cursors and repeated transitions across
-segments.
 
 ## Journal certification and observation
+
+`test/state/operator-stops.slow.test.js` owns the complete three-row
+`bounded public projections preserve overflowed history, gaps, segments, and exact progress`
+case and `checkpoint byte overflow falls back to complete validation`.
+These real-store cases retain warm, cold and evicted replay, exact certified
+pages and cursors, complete progress, segment rollover and partial tails,
+concurrent publication, and complete-prefix decode and normalization counts.
+The same slow suite's bounded-heap case also covers overflowed projections,
+complete progress, old cursors and repeated transitions across segments.
+See the [focused state slow check](slow-gates.md#state-journal-replay) for
+applicability.
 
 Retirement settlement coverage checks the patch allowlist, stop and custody
 error order, active-turn matching, validation before append, and unchanged

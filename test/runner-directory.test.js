@@ -1321,23 +1321,22 @@ test("trusted directory cleanup retains Runner leases across control and configu
                 trustedValidation: snapshot,
               },
             });
-            const before = await runtime.workspace.snapshot();
-            return runtime.trustedValidation[operation](
-              operation === "execute"
-                ? {
-                    snapshot,
-                    commandIdentity: snapshot.commands[0].identity,
-                    bindings: {
-                      contentFingerprint: before.contentFingerprint,
-                      validationInfrastructureFingerprint:
-                        digest("infrastructure"),
-                      commandFingerprint: snapshot.commandFingerprint,
-                      configurationFingerprint:
-                        snapshot.configurationFingerprint,
-                    },
-                  }
-                : { inventory: [snapshot.commands[0].command] },
-            );
+            if (operation === "execute") {
+              const before = await runtime.workspace.snapshot();
+              return runtime.trustedValidation.execute({
+                snapshot,
+                commandIdentity: snapshot.commands[0].identity,
+                bindings: {
+                  contentFingerprint: before.contentFingerprint,
+                  validationInfrastructureFingerprint: digest("infrastructure"),
+                  commandFingerprint: snapshot.commandFingerprint,
+                  configurationFingerprint: snapshot.configurationFingerprint,
+                },
+              });
+            }
+            return runtime.trustedValidation.inspectRequirements({
+              inventory: [snapshot.commands[0].command],
+            });
           },
           { trustedValidation: service },
         );

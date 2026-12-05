@@ -16,7 +16,6 @@ import {
   cp,
   link,
   mkdir,
-  mkdtemp,
   open,
   readFile,
   readdir,
@@ -28,7 +27,6 @@ import {
 } from "node:fs/promises";
 import filesystem from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
@@ -63,107 +61,21 @@ import {
   RunObservationBusyError,
 } from "../../src/state/index.js";
 import { createStateJournal } from "../../src/state/journal.js";
+import {
+  collectProjection,
+  createProjection,
+} from "../../src/state/projections.js";
 import { createRunner } from "../../src/runner/index.js";
 import { createMcpControlPlane } from "../../src/mcp/index.js";
 import { main } from "../../src/index.js";
-
-async function fixture(
-  t,
-  { pipelineId = "plan-execution", runInput = {}, ...options } = {},
-) {
-  const root = await mkdtemp(join(tmpdir(), "agent-runner-checkpoint-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const input = {
-    pipelineId,
-    pipelineStateVersion: 1,
-    projectPath: join(root, "project"),
-    taskPath: join(root, "task"),
-    roles: { worker: { backend: "codex", model: "base" } },
-    pipelineState: { workflowState: "IMPLEMENT" },
-    ...runInput,
-  };
-  await Promise.all([mkdir(input.projectPath), mkdir(input.taskPath)]);
-  const stateRoot = join(root, "state");
-  const store = createRunStore({ stateRoot, ...options });
-  const created = await store.createRun(input);
-  t.after(() => created.lease.release().catch(() => {}));
-  return { store, created, input, stateRoot };
-}
-
-// Count decoding separately from full state validation's project-path access.
-// No elapsed-time assertions or production cache-inspection API are needed.
-function eventDecodes(t, onEvent = () => {}) {
-  const parse = JSON.parse;
-  const revisions = [];
-  const normalized = [];
-  Object.defineProperty(revisions, "normalized", { value: normalized });
-  t.mock.method(JSON, "parse", (...args) => {
-    const value = parse(...args);
-    if (value?.state?.runId && value?.recordedAt) {
-      revisions.push(value.revision);
-      onEvent(value);
-      const projectPath = value.state.projectPath;
-      let inspected = false;
-      Object.defineProperty(value.state, "projectPath", {
-        enumerable: true,
-        get() {
-          if (!inspected) normalized.push(value.revision);
-          inspected = true;
-          return projectPath;
-        },
-      });
-    }
-    return value;
-  });
-  return revisions;
-}
-
-async function seedActivities(f, count, message, base = f.created.state) {
-  const expected = [];
-  const segments = [""];
-  let latest;
-  for (let index = 0; index <= count; index += 1) {
-    const revision = base.revision + index + 1;
-    latest = { ...base, revision, counters: { rounds: index + 1 } };
-    const activity =
-      index === count
-        ? null
-        : {
-            actor: "runner",
-            phase: "run",
-            kind: "recorded",
-            message,
-          };
-    if (activity)
-      expected.push({ revision, recordedAt: latest.updatedAt, ...activity });
-    const segment = Math.floor(index / 100);
-    segments[segment] =
-      (segments[segment] ?? "") +
-      `${JSON.stringify({
-        schemaVersion: latest.schemaVersion,
-        revision,
-        runId: latest.runId,
-        recordedAt: latest.updatedAt,
-        state: latest,
-        activity,
-      })}\n`;
-  }
-  for (const [index, source] of segments.entries())
-    await appendFile(
-      join(
-        f.created.directoryPath,
-        index === 0
-          ? "events.jsonl"
-          : `events-${String(index).padStart(6, "0")}.jsonl`,
-      ),
-      source,
-    );
-  await writeFile(
-    join(f.created.directoryPath, "state.json"),
-    JSON.stringify(latest),
-  );
-  return { expected, latest };
-}
+import {
+  concurrentActivity,
+  eventDecodes,
+  journalFixture as fixture,
+  pageEntries,
+  publishDuringStreams,
+  seedActivities,
+} from "./journal-checkpoint-support.js";
 
 test("repeated control claims preserve unchanged journal certification during warm and cold reads", async (t) => {
   let publications = 0;
@@ -651,6 +563,107 @@ test("tail repair rejects changed original proof and unverified post-truncation 
   }
 });
 
+const wideProjectionMessage = "\u{1f642}".repeat(500);
+
+function projectionRecord(revision, message = "Recorded.") {
+  return {
+    revision,
+    recordedAt: "2025-01-01T00:00:00.000Z",
+    actor: "runner",
+    phase: "run",
+    kind: "recorded",
+    message,
+  };
+}
+
+function collectRecords(projection, ...records) {
+  for (const { revision, recordedAt, ...activity } of records) {
+    collectProjection(projection, {
+      revision,
+      recordedAt,
+      state: {
+        pipelineId: "plan-execution",
+        pipelineState: { workflowState: "IMPLEMENT" },
+        pause: null,
+        stopRequest: null,
+      },
+      activity,
+    });
+  }
+}
+
+test("public projection evicts the oldest record after 1,024 activities", () => {
+  const projection = createProjection();
+  const records = Array.from({ length: 1024 }, (_, index) =>
+    projectionRecord(index + 1),
+  );
+  collectRecords(projection, ...records);
+  assert.ok(projection.bytes < 1024 * 1024);
+  assert.equal(projection.afterRevision, 0);
+  assert.deepEqual(projection.activities, records);
+
+  const appended = projectionRecord(1025);
+  collectRecords(projection, appended);
+  assert.equal(projection.afterRevision, 1);
+  assert.deepEqual(projection.activities, [...records.slice(1), appended]);
+});
+
+test("public projection evicts by UTF-8 bytes below the record limit", () => {
+  const projection = createProjection();
+  const records = Array.from({ length: 495 }, (_, index) =>
+    projectionRecord(index + 1, wideProjectionMessage),
+  );
+  // Fill the last 156 message bytes after the serialized record fields.
+  records.push(projectionRecord(496, "\u{1f642}".repeat(39)));
+  collectRecords(projection, ...records);
+  assert.equal(projection.bytes, 1024 * 1024);
+  assert.equal(projection.afterRevision, 0);
+  assert.deepEqual(projection.activities, records);
+
+  const appended = projectionRecord(497, "\u{1f642}");
+  collectRecords(projection, appended);
+  assert.equal(projection.afterRevision, 1);
+  assert.deepEqual(projection.activities, [...records.slice(1), appended]);
+});
+
+test("public projection enforces both caps in one activity sequence", () => {
+  const projection = createProjection();
+  const records = Array.from({ length: 1023 }, (_, index) =>
+    projectionRecord(
+      index + 1,
+      index < 461 ? wideProjectionMessage : "Recorded.",
+    ),
+  );
+  // Reach both limits on revision 1024 with 769 remaining message bytes.
+  records.push(projectionRecord(1024, `${"\u{1f642}".repeat(192)}x`));
+  collectRecords(projection, ...records);
+  assert.equal(projection.bytes, 1024 * 1024);
+  assert.equal(projection.afterRevision, 0);
+  assert.deepEqual(projection.activities, records);
+
+  // The new four-digit revision costs more bytes than either oldest record.
+  const wide = projectionRecord(1025, wideProjectionMessage);
+  collectRecords(projection, wide);
+  assert.equal(projection.afterRevision, 2);
+  assert.deepEqual(projection.activities, [...records.slice(2), wide]);
+
+  const refill = projectionRecord(1026);
+  collectRecords(projection, refill);
+  assert.ok(projection.bytes < 1024 * 1024);
+  assert.equal(projection.afterRevision, 2);
+  assert.deepEqual(projection.activities, [...records.slice(2), wide, refill]);
+
+  const appended = projectionRecord(1027);
+  collectRecords(projection, appended);
+  assert.equal(projection.afterRevision, 3);
+  assert.deepEqual(projection.activities, [
+    ...records.slice(3),
+    wide,
+    refill,
+    appended,
+  ]);
+});
+
 test("bounded checkpoint retention evicts older runs without losing canonical history", async (t) => {
   const { store, created, input } = await fixture(t);
   await store.loadRun(created.state.runId);
@@ -667,79 +680,6 @@ test("bounded checkpoint retention evicts older runs without losing canonical hi
   assert.equal((await store.readPublicActivity(runs[0].runId)).cursor, 1);
   assert.deepEqual(decoded, [1]);
   assert.deepEqual(await store.loadRun(runs[0].runId), runs[0]);
-});
-
-test("checkpoint byte overflow falls back to complete validation", async (t) => {
-  const { store, created } = await fixture(t);
-  await seedActivities({ created }, 1030, "Checkpoint recorded.");
-  const latest = await store.transitionRun(created.lease, {
-    pipelineState: {
-      workflowState: "IMPLEMENT",
-      records: Array(90).fill("x".repeat(100_000)),
-    },
-  });
-  await store.loadRun(latest.runId);
-  const decoded = eventDecodes(t);
-  assert.deepEqual(await store.loadRun(latest.runId), latest);
-  assert.equal(decoded.normalized.length, latest.revision);
-  decoded.normalized.length = 0;
-  assert.equal(
-    (await store.readPublicActivity(latest.runId, { limit: 1 })).activities[0]
-      .revision,
-    1,
-  );
-  assert.equal(
-    decoded.normalized.length,
-    latest.revision,
-    "unretained checkpoints still validate complete history",
-  );
-  await store.recoverRun(created.lease);
-  const progress = await readFile(
-    join(created.directoryPath, "progress.md"),
-    "utf8",
-  );
-  assert.equal(
-    progress.split("\n").filter((line) => line.startsWith("- ")).length,
-    1031,
-  );
-  decoded.normalized.length = 0;
-  const next = await store.transitionRun(created.lease, {
-    counters: { rounds: 2000 },
-  });
-  assert.equal(
-    decoded.normalized.length,
-    next.revision,
-    "unretained operation-local certificates prevent a second historical normalization",
-  );
-  let published;
-  await publishDuringStreams(
-    t,
-    join(created.directoryPath, "events-000010.jsonl"),
-    [1],
-    async () => {
-      // Keep the capture oversized without another large event.
-      published = await store.transitionRun(
-        created.lease,
-        {
-          counters: { rounds: 2001 },
-          pipelineState: { workflowState: "IMPLEMENT" },
-        },
-        { activity: concurrentActivity },
-      );
-    },
-    { afterRead: true },
-  );
-  assert.equal(
-    (await store.readPublicActivity(latest.runId, { limit: 1 })).cursor,
-    1,
-  );
-  const tail = await store.readPublicActivity(latest.runId, {
-    afterRevision: next.revision,
-  });
-  assert.deepEqual(pageEntries(tail), [
-    { revision: published.revision, message: concurrentActivity.message },
-  ]);
-  assert.equal(tail.cursor, published.revision);
 });
 
 test("combined checkpoint bytes evict runs before the entry cap", async (t) => {
@@ -931,70 +871,6 @@ test("lock-free activity readers see one complete prefix during interrupted stat
     await transition;
   }
 });
-
-const concurrentActivity = {
-  actor: "worker",
-  phase: "implement",
-  kind: "summary",
-  message: "Candidate updated.",
-};
-
-function pageEntries(page) {
-  return page.activities.map(({ revision, message }) => ({
-    revision,
-    message,
-  }));
-}
-
-// Publish through the lease owner once each selected stream has taken its
-// opening observation of the active segment, before it reads (or immediately
-// after the selected read captures its bytes when afterRead is set). Loading a
-// snapshot or an extension proof observes that segment twice, and each stream
-// observes it when opening and closing, so the three bounded drains open at
-// observations three, seven and eleven. Writer observations are excluded.
-async function publishDuringStreams(
-  t,
-  path,
-  openings,
-  publish,
-  { afterRead = false, isPublishing = () => false } = {},
-) {
-  const metadata = await stat(path, { bigint: true });
-  const handle = await open(path, "r");
-  const prototype = Object.getPrototypeOf(handle);
-  await handle.close();
-  const nativeStat = prototype.stat;
-  const nativeRead = prototype.read;
-  let observations = 0;
-  let publishing = false;
-  let stream = null;
-  t.mock.method(prototype, "stat", async function (...args) {
-    const observation = await nativeStat.apply(this, args);
-    if (
-      !publishing &&
-      !isPublishing() &&
-      args[0]?.bigint &&
-      observation.ino === metadata.ino &&
-      openings.includes(++observations)
-    )
-      stream = this;
-    return observation;
-  });
-  t.mock.method(prototype, "read", async function (...args) {
-    if (this !== stream) return nativeRead.apply(this, args);
-    // Claim the selected read before awaiting I/O.
-    stream = null;
-    const captured = afterRead ? await nativeRead.apply(this, args) : null;
-    publishing = true;
-    try {
-      await publish();
-    } finally {
-      publishing = false;
-    }
-    return captured ?? nativeRead.apply(this, args);
-  });
-  return prototype;
-}
 
 function publishActivity(store, created, rounds) {
   return store.transitionRun(
@@ -2335,169 +2211,6 @@ for (const failure of [
     assert.equal(armed, false, "the extension consumed the injected failure");
   });
 }
-
-test("bounded public projections preserve overflowed history, gaps, segments, and exact progress", async (t) => {
-  const decoded = eventDecodes(t);
-  for (const [count, message] of [
-    [1030, "Checkpoint recorded."],
-    [600, "\u{1f642}".repeat(500)],
-    [1030, "\u{1f642}".repeat(500)],
-  ]) {
-    const { store, created, stateRoot, input } = await fixture(t);
-    const { runId } = created.state;
-    await store.loadRun(runId);
-    const expected = [
-      {
-        revision: 1,
-        recordedAt: created.state.updatedAt,
-        actor: "runner",
-        phase: "run",
-        kind: "created",
-        message: "Run created.",
-      },
-    ];
-    const seeded = await seedActivities({ store, created }, count, message);
-    expected.push(...seeded.expected);
-    assert.equal((await store.loadRun(runId)).revision, count + 2);
-    decoded.length = 0;
-    decoded.normalized.length = 0;
-    assert.deepEqual(
-      await store.readPublicActivity(runId, {
-        afterRevision: count - 1,
-        limit: 1,
-      }),
-      { activities: [expected[count - 1]], cursor: count },
-    );
-    assert.deepEqual(
-      await store.readPublicActivity(runId, {
-        afterRevision: count,
-        limit: 1,
-      }),
-      { activities: [expected[count]], cursor: count + 1 },
-    );
-    assert.deepEqual(
-      await store.readPublicActivity(runId, { afterRevision: count }),
-      { activities: [expected[count]], cursor: count + 2 },
-    );
-    assert.deepEqual(
-      await store.readPublicActivity(runId, { afterRevision: count + 1 }),
-      { activities: [], cursor: count + 2 },
-    );
-    assert.deepEqual(decoded, [], "recent pages reuse bounded projections");
-    assert.deepEqual(await store.readPublicActivity(runId, { limit: 2 }), {
-      activities: expected.slice(0, 2),
-      cursor: 2,
-    });
-    assert.equal(
-      decoded.length,
-      count + 2,
-      "even early pages prove the complete prefix",
-    );
-    assert.deepEqual(
-      decoded.normalized,
-      [],
-      "certified history is decoded without full normalization",
-    );
-    const progressPath = join(created.directoryPath, "progress.md");
-    await writeFile(progressPath, "Stale progress.\n");
-    await store.recoverRun(created.lease);
-    assert.equal(
-      await readFile(progressPath, "utf8"),
-      [
-        "# Agent Runner Progress",
-        "",
-        `Run: \`${runId}\``,
-        `Pipeline: \`${created.state.pipelineId}\``,
-        `Revision: ${count + 2}`,
-        "",
-        "## Activity",
-        "",
-        "",
-      ].join("\n") +
-        expected
-          .map(
-            (activity) =>
-              `- ${activity.recordedAt} — ${activity.actor}/${activity.phase}/${activity.kind}: ${activity.message}\n`,
-          )
-          .join(""),
-    );
-    assert.deepEqual(decoded.normalized, []);
-    if (message === "Checkpoint recorded.") {
-      await writeFile(
-        join(created.directoryPath, "state.json"),
-        JSON.stringify(created.state),
-      );
-      await store.recoverRun(created.lease);
-      assert.equal(decoded.normalized.length, count + 2);
-      decoded.normalized.length = 0;
-      assert.deepEqual(await store.readPublicActivity(runId, { limit: 2 }), {
-        activities: expected.slice(0, 2),
-        cursor: 2,
-      });
-      assert.deepEqual(decoded.normalized, []);
-    }
-    const cold = createRunStore({ stateRoot });
-    assert.deepEqual(await cold.readPublicActivity(runId, { limit: 2 }), {
-      activities: expected.slice(0, 2),
-      cursor: 2,
-    });
-    assert.equal(decoded.normalized.length, count + 2);
-    for (let index = 0; index < 8; index += 1) {
-      const other = await store.createRun(input);
-      await other.lease.release();
-    }
-    decoded.normalized.length = 0;
-    assert.deepEqual(await store.readPublicActivity(runId, { limit: 2 }), {
-      activities: expected.slice(0, 2),
-      cursor: 2,
-    });
-    assert.equal(
-      decoded.normalized.length,
-      count + 2,
-      "evicted coverage is revalidated",
-    );
-    for (let round = 1; round <= 2; round += 1) {
-      decoded.normalized.length = 0;
-      const next = await store.transitionRun(created.lease, {
-        counters: { rounds: count + round + 1 },
-      });
-      assert.deepEqual(
-        decoded.normalized,
-        [next.revision],
-        "only appended states require semantic validation",
-      );
-    }
-    if (message === "Checkpoint recorded.") {
-      await appendFile(
-        join(created.directoryPath, "events-000010.jsonl"),
-        '{"partial":',
-      );
-      decoded.normalized.length = 0;
-      assert.deepEqual(await store.readPublicActivity(runId, { limit: 2 }), {
-        activities: expected.slice(0, 2),
-        cursor: 2,
-      });
-      assert.equal(
-        decoded.normalized.length,
-        0,
-        "complete consumed bytes retain operation-local proof",
-      );
-      decoded.normalized.length = 0;
-      await store.readPublicActivity(runId, { limit: 2 });
-      assert.equal(
-        decoded.normalized.length,
-        count + 4,
-        "partial tails are never cached",
-      );
-      await store.recoverRun(created.lease);
-    }
-    const history = await store.loadRunHistory(runId);
-    assert.deepEqual(
-      history.events.map((event) => event.revision),
-      Array.from({ length: count + 4 }, (_, index) => index + 1),
-    );
-  }
-});
 
 test("overflow operations establish missing proof and reject unavailable evidence before publishing", async (t) => {
   for (const phase of [

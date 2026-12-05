@@ -21,6 +21,14 @@ import {
 import { executeFile, largeFinalizationResult } from "../support/index.js";
 import { resolveStopBoundary } from "../../src/pipeline-registry.js";
 import { createOwnershipDiagnostic } from "../../src/platform/index.js";
+import {
+  concurrentActivity,
+  eventDecodes,
+  journalFixture,
+  pageEntries,
+  publishDuringStreams,
+  seedActivities,
+} from "./journal-checkpoint-support.js";
 
 const BOOT_A = "11111111-1111-4111-8111-111111111111";
 const BOOT_B = "22222222-2222-4222-8222-222222222222";
@@ -150,6 +158,242 @@ async function fixture(
   };
   return { ...created, store, storeOptions, projectPath, input };
 }
+
+test("bounded public projections preserve overflowed history, gaps, segments, and exact progress", async (t) => {
+  const decoded = eventDecodes(t);
+  for (const [count, message] of [
+    [1030, "Checkpoint recorded."],
+    [600, "\u{1f642}".repeat(500)],
+    [1030, "\u{1f642}".repeat(500)],
+  ]) {
+    const { store, created, stateRoot, input } = await journalFixture(t);
+    const { runId } = created.state;
+    await store.loadRun(runId);
+    const expected = [
+      {
+        revision: 1,
+        recordedAt: created.state.updatedAt,
+        actor: "runner",
+        phase: "run",
+        kind: "created",
+        message: "Run created.",
+      },
+    ];
+    const seeded = await seedActivities({ store, created }, count, message);
+    expected.push(...seeded.expected);
+    assert.equal((await store.loadRun(runId)).revision, count + 2);
+    decoded.length = 0;
+    decoded.normalized.length = 0;
+    assert.deepEqual(
+      await store.readPublicActivity(runId, {
+        afterRevision: count - 1,
+        limit: 1,
+      }),
+      { activities: [expected[count - 1]], cursor: count },
+    );
+    assert.deepEqual(
+      await store.readPublicActivity(runId, {
+        afterRevision: count,
+        limit: 1,
+      }),
+      { activities: [expected[count]], cursor: count + 1 },
+    );
+    assert.deepEqual(
+      await store.readPublicActivity(runId, { afterRevision: count }),
+      { activities: [expected[count]], cursor: count + 2 },
+    );
+    assert.deepEqual(
+      await store.readPublicActivity(runId, { afterRevision: count + 1 }),
+      { activities: [], cursor: count + 2 },
+    );
+    assert.deepEqual(decoded, [], "recent pages reuse bounded projections");
+    assert.deepEqual(await store.readPublicActivity(runId, { limit: 2 }), {
+      activities: expected.slice(0, 2),
+      cursor: 2,
+    });
+    assert.equal(
+      decoded.length,
+      count + 2,
+      "even early pages prove the complete prefix",
+    );
+    assert.deepEqual(
+      decoded.normalized,
+      [],
+      "certified history is decoded without full normalization",
+    );
+    const progressPath = join(created.directoryPath, "progress.md");
+    await writeFile(progressPath, "Stale progress.\n");
+    await store.recoverRun(created.lease);
+    assert.equal(
+      await readFile(progressPath, "utf8"),
+      [
+        "# Agent Runner Progress",
+        "",
+        `Run: \`${runId}\``,
+        `Pipeline: \`${created.state.pipelineId}\``,
+        `Revision: ${count + 2}`,
+        "",
+        "## Activity",
+        "",
+        "",
+      ].join("\n") +
+        expected
+          .map(
+            (activity) =>
+              `- ${activity.recordedAt} — ${activity.actor}/${activity.phase}/${activity.kind}: ${activity.message}\n`,
+          )
+          .join(""),
+    );
+    assert.deepEqual(decoded.normalized, []);
+    if (message === "Checkpoint recorded.") {
+      await writeFile(
+        join(created.directoryPath, "state.json"),
+        JSON.stringify(created.state),
+      );
+      await store.recoverRun(created.lease);
+      assert.equal(decoded.normalized.length, count + 2);
+      decoded.normalized.length = 0;
+      assert.deepEqual(await store.readPublicActivity(runId, { limit: 2 }), {
+        activities: expected.slice(0, 2),
+        cursor: 2,
+      });
+      assert.deepEqual(decoded.normalized, []);
+    }
+    const cold = createRunStore({ stateRoot });
+    assert.deepEqual(await cold.readPublicActivity(runId, { limit: 2 }), {
+      activities: expected.slice(0, 2),
+      cursor: 2,
+    });
+    assert.equal(decoded.normalized.length, count + 2);
+    for (let index = 0; index < 8; index += 1) {
+      const other = await store.createRun(input);
+      await other.lease.release();
+    }
+    decoded.normalized.length = 0;
+    assert.deepEqual(await store.readPublicActivity(runId, { limit: 2 }), {
+      activities: expected.slice(0, 2),
+      cursor: 2,
+    });
+    assert.equal(
+      decoded.normalized.length,
+      count + 2,
+      "evicted coverage is revalidated",
+    );
+    for (let round = 1; round <= 2; round += 1) {
+      decoded.normalized.length = 0;
+      const next = await store.transitionRun(created.lease, {
+        counters: { rounds: count + round + 1 },
+      });
+      assert.deepEqual(
+        decoded.normalized,
+        [next.revision],
+        "only appended states require semantic validation",
+      );
+    }
+    if (message === "Checkpoint recorded.") {
+      await appendFile(
+        join(created.directoryPath, "events-000010.jsonl"),
+        '{"partial":',
+      );
+      decoded.normalized.length = 0;
+      assert.deepEqual(await store.readPublicActivity(runId, { limit: 2 }), {
+        activities: expected.slice(0, 2),
+        cursor: 2,
+      });
+      assert.equal(
+        decoded.normalized.length,
+        0,
+        "complete consumed bytes retain operation-local proof",
+      );
+      decoded.normalized.length = 0;
+      await store.readPublicActivity(runId, { limit: 2 });
+      assert.equal(
+        decoded.normalized.length,
+        count + 4,
+        "partial tails are never cached",
+      );
+      await store.recoverRun(created.lease);
+    }
+    const history = await store.loadRunHistory(runId);
+    assert.deepEqual(
+      history.events.map((event) => event.revision),
+      Array.from({ length: count + 4 }, (_, index) => index + 1),
+    );
+  }
+});
+
+test("checkpoint byte overflow falls back to complete validation", async (t) => {
+  const { store, created } = await journalFixture(t);
+  await seedActivities({ created }, 1030, "Checkpoint recorded.");
+  const latest = await store.transitionRun(created.lease, {
+    pipelineState: {
+      workflowState: "IMPLEMENT",
+      records: Array(90).fill("x".repeat(100_000)),
+    },
+  });
+  await store.loadRun(latest.runId);
+  const decoded = eventDecodes(t);
+  assert.deepEqual(await store.loadRun(latest.runId), latest);
+  assert.equal(decoded.normalized.length, latest.revision);
+  decoded.normalized.length = 0;
+  assert.equal(
+    (await store.readPublicActivity(latest.runId, { limit: 1 })).activities[0]
+      .revision,
+    1,
+  );
+  assert.equal(
+    decoded.normalized.length,
+    latest.revision,
+    "unretained checkpoints still validate complete history",
+  );
+  await store.recoverRun(created.lease);
+  const progress = await readFile(
+    join(created.directoryPath, "progress.md"),
+    "utf8",
+  );
+  assert.equal(
+    progress.split("\n").filter((line) => line.startsWith("- ")).length,
+    1031,
+  );
+  decoded.normalized.length = 0;
+  const next = await store.transitionRun(created.lease, {
+    counters: { rounds: 2000 },
+  });
+  assert.equal(
+    decoded.normalized.length,
+    next.revision,
+    "unretained operation-local certificates prevent a second historical normalization",
+  );
+  let published;
+  await publishDuringStreams(
+    t,
+    join(created.directoryPath, "events-000010.jsonl"),
+    [1],
+    async () => {
+      // Keep the capture oversized without another large event.
+      published = await store.transitionRun(
+        created.lease,
+        {
+          counters: { rounds: 2001 },
+          pipelineState: { workflowState: "IMPLEMENT" },
+        },
+        { activity: concurrentActivity },
+      );
+    },
+    { afterRead: true },
+  );
+  assert.equal(
+    (await store.readPublicActivity(latest.runId, { limit: 1 })).cursor,
+    1,
+  );
+  const tail = await store.readPublicActivity(latest.runId, {
+    afterRevision: next.revision,
+  });
+  assert.deepEqual(pageEntries(tail), [
+    { revision: published.revision, message: concurrentActivity.message },
+  ]);
+  assert.equal(tail.cursor, published.revision);
+});
 
 test("replays many large journal segments under a bounded heap", async (t) => {
   const f = await fixture(t);

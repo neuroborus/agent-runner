@@ -101,6 +101,17 @@ select `test/mcp/control-plane.slow.test.js`.
 | `pipelines/polishing/test/handoff-recovery.slow.test.js`                  | Native staging binds repaired and formatted content to unchanged HEAD, preserves index bytes on refusal, and prioritizes ref drift. With hooks configured, recovery verifies complete effects, revalidates untouched effects, and rejects partial effects without repair     | Native staging or whitespace, task-input and hidden candidate guards, ref/index drift, hook isolation, legacy handoff migration, effect settlement, or validation and guidance drift before add                                       |
 | `pipelines/polishing/test/recovery-effects.slow.test.js`                  | Reopened runs preserve redacted terminal diagnostics without acceptance, recover safe partial edits under a reacquired lease, reject index or control drift, and avoid duplicate correction charges and writable dispatch                                                    | Persisted polishing `FINALIZE` diagnostics, owner-loss recovery, interrupted writable-turn index or control guards, or durable correction replay                                                                                      |
 
+## State journal replay
+
+The [state coverage map](state.md#journal-certification-and-observation)
+describes the real-store proofs that complement fast projection eviction
+tests. Select `npm run test:slow -- test/state/operator-stops.slow.test.js`
+for a plan step that changes the slow journal replay cases or their shared
+fixture, and for the state journal and operator-stop contracts in the inventory
+above. Apply it only to affected steps, including steps that move those
+replay cases between tiers. Directory-only fixture changes leave this
+focused check unselected.
+
 ## Affected runs and release gate
 
 Polishing `pipelines/polishing/test/polish-report-restatement.slow.test.js`

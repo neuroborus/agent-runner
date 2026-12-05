@@ -2065,12 +2065,13 @@ const after = (selected, mutate) => (f) => {
 const ROUTE_CASES = [
   {
     name: "a clean linked worktree retries a metadata listing race",
-    linked: true,
+    layout: "linked",
     hooks: raceMetadata,
     expect: "retry",
   },
   {
     name: "a transient lock retries with controls equal to an undisturbed query",
+    layout: "rooted",
     hooks: (f) => ({
       ...raceGit(f),
       async beforeList(path) {
@@ -2083,6 +2084,7 @@ const ROUTE_CASES = [
   },
   {
     name: "size changes are terminal",
+    layout: "rooted",
     hooks: raceOn(
       (f) => f.git,
       (value) => ({ ...churn(value), size: value.size + 1n }),
@@ -2091,6 +2093,7 @@ const ROUTE_CASES = [
   },
   {
     name: "link-count changes are terminal",
+    layout: "rooted",
     hooks: raceOn(
       (f) => f.git,
       (value) => ({ ...churn(value), nlink: value.nlink + 1n }),
@@ -2099,6 +2102,7 @@ const ROUTE_CASES = [
   },
   {
     name: "a realpath mismatch in the first guard is terminal",
+    layout: "rooted",
     hooks: (f) => {
       let guard = false;
       return {
@@ -2113,7 +2117,7 @@ const ROUTE_CASES = [
   },
   {
     name: "a substituted linked pointer before its read",
-    linked: true,
+    layout: "linked-with-alternate",
     hooks: after(
       (f, path, count, raw) => path === join(f.linked, ".git") && raw !== path,
       async (f) => {
@@ -2127,7 +2131,7 @@ const ROUTE_CASES = [
   },
   {
     name: "a substituted commondir before its read",
-    linked: true,
+    layout: "linked",
     setup: (f) => executeFile("git", ["init", "-q", join(f.root, "spare")]),
     hooks: after(
       (f, path, count, raw) =>
@@ -2145,7 +2149,7 @@ const ROUTE_CASES = [
   },
   {
     name: "a replaced gitdir target before directory inspection",
-    linked: true,
+    layout: "linked",
     hooks: after(
       (f, path, count) => path === f.metadata && count === 2,
       (f) => rebind(f.metadata),
@@ -2154,7 +2158,7 @@ const ROUTE_CASES = [
   },
   {
     name: "a replaced shared directory before its open",
-    linked: true,
+    layout: "linked",
     hooks: (f) => {
       let done = false;
       return {
@@ -2169,6 +2173,7 @@ const ROUTE_CASES = [
   },
   {
     name: "a replaced bare parent after its markers matched",
+    layout: "rooted",
     hooks: (f) => {
       let markers = false;
       return after(
@@ -2181,6 +2186,7 @@ const ROUTE_CASES = [
   },
   {
     name: "a replaced provider listing root before its open",
+    layout: "rooted",
     setup: (f) => fs.mkdir(join(f.workspacePath, ".claude")),
     hooks: after(
       (f, path) => path === join(f.workspacePath, ".claude", "HEAD"),
@@ -2190,6 +2196,7 @@ const ROUTE_CASES = [
   },
   {
     name: "a replaced nested control reached through its parent listing",
+    layout: "rooted",
     setup: (f) =>
       fs.mkdir(join(f.workspacePath, ".claude", ".codex"), { recursive: true }),
     // The next sibling probe follows selection and precedes the open.
@@ -2202,11 +2209,7 @@ const ROUTE_CASES = [
   {
     name: "a pointer to a replaced directory found after its visit",
     // `.git` and its worktree metadata are visited before `.claude/wt/.git`.
-    setup: (f) =>
-      executeFile("git", [
-        ...["-C", f.workspacePath, "worktree", "add", "-q"],
-        join(f.workspacePath, ".claude", "wt"),
-      ]),
+    layout: "nested",
     hooks: after(
       (f, path) => path === join(f.workspacePath, ".claude", "wt", ".git"),
       (f) => rebind(join(f.git, "worktrees", "wt")),
@@ -2215,6 +2218,7 @@ const ROUTE_CASES = [
   },
   {
     name: "a replaced internal alias target before inspection",
+    layout: "rooted",
     alias: true,
     hooks: (f) => {
       let done = false;
@@ -2230,6 +2234,7 @@ const ROUTE_CASES = [
   },
   {
     name: "a replaced alias before its first resolution hop",
+    layout: "rooted",
     alias: true,
     hooks: after(
       (f, path, count) =>
@@ -2243,19 +2248,21 @@ const ROUTE_CASES = [
   },
   {
     name: "replaced refs between attempts",
+    layout: "rooted",
     hooks: raceGit,
     between: (f) => rebind(join(f.git, "refs")),
     expect: "retry",
   },
   {
     name: "a swapped routing ancestor between attempts",
-    linked: true,
+    layout: "linked",
     hooks: raceMetadata,
     between: (f) => rebind(join(f.git, "worktrees")),
     expect: "retry",
   },
   {
     name: "a replaced transcript parent between attempts",
+    layout: "rooted",
     transcript: true,
     hooks: raceGit,
     between: (f) => rebind(dirname(f.transcript)),
@@ -2263,12 +2270,14 @@ const ROUTE_CASES = [
   },
   {
     name: "a new commondir between attempts",
+    layout: "rooted",
     hooks: raceGit,
     between: (f) => fs.writeFile(join(f.git, "commondir"), ".\n"),
     expect: "retry",
   },
   {
     name: "a commondir seen only by the listing",
+    layout: "rooted",
     hooks: (f) => ({
       async beforeList(path) {
         if (path === f.git) await fs.writeFile(join(f.git, "commondir"), ".\n");
@@ -2280,6 +2289,7 @@ const ROUTE_CASES = [
   },
   {
     name: "an ignored sibling write",
+    layout: "rooted",
     hooks: (f) => ({
       async beforeList(path) {
         if (path === f.git)
@@ -2297,23 +2307,33 @@ test("controls-only reacquisition retries only timestamp-only listing races of a
       const git = (...args) =>
         executeFile("git", ["-C", f.workspacePath, ...args]);
       await git("init", "-q");
-      await git(
-        ...["-c", "user.name=Test", "-c", "user.email=test@example.com"],
-        ...["commit", "-q", "--allow-empty", "-m", "initial"],
-      );
-      for (const name of ["linked", "other"])
-        await git("worktree", "add", "-q", join(f.root, name));
+      const { layout } = scenario;
+      const isLinked =
+        layout === "linked" || layout === "linked-with-alternate";
+      const linked = join(f.root, "linked");
+      if (layout !== "rooted") {
+        await git(
+          ...["-c", "user.name=Test", "-c", "user.email=test@example.com"],
+          ...["commit", "-q", "--allow-empty", "-m", "initial"],
+        );
+        if (isLinked) await git("worktree", "add", "-q", linked);
+        if (layout === "linked-with-alternate")
+          await git("worktree", "add", "-q", join(f.root, "other"));
+        if (layout === "nested")
+          await git(
+            "worktree",
+            "add",
+            "-q",
+            join(f.workspacePath, ".claude", "wt"),
+          );
+      }
+      const workspacePath = isLinked ? linked : f.workspacePath;
       Object.assign(f, {
         git: join(f.workspacePath, ".git"),
-        linked: join(f.root, "linked"),
+        linked,
         metadata: join(f.workspacePath, ".git", "worktrees", "linked"),
         // Linked transcripts probe the linked `.git` file in both roles.
-        transcript: join(
-          scenario.linked ? join(f.root, "linked") : f.workspacePath,
-          "artifacts",
-          "run",
-          "notes.md",
-        ),
+        transcript: join(workspacePath, "artifacts", "run", "notes.md"),
       });
       if (scenario.alias) {
         await fs.mkdir(join(f.workspacePath, "shared", "provider"), {
@@ -2327,7 +2347,7 @@ test("controls-only reacquisition retries only timestamp-only listing races of a
       }
       await scenario.setup?.(f);
       const query = {
-        workspacePath: scenario.linked ? f.linked : f.workspacePath,
+        workspacePath,
         paths: [f.transcript],
         stateRoot: f.stateRoot,
       };
@@ -2366,7 +2386,7 @@ test("controls-only reacquisition retries only timestamp-only listing races of a
       }
       const { controlPaths, evidence } = await retry;
       assert.deepEqual(controlPaths, undisturbed);
-      if (!scenario.linked) return;
+      if (!isLinked) return;
       // Pointer targets bind their resolved directories, never the pointer file.
       const entries = new Map(evidence.entries);
       const pointer = entries.get(`pointer:${join(f.linked, ".git")}`);
