@@ -670,7 +670,9 @@ returning-finding behavior at capacity and rejection of forged dispositions.
 It also verifies that distinct same-ID candidate and terminal grants survive
 cold final commit verification without renewing consumed authority. Genuine
 legacy receipts survive migration while unsupported downgrades fail at append
-and cold replay.
+and cold replay. The same suite verifies legacy content-grant payload binding,
+replays the recorded disposition for an evicted evidence grant and rejects its
+forged history, and preserves the consumed commit's saved terminal review.
 The [execution testing guide](../../pipelines/plan-execution/docs/testing.md#replacement-execution)
 owns the targeted invocation.
 
@@ -683,7 +685,8 @@ bounded references for large cumulative captures, request admission before
 restoration, inaccessible binary sources and absent admission support without
 candidate removal, versioned sibling finding decisions, same-ID active version
 changes and precedence, bounded overrides and disputes, revision-discovery
-capacity and product-decision outcomes, compatible-answer resume before and after
+capacity and product-decision outcomes, evidence binding and terminal-review
+acceptance and refusal, compatible-answer resume before and after
 a role receipt in all modes, refresh after a verified sibling, and renamed owned-finding
 rejection, interrupted clarification-bound plan rejection before any new effects,
 correction-grown splits with interrupted restoration and revision-discovery

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
 import test from "node:test";
 
+import { migratePipelineState } from "../../../src/pipeline-registry.js";
 import { preparePipelineMigration } from "../../../src/runner/migration.js";
 import { commitGatePassed } from "../src/gate-evidence.js";
 import { planExecutionPipeline } from "../src/index.js";
@@ -13,8 +14,11 @@ import {
 } from "../src/replacement-findings.js";
 import { CANDIDATE_REVIEW_SCHEMA, REVIEW_SCHEMA } from "../src/schemas.js";
 import {
+  atRepairVersions,
   createFindingOverrideBatch,
+  createFindingOverrideCheckpoint,
   createFixture,
+  createLegacyFindingReviewCheckpoint,
   createReplacementWorkflowFixture,
   finalizationPassed,
   findingArbitration,
@@ -503,4 +507,308 @@ test("separate same-ID grants survive replacement confirmation and cold final co
       }
     },
   );
+});
+
+test("a journaled legacy content grant migrates with only its original payload", async (t) => {
+  const review = reviewFindings("R1");
+  const fix = resolution({ id: "R1", decision: "FIX" });
+  const f = await createFixture(t, {
+    runId: "11111111-1111-4111-8111-111111111111",
+    workReviewer: [review, review],
+    workWorker: [
+      implementationCompleted(),
+      finalizationPassed(),
+      fix,
+      finalizationPassed(),
+      fix,
+    ],
+  });
+  const paused = await f.run({ maxFixRoundsPerStep: 1 });
+  assert.equal(paused.pause?.reason, "fix_limit_reached");
+  const [finding] = paused.pipelineState.findings;
+  const fingerprint = paused.pipelineState.candidateReviewedFingerprint;
+  await f.run({}, { type: "override-finding", findingId: finding.id });
+  const disposition = f.transitions.find(
+    ({ options }) => options.activity?.kind === "finding-overridden",
+  );
+  const predecessor = structuredClone(paused);
+  delete predecessor.pipelineState.findingHistory;
+  delete predecessor.pipelineState.candidateReviewResult.findingFingerprints;
+  const { store, open, lease, state } = await repairPauseStore(
+    t,
+    predecessor,
+    49,
+  );
+  await store.transitionRun(lease, {
+    pipelineState: predecessor.pipelineState,
+    pause: predecessor.pause,
+  });
+  const saved = await store.transitionRun(
+    lease,
+    {
+      ...disposition.patch,
+      pipelineState: {
+        ...withoutFindingHistory(disposition.patch.pipelineState),
+        findingOverrides: [{ findingId: finding.id, fingerprint }],
+      },
+    },
+    { activity: disposition.options.activity },
+  );
+  const migrated = await store.migrateRun(
+    lease,
+    preparePipelineMigration(saved, planExecutionPipeline),
+    {
+      activity: {
+        actor: "runner",
+        phase: "runtime",
+        kind: "migrated",
+        message: "Upgrade content finding evidence.",
+      },
+    },
+  );
+  await lease.release();
+  const reloaded = await open().loadRun(state.runId);
+  assert.deepEqual(reloaded, migrated);
+  assert.deepEqual(reloaded.pipelineState.findingOverrides, [
+    createContentFindingOverride(finding, fingerprint),
+  ]);
+  assert.equal(
+    findingOverrideApplies(reloaded.pipelineState, finding, fingerprint),
+    true,
+  );
+  assert.equal(
+    findingOverrideApplies(
+      reloaded.pipelineState,
+      { ...finding, problem: "A distinct finding with the same ID." },
+      fingerprint,
+    ),
+    false,
+  );
+});
+
+test("an evicted legacy evidence override migrates only with its recorded disposition", async (t) => {
+  const {
+    result: saved,
+    owned: finding,
+    fingerprint,
+  } = await createFindingOverrideCheckpoint(t, {
+    checkpoint: "CONFIRM",
+    evidenceOnly: "override",
+  });
+  assert.equal(saved.pause?.reason, "finalization_evidence_rejected");
+  const { pipelineState } = saved;
+  const grant = { findingId: finding.id, fingerprint };
+  const feedback = {
+    ...pipelineState.finalizationRecovery.feedback,
+    findings: [finding],
+  };
+  const predecessor = {
+    ...pipelineState,
+    findingOverrides: [],
+    candidateReviewResult: {
+      status: "APPROVED",
+      findingIds: [],
+      fingerprint: pipelineState.candidateReviewResult.fingerprint,
+    },
+    finalizationRecovery: { ...pipelineState.finalizationRecovery, feedback },
+    replacementExecution: {
+      ...pipelineState.replacementExecution,
+      findingAccounting:
+        pipelineState.replacementExecution.findingAccounting.map((entry) => ({
+          ...entry,
+          findingOverrides: [],
+        })),
+    },
+  };
+  const { store, open, lease, state, statePath, eventsPath, readBytes } =
+    await repairPauseStore(t, { ...saved, pipelineState: predecessor }, 49);
+  const [, journal] = await readBytes();
+  const initial = atRepairVersions(state, 33, 49);
+  await writeFile(statePath, JSON.stringify(initial));
+  const first = { ...JSON.parse(journal), schemaVersion: 33, state: initial };
+  await writeFile(eventsPath, `${JSON.stringify(first)}\n`);
+
+  await store.transitionRun(lease, {
+    pipelineState: predecessor,
+    pause: saved.pause,
+  });
+  const accounting = predecessor.replacementExecution.findingAccounting;
+  assert.ok(accounting.some(({ id }) => id === finding.id));
+  const overridden = {
+    ...predecessor,
+    workflowState: "FINALIZE",
+    findingOverrides: [grant],
+    finalizationRecovery: {
+      ...predecessor.finalizationRecovery,
+      feedback: { ...feedback, findings: [], finalizationFindingIds: [] },
+    },
+    replacementExecution: {
+      ...predecessor.replacementExecution,
+      findingAccounting: accounting.map((entry) =>
+        entry.id === finding.id
+          ? { ...entry, findingOverrides: [grant] }
+          : entry,
+      ),
+    },
+  };
+  await store.transitionRun(
+    lease,
+    { pipelineState: overridden, pause: null },
+    {
+      activity: {
+        actor: "runner",
+        phase: "finalization",
+        kind: "finding-overridden",
+        message: "Terminal evidence finding explicitly overridden.",
+      },
+    },
+  );
+  const subsequentOverrides = Array.from({ length: 32 }, (_, index) => ({
+    findingId: `R${index + 2}`,
+    fingerprint,
+  }));
+  await store.transitionRun(lease, {
+    pipelineState: { ...overridden, findingOverrides: subsequentOverrides },
+  });
+  await lease.release();
+
+  const cold = open();
+  const evicted = await cold.loadRun(state.runId);
+  assert.deepEqual(
+    evicted.pipelineState.replacementExecution.findingAccounting.find(
+      ({ id }) => id === finding.id,
+    ).findingOverrides,
+    [grant],
+  );
+  const coldLease = await cold.acquireRunLease(state.runId);
+  try {
+    await cold.migrateRun(
+      coldLease,
+      preparePipelineMigration(evicted, planExecutionPipeline),
+      {
+        activity: {
+          actor: "runner",
+          phase: "runtime",
+          kind: "migrated",
+          message: "Upgrade terminal finding evidence.",
+        },
+      },
+    );
+  } finally {
+    await coldLease.release();
+  }
+  const reloaded = await open().loadRun(state.runId);
+  assert.equal(reloaded.schemaVersion, 34);
+  assert.deepEqual(
+    reloaded.pipelineState.findingOverrides,
+    subsequentOverrides,
+  );
+  assert.deepEqual(
+    reloaded.pipelineState.replacementExecution.findingAccounting,
+    accounting,
+  );
+  assert.equal(
+    findingOverrideApplies(reloaded.pipelineState, finding, fingerprint),
+    false,
+  );
+  const { events } = await cold.loadRunHistory(state.runId, {
+    includeMigrationProof: true,
+  });
+  assert.ok(
+    events.some(({ activity }) => activity?.kind === "finding-overridden"),
+  );
+
+  // Replay the alternative predecessor continuation where the ledger projects
+  // its saved grant into working state again before migration.
+  const restored = { ...evicted, pipelineState: overridden };
+  const proof = planExecutionPipeline.assertProposedTransition(
+    evicted,
+    restored,
+    null,
+    events.at(-1).migrationProof,
+  );
+  const migrated = migratePipelineState(restored, 50, proof);
+  assert.equal(findingOverrideApplies(migrated, finding, fingerprint), false);
+  assert.equal(
+    findingOverrideApplies(migrated, finding, fingerprint, true),
+    true,
+  );
+
+  const [, migratedJournal] = await readBytes();
+  const unprovenJournal = migratedJournal
+    .trimEnd()
+    .split("\n")
+    .map((line) => {
+      const event = JSON.parse(line);
+      return event.activity?.kind === "finding-overridden"
+        ? JSON.stringify({ ...event, activity: null })
+        : line;
+    })
+    .join("\n");
+  await writeFile(eventsPath, `${unprovenJournal}\n`);
+  await assert.rejects(
+    open().loadRun(state.runId),
+    (error) =>
+      error.cause?.message ===
+      "Migrated finding authority must match the predecessor and its journaled dispositions.",
+  );
+  await writeFile(eventsPath, migratedJournal);
+});
+
+test("a consumed commit retains its saved legacy terminal finding review", async (t) => {
+  const checkpoint = await createFindingOverrideCheckpoint(t, {
+    checkpoint: "CONFIRM",
+    evidenceOnly: "override",
+  });
+  assert.equal(
+    checkpoint.result.pause?.reason,
+    "finalization_evidence_rejected",
+  );
+  const { legacy } = await createLegacyFindingReviewCheckpoint(checkpoint);
+  const { pipelineState } = preparePipelineMigration(
+    legacy,
+    planExecutionPipeline,
+  );
+  const { store, open, lease, state, statePath, eventsPath, readBytes } =
+    await repairPauseStore(
+      t,
+      { ...legacy, pause: { resumeState: "COMMIT" } },
+      49,
+    );
+  const predecessor = atRepairVersions(state, 33, 49);
+  const [, journal] = await readBytes();
+  const event = {
+    ...JSON.parse(journal),
+    schemaVersion: 33,
+    state: predecessor,
+  };
+  await writeFile(eventsPath, `${JSON.stringify(event)}\n`);
+  await writeFile(statePath, JSON.stringify(predecessor));
+
+  const migrated = await store.migrateRun(
+    lease,
+    {
+      pipelineStateVersion: planExecutionPipeline.stateVersion,
+      pipelineState,
+    },
+    {
+      activity: {
+        actor: "runner",
+        phase: "runtime",
+        kind: "migrated",
+        message: "Upgrade terminal finding evidence.",
+      },
+    },
+  );
+  assert.equal(migrated.schemaVersion, 34);
+  const before = await readBytes();
+  await assert.rejects(
+    store.transitionRun(lease, {
+      pipelineState: { ...pipelineState, previousFindings: [] },
+    }),
+    /requires its saved predecessor/u,
+  );
+  assert.deepEqual(await readBytes(), before);
+  await lease.release();
+  assert.deepEqual(await open().loadRun(state.runId), migrated);
 });

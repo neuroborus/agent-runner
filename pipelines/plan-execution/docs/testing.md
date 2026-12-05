@@ -284,9 +284,10 @@ when changing pending assessment reservation, cold continuation or settlement.
 The fast replacement suite also covers sibling finding ownership, version
 changes, bounded overrides and disputes, and same-ID precedence with injected
 effects. It retains injected confirmation, completed-step mapping and
-verification-only routing for consumed commits. All modes retain coverage for
-default eligibility on new commit-plan runs, disabled legacy eligibility, and an
-explicit opt-out after runtime settings change.
+verification-only routing for consumed commits, along with evidence binding
+and acceptance and refusal at finding checkpoints. All modes retain coverage
+for default eligibility on new commit-plan runs, disabled legacy eligibility,
+and an explicit opt-out after runtime settings change.
 
 The slow `replacement-findings.slow.test.js` suite verifies historical finding
 dispositions through strict append and cold replay, including decisions restored
@@ -295,11 +296,15 @@ grant after a full candidate override batch. It also reloads the distinct
 same-ID candidate and terminal grants to verify the final commit using the
 consumed authorization without replay or renewal. The same history preserves
 genuine legacy receipts through migration and rejects forged receipt downgrades
-at append and cold replay. Both tiers share the injected replacement workflow
-and override-batch setup.
+at append and cold replay. Legacy migration cases bind a journaled content
+grant to its original payload, require the recorded disposition for an evicted
+evidence grant, and retain the saved terminal review of a consumed commit.
+Both tiers share the injected replacement workflow, override-batch setup,
+and evidence-rejection and consumed-commit checkpoint builders.
 Run `npm run test:slow -- pipelines/plan-execution/test/replacement-findings.slow.test.js`
-when changing historical finding dispositions, retained override replay, or
-consumed-commit recovery that depends on retained finding receipts.
+when changing historical finding dispositions, retained override replay,
+legacy finding migration or consumed-commit recovery that depends on retained
+finding receipts.
 
 ## Validation scheduling and diagnostics
 

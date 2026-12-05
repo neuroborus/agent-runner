@@ -3,6 +3,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { createRunStore } from "../../../../src/pipeline-registry.js";
+import { runRuntimeCompatibility } from "../../../../src/state/index.js";
+
+export function atRepairVersions(run, schemaVersion, pipelineStateVersion) {
+  return {
+    ...run,
+    schemaVersion,
+    pipelineStateVersion,
+    runtimeCompatibility: {
+      ...runRuntimeCompatibility({ ...run, pipelineStateVersion }),
+      runStateVersion: schemaVersion,
+    },
+  };
+}
 
 export function withoutFindingHistory({ findingHistory: _history, ...state }) {
   return state;

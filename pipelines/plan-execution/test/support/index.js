@@ -3,6 +3,11 @@ export {
   removeUnchangedEvents,
 } from "./legacy-recovery.js";
 export {
+  createFindingOverrideCheckpoint,
+  createLegacyFindingReviewCheckpoint,
+} from "./replacement-finding-checkpoints.js";
+export {
+  atRepairVersions,
   repairPauseStore,
   withoutFindingHistory,
 } from "./replacement-history.js";
