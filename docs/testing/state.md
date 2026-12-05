@@ -27,10 +27,11 @@ The state preparation suite also owns leased pipeline-migration rebinding of
 the admission state fingerprint across cold reload. It preserves all source,
 input, policy, role and accounting declarations and rejects attempted changes,
 including workflow advancement or rebinding without increasing the version.
-The Runner preparation suite's legacy pending-audit case exercises the actual
-audit migrations through version 12, including the nullable recovery defaults,
-before capture. These focused cases retain the complete slow release gate for
-persisted/lifecycle changes.
+The legacy pending-audit case in `test/runner-audit-recovery.slow.test.js`
+exercises a common-envelope version-25, audit version-6 run through the current
+audit migrations, including the nullable recovery defaults, before capture.
+These focused cases retain the complete slow release gate for persisted/lifecycle
+changes.
 
 ## Unfinished-work preservation
 

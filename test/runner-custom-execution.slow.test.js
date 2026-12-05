@@ -2113,6 +2113,8 @@ test("cold custom acceptance settles a pending or accepted receipt during a trus
       assert.equal(record.previous, first.receipt);
       const providerCalls = f.calls.length;
       assert.equal(f.trustedCalls.length, 2);
+      const { events: before } = await f.store.loadRunHistory(f.runId);
+      assert.equal(before.at(-1).revision, saved.revision);
 
       unavailable = true;
       const { run } = await f.run({ cold: true });
@@ -2126,6 +2128,7 @@ test("cold custom acceptance settles a pending or accepted receipt during a trus
       assert.deepEqual(run.counters, saved.counters);
 
       const { events } = await f.store.loadRunHistory(f.runId);
+      assert.deepEqual(events.slice(0, before.length), before);
       const settlement = events.flatMap(({ revision, state }, index) => {
         const previous = events[index - 1]?.state.pipelineState;
         const current = state.pipelineState;
@@ -2385,8 +2388,8 @@ test("cold custom acceptance settles the original receipt after a legacy gate mi
 test("durable custom authoring and execution settle reviewed steps across interrupted confirmation", async (t) => {
   let interrupt = true;
   let preparationInterrupted = false;
-  let preparationCounters;
-  let preparationRecovered = false;
+  let interrupted;
+  let implementationRevision;
   const lostPreparation = new Error("Prepared identity response lost");
   const f = await customExecutionFixture(t, "combined", {
     durable: true,
@@ -2403,12 +2406,23 @@ test("durable custom authoring and execution settle reviewed steps across interr
     },
     beforeTurn({ saved }) {
       if (
-        preparationCounters &&
+        interrupted &&
         saved.pipelineState.currentStep === 1 &&
         saved.activeTurn.phase === "implement"
       ) {
-        assert.deepEqual(saved.counters, preparationCounters);
-        preparationRecovered = true;
+        const { prepared } =
+          interrupted.pipelineState.customResults.preparation;
+        assert.deepEqual(saved.counters, interrupted.counters);
+        assert.deepEqual(saved.providerPolicies, interrupted.providerPolicies);
+        assert.equal(saved.pipelineState.customResults.preparation, null);
+        assert.deepEqual(saved.pipelineState.customResults.preparedRoots, [
+          prepared,
+        ]);
+        assert.deepEqual(
+          saved.pipelineState.repositoryBaseline.outputs,
+          interrupted.pipelineState.repositoryBaseline.outputs,
+        );
+        implementationRevision = saved.revision;
       }
       if (
         interrupt &&
@@ -2423,14 +2437,24 @@ test("durable custom authoring and execution settle reviewed steps across interr
     },
   });
   await assert.rejects(f.run(), (error) => error === lostPreparation);
-  const interrupted = await f.store.loadRun(f.runId);
-  preparationCounters = structuredClone(interrupted.counters);
-  const prepared = interrupted.pipelineState.customResults.preparation.prepared;
-  assert.deepEqual(
-    interrupted.pipelineState.repositoryBaseline.outputs[0].entry.identity,
-    prepared.identity,
-  );
-  assert.equal(interrupted.pipelineState.customWritePolicy, null);
+  interrupted = await f.store.loadRun(f.runId);
+  const { customResults, repositoryBaseline, customWritePolicy } =
+    interrupted.pipelineState;
+  const { prepared } = customResults.preparation;
+  assert.deepEqual(customResults.preparedRoots, []);
+  assert.equal(Object.hasOwn(repositoryBaseline, "entries"), false);
+  const [output] = repositoryBaseline.outputs;
+  assert.equal(output.path, prepared.path);
+  assert.equal(output.entry.kind, "directory");
+  assert.deepEqual(output.entry.identity, prepared.identity);
+  assert.equal(output.descendantCount, 0);
+  const stat = await lstat(prepared.path, { bigint: true });
+  assert.deepEqual(prepared.identity, {
+    device: String(stat.dev),
+    inode: String(stat.ino),
+    mode: String(stat.mode),
+  });
+  assert.equal(customWritePolicy, null);
   assert.equal(
     f.calls.some(({ request }) => request.access === "workspace-write"),
     false,
@@ -2442,19 +2466,34 @@ test("durable custom authoring and execution settle reviewed steps across interr
     prepared,
   ]);
   assert.deepEqual(paused.run.providerPolicies, interrupted.providerPolicies);
-  assert.equal(preparationRecovered, true);
+  const { events } = await f.store.loadRunHistory(f.runId);
+  const promotion = events.find(
+    ({ revision, state }) =>
+      revision > interrupted.revision &&
+      state.pipelineState.customResults.preparedRoots.length === 1,
+  );
+  assert.ok(promotion);
+  assert.ok(promotion.revision < implementationRevision);
+  assert.equal(promotion.state.pipelineState.customResults.preparation, null);
+  assert.deepEqual(promotion.state.pipelineState.customResults.preparedRoots, [
+    prepared,
+  ]);
+  assert.deepEqual(promotion.state.pipelineState.repositoryBaseline.outputs, [
+    output,
+  ]);
   assert.equal(paused.run.pipelineState.customResults.accepted.length, 1);
   const writePolicy = paused.run.pipelineState.customWritePolicy;
   assert.deepEqual(writePolicy.supportedAccess, ["workspace-write"]);
-  const receipt = paused.run.pipelineState.customResults.accepted[0].receipt;
+  const [receipt] = paused.run.pipelineState.customResults.accepted;
+  const calls = f.calls.length;
   const resumed = await f.run({ cold: true });
   assert.equal(
     resumed.run.pipelineState.workflowState,
     "DONE",
     JSON.stringify(resumed.run.pause),
   );
-  assert.equal(
-    resumed.run.pipelineState.customResults.accepted[0].receipt,
+  assert.deepEqual(
+    resumed.run.pipelineState.customResults.accepted[0],
     receipt,
   );
   assert.equal(resumed.run.pipelineState.customResults.accepted.length, 2);
@@ -2465,6 +2504,18 @@ test("durable custom authoring and execution settle reviewed steps across interr
   assert.deepEqual(resumed.run.counters, paused.run.counters);
   assert.deepEqual(resumed.run.pipelineState.completedCommits, []);
   assert.equal(f.calls.filter(({ phase }) => phase === "implement").length, 2);
+  const retried = f.calls.slice(calls);
+  assert.deepEqual(
+    retried.map(({ phase, step }) => [phase, step]),
+    [["confirm", 2]],
+  );
+  const { prompt, recoveryPrompt } = retried[0].request;
+  for (const value of [prompt, recoveryPrompt])
+    if (value !== undefined)
+      assert.match(
+        value,
+        /Source observation or overlap alone is not a violation/u,
+      );
   assert.match(await readFile(f.output, "utf8"), /source.md/u);
   assert.ok(f.probes.some(({ access }) => access === "workspace-write"));
   assert.ok(

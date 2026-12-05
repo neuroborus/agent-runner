@@ -9,10 +9,13 @@ import { PROVIDER_REGISTRY } from "../src/agents/index.js";
 import {
   createExecutionAdapter,
   createFixture,
-  customExecutionFixture as fixture,
+  customExecutionFixture,
   PLAN,
   runnerFor,
 } from "./support/index.js";
+
+const fixture = (t, mode, options) =>
+  customExecutionFixture(t, mode, { admit: false, ...options });
 
 for (const backend of ["codex", "claude"]) {
   test(`${backend} rejects a missing slashless custom output before preparation or writable work`, async (t) => {
@@ -40,11 +43,13 @@ for (const backend of ["codex", "claude"]) {
 
 test("a backend with exact-file creation accepts an absent slashless output without directory preparation", async (t) => {
   const f = await fixture(t, "combined", {
+    admit: true,
     outputDeclaration: "reports/summary.md",
     assertOutputReady: ({ preparableOutputPaths }) => {
       assert.deepEqual(preparableOutputPaths, []);
     },
   });
+  assert.deepEqual(f.currentRun.workspace.policy.outputPaths, [f.output]);
   const { run } = await f.run();
   assert.equal(
     run.pipelineState.workflowState,
@@ -59,7 +64,7 @@ test("a backend with exact-file creation accepts an absent slashless output with
 test("all custom directory parents must exist before any new root is prepared", async (t) => {
   const f = await fixture(t, "combined", {
     missingOutputRoot: true,
-    outputDeclarations: ["reports/", "missing/child/"],
+    outputDeclarations: ["reports/", "unavailable/child/"],
   });
   await assert.rejects(f.run(), { code: "ERR_WORKSPACE_PATH" });
   assert.equal(f.currentRun.pipelineState.customResults, null);
@@ -132,6 +137,20 @@ test("project commit selection overrides a runner custom default before executio
 for (const mode of ["independent", "lazy", "combined"]) {
   test(`${mode} executes sequential analysis and output steps without Git or automatic coding checks`, async (t) => {
     const f = await fixture(t, mode);
+    const { providerPolicies } = f.currentRun;
+    assert.deepEqual(
+      f.probes.map(({ access }) => access),
+      mode === "lazy" ? ["read-only"] : ["read-only", "read-only"],
+    );
+    assert.deepEqual(providerPolicies.worker.supportedAccess, ["read-only"]);
+    if (mode === "lazy") {
+      assert.deepEqual(Object.keys(providerPolicies), ["worker"]);
+    } else {
+      assert.deepEqual(providerPolicies.reviewer.supportedAccess, [
+        "read-only",
+      ]);
+      assert.equal(providerPolicies.arbiter, null);
+    }
     const { run } = await f.run();
     assert.equal(
       run.pipelineState.workflowState,
@@ -187,43 +206,6 @@ for (const mode of ["independent", "lazy", "combined"]) {
     }
   });
 }
-
-test("custom reconstruction retains earlier acceptance and retries only the interrupted confirmation", async (t) => {
-  let interrupt = true;
-  const f = await fixture(t, "combined", {
-    beforeTurn({ saved }) {
-      if (
-        interrupt &&
-        saved.pipelineState.currentStep === 2 &&
-        saved.activeTurn.phase === "confirm"
-      ) {
-        interrupt = false;
-        throw Object.assign(new Error("Provider temporarily unavailable"), {
-          recoverable: true,
-        });
-      }
-    },
-  });
-  const paused = await f.run();
-  assert.equal(paused.run.pipelineState.customResults.accepted.length, 1);
-  assert.equal(paused.run.pause.reason, "backend_unavailable");
-  const resumed = await f.run();
-  assert.equal(
-    resumed.run.pipelineState.workflowState,
-    "DONE",
-    JSON.stringify(resumed.run.pause),
-  );
-  assert.equal(f.calls.filter((call) => call.phase === "implement").length, 2);
-  const retried = f.calls
-    .filter((call) => call.step === 2 && call.phase === "confirm")
-    .at(-1);
-  for (const prompt of [retried.request.prompt, retried.request.recoveryPrompt])
-    if (prompt !== undefined)
-      assert.match(
-        prompt,
-        /Source observation or overlap alone is not a violation/u,
-      );
-});
 
 test("custom reconstruction rejects writable policy drift before another turn", async (t) => {
   let interrupted = false;
@@ -670,15 +652,28 @@ test("interrupted accepted-result publication advances without repeating impleme
     },
   });
   await assert.rejects(f.run(), (error) => error === failure);
-  const firstStepCalls = f.calls.filter(({ step }) => step === 1).length;
-  const resumed = await f.run();
+  const saved = f.currentRun.pipelineState;
+  assert.equal(saved.workflowState, "ACCEPT");
+  assert.equal(saved.currentStep, 1);
+  assert.equal(saved.customResults.pending, null);
+  const [first] = saved.customResults.accepted;
+  assert.equal(first.step, 1);
+  const calls = f.calls.length;
+  const { run } = await f.run();
   assert.equal(
-    resumed.run.pipelineState.workflowState,
+    run.pipelineState.workflowState,
     "DONE",
-    JSON.stringify(resumed.run.pause),
+    JSON.stringify(run.pause),
   );
-  assert.equal(f.calls.filter(({ step }) => step === 1).length, firstStepCalls);
-  assert.equal(resumed.run.pipelineState.customResults.accepted.length, 2);
+  assert.ok(f.calls.slice(calls).every(({ step }) => step === 2));
+  const { accepted, pending } = run.pipelineState.customResults;
+  assert.equal(pending, null);
+  assert.deepEqual(
+    accepted.map(({ step }) => step),
+    [1, 2],
+  );
+  assert.deepEqual(accepted[0], first);
+  assert.equal(accepted[1].previous, first.receipt);
 });
 
 test("custom acceptance settles before an outage pauses the next implementation", async (t) => {
@@ -699,8 +694,14 @@ test("custom acceptance settles before an outage pauses the next implementation"
     trustedValidation: {
       async preflight() {
         if (!unavailable) return;
-        const { workflowState, currentStep } = f.currentRun.pipelineState;
-        preflights.push([workflowState, currentStep]);
+        const { workflowState, currentStep, customResults } =
+          f.currentRun.pipelineState;
+        preflights.push({
+          workflowState,
+          currentStep,
+          accepted: customResults.accepted,
+        });
+        assert.equal(customResults.pending, null);
         throw Object.assign(new Error("Fixture capability unavailable"), {
           code: "ERR_TRUSTED_VALIDATION_CAPABILITY_UNAVAILABLE",
         });
@@ -736,7 +737,13 @@ test("custom acceptance settles before an outage pauses the next implementation"
     paused.pipelineState.customResults.accepted.map(({ step }) => step),
     [1],
   );
-  assert.deepEqual(preflights, [["IMPLEMENT", 2]]);
+  assert.deepEqual(preflights, [
+    {
+      workflowState: "IMPLEMENT",
+      currentStep: 2,
+      accepted: paused.pipelineState.customResults.accepted,
+    },
+  ]);
   assert.equal(f.calls.length, calls);
   assert.equal(inspections, checked);
   assert.equal(f.trustedCalls.length, 1);
@@ -784,6 +791,16 @@ test("output preparation saves its verified baseline with the identity before in
         interrupted = true;
         throw failure;
       }
+    },
+    beforeTurn({ saved }) {
+      const state = saved.pipelineState;
+      if (state.currentStep !== 1 || saved.activeTurn.phase !== "implement")
+        return;
+      assert.deepEqual(state.customResults.preparedRoots, [prepared]);
+      assert.deepEqual(
+        state.repositoryBaseline.outputs[0].entry.identity,
+        prepared.identity,
+      );
     },
   });
   await assert.rejects(f.run(), (error) => error === failure);
@@ -935,6 +952,7 @@ test("a legacy full baseline above state capacity stops for a fresh custom run",
 test("custom resume prepares missing outputs after ledger initialization was interrupted", async (t) => {
   let interrupted = false;
   const failure = new Error("Ledger initialization response lost");
+  const phases = [];
   const f = await fixture(t, "combined", {
     missingOutputRoot: true,
     afterTransition(saved) {
@@ -948,20 +966,30 @@ test("custom resume prepares missing outputs after ledger initialization was int
         interrupted = true;
         throw failure;
       }
+      if (ledger?.preparedRoots.length && phases.length === 0)
+        phases.push("prepared");
+    },
+    async beforeTurn({ saved }) {
+      if (saved.activeTurn.phase !== "implement") return;
+      const { preparation, preparedRoots } = saved.pipelineState.customResults;
+      assert.equal(preparation, null);
+      assert.equal(preparedRoots.length, 1);
+      assert.ok((await lstat(preparedRoots[0].path)).isDirectory());
+      phases.push(`implement-${saved.pipelineState.currentStep}`);
     },
   });
   await assert.rejects(f.run(), (error) => error === failure);
-  assert.equal(
-    f.calls.some(({ phase }) => phase === "implement"),
-    false,
-  );
+  await assert.rejects(lstat(join(f.projectPath, "reports")), {
+    code: "ENOENT",
+  });
+  assert.deepEqual(phases, []);
   const { run } = await f.run();
   assert.equal(
     run.pipelineState.workflowState,
     "DONE",
     JSON.stringify(run.pause),
   );
-  assert.equal(run.pipelineState.customResults.preparedRoots.length, 1);
+  assert.deepEqual(phases, ["prepared", "implement-1", "implement-2"]);
   assert.equal(run.pipelineState.customResults.accepted.length, 2);
 });
 
@@ -1113,7 +1141,7 @@ test("inactive custom results receive bounded output correction without acceptin
 });
 
 test("repository-contained custom execution shares canonical exclusion and leaves Git controls untouched", async (t) => {
-  const f = await fixture(t, "combined", { contained: true });
+  const f = await fixture(t, "combined", { admit: true, contained: true });
   const paths = ["HEAD", "config"].map((name) =>
     join(f.repositoryPath, ".git", name),
   );

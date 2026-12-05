@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   mkdir,
   mkdtemp,
@@ -9,24 +9,36 @@ import {
   writeFile,
   lstat,
 } from "node:fs/promises";
+import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 import { serializeCustomPlan } from "@agent-runner/custom-plan";
+import {
+  planExecutionPipeline,
+  runPlanExecution,
+} from "@agent-runner/plan-execution";
 import { createClarificationService } from "../../src/clarifications/index.js";
 import {
   DEFAULT_ARTIFACT_ROOT,
   inspectFinalizationFile,
   parseRunnerConfiguration,
   PROJECT_CONFIG_FILENAME,
+  resolvePipelineConfiguration,
 } from "../../src/config/index.js";
 import { createRunner } from "../../src/runner/index.js";
+import { probeRequiredRoles } from "../../src/runner/roles.js";
 import { createRunStore } from "../../src/pipeline-registry.js";
-
-import { runPlanExecution } from "@agent-runner/plan-execution";
-import { directorySafety } from "../../src/runner/workspace.js";
+import {
+  providerInactivityFingerprint,
+  RUN_STATE_SCHEMA_VERSION,
+  runRuntimeCompatibility,
+} from "../../src/state/index.js";
+import { normalizeRunState } from "../../src/state/validation.js";
 import { trustedValidationFailureEvidence } from "../../src/trusted-validation/index.js";
 import { createWorkspaceService } from "../../src/workspace/index.js";
+import { inspectOutputDirectory } from "../../src/workspace/output-directory.js";
+import { compactPaths } from "../../src/workspace/paths.js";
 import { PROVIDER_REGISTRY } from "../../src/agents/index.js";
 import { executeFile } from "./runner.js";
 
@@ -37,6 +49,129 @@ const criteria = [
     condition: "Trace each conclusion to the supplied evidence.",
   },
 ];
+const digest = (value) =>
+  createHash("sha256").update(JSON.stringify(value)).digest("hex");
+
+// Policy tests start at the created checkpoint without writing a run journal.
+// Admission and cold recovery use the real Runner in the callers that own them.
+async function createdCustomRun({
+  configuration,
+  projectPath,
+  taskPath,
+  stateRoot,
+  plan,
+  adapters,
+}) {
+  const {
+    id: pipelineId,
+    stateVersion: pipelineStateVersion,
+    workflow,
+  } = planExecutionPipeline;
+  const runId = randomUUID();
+  const {
+    settings,
+    roles,
+    artifactRoot,
+    trustedValidation,
+    availabilityPolicy,
+    providerInactivityTimeoutMs,
+    clientAttribution,
+    clientAttributionFingerprint,
+  } = resolvePipelineConfiguration(pipelineId, configuration);
+  const selection = await planExecutionPipeline.resolveWorkspace({
+    projectPath,
+    runId,
+    artifactRoot,
+    settingOverrides: settings,
+    readTaskInput: async () => plan,
+  });
+  const policy = {
+    kind: selection.kind,
+    workspacePath: projectPath,
+    taskPath,
+    stateRoot,
+    inputPaths: ["plan.md", "task.md"].map((name) => join(taskPath, name)),
+    sourcePaths: selection.sourcePaths,
+    outputPaths: compactPaths(
+      selection.outputPaths.map((path) => resolve(projectPath, path)),
+    ),
+    configurationPaths: [],
+    infrastructurePaths: selection.infrastructurePaths,
+    artifactPaths: selection.artifactPaths,
+  };
+  const providerPolicies = await probeRequiredRoles(
+    planExecutionPipeline,
+    roles,
+    adapters,
+    null,
+    PROVIDER_REGISTRY,
+    policy,
+  );
+  const timestamp = "2026-01-01T00:00:00.000Z";
+  const run = normalizeRunState({
+    schemaVersion: RUN_STATE_SCHEMA_VERSION,
+    revision: 1,
+    runId,
+    pipelineId,
+    pipelineStateVersion,
+    runtimeCompatibility: runRuntimeCompatibility({
+      pipelineId,
+      pipelineStateVersion,
+    }),
+    projectPath,
+    taskPath,
+    workspace: {
+      schemaVersion: 1,
+      kind: selection.kind,
+      lease: selection.lease,
+      leasePath: projectPath,
+      policy,
+      bindingFingerprint: digest(policy),
+      protectedFingerprint: digest(plan),
+      ancestorBindings: [],
+      absentInputPaths: ["clarifications.md", "context.md"].map((name) =>
+        join(taskPath, name),
+      ),
+      retrievalPermissions: [],
+    },
+    workspacePreparation: null,
+    projectConfigurationProtection: null,
+    roles,
+    providerPolicies,
+    clientAttribution,
+    clientAttributionFingerprint,
+    availabilityPolicy,
+    availabilityRetry: null,
+    providerInactivityTimeoutMs,
+    providerInactivityFingerprint: providerInactivityFingerprint(
+      providerInactivityTimeoutMs,
+    ),
+    inactivityRecovery: null,
+    observations: null,
+    modelCompletionReceipts: {},
+    counters: {},
+    hashes: {},
+    pause: null,
+    sessionLineage: { source: null, sourceProfile: null, children: [] },
+    activeTurn: null,
+    executionProcess: null,
+    executionResource: null,
+    preparation: null,
+    preservationRecords: [],
+    stopRequest: null,
+    pipelineState: workflow.createState({
+      artifactRoot,
+      clarificationRoot: projectPath,
+      settings,
+      trustedValidation,
+    }),
+    createdAt: timestamp,
+    updatedAt: timestamp,
+  });
+  planExecutionPipeline.assertInitialRun(run);
+  workflow.validateRun(run);
+  return run;
+}
 
 export async function customExecutionFixture(
   t,
@@ -48,6 +183,7 @@ export async function customExecutionFixture(
     trusted = false,
     trustedValidation: trustedOverrides,
     durable = false,
+    admit = true,
     contained = false,
     finalization = "auto",
     missingOutputRoot = false,
@@ -74,6 +210,7 @@ export async function customExecutionFixture(
     ? join(repositoryPath, "workspace")
     : join(root, "workspace");
   const taskPath = join(root, "task");
+  const stateRoot = join(root, "state");
   const output = join(projectPath, "reports", "summary.md");
   // A missing output root is declared as a directory for authoring and execution.
   const outputDeclaration =
@@ -152,7 +289,7 @@ export async function customExecutionFixture(
     })),
   });
   if (!author) await writeFile(join(taskPath, "plan.md"), plan);
-  const store = createRunStore({ stateRoot: join(root, "state") });
+  const store = createRunStore({ stateRoot });
   const calls = [];
   const probes = [];
   const trustedCalls = [];
@@ -451,18 +588,21 @@ export async function customExecutionFixture(
   };
   const openRunner = (runStore) =>
     createRunner({ ...runnerOptions, runStore: wrapRunStore(runStore) });
-  const runner = openRunner(
-    durable && afterTransition
-      ? {
-          ...store,
-          async transitionRun(...args) {
-            const saved = await store.transitionRun(...args);
-            await afterTransition(saved);
-            return saved;
-          },
-        }
-      : store,
-  );
+  const runner =
+    durable || admit
+      ? openRunner(
+          durable && afterTransition
+            ? {
+                ...store,
+                async transitionRun(...args) {
+                  const saved = await store.transitionRun(...args);
+                  await afterTransition(saved);
+                  return saved;
+                },
+              }
+            : store,
+        )
+      : null;
   if (author) {
     runId = authoringRunId = (
       await runner.create({
@@ -480,17 +620,27 @@ export async function customExecutionFixture(
     assert.equal(await readFile(join(taskPath, "plan.md"), "utf8"), plan);
     calls.length = 0;
   }
-  const created = await runner.create({
-    pipelineId: "plan-execution",
-    projectPath,
-    taskPath,
-    executionOverrides,
-  });
-  runId = created.run.runId;
+  const createdRun = runner
+    ? (
+        await runner.create({
+          pipelineId: "plan-execution",
+          projectPath,
+          taskPath,
+          executionOverrides,
+        })
+      ).run
+    : await createdCustomRun({
+        configuration: await runnerOptions.loadConfiguration(),
+        projectPath,
+        taskPath,
+        stateRoot,
+        plan,
+        adapters: runnerOptions.adapters,
+      });
+  runId = createdRun.runId;
+  if (!runner && missingOutputRoot) await mkdir(stateRoot, { mode: 0o700 });
   const workspaceService = createWorkspaceService();
-  const safety = directorySafety(created.run.workspace, workspaceService);
-  const digest = (value) =>
-    createHash("sha256").update(JSON.stringify(value)).digest("hex");
+  const { policy } = createdRun.workspace;
   // Mirror real capture: every entry under the workspace, with artifacts
   // filtered from entries but retained in the identity fingerprint.
   async function capture(path, entries = []) {
@@ -536,7 +686,7 @@ export async function customExecutionFixture(
       schemaVersion: 1,
       projectPath,
       workspacePath: projectPath,
-      outputPaths: created.run.workspace.policy.outputPaths,
+      outputPaths: policy.outputPaths,
       allowedPaths,
       entries: entries.filter(
         ({ path }) =>
@@ -576,35 +726,12 @@ export async function customExecutionFixture(
         after: await snapshot({ allowedPaths: before.allowedPaths ?? [] }),
       });
     },
-    inspectPath: safety.inspectPath,
-    async inspectOutputDirectory(path) {
-      if (missingOutputRoot) return safety.inspectOutputDirectory(path);
-      const stat = await lstat(path);
-      const parentPath = join(path, "..");
-      const parentStat = await lstat(parentPath);
-      const binding = (path, stat) => ({
-        path,
-        exists: true,
-        kind: "directory",
-        ancestors: [],
-        identity: {
-          device: String(stat.dev),
-          inode: String(stat.ino),
-          mode: String(stat.mode),
-        },
-      });
-      return {
-        path,
-        before: binding(path, stat),
-        parent: binding(parentPath, parentStat),
-        storage: null,
-        staging: null,
-      };
-    },
+    inspectPath: workspaceService.inspectPath,
+    inspectOutputDirectory: (path) => inspectOutputDirectory(fs, policy, path),
     async prepareOutputDirectory(intent) {
       if (missingOutputRoot) {
         if (!intent.before.exists) await mkdir(intent.path, { mode: 0o700 });
-        const { before: prepared } = await safety.inspectOutputDirectory(
+        const { before: prepared } = await lightweight.inspectOutputDirectory(
           intent.path,
         );
         await afterOutputPreparation?.({ output });
@@ -629,13 +756,13 @@ export async function customExecutionFixture(
       inspectFile: ({ path }) => inspectFinalizationFile({ path, projectPath }),
     },
     adapters: Object.fromEntries(
-      Object.keys(created.run.roles).map((role) => [
+      Object.keys(createdRun.roles).map((role) => [
         role,
         {
           assertWorkspaceReady: ({ preparableOutputPaths }) =>
             assertOutputReady({
               access: "workspace-write",
-              workspacePolicy: created.run.workspace.policy,
+              workspacePolicy: createdRun.workspace.policy,
               preparableOutputPaths,
             }),
           probe: async (options) =>
@@ -707,7 +834,7 @@ export async function customExecutionFixture(
       }),
     writeRunArtifact: async ({ path }) => join(root, "state", path),
   };
-  if (!durable) memoryRun = structuredClone(created.run);
+  if (!durable) memoryRun = structuredClone(createdRun);
   return {
     runner,
     store,
@@ -732,7 +859,7 @@ export async function customExecutionFixture(
     run: async ({ cold = false } = {}) => {
       if (durable) {
         const selectedRunner = cold
-          ? openRunner(createRunStore({ stateRoot: join(root, "state") }))
+          ? openRunner(createRunStore({ stateRoot }))
           : runner;
         return selectedRunner.resume({ runId });
       }

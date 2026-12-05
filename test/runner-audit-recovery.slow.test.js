@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { constants } from "node:fs";
 import * as filesystem from "node:fs/promises";
 import {
@@ -31,6 +32,7 @@ import {
 import { CodexAdapterError } from "../src/agents/index.js";
 import { createClarificationService } from "../src/clarifications/index.js";
 import { parseRunnerConfiguration } from "../src/config/index.js";
+import { createGitService } from "../src/git/index.js";
 import { main } from "../src/index.js";
 import { createMcpControlPlane } from "../src/mcp/index.js";
 import { createRunStore as createRegistryRunStore } from "../src/pipeline-registry.js";
@@ -39,6 +41,7 @@ import {
   RUN_STATE_SCHEMA_VERSION,
   createRunStore,
 } from "../src/state/index.js";
+import { workspacePreparationInputFingerprint } from "../src/state/validation.js";
 import {
   createWorkspaceService,
   SNAPSHOT_RACE_CODE,
@@ -67,6 +70,12 @@ const batch = (candidates) => (request) =>
 const clean = batch([]);
 const confirmed = (run) =>
   auditPipeline.projections.status(run).auditReport.confirmedFindings;
+
+async function holdUntilStopped(signal, teardown) {
+  const stopped = AbortSignal.any([signal, teardown]);
+  if (!stopped.aborted) await once(stopped, "abort");
+  stopped.throwIfAborted();
+}
 
 // Real journals, leases, workspace snapshots and artifact writes; only provider
 // responses and scheduling are injected. Every reopen discards store caches.
@@ -147,6 +156,7 @@ async function fixture(t, mode, sourceScope = "directory") {
     calls,
     outputs,
     probes,
+    adapter,
     open,
     input: {
       pipelineId: "audit",
@@ -660,6 +670,426 @@ test("combined pending revisions survive exhaustion, legacy cold migration and i
         activity?.kind === "migrated",
     ),
   );
+});
+
+test("paused preparation resumes from frozen inputs and configuration in a replacement runner", async (t) => {
+  const f = await fixture(t, "lazy");
+  const input = { ...f.input, sourceSession: null };
+  const captureEntered = Promise.withResolvers();
+  const teardown = new AbortController();
+  const workspace = createWorkspaceService();
+  const { runner, store } = f.open({
+    workspace: {
+      ...workspace,
+      inspect(declarations, traversal) {
+        return workspace.inspect(declarations, {
+          ...traversal,
+          onProgress() {
+            captureEntered.resolve();
+            return holdUntilStopped(traversal.signal, teardown.signal);
+          },
+        });
+      },
+    },
+  });
+  await runner.validateBoundary(input);
+  const { run } = await runner.create(input);
+  const running = runner.resume({ runId: run.runId });
+  try {
+    await Promise.race([
+      captureEntered.promise,
+      running.then(() => assert.fail("Preparation completed before capture.")),
+    ]);
+    assert.equal(f.probes.length, 0);
+    const inspected = await store.loadRun(run.runId);
+    await runner.requestOperatorStop({
+      runId: run.runId,
+      kind: "pause_requested",
+      expectedRevision: inspected.revision,
+      idempotencyKey: "pause-capture",
+    });
+    const paused = (await running).run;
+    assert.equal(paused.pause.reason, "operator_paused");
+    assert.deepEqual(paused.workspacePreparation, run.workspacePreparation);
+    f.outputs.push(READY, clean);
+    const { runner: replacement } = f.open({
+      loadConfiguration: () =>
+        assert.fail("Resume must not resolve current configuration."),
+      getPipeline: () => ({
+        ...auditPipeline,
+        resolveWorkspace: () =>
+          assert.fail("Resume must not select preparation again."),
+      }),
+    });
+    const { run: resumed } = await replacement.resume({ runId: run.runId });
+    assert.equal(resumed.pipelineState.workflowState, "DONE");
+    assert.equal(resumed.workspacePreparation, null);
+    assert.deepEqual(resumed.workspace.policy, run.workspacePreparation.policy);
+    assert.deepEqual(resumed.roles, run.roles);
+    assert.deepEqual(
+      resumed.pipelineState.settings,
+      run.pipelineState.settings,
+    );
+    assert.match(await f.report(), /complete/iu);
+    assert.equal(f.probes.length, 1);
+  } finally {
+    teardown.abort();
+    await running.catch(() => {});
+  }
+});
+
+test("interrupted capture recovers without adopting partial evidence and rejects substituted inputs", async (t) => {
+  const f = await fixture(t, "lazy");
+  const input = { ...f.input, sourceSession: null };
+  const workspace = createWorkspaceService();
+  const { runner, store } = f.open({
+    workspace: {
+      ...workspace,
+      async snapshot(request) {
+        await workspace.snapshot(request);
+        throw new Error("Capture interrupted.");
+      },
+    },
+  });
+  const { run } = await runner.create(input);
+  await assert.rejects(
+    runner.resume({ runId: run.runId }),
+    /Capture interrupted/u,
+  );
+  const saved = await store.loadRun(run.runId);
+  assert.equal(saved.workspace, null);
+  assert.deepEqual(saved.workspacePreparation, run.workspacePreparation);
+  assert.equal(f.probes.length, 0);
+  assert.equal(f.calls.length, 0);
+  f.outputs.push(READY, clean);
+  const { runner: cold } = f.open({
+    loadConfiguration: () =>
+      assert.fail("Frozen admission must survive reconstruction."),
+  });
+  const resumed = (await cold.resume({ runId: run.runId })).run;
+  assert.equal(resumed.pipelineState.workflowState, "DONE");
+
+  const { run: substituted } = await f.open().runner.create(input);
+  const taskFile = join(f.taskPath, "task.md");
+  const replacement = join(f.taskPath, "replacement.md");
+  await writeFile(replacement, await readFile(taskFile));
+  await rename(replacement, taskFile);
+  const { runner: reopening } = f.open({
+    workspace: {
+      ...workspace,
+      inspect: () => assert.fail("A substituted input must block capture."),
+    },
+  });
+  const blocked = (await reopening.resume({ runId: substituted.runId })).run;
+  assert.equal(blocked.pause.reason, "workspace_changed");
+  assert.equal(blocked.workspace, null);
+  assert.equal(f.probes.length, 1);
+  assert.equal(f.calls.length, 2);
+});
+
+test("acknowledged Git audit preserves its frozen scope and bounded baseline through cold recovery", async (t) => {
+  const f = await fixture(t, "independent");
+  const env = {
+    ...Object.fromEntries(
+      Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_")),
+    ),
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_OPTIONAL_LOCKS: "0",
+    HOME: f.root,
+    XDG_CONFIG_HOME: f.root,
+  };
+  const git = (...args) =>
+    executeFile("git", ["-C", f.projectPath, ...args], { env });
+  await git("init", "--quiet");
+  await mkdir(join(f.projectPath, "dependencies"));
+  await writeFile(join(f.projectPath, ".gitignore"), "dependencies/\n");
+  await writeFile(join(f.projectPath, "dependencies/tracked.txt"), "Tracked\n");
+  for (const path of ["dirty.txt", "deleted.txt"])
+    await writeFile(join(f.projectPath, path), "Original\n");
+  await git("add", ".");
+  await git("add", "-f", "dependencies/tracked.txt");
+  await git(
+    "-c",
+    "user.name=Fixture",
+    "-c",
+    "user.email=fixture@example.invalid",
+    "-c",
+    "commit.gpgsign=false",
+    "commit",
+    "-qm",
+    "fixture",
+  );
+  await writeFile(join(f.projectPath, "dirty.txt"), "Dirty worktree\n");
+  await rm(join(f.projectPath, "deleted.txt"));
+  await writeFile(join(f.projectPath, "new.txt"), "Untracked\n");
+  await writeFile(join(f.projectPath, "dependencies/ignored.txt"), "Ignored\n");
+  const inspectionPaths = [
+    ".gitignore",
+    "deleted.txt",
+    "dependencies/tracked.txt",
+    "dirty.txt",
+    "new.txt",
+    "source.txt",
+  ].map((path) => join(f.projectPath, path));
+  const service = createGitService({ env });
+  const gitBefore = await service.snapshot({ projectPath: f.projectPath });
+  let selections = 0;
+  const scopedGit = {
+    ...service,
+    selectSources(options) {
+      if (options.expectedSelectionFingerprint === undefined) selections++;
+      return service.selectSources(options);
+    },
+  };
+  const configuration = parseRunnerConfiguration(
+    JSON.stringify({
+      schemaVersion: 1,
+      defaultBackend: "codex",
+      pipelines: {
+        audit: {
+          maxDiscoveryPasses: 1,
+          maxFindingRecheckPasses: 2,
+          roles: { reviewer: { backend: "claude" } },
+        },
+      },
+    }),
+  );
+  const clarifying = Promise.withResolvers();
+  const teardown = new AbortController();
+  f.outputs.push(async (request) => {
+    clarifying.resolve();
+    await holdUntilStopped(request.signal, teardown.signal);
+  });
+  const options = {
+    git: scopedGit,
+    adapters: { codex: f.adapter, claude: f.adapter },
+    loadConfiguration: async () => configuration,
+  };
+  const { runner, store } = f.open(options);
+  let continuation;
+  const control = createMcpControlPlane({
+    runner,
+    runStore: store,
+    launchRun(runId, _action, launch) {
+      continuation = runner.resume({
+        runId,
+        dispatch: launch.dispatch,
+        expectedRuntimeCompatibility: launch.expectedRuntimeCompatibility,
+      });
+      continuation.then(
+        () => launch.onExit(0, null),
+        () => launch.onExit(1, null),
+      );
+    },
+  });
+  try {
+    const { runId } = await control.runStart({
+      pipelineId: "audit",
+      projectPath: f.projectPath,
+      taskPath: f.taskPath,
+      mode: "independent",
+      sourceScope: "git",
+      proactiveClarification: false,
+      idempotencyKey: "start-git-audit",
+    });
+    await Promise.race([
+      clarifying.promise,
+      continuation.then(() => assert.fail("Audit completed before clarify.")),
+    ]);
+    const held = await store.loadRun(runId);
+    assert.equal(held.pipelineState.workflowState, "CLARIFY");
+    assert.equal(held.activeTurn.role, "auditor");
+    assert.deepEqual(
+      [held.roles.auditor.backend, held.roles.reviewer.backend],
+      ["codex", "claude"],
+    );
+    assert.ok(held.providerPolicies.auditor);
+    assert.ok(held.providerPolicies.reviewer);
+    assert.equal(held.workspace.policy.inspectionFilesOnly, true);
+    assert.deepEqual(held.workspace.policy.inspectionPaths, inspectionPaths);
+    const selection = held.workspace.sourceSelection;
+    assert.match(selection.fingerprint, /^[a-f0-9]{64}$/u);
+    const baseline = held.pipelineState.repositoryBaseline;
+    assert.ok(baseline.entryCount > 0);
+    for (const field of ["entries", "linkResolutions"])
+      assert.equal(Object.hasOwn(baseline, field), false);
+    assert.deepEqual(baseline.sourceSelection, selection);
+    assert.equal(f.probes.length, 2);
+    assert.equal(selections, 1);
+    await runner.requestOperatorStop({
+      runId,
+      kind: "pause_requested",
+      expectedRevision: held.revision,
+      idempotencyKey: "pause-clarify",
+    });
+    const paused = (await continuation).run;
+    assert.equal(paused.pause.reason, "operator_paused");
+    assert.deepEqual(paused.pipelineState.repositoryBaseline, baseline);
+
+    f.outputs.push(READY, clean);
+    const { runner: replacement } = f.open({
+      ...options,
+      loadConfiguration: () =>
+        assert.fail("Resume must not resolve current configuration."),
+    });
+    const completed = (await replacement.resume({ runId })).run;
+    assert.equal(completed.pipelineState.workflowState, "DONE");
+    assert.deepEqual(completed.pipelineState.repositoryBaseline, baseline);
+    assert.deepEqual(completed.providerPolicies, held.providerPolicies);
+    assert.deepEqual(
+      completed.pipelineState.settings,
+      held.pipelineState.settings,
+    );
+    assert.equal(completed.pipelineState.settings.maxDiscoveryPasses, 1);
+    assert.equal(completed.pipelineState.settings.maxFindingRecheckPasses, 2);
+    assert.equal(completed.pipelineState.history.length, 1);
+    assert.deepEqual(completed.pipelineState.recheckHistory, []);
+    assert.deepEqual(completed.workspace.sourceSelection, selection);
+    assert.equal(f.calls.length, 3);
+    for (const request of [...f.probes, ...f.calls]) {
+      assert.equal(request.access, "read-only");
+      assert.equal(request.workspacePolicy.inspectionFilesOnly, true);
+      assert.deepEqual(
+        request.workspacePolicy.inspectionPaths,
+        inspectionPaths,
+      );
+    }
+    for (const request of f.calls)
+      assert.equal(
+        evidence(request).sourceSelection.fingerprint,
+        selection.fingerprint,
+      );
+    assert.equal(
+      (await service.selectSources({ projectPath: f.projectPath }))
+        .selectionFingerprint,
+      selection.fingerprint,
+    );
+    assert.deepEqual(
+      await service.snapshot({ projectPath: f.projectPath }),
+      gitBefore,
+    );
+
+    await writeFile(join(f.projectPath, "later.txt"), "Membership changed\n");
+    const probeCount = f.probes.length;
+    const blocked = (await replacement.resume({ runId })).run;
+    assert.equal(blocked.pause.reason, "workspace_changed");
+    assert.deepEqual(blocked.workspace.sourceSelection, selection);
+    assert.equal(f.calls.length, 3);
+    assert.equal(f.probes.length, probeCount);
+    assert.equal(selections, 1);
+  } finally {
+    teardown.abort();
+    await continuation?.catch(() => {});
+  }
+});
+
+test("legacy pending audit resumes whole-directory capture without changing frozen settings or budgets", async (t) => {
+  const f = await fixture(t, "lazy");
+  const input = { ...f.input, sourceSession: null };
+  const { run, directoryPath } = await f.open().runner.create(input);
+  const event = JSON.parse(
+    (await readFile(join(directoryPath, "events.jsonl"), "utf8")).trim(),
+  );
+  const legacy = event.state;
+  event.schemaVersion =
+    legacy.schemaVersion =
+    legacy.runtimeCompatibility.runStateVersion =
+      25;
+  legacy.pipelineStateVersion = 6;
+  delete legacy.pipelineState.outputRecovery;
+  delete legacy.pipelineState.pendingClarificationAppend;
+  delete legacy.pipelineState.settings.sourceScope;
+  delete legacy.pipelineState.settings.excludePaths;
+  legacy.workspacePreparation.inputFingerprint =
+    workspacePreparationInputFingerprint(legacy);
+  await writeFile(
+    join(directoryPath, "events.jsonl"),
+    `${JSON.stringify(event)}\n`,
+  );
+  await writeFile(join(directoryPath, "state.json"), JSON.stringify(legacy));
+  f.outputs.push(READY, clean);
+  const { runner: cold } = f.open({
+    loadConfiguration: () =>
+      assert.fail("Legacy resume retains frozen configuration."),
+  });
+  const resumed = (await cold.resume({ runId: run.runId })).run;
+  assert.equal(resumed.pipelineState.workflowState, "DONE");
+  assert.equal(resumed.pipelineStateVersion, auditPipeline.stateVersion);
+  assert.equal(resumed.pipelineState.outputRecovery, null);
+  assert.equal(resumed.pipelineState.pendingClarificationAppend, null);
+  assert.deepEqual(
+    resumed.pipelineState.settings,
+    legacy.pipelineState.settings,
+  );
+  assert.deepEqual(
+    resumed.workspace.policy,
+    legacy.workspacePreparation.policy,
+  );
+  assert.equal(resumed.workspace.sourceSelection, undefined);
+  assert.deepEqual(resumed.counters, run.counters);
+  assert.equal(resumed.pipelineState.history.length, 1);
+  assert.equal(resumed.pipelineState.recheckHistory.length, 0);
+});
+
+test("cold resume migrates a version-3 directory audit report that predates publication evidence", async (t) => {
+  const f = await fixture(t, "lazy");
+  const { runner, store } = f.open();
+  f.outputs.push(READY, clean);
+  const done = (await runner.run({ ...f.input, sourceSession: null })).run;
+  assert.equal(done.pipelineState.workflowState, "DONE");
+  const pipelineState = structuredClone(done.pipelineState);
+  for (const field of [
+    "publication",
+    "proactiveClarification",
+    "proactiveClarificationComplete",
+    "correctionFeedback",
+    "outputRecovery",
+    "pendingClarificationAppend",
+  ])
+    delete pipelineState[field];
+  delete pipelineState.settings.sourceScope;
+  delete pipelineState.settings.excludePaths;
+  pipelineState.workflowState = "DISCOVER";
+  const { state, directoryPath, lease } = await store.createRun({
+    pipelineId: "audit",
+    pipelineStateVersion: auditPipeline.stateVersion,
+    projectPath: f.projectPath,
+    taskPath: f.taskPath,
+    workspace: done.workspace,
+    roles: done.roles,
+    hashes: done.hashes,
+    childSessions: done.sessionLineage.children,
+    pipelineState,
+  });
+  await lease.release();
+  const eventsPath = join(directoryPath, "events.jsonl");
+  const event = JSON.parse((await readFile(eventsPath, "utf8")).trim());
+  const legacy = event.state;
+  event.schemaVersion =
+    legacy.schemaVersion =
+    legacy.runtimeCompatibility.runStateVersion =
+      25;
+  legacy.pipelineStateVersion = 3;
+  assert.equal(auditPipeline.preInspectionPause(legacy), null);
+  await writeFile(eventsPath, `${JSON.stringify(event)}\n`);
+  await writeFile(join(directoryPath, "state.json"), JSON.stringify(legacy));
+  const reportPath = join(f.taskPath, "audit.md");
+  const reportBytes = await readFile(reportPath, "utf8");
+  const calls = f.calls.length;
+  const { runner: cold } = f.open();
+  // Without publication evidence there is no rendering refusal; the leased
+  // migration runs and the existing changed-report refusal keeps the file.
+  const resumed = (await cold.resume({ runId: state.runId })).run;
+  assert.equal(resumed.pipelineStateVersion, auditPipeline.stateVersion);
+  assert.deepEqual(resumed.pause, {
+    reason: "audit_report_changed",
+    resumeState: "DISCOVER",
+    code: "ERR_WORKSPACE_REPORT_CHANGED",
+  });
+  assert.equal(resumed.pipelineState.publication.published, null);
+  assert.equal(await readFile(reportPath, "utf8"), reportBytes);
+  assert.equal(f.calls.length, calls);
 });
 
 // Regression: a protected Git control tree larger than the state collection
