@@ -19,6 +19,10 @@ import {
 } from "../src/index.js";
 import { normalizeExecutionState } from "../src/bootstrap-progress.js";
 import {
+  APPLICABILITY_BATCH_SCHEMA,
+  REPOSITORY_DISCOVERY_SCHEMA,
+} from "../src/bootstrap-unit-schemas.js";
+import {
   resolveStopBoundary,
   verifiedCommitCheckpoint,
 } from "../src/commit-checkpoint.js";
@@ -52,6 +56,7 @@ import { canonicalExecutionPlan } from "../src/step-policy.js";
 import {
   deriveValidationSchedule,
   scheduledChecks,
+  validationEvidenceFingerprint,
 } from "../src/validation-schedule.js";
 import {
   CANDIDATE_REVIEW_SCHEMA,
@@ -1363,6 +1368,135 @@ for (const mode of ["independent", "combined"]) {
   });
 }
 
+async function prepareReplacementAfterAnswer(
+  { f, captured, commits },
+  paused,
+  checkpoint,
+) {
+  const before = structuredClone(paused.pipelineState);
+  const [revision] = before.effectivePlanRevisions.revisions;
+  const suspended = {
+    before: revision.binding.assessment.inputFingerprint,
+    checkpoint,
+    revision: revision.number,
+  };
+  assert.equal(revision.accepted, true);
+  assert.deepEqual(before.replacementExecution.inputChanges, [
+    { ...suspended, after: null, validation: null, reports: [] },
+  ]);
+  assert.equal(before.pendingEdit.suspendedState, "IMPLEMENT");
+  assert.equal(captured.size, 0);
+
+  const contracts = new Map([
+    [PLAN_COMPATIBILITY_SCHEMA, "compatibility"],
+    [REPOSITORY_DISCOVERY_SCHEMA, "discovery"],
+    [APPLICABILITY_BATCH_SCHEMA, "applicability"],
+  ]);
+  const turns = [];
+  for (const [role, adapter] of Object.entries(f.runtime.adapters)) {
+    const run = adapter.run;
+    adapter.run = (request) => {
+      const { schema, prompt, access } = request;
+      const phase =
+        schema === EFFECTIVE_PLAN_REVIEW_SCHEMA
+          ? /^Phase: ([A-Z_]+)$/mu.exec(prompt)?.[1]
+          : (contracts.get(schema) ?? f.currentRun.activeTurn.phase);
+      turns.push([role, phase, access]);
+      return run(request);
+    };
+  }
+  const transitionOffset = f.transitions.length;
+  const answer = `${f.readClarification()}Behavior A.\n`;
+  f.writeClarification(answer);
+  await assert.rejects(f.run(), /Interrupted prepared replacement/u);
+
+  const transitions = f.transitions.slice(transitionOffset);
+  const readyReceipt = transitions.find(
+    ({ patch }) =>
+      patch?.pipelineState?.replacementExecution.separations[0]?.phase ===
+      "ready",
+  ).patch;
+  const ready = readyReceipt.pipelineState;
+  assert.deepEqual(f.currentRun.pipelineState, ready);
+  assert.equal(ready.workflowState, "IMPLEMENT");
+  assert.equal(ready.currentStep, paused.pipelineState.currentStep);
+  assert.equal(ready.clarificationFrozen, true);
+  assert.equal(ready.compatibilityCheckRequired, false);
+  assert.equal(ready.pendingEdit, null);
+  assert.equal(ready.stepImplementation, null);
+  assert.equal(ready.pendingCommit, null);
+  assert.deepEqual(ready.completedCommits, []);
+  assert.equal(commits(), 0);
+  assert.deepEqual(ready.effectivePlanRevisions, before.effectivePlanRevisions);
+
+  const hashes = { ...paused.hashes, executionClarifications: hash(answer) };
+  assert.deepEqual(readyReceipt.hashes, hashes);
+  const inputFingerprint = validationEvidenceFingerprint(hashes);
+  const approvalFingerprint = validationEvidenceFingerprint([
+    revision.fingerprint,
+    inputFingerprint,
+  ]);
+  assert.notEqual(suspended.before, inputFingerprint);
+  const { mode } = ready.settings;
+  const discoveryRoles = mode === "lazy" ? ["worker"] : ["worker", "reviewer"];
+  const approvals = [
+    ...(mode === "independent" ? [] : ["CHECK_AND_FIX", "CLEAN_CONFIRM"]),
+    ...(mode === "lazy" ? [] : ["REVIEW"]),
+  ];
+  assert.deepEqual(turns, [
+    ["worker", "compatibility", "read-only"],
+    ["worker", "plan-context", "read-only"],
+    ...approvals.map((phase) => [
+      phase === "REVIEW" ? "reviewer" : "worker",
+      phase,
+      "read-only",
+    ]),
+    ...discoveryRoles.flatMap((role) => [
+      [role, "discovery", "read-only"],
+      [role, "plan-context", "read-only"],
+      [role, "applicability", "read-only"],
+    ]),
+  ]);
+  assert.equal(ready.replacementExecution.inputChanges.length, 1);
+  const [{ reports, ...binding }] = ready.replacementExecution.inputChanges;
+  assert.deepEqual(binding, {
+    ...suspended,
+    after: inputFingerprint,
+    validation: before.effectiveValidation[0] ?? null,
+  });
+  assert.deepEqual(
+    reports.map(({ status, fingerprint }) => [status, fingerprint]),
+    approvals.map(() => ["CLEAN", approvalFingerprint]),
+  );
+
+  const [rebound] = ready.effectiveValidation;
+  assert.equal(ready.effectiveValidation.length, 1);
+  assert.equal(rebound.revision, revision.number);
+  for (const role of discoveryRoles)
+    assert.equal(rebound[role].binding.inputFingerprint, inputFingerprint);
+  if (mode === "lazy") assert.equal(rebound.reviewer, null);
+  assert.deepEqual(ready.validationSchedule, rebound.schedule);
+  assert.deepEqual(ready.requiredChecks, scheduledChecks(ready));
+  assert.deepEqual(ready.requiredChecks, before.requiredChecks);
+  assert.deepEqual(scheduledChecks(ready, 2), before.requiredChecks);
+  const [separation] = ready.replacementExecution.separations;
+  const capture = transitions.find(
+    ({ patch }) =>
+      patch?.pipelineState?.replacementExecution.separations[0]?.phase ===
+      "capture",
+  ).patch.pipelineState;
+  assert.equal(captured.size, 1);
+  assert.ok(captured.has(separation.preservationId));
+  assert.deepEqual(capture.effectiveValidation, ready.effectiveValidation);
+  assert.deepEqual(capture.validationSchedule, ready.validationSchedule);
+  assert.deepEqual(
+    capture.replacementExecution.inputChanges,
+    ready.replacementExecution.inputChanges,
+  );
+  assert.doesNotThrow(() => normalizeExecutionState(structuredClone(ready)));
+  return ready;
+}
+
 for (const [mode, decisionRole] of [
   ["lazy", "worker"],
   ["independent", "reviewer"],
@@ -1370,65 +1504,49 @@ for (const [mode, decisionRole] of [
   ["combined", "reviewer"],
 ]) {
   test(`${mode} resumes a compatible revision-discovery answer after ${decisionRole} requests it`, async (t) => {
-    const { f, commits } = await fixture(t, { mode, decisionRole });
+    const workflow = await fixture(t, {
+      mode,
+      decisionRole,
+      stopAfterPreparation: true,
+    });
+    const { f } = workflow;
     const paused = await f.run();
     assert.equal(paused.pause?.reason, "product_decision_required");
     const assessment = structuredClone(
       paused.pipelineState.commitSizeAssessment,
     );
-    const revision = structuredClone(
-      paused.pipelineState.effectivePlanRevisions,
+    const ready = await prepareReplacementAfterAnswer(
+      workflow,
+      paused,
+      "IMPLEMENT",
     );
-    const workerReceipt =
-      paused.pipelineState.effectiveValidation.at(-1)?.worker;
-    assert.equal(Boolean(workerReceipt), decisionRole === "reviewer");
-    f.writeClarification(`${f.readClarification()}Behavior A.\n`);
-    const result = await f.run();
+    const [change] = ready.replacementExecution.inputChanges;
     assert.equal(
-      result.pipelineState.workflowState,
-      "DONE",
-      JSON.stringify(result.pause),
+      Boolean(change.validation?.worker),
+      decisionRole === "reviewer",
     );
-    assert.equal(commits(), 2);
-    assert.deepEqual(result.pipelineState.commitSizeAssessment, assessment);
-    assert.deepEqual(result.pipelineState.effectivePlanRevisions, revision);
-    const change = result.pipelineState.replacementExecution.inputChanges[0];
-    assert.deepEqual(change.validation?.worker, workerReceipt);
-    assert.equal(
-      change.reports.length,
-      mode === "lazy" ? 2 : mode === "combined" ? 3 : 1,
-    );
-    assert.notEqual(change.before, change.after);
-    assert.equal(
-      result.pipelineState.effectiveValidation[0].worker.binding
-        .inputFingerprint,
-      change.after,
-    );
-    assert.doesNotThrow(() =>
-      normalizeExecutionState(structuredClone(result.pipelineState)),
-    );
-    const stale = structuredClone(result.pipelineState);
-    stale.replacementExecution.inputChanges[0].reports = [];
-    assert.throws(() => normalizeExecutionState(stale));
+    assert.deepEqual(ready.commitSizeAssessment, assessment);
   });
 }
 
 for (const checkpoint of ["discovery", "review"]) {
   test(`interrupted ${checkpoint} decision preserves the producing replacement checkpoint`, async (t) => {
-    const { f, commits } = await fixture(
+    const workflow = await fixture(
       t,
       checkpoint === "discovery"
-        ? { decisionRole: "worker" }
+        ? { decisionRole: "worker", stopAfterPreparation: true }
         : { lateDecisionStep: 1 },
     );
+    const { f, commits } = workflow;
     const service = f.runtime.clarifications;
-    let interrupted = false;
+    const appends = [];
     f.runtime.clarifications = {
       ...service,
       async appendProductDecision(options) {
+        const { number, expectedHash, resultHash } = options;
+        appends.push({ number, expectedHash, resultHash });
         const result = await service.appendProductDecision(options);
-        if (!interrupted) {
-          interrupted = true;
+        if (appends.length === 1) {
           throw Object.assign(new Error("Interrupted append readback"), {
             code: "ERR_CLARIFICATION_READ",
           });
@@ -1441,16 +1559,50 @@ for (const checkpoint of ["discovery", "review"]) {
     const intent = structuredClone(
       pending.pipelineState.pendingClarificationAppend,
     );
-    const turns = pending.sessionLineage.children.length;
+    const transcript = f.readClarification();
+    const recoveryOffset = f.transitions.length;
     const paused = await f.run();
     assert.equal(paused.pause.reason, "product_decision_required");
     assert.equal(paused.pipelineState.pendingClarificationAppend, null);
     assert.equal(paused.counters.productDecisions, 1);
-    assert.equal(paused.sessionLineage.children.length, turns);
+    assert.deepEqual(paused.sessionLineage, pending.sessionLineage);
+    const recovery = f.transitions.slice(recoveryOffset);
+    assert.deepEqual(
+      recovery.filter(({ kind }) => kind === "turn-started"),
+      [],
+    );
+    assert.equal(
+      recovery.filter(({ patch }) => patch?.pipelineState?.pendingEdit).length,
+      1,
+    );
+    const { number, expectedHash, resultHash } = intent;
+    assert.deepEqual(appends, [
+      { number, expectedHash, resultHash: undefined },
+      { number, expectedHash, resultHash },
+    ]);
+    assert.equal(f.readClarification(), transcript);
+    assert.equal(hash(transcript), resultHash);
+    assert.equal(paused.pipelineState.pendingEdit.preEditorHash, resultHash);
+    assert.equal(
+      intent.checkpoint.workflowState,
+      checkpoint === "discovery" ? "IMPLEMENT" : "REVIEW",
+    );
     assert.equal(
       paused.pipelineState.replacementExecution.inputChanges[0].checkpoint,
       intent.checkpoint.workflowState,
     );
+    if (checkpoint === "discovery") {
+      await prepareReplacementAfterAnswer(
+        workflow,
+        paused,
+        intent.checkpoint.workflowState,
+      );
+      assert.equal(f.currentRun.counters.productDecisions, 1);
+      assert.equal(appends.length, 2);
+      return;
+    }
+
+    const answerOffset = f.transitions.length;
     f.writeClarification(`${f.readClarification()}Behavior A.\n`);
     const result = await f.run();
     assert.equal(
@@ -1460,6 +1612,22 @@ for (const checkpoint of ["discovery", "review"]) {
     );
     assert.equal(commits(), 2);
     assert.equal(result.counters.productDecisions, 1);
+    const reboundGate = f.transitions
+      .slice(answerOffset)
+      .find(
+        ({ patch }) =>
+          patch?.pipelineState?.pendingCommit?.status === "consumed",
+      ).patch.pipelineState;
+    assert.equal(commitGatePassed(reboundGate), true);
+    assert.doesNotThrow(() =>
+      normalizeExecutionState(structuredClone(reboundGate)),
+    );
+    const stale = structuredClone(reboundGate);
+    stale.replacementExecution.inputChanges[0].reports = [];
+    assert.throws(
+      () => normalizeExecutionState(stale),
+      /Replacement approval requires current clarification evidence/u,
+    );
   });
 }
 
@@ -1612,35 +1780,27 @@ for (const mode of ["lazy", "independent", "combined"]) {
   });
 
   test(`${mode} resumes revision-discovery questions after a correction-grown split`, async (t) => {
-    const { f, commits } = await fixture(t, {
+    const workflow = await fixture(t, {
       mode,
       boundaryLines: 2700,
       repairGrowth: true,
       decisionRole: "worker",
+      stopAfterPreparation: true,
     });
+    const { f } = workflow;
     const paused = await f.run();
     assert.equal(paused.pause?.reason, "product_decision_required");
-    assert.equal(paused.pipelineState.pendingEdit.suspendedState, "IMPLEMENT");
-    assert.equal(
-      paused.pipelineState.replacementExecution.inputChanges[0].checkpoint,
+    assert.equal(paused.pipelineState.pendingCorrection, true);
+    assert.equal(paused.counters.fixRounds, 1);
+    const offset = f.transitions.length;
+    await prepareReplacementAfterAnswer(
+      workflow,
+      paused,
       mode === "independent" ? "REVIEW" : "CHECK_AND_FIX",
     );
-    assert.equal(paused.counters.fixRounds, 1);
-    const revision = structuredClone(
-      paused.pipelineState.effectivePlanRevisions,
-    );
-    f.writeClarification(`${f.readClarification()}Behavior A.\n`);
-    const result = await f.run();
-    assert.equal(
-      result.pipelineState.workflowState,
-      "DONE",
-      JSON.stringify(result.pause),
-    );
-    assert.equal(commits(), 2);
-    assert.deepEqual(result.pipelineState.effectivePlanRevisions, revision);
-    const compatible = f.transitions.find(
-      ({ patch }) => patch?.pipelineState?.compatibilityCheckRequired,
-    );
+    const compatible = f.transitions
+      .slice(offset)
+      .find(({ patch }) => patch?.pipelineState?.compatibilityCheckRequired);
     assert.equal(compatible.patch.pipelineState.pendingCorrection, false);
     assert.equal(
       compatible.patch.counters.fixRounds,
@@ -1649,9 +1809,6 @@ for (const mode of ["lazy", "independent", "combined"]) {
     assert.deepEqual(
       compatible.patch.pipelineState.correctionHistory,
       paused.pipelineState.correctionHistory,
-    );
-    assert.doesNotThrow(() =>
-      normalizeExecutionState(structuredClone(result.pipelineState)),
     );
   });
 }
