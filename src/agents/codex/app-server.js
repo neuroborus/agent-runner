@@ -5,7 +5,10 @@ export const APP_SERVER_LOSS = Object.freeze({
   unexpectedClose: "app_server_unexpected_close",
   stdinFault: "app_server_stdin_fault",
   stdoutFault: "app_server_stdout_fault",
-  incompleteDrain: "app_server_incomplete_drain",
+  legacyIncompleteDrain: "app_server_incomplete_drain",
+  stdoutUndrainedOnChildClose: "app_server_stdout_undrained_on_child_close",
+  stdoutUndrainedBeforeTermination:
+    "app_server_stdout_undrained_before_termination",
   closeTimeout: "app_server_close_timeout",
   modelSettlement: "app_server_model_settlement",
 });
@@ -351,7 +354,7 @@ export function createCodexAppServerClient(
   child.once("close", (exitCode, exitSignal) => {
     observeExit(exitCode, exitSignal);
     if (closing && needsOutputDrain())
-      rejectOutput(undefined, APP_SERVER_LOSS.incompleteDrain);
+      rejectOutput(undefined, APP_SERVER_LOSS.stdoutUndrainedOnChildClose);
     lines.close();
     signal?.removeEventListener("abort", abort);
     exitOutcome = { type: "close", exitCode, signal: exitSignal };
@@ -459,7 +462,7 @@ export function createCodexAppServerClient(
     }
     // EOF caused by termination cannot prove that pending reroutes drained.
     if (needsOutputDrain())
-      rejectOutput(undefined, APP_SERVER_LOSS.incompleteDrain);
+      rejectOutput(undefined, APP_SERVER_LOSS.stdoutUndrainedBeforeTermination);
     terminate();
     if (await waitForExit(1_000)) {
       if (streamError !== undefined) {

@@ -175,12 +175,24 @@ no provider branch.
 
 ## Codex App Server loss
 
-The adapter registers six bounded diagnoses: `app_server_unexpected_close`,
-`app_server_stdin_fault`, `app_server_stdout_fault`,
-`app_server_incomplete_drain`, `app_server_close_timeout`, and
-`app_server_model_settlement`. They distinguish transport close, input and
-output faults, incomplete output drain, exhausted close waiting, and
-unsuccessful explicit-model settlement. Catalog failures keep their own class.
+The adapter distinguishes unexpected transport close (`app_server_unexpected_close`),
+input and output faults (`app_server_stdin_fault`, `app_server_stdout_fault`),
+exhausted close waiting (`app_server_close_timeout`), and unsuccessful
+explicit-model settlement (`app_server_model_settlement`).
+
+When shutdown requires stdout EOF, the adapter records
+`app_server_stdout_undrained_on_child_close` if the child closes during shutdown
+while that EOF is still unobserved. It records
+`app_server_stdout_undrained_before_termination` if EOF is still unobserved when
+`close()` checks the stream immediately before requesting termination. A
+synchronous `stdin.end()` fault can reach that check without the initial timed
+wait. Existing error precedence applies to both diagnoses.
+
+The adapter still validates and projects `app_server_incomplete_drain` for saved
+records. Issue `af49cfd9-d019-4c25-833b-ff62def5d769` records the earlier
+ambiguous diagnosis. The historical cause remains undetermined.
+
+Catalog failures keep their own class.
 An exit during a pending catalog page or settlement of a provisional miss
 retains `model_catalog_invalid`.
 
@@ -197,7 +209,8 @@ nor Runner availability retry. Before any native turn can start the loss
 remains rejected. Forking, continuing, and naming preserve their session
 codes and retry eligibility alongside the transport diagnosis. COMMIT
 retains its separate executor proof and Git
-verification. Public workflow diagnostics retain only the bounded class.
+verification. Public workflow diagnostics retain only the bounded class
+alongside the error code.
 Only opted-in plan execution can bind this normalized classification to a
 [private writable attempt](../state/observations.md#writable-native-loss-proof).
 

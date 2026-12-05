@@ -54,6 +54,7 @@ import {
   isAdapterDiagnosticClass,
   normalizeAdapterFailure,
   createCapabilityProof,
+  terminalAdapterDiagnostic,
 } from "../../src/agents/index.js";
 
 const PROJECT_PATH = process.cwd();
@@ -3644,20 +3645,27 @@ test("reports final close-timeout exhaustion without inventing target status", a
     unresponsiveFirstProcess: true,
     onClose: closing.resolve,
   });
-  t.after(() => fixture.processes.forEach(({ close }) => close()));
-  const result = assert.rejects(fixture.adapter.run(request()), (error) => {
-    assert.equal(error.failure.failureClass, "app_server_close_timeout");
-    assert.equal(error.failure.processOutcome, undefined);
-    assert.equal(error.failure.outcome, "ambiguous");
-    assert.equal(error.failure.retry, "terminal");
-    return true;
-  });
+  t.after(() => Promise.all(fixture.processes.map(({ close }) => close())));
+  const result = assert.rejects(
+    fixture.adapter.run(request({ model: "gpt-test" })),
+    (cause) => {
+      const { code, failure } = normalizeAdapterFailure("codex", cause);
+      assert.equal(code, "ERR_CODEX_PROCESS_EXITED");
+      assert.equal(failure.failureClass, "app_server_close_timeout");
+      assert.equal(failure.processOutcome, undefined);
+      assert.equal(failure.outcome, "ambiguous");
+      assert.equal(failure.effect, "possible");
+      assert.equal(failure.retry, "terminal");
+      return true;
+    },
+  );
   await closing.promise;
   for (let wait = 0; wait < 3; wait++) {
     t.mock.timers.tick(1_000);
     await Promise.resolve();
   }
   await result;
+  assert.equal(fixture.processes.length, 1);
   assert.equal(fixture.processes[0].killCalls(), 2);
 });
 
@@ -6029,7 +6037,7 @@ test("requires a drained output stream to settle an explicit model", async () =>
         },
       },
     ],
-    ["truncated", "app_server_incomplete_drain", {}],
+    ["truncated", "app_server_stdout_undrained_on_child_close", {}],
   ]) {
     const fixture = createFixture({
       closeOutput,
@@ -6049,13 +6057,16 @@ test("requires a drained output stream to settle an explicit model", async () =>
     });
     await assert.rejects(
       fixture.adapter.run(request({ model: "gpt-test", ...options })),
-      (error) => {
-        assert.equal(error.code, "ERR_CODEX_PROCESS_EXITED");
-        assert.equal(error.failure.failureClass, expected);
-        assert.deepEqual(error.failure.processOutcome, { exitCode: 0 });
-        assert.equal(error.failure.outcome, "ambiguous");
+      (cause) => {
+        const { code, failure } = normalizeAdapterFailure("codex", cause);
+        assert.equal(code, "ERR_CODEX_PROCESS_EXITED");
+        assert.equal(failure.failureClass, expected);
+        assert.deepEqual(failure.processOutcome, { exitCode: 0 });
+        assert.equal(failure.outcome, "ambiguous");
+        assert.equal(failure.effect, "possible");
+        assert.equal(failure.retry, "terminal");
         if (options.access === "local-commit") {
-          assert.equal(error.failure.commitExecutor, "not_started");
+          assert.equal(failure.commitExecutor, "not_started");
         }
         return true;
       },
@@ -6150,20 +6161,47 @@ test("forced shutdown cannot establish an explicit model completion from EOF", a
     closeOutput: "on-kill",
     onClose: markClosing,
   });
-  t.after(() => fixture.processes.forEach(({ close }) => close()));
+  t.after(() => Promise.all(fixture.processes.map(({ close }) => close())));
   const outcome = assert.rejects(
     fixture.adapter.run(request({ model: "gpt-test" })),
-    (error) => {
-      assert.equal(error.failure.failureClass, "app_server_incomplete_drain");
-      assert.equal(error.failure.processOutcome, undefined);
-      assert.equal(error.failure.outcome, "ambiguous");
+    (cause) => {
+      const { code, failure } = normalizeAdapterFailure("codex", cause);
+      assert.equal(code, "ERR_CODEX_PROCESS_EXITED");
+      assert.equal(
+        failure.failureClass,
+        "app_server_stdout_undrained_before_termination",
+      );
+      assert.equal(failure.processOutcome, undefined);
+      assert.equal(failure.outcome, "ambiguous");
+      assert.equal(failure.effect, "possible");
+      assert.equal(failure.retry, "terminal");
       return true;
     },
   );
   await closing;
   t.mock.timers.tick(1_000);
   await outcome;
+  assert.equal(fixture.processes.length, 1);
   assert.equal(fixture.processes[0].killCalls(), 1);
+});
+
+test("normalizes and projects a saved App Server incomplete-drain failure", () => {
+  const code = "ERR_CODEX_PROCESS_EXITED";
+  const failure = {
+    failureClass: "app_server_incomplete_drain",
+    checkpoint: "turn",
+    outcome: "ambiguous",
+    effect: "possible",
+    retry: "terminal",
+    processOutcome: { exitCode: 0 },
+  };
+  const normalized = normalizeAdapterFailure("codex", { code, failure });
+
+  assert.deepEqual({ ...normalized.failure }, failure);
+  assert.deepEqual(terminalAdapterDiagnostic(normalized), {
+    code,
+    diagnosticClass: "app_server_incomplete_drain",
+  });
 });
 
 test("explicit model settlement requires a successful provider exit", async (t) => {
@@ -6961,15 +6999,27 @@ test("preserves the primary failure when app-server cleanup also fails", async (
   );
 });
 
-test("normalizes cleanup failures after a successful turn", async () => {
+test("preserves a synchronous input-close fault with an explicit model", async () => {
   const fixture = createFixture({ closeError: true });
 
   await assert.rejects(
-    fixture.adapter.run(request({ access: "workspace-write" })),
-    (error) =>
-      hasCode("ERR_CODEX_PROCESS_EXITED")(error) &&
-      error.message === "Cannot close Codex app-server input.",
+    fixture.adapter.run(
+      request({ access: "workspace-write", model: "gpt-test" }),
+    ),
+    (cause) => {
+      const { code, failure } = normalizeAdapterFailure("codex", cause);
+      assert.equal(cause.message, "Cannot close Codex app-server input.");
+      assert.equal(code, "ERR_CODEX_PROCESS_EXITED");
+      assert.equal(failure.failureClass, "app_server_stdin_fault");
+      assert.equal(failure.processOutcome, undefined);
+      assert.equal(failure.outcome, "ambiguous");
+      assert.equal(failure.effect, "possible");
+      assert.equal(failure.retry, "terminal");
+      return true;
+    },
   );
+  assert.equal(fixture.processes.length, 1);
+  assert.equal(fixture.processes[0].killCalls(), 1);
   assert.equal(fixture.workspaceStorages[0].cleanupCalls, 1);
 });
 
