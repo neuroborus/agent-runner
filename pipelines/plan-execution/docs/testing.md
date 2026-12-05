@@ -273,7 +273,13 @@ Read the [current contract](#plan-execution-testing).
 
 ## Replacement execution
 
-Read the [current contract](#plan-execution-testing).
+The fast `replacement-execution.test.js` suite uses injected coordinator effects
+for threshold and assessment admission policy. The slow
+`replacement-assessment.slow.test.js` suite reloads a pending reservation through
+the strict RunStore and verifies that the same checkpoint, attempt and binding
+settle once with a durable matching decision and no preservation or commit effects.
+Run `npm run test:slow -- pipelines/plan-execution/test/replacement-assessment.slow.test.js`
+when changing pending assessment reservation, cold continuation or settlement.
 
 ## Validation scheduling and diagnostics
 

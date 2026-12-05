@@ -658,13 +658,15 @@ and controlled bootstrap effects keep these cases deterministic. Durable legacy 
 effect recovery and Runner orchestration remain separate slow-tier obligations;
 focused source tests do not establish their acceptance.
 
+Cold recovery of a pending size assessment through the strict RunStore belongs
+to `pipelines/plan-execution/test/replacement-assessment.slow.test.js`. See the
+[execution testing guide](../../pipelines/plan-execution/docs/testing.md#replacement-execution)
+for the witness and targeted invocation.
+
 The fast execution `replacement-execution.test.js` suite owns new-run activation,
-one cold-owner pending-assessment witness through the actual strict RunStore
-guard with injected measurement and role effects (same reservation, checkpoint,
-attempt and binding, durable matching decision, no preservation or commit),
-all-mode replacement gates, the exact threshold, preserved source reconstruction,
-interrupted acceptance/restoration, consumed-commit verification without replay,
-correction isolation from later unsplit steps,
+assessment admission including the exact threshold, all-mode replacement gates,
+preserved source reconstruction, interrupted acceptance/restoration,
+consumed-commit verification without replay, correction isolation from later unsplit steps,
 bounded references for large cumulative captures, request admission before
 restoration, inaccessible binary sources and absent admission support without
 candidate removal, versioned sibling finding decisions and same-ID active version changes,
