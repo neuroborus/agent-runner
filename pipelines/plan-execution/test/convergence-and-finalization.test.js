@@ -135,7 +135,10 @@ async function createConvergenceFixture(
   fixture.retainFixedContent(repositoryBaseline.contentFingerprint);
   const [packagePath, skillPath] = VALIDATION_INFRASTRUCTURE;
   const { fingerprint: finalizationFile } =
-    await runtime.finalization.inspectFile({ path: skillPath });
+    await runtime.finalization.inspectFile({
+      path: skillPath,
+      policy: resolvedSettings.finalization,
+    });
   const infrastructure = await runtime.git.validationInfrastructureFingerprint({
     paths: [packagePath],
   });
@@ -202,6 +205,24 @@ async function createConvergenceFixture(
   planExecutionPipeline.workflow.validateRun(seeded);
   return fixture;
 }
+
+test("detects repository control drift at fixed finalization fixture teardown", async (t) => {
+  const fixture = await createConvergenceFixture(
+    {
+      after(cleanup) {
+        t.after(() =>
+          assert.rejects(
+            cleanup,
+            /Fixed finalization repository controls changed/u,
+          ),
+        );
+      },
+    },
+    { reuseFinalizationReceipt: true },
+  );
+
+  fixture.repository.changeRemote();
+});
 
 function assertEvidenceDelivery(request) {
   for (const prompt of [request.prompt, request.recoveryPrompt]) {
@@ -791,6 +812,7 @@ test("scopes finalization correction attempts to the current commit step", async
 test("corrects invalid terminal confirmation without retaining rejected values", async (t) => {
   const sensitiveMarker = "DO_NOT_PERSIST_REJECTED_REVIEW_VALUE";
   const fixture = await createConvergenceFixture(t, {
+    reuseFinalizationReceipt: true,
     workReviewer: [
       terminalConfirmation({
         ...invalidReviewStatus(),
@@ -902,6 +924,7 @@ test("corrects a classified terminal Reviewer structured-output failure", async 
   const sensitiveMarker = "DO_NOT_PERSIST_REVIEW_PROVIDER_OUTPUT";
   let rejected = false;
   const fixture = await createConvergenceFixture(t, {
+    reuseFinalizationReceipt: true,
     onRoleRun(role, request) {
       if (
         role === "reviewer" &&
@@ -1116,6 +1139,7 @@ test("routes corrected terminal confirmation findings, validation changes, and p
 
 test("pauses repeated invalid terminal confirmation and deliberately retries it", async (t) => {
   const fixture = await createConvergenceFixture(t, {
+    reuseFinalizationReceipt: true,
     workReviewer: [
       terminalConfirmation(invalidReviewStatus()),
       terminalConfirmation(invalidReviewStatus()),
@@ -1156,6 +1180,7 @@ test("pauses repeated invalid terminal confirmation and deliberately retries it"
 test("resumes a pending terminal confirmation correction across backend unavailability", async (t) => {
   let unavailable = false;
   const fixture = await createConvergenceFixture(t, {
+    reuseFinalizationReceipt: true,
     onRoleRun(role, request) {
       if (
         role === "reviewer" &&
@@ -2164,6 +2189,7 @@ test("binds corrected candidate and finalization evidence across formatting", as
 
 test("corrects candidate Reviewer findings status with a precise diagnostic", async (t) => {
   const fixture = await createConvergenceFixture(t, {
+    reuseFinalizationReceipt: true,
     workReviewer: [{ ...reviewApproved(), status: "FINDINGS" }],
   });
 
@@ -2327,6 +2353,7 @@ for (const mode of ["lazy", "combined"]) {
   test(`automatically corrects invalid ${mode} check output in a fresh session`, async (t) => {
     const fixture = await createConvergenceFixture(t, {
       mode,
+      reuseFinalizationReceipt: true,
       workWorker: [
         finalizationPassed(),
         { ...checkAndFix(), rejected: "not retained" },
@@ -2361,6 +2388,7 @@ test("corrects a classified lazy provider failure without retaining diagnostics"
   let rejected = false;
   const fixture = await createConvergenceFixture(t, {
     mode: "lazy",
+    reuseFinalizationReceipt: true,
     workWorker: [finalizationPassed(), checkAndFix(), cleanConfirmation()],
     onRoleRun(role, request) {
       if (
@@ -2480,6 +2508,7 @@ test("does not recount an invalid lazy mutation when finalization restores its f
 test("corrects invalid lazy clean confirmation without changing its scope", async (t) => {
   const fixture = await createConvergenceFixture(t, {
     mode: "lazy",
+    reuseFinalizationReceipt: true,
     workWorker: [
       finalizationPassed(),
       checkAndFix(),
@@ -2747,6 +2776,7 @@ test("retains corrected finalization evidence for an ordinary unchanged terminal
   };
   const fixture = await createConvergenceFixture(t, {
     mode: "lazy",
+    reuseFinalizationReceipt: true,
     workWorker: [
       { ...checkAndFix(), unexpected: "rejected" },
       checkAndFix(),
@@ -3244,6 +3274,7 @@ test("rejects repository mutation during lazy clean confirmation", async (t) => 
 test("bounds repeated lazy confirmation findings without arbitration", async (t) => {
   const fixture = await createConvergenceFixture(t, {
     mode: "lazy",
+    reuseFinalizationReceipt: true,
     settings: {
       maxFixRoundsPerStep: 5,
       maxSameFindingRounds: 1,

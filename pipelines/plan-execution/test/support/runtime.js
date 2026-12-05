@@ -120,9 +120,10 @@ const SETTINGS = Object.freeze({
 const REQUIRED_CHECKS = Object.freeze([
   Object.freeze({ id: "C1", command: "npm test" }),
 ]);
+const FINALIZATION_SKILL_PATH = ".agents/skills/finalization/SKILL.md";
 const VALIDATION_INFRASTRUCTURE = Object.freeze([
   "package.json",
-  ".agents/skills/finalization/SKILL.md",
+  FINALIZATION_SKILL_PATH,
 ]);
 const WRAPPED_BOOTSTRAP_SCHEMAS = new Set([
   BOOTSTRAP_SCHEMA,
@@ -1263,6 +1264,7 @@ async function createFixture(
     prepareProject,
     proactiveClarification = false,
     repository = "memory",
+    reuseFinalizationReceipt = false,
     runId = "run-1",
     reviewer = [
       bootstrapReady(
@@ -1322,11 +1324,10 @@ async function createFixture(
   );
   await writeFile(join(taskPath, "plan.md"), plan);
   if (finalizationSkill) {
-    await mkdir(join(projectPath, ".agents", "skills", "finalization"), {
-      recursive: true,
-    });
+    const skillPath = join(projectPath, FINALIZATION_SKILL_PATH);
+    await mkdir(dirname(skillPath), { recursive: true });
     await writeFile(
-      join(projectPath, ".agents", "skills", "finalization", "SKILL.md"),
+      skillPath,
       "---\nname: finalization\ndescription: Test validation.\n---\n\nRun tests.\n",
     );
   }
@@ -1350,6 +1351,7 @@ async function createFixture(
       "test: fixture",
     ]);
   }
+  let fixedFinalization;
   let fixedContentFingerprint;
   const readContent = () =>
     fixedContentFingerprint ??
@@ -1358,19 +1360,6 @@ async function createFixture(
   if (dirty) {
     await writeFile(join(projectPath, "dirty.txt"), "dirty\n");
   }
-  t.after(async () => {
-    try {
-      if (fixedContentFingerprint !== undefined)
-        assert.equal(
-          repositoryFingerprint(projectPath, [artifactRoot]),
-          fixedContentFingerprint,
-          "A fixed-content fixture changed repository bytes.",
-        );
-    } finally {
-      await rm(projectPath, { recursive: true, force: true });
-    }
-  });
-
   const memoryRepository = {
     branch: "refs/heads/main",
     commit: null,
@@ -1381,9 +1370,51 @@ async function createFixture(
     remoteConfigurationFingerprint: hash("fixture-remotes"),
     stagedContentFingerprint: null,
   };
+  const expectedMemoryRepository =
+    reuseFinalizationReceipt && repository === "memory"
+      ? { ...memoryRepository }
+      : null;
+
+  function assertFixedRepositoryControls() {
+    if (expectedMemoryRepository !== null) {
+      assert.deepEqual(
+        memoryRepository,
+        expectedMemoryRepository,
+        "Fixed finalization repository controls changed.",
+      );
+    }
+  }
+
+  t.after(async () => {
+    try {
+      if (fixedFinalization !== undefined) {
+        const binding = {
+          path: FINALIZATION_SKILL_PATH,
+          policy: "auto",
+          projectPath,
+          infrastructureRoot: projectPath,
+        };
+        assert.deepEqual(
+          { ...binding, receipt: await inspectFinalizationFile(binding) },
+          fixedFinalization,
+          "A fixed finalization file changed its binding or receipt.",
+        );
+      }
+      if (fixedContentFingerprint !== undefined)
+        assert.equal(
+          repositoryFingerprint(projectPath, [artifactRoot]),
+          fixedContentFingerprint,
+          "A fixed-content fixture changed repository bytes.",
+        );
+      assertFixedRepositoryControls();
+    } finally {
+      await rm(projectPath, { recursive: true, force: true });
+    }
+  });
+
   const realCommitAuthorizations = new Map();
 
-  async function commitMemoryRepository(subject) {
+  function commitMemoryRepository(subject) {
     const parent = memoryRepository.head;
     committedContentFingerprint = readContent();
     memoryRepository.head = hash(
@@ -1395,7 +1426,7 @@ async function createFixture(
 
   const repositoryControl = Object.freeze({
     async commit(subject) {
-      await commitMemoryRepository(subject);
+      commitMemoryRepository(subject);
     },
     changeIdentity(value = "changed-identity") {
       memoryRepository.identityFingerprint = hash(value);
@@ -1612,7 +1643,17 @@ async function createFixture(
                   { env },
                 );
               } else {
-                await commitMemoryRepository(request.commit.message);
+                assertFixedRepositoryControls();
+                commitMemoryRepository(request.commit.message);
+                // Only the runner-modeled commit advances expected controls.
+                if (expectedMemoryRepository !== null) {
+                  const { head, refsFingerprint, commit } = memoryRepository;
+                  Object.assign(expectedMemoryRepository, {
+                    head,
+                    refsFingerprint,
+                    commit: { ...commit },
+                  });
+                }
               }
             } else {
               await onCommitRun(request, repositoryControl);
@@ -1874,7 +1915,36 @@ async function createFixture(
   });
   const runtime = {
     finalization: {
-      inspectFile: ({ path }) => inspectFinalizationFile({ path, projectPath }),
+      async inspectFile({ path, policy }) {
+        if (
+          expectedMemoryRepository === null ||
+          path !== FINALIZATION_SKILL_PATH ||
+          policy !== "auto" ||
+          currentRun.projectPath !== projectPath
+        )
+          return inspectFinalizationFile({ path, projectPath });
+
+        const guidance = currentRun.pipelineState.finalizationGuidance;
+        const receipt = fixedFinalization?.receipt;
+        if (
+          receipt?.exists &&
+          guidance?.selection === "file" &&
+          guidance.configuredPolicy === policy &&
+          guidance.skillPath === receipt.inventoryPath &&
+          guidance.selectedFileFingerprint === receipt.fingerprint
+        )
+          return receipt;
+
+        const binding = {
+          path,
+          policy,
+          projectPath,
+          infrastructureRoot: projectPath,
+        };
+        const inspected = await inspectFinalizationFile(binding);
+        fixedFinalization ??= Object.freeze({ ...binding, receipt: inspected });
+        return inspected;
+      },
     },
     adapters,
     clarifications,

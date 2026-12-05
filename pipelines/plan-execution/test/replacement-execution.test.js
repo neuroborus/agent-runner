@@ -1493,6 +1493,7 @@ for (const [mode, decisionRole] of [
     const workflow = await fixture(t, {
       mode,
       decisionRole,
+      reuseFinalizationReceipt: true,
       stopAfterPreparation: true,
     });
     const { f } = workflow;
@@ -1736,6 +1737,7 @@ for (const mode of ["lazy", "independent", "combined"]) {
       boundaryLines: 2700,
       repairGrowth: true,
       crash: "restore",
+      reuseFinalizationReceipt: true,
     });
     await assert.rejects(f.run(), /Interrupted restoration/u);
     const before = structuredClone(f.currentRun);
@@ -1771,6 +1773,7 @@ for (const mode of ["lazy", "independent", "combined"]) {
       boundaryLines: 2700,
       repairGrowth: true,
       decisionRole: "worker",
+      reuseFinalizationReceipt: true,
       stopAfterPreparation: true,
     });
     const { f } = workflow;
@@ -2004,7 +2007,10 @@ for (const mode of ["lazy", "independent", "combined"]) {
 
 for (const crash of ["assessment", "acceptance", "restore", "commit"]) {
   test(`reconstruction after interrupted ${crash} retains saved work and does not replay commits`, async (t) => {
-    const { f, captured, restored, commits } = await fixture(t, { crash });
+    const { f, captured, restored, commits } = await fixture(t, {
+      crash,
+      reuseFinalizationReceipt: true,
+    });
     if (crash === "commit") {
       const stopped = await f.run();
       assert.equal(stopped.pause.reason, "commit_failed");

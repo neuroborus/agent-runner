@@ -60,6 +60,7 @@ export async function createReplacementWorkflowFixture(
     mutatePhase,
     unchangedPlanRepair = false,
     exhaustPlanRepairs = false,
+    reuseFinalizationReceipt,
     runId,
     stopAfterPreparation = false,
     revisionDiscovery,
@@ -102,6 +103,7 @@ export async function createReplacementWorkflowFixture(
   const f = await createFixture(t, {
     mode,
     modeSettings,
+    reuseFinalizationReceipt,
     runId,
     workWorker: worker,
     workReviewer: [
