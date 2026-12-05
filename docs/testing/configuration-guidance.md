@@ -3,15 +3,11 @@
 Read the affected sections before changing this contract. Use the [topic map](README.md)
 for related owners and required reading routes.
 
-Fast `test/runner-configuration.test.js` owns selected external execution/polishing
-transcripts, CLI/MCP path projection, integrated ignore rejection, reserved and
-aliased provider-control rejection from both target and infrastructure owners,
-and exact legacy pending-editor migration.
+Fast `test/runner-configuration.test.js` owns integrated ignore rejection
+and reserved and aliased provider-control rejection from both target and
+infrastructure owners.
 The workspace inspection suite owns absent nested control-name reservation;
 the Runner regression rejects such transcripts before parent creation or role work.
-Answer preview and submission reject newly aliased controls or changed external
-ignore rules before reading or mutation; cold append recovery retains intent and
-accounting without replay when a provider alias appears after admission.
 Runner migration tests bind frozen roots to their protected resource owner.
 Pipeline contract tests own strict saved roots and
 preflight absence; `step-policy.test.js` owns custom artifact selection without
@@ -97,14 +93,27 @@ registered init slow suite; runtime-resource changes retain release-pack coverag
 Fast `test/runner-configuration.test.js` covers relative external selectors in
 polishing and external project commit selections overriding runner custom
 defaults from Git subdirectories in authoring and execution.
-Its lazy clarification-freeze table drives real Polishing and Plan Execution
-runs with perturbed listing-guard stats after the clarification turn retires:
-one transient race freezes once, while bound-owner changes, repeated races,
-overlap found before the retry, removed ignore rules and stops accepted during
-a raced or clean first traversal never freeze, with Git state and transcript bytes unchanged. Plan Execution keeps its
-single-pass, unlabeled freeze outcome. Polishing contract coverage owns the persisted label
-validation and projected guidance.
-Its independent Plan Execution bootstrap table arms after the Reviewer discovery
+An injected frozen-input precheck failure leaves the Reviewer applicability unit
+pending without dispatch and retains the failure label. Workspace inspection
+owns timestamp-only reacquisition and changed bindings, clarification lifecycle
+owns guarded reads and transcript bytes, and pipeline contract suites own
+label and phase validation.
+
+Slow `test/runner-configuration-recovery.slow.test.js` owns real-store
+clarification control races, frozen external ownership with CLI and MCP path
+projection, and exact legacy pending-editor migration. Cold answer preview and
+submission reject newly aliased controls and changed external ignore rules
+before reading or mutation. A cold append resume retains intent, accounting and
+transcript bytes without replay when a provider alias appears after admission.
+The lazy clarification-freeze table drives real Polishing and Plan Execution
+runs with perturbed listing-guard stats after the clarification turn retires.
+One transient race freezes once. Bound-owner changes, repeated races, overlap
+found before the retry, removed ignore rules and stops accepted during a raced
+or clean first traversal prevent freezing. Every case keeps Git state and
+transcript bytes unchanged. Plan Execution keeps its single-pass, unlabeled
+freeze outcome. Polishing contract coverage owns the persisted label validation
+and projected guidance.
+The independent Plan Execution bootstrap table arms after the Reviewer discovery
 catalog is durable. The targeted project `.git` listing really creates and
 removes an ordinary lock while the listing guard's second descriptor stat is
 pinned to a timestamp-only change, so filesystem timestamp resolution cannot
@@ -116,6 +125,12 @@ guarded read or dispatch a provider turn, and keep Git state and transcript
 bytes unchanged. The first three fail with their label; the stop pauses without
 one. The repeated-race case also projects its label and guidance through CLI and
 MCP without the project path.
+
+Run `npm run test:slow -- test/runner-configuration-recovery.slow.test.js`
+when changing transcript freeze, frozen bootstrap read prechecks, clarification
+append or answer recovery, frozen ownership or migration, or their public
+projections. The [complete slow tier](slow-gates.md#affected-runs-and-release-gate)
+discovers it.
 
 ## Selected finalization guidance
 
@@ -130,4 +145,4 @@ the durable migration, runner and [handoff coverage](slow-gates.md).
 
 ## Clarification append recovery
 
-Read the [current contract](#configuration-and-guidance-coverage).
+Read [Runner configuration](#runner-configuration).

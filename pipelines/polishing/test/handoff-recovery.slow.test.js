@@ -19,21 +19,49 @@ import {
 } from "../../../test/support/index.js";
 
 import { migratePolishingStateV5, polishingPipeline } from "../src/index.js";
-import { assertCompletionTransition } from "../src/workflow-contract.js";
+import {
+  RUNNER_HYGIENE_ISSUE_COMMAND,
+  assertCompletionTransition,
+} from "../src/workflow-contract.js";
 import {
   bootstrapCapacityExhausted,
   bootstrapReady,
   candidateApproved,
+  candidateClean,
+  checkAndFix,
   clarificationReady,
+  cleanConfirmation,
   createIntegrationFixture,
   createRealGitFixture,
   finalizationBlocked,
   finalizationPassed,
   polishingCompleted,
   reconciliationResolved,
+  resolution,
   reviewApproved,
   runGit,
 } from "./support/index.js";
+
+const POLISH_PROMPT = /Polish the existing local/u;
+
+async function cachedNames(projectPath) {
+  return (await runGit(projectPath, "diff", "--cached", "--name-only")).stdout;
+}
+
+function pauseAtHandoff(fixture, { inventory }) {
+  return fixture.currentRun.pipelineState.workflowState === "HANDOFF"
+    ? {
+        status: "BLOCKED",
+        blockers: [
+          {
+            command: inventory[0],
+            reason: "unavailable",
+            evidence: ["Fixture capability is unavailable."],
+          },
+        ],
+      }
+    : { status: "READY", blockers: [] };
+}
 
 async function createHookFixture(t, options = {}) {
   const fixture = await createRealGitFixture(t, {
@@ -91,44 +119,75 @@ function migratedLegacyHandoff(completed, repositoryBaseline) {
   });
 }
 
-test("reconciles a completed version-5 HANDOFF before validation rediscovery", async (t) => {
-  const fixture = await createHookFixture(t);
-  const completed = await fixture.run();
-  await fixture.assertHookUnchanged();
-  await runGit(fixture.projectPath, "reset", "-q");
-  const preEffect = await fixture.runtime.git.snapshot({
-    allowedPaths: completed.pipelineState.repositoryBaseline.allowedPaths,
-    projectPath: fixture.projectPath,
-  });
-  await runGit(fixture.projectPath, "add", "-A");
-  await rm(fixture.receiptPath);
-  const staged = await fixture.runtime.git.snapshot({
-    allowedPaths: preEffect.allowedPaths,
-    projectPath: fixture.projectPath,
-  });
-  const migrated = migratedLegacyHandoff(completed, preEffect);
-  assert.equal(migrated.validationMigrationPending, true);
-  await fixture.persistPipelineState(migrated);
-  const roleCalls = Object.values(fixture.calls).flat().length;
-  forbidStaging(fixture);
+for (const environmentPaused of [false, true]) {
+  test(`reconciles a completed version-5 HANDOFF ${environmentPaused ? "after reopening an environment pause" : "before validation rediscovery"}`, async (t) => {
+    const fixture = await createHookFixture(t, {
+      ...(environmentPaused
+        ? {
+            stateStore: "disk",
+            onRequirementInspection: (request) =>
+              pauseAtHandoff(fixture, request),
+          }
+        : {}),
+    });
+    const { projectPath } = fixture;
+    const initial = await fixture.run();
+    await fixture.assertHookUnchanged();
+    let preEffect = initial.pipelineState.repositoryBaseline;
+    let migrated;
+    if (environmentPaused) {
+      assert.equal(initial.pause.reason, "environment_blocked");
+      assert.equal(initial.pause.resumeState, "HANDOFF");
+      migrated = { ...initial.pipelineState, validationMigrationPending: true };
+    } else {
+      await runGit(projectPath, "reset", "-q");
+      preEffect = await fixture.runtime.git.snapshot({
+        allowedPaths: preEffect.allowedPaths,
+        projectPath,
+      });
+      migrated = migratedLegacyHandoff(initial, preEffect);
+    }
+    assert.equal(migrated.validationMigrationPending, true);
+    await fixture.persistPipelineState(migrated);
+    if (environmentPaused) {
+      await fixture.runtime.git.stagePolishingHandoff({
+        expectedSnapshot: preEffect,
+        finalizedFingerprint: migrated.finalizedFingerprint,
+        reviewedFingerprint: migrated.reviewedFingerprint,
+        gitModeFingerprint: migrated.finalizationResult.gitModeFingerprint,
+      });
+      await fixture.recover();
+    } else {
+      await runGit(projectPath, "add", "-A");
+      await rm(fixture.receiptPath);
+    }
+    const staged = await fixture.runtime.git.snapshot({
+      allowedPaths: preEffect.allowedPaths,
+      projectPath,
+    });
+    assert.notEqual(staged.indexFingerprint, preEffect.indexFingerprint);
+    const indexPath = join(projectPath, ".git", "index");
+    const stagedIndex = await readFile(indexPath);
+    const roleCalls = Object.values(fixture.calls).flat().length;
+    forbidStaging(fixture);
 
-  const resumed = await fixture.run();
+    const resumed = await fixture.run();
 
-  assert.equal(resumed.pipelineState.workflowState, "DONE");
-  assert.equal(resumed.pipelineState.validationMigrationPending, false);
-  assert.equal(Object.values(fixture.calls).flat().length, roleCalls);
-  assert.deepEqual(resumed.pipelineState.repositoryBaseline, staged);
-  assert.equal(
-    (await runGit(fixture.projectPath, "diff", "--name-only")).stdout,
-    "",
-  );
-  assert.notEqual(
-    (await runGit(fixture.projectPath, "diff", "--cached", "--name-only"))
-      .stdout,
-    "",
-  );
-  await fixture.assertHookUnchanged();
-});
+    assert.equal(resumed.pipelineState.workflowState, "DONE");
+    assert.equal(resumed.pipelineState.validationMigrationPending, false);
+    assert.equal(resumed.pipelineState.priorStaging, "possible");
+    assert.equal(Object.values(fixture.calls).flat().length, roleCalls);
+    assert.deepEqual(resumed.pipelineState.repositoryBaseline, staged);
+    assert.deepEqual(
+      resumed.pipelineState.finalizationResult,
+      migrated.finalizationResult,
+    );
+    assert.equal((await runGit(projectPath, "diff", "--name-only")).stdout, "");
+    assert.notEqual(await cachedNames(projectPath), "");
+    assert.deepEqual(await readFile(indexPath), stagedIndex);
+    await fixture.assertHookUnchanged();
+  });
+}
 
 test("routes an untouched version-5 HANDOFF through validation rediscovery with hooks configured", async (t) => {
   const fixture = await createHookFixture(t, {
@@ -152,6 +211,8 @@ test("routes an untouched version-5 HANDOFF through validation rediscovery with 
   await fixture.persistPipelineState(
     migratedLegacyHandoff(completed, preEffect),
   );
+  const indexPath = join(fixture.projectPath, ".git", "index");
+  const originalIndex = await readFile(indexPath);
   const workerCalls = fixture.calls.worker.length;
   const reviewerCalls = fixture.calls.reviewer.length;
   forbidStaging(fixture);
@@ -176,6 +237,7 @@ test("routes an untouched version-5 HANDOFF through validation rediscovery with 
     }),
     preEffect,
   );
+  assert.deepEqual(await readFile(indexPath), originalIndex);
   await fixture.assertHookUnchanged();
 });
 
@@ -206,6 +268,8 @@ test("fails closed on a partial version-5 HANDOFF effect", async (t) => {
     allowedPaths: preEffect.allowedPaths,
     projectPath: fixture.projectPath,
   });
+  const indexPath = join(fixture.projectPath, ".git", "index");
+  const partialIndex = await readFile(indexPath);
   const migrated = migratedLegacyHandoff(completed, preEffect);
   await fixture.persistPipelineState(migrated);
   const roleCalls = Object.values(fixture.calls).flat().length;
@@ -225,7 +289,406 @@ test("fails closed on a partial version-5 HANDOFF effect", async (t) => {
     }),
     partial,
   );
+  assert.deepEqual(await readFile(indexPath), partialIndex);
   await fixture.assertHookUnchanged();
+});
+
+test("runner gates new-file whitespace before any index write and stages the repair once", async (t) => {
+  let resolved = false;
+  const fixture = await createRealGitFixture(t, {
+    worker: [
+      clarificationReady(),
+      bootstrapReady("Worker"),
+      reconciliationResolved(),
+      polishingCompleted(),
+      finalizationPassed(),
+      resolution("FIX", "F1"),
+      finalizationPassed(),
+    ],
+    reviewer: [
+      bootstrapReady("Reviewer"),
+      candidateApproved(),
+      candidateApproved(),
+      reviewApproved(),
+    ],
+    async onRoleRun(role, request, _turn, { projectPath }) {
+      if (role === "worker" && POLISH_PROMPT.test(request.prompt))
+        await writeFile(join(projectPath, "spaced.txt"), "value  \n");
+      if (
+        role === "worker" &&
+        /Resolve every current blocker/u.test(request.prompt)
+      ) {
+        resolved = true;
+        assert.equal(await cachedNames(projectPath), "");
+        assert.deepEqual(await readFile(indexPath), originalIndex);
+        const { issues } = fixture.currentRun.pipelineState.finalizationResult;
+        assert.deepEqual(
+          issues.map(({ command, evidence }) => [command, evidence]),
+          [
+            [
+              RUNNER_HYGIENE_ISSUE_COMMAND,
+              ["New file has whitespace errors: spaced.txt"],
+            ],
+          ],
+        );
+        await writeFile(join(projectPath, "spaced.txt"), "value\n");
+      }
+    },
+  });
+  const indexPath = join(fixture.projectPath, ".git", "index");
+  const originalIndex = await readFile(indexPath);
+  const staged = [];
+  const git = fixture.runtime.git;
+  fixture.runtime.git = {
+    ...git,
+    async stagePolishingHandoff(options, witness, scope) {
+      assert.deepEqual(await readFile(indexPath), originalIndex);
+      staged.push(options.finalizedFingerprint);
+      return git.stagePolishingHandoff(options, witness, scope);
+    },
+  };
+
+  const result = await fixture.run();
+
+  assert.equal(resolved, true);
+  assert.equal(result.pipelineState.workflowState, "DONE");
+  assert.deepEqual(staged, [result.pipelineState.finalizedFingerprint]);
+  assert.match(await cachedNames(fixture.projectPath), /^spaced\.txt$/mu);
+  await runGit(fixture.projectPath, "diff", "--cached", "--check");
+});
+
+for (const domain of ["validation", "guidance"]) {
+  test(`cold untouched HANDOFF refuses late ${domain} drift before add`, async (t) => {
+    const external = domain === "guidance";
+    const externalRoot = (root) => join(root, "..", "infrastructure");
+    const configuration = (root) =>
+      join(externalRoot(root), "agent-runner.json");
+    const ignored = "LOCAL_ARTIFACTS/validation.txt";
+    const skill = external ? "finalization://finalization.md" : "";
+    const infrastructure = [external ? skill : ignored];
+    const bootstrap = (role) => ({
+      ...bootstrapReady(role),
+      validationInfrastructure: infrastructure,
+    });
+    let blocked = true;
+    const fixture = await createIntegrationFixture(t, {
+      finalizationSkill: false,
+      modeSettings: { finalization: external ? "finalization.md" : "none" },
+      ...(external ? { projectConfigurationPath: configuration } : {}),
+      worker: [
+        clarificationReady(),
+        bootstrap("Worker"),
+        reconciliationResolved(),
+        polishingCompleted(),
+        {
+          ...finalizationPassed(skill),
+          validationInfrastructure: infrastructure,
+        },
+        {
+          ...finalizationBlocked(
+            "Wait for revalidation.",
+            "Fixture stops here.",
+          ),
+          skillPath: skill,
+          validationInfrastructure: infrastructure,
+        },
+      ],
+      reviewer: [bootstrap("Reviewer"), candidateApproved(), reviewApproved()],
+      async prepareProject(root) {
+        if (external) {
+          await mkdir(externalRoot(root));
+          await writeFile(
+            join(externalRoot(root), "finalization.md"),
+            "# Frozen guidance\n",
+          );
+          await writeFile(
+            configuration(root),
+            JSON.stringify({
+              schemaVersion: 1,
+              infrastructure: {
+                schemaVersion: 1,
+                placement: "external",
+                projectPath: root,
+                rootPath: externalRoot(root),
+              },
+            }),
+          );
+        } else {
+          await mkdir(join(root, "LOCAL_ARTIFACTS"), { recursive: true });
+          await writeFile(join(root, ignored), "Frozen validation input.\n");
+        }
+      },
+      onRequirementInspection: (request) =>
+        blocked
+          ? pauseAtHandoff(fixture, request)
+          : { status: "READY", blockers: [] },
+    });
+    const paused = await fixture.run();
+    assert.equal(paused.pause.reason, "environment_blocked");
+    assert.equal(paused.pause.resumeState, "HANDOFF");
+    const reopened = await fixture.recover();
+    assert.deepEqual(reopened.pause, paused.pause);
+    blocked = false;
+    const original = await readFile(join(fixture.projectPath, ".git", "index"));
+    const changed = external
+      ? join(externalRoot(fixture.projectPath), "finalization.md")
+      : join(fixture.projectPath, ignored);
+    const { git } = fixture.runtime;
+    let injected = false;
+    fixture.runtime.git = {
+      ...git,
+      async stagePolishingHandoff(options, witness, scope) {
+        return git.stagePolishingHandoff(options, witness, {
+          ...scope,
+          async discover(...args) {
+            const bindings = await scope.discover(...args);
+            assert.equal(bindings.drift, undefined);
+            assert.equal(bindings.unavailable, undefined);
+            await appendFile(changed, "Late input change.\n");
+            injected = true;
+            return bindings;
+          },
+        });
+      },
+    };
+
+    const result = await fixture.run();
+    assert.equal(injected, true);
+    assert.equal(result.pipelineState.priorStaging, "possible");
+    assert.deepEqual(
+      await readFile(join(fixture.projectPath, ".git", "index")),
+      original,
+    );
+    if (external) {
+      assert.equal(result.pause.reason, "finalization_skill_invalid");
+      assert.equal(result.pause.code, "ERR_FINALIZATION_GUIDANCE_CHANGED");
+    } else {
+      assert.equal(result.pause.reason, "environment_blocked");
+      assert.equal(result.pause.resumeState, "FINALIZE");
+      assert.equal(result.pipelineState.finalizationResult, null);
+      assert.ok(
+        fixture.transitions.some(
+          ({ options }) => options?.activity?.kind === "invalidated",
+        ),
+      );
+    }
+  });
+}
+
+for (const options of [
+  { mode: "independent" },
+  {
+    mode: "lazy",
+    worker: [
+      clarificationReady(),
+      bootstrapReady("Worker"),
+      polishingCompleted(),
+      checkAndFix(),
+      candidateClean(),
+      finalizationPassed(),
+      cleanConfirmation(),
+    ],
+  },
+]) {
+  test(`${options.mode} handoff accepts staged, unstaged, deleted, and untracked changes as one set`, async (t) => {
+    const { projectPath, run } = await createRealGitFixture(t, {
+      ...options,
+      dirty: false,
+    });
+    const { stdout: head } = await runGit(projectPath, "rev-parse", "HEAD");
+    const tracked = join(projectPath, "tracked.txt");
+    await writeFile(tracked, "staged change\n");
+    await runGit(projectPath, "add", "tracked.txt");
+    await writeFile(tracked, "unstaged change\n");
+    await rm(join(projectPath, "deleted.txt"));
+    await writeFile(join(projectPath, "untracked.txt"), "untracked\n");
+
+    const result = await run();
+
+    assert.equal(result.pipelineState.workflowState, "DONE");
+    assert.equal(result.pipelineState.repositoryBaseline.clean, false);
+    assert.equal(
+      await cachedNames(projectPath),
+      "deleted.txt\ntracked.txt\nuntracked.txt\n",
+    );
+    assert.equal(
+      (await runGit(projectPath, "show", ":tracked.txt")).stdout,
+      "unstaged change\n",
+    );
+    assert.equal((await runGit(projectPath, "diff", "--name-only")).stdout, "");
+    assert.equal((await runGit(projectPath, "rev-parse", "HEAD")).stdout, head);
+  });
+}
+
+test("rejects a tracked task input with an index-only change", async (t) => {
+  const fixture = await createRealGitFixture(t, {
+    taskLocation: "tracked",
+    reviewer: [],
+    worker: [],
+  });
+  const taskFile = join(fixture.taskPath, "task.md");
+  await appendFile(taskFile, "Staged input change.\n");
+  await runGit(fixture.projectPath, "add", "task/task.md");
+  await writeFile(taskFile, "# Polish fixture\n");
+
+  const result = await fixture.run();
+
+  assert.equal(result.pipelineState.workflowState, "WAITING_FOR_USER");
+  assert.equal(result.pause.reason, "task_input_overlaps_changes");
+  assert.match(result.pause.path, /task\.md$/u);
+  assert.equal(fixture.calls.worker.length, 0);
+});
+
+for (const [name, flag] of [
+  ["assume-unchanged", "--assume-unchanged"],
+  ["skip-worktree", "--skip-worktree"],
+]) {
+  test(`rejects tracked task input hidden by ${name}`, async (t) => {
+    const fixture = await createRealGitFixture(t, {
+      dirty: false,
+      taskLocation: "tracked",
+      reviewer: [],
+      worker: [],
+    });
+    await runGit(fixture.projectPath, "update-index", flag, "task/task.md");
+    await appendFile(join(fixture.taskPath, "task.md"), "Hidden change.\n");
+
+    const result = await fixture.run();
+
+    assert.equal(result.pipelineState.workflowState, "WAITING_FOR_USER");
+    assert.equal(result.pause.reason, "task_input_overlaps_changes");
+    assert.match(result.pause.path, /task\.md$/u);
+    assert.equal(fixture.calls.worker.length, 0);
+  });
+
+  test(`fails closed when ${name} hides handoff content`, async (t) => {
+    const fixture = await createRealGitFixture(t, { dirty: false });
+    await runGit(fixture.projectPath, "update-index", flag, "tracked.txt");
+    const indexPath = join(fixture.projectPath, ".git", "index");
+    const originalIndex = await readFile(indexPath);
+    await writeFile(
+      join(fixture.projectPath, "tracked.txt"),
+      "hidden change\n",
+    );
+
+    const result = await fixture.run();
+
+    assert.equal(result.pipelineState.workflowState, "FAILED");
+    assert.deepEqual(result.pause, {
+      reason: "completion_proof_unavailable",
+      code: "ERR_POLISHING_COMPLETION_PROOF_UNAVAILABLE",
+    });
+    assert.ok(
+      !fixture.transitions.some(
+        ({ patch }) => patch.pipelineState?.workflowState === "HANDOFF",
+      ),
+    );
+    assert.deepEqual(await readFile(indexPath), originalIndex);
+  });
+}
+
+test("binds finalization changes and review to one fingerprint without committing", async (t) => {
+  let beforeFinalizationFingerprint;
+  let beforePolishFingerprint;
+  const fixture = await createRealGitFixture(t, {
+    async onRoleRun(role, request, _turn, { projectPath }) {
+      if (role === "worker" && POLISH_PROMPT.test(request.prompt)) {
+        beforePolishFingerprint = await createGitService().contentFingerprint({
+          allowedPaths: [],
+          projectPath,
+        });
+        await writeFile(join(projectPath, "tracked.txt"), "polished\n");
+      }
+      if (
+        role === "worker" &&
+        /Run the complete project finalization procedure/u.test(request.prompt)
+      ) {
+        beforeFinalizationFingerprint =
+          await createGitService().contentFingerprint({
+            allowedPaths: [],
+            projectPath,
+          });
+        await writeFile(join(projectPath, "generated.txt"), "generated\n");
+      }
+    },
+  });
+  const beforeHead = (
+    await runGit(fixture.projectPath, "rev-parse", "HEAD")
+  ).stdout.trim();
+
+  const result = await fixture.run();
+
+  const afterHead = (
+    await runGit(fixture.projectPath, "rev-parse", "HEAD")
+  ).stdout.trim();
+  assert.equal(result.pipelineState.workflowState, "DONE");
+  assert.equal(
+    result.pipelineState.finalizedFingerprint,
+    result.pipelineState.reviewedFingerprint,
+  );
+  assert.equal(result.pipelineState.finalizationResult.status, "PASS");
+  assert.notEqual(
+    result.pipelineState.candidateReviewedFingerprint,
+    result.pipelineState.finalizedFingerprint,
+  );
+  assert.equal(beforeHead, afterHead);
+  assert.equal(
+    await cachedNames(fixture.projectPath),
+    "change.txt\ngenerated.txt\ntracked.txt\n",
+  );
+  assert.equal(
+    (await runGit(fixture.projectPath, "diff", "--name-only")).stdout,
+    "",
+  );
+  assert.equal(
+    (
+      await runGit(
+        fixture.projectPath,
+        "ls-files",
+        "--others",
+        "--exclude-standard",
+      )
+    ).stdout,
+    "",
+  );
+  assert.equal(
+    await readFile(join(fixture.projectPath, "generated.txt"), "utf8"),
+    "generated\n",
+  );
+  assert.notEqual(beforePolishFingerprint, beforeFinalizationFingerprint);
+  const polishCall = fixture.calls.worker.find(({ prompt }) =>
+    POLISH_PROMPT.test(prompt),
+  );
+  const finalizationCall = fixture.calls.worker.find(({ prompt }) =>
+    /Run the complete project finalization procedure/u.test(prompt),
+  );
+  assert.match(polishCall.prompt, new RegExp(beforePolishFingerprint, "u"));
+  assert.match(
+    finalizationCall.recoveryPrompt,
+    new RegExp(beforeFinalizationFingerprint, "u"),
+  );
+});
+
+test("rejects a writable Worker's unauthorized HEAD change before index drift", async (t) => {
+  const fixture = await createRealGitFixture(t, {
+    async onRoleRun(role, request, _turn, { projectPath }) {
+      if (role !== "worker" || !POLISH_PROMPT.test(request.prompt)) return;
+      await runGit(projectPath, "add", "-A");
+      await runGit(projectPath, "commit", "-qm", "unauthorized");
+    },
+  });
+
+  const result = await fixture.run();
+
+  assert.equal(result.pipelineState.workflowState, "WAITING_FOR_USER");
+  assert.equal(result.pause.reason, "unexpected_git_ref_change");
+  const baseline = result.pipelineState.repositoryBaseline;
+  const observed = await fixture.runtime.git.snapshot({
+    projectPath: fixture.projectPath,
+    allowedPaths: baseline.allowedPaths,
+  });
+  assert.notEqual(observed.head, baseline.head);
+  assert.notEqual(observed.indexFingerprint, baseline.indexFingerprint);
 });
 
 for (const domain of [

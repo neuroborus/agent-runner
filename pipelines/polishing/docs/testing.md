@@ -13,6 +13,37 @@ Shared builders are exposed only through `test/support/index.js`, and the
 workflow suite is split by contracts and migrations, bootstrap, convergence and
 review, recovery, and handoff.
 
+Fast `test/handoff.test.js` covers the injected handoff decisions: unavailable
+completion proof prevents any `HANDOFF` transition or stage call, ref-change
+diagnosis takes precedence over simultaneous index drift, and the same content
+fingerprint binds approval, finalization, terminal confirmation, and staging.
+It also verifies one lazy Worker source fork and one staging call.
+
+Run `npm run test:slow -- pipelines/polishing/test/handoff-recovery.slow.test.js`
+when changing native staging, index or hidden-path guards, saved handoff
+settlement, or the pre-add validation and guidance guards. The suite verifies
+whitespace repair before the first index write, a single stage of the accepted
+content, and formatter binding with unchanged HEAD. Independent and lazy
+handoffs stage the complete mixed change set without leaving unstaged edits or
+changing HEAD. The suite also covers hidden and index-only task-input
+rejection, both hidden candidate flags, simultaneous native HEAD and index
+drift, preserved index bytes on refused or recovered effects, and late
+validation and guidance drift after reopening state.
+
+Fast `test/recovery.test.js` covers terminal diagnostic disposition,
+repository-mutation precedence over provider recovery, invalidation of stale
+evidence after partial edits, and correction accounting across replay. These
+policy controls inject repository and run-state effects.
+
+Run `npm run test:slow -- pipelines/polishing/test/recovery-effects.slow.test.js`
+when changing persisted `FINALIZE` diagnostics, interrupted writable-turn
+recovery, Git-control or index drift checks, or correction replay under a
+reacquired run lease. This suite reopens the run store to verify redacted
+status and activity for classified and unclassified failures without accepting
+finalization. It also checks that owner loss preserves safe partial edits,
+refuses index or control drift before dispatch, and preserves correction
+charges when a lost report is reconstructed read-only.
+
 Real run-store and Git services remain mandatory where persistence or repository
 behavior is the subject. Keep focused cases for journals, interrupted recovery,
 index ownership, staging, and handoff serial within their integration files.

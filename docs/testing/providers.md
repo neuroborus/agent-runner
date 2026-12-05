@@ -45,9 +45,14 @@ observer and lineage rejection, including unchanged local-commit `not_started`
 proof, while replayed completed-session init and accepted streams stay accepted.
 `test/agents/registry.test.js` owns bounded boundary messages and rejection of
 unregistered classes and native text; `test/cli.test.js` owns the printed line.
-`pipelines/polishing/test/recovery.test.js` owns cold persisted FINALIZE
-diagnosis, status and activity, classified and unclassified, without
-finalization acceptance, fingerprints, staging, retry or resume.
+Fast `pipelines/polishing/test/recovery.test.js` covers terminal diagnostic
+disposition with injected effects. Slow
+`pipelines/polishing/test/recovery-effects.slow.test.js` owns reopened
+`FINALIZE` diagnostics in status and activity, including classified and
+unclassified failures with provider text redacted, no accepted finalization
+or finalized fingerprint, no staging, and no retry or resume action. Run it
+when changing persisted polishing finalization diagnostics or their public
+projection.
 Codex and Claude tests prove that a `singleNativeTurn` request rejects a
 non-boolean flag and makes exactly one native turn after context exhaustion,
 an interruption or unavailable continuation, without compaction or
