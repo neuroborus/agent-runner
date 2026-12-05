@@ -3,6 +3,15 @@ export {
   removeUnchangedEvents,
 } from "./legacy-recovery.js";
 export {
+  repairPauseStore,
+  withoutFindingHistory,
+} from "./replacement-history.js";
+export {
+  createFindingOverrideBatch,
+  createReplacementWorkflowFixture,
+  replacementPlan,
+} from "./replacement-workflow.js";
+export {
   MISSING_BOOTSTRAP_RESPONSE,
   PLAN,
   REBOOTSTRAPPED_WORKER_SESSION,

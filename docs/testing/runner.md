@@ -663,16 +663,23 @@ to `pipelines/plan-execution/test/replacement-assessment.slow.test.js`. See the
 [execution testing guide](../../pipelines/plan-execution/docs/testing.md#replacement-execution)
 for the witness and targeted invocation.
 
+Strict append and cold replay of historical finding dispositions and the
+full-batch terminal override belong to
+`pipelines/plan-execution/test/replacement-findings.slow.test.js`. It retains
+returning-finding behavior at capacity and rejection of forged dispositions.
+The [execution testing guide](../../pipelines/plan-execution/docs/testing.md#replacement-execution)
+owns the targeted invocation.
+
 The fast execution `replacement-execution.test.js` suite owns new-run activation,
 assessment admission including the exact threshold, all-mode replacement gates,
 preserved source reconstruction, interrupted acceptance/restoration,
 consumed-commit verification without replay, correction isolation from later unsplit steps,
 bounded references for large cumulative captures, request admission before
 restoration, inaccessible binary sources and absent admission support without
-candidate removal, versioned sibling finding decisions and same-ID active version changes,
-revision-discovery capacity
-and product-decision outcomes, compatible-answer resume before and after a role
-receipt in all modes, refresh after a verified sibling, and renamed owned-finding
+candidate removal, versioned sibling finding decisions, same-ID active version
+changes and precedence, bounded overrides and disputes, revision-discovery
+capacity and product-decision outcomes, compatible-answer resume before and after
+a role receipt in all modes, refresh after a verified sibling, and renamed owned-finding
 rejection, interrupted clarification-bound plan rejection before any new effects,
 correction-grown splits with interrupted restoration and revision-discovery
 answers in all modes, clarification after an amendment on a later sibling,

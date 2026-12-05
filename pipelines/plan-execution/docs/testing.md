@@ -281,6 +281,20 @@ settle once with a durable matching decision and no preservation or commit effec
 Run `npm run test:slow -- pipelines/plan-execution/test/replacement-assessment.slow.test.js`
 when changing pending assessment reservation, cold continuation or settlement.
 
+The fast replacement suite also covers sibling finding ownership, version
+changes, bounded overrides and disputes, and same-ID precedence with injected
+effects. All modes retain coverage for default eligibility on new commit-plan
+runs, disabled legacy eligibility, and an explicit opt-out after runtime
+settings change.
+
+The slow `replacement-findings.slow.test.js` suite verifies historical finding
+dispositions through strict append and cold replay, including decisions restored
+when a finding returns at capacity, forged histories, and a separate terminal
+grant after a full candidate override batch. Both tiers share the injected
+replacement workflow and override-batch setup.
+Run `npm run test:slow -- pipelines/plan-execution/test/replacement-findings.slow.test.js`
+when changing historical finding disposition or retained override replay.
+
 ## Validation scheduling and diagnostics
 
 Read the [current contract](#plan-execution-testing).
