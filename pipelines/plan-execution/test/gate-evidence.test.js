@@ -6,6 +6,7 @@ import test from "node:test";
 import { normalizePipelineState } from "../src/workflow-contract.js";
 import { createContentFindingOverride } from "../src/replacement-findings.js";
 import { FINALIZATION_SCHEMA } from "../src/schemas.js";
+import { validationEvidenceFingerprint } from "../src/validation-schedule.js";
 import {
   bootstrapReady,
   checkAndFix,
@@ -71,6 +72,10 @@ for (const mode of ["independent", "lazy"]) {
     assert.equal(
       authorized.reviewResult.fingerprint,
       finalized.finalizedFingerprint,
+    );
+    assert.equal(
+      authorized.reviewResult.validationTupleFingerprint,
+      validationEvidenceFingerprint(finalized.finalizationResult),
     );
     assert.equal(
       authorized.pendingCommit.authorization.expectedContentFingerprint,
@@ -141,6 +146,12 @@ for (const mode of ["independent", "lazy"]) {
             state.cleanConfirmationFingerprint =
               candidate.candidateReviewedFingerprint;
           }
+        },
+      ],
+      [
+        "terminal confirmation of different validation evidence",
+        (state) => {
+          state.reviewResult.validationTupleFingerprint = "0".repeat(64);
         },
       ],
       ...(mode === "lazy"

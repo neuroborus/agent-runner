@@ -271,6 +271,28 @@ for (const mode of ["independent", "lazy", "combined"]) {
     );
     const evidence = structuredClone(confirmation.finalizationResult);
     assert.equal(evidence.step, 2);
+    assert.deepEqual(evidence.requiredChecks, between.requiredChecks);
+    const trusted = trustedValidation.commands[0];
+    assert.deepEqual(
+      evidence.checks.map(
+        ({ checkId, command, executor, commandIdentity }) => ({
+          checkId,
+          command,
+          executor,
+          commandIdentity,
+        }),
+      ),
+      between.requiredChecks.map(({ id, command }) => ({
+        checkId: id,
+        command,
+        executor: command === slow ? "runner" : "agent",
+        commandIdentity: command === slow ? trusted.identity : null,
+      })),
+    );
+    assert.equal(
+      evidence.trustedCommandFingerprint,
+      trustedValidation.commandFingerprint,
+    );
     fixture.persistPipelineState(confirmation);
     const completed = await fixture.run(settings);
     assert.equal(completed.pipelineState.workflowState, "DONE");

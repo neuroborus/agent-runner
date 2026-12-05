@@ -499,7 +499,11 @@ the counters again.
 `test/runner-effects.slow.test.js` owns the consumed and already published
 second Git commit cases, preserving the first SHA and original-step mapping
 through verification-only recovery with zero trusted calls or provider turns.
-The fast pipeline `commit-safety.test.js` keeps the consumed-commit control.
+The fast pipeline `commit-safety.test.js` owns the one-step authorization gate
+and verification-only recovery policy. The pipeline's slow
+`commit-effects.slow.test.js` owns the corresponding native Git scenarios,
+including interrupted and staged effects and unauthorized commits and control
+changes. See [commit safety and native effects](../../pipelines/plan-execution/docs/testing.md#commit-safety-and-native-effects).
 `test/runner-orchestration.slow.test.js` keeps the prepared-commit capability
 pause control.
 

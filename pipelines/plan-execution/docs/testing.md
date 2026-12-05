@@ -17,13 +17,12 @@ through `test/support/index.js`, and the workflow suite is split by contracts
 and migrations, clarification and bootstrap, convergence and finalization,
 recovery, and commit safety.
 
-Real Git remains mandatory where Git behavior is the subject. Keep those cases
-grouped in the commit-safety suite and the interrupted-staging recovery case;
-`node:test` runs their top-level cases serially within each file. Root state,
-Git, and cross-capability integration suites continue to own
-proof of atomic files, journals, leases, recovery, filesystem durability,
-snapshot semantics, commit verification, and handoff behavior. Normal tests
-must not consume model usage.
+Real Git remains mandatory where Git behavior is the subject. The
+[commit-effects coverage](#commit-safety-and-native-effects) identifies the
+fast and slow owners. Root state, Git, and cross-capability integration suites
+continue to own proof of atomic files, journals, leases, recovery, filesystem
+durability, snapshot semantics, commit verification, and handoff behavior.
+Normal tests must not consume model usage.
 
 At minimum cover:
 
@@ -251,6 +250,26 @@ verification.
 
 ---
 
+## Commit safety and native effects
+
+The fast `commit-safety.test.js` suite uses in-memory repository effects for
+the one-step gate, exact authorization, drift precedence, pre-effect refusal,
+and consumed-effect recovery. Its forbidden-trailer case keeps the
+authorization consumed, records zero completions, and prevents executor
+replay on resume.
+
+The slow `commit-effects.slow.test.js` suite uses real Git for per-step commits,
+verification after an interrupted adapter result, configuration drift after a
+verified commit, and staged executor failure across resume. It also covers
+unauthorized history and remote changes, including remote drift that takes
+precedence over a provider availability error. The forbidden-trailer commit
+remains at HEAD across pause and resume with consumed authorization and zero
+completions. The cases run serially within the file.
+Run `npm run test:slow -- pipelines/plan-execution/test/commit-effects.slow.test.js`
+when changing these effects. The complete slow release gate also discovers it.
+The [Git service suite](../../../test/git/local-commit.test.js) owns direct
+verification of trailers, parents, the index, and Git controls.
+
 ## Writable-result recovery
 
 Read the [current contract](#plan-execution-testing).
@@ -340,7 +359,20 @@ or recovery.
 
 ## Validation scheduling and diagnostics
 
-Read the [current contract](#plan-execution-testing).
+The fast `convergence-and-finalization.test.js` suite owns workflow routing,
+fingerprint invalidation, finding overrides, and exhausted budgets across the
+execution modes. Policy cases start at validated scoped checkpoints and reuse
+fixed repository content evidence only when the bytes stay fixed. A seeded
+finding history crosses the 32-entry retention boundary through real correction
+transitions. Guidance discovery and drift, formatting, and mutation cases use
+file-backed fixtures.
+
+The fast `finalization-diagnostics.test.js` suite owns bounded diagnostic
+batches, persisted correction attempts, and redaction. The fast
+`validation-schedule.test.js` suite owns exact step inventories and ordered,
+typed check evidence. The fast `gate-evidence.test.js` suite owns formatter-bound
+candidate and terminal evidence, rejection of mismatched persisted evidence,
+and verification of a consumed commit without replay.
 
 ## Plan-kind policy
 

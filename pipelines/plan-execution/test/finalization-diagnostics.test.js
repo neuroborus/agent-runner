@@ -393,7 +393,22 @@ for (const [name, invalid, attempts, field, constraint] of [
     const failed = fixture.currentRun;
     assert.equal(failed.pipelineState.workflowState, "FAILED");
     assertRun(failed);
-    assert.equal(failed.pipelineState.finalizationCorrections.length, attempts);
+    const { finalizationCorrections, pendingFinalizationCorrection } =
+      failed.pipelineState;
+    assert.deepEqual(
+      finalizationCorrections.map(({ attempt }) => attempt),
+      Array.from({ length: attempts }, (_, index) => index + 1),
+    );
+    assert.deepEqual(
+      pendingFinalizationCorrection,
+      finalizationCorrections.at(-1),
+    );
+    assert.equal(
+      fixture.transitions.filter(
+        ({ options }) => options.activity?.kind === "finalization-correction",
+      ).length,
+      attempts,
+    );
     assert.deepEqual(
       failed.pause.diagnostic,
       contextual(diagnostic(field, constraint)),

@@ -1350,13 +1350,26 @@ async function createFixture(
       "test: fixture",
     ]);
   }
-  let committedContentFingerprint = await repositoryFingerprint(projectPath, [
-    artifactRoot,
-  ]);
+  let fixedContentFingerprint;
+  const readContent = () =>
+    fixedContentFingerprint ??
+    repositoryFingerprint(projectPath, [artifactRoot]);
+  let committedContentFingerprint = readContent();
   if (dirty) {
     await writeFile(join(projectPath, "dirty.txt"), "dirty\n");
   }
-  t.after(() => rm(projectPath, { recursive: true, force: true }));
+  t.after(async () => {
+    try {
+      if (fixedContentFingerprint !== undefined)
+        assert.equal(
+          repositoryFingerprint(projectPath, [artifactRoot]),
+          fixedContentFingerprint,
+          "A fixed-content fixture changed repository bytes.",
+        );
+    } finally {
+      await rm(projectPath, { recursive: true, force: true });
+    }
+  });
 
   const memoryRepository = {
     branch: "refs/heads/main",
@@ -1372,9 +1385,7 @@ async function createFixture(
 
   async function commitMemoryRepository(subject) {
     const parent = memoryRepository.head;
-    committedContentFingerprint = await repositoryFingerprint(projectPath, [
-      artifactRoot,
-    ]);
+    committedContentFingerprint = readContent();
     memoryRepository.head = hash(
       JSON.stringify({ parent, subject, committedContentFingerprint }),
     );
@@ -1400,10 +1411,7 @@ async function createFixture(
       memoryRepository.stagedContentFingerprint = null;
     },
     async stageAll() {
-      memoryRepository.stagedContentFingerprint = await repositoryFingerprint(
-        projectPath,
-        [artifactRoot],
-      );
+      memoryRepository.stagedContentFingerprint = readContent();
       memoryRepository.indexFingerprint = hash(
         `staged:${memoryRepository.stagedContentFingerprint}`,
       );
@@ -1741,7 +1749,7 @@ async function createFixture(
       .map((path) => (isAbsolute(path) ? relative(projectPath, path) : path))
       .sort();
     if (repository === "memory") {
-      const content = await repositoryFingerprint(projectPath, [artifactRoot]);
+      const content = readContent();
       const clean =
         content === committedContentFingerprint &&
         memoryRepository.indexFingerprint === hash("fixture-index");
@@ -1802,7 +1810,7 @@ async function createFixture(
           "^user\\.(name|email)$",
         ]),
       ]);
-    const content = await repositoryFingerprint(projectPath, [artifactRoot]);
+    const content = readContent();
     const snapshot = {
       schemaVersion: 1,
       projectPath,
@@ -2094,10 +2102,7 @@ async function createFixture(
         if (!snapshot.clean) {
           changes.push("worktree-or-index");
         }
-        if (
-          (await repositoryFingerprint(projectPath, [artifactRoot])) !==
-          authorization.expectedContentFingerprint
-        ) {
+        if (readContent() !== authorization.expectedContentFingerprint) {
           changes.push("content");
         }
         if (changes.length > 0) {
@@ -2114,7 +2119,7 @@ async function createFixture(
         });
       },
       async contentFingerprint() {
-        return repositoryFingerprint(projectPath, [artifactRoot]);
+        return readContent();
       },
       async validationInfrastructureFingerprint({ paths }) {
         const entries = await Promise.all(
@@ -2356,6 +2361,11 @@ async function createFixture(
     probeCalls,
     projectPath,
     repository: repositoryControl,
+    retainFixedContent(fingerprint) {
+      assert.equal(repository, "memory");
+      assert.equal(fingerprint, readContent());
+      fixedContentFingerprint = fingerprint;
+    },
     persistPipelineState,
     run,
     runtime,
