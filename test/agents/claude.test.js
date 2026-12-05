@@ -1015,8 +1015,30 @@ test("binds directory receipts to the inspected selection without visiting opaqu
     (await fixture.adapter.probe(options)).policyReceipt,
     before.policyReceipt,
   );
+  const selectedInputOptions = {
+    ...options,
+    workspacePolicy: {
+      ...directory.workspacePolicy,
+      inspectionPaths: [directory.input],
+    },
+  };
+  const loose = await fixture.adapter.probe(selectedInputOptions);
+  assert.notEqual(
+    loose.policyReceipt.fingerprint,
+    before.policyReceipt.fingerprint,
+  );
+  const strict = await fixture.adapter.probe({
+    ...selectedInputOptions,
+    workspacePolicy: {
+      ...selectedInputOptions.workspacePolicy,
+      inspectionFilesOnly: true,
+    },
+  });
+  assert.notEqual(
+    strict.policyReceipt.fingerprint,
+    loose.policyReceipt.fingerprint,
+  );
   for (const scope of [
-    { inspectionPaths: [directory.input] },
     { excludePaths: ["src/cache", "unselected"] },
     { inspectionPaths: undefined, excludePaths: ["src/cache", "unselected"] },
   ]) {
@@ -1040,37 +1062,31 @@ test("binds directory receipts to the inspected selection without visiting opaqu
     }),
     hasDiagnostic("ERR_CLAUDE_ISOLATION", "isolation_workspace_policy"),
   );
-  assert.equal(turnCalls(fixture).length, 0);
-  const files = {
-    ...directory.workspacePolicy,
-    inspectionPaths: [
-      ...Array.from({ length: 256 }, (_, index) =>
-        join(directory.cwd, `missing-${index}.md`),
-      ),
-      directory.selectedFile,
-    ],
+  const strictFilesOptions = {
+    ...options,
+    workspacePolicy: {
+      ...directory.workspacePolicy,
+      inspectionFilesOnly: true,
+      inspectionPaths: [
+        ...Array.from({ length: 256 }, (_, index) =>
+          join(directory.cwd, `missing-${index}.md`),
+        ),
+        // The selected file sorts after every missing root.
+        directory.selectedFile,
+      ],
+    },
   };
-  const loose = await fixture.adapter.probe({
-    ...options,
-    workspacePolicy: files,
-  });
-  const strict = await fixture.adapter.probe({
-    ...options,
-    workspacePolicy: { ...files, inspectionFilesOnly: true },
-  });
-  assert.notEqual(
-    strict.policyReceipt.fingerprint,
-    loose.policyReceipt.fingerprint,
+  assert.equal(
+    (await fixture.adapter.probe(strictFilesOptions)).declaredWorkspace,
+    true,
   );
   await rm(directory.selectedFile);
   await mkdir(directory.selectedFile);
   await assert.rejects(
-    fixture.adapter.probe({
-      ...options,
-      workspacePolicy: { ...files, inspectionFilesOnly: true },
-    }),
+    fixture.adapter.probe(strictFilesOptions),
     hasDiagnostic("ERR_CLAUDE_ISOLATION", "isolation_workspace_policy"),
   );
+  assert.equal(turnCalls(fixture).length, 0);
 });
 
 test("executes the fallback directory probe with a file reference inside private temporary storage", async (t) => {

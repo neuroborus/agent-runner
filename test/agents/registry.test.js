@@ -6,6 +6,7 @@ import test from "node:test";
 
 import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 
+import { createAdapterContract } from "../../src/agents/adapter-contract.js";
 import {
   AUTHENTICATION_REQUIRED_DISPOSITION,
   AgentBoundaryError,
@@ -977,6 +978,30 @@ test("provider failure hooks are finite and return strict records", () => {
       processOutcome: { signal: "SIGTERM" },
     },
   );
+});
+
+test("probe normalization preserves 257 distinct roots in a loose inspection scope", () => {
+  const { normalizeProbeOptions } = createAdapterContract({
+    AdapterError: Error,
+    backendName: "test",
+    declaredWorkspace: true,
+  });
+  const workspacePath = resolve("workspace");
+  const inspectionPaths = Array.from({ length: 257 }, (_, index) =>
+    join(workspacePath, `source-${index}.md`),
+  );
+  const expectedPaths = inspectionPaths.toSorted();
+  const { workspacePolicy } = normalizeProbeOptions({
+    access: "read-only",
+    workspacePolicy: {
+      kind: "directory",
+      workspacePath,
+      stateRoot: resolve("state"),
+      inspectionPaths,
+    },
+  });
+  assert.deepEqual(workspacePolicy.inspectionPaths, expectedPaths);
+  assert.equal(Object.hasOwn(workspacePolicy, "inspectionFilesOnly"), false);
 });
 
 test("capability proofs enforce exact fields and policy receipts", () => {
