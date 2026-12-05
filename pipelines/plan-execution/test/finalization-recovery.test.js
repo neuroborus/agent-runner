@@ -177,6 +177,147 @@ function rejectionTransitions(fixture) {
   );
 }
 
+// Injected receipts and scripted role responses exercise the durable gate.
+for (const [mode, receipt] of [
+  ["independent", "matching"],
+  ["lazy", "matching"],
+  ["lazy", "missing"],
+  ["lazy", "mismatched"],
+  ["lazy", "blocked"],
+]) {
+  test(`${mode} terminal gate handles a ${receipt} typed trusted receipt`, async (t) => {
+    const trusted = trustedValidationSnapshot();
+    const { alias, command, identity } = trusted.commands[0];
+    const selection = JSON.stringify([{ alias, command, identity }], null, 2);
+    const incorrectIdentity = "f".repeat(64);
+    const reportedIdentity =
+      receipt === "matching" ? incorrectIdentity : identity;
+    const reserved = {
+      checkId: "C2",
+      command,
+      status: "NOT_RUN",
+      evidence: [`Reserved for Runner as ${alias} (${reportedIdentity}).`],
+    };
+    const requiredChecks = [
+      ...finalizationPassed().requiredChecks,
+      { id: reserved.checkId, command },
+    ];
+    const receiptEvidence = "The injected Runner check passed.";
+    let executions = 0;
+    const fixture = await recoveryFixture(t, {
+      mode,
+      requiredChecks,
+      trustedValidation: trusted,
+      modeSettings: { trustedChecks: [alias] },
+      initialFinalization: {
+        ...finalized(),
+        requiredChecks,
+        checks: [...finalized().checks, reserved],
+      },
+      replacements: [],
+      rejections: [],
+      onTrustedValidation(options) {
+        executions++;
+        assert.equal(options.commandIdentity, identity);
+        return {
+          ...options.bindings,
+          status: receipt === "blocked" ? "BLOCKED" : "PASS",
+          ...(receipt === "missing"
+            ? {}
+            : {
+                commandIdentity:
+                  receipt === "mismatched" ? incorrectIdentity : identity,
+              }),
+          exitCode: receipt === "blocked" ? null : 0,
+          signal: null,
+          timedOut: false,
+          evidence: [
+            receipt === "blocked"
+              ? "The executor was unavailable."
+              : receiptEvidence,
+          ],
+        };
+      },
+    });
+
+    const run = await fixture.run({ mode, trustedChecks: [alias] });
+    const state = run.pipelineState;
+    const finalizations = calls(fixture, FINALIZATION_SCHEMA);
+    const terminals = calls(
+      fixture,
+      mode === "lazy" ? CLEAN_CONFIRM_SCHEMA : REVIEW_SCHEMA,
+    );
+    assert.equal(executions, 1);
+    assert.equal(finalizations.length, 1);
+    assert.equal(rejectionTransitions(fixture).length, 0);
+    assert.equal(state.finalizationRecovery.attempts, 0);
+    assert.deepEqual(
+      state.workReports.find(({ phase }) => phase === "FINALIZE").checks[1],
+      reserved,
+    );
+
+    if (receipt !== "matching") {
+      assert.equal(terminals.length, 0);
+      assert.equal(state.finalizationResult, null);
+      assert.equal(
+        run.pause.reason,
+        receipt === "blocked"
+          ? "environment_blocked"
+          : "finalization_transition_invalid",
+      );
+      assert.equal(run.pause.resumeState, "FINALIZE");
+      assert.equal(state.completedCommits.length, 0);
+      assert.ok(
+        fixture.calls.worker.every(({ access }) => access !== "local-commit"),
+      );
+      return;
+    }
+
+    assert.equal(state.workflowState, "DONE");
+    assert.equal(terminals.length, 1);
+    assert.equal(state.completedCommits.length, 1);
+    const evidence = state.finalizationResult;
+    assert.deepEqual(evidence.checks[1], {
+      checkId: "C2",
+      command,
+      status: "PASS",
+      evidence: [receiptEvidence],
+      executor: "runner",
+      commandIdentity: identity,
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+    });
+    const [finalization] = finalizations;
+    for (const prompt of [finalization.prompt, finalization.recoveryPrompt]) {
+      assert.match(prompt, /reserved NOT_RUN entry/u);
+      assert.match(prompt, /selected alias/u);
+      assert.match(prompt, /authoritative digest/u);
+      assert.ok(prompt.includes(selection));
+    }
+    const [terminal] = terminals;
+    const finalizationEvidence = JSON.stringify(evidence, null, 2);
+    for (const prompt of [terminal.prompt, terminal.recoveryPrompt]) {
+      assert.ok(
+        prompt.includes(
+          `Frozen Runner-trusted selection (exact commands and identities):\n${selection}`,
+        ),
+      );
+      assert.ok(
+        prompt.includes(
+          `Candidate validation tuple and finalization evidence:\n${finalizationEvidence}`,
+        ),
+      );
+      assert.ok(prompt.includes(reserved.evidence[0]));
+      assert.match(prompt, /exact check ID/u);
+      assert.match(prompt, /executor: "runner"/u);
+      assert.match(prompt, /typed commandIdentity/u);
+      assert.match(prompt, /unavailable receipts/u);
+      assert.match(prompt, /typo[^.]*reservation prose/u);
+    }
+  });
+}
+
 for (const mode of ["independent", "lazy", "combined"]) {
   test(`${mode} recovers inventory order while Runner executes after Worker return`, async (t) => {
     const trusted = trustedValidationSnapshot();

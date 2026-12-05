@@ -100,6 +100,8 @@ Finalization and terminal-confirmation requests carry the persisted
 `commandIdentity`, `exitCode`, `signal`, `timedOut`. These are not role output
 fields; roles return only their closed schemas, with Worker check entries limited
 to `checkId`, `command`, `status`, `evidence`.
+Terminal confirmation also receives the frozen command-to-identity mapping and
+applies the [typed receipt provenance rule](../../../docs/architecture/validation/finalization.md#reserved-commands).
 
 When selection is `file` and its label is in the inventory, the existing workflow
 owner computes `SHA256(JSON.stringify({infrastructure, finalizationFile}))`:

@@ -104,7 +104,21 @@ repairs and semantic review. Bootstrap inventory-reporting and finalization
 
 A selected runner-trusted command is the only exception to agent-side check
 execution during finalization. The runner-derived bootstrap inventory must
-contain its exact configured command.
+contain its exact configured command. The Worker returns the check's exact ID
+and command at its inventory position as `NOT_RUN`, with plain evidence that
+execution is reserved for Runner. If frozen guidance requests the reservation's
+identity, the ordered entry and the selected alias in its evidence identify it.
+The frozen selection and Runner receipt supply the authoritative digest.
+
+Terminal confirmation receives the frozen command-to-identity mapping alongside
+persisted finalization evidence. For each applicable check, the confirming role
+matches the exact ID, command and position. Selected commands require
+`executor: "runner"` and a typed `commandIdentity` equal to the frozen identity
+for that command. Missing, mismatched or unavailable receipts fail closed even
+when historical prose names the expected identity. A typo confined to
+reservation prose leaves a matching receipt valid. Historical reports and
+actual policy disclosures are preserved, and all semantic, applicability,
+path and fingerprint checks still apply.
 
 ## Opaque failure recovery
 

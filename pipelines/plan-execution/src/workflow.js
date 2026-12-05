@@ -967,10 +967,14 @@ ${JSON.stringify(state().customResults?.accepted.map(({ step, result, receipt })
 ${JSON.stringify(commands)}`;
   }
 
-  function trustedValidationInstructions() {
-    const commands = state().trustedValidation.commands.map(
+  function trustedValidationIdentities(current) {
+    return current.trustedValidation.commands.map(
       ({ alias, command, identity }) => ({ alias, command, identity }),
     );
+  }
+
+  function trustedValidationInstructions() {
+    const commands = trustedValidationIdentities(state());
     if (commands.length === 0) {
       return "No runner-trusted validation commands are selected for this run.";
     }
@@ -7431,8 +7435,8 @@ ${JSON.stringify(
   function confirmationValidationPrompt(current) {
     return `${establishedValidationPrompt(current)}
 
-${prefinalizationTrustedCommands()}
-Do not execute selected commands during confirmation; assess their exact persisted runner evidence.
+Frozen Runner-trusted selection (exact commands and identities):
+${JSON.stringify(trustedValidationIdentities(current), null, 2)}
 
 Complete persisted plan-step schedule (commandIndexes are zero-based references into commands; an inventory amendment affects only the current step):
 ${JSON.stringify(current.validationSchedule)}

@@ -66,6 +66,8 @@ and per-check `executor`, `commandIdentity`, `exitCode`, `signal`, `timedOut`;
 Runner binds terminal confirmation with `validationTupleFingerprint`.
 Roles return only the closed output schemas, never these persisted additions.
 Worker checks still have exactly `checkId`, `command`, `status`, `evidence`.
+Terminal confirmation also receives the frozen command-to-identity mapping and
+applies the [typed receipt provenance rule](../../../docs/architecture/validation/finalization.md#reserved-commands).
 
 When selection is `file` and its label is in the inventory, the existing workflow
 fingerprint owner computes `SHA256(JSON.stringify({infrastructure, finalizationFile}))`:

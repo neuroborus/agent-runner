@@ -877,10 +877,14 @@ ${JSON.stringify(reports)}`;
 ${JSON.stringify(commands)}`;
   }
 
-  function trustedValidationInstructions() {
-    const commands = state().trustedValidation.commands.map(
+  function trustedValidationIdentities(current) {
+    return current.trustedValidation.commands.map(
       ({ alias, command, identity }) => ({ alias, command, identity }),
     );
+  }
+
+  function trustedValidationInstructions() {
+    const commands = trustedValidationIdentities(state());
     if (commands.length === 0) {
       return "No runner-trusted validation commands are selected for this run.";
     }
@@ -6636,6 +6640,9 @@ ${JSON.stringify(
 
   function confirmationValidationPrompt(current) {
     return `${establishedValidationPrompt(current)}
+
+Frozen Runner-trusted selection (exact commands and identities):
+${JSON.stringify(trustedValidationIdentities(current), null, 2)}
 
 Candidate validation tuple and finalization evidence:
 ${JSON.stringify(current.finalizationResult, null, 2)}`;
