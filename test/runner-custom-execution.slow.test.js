@@ -14,7 +14,10 @@ import {
   main,
 } from "../src/index.js";
 import { createStateJournal } from "../src/state/journal.js";
-import { RUN_STATE_SCHEMA_VERSION } from "../src/state/index.js";
+import {
+  RUN_STATE_SCHEMA_VERSION,
+  runRuntimeCompatibility,
+} from "../src/state/index.js";
 import { createTrustedValidationSnapshot } from "../src/trusted-validation/index.js";
 import {
   createWorkspaceService,
@@ -366,16 +369,19 @@ test("cold workspace races block journaled turns, recorded custody, and accepted
             },
           });
           const migration = events.at(-1);
+          const historicalCompatibility = migration.state.runtimeCompatibility;
           migration.state.pipelineStateVersion =
             planExecutionPipeline.stateVersion;
-          migration.state.runtimeCompatibility.runnerVersion = 2;
+          migration.state.runtimeCompatibility = runRuntimeCompatibility(
+            migration.state,
+          );
           await writeJournal(directory, events);
           await assert.rejects(coldJournal.loadRun(f.runId), {
             code: "ERR_INVALID_EVENT_LOG",
             message: "Custody blocker history is inconsistent.",
           });
           migration.state.pipelineStateVersion = 46;
-          migration.state.runtimeCompatibility.runnerVersion = 1;
+          migration.state.runtimeCompatibility = historicalCompatibility;
         }
         await writeJournal(directory, events);
       }
@@ -768,7 +774,9 @@ test("cold workspace races block journaled turns, recorded custody, and accepted
       assert.deepEqual(replayed.pause, blocked.pause);
       prefix.at(-1).state.pipelineStateVersion =
         planExecutionPipeline.stateVersion;
-      prefix.at(-1).state.runtimeCompatibility.runnerVersion = 2;
+      prefix.at(-1).state.runtimeCompatibility = runRuntimeCompatibility(
+        prefix.at(-1).state,
+      );
       prefix.at(-1).activity = {
         ...prefix.at(-1).activity,
         phase: "runtime",
@@ -2334,7 +2342,11 @@ test("cold custom acceptance settles the original receipt after a legacy gate mi
   const providerCalls = f.calls.length;
   const { run } = await f.run({ cold: true });
   assert.equal(run.pipelineState.workflowState, "DONE");
-  assert.equal(run.pipelineStateVersion, 50);
+  assert.equal(run.pipelineStateVersion, 51);
+  assert.deepEqual(run.runtimeCompatibility, {
+    runnerVersion: 3,
+    runStateVersion: 34,
+  });
   assert.deepEqual(run.pipelineState.reviewResult.findingReview, {
     legacy: true,
   });

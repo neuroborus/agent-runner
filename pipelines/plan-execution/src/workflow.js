@@ -858,6 +858,7 @@ export async function runPlanExecution({
   let workReportPublicationFailure = null;
   let legacyRecoveryPersistence = false;
   let commitCheckpointSettlement = false;
+  let terminalPreparationFailure;
   let customCheckpointSettlement = false;
   let replacementCheckpoint = false;
   let writableCheckpointPersistence = false;
@@ -1335,6 +1336,10 @@ Include every listed command exactly once in requiredChecks with its actual cano
 
   async function fail(cause) {
     const code = diagnosticCode(cause, "ERR_PLAN_EXECUTION_FAILED");
+    const ownershipDiagnostic =
+      terminalPreparationFailure && terminalPreparationFailure.cause === cause
+        ? terminalPreparationFailure.diagnostic
+        : undefined;
     const race = snapshotRace?.describe(cause) ?? null;
     const diagnostic =
       cause?.code === "ERR_INVALID_PLAN_EXECUTION_OUTPUT"
@@ -1364,10 +1369,16 @@ Include every listed command exactly once in requiredChecks with its actual cano
           pause: {
             reason: "internal_failure",
             code,
-            ...(diagnostic === undefined ? {} : { diagnostic }),
-            ...(diagnosticClass === undefined ? {} : { diagnosticClass }),
-            ...(clarificationCheck === undefined ? {} : { clarificationCheck }),
-            ...(race === null ? {} : { snapshotRace: race.snapshotRace }),
+            ...(ownershipDiagnostic === undefined
+              ? {
+                  ...(diagnostic === undefined ? {} : { diagnostic }),
+                  ...(diagnosticClass === undefined ? {} : { diagnosticClass }),
+                  ...(clarificationCheck === undefined
+                    ? {}
+                    : { clarificationCheck }),
+                  ...(race === null ? {} : { snapshotRace: race.snapshotRace }),
+                }
+              : { ownershipDiagnostic }),
           },
           publicActivity: activity(
             "runner",
@@ -1754,18 +1765,24 @@ Include every listed command exactly once in requiredChecks with its actual cano
     return true;
   }
 
-  async function ensureCheckRequirements() {
+  async function ensureCheckRequirements(retainTerminalOwnership = false) {
     const current = state();
     const inventory = validationCatalog(current);
+    const requirements = inspectionRequirements(validationReports(current));
     let result;
     try {
       result = await runtime.trustedValidation.inspectRequirements({
         inventory,
-        requirements: inspectionRequirements(validationReports(current)),
+        requirements,
         snapshot: current.trustedValidation,
         projectPath: currentRun.projectPath,
       });
     } catch (cause) {
+      if (retainTerminalOwnership) {
+        const diagnostic = runtime.ownershipDiagnosticFrom?.(cause);
+        if (diagnostic != null)
+          terminalPreparationFailure = { cause, diagnostic };
+      }
       if (
         ![
           "ERR_TRUSTED_VALIDATION_CAPABILITY_UNAVAILABLE",
@@ -9765,7 +9782,7 @@ ${JSON.stringify(
     }
     if (
       pendingCommit?.status !== "consumed" &&
-      (!(await ensureCheckRequirements()) ||
+      (!(await ensureCheckRequirements(pendingCommit === null)) ||
         !(await ensureImplementationEvidence()))
     )
       return false;

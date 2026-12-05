@@ -14,11 +14,15 @@ import {
   createRunStore,
   DETACHED_RUNTIME_COMPATIBILITY_TOKEN,
   getPipeline,
+  main,
   parseRunnerConfiguration,
   RUN_STATE_SCHEMA_VERSION,
   RunnerError,
 } from "../src/index.js";
-import { inspectOwnedSessionProcesses } from "../src/platform/index.js";
+import {
+  createOwnershipDiagnostic,
+  inspectOwnedSessionProcesses,
+} from "../src/platform/index.js";
 import { resolveStopBoundary } from "../src/pipeline-registry.js";
 import { createStateJournal } from "../src/state/journal.js";
 import { createTrustedValidationService } from "../src/trusted-validation/index.js";
@@ -55,6 +59,377 @@ import {
   APPLICABILITY_BATCH_SCHEMA,
   REPOSITORY_DISCOVERY_SCHEMA,
 } from "../pipelines/plan-execution/src/bootstrap-unit-schemas.js";
+
+test("terminal commit preparation retains only validated ownership evidence", async (t) => {
+  const diagnostic = createOwnershipDiagnostic("trusted-resource-custody");
+  const code = "ERR_TRUSTED_VALIDATION_RESOURCE_UNVERIFIABLE";
+  const activity = {
+    actor: "runner",
+    phase: "plan-execution",
+    kind: "failed",
+    message: "Recorded terminal failure.",
+  };
+  for (const [label, supplied] of [
+    ["valid", diagnostic],
+    ["deferred stop", diagnostic],
+    ["absent", undefined],
+    [
+      "non-enumerable required field",
+      Object.defineProperty({ ...diagnostic }, "site", { enumerable: false }),
+    ],
+  ]) {
+    await t.test(label, async (t) => {
+      const deferredStop = label === "deferred stop";
+      const fixture = await operatorFixture(t, "plan-execution");
+      const configurationDirectory = join(
+        fixture.projectPath,
+        "LOCAL_ARTIFACTS",
+      );
+      const projectConfigurationPath = join(
+        configurationDirectory,
+        "agent-runner.json",
+      );
+      await mkdir(configurationDirectory, { recursive: true });
+      await writeFile(projectConfigurationPath, '{"schemaVersion":1}\n');
+      const storeOptions = {
+        stateRoot: fixture.stateRoot,
+        resolveStopBoundary,
+      };
+      const store = createRunStore(storeOptions);
+      const adapter = createExecutionAdapter();
+      const delegate = adapter.run;
+      adapter.run = (request) => {
+        assert.notEqual(request.access, "local-commit");
+        return delegate(request);
+      };
+      const git = createGitService();
+      const error = Object.assign(new Error("PRIVATE_PREPARATION_DETAIL"), {
+        code,
+        ...(supplied === undefined ? {} : { ownershipDiagnostic: supplied }),
+      });
+      let predecessor;
+      let runId;
+      const runner = runnerFor(
+        fixture,
+        { codex: adapter },
+        {
+          runStore: store,
+          git: { ...git, prepareCommit: assert.fail },
+          trustedValidation: {
+            async preflight() {},
+            async inspectRequirements() {
+              const current = await store.loadRun(runId);
+              if (current.pipelineState.workflowState === "COMMIT") {
+                predecessor = current;
+                if (deferredStop) {
+                  await store.requestOperatorStop({
+                    runId,
+                    kind: "pause_requested",
+                    expectedRevision: current.revision,
+                    idempotencyKey: "precommit-requirements-stop",
+                    timing: "after-current-commit",
+                  });
+                }
+                throw error;
+              }
+              return { status: "READY", blockers: [] };
+            },
+            execute: assert.fail,
+          },
+        },
+      );
+      const { run: initial } = await runner.create({
+        pipelineId: "plan-execution",
+        projectPath: fixture.projectPath,
+        projectConfigurationPath,
+        taskPath: fixture.taskPath,
+      });
+      runId = initial.runId;
+      const externalPause = {
+        reason: "internal_failure",
+        code,
+        ownershipDiagnostic: diagnostic,
+      };
+      if (deferredStop) {
+        const { run: stopped } = await runner.resume({ runId });
+        assert.deepEqual(stopped.stopRequest.settlement, {
+          kind: "quiescent",
+          commit: null,
+        });
+        assert.equal(stopped.pipelineState.workflowState, "WAITING_FOR_USER");
+        assert.equal(stopped.pause.reason, "operator_paused");
+        assert.deepEqual(stopped.pause.operatorResume, {
+          workflowState: "FAILED",
+          pause: externalPause,
+          activeTurn: null,
+        });
+        const cold = createRunStore(storeOptions);
+        const history = await cold.loadRunHistory(runId);
+        assert.deepEqual(history.run, stopped);
+        const failed = history.events.find(
+          ({ state }) => state.pipelineState.workflowState === "FAILED",
+        );
+        assert.deepEqual(failed.state.pause, externalPause);
+        assert.equal(failed.state.stopRequest.reconciledRevision, null);
+        const lease = await cold.acquireRunLease(runId);
+        await lease.release();
+        const worktree = await cold.acquireWorktreeLease(
+          fixture.projectPath,
+          runId,
+        );
+        await worktree.release();
+
+        const restarted = runnerFor(
+          fixture,
+          { codex: { run: assert.fail, probe: assert.fail } },
+          {
+            runStore: cold,
+            git: { ...git, prepareCommit: assert.fail },
+            trustedValidation: {
+              preflight: assert.fail,
+              inspectRequirements: assert.fail,
+              execute: assert.fail,
+            },
+          },
+        );
+        const control = createMcpControlPlane({
+          runner: restarted,
+          runStore: cold,
+        });
+        const { pause: publicPause } = await control.runStatus({ runId });
+        assert.equal(publicPause.code, code);
+        assert.deepEqual(publicPause.evidence, [
+          "Retained blocker: Plan execution failed.",
+          `Ownership diagnostic: ${JSON.stringify(diagnostic)}`,
+        ]);
+        await writeFile(
+          projectConfigurationPath,
+          '{"schemaVersion":1,"defaultModel":"changed"}\n',
+        );
+        const { run: restored } = await restarted.resume({ runId });
+        assert.deepEqual(
+          await createRunStore(storeOptions).loadRun(runId),
+          restored,
+        );
+        assert.equal(restored.pipelineState.workflowState, "FAILED");
+        assert.deepEqual(restored.pause, externalPause);
+        assert.equal(restored.pipelineState.pendingCommit, null);
+        assert.deepEqual(restored.pipelineState.completedCommits, []);
+        await git.assertUnchanged(predecessor.pipelineState.repositoryBaseline);
+        return;
+      }
+      if (label === "valid") {
+        const lease = await store.acquireRunLease(runId);
+        try {
+          await assert.rejects(
+            store.transitionRun(
+              lease,
+              {
+                pipelineState: {
+                  ...initial.pipelineState,
+                  workflowState: "FAILED",
+                },
+                pause: externalPause,
+              },
+              { activity },
+            ),
+            {
+              code: "ERR_INVALID_RUN_STATE",
+              message: "Terminal ownership history is inconsistent.",
+            },
+          );
+        } finally {
+          await lease.release();
+        }
+      }
+
+      await assert.rejects(
+        runner.resume({ runId }),
+        (cause) => cause === error,
+      );
+      assert.equal(predecessor.pipelineState.finalizationResult.status, "PASS");
+      assert.equal(predecessor.pipelineState.reviewResult.status, "APPROVED");
+      assert.equal(predecessor.pipelineState.pendingCommit, null);
+      const cold = createRunStore({ stateRoot: fixture.stateRoot });
+      const { run: failed, events } = await cold.loadRunHistory(runId);
+      const pause =
+        label === "valid"
+          ? externalPause
+          : { reason: "internal_failure", code };
+      assert.deepEqual(failed, {
+        ...predecessor,
+        revision: failed.revision,
+        updatedAt: failed.updatedAt,
+        pipelineState: {
+          ...predecessor.pipelineState,
+          workflowState: "FAILED",
+        },
+        pause,
+      });
+      const { repositoryBaseline } = predecessor.pipelineState;
+      await git.assertUnchanged(repositoryBaseline);
+      assert.equal(failed.activeTurn, null);
+      assert.deepEqual(failed.pipelineState.completedCommits, []);
+      assert.ok(
+        events.every(({ state }) => state.pipelineState.pendingCommit === null),
+      );
+
+      const passive = createRunner({
+        adapters: { codex: { run: assert.fail, probe: assert.fail } },
+        runStore: cold,
+        loadConfiguration: assert.fail,
+      });
+      const control = createMcpControlPlane({
+        runner: passive,
+        runStore: cold,
+      });
+      const status = await control.runStatus({ runId });
+      const waited = await control.runWait({
+        runId,
+        cursor: failed.revision,
+        timeoutMs: 0,
+      });
+      const evidence =
+        label === "valid"
+          ? [`Ownership diagnostic: ${JSON.stringify(diagnostic)}`]
+          : [];
+      assert.deepEqual(status.pause.evidence, evidence);
+      assert.deepEqual(status.pause.nextActions, []);
+      assert.equal(status.pause.resumeState, null);
+      assert.deepEqual(waited.pause, status.pause);
+      assert.equal(waited.timedOut, false);
+      let output = "";
+      assert.equal(
+        await main(["status", "--run", runId], {
+          runner: passive,
+          stdout: {
+            write: (chunk) => {
+              output += chunk;
+            },
+          },
+          stderr: { write: assert.fail },
+        }),
+        0,
+      );
+      if (evidence.length === 0)
+        assert.doesNotMatch(output, /Ownership diagnostic/u);
+      else assert.ok(output.includes(evidence[0]));
+      assert.doesNotMatch(
+        output + JSON.stringify({ status, waited, events }),
+        /PRIVATE_PREPARATION_DETAIL/u,
+      );
+      if (label === "valid") {
+        assert.equal(
+          failed.projectConfigurationProtection.path,
+          projectConfigurationPath,
+        );
+        await writeFile(
+          projectConfigurationPath,
+          '{"schemaVersion":1,"defaultModel":"changed"}\n',
+        );
+      }
+      const resumed = await runnerFor(
+        fixture,
+        { codex: { ...adapter, run: assert.fail } },
+        {
+          runStore: createRunStore({ stateRoot: fixture.stateRoot }),
+          git: { ...git, prepareCommit: assert.fail },
+        },
+      ).resume({ runId });
+      assert.deepEqual(resumed.run, failed);
+
+      if (label !== "valid") return;
+      const lease = await cold.acquireRunLease(runId);
+      const substituted = {
+        ...pause,
+        ownershipDiagnostic: createOwnershipDiagnostic("state-custody"),
+      };
+      const changedCode = { ...pause, code: "ERR_TRUSTED_VALIDATION" };
+      const removed = { reason: pause.reason, code: pause.code };
+      try {
+        const hiddenExtra = Object.defineProperty({ ...diagnostic }, "extra", {
+          value: "PRIVATE_PREPARATION_DETAIL",
+        });
+        await assert.rejects(
+          cold.transitionRun(
+            lease,
+            { pause: { ...pause, ownershipDiagnostic: hiddenExtra } },
+            { activity },
+          ),
+          {
+            code: "ERR_INVALID_RUN_STATE",
+            message: "Terminal ownership diagnostic is invalid.",
+          },
+        );
+        assert.deepEqual(await cold.loadRun(runId), failed);
+        for (const forgedPause of [
+          substituted,
+          changedCode,
+          removed,
+          { ...pause, resumeState: "COMMIT" },
+        ]) {
+          await assert.rejects(
+            cold.transitionRun(lease, { pause: forgedPause }, { activity }),
+            {
+              code: "ERR_INVALID_RUN_STATE",
+            },
+          );
+        }
+        await cold.transitionRun(lease, {}, { activity });
+      } finally {
+        await lease.release();
+      }
+      const directory = await cold.getRunDirectory(runId);
+      const path = join(directory, "events.jsonl");
+      const history = (await readFile(path, "utf8"))
+        .trimEnd()
+        .split("\n")
+        .map(JSON.parse);
+      const lagging = join(directory, "state.json");
+      await writeFile(lagging, JSON.stringify(predecessor));
+      const latest = await createRunStore({
+        stateRoot: fixture.stateRoot,
+      }).loadRun(runId);
+      assert.deepEqual(latest.pause, pause);
+      for (const [offset, patch] of [
+        [
+          -3,
+          {
+            pipelineState: {
+              ...predecessor.pipelineState,
+              workflowState: "CONFIRM",
+            },
+          },
+        ],
+        [-1, { pause: substituted }],
+        [-1, { pause: changedCode }],
+        [-1, { pause: removed }],
+        [
+          -2,
+          {
+            pause: {
+              ...pause,
+              ownershipDiagnostic: { ...diagnostic, raw: "invalid" },
+            },
+          },
+        ],
+      ]) {
+        const forged = structuredClone(history);
+        Object.assign(forged.at(offset).state, patch);
+        await writeFile(path, forged.map(JSON.stringify).join("\n") + "\n");
+        await assert.rejects(
+          createRunStore({ stateRoot: fixture.stateRoot }).loadRun(runId),
+          (cause) =>
+            cause.code === "ERR_INVALID_EVENT_LOG" &&
+            (patch.pause?.ownershipDiagnostic?.raw === undefined
+              ? cause.message === "Terminal ownership history is inconsistent."
+              : cause.cause?.message ===
+                "Terminal ownership diagnostic is invalid."),
+        );
+      }
+    });
+  }
+});
 
 test("catalog retries require a completed role and reject a new source fork", async (t) => {
   for (const kind of [

@@ -43,7 +43,10 @@ import {
   reconcileOperatorStop,
   stopSettlement,
 } from "../src/runner/stops.js";
-import { projectAvailabilityRetry } from "../src/state/index.js";
+import {
+  projectAvailabilityRetry,
+  runRuntimeCompatibility,
+} from "../src/state/index.js";
 import { createWorkspaceService } from "../src/workspace/index.js";
 
 const fingerprint = "a".repeat(64);
@@ -1465,7 +1468,7 @@ function recordWritableCatalogAttempt(f, role, checkpoint) {
   });
 }
 
-test("execution state 50 refuses terminal approval and progress added by migration", async (t) => {
+test("execution refuses terminal approval and progress added by migration", async (t) => {
   const { CONFIRM: predecessor, COMMIT: approved } =
     await executionCheckpoints(t);
   const f = await fixture(t, "codex", undefined, {
@@ -1507,7 +1510,10 @@ test("execution state 50 refuses terminal approval and progress added by migrati
   const original = await bytes();
   const migrationMetadata = {
     pipelineStateVersion,
-    runtimeCompatibility: { runnerVersion: 2, runStateVersion: 34 },
+    runtimeCompatibility: runRuntimeCompatibility({
+      pipelineId: before.pipelineId,
+      pipelineStateVersion,
+    }),
   };
   for (const pipelineState of [
     forgeApproval,

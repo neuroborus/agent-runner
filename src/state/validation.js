@@ -4,6 +4,7 @@ import { dirname, isAbsolute, parse, relative, resolve, sep } from "node:path";
 
 import {
   createOwnershipDiagnostic,
+  normalizeOwnershipDiagnostic,
   ownershipDiagnosticFrom,
 } from "../platform/index.js";
 import {
@@ -45,11 +46,17 @@ const SCOPED_FINDING_RUNTIME_COMPATIBILITY = Object.freeze({
   runnerVersion: 2,
   runStateVersion: RUN_STATE_SCHEMA_VERSION,
 });
+const TERMINAL_OWNERSHIP_RUNTIME_COMPATIBILITY = Object.freeze({
+  runnerVersion: 3,
+  runStateVersion: RUN_STATE_SCHEMA_VERSION,
+});
 const usesScopedFindingEvidence = ({ pipelineId, pipelineStateVersion }) =>
   pipelineId === "plan-execution" && pipelineStateVersion >= 50;
 
-// Execution 50 needs a fence that readers of the same envelope already check.
+// Execution uses the same-envelope fence checked by predecessor readers.
 export function runRuntimeCompatibility(run) {
+  if (run.pipelineId === "plan-execution" && run.pipelineStateVersion >= 51)
+    return TERMINAL_OWNERSHIP_RUNTIME_COMPATIBILITY;
   return usesScopedFindingEvidence(run)
     ? SCOPED_FINDING_RUNTIME_COMPATIBILITY
     : RUNTIME_COMPATIBILITY;
@@ -225,6 +232,8 @@ const CAPABILITY_DIAGNOSTIC_CODE = "ERR_REQUIRED_CHECK_CAPABILITY_UNAVAILABLE";
 const INVALID_CAPABILITY_DIAGNOSTIC =
   "run.pause.capabilityDiagnostic is invalid.";
 const INVALID_OPERATOR_RESUME = "Operator resume checkpoint is invalid.";
+const INVALID_TERMINAL_OWNERSHIP_DIAGNOSTIC =
+  "Terminal ownership diagnostic is invalid.";
 
 export class RunStoreError extends Error {
   constructor(
@@ -408,7 +417,21 @@ function readDescriptor(record, descriptor) {
     : Reflect.apply(descriptor.get, record, []);
 }
 
-// Skip diagnostic reflection until the ordinary pause fields are cloned. The
+function readTerminalOwnershipDiagnostic(pause, descriptor) {
+  try {
+    if (descriptor?.enumerable) {
+      const diagnostic = normalizeOwnershipDiagnostic(
+        readDescriptor(pause, descriptor),
+      );
+      if (diagnostic !== null) return diagnostic;
+    }
+  } catch {
+    // Accessors and the owning normalizer can throw private details.
+  }
+  fail(INVALID_TERMINAL_OWNERSHIP_DIAGNOSTIC);
+}
+
+// Defer capability diagnostics until the ordinary pause fields are cloned. The
 // reason was already checked and read once inside the operator checkpoint
 // boundary, so its captured visibility and value are reused.
 function preparePauseForCloning(pause, reason) {
@@ -437,7 +460,11 @@ function preparePauseForCloning(pause, reason) {
     } catch {
       fail(INVALID_CAPABILITY_DIAGNOSTIC);
     }
-    if (descriptor?.enumerable)
+    if (key === "ownershipDiagnostic") {
+      // Generic cloning would erase non-enumerable fields from the evidence.
+      if (keys.length !== 3) fail(INVALID_TERMINAL_OWNERSHIP_DIAGNOSTIC);
+      entries.push([key, readTerminalOwnershipDiagnostic(pause, descriptor)]);
+    } else if (descriptor?.enumerable)
       entries.push([key, readDescriptor(pause, descriptor)]);
   }
   return Object.fromEntries(entries);
@@ -2081,7 +2108,35 @@ export function normalizeRunState(value, expectedRunId) {
   }
 
   const pause = value.pause === null ? null : normalizePause(value.pause);
-  const checkpointPause = pause?.operatorResume?.pause ?? pause;
+  const operatorResume = pause?.operatorResume;
+  const checkpointPause = operatorResume?.pause ?? pause;
+  if (
+    Object.hasOwn(pause ?? {}, "ownershipDiagnostic") ||
+    Object.hasOwn(checkpointPause ?? {}, "ownershipDiagnostic")
+  ) {
+    if (
+      (operatorResume !== undefined &&
+        (Object.hasOwn(pause, "ownershipDiagnostic") ||
+          operatorResume.activeTurn !== null ||
+          value.activeTurn !== null ||
+          pause.resumeAction !== null ||
+          value.pipelineState?.workflowState !==
+            (pause.reason === "operator_canceled"
+              ? "CANCELED"
+              : "WAITING_FOR_USER"))) ||
+      pipelineId !== "plan-execution" ||
+      value.pipelineStateVersion < 51 ||
+      value.pipelineState?.planKind !== "commit" ||
+      (operatorResume?.workflowState ?? value.pipelineState.workflowState) !==
+        "FAILED" ||
+      value.pipelineState.pendingCommit !== null ||
+      checkpointPause.reason !== "internal_failure" ||
+      typeof checkpointPause.code !== "string" ||
+      !/^[A-Z0-9_]{1,64}$/u.test(checkpointPause.code) ||
+      Object.keys(checkpointPause).length !== 3
+    )
+      fail(INVALID_TERMINAL_OWNERSHIP_DIAGNOSTIC);
+  }
   if (
     checkpointPause?.reason === "audit_report_identity_conflict" &&
     (pipelineId !== "audit" ||

@@ -146,10 +146,17 @@ tail records the new tuple. The Codex scratch guard continues to use the common
 envelope version independently.
 
 Stop admission preserves 33/49 and 34/49 checkpoints under generation 1 until
-the execution lease appends the 34/50 upgrade with generation 2. A 34/49
-upgrade changes the pipeline version and runtime tuple within envelope 34.
-Release compatibility retains the common `1:34` tuple and records Execution 50
-separately. Polishing 28 continues to use `1:34`.
+the execution lease appends their migration. A published 34/49-to-34/50 upgrade
+changes the pipeline version and runtime tuple within envelope 34. Polishing 28
+continues to use `1:34`.
+
+## Terminal precommit ownership barrier
+
+Envelope 34 requires `3:34` for Execution 51 and retains `2:34` for Execution 50.
+A version-50 reader rejects the new tuple with `ERR_RUNTIME_VERSION_SKEW`
+before descriptor replay, including when a direct 49-to-51 migration is
+published and the snapshot still points to version 49. Release compatibility
+retains the common `1:34` tuple and records Execution 51 separately.
 
 ## Catalog recovery evidence
 

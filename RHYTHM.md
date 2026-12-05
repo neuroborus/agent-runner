@@ -5,6 +5,15 @@ sections are added immediately below this introduction. Entries describe the
 resulting behavior, rationale, and important consequences; current contracts
 remain in the owning documentation.
 
+## 2026-12-04
+
+- **Terminal precommit failures retain bounded ownership evidence.** Execution
+  state 51 uses runtime tuple `3:34` so older readers stop before replay.
+  CLI and MCP status show the validated diagnostic when trusted requirements
+  inspection reaches the existing terminal failure. The evidence grants no
+  recovery or commit authority. Earlier failures keep their original evidence,
+  and legacy confirmation proof stays bound to its published migration.
+
 ## 2026-12-03
 
 - **Codex retains scratch when cleanup authority is unavailable.** Managed

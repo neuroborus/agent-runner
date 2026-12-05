@@ -88,6 +88,30 @@ test("ownership diagnostics admit only bounded closed evidence and valid site/br
   );
 });
 
+test("ownership diagnostics validate the captured inspection sample", () => {
+  const hidden = Object.defineProperty({ ...sample }, "work", {
+    enumerable: false,
+  });
+  assert.equal(
+    ownershipDiagnosticFrom({
+      ownershipDiagnostic: { ...diagnostic, inspection: hidden },
+    }),
+    null,
+  );
+  let reads = 0;
+  const inspection = {
+    ...sample,
+    get work() {
+      return reads++ === 0 ? sample.work : Infinity;
+    },
+  };
+  assert.deepEqual(
+    normalizeOwnershipDiagnostic({ ...diagnostic, inspection }),
+    diagnostic,
+  );
+  assert.equal(reads, 1);
+});
+
 test("inspection samples retain actual overruns at existing checks without adding reads or clock calls", () => {
   let reads = 0,
     clocks = 0,

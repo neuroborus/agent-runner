@@ -464,9 +464,18 @@ function publicFinalizationIssueIds(run) {
 function publicEvidence(
   pause,
   finalizationIssueIds,
-  { readOnlySnapshotChanges, capabilityBlockerEvidence },
+  {
+    readOnlySnapshotChanges,
+    capabilityBlockerEvidence,
+    trustedValidationFailureEvidence,
+  },
   state,
 ) {
+  if (
+    pause.reason === "internal_failure" &&
+    Object.hasOwn(pause, "ownershipDiagnostic")
+  )
+    return Object.freeze(trustedValidationFailureEvidence?.(pause) ?? []);
   if (isCapabilityPause(pause))
     return typeof capabilityBlockerEvidence === "function"
       ? capabilityBlockerEvidence(pause)
@@ -591,11 +600,14 @@ function projectPause(run, capabilities = {}) {
       reason: run.pause.reason,
       code: publicCode(retained?.code),
       explanation,
-      evidence: Object.freeze(
-        Object.hasOwn(PUBLIC_PAUSE_EXPLANATIONS, retained?.reason ?? "")
+      evidence: Object.freeze([
+        ...(Object.hasOwn(PUBLIC_PAUSE_EXPLANATIONS, retained?.reason ?? "")
           ? [`Retained blocker: ${PUBLIC_PAUSE_EXPLANATIONS[retained.reason]}`]
-          : [],
-      ),
+          : []),
+        ...(retained?.ownershipDiagnostic === undefined
+          ? []
+          : (capabilities.trustedValidationFailureEvidence?.(retained) ?? [])),
+      ]),
       resumeState: null,
       nextActions: Object.freeze(
         run.pause.reason === "operator_paused"
@@ -1843,14 +1855,17 @@ function migratePlanExecutionStateV45(run) {
   });
 }
 
-function migrateRecoveryCheckpoint(run, proof) {
+function migrateRecoveryCheckpoint(
+  run,
+  { version = planExecutionPipeline.stateVersion, proof } = {},
+) {
   let current = run;
-  while (current.pipelineStateVersion < planExecutionPipeline.stateVersion) {
-    const version = current.pipelineStateVersion;
+  while (current.pipelineStateVersion < version) {
+    const from = current.pipelineStateVersion;
     current = {
       ...current,
-      pipelineState: planExecutionPipeline.migrations[version](current),
-      pipelineStateVersion: version + 1,
+      pipelineState: planExecutionPipeline.migrations[from](current),
+      pipelineStateVersion: from + 1,
     };
   }
   if (current !== run && proof != null)
@@ -1863,7 +1878,7 @@ function migrateRecoveryCheckpoint(run, proof) {
         proof,
       ),
     };
-  validateRun(current);
+  if (version === planExecutionPipeline.stateVersion) validateRun(current);
   return current;
 }
 
@@ -2012,7 +2027,7 @@ function assertFindingEvidenceTransition(
   const legacyTerminal =
     state.reviewResult?.status === "FINDINGS" &&
     (findingReview === undefined || findingReview.legacy === true);
-  const upgrading = previous?.pipelineStateVersion < 50;
+  const upgrading = previous?.pipelineStateVersion < next.pipelineStateVersion;
   const migrating =
     upgrading &&
     activity?.actor === "runner" &&
@@ -2025,8 +2040,16 @@ function assertFindingEvidenceTransition(
         previous.pipelineState.reviewResult?.status === "FINDINGS"));
   if (!legacyCandidate && !preserveTerminal && !upgrading) return;
   const migrated = upgrading
-    ? migrateRecoveryCheckpoint(previous, proof)
+    ? migrateRecoveryCheckpoint(previous, {
+        version: next.pipelineStateVersion,
+        proof,
+      })
     : null;
+  if (
+    migrated !== null &&
+    migrated.pipelineStateVersion < planExecutionPipeline.stateVersion
+  )
+    migrateRecoveryCheckpoint(migrated);
   const prior = (migrated ?? previous)?.pipelineState;
   const sameStep =
     prior !== undefined &&
@@ -2523,6 +2546,7 @@ export const planExecutionPipeline = Object.freeze({
         ? state
         : rebindClarificationAppend(run, state);
     },
+    50: ({ pipelineState }) => pipelineState,
   }),
   roles: ROLES,
   roleAccess: planKindPolicy("commit").roleAccess,

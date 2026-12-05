@@ -3424,6 +3424,85 @@ async function preparationFixture(t, options = {}) {
   return f;
 }
 
+test("terminal ownership evidence cannot first appear under preparation or process custody", async (t) => {
+  for (const custody of ["preparation", "executionProcess"]) {
+    await t.test(custody, async (t) => {
+      const f = await preparationFixture(t, {
+        runInput: {
+          pipelineStateVersion: planExecutionPipeline.stateVersion,
+          pipelineState: {
+            planKind: "commit",
+            workflowState: "COMMIT",
+            pendingCommit: null,
+          },
+        },
+      });
+      const { lease, directoryPath } = f.created;
+      const authority = custody === "preparation" ? await f.reserve() : null;
+      if (authority === null)
+        await f.store.recordExecutionProcess(lease, process.pid);
+      const before = await f.saved();
+      assert.notEqual(before[custody], null);
+      const patch = {
+        pipelineState: { ...before.pipelineState, workflowState: "FAILED" },
+        pause: {
+          reason: "internal_failure",
+          code: "ERR_TRUSTED_VALIDATION_RESOURCE_UNVERIFIABLE",
+          ownershipDiagnostic: createOwnershipDiagnostic(
+            "trusted-resource-custody",
+          ),
+        },
+      };
+      const activity = {
+        actor: "runner",
+        phase: "plan-execution",
+        kind: "failed",
+        message: "Recorded terminal failure.",
+      };
+      const eventsPath = join(directoryPath, "events.jsonl");
+      const original = await readFile(eventsPath, "utf8");
+      try {
+        await assert.rejects(
+          f.store.transitionRun(lease, patch, { activity }),
+          {
+            code: "ERR_EXECUTION_PROCESS_ACTIVE",
+          },
+        );
+        const revision = before.revision + 1;
+        const forged = {
+          schemaVersion: before.schemaVersion,
+          runId: before.runId,
+          revision,
+          recordedAt: before.updatedAt,
+          state: { ...before, ...patch, revision },
+          activity,
+        };
+        await appendFile(eventsPath, JSON.stringify(forged) + "\n");
+        await assert.rejects(
+          createRunStore({ stateRoot: f.stateRoot }).loadRun(before.runId),
+          {
+            code: "ERR_INVALID_EVENT_LOG",
+            message: "Terminal ownership history is inconsistent.",
+          },
+        );
+      } finally {
+        await writeFile(eventsPath, original);
+        if (authority === null) {
+          await f.store.recordExecutionProcess(lease, null);
+        } else {
+          await f.store.recordPreparationProcess(lease, authority, undefined);
+          await f.settle();
+        }
+      }
+      const failed = await f.store.transitionRun(lease, patch, { activity });
+      assert.deepEqual(
+        await createRunStore({ stateRoot: f.stateRoot }).loadRun(before.runId),
+        failed,
+      );
+    });
+  }
+});
+
 // Publish only after the observer captured its snapshot. Exclude the owner's
 // recursive inspections from both this schedule and the stream schedule.
 function publishDuringCustodyChecks(t, directory, checks, publish) {

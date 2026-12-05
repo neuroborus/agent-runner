@@ -73,6 +73,18 @@ quiescent custom safety blocker, the migration may also publish the blocking
 pause and settle a pending operator stop in the same event. That exception
 changes only the safety and stop disposition.
 
+## Terminal precommit ownership diagnostic
+
+Execution state 51 adds the
+[terminal preparation pause](../../../pipelines/plan-execution/docs/commit.md#terminal-preparation-failure)
+and uses [runtime tuple `3:34`](common-envelope.md#terminal-precommit-ownership-barrier).
+The version-50 migration is an identity transformation. It preserves pauses,
+frozen inputs, receipts and custody without inferring any historical ownership
+evidence. Replay reconstructs each migration to the target version recorded in
+its event. Legacy confirmation recovery applies the event's saved scope proof
+at that migration boundary before projecting the result to the current
+descriptor version, including for already-published version-50 migrations.
+
 ## Commit-effect compatibility
 
 Plan execution persists each prepared or consumed one-shot commit authorization

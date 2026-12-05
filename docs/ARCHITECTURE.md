@@ -105,7 +105,7 @@ records current compatibility metadata.
 ### Common envelope and pipeline migrations
 
 Read [Common envelope and pipeline migrations](architecture/migrations/common-envelope.md).
-The [execution finding-evidence fence](architecture/migrations/common-envelope.md#replacement-finding-evidence-barrier)
+The [execution compatibility fence](architecture/migrations/common-envelope.md#terminal-precommit-ownership-barrier)
 defines the run-specific compatibility tuple within common envelope 34.
 
 ## Agent Context Recovery

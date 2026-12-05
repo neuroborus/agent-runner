@@ -53,6 +53,11 @@ pause codes, resume checkpoints and recovery authority remain unchanged.
 No command, argument vector, process list, environment value, path,
 credential, raw stream or private session identifier enters the envelope.
 
+Execution state 51 also retains validated evidence at the
+[terminal precommit preparation failure](../../../pipelines/plan-execution/docs/commit.md#terminal-preparation-failure).
+This pause uses the same evidence formatter for CLI status and MCP status and
+wait. The existing terminal failure remains nonresumable.
+
 Common envelope version 27 permits observation format version 2. A new attempt
 uses version 2; historical version-1 records and attempts remain unchanged.
 Only failed/interrupted terminal attempts may carry `ownershipDiagnostic`;

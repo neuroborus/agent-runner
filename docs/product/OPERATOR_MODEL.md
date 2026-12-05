@@ -558,6 +558,10 @@ redacted evidence. Stage/code/explanation and separate exit/signal facts retain
 their meaning; use existing supported status/resume/stop guidance. These facts
 improve future discrimination, not historical attribution or recovery authority.
 See the [owning contract](../ARCHITECTURE.md#bounded-ownership-failure-diagnostics).
+CLI status and MCP status and wait also surface validated ownership evidence
+when trusted requirements inspection fails terminally before commit
+authorization. The failure remains nonresumable, and missing evidence remains
+unknown. See the [terminal preparation contract](../../pipelines/plan-execution/docs/commit.md#terminal-preparation-failure).
 Runner results and MCP status/wait expose this bounded `observations` evidence;
 CLI status shows the latest attempt, and activity records concise start,
 fallback, and terminal summaries. Optional measurements distinguish supplied

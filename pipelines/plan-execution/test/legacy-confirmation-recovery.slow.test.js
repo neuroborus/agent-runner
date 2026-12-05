@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { rm, writeFile } from "node:fs/promises";
+import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 
 import { REVIEW_SCHEMA } from "../src/schemas.js";
+import { migratePipelineState } from "../../../src/pipeline-registry.js";
 import { createLegacyRecoveryFixture } from "./support/index.js";
 
 test("legacy confirmation recovers through one verified commit", async (t) => {
@@ -91,6 +92,42 @@ test("cold legacy confirmation recovery retains a journal-scoped terminal overri
   ]);
   const callsBefore = fixture.calls.length;
   const store = fixture.openStore();
+  const statePath = join(fixture.directoryPath, "state.json");
+  const lagging = await readFile(statePath);
+  const predecessor = await store.loadRun(fixture.runId);
+  const lease = await store.acquireRunLease(fixture.runId);
+  let published;
+  try {
+    published = await store.migrateRun(
+      lease,
+      {
+        pipelineStateVersion: 50,
+        pipelineState: migratePipelineState(predecessor, 50),
+      },
+      {
+        activity: {
+          actor: "runner",
+          phase: "runtime",
+          kind: "migrated",
+          message: "Migrated the saved finding evidence.",
+        },
+      },
+    );
+  } finally {
+    await lease.release();
+  }
+  await writeFile(statePath, lagging);
+  const replayed = await fixture.openStore().loadRun(fixture.runId);
+  assert.deepEqual(replayed, published);
+  assert.deepEqual(replayed.runtimeCompatibility, {
+    runnerVersion: 2,
+    runStateVersion: 34,
+  });
+  assert.deepEqual(replayed.pipelineState.findingOverrides, [scope]);
+  assert.deepEqual(await fixture.recoveryAction(), [
+    { type: "resume", action: null },
+  ]);
+
   const lost = new Error("Migration acknowledgment lost");
   await assert.rejects(
     fixture
@@ -106,7 +143,11 @@ test("cold legacy confirmation recovery retains a journal-scoped terminal overri
   );
   const migrated = await fixture.openStore().loadRun(fixture.runId);
   assert.equal(migrated.schemaVersion, 34);
-  assert.equal(migrated.pipelineStateVersion, 50);
+  assert.equal(migrated.pipelineStateVersion, 51);
+  assert.deepEqual(migrated.runtimeCompatibility, {
+    runnerVersion: 3,
+    runStateVersion: 34,
+  });
   assert.equal(migrated.pipelineState.workflowState, "FAILED");
   assert.deepEqual(migrated.pipelineState.findingOverrides, [scope]);
   assert.equal(fixture.calls.length, callsBefore);

@@ -76,31 +76,42 @@ function invalid() {
   throw new TypeError("Ownership diagnostic is invalid.");
 }
 
+function copyExact(value, fields) {
+  if (!exact(value, fields)) invalid();
+  const copy = { ...value };
+  // Validate the captured values and require every field to survive copying.
+  if (!exact(copy, fields)) invalid();
+  return copy;
+}
+
 export function normalizeOwnershipDiagnostic(value) {
   if (value === null) return null;
+  const diagnostic = copyExact(value, FIELDS);
   if (
-    !exact(value, FIELDS) ||
-    value.schemaVersion !== 1 ||
-    !SITES.has(value.site) ||
-    (value.site === "parent-containment-relay"
-      ? !BRANCHES.has(value.branch)
-      : value.branch !== null) ||
-    ![null, "session-inspection"].includes(value.phase) ||
+    diagnostic.schemaVersion !== 1 ||
+    !SITES.has(diagnostic.site) ||
+    (diagnostic.site === "parent-containment-relay"
+      ? !BRANCHES.has(diagnostic.branch)
+      : diagnostic.branch !== null) ||
+    ![null, "session-inspection"].includes(diagnostic.phase) ||
     FLAG_FIELDS.some(
-      (field) => value[field] !== null && typeof value[field] !== "boolean",
+      (field) =>
+        diagnostic[field] !== null && typeof diagnostic[field] !== "boolean",
     ) ||
-    (!value.site.startsWith("parent-") &&
-      value.site !== "registration" &&
-      FLAG_FIELDS.some((field) => value[field] !== null))
+    (!diagnostic.site.startsWith("parent-") &&
+      diagnostic.site !== "registration" &&
+      FLAG_FIELDS.some((field) => diagnostic[field] !== null))
   )
     invalid();
-  const sample = value.inspection;
+  const sample =
+    diagnostic.inspection === null
+      ? null
+      : copyExact(diagnostic.inspection, SAMPLE_FIELDS);
   if (sample === null) {
-    if (value.phase !== null) invalid();
+    if (diagnostic.phase !== null) invalid();
   } else if (
-    value.phase !== "session-inspection" ||
-    !INSPECTION_SITES.has(value.site) ||
-    !exact(sample, SAMPLE_FIELDS) ||
+    diagnostic.phase !== "session-inspection" ||
+    !INSPECTION_SITES.has(diagnostic.site) ||
     SAMPLE_FIELDS.some(
       (field) =>
         sample[field] !== null &&
@@ -118,10 +129,8 @@ export function normalizeOwnershipDiagnostic(value) {
     sample.maxAttempts !== 3
   )
     invalid();
-  return Object.freeze({
-    ...value,
-    inspection: sample === null ? null : Object.freeze({ ...sample }),
-  });
+  diagnostic.inspection = Object.freeze(sample);
+  return Object.freeze(diagnostic);
 }
 
 export function createOwnershipDiagnostic(

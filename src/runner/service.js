@@ -3,7 +3,6 @@ import { readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
-import { createOwnershipDiagnostic } from "../platform/index.js";
 import {
   AgentBoundaryError,
   CATALOG_VALIDATED_MODEL,
@@ -35,7 +34,9 @@ import {
   resolveStopBoundary,
 } from "../pipeline-registry.js";
 import {
+  createOwnershipDiagnostic,
   inspectOwnedSessionProcesses,
+  ownershipDiagnosticFrom,
   terminateOwnedProcess,
 } from "../platform/index.js";
 import {
@@ -484,7 +485,10 @@ export function createRunner(options = {}) {
   }
 
   function isNonResumable(run) {
+    // The run store admits pause ownership diagnostics only at terminal failure.
+    const checkpointPause = run.pause?.operatorResume?.pause ?? run.pause;
     return (
+      checkpointPause?.ownershipDiagnostic !== undefined ||
       getPipeline(run.pipelineId)?.workflow.nonResumableStates?.includes(
         run.pipelineState.workflowState,
       ) === true
@@ -1502,6 +1506,7 @@ export function createRunner(options = {}) {
       }),
       terminalAdapterDiagnostic: (cause) =>
         terminalAdapterDiagnostic(cause, providers),
+      ownershipDiagnosticFrom,
       ...(pipeline.writableTurnLoss === true && monitor !== undefined
         ? {
             writableLoss: Object.freeze({
@@ -4528,7 +4533,13 @@ export function createRunner(options = {}) {
         lease,
       );
     }
-    if (configurationFailure !== null || safetyPaused) {
+    const restoresTerminalFailure =
+      recovered.pause?.reason === "operator_paused" &&
+      isNonResumable(recovered);
+    if (
+      (configurationFailure !== null && !restoresTerminalFailure) ||
+      safetyPaused
+    ) {
       onRecoveryStage("worktree-lease");
       return withWorktreeLease(
         recovered,

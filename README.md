@@ -83,6 +83,8 @@ Read [Candidate gates for execution and polishing](docs/user/pipelines.md#candid
 ### Plan execution
 
 Read [Plan execution](docs/user/pipelines.md#plan-execution).
+CLI and MCP status report available ownership evidence for terminal precommit
+failures.
 
 ### Polishing
 

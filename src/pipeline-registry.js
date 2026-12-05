@@ -14,7 +14,10 @@ import {
   normalizeRunMigration,
   RUNTIME_COMPATIBILITY,
 } from "./state/index.js";
-import { projectCapabilityBlockerEvidence } from "./trusted-validation/index.js";
+import {
+  projectCapabilityBlockerEvidence,
+  trustedValidationFailureEvidence,
+} from "./trusted-validation/index.js";
 import { projectSnapshotPause } from "./workspace/index.js";
 
 const PIPELINES = new Map();
@@ -23,6 +26,7 @@ const PIPELINES = new Map();
 const PROJECTION_CAPABILITIES = Object.freeze({
   readOnlySnapshotChanges: normalizeReadOnlySnapshotChanges,
   capabilityBlockerEvidence: projectCapabilityBlockerEvidence,
+  trustedValidationFailureEvidence,
 });
 
 function composePipeline(pipeline) {

@@ -24,6 +24,7 @@ import {
 import {
   createRunStore,
   RUN_STATE_SCHEMA_VERSION,
+  runRuntimeCompatibility,
 } from "../../../src/state/index.js";
 
 import {
@@ -1355,7 +1356,7 @@ test("append and cold replay protect historical finding decisions", async (t) =>
       const { store, open, lease, state } = await repairPauseStore(
         t,
         { ...paused, pipelineState: withoutFindingHistory(pipelineState) },
-        50,
+        planExecutionPipeline.stateVersion,
       );
       await store.transitionRun(lease, { pipelineState, pause: paused.pause });
       const full = {
@@ -2394,14 +2395,20 @@ for (const atomicAssessment of [false, true]) {
       predecessor,
       planExecutionPipeline,
     );
-    assert.equal(migrated.pipelineStateVersion, 50);
+    assert.equal(
+      migrated.pipelineStateVersion,
+      planExecutionPipeline.stateVersion,
+    );
     assert.deepEqual(migrated.pipelineState, predecessor.pipelineState);
     assert.deepEqual(migrated.pause, paused.pause);
     f.writeClarification(`${f.readClarification()}Behavior A.\n`);
 
     const interrupted = JSON.parse(JSON.stringify(await f.run()));
     assert.equal(interrupted.pause?.reason, "output_exhausted");
-    assert.equal(interrupted.pipelineStateVersion, 50);
+    assert.equal(
+      interrupted.pipelineStateVersion,
+      planExecutionPipeline.stateVersion,
+    );
     assert.equal(interrupted.pipelineState.compatibilityCheckRequired, true);
     planExecutionPipeline.workflow.validateRun(interrupted);
     assert.throws(
@@ -3916,8 +3923,7 @@ function atRepairVersions(run, schemaVersion, pipelineStateVersion) {
     schemaVersion,
     pipelineStateVersion,
     runtimeCompatibility: {
-      ...run.runtimeCompatibility,
-      runnerVersion: pipelineStateVersion >= 50 ? 2 : 1,
+      ...runRuntimeCompatibility({ ...run, pipelineStateVersion }),
       runStateVersion: schemaVersion,
     },
   };
@@ -4214,7 +4220,10 @@ async function assertAnswerCancellation(
           message: "Migrated the canceled checkpoint.",
         },
       });
-      assert.equal(migrated.pipelineStateVersion, 50);
+      assert.equal(
+        migrated.pipelineStateVersion,
+        planExecutionPipeline.stateVersion,
+      );
       assert.deepEqual(migrated.pipelineState, predecessor.pipelineState);
       assert.deepEqual(migrated.pause, predecessor.pause);
       assert.deepEqual(migrated.counters, predecessor.counters);

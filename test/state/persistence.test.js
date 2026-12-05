@@ -68,6 +68,7 @@ import {
   resolveStateRoot,
   RUNTIME_COMPATIBILITY,
   RUN_STATE_SCHEMA_VERSION,
+  runRuntimeCompatibility,
   RunStoreError,
 } from "../../src/state/index.js";
 
@@ -3646,16 +3647,13 @@ function atEnvelope(
   schemaVersion,
   pipelineStateVersion = state.pipelineStateVersion,
 ) {
+  const version = { pipelineId: state.pipelineId, pipelineStateVersion };
   return {
     ...state,
     schemaVersion,
     pipelineStateVersion,
     runtimeCompatibility: {
-      ...state.runtimeCompatibility,
-      runnerVersion:
-        state.pipelineId === "plan-execution" && pipelineStateVersion >= 50
-          ? 2
-          : 1,
+      ...runRuntimeCompatibility(version),
       runStateVersion: schemaVersion,
     },
   };
@@ -3851,9 +3849,9 @@ async function legacyCombinedAudit(t, predecessorEnvelope = 30) {
   };
 }
 
-async function copyEnvelopeReader(workspace, ceiling) {
+async function copyEnvelopeReader(workspace, ceiling, generation = 1) {
   const source = fileURLToPath(new URL("../../src", import.meta.url));
-  const reader = join(workspace, `envelope-${ceiling}`, "src");
+  const reader = join(workspace, `envelope-${generation}-${ceiling}`, "src");
   await cp(source, reader, { recursive: true });
   await symlink(
     fileURLToPath(new URL("../../node_modules", import.meta.url)),
@@ -3871,11 +3869,11 @@ async function copyEnvelopeReader(workspace, ceiling) {
         `RUN_STATE_SCHEMA_VERSION = ${RUN_STATE_SCHEMA_VERSION}`,
         `RUN_STATE_SCHEMA_VERSION = ${ceiling}`,
       )
-      // The cumulative reader already required runner generation 1 for every
-      // envelope, including 34. Its state store had no state-50 fence.
       .replace(
         "value.runnerVersion !== runRuntimeCompatibility(run).runnerVersion",
-        "value.runnerVersion !== RUNTIME_COMPATIBILITY.runnerVersion",
+        generation === 1
+          ? "value.runnerVersion !== RUNTIME_COMPATIBILITY.runnerVersion"
+          : "value.runnerVersion !== (usesScopedFindingEvidence(run) ? 2 : 1)",
       );
     if (filename === "validation.js") assert.notEqual(predecessor, code);
     await writeFile(path, predecessor);
@@ -4063,7 +4061,7 @@ test("envelope 31 migrates directly with its original journal prefix", async (t)
   assert.deepEqual(recovered, f.paused);
 });
 
-test("envelope 34 at generation 1 reads 34/49 and fences a 34/50 migration before admission", async (t) => {
+test("envelope 34 predecessor readers fence direct migrations from execution 49 before admission", async (t) => {
   const { projectPath, taskPath, stateRoot, workspace } =
     await createFixture(t);
   const input = runInput(projectPath, taskPath);
@@ -4080,7 +4078,7 @@ test("envelope 34 at generation 1 reads 34/49 and fences a 34/50 migration befor
   const eventsPath = join(directoryPath, "events.jsonl");
   const first = JSON.parse(await readFile(eventsPath, "utf8"));
   assert.deepEqual(state.runtimeCompatibility, {
-    runnerVersion: 2,
+    runnerVersion: 3,
     runStateVersion: 34,
   });
   const predecessor = atEnvelope(state, 34, 49);
@@ -4093,6 +4091,7 @@ test("envelope 34 at generation 1 reads 34/49 and fences a 34/50 migration befor
   await writeFile(statePath, predecessorBytes);
   await writeFile(eventsPath, prefix);
   const reader = await copyEnvelopeReader(workspace, 34);
+  const v50Reader = await copyEnvelopeReader(workspace, 34, 2);
   assert.deepEqual(
     await reader.oldStore({ stateRoot }).loadRun(state.runId),
     predecessor,
@@ -4136,7 +4135,7 @@ test("envelope 34 at generation 1 reads 34/49 and fences a 34/50 migration befor
   const migrated = await store.migrateRun(lease, migration, { activity });
   await lease.release();
   assert.equal(migrated.schemaVersion, 34);
-  assert.equal(migrated.pipelineStateVersion, 50);
+  assert.equal(migrated.pipelineStateVersion, 51);
   assert.deepEqual(migrated.runtimeCompatibility, state.runtimeCompatibility);
   assert.deepEqual(migrated.pipelineState, predecessor.pipelineState);
   planExecutionPipeline.workflow.validateRun(migrated);
@@ -4157,20 +4156,47 @@ test("envelope 34 at generation 1 reads 34/49 and fences a 34/50 migration befor
       invalidAuthority.test(error.cause?.message),
   );
   await writeFile(eventsPath, eventBytes);
-  for (const stateBytes of [migratedBytes, predecessorBytes]) {
-    await writeFile(statePath, stateBytes);
-    await assertEnvelopeSkewBeforeWrites(
-      { stateRoot, statePath, eventsPath },
-      reader,
-      {
-        stateBytes,
-        eventBytes,
-        runId: state.runId,
-        expectedRevision: migrated.revision,
-      },
-    );
+  await writeFile(statePath, predecessorBytes);
+  // The reader can replay the prefix through version 49, but must reject the
+  // version-51 event before reaching the migration callback.
+  await assert.rejects(
+    v50Reader
+      .oldStore({ stateRoot, assertProposedTransition: assert.fail })
+      .loadRun(state.runId),
+    { code: "ERR_RUNTIME_VERSION_SKEW" },
+  );
+  const version50 = {
+    ...atEnvelope(migrated, 34, 50),
+    pipelineState: migratePipelineState(predecessor, 50),
+  };
+  assert.deepEqual(version50.runtimeCompatibility, {
+    runnerVersion: 2,
+    runStateVersion: 34,
+  });
+  const version50Event = { ...event, state: version50 };
+  const version50Events = `${prefix}${JSON.stringify(version50Event)}\n`;
+  for (const [head, snapshot, journal, predecessorReaders] of [
+    [version50, JSON.stringify(version50), version50Events, [reader]],
+    [migrated, migratedBytes, eventBytes, [reader, v50Reader]],
+  ]) {
+    await writeFile(eventsPath, journal);
+    for (const stateBytes of [snapshot, predecessorBytes]) {
+      await writeFile(statePath, stateBytes);
+      for (const predecessorReader of predecessorReaders) {
+        await assertEnvelopeSkewBeforeWrites(
+          { stateRoot, statePath, eventsPath },
+          predecessorReader,
+          {
+            stateBytes,
+            eventBytes: journal,
+            runId: state.runId,
+            expectedRevision: head.revision,
+          },
+        );
+      }
+    }
+    assert.deepEqual(await store.loadRun(state.runId), head);
   }
-  assert.deepEqual(await store.loadRun(state.runId), migrated);
 
   const pending = await store.requestOperatorStop({
     runId: state.runId,

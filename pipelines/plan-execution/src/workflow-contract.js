@@ -242,7 +242,7 @@ export function resolveActiveRoles(settings) {
 const MAX_STRUCTURED_RESULT_BYTES = 2 * 1024 * 1024;
 const INVALID_OUTPUT_CODE = "ERR_INVALID_PLAN_EXECUTION_OUTPUT";
 export const INVALID_EXECUTION_INPUT_CODE = "ERR_INVALID_EXECUTION_INPUT";
-export const PLAN_EXECUTION_STATE_VERSION = 50;
+export const PLAN_EXECUTION_STATE_VERSION = 51;
 const OUTPUT_DIAGNOSTIC_FIELDS = Object.freeze([
   "role",
   "phase",
@@ -7621,10 +7621,24 @@ export function assertRun(run) {
       !isDeepStrictEqual(run.pause.diagnostic, state.writableResult.diagnostic))
   )
     throw workflowError("Invalid writable result recovery pause.");
+  const hasOwnershipDiagnostic = Object.hasOwn(
+    run.pause ?? {},
+    "ownershipDiagnostic",
+  );
+  if (
+    hasOwnershipDiagnostic &&
+    (state.workflowState !== "FAILED" ||
+      state.planKind !== "commit" ||
+      state.pendingCommit !== null ||
+      run.pause.reason !== "internal_failure" ||
+      !hasExactFields(run.pause, ["reason", "code", "ownershipDiagnostic"]))
+  )
+    throw workflowError("Plan-execution ownership diagnostic is invalid.");
   const outputFailure =
     state.workflowState === "FAILED" &&
     run.pause?.reason === "internal_failure" &&
-    run.pause.code === INVALID_OUTPUT_CODE;
+    run.pause.code === INVALID_OUTPUT_CODE &&
+    !hasOwnershipDiagnostic;
   const hasOutputDiagnostic = Object.hasOwn(run.pause ?? {}, "diagnostic");
   if (
     (hasOutputDiagnostic &&
@@ -7649,6 +7663,7 @@ export function assertRun(run) {
     state.workflowState === "FAILED" &&
     run.pause?.reason === "internal_failure" &&
     !outputFailure &&
+    !hasOwnershipDiagnostic &&
     !hasSnapshotRace;
   if (
     hasSnapshotRace &&

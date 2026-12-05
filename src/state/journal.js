@@ -356,6 +356,69 @@ function assertInitialEvent(event, assertInitialRun) {
   }
 }
 
+function assertTerminalOwnershipContinuity(
+  previous,
+  { state, activity },
+  live,
+) {
+  const before = previous?.pause?.operatorResume?.pause ?? previous?.pause;
+  const after = state.pause?.operatorResume?.pause ?? state.pause;
+  const invalid = () => {
+    throw new RunStoreError("Terminal ownership history is inconsistent.", {
+      code: live ? "ERR_INVALID_RUN_STATE" : "ERR_INVALID_EVENT_LOG",
+    });
+  };
+  if (before?.ownershipDiagnostic === undefined) {
+    if (
+      after?.ownershipDiagnostic !== undefined &&
+      (after !== state.pause ||
+        previous?.pipelineStateVersion !== 51 ||
+        previous.pipelineState.planKind !== "commit" ||
+        previous.pipelineState.workflowState !== "COMMIT" ||
+        previous.pipelineState.pendingCommit !== null ||
+        previous.preparation != null ||
+        previous.executionProcess != null ||
+        state.preparation != null ||
+        state.executionProcess != null)
+    )
+      invalid();
+    return;
+  }
+  if (!isDeepStrictEqual(before, after)) invalid();
+  if (isDeepStrictEqual(previous.pause, state.pause)) return;
+
+  // Only stop settlement and restoration may move the already recorded failure.
+  if (
+    activity?.actor !== "runner" ||
+    activity.phase !== "stop" ||
+    !isDeepStrictEqual(state.pipelineState, {
+      ...previous.pipelineState,
+      workflowState: state.pipelineState.workflowState,
+    })
+  )
+    invalid();
+  const canceled = previous.stopRequest?.kind === "cancel_requested";
+  const settles =
+    activity.kind === "reconciled" &&
+    stopIsPending(previous) &&
+    state.stopRequest?.reconciledRevision === state.revision &&
+    state.stopRequest.settlement?.kind === "quiescent" &&
+    state.pipelineState.workflowState ===
+      (canceled ? "CANCELED" : "WAITING_FOR_USER") &&
+    state.pause.reason ===
+      (canceled ? "operator_canceled" : "operator_paused") &&
+    state.pause.resumeAction === null &&
+    state.pause.operatorResume?.activeTurn === null;
+  const restores =
+    activity.kind === "resumed" &&
+    previous.pause.reason === "operator_paused" &&
+    !stopIsPending(previous) &&
+    isDeepStrictEqual(previous.stopRequest, state.stopRequest) &&
+    state.activeTurn === null &&
+    after === state.pause;
+  if (!settles && !restores) invalid();
+}
+
 export function hasCompletedReportAttempt(run, turnStart) {
   const attempts = run.observations?.attempts;
   return (
@@ -1647,6 +1710,7 @@ export function createStateJournal({
     live = false,
   ) {
     assertCheckpoint(event.state);
+    assertTerminalOwnershipContinuity(previous?.state, event, live);
     const exactWritableLossMigration =
       previous !== null &&
       event.state.activeTurn !== null &&
@@ -2065,6 +2129,7 @@ export function createStateJournal({
         : { completedReportFingerprint }),
     };
     if (snapshot.lastEvent == null) {
+      assertTerminalOwnershipContinuity(null, event, true);
       assertStorageContinuity(null, event);
       assertInitialRun?.(state);
     } else {

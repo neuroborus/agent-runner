@@ -270,6 +270,7 @@ export function stopSettlement(
 ) {
   if (
     configurationFailure !== null &&
+    patch.pause?.ownershipDiagnostic === undefined &&
     !hasSubmittedClarificationDrift(current, patch.pause)
   ) {
     patch = {
@@ -551,6 +552,7 @@ export async function reconcileOperatorStop({
     isDeepStrictEqual(current.activeTurn, history.run.activeTurn);
   let reconciled =
     current.workspacePreparation != null ||
+    current.pause?.ownershipDiagnostic !== undefined ||
     workspaceBlocked ||
     configurationBlocksLoss
       ? {
