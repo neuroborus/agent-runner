@@ -682,15 +682,18 @@ reconstruction, unchanged rejected-plan repair pauses, and disabled legacy
 migration. Input-drift and read-only-contamination cases retain historical
 inventories after revision preparation, including pending restoration.
 They also cover the interval after receipt archival and before rediscovery.
-Controlled effects keep it independent of native sessions. The
-existing state preservation suite also covers verified manifest/blob references for saved
-binary/deleted content and rejects new or changed restoration authority during
-stop reconciliation. The slow runner-orchestration suite owns real leased
-preservation, restart after restoration publication, and immediate pause/cancel
-recovery after a path write; the slow state
-operator-stop suite owns deferred logical-boundary admission, recovery and
-settlement across verified children, including unborn baselines, and legacy
-boundary admission/journal replay before migration.
+Controlled effects keep it independent of native sessions. The fast state
+`preservation.test.js` suite covers verified manifest/blob references for saved
+binary/deleted content, late index drift and new or changed restoration
+authority during stop reconciliation. The state `preservation.slow.test.js`
+suite owns native restoration, cold journal recovery and receipt replay. See
+[unfinished-work preservation coverage](state.md#unfinished-work-preservation)
+for the durable recovery and record volume suites. The slow runner-orchestration
+suite owns real leased preservation, restart after restoration publication, and
+immediate pause/cancel recovery after a path write. The slow state operator-stop
+suite owns deferred logical-boundary admission, recovery and settlement across
+verified children, including unborn baselines, and legacy boundary admission
+and journal replay before migration.
 These additions retain the existing exact slow commands and full
 slow gate; focused checks do not replace their required acceptance.
 The provider suites cover exact-file admission without model turns: Codex keeps

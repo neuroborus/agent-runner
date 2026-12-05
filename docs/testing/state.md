@@ -37,26 +37,42 @@ persisted/lifecycle changes.
 The fast state `preservation.test.js` suite owns unfinished-work capture and
 checked restoration through the public state/Git boundaries. Isolated
 repositories cover binary/link/mode/deletion round trips, mixed-index
-preservation, checked file/directory and symlink/directory replacements in both
-directions, empty replacement directories, interrupted capture and restoration,
-cancellation retention, future work after a child commit,
-substitution rejection, destination edits during final blob reads and
-version-22 migration without invented authority. Capture-record substitution
-during prepared-file publication is rejected before replacement. Recovery cases
-include interrupted parent sync after replacement or deletion,
+preservation, and operator-stop reconciliation. A changed target is refused
+with unchanged workspace bytes and saved work. The original authority settles
+the intent and replays its receipt without another workspace write or record
+publication. The late-control case changes the fixture index at
+`path-prepared` and verifies refusal before replacement, with unfinished
+workspace bytes and verified saved work intact. The focused
+`assertPreservationContinuity` case covers runner-only publication of one record
+per journal transition and rejects unrelated state changes in the same
+transition.
+
+`test/state/preservation.slow.test.js` covers real parent permissions and
+checked file/directory and symlink/directory replacements in both directions,
+including empty replacement directories. It covers interrupted capture and
+restoration, cancellation retention, future work after a child commit,
+storage and Git-control substitution, destination edits during final blob
+reads and cold version-22 migration without invented authority. Capture-record
+substitution during prepared-file publication is rejected before replacement.
+Recovery cases include interrupted parent sync after replacement or deletion,
 temporary creation before identity publication and interrupted writes after
 identity publication, with content and inode substitution rejection. Parent
 creation is covered before and after durable identity publication, including a
-failed blob read before temporary preparation.
+failed blob read before temporary preparation. The public-store resume test
+counts eight real journal appends for a fresh, uninterrupted two-file
+`after` restore, excluding setup, interruption and replay.
 
-The injected matrix shares one 16-source capture and uses real Git restoration
-and durable record I/O with in-memory publication. For N of 2, 4, 8 and 16 it
+`test/state/preservation-volume.slow.test.js` owns the volume matrix. It shares
+one 16-source capture and uses real Git restoration and durable record I/O
+with in-memory publication. For N of 2, 4, 8 and 16 it
 proves `3N + 2` publication calls, operation data stored only in the intent,
-logarithmic checkpoint and batch bounds, exact per-record read and written
-bytes, aggregate byte and metadata bounds, earlier-record immutability and
-restored workspace bytes. The public-store resume test counts eight real
-journal appends for a fresh, uninterrupted two-file `after` restore, excluding
-setup, interruption and replay.
+logarithmic checkpoint and batch bounds, exact per-record bytes read and
+written, aggregate byte and metadata bounds, earlier-record immutability and
+restored workspace bytes. Run
+`npm run test:slow -- test/state/preservation-volume.slow.test.js` for changes
+to restoration record layout, checkpoint dependencies, or record I/O bounds.
+For changes spanning durable recovery and record volume, select both with
+`npm run test:slow -- test/state/preservation.slow.test.js test/state/preservation-volume.slow.test.js`.
 
 The real RunStore also checks a same-byte rewrite of a newly published
 checkpoint after the journal append and before state replacement. The live
