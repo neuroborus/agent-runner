@@ -16,6 +16,7 @@ import {
 import {
   checkAndFix,
   cleanConfirmation,
+  createFixture,
   createRealGitFixture,
   executeFile,
   finalizationPassed,
@@ -325,10 +326,16 @@ test("legacy accepted no-op evidence cannot authorize further writes", async () 
 
 for (const mode of ["independent", "lazy", "combined"]) {
   test(`${mode} consumed legacy commit settles before evidence discovery for the next step`, async (t) => {
+    const subjects = [
+      "feat(test): add behavior",
+      "feat(test): extend behavior",
+    ];
+    const createMigrationFixture =
+      mode === "independent" ? createRealGitFixture : createFixture;
     let interrupted = true;
-    const fixture = await createRealGitFixture(t, {
+    const fixture = await createMigrationFixture(t, {
       mode,
-      plan: "## Commit 1: feat(test): add behavior\n\nFirst.\n\n## Commit 2: feat(test): extend behavior\n\nSecond.",
+      plan: `## Commit 1: ${subjects[0]}\n\nFirst.\n\n## Commit 2: ${subjects[1]}\n\nSecond.`,
       workWorker: [
         implementationCompleted(),
         ...afterImplementation(mode),
@@ -346,6 +353,7 @@ for (const mode of ["independent", "lazy", "combined"]) {
     });
     const paused = await fixture.run();
     assert.equal(paused.pipelineState.pendingCommit.status, "consumed");
+    assert.deepEqual(paused.pipelineState.completedCommits, []);
     fixture.persistPipelineState(migratePlanExecutionStateV19(paused));
     const done = await fixture.run();
     assert.equal(
@@ -354,17 +362,26 @@ for (const mode of ["independent", "lazy", "combined"]) {
       JSON.stringify(done.pause),
     );
     assert.equal(done.pipelineState.completedCommits.length, 2);
-    assert.equal(
-      calls(fixture).filter(({ access }) => access === "local-commit").length,
-      2,
+    assert.deepEqual(
+      calls(fixture)
+        .filter(({ access }) => access === "local-commit")
+        .map(({ commit }) => commit.message),
+      subjects,
     );
-    const second = fixture.transitions.find(
+    const [firstCommit] = done.pipelineState.completedCommits;
+    const settlementIndex = fixture.transitions.findIndex(
+      ({ options }) => options?.verifiedCommit === firstCommit,
+    );
+    const secondEvidenceIndex = fixture.transitions.findIndex(
       ({ patch }) => patch?.pipelineState?.stepImplementation?.step === 2,
     );
-    assert.equal(
-      second.patch.pipelineState.stepImplementation.head,
-      done.pipelineState.completedCommits[0],
+    assert.ok(settlementIndex >= 0, "The consumed first commit must settle.");
+    assert.ok(
+      secondEvidenceIndex > settlementIndex,
+      "Step 2 evidence must be recorded after the first commit settles.",
     );
+    const { patch } = fixture.transitions[secondEvidenceIndex];
+    assert.equal(patch.pipelineState.stepImplementation.head, firstCommit);
   });
 }
 

@@ -7367,40 +7367,25 @@ function assertPathFreeCapacityError(error, bytes, limit, lowerBound) {
   return true;
 }
 
-// Distinct sibling roots supply bulk; a credential-shaped name tunes bytes.
-// Long shared parents keep the root count, and inspection time, small.
-async function settingsCapacityWorkspace(t) {
+test("Claude settings capacity is exact on the unowned argument route", async (t) => {
   const directory = await directoryWorkspace(t);
-  const roots = { inputPaths: [], sourcePaths: [] };
-  const parent = (kind) =>
-    join(directory.root, kind, ...Array(3).fill("d".repeat(250)));
-  for (const kind of ["inputs", "sources"])
-    await mkdir(parent(kind), { recursive: true });
-  const policy = async (count) => {
-    for (const [field, kind] of [
-      ["inputPaths", "inputs"],
-      ["sourcePaths", "sources"],
-    ])
-      while (roots[field].length < count) {
-        const path = join(
-          parent(kind),
-          `${String(roots[field].length).padStart(3, "0")}-${"r".repeat(200)}.md`,
-        );
-        await writeFile(path, "Sample.\n");
-        roots[field].push(path);
-      }
-    return {
-      ...directory.workspacePolicy,
-      inputPaths: roots.inputPaths.slice(0, count),
-      sourcePaths: roots.sourcePaths.slice(0, count),
-    };
+  const extraInput = join(directory.cwd, "extra-input.md");
+  const extraSource = join(directory.root, "extra-source.md");
+  await writeFile(extraInput, "Sample input.\n");
+  await writeFile(extraSource, "Sample source.\n");
+  const workspacePolicy = {
+    ...directory.workspacePolicy,
+    inputPaths: [directory.input, extraInput],
+    sourcePaths: [directory.source, extraSource],
   };
-  const launch = (workspacePolicy, padding) => {
+  const launch = (padding) => {
+    const firstPadding = Math.floor(padding / 2);
     const fixture = createFixture({
       env: {
         PATH: process.env.PATH,
         HOME: directory.root,
-        [`SAMPLE_${"A".repeat(padding)}_TOKEN`]: "sample",
+        [`SAMPLE_FIRST_${"A".repeat(firstPadding)}_TOKEN`]: "sample",
+        [`SAMPLE_SECOND_${"A".repeat(padding - firstPadding)}_TOKEN`]: "sample",
       },
     });
     const records = [];
@@ -7415,39 +7400,24 @@ async function settingsCapacityWorkspace(t) {
     );
     return { fixture, records, run };
   };
-  const measure = async (workspacePolicy, padding) => {
-    const { fixture, run } = launch(workspacePolicy, padding);
+  const launchedTurn = async (padding) => {
+    const { fixture, run } = launch(padding);
     await run;
-    const [call] = turnCalls(fixture);
-    return { call, settings: option(call.argumentsList, "--settings") };
+    const calls = turnCalls(fixture);
+    assert.equal(calls.length, 1);
+    return calls[0];
   };
-  const bytes = async (count) =>
-    Buffer.byteLength((await measure(await policy(count), 0)).settings);
-  // Equal-length roots add equal bytes; callers assert the launched payload.
-  const base = await bytes(1);
-  const perRoot = (await bytes(2)) - base;
-  const count = 1 + Math.floor((MAX_SETTINGS_BYTES - base) / perRoot);
-  assert.ok(count > 1 && count <= 256);
-  return {
-    launch,
-    measure,
-    padding: MAX_SETTINGS_BYTES - base - (count - 1) * perRoot,
-    workspacePolicy: await policy(count),
-  };
-}
 
-test("Claude settings capacity is exact on the unowned argument route", async (t) => {
-  const workspace = await settingsCapacityWorkspace(t);
-  const { call, settings } = await workspace.measure(
-    workspace.workspacePolicy,
-    workspace.padding,
-  );
+  const baseline = await launchedTurn(0);
+  // Each added ASCII character in a credential name adds one serialized byte.
+  const padding =
+    MAX_SETTINGS_BYTES -
+    Buffer.byteLength(option(baseline.argumentsList, "--settings"));
+  const call = await launchedTurn(padding);
+  const settings = option(call.argumentsList, "--settings");
   assert.equal(Buffer.byteLength(settings), MAX_SETTINGS_BYTES);
   const parsed = JSON.parse(settings);
-  const roots = [
-    ...workspace.workspacePolicy.inputPaths,
-    ...workspace.workspacePolicy.sourcePaths,
-  ];
+  const roots = [...workspacePolicy.inputPaths, ...workspacePolicy.sourcePaths];
   assert.equal(new Set(roots).size, roots.length);
   for (const root of roots) {
     for (const rule of PROTECTED_DIRECTORY_EDIT_DENIALS)
@@ -7461,10 +7431,7 @@ test("Claude settings capacity is exact on the unowned argument route", async (t
   assert.ok(parsed.sandbox.filesystem.denyWrite.includes(call.options.cwd));
 
   // One byte over: the lower bound fits, so storage is allocated and settled.
-  const over = workspace.launch(
-    workspace.workspacePolicy,
-    workspace.padding + 1,
-  );
+  const over = launch(padding + 1);
   await assert.rejects(over.run, (error) => {
     assertPathFreeCapacityError(
       error,
@@ -7494,10 +7461,7 @@ test("Claude settings capacity is exact on the unowned argument route", async (t
   // The serialized storage entry and its separator are absent before allocation.
   const storageEntryBytes =
     Buffer.byteLength(JSON.stringify(call.options.cwd)) + 1;
-  const early = workspace.launch(
-    workspace.workspacePolicy,
-    workspace.padding + storageEntryBytes + 1,
-  );
+  const early = launch(padding + storageEntryBytes + 1);
   await assert.rejects(early.run, (error) =>
     assertPathFreeCapacityError(
       error,

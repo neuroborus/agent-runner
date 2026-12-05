@@ -764,55 +764,81 @@ test("combined checkpoint bytes evict runs before the entry cap", async (t) => {
 });
 
 test("publication interruption clears projections populated by callback reads at every boundary", async (t) => {
+  let interruptPublication;
+  const { store, created } = await fixture(t, {
+    async onTransitionBoundary(point) {
+      await interruptPublication?.(point);
+    },
+  });
+  const { runId } = created.state;
+  const statePath = join(created.directoryPath, "state.json");
+  const progressPath = join(created.directoryPath, "progress.md");
+  const { latest } = await seedActivities(
+    { created },
+    1030,
+    "Checkpoint recorded.",
+  );
+  await store.loadRun(runId);
   const decoded = eventDecodes(t);
+  let current = latest;
   for (const boundary of [
     "event-appended",
     "state-replaced",
     "progress-replaced",
   ]) {
-    let interrupt = false;
-    let readDuringPublication;
-    const { store, created } = await fixture(t, {
-      async onTransitionBoundary(point) {
-        if (interrupt && point === boundary) {
-          await readDuringPublication();
-          throw new Error("Interrupted publication.");
-        }
-      },
-    });
-    const { runId } = created.state;
-    await seedActivities({ created }, 1030, "Checkpoint recorded.");
-    readDuringPublication = () => store.readPublicActivity(runId);
-    await readDuringPublication();
-    interrupt = true;
+    const revision = current.revision + 1;
+    const counters = { rounds: current.counters.rounds + 1 };
+    const message = `Interrupted publication at ${boundary}.`;
+    const interruption = new Error(message);
+    let callbackPage;
+    interruptPublication = async (point) => {
+      if (point !== boundary) return;
+      decoded.length = 0;
+      callbackPage = await store.readPublicActivity(runId);
+      assert.equal(decoded.at(-1), revision, "callback reads the new event");
+      throw interruption;
+    };
     await assert.rejects(
       store.transitionRun(
         created.lease,
-        { counters: { rounds: 1 } },
+        { counters },
         {
+          expectedRevision: current.revision,
           activity: {
             actor: "runner",
             phase: "run",
             kind: "recorded",
-            message: "Checkpoint recorded.",
+            message,
           },
         },
       ),
-      /Interrupted publication/u,
+      (error) => error === interruption,
     );
-    decoded.length = 0;
+    interruptPublication = undefined;
+
     decoded.normalized.length = 0;
-    const page = await readDuringPublication();
+    const page = await store.readPublicActivity(runId);
     assert.equal(page.cursor, 50);
-    assert.equal(decoded.normalized.length, 1033);
-    interrupt = false;
-    await rm(join(created.directoryPath, "progress.md"));
-    assert.equal((await store.recoverRun(created.lease)).revision, 1033);
-    assert.match(
-      await readFile(join(created.directoryPath, "progress.md"), "utf8"),
-      /Checkpoint recorded\./u,
+    assert.deepEqual(page, callbackPage);
+    assert.deepEqual(
+      decoded.normalized,
+      Array.from({ length: revision }, (_, index) => index + 1),
+      "the next read revalidates every revision",
     );
-    assert.deepEqual(await readDuringPublication(), page);
+
+    await rm(progressPath);
+    current = await store.recoverRun(created.lease);
+    assert.equal(current.revision, revision);
+    assert.deepEqual(current.counters, counters);
+    assert.deepEqual(JSON.parse(await readFile(statePath, "utf8")), current);
+    const progress = await readFile(progressPath, "utf8");
+    assert.ok(progress.includes(`\nRevision: ${revision}\n`));
+    assert.match(progress, /Checkpoint recorded\./u);
+    assert.ok(progress.endsWith(` — runner/run/recorded: ${message}\n`));
+
+    decoded.normalized.length = 0;
+    assert.deepEqual(await store.readPublicActivity(runId), page);
+    assert.deepEqual(decoded.normalized, [], "recovery warms the checkpoint");
   }
 });
 
