@@ -1,0 +1,598 @@
+import assert from "node:assert/strict";
+import {
+  access,
+  chmod,
+  mkdtemp,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { delimiter, dirname, join, parse } from "node:path";
+import test from "node:test";
+
+import { createClaudeAdapter } from "../../src/agents/claude/index.js";
+import {
+  COMMAND_LAUNCHER_TOKEN,
+  HELP,
+  PROJECT_PATH,
+  createFixture,
+  executeFile,
+  hasCode,
+  isCommandShell,
+  isNativeSandboxProbe,
+  isRunnerBoundaryProbe,
+  option,
+  request,
+} from "./claude-fixture.js";
+import {
+  claudeBubblewrapArguments,
+  createFakeBubblewrap,
+  createFallbackProject,
+  directSeccompBubblewrap,
+  expectedSeccompFilter,
+  policyFingerprint,
+} from "./claude-launcher-fixture.js";
+
+test("refuses commands that another selected bubblewrap starts", async (t) => {
+  const projectPath = await createFallbackProject(t);
+  const fake = await createFakeBubblewrap(t);
+  const proof = "AGENT_RUNNER_CLAUDE_COMMAND_SHELL_PROOF";
+  let checked = false;
+  const fixture = createFixture({
+    nativeSandbox: "nested-denied",
+    executeCommandShell: executeFile,
+    env: {
+      ...process.env,
+      ANTHROPIC_API_KEY: "provider-token",
+      AGENT_RUNNER_FAKE_BWRAP_LOG: fake.logPath,
+      PATH: `${fake.directory}${delimiter}${process.env.PATH ?? ""}`,
+    },
+    async handle({ call }) {
+      if (call.file !== "claude" || !call.argumentsList.includes("-p")) return;
+      const shell = call.options.env.CLAUDE_CODE_SHELL;
+      const settings = JSON.parse(option(call.argumentsList, "--settings"));
+      assert.deepEqual(
+        settings.sandbox.credentials.envVars.find(({ name }) => name === proof),
+        { mode: "deny", name: proof },
+      );
+      const marker = join(fake.directory, "command-ran");
+      const payload = `printf ran > '${marker}'`;
+      // A higher policy tier, such as server-managed settings, may name
+      // another bubblewrap; Claude still removes the proof inside it.
+      const { [proof]: _proof, ...bypassed } = call.options.env;
+      await assert.rejects(
+        executeFile(shell, ["-c", payload], { env: bypassed }),
+        { code: 125 },
+      );
+      await assert.rejects(access(marker), { code: "ENOENT" });
+      // Claude's unsandboxed shell use keeps the proof.
+      await executeFile(shell, ["-c", "exit 0"], { env: call.options.env });
+      // The authenticated launcher restores it after Claude's removal.
+      const argumentsList = claudeBubblewrapArguments({
+        access: "workspace-write",
+        payload,
+        projectPath,
+      }).map((value) => (value === "/bin/sh" ? shell : value));
+      argumentsList.splice(2, 0, "--unsetenv", proof);
+      await executeFile(call.commandLauncherPath, argumentsList, {
+        env: {
+          ...call.options.env,
+          AGENT_RUNNER_FAKE_BWRAP_EXECUTE_PAYLOAD: "1",
+        },
+      });
+      assert.equal(await readFile(marker, "utf8"), "ran");
+      checked = true;
+    },
+  });
+  await fixture.adapter.run(
+    request({ cwd: projectPath, access: "workspace-write" }),
+  );
+  assert.equal(checked, true);
+});
+
+test("rejects unauthenticated and invalid fallback arguments before execution", async (t) => {
+  // Keep the enclosing mask distinct from permitted system mounts such as /tmp.
+  const projectRoot = await mkdtemp(join(tmpdir(), "claude-fallback-root-"));
+  t.after(() => rm(projectRoot, { force: true, recursive: true }));
+  const projectPath = await createFallbackProject(t, projectRoot);
+  const fakeBubblewrap = await createFakeBubblewrap(t);
+  // Owner-only and empty, but outside every turn's private TMPDIR.
+  const ambientMaskPath = await mkdtemp(join(tmpdir(), "claude-empty-"));
+  await chmod(ambientMaskPath, 0o700);
+  const markerDirectory = await mkdtemp(
+    join(tmpdir(), "agent-runner-claude-rejected-command-"),
+  );
+  const outsideDirectory = await mkdtemp(
+    join(tmpdir(), "agent-runner-claude-outside-"),
+  );
+  t.after(() => rm(ambientMaskPath, { force: true, recursive: true }));
+  t.after(() => rm(markerDirectory, { force: true, recursive: true }));
+  t.after(() => rm(outsideDirectory, { force: true, recursive: true }));
+  // Claude self-binds its temporary directory after the read-only root.
+  const temporaryBind = (argumentsList, path) =>
+    argumentsList.splice(
+      argumentsList.indexOf("--ro-bind") + 3,
+      0,
+      "--bind",
+      path,
+      path,
+    );
+  const cases = [
+    {
+      name: "unauthenticated",
+      transform({ environment }) {
+        delete environment[COMMAND_LAUNCHER_TOKEN];
+      },
+    },
+    {
+      access: "workspace-write",
+      name: "relative-optional-mask",
+      transform({ argumentsList }) {
+        argumentsList.splice(
+          argumentsList.indexOf("--dev"),
+          0,
+          "--ro-bind",
+          "/dev/null",
+          ".mcp.json",
+        );
+      },
+    },
+    {
+      access: "workspace-write",
+      name: "unknown-absent-mask",
+      transform({ argumentsList }) {
+        argumentsList.splice(
+          argumentsList.indexOf("--dev"),
+          0,
+          "--ro-bind",
+          "/dev/null",
+          `${PROJECT_PATH}/unknown-optional-mask`,
+        );
+      },
+    },
+    {
+      name: "writable-root",
+      transform({ argumentsList }) {
+        argumentsList[argumentsList.indexOf("--ro-bind")] = "--bind";
+      },
+    },
+    {
+      name: "conflicting-environment",
+      transform({ argumentsList }) {
+        argumentsList.splice(4, 0, "--unsetenv", "ANTHROPIC_API_KEY");
+      },
+    },
+    {
+      name: "protected-environment-assignment",
+      transform({ argumentsList }) {
+        argumentsList[2] = "--setenv";
+        argumentsList.splice(4, 0, "restored-provider-token");
+      },
+    },
+    {
+      name: "native-seccomp-dispatch",
+      transform({ argumentsList }) {
+        argumentsList.splice(2, 0, "--setenv", "ARGV0", "apply-seccomp");
+      },
+    },
+    {
+      name: "unsupported-option",
+      transform({ argumentsList }) {
+        argumentsList[argumentsList.indexOf("--unshare-net")] = "--share-net";
+      },
+    },
+    {
+      name: "missing-user-namespace",
+      transform({ argumentsList }) {
+        argumentsList.splice(argumentsList.indexOf("--unshare-user"), 1);
+      },
+    },
+    {
+      name: "malformed-user-namespace",
+      transform({ argumentsList }) {
+        argumentsList[argumentsList.indexOf("--unshare-user")] =
+          "--unshare-uts";
+      },
+    },
+    {
+      name: "duplicate-user-namespace",
+      transform({ argumentsList }) {
+        const index = argumentsList.indexOf("--unshare-user");
+        argumentsList.splice(index, 0, "--unshare-user");
+      },
+    },
+    {
+      access: "workspace-write",
+      name: "conflicting-workspace-access",
+      transform({ argumentsList }) {
+        const workspaceParent = parse(projectPath).dir;
+        argumentsList.splice(
+          argumentsList.indexOf("--dev"),
+          0,
+          "--ro-bind",
+          workspaceParent,
+          workspaceParent,
+        );
+      },
+    },
+    {
+      access: "workspace-write",
+      name: "unexpected-outside-write",
+      transform({ argumentsList }) {
+        const workspaceParent = parse(projectPath).dir;
+        argumentsList.splice(
+          argumentsList.indexOf("--dev"),
+          0,
+          "--bind",
+          workspaceParent,
+          workspaceParent,
+        );
+      },
+    },
+    {
+      access: "workspace-write",
+      name: "weakened-workspace-mask",
+      transform({ argumentsList }) {
+        const maskedPath = `${projectPath}/package.json`;
+        argumentsList.splice(
+          argumentsList.indexOf("--dev"),
+          0,
+          "--bind",
+          maskedPath,
+          maskedPath,
+        );
+      },
+    },
+    {
+      access: "workspace-write",
+      name: "reexposed-private-mask",
+      transform({ argumentsList }) {
+        const maskedPath = `${projectPath}/.claude`;
+        argumentsList.splice(
+          argumentsList.indexOf("--dev"),
+          0,
+          "--ro-bind",
+          "/dev/null",
+          maskedPath,
+        );
+      },
+    },
+    {
+      access: "workspace-write",
+      name: "reexposed-file-mask",
+      transform({ argumentsList }) {
+        const maskedPath = `${projectPath}/README.md`;
+        argumentsList.splice(
+          argumentsList.indexOf("--dev"),
+          0,
+          "--ro-bind",
+          "/dev/null",
+          maskedPath,
+          "--ro-bind",
+          maskedPath,
+          maskedPath,
+        );
+      },
+    },
+    {
+      access: "workspace-write",
+      name: "directory-mask-on-file",
+      transform({ argumentsList, emptyMaskPath }) {
+        const sourceIndex = argumentsList.indexOf(emptyMaskPath);
+        argumentsList[sourceIndex + 1] = `${projectPath}/package.json`;
+      },
+    },
+    {
+      access: "workspace-write",
+      name: "ambient-empty-mask",
+      transform({ argumentsList, emptyMaskPath }) {
+        argumentsList[argumentsList.indexOf(emptyMaskPath)] = ambientMaskPath;
+      },
+    },
+    {
+      name: "private-runtime-rebind",
+      transform({ argumentsList }) {
+        argumentsList.splice(
+          argumentsList.indexOf("--dev"),
+          0,
+          "--ro-bind",
+          "/run",
+          "/run",
+        );
+      },
+    },
+    {
+      name: "private-process-rebind",
+      transform({ argumentsList }) {
+        argumentsList.splice(
+          argumentsList.indexOf("--dev"),
+          0,
+          "--ro-bind",
+          "/proc/self",
+          "/proc/self",
+        );
+      },
+    },
+    {
+      name: "relocated-read-only-bind",
+      transform({ argumentsList }) {
+        argumentsList.splice(
+          argumentsList.indexOf("--dev"),
+          0,
+          "--ro-bind",
+          "/etc",
+          projectPath,
+        );
+      },
+    },
+    {
+      name: "workspace-enclosing-tmpfs",
+      transform({ argumentsList }) {
+        argumentsList.splice(
+          argumentsList.indexOf("--dev"),
+          0,
+          "--tmpfs",
+          parse(projectPath).dir,
+        );
+      },
+    },
+    {
+      name: "extra-payload-argument",
+      transform({ argumentsList }) {
+        argumentsList.push("unsupported");
+      },
+    },
+    {
+      name: "substituted-temporary-bind",
+      async transform({ argumentsList, environment }) {
+        const path = join(environment.TMPDIR, "claude-substituted");
+        await symlink(outsideDirectory, path);
+        temporaryBind(argumentsList, path);
+      },
+    },
+    {
+      name: "non-directory-temporary-bind",
+      async transform({ argumentsList, environment }) {
+        const path = join(environment.TMPDIR, "claude-file");
+        await writeFile(path, "", { mode: 0o600 });
+        temporaryBind(argumentsList, path);
+      },
+    },
+  ];
+  let caseIndex = 0;
+  let launcherExitCode;
+  const fixture = createFixture({
+    env: {
+      ...process.env,
+      AGENT_RUNNER_FAKE_BWRAP_LOG: fakeBubblewrap.logPath,
+      ANTHROPIC_API_KEY: "provider-token",
+      PATH: `${fakeBubblewrap.directory}${delimiter}${process.env.PATH ?? ""}`,
+    },
+    executeFallbackLauncher: true,
+    handle: async ({ call }) => {
+      if (call.file !== "claude" || !call.argumentsList.includes("-p")) return;
+      const current = cases[caseIndex];
+      caseIndex += 1;
+      const markerPath = join(markerDirectory, current.name);
+      const managedSettings = JSON.parse(
+        option(call.argumentsList, "--managed-settings"),
+      );
+      const emptyMaskPath = await mkdtemp(
+        join(call.options.env.TMPDIR, "claude-empty-"),
+      );
+      await chmod(emptyMaskPath, 0o700);
+      const argumentsList = claudeBubblewrapArguments({
+        projectPath,
+        access: current.access ?? "read-only",
+        emptyMaskPath,
+        payload: `printf executed > '${markerPath}'`,
+      });
+      const environment = {
+        ...call.options.env,
+        AGENT_RUNNER_FAKE_BWRAP_EXECUTE_PAYLOAD: "1",
+      };
+      await current.transform({ argumentsList, environment, emptyMaskPath });
+      await executeFile(managedSettings.sandbox.bwrapPath, argumentsList, {
+        encoding: "utf8",
+        env: environment,
+        timeout: 10_000,
+      }).catch((error) => {
+        launcherExitCode = error.code;
+        throw error;
+      });
+    },
+    nativeSandbox: "nested-denied",
+  });
+
+  assert.equal((await fixture.adapter.probe()).readOnly, true);
+  const initialProbes = await readFile(fakeBubblewrap.logPath, "utf8");
+  assert.equal(initialProbes.trim().split("\n").length, 3);
+  for (const current of cases) {
+    launcherExitCode = undefined;
+    await assert.rejects(
+      fixture.adapter.run(
+        request({ cwd: projectPath, access: current.access ?? "read-only" }),
+      ),
+      hasCode("ERR_CLAUDE_PROCESS_INTERRUPTED"),
+    );
+    assert.equal(launcherExitCode, 125, current.name);
+    await assert.rejects(readFile(join(markerDirectory, current.name)), {
+      code: "ENOENT",
+    });
+  }
+  assert.equal(await readFile(fakeBubblewrap.logPath, "utf8"), initialProbes);
+});
+
+test("serializes every supported fallback seccomp instruction", async (t) => {
+  const fakeBubblewrap = await createFakeBubblewrap(t);
+  for (const architecture of ["x64", "arm64"]) {
+    const fixture = createFixture({
+      architecture,
+      env: {
+        ...process.env,
+        AGENT_RUNNER_FAKE_BWRAP_LOG: fakeBubblewrap.logPath,
+        PATH: `${fakeBubblewrap.directory}${delimiter}${process.env.PATH ?? ""}`,
+      },
+      executeFallbackLauncher: true,
+      nativeSandbox: "nested-denied",
+    });
+    const capabilities = await fixture.adapter.probe();
+    assert.equal(
+      capabilities.policyReceipt.fingerprint,
+      policyFingerprint(
+        "claude-command-boundary-v13",
+        {
+          "read-only": "runner-boundary",
+          "workspace-write": "runner-boundary",
+          "local-commit": "runner-boundary",
+        },
+        capabilities.version,
+        architecture,
+      ),
+    );
+  }
+  const filters = (await readFile(fakeBubblewrap.filterLogPath, "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  assert.equal(filters.length, 6);
+  for (const [index, filter] of filters.entries()) {
+    const architecture = index < 3 ? "x64" : "arm64";
+    assert.deepEqual(
+      Buffer.from(filter.base64, "base64"),
+      expectedSeccompFilter(architecture),
+    );
+  }
+});
+
+test("fails closed before bubblewrap when the direct filter is tampered", async (t) => {
+  const fakeBubblewrap = await createFakeBubblewrap(t);
+  const fixture = createFixture({
+    architecture: "x64",
+    env: {
+      ...process.env,
+      AGENT_RUNNER_FAKE_BWRAP_LOG: fakeBubblewrap.logPath,
+      PATH: `${fakeBubblewrap.directory}${delimiter}${process.env.PATH ?? ""}`,
+    },
+    handle: async ({ call }) => {
+      if (!isRunnerBoundaryProbe(call)) return;
+      const launcherDirectory = parse(call.file).dir;
+      await chmod(launcherDirectory, 0o700);
+      await chmod(call.file, 0o700);
+      const source = await readFile(call.file, "utf8");
+      const changed = source.replace(
+        "    fsyncSync(writeDescriptor);\n",
+        "    writeSync(writeDescriptor, Buffer.from([expectedFilter[0] ^ 0xff]), 0, 1, 0);\n" +
+          "    fsyncSync(writeDescriptor);\n",
+      );
+      assert.notEqual(changed, source);
+      await writeFile(call.file, changed);
+      await chmod(call.file, 0o500);
+      await chmod(launcherDirectory, 0o500);
+      return executeFile(call.file, call.argumentsList, {
+        ...call.options,
+        env: { ...call.options.env, PATH: "" },
+      });
+    },
+    nativeSandbox: "nested-denied",
+  });
+
+  const capabilities = await fixture.adapter.probe();
+  assert.deepEqual(capabilities.policyReceipt.supportedAccess, []);
+  await assert.rejects(readFile(fakeBubblewrap.logPath), { code: "ENOENT" });
+});
+
+test("fails closed when bubblewrap rejects direct seccomp setup", async (t) => {
+  const fakeBubblewrap = await createFakeBubblewrap(t);
+  const fixture = createFixture({
+    architecture: "x64",
+    env: {
+      ...process.env,
+      AGENT_RUNNER_FAKE_BWRAP_LOG: fakeBubblewrap.logPath,
+      AGENT_RUNNER_FAKE_BWRAP_REJECT_SECCOMP: "1",
+      PATH: `${fakeBubblewrap.directory}${delimiter}${process.env.PATH ?? ""}`,
+    },
+    executeFallbackLauncher: true,
+    nativeSandbox: "nested-denied",
+  });
+
+  const capabilities = await fixture.adapter.probe();
+  assert.deepEqual(capabilities.policyReceipt.supportedAccess, []);
+  const invocations = (await readFile(fakeBubblewrap.logPath, "utf8"))
+    .trim()
+    .split("\n");
+  assert.equal(invocations.length, 3);
+});
+
+test(
+  "runs read-only inspection and denies mutations through direct bubblewrap seccomp",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const bubblewrapBinary = await directSeccompBubblewrap();
+    if (bubblewrapBinary === undefined) {
+      t.skip("Bubblewrap with direct seccomp support is required.");
+      return;
+    }
+
+    let fallbackProbeCount = 0;
+    let realProbeCount = 0;
+    const execute = async (file, argumentsList, options) => {
+      const call = { file, argumentsList, options };
+      if (isCommandShell(file)) {
+        return executeFile(file, argumentsList, options);
+      }
+      if (file === process.execPath && argumentsList.at(-1) === "--version") {
+        return { stdout: "2.1.233 (Claude Code)\n", stderr: "" };
+      }
+      if (file === process.execPath && argumentsList[0] === "--help") {
+        return { stdout: HELP, stderr: "" };
+      }
+      if (file === "socat") {
+        return { stdout: "socat version 1.8", stderr: "" };
+      }
+      if (file === "git") {
+        return executeFile(file, argumentsList, options);
+      }
+      if (isNativeSandboxProbe(call)) {
+        const error = new Error("Claude isolation probe failed.");
+        error.stderr =
+          "apply-seccomp: write /proc/self/setgroups (nested userns is " +
+          "capability-restricted; caller must provide CAP_SYS_ADMIN) " +
+          "Permission denied";
+        throw error;
+      }
+      if (isRunnerBoundaryProbe(call)) {
+        fallbackProbeCount += 1;
+        // Real syscalls confirm compound Git inspection and Git mutation
+        // denial under both accesses, read-only denial, and writable source
+        // changes beside a pinned nested control.
+        if (realProbeCount < 2) {
+          realProbeCount += 1;
+          return executeFile(file, argumentsList, options);
+        }
+        return { stdout: "agent-runner-claude-isolation-ok", stderr: "" };
+      }
+      if (file === "bwrap") {
+        return { stdout: "agent-runner-claude-commit-ok", stderr: "" };
+      }
+      throw new Error(`Unexpected command: ${file} ${argumentsList.join(" ")}`);
+    };
+    const adapter = createClaudeAdapter({
+      claudeBinary: process.execPath,
+      env: {
+        ...process.env,
+        PATH: `${dirname(bubblewrapBinary)}${delimiter}${process.env.PATH ?? ""}`,
+      },
+      execute,
+      platform: "linux",
+    });
+
+    const capabilities = await adapter.probe();
+    assert.equal(capabilities.readOnly, true);
+    assert.equal(capabilities.workspaceWrite, true);
+    assert.equal(fallbackProbeCount, 3);
+    assert.equal(realProbeCount, 2);
+  },
+);

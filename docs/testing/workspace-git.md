@@ -85,18 +85,24 @@ and fallback output-only command projection, protected external read mounts,
 execution of the fallback probe payload against its emitted mount topology,
 rejected write mounts, output substitution during allocation and admission,
 missing nested artifact/state exclusions, post-failure mutation guards,
-reconstruction and unsupported isolation. Controlled launchers preserve deterministic coverage;
-the operator-owned [post-install Claude acceptance](native-acceptance.md) remains separate.
-Retiring completed and failed turns retain Claude allocations when changed
-control pointers reference storage or cannot be inspected, then permit the same
-owner to clean up after restoring controls without replaying the turn.
-Controlled 2.1.317-style initialization runs through the adapter's actual launch
-options before the tool launcher, proving unchanged ordinary-directory sources,
-controls and selected inputs, private mode-0700 atomic staging, separate command
-cwd, continuation and retained allocations pending process retirement. It covers
-missing controls and existing user bookkeeping without reading native provider
-storage. This is model-free regression coverage, not live-provider acceptance;
-version/help output does not prove native read-only behavior.
+reconstruction and unsupported isolation. The
+[slow launcher suite](providers.md#restricted-host-launchers) owns the real
+fallback probes that use direct seccomp to permit Git inspection and deny
+mutation or writes outside the selected access, including pinned controls.
+The operator-owned [post-install Claude acceptance](native-acceptance.md) remains separate.
+Fast Claude fixtures retain allocations for completed and failed turns when
+changed control pointers reference storage or cannot be inspected. The same
+owner can clean up after restoring controls without replaying the turn.
+The [slow storage suite](providers.md#native-initialization-and-storage-custody)
+owns controlled 2.1.317-style initialization through the adapter's actual
+launch options before the tool launcher under both policies. It proves
+unchanged ordinary-directory sources, controls and selected inputs, private
+mode-0700 atomic staging, separate command cwd, continuation and retained
+allocations pending process retirement. It covers missing controls and
+existing user bookkeeping using model-free fixtures. Storage custody coverage
+also checks that recovery preserves a replacement allocation and retires only
+the recorded identity. Changes to startup projection, private cwd or temporary
+storage, or identity-bound retirement select this suite.
 
 Scoped public-adapter fixtures use malformed control pointers and dangling links
 inside excluded and unselected trees to reject unrestricted preparation or
