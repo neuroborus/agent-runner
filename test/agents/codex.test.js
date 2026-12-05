@@ -45,6 +45,7 @@ import {
   createCodexAdapter,
   createCodexWorkspaceStorage,
 } from "../../src/agents/codex/index.js";
+import { assertDirectoryConfiguration } from "../../src/agents/codex/directory-policy.js";
 import {
   AgentBoundaryError,
   AUTHENTICATION_REQUIRED_DISPOSITION,
@@ -302,6 +303,7 @@ function createFixture({
   skipWorkspaceRetirementProof = false,
   unresponsiveFirstProcess = false,
   onClose,
+  onSend,
   version = "0.147.0",
 } = {}) {
   const executeCalls = [];
@@ -430,7 +432,9 @@ function createFixture({
     }
 
     function send(message) {
-      stdout.write(`${JSON.stringify(message)}\n`);
+      const line = `${JSON.stringify(message)}\n`;
+      stdout.write(line);
+      onSend?.(line);
     }
 
     function defaultResponse(message) {
@@ -5192,7 +5196,12 @@ test("accepts supported null directory defaults before selecting a fresh thread"
 
 test("fails closed on directory permission substitution before thread selection", async (t) => {
   const directory = await directoryWorkspace(t);
-  for (const [name, substitute] of [
+  const expected = directory.permissions("read-only");
+  const rejectsSubstitution = hasDiagnostic(
+    "ERR_CODEX_ISOLATION",
+    "isolation_workspace_policy",
+  );
+  const substitutions = new Map([
     [
       "extra write",
       (profile) => {
@@ -5319,17 +5328,59 @@ test("fails closed on directory permission substitution before thread selection"
         config.default_permissions = ":workspace";
       },
     ],
+  ]);
+
+  function substitutedConfiguration(substitute) {
+    const config = withDirectoryDefaults(expected);
+    substitute(config.permissions.agent_runner_directory, config);
+    return config;
+  }
+
+  await t.test("configuration guard", async (t) => {
+    for (const [name, substitute] of substitutions) {
+      await t.test(name, () => {
+        const config = substitutedConfiguration(substitute);
+        assert.throws(
+          () =>
+            assertDirectoryConfiguration(config, expected, CodexAdapterError),
+          rejectsSubstitution,
+        );
+      });
+    }
+  });
+
+  const profileName = expected.default_permissions;
+  const { filesystem, network } = expected.permissions[profileName];
+  const {
+    ":root": root,
+    ":workspace_roots": workspaceRoots,
+    ...reads
+  } = filesystem;
+  const filesystemRules = [
+    `":root"=${JSON.stringify(root)}`,
+    `":workspace_roots"={"."=${JSON.stringify(workspaceRoots["."])}}`,
+    ...Object.entries(reads).map(
+      ([path, access]) => `${JSON.stringify(path)}=${JSON.stringify(access)}`,
+    ),
+  ].join(",");
+  const expectedProfileArguments = [
+    `default_permissions=${JSON.stringify(profileName)}`,
+    `permissions.${profileName}={filesystem={${filesystemRules}},network={enabled=${network.enabled}}}`,
+  ];
+
+  for (const name of [
+    "extra write",
+    "missing protected read",
+    "network enabled",
+    "wrong selected profile",
   ]) {
     await t.test(name, async () => {
+      const config = substitutedConfiguration(substitutions.get(name));
+      const replies = [];
       const fixture = createFixture({
         version: "0.167.0",
-        directoryPermissions() {
-          const config = withDirectoryDefaults(
-            directory.permissions("read-only"),
-          );
-          substitute(config.permissions.agent_runner_directory, config);
-          return config;
-        },
+        directoryPermissions: () => structuredClone(config),
+        onSend: (line) => replies.push(JSON.parse(line)),
       });
       await assert.rejects(
         fixture.adapter.run(
@@ -5338,15 +5389,39 @@ test("fails closed on directory permission substitution before thread selection"
             workspacePolicy: directory.workspacePolicy,
           }),
         ),
-        hasDiagnostic("ERR_CODEX_ISOLATION", "isolation_workspace_policy"),
+        rejectsSubstitution,
       );
       assert.equal(fixture.processes.length, 1);
+      const { argumentsList, messages } = fixture.processes[0];
+      const profileArguments = argumentsList.filter(
+        (argument, index) =>
+          argumentsList[index - 1] === "-c" &&
+          /^(?:default_permissions=|permissions[.=])/u.test(argument),
+      );
+      assert.deepEqual(profileArguments, expectedProfileArguments);
+      assert.deepEqual(
+        messages.map(({ method }) => method),
+        ["initialize", "initialized", "config/read"],
+      );
+      const configurationRequest = messages.at(-1);
+      assert.deepEqual(configurationRequest.params, { includeLayers: false });
+      assert.deepEqual(
+        replies.filter(({ id }) => id === configurationRequest.id),
+        [
+          {
+            id: configurationRequest.id,
+            result: { config: { ...isolatedConfiguration(), ...config } },
+          },
+        ],
+      );
       assert.ok(
-        !fixture.processes[0].messages.some(
-          ({ method }) =>
-            method.startsWith("thread/") || method === "turn/start",
+        !fixture.executeCalls.some(
+          ({ file, argumentsList }) =>
+            file === "git" || argumentsList[0] === "sandbox",
         ),
       );
+      assert.equal(fixture.workspaceStorages.length, 0);
+      assert.deepEqual(await readdir(directory.output), []);
     });
   }
 });
