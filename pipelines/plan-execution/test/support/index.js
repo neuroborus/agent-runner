@@ -3,11 +3,16 @@ export {
   removeUnchangedEvents,
 } from "./legacy-recovery.js";
 export {
+  createPrimaryFindingAnswerCheckpoints,
+  createSiblingDisputeAnswerCheckpoints,
+} from "./replacement-answer-checkpoints.js";
+export {
   createFindingOverrideCheckpoint,
   createLegacyFindingReviewCheckpoint,
 } from "./replacement-finding-checkpoints.js";
 export {
   atRepairVersions,
+  invalidRepairPause,
   repairPauseStore,
   withoutFindingHistory,
 } from "./replacement-history.js";

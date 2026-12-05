@@ -21,6 +21,14 @@ export function withoutFindingHistory({ findingHistory: _history, ...state }) {
   return state;
 }
 
+export function invalidRepairPause(message) {
+  return (error) =>
+    (error.code === "ERR_INVALID_RUN_STATE" ||
+      (error.code === "ERR_INVALID_EVENT_LOG" &&
+        error.cause?.code === "ERR_INVALID_RUN_STATE")) &&
+    (error.cause?.message ?? error.message).includes(message);
+}
+
 // Seed the resumable predecessor in a real store before callers append its pause.
 export async function repairPauseStore(t, saved, pipelineStateVersion) {
   const stateRoot = await mkdtemp(join(tmpdir(), "repair-pause-store-"));

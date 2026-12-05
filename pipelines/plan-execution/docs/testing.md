@@ -306,6 +306,18 @@ when changing historical finding dispositions, retained override replay,
 legacy finding migration or consumed-commit recovery that depends on retained
 finding receipts.
 
+The fast replacement suite keeps compatible-answer routing, sibling disputes,
+interruption policy, and stable primary repair counts on atomic and replacement
+lineages under injected effects. The slow `replacement-answers.slow.test.js`
+suite builds the same checkpoints and verifies exact cancellation settlement
+and cold replay before and after the compatibility receipt, at blocked
+`IMPLEMENT`, and at resumed `CHECK_AND_FIX`. It retains the applicable
+predecessor envelopes and rejects forged versions of the direct and
+operator-retained implementation pauses.
+Run `npm run test:slow -- pipelines/plan-execution/test/replacement-answers.slow.test.js`
+when changing replacement answer settlement, retained implementation pauses,
+or migration and replay of these cancellation histories.
+
 ## Validation scheduling and diagnostics
 
 Read the [current contract](#plan-execution-testing).

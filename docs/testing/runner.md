@@ -676,6 +676,13 @@ forged history, and preserves the consumed commit's saved terminal review.
 The [execution testing guide](../../pipelines/plan-execution/docs/testing.md#replacement-execution)
 owns the targeted invocation.
 
+Exact cancellation settlement and cold replay during replacement answer recovery
+belong to `pipelines/plan-execution/test/replacement-answers.slow.test.js`. It
+covers both sides of the compatibility receipt, blocked `IMPLEMENT`, and
+resumed `CHECK_AND_FIX`, retaining predecessor envelopes and refusing forged
+implementation pause versions. The [execution testing guide](../../pipelines/plan-execution/docs/testing.md#replacement-execution)
+owns the targeted invocation.
+
 The fast execution `replacement-execution.test.js` suite owns new-run activation,
 assessment admission including the exact threshold, all-mode replacement gates,
 preserved source reconstruction, interrupted acceptance/restoration, injected
@@ -687,7 +694,8 @@ candidate removal, versioned sibling finding decisions, same-ID active version
 changes and precedence, bounded overrides and disputes, revision-discovery
 capacity and product-decision outcomes, evidence binding and terminal-review
 acceptance and refusal, compatible-answer resume before and after
-a role receipt in all modes, refresh after a verified sibling, and renamed owned-finding
+a role receipt in all modes, sibling disputes and stable primary repair counts
+across that resume, refresh after a verified sibling, and renamed owned-finding
 rejection, interrupted clarification-bound plan rejection before any new effects,
 correction-grown splits with interrupted restoration and revision-discovery
 answers in all modes, clarification after an amendment on a later sibling,
