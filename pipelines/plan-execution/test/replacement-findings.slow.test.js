@@ -10,6 +10,7 @@ import {
   createContentFindingOverride,
   findingDisputeState,
   findingOverrideApplies,
+  MAX_FINDING_OVERRIDES,
   retainReplacementFindingAccounting,
 } from "../src/replacement-findings.js";
 import { CANDIDATE_REVIEW_SCHEMA, REVIEW_SCHEMA } from "../src/schemas.js";
@@ -223,9 +224,26 @@ test("append and cold replay protect historical finding decisions", async (t) =>
 
 test("a full candidate override batch survives strict append and cold replay of a separate terminal grant", async (t) => {
   const {
+    candidate,
+    terminal,
+    fingerprint,
+    completed,
+    commitCount,
     paused,
     overrideTransition: { patch, options },
   } = await createFindingOverrideBatch(t, { fullBatch: true });
+  const state = completed.pipelineState;
+  assert.equal(state.workflowState, "DONE", JSON.stringify(completed.pause));
+  assert.equal(commitCount, 2);
+  assert.ok(state.findingOverrides.length <= MAX_FINDING_OVERRIDES);
+  assert.ok(state.findingHistory.overrides.length > 0);
+  assert.ok(
+    [...candidate, terminal].every((finding) =>
+      findingOverrideApplies(state, finding, fingerprint),
+    ),
+  );
+  assert.equal(commitGatePassed(state, fingerprint), true);
+
   const {
     store,
     open,

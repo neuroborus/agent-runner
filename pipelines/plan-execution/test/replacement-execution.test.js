@@ -797,35 +797,21 @@ test("versioned finding decisions survive replacement execution and strict reloa
   }
 });
 
-for (const fullBatch of [false, true]) {
-  test(
-    fullBatch
-      ? "a full candidate override batch survives a separate terminal grant"
-      : "operator grants for distinct same-ID findings survive replacement reconvergence",
-    async (t) => {
-      const { completed, candidate, terminal, fingerprint, commitCount } =
-        await createFindingOverrideBatch(t, { fullBatch });
-      const state = completed.pipelineState;
-      assert.equal(
-        state.workflowState,
-        "DONE",
-        JSON.stringify(completed.pause),
-      );
-      assert.equal(commitCount, 2);
-      assert.equal(
-        state.findingOverrides.length <= MAX_FINDING_OVERRIDES,
-        true,
-      );
-      assert.equal(state.findingHistory.overrides.length > 0, true);
-      assert.ok(
-        [...candidate, terminal].every((finding) =>
-          findingOverrideApplies(state, finding, fingerprint),
-        ),
-      );
-      assert.equal(commitGatePassed(state), true);
-    },
+test("operator grants for distinct same-ID findings survive replacement reconvergence", async (t) => {
+  const { completed, candidate, terminal, fingerprint, commitCount } =
+    await createFindingOverrideBatch(t, { fullBatch: false });
+  const state = completed.pipelineState;
+  assert.equal(state.workflowState, "DONE", JSON.stringify(completed.pause));
+  assert.equal(commitCount, 2);
+  assert.equal(state.findingOverrides.length <= MAX_FINDING_OVERRIDES, true);
+  assert.equal(state.findingHistory.overrides.length > 0, true);
+  assert.ok(
+    [...candidate, terminal].every((finding) =>
+      findingOverrideApplies(state, finding, fingerprint),
+    ),
   );
-}
+  assert.equal(commitGatePassed(state), true);
+});
 
 test("answer recovery keeps a sibling-local dispute through combined primary convergence", async (t) => {
   const { f, owned, local, disputes, resume } =
