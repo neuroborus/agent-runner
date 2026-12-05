@@ -283,17 +283,23 @@ when changing pending assessment reservation, cold continuation or settlement.
 
 The fast replacement suite also covers sibling finding ownership, version
 changes, bounded overrides and disputes, and same-ID precedence with injected
-effects. All modes retain coverage for default eligibility on new commit-plan
-runs, disabled legacy eligibility, and an explicit opt-out after runtime
-settings change.
+effects. It retains injected confirmation, completed-step mapping and
+verification-only routing for consumed commits. All modes retain coverage for
+default eligibility on new commit-plan runs, disabled legacy eligibility, and an
+explicit opt-out after runtime settings change.
 
 The slow `replacement-findings.slow.test.js` suite verifies historical finding
 dispositions through strict append and cold replay, including decisions restored
 when a finding returns at capacity, forged histories, and a separate terminal
-grant after a full candidate override batch. Both tiers share the injected
-replacement workflow and override-batch setup.
+grant after a full candidate override batch. It also reloads the distinct
+same-ID candidate and terminal grants to verify the final commit using the
+consumed authorization without replay or renewal. The same history preserves
+genuine legacy receipts through migration and rejects forged receipt downgrades
+at append and cold replay. Both tiers share the injected replacement workflow
+and override-batch setup.
 Run `npm run test:slow -- pipelines/plan-execution/test/replacement-findings.slow.test.js`
-when changing historical finding disposition or retained override replay.
+when changing historical finding dispositions, retained override replay, or
+consumed-commit recovery that depends on retained finding receipts.
 
 ## Validation scheduling and diagnostics
 

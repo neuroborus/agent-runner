@@ -667,13 +667,18 @@ Strict append and cold replay of historical finding dispositions and the
 full-batch terminal override belong to
 `pipelines/plan-execution/test/replacement-findings.slow.test.js`. It retains
 returning-finding behavior at capacity and rejection of forged dispositions.
+It also verifies that distinct same-ID candidate and terminal grants survive
+cold final commit verification without renewing consumed authority. Genuine
+legacy receipts survive migration while unsupported downgrades fail at append
+and cold replay.
 The [execution testing guide](../../pipelines/plan-execution/docs/testing.md#replacement-execution)
 owns the targeted invocation.
 
 The fast execution `replacement-execution.test.js` suite owns new-run activation,
 assessment admission including the exact threshold, all-mode replacement gates,
-preserved source reconstruction, interrupted acceptance/restoration,
-consumed-commit verification without replay, correction isolation from later unsplit steps,
+preserved source reconstruction, interrupted acceptance/restoration, injected
+confirmation, completed-step mapping, consumed-commit verification without
+replay, correction isolation from later unsplit steps,
 bounded references for large cumulative captures, request admission before
 restoration, inaccessible binary sources and absent admission support without
 candidate removal, versioned sibling finding decisions, same-ID active version

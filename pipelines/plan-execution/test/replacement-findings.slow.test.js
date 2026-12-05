@@ -2,14 +2,20 @@ import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
 import test from "node:test";
 
+import { preparePipelineMigration } from "../../../src/runner/migration.js";
+import { commitGatePassed } from "../src/gate-evidence.js";
 import { planExecutionPipeline } from "../src/index.js";
 import {
+  createContentFindingOverride,
   findingDisputeState,
+  findingOverrideApplies,
   retainReplacementFindingAccounting,
 } from "../src/replacement-findings.js";
+import { CANDIDATE_REVIEW_SCHEMA, REVIEW_SCHEMA } from "../src/schemas.js";
 import {
   createFindingOverrideBatch,
   createFixture,
+  createReplacementWorkflowFixture,
   finalizationPassed,
   findingArbitration,
   hash,
@@ -243,4 +249,258 @@ test("a full candidate override batch survives strict append and cold replay of 
   const appended = await store.transitionRun(lease, patch, options);
   await lease.release();
   assert.deepEqual(await open().loadRun(before.runId), appended);
+});
+
+test("separate same-ID grants survive replacement confirmation and cold final commit verification", async (t) => {
+  const {
+    findings: [terminal],
+  } = reviewFindings("R1");
+  const candidate = { ...terminal, problem: "A distinct candidate finding." };
+  const { f, commits, turns } = await createReplacementWorkflowFixture(t, {
+    mode: "independent",
+    ownedFinding: terminal,
+    runId: "11111111-1111-4111-8111-111111111111",
+  });
+  let candidateGrant;
+  let terminalGrant;
+  const review = f.runtime.adapters.reviewer.run;
+  f.runtime.adapters.reviewer.run = async (request) => {
+    const response = await review(request);
+    const state = f.currentRun.pipelineState;
+    if (state.currentStep !== 2) return response;
+    if (request.schema === CANDIDATE_REVIEW_SCHEMA) {
+      const fingerprint = state.repositoryBaseline.contentFingerprint;
+      candidateGrant = createContentFindingOverride(candidate, fingerprint);
+      terminalGrant = createContentFindingOverride(terminal, fingerprint);
+      f.persistPipelineState({
+        ...state,
+        previousFindings: [candidate],
+        findingOverrides: [candidateGrant, terminalGrant],
+      });
+      return {
+        ...response,
+        structured: {
+          ...response.structured,
+          status: "FINDINGS",
+          findings: [candidate],
+        },
+      };
+    }
+    if (request.schema === REVIEW_SCHEMA) {
+      const fingerprint = state.finalizedFingerprint;
+      assert.equal(findingOverrideApplies(state, candidate, fingerprint), true);
+      assert.equal(findingOverrideApplies(state, terminal, fingerprint), true);
+      return {
+        ...response,
+        structured: { ...reviewFindings(terminal.id), findings: [terminal] },
+      };
+    }
+    return response;
+  };
+  const verify = f.runtime.git.verifyCommit.bind(f.runtime.git);
+  const finalVerifications = [];
+  f.runtime.git.verifyCommit = async (authorization) => {
+    if (f.currentRun.pipelineState.currentStep === 2) {
+      finalVerifications.push(authorization);
+      if (finalVerifications.length === 1)
+        throw new Error("Interrupted after the final commit effect.");
+    }
+    return verify(authorization);
+  };
+  const paused = await f.run();
+  assert.equal(paused.pause?.reason, "commit_failed");
+  assert.equal(paused.pipelineState.pendingCommit.status, "consumed");
+  assert.equal(commits(), 2);
+  assert.deepEqual(paused.pipelineState.previousFindings, [terminal]);
+  assert.ok(
+    paused.pipelineState.findingOverrides.some(
+      (entry) =>
+        entry.contentFindingFingerprint ===
+        candidateGrant.contentFindingFingerprint,
+    ),
+  );
+  assert.ok(
+    paused.pipelineState.replacementExecution.findingAccounting.some(
+      ({ fingerprint, findingOverrides }) =>
+        fingerprint === terminalGrant.contentFindingFingerprint &&
+        findingOverrides.some(
+          (entry) => entry.fingerprint === terminalGrant.fingerprint,
+        ),
+    ),
+  );
+
+  // Reload the consumed effect with terminal authority present only in its
+  // exact-owned ledger, as it can be after the working override list is capped.
+  const pending = {
+    ...paused.pipelineState,
+    previousFindings: [],
+    findingOverrides: [candidateGrant],
+  };
+  const { store, open, lease, state } = await repairPauseStore(
+    t,
+    { ...paused, pipelineState: pending },
+    50,
+  );
+  const saved = await store.transitionRun(lease, {
+    pipelineState: pending,
+    pause: paused.pause,
+  });
+  await lease.release();
+  const cold = await open().loadRun(state.runId);
+  assert.deepEqual(cold, saved);
+  const { authorization } = cold.pipelineState.pendingCommit;
+  f.persistPipelineState(cold.pipelineState, { pause: cold.pause });
+  const prepareCommit = t.mock.method(f.runtime.git, "prepareCommit");
+  const consumeCommit = t.mock.method(f.runtime.git, "consumeCommit");
+  const turnCount = turns.length;
+  const completed = await f.run();
+  assert.equal(completed.pipelineState.workflowState, "DONE");
+  assert.equal(completed.pipelineState.currentStep, null);
+  assert.equal(completed.pipelineState.pendingCommit, null);
+  assert.equal(prepareCommit.mock.callCount(), 0);
+  assert.equal(consumeCommit.mock.callCount(), 0);
+  assert.equal(turns.length, turnCount);
+  assert.deepEqual(finalVerifications, [authorization, authorization]);
+  assert.deepEqual(completed.pipelineState.findingOverrides, [candidateGrant]);
+  assert.equal(commitGatePassed(completed.pipelineState), true);
+  const siblingOnly = structuredClone(completed.pipelineState);
+  const owner = siblingOnly.effectivePlanRevisions.revisions
+    .at(-1)
+    .findingOwners.find(
+      ({ fingerprint }) =>
+        fingerprint === terminalGrant.contentFindingFingerprint,
+    );
+  owner.steps = [1];
+  assert.equal(commitGatePassed(siblingOnly), false);
+  assert.equal(commits(), 2);
+
+  await t.test(
+    "migration retains the predecessor's unchanged terminal receipt",
+    async (t) => {
+      const predecessor = structuredClone(completed);
+      const prior = predecessor.pipelineState;
+      delete prior.candidateReviewResult.findingFingerprints;
+      delete prior.reviewResult.findingReview;
+      prior.findingOverrides = [
+        { findingId: candidate.id, fingerprint: candidateGrant.fingerprint },
+      ];
+      for (const entry of prior.replacementExecution.findingAccounting)
+        entry.findingOverrides = entry.findingOverrides.map(
+          ({ findingId, fingerprint }) => ({ findingId, fingerprint }),
+        );
+      const { store, open, lease, state } = await repairPauseStore(
+        t,
+        predecessor,
+        49,
+      );
+      const migrated = await store.migrateRun(
+        lease,
+        preparePipelineMigration(state, planExecutionPipeline),
+        {
+          activity: {
+            actor: "runner",
+            phase: "runtime",
+            kind: "migrated",
+            message: "Preserved legacy finding receipts.",
+          },
+        },
+      );
+      assert.deepEqual(migrated.pipelineState.candidateReviewResult, {
+        ...prior.candidateReviewResult,
+        legacyOverrideFindingIds: [candidate.id],
+      });
+      assert.deepEqual(migrated.pipelineState.reviewResult, {
+        ...prior.reviewResult,
+        findingReview: { legacy: true },
+      });
+      assert.equal(commitGatePassed(migrated.pipelineState), true);
+      const retained = await store.transitionRun(
+        lease,
+        { pipelineState: migrated.pipelineState },
+        {
+          activity: {
+            actor: "runner",
+            phase: "runtime",
+            kind: "checkpoint-retained",
+            message: "Retained the migrated checkpoint.",
+          },
+        },
+      );
+      await lease.release();
+      assert.deepEqual(await open().loadRun(state.runId), retained);
+    },
+  );
+
+  await t.test(
+    "append and cold replay refuse a downgrade to legacy receipts",
+    async (t) => {
+      const { store, open, lease, state, eventsPath, readBytes } =
+        await repairPauseStore(t, completed, 50);
+      function withoutCandidateScope() {
+        const { findingFingerprints, ...receipt } =
+          state.pipelineState.candidateReviewResult;
+        return { ...state.pipelineState, candidateReviewResult: receipt };
+      }
+      function withoutTerminalScope(validationChange) {
+        const { findingReview, ...receipt } = state.pipelineState.reviewResult;
+        return {
+          ...state.pipelineState,
+          reviewResult: {
+            ...receipt,
+            validationChange,
+            validationEvidence:
+              validationChange === "ACCEPTED"
+                ? ["The plan authorizes the inventory change."]
+                : [],
+          },
+        };
+      }
+      const downgrades = [
+        [
+          withoutCandidateScope(),
+          /Legacy candidate approval requires its saved predecessor/u,
+        ],
+        [
+          withoutTerminalScope("UNCHANGED"),
+          /Legacy terminal finding evidence requires its saved predecessor/u,
+        ],
+        [
+          withoutTerminalScope("ACCEPTED"),
+          /Legacy terminal finding evidence requires its saved predecessor/u,
+        ],
+      ];
+      const before = await readBytes();
+      for (const [pipelineState, diagnostic] of downgrades) {
+        await assert.rejects(
+          store.transitionRun(lease, { pipelineState }),
+          diagnostic,
+        );
+        assert.deepEqual(await readBytes(), before);
+      }
+      await lease.release();
+      const initial = JSON.parse(before[1]);
+      const updatedAt = new Date(Date.parse(state.updatedAt) + 1).toISOString();
+      for (const [pipelineState, diagnostic] of downgrades) {
+        const event = {
+          ...initial,
+          revision: state.revision + 1,
+          recordedAt: updatedAt,
+          state: {
+            ...state,
+            revision: state.revision + 1,
+            updatedAt,
+            pipelineState,
+          },
+          activity: null,
+        };
+        await writeFile(eventsPath, `${before[1]}${JSON.stringify(event)}\n`);
+        await assert.rejects(
+          open().loadRun(state.runId),
+          (error) =>
+            error.code === "ERR_INVALID_EVENT_LOG" &&
+            diagnostic.test(error.cause?.message),
+        );
+      }
+    },
+  );
 });
