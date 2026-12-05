@@ -318,6 +318,15 @@ Run `npm run test:slow -- pipelines/plan-execution/test/replacement-answers.slow
 when changing replacement answer settlement, retained implementation pauses,
 or migration and replay of these cancellation histories.
 
+The slow `replacement-repair.slow.test.js` suite migrates the released
+fingerprint-free `IMPLEMENT` repair pause from envelopes 30 and 31 through a
+recorded operator stop and cold replay. The same fixture verifies that current
+phase binding rejects forged pauses at append and reload. An explicit grant
+retries only the read-only proposal with spent allowances intact and no commit
+effects.
+Run `npm run test:slow -- pipelines/plan-execution/test/replacement-repair.slow.test.js`
+when changing replacement repair pause binding, legacy migration or recovery.
+
 ## Validation scheduling and diagnostics
 
 Read the [current contract](#plan-execution-testing).

@@ -21,12 +21,19 @@ export function withoutFindingHistory({ findingHistory: _history, ...state }) {
   return state;
 }
 
-export function invalidRepairPause(message) {
-  return (error) =>
-    (error.code === "ERR_INVALID_RUN_STATE" ||
-      (error.code === "ERR_INVALID_EVENT_LOG" &&
-        error.cause?.code === "ERR_INVALID_RUN_STATE")) &&
-    (error.cause?.message ?? error.message).includes(message);
+export function invalidRepairPause(
+  message,
+  { code = "ERR_INVALID_RUN_STATE", exact = false } = {},
+) {
+  return (error) => {
+    const refusal = error.cause?.message ?? error.message;
+    return (
+      (error.code === code ||
+        (error.code === "ERR_INVALID_EVENT_LOG" &&
+          error.cause?.code === code)) &&
+      (exact ? refusal === message : refusal.includes(message))
+    );
+  };
 }
 
 // Seed the resumable predecessor in a real store before callers append its pause.

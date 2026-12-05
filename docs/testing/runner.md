@@ -683,6 +683,14 @@ resumed `CHECK_AND_FIX`, retaining predecessor envelopes and refusing forged
 implementation pause versions. The [execution testing guide](../../pipelines/plan-execution/docs/testing.md#replacement-execution)
 owns the targeted invocation.
 
+`pipelines/plan-execution/test/replacement-repair.slow.test.js` owns stop
+settlement and cold replay of the released fingerprint-free `IMPLEMENT` repair
+pause from envelopes 30 and 31. It rejects forged changes to the current
+suspended phase and verifies that a grant retries only the read-only proposal
+with spent allowances intact and no commit effects. The
+[execution testing guide](../../pipelines/plan-execution/docs/testing.md#replacement-execution)
+owns the targeted invocation.
+
 The fast execution `replacement-execution.test.js` suite owns new-run activation,
 assessment admission including the exact threshold, all-mode replacement gates,
 preserved source reconstruction, interrupted acceptance/restoration, injected
