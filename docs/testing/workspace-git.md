@@ -3,19 +3,29 @@
 Read the affected sections before changing this contract. Use the [topic map](README.md)
 for related owners and required reading routes.
 
+## Polishing handoff
+
 Fast `test/git/polishing-handoff.test.js` uses isolated real-Git fixtures with
-preconfigured ignored hooks and a harmless `post-index-change` receipt outside
-the repository. Assertions cover ordinary hook activation, unchanged accepted
-fingerprints and configuration, hook-free exact staging of additions,
-modifications and deletions, unchanged/no-op incomplete classification, and
-inspection/completed recovery without `add` through a fixture-local Git recorder.
-Existing authorized commit-hook refusal coverage remains in
-`test/git/local-commit.test.js`. Slow polishing handoff recovery additionally
-covers configured hooks for complete, untouched
-and partial effects: no role/staging replay for complete recovery, validation
-rediscovery before an untouched legacy effect, and no repair of a partial effect.
-These fixtures require no live provider, network, paid service or live-project
-hook execution; they do not replace the full slow gate or operator acceptance.
+ignored hooks and a fixture-local Git recorder. It checks exact staging of
+additions, modifications and deletions with unchanged HEAD and no hook
+execution, read-only inspection, empty and partial-effect refusal, and
+whitespace rejection before staging. Tracked hygiene treats exclusions as
+exact paths. An allowed directory name cannot exempt a leaf, and an excluded
+leaf under a replaced tracked file leaves sibling hygiene active.
+
+Run `npm run test:slow -- test/git/polishing-handoff-effects.slow.test.js`
+when changing native recovery, saved staging or late hygiene, literal completion
+or unborn repositories, split-index or stat-cache handling, hidden entries,
+conversion or effective attributes and excludes, object or tree loss, symlinks
+or modes, or the final checks for drift and stops before staging. This suite
+verifies completed recovery without another `add` and keeps the large-blob,
+command-limit and missing-promised-object fixtures. The suites use no
+live-project hooks, network or live providers.
+
+`test/git/repository-safety.test.js` owns fingerprint and Git-control drift
+coverage. Authorized commit-hook refusal remains in `test/git/local-commit.test.js`.
+The [Polishing tests](../../pipelines/polishing/docs/testing.md) own workflow
+effect routing and legacy handoff recovery.
 
 ## Directory inspection
 
