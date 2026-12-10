@@ -585,12 +585,22 @@ test("MCP separates dispatch exit facts from safe correlated causes and leaves f
     explanation: "The saved run journal is invalid.",
     ownershipDiagnostic: null,
   };
+  const policyCause = {
+    stage: "checkpoint-continuation",
+    code: "ERR_PROVIDER_POLICY_CHANGED",
+    explanation: "The frozen provider policy changed.",
+    ownershipDiagnostic: null,
+  };
+  const otherRun = "22222222-2222-4222-8222-222222222222";
+  const policyGuidance = `Detached continuation for run ${RUN_ID} exited before durable acknowledgement. The run's frozen provider policy cannot be refreshed; retry the same idempotency key only after the provider and workspace readiness it recorded is restored. Otherwise inspect run ${RUN_ID} with run_status and cancel it with run_cancel at the inspected revision; after cancellation settles, start a replacement run with a new idempotency key.`;
   for (const [
     exitCode,
     signal,
     diagnostic,
     admissionFailure = false,
     inspection,
+    stop = false,
+    worktreeOwner = null,
   ] of [
     [1, null, cause],
     [0, null, null],
@@ -598,6 +608,9 @@ test("MCP separates dispatch exit facts from safe correlated causes and leaves f
     [RUNTIME_VERSION_SKEW_EXIT_CODE, null, null, true],
     [1, null, journalCause, false, "status"],
     [null, "SIGTERM", journalCause, false, "proof"],
+    [1, null, policyCause],
+    [1, null, policyCause, false, undefined, false, otherRun],
+    [1, null, policyCause, false, undefined, true],
   ]) {
     let completed = false;
     let released = false;
@@ -632,6 +645,17 @@ test("MCP separates dispatch exit facts from safe correlated causes and leaves f
               pause: null,
               pipelineId: "plan-authoring",
               pipelineState: { workflowState: "CLARIFY" },
+              ...(worktreeOwner === null
+                ? {}
+                : { workspace: { lease: "exclusive", leasePath: "/lease" } }),
+              ...(stop
+                ? {
+                    stopRequest: {
+                      reconciledRevision: null,
+                      checkpoint: { revision: 1 },
+                    },
+                  }
+                : {}),
             },
           };
         },
@@ -645,6 +669,11 @@ test("MCP separates dispatch exit facts from safe correlated causes and leaves f
         },
         async runLeaseOwnerIsLive() {
           return false;
+        },
+        async worktreeLeaseOwner(leasePath, id) {
+          assert.deepEqual([leasePath, id], ["/lease", RUN_ID]);
+          // Only the post-exit inspection sees the conflicting owner.
+          return launched ? worktreeOwner : null;
         },
         async inspectDispatchOwner() {
           return "live";
@@ -710,6 +739,25 @@ test("MCP separates dispatch exit facts from safe correlated causes and leaves f
         diagnostic?.explanation ?? "The recovery cause is unavailable.",
       ),
     );
+    if (diagnostic === policyCause && !stop) {
+      assert.equal(
+        response.structuredContent.message,
+        `${policyGuidance}${worktreeOwner === null ? "" : ` The conflicting canonical worktree lease belongs to run ${worktreeOwner}.`} ${policyCause.explanation}`,
+      );
+      assert.doesNotMatch(
+        response.structuredContent.message,
+        /; retry the same idempotency key\./u,
+      );
+    } else
+      assert.doesNotMatch(
+        response.structuredContent.message,
+        /cannot be refreshed/u,
+      );
+    if (stop)
+      assert.equal(
+        response.structuredContent.message,
+        `Detached stop reconciliation for run ${RUN_ID} exited before durable stop settlement; retry the same idempotency key. ${policyCause.explanation}`,
+      );
     assert.doesNotMatch(
       JSON.stringify(response),
       /private|transcript|processIdentity/u,

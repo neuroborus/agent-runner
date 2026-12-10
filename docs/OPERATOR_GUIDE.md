@@ -387,7 +387,8 @@ explanations. Missing causes are unavailable; exit/signal never explains owner l
 Restart may retain a correlated cause without exit facts. Fix the blocker, then
 retry identical keys/arguments; retry alone cannot repair it, complete the intent
 or release uncertain ownership. Never collect raw child streams, provider output
-or transcripts to fill gaps.
+or transcripts to fill gaps. Policy-changed exits cannot refresh;
+[recover](user/mcp-supervision.md).
 
 Optional bounded, validated `ownershipDiagnostic` reports raising site,
 applicable supervisor branch, pre-cleanup flags and actual failing inspection

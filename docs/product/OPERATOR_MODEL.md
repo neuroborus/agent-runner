@@ -705,6 +705,10 @@ facts are unknown. Missing, invalid or mismatched causes are explicitly
 unavailable. Errors keep the intent incomplete, and live or unverifiable
 ownership still excludes another child. Retry the identical key and arguments
 after addressing the reported blocker; a retry itself is no repair guarantee.
+A continuation exit with a correlated `ERR_PROVIDER_POLICY_CHANGED` cause
+instead directs the operator to restore the recorded provider and workspace
+readiness before that retry, or to cancel the run and start a fresh-key
+replacement, because its frozen provider policy cannot be refreshed.
 
 Legacy opaque plan-execution failures during terminal confirmation can expose
 an action-free retry in either mode when durable history proves acceptance and

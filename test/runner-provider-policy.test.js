@@ -1164,6 +1164,7 @@ test("a long-lived service binds each fresh start to current provider policy", a
       launches.push({
         runId,
         dispatch: options.dispatch,
+        stopCheckpointRevision: options.stopCheckpointRevision,
         sets: adapters.length,
       });
       await options.onSpawn({
@@ -1185,6 +1186,10 @@ test("a long-lived service binds each fresh start to current provider policy", a
               dispatch: options.dispatch,
               expectedRuntimeCompatibility:
                 options.expectedRuntimeCompatibility,
+              // Like the real launcher, bind a stop child to its checkpoint.
+              ...(options.stopCheckpointRevision === null
+                ? {}
+                : { stopCheckpointRevision: options.stopCheckpointRevision }),
             },
             {
               onRecoveryStage(value) {
@@ -1309,13 +1314,23 @@ test("a long-lived service binds each fresh start to current provider policy", a
   beforeChild = () => {
     native.version = "fixture-3";
   };
-  await assert.rejects(start("start-c"), policyChangedExit);
+  let startFailure;
+  await assert.rejects(start("start-c"), (error) => {
+    startFailure = error;
+    return policyChangedExit(error);
+  });
   await settle();
   assert.deepEqual(
     childFailures.splice(0).map(({ code }) => code),
     ["ERR_PROVIDER_POLICY_CHANGED"],
   );
   const third = launches.at(-1).runId;
+  // The child-exit projection qualifies the plain same-key retry.
+  assert.ok(
+    startFailure.message.includes(
+      `Detached continuation for run ${third} exited before durable acknowledgement. The run's frozen provider policy cannot be refreshed; retry the same idempotency key only after the provider and workspace readiness it recorded is restored. Otherwise inspect run ${third} with run_status and cancel it with run_cancel at the inspected revision; after cancellation settles, start a replacement run with a new idempotency key.`,
+    ),
+  );
   assert.deepEqual(await journal(third, launches.at(-1).dispatch), [
     "dispatch-started",
   ]);
@@ -1330,6 +1345,38 @@ test("a long-lived service binds each fresh start to current provider policy", a
   assert.deepEqual(
     [...new Set(adapters.flatMap((adapter) => adapter.requests))],
     ["read-only"],
+  );
+
+  // The qualified guidance settles C and admits a fresh-key replacement.
+  beforeChild = () => {};
+  const inspected = await control.runStatus({ runId: third });
+  await control.runCancel({
+    runId: third,
+    expectedRevision: inspected.revision,
+    idempotencyKey: "cancel-c",
+  });
+  assert.equal(launches.at(-1).runId, third);
+  assert.equal(launches.at(-1).stopCheckpointRevision, inspected.revision);
+  await settle();
+  assert.deepEqual(childFailures, []);
+  assert.equal(
+    (await store.loadRun(third)).pipelineState.workflowState,
+    "CANCELED",
+  );
+  const replacement = await start("start-d");
+  assert.notEqual(replacement.runId, third);
+  await settle();
+  assert.deepEqual(childFailures, []);
+  const fresh = await store.loadRun(replacement.runId);
+  assert.deepEqual(
+    fresh.providerPolicies,
+    await probeRequiredRoles(
+      planAuthoringPipeline,
+      fresh.roles,
+      providers.createAdapters(),
+      null,
+      providers,
+    ),
   );
   assert.deepEqual(
     await readFile(join(paths.projectPath, "source.js")),

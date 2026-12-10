@@ -18,6 +18,16 @@ remain in the owning documentation.
   stay immutable; a stale run and a launch-time version change still reject
   before provider work. Injected adapters, attribution validation and
   operation-local probe deduplication are unchanged.
+- **Frozen provider-policy exits no longer promise a plain retry.** A detached
+  continuation that exited before acknowledgement with a correlated
+  `ERR_PROVIDER_POLICY_CHANGED` cause told MCP operators to retry the same
+  idempotency key. That cause can also come from a workspace-readiness
+  refusal, and receipts record no provider version, so a plain retry repairs
+  neither case. Only that retry clause is now qualified: retry after the
+  recorded provider and workspace readiness is restored, or inspect, cancel
+  at the inspected revision and start a fresh-key replacement. Stop, skew and
+  other-cause wording, error fields, incomplete intents and CLI resume are
+  unchanged; nothing refreshes, bypasses or cancels automatically.
 
 ## 2026-12-04
 

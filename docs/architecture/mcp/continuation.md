@@ -99,7 +99,16 @@ including the original checkpoint retained by a superseding cancellation.
 Inspection failure grants neither receipt completion nor replacement authority.
 An unobserved exit has null facts, including after control-plane replacement;
 neither a signal nor an exit code establishes a recovery cause. Version-skew
-exit handling retains its distinct restart instruction. Admission errors also
+exit handling retains its distinct restart instruction. An ordinary
+continuation exit before acknowledgement, without version skew and with a
+correlated `ERR_PROVIDER_POLICY_CHANGED` cause, replaces only its plain
+same-key retry clause: the frozen provider policy cannot be refreshed, so retry
+the same key only after the provider and workspace readiness it recorded is
+restored; otherwise inspect the run with `run_status`, cancel it with
+`run_cancel` at the inspected revision and, after cancellation settles, start a
+replacement run with a new idempotency key. The conflicting worktree-owner
+clause, error code, dispatch facts, cause and incomplete intent are unchanged;
+stop-reconciliation, skew and other-cause exits keep their wording. Admission errors also
 discard arbitrary native error text. Bounded event-driven inspection, runtime
 compatibility, readiness, stop settlement and exact-key retry rules are unchanged.
 Failed dispatches retain incomplete intents and ownership exclusion. Retrying

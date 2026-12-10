@@ -749,9 +749,11 @@ export function createMcpControlPlane(options = {}) {
         // Unavailable diagnostics cannot replace dispatch or ownership facts.
       }
     }
+    const text =
+      typeof message === "function" ? message(recoveryCause) : message;
     return Object.assign(
       new RunStoreError(
-        `${message} ${recoveryCause?.explanation ?? "The recovery cause is unavailable."}`,
+        `${text} ${recoveryCause?.explanation ?? "The recovery cause is unavailable."}`,
         { code },
       ),
       {
@@ -892,7 +894,14 @@ export function createMcpControlPlane(options = {}) {
             : null;
         throw await failure(
           skew ? "ERR_RUNTIME_VERSION_SKEW" : "ERR_DETACHED_START_FAILED",
-          `Detached ${stopCheckpointRevision === null ? "continuation" : "stop reconciliation"} for run ${runIdValue} exited before durable ${stopCheckpointRevision === null ? "acknowledgement" : "stop settlement"}; retry the same idempotency key.` +
+          (recoveryCause) =>
+            `Detached ${stopCheckpointRevision === null ? "continuation" : "stop reconciliation"} for run ${runIdValue} exited before durable ${stopCheckpointRevision === null ? "acknowledgement" : "stop settlement"}` +
+            // A frozen provider policy cannot be refreshed by a plain retry.
+            (stopCheckpointRevision === null &&
+            !skew &&
+            recoveryCause?.code === "ERR_PROVIDER_POLICY_CHANGED"
+              ? `. The run's frozen provider policy cannot be refreshed; retry the same idempotency key only after the provider and workspace readiness it recorded is restored. Otherwise inspect run ${runIdValue} with run_status and cancel it with run_cancel at the inspected revision; after cancellation settles, start a replacement run with a new idempotency key.`
+              : "; retry the same idempotency key.") +
             (skew
               ? " The runtime is incompatible; restart the Agent Runner MCP server."
               : "") +
