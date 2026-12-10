@@ -383,7 +383,10 @@ export function createRunner(options = {}) {
   // during release. A new execution owner cannot inherit unpublished proof.
   const heldWritableLosses = new WeakMap();
   const heldScratch = new WeakMap();
-  const defaultAdapterSets = new Map();
+  // Frozen receipts must be compared with native readiness observed during
+  // the current operation, never during an earlier one. Production adapters
+  // and their probe memos therefore live only as long as one run lease.
+  const operationAdapters = new WeakMap();
   if (
     (adapters !== undefined && !isRecord(adapters)) ||
     !isRecord(clarifications) ||
@@ -428,13 +431,14 @@ export function createRunner(options = {}) {
     }
   }
 
-  function adaptersFor(run) {
+  function adaptersFor(run, lease) {
     validateClientAttribution(run);
     if (adapters !== undefined) return adapters;
-    let selected = defaultAdapterSets.get(run.clientAttributionFingerprint);
+    let selected =
+      lease === undefined ? undefined : operationAdapters.get(lease);
     if (selected === undefined) {
       selected = defaultAdapters(run.clientAttribution, providers);
-      defaultAdapterSets.set(run.clientAttributionFingerprint, selected);
+      if (lease !== undefined) operationAdapters.set(lease, selected);
     }
     return selected;
   }
@@ -1579,7 +1583,7 @@ export function createRunner(options = {}) {
                 const providerPolicies = await probeRequiredRoles(
                   pipeline,
                   latest.roles,
-                  adaptersFor(latest),
+                  adaptersFor(latest, lease),
                   latest.sessionLineage.source === null
                     ? null
                     : { id: latest.sessionLineage.source },
@@ -2500,7 +2504,7 @@ export function createRunner(options = {}) {
     return roleAdapters(
       run,
       pipeline,
-      adaptersFor(run),
+      adaptersFor(run, lease),
       providers,
       (role, receipt) => {
         const operation = pendingPolicyReceipt.then(async () => {
@@ -2818,7 +2822,7 @@ export function createRunner(options = {}) {
       const providerPolicies = await probeRequiredRoles(
         pipeline,
         run.roles,
-        adaptersFor(run),
+        adaptersFor(run, lease),
         run.sessionLineage.source,
         providers,
         run.workspace.policy,
@@ -3231,40 +3235,45 @@ export function createRunner(options = {}) {
   }
 
   async function releaseRunLease(lease, runId, { reconcileStop = true } = {}) {
-    for (let attempt = 0; attempt < 5; attempt += 1) {
-      try {
-        await assertHeldCustodyConfirmed(lease, runId, { reconcileStop });
-        await lease.release();
-        heldWritableLosses.delete(lease);
-        return;
-      } catch (cause) {
-        if (
-          !reconcileStop ||
-          cause?.code !== "ERR_STOP_RECONCILIATION_REQUIRED"
-        )
-          throw cause;
-        const current = await runStore.loadRun(runId);
+    try {
+      for (let attempt = 0; attempt < 5; attempt += 1) {
         try {
-          await withStopReconciliationLease(
-            current,
-            () => reconcilePendingStop(lease, runId),
-            lease,
-          );
-        } catch (reconciliationCause) {
-          // Publication may fail after durable settlement. The state-owned
-          // release still rejects any pending stop or uncertain execution.
+          await assertHeldCustodyConfirmed(lease, runId, { reconcileStop });
+          await lease.release();
+          heldWritableLosses.delete(lease);
+          return;
+        } catch (cause) {
+          if (
+            !reconcileStop ||
+            cause?.code !== "ERR_STOP_RECONCILIATION_REQUIRED"
+          )
+            throw cause;
+          const current = await runStore.loadRun(runId);
           try {
-            await assertHeldCustodyConfirmed(lease, runId);
-            await lease.release();
-            heldWritableLosses.delete(lease);
-          } catch {}
-          throw reconciliationCause;
+            await withStopReconciliationLease(
+              current,
+              () => reconcilePendingStop(lease, runId),
+              lease,
+            );
+          } catch (reconciliationCause) {
+            // Publication may fail after durable settlement. The state-owned
+            // release still rejects any pending stop or uncertain execution.
+            try {
+              await assertHeldCustodyConfirmed(lease, runId);
+              await lease.release();
+              heldWritableLosses.delete(lease);
+            } catch {}
+            throw reconciliationCause;
+          }
         }
       }
+      throw new RunnerError("Operator stop reconciliation is still pending.", {
+        code: "ERR_STOP_RECONCILIATION_REQUIRED",
+      });
+    } finally {
+      // A retained handle starts its next operation with fresh native probes.
+      operationAdapters.delete(lease);
     }
-    throw new RunnerError("Operator stop reconciliation is still pending.", {
-      code: "ERR_STOP_RECONCILIATION_REQUIRED",
-    });
   }
 
   async function withStopReconciliationLease(
@@ -4283,11 +4292,13 @@ export function createRunner(options = {}) {
       Object.keys(resolved.roles).map((role) => [role, null]),
     );
     const providerAuthority = {};
+    let creationAdapters;
     if (workspacePreparation === null && capabilityFailure === null) {
+      creationAdapters = adaptersFor(resolved);
       providerPolicies = await probeRequiredRoles(
         pipeline,
         resolved.roles,
-        adaptersFor(resolved),
+        creationAdapters,
         normalized.sourceSession,
         providers,
         boundWorkspace.policy ?? undefined,
@@ -4348,6 +4359,9 @@ export function createRunner(options = {}) {
       pipelineState,
       activity,
     });
+    // Foreground execution compares receipts with the probes that froze them.
+    if (creationAdapters !== undefined)
+      operationAdapters.set(created.lease, creationAdapters);
     try {
       if (capabilityFailure !== null) {
         const state = await runStore.transitionRun(created.lease, {

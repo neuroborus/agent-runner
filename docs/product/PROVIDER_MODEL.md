@@ -358,8 +358,15 @@ filter. There is no configuration switch that forces or weakens this selection.
 
 The runner holds one provider-neutral receipt slot per resolved role and
 persists only a fingerprint and supported-access list when that role is first
-required. Resume and reconstruction must reproduce the receipt before later
+required. Receipts are first established from native readiness observed in the
+current Runner operation: at creation for immediately bound workspaces and at
+the first binding for deferred Audit preparation. A long-lived MCP server
+therefore never freezes a fresh run from an earlier operation's probe.
+Resume and reconstruction must reproduce the receipt before later
 provider work, so a host or CLI policy change cannot silently widen authority.
+A native provider mismatch, including a binary change between creation and a
+detached launch, rejects before provider work and never refreshes or replaces
+the frozen receipt.
 Pipeline descriptors declare their role access needs; unsupported access uses
 the same early bounded diagnosis through CLI and MCP for every provider.
 

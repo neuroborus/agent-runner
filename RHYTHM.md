@@ -5,6 +5,20 @@ sections are added immediately below this introduction. Entries describe the
 resulting behavior, rationale, and important consequences; current contracts
 remain in the owning documentation.
 
+## 2026-12-10
+
+- **Provider adapter reuse is scoped to one Runner operation.** A long-lived
+  MCP server previously reused production adapter sets, and their memoized
+  native probes, for every run with the same client attribution. After a native
+  provider upgrade, a fresh start could freeze a receipt from the old version
+  that its detached child then rejected with `ERR_PROVIDER_POLICY_CHANGED`
+  before acknowledgement. Adapter sets now belong to one run lease: creation
+  registers its probing set for the same foreground operation, and lease
+  release evicts it, including when the handle is retained. Frozen receipts
+  stay immutable; a stale run and a launch-time version change still reject
+  before provider work. Injected adapters, attribution validation and
+  operation-local probe deduplication are unchanged.
+
 ## 2026-12-04
 
 - **Terminal precommit failures retain bounded ownership evidence.** Execution

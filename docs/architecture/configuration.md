@@ -218,8 +218,12 @@ no project, CLI, MCP, pipeline, prompt, or repository-content override. The
 normalized value and its SHA-256 fingerprint are immutable common run-envelope
 fields. Production adapter sets are constructed through provider descriptors
 from the resolved frozen value during creation and from the saved value on
-resume; current configuration cannot replace it. Prompts, activity, public
-status, and diagnostics omit both fields.
+resume; current configuration cannot replace it. Each set and its native probe
+memos belong to one Runner operation and its run lease: creation, execution and
+release-time stop reconciliation in that operation share it, and it is evicted
+when the lease is released or retained. A later operation in the same
+long-lived Runner therefore observes current native readiness. Prompts,
+activity, public status, and diagnostics omit both fields.
 
 ## Common deadlines
 

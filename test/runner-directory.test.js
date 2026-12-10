@@ -1646,3 +1646,91 @@ test("cold Codex allocation intent holds the same run and excludes foreign work 
     { code: "ERR_WORKTREE_LEASED" },
   );
 });
+
+test("a reused Runner binds each foreground directory run to current provider policy", async (t) => {
+  const f = await fixture(t);
+  const native = { version: "fixture-1" };
+  const adapters = [];
+  const providers = createProviderRegistry(
+    PROVIDER_REGISTRY.list().map((descriptor) =>
+      descriptor.id !== "codex"
+        ? descriptor
+        : {
+            ...descriptor,
+            createAdapter() {
+              // Each adapter memoizes one native inspection per access.
+              const probes = new Map();
+              const adapter = {
+                inspections: [],
+                probe(options) {
+                  if (!probes.has(options.access)) {
+                    adapter.inspections.push(options.access);
+                    probes.set(
+                      options.access,
+                      f.adapter.probe(options).then((capabilities) => ({
+                        ...capabilities,
+                        version: native.version,
+                        policyReceipt: {
+                          ...capabilities.policyReceipt,
+                          fingerprint: digest([options, native.version]),
+                        },
+                      })),
+                    );
+                  }
+                  return probes.get(options.access);
+                },
+                run: (request) => f.adapter.run(request),
+              };
+              adapters.push(adapter);
+              return adapter;
+            },
+          },
+    ),
+  );
+  const turns = [];
+  const runner = f.runner(
+    async ({ run, runtime }) => {
+      turns.push(run.runId);
+      await turn(runtime, run, "read-only", "clarify");
+      return runtime.transition({
+        pipelineState: {
+          ...run.pipelineState,
+          workflowState: "WAITING_FOR_USER",
+        },
+        pause: {
+          reason: "backend_unavailable",
+          code: "ERR_BACKEND_UNAVAILABLE",
+        },
+      });
+    },
+    { adapters: undefined, providers },
+  );
+  const { run: first } = await runner.run(f.input);
+  assert.equal(first.pipelineState.workflowState, "WAITING_FOR_USER");
+
+  native.version = "fixture-2";
+  const sets = adapters.length;
+  const { run: second } = await runner.run(f.input);
+  assert.equal(second.pipelineState.workflowState, "WAITING_FOR_USER");
+  assert.notDeepEqual(second.providerPolicies, first.providerPolicies);
+  // One operation probes each declared access once and reuses it for its turn.
+  assert.equal(adapters.length, sets + 1);
+  assert.deepEqual(adapters.at(-1).inspections, [
+    "read-only",
+    "workspace-write",
+  ]);
+  assert.deepEqual(turns, [first.runId, second.runId]);
+
+  await assert.rejects(runner.resume({ runId: first.runId }), {
+    code: "ERR_PROVIDER_POLICY_CHANGED",
+  });
+  assert.deepEqual(turns, [first.runId, second.runId]);
+  assert.deepEqual(
+    (await f.store.loadRun(first.runId)).providerPolicies,
+    first.providerPolicies,
+  );
+  assert.deepEqual(
+    f.calls.map(({ access }) => access),
+    ["read-only", "read-only"],
+  );
+});

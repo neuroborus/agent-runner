@@ -754,8 +754,15 @@ test("runner construction, attribution, probing, and source sessions use the reg
     runStore: createRunStore({ stateRoot }),
   });
 
+  const attribution = {
+    clientAttribution: {
+      name: "example/agent-runner",
+      title: "Example Agent Runner",
+    },
+  };
   for (const pipeline of listPipelines()) {
     const probesBefore = adapter.probes.length;
+    const constructionsBefore = adapterOptions.length;
     const { run } = await runner.create({
       pipelineId: pipeline.id,
       projectPath,
@@ -773,6 +780,11 @@ test("runner construction, attribution, probing, and source sessions use the reg
       new Set(["fake"]),
     );
     const deferred = pipeline.workspace?.preparation === "deferred";
+    // Each immediate creation is one operation with one adapter set.
+    assert.deepEqual(
+      adapterOptions.slice(constructionsBefore),
+      deferred ? [] : [attribution],
+    );
     if (deferred) {
       assert.ok(run.workspacePreparation);
       assert.equal(run.workspace, null);
@@ -789,14 +801,6 @@ test("runner construction, attribution, probing, and source sessions use the reg
   }
   assert.ok(adapter.probes.length > 0);
   assert.ok(adapter.probes.every(({ profile }) => profile === "native-work"));
-  assert.deepEqual(adapterOptions, [
-    {
-      clientAttribution: {
-        name: "example/agent-runner",
-        title: "Example Agent Runner",
-      },
-    },
-  ]);
 
   const normalized = normalizeAdapterFailure(
     "fake",
