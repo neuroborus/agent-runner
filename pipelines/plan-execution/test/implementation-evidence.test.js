@@ -55,33 +55,32 @@ function assertNoop(run, fixture) {
 
 for (const mode of ["independent", "lazy", "combined"]) {
   test(`${mode} initial no-op pauses before convergence or finalization`, async (t) => {
-    const fixture = await createRealGitFixture(t, {
+    const fixture = await createFixture(t, {
       mode,
       implementationWrites: false,
     });
-    const before = (await git(fixture, "rev-parse", "HEAD")).stdout;
+    const before = (await fixture.runtime.git.inspectHead()).head;
     const run = await fixture.run();
     assertNoop(run, fixture);
-    assert.equal((await git(fixture, "rev-parse", "HEAD")).stdout, before);
+    assert.equal((await fixture.runtime.git.inspectHead()).head, before);
     const count = calls(fixture).length;
     assert.equal((await fixture.run()).pause.reason, "plan_revision_required");
     assert.equal(calls(fixture).length, count);
   });
 
   test(`${mode} already-present content under another subject is a no-op`, async (t) => {
-    const fixture = await createRealGitFixture(t, { mode });
+    const fixture = await createFixture(t, { mode });
     await writeFile(
       join(fixture.projectPath, "implementation-1.txt"),
       "implemented step 1\n",
     );
-    await git(fixture, "add", "implementation-1.txt");
-    await git(fixture, "commit", "-qm", "chore(test): existing behavior");
+    await fixture.repository.commit("chore(test): existing behavior");
     assertNoop(await fixture.run(), fixture);
   });
 
   test(`${mode} interrupted partial implementation retains its original baseline`, async (t) => {
     let started = false;
-    const fixture = await createRealGitFixture(t, {
+    const fixture = await createFixture(t, {
       mode,
       implementationWrites: false,
       workWorker: [implementationCompleted(), ...afterImplementation(mode)],
@@ -126,7 +125,7 @@ for (const mode of ["independent", "lazy", "combined"]) {
 }
 
 test("missing legacy evidence stops before any writable turn", async (t) => {
-  const fixture = await createRealGitFixture(t, {
+  const fixture = await createFixture(t, {
     onRequirementInspection: () => ({ status: "BLOCKED", blockers: [] }),
   });
   const paused = await fixture.run();
@@ -143,7 +142,7 @@ test("missing legacy evidence stops before any writable turn", async (t) => {
 });
 
 test("stop recovery does not start evidence discovery or providers", async (t) => {
-  const fixture = await createRealGitFixture(t, {
+  const fixture = await createFixture(t, {
     onRequirementInspection: () => ({ status: "BLOCKED", blockers: [] }),
   });
   const paused = await fixture.run();
@@ -264,7 +263,7 @@ test("missing, truncated, or mismatched journals cannot manufacture original evi
 });
 
 test("unchanged finding fixes remain valid after initial implementation acceptance", async (t) => {
-  const fixture = await createRealGitFixture(t, {
+  const fixture = await createFixture(t, {
     workWorker: [
       implementationCompleted(),
       resolution({ id: "R1", decision: "FIX" }),
@@ -282,7 +281,7 @@ test("unchanged finding fixes remain valid after initial implementation acceptan
 });
 
 test("step evidence is persisted before implementation registration and survives a failed registration", async (t) => {
-  const fixture = await createRealGitFixture(t);
+  const fixture = await createFixture(t);
   const start = fixture.runtime.startAgentTurn;
   let failed = false;
   fixture.runtime.startAgentTurn = async function (turn, options) {
@@ -386,7 +385,7 @@ for (const mode of ["independent", "lazy", "combined"]) {
 }
 
 test("a legacy run before preflight safely starts fresh evidence", async (t) => {
-  const fixture = await createRealGitFixture(t);
+  const fixture = await createFixture(t);
   fixture.persistPipelineState(
     migratePlanExecutionStateV19(fixture.currentRun),
   );
