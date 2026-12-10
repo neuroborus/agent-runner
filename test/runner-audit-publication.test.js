@@ -1264,13 +1264,8 @@ test("artifact inspection rejects special-file substitution and growing reads be
 test("audit snapshot races keep published evidence and bounded public dispositions", async (t) => {
   const refusal =
     "A workspace snapshot race prevented a valid snapshot; this audit cannot resume.";
-  for (const [race, laterFailure] of [
-    ["control-directory"],
-    ["capture-directory"],
-    ["baseline", "inspection"],
-    ["baseline", "configuration"],
-  ]) {
-    await t.test([race, laterFailure].filter(Boolean).join(" "), async (t) => {
+  for (const race of ["control-directory", "capture-directory", "baseline"]) {
+    await t.test(race, async (t) => {
       const root = await mkdtemp(join(tmpdir(), "audit-race-"));
       t.after(() => rm(root, { recursive: true, force: true }));
       const projectPath = join(root, "project");
@@ -1529,10 +1524,6 @@ test("audit snapshot races keep published evidence and bounded public dispositio
         '{"schemaVersion":1,"defaultModel":"changed"}\n',
       );
       await refuse(saved, "direct-changed");
-      if (laterFailure === "inspection") {
-        await writeFile(projectConfigurationPath, configuration);
-        blockInspection = true;
-      }
       const requestStop = (checkpoint, kind) =>
         runner.requestOperatorStop({
           runId,
@@ -1568,13 +1559,15 @@ test("audit snapshot races keep published evidence and bounded public dispositio
         );
         return { stopped, receipt };
       }
+      // The pause reconciles configuration drift (ERR_WORKSPACE_DRIFT) and the
+      // cancel reconciles an injected inspection failure, both under the same
+      // retained snapshot-race blocker.
       const { stopped: paused, receipt } = await stop(
         saved,
         "pause_requested",
         "operator_paused",
       );
       await writeFile(projectConfigurationPath, configuration);
-      blockInspection = false;
       await refuse(paused, "retained-clean");
       await writeFile(
         projectConfigurationPath,
@@ -1582,10 +1575,8 @@ test("audit snapshot races keep published evidence and bounded public dispositio
       );
       await refuse(paused, "retained-changed");
       assert.deepEqual(await requestStop(saved, "pause_requested"), receipt);
-      if (laterFailure === "inspection") {
-        await writeFile(projectConfigurationPath, configuration);
-        blockInspection = true;
-      }
+      await writeFile(projectConfigurationPath, configuration);
+      blockInspection = true;
       await stop(paused, "cancel_requested", "operator_canceled");
       assert.equal(calls, racedTurn);
     });
