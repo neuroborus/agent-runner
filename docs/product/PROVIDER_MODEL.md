@@ -321,7 +321,12 @@ Read-only turns cannot change repository content or Git control state.
 Workspace-write turns may change safe content but cannot write Git metadata.
 Codex uses a runner-owned private temporary root for writable attempts; Claude
 advertises each access mode only after its effective isolation policy is proven.
-Remote writes remain blocked in every access mode.
+Remote writes remain blocked in every access mode. The Codex adapter rejects
+the turn when the command display reported by the App Server matches its
+remote-write restriction, keeping the
+`ERR_CODEX_REMOTE_WRITE_ATTEMPT`/`operation_remote_write` diagnostic with a
+fixed message saying the reported command matched the restriction; the match
+alone does not establish that a remote write was attempted.
 
 Claude prefers its full native sandbox. If and only if the exact effective
 probe recognizes nested-user-namespace denial, it may use Claude's weaker

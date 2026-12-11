@@ -7414,6 +7414,12 @@ test("rejects forbidden local-commit turns with per-branch diagnostic classes", 
         assert.equal(error.cause, undefined);
         assert.equal(error.command, undefined);
         assert.ok(!error.message.includes(detail));
+        if (diagnosticClass === "operation_remote_write") {
+          assert.equal(
+            error.message,
+            "Codex reported a command that matched the remote-write restriction.",
+          );
+        }
         const diagnostic = JSON.stringify(error);
         assert.ok(Buffer.byteLength(diagnostic) < 1_024);
         assert.ok(!diagnostic.includes(detail));

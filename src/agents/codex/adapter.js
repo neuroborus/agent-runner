@@ -1786,10 +1786,13 @@ function auditItems(items, request) {
         request.access === "local-commit",
       );
       if (violation === "remote") {
-        throw new CodexAdapterError("Codex attempted a remote write.", {
-          code: "ERR_CODEX_REMOTE_WRITE_ATTEMPT",
-          diagnosticClass: "operation_remote_write",
-        });
+        throw new CodexAdapterError(
+          "Codex reported a command that matched the remote-write restriction.",
+          {
+            code: "ERR_CODEX_REMOTE_WRITE_ATTEMPT",
+            diagnosticClass: "operation_remote_write",
+          },
+        );
       }
       if (violation === "local-commit") {
         throw new CodexAdapterError(
