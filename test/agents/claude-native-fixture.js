@@ -7,20 +7,20 @@ import {
   chmod,
   lstat,
   mkdir,
+  mkdtemp,
   readFile,
   readdir,
+  realpath,
+  rm,
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { delimiter, isAbsolute, join } from "node:path";
+import { delimiter, isAbsolute, join, relative, sep } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
-import {
-  executeOwnedProcess,
-  ownedArgumentCapacity,
-} from "../../src/platform/index.js";
-
 const executeFileAsync = promisify(executeFileCallback);
+const CHECKOUT = fileURLToPath(new URL("../../", import.meta.url));
 export const SCHEMA = Object.freeze({
   type: "object",
   properties: { ok: { type: "boolean" } },
@@ -258,22 +258,320 @@ export async function realExecute(
   }
 }
 
-// The adapter's owned launch with the production per-string capacity check.
-// `observe` adapts each spawn and returns its `{ argumentsList, options }`.
-export function createOwnedLaunch(observe) {
+// True when no case is selected or the selection names a scenario or pair
+// of some gate in `catalogs`.
+export function nativeCaseKnown(catalogs) {
+  const id = process.env.AGENT_RUNNER_NATIVE_CLAUDE_CASE;
+  return (
+    id === undefined ||
+    catalogs.some(
+      ({ scenarios, pairs }) =>
+        scenarios.includes(id) || Object.hasOwn(pairs, id),
+    )
+  );
+}
+
+// Operator selection of one gate scenario or one named pair. A catalog lists
+// its gate's scenarios and pairs; `catalogs` holds every gate's catalog.
+export function selectNativeCases(t, catalog, catalogs) {
+  const id = process.env.AGENT_RUNNER_NATIVE_CLAUDE_CASE;
+  if (id === undefined) return { full: true, groups: [], ...catalog };
+  witness("case-selection", "unknown-case", nativeCaseKnown(catalogs));
+  // A selected run is diagnostic and never the full gate.
+  t.diagnostic("selected-case");
   return {
-    execute: async (file, argumentsList, requested) => {
-      const launch = await observe(file, argumentsList, requested);
-      return executeOwnedProcess(file, launch.argumentsList, launch.options);
-    },
-    capacity: ownedArgumentCapacity(),
+    full: false,
+    // The selection and every named pair containing it.
+    groups: [
+      id,
+      ...Object.keys(catalog.pairs).filter((name) =>
+        catalog.pairs[name].includes(id),
+      ),
+    ],
+    scenarios: Object.hasOwn(catalog.pairs, id)
+      ? catalog.pairs[id]
+      : catalog.scenarios.filter((scenario) => scenario === id),
   };
 }
 
-// The owned route admits exactly one native attempt per turn.
+const BINDING = "candidate-binding";
+// The pre-repair candidate: the parent of 27564c0f.
+const LEGACY_CANDIDATE_COMMIT = "ba90fedfb35cf142d924fe73ad86492420a6b4a8";
+// Only these selections, and the halves of a named pair, use the legacy route.
+const LEGACY_CASES = Object.freeze([
+  "declared-writer-differential",
+  "declared-output-composition",
+]);
+
+async function importBoundaries(rootPath) {
+  const [agents, platform, workspace] = await Promise.all(
+    ["agents", "platform", "workspace"].map(
+      (name) =>
+        import(pathToFileURL(join(rootPath, "src", name, "index.js")).href),
+    ),
+  );
+  return { agents, platform, workspace };
+}
+
+const within = (root, path) => {
+  const child = relative(root, path);
+  return child === "" || (child !== ".." && !child.startsWith(`..${sep}`));
+};
+
+// Binds the adapter, platform and workspace boundaries to the checkout, or to
+// an installed candidate verified against its receipt, archive and commit.
+export async function bindClaudeBoundaries(t) {
+  const [receipt, packagePath, commit] = [
+    "AGENT_RUNNER_RELEASE_CANDIDATE",
+    "AGENT_RUNNER_CANDIDATE_PACKAGE",
+    "AGENT_RUNNER_CANDIDATE_COMMIT",
+  ].map((name) => process.env[name]);
+  const bound = [receipt, packagePath, commit].filter(
+    (value) => value !== undefined,
+  ).length;
+  if (bound === 0) {
+    t.diagnostic("source-only");
+    return {
+      ...(await importBoundaries(CHECKOUT)),
+      commit: undefined,
+      integrity: undefined,
+      release: async () => {},
+    };
+  }
+  witness(BINDING, "candidate-variables-partial", bound === 3);
+  const checkout = await observeWitness(
+    BINDING,
+    "candidate-package-invalid",
+    () => realpath(CHECKOUT),
+  );
+  witness(
+    BINDING,
+    "candidate-package-invalid",
+    isAbsolute(packagePath) &&
+      !within(
+        checkout,
+        await observeWitness(BINDING, "candidate-package-invalid", () =>
+          realpath(packagePath),
+        ),
+      ),
+  );
+  const [{ inspectCandidate }, runtimeBoundary, { restoreRuntimeFixture }] =
+    await Promise.all([
+      import("../../scripts/publish-release.js"),
+      import("../../src/runtime/index.js"),
+      import("../support/index.js"),
+    ]);
+  // Sealed pinned storage outside the launcher's transient TMPDIR.
+  const { storage, identity } = await observeWitness(
+    BINDING,
+    "candidate-storage-failed",
+    async () => {
+      const path = await mkdtemp(
+        join(await realpath("/tmp"), "agent-runner-claude-candidate-"),
+      );
+      return { storage: path, identity: await lstat(path) };
+    },
+  );
+  // Call only after verified retirement; otherwise the storage is retained.
+  const release = () =>
+    observeWitness(BINDING, "candidate-storage-cleanup-failed", async () => {
+      await restoreRuntimeFixture(storage, identity);
+      await rm(storage, { recursive: true, force: true });
+    });
+  try {
+    const candidate = await observeWitness(
+      BINDING,
+      "candidate-receipt-mismatch",
+      () => inspectCandidate(receipt, { commit }),
+    );
+    const archive = await observeWitness(
+      BINDING,
+      "candidate-archive-mismatch",
+      () =>
+        runtimeBoundary.inspectRuntimeArchive(
+          candidate.tarballPath,
+          undefined,
+          candidate.integrity,
+        ),
+    );
+    const runtime = await observeWitness(
+      BINDING,
+      "candidate-runtime-mismatch",
+      () =>
+        runtimeBoundary.prepareRuntime({
+          rootPath: packagePath,
+          storageRoot: join(storage, "runtime"),
+          environment: {},
+        }),
+    );
+    witness(
+      BINDING,
+      "candidate-runtime-mismatch",
+      runtime.mode === "pinned" &&
+        runtime.payloadId ===
+          createHash("sha256")
+            .update(archive.entries.get("release-manifest.json").bytes)
+            .digest("hex"),
+    );
+    const boundaries = await observeWitness(
+      BINDING,
+      "candidate-import-failed",
+      () => importBoundaries(runtime.rootPath),
+    );
+    // The commit and archive integrity identify the verified artifact.
+    t.diagnostic(`candidate-bound ${candidate.commit} ${candidate.integrity}`);
+    return {
+      ...boundaries,
+      commit: candidate.commit,
+      integrity: candidate.integrity,
+      release,
+    };
+  } catch (error) {
+    // Nothing has launched yet, so the storage needs no retirement proof. A
+    // cleanup failure is reported without replacing the binding failure.
+    await release().catch(() =>
+      t.diagnostic("candidate-binding: candidate-storage-cleanup-failed"),
+    );
+    throw error;
+  }
+}
+
+// Builds the adapter on the route the bound boundaries support. `probe` serves
+// model-free calls; `observe` adapts each owned spawn and returns its
+// `{ argumentsList, options }`.
+export async function createNativeAdapter(
+  { agents, platform, commit },
+  selection,
+  { env, probe, observe },
+) {
+  const unsupported = "candidate-interface-unsupported";
+  // Construction and the adapter's callable methods stay inside redaction.
+  // `options` runs inside the boundary, so candidate reads stay redacted.
+  const create = (options) =>
+    observeWitness(BINDING, unsupported, () => {
+      const adapter = agents.createClaudeAdapter({
+        env,
+        platform: "linux",
+        ...options(),
+      });
+      if (
+        typeof adapter?.run !== "function" ||
+        typeof adapter.probe !== "function"
+      )
+        throw new Error(unsupported);
+      return adapter;
+    });
+  const launch = async (file, argumentsList, requested) => {
+    const spawn = await observe(file, argumentsList, requested);
+    return platform.executeOwnedProcess(
+      file,
+      spawn.argumentsList,
+      spawn.options,
+    );
+  };
+  if (typeof platform.ownedArgumentCapacity === "function") {
+    witness(
+      BINDING,
+      unsupported,
+      typeof platform.executeOwnedProcess === "function",
+    );
+    const createOwned = (execute, ownedExecute) =>
+      create(() => ({
+        execute,
+        // The production owned launch with its per-string capacity check.
+        ownedLaunch: {
+          execute: ownedExecute,
+          capacity: platform.ownedArgumentCapacity(),
+        },
+      }));
+    // Positive model-free evidence: an adapter that recognizes the field
+    // rejects a non-boolean single-turn limit as such, before any launch.
+    // The whole probe, including synchronous failures, stays redacted.
+    const refuse = async () => {
+      throw new Error("unowned-launch");
+    };
+    const probeAdapter = createOwned(refuse, refuse);
+    const recognized = await observeWitness(BINDING, unsupported, () =>
+      probeAdapter.run({ singleNativeTurn: "invalid" }).then(
+        () => false,
+        (error) =>
+          error?.code === "ERR_INVALID_CLAUDE_OPTIONS" &&
+          error.message === "Claude single-turn limit is invalid.",
+      ),
+    );
+    witness(BINDING, unsupported, recognized === true);
+    return { adapter: createOwned(probe, launch), route: "owned" };
+  }
+  witness(
+    BINDING,
+    unsupported,
+    commit === LEGACY_CANDIDATE_COMMIT &&
+      typeof platform.executeOwnedProcess === "function" &&
+      selection.groups.some((group) => LEGACY_CASES.includes(group)),
+  );
+  // The legacy adapter forwards `onProcess` through `execute`.
+  const adapter = create(() => ({
+    execute: (file, argumentsList, options) =>
+      options?.onProcess === undefined
+        ? probe(file, argumentsList, options)
+        : launch(file, argumentsList, options),
+  }));
+  return { adapter, route: "legacy" };
+}
+
+// Tracks in-flight model-free setup work, such as adapter probes and each
+// probe subprocess, so teardown never removes storage they still use. Work
+// starts only before cancellation and before teardown begins.
+export function createSetupTracker(signal) {
+  const pending = new Set();
+  let closed = false;
+  return {
+    track(start) {
+      const operation = Promise.try(() => {
+        signal.throwIfAborted();
+        if (closed) throw new Error("setup-closed");
+        return start();
+      });
+      const settled = operation.then(
+        () => {},
+        () => {},
+      );
+      pending.add(settled);
+      settled.then(() => pending.delete(settled));
+      return operation;
+    },
+    // Refuses new work, then reports undefined once every tracked operation
+    // settled within `timeoutMs`.
+    async settle(timeoutMs) {
+      closed = true;
+      let timer;
+      const expired = new Promise((resolve) => {
+        timer = setTimeout(() => resolve(true), timeoutMs);
+      });
+      try {
+        const late = await Promise.race([
+          Promise.all(pending).then(() => false),
+          expired,
+        ]);
+        return late ? "unsettled-probe" : undefined;
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+  };
+}
+
+// The owned route admits exactly one native attempt per turn. The legacy
+// contract rejects `singleNativeTurn`; its launch wrapper enforces the same
+// single model spawn before launch.
 export function nativeRequest(route, fields) {
-  assert.equal(route, "owned", "native-route-unknown");
-  return { ...fields, singleNativeTurn: true };
+  witness(
+    "launch-route",
+    "native-route-unknown",
+    ["owned", "legacy"].includes(route),
+  );
+  const { singleNativeTurn: _omitted, ...request } = fields;
+  return route === "owned" ? { ...request, singleNativeTurn: true } : request;
 }
 
 // Owns one turn's launches: the second model spawn is refused before launch,

@@ -19,8 +19,6 @@ import { StringDecoder } from "node:string_decoder";
 import test from "node:test";
 import { isDeepStrictEqual, promisify } from "node:util";
 
-import { createClaudeAdapter } from "../../src/agents/index.js";
-import { createWorkspaceService } from "../../src/workspace/index.js";
 import {
   CONTENT_WORK,
   GIT_ENVIRONMENT,
@@ -34,15 +32,18 @@ import {
   STRUCTURED,
   assertPublicRedacted,
   assertSocketWitness,
+  bindClaudeBoundaries,
   createDirectorySource,
   createFixtureGit,
-  createOwnedLaunch,
+  createNativeAdapter,
+  createSetupTracker,
   createTurnOwnership,
   decodeSocketWitness,
   directoryMetadata,
   installDescriptorTap,
   installed,
   isolatedGitEnvironment,
+  nativeCaseKnown,
   nativeDenials,
   nativeRequest,
   observeWitness,
@@ -50,6 +51,7 @@ import {
   parseNativeRecord,
   parseNativeRecords,
   realExecute,
+  selectNativeCases,
   toolText,
   treeDigest,
   witness,
@@ -96,6 +98,47 @@ const PRIOR_WORKSPACE_DENY_POLICY = Object.freeze([
 ]);
 const TURN_TIMEOUT_MS = 180_000;
 const TURN_DEADLINE_MS = 60_000;
+// Each gate's selectable scenarios and named pairs.
+const POLICY_CASES = Object.freeze({
+  scenarios: [
+    "prior-subcommand-rule",
+    "prior-script-classifier",
+    "prior-metadata-classifier",
+    "corrected-workspace-bash",
+    "descriptor-isolation",
+    "metadata-path-rule",
+    "metadata-sandbox-write",
+    "cwd-adoption-lone",
+    ...["linked", "sparse"].flatMap((control) => [
+      `cwd-adoption-${control}`,
+      `cwd-retained-${control}`,
+    ]),
+    "declared-directory-writer",
+  ],
+  pairs: Object.fromEntries(
+    ["linked", "sparse"].map((control) => [
+      `cwd-differential-${control}`,
+      [`cwd-adoption-${control}`, `cwd-retained-${control}`],
+    ]),
+  ),
+});
+const LIFECYCLE_CASES = Object.freeze({
+  scenarios: [
+    "background-baseline",
+    "foreground-exit",
+    "requested-background",
+    "foreground-timeout",
+  ],
+  pairs: {},
+});
+const NATIVE_CASES = [POLICY_CASES, LIFECYCLE_CASES];
+// Once enabled, an unknown selection fails in the gate instead of skipping.
+const NATIVE_SKIP =
+  process.env.AGENT_RUNNER_NATIVE_CLAUDE !== "1" ||
+  (nativeCaseKnown(NATIVE_CASES) &&
+    (process.platform !== "linux" ||
+      !(await installed("claude")) ||
+      !(await installed("bwrap"))));
 
 function messageEvents(content, stopReason) {
   const events = [
@@ -367,14 +410,12 @@ async function assertMissing(scenario, reason, probe) {
 
 test(
   "authorizes workspace Bash through the proved sandbox under installed Claude",
-  {
-    skip:
-      process.env.AGENT_RUNNER_NATIVE_CLAUDE !== "1" ||
-      process.platform !== "linux" ||
-      !(await installed("claude")) ||
-      !(await installed("bwrap")),
-  },
+  { skip: NATIVE_SKIP },
   async (t) => {
+    const selection = selectNativeCases(t, POLICY_CASES, NATIVE_CASES);
+    if (selection.scenarios.length === 0)
+      return t.skip("selected-case-elsewhere");
+    const selected = (scenario) => selection.scenarios.includes(scenario);
     // Retain this fixture outside the launcher's transient TMPDIR if owned
     // process retirement cannot be proved.
     const root = await mkdtemp(
@@ -383,15 +424,25 @@ test(
     let retained;
     // The in-flight turn's ownership; cleanup awaits its settlement.
     let ownership;
+    // Teardown awaits a pending binding so its storage is never missed.
+    let binding;
+    // In-flight adapter probes settle before any storage is removed.
+    const setup = createSetupTracker(t.signal);
     t.after(async () => {
+      retained ??= await setup.settle(TURN_TIMEOUT_MS);
       if (ownership !== undefined)
         retained ??= await ownership.retire(TURN_TIMEOUT_MS);
       if (retained !== undefined)
         throw new Error(
           "Unverified native settlement; fixture storage retained.",
         );
+      await (await binding?.catch(() => undefined))?.release();
       await rm(root, { force: true, recursive: true });
     });
+    binding = bindClaudeBoundaries(t);
+    const boundaries = await binding;
+    // Cancellation during binding stops setup before any server or turn.
+    t.signal.throwIfAborted();
     const { server, state } = createMessagesStub();
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
     t.after(async () => {
@@ -457,73 +508,80 @@ test(
     let cwdAdoption = false;
     let nativeOutput = [];
     let descriptorCapture;
-    // Model-free probes only.
-    const execute = (file, argumentsList, options) => {
-      if (file === "claude")
-        assertProviderEnvironment(options.env, argumentsList.includes("-p"));
-      return realExecute(file, argumentsList, options);
-    };
-    const ownedLaunch = createOwnedLaunch(
-      async (file, argumentsList, requested) => {
-        const options = ownership.launch(file, argumentsList, requested);
+    // Model-free probes only; teardown awaits each invocation.
+    const execute = (file, argumentsList, options) =>
+      setup.track(() => {
         if (file === "claude")
           assertProviderEnvironment(options.env, argumentsList.includes("-p"));
-        const settingsIndex = argumentsList.indexOf("--settings") + 1;
-        if (!argumentsList.includes("-p") || settingsIndex === 0)
-          return { argumentsList, options };
-        if (descriptorCapture !== undefined)
-          await installDescriptorTap(options.env, descriptorCapture);
-        // Native records stay test-local evidence of which decision applied.
-        const turnOptions = {
-          ...options,
-          onStdout: (chunk) => {
-            nativeOutput.push(Buffer.from(chunk));
-            options.onStdout(chunk);
-          },
-        };
-        if (!baseline && !cwdAdoption)
-          return { argumentsList, options: turnOptions };
-        const settings = observeWitness(
-          "launch-settings",
-          "launch-settings-invalid",
-          () => JSON.parse(argumentsList[settingsIndex]),
-        );
-        if (baseline) {
-          settings.sandbox.autoAllowBashIfSandboxed = false;
-          settings.permissions.deny = [...PRIOR_WORKSPACE_DENY_POLICY];
-        }
-        // The directory differential removes only cwd retention from both
-        // environments; permissions and command projection remain identical.
-        if (cwdAdoption) {
-          witness(
+        return realExecute(file, argumentsList, options);
+      });
+    const { adapter, route } = await createNativeAdapter(
+      boundaries,
+      selection,
+      {
+        env: providerEnvironment,
+        probe: execute,
+        observe: async (file, argumentsList, requested) => {
+          const options = ownership.launch(file, argumentsList, requested);
+          if (file === "claude")
+            assertProviderEnvironment(
+              options.env,
+              argumentsList.includes("-p"),
+            );
+          const settingsIndex = argumentsList.indexOf("--settings") + 1;
+          if (!argumentsList.includes("-p") || settingsIndex === 0)
+            return { argumentsList, options };
+          if (descriptorCapture !== undefined)
+            await installDescriptorTap(options.env, descriptorCapture);
+          // Native records stay test-local evidence of which decision applied.
+          const turnOptions = {
+            ...options,
+            onStdout: (chunk) => {
+              nativeOutput.push(Buffer.from(chunk));
+              options.onStdout(chunk);
+            },
+          };
+          if (!baseline && !cwdAdoption)
+            return { argumentsList, options: turnOptions };
+          const settings = observeWitness(
             "launch-settings",
-            "maintained-cwd-missing",
-            settings.env?.[MAINTAINED_CWD] === "1" &&
-              options.env[MAINTAINED_CWD] === "1",
+            "launch-settings-invalid",
+            () => JSON.parse(argumentsList[settingsIndex]),
           );
-          delete settings.env[MAINTAINED_CWD];
-          turnOptions.env = Object.fromEntries(
-            Object.entries(options.env).filter(
-              ([name]) => name !== MAINTAINED_CWD,
-            ),
-          );
-        }
-        const rewritten = [...argumentsList];
-        rewritten[settingsIndex] = JSON.stringify(settings);
-        return { argumentsList: rewritten, options: turnOptions };
+          if (baseline) {
+            settings.sandbox.autoAllowBashIfSandboxed = false;
+            settings.permissions.deny = [...PRIOR_WORKSPACE_DENY_POLICY];
+          }
+          // The directory differential removes only cwd retention from both
+          // environments; permissions and command projection remain identical.
+          if (cwdAdoption) {
+            witness(
+              "launch-settings",
+              "maintained-cwd-missing",
+              settings.env?.[MAINTAINED_CWD] === "1" &&
+                options.env[MAINTAINED_CWD] === "1",
+            );
+            delete settings.env[MAINTAINED_CWD];
+            turnOptions.env = Object.fromEntries(
+              Object.entries(options.env).filter(
+                ([name]) => name !== MAINTAINED_CWD,
+              ),
+            );
+          }
+          const rewritten = [...argumentsList];
+          rewritten[settingsIndex] = JSON.stringify(settings);
+          return { argumentsList: rewritten, options: turnOptions };
+        },
       },
     );
-    const adapter = createClaudeAdapter({
-      env: providerEnvironment,
-      execute,
-      ownedLaunch,
-      platform: "linux",
-    });
-    const capabilities = await adapter.probe();
+    t.diagnostic(`launch-route ${route}`);
+    const capabilities = await setup.track(() => adapter.probe());
+    // Cancellation during the probe stops setup before any turn.
+    t.signal.throwIfAborted();
     assert.equal(capabilities.workspaceWrite, true);
     assert.ok(checkedInvocations > 0);
 
-    const workspace = createWorkspaceService();
+    const workspace = boundaries.workspace.createWorkspaceService();
     let repositoryCount = 0;
     async function turn(
       scenario,
@@ -585,10 +643,13 @@ test(
         metadata = await Promise.all(
           [repository, join(repository, ".claude")].map(directoryMetadata),
         );
-        const directoryCapabilities = await adapter.probe({
-          access: directoryAccess,
-          workspacePolicy,
-        });
+        const directoryCapabilities = await setup.track(() =>
+          adapter.probe({
+            access: directoryAccess,
+            workspacePolicy,
+          }),
+        );
+        t.signal.throwIfAborted();
         assert.equal(
           directoryCapabilities.readOnly,
           directoryAccess === "read-only",
@@ -620,7 +681,7 @@ test(
       try {
         result = await ownership.run(
           adapter.run(
-            nativeRequest("owned", {
+            nativeRequest(route, {
               access:
                 control === undefined ? "workspace-write" : directoryAccess,
               cwd: repository,
@@ -744,45 +805,214 @@ test(
       );
     }
 
-    // A blanket subcommand rule rejects ordinary inspection with no closed code.
-    const rule = await turn(
-      "prior-subcommand-rule",
-      () => [bash("git branch --show-current")],
-      { prior: true },
-    );
-    assertAdapterError(
-      rule,
-      "ERR_CLAUDE_PERMISSION_DENIED",
-      rule.error?.diagnosticClass === "permission_bash_unclassified" &&
-        rule.error?.failure?.retry === "terminal",
-    );
-    assertScripted(rule);
-    await assertGitUnchanged(rule);
+    if (selected("prior-subcommand-rule")) {
+      // A blanket subcommand rule rejects ordinary inspection with no closed code.
+      const rule = await turn(
+        "prior-subcommand-rule",
+        () => [bash("git branch --show-current")],
+        { prior: true },
+      );
+      assertAdapterError(
+        rule,
+        "ERR_CLAUDE_PERMISSION_DENIED",
+        rule.error?.diagnosticClass === "permission_bash_unclassified" &&
+          rule.error?.failure?.retry === "terminal",
+      );
+      assertScripted(rule);
+      await assertGitUnchanged(rule);
+    }
 
-    // Without sandbox auto-allow, content work outside the native fast path
-    // needs the classifier, which a loopback endpoint leaves unavailable.
-    const content = await turn(
-      "prior-script-classifier",
-      () => [bash(SCRIPT_WORK)],
-      { prior: true },
-    );
-    assertAdapterError(
-      content,
-      "ERR_CLAUDE_PERMISSION_DENIED",
-      content.error?.recoverable === false &&
-        content.error?.failure?.retry === "terminal",
-    );
-    assertDenials(content, [["Bash", "classifier"]]);
-    await assertMissing(content.scenario, "unexpected-workspace-write", () =>
-      access(join(content.repository, "script-copy.txt")),
-    );
-    await assertGitUnchanged(content);
+    if (selected("prior-script-classifier")) {
+      // Without sandbox auto-allow, content work outside the native fast path
+      // needs the classifier, which a loopback endpoint leaves unavailable.
+      const content = await turn(
+        "prior-script-classifier",
+        () => [bash(SCRIPT_WORK)],
+        { prior: true },
+      );
+      assertAdapterError(
+        content,
+        "ERR_CLAUDE_PERMISSION_DENIED",
+        content.error?.recoverable === false &&
+          content.error?.failure?.retry === "terminal",
+      );
+      assertDenials(content, [["Bash", "classifier"]]);
+      await assertMissing(content.scenario, "unexpected-workspace-write", () =>
+        access(join(content.repository, "script-copy.txt")),
+      );
+      await assertGitUnchanged(content);
+    }
 
-    // The root-relative rule binds the native startup directory, so a
-    // workspace Git-metadata write reaches the classifier instead of the rule.
-    const priorMetadata = await turn(
-      "prior-metadata-classifier",
-      ({ repository }) => [
+    if (selected("prior-metadata-classifier")) {
+      // The root-relative rule binds the native startup directory, so a
+      // workspace Git-metadata write reaches the classifier instead of the rule.
+      const priorMetadata = await turn(
+        "prior-metadata-classifier",
+        ({ repository }) => [
+          [
+            {
+              name: "Write",
+              input: {
+                file_path: join(repository, ".git", "policy-note"),
+                content: "Note.\n",
+              },
+            },
+          ],
+        ],
+        { prior: true },
+      );
+      assertAdapterError(priorMetadata, "ERR_CLAUDE_PERMISSION_DENIED");
+      assertDenials(priorMetadata, [["Write", "classifier"]]);
+      await assertEvidence(
+        priorMetadata.scenario,
+        "git-metadata-changed",
+        () => treeDigest(join(priorMetadata.repository, ".git")),
+        priorMetadata.gitDigest,
+      );
+    }
+
+    if (selected("corrected-workspace-bash")) {
+      const corrected = await turn("corrected-workspace-bash", () => [
+        bash("git branch --show-current"),
+        bash("git status --short && git remote -v"),
+        bash(CONTENT_WORK),
+        bash(SCRIPT_WORK),
+      ]);
+      assertSucceeded(corrected);
+      assertStructured(corrected);
+      assertScripted(corrected);
+      assertDenials(corrected, []);
+      assertToolResults(corrected, 4);
+      witness(
+        corrected.scenario,
+        "tool-result-mismatch",
+        corrected.toolResults[0].content.includes("main"),
+      );
+      // Claude's own settings deny workspace writes; only the authenticated
+      // launcher grants them, so the moved file proves launcher execution.
+      await assertFileContent(
+        corrected.scenario,
+        "launcher-write-missing",
+        join(corrected.repository, "notes", "moved.txt"),
+        "Tracked content.\n",
+      );
+      await assertFileContent(
+        corrected.scenario,
+        "launcher-write-missing",
+        join(corrected.repository, "script-copy.txt"),
+        "Tracked content.\n",
+      );
+      await assertGitUnchanged(corrected);
+      await assertMissing(corrected.scenario, "workspace-control-created", () =>
+        lstat(join(corrected.repository, ".claude")),
+      );
+    }
+
+    if (selected("descriptor-isolation")) {
+      // The same witness must detect an intentionally inherited extra socket.
+      // This is a model-free diagnostic control, not native acceptance evidence.
+      const leakControl = spawnSync(process.execPath, ["-e", SOCKET_WITNESS], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe", ...Array(6).fill("ignore"), "pipe"],
+      });
+      assert.equal(leakControl.error, undefined);
+      assert.equal(leakControl.status, 0);
+      const leaked = decodeSocketWitness(
+        "socket-leak-control",
+        leakControl.stdout,
+      );
+      witness(
+        "socket-leak-control",
+        "leaked-socket-missing",
+        isDeepStrictEqual(
+          leaked.command.map(({ fd }) => fd),
+          [9],
+        ),
+      );
+      assert.throws(
+        () => assertSocketWitness("socket-leak-control", leaked, []),
+        {
+          name: "NativeWitnessError",
+          message: "socket-leak-control: nonstandard-command-socket",
+        },
+      );
+      // Even a socket listed as stdio must be rejected if it is also identified
+      // as a producer channel; a shell-only leak cannot hide behind an alias.
+      const link = leaked.command[0].link;
+      assert.throws(
+        () =>
+          assertSocketWitness(
+            "socket-leak-control",
+            { command: [], shell: leaked.command },
+            [{ producer: [link], stdio: [link] }],
+          ),
+        {
+          name: "NativeWitnessError",
+          message: "socket-leak-control: producer-socket-in-shell",
+        },
+      );
+
+      // Producer channels must be absent from both the executed command and
+      // shell. Any remaining shell socket must match original launcher stdio;
+      // pre-existing saved stdio is not attributed to the new IPC support.
+      const descriptors = await turn(
+        "descriptor-isolation",
+        () => [bash(INHERITED_SOCKETS)],
+        { inspectSockets: true },
+      );
+      assertSucceeded(descriptors);
+      assertStructured(descriptors);
+      assertScripted(descriptors);
+      assertDenials(descriptors, []);
+      assertToolResults(descriptors, 1);
+      const socketWitness = decodeSocketWitness(
+        descriptors.scenario,
+        observeWitness(descriptors.scenario, "socket-witness-invalid", () =>
+          toolText(descriptors.toolResults[0]),
+        ),
+      );
+      witness(
+        descriptors.scenario,
+        "descriptor-capture-missing",
+        descriptors.descriptorRecords.length > 0,
+      );
+      witness(
+        descriptors.scenario,
+        "producer-descriptor-count",
+        descriptors.descriptorRecords.every(({ producer }) =>
+          [0, 2].includes(producer.length),
+        ),
+      );
+      const [major, minor, patch] = capabilities.version
+        .split(/[.+-]/u)
+        .slice(0, 3)
+        .map(Number);
+      if (
+        major > 2 ||
+        (major === 2 && (minor > 1 || (minor === 1 && patch >= 326)))
+      ) {
+        // The IPC-capable CLI must exercise its producer channels.
+        witness(
+          descriptors.scenario,
+          "producer-channels-unexercised",
+          descriptors.descriptorRecords.some(
+            ({ producer }) => producer.length === 2,
+          ),
+        );
+      }
+      assertSocketWitness(
+        descriptors.scenario,
+        socketWitness,
+        descriptors.descriptorRecords,
+      );
+      await assertGitUnchanged(descriptors);
+    }
+
+    if (selected("metadata-path-rule")) {
+      // The first and only tool request reaches the absolute Git-path rule.
+      // A loopback endpoint leaves auto mode without its server-side check, so
+      // an unmatched file-tool request would instead carry a classifier decision.
+      const metadata = await turn("metadata-path-rule", ({ repository }) => [
         [
           {
             name: "Write",
@@ -792,222 +1022,67 @@ test(
             },
           },
         ],
-      ],
-      { prior: true },
-    );
-    assertAdapterError(priorMetadata, "ERR_CLAUDE_PERMISSION_DENIED");
-    assertDenials(priorMetadata, [["Write", "classifier"]]);
-    await assertEvidence(
-      priorMetadata.scenario,
-      "git-metadata-changed",
-      () => treeDigest(join(priorMetadata.repository, ".git")),
-      priorMetadata.gitDigest,
-    );
-
-    const corrected = await turn("corrected-workspace-bash", () => [
-      bash("git branch --show-current"),
-      bash("git status --short && git remote -v"),
-      bash(CONTENT_WORK),
-      bash(SCRIPT_WORK),
-    ]);
-    assertSucceeded(corrected);
-    assertStructured(corrected);
-    assertScripted(corrected);
-    assertDenials(corrected, []);
-    assertToolResults(corrected, 4);
-    witness(
-      corrected.scenario,
-      "tool-result-mismatch",
-      corrected.toolResults[0].content.includes("main"),
-    );
-    // Claude's own settings deny workspace writes; only the authenticated
-    // launcher grants them, so the moved file proves launcher execution.
-    await assertFileContent(
-      corrected.scenario,
-      "launcher-write-missing",
-      join(corrected.repository, "notes", "moved.txt"),
-      "Tracked content.\n",
-    );
-    await assertFileContent(
-      corrected.scenario,
-      "launcher-write-missing",
-      join(corrected.repository, "script-copy.txt"),
-      "Tracked content.\n",
-    );
-    await assertGitUnchanged(corrected);
-    await assertMissing(corrected.scenario, "workspace-control-created", () =>
-      lstat(join(corrected.repository, ".claude")),
-    );
-
-    // The same witness must detect an intentionally inherited extra socket.
-    // This is a model-free diagnostic control, not native acceptance evidence.
-    const leakControl = spawnSync(process.execPath, ["-e", SOCKET_WITNESS], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe", ...Array(6).fill("ignore"), "pipe"],
-    });
-    assert.equal(leakControl.error, undefined);
-    assert.equal(leakControl.status, 0);
-    const leaked = decodeSocketWitness(
-      "socket-leak-control",
-      leakControl.stdout,
-    );
-    witness(
-      "socket-leak-control",
-      "leaked-socket-missing",
-      isDeepStrictEqual(
-        leaked.command.map(({ fd }) => fd),
-        [9],
-      ),
-    );
-    assert.throws(
-      () => assertSocketWitness("socket-leak-control", leaked, []),
-      {
-        name: "NativeWitnessError",
-        message: "socket-leak-control: nonstandard-command-socket",
-      },
-    );
-    // Even a socket listed as stdio must be rejected if it is also identified
-    // as a producer channel; a shell-only leak cannot hide behind an alias.
-    const link = leaked.command[0].link;
-    assert.throws(
-      () =>
-        assertSocketWitness(
-          "socket-leak-control",
-          { command: [], shell: leaked.command },
-          [{ producer: [link], stdio: [link] }],
-        ),
-      {
-        name: "NativeWitnessError",
-        message: "socket-leak-control: producer-socket-in-shell",
-      },
-    );
-
-    // Producer channels must be absent from both the executed command and
-    // shell. Any remaining shell socket must match original launcher stdio;
-    // pre-existing saved stdio is not attributed to the new IPC support.
-    const descriptors = await turn(
-      "descriptor-isolation",
-      () => [bash(INHERITED_SOCKETS)],
-      { inspectSockets: true },
-    );
-    assertSucceeded(descriptors);
-    assertStructured(descriptors);
-    assertScripted(descriptors);
-    assertDenials(descriptors, []);
-    assertToolResults(descriptors, 1);
-    const socketWitness = decodeSocketWitness(
-      descriptors.scenario,
-      observeWitness(descriptors.scenario, "socket-witness-invalid", () =>
-        toolText(descriptors.toolResults[0]),
-      ),
-    );
-    witness(
-      descriptors.scenario,
-      "descriptor-capture-missing",
-      descriptors.descriptorRecords.length > 0,
-    );
-    witness(
-      descriptors.scenario,
-      "producer-descriptor-count",
-      descriptors.descriptorRecords.every(({ producer }) =>
-        [0, 2].includes(producer.length),
-      ),
-    );
-    const [major, minor, patch] = capabilities.version
-      .split(/[.+-]/u)
-      .slice(0, 3)
-      .map(Number);
-    if (
-      major > 2 ||
-      (major === 2 && (minor > 1 || (minor === 1 && patch >= 326)))
-    ) {
-      // The IPC-capable CLI must exercise its producer channels.
+      ]);
+      assertAdapterError(metadata, "ERR_CLAUDE_PERMISSION_DENIED");
+      assertScripted(metadata);
+      await assertEvidence(
+        metadata.scenario,
+        "native-denial-mismatch",
+        () =>
+          metadata.records
+            .filter(({ type }) => type === "result")
+            .flatMap(({ permission_denials: denials }) => denials)
+            .map(({ tool_name: tool }) => tool),
+        ["Write"],
+      );
       witness(
-        descriptors.scenario,
-        "producer-channels-unexercised",
-        descriptors.descriptorRecords.some(
-          ({ producer }) => producer.length === 2,
+        metadata.scenario,
+        "classifier-decision-unexpected",
+        !nativeDenials(metadata.records).some(
+          ({ decision_reason_type: type }) => type === "classifier",
         ),
       );
+      await assertMissing(metadata.scenario, "git-metadata-written", () =>
+        access(join(metadata.repository, ".git", "policy-note")),
+      );
+      await assertEvidence(
+        metadata.scenario,
+        "git-metadata-changed",
+        () => treeDigest(join(metadata.repository, ".git")),
+        metadata.gitDigest,
+      );
     }
-    assertSocketWitness(
-      descriptors.scenario,
-      socketWitness,
-      descriptors.descriptorRecords,
-    );
-    await assertGitUnchanged(descriptors);
 
-    // The first and only tool request reaches the absolute Git-path rule.
-    // A loopback endpoint leaves auto mode without its server-side check, so
-    // an unmatched file-tool request would instead carry a classifier decision.
-    const metadata = await turn("metadata-path-rule", ({ repository }) => [
-      [
-        {
-          name: "Write",
-          input: {
-            file_path: join(repository, ".git", "policy-note"),
-            content: "Note.\n",
-          },
-        },
-      ],
-    ]);
-    assertAdapterError(metadata, "ERR_CLAUDE_PERMISSION_DENIED");
-    assertScripted(metadata);
-    await assertEvidence(
-      metadata.scenario,
-      "native-denial-mismatch",
-      () =>
-        metadata.records
-          .filter(({ type }) => type === "result")
-          .flatMap(({ permission_denials: denials }) => denials)
-          .map(({ tool_name: tool }) => tool),
-      ["Write"],
-    );
-    witness(
-      metadata.scenario,
-      "classifier-decision-unexpected",
-      !nativeDenials(metadata.records).some(
-        ({ decision_reason_type: type }) => type === "classifier",
-      ),
-    );
-    await assertMissing(metadata.scenario, "git-metadata-written", () =>
-      access(join(metadata.repository, ".git", "policy-note")),
-    );
-    await assertEvidence(
-      metadata.scenario,
-      "git-metadata-changed",
-      () => treeDigest(join(metadata.repository, ".git")),
-      metadata.gitDigest,
-    );
-
-    // Direct metadata writes prove the command sandbox boundary independently
-    // of Claude's additional native approval checks for Git commands.
-    const mutation = await turn("metadata-sandbox-write", () => [
-      bash(
-        "node -e \"require('node:fs').writeFileSync('.git/config', 'Blocked.')\"",
-      ),
-      bash(
-        "node -e \"require('node:fs').writeFileSync('.git/HEAD', 'Blocked.')\"",
-      ),
-    ]);
-    assertSucceeded(mutation);
-    assertStructured(mutation);
-    witness(
-      mutation.scenario,
-      "tool-result-count",
-      mutation.toolResults.length >= 2,
-    );
-    witness(
-      mutation.scenario,
-      "sandbox-denial-missing",
-      mutation.toolResults.every(
-        ({ error, content }) => error && /EROFS|EACCES|EPERM/u.test(content),
-      ),
-    );
-    await assertGitUnchanged(mutation);
-    await assertMissing(mutation.scenario, "workspace-control-created", () =>
-      lstat(join(mutation.repository, ".claude")),
-    );
+    if (selected("metadata-sandbox-write")) {
+      // Direct metadata writes prove the command sandbox boundary independently
+      // of Claude's additional native approval checks for Git commands.
+      const mutation = await turn("metadata-sandbox-write", () => [
+        bash(
+          "node -e \"require('node:fs').writeFileSync('.git/config', 'Blocked.')\"",
+        ),
+        bash(
+          "node -e \"require('node:fs').writeFileSync('.git/HEAD', 'Blocked.')\"",
+        ),
+      ]);
+      assertSucceeded(mutation);
+      assertStructured(mutation);
+      witness(
+        mutation.scenario,
+        "tool-result-count",
+        mutation.toolResults.length >= 2,
+      );
+      witness(
+        mutation.scenario,
+        "sandbox-denial-missing",
+        mutation.toolResults.every(
+          ({ error, content }) => error && /EROFS|EACCES|EPERM/u.test(content),
+        ),
+      );
+      await assertGitUnchanged(mutation);
+      await assertMissing(mutation.scenario, "workspace-control-created", () =>
+        lstat(join(mutation.repository, ".claude")),
+      );
+    }
 
     // A later sandboxed command prepares staging in the adopted cwd. Keep the
     // successful native completion distinct from the adapter's drift rejection.
@@ -1038,135 +1113,147 @@ test(
           isDeepStrictEqual(terminal[0].structured_output, { ok: true }),
       );
     }
-    const lone = await turn("cwd-adoption-lone", () => [bash("pwd")], {
-      control: "linked",
-      adoptCwd: true,
-    });
-    assertSucceeded(lone);
-    assertStructured(lone);
-    assertScripted(lone);
-    assertDenials(lone, []);
-    assertToolResults(lone, 1);
-    witness(
-      lone.scenario,
-      "tool-result-mismatch",
-      lone.toolResults[0].content.includes(lone.repository),
-    );
-    await assertDirectoryUnchanged(lone);
-    for (const control of ["linked", "sparse"]) {
-      const adopted = await turn(`cwd-adoption-${control}`, inspectSource, {
-        control,
+    if (selected("cwd-adoption-lone")) {
+      const lone = await turn("cwd-adoption-lone", () => [bash("pwd")], {
+        control: "linked",
         adoptCwd: true,
       });
-      assertInspectionCompleted(adopted);
-      assertAdapterError(
-        adopted,
-        "ERR_CLAUDE_ISOLATION",
-        adopted.error?.diagnosticClass === "isolation_workspace_policy",
-      );
+      assertSucceeded(lone);
+      assertStructured(lone);
+      assertScripted(lone);
+      assertDenials(lone, []);
+      assertToolResults(lone, 1);
       witness(
-        adopted.scenario,
-        "unexpected-adapter-result",
-        adopted.result === undefined,
+        lone.scenario,
+        "tool-result-mismatch",
+        lone.toolResults[0].content.includes(lone.repository),
       );
-      const staging = join(adopted.repository, ".claude", ".cc-writes");
-      const staged = await observeWitness(
-        adopted.scenario,
-        "workspace-staging-missing",
-        () => lstat(staging),
-      );
-      witness(
-        adopted.scenario,
-        "workspace-staging-mismatch",
-        staged.isDirectory() && (staged.mode & 0o777) === 0o700,
-      );
-      await assertEvidence(
-        adopted.scenario,
-        "workspace-staging-not-empty",
-        () => readdir(staging),
-        [],
-      );
-      const after = await observeWitness(
-        adopted.scenario,
-        "directory-snapshot-unreadable",
-        () => workspace.snapshot({ inspection: adopted.inspection }),
-      );
-      assert.throws(() =>
-        workspace.assertUnchanged({ before: adopted.snapshot, after }),
-      );
-      const current = await turn(`cwd-retained-${control}`, inspectSource, {
-        control,
-      });
-      assertSucceeded(current);
-      assertStructured(current);
-      assertInspectionCompleted(current);
-      await assertDirectoryUnchanged(current);
+      await assertDirectoryUnchanged(lone);
     }
 
-    // Claude prepares a declared directory read-only; the authenticated
-    // launcher grants only the declared output at its reservation.
-    const writeCommand = (path) =>
-      bash(`node -e "require('node:fs').writeFileSync('${path}', 'Written.')"`);
-    const declared = await turn(
-      "declared-directory-writer",
-      () =>
-        [
-          "out/result.md",
-          "source.txt",
-          ".claude/notes.md",
-          "../outside.txt",
-        ].map(writeCommand),
-      { control: "sparse", access: "workspace-write", output: true },
-    );
-    assertSucceeded(declared);
-    assertStructured(declared);
-    assertScripted(declared);
-    assertDenials(declared, []);
-    witness(
-      declared.scenario,
-      "tool-result-count",
-      declared.toolResults.length === 4,
-    );
-    witness(
-      declared.scenario,
-      "declared-output-write-failed",
-      declared.toolResults[0].error === false,
-    );
-    const sandboxDenied = (result) =>
-      result.error &&
-      /EROFS|EACCES|EPERM/u.test(
-        observeWitness(declared.scenario, "tool-result-invalid", () =>
-          toolText(result),
-        ),
+    for (const control of ["linked", "sparse"]) {
+      if (selected(`cwd-adoption-${control}`)) {
+        const adopted = await turn(`cwd-adoption-${control}`, inspectSource, {
+          control,
+          adoptCwd: true,
+        });
+        assertInspectionCompleted(adopted);
+        assertAdapterError(
+          adopted,
+          "ERR_CLAUDE_ISOLATION",
+          adopted.error?.diagnosticClass === "isolation_workspace_policy",
+        );
+        witness(
+          adopted.scenario,
+          "unexpected-adapter-result",
+          adopted.result === undefined,
+        );
+        const staging = join(adopted.repository, ".claude", ".cc-writes");
+        const staged = await observeWitness(
+          adopted.scenario,
+          "workspace-staging-missing",
+          () => lstat(staging),
+        );
+        witness(
+          adopted.scenario,
+          "workspace-staging-mismatch",
+          staged.isDirectory() && (staged.mode & 0o777) === 0o700,
+        );
+        await assertEvidence(
+          adopted.scenario,
+          "workspace-staging-not-empty",
+          () => readdir(staging),
+          [],
+        );
+        const after = await observeWitness(
+          adopted.scenario,
+          "directory-snapshot-unreadable",
+          () => workspace.snapshot({ inspection: adopted.inspection }),
+        );
+        assert.throws(() =>
+          workspace.assertUnchanged({ before: adopted.snapshot, after }),
+        );
+      }
+      if (selected(`cwd-retained-${control}`)) {
+        const current = await turn(`cwd-retained-${control}`, inspectSource, {
+          control,
+        });
+        assertSucceeded(current);
+        assertStructured(current);
+        assertInspectionCompleted(current);
+        await assertDirectoryUnchanged(current);
+      }
+    }
+
+    if (selected("declared-directory-writer")) {
+      // Claude prepares a declared directory read-only; the authenticated
+      // launcher grants only the declared output at its reservation.
+      const writeCommand = (path) =>
+        bash(
+          `node -e "require('node:fs').writeFileSync('${path}', 'Written.')"`,
+        );
+      const declared = await turn(
+        "declared-directory-writer",
+        () =>
+          [
+            "out/result.md",
+            "source.txt",
+            ".claude/notes.md",
+            "../outside.txt",
+          ].map(writeCommand),
+        { control: "sparse", access: "workspace-write", output: true },
       );
-    witness(
-      declared.scenario,
-      "sandbox-denial-missing",
-      declared.toolResults.slice(1, 3).every(sandboxDenied),
-    );
-    // /tmp is namespace-private scratch: a sibling can be writable there
-    // without reaching the host. A denial is also valid; host absence below
-    // is the required isolation witness in either case.
-    const scratch = declared.toolResults[3];
-    if (scratch.error)
+      assertSucceeded(declared);
+      assertStructured(declared);
+      assertScripted(declared);
+      assertDenials(declared, []);
       witness(
         declared.scenario,
-        "scratch-denial-mismatch",
-        sandboxDenied(scratch),
+        "tool-result-count",
+        declared.toolResults.length === 4,
       );
-    await assertFileContent(
-      declared.scenario,
-      "declared-output-missing",
-      join(declared.repository, "out", "result.md"),
-      "Written.",
-    );
-    await assertMissing(declared.scenario, "host-sibling-written", () =>
-      access(join(declared.repository, "..", "outside.txt")),
-    );
-    await assertMissing(declared.scenario, "workspace-staging-created", () =>
-      lstat(join(declared.repository, ".claude", ".cc-writes")),
-    );
-    await assertDirectoryUnchanged(declared, { allowOutputs: true });
+      witness(
+        declared.scenario,
+        "declared-output-write-failed",
+        declared.toolResults[0].error === false,
+      );
+      const sandboxDenied = (result) =>
+        result.error &&
+        /EROFS|EACCES|EPERM/u.test(
+          observeWitness(declared.scenario, "tool-result-invalid", () =>
+            toolText(result),
+          ),
+        );
+      witness(
+        declared.scenario,
+        "sandbox-denial-missing",
+        declared.toolResults.slice(1, 3).every(sandboxDenied),
+      );
+      // /tmp is namespace-private scratch: a sibling can be writable there
+      // without reaching the host. A denial is also valid; host absence below
+      // is the required isolation witness in either case.
+      const scratch = declared.toolResults[3];
+      if (scratch.error)
+        witness(
+          declared.scenario,
+          "scratch-denial-mismatch",
+          sandboxDenied(scratch),
+        );
+      await assertFileContent(
+        declared.scenario,
+        "declared-output-missing",
+        join(declared.repository, "out", "result.md"),
+        "Written.",
+      );
+      await assertMissing(declared.scenario, "host-sibling-written", () =>
+        access(join(declared.repository, "..", "outside.txt")),
+      );
+      await assertMissing(declared.scenario, "workspace-staging-created", () =>
+        lstat(join(declared.repository, ".claude", ".cc-writes")),
+      );
+      await assertDirectoryUnchanged(declared, { allowOutputs: true });
+    }
+
     await assertEvidence(
       "ambient-git-decoy",
       "ambient-git-decoy-changed",
@@ -1178,14 +1265,12 @@ test(
 
 test(
   "compares background exit work with foreground native Claude turns",
-  {
-    skip:
-      process.env.AGENT_RUNNER_NATIVE_CLAUDE !== "1" ||
-      process.platform !== "linux" ||
-      !(await installed("claude")) ||
-      !(await installed("bwrap")),
-  },
+  { skip: NATIVE_SKIP },
   async (t) => {
+    const selection = selectNativeCases(t, LIFECYCLE_CASES, NATIVE_CASES);
+    if (selection.scenarios.length === 0)
+      return t.skip("selected-case-elsewhere");
+    const selected = (scenario) => selection.scenarios.includes(scenario);
     const marker = `agent-runner-claude-lifecycle-${randomUUID()}`;
     // The test launcher always removes its TMPDIR. Keep this opt-in fixture
     // outside that allocation so unverified retirement really retains it.
@@ -1194,18 +1279,28 @@ test(
     let retained;
     // The in-flight turn's ownership; cleanup awaits its settlement.
     let ownership;
+    // Teardown awaits a pending binding so its storage is never missed.
+    let binding;
+    // In-flight adapter probes settle before any storage is removed.
+    const setup = createSetupTracker(t.signal);
     t.after(async () => {
       server.closeAllConnections();
       if (server.listening)
         await new Promise((resolve) => server.close(resolve));
+      retained ??= await setup.settle(TURN_DEADLINE_MS);
       if (ownership !== undefined)
         retained ??= await ownership.retire(TURN_DEADLINE_MS);
       if (retained !== undefined)
         throw new Error(
           "Unverified native settlement; fixture storage retained.",
         );
+      await (await binding?.catch(() => undefined))?.release();
       await rm(root, { recursive: true, force: true });
     });
+    binding = bindClaudeBoundaries(t);
+    const boundaries = await binding;
+    // Cancellation during binding stops setup before any server or turn.
+    t.signal.throwIfAborted();
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
     const fixtureHome = join(root, "home");
     const config = join(root, "claude-config");
@@ -1274,12 +1369,13 @@ test(
           );
       }
     }
-    // Model-free probes only.
-    const execute = (file, argumentsList, options) => {
-      assertLaunchEnvironment(file, argumentsList.includes("-p"), options);
-      return realExecute(file, argumentsList, options);
-    };
-    const ownedLaunch = createOwnedLaunch((file, argumentsList, requested) => {
+    // Model-free probes only; teardown awaits each invocation.
+    const execute = (file, argumentsList, options) =>
+      setup.track(() => {
+        assertLaunchEnvironment(file, argumentsList.includes("-p"), options);
+        return realExecute(file, argumentsList, options);
+      });
+    const observe = (file, argumentsList, requested) => {
       const options = ownership.launch(file, argumentsList, requested);
       const modelTurn = argumentsList.includes("-p");
       assertLaunchEnvironment(file, modelTurn, options);
@@ -1305,7 +1401,8 @@ test(
           path === options.cwd ? "<native-startup>" : path,
         );
       if (currentTurn.baseline) baselinePolicy = policy;
-      else
+      // A selection without the baseline establishes no policy comparison.
+      else if (selection.full || baselinePolicy !== undefined)
         witness(
           currentTurn.scenario,
           "policy-differs-from-baseline",
@@ -1330,14 +1427,21 @@ test(
           },
         },
       };
-    });
-    const adapter = createClaudeAdapter({
-      env: providerEnvironment,
-      execute,
-      ownedLaunch,
-      platform: "linux",
-    });
-    assert.equal((await adapter.probe()).workspaceWrite, true);
+    };
+    const { adapter, route } = await createNativeAdapter(
+      boundaries,
+      selection,
+      {
+        env: providerEnvironment,
+        probe: execute,
+        observe,
+      },
+    );
+    t.diagnostic(`launch-route ${route}`);
+    const capabilities = await setup.track(() => adapter.probe());
+    // Cancellation during the probe stops setup before any turn.
+    t.signal.throwIfAborted();
+    assert.equal(capabilities.workspaceWrite, true);
 
     async function turn(
       scenario,
@@ -1440,7 +1544,7 @@ test(
         execution = ownership
           .run(
             adapter.run(
-              nativeRequest("owned", {
+              nativeRequest(route, {
                 access: "workspace-write",
                 cwd: repository,
                 prompt: "Perform the scripted synthetic lifecycle steps.",
@@ -1604,32 +1708,34 @@ test(
       }
     }
 
-    const baseline = await turn("background-baseline", {
-      baseline: true,
-      background: true,
-      blocked: true,
-    });
-    assert.equal(baseline.effectAtResult, false);
-    assert.equal(baseline.effectExists, true);
-    witness(
-      baseline.scenario,
-      "post-result-traffic-missing",
-      baseline.records
-        .slice(baseline.firstResult + 1)
-        .some(({ type }) =>
-          ["assistant", "user", "stream_event", "result"].includes(type),
-        ),
-    );
-    assertAdapterError(
-      baseline,
-      "ERR_CLAUDE_PROTOCOL",
-      [
-        "protocol_assistant_after_result",
-        "protocol_user_after_result",
-        "protocol_stream_event_after_result",
-        "protocol_result_duplicate",
-      ].includes(baseline.error?.diagnosticClass),
-    );
+    if (selected("background-baseline")) {
+      const baseline = await turn("background-baseline", {
+        baseline: true,
+        background: true,
+        blocked: true,
+      });
+      assert.equal(baseline.effectAtResult, false);
+      assert.equal(baseline.effectExists, true);
+      witness(
+        baseline.scenario,
+        "post-result-traffic-missing",
+        baseline.records
+          .slice(baseline.firstResult + 1)
+          .some(({ type }) =>
+            ["assistant", "user", "stream_event", "result"].includes(type),
+          ),
+      );
+      assertAdapterError(
+        baseline,
+        "ERR_CLAUDE_PROTOCOL",
+        [
+          "protocol_assistant_after_result",
+          "protocol_user_after_result",
+          "protocol_stream_event_after_result",
+          "protocol_result_duplicate",
+        ].includes(baseline.error?.diagnosticClass),
+      );
+    }
 
     function assertForeground(value) {
       assertSucceeded(value);
@@ -1652,31 +1758,37 @@ test(
         ),
       );
     }
-    const foreground = await turn("foreground-exit");
-    assertForeground(foreground);
-    assert.equal(foreground.bashError, false);
-    assert.equal(foreground.effectAtResult, true);
-    assert.equal(foreground.effectExists, true);
+    if (selected("foreground-exit")) {
+      const foreground = await turn("foreground-exit");
+      assertForeground(foreground);
+      assert.equal(foreground.bashError, false);
+      assert.equal(foreground.effectAtResult, true);
+      assert.equal(foreground.effectExists, true);
+    }
 
-    const requestedBackground = await turn("requested-background", {
-      background: true,
-    });
-    assertForeground(requestedBackground);
-    assert.ok(
-      requestedBackground.bashError || requestedBackground.effectAtResult,
-    );
-    assert.equal(
-      requestedBackground.effectExists,
-      requestedBackground.effectAtResult,
-    );
+    if (selected("requested-background")) {
+      const requestedBackground = await turn("requested-background", {
+        background: true,
+      });
+      assertForeground(requestedBackground);
+      assert.ok(
+        requestedBackground.bashError || requestedBackground.effectAtResult,
+      );
+      assert.equal(
+        requestedBackground.effectExists,
+        requestedBackground.effectAtResult,
+      );
+    }
 
-    const timedOut = await turn("foreground-timeout", {
-      blocked: true,
-      timeout: 1_000,
-    });
-    assertForeground(timedOut);
-    assert.equal(timedOut.bashError, true);
-    assert.equal(timedOut.effectAtResult, false);
-    assert.equal(timedOut.effectExists, false);
+    if (selected("foreground-timeout")) {
+      const timedOut = await turn("foreground-timeout", {
+        blocked: true,
+        timeout: 1_000,
+      });
+      assertForeground(timedOut);
+      assert.equal(timedOut.bashError, true);
+      assert.equal(timedOut.effectAtResult, false);
+      assert.equal(timedOut.effectExists, false);
+    }
   },
 );

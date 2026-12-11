@@ -28,7 +28,11 @@ export {
 } from "./structured-results.js";
 
 export { customExecutionFixture } from "./custom-execution.js";
-export { runtimeFixture, runtimeFixtureDirectory } from "./runtime.js";
+export {
+  restoreRuntimeFixture,
+  runtimeFixture,
+  runtimeFixtureDirectory,
+} from "./runtime.js";
 export { scanMarkdown } from "./documentation-navigation.js";
 export {
   assertPackagedRoutes,

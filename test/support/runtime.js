@@ -46,15 +46,21 @@ async function writableDirectories(path, expected) {
   }
 }
 
+// Restores owner write access below an identity-checked fixture root so its
+// sealed payload directories can be removed.
+export async function restoreRuntimeFixture(directory, identity) {
+  await writableDirectories(directory, identity);
+  if (!sameDirectory(await lstat(directory), identity))
+    throw new Error("Runtime fixture root was substituted before removal.");
+}
+
 export async function runtimeFixtureDirectory(t) {
   const directory = await realpath(
     await mkdtemp(join(tmpdir(), "agent-runner-runtime-")),
   );
   const identity = await lstat(directory);
   t.after(async () => {
-    await writableDirectories(directory, identity);
-    if (!sameDirectory(await lstat(directory), identity))
-      throw new Error("Runtime fixture root was substituted before removal.");
+    await restoreRuntimeFixture(directory, identity);
     await rm(directory, { recursive: true, force: true });
   });
   return directory;

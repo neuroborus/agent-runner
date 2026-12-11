@@ -256,6 +256,45 @@ It is not a pipeline required check, and ordinary slow skips establish no native
 acceptance. Applicable post-install provider acceptance remains separately
 operator-owned.
 
+### Candidate binding and case selection
+
+Both gates bind their adapter, platform and workspace boundaries before any
+launch. Without candidate variables they use the checkout and report
+`source-only`. Setting `AGENT_RUNNER_RELEASE_CANDIDATE` to a release receipt
+also requires `AGENT_RUNNER_CANDIDATE_PACKAGE`, the absolute installed package
+root outside the checkout, and `AGENT_RUNNER_CANDIDATE_COMMIT`, the commit the
+receipt must name. The gate inspects the receipt for that commit, the archive
+against the receipt integrity, and prepares a pinned runtime from the installed
+root whose payload identity must equal the SHA-256 of the archive's
+`release-manifest.json`. It then imports the three boundaries from that payload
+and reports `candidate-bound` with the commit and the archive integrity, never
+the receipt path. A partial variable set or any mismatch fails as
+`candidate-binding`. Once enabled, an unknown case selection fails before host
+or binary skips apply. The sealed
+pinned storage is restored and removed only after verified retirement;
+otherwise it is retained with the fixture.
+
+A candidate that exports `ownedArgumentCapacity` and accepts `ownedLaunch` and
+`singleNativeTurn` runs the owned launch route. Only the pre-repair candidate
+`ba90fedf`, the parent of `27564c0f`, may use the legacy route, which omits
+`singleNativeTurn` and passes owned launches through `execute`. The fixture
+still refuses a second model launch before spawn and requires per-launch
+ownership and storage settlement. The legacy route admits only
+`declared-writer-differential`, its two diagnostic halves and
+`declared-output-composition`. Those selectors are reserved for later planned
+cases: neither gate defines them yet, so selecting one fails as unknown and the
+legacy route stays unreachable. The declared-writer scenario available now is
+`declared-directory-writer`, which runs only on the owned route. Every other
+combination of candidate and case fails as `candidate-interface-unsupported`.
+
+`AGENT_RUNNER_NATIVE_CLAUDE_CASE=<id>` limits the gates to one scenario or one
+named pair, such as `cwd-differential-sparse`; an unknown ID fails. A selected
+run reports `selected-case`, is never the full gate, and credits only the
+outcome its own scenarios establish. Record every enabled outcome with its
+route, commit and receipt, or as source-only. Harness witness failures name only
+a scenario and reason; the fast `test/agents/claude-native-fixture.test.js`
+covers that redaction for the helper failure paths it exercises.
+
 ## Post-install Claude acceptance
 
 Read the [current contract](providers.md#provider-coverage).
