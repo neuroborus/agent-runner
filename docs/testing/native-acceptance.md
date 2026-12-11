@@ -146,11 +146,12 @@ exercise provider route and credential scrubbing, background-task settings, and
 ambient Git routing. Each enabled parent has its own probe, adapter, fixture
 storage, and process ownership.
 
-From the clean verified checkout, the operator runs the full offline gate
-against the separately installed inactive candidate:
+The operator verifies the [exact candidate](#candidate-binding-and-case-selection)
+and runs the full offline gate once on each acceptance host. Leave
+`AGENT_RUNNER_NATIVE_CLAUDE_CASE` unset.
 
 ```bash
-env 'AGENT_RUNNER_RELEASE_CANDIDATE=/absolute/path/to/receipt.json' \
+env 'AGENT_RUNNER_RELEASE_CANDIDATE=/absolute/path/to/receipt-bundle/candidate.json' \
   'AGENT_RUNNER_CANDIDATE_PACKAGE=/absolute/path/to/inactive/package' \
   'AGENT_RUNNER_CANDIDATE_COMMIT=<full-commit-id>' \
   'AGENT_RUNNER_NATIVE_CLAUDE=1' \
@@ -240,15 +241,83 @@ paths, free-text provider reasons, payloads and credentials.
 
 ### Candidate binding and case selection
 
-The offline parents and the live gate bind their adapter, platform and
-workspace boundaries before any launch. Without the three candidate assignments
-they use the checkout and report `source-only`. With assignments, the gate
-verifies the exact commit in the release receipt and the archive integrity.
-The installed package root must be absolute and outside the checkout. The
-pinned runtime payload must match the SHA-256 of the archive's
-`release-manifest.json`. A partial set or mismatch fails as `candidate-binding`.
-Sealed storage is restored with its original identity checked and removed only
-after setup and turn retirement are verified.
+The supervising operator prepares the receipt bundle locally from the clean,
+committed development tip. From the root of a checkout prepared with `npm ci`,
+pass the expected full commit and a fresh output directory under a private
+parent outside the checkout. This uses the local assembler and offline packer.
+
+```bash
+node --input-type=module - '<expected-full-commit>' '/absolute/path/to/receipt-bundle' <<'NODE'
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { assembleRelease, packRelease } from "./scripts/assemble-release.js";
+import { inspectCandidate } from "./scripts/publish-release.js";
+
+const [commit, outputPath] = process.argv.slice(2);
+const git = (...args) => execFileSync("git", args, { encoding: "utf8" });
+function verifyCheckout() {
+  assert.equal(git("rev-parse", "--verify", "HEAD").trim(), commit);
+  assert.equal(
+    git("--no-optional-locks", "status", "--porcelain", "--untracked-files=all"),
+    "",
+  );
+}
+assert.match(commit, /^[0-9a-f]{40}$/u);
+verifyCheckout();
+const release = await assembleRelease({ outputPath });
+const { tarballPath } = await packRelease(release);
+const archive = await readFile(tarballPath);
+const manifest = await readFile(
+  join(release.packagePath, "release-manifest.json"),
+);
+verifyCheckout();
+
+const bundle = release.outputPath;
+const { name, version } = release.manifest;
+const receipt = {
+  schemaVersion: 1,
+  commit,
+  tag: `v${version}`,
+  name,
+  version,
+  tarball: "candidate.tgz",
+  integrity: `sha512-${createHash("sha512").update(archive).digest("base64")}`,
+  manifestSha256: createHash("sha256").update(manifest).digest("hex"),
+};
+await writeFile(join(bundle, receipt.tarball), archive, { flag: "wx" });
+await writeFile(join(bundle, "manifest.json"), manifest, { flag: "wx" });
+const receiptPath = join(bundle, "candidate.json");
+await writeFile(receiptPath, JSON.stringify(receipt, null, 2) + "\n", {
+  flag: "wx",
+});
+const candidate = await inspectCandidate(receiptPath, { commit });
+console.log(candidate.tarballPath);
+NODE
+```
+
+Keep `candidate.json`, `candidate.tgz` and `manifest.json` together. The
+receipt's version tag is metadata only. Install the printed `candidate.tgz`
+into a separate inactive package using the private-prefix install command in the
+[isolated installation procedure](../user/candidates.md#isolated-candidate-installation).
+Pass the installed package root under `<prefix>/lib/node_modules` as
+`AGENT_RUNNER_CANDIDATE_PACKAGE` and the verified full commit as
+`AGENT_RUNNER_CANDIDATE_COMMIT`. Use the same current `candidate.json` for both
+full gates and the exact package-install check.
+
+Before any launch, `bindClaudeBoundaries` verifies the receipt commit, archive
+integrity and installed package root, which must be absolute and outside the
+checkout. It binds the adapter, platform and workspace from the pinned runtime
+whose payload ID must match the SHA-256 of the archive's
+`release-manifest.json`. A partial set of assignments or mismatch fails as
+`candidate-binding`. Release requires verified setup settlement and turn
+retirement. Sealed storage is restored with its original identity checked
+before removal.
+
+For source-only diagnosis, omit all three candidate assignments. Both gates
+then use the checkout and report `source-only`, with no installation credit.
 
 Set `AGENT_RUNNER_NATIVE_CLAUDE_CASE` to an outcome ID or alias. An unknown
 selection fails before host checks. A selected run gets credit only for the
@@ -263,8 +332,11 @@ pair for that control. Individual `cwd-adoption-lone`,
 and `foreground-exit` each exercise one half of the lifecycle differential.
 `corrected-workspace-bash` selects `live-git-positive` in the live gate.
 
-The optional `declared-writer-differential` selects one diagnostic half after
-candidate verification. The exact historical commit
+For an optional matched diagnostic, run the offline invocation with
+`AGENT_RUNNER_NATIVE_CLAUDE_CASE=declared-writer-differential` once against the
+current receipt and once against the exact legacy receipt and full commit on
+the same host. Each invocation selects one half after candidate verification.
+The exact historical commit
 `ba90fedfb35cf142d924fe73ad86492420a6b4a8` selects
 `declared-writer-legacy`. Every other binding selects
 `declared-writer-current`. A direct half selector must match the binding.
@@ -278,11 +350,11 @@ Both diagnostic halves require a supported CLI below 2.1.326 and a launcher
 observation with no descriptor options. Record incompatible CLI or failure
 before attributed writer evidence as `differential-earlier-failure`. Compare
 halves only on the same operator host label, CLI version, observed policy and
-fixture digest. The digest covers relative fixture paths and bytes. Record
-writer start, output presence, exact byte match and tool result status for
-each half. Legacy projection, authentication and later execution failures can
-all exit silently with 125. A silent exit does not attribute the failure to
-the writer. The diagnostic pair grants no acceptance credit.
+fixture digest. Keep unmatched halves separate. The digest covers relative
+fixture paths and bytes. Record writer start, output presence, exact byte
+match and tool result status for each half. Legacy projection, authentication
+and later execution failures can all exit silently with 125, leaving writer
+attribution unresolved. Diagnostic rows stay separate from full-gate credit.
 
 ## Live Claude permission acceptance
 
@@ -308,15 +380,13 @@ contents. It rejects `ANTHROPIC_BASE_URL`, `ANTHROPIC_UNIX_SOCKET`,
 case, in both the profile's `env` and the host environment. The operator's
 route verification covers the layers the test cannot establish.
 
-From a clean checkout at the verified committed tip, match the receipt and
-archive to that commit, and prepare a separate inactive installation from the
-exact archive. Run the full gate once on the acceptance host. Leave
-`AGENT_RUNNER_NATIVE_CLAUDE_CASE` unset for all six turns. See
-[isolated candidate installation](../user/candidates.md#isolated-candidate-installation).
+The operator verifies the [exact candidate](#candidate-binding-and-case-selection)
+and runs the full live gate once on each acceptance host. Leave
+`AGENT_RUNNER_NATIVE_CLAUDE_CASE` unset for all six turns.
 
 ```bash
 env \
-  'AGENT_RUNNER_RELEASE_CANDIDATE=/absolute/path/to/receipt.json' \
+  'AGENT_RUNNER_RELEASE_CANDIDATE=/absolute/path/to/receipt-bundle/candidate.json' \
   'AGENT_RUNNER_CANDIDATE_PACKAGE=/absolute/path/to/inactive/installed/package' \
   'AGENT_RUNNER_CANDIDATE_COMMIT=<verified-full-commit>' \
   'AGENT_RUNNER_LIVE_CLAUDE_NATIVE=1' \
@@ -324,9 +394,8 @@ env \
   node --test --test-reporter=spec test/agents/claude-native-live.slow.test.js
 ```
 
-For source-only diagnosis, omit all three candidate assignments and keep the
-live flag and profile. Source-only runs carry no installed-package credit.
-An enabled run validates selection before skip checks and reports `NOT_RUN`
+For source-only diagnosis, keep the live flag and profile. An enabled run
+validates selection before skip checks and reports `NOT_RUN`
 on non-Linux hosts or when `claude` or `bwrap` is unavailable. The live gate
 requires the owned single-turn route. Its observer forwards argv, settings,
 and environment values opaquely while registering each launch and capturing
@@ -379,6 +448,107 @@ isolation policy `unobserved` and includes the scenario, scope, host kernel
 and architecture, CLI version, exact candidate commit and integrity or
 `source-only`, and outcome. A fingerprint is informational, and a selected
 run carries credit only for the selected scenario.
+
+## Claude native evidence map
+
+Run the two gates using their separate procedures.
+[Offline gate](#native-claude-permission-policy) and
+[live gate](#live-claude-permission-acceptance)
+
+- **Git metadata denial.** Offline `git-sandbox-denial` requires correlated,
+  executed sandbox write errors and unchanged metadata and Git state. Live
+  `live-git-isolation` requires exact-target `open` errors for `.git/config`
+  and `.git/HEAD`, with unchanged bytes, metadata tree and Git state.
+- **Declared output confinement.** Offline `declared-output-composition`
+  checks exact output bytes, source and control denials, host sibling absence,
+  and unchanged content and metadata outside outputs. `live-declared-output`
+  checks those boundaries through ordered provider tool results. The directory
+  probe establishes effective access only.
+- **Socket isolation.** Offline `socket-attribution` checks command and shell
+  descriptors. The separate `producer-pair` row checks the IPC-capable producer
+  in the same turn. `live-git-isolation` checks command descriptors 3 and above
+  only.
+- **Working directory.** Offline `cwd-retention-differential` checks adoption
+  and retention, including adoption's `.cc-writes` staging. `live-retention-linked`
+  and `live-retention-sparse` check retention only.
+- **Foreground completion.** Offline `lifecycle-background-differential`
+  compares the effect before the foreground result with the FIFO-gated late
+  effect and the offered background schema. `requested-background` and
+  `foreground-timeout` cover their separate control outcomes offline.
+  `live-foreground-lifecycle` checks exact effect bytes at the first result
+  and a correlated successful Bash result before it.
+
+The prior rule and classifier refusals, current absolute metadata rule denial,
+synthetic environment scrubbing, ambient Git decoys and redaction are offline
+evidence. `socket-leak-control` and both halves of
+`declared-writer-differential` are diagnostics.
+
+Live provider admission for Git inspection, fast-path content work and a script
+copy comes from `live-git-positive`. Its four successful results must include
+branch `main` and status/remote inspection. `notes/moved.txt` and `script-copy.txt`
+must contain the exact tracked bytes, with unchanged Git state and no workspace
+`.claude`.
+
+- The launcher suite owns shell authentication, exact x64 and arm64 filter
+  bytes, and fail-closed argument, tampering and setup checks. Only the first
+  two fallback launcher probes, read-only and workspace-write, supply real
+  syscall evidence for inspection and mutation enforcement. Later probe
+  responses are stand-ins.
+  [Restricted-host launchers](providers.md#restricted-host-launchers)
+- The descriptor stand-in supplies launcher-side handoff evidence under both
+  policies, including verified retirement. The actual Claude producer pair
+  requires its offline gate row.
+  [Descriptor coverage](providers.md#restricted-host-launchers)
+- The storage suite covers the capability-gated cwd receipt and unchanged
+  project bytes under both launchers, private initialization through a
+  stand-in, and identity-bound custody through replacement refusal and
+  retirement. [Native initialization and storage custody](providers.md#native-initialization-and-storage-custody)
+
+### Acceptance matrix and open evidence
+
+Record one row per gate, scenario and host. Include `full`, `selected` or
+`diagnostic` scope, the host label, kernel and architecture, CLI version,
+observed policy label, verified candidate commit and receipt integrity (or
+`source-only`), and `PASS`, `FAIL`, `UNSUPPORTED` or `NOT_RUN` with applicable
+reasons. Keep unsupported and unavailable hosts in the matrix. Use `unobserved`
+for unavailable observations, including an unverified requested binding.
+Selected rows carry only the evidence they exercise. Skipped, unsupported and
+unrun rows carry no PASS credit.
+
+Compare corresponding offline outcomes and observed policy labels across
+hosts. Compare live outcomes only, since live policy is `unobserved`. Record
+differences as findings. Use `policyReceipt.fingerprint` only for identification.
+
+Keep issue `6d60f7d9` open until enabled evidence establishes all of the following.
+
+- A writer-specific failure in the legacy half and a repaired pass in the
+  current half on the same host, supported pre-IPC CLI version, policy and
+  fixture digest. Silent exit 125 leaves this historical attribution unresolved.
+  `declared-output-composition` and `live-declared-output` can independently
+  establish current enforcement.
+- `producer-pair` PASS from the current full offline gate on an IPC-capable CLI.
+- Every affected guarantee passing on every acceptance host. Resolve any
+  `offline-execution-missing`, `timeout-start-missing` and
+  `prior-retirement-uncertain` rows before claiming full acceptance.
+
+Full acceptance requires both full gates on each acceptance host and the
+outstanding proof above.
+
+### Operator delivery
+
+After the enabled runs, the operator unsets both native enable flags
+and runs the complete `npm run test:slow`. When installing, also run the
+separate exact-artifact check with the same current receipt and both flags unset.
+
+```bash
+env 'AGENT_RUNNER_RELEASE_CANDIDATE=/absolute/path/to/receipt-bundle/candidate.json' \
+  npm run test:slow -- test/package-install.slow.test.js
+```
+
+Runner's selected native slow invocations remain disabled load and skip checks
+at `FINALIZE`. They carry no enabled acceptance credit. The supervising operator
+records only proved outcomes and integrates proven commits into the local
+development branch. Delivery is local only.
 
 ## Post-install Claude acceptance
 

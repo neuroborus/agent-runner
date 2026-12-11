@@ -7,6 +7,13 @@ remain in the owning documentation.
 
 ## 2026-12-11
 
+- **Claude loopback isolation and provider admission have separate gates.**
+  Scripted offline turns establish denials and executed isolation. The live
+  gate establishes provider admission for Git inspection and exact fast-path
+  and script effects, alongside its own isolation and foreground observations.
+  The operator binds both gates to the exact inactive candidate on each host.
+  The silent legacy writer exit leaves historical attribution unresolved.
+  [Claude native evidence map](docs/testing/native-acceptance.md#claude-native-evidence-map)
 - **Ordinary fast test files run up to 12 at a time.** The launcher now caps
   the ordinary fast batch at `min(12, availableParallelism())` concurrent file
   workers, revising the cap of 8. The slow tier and the separate two-file

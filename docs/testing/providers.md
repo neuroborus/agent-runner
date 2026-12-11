@@ -175,9 +175,10 @@ while retaining unverified owners.
 
 The slow launcher suite runs capability-gated read-only and workspace-write
 fallback probes on Linux with installed bubblewrap, confirming source changes
-and pinned-control denial with actual syscalls. The separate
-[opt-in installed and live Claude acceptance](native-acceptance.md#native-claude-permission-policy)
-still applies. After the finalized commit is installed, the supervising agent
+and pinned-control denial with actual syscalls. The separate installed and live
+gates are covered in the [Claude native evidence map](native-acceptance.md#claude-native-evidence-map).
+
+After the finalized commit is installed, the supervising agent
 starts a fresh real Claude lazy plan-authoring run and requires preflight to
 advertise read-only, workspace-write, and local-commit access plus a provider
 response before dependent provider work continues.
