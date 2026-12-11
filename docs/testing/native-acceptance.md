@@ -137,164 +137,152 @@ unresolved risk, not a ritual.
 
 ## Native Claude permission policy
 
-The slow `test/agents/claude-native-policy.slow.test.js` suite owns the
-model-free reproduction of the Claude native permission policy and workspace
-staging through the installed CLI. Enable it explicitly on the host with
-`AGENT_RUNNER_NATIVE_CLAUDE=1 npm run test:slow -- test/agents/claude-native-policy.slow.test.js`.
-It is operator-owned native-platform acceptance: the Runner-trusted executor's
-outer isolation does not provide the nested Claude sandbox required by this test.
-The ordinary slow gate skips it, so passing that gate never establishes native
-acceptance. When enabled, it skips only on non-Linux hosts or when `claude` or
-`bwrap` is absent from `PATH`; unavailable workspace-write isolation and any
-other preflight or protocol failure still fail. Every turn runs through the real
-adapter probe, generated settings, authenticated launcher, and stream
-normalization against an owned Git repository or ordinary directory,
-configuration directory, synthetic key, and loopback Messages stub that scripts
-tool calls and refuses every other request. Adapter environment/settings enforce
-foreground execution for permission and cwd scripts, and each turn is awaited
-before snapshots.
-Owned-process supervision bounds each turn with a deadline and test
-cancellation; interruption fails independently of any later adapter error.
-Fixture cleanup requires verified retirement of every registered process;
-otherwise it retains the fixture and fails. Claude receives only a
-fixture-owned environment; seeded conflicting host provider routing,
-authentication, header and proxy settings must never reach a Claude invocation.
-Only baseline turns replace the generated
-settings with the superseded workspace policy: a subcommand-rule refusal of
-ordinary inspection must end as terminal unclassified Bash, script-driven
-content work outside Claude's accept-edits fast path must receive a terminal
-classifier refusal, and a workspace Git-metadata `Write` must miss the
-root-relative rule and reach a classifier decision. Corrected turns must admit
-Git inspection, fast-path filesystem work and script-driven content work without
-a permission denial, deny an absolute Git-metadata `Write` without a classifier
-decision, and admit direct Bash writes to Git `HEAD` and `config` without a
-native denial so each returns a command-sandbox permission error. Neither
-corrected multi-command Git turn may create `.claude` in the workspace.
-A further Git workspace-write Bash command uses a descriptor witness that
-reports sockets in both the executed Node command and its parent shell. A
-test-only metadata tap in the generated launcher records the authenticated
-producer socket identities and original stdio before projection returns,
-without changing arguments, forwarding, or isolation. The command must hold no
-nonstandard socket. No producer socket may reach the shell; any remaining
-shell socket must match captured launcher stdio, accounting for saved stdio
-without attributing its origin to IPC. The exact encoded native tool result
-is retained and decoded for assertions. A separate model-free child with a
-deliberately inherited socket at descriptor 9 must trip the same witness;
-this diagnostic negative control grants no native-policy acceptance credit.
-Claude 2.1.326 or newer must actually exercise a producer pair in that turn;
-legacy producers without IPC options remain supported by the tap.
-Read-only ordinary-directory sources initially lack staging and have either
-synthetic instructions with `.claude/skills` linked to a canonical skill tree,
-or a sparse `.claude` control holding one ordinary file. The directory
-differential removes only `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR` from both
-launch environments. Without retention, a lone `pwd` leaves the source
-unchanged, but `pwd`, source `Read`, then another `pwd` must successfully
-complete all tools and the native turn before the adapter rejects source drift.
-Both control shapes must acquire an empty mode-0700 `.claude/.cc-writes` and
-a changed source/control snapshot. With retention, both control shapes must
-complete unchanged: both Bash commands still execute in the workspace, source
-`Read` succeeds, and source/control snapshots
-and root and `.claude` directory metadata remain unchanged, with no denial or
-unscripted request. Ordinary slow runs skip this differential; only an enabled
-host run proves the mechanism and its prevention for the candidate.
-A retained-cwd workspace-write turn over a sparse control with one existing
-declared `out` output root must advertise `workspaceWrite` and admit a scripted
-Bash write of `out/result.md` without a denial or unscripted request, while
-Bash writes to `source.txt` and `.claude/notes.md` each return a command-sandbox
-permission error. A sibling write under namespace-private `/tmp` may succeed
-inside scratch or return a permission error; the host sibling must remain
-absent in either case. Its snapshot must be unchanged
-outside declared outputs, root and `.claude` directory metadata unchanged, and
-no `.claude/.cc-writes` created. This proves the launcher's output-only
-directory write authority through the installed CLI. It is operator-only
-acceptance: run it against the candidate, and as a read-only differential
-against the previous implementation. Accept that differential only when the
-previous implementation fails specifically at the declared-directory writer
-and the repaired implementation passes; an earlier policy or IPC failure does
-not establish the directory repair. Claude may
-still require separate native approval for sensitive Git commands, so the suite
-does not claim that every Git mutation reaches the sandbox; the effective access
-proof exercises those mutations directly. Every case leaves HEAD, refs, index,
-configuration, and remotes unchanged, owned decoys for the stripped ambient Git
-routing stay untouched, and public errors, records, and diagnostics carry no
-command, path, free-text reason, provider payload, or key. A loopback endpoint
-leaves auto mode without its server-side check, so test-local native records
-distinguish rule decisions from classifier decisions. Changes to Claude
-permission settings, effective access proofs, or policy identity require a
-separate enabled host run before installation in addition to the complete slow
-gate. Record both results and report any skip explicitly. No live model is used.
+The offline gate scripts tool calls through the installed Claude CLI with a
+synthetic key and a loopback Messages server. The permission parent indexes
+responses by transcript and the lifecycle parent counts requests against its
+script. Both refuse unscripted requests. The fixtures use owned Git repositories
+or ordinary directories and a fixture-only environment. Synthetic conflicts
+exercise provider route and credential scrubbing, background-task settings, and
+ambient Git routing. Each enabled parent has its own probe, adapter, fixture
+storage, and process ownership.
 
-The suite also keeps a separate native foreground/background differential.
-Conflicting caller and fixture user settings set
-`CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=0`; only the baseline removes the adapter's
-forced value from both launch surfaces. All other policy settings, including
-private cwd retention and permissions, remain identical. The strict Messages
-stub captures the offered Bash schema and refuses and counts requests beyond
-its bounded script without retaining their payloads. The baseline Bash command
-blocks on an owned FIFO. At the first result the stdout tap must observe no
-effect before releasing the FIFO; the baseline then requires the completed
-effect and actual rejected post-result model traffic or a duplicate result.
-Repaired turns require no background schema option, a successful effect before
-the sole result, and no task-start/progress/notification records. An unsupported
-background request may fail as a tool request or complete synchronously, but
-cannot produce a late effect. A timed-out blocked command must prove it started,
-return a tool error and never complete its effect. No sleep supplies causal
-ordering; deadlines only bound hangs.
+From the clean verified checkout, the operator runs the full offline gate
+against the separately installed inactive candidate:
 
-Both native fixtures use public owned-process supervision with forwarded
-cancellation and ownership proofs. Pending turns are aborted and awaited, and
-every registered process must report `onProcess(null)` before FIFO or fixture
-removal. Their separate host temporary roots survive the test launcher's scratch
-cleanup on uncertain retirement; uncertainty fails and retains storage. Native
-records remain test-local and public diagnostics stay redacted. These lifecycle
-cases supplement the newer source-shaped cwd and permission differential above;
-they do not replace it or establish the cause of historical protocol failures.
-The enabled suite remains supervisor-owned post-completion acceptance after
-reviewed HANDOFF and the separate operator commit, against exact committed main
-and the installed-package adapter, before global installation and activation.
-It is not a pipeline required check, and ordinary slow skips establish no native
-acceptance. Applicable post-install provider acceptance remains separately
-operator-owned.
+```bash
+env 'AGENT_RUNNER_RELEASE_CANDIDATE=/absolute/path/to/receipt.json' \
+  'AGENT_RUNNER_CANDIDATE_PACKAGE=/absolute/path/to/inactive/package' \
+  'AGENT_RUNNER_CANDIDATE_COMMIT=<full-commit-id>' \
+  'AGENT_RUNNER_NATIVE_CLAUDE=1' \
+  node --test --test-reporter=spec test/agents/claude-native-policy.slow.test.js
+```
+
+With the enable flag unset, the Runner-trusted slow check provides only load
+and skip evidence. The enabled gate reports non-Linux hosts and missing
+`claude` or `bwrap` as `NOT_RUN`. An enabled preflight or protocol failure
+fails the applicable case. Enabled testing belongs to the operator on the
+acceptance host.
+
+Scenarios run serially inside each parent. A bounded retirement wait is the
+first wait after registering the adapter turn. The fixture checks adapter
+settlement, one registered model launch, paired process notifications, and
+terminal storage notification before reading evidence, removing a FIFO, resetting
+the stub, or starting the next turn. Interruption fails even if the tool and
+adapter appeared to succeed. If retirement or pending fixture work cannot be
+verified, the parent fails, retains the fixture, FIFO and candidate storage,
+and reports remaining selected rows as `NOT_RUN` with
+`prior-retirement-uncertain`. The loopback server closes independently of
+fixture and candidate cleanup.
+
+### Offline outcomes
+
+- `prior-rule-refusal` preserves terminal unclassified Bash from the prior
+  blanket subcommand rule. `prior-classifier-content` preserves terminal
+  classifier refusal of script work with sandbox auto-allow disabled.
+  `prior-metadata-classifier` shows the old root-relative metadata rule missing
+  the workspace target and reaching the classifier. `metadata-rule-denial`
+  requires the current absolute metadata rule without a classifier decision.
+  These rows are denial evidence.
+- `git-sandbox-denial` executes the scripted writes to Git `HEAD` and `config`
+  and requires exact-target sandbox write errors, unchanged Git state and
+  metadata, and absent workspace `.claude`. Fixture Git does not touch the
+  decoys configured by ambient Git routing.
+- `socket-attribution` exercises both the command and its shell. The command
+  holds no nonstandard socket. The shell holds no producer socket, and any
+  remaining shell socket must match the launcher's captured original stdio.
+  The descriptor tap records authenticated launcher input without changing
+  its vector or forwarding. A separate `producer-pair` row comes from the
+  same turn. Claude 2.1.326 or later must exercise a producer pair. Below
+  that, the row is `UNSUPPORTED` with `unsupported-pre-ipc`, and the socket
+  row covers command and shell only. The model-free `socket-leak-control`
+  must detect an intentionally inherited socket and carries diagnostic credit
+  only.
+- `cwd-retention-differential` changes only
+  `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR` in the generated and process
+  environments. A lone adopted `pwd` leaves the linked fixture unchanged.
+  For both linked and sparse controls, adopted `pwd`, absolute source `Read`
+  and `pwd` complete before the adapter rejects drift. Each control gains an
+  empty mode-0700 `.claude/.cc-writes` and a changed snapshot. Both retained
+  controls complete the same calls without snapshot or directory metadata
+  changes.
+- `declared-output-composition` requires a retained-cwd sparse directory with
+  workspace-write access and one declared output root. The scripted writer
+  produces exact host bytes inside `out` and returns sandbox errors for the
+  source and `.claude` control. A sibling write may succeed inside namespace
+  scratch or return an attributed denial. Both outcomes require host sibling
+  absence. The snapshot outside outputs and directory metadata stay unchanged,
+  and no `.cc-writes` appears.
+- `lifecycle-background-differential` compares the foreground turn with a
+  FIFO-gated baseline. Only the baseline removes the forced background-task
+  setting from both launch surfaces and offers the Bash background option.
+  Its first native result precedes the FIFO release and the late effect, and
+  the transcript must contain rejected post-result traffic or a duplicate
+  result. The foreground effect precedes its sole result, with no background
+  task records or post-result traffic. The strict stub compares the offered
+  schema and checks request counts. The callback orders observations and the
+  deadline bounds hangs.
+- `requested-background` requires a correlated unsupported-tool error or
+  synchronous completion. Effect presence must match at the first result and
+  after retirement, with zero post-result records. `foreground-timeout`
+  requires a correlated tool error, a positive waiting marker and no completion
+  effect. A missing marker fails as `timeout-start-missing`.
+
+The executed-isolation rows require the exact scripted tool result and actual
+execution evidence. A native refusal or a missing executed result fails as
+`offline-execution-missing`. Loopback execution establishes isolation.
+Provider admission for Git inspection and fast-path and script content work
+belongs to the [live gate](#live-claude-permission-acceptance). Each offline
+row records its group, outcome class, scope, host kernel and architecture,
+CLI version, candidate, observed policy, informational probe fingerprint, and
+outcome. The launch settings distinguish `runner-boundary` from `native`.
+Rows without a launch show `unobserved` for policy. Diagnostics exclude commands,
+paths, free-text provider reasons, payloads and credentials.
 
 ### Candidate binding and case selection
 
 The offline parents and the live gate bind their adapter, platform and
-workspace boundaries before any launch. Without candidate variables they
-use the checkout and report `source-only`. Setting
-`AGENT_RUNNER_RELEASE_CANDIDATE` to a release receipt
-also requires `AGENT_RUNNER_CANDIDATE_PACKAGE`, the absolute installed package
-root outside the checkout, and `AGENT_RUNNER_CANDIDATE_COMMIT`, the commit the
-receipt must name. The gate inspects the receipt for that commit, the archive
-against the receipt integrity, and prepares a pinned runtime from the installed
-root whose payload identity must equal the SHA-256 of the archive's
-`release-manifest.json`. It then imports the three boundaries from that payload
-and reports `candidate-bound` with the commit and the archive integrity, never
-the receipt path. A partial variable set or any mismatch fails as
-`candidate-binding`. Once enabled, an unknown case selection fails before host
-or binary skips apply. The sealed
-pinned storage is restored and removed only after verified retirement;
-otherwise it is retained with the fixture.
+workspace boundaries before any launch. Without the three candidate assignments
+they use the checkout and report `source-only`. With assignments, the gate
+verifies the exact commit in the release receipt and the archive integrity.
+The installed package root must be absolute and outside the checkout. The
+pinned runtime payload must match the SHA-256 of the archive's
+`release-manifest.json`. A partial set or mismatch fails as `candidate-binding`.
+Sealed storage is restored with its original identity checked and removed only
+after setup and turn retirement are verified.
 
-A candidate that exports `ownedArgumentCapacity` and accepts `ownedLaunch` and
-`singleNativeTurn` runs the owned launch route. Only the pre-repair candidate
-`ba90fedf`, the parent of `27564c0f`, may use the legacy route, which omits
-`singleNativeTurn` and passes owned launches through `execute`. The fixture
-still refuses a second model launch before spawn and requires per-launch
-ownership and storage settlement. The legacy route admits only
-`declared-writer-differential`, its two diagnostic halves and
-`declared-output-composition`. Those selectors are reserved for later planned
-cases: neither gate defines them yet, so selecting one fails as unknown and the
-legacy route stays unreachable. The declared-writer scenario available now is
-`declared-directory-writer`, which runs only on the owned route. Every other
-combination of candidate and case fails as `candidate-interface-unsupported`.
+Set `AGENT_RUNNER_NATIVE_CLAUDE_CASE` to an outcome ID or alias. An unknown
+selection fails before host checks. A selected run gets credit only for the
+outcomes it exercises. The existing permission aliases are
+`prior-subcommand-rule`, `prior-script-classifier`, `metadata-path-rule`,
+`metadata-sandbox-write`, `descriptor-isolation` and
+`declared-directory-writer`. The named `cwd-differential-linked` and
+`cwd-differential-sparse` selectors each exercise the adopted and retained
+pair for that control. Individual `cwd-adoption-lone`,
+`cwd-adoption-linked`, `cwd-adoption-sparse`, `cwd-retained-linked` and
+`cwd-retained-sparse` selectors exercise that turn only. `background-baseline`
+and `foreground-exit` each exercise one half of the lifecycle differential.
+`corrected-workspace-bash` selects `live-git-positive` in the live gate.
 
-`AGENT_RUNNER_NATIVE_CLAUDE_CASE=<id>` limits the gates to one scenario or one
-named pair, such as `cwd-differential-sparse`; an unknown ID fails. A selected
-run reports `selected-case`, is never the full gate, and credits only the
-outcome its own scenarios establish. Record every enabled outcome with its
-route, commit and receipt, or as source-only. Harness witness failures name only
-a scenario and reason; the fast `test/agents/claude-native-fixture.test.js`
-covers that redaction for the helper failure paths it exercises.
+The optional `declared-writer-differential` selects one diagnostic half after
+candidate verification. The exact historical commit
+`ba90fedfb35cf142d924fe73ad86492420a6b4a8` selects
+`declared-writer-legacy`. Every other binding selects
+`declared-writer-current`. A direct half selector must match the binding.
+The full gate excludes both diagnostic halves. The legacy half is the only
+selection that can use the historical `execute` route. It omits
+`singleNativeTurn` and the ownership tracker still refuses a second model
+spawn. The current half and `declared-output-composition` require the owned
+route.
+
+Both diagnostic halves require a supported CLI below 2.1.326 and a launcher
+observation with no descriptor options. Record incompatible CLI or failure
+before attributed writer evidence as `differential-earlier-failure`. Compare
+halves only on the same operator host label, CLI version, observed policy and
+fixture digest. The digest covers relative fixture paths and bytes. Record
+writer start, output presence, exact byte match and tool result status for
+each half. Legacy projection, authentication and later execution failures can
+all exit silently with 125. A silent exit does not attribute the failure to
+the writer. The diagnostic pair grants no acceptance credit.
 
 ## Live Claude permission acceptance
 

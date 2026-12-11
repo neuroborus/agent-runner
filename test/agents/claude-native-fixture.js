@@ -20,6 +20,11 @@ import { delimiter, isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
+import {
+  LEGACY_CANDIDATE_COMMIT,
+  LEGACY_WRITER,
+} from "./claude-native-cases.js";
+
 const executeFileAsync = promisify(executeFileCallback);
 const CHECKOUT = fileURLToPath(new URL("../../", import.meta.url));
 const MAX_NATIVE_RECORD_BYTES = 8 * 1024 * 1024;
@@ -324,14 +329,6 @@ export const NATIVE_CANDIDATE_VARIABLES = Object.freeze([
   "AGENT_RUNNER_CANDIDATE_PACKAGE",
   "AGENT_RUNNER_CANDIDATE_COMMIT",
 ]);
-// The pre-repair candidate: the parent of 27564c0f.
-const LEGACY_CANDIDATE_COMMIT = "ba90fedfb35cf142d924fe73ad86492420a6b4a8";
-// Only these selections, and the halves of a named pair, use the legacy route.
-const LEGACY_CASES = Object.freeze([
-  "declared-writer-differential",
-  "declared-output-composition",
-]);
-
 async function importBoundaries(rootPath) {
   const [agents, platform, workspace] = await Promise.all(
     ["agents", "platform", "workspace"].map(
@@ -652,7 +649,9 @@ export async function createNativeAdapter(
     unsupported,
     commit === LEGACY_CANDIDATE_COMMIT &&
       typeof platform.executeOwnedProcess === "function" &&
-      selection.groups.some((group) => LEGACY_CASES.includes(group)),
+      selection.groups.includes(LEGACY_WRITER) &&
+      selection.scenarios?.length === 1 &&
+      selection.scenarios[0] === LEGACY_WRITER,
   );
   // The legacy adapter forwards `onProcess` through `execute`.
   const adapter = create(() => ({
@@ -929,7 +928,7 @@ export function createNativeTurn({
         const interrupted = signal.aborted;
         if (uncertain !== undefined) {
           controller.abort();
-          onRetirementUncertain?.(uncertain);
+          onRetirementUncertain?.(uncertain, interrupted);
         }
         witness(scenario, "turn-interrupted", !interrupted);
         witness(scenario, "retirement-unverified", uncertain === undefined);

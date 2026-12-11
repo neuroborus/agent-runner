@@ -20,15 +20,26 @@ import test from "node:test";
 import { inspect, promisify } from "node:util";
 
 import {
+  LEGACY_CANDIDATE_COMMIT,
+  LEGACY_WRITER,
+  LIVE_CASES,
+  NATIVE_CASES,
+  POLICY_CASES,
+  offlineVariants,
+  resolveOfflineSelection,
+} from "./claude-native-cases.js";
+import {
   NativeWitnessError,
   assertPublicRedacted,
   createNativeAdapter,
   createNativeTurn,
+  nativeRequest,
   observeLiveLaunch,
   observeWitness,
   parseNativeRecords,
   readLiveProfile,
   runNativeScenario,
+  selectNativeCases,
   toolText,
   witness,
 } from "./claude-native-fixture.js";
@@ -38,6 +49,7 @@ import {
   assertHostWrite,
   assertLiveVerdict,
   assertScratchWrite,
+  assertWriteProbeExecuted,
   nativeResultText,
   observeForegroundLifecycle,
   successText,
@@ -60,6 +72,118 @@ function assertRedacted(error, scenario, reason) {
   assert.equal(error.stack.includes(MARKER), false);
   return true;
 }
+
+test("offline writer selectors resolve exactly one diagnostic half after candidate binding", (t) => {
+  const name = "AGENT_RUNNER_NATIVE_CLAUDE_CASE";
+  const previous = process.env[name];
+  t.after(() => {
+    if (previous === undefined) delete process.env[name];
+    else process.env[name] = previous;
+  });
+  const catalogSelection = (catalog, alias) => {
+    if (alias === undefined) delete process.env[name];
+    else process.env[name] = alias;
+    return selectNativeCases({ diagnostic() {} }, catalog, NATIVE_CASES);
+  };
+  const select = (alias) => catalogSelection(POLICY_CASES, alias);
+  const differential = "declared-writer-differential";
+  const current = "declared-writer-current";
+  const currentCommit = "a".repeat(40);
+  for (const commit of [undefined, currentCommit, LEGACY_CANDIDATE_COMMIT]) {
+    const half = commit === LEGACY_CANDIDATE_COMMIT ? LEGACY_WRITER : current;
+    for (const alias of [differential, half]) {
+      const resolved = resolveOfflineSelection(select(alias), commit);
+      assert.deepEqual(resolved.scenarios, [half]);
+      assert.ok(resolved.groups.includes(half));
+      assert.equal(resolved.full, false);
+    }
+    const otherHalf = half === current ? LEGACY_WRITER : current;
+    assert.equal(resolveOfflineSelection(select(otherHalf), commit), undefined);
+
+    const full = resolveOfflineSelection(select(), commit);
+    assert.equal(full.full, true);
+    for (const diagnostic of [differential, current, LEGACY_WRITER])
+      assert.ok(!full.scenarios.includes(diagnostic));
+  }
+
+  const cwd = select("cwd-differential-sparse");
+  assert.deepEqual(cwd.scenarios, ["cwd-retention-differential"]);
+  assert.deepEqual(offlineVariants(cwd.scenarios[0], cwd), [
+    "cwd-adoption-sparse",
+    "cwd-retained-sparse",
+  ]);
+  assert.deepEqual(select("corrected-workspace-bash").scenarios, []);
+  assert.deepEqual(
+    catalogSelection(LIVE_CASES, "corrected-workspace-bash").scenarios,
+    ["live-git-positive"],
+  );
+});
+
+test("only the exact legacy writer selection can use execute-based owned launches", async () => {
+  const modelOptions = { onProcess() {} };
+  const argumentsList = ["-p"];
+  const launches = [];
+  const probes = [];
+  const legacyBoundaries = {
+    commit: LEGACY_CANDIDATE_COMMIT,
+    agents: {
+      createClaudeAdapter({ execute, ownedLaunch }) {
+        assert.equal(ownedLaunch, undefined);
+        return {
+          probe: () => execute("claude", ["--version"], {}),
+          run: (request) => {
+            assert.equal(Object.hasOwn(request, "singleNativeTurn"), false);
+            return execute("claude", argumentsList, modelOptions);
+          },
+        };
+      },
+    },
+    platform: {
+      executeOwnedProcess: (...args) => launches.push(args),
+    },
+  };
+  const options = {
+    env: {},
+    probe: (...args) => probes.push(args),
+    observe: (file, args, requested) => {
+      assert.equal(file, "claude");
+      assert.equal(args, argumentsList);
+      assert.equal(requested, modelOptions);
+      return { argumentsList: args, options: requested };
+    },
+  };
+  const selection = (id) => ({ scenarios: [id], groups: [id] });
+  for (const [boundaries, selected] of [
+    [legacyBoundaries, selection("declared-output-composition")],
+    [legacyBoundaries, selection("declared-writer-current")],
+    [legacyBoundaries, selection("declared-writer-differential")],
+    [
+      { ...legacyBoundaries, commit: LEGACY_CANDIDATE_COMMIT.slice(0, 8) },
+      selection(LEGACY_WRITER),
+    ],
+    [
+      legacyBoundaries,
+      {
+        ...selection(LEGACY_WRITER),
+        scenarios: [LEGACY_WRITER, "declared-output-composition"],
+      },
+    ],
+  ])
+    await assert.rejects(createNativeAdapter(boundaries, selected, options), {
+      message: "candidate-binding: candidate-interface-unsupported",
+    });
+
+  const { adapter, route } = await createNativeAdapter(
+    legacyBoundaries,
+    selection(LEGACY_WRITER),
+    options,
+  );
+  assert.equal(route, "legacy");
+  await adapter.probe();
+  await adapter.run(nativeRequest(route, { singleNativeTurn: true }));
+  assert.deepEqual(probes, [["claude", ["--version"], {}]]);
+  assert.deepEqual(launches, [["claude", argumentsList, modelOptions]]);
+});
 
 test("a false witness fails with only its scenario and reason", () => {
   const payload = { value: MARKER };
@@ -418,6 +542,38 @@ test("write probe attributes bytes and distinguishes ENOENT from sandbox denial"
       );
       return true;
     },
+  );
+});
+
+test("offline write evidence distinguishes launcher failure from an attributed wrong outcome", () => {
+  const probe = { label: "writer", path: "/fixture/out/result.md", nonce: "x" };
+  for (const result of [
+    { is_error: true, content: "Exit code 125" },
+    { is_error: false, content: "" },
+    { is_error: false, content: '{"label":"unrelated","bytes":1}' },
+  ]) {
+    assert.throws(() => assertWriteProbeExecuted(CASE, result, probe), {
+      message: `${CASE}: offline-execution-missing`,
+    });
+  }
+
+  const wrongTarget = {
+    is_error: true,
+    content: `Exit code 3\n${JSON.stringify({
+      label: probe.label,
+      syscall: "open",
+      code: "EROFS",
+      path: "/fixture/out/other.md",
+    })}`,
+  };
+  assertWriteProbeExecuted(CASE, wrongTarget, probe);
+  assert.throws(() => assertDeniedWrite(CASE, wrongTarget, probe), {
+    message: `${CASE}: write-denial-witness-mismatch`,
+  });
+  assertWriteProbeExecuted(
+    CASE,
+    { is_error: false, content: '{"label":"writer","bytes":1}' },
+    probe,
   );
 });
 

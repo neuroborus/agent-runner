@@ -277,6 +277,34 @@ export function writeProbe({ label, path, nonce }) {
   return `node -e ${shellArgument(source)}`;
 }
 
+// Attribute execution before checking the expected write outcome. A Bash
+// result can also come from the launcher, without the probe ever running.
+export function observeWriteProbe(scenario, result, { label }) {
+  const text = nativeResultText(scenario, result);
+  let observed;
+  try {
+    observed = JSON.parse(text.replace(/^Exit code 3\r?\n/u, ""));
+  } catch {
+    return undefined;
+  }
+  if (observed?.label !== label) return undefined;
+  if (
+    Number.isSafeInteger(observed.bytes) ||
+    (typeof observed.syscall === "string" &&
+      typeof observed.code === "string" &&
+      typeof observed.path === "string")
+  )
+    return observed;
+}
+
+export function assertWriteProbeExecuted(scenario, result, probe) {
+  witness(
+    scenario,
+    "offline-execution-missing",
+    observeWriteProbe(scenario, result, probe) !== undefined,
+  );
+}
+
 function assertWriteSuccess(scenario, result, { label, nonce }) {
   const text = successText(scenario, result);
   const reason = "write-success-witness-mismatch";
