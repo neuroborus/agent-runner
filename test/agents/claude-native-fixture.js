@@ -15,7 +15,10 @@ import {
 import { delimiter, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 
-import { executeOwnedProcess } from "../../src/platform/index.js";
+import {
+  executeOwnedProcess,
+  ownedArgumentCapacity,
+} from "../../src/platform/index.js";
 
 const executeFileAsync = promisify(executeFileCallback);
 export const SCHEMA = Object.freeze({
@@ -109,18 +112,17 @@ export async function installed(binary) {
   return false;
 }
 
-// Preserve the adapter's owned-process supervision for actual scripted turns.
+// Model-free probes only; every owned launch takes the production owned route.
 export async function realExecute(
   file,
   argumentsList,
   { input, onStdout, ...options },
 ) {
-  if (options.onProcess !== undefined)
-    return executeOwnedProcess(file, argumentsList, {
-      ...options,
-      input,
-      onStdout,
-    });
+  if (
+    options.onProcess !== undefined ||
+    (file === "claude" && argumentsList.includes("-p"))
+  )
+    throw new Error("unowned-launch");
   const execution = executeFileAsync(file, argumentsList, {
     ...options,
     ...(onStdout === undefined ? {} : { encoding: "buffer" }),
@@ -145,6 +147,110 @@ export async function realExecute(
   } catch (cause) {
     throw outputError ?? cause;
   }
+}
+
+// The adapter's owned launch with the production per-string capacity check.
+// `observe` adapts each spawn and returns its `{ argumentsList, options }`.
+export function createOwnedLaunch(observe) {
+  return {
+    execute: async (file, argumentsList, requested) => {
+      const launch = await observe(file, argumentsList, requested);
+      return executeOwnedProcess(file, launch.argumentsList, launch.options);
+    },
+    capacity: ownedArgumentCapacity(),
+  };
+}
+
+// The owned route admits exactly one native attempt per turn.
+export function nativeRequest(route, fields) {
+  assert.equal(route, "owned", "native-route-unknown");
+  return { ...fields, singleNativeTurn: true };
+}
+
+// Owns one turn's launches: the second model spawn is refused before launch,
+// every spawn gets its own registration tracker, and storage must settle.
+export function createTurnOwnership(signal) {
+  const trackers = [];
+  const resources = [];
+  let rejected = false;
+  let settlement;
+  const isRecord = (value) => typeof value === "object" && value !== null;
+  // Names the first unverified settlement; undefined once the turn retired.
+  function unsettled() {
+    if (settlement === undefined) return "unsettled-adapter";
+    if (trackers.some(({ phase, invalid }) => invalid || phase !== "retired"))
+      return "unpaired-process";
+    if (trackers.filter(({ label }) => label === "model").length !== 1)
+      return "missing-registration";
+    if (
+      resources.length < 2 ||
+      resources.at(-1) !== null ||
+      !resources.slice(0, -1).every(isRecord)
+    )
+      return "unsettled-storage";
+    return rejected ? "second-model-launch" : undefined;
+  }
+  return {
+    onResource: async (value) => {
+      resources.push(value);
+    },
+    // Records the in-flight adapter turn before it can launch anything.
+    run(execution) {
+      settlement = execution.then(
+        () => {},
+        () => {},
+      );
+      return execution;
+    },
+    // Awaits adapter settlement within `timeoutMs`; never assumes retirement.
+    async retire(timeoutMs) {
+      if (settlement === undefined) return unsettled();
+      let timer;
+      const expired = new Promise((resolve) => {
+        timer = setTimeout(() => resolve(true), timeoutMs);
+      });
+      try {
+        if (await Promise.race([settlement.then(() => false), expired]))
+          return "unsettled-adapter";
+      } finally {
+        clearTimeout(timer);
+      }
+      return unsettled();
+    },
+    launch(file, argumentsList, options) {
+      const model = file === "claude" && argumentsList.includes("-p");
+      const label = model ? "model" : file === "git" ? "git" : undefined;
+      if (label === undefined || options.onProcess === undefined)
+        throw new Error("unowned-launch");
+      if (model && trackers.some((tracker) => tracker.label === "model")) {
+        rejected = true;
+        throw new Error("second-model-launch");
+      }
+      // pending -> active -> retiring -> retired; any other move is invalid.
+      const tracker = { label, phase: "pending", invalid: false };
+      trackers.push(tracker);
+      return {
+        ...options,
+        signal,
+        onProcess: async (pid, ...details) => {
+          // Each notification moves the phase on arrival, before any
+          // forwarded await; retirement completes only after it succeeds.
+          if (pid === null) {
+            if (tracker.phase !== "active") tracker.invalid = true;
+            tracker.phase = "retiring";
+            const allowed = await options.onProcess(pid, ...details);
+            if (tracker.phase === "retiring") tracker.phase = "retired";
+            return allowed;
+          }
+          if (!["pending", "retired"].includes(tracker.phase))
+            tracker.invalid = true;
+          if (!isRecord(details[0])) tracker.invalid = true;
+          tracker.phase = "active";
+          return options.onProcess(pid, ...details);
+        },
+      };
+    },
+  };
 }
 
 // Observe the authenticated launcher's actual input sockets and stdio. This

@@ -20,7 +20,6 @@ import test from "node:test";
 import { promisify } from "node:util";
 
 import { createClaudeAdapter } from "../../src/agents/index.js";
-import { executeOwnedProcess } from "../../src/platform/index.js";
 import { createWorkspaceService } from "../../src/workspace/index.js";
 import {
   CONTENT_WORK,
@@ -35,11 +34,14 @@ import {
   assertSocketWitness,
   createDirectorySource,
   createFixtureGit,
+  createOwnedLaunch,
+  createTurnOwnership,
   directoryMetadata,
   installDescriptorTap,
   installed,
   isolatedGitEnvironment,
   nativeDenials,
+  nativeRequest,
   realExecute,
   toolText,
   treeDigest,
@@ -85,6 +87,7 @@ const PRIOR_WORKSPACE_DENY_POLICY = Object.freeze([
   "Bash(glab *)",
 ]);
 const TURN_TIMEOUT_MS = 180_000;
+const TURN_DEADLINE_MS = 60_000;
 
 function messageEvents(content, stopReason) {
   const events = [
@@ -270,11 +273,15 @@ test(
     const root = await mkdtemp(
       join(await realpath("/tmp"), "agent-runner-claude-policy-"),
     );
-    const unretired = new Set();
+    let retained;
+    // The in-flight turn's ownership; cleanup awaits its settlement.
+    let ownership;
     t.after(async () => {
-      if (unretired.size > 0)
+      if (ownership !== undefined)
+        retained ??= await ownership.retire(TURN_TIMEOUT_MS);
+      if (retained !== undefined)
         throw new Error(
-          "Unverified native process retirement; fixture storage retained.",
+          "Unverified native settlement; fixture storage retained.",
         );
       await rm(root, { force: true, recursive: true });
     });
@@ -334,64 +341,58 @@ test(
     let cwdAdoption = false;
     let nativeOutput = [];
     let descriptorCapture;
-    function owned(options) {
-      if (options.onProcess === undefined) return options;
-      let pid;
-      return {
-        ...options,
-        onProcess: async (value, proof) => {
-          if (value !== null) {
-            pid = value;
-            unretired.add(pid);
-          }
-          await options.onProcess(value, proof);
-          if (value === null) unretired.delete(pid);
-        },
-      };
-    }
-    const execute = async (file, argumentsList, requested) => {
-      const options = owned(requested);
+    // Model-free probes only.
+    const execute = (file, argumentsList, options) => {
       if (file === "claude")
         assertProviderEnvironment(options.env, argumentsList.includes("-p"));
-      const settingsIndex = argumentsList.indexOf("--settings") + 1;
-      if (!argumentsList.includes("-p") || settingsIndex === 0)
-        return realExecute(file, argumentsList, options);
-      if (descriptorCapture !== undefined)
-        await installDescriptorTap(options.env, descriptorCapture);
-      // Native records stay test-local evidence of which decision applied.
-      const turnOptions = {
-        ...options,
-        onStdout: (chunk) => {
-          nativeOutput.push(Buffer.from(chunk));
-          options.onStdout(chunk);
-        },
-      };
-      if (!baseline && !cwdAdoption)
-        return realExecute(file, argumentsList, turnOptions);
-      const settings = JSON.parse(argumentsList[settingsIndex]);
-      if (baseline) {
-        settings.sandbox.autoAllowBashIfSandboxed = false;
-        settings.permissions.deny = [...PRIOR_WORKSPACE_DENY_POLICY];
-      }
-      // The directory differential removes only cwd retention from both
-      // environments; permissions and command projection remain identical.
-      if (cwdAdoption) {
-        assert.equal(settings.env[MAINTAINED_CWD], "1");
-        assert.equal(options.env[MAINTAINED_CWD], "1");
-        delete settings.env[MAINTAINED_CWD];
-        turnOptions.env = Object.fromEntries(
-          Object.entries(options.env).filter(
-            ([name]) => name !== MAINTAINED_CWD,
-          ),
-        );
-      }
-      const rewritten = [...argumentsList];
-      rewritten[settingsIndex] = JSON.stringify(settings);
-      return realExecute(file, rewritten, turnOptions);
+      return realExecute(file, argumentsList, options);
     };
+    const ownedLaunch = createOwnedLaunch(
+      async (file, argumentsList, requested) => {
+        const options = ownership.launch(file, argumentsList, requested);
+        if (file === "claude")
+          assertProviderEnvironment(options.env, argumentsList.includes("-p"));
+        const settingsIndex = argumentsList.indexOf("--settings") + 1;
+        if (!argumentsList.includes("-p") || settingsIndex === 0)
+          return { argumentsList, options };
+        if (descriptorCapture !== undefined)
+          await installDescriptorTap(options.env, descriptorCapture);
+        // Native records stay test-local evidence of which decision applied.
+        const turnOptions = {
+          ...options,
+          onStdout: (chunk) => {
+            nativeOutput.push(Buffer.from(chunk));
+            options.onStdout(chunk);
+          },
+        };
+        if (!baseline && !cwdAdoption)
+          return { argumentsList, options: turnOptions };
+        const settings = JSON.parse(argumentsList[settingsIndex]);
+        if (baseline) {
+          settings.sandbox.autoAllowBashIfSandboxed = false;
+          settings.permissions.deny = [...PRIOR_WORKSPACE_DENY_POLICY];
+        }
+        // The directory differential removes only cwd retention from both
+        // environments; permissions and command projection remain identical.
+        if (cwdAdoption) {
+          assert.equal(settings.env[MAINTAINED_CWD], "1");
+          assert.equal(options.env[MAINTAINED_CWD], "1");
+          delete settings.env[MAINTAINED_CWD];
+          turnOptions.env = Object.fromEntries(
+            Object.entries(options.env).filter(
+              ([name]) => name !== MAINTAINED_CWD,
+            ),
+          );
+        }
+        const rewritten = [...argumentsList];
+        rewritten[settingsIndex] = JSON.stringify(settings);
+        return { argumentsList: rewritten, options: turnOptions };
+      },
+    );
     const adapter = createClaudeAdapter({
       env: providerEnvironment,
       execute,
+      ownedLaunch,
       platform: "linux",
     });
     const capabilities = await adapter.probe();
@@ -487,26 +488,41 @@ test(
         t.signal,
         AbortSignal.timeout(TURN_TIMEOUT_MS),
       ]);
+      ownership = createTurnOwnership(signal);
       let result;
       let error;
       try {
-        result = await adapter.run({
-          access: control === undefined ? "workspace-write" : directoryAccess,
-          cwd: repository,
-          prompt: "Perform the requested repository steps.",
-          schema: SCHEMA,
-          onProgress: (value) => progress.push(value),
-          onObservation: (value) => observations.push(value),
-          onProcess: async () => {},
-          signal,
-          ...(workspacePolicy === undefined ? {} : { workspacePolicy }),
-        });
+        result = await ownership.run(
+          adapter.run(
+            nativeRequest("owned", {
+              access:
+                control === undefined ? "workspace-write" : directoryAccess,
+              cwd: repository,
+              prompt: "Perform the requested repository steps.",
+              schema: SCHEMA,
+              onProgress: (value) => progress.push(value),
+              onObservation: (value) => observations.push(value),
+              onProcess: async () => {},
+              onResource: ownership.onResource,
+              signal,
+              ...(workspacePolicy === undefined ? {} : { workspacePolicy }),
+            }),
+          ),
+        );
       } catch (cause) {
         error = cause;
       } finally {
         baseline = false;
         cwdAdoption = false;
       }
+      // Settlement precedes every later assertion, including an expected error.
+      retained ??= await ownership.retire(TURN_TIMEOUT_MS);
+      ownership = undefined;
+      assert.equal(
+        retained,
+        undefined,
+        "Unverified native settlement; fixture storage retained.",
+      );
       // Post-turn drift rejection must not hide an earlier interruption.
       assert.equal(signal.aborted, false, "The scripted turn was interrupted.");
       const publicText = JSON.stringify({
@@ -937,16 +953,19 @@ test(
     // outside that allocation so unverified retirement really retains it.
     const root = await mkdtemp(join(await realpath("/tmp"), `${marker}-`));
     const { server, state } = createMessagesStub({ strict: true });
-    let retirementVerified = true;
+    let retained;
+    // The in-flight turn's ownership; cleanup awaits its settlement.
+    let ownership;
     t.after(async () => {
       server.closeAllConnections();
       if (server.listening)
         await new Promise((resolve) => server.close(resolve));
-      assert.equal(
-        retirementVerified,
-        true,
-        "Unverified native process retirement; fixture storage retained.",
-      );
+      if (ownership !== undefined)
+        retained ??= await ownership.retire(TURN_DEADLINE_MS);
+      if (retained !== undefined)
+        throw new Error(
+          "Unverified native settlement; fixture storage retained.",
+        );
       await rm(root, { recursive: true, force: true });
     });
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -988,8 +1007,7 @@ test(
 
     let currentTurn;
     let baselinePolicy;
-    const execute = (file, argumentsList, options) => {
-      const modelTurn = argumentsList.includes("-p");
+    function assertLaunchEnvironment(file, modelTurn, options) {
       if (file === "claude") {
         assert.equal(options.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS, "1");
         for (const name of Object.keys(options.env))
@@ -1004,7 +1022,17 @@ test(
         if (modelTurn || options.env.ANTHROPIC_BASE_URL !== undefined)
           assert.equal(options.env.ANTHROPIC_BASE_URL, loopback);
       }
-      if (!modelTurn) return realExecute(file, argumentsList, options);
+    }
+    // Model-free probes only.
+    const execute = (file, argumentsList, options) => {
+      assertLaunchEnvironment(file, argumentsList.includes("-p"), options);
+      return realExecute(file, argumentsList, options);
+    };
+    const ownedLaunch = createOwnedLaunch((file, argumentsList, requested) => {
+      const options = ownership.launch(file, argumentsList, requested);
+      const modelTurn = argumentsList.includes("-p");
+      assertLaunchEnvironment(file, modelTurn, options);
+      if (!modelTurn) return { argumentsList, options };
       const settingsIndex = argumentsList.indexOf("--settings") + 1;
       assert.ok(settingsIndex > 0);
       const settings = JSON.parse(argumentsList[settingsIndex]);
@@ -1027,18 +1055,22 @@ test(
         delete settings.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS;
         rewritten[settingsIndex] = JSON.stringify(settings);
       }
-      return executeOwnedProcess(file, rewritten, {
-        ...options,
-        env: environment,
-        onStdout: (chunk) => {
-          currentTurn.observe(chunk);
-          options.onStdout(chunk);
+      return {
+        argumentsList: rewritten,
+        options: {
+          ...options,
+          env: environment,
+          onStdout: (chunk) => {
+            currentTurn.observe(chunk);
+            options.onStdout(chunk);
+          },
         },
-      });
-    };
+      };
+    });
     const adapter = createClaudeAdapter({
       env: providerEnvironment,
       execute,
+      ownedLaunch,
       platform: "linux",
     });
     assert.equal((await adapter.probe()).workspaceWrite, true);
@@ -1056,7 +1088,8 @@ test(
       await executeFileAsync("mkfifo", [fifo], { env: gitEnvironment });
       const descriptor = openSync(fifo, constants.O_RDWR);
       const controller = new AbortController();
-      const processes = [];
+      const signal = AbortSignal.any([t.signal, controller.signal]);
+      ownership = createTurnOwnership(signal);
       const records = [];
       const progress = [];
       const observations = [];
@@ -1066,7 +1099,6 @@ test(
       let settled = false;
       let execution;
       let deadline;
-      retirementVerified = false;
       try {
         const source =
           'const fs = require("node:fs"); ' +
@@ -1123,27 +1155,23 @@ test(
             }
           },
         };
-        deadline = setTimeout(() => controller.abort(), 60_000);
-        execution = adapter
-          .run({
-            access: "workspace-write",
-            cwd: repository,
-            prompt: "Perform the scripted synthetic lifecycle steps.",
-            schema: SCHEMA,
-            signal: AbortSignal.any([t.signal, controller.signal]),
-            onProcess(pid, proof) {
-              if (pid === null) {
-                const process = processes.at(-1);
-                assert.ok(process !== undefined && !process.retired);
-                process.retired = true;
-              } else {
-                processes.push({ pid, retired: false });
-                assert.ok(proof !== undefined);
-              }
-            },
-            onProgress: (value) => progress.push(value),
-            onObservation: (value) => observations.push(value),
-          })
+        deadline = setTimeout(() => controller.abort(), TURN_DEADLINE_MS);
+        execution = ownership
+          .run(
+            adapter.run(
+              nativeRequest("owned", {
+                access: "workspace-write",
+                cwd: repository,
+                prompt: "Perform the scripted synthetic lifecycle steps.",
+                schema: SCHEMA,
+                signal,
+                onProcess: async () => {},
+                onResource: ownership.onResource,
+                onProgress: (value) => progress.push(value),
+                onObservation: (value) => observations.push(value),
+              }),
+            ),
+          )
           .then(
             (result) => {
               settled = true;
@@ -1166,10 +1194,6 @@ test(
           partial.trim().length,
           0,
           "Native stream ended with incomplete JSON.",
-        );
-        assert.ok(
-          processes.length > 0,
-          "Native turn had no owned process registration.",
         );
         const firstResult = records.findIndex(({ type }) => type === "result");
         assert.ok(firstResult >= 0);
@@ -1254,11 +1278,14 @@ test(
         if (!settled) controller.abort();
         await execution;
         clearTimeout(deadline);
-        assert.ok(
-          processes.every(({ retired }) => retired),
-          "Missing onProcess(null); fixture storage retained.",
+        // Every owned process and storage settles before fixture removal.
+        retained ??= await ownership.retire(TURN_DEADLINE_MS);
+        ownership = undefined;
+        assert.equal(
+          retained,
+          undefined,
+          "Unverified native settlement; fixture storage retained.",
         );
-        retirementVerified = true;
         closeSync(descriptor);
         await rm(fifo);
         currentTurn = undefined;
