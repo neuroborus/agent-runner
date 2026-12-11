@@ -1023,6 +1023,7 @@ for (const [checkpoint, atomicAssessment, evidenceOnly, unchangedRepair] of [
       atomicAssessment,
       evidenceOnly,
       unchangedRepair,
+      reuseFinalizationReceipt: true,
     });
     const {
       f,

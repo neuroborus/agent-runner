@@ -28,7 +28,13 @@ import {
 
 export async function createFindingOverrideCheckpoint(
   t,
-  { checkpoint, atomicAssessment = false, evidenceOnly, unchangedRepair },
+  {
+    checkpoint,
+    atomicAssessment = false,
+    evidenceOnly,
+    unchangedRepair,
+    reuseFinalizationReceipt = false,
+  },
 ) {
   const owned = reviewFindings("R1").findings[0];
   const replacement = {
@@ -51,6 +57,7 @@ export async function createFindingOverrideCheckpoint(
     mode: "independent",
     ownedFinding: owned,
     atomicAssessment,
+    reuseFinalizationReceipt,
     ...(evidenceOnly === "override" && {
       runId: "11111111-1111-4111-8111-111111111111",
     }),
