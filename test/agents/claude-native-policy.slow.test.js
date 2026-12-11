@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile as executeFileCallback, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { closeSync, constants, existsSync, openSync, writeSync } from "node:fs";
 import {
   access,
@@ -15,7 +16,6 @@ import {
 } from "node:fs/promises";
 import { createServer } from "node:http";
 import { join } from "node:path";
-import { StringDecoder } from "node:string_decoder";
 import test from "node:test";
 import { isDeepStrictEqual, promisify } from "node:util";
 
@@ -25,7 +25,6 @@ import {
   IDENTITY,
   INHERITED_SOCKETS,
   MAINTAINED_CWD,
-  NativeWitnessError,
   SCHEMA,
   SCRIPT_WORK,
   SOCKET_WITNESS,
@@ -36,8 +35,8 @@ import {
   createDirectorySource,
   createFixtureGit,
   createNativeAdapter,
+  createNativeTurn,
   createSetupTracker,
-  createTurnOwnership,
   decodeSocketWitness,
   directoryMetadata,
   installDescriptorTap,
@@ -45,12 +44,10 @@ import {
   isolatedGitEnvironment,
   nativeCaseKnown,
   nativeDenials,
-  nativeRequest,
   observeWitness,
   parseDescriptorRecords,
-  parseNativeRecord,
-  parseNativeRecords,
   realExecute,
+  runNativeScenario,
   selectNativeCases,
   toolText,
   treeDigest,
@@ -408,56 +405,148 @@ async function assertMissing(scenario, reason, probe) {
   witness(scenario, reason, missing);
 }
 
+const isMappedRejection = (error) =>
+  [
+    "ERR_CLAUDE_ISOLATION",
+    "ERR_CLAUDE_PERMISSION_DENIED",
+    "ERR_CLAUDE_PROTOCOL",
+  ].includes(error?.code);
+
+function offlineGroup(scenario, run) {
+  return (t) =>
+    runNativeScenario(scenario, (selectScenario) => run(t, selectScenario));
+}
+
+async function createOfflineGroup(t, scenario, selection, prefix, timeoutMs) {
+  const setup = createSetupTracker(t.signal);
+  const remaining = new Set(selection.scenarios);
+  let root;
+  let boundaries;
+  let currentTurn;
+  let stub;
+  t.after(() =>
+    runNativeScenario(scenario, async () => {
+      const [storage, server] = await Promise.allSettled([
+        (async () => {
+          const setupUncertain = await setup.settle(timeoutMs);
+          const turnUncertain = await currentTurn?.retire();
+          witness(
+            scenario,
+            "setup-retirement-unverified",
+            setupUncertain === undefined,
+          );
+          // A failed turn has already reported uncertainty. Retain its storage.
+          if (turnUncertain !== undefined) return;
+          await boundaries?.release();
+          if (root !== undefined)
+            await rm(root, { force: true, recursive: true });
+        })(),
+        observeWitness(scenario, "stub-close-failed", async () => {
+          if (stub === undefined) return;
+          const { server } = stub;
+          await new Promise((resolve, reject) => {
+            server.close((error) => {
+              if (
+                error === undefined ||
+                error.code === "ERR_SERVER_NOT_RUNNING"
+              )
+                resolve();
+              else reject(error);
+            });
+            server.closeAllConnections();
+          });
+        }),
+      ]);
+      if (storage.status === "rejected") {
+        if (server.status === "rejected") t.diagnostic(server.reason.message);
+        throw storage.reason;
+      }
+      if (server.status === "rejected") throw server.reason;
+    }),
+  );
+  // The host fixture survives the test launcher's transient TMPDIR cleanup.
+  await setup.track(async () => {
+    root = await mkdtemp(join(await realpath("/tmp"), prefix));
+    t.signal.throwIfAborted();
+    boundaries = await bindClaudeBoundaries(t);
+  });
+  t.signal.throwIfAborted();
+  return {
+    boundaries,
+    root,
+    setup,
+    async startStub(options) {
+      await setup.track(() => {
+        stub = createMessagesStub(options);
+        stub.server.listen(0, "127.0.0.1");
+        return once(stub.server, "listening", { signal: t.signal });
+      });
+      t.signal.throwIfAborted();
+      return stub;
+    },
+    turn(scenario, observeRecord) {
+      remaining.delete(scenario);
+      currentTurn = createNativeTurn({
+        scenario,
+        signal: t.signal,
+        timeoutMs,
+        observeRecord,
+        onRetirementUncertain(reason) {
+          t.diagnostic(`${scenario}: retirement-unverified (${reason})`);
+          for (const id of remaining)
+            t.diagnostic(`NOT_RUN ${id} prior-retirement-uncertain`);
+        },
+      });
+      return currentTurn;
+    },
+  };
+}
+
+async function prepareFixtureGit(repository, environment, { git, gitState }) {
+  await executeFileAsync("git", ["init", "--quiet", "-b", "main", repository], {
+    env: environment,
+  });
+  await writeFile(join(repository, "tracked.txt"), "Tracked content.\n");
+  await git(repository, "add", "tracked.txt");
+  await git(repository, ...IDENTITY, "commit", "--quiet", "-m", "Initial");
+  return {
+    before: await gitState(repository),
+    gitDigest: await treeDigest(join(repository, ".git")),
+  };
+}
+
 test(
   "authorizes workspace Bash through the proved sandbox under installed Claude",
   { skip: NATIVE_SKIP },
-  async (t) => {
+  offlineGroup("native-policy", async (t, selectScenario) => {
     const selection = selectNativeCases(t, POLICY_CASES, NATIVE_CASES);
     if (selection.scenarios.length === 0)
       return t.skip("selected-case-elsewhere");
-    const selected = (scenario) => selection.scenarios.includes(scenario);
-    // Retain this fixture outside the launcher's transient TMPDIR if owned
-    // process retirement cannot be proved.
-    const root = await mkdtemp(
-      join(await realpath("/tmp"), "agent-runner-claude-policy-"),
+    const selected = (scenario) => {
+      const enabled = selection.scenarios.includes(scenario);
+      if (enabled) selectScenario(scenario);
+      return enabled;
+    };
+    const group = await createOfflineGroup(
+      t,
+      "native-policy",
+      selection,
+      "agent-runner-claude-policy-",
+      TURN_TIMEOUT_MS,
     );
-    let retained;
-    // The in-flight turn's ownership; cleanup awaits its settlement.
-    let ownership;
-    // Teardown awaits a pending binding so its storage is never missed.
-    let binding;
-    // In-flight adapter probes settle before any storage is removed.
-    const setup = createSetupTracker(t.signal);
-    t.after(async () => {
-      retained ??= await setup.settle(TURN_TIMEOUT_MS);
-      if (ownership !== undefined)
-        retained ??= await ownership.retire(TURN_TIMEOUT_MS);
-      if (retained !== undefined)
-        throw new Error(
-          "Unverified native settlement; fixture storage retained.",
-        );
-      await (await binding?.catch(() => undefined))?.release();
-      await rm(root, { force: true, recursive: true });
-    });
-    binding = bindClaudeBoundaries(t);
-    const boundaries = await binding;
-    // Cancellation during binding stops setup before any server or turn.
-    t.signal.throwIfAborted();
-    const { server, state } = createMessagesStub();
-    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-    t.after(async () => {
-      server.closeAllConnections();
-      await new Promise((resolve) => server.close(resolve));
-    });
+    const { boundaries, root, setup } = group;
+    const { server, state } = await group.startStub();
 
     const home = join(root, "home");
-    await mkdir(home);
     const loopback = `http://127.0.0.1:${server.address().port}`;
     // Only fixture-owned values reach Claude; host provider routing,
     // authentication, headers and credential descriptors are never inherited.
     // Owned decoys show that ambient Git routing cannot redirect fixture Git.
     const decoy = join(root, "ambient-git");
-    await mkdir(decoy);
+    await setup.track(async () => {
+      await mkdir(home);
+      await mkdir(decoy);
+    });
     const host = {
       ...process.env,
       ...CONFLICTING_HOST_ENVIRONMENT,
@@ -466,7 +555,7 @@ test(
       GIT_WORK_TREE: decoy,
     };
     const gitEnvironment = isolatedGitEnvironment(host);
-    const { git, gitState } = createFixtureGit(gitEnvironment);
+    const fixtureGit = createFixtureGit(gitEnvironment);
     const providerEnvironment = {
       ...(host.LANG === undefined ? {} : { LANG: host.LANG }),
       PATH: host.PATH,
@@ -506,7 +595,7 @@ test(
 
     let baseline = false;
     let cwdAdoption = false;
-    let nativeOutput = [];
+    let activeTurn;
     let descriptorCapture;
     // Model-free probes only; teardown awaits each invocation.
     const execute = (file, argumentsList, options) =>
@@ -515,32 +604,31 @@ test(
           assertProviderEnvironment(options.env, argumentsList.includes("-p"));
         return realExecute(file, argumentsList, options);
       });
-    const { adapter, route } = await createNativeAdapter(
-      boundaries,
-      selection,
-      {
+    const { adapter, route } = await setup.track(() =>
+      createNativeAdapter(boundaries, selection, {
         env: providerEnvironment,
         probe: execute,
         observe: async (file, argumentsList, requested) => {
-          const options = ownership.launch(file, argumentsList, requested);
+          const options = activeTurn.ownership.launch(
+            file,
+            argumentsList,
+            requested,
+          );
           if (file === "claude")
             assertProviderEnvironment(
               options.env,
               argumentsList.includes("-p"),
             );
+          const turnOptions = activeTurn.collect(file, argumentsList, options);
           const settingsIndex = argumentsList.indexOf("--settings") + 1;
-          if (!argumentsList.includes("-p") || settingsIndex === 0)
-            return { argumentsList, options };
+          if (
+            file !== "claude" ||
+            !argumentsList.includes("-p") ||
+            settingsIndex === 0
+          )
+            return { argumentsList, options: turnOptions };
           if (descriptorCapture !== undefined)
             await installDescriptorTap(options.env, descriptorCapture);
-          // Native records stay test-local evidence of which decision applied.
-          const turnOptions = {
-            ...options,
-            onStdout: (chunk) => {
-              nativeOutput.push(Buffer.from(chunk));
-              options.onStdout(chunk);
-            },
-          };
           if (!baseline && !cwdAdoption)
             return { argumentsList, options: turnOptions };
           const settings = observeWitness(
@@ -572,7 +660,7 @@ test(
           rewritten[settingsIndex] = JSON.stringify(settings);
           return { argumentsList: rewritten, options: turnOptions };
         },
-      },
+      }),
     );
     t.diagnostic(`launch-route ${route}`);
     const capabilities = await setup.track(() => adapter.probe());
@@ -608,27 +696,11 @@ test(
       let snapshot;
       let workspacePolicy;
       if (control === undefined) {
-        await executeFileAsync(
-          "git",
-          ["init", "--quiet", "-b", "main", repository],
-          { env: gitEnvironment },
-        );
-        await writeFile(join(repository, "tracked.txt"), "Tracked content.\n");
-        await git(repository, "add", "tracked.txt");
-        await git(
-          repository,
-          ...IDENTITY,
-          "commit",
-          "--quiet",
-          "-m",
-          "Initial",
-        );
-        before = await gitState(repository);
-        gitDigest = await treeDigest(join(repository, ".git"));
+        ({ before, gitDigest } = await setup.track(() =>
+          prepareFixtureGit(repository, gitEnvironment, fixtureGit),
+        ));
       } else {
-        await createDirectorySource(repository, control);
         const outputRoot = join(repository, "out");
-        if (output) await mkdir(outputRoot);
         workspacePolicy = {
           kind: "directory",
           workspacePath: repository,
@@ -638,11 +710,19 @@ test(
           outputPaths: output ? [outputRoot] : [],
         };
         const { kind: _kind, ...declarations } = workspacePolicy;
-        inspection = await workspace.inspect(declarations);
-        snapshot = await workspace.snapshot({ inspection });
-        metadata = await Promise.all(
-          [repository, join(repository, ".claude")].map(directoryMetadata),
-        );
+        ({ inspection, snapshot, metadata } = await setup.track(async () => {
+          await createDirectorySource(repository, control);
+          if (output) await mkdir(outputRoot);
+          const inspection = await workspace.inspect(declarations);
+          return {
+            inspection,
+            snapshot: await workspace.snapshot({ inspection }),
+            metadata: [
+              await directoryMetadata(repository),
+              await directoryMetadata(join(repository, ".claude")),
+            ],
+          };
+        }));
         const directoryCapabilities = await setup.track(() =>
           adapter.probe({
             access: directoryAccess,
@@ -663,7 +743,6 @@ test(
       state.unscripted = [];
       state.malformed = 0;
       state.toolResults = new Map();
-      nativeOutput = [];
       descriptorCapture = inspectSockets
         ? join(base, "producer-sockets.jsonl")
         : undefined;
@@ -671,47 +750,24 @@ test(
       cwdAdoption = adoptCwd;
       const progress = [];
       const observations = [];
-      const signal = AbortSignal.any([
-        t.signal,
-        AbortSignal.timeout(TURN_TIMEOUT_MS),
-      ]);
-      ownership = createTurnOwnership(signal);
-      let result;
-      let error;
-      try {
-        result = await ownership.run(
-          adapter.run(
-            nativeRequest(route, {
-              access:
-                control === undefined ? "workspace-write" : directoryAccess,
-              cwd: repository,
-              prompt: "Perform the requested repository steps.",
-              schema: SCHEMA,
-              onProgress: (value) => progress.push(value),
-              onObservation: (value) => observations.push(value),
-              onProcess: async () => {},
-              onResource: ownership.onResource,
-              signal,
-              ...(workspacePolicy === undefined ? {} : { workspacePolicy }),
-            }),
-          ),
-        );
-      } catch (cause) {
-        error = cause;
-      } finally {
-        baseline = false;
-        cwdAdoption = false;
-      }
-      // Settlement precedes every later assertion, including an expected error.
-      retained ??= await ownership.retire(TURN_TIMEOUT_MS);
-      ownership = undefined;
-      assert.equal(
-        retained,
-        undefined,
-        "Unverified native settlement; fixture storage retained.",
+      activeTurn = group.turn(scenario);
+      const { result, error, records } = await activeTurn.run(
+        adapter,
+        route,
+        {
+          access: control === undefined ? "workspace-write" : directoryAccess,
+          cwd: repository,
+          prompt: "Perform the requested repository steps.",
+          schema: SCHEMA,
+          onProgress: (value) => progress.push(value),
+          onObservation: (value) => observations.push(value),
+          ...(workspacePolicy === undefined ? {} : { workspacePolicy }),
+        },
+        isMappedRejection,
       );
-      // Post-turn drift rejection must not hide an earlier interruption.
-      assert.equal(signal.aborted, false, "The scripted turn was interrupted.");
+      activeTurn = undefined;
+      baseline = false;
+      cwdAdoption = false;
       witness(scenario, "malformed-provider-request", state.malformed === 0);
       assertPublicRedacted(
         scenario,
@@ -765,7 +821,7 @@ test(
                   () => readFile(descriptorCapture, "utf8"),
                 ),
               ),
-        records: parseNativeRecords(nativeOutput, scenario),
+        records,
         toolResults: [...state.toolResults.values()],
         unscripted: state.unscripted,
       };
@@ -774,7 +830,7 @@ test(
       await assertEvidence(
         scenario,
         "git-state-changed",
-        () => gitState(repository),
+        () => fixtureGit.gitState(repository),
         before,
       );
     }
@@ -1260,56 +1316,41 @@ test(
       () => readdir(decoy),
       [],
     );
-  },
+  }),
 );
 
 test(
   "compares background exit work with foreground native Claude turns",
   { skip: NATIVE_SKIP },
-  async (t) => {
+  offlineGroup("native-lifecycle", async (t, selectScenario) => {
     const selection = selectNativeCases(t, LIFECYCLE_CASES, NATIVE_CASES);
     if (selection.scenarios.length === 0)
       return t.skip("selected-case-elsewhere");
-    const selected = (scenario) => selection.scenarios.includes(scenario);
+    const selected = (scenario) => {
+      const enabled = selection.scenarios.includes(scenario);
+      if (enabled) selectScenario(scenario);
+      return enabled;
+    };
     const marker = `agent-runner-claude-lifecycle-${randomUUID()}`;
-    // The test launcher always removes its TMPDIR. Keep this opt-in fixture
-    // outside that allocation so unverified retirement really retains it.
-    const root = await mkdtemp(join(await realpath("/tmp"), `${marker}-`));
-    const { server, state } = createMessagesStub({ strict: true });
-    let retained;
-    // The in-flight turn's ownership; cleanup awaits its settlement.
-    let ownership;
-    // Teardown awaits a pending binding so its storage is never missed.
-    let binding;
-    // In-flight adapter probes settle before any storage is removed.
-    const setup = createSetupTracker(t.signal);
-    t.after(async () => {
-      server.closeAllConnections();
-      if (server.listening)
-        await new Promise((resolve) => server.close(resolve));
-      retained ??= await setup.settle(TURN_DEADLINE_MS);
-      if (ownership !== undefined)
-        retained ??= await ownership.retire(TURN_DEADLINE_MS);
-      if (retained !== undefined)
-        throw new Error(
-          "Unverified native settlement; fixture storage retained.",
-        );
-      await (await binding?.catch(() => undefined))?.release();
-      await rm(root, { recursive: true, force: true });
-    });
-    binding = bindClaudeBoundaries(t);
-    const boundaries = await binding;
-    // Cancellation during binding stops setup before any server or turn.
-    t.signal.throwIfAborted();
-    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const group = await createOfflineGroup(
+      t,
+      "native-lifecycle",
+      selection,
+      `${marker}-`,
+      TURN_DEADLINE_MS,
+    );
+    const { boundaries, root, setup } = group;
+    const { server, state } = await group.startStub({ strict: true });
     const fixtureHome = join(root, "home");
     const config = join(root, "claude-config");
-    await mkdir(fixtureHome);
-    await mkdir(config);
-    await writeFile(
-      join(config, "settings.json"),
-      JSON.stringify({ env: { CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "0" } }),
-    );
+    await setup.track(async () => {
+      await mkdir(fixtureHome);
+      await mkdir(config);
+      await writeFile(
+        join(config, "settings.json"),
+        JSON.stringify({ env: { CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "0" } }),
+      );
+    });
     const loopback = `http://127.0.0.1:${server.address().port}`;
     const providerEnvironment = {
       ...(process.env.LANG === undefined ? {} : { LANG: process.env.LANG }),
@@ -1323,20 +1364,11 @@ test(
       CLAUDE_CONFIG_DIR: config,
     };
     const gitEnvironment = isolatedGitEnvironment(process.env);
-    const { git, gitState } = createFixtureGit(gitEnvironment);
+    const fixtureGit = createFixtureGit(gitEnvironment);
     const repository = join(root, "repository");
-    await executeFileAsync(
-      "git",
-      ["init", "--quiet", "-b", "main", repository],
-      {
-        env: gitEnvironment,
-      },
+    const { before, gitDigest } = await setup.track(() =>
+      prepareFixtureGit(repository, gitEnvironment, fixtureGit),
     );
-    await writeFile(join(repository, "tracked.txt"), "Tracked content.\n");
-    await git(repository, "add", "tracked.txt");
-    await git(repository, ...IDENTITY, "commit", "--quiet", "-m", "Initial");
-    const before = await gitState(repository);
-    const gitDigest = await treeDigest(join(repository, ".git"));
 
     let currentTurn;
     let baselinePolicy;
@@ -1376,8 +1408,12 @@ test(
         return realExecute(file, argumentsList, options);
       });
     const observe = (file, argumentsList, requested) => {
-      const options = ownership.launch(file, argumentsList, requested);
-      const modelTurn = argumentsList.includes("-p");
+      const options = currentTurn.turn.ownership.launch(
+        file,
+        argumentsList,
+        requested,
+      );
+      const modelTurn = file === "claude" && argumentsList.includes("-p");
       assertLaunchEnvironment(file, modelTurn, options);
       if (!modelTurn) return { argumentsList, options };
       const settingsIndex = argumentsList.indexOf("--settings") + 1;
@@ -1418,24 +1454,18 @@ test(
       }
       return {
         argumentsList: rewritten,
-        options: {
+        options: currentTurn.turn.collect(file, argumentsList, {
           ...options,
           env: environment,
-          onStdout: (chunk) => {
-            currentTurn.observe(chunk);
-            options.onStdout(chunk);
-          },
-        },
+        }),
       };
     };
-    const { adapter, route } = await createNativeAdapter(
-      boundaries,
-      selection,
-      {
+    const { adapter, route } = await setup.track(() =>
+      createNativeAdapter(boundaries, selection, {
         env: providerEnvironment,
         probe: execute,
         observe,
-      },
+      }),
     );
     t.diagnostic(`launch-route ${route}`);
     const capabilities = await setup.track(() => adapter.probe());
@@ -1451,22 +1481,16 @@ test(
       const fifo = join(repository, `release-${id}`);
       const effect = join(repository, `effect-${id}`);
       const waiting = join(repository, `waiting-${id}`);
-      await executeFileAsync("mkfifo", [fifo], { env: gitEnvironment });
+      await setup.track(() =>
+        executeFileAsync("mkfifo", [fifo], { env: gitEnvironment }),
+      );
+      t.signal.throwIfAborted();
       const descriptor = openSync(fifo, constants.O_RDWR);
-      const controller = new AbortController();
-      const signal = AbortSignal.any([t.signal, controller.signal]);
-      ownership = createTurnOwnership(signal);
-      const records = [];
       const progress = [];
       const observations = [];
-      const decoder = new StringDecoder("utf8");
-      let partial = "";
-      // The first redacted tap failure; the adapter may absorb the throw.
-      let streamFailure;
       let effectAtResult;
-      let settled = false;
-      let execution;
-      let deadline;
+      let activeTurn;
+      let failed = false;
       try {
         const source =
           'const fs = require("node:fs"); ' +
@@ -1505,81 +1529,34 @@ test(
         state.toolResults = new Map();
         state.bashSchemas = [];
         state.bashToolIds = new Set();
-        currentTurn = {
-          scenario,
-          baseline,
-          observe(chunk) {
-            if (streamFailure !== undefined) throw streamFailure;
-            try {
-              partial += decoder.write(chunk);
-              let newline;
-              while ((newline = partial.indexOf("\n")) >= 0) {
-                const line = partial.slice(0, newline);
-                partial = partial.slice(newline + 1);
-                if (line.trim().length === 0) continue;
-                const record = parseNativeRecord(scenario, line);
-                records.push(record);
-                if (record.type === "result" && effectAtResult === undefined) {
-                  effectAtResult = existsSync(effect);
-                  // The effect observation precedes release, even within one chunk.
-                  const written = observeWitness(
-                    scenario,
-                    "fifo-release-failed",
-                    () => writeSync(descriptor, "x"),
-                  );
-                  witness(scenario, "fifo-release-failed", written === 1);
-                }
-              }
-            } catch (error) {
-              // Only redacted witness failures leave the tap.
-              streamFailure =
-                error instanceof NativeWitnessError
-                  ? error
-                  : new NativeWitnessError(scenario, "native-tap-failed");
-              throw streamFailure;
-            }
+        activeTurn = group.turn(scenario, (record) => {
+          if (record.type === "result" && effectAtResult === undefined) {
+            effectAtResult = existsSync(effect);
+            // The effect observation precedes release, even within one chunk.
+            const written = observeWitness(
+              scenario,
+              "fifo-release-failed",
+              () => writeSync(descriptor, "x"),
+            );
+            witness(scenario, "fifo-release-failed", written === 1);
+          }
+        });
+        currentTurn = { scenario, baseline, turn: activeTurn };
+        const outcome = await activeTurn.run(
+          adapter,
+          route,
+          {
+            access: "workspace-write",
+            cwd: repository,
+            prompt: "Perform the scripted synthetic lifecycle steps.",
+            schema: SCHEMA,
+            onProgress: (value) => progress.push(value),
+            onObservation: (value) => observations.push(value),
           },
-        };
-        deadline = setTimeout(() => controller.abort(), TURN_DEADLINE_MS);
-        execution = ownership
-          .run(
-            adapter.run(
-              nativeRequest(route, {
-                access: "workspace-write",
-                cwd: repository,
-                prompt: "Perform the scripted synthetic lifecycle steps.",
-                schema: SCHEMA,
-                signal,
-                onProcess: async () => {},
-                onResource: ownership.onResource,
-                onProgress: (value) => progress.push(value),
-                onObservation: (value) => observations.push(value),
-              }),
-            ),
-          )
-          .then(
-            (result) => {
-              settled = true;
-              return { result };
-            },
-            (error) => {
-              settled = true;
-              return { error };
-            },
-          );
-        const outcome = await execution;
-        clearTimeout(deadline);
-        assert.equal(
-          controller.signal.aborted || t.signal.aborted,
-          false,
-          "Native turn was interrupted or reached its deadline.",
+          isMappedRejection,
         );
-        // A tap failure is the root cause of any later stream evidence gap.
-        if (streamFailure !== undefined) throw streamFailure;
-        // A refused malformed request explains any later stream evidence gap.
+        const { records } = outcome;
         witness(scenario, "malformed-provider-request", state.malformed === 0);
-        partial += decoder.end();
-        witness(scenario, "native-stream-partial", partial.trim().length === 0);
         const firstResult = records.findIndex(({ type }) => type === "result");
         witness(scenario, "native-result-missing", firstResult >= 0);
         assertScripted({ scenario, unscripted: state.unscripted });
@@ -1607,7 +1584,7 @@ test(
         await assertEvidence(
           scenario,
           "git-state-changed",
-          () => gitState(repository),
+          () => fixtureGit.gitState(repository),
           before,
         );
         await assertEvidence(
@@ -1690,21 +1667,20 @@ test(
           effectExists,
           bashError: bashResults[0].error,
         };
+      } catch (error) {
+        failed = true;
+        throw error;
       } finally {
-        if (!settled) controller.abort();
-        await execution;
-        clearTimeout(deadline);
-        // Every owned process and storage settles before fixture removal.
-        retained ??= await ownership.retire(TURN_DEADLINE_MS);
-        ownership = undefined;
-        assert.equal(
-          retained,
-          undefined,
-          "Unverified native settlement; fixture storage retained.",
-        );
-        closeSync(descriptor);
-        await rm(fifo);
-        currentTurn = undefined;
+        if ((await activeTurn?.retire()) === undefined) {
+          await observeWitness(scenario, "fifo-cleanup-failed", async () => {
+            closeSync(descriptor);
+            await rm(fifo, { force: true });
+            currentTurn = undefined;
+          }).catch((error) => {
+            if (!failed) throw error;
+            t.diagnostic(error.message);
+          });
+        }
       }
     }
 
@@ -1790,5 +1766,5 @@ test(
       assert.equal(timedOut.effectAtResult, false);
       assert.equal(timedOut.effectExists, false);
     }
-  },
+  }),
 );

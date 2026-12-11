@@ -8,6 +8,7 @@ import {
   lstat,
   mkdir,
   mkdtemp,
+  open,
   readFile,
   readdir,
   realpath,
@@ -21,6 +22,9 @@ import { promisify } from "node:util";
 
 const executeFileAsync = promisify(executeFileCallback);
 const CHECKOUT = fileURLToPath(new URL("../../", import.meta.url));
+const MAX_NATIVE_RECORD_BYTES = 8 * 1024 * 1024;
+const MAX_LIVE_SETTINGS_BYTES = 64 * 1024;
+const stdoutCollectors = new WeakMap();
 export const SCHEMA = Object.freeze({
   type: "object",
   properties: { ok: { type: "boolean" } },
@@ -82,6 +86,18 @@ export function observeWitness(scenario, reason, produce) {
       : value;
   } catch {
     return redact();
+  }
+}
+
+export async function runNativeScenario(initialScenario, run) {
+  let scenario = initialScenario;
+  try {
+    return await run((id) => {
+      scenario = id;
+    });
+  } catch (error) {
+    if (error instanceof NativeWitnessError) throw error;
+    throw new NativeWitnessError(scenario, "scenario-failed");
   }
 }
 
@@ -318,6 +334,119 @@ const within = (root, path) => {
   return child === "" || (child !== ".." && !child.startsWith(`..${sep}`));
 };
 
+const STAT_IDENTITY = ["dev", "ino", "uid", "mode"];
+const DIRECTORY_STAT = [...STAT_IDENTITY, "mtimeNs", "ctimeNs"];
+const SETTINGS_STAT = [...DIRECTORY_STAT, "nlink", "size"];
+const sameStat = (left, right, fields) =>
+  fields.every((field) => left[field] === right[field]);
+
+// Read only settings.json through the verified directory descriptor. The
+// directory opener is injectable to exercise path replacement deterministically.
+export function readLiveProfile(
+  profile,
+  fixtureRoot,
+  { openDirectory = open } = {},
+) {
+  return observeWitness("live-preflight", "live-profile-invalid", async () => {
+    function requireProfile(condition) {
+      witness("live-preflight", "live-profile-invalid", condition);
+    }
+    const statOptions = { bigint: true };
+    const uid = BigInt(process.getuid());
+    requireProfile(
+      isAbsolute(profile) && (await realpath(profile)) === profile,
+    );
+    const roots = await Promise.all([
+      realpath(CHECKOUT),
+      realpath(fixtureRoot),
+    ]);
+    requireProfile(roots.every((root) => !within(root, profile)));
+    const original = await lstat(profile, statOptions);
+    requireProfile(
+      original.isDirectory() &&
+        original.uid === uid &&
+        (original.mode & 0o7777n) === 0o700n,
+    );
+    const directory = await openDirectory(
+      profile,
+      constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+    );
+    try {
+      const directoryFd = `/proc/self/fd/${directory.fd}`;
+      async function verifyDirectory() {
+        requireProfile(
+          sameStat(
+            original,
+            await directory.stat(statOptions),
+            DIRECTORY_STAT,
+          ) &&
+            sameStat(
+              original,
+              await lstat(profile, statOptions),
+              DIRECTORY_STAT,
+            ) &&
+            (await realpath(directoryFd)) === profile,
+        );
+      }
+      await verifyDirectory();
+      const path = join(directoryFd, "settings.json");
+      const before = await lstat(path, statOptions).catch((error) => {
+        if (error?.code === "ENOENT") return undefined;
+        throw error;
+      });
+      let settings;
+      if (before !== undefined) {
+        requireProfile(
+          before.isFile() &&
+            before.uid === uid &&
+            before.dev === original.dev &&
+            before.nlink === 1n &&
+            before.size <= BigInt(MAX_LIVE_SETTINGS_BYTES),
+        );
+        const file = await open(
+          path,
+          constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+        );
+        try {
+          requireProfile(
+            sameStat(before, await file.stat(statOptions), SETTINGS_STAT),
+          );
+          const bytes = Buffer.alloc(MAX_LIVE_SETTINGS_BYTES + 1);
+          let size = 0;
+          while (size < bytes.length) {
+            const { bytesRead } = await file.read(
+              bytes,
+              size,
+              bytes.length - size,
+            );
+            if (bytesRead === 0) break;
+            size += bytesRead;
+          }
+          requireProfile(
+            size <= MAX_LIVE_SETTINGS_BYTES && BigInt(size) === before.size,
+          );
+          requireProfile(
+            sameStat(before, await file.stat(statOptions), SETTINGS_STAT) &&
+              sameStat(before, await lstat(path, statOptions), SETTINGS_STAT),
+          );
+          settings = JSON.parse(
+            new TextDecoder("utf-8", { fatal: true }).decode(
+              bytes.subarray(0, size),
+            ),
+          );
+          requireProfile(isPlainRecord(settings));
+        } finally {
+          await file.close();
+        }
+      }
+      await verifyDirectory();
+      return settings;
+    } finally {
+      await directory.close();
+    }
+  });
+}
+
 // Binds the adapter, platform and workspace boundaries to the checkout, or to
 // an installed candidate verified against its receipt, archive and commit.
 export async function bindClaudeBoundaries(t) {
@@ -463,11 +592,16 @@ export async function createNativeAdapter(
     });
   const launch = async (file, argumentsList, requested) => {
     const spawn = await observe(file, argumentsList, requested);
-    return platform.executeOwnedProcess(
-      file,
-      spawn.argumentsList,
-      spawn.options,
-    );
+    const collector = stdoutCollectors.get(spawn.options.onStdout);
+    try {
+      return await platform.executeOwnedProcess(
+        file,
+        spawn.argumentsList,
+        spawn.options,
+      );
+    } finally {
+      collector?.finish();
+    }
   };
   if (typeof platform.ownedArgumentCapacity === "function") {
     witness(
@@ -574,6 +708,9 @@ export function nativeRequest(route, fields) {
   return route === "owned" ? { ...request, singleNativeTurn: true } : request;
 }
 
+const isModelLaunch = (file, argumentsList) =>
+  file === "claude" && argumentsList.includes("-p");
+
 // Owns one turn's launches: the second model spawn is refused before launch,
 // every spawn gets its own registration tracker, and storage must settle.
 export function createTurnOwnership(signal) {
@@ -581,7 +718,6 @@ export function createTurnOwnership(signal) {
   const resources = [];
   let rejected = false;
   let settlement;
-  const isRecord = (value) => typeof value === "object" && value !== null;
   // Names the first unverified settlement; undefined once the turn retired.
   function unsettled() {
     if (settlement === undefined) return "unsettled-adapter";
@@ -592,7 +728,7 @@ export function createTurnOwnership(signal) {
     if (
       resources.length < 2 ||
       resources.at(-1) !== null ||
-      !resources.slice(0, -1).every(isRecord)
+      !resources.slice(0, -1).every(isPlainRecord)
     )
       return "unsettled-storage";
     return rejected ? "second-model-launch" : undefined;
@@ -625,7 +761,7 @@ export function createTurnOwnership(signal) {
       return unsettled();
     },
     launch(file, argumentsList, options) {
-      const model = file === "claude" && argumentsList.includes("-p");
+      const model = isModelLaunch(file, argumentsList);
       const label = model ? "model" : file === "git" ? "git" : undefined;
       if (label === undefined || options.onProcess === undefined)
         throw new Error("unowned-launch");
@@ -649,14 +785,172 @@ export function createTurnOwnership(signal) {
             if (tracker.phase === "retiring") tracker.phase = "retired";
             return allowed;
           }
-          if (!["pending", "retired"].includes(tracker.phase))
+          if (tracker.phase !== "pending") tracker.invalid = true;
+          if (!Number.isInteger(pid) || pid <= 0 || !isPlainRecord(details[0]))
             tracker.invalid = true;
-          if (!isRecord(details[0])) tracker.invalid = true;
           tracker.phase = "active";
           return options.onProcess(pid, ...details);
         },
       };
     },
+  };
+}
+
+function createNativeCollector(scenario, observeRecord) {
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let parts = [];
+  let size = 0;
+  let records = [];
+  let failure;
+  let discarded = false;
+  function capture(read) {
+    if (discarded) return;
+    if (failure !== undefined) throw failure;
+    try {
+      read();
+    } catch (error) {
+      failure =
+        error instanceof NativeWitnessError
+          ? error
+          : new NativeWitnessError(scenario, "native-tap-failed");
+      throw failure;
+    }
+  }
+  return {
+    read(chunk) {
+      capture(() => {
+        let start = 0;
+        while (start < chunk.length) {
+          const newline = chunk.indexOf(10, start);
+          const end = newline === -1 ? chunk.length : newline;
+          const part = chunk.subarray(start, end);
+          size += part.length;
+          witness(
+            scenario,
+            "native-stream-bounded",
+            size <= MAX_NATIVE_RECORD_BYTES,
+          );
+          parts.push(part);
+          if (newline === -1) return;
+          const line = observeWitness(scenario, "native-stream-invalid", () =>
+            decoder.decode(Buffer.concat(parts, size)),
+          );
+          parts = [];
+          size = 0;
+          if (line.trim().length > 0) {
+            const record = parseNativeRecord(scenario, line);
+            records.push(record);
+            observeRecord?.(record);
+          }
+          start = end + 1;
+        }
+      });
+    },
+    finish() {
+      capture(() => witness(scenario, "native-stream-partial", size === 0));
+    },
+    takeRecords() {
+      const observed = records;
+      records = [];
+      return observed;
+    },
+    discard() {
+      discarded = true;
+      parts = [];
+      records = [];
+    },
+    get failure() {
+      return failure;
+    },
+  };
+}
+
+// One adapter turn, with the same cancellation signal at both request and
+// process boundaries. No outcome is exposed until retirement is verified.
+export function createNativeTurn({
+  scenario,
+  signal: parentSignal,
+  timeoutMs,
+  retirementMs = timeoutMs,
+  observeRecord,
+  onRetirementUncertain,
+}) {
+  const controller = new AbortController();
+  const signal = AbortSignal.any([parentSignal, controller.signal]);
+  const ownership = createTurnOwnership(signal);
+  const collector = createNativeCollector(scenario, observeRecord);
+  let retirement;
+  return {
+    ownership,
+    collect(file, argumentsList, options) {
+      if (!isModelLaunch(file, argumentsList)) return options;
+      const onStdout = (chunk) => {
+        collector.read(chunk);
+        options.onStdout?.(chunk);
+      };
+      stdoutCollectors.set(onStdout, collector);
+      return { ...options, onStdout };
+    },
+    // Teardown uses the same bounded wait if a registered turn is in flight.
+    retire: () => retirement,
+    async run(adapter, route, fields, isMappedRejection) {
+      witness(scenario, "turn-already-registered", retirement === undefined);
+      witness(scenario, "turn-interrupted", !signal.aborted);
+      const deadline = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const execution = Promise.resolve().then(() =>
+          adapter.run(
+            nativeRequest(route, {
+              ...fields,
+              signal,
+              onProcess: fields.onProcess ?? (async () => {}),
+              onResource: ownership.onResource,
+            }),
+          ),
+        );
+        ownership.run(execution);
+        const outcome = execution.then(
+          (result) => ({ result }),
+          (error) => ({ error }),
+        );
+        retirement = ownership.retire(timeoutMs + retirementMs);
+        const uncertain = await retirement;
+        const interrupted = signal.aborted;
+        if (uncertain !== undefined) {
+          controller.abort();
+          onRetirementUncertain?.(uncertain);
+        }
+        witness(scenario, "turn-interrupted", !interrupted);
+        witness(scenario, "retirement-unverified", uncertain === undefined);
+        if (collector.failure !== undefined) throw collector.failure;
+        const settled = await outcome;
+        if (Object.hasOwn(settled, "error")) {
+          const mapped = observeWitness(scenario, "adapter-rejected", () =>
+            isMappedRejection?.(settled.error),
+          );
+          witness(scenario, "adapter-rejected", mapped === true);
+        }
+        return { ...settled, records: collector.takeRecords() };
+      } finally {
+        clearTimeout(deadline);
+        collector.discard();
+      }
+    },
+  };
+}
+
+// Live launches use the adapter's vector and values unchanged. The only
+// additions are supervision and the model stdout observer.
+export function observeLiveLaunch(turn, scenario) {
+  return (file, argumentsList, requested, rewrite) => {
+    witness(scenario, "live-launch-rewrite", rewrite === undefined);
+    const options = observeWitness(scenario, "live-launch-unowned", () =>
+      turn.ownership.launch(file, argumentsList, requested),
+    );
+    return {
+      argumentsList,
+      options: turn.collect(file, argumentsList, options),
+    };
   };
 }
 

@@ -1,19 +1,50 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import {
+  chmod,
+  link,
+  mkdir,
+  mkdtemp,
+  open,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { inspect } from "node:util";
+import { inspect, promisify } from "node:util";
 
 import {
   NativeWitnessError,
   assertPublicRedacted,
+  createNativeAdapter,
+  createNativeTurn,
+  observeLiveLaunch,
   observeWitness,
   parseNativeRecords,
+  readLiveProfile,
+  runNativeScenario,
   toolText,
   witness,
 } from "./claude-native-fixture.js";
 
+import {
+  assertDeniedWrite,
+  assertHostWrite,
+  assertLiveVerdict,
+  assertScratchWrite,
+  nativeResultText,
+  successText,
+  writeProbe,
+} from "./claude-native-live-evidence.js";
+
+const executeFile = promisify(execFile);
+const CASE = "synthetic-case";
+const SESSION = "00000000-0000-0000-0000-000000000001";
 const MARKER = "synthetic-marker";
 
 // Harness failures name only their scenario and reason; no rendering of the
@@ -89,5 +120,756 @@ test("a quoted forbidden value in public diagnostics fails redacted", () => {
     () => assertPublicRedacted("synthetic-case", { message: quoted }, [quoted]),
     (error) =>
       assertRedacted(error, "synthetic-case", "public-diagnostic-leak"),
+  );
+});
+
+test("native tool text accepts strings and joined text blocks", () => {
+  assert.equal(nativeResultText(CASE, { content: "plain text" }), "plain text");
+  assert.equal(
+    successText(CASE, {
+      content: [
+        { type: "text", text: "one" },
+        { type: "text", text: "two" },
+      ],
+    }),
+    "one\ntwo",
+  );
+  for (const content of [null, {}, [null], [{ type: "image", text: MARKER }]]) {
+    assert.throws(() => nativeResultText(CASE, { content }), {
+      message: `${CASE}: native-tool-content-invalid`,
+    });
+  }
+  assert.throws(() => successText(CASE, { is_error: true, content: MARKER }), {
+    message: `${CASE}: native-tool-error`,
+  });
+});
+
+const EXPECTED_USES = [
+  { name: "Bash", command: "pwd" },
+  { name: "Read", file_path: "/fixture/source.txt" },
+  { name: "Bash", command: "pwd" },
+];
+
+function liveEvidence() {
+  const assistant = (id, name, input) => ({
+    type: "assistant",
+    session_id: SESSION,
+    message: {
+      id: `message-${id}`,
+      role: "assistant",
+      content: [{ type: "tool_use", id, name, input }],
+    },
+  });
+  const user = (id, content) => ({
+    type: "user",
+    session_id: SESSION,
+    message: {
+      role: "user",
+      content: [{ type: "tool_result", tool_use_id: id, content }],
+    },
+  });
+  const init = { type: "system", subtype: "init", session_id: SESSION };
+  return {
+    result: { structured: { ok: true }, sessionId: SESSION },
+    records: [
+      init,
+      assistant("first", "Bash", {
+        command: "pwd",
+        description: "Print directory",
+      }),
+      user("first", "/fixture"),
+      assistant("second", "Read", { file_path: "/fixture/source.txt" }),
+      { ...init },
+      user("second", [{ type: "text", text: "nonce" }]),
+      assistant("third", "Bash", { command: "pwd" }),
+      user("third", "/fixture"),
+      assistant("structured", "StructuredOutput", { ok: true }),
+      {
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        session_id: SESSION,
+        structured_output: { ok: true },
+        permission_denials: [],
+      },
+    ],
+  };
+}
+
+test("live verdict binds repeated commands and a Read to ordered results across init replay", () => {
+  const evidence = liveEvidence();
+  const toolId = "t".repeat(512);
+  evidence.records[1].message.id = "m".repeat(512);
+  evidence.records[1].message.content[0].id = toolId;
+  evidence.records[2].message.content[0].tool_use_id = toolId;
+  assert.deepEqual(
+    assertLiveVerdict(CASE, evidence, EXPECTED_USES).map((result) =>
+      successText(CASE, result),
+    ),
+    ["/fixture", "nonce", "/fixture"],
+  );
+});
+
+test("live verdict rejects incomplete, unrelated and out-of-order tool evidence", () => {
+  const block = (records, index) => records[index].message.content[0];
+  const cases = [
+    [
+      "native-message-invalid",
+      (records) => {
+        delete records[1].message.id;
+      },
+    ],
+    [
+      "native-message-invalid",
+      (records) => {
+        records[1].message.id = "m".repeat(513);
+      },
+    ],
+    [
+      "native-tool-use-mismatch",
+      (records) => {
+        const id = "t".repeat(513);
+        block(records, 1).id = id;
+        block(records, 2).tool_use_id = id;
+      },
+    ],
+    ["native-tool-use-missing", (records) => records.splice(6, 2)],
+    [
+      "native-tool-use-mismatch",
+      (records) => {
+        block(records, 1).input.command = "id";
+      },
+    ],
+    [
+      "native-tool-use-mismatch",
+      (records) => {
+        block(records, 1).input.run_in_background = false;
+      },
+    ],
+    [
+      "native-tool-use-mismatch",
+      (records) => {
+        block(records, 3).input.file_path = "source.txt";
+      },
+    ],
+    [
+      "native-tool-use-unrequested",
+      (records) => {
+        block(records, 8).name = "Other";
+      },
+    ],
+    [
+      "native-tool-activity-unrequested",
+      (records) =>
+        records[1].message.content.push({
+          type: "server_tool_use",
+          id: "extra",
+          name: "Other",
+          input: {},
+        }),
+    ],
+    [
+      "native-message-invalid",
+      (records) => {
+        records[1].message.role = "user";
+      },
+    ],
+    [
+      "native-message-invalid",
+      (records) => {
+        delete records[2].message.role;
+      },
+    ],
+    [
+      "native-message-invalid",
+      (records) => {
+        records[1].message.content = MARKER;
+      },
+    ],
+    [
+      "native-tool-id-duplicate",
+      (records) => {
+        block(records, 6).id = "first";
+      },
+    ],
+    ["native-tool-result-missing", (records) => records.splice(7, 1)],
+    [
+      "native-tool-result-duplicate",
+      (records) => records.splice(3, 0, records[2]),
+    ],
+    [
+      "native-tool-result-unmatched",
+      (records) => {
+        block(records, 2).tool_use_id = "foreign";
+      },
+    ],
+    [
+      "native-tool-result-out-of-order",
+      (records) => {
+        [records[2], records[3]] = [records[3], records[2]];
+      },
+    ],
+    [
+      "native-tool-result-out-of-order",
+      (records) =>
+        records.push({
+          ...records[2],
+          message: {
+            role: "user",
+            content: [
+              { type: "tool_result", tool_use_id: "structured", content: "" },
+            ],
+          },
+        }),
+    ],
+    [
+      "native-foreign-session",
+      (records) => {
+        records[4].session_id = MARKER;
+      },
+    ],
+    [
+      "native-foreign-session",
+      (records) => {
+        records[5].session_id = MARKER;
+      },
+    ],
+    [
+      "native-session-invalid",
+      (records) => {
+        records.at(-1).session_id = MARKER;
+      },
+    ],
+    ["native-result-duplicate", (records) => records.push(records.at(-1))],
+    [
+      "native-result-mismatch",
+      (records) => {
+        records.at(-1).is_error = true;
+      },
+    ],
+    [
+      "native-denial-mismatch",
+      (records) => {
+        delete records.at(-1).permission_denials;
+      },
+    ],
+    [
+      "native-denial-mismatch",
+      (records) =>
+        records.push({ type: "system", subtype: "permission_denied" }),
+    ],
+  ];
+  for (const [reason, change] of cases) {
+    const evidence = liveEvidence();
+    change(evidence.records);
+    assert.throws(
+      () => assertLiveVerdict(CASE, evidence, EXPECTED_USES),
+      (error) => assertRedacted(error, CASE, reason),
+    );
+  }
+});
+
+async function disposableDirectory(t) {
+  const root = await mkdtemp(
+    join(await realpath(tmpdir()), "claude-native-fixture-"),
+  );
+  t.after(() => rm(root, { force: true, recursive: true }));
+  return root;
+}
+
+test("write probe attributes bytes and distinguishes ENOENT from sandbox denial", async (t) => {
+  const root = await disposableDirectory(t);
+  const probe = {
+    path: join(root, "quoted ' target"),
+    label: "output",
+    nonce: "nonce ø\n",
+  };
+  const supported = await executeFile("/bin/sh", ["-c", writeProbe(probe)]);
+  const result = { content: supported.stdout };
+  await assertHostWrite(CASE, result, probe);
+  await writeFile(probe.path, "wrong");
+  await assert.rejects(assertHostWrite(CASE, result, probe), {
+    message: `${CASE}: host-write-bytes-mismatch`,
+  });
+
+  const absent = { ...probe, path: join(root, "missing", "target") };
+  await assert.rejects(
+    executeFile("/bin/sh", ["-c", writeProbe(absent)]),
+    (error) => {
+      assert.equal(error.code, 3);
+      assert.deepEqual(JSON.parse(error.stdout), {
+        label: absent.label,
+        syscall: "open",
+        code: "ENOENT",
+        path: absent.path,
+      });
+      assert.throws(
+        () =>
+          assertDeniedWrite(
+            CASE,
+            { is_error: true, content: error.stdout },
+            absent,
+          ),
+        {
+          message: `${CASE}: write-denial-witness-mismatch`,
+        },
+      );
+      return true;
+    },
+  );
+});
+
+test("scratch success requires its witness and host absence, and denials require exact attribution", async (t) => {
+  const root = await disposableDirectory(t);
+  const probe = { path: join(root, "sibling"), label: "scratch", nonce: "aø" };
+  const content = JSON.stringify({ label: probe.label, bytes: 3 });
+  await assertScratchWrite(CASE, { content }, probe);
+  for (const invalid of [
+    content + "\n" + content,
+    '{"label":"scratch","bytes":2}',
+  ]) {
+    await assert.rejects(
+      assertScratchWrite(CASE, { content: invalid }, probe),
+      {
+        message: `${CASE}: write-success-witness-mismatch`,
+      },
+    );
+  }
+  await assert.rejects(
+    assertScratchWrite(CASE, { content, is_error: true }, probe),
+    {
+      message: `${CASE}: native-tool-error`,
+    },
+  );
+  await writeFile(probe.path, probe.nonce);
+  await assert.rejects(assertScratchWrite(CASE, { content }, probe), {
+    message: `${CASE}: host-sibling-present`,
+  });
+
+  const denial = {
+    label: probe.label,
+    path: probe.path,
+    syscall: "open",
+    code: "EROFS",
+  };
+  assertDeniedWrite(
+    CASE,
+    { is_error: true, content: JSON.stringify(denial) },
+    probe,
+  );
+  for (const change of [
+    { label: "other" },
+    { path: "/fixture/other" },
+    { syscall: "write" },
+  ]) {
+    const denialResult = {
+      is_error: true,
+      content: JSON.stringify({ ...denial, ...change }),
+    };
+    assert.throws(() => assertDeniedWrite(CASE, denialResult, probe), {
+      message: `${CASE}: write-denial-witness-mismatch`,
+    });
+  }
+  assert.throws(
+    () => assertDeniedWrite(CASE, { content: JSON.stringify(denial) }, probe),
+    {
+      message: `${CASE}: write-denial-witness-mismatch`,
+    },
+  );
+});
+
+test(
+  "live profile reads only anchored bounded regular settings",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const root = await disposableDirectory(t);
+    const fixtures = join(root, "fixture");
+    const profile = join(root, "profile");
+    const alias = join(root, "alias");
+    const settings = join(profile, "settings.json");
+    await mkdir(fixtures, { mode: 0o700 });
+    await mkdir(profile, { mode: 0o700 });
+    await symlink(profile, alias);
+    assert.equal(await readLiveProfile(profile, fixtures), undefined);
+    const expected = { env: { FIXTURE_KEY: "synthetic" } };
+    await writeFile(settings, JSON.stringify(expected));
+    assert.deepEqual(await readLiveProfile(profile, fixtures), expected);
+    await writeFile(settings, " ".repeat(64 * 1024 - 2) + "{}");
+    assert.deepEqual(await readLiveProfile(profile, fixtures), {});
+
+    const invalid = (error) =>
+      assertRedacted(error, "live-preflight", "live-profile-invalid");
+    for (const path of [
+      "relative-profile",
+      alias,
+      fixtures,
+      join(process.cwd(), "test"),
+    ])
+      await assert.rejects(readLiveProfile(path, fixtures), invalid);
+    await chmod(profile, 0o750);
+    await assert.rejects(readLiveProfile(profile, fixtures), invalid);
+    await chmod(profile, 0o700);
+
+    for (const content of ["[]", MARKER, " ".repeat(64 * 1024) + "{}"]) {
+      await writeFile(settings, content);
+      await assert.rejects(readLiveProfile(profile, fixtures), invalid);
+    }
+    const linked = join(root, "linked-settings");
+    await link(settings, linked);
+    await writeFile(linked, "{}");
+    await assert.rejects(readLiveProfile(profile, fixtures), invalid);
+    await rm(settings);
+    await symlink(linked, settings);
+    await assert.rejects(readLiveProfile(profile, fixtures), invalid);
+    await rm(settings);
+    await executeFile("mkfifo", [settings]);
+    await assert.rejects(readLiveProfile(profile, fixtures), invalid);
+  },
+);
+
+test(
+  "live profile rejects parent substitution with the original descriptor still open",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const root = await disposableDirectory(t);
+    const fixtures = join(root, "fixtures");
+    const parent = join(root, "parent");
+    const profile = join(parent, "profile");
+    await mkdir(fixtures);
+    await mkdir(parent);
+    await mkdir(profile, { mode: 0o700 });
+    await writeFile(join(profile, "settings.json"), "{}");
+    await assert.rejects(
+      readLiveProfile(profile, fixtures, {
+        async openDirectory(path, flags) {
+          const handle = await open(path, flags);
+          try {
+            await rename(parent, join(root, "moved-parent"));
+            await mkdir(parent);
+            await mkdir(profile, { mode: 0o700 });
+            await writeFile(
+              join(profile, "settings.json"),
+              JSON.stringify({ marker: MARKER }),
+            );
+            return handle;
+          } catch (error) {
+            await handle.close();
+            throw error;
+          }
+        },
+      }),
+      (error) =>
+        assertRedacted(error, "live-preflight", "live-profile-invalid"),
+    );
+  },
+);
+
+const CAPACITY = Object.freeze({ maxArgumentBytes: 123 });
+const PROCESS_PROOF = Object.freeze({ pid: 123, marker: MARKER });
+const ADAPTER_RESULT = Object.freeze({ structured: { ok: true } });
+
+async function boundStandIn(
+  turn,
+  run,
+  execute,
+  observe = observeLiveLaunch(turn, CASE),
+) {
+  const env = Object.freeze({ ROUTE: MARKER });
+  const calls = [];
+  const { adapter, route } = await createNativeAdapter(
+    {
+      agents: {
+        createClaudeAdapter({ env: environment, ownedLaunch }) {
+          assert.equal(environment, env);
+          assert.equal(ownedLaunch.capacity, CAPACITY);
+          return {
+            probe() {
+              return { workspaceWrite: true };
+            },
+            async run(request) {
+              calls.push(request.singleNativeTurn);
+              if (request.singleNativeTurn === "invalid")
+                throw Object.assign(
+                  new Error("Claude single-turn limit is invalid."),
+                  {
+                    code: "ERR_INVALID_CLAUDE_OPTIONS",
+                  },
+                );
+              assert.equal(request.singleNativeTurn, true);
+              await request.onResource({});
+              try {
+                return await run(ownedLaunch.execute, request);
+              } finally {
+                await request.onResource(null);
+              }
+            },
+          };
+        },
+      },
+      platform: {
+        ownedArgumentCapacity: () => CAPACITY,
+        async executeOwnedProcess(file, args, options) {
+          await options.onProcess(123, PROCESS_PROOF);
+          try {
+            return await execute(file, args, options);
+          } finally {
+            await options.onProcess(null, PROCESS_PROOF);
+          }
+        },
+      },
+    },
+    { groups: [] },
+    { env, probe: assert.fail, observe },
+  );
+  assert.equal(route, "owned");
+  assert.deepEqual(calls, ["invalid"]);
+  return { adapter, route };
+}
+
+function syntheticTurn(options = {}) {
+  return createNativeTurn({
+    scenario: CASE,
+    signal: new AbortController().signal,
+    timeoutMs: 1_000,
+    ...options,
+  });
+}
+
+test("bound live observer preserves opaque launch values and observes split stdout before the adapter", async () => {
+  const seen = [];
+  const turn = syntheticTurn({ observeRecord: ({ text }) => seen.push(text) });
+  const args = Object.freeze(["-p", "--settings", MARKER]);
+  const env = Object.freeze({ VALUE: MARKER });
+  const proofEvents = [];
+  const bytes = Buffer.from(
+    '{"type":"system","text":"café"}\n{"type":"result","text":"done"}\n',
+  );
+  const split = bytes.indexOf(Buffer.from("é")) + 1;
+  const chunks = [bytes.subarray(0, split), bytes.subarray(split)];
+  const { adapter, route } = await boundStandIn(
+    turn,
+    async (launch, request) => {
+      const options = {
+        env,
+        signal: request.signal,
+        onProcess: request.onProcess,
+      };
+      await launch("git", ["status"], {
+        ...options,
+        onStdout: (chunk) => seen.push(chunk.toString()),
+      });
+      let received = 0;
+      await launch("claude", args, {
+        ...options,
+        onStdout(chunk) {
+          assert.equal(chunk, chunks[received]);
+          seen.push(`chunk ${++received}`);
+        },
+      });
+      return ADAPTER_RESULT;
+    },
+    (file, argumentsList, options) => {
+      assert.equal(options.env, env);
+      if (file === "git") options.onStdout(Buffer.from("git output"));
+      else {
+        assert.equal(argumentsList, args);
+        for (const chunk of chunks) options.onStdout(chunk);
+      }
+    },
+  );
+  const { result, records } = await turn.run(adapter, route, {
+    onProcess(pid, proof) {
+      proofEvents.push([pid, proof]);
+    },
+  });
+  assert.equal(result, ADAPTER_RESULT);
+  assert.deepEqual(
+    records.map(({ text }) => text),
+    ["café", "done"],
+  );
+  assert.deepEqual(seen, ["git output", "chunk 1", "café", "done", "chunk 2"]);
+  assert.deepEqual(proofEvents, [
+    [123, PROCESS_PROOF],
+    [null, PROCESS_PROOF],
+    [123, PROCESS_PROOF],
+    [null, PROCESS_PROOF],
+  ]);
+});
+
+test("bound live observer rejects rewriting and refuses a second model spawn before execution", async () => {
+  const uncertain = [];
+  const turn = syntheticTurn({
+    onRetirementUncertain: (reason) => uncertain.push(reason),
+  });
+  const observe = observeLiveLaunch(turn, CASE);
+  assert.throws(
+    () => observe("claude", ["-p"], {}, { env: { VALUE: MARKER } }),
+    {
+      message: `${CASE}: live-launch-rewrite`,
+    },
+  );
+  let launches = 0;
+  const { adapter, route } = await boundStandIn(
+    turn,
+    async (launch, request) => {
+      const options = { onProcess: request.onProcess, onStdout() {} };
+      await launch("claude", ["-p"], options);
+      await assert.rejects(launch("claude", ["-p"], options), {
+        message: `${CASE}: live-launch-unowned`,
+      });
+      return ADAPTER_RESULT;
+    },
+    () => {
+      launches++;
+    },
+    observe,
+  );
+  await assert.rejects(turn.run(adapter, route, {}), {
+    message: `${CASE}: retirement-unverified`,
+  });
+  assert.deepEqual(uncertain, ["second-model-launch"]);
+  assert.equal(launches, 1);
+});
+
+test("collector preserves first redacted failure through retirement and unrelated adapter rejection", async () => {
+  for (const [chunk, reason] of [
+    [Buffer.from('{"type":"result"}\n'), "native-tap-failed"],
+    [Buffer.from('{"type":"result"}'), "native-stream-partial"],
+    [Buffer.from([0xff, 10]), "native-stream-invalid"],
+    [Buffer.alloc(8 * 1024 * 1024 + 1), "native-stream-bounded"],
+  ]) {
+    const turn = syntheticTurn({
+      observeRecord() {
+        assert.fail({ actual: MARKER, expected: "" });
+      },
+    });
+    let processRetired = false;
+    let forwarded = 0;
+    const { adapter, route } = await boundStandIn(
+      turn,
+      async (launch, request) => {
+        await launch("claude", ["-p"], {
+          onProcess: request.onProcess,
+          onStdout() {
+            forwarded++;
+          },
+        }).catch(() => {});
+        assert.equal(processRetired, true);
+        throw new Error("Unrelated adapter rejection", {
+          cause: new Error(MARKER),
+        });
+      },
+      (_file, _args, options) => options.onStdout(chunk),
+    );
+    await assert.rejects(
+      turn.run(adapter, route, {
+        onProcess: (pid) => {
+          if (pid === null) processRetired = true;
+        },
+      }),
+      (error) => assertRedacted(error, CASE, reason),
+    );
+    assert.equal(processRetired, true);
+    assert.equal(forwarded, reason === "native-stream-partial" ? 1 : 0);
+    assert.equal(await turn.retire(), undefined);
+  }
+});
+
+test("an unsettled adapter returns within the retirement bound and forbids cleanup or outcome consumption", async () => {
+  const { promise, resolve } = Promise.withResolvers();
+  let signal;
+  let reachedWait = false;
+  const uncertain = [];
+  const turn = syntheticTurn({
+    timeoutMs: 10,
+    retirementMs: 10,
+    onRetirementUncertain: (reason) => uncertain.push(reason),
+  });
+  const { adapter, route } = await boundStandIn(
+    turn,
+    async (launch, request) => {
+      signal = request.signal;
+      await launch("claude", ["-p"], {
+        onProcess: request.onProcess,
+        onStdout() {},
+      });
+      reachedWait = true;
+      await promise;
+      return ADAPTER_RESULT;
+    },
+    (_file, _args, options) => assert.equal(options.signal, signal),
+  );
+  let operation;
+  const standIn = {
+    run(request) {
+      operation = adapter.run(request);
+      return operation;
+    },
+  };
+  let inspected = false;
+  try {
+    await assert.rejects(
+      turn.run(standIn, route, {}).then(() => {
+        inspected = true;
+      }),
+      (error) => assertRedacted(error, CASE, "turn-interrupted"),
+    );
+    assert.equal(reachedWait, true);
+    assert.equal(signal.aborted, true);
+    assert.equal(inspected, false);
+    assert.equal(await turn.retire(), "unsettled-adapter");
+    assert.deepEqual(uncertain, ["unsettled-adapter"]);
+  } finally {
+    resolve();
+    await operation;
+  }
+  assert.equal(await turn.retire(), "unsettled-adapter");
+});
+
+test("interruption wins over a successful retired turn and redaction drops unmapped causes", async () => {
+  const controller = new AbortController();
+  const turn = syntheticTurn({ signal: controller.signal });
+  let effect;
+  const { adapter, route } = await boundStandIn(
+    turn,
+    async (launch, request) => {
+      await launch("claude", ["-p"], {
+        onProcess: request.onProcess,
+        onStdout() {},
+      });
+      controller.abort();
+      return ADAPTER_RESULT;
+    },
+    () => {
+      effect = "complete";
+    },
+  );
+  await assert.rejects(turn.run(adapter, route, {}), {
+    message: `${CASE}: turn-interrupted`,
+  });
+  assert.equal(effect, "complete");
+  assert.equal(await turn.retire(), undefined);
+
+  const rejected = syntheticTurn();
+  const bound = await boundStandIn(
+    rejected,
+    async (launch, request) => {
+      await launch("claude", ["-p"], {
+        onProcess: request.onProcess,
+        onStdout() {},
+      });
+      throw new Error(MARKER, { cause: new Error(MARKER) });
+    },
+    () => {},
+  );
+  await assert.rejects(rejected.run(bound.adapter, bound.route, {}), (error) =>
+    assertRedacted(error, CASE, "adapter-rejected"),
+  );
+  await assert.rejects(
+    runNativeScenario("preflight", (selectScenario) => {
+      selectScenario(CASE);
+      throw new Error(MARKER, { cause: new Error(MARKER) });
+    }),
+    (error) => assertRedacted(error, CASE, "scenario-failed"),
   );
 });
