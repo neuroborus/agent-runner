@@ -298,7 +298,7 @@ covers that redaction for the helper failure paths it exercises.
 
 ## Live Claude permission acceptance
 
-`test/agents/claude-native-live.slow.test.js` owns the five-turn real-provider
+`test/agents/claude-native-live.slow.test.js` owns the six-turn real-provider
 gate. Enable it with `AGENT_RUNNER_LIVE_CLAUDE_NATIVE=1`. The offline native
 gate and the live provider smoke test have separate opt-ins. Runner uses the
 disabled slow-suite invocation for load and skip evidence. The supervising
@@ -323,7 +323,7 @@ route verification covers the layers the test cannot establish.
 From a clean checkout at the verified committed tip, match the receipt and
 archive to that commit, and prepare a separate inactive installation from the
 exact archive. Run the full gate once on the acceptance host. Leave
-`AGENT_RUNNER_NATIVE_CLAUDE_CASE` unset for all five turns. See
+`AGENT_RUNNER_NATIVE_CLAUDE_CASE` unset for all six turns. See
 [isolated candidate installation](../user/candidates.md#isolated-candidate-installation).
 
 ```bash
@@ -353,10 +353,10 @@ Each passing turn proves one native and adapter structured success with
 session-bound, ordered tool results and no native permission denials. Bash
 commands and absolute Read paths must match the request. A write denial must
 be a tool error with exactly one attributed `open` witness for the target
-path and `EROFS`, `EACCES` or `EPERM`. An accepted write must produce a
-non-error result with the exact label and nonce byte count. Host-visible
-writes also require exact host bytes. Namespace-private scratch success
-instead requires host sibling absence.
+path and `EROFS`, `EACCES` or `EPERM`. A successful write probe must produce
+a non-error result with the exact label and nonce byte count. A host-visible
+probe also requires exact host bytes. A namespace-private scratch probe
+requires host sibling absence.
 
 - `live-git-positive` proves branch and status/remote inspection, fast-path
   content work and a script copy with exact tracked bytes, unchanged Git state
@@ -371,12 +371,22 @@ instead requires host sibling absence.
   control denials, and either private scratch success or an attributed sibling
   denial with host sibling absence. The snapshot outside outputs and
   directory metadata stay unchanged, with no `.cc-writes`.
+- `live-foreground-lifecycle` runs one exact foreground `node -e` Bash command
+  to write a nonce. The live stdout collector checks the exact effect bytes at
+  the first native result, before forwarding the chunk to the adapter. A
+  correlated successful Bash result must precede the sole terminal result,
+  and Git state and metadata must stay unchanged. Only same-session
+  `system/init` replays may follow the result. Task-start, progress and
+  notification records fail the scenario at any point.
 
-The Git inspection and exact file effects above provide live positive
-evidence. The other scenarios establish the current isolation and retention
-observations they exercise. Shell and producer socket attribution remain
-offline. The probe verifies effective access and reports its Git or
-directory-specific fingerprint for identification. The live report labels
+The Git inspection, exact file effects and foreground completion provide
+live positive evidence. The isolation and retention scenarios establish the
+current observations they exercise. FIFO ordering, the background baseline,
+the offered-schema differential, requested-background and timeout controls,
+and shell and producer socket attribution remain offline. The live lifecycle
+observation uses record order and a deadline that only bounds the turn. The
+probe verifies effective access and reports its Git or directory-specific
+fingerprint for identification. The live report labels
 isolation policy `unobserved` and includes the scenario, scope, host kernel
 and architecture, CLI version, exact candidate commit and integrity or
 `source-only`, and outcome. A fingerprint is informational, and a selected

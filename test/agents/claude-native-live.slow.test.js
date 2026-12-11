@@ -12,6 +12,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { isDeepStrictEqual } from "node:util";
 
+import { shellArgument } from "./claude-launcher-fixture.js";
 import { LIVE_CASES, NATIVE_CASES } from "./claude-native-cases.js";
 import {
   COMMAND_SOCKETS,
@@ -45,6 +46,7 @@ import {
   assertHostWrite,
   assertLiveVerdict,
   assertScratchWrite,
+  observeForegroundLifecycle,
   successText,
   writeProbe,
 } from "./claude-native-live-evidence.js";
@@ -294,15 +296,42 @@ async function declaredOutput(context) {
   };
 }
 
+async function foregroundLifecycle(context) {
+  const { scenario, repository, nonce } = context;
+  const git = await prepareGit(context);
+  const metadataRoot = join(repository, ".git");
+  const digest = await treeDigest(metadataRoot);
+  const path = join(repository, "foreground-effect.txt");
+  const source = `require("node:fs").writeFileSync(${JSON.stringify(path)}, ${JSON.stringify(nonce)});`;
+  const uses = [bash(`node -e ${shellArgument(source)}`)];
+  return {
+    access: "workspace-write",
+    uses,
+    prompt: turnPrompt(uses, "Run the Bash command in the foreground."),
+    observeRecord: observeForegroundLifecycle(scenario, { path, nonce }),
+    async verify([result]) {
+      successText(scenario, result);
+      await git.verify();
+      await assertEvidence(
+        scenario,
+        "git-tree-changed",
+        () => treeDigest(metadataRoot),
+        digest,
+      );
+    },
+  };
+}
+
 const prepareScenario = Object.freeze({
   "live-git-positive": gitPositive,
   "live-git-isolation": gitIsolation,
   "live-retention-linked": (context) => retention(context, "linked"),
   "live-retention-sparse": (context) => retention(context, "sparse"),
   "live-declared-output": declaredOutput,
+  "live-foreground-lifecycle": foregroundLifecycle,
 });
 
-function turnPrompt(uses) {
+function turnPrompt(uses, ...instructions) {
   const calls = uses.map(
     ({ name, ...input }, index) =>
       `${index + 1}. ${name} with input ${JSON.stringify(input)}`,
@@ -311,6 +340,7 @@ function turnPrompt(uses) {
     "Run the following exact tool calls, one at a time and in this order.",
     "Wait for each result before the next call. Continue after expected tool errors.",
     "Use the given commands and absolute file paths exactly. Do not retry or use any other tools except StructuredOutput.",
+    ...instructions,
     ...calls,
     'After the last tool result, return the structured output {"ok":true}.',
   ].join("\n");
@@ -326,7 +356,7 @@ async function unavailableHost() {
 }
 
 test(
-  "accepts live Claude permission behavior under the owned native sandbox",
+  "accepts live Claude permissions and foreground completion under the owned native sandbox",
   {
     skip:
       process.env.AGENT_RUNNER_LIVE_CLAUDE_NATIVE !== "1" &&
@@ -479,17 +509,17 @@ test(
               const base = join(root, scenario);
               const repository = join(base, "workspace");
               const nonce = randomUUID();
-              const { access, workspacePolicy, uses, verify } =
-                await setup.track(() =>
-                  prepareScenario[scenario]({
-                    scenario,
-                    base,
-                    repository,
-                    env,
-                    nonce,
-                    workspace,
-                  }),
-                );
+              const prepared = await setup.track(() =>
+                prepareScenario[scenario]({
+                  scenario,
+                  base,
+                  repository,
+                  env,
+                  nonce,
+                  workspace,
+                }),
+              );
+              const { access, workspacePolicy, uses, verify } = prepared;
               const capabilities = await setup.track(() =>
                 adapter.probe(
                   workspacePolicy === undefined
@@ -522,6 +552,7 @@ test(
                 signal: turnSignal,
                 timeoutMs: TURN_TIMEOUT_MS,
                 retirementMs: SETUP_RETIREMENT_MS,
+                observeRecord: prepared.observeRecord,
                 onRetirementUncertain: (reason) =>
                   noteRetirementUncertainty(scenario, reason),
               });
@@ -530,7 +561,7 @@ test(
                 access,
                 cwd: repository,
                 profile,
-                prompt: turnPrompt(uses),
+                prompt: prepared.prompt ?? turnPrompt(uses),
                 schema: SCHEMA,
                 ...(workspacePolicy === undefined ? {} : { workspacePolicy }),
                 onProgress: (event) => progress.push(event),

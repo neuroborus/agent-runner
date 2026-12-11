@@ -40,6 +40,7 @@ export const LIVE_CASES = Object.freeze({
     "live-retention-linked",
     "live-retention-sparse",
     "live-declared-output",
+    "live-foreground-lifecycle",
   ],
   pairs: {},
 });

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { writeFileSync } from "node:fs";
 import {
   chmod,
   link,
@@ -38,6 +39,7 @@ import {
   assertLiveVerdict,
   assertScratchWrite,
   nativeResultText,
+  observeForegroundLifecycle,
   successText,
   writeProbe,
 } from "./claude-native-live-evidence.js";
@@ -706,6 +708,93 @@ test("bound live observer preserves opaque launch values and observes split stdo
     [123, PROCESS_PROOF],
     [null, PROCESS_PROOF],
   ]);
+});
+
+test("foreground acceptance checks exact effect bytes before forwarding the terminal record", async (t) => {
+  const root = await disposableDirectory(t);
+  const nonce = "completed ø";
+  const { result, records } = liveEvidence();
+  const transcript = [...records.slice(0, 3), records.at(-1), records[0]];
+  const chunk = Buffer.from(`${transcript.map(JSON.stringify).join("\n")}\n`);
+  for (const [label, bytes] of [
+    ["exact", nonce],
+    ["late", undefined],
+    ["extra", `${nonce}\n`],
+  ]) {
+    const path = join(root, `${MARKER}-${label}`);
+    if (bytes !== undefined) await writeFile(path, bytes);
+    let forwarded = false;
+    const turn = syntheticTurn({
+      observeRecord: observeForegroundLifecycle(CASE, { path, nonce }),
+    });
+    const { adapter, route } = await boundStandIn(
+      turn,
+      async (launch, request) => {
+        await launch("claude", ["-p"], {
+          onProcess: request.onProcess,
+          onStdout() {
+            forwarded = true;
+          },
+        });
+        return result;
+      },
+      (_file, _args, options) => {
+        try {
+          options.onStdout(chunk);
+        } finally {
+          writeFileSync(path, nonce);
+        }
+      },
+    );
+    const execution = turn.run(adapter, route, {});
+    if (label === "exact") {
+      const outcome = await execution;
+      const [bash] = assertLiveVerdict(CASE, outcome, [EXPECTED_USES[0]]);
+      assert.equal(successText(CASE, bash), "/fixture");
+    } else {
+      await assert.rejects(execution, (error) =>
+        assertRedacted(error, CASE, "foreground-effect-at-result-mismatch"),
+      );
+    }
+    assert.equal(forwarded, label === "exact");
+    assert.equal(await readFile(path, "utf8"), nonce);
+  }
+});
+
+test("foreground acceptance rejects task activity and any post-result record beyond same-session init replay", async (t) => {
+  const path = join(await disposableDirectory(t), "effect");
+  const nonce = "completed";
+  await writeFile(path, nonce);
+  const { records } = liveEvidence();
+  const [init, assistant, user] = records;
+  const terminal = records.at(-1);
+  for (const record of [
+    assistant,
+    user,
+    { type: "stream_event" },
+    terminal,
+    { ...init, session_id: MARKER },
+    { ...init, subtype: "other" },
+  ]) {
+    const observe = observeForegroundLifecycle(CASE, { path, nonce });
+    observe(terminal);
+    observe(init);
+    assert.throws(
+      () => observe(record),
+      (error) => assertRedacted(error, CASE, "native-post-result-record"),
+    );
+  }
+  for (const subtype of [
+    "task_started",
+    "task_progress",
+    "task_notification",
+  ]) {
+    const observe = observeForegroundLifecycle(CASE, { path, nonce });
+    assert.throws(
+      () => observe({ ...init, subtype }),
+      (error) => assertRedacted(error, CASE, "background-task-record"),
+    );
+  }
 });
 
 test("bound live observer rejects rewriting and refuses a second model spawn before execution", async () => {

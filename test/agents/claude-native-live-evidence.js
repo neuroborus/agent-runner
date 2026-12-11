@@ -1,3 +1,4 @@
+import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { lstat, readFile } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -11,6 +12,11 @@ import {
 
 const SESSION_ID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu;
 const SANDBOX_WRITE_ERRORS = new Set(["EROFS", "EACCES", "EPERM"]);
+const BACKGROUND_TASK_RECORDS = new Set([
+  "task_started",
+  "task_progress",
+  "task_notification",
+]);
 
 function isObject(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -207,6 +213,50 @@ export function assertLiveVerdict(
     }
   }
   return results;
+}
+
+// The collector calls this synchronously before forwarding stdout to the adapter.
+export function observeForegroundLifecycle(scenario, { path, nonce }) {
+  const expected = Buffer.from(nonce);
+  let hasResult = false;
+  let terminalSession;
+  return (record) => {
+    const { type, subtype, session_id: session } = record;
+    witness(
+      scenario,
+      "background-task-record",
+      type !== "system" || !BACKGROUND_TASK_RECORDS.has(subtype),
+    );
+    if (hasResult) {
+      witness(
+        scenario,
+        "native-post-result-record",
+        type === "system" && subtype === "init" && session === terminalSession,
+      );
+      return;
+    }
+    if (type !== "result") return;
+    hasResult = true;
+    terminalSession = session;
+    const reason = "foreground-effect-at-result-mismatch";
+    const matches = observeWitness(scenario, reason, () => {
+      const descriptor = openSync(
+        path,
+        constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+      );
+      try {
+        if (!fstatSync(descriptor).isFile()) return false;
+        const actual = Buffer.alloc(expected.length + 1);
+        const size = readSync(descriptor, actual);
+        return (
+          size === expected.length && actual.subarray(0, size).equals(expected)
+        );
+      } finally {
+        closeSync(descriptor);
+      }
+    });
+    witness(scenario, reason, matches);
+  };
 }
 
 // The command emits one self-contained witness. A write failure keeps its
