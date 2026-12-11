@@ -5,6 +5,22 @@ sections are added immediately below this introduction. Entries describe the
 resulting behavior, rationale, and important consequences; current contracts
 remain in the owning documentation.
 
+## 2026-12-11
+
+- **Status shows pending agent environment cleanup.** Runner already
+  journaled `environment/cleanup-pending` after verified retirement for every
+  descriptor-registered adapter resource, but status projected it only as
+  Codex storage custody, so a pending Claude cleanup was invisible. The
+  journal-derived fact now applies to every registered provider resource
+  identity while that resource stays unchanged, so a clear or fresh allocation
+  ends it without inferred ownership. For non-Codex resources, CLI status
+  prints one fixed pending-cleanup line only while that marker applies. MCP
+  status and wait always include `environmentCleanup`: `{ "status": "pending" }`
+  while the marker applies and `null` otherwise, including for a held resource
+  without the marker. Codex custody and reconciliation eligibility are
+  unchanged. The diagnostic grants no recovery authority, explains no
+  historical failure and settles no earlier run.
+
 ## 2026-12-10
 
 - **Provider adapter reuse is scoped to one Runner operation.** A long-lived

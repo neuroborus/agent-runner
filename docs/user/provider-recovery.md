@@ -75,6 +75,25 @@ require separate operator authority and independently established ownership. A m
 journal hold and workspace exclusion in force. Preserve private state and
 lease records.
 
+## Claude environment cleanup
+
+CLI status prints `Agent environment cleanup is pending for the current
+execution resource.` and MCP `run_status` and `run_wait` report
+`environmentCleanup: { "status": "pending" }` while Runner's journaled cleanup
+marker still refers to the unchanged current Claude allocation. A held
+allocation without that marker, such as one awaiting process retirement or
+stop reconciliation, shows neither. The status is observational: it carries no
+path, identity, code, or action.
+
+Recovery is unchanged. An action-free resume of the same run retries the
+identity-verified cleanup only when the caller may own the run lease: it has no
+live owner, the previous owner is proved gone, or the same Runner retains the
+lease. A competing resume under a live lease is rejected. Cleanup at a terminal
+checkpoint leaves the terminal outcome in place. A manual deletion alone leaves
+the hold in place. The status neither explains the original cleanup failure
+nor settles earlier runs. See the cleanup contract
+(`docs/architecture/providers/claude-storage.md#cleanup-and-recovery`).
+
 ## Model catalog misses
 
 A complete Codex catalog miss can pause an exercised explicit model for resume at

@@ -4789,17 +4789,24 @@ export function createRunner(options = {}) {
           }
         : {};
     const retainedLease = retainedRunLeases.get(runId);
-    if (
-      run.executionResource?.commandIdentity !== CODEX_STORAGE_IDENTITY &&
-      !heldScratch.has(retainedLease)
-    )
-      return result(run, retainedFailure);
+    const codexStorage =
+      run.executionResource?.commandIdentity === CODEX_STORAGE_IDENTITY;
+    if (!codexStorage && !heldScratch.has(retainedLease))
+      // The journal binds the marker to this unchanged resource. It reports
+      // no cause, owner or action and grants no recovery authority.
+      return result(run, {
+        ...retainedFailure,
+        ...(history.storageCleanupPending === true
+          ? { environmentCleanup: { status: "pending" } }
+          : {}),
+      });
     const leaseOwner = await runStore.inspectRunLeaseOwner(runId, { observe });
     // The execution lease covers allocation and settlement between processes.
     // A recorded cleanup hold is visible even to observers without its handle.
     const storageCustody = projectStorageCustody(
       leaseOwner,
-      retainedLease !== undefined || history.storageCleanupPending === true,
+      retainedLease !== undefined ||
+        (codexStorage && history.storageCleanupPending === true),
     );
     return result(run, {
       ...retainedFailure,

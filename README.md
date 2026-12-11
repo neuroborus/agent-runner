@@ -119,6 +119,7 @@ Read [MCP](docs/user/mcp.md#mcp).
 ## Provider Boundary
 
 Read [Provider Boundary](docs/user/development.md#provider-boundary).
+For pending Claude cleanup in status, read [Claude environment cleanup](docs/user/provider-recovery.md#claude-environment-cleanup).
 
 ## Pipeline Boundary
 

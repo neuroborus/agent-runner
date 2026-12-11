@@ -1,13 +1,21 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
+import { CLAUDE_STORAGE_IDENTITY } from "../../src/agents/claude/index.js";
 import { createOwnershipDiagnostic } from "../../src/platform/index.js";
 import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 
 import {
+  createRunner,
+  createRunStore,
   DETACHED_RUNTIME_COMPATIBILITY_TOKEN,
+  getPipeline,
+  main,
   RUNTIME_VERSION_SKEW_EXIT_CODE,
 } from "../../src/index.js";
 import {
@@ -251,6 +259,119 @@ test("status and wait expose bounded observation evidence without private run or
     timeoutMs: 0,
   });
   assert.deepEqual(waited.observations, status.observations);
+});
+
+test("status reports journaled agent environment cleanup only for the unchanged current resource", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "environment-cleanup-"));
+  let lease;
+  let store;
+  let runId;
+  t.after(async () => {
+    try {
+      if (lease !== undefined) {
+        // A failed assertion can leave a synthetic allocation recorded.
+        if ((await store.loadRun(runId)).executionResource !== null)
+          await store.recordExecutionResource(lease, null);
+        await lease.release();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+  const projectPath = join(root, "project");
+  const stateRoot = join(root, "state");
+  await mkdir(projectPath);
+  // Synthetic owner facts; no host boot, PID or liveness state is consulted.
+  const storeOptions = {
+    stateRoot,
+    hostName: "fixture-host",
+    processId: 100,
+    processIsAlive: (pid) => pid === 100,
+    processIdentity: (pid) => ({
+      bootId: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+      startTicks: String(pid),
+    }),
+  };
+  store = createRunStore(storeOptions);
+  const pipeline = getPipeline("plan-authoring");
+  const created = await store.createRun({
+    pipelineId: pipeline.id,
+    pipelineStateVersion: pipeline.stateVersion,
+    projectPath,
+    taskPath: projectPath,
+    roles: Object.fromEntries(
+      pipeline.roles.map((role) => [role, { backend: "claude" }]),
+    ),
+    counters: {},
+    hashes: {},
+    pipelineState: pipeline.workflow.createState(),
+  });
+  ({ lease } = created);
+  ({ runId } = created.state);
+  // Synthetic allocations only; nothing is created below this root.
+  const storagePath = join(root, "claude-storage");
+  const allocation = (id) => ({
+    id,
+    hostname: "fixture-host",
+    commandIdentity: CLAUDE_STORAGE_IDENTITY,
+    phase: "allocating",
+    root: { path: storagePath, device: "1", inode: "2" },
+    directory: null,
+  });
+  const firstId = "33333333-3333-4333-8333-333333333333";
+  const inspect = async (runStore = store) => {
+    const runner = createRunner({ runStore });
+    const status = await createMcpControlPlane({ runner, runStore }).runStatus({
+      runId,
+    });
+    let output = "";
+    assert.equal(
+      await main(["status", "--run", runId], {
+        runner,
+        stdout: { write: (chunk) => (output += chunk) },
+        stderr: { write: (chunk) => assert.fail(chunk) },
+      }),
+      0,
+    );
+    return { status, output };
+  };
+  const line =
+    "Agent environment cleanup is pending for the current execution resource.";
+  const assertAbsent = ({ status, output }) => {
+    assert.equal(status.environmentCleanup, null);
+    assert.ok(!output.includes(line));
+  };
+
+  await store.recordExecutionResource(lease, allocation(firstId));
+  assertAbsent(await inspect());
+  await store.transitionRun(
+    lease,
+    {},
+    {
+      activity: {
+        actor: "runner",
+        phase: "environment",
+        kind: "cleanup-pending",
+        message:
+          "Agent environment_cleanup remains pending before checkpoint acceptance.",
+      },
+    },
+  );
+  const pending = await inspect(createRunStore(storeOptions));
+  assert.deepEqual(pending.status.environmentCleanup, { status: "pending" });
+  assert.equal(pending.status.storageCustody, null);
+  assert.ok(pending.output.includes(line));
+  for (const value of [storagePath, firstId, "Resume"])
+    assert.ok(!pending.output.includes(value));
+
+  await store.recordExecutionResource(lease, null);
+  assertAbsent(await inspect());
+  await store.recordExecutionResource(
+    lease,
+    allocation("44444444-4444-4444-8444-444444444444"),
+  );
+  assertAbsent(await inspect(createRunStore(storeOptions)));
+  await store.recordExecutionResource(lease, null);
 });
 
 test("empty checkpoint projections preserve terminal, input and conservative ownership semantics", async () => {

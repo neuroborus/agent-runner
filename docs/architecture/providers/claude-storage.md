@@ -104,6 +104,8 @@ including proven not-started source-fork recovery. Errors retain only finite
 `environment_preparation` or `environment_cleanup` class/checkpoint evidence.
 A journaled `environment/cleanup-pending` activity distinguishes unfinished
 adapter cleanup from a repository check without retaining raw diagnostics.
+CLI status and `run_status`/`run_wait` project it while the journaled
+allocation is unchanged ([user recovery](../../user/provider-recovery.md#claude-environment-cleanup)).
 A stronger provider or containment failure is preserved; the root marks retained
 resource ownership so pipelines cannot accept content or finish the turn over
 it. Terminal provider failures are persisted as failed checkpoints while their

@@ -410,10 +410,20 @@ export function unconfirmedRetainedWritableLoss() {
   return error;
 }
 
+// Every descriptor-registered provider resource can carry the Runner marker.
+// Trusted-validation resources have no descriptor identity and stay excluded.
+function hasProviderResource(resource) {
+  return PROVIDER_REGISTRY.list().some(
+    ({ resources }) =>
+      resources !== undefined &&
+      resources.identity === resource?.commandIdentity,
+  );
+}
+
 export function advanceStorageCleanupPending(previous, event, pending) {
   const { activity, state } = event;
   if (
-    !hasStorageCustody(state.executionResource) ||
+    !hasProviderResource(state.executionResource) ||
     !isDeepStrictEqual(previous?.executionResource, state.executionResource)
   )
     return false;

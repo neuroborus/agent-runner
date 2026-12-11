@@ -777,7 +777,13 @@ workflow checkpoint, active role and phase combine with lease ownership to
 distinguish running, interrupted, and idle work without polling a provider or
 depending on a heartbeat. MCP status and wait additionally report the finite
 lease-owner classification and whether a process record is persisted, without
-exposing a PID or process identity. A held or new MCP wait also completes
+exposing a PID or process identity. While the journal ties Runner's cleanup
+marker to the unchanged current non-Codex execution resource, CLI status prints
+one pending agent environment cleanup line and MCP status and wait set nullable
+`environmentCleanup` to pending; otherwise there is no line and the field is
+null. A held resource without that marker shows neither. It is observational
+only; wait completion conditions and recovery are unchanged.
+A held or new MCP wait also completes
 promptly and reports `interrupted` when the lease owner is positively observed dead or
 replaced at a checkpoint requiring continuation, even between turns with no
 active turn, execution process, preparation record, or revision change. Terminal

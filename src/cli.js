@@ -353,6 +353,7 @@ function runSummary({
   run,
   storageCustody,
   canReconcileStorage,
+  environmentCleanup,
   retainedScratchFailure,
 }) {
   const state = run.pipelineState;
@@ -383,6 +384,10 @@ function runSummary({
       canReconcileStorage
         ? "Codex writable-attempt storage custody is held. Resume the same run without an action to reconcile custody."
         : "Codex writable-attempt storage custody is held.",
+    );
+  if (environmentCleanup?.status === "pending")
+    lines.push(
+      "Agent environment cleanup is pending for the current execution resource.",
     );
   if (retainedScratchFailure != null) {
     const { providerCode, diagnosticClass, nextAction } =

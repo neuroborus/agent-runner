@@ -576,7 +576,13 @@ function executionProjection(run, leaseOwner) {
 }
 
 function statusProjection(
-  { directoryPath, run, storageCustody, retainedScratchFailure },
+  {
+    directoryPath,
+    run,
+    storageCustody,
+    environmentCleanup,
+    retainedScratchFailure,
+  },
   leaseOwner,
 ) {
   const pipeline = getPipeline(run.pipelineId);
@@ -607,6 +613,7 @@ function statusProjection(
         : null,
     execution: executionProjection(run, leaseOwner),
     storageCustody: storageCustody ?? null,
+    environmentCleanup: environmentCleanup ?? null,
     ...(retainedScratchFailure === undefined ? {} : { retainedScratchFailure }),
     workspacePreparation:
       run.workspacePreparation == null ? null : { status: "pending" },
