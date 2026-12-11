@@ -101,7 +101,7 @@ if (files.length === 0) throw new Error("No test files selected.");
 
 const attribution = claimTestAttribution();
 const directory = temporaryDirectory();
-const concurrency = Math.min(slow ? 4 : 8, availableParallelism());
+const concurrency = Math.min(slow ? 4 : 12, availableParallelism());
 const batches = slow
   ? [{ concurrency, files }]
   : [

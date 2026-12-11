@@ -7,6 +7,17 @@ remain in the owning documentation.
 
 ## 2026-12-11
 
+- **Ordinary fast test files run up to 12 at a time.** The launcher now caps
+  the ordinary fast batch at `min(12, availableParallelism())` concurrent file
+  workers, revising the cap of 8. The slow tier and the separate two-file
+  containment batch keep their caps of `min(4, availableParallelism())`. Hosts
+  with 8 or fewer available CPUs keep the same cap. The cap limits file
+  workers only and reserves no CPUs, so nested Git and Node processes can still
+  compete. Sequential batches keep containment inspection from overlapping
+  ordinary workers. Exploratory serial runs on a 16-CPU runtime-tmpfs host
+  showed a test component about 8 seconds faster; these are not accepted
+  `npm run check` measurements. Discovery, partition, storage, reporting and
+  failure statuses are unchanged.
 - **Status shows pending agent environment cleanup.** Runner already
   journaled `environment/cleanup-pending` after verified retirement for every
   descriptor-registered adapter resource, but status projected it only as
