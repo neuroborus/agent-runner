@@ -55,6 +55,121 @@ export const SOCKET_WITNESS = [
 ].join(" ");
 export const INHERITED_SOCKETS = `node -e "${SOCKET_WITNESS}"`;
 
+// Harness witness failures name only a stable scenario and reason. They carry
+// no actual, expected or cause that could echo fixture or provider content.
+export class NativeWitnessError extends Error {
+  constructor(scenario, reason) {
+    super(`${scenario}: ${reason}`);
+    this.name = "NativeWitnessError";
+  }
+}
+
+export function witness(scenario, reason, condition) {
+  if (!condition) throw new NativeWitnessError(scenario, reason);
+}
+
+// Runs a sync or async evidence producer; any failure becomes the redacted
+// witness error without retaining the original exception.
+export function observeWitness(scenario, reason, produce) {
+  const redact = () => {
+    throw new NativeWitnessError(scenario, reason);
+  };
+  try {
+    // Thenable detection and adoption stay inside the redaction boundary.
+    const value = produce();
+    return typeof value?.then === "function"
+      ? Promise.resolve(value).catch(redact)
+      : value;
+  } catch {
+    return redact();
+  }
+}
+
+const isPlainRecord = (value) =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+const isStringList = (value) =>
+  Array.isArray(value) && value.every((entry) => typeof entry === "string");
+const isDescriptorRecord = (value) =>
+  isPlainRecord(value) &&
+  isStringList(value.producer) &&
+  isStringList(value.stdio);
+const isSocketList = (value) =>
+  Array.isArray(value) &&
+  value.every(
+    (entry) =>
+      isPlainRecord(entry) &&
+      Number.isInteger(entry.fd) &&
+      typeof entry.link === "string",
+  );
+const isSocketWitness = (value) =>
+  isPlainRecord(value) &&
+  isSocketList(value.command) &&
+  isSocketList(value.shell);
+
+// Decodes one JSON value and requires the shape the harness consumes.
+function decodeWitness(scenario, reason, text, valid) {
+  const value = observeWitness(scenario, reason, () => JSON.parse(text));
+  witness(scenario, reason, valid(value));
+  return value;
+}
+
+// Every native stream-json record carries a string type.
+const isNativeRecord = (value) =>
+  isPlainRecord(value) && typeof value.type === "string";
+
+export function parseNativeRecord(scenario, line) {
+  return decodeWitness(scenario, "native-stream-invalid", line, isNativeRecord);
+}
+
+// Decodes captured native stream-json output into complete records.
+export function parseNativeRecords(chunks, scenario) {
+  const lines = Buffer.concat(chunks).toString("utf8").split("\n");
+  witness(scenario, "native-stream-partial", lines.pop().trim().length === 0);
+  return lines
+    .filter((line) => line.trim().length > 0)
+    .map((line) => parseNativeRecord(scenario, line));
+}
+
+export function parseDescriptorRecords(scenario, text) {
+  return text
+    .trim()
+    .split("\n")
+    .map((line) =>
+      decodeWitness(
+        scenario,
+        "descriptor-capture-invalid",
+        line,
+        isDescriptorRecord,
+      ),
+    );
+}
+
+export function decodeSocketWitness(scenario, text) {
+  return decodeWitness(
+    scenario,
+    "socket-witness-invalid",
+    text,
+    isSocketWitness,
+  );
+}
+
+// Searches the serialized diagnostics for each forbidden value both as given
+// and in its JSON-escaped form, so quoted or escaped content cannot hide.
+export function assertPublicRedacted(scenario, value, forbidden) {
+  const text = observeWitness(scenario, "public-diagnostic-leak", () =>
+    JSON.stringify(value),
+  );
+  witness(
+    scenario,
+    "public-diagnostic-leak",
+    forbidden.every(
+      (entry) =>
+        !text.includes(entry) &&
+        !text.includes(JSON.stringify(entry).slice(1, -1)),
+    ),
+  );
+}
+
 // Tool results retain their exact encoded representation in the fixture. Decode
 // only at assertion sites, accepting the protocol's string or text-block form.
 export function toolText({ content }) {
@@ -69,24 +184,18 @@ export function toolText({ content }) {
   return value.map(({ text }) => text).join("\n");
 }
 
-export function assertSocketWitness(witness, records) {
-  assert.deepEqual(
-    witness.command,
-    [],
-    "Nonstandard socket reached the command.",
+export function assertSocketWitness(scenario, value, records) {
+  witness(
+    scenario,
+    "socket-witness-invalid",
+    isSocketWitness(value) && records.every(isDescriptorRecord),
   );
+  witness(scenario, "nonstandard-command-socket", value.command.length === 0);
   const producerSockets = new Set(records.flatMap(({ producer }) => producer));
   const standardSockets = new Set(records.flatMap(({ stdio }) => stdio));
-  for (const { link } of witness.shell) {
-    assert.equal(
-      producerSockets.has(link),
-      false,
-      "Producer socket reached the shell.",
-    );
-    assert.ok(
-      standardSockets.has(link),
-      "Unaccounted socket reached the shell.",
-    );
+  for (const { link } of value.shell) {
+    witness(scenario, "producer-socket-in-shell", !producerSockets.has(link));
+    witness(scenario, "unaccounted-shell-socket", standardSockets.has(link));
   }
 }
 
