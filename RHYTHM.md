@@ -7,6 +7,15 @@ remain in the owning documentation.
 
 ## 2026-12-11
 
+- **Runner supervision focuses on current supported tool versions.** Research,
+  repair and validation effort now targets the active project's current
+  supported CLI/tool versions, spending effort and compute where it matters
+  instead of repeating work only for historical versions. The operator verifies
+  the version the project actually uses and records exact versions where they
+  matter. Historical reports remain context only. The rule grants no authority
+  to update tools, change supported version contracts, drop compatibility
+  coverage or edit frozen state. Role and mode defaults are unchanged.
+  [Delegation skill](.agents/skills/delegation/SKILL.md)
 - **The ordinary fast primary batch schedules journal checkpoints eighth.**
   The seven-priority candidate regressed the complete `npm run check` gate
   by about 2.38 seconds versus the original CLI at `dbab3a1`. The later

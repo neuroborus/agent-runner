@@ -50,6 +50,15 @@ effect boundaries; this skill grants no additional access or operational authori
 - Follow supported stop/resume/new-run actions and preserve stopped bindings.
   Start fresh when required. Never clean or rebind a source directory to hide
   unexpected bookkeeping, or edit durable run state.
+- Spend research, repair and validation effort on the active project's current
+  supported CLI/tool versions. Before scheduling version-sensitive work, verify
+  the version the project will actually use against its current support
+  requirements. Record that exact version where it matters. Old-version reports
+  may stay as historical context. Do not schedule runs, comparisons or
+  compatibility research only to chase historical versions. This rule grants no
+  authority to update or change the user's tools, alter supported version
+  contracts, remove compatibility coverage or edit frozen run state. Any future
+  change of scope remains the user's decision.
 
 ## Audit and artifact isolation
 
