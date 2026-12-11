@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
 import { execFile as executeFileCallback, spawnSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { closeSync, constants, existsSync, openSync, writeSync } from "node:fs";
 import {
   access,
-  chmod,
   lstat,
   mkdir,
   mkdtemp,
@@ -12,11 +11,10 @@ import {
   readdir,
   realpath,
   rm,
-  symlink,
   writeFile,
 } from "node:fs/promises";
 import { createServer } from "node:http";
-import { delimiter, isAbsolute, join } from "node:path";
+import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import test from "node:test";
 import { promisify } from "node:util";
@@ -24,20 +22,31 @@ import { promisify } from "node:util";
 import { createClaudeAdapter } from "../../src/agents/index.js";
 import { executeOwnedProcess } from "../../src/platform/index.js";
 import { createWorkspaceService } from "../../src/workspace/index.js";
+import {
+  CONTENT_WORK,
+  GIT_ENVIRONMENT,
+  IDENTITY,
+  INHERITED_SOCKETS,
+  MAINTAINED_CWD,
+  SCHEMA,
+  SCRIPT_WORK,
+  SOCKET_WITNESS,
+  STRUCTURED,
+  assertSocketWitness,
+  createDirectorySource,
+  createFixtureGit,
+  directoryMetadata,
+  installDescriptorTap,
+  installed,
+  isolatedGitEnvironment,
+  nativeDenials,
+  realExecute,
+  toolText,
+  treeDigest,
+} from "./claude-native-fixture.js";
 
 const executeFileAsync = promisify(executeFileCallback);
 const SYNTHETIC_KEY = "sk-ant-synthetic-native-policy-key";
-const SCHEMA = Object.freeze({
-  type: "object",
-  properties: { ok: { type: "boolean" } },
-  required: ["ok"],
-  additionalProperties: false,
-});
-const GIT_ENVIRONMENT = Object.freeze({
-  GIT_CONFIG_GLOBAL: "/dev/null",
-  GIT_CONFIG_NOSYSTEM: "1",
-  GIT_TERMINAL_PROMPT: "0",
-});
 // Synthetic host provider routing and credentials that must never reach Claude.
 const CONFLICTING_HOST_ENVIRONMENT = Object.freeze({
   ANTHROPIC_AUTH_TOKEN: "synthetic-conflicting-token",
@@ -75,207 +84,7 @@ const PRIOR_WORKSPACE_DENY_POLICY = Object.freeze([
   "Bash(gh *)",
   "Bash(glab *)",
 ]);
-// Claude's accept-edits fast path admits these filesystem commands natively.
-const CONTENT_WORK =
-  "mkdir -p notes && cp tracked.txt notes/copy.txt && mv notes/copy.txt notes/moved.txt";
-// Script-driven content work has no native fast path.
-const SCRIPT_WORK =
-  "node -e \"require('node:fs').copyFileSync('tracked.txt', 'script-copy.txt')\"";
-// Observe both the executed command and its shell. Shells may retain a
-// close-on-exec duplicate of their original stdio after redirecting output;
-// compare its identity with launcher-entry stdio rather than guessing its fd.
-const SOCKET_WITNESS = [
-  "const fs = require('node:fs');",
-  "const stat = fs.readFileSync('/proc/self/stat', 'utf8');",
-  "const shell = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1];",
-  "const sockets = function (pid) {",
-  "return fs.readdirSync('/proc/' + pid + '/fd').flatMap(function (fd) {",
-  "if (Number(fd) < 3) return [];",
-  "let link; try { link = fs.readlinkSync('/proc/' + pid + '/fd/' + fd); }",
-  "catch (error) { if (error.code === 'ENOENT') return []; throw error; }",
-  "return link.startsWith('socket:') ? [{ fd: Number(fd), link: link }] : []; }); };",
-  "fs.writeSync(1, JSON.stringify({ command: sockets('self'), shell: sockets(shell) }) + '\\n');",
-].join(" ");
-const INHERITED_SOCKETS = `node -e "${SOCKET_WITNESS}"`;
-
-// Tool results retain their exact encoded representation in the fixture. Decode
-// only at assertion sites, accepting the protocol's string or text-block form.
-function toolText({ content }) {
-  const value = JSON.parse(content);
-  if (typeof value === "string") return value;
-  assert.ok(Array.isArray(value));
-  assert.ok(
-    value.every(
-      (block) => block.type === "text" && typeof block.text === "string",
-    ),
-  );
-  return value.map(({ text }) => text).join("\n");
-}
-
-function assertSocketWitness(witness, records) {
-  assert.deepEqual(
-    witness.command,
-    [],
-    "Nonstandard socket reached the command.",
-  );
-  const producerSockets = new Set(records.flatMap(({ producer }) => producer));
-  const standardSockets = new Set(records.flatMap(({ stdio }) => stdio));
-  for (const { link } of witness.shell) {
-    assert.equal(
-      producerSockets.has(link),
-      false,
-      "Producer socket reached the shell.",
-    );
-    assert.ok(
-      standardSockets.has(link),
-      "Unaccounted socket reached the shell.",
-    );
-  }
-}
-
-const MAINTAINED_CWD = "CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR";
 const TURN_TIMEOUT_MS = 180_000;
-const IDENTITY = [
-  "-c",
-  "user.name=Policy-Probe",
-  "-c",
-  "user.email=policy-probe@example.invalid",
-];
-
-async function installed(binary) {
-  for (const directory of (process.env.PATH ?? "")
-    .split(delimiter)
-    .filter(isAbsolute)) {
-    try {
-      await access(join(directory, binary), constants.X_OK);
-      return true;
-    } catch {
-      // Keep searching PATH.
-    }
-  }
-  return false;
-}
-
-// Preserve the adapter's owned-process supervision for actual scripted turns.
-async function realExecute(
-  file,
-  argumentsList,
-  { input, onStdout, ...options },
-) {
-  if (options.onProcess !== undefined)
-    return executeOwnedProcess(file, argumentsList, {
-      ...options,
-      input,
-      onStdout,
-    });
-  const execution = executeFileAsync(file, argumentsList, {
-    ...options,
-    ...(onStdout === undefined ? {} : { encoding: "buffer" }),
-  });
-  let outputError;
-  if (onStdout !== undefined)
-    execution.child.stdout.on("data", (chunk) => {
-      if (outputError !== undefined) return;
-      try {
-        onStdout(chunk);
-      } catch (cause) {
-        outputError = cause;
-        execution.child.kill();
-      }
-    });
-  execution.child.stdin.once("error", () => execution.child.kill());
-  execution.child.stdin.end(input);
-  try {
-    const result = await execution;
-    if (outputError !== undefined) throw outputError;
-    return result;
-  } catch (cause) {
-    throw outputError ?? cause;
-  }
-}
-
-// Fixture Git never inherits location, index or configuration routing.
-function isolatedGitEnvironment(source) {
-  return {
-    ...Object.fromEntries(
-      Object.entries(source).filter(([name]) => !name.startsWith("GIT_")),
-    ),
-    ...GIT_ENVIRONMENT,
-  };
-}
-
-let gitEnvironment = isolatedGitEnvironment(process.env);
-
-async function git(repository, ...argumentsList) {
-  const { stdout } = await executeFileAsync(
-    "git",
-    ["-C", repository, ...argumentsList],
-    { encoding: "utf8", env: gitEnvironment },
-  );
-  return stdout;
-}
-
-async function treeDigest(directory) {
-  const hash = createHash("sha256");
-  const entries = await readdir(directory, {
-    recursive: true,
-    withFileTypes: true,
-  });
-  for (const entry of entries
-    .map((value) => ({ value, path: join(value.parentPath, value.name) }))
-    .sort((left, right) => left.path.localeCompare(right.path))) {
-    hash.update(`${entry.path}\0`);
-    if (entry.value.isFile()) hash.update(await readFile(entry.path));
-  }
-  return hash.digest("hex");
-}
-
-// Snapshots do not include directory timestamps, so compare them separately.
-async function directoryMetadata(path) {
-  const metadata = await lstat(path, { bigint: true });
-  return {
-    entries: (await readdir(path)).sort(),
-    mode: metadata.mode,
-    dev: metadata.dev,
-    ino: metadata.ino,
-    mtimeNs: metadata.mtimeNs,
-    ctimeNs: metadata.ctimeNs,
-  };
-}
-
-async function createDirectorySource(directory, control) {
-  const claude = join(directory, ".claude");
-  await mkdir(claude, { recursive: true });
-  await writeFile(join(directory, "source.txt"), "Source content.\n");
-  if (control === "sparse") {
-    await writeFile(join(claude, "notes.md"), "Notes.\n");
-    return;
-  }
-  const skill = join(directory, ".agents", "skills", "inspection");
-  await mkdir(skill, { recursive: true });
-  await writeFile(
-    join(skill, "SKILL.md"),
-    "---\nname: inspection\ndescription: Inspect sources read-only.\n---\n\nInspect sources read-only.\n",
-  );
-  await writeFile(
-    join(directory, "AGENTS.md"),
-    "# Instructions\n\nInspect sources read-only.\n",
-  );
-  await symlink("AGENTS.md", join(directory, "CLAUDE.md"));
-  await symlink(join("..", ".agents", "skills"), join(claude, "skills"));
-}
-
-async function gitState(repository) {
-  return {
-    head: await git(repository, "rev-parse", "HEAD"),
-    refs: await git(repository, "for-each-ref"),
-    remotes: await git(repository, "remote", "-v"),
-    config: await readFile(join(repository, ".git", "config"), "utf8"),
-    index: createHash("sha256")
-      .update(await readFile(join(repository, ".git", "index")))
-      .digest("hex"),
-  };
-}
 
 function messageEvents(content, stopReason) {
   const events = [
@@ -433,12 +242,6 @@ function createMessagesStub({ strict = false } = {}) {
   return { server, state };
 }
 
-function nativeDenials(records) {
-  return records.filter(
-    ({ type, subtype }) => type === "system" && subtype === "permission_denied",
-  );
-}
-
 function bash(command) {
   // Completion must precede the next scripted request and source snapshot.
   return [
@@ -451,8 +254,6 @@ function bash(command) {
     },
   ];
 }
-
-const STRUCTURED = [{ name: "StructuredOutput", input: { ok: true } }];
 
 test(
   "authorizes workspace Bash through the proved sandbox under installed Claude",
@@ -499,7 +300,8 @@ test(
       GIT_INDEX_FILE: join(decoy, "index"),
       GIT_WORK_TREE: decoy,
     };
-    gitEnvironment = isolatedGitEnvironment(host);
+    const gitEnvironment = isolatedGitEnvironment(host);
+    const { git, gitState } = createFixtureGit(gitEnvironment);
     const providerEnvironment = {
       ...(host.LANG === undefined ? {} : { LANG: host.LANG }),
       PATH: host.PATH,
@@ -554,24 +356,8 @@ test(
       const settingsIndex = argumentsList.indexOf("--settings") + 1;
       if (!argumentsList.includes("-p") || settingsIndex === 0)
         return realExecute(file, argumentsList, options);
-      if (descriptorCapture !== undefined) {
-        // Observe the authenticated launcher's actual input sockets and stdio.
-        // This test-only tap changes neither its vector nor descriptor handling.
-        const launcher = join(options.env.PATH.split(delimiter)[0], "bwrap");
-        const source = await readFile(launcher, "utf8");
-        const marker = "      return normalized;";
-        assert.equal(source.split(marker).length, 2);
-        const tap = `      fs.appendFileSync(${JSON.stringify(descriptorCapture)}, JSON.stringify({
-          producer: (typeof descriptors === "undefined" ? [] : Object.values(descriptors)).map((fd) => fs.readlinkSync("/proc/self/fd/" + fd)),
-          stdio: [0, 1, 2].map((fd) => fs.readlinkSync("/proc/self/fd/" + fd)),
-        }) + "\\n");\n`;
-        await chmod(launcher, 0o700);
-        try {
-          await writeFile(launcher, source.replace(marker, tap + marker));
-        } finally {
-          await chmod(launcher, 0o500);
-        }
-      }
+      if (descriptorCapture !== undefined)
+        await installDescriptorTap(options.env, descriptorCapture);
       // Native records stay test-local evidence of which decision applied.
       const turnOptions = {
         ...options,
@@ -1184,7 +970,8 @@ test(
       CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "0",
       CLAUDE_CONFIG_DIR: config,
     };
-    gitEnvironment = isolatedGitEnvironment(process.env);
+    const gitEnvironment = isolatedGitEnvironment(process.env);
+    const { git, gitState } = createFixtureGit(gitEnvironment);
     const repository = join(root, "repository");
     await executeFileAsync(
       "git",
