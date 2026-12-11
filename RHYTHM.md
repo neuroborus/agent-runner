@@ -7,6 +7,21 @@ remain in the owning documentation.
 
 ## 2026-12-11
 
+- **Claude cleanup refuses contradictory mount evidence before deletion.**
+  After owned processes retire, cleanup checks mount evidence against the
+  pinned storage root. Contradictions or changed evidence retain the bytes,
+  custody record, and lease protection. A retry repeats every check. A mounted
+  exclusion is proved only when its descriptor names the effective mount row.
+  A disjoint row alone leaves the exclusion unavailable. Stable `proved` and
+  `unavailable` results both use the existing identity-checked removal. The
+  `/tmp` route remains the default. Archived runs and actual cross-boot
+  evidence for the preferred route remain open.
+- **Claude makes the shared root entry durable before journaling allocation.**
+  The adapter pins the canonical temporary parent and the owned per-user
+  root. It syncs the parent even when another allocator created the root, then
+  rechecks both identities before journaling intent. A failed sync or identity
+  check leaves the journal untouched and preserves the shared root. Recovery
+  of a published allocation still uses its exact recorded path.
 - **Runner supervision focuses on current supported tool versions.** Research,
   repair and validation effort now targets the active project's current
   supported CLI/tool versions, spending effort and compute where it matters

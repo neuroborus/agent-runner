@@ -46,7 +46,10 @@ and exact-key recovery of stale overlapping reservations. Process-only failures
 retain the same Runner's custody until retirement and resume without replay.
 Claude cases retain allocations referenced by changed or malformed controls,
 then allow cleanup after restoring the pointers without accepting frozen-input
-drift or replaying provider work. The paired Codex cases share the same scratch
+drift or replaying provider work. A synthetic bind view of the allocation inside
+the project refuses cold recovery, retaining the bytes, record, active turn and
+both leases against a competing owner; proving rows then settle custody before
+the `workspace_changed` pause without provider calls. The paired Codex cases share the same scratch
 fixture and verify an appended clear after a lost acknowledgement and a
 separate observer's view of pending cleanup under a live lease.
 Run `npm run test:slow -- test/runner-directory-recovery.slow.test.js` when

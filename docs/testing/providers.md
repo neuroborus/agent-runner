@@ -185,20 +185,41 @@ response before dependent provider work continues.
 
 ## Native initialization and storage custody
 
+Run `npm run test:slow -- test/agents/claude-storage-lifecycle.slow.test.js` for
+changes to Claude's native startup directory, allocation retirement, or owner
+recovery. A stand-in uses the adapter's launch options under both policies to
+check workspace isolation and storage lifetime. The fixtures use fake bubblewrap,
+an injected temporary parent, and simulated unavailable mount evidence.
+Recovery refuses a substituted allocation and keeps its contents and custody
+record. After process retirement, recovery removes the restored allocation.
+
 Run `npm run test:slow -- test/agents/claude-storage.slow.test.js` for changes to
-Claude's native startup directory, temporary storage and cwd receipts, or
-allocation retirement and owner recovery. The capability-gated Linux receipt
-runs both generated launchers with a literal Claude TMPDIR and requires a
-parent-readable cwd receipt, unchanged project bytes, and a hidden
-restricted-host launcher. The model-free initialization witness runs a
-stand-in through the adapter's launch options under both policies and checks
-workspace isolation and storage lifetime. Recovery rejects a substituted
-allocation without deleting its contents or clearing ownership, then retires
-the restored allocation after process retirement.
+real-mount storage custody or Claude's temporary storage and cwd receipts.
+The capability-gated Linux tests use real mounts in a private namespace.
+The custody fixtures refuse bind aliases and file and directory mounts.
+The receipt test runs both generated launchers with a literal Claude `TMPDIR`.
+It requires a parent-readable cwd receipt, unchanged project bytes, and a
+hidden restricted-host launcher.
 
 Fast `test/agents/claude.test.js` retains injected storage refusal and cleanup
 disposition, along with failure precedence, redaction, session lineage, mount
-vectors, and capacity. The separate installed and live acceptance remains opt-in.
+vectors, and capacity. The fixture uses the test-only `storageEvidence` option
+to simulate an unavailable mount table. The adapter rejects invalid options
+at construction and retains the allocation and its record when an injected
+reader reports contradictory evidence after a turn.
+
+Fast `test/agents/claude-storage-tree.test.js` checks pre-deletion mount evidence
+using synthetic rows and injected `fdinfo` text. It covers per-binding `proved`
+and `unavailable` evidence, proof through the effective descriptor row for a
+mounted exclusion, and refusals that need no mount table. It also checks known
+overlaps alongside unavailable bindings, opaque exact-path roots on any
+device, and refusals when evidence is lost or gained on recheck.
+
+Fast `test/agents/claude-storage.test.js` checks that recovery refusals keep
+bytes and records under both evidence classes and that removal forwards its
+evidence readers. `test/support/claude-storage-evidence.js` provides shared
+readers and the recovery registry fixture. The separate installed and live
+acceptance remains opt-in.
 
 ## Settings capacity
 

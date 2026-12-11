@@ -16,6 +16,7 @@ import {
   ClaudeAdapterError,
   createClaudeAdapter,
 } from "../../src/agents/claude/index.js";
+import { UNAVAILABLE_STORAGE_EVIDENCE } from "../support/claude-storage-evidence.js";
 
 export const PROJECT_PATH = process.cwd();
 export const EXPECTED_HEAD = "a".repeat(40);
@@ -177,6 +178,7 @@ export function createFixture({
   architecture = "x64",
   claudeBinary,
   clientAttribution,
+  createAdapter = createClaudeAdapter,
   env,
   handle,
   help = HELP,
@@ -187,6 +189,7 @@ export function createFixture({
   ownedCapacity,
   probeOutput = "agent-runner-claude-commit-ok",
   platform = "linux",
+  storageEvidence = UNAVAILABLE_STORAGE_EVIDENCE,
   version = "2.1.233",
 } = {}) {
   const calls = [];
@@ -292,7 +295,7 @@ export function createFixture({
     }
     throw new Error(`Unexpected command: ${file} ${argumentsList.join(" ")}`);
   };
-  const adapter = createClaudeAdapter({
+  const adapter = createAdapter({
     architecture,
     ...(claudeBinary === undefined ? {} : { claudeBinary }),
     ...(clientAttribution === undefined ? {} : { clientAttribution }),
@@ -312,6 +315,7 @@ export function createFixture({
           },
         }),
     platform,
+    storageEvidence,
   });
   return { adapter, calls, ownedCalls, socketServers };
 }

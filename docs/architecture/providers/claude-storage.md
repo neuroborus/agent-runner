@@ -67,10 +67,20 @@ budgets; adopting the new policy requires a fresh run rather than rebinding evid
 
 ## Journaled Allocation
 
-Before a turn launches, the adapter journals allocation intent and then the
-private directory's device/inode identity through the optional `onResource`
-request callback. The stop monitor serializes that callback with process and
-stop-activity writes; cancellation does not cancel cleanup persistence.
+Before publishing `allocating`, the adapter resolves protected-path exclusions
+and opens the canonical target of `/tmp` without following a final symlink. It
+creates the mode-0700 per-user root relative to that descriptor and matches the
+opened root to its canonical entry, including when a concurrent allocator
+created it. The adapter syncs the temporary parent and rechecks that its
+canonical path and both names for the root still match the pinned directories.
+A sync failure or identity mismatch before intent returns the preparation
+error, leaves the journal untouched, and preserves the shared root.
+
+After publishing `allocating`, the adapter creates the private child relative
+to the pinned root, syncs the root, and publishes `allocated` with the child's
+device and inode. The optional `onResource` request callback publishes both
+records. The stop monitor serializes that callback with process and stop-activity
+writes. Cancellation does not cancel cleanup persistence.
 `storageForbiddenPaths` supplies the task/state exclusions in
 addition to cwd. The existing execution-resource slot holds the frozen adapter
 preparation identity in `commandIdentity`; this identity never selects or
@@ -88,7 +98,42 @@ control pointer remains retained until that overlap is resolved.
 Cleanup verifies the host, canonical private root, owner, permissions, and child
 identity, pins the root descriptor, removes only the recorded child, syncs the
 parent, and journals removal. Missing children permit interrupted-removal
-recovery; replaced or unverifiable storage remains blocking. Cleanup occurs
+recovery; replaced or unverifiable storage remains blocking.
+
+Before removing an existing child, cleanup checks mount evidence bound to the
+pinned root. On every pass the root descriptor must name the recorded path and
+identity with the user's ownership and mode 0700, and the child, opened
+relative to it without following links, must keep its recorded identity, owner
+and mode 0700. Some checks never need the mount table
+and always run: spelling and canonical overlap between the allocation and every
+exclusion, parent and child identity, and equal parent and child descriptor
+mount IDs whenever both are readable. Each binding is classified on its own:
+the parent's descriptor mount ID, the allocation, and each exclusion. A read
+error or a missing `mnt_id` field leaves a descriptor ID unavailable. A
+repeated or malformed field is a contradiction. A location is unavailable when
+its ID is unavailable, has no row, or names a row with a path root on another
+device. An unreadable table skips only the checks that consume its rows.
+
+With a usable table, a mount at or inside the allocation refuses, as does a
+mount point on a missing tail. Every row whose mount point equals an exclusion
+path is first checked for an opaque root, which refuses on any device. Each
+remaining row is a known backing view and is compared with storage. It proves
+the exclusion only when the exclusion's descriptor ID names that effective row
+with the same device; a disjoint row alone, or a descriptor naming an ancestor
+row, leaves the exclusion unavailable. That ancestor row's same-device view is
+still compared with storage.
+Nested views beneath any binding are compared too, and nested opaque roots
+refuse. So do table parse failures, an opaque descriptor root, a path outside
+its mount point, and any known view overlap. The result is `proved` only when
+the table is usable, the parent and child IDs are readable and equal, and the
+child and every exclusion name their own effective rows with disjoint views.
+Any other non-contradictory result is `unavailable`. A second pass must
+reproduce the same table text, entry identities, classes and values; lost,
+gained or changed evidence refuses. A refusal removes no byte and keeps the
+record, so retained-lease and cleanup-pending handling apply, and a retry
+repeats every check. Both classes then use the unchanged identity-checked
+recursive removal, which the check does not confine. Allocation and the
+private mount-aware remover are unchanged. Cleanup occurs
 only after process and descendant retirement, before a response, fingerprint,
 trusted validation, or commit executor can be accepted. Owner-loss resume and
 operator stops use the same adapter cleanup under exclusive leases. A still-live

@@ -898,7 +898,8 @@ unfiltered view used by Git fingerprints and subsequent trusted validation.
 
 The adapter journals allocation ownership before launch. Neither cancellation
 nor owner loss grants deletion authority: process retirement and canonical
-owner/device/inode proof are required before removing the recorded allocation.
+owner/device/inode proof are required before removing the recorded allocation,
+and contradictory mount evidence refuses before any byte is removed.
 Replacement or cleanup uncertainty retains the reservation. No output or
 fingerprint is accepted until cleanup completes; recovery reconciles the exact
 checkpoint without weakening stronger containment or consumed-effect checks.

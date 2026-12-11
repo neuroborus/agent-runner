@@ -34,6 +34,7 @@ import {
   createOwnershipDiagnostic,
   ownedArgumentVectorBytes,
 } from "../../src/platform/index.js";
+import { UNAVAILABLE_STORAGE_EVIDENCE } from "../support/claude-storage-evidence.js";
 import { largeFinalizationResult } from "../support/index.js";
 
 import {
@@ -1608,12 +1609,15 @@ test("retains retiring directory turns when current controls reference storage o
       t.after(async () => {
         if (resource) {
           await writeFile(pointer, original);
-          await recoverClaudeStorage({
-            resource,
-            workspacePolicy: directory.workspacePolicy,
-            storageForbiddenPaths: [directory.cwd],
-            onResource,
-          });
+          await recoverClaudeStorage(
+            {
+              resource,
+              workspacePolicy: directory.workspacePolicy,
+              storageForbiddenPaths: [directory.cwd],
+              onResource,
+            },
+            UNAVAILABLE_STORAGE_EVIDENCE,
+          );
         }
       });
       directory = await scopedDirectoryWorkspace(t);
@@ -1666,12 +1670,15 @@ test("retains retiring directory turns when current controls reference storage o
         "Preserve.\n",
       );
       await assert.rejects(
-        recoverClaudeStorage({
-          resource,
-          workspacePolicy: directory.workspacePolicy,
-          storageForbiddenPaths: [directory.cwd],
-          onResource,
-        }),
+        recoverClaudeStorage(
+          {
+            resource,
+            workspacePolicy: directory.workspacePolicy,
+            storageForbiddenPaths: [directory.cwd],
+            onResource,
+          },
+          UNAVAILABLE_STORAGE_EVIDENCE,
+        ),
         { code: "ERR_EXECUTION_RESOURCE_UNVERIFIABLE" },
       );
       assert.equal(resource, retained);
@@ -1680,12 +1687,15 @@ test("retains retiring directory turns when current controls reference storage o
       // when a frozen input disappeared. Cleanup grants no turn replay.
       await writeFile(pointer, original);
       await rm(directory.input);
-      await recoverClaudeStorage({
-        resource,
-        workspacePolicy: directory.workspacePolicy,
-        storageForbiddenPaths: [directory.cwd],
-        onResource,
-      });
+      await recoverClaudeStorage(
+        {
+          resource,
+          workspacePolicy: directory.workspacePolicy,
+          storageForbiddenPaths: [directory.cwd],
+          onResource,
+        },
+        UNAVAILABLE_STORAGE_EVIDENCE,
+      );
       assert.equal(resource, null);
       await assert.rejects(stat(allocation), { code: "ENOENT" });
       assert.equal(turnCalls(fixture).length, 1);
@@ -1699,10 +1709,13 @@ test("retains directory storage and forbids reconstruction without process retir
   // The process is entirely injected; retire its storage before the workspace.
   t.after(async () => {
     if (resource)
-      await recoverClaudeStorage({
-        resource,
-        storageForbiddenPaths: [directory.cwd],
-      });
+      await recoverClaudeStorage(
+        {
+          resource,
+          storageForbiddenPaths: [directory.cwd],
+        },
+        UNAVAILABLE_STORAGE_EVIDENCE,
+      );
   });
   directory = await directoryWorkspace(t);
   let fresh = 0;
@@ -1794,10 +1807,13 @@ test("retains an unretired directory compaction attempt without requesting recon
   let directory;
   t.after(async () => {
     if (retainedResource)
-      await recoverClaudeStorage({
-        resource: retainedResource,
-        storageForbiddenPaths: [directory.cwd],
-      });
+      await recoverClaudeStorage(
+        {
+          resource: retainedResource,
+          storageForbiddenPaths: [directory.cwd],
+        },
+        UNAVAILABLE_STORAGE_EVIDENCE,
+      );
   });
   directory = await directoryWorkspace(t);
   let attempts = 0;
@@ -4060,13 +4076,16 @@ test("preserves resource ownership when cleanup acknowledgement fails", async ()
     },
   );
   assert.equal(resource.phase, "allocated");
-  await recoverClaudeStorage({
-    resource,
-    storageForbiddenPaths: [PROJECT_PATH],
-    onResource: async (value) => {
-      resource = value;
+  await recoverClaudeStorage(
+    {
+      resource,
+      storageForbiddenPaths: [PROJECT_PATH],
+      onResource: async (value) => {
+        resource = value;
+      },
     },
-  });
+    UNAVAILABLE_STORAGE_EVIDENCE,
+  );
   assert.equal(resource, null);
 });
 
@@ -7286,13 +7305,16 @@ test("cleanup failure does not replace an ambiguous writable outcome", async () 
       "writable_process_ambiguous",
     ),
   );
-  await recoverClaudeStorage({
-    resource,
-    storageForbiddenPaths: [PROJECT_PATH],
-    onResource: async (value) => {
-      resource = value;
+  await recoverClaudeStorage(
+    {
+      resource,
+      storageForbiddenPaths: [PROJECT_PATH],
+      onResource: async (value) => {
+        resource = value;
+      },
     },
-  });
+    UNAVAILABLE_STORAGE_EVIDENCE,
+  );
   assert.equal(resource, null);
 });
 
@@ -7613,6 +7635,66 @@ test("Claude rejects invalid owned launch options at construction", () => {
       createClaudeAdapter({ ownedLaunch: { execute, capacity } }).id,
       CLAUDE_BACKEND_ID,
     );
+});
+
+test("Claude rejects invalid storage evidence options at construction", () => {
+  const readTopology = () => "";
+  for (const storageEvidence of [
+    null,
+    [],
+    "evidence",
+    { readTopology, extra: readTopology },
+    { readTopology: "table" },
+    { readDescriptorInfo: 1 },
+    // Non-enumerable fields cannot bypass validation.
+    Object.defineProperty({ readTopology }, "temporaryParent", {
+      value: "/elsewhere",
+    }),
+    Object.defineProperty({}, "readTopology", { value: "table" }),
+  ])
+    assert.throws(
+      () => createClaudeAdapter({ storageEvidence }),
+      hasCode("ERR_INVALID_CLAUDE_OPTIONS"),
+    );
+  for (const storageEvidence of [
+    {},
+    { readTopology },
+    { readTopology, readDescriptorInfo: readTopology },
+  ])
+    assert.equal(
+      createClaudeAdapter({ storageEvidence }).id,
+      CLAUDE_BACKEND_ID,
+    );
+});
+
+test("adapter cleanup retains storage on contradictory injected mount evidence", async () => {
+  let reads = 0;
+  let resource;
+  const fixture = createFixture({
+    storageEvidence: {
+      readTopology() {
+        reads += 1;
+        return "malformed\n";
+      },
+    },
+  });
+  const onResource = async (value) => {
+    resource = value;
+  };
+  await assert.rejects(
+    fixture.adapter.run(request({ access: "workspace-write", onResource })),
+    { code: "ERR_EXECUTION_RESOURCE_UNVERIFIABLE" },
+  );
+  assert.ok(reads >= 1);
+  assert.equal(resource.phase, "allocated");
+  const allocation = join(resource.root.path, resource.id);
+  assert.ok((await stat(allocation)).isDirectory());
+  await recoverClaudeStorage(
+    { resource, storageForbiddenPaths: [PROJECT_PATH], onResource },
+    UNAVAILABLE_STORAGE_EVIDENCE,
+  );
+  assert.equal(resource, null);
+  await assert.rejects(stat(allocation), { code: "ENOENT" });
 });
 
 test("local-commit readiness over settings capacity never starts the executor", async () => {

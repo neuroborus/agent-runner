@@ -68,6 +68,10 @@ import {
 
 import { availabilityFailure } from "./support/availability.js";
 import {
+  claudeRecoveryProviders,
+  provingTopology,
+} from "./support/claude-storage-evidence.js";
+import {
   modelCatalogMiss,
   withModelCompletion,
 } from "./support/model-catalog.js";
@@ -3114,6 +3118,9 @@ test("retired Claude execution storage is inode-verified and cleaned after owner
           return recoveredStore.acquireRunLease(...args);
         },
       },
+      providers: claudeRecoveryProviders({
+        readTopology: () => provingTopology(root),
+      }),
       trustedValidation: createTrustedValidationService(),
     },
   );

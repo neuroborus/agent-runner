@@ -23,6 +23,12 @@ import { createMcpControlPlane } from "../src/mcp/index.js";
 import { createRunStore } from "../src/state/index.js";
 import { createWorkspaceService } from "../src/workspace/index.js";
 import {
+  claudeRecoveryProviders,
+  mountRow,
+  provingTopology,
+  UNAVAILABLE_STORAGE_EVIDENCE,
+} from "./support/claude-storage-evidence.js";
+import {
   directoryFixture as fixture,
   turn,
 } from "./support/runner-directory.js";
@@ -439,7 +445,10 @@ test("live directory storage cleanup retains Runner ownership for same-instance 
     await request.onResource(resource);
     await writeFile(join(allocation, "protected.txt"), "Preserve.\n");
     await writeFile(pointer, `gitdir: ${allocation}\n`);
-    await recoverClaudeStorage({ ...request, resource });
+    await recoverClaudeStorage(
+      { ...request, resource },
+      UNAVAILABLE_STORAGE_EVIDENCE,
+    );
     assert.fail("Changed controls must prevent live storage cleanup.");
   };
   let runId;
@@ -450,6 +459,7 @@ test("live directory storage cleanup retains Runner ownership for same-instance 
     },
     {
       adapters: { claude: f.adapter },
+      providers: claudeRecoveryProviders(UNAVAILABLE_STORAGE_EVIDENCE),
       loadConfiguration: async () =>
         parseRunnerConfiguration(
           JSON.stringify({
@@ -569,7 +579,10 @@ test("interrupted Claude recovery retains allocations referenced by changed dire
     processIsAlive: (pid) => pid === 200,
     processIdentity: (pid) => ({ bootId: bootB, startTicks: String(pid) }),
   });
-  const runner = f.runner(workflow, { runStore: recoveredStore });
+  const runner = f.runner(workflow, {
+    runStore: recoveredStore,
+    providers: claudeRecoveryProviders(UNAVAILABLE_STORAGE_EVIDENCE),
+  });
   const probes = f.probes.length;
   // Boundary inspection can fail before resource cleanup is reached. Retain
   // the same owner's lease handle so repairing the pointer permits recovery.
@@ -607,6 +620,125 @@ test("interrupted Claude recovery retains allocations referenced by changed dire
   await assert.rejects(lstat(allocation), { code: "ENOENT" });
   assert.equal(f.probes.length, probes);
   assert.equal(f.calls.length, 0);
+});
+
+test("interrupted Claude recovery refuses contradictory mount evidence before deletion", async (t) => {
+  const bootA = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+  const bootB = "bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee";
+  const f = await fixture(t, {
+    storeOptions: {
+      hostName: "fixture-host",
+      processId: 100,
+      processIsAlive: (pid) => pid === 100,
+      processIdentity: (pid) => ({ bootId: bootA, startTicks: String(pid) }),
+    },
+  });
+  const workflow = () => assert.fail("Recovery must not invoke the workflow.");
+  const { run } = await f.runner(workflow).create(f.input);
+  const lease = await f.store.acquireRunLease(run.runId);
+  await f.store.acquireWorktreeLease(run.workspace.leasePath, run.runId);
+  await f.store.transitionRun(lease, {
+    activeTurn: { role: "planner", phase: "implement" },
+  });
+  const storagePath = join(f.root, `agent-runner-claude-${process.getuid()}`);
+  const id = "11111111-1111-4111-8111-111111111111";
+  await mkdir(storagePath, { mode: 0o700 });
+  const root = await lstat(storagePath, { bigint: true });
+  const intent = {
+    id,
+    hostname: hostname(),
+    commandIdentity: CLAUDE_STORAGE_IDENTITY,
+    phase: "allocating",
+    root: {
+      path: storagePath,
+      device: String(root.dev),
+      inode: String(root.ino),
+    },
+    directory: null,
+  };
+  await f.store.recordExecutionResource(lease, intent);
+  const allocation = join(storagePath, id);
+  await mkdir(allocation, { mode: 0o700 });
+  const directory = await lstat(allocation, { bigint: true });
+  const resource = {
+    ...intent,
+    phase: "allocated",
+    directory: { device: String(directory.dev), inode: String(directory.ino) },
+  };
+  await f.store.recordExecutionResource(lease, resource);
+  await writeFile(
+    join(allocation, "protected.txt"),
+    "retain mounted content\n",
+  );
+  await assert.rejects(lease.release(), {
+    code: "ERR_EXECUTION_PROCESS_ACTIVE",
+  });
+
+  // A bind view inside the project maps onto the allocation's backing path.
+  // Path-only checks cannot observe it.
+  const proving = provingTopology(storagePath);
+  const [mountId, , device] = proving.split(" ");
+  const view = join(f.projectPath, "view");
+  let topology =
+    proving + mountRow(BigInt(mountId) + 1n, allocation, view, device);
+  const recoveredStore = createRunStore({
+    stateRoot: f.stateRoot,
+    hostName: "fixture-host",
+    processId: 200,
+    processIsAlive: (pid) => pid === 200,
+    processIdentity: (pid) => ({ bootId: bootB, startTicks: String(pid) }),
+  });
+  const competitor = createRunStore({
+    stateRoot: f.stateRoot,
+    hostName: "fixture-host",
+    processId: 300,
+    processIsAlive: (pid) => pid === 200 || pid === 300,
+    processIdentity: (pid) => ({ bootId: bootB, startTicks: String(pid) }),
+  });
+  const runner = f.runner(workflow, {
+    runStore: recoveredStore,
+    providers: claudeRecoveryProviders({ readTopology: () => topology }),
+  });
+  const probes = f.probes.length;
+  await assert.rejects(runner.resume({ runId: run.runId }), {
+    code: "ERR_EXECUTION_RESOURCE_UNVERIFIABLE",
+  });
+  const retained = await recoveredStore.loadRun(run.runId);
+  assert.deepEqual(retained.executionResource, resource);
+  assert.deepEqual(retained.activeTurn, {
+    role: "planner",
+    phase: "implement",
+  });
+  assert.equal(
+    await readFile(join(allocation, "protected.txt"), "utf8"),
+    "retain mounted content\n",
+  );
+  assert.equal(f.probes.length, probes);
+  assert.equal(f.calls.length, 0);
+  await assert.rejects(competitor.acquireRunLease(run.runId), {
+    code: "ERR_RUN_LEASED",
+  });
+  await assert.rejects(
+    competitor.acquireWorktreeLease(f.projectPath, run.runId),
+    { code: "ERR_WORKTREE_LEASED" },
+  );
+
+  // Stable proving evidence settles custody before the input-change pause.
+  topology = proving;
+  await rm(join(f.projectPath, "input.txt"));
+  const paused = (await runner.resume({ runId: run.runId })).run;
+  assert.equal(paused.pause.reason, "workspace_changed");
+  assert.equal(paused.executionResource, null);
+  await assert.rejects(lstat(allocation), { code: "ENOENT" });
+  assert.equal(f.probes.length, probes);
+  assert.equal(f.calls.length, 0);
+  const runLease = await competitor.acquireRunLease(run.runId);
+  const workspaceLease = await competitor.acquireWorktreeLease(
+    f.projectPath,
+    run.runId,
+  );
+  await workspaceLease.release();
+  await runLease.release();
 });
 
 async function assertScratchRecovery(t, failPreparation) {

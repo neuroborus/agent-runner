@@ -25,7 +25,8 @@ import {
   SETTINGS_CAPACITY_DIAGNOSTIC_CLASS,
   STRUCTURED_OUTPUT_FAILURE_CLASS,
 } from "../adapter-contract.js";
-import { allocateClaudeStorage, environmentError } from "./storage.js";
+import { allocateClaudeStorage } from "./storage.js";
+import { environmentError } from "./storage-tree.js";
 import { claudeAvailabilityReason } from "./availability.js";
 import {
   CLAUDE_COMMAND_LAUNCHER_TOKEN,
@@ -1379,6 +1380,24 @@ function normalizeResult(payload, request, session, stream) {
   });
 }
 
+const STORAGE_EVIDENCE_FIELDS = ["readTopology", "readDescriptorInfo"];
+
+// Snapshots only validated readers, including non-enumerable own fields, so
+// no other allocation setting can pass through. Invalid input returns null.
+function storageEvidenceReaders(value) {
+  if (value === undefined) return {};
+  if (!isRecord(value)) return null;
+  const readers = {};
+  for (const field of Reflect.ownKeys(value)) {
+    const reader = STORAGE_EVIDENCE_FIELDS.includes(field)
+      ? value[field]
+      : undefined;
+    if (typeof reader !== "function") return null;
+    readers[field] = reader;
+  }
+  return readers;
+}
+
 export function createClaudeAdapter(options = {}) {
   assertFields(
     options,
@@ -1391,6 +1410,7 @@ export function createClaudeAdapter(options = {}) {
       "execute",
       "ownedLaunch",
       "platform",
+      "storageEvidence",
     ],
     "Claude adapter options",
   );
@@ -1404,7 +1424,10 @@ export function createClaudeAdapter(options = {}) {
     // Test-only owned executor with a controlled per-string capacity.
     ownedLaunch,
     platform = process.platform,
+    // Test-only mount table and descriptor readers for storage cleanup.
+    storageEvidence,
   } = options;
+  const storageReaders = storageEvidenceReaders(storageEvidence);
   if (
     typeof claudeBinary !== "string" ||
     claudeBinary.trim().length === 0 ||
@@ -1427,7 +1450,8 @@ export function createClaudeAdapter(options = {}) {
         typeof ownedLaunch.execute !== "function" ||
         (ownedLaunch.capacity !== null &&
           (!Number.isSafeInteger(ownedLaunch.capacity) ||
-            ownedLaunch.capacity <= 0))))
+            ownedLaunch.capacity <= 0)))) ||
+    storageReaders === null
   ) {
     throw new ClaudeAdapterError("Claude adapter options are invalid.", {
       code: "ERR_INVALID_CLAUDE_OPTIONS",
@@ -1818,7 +1842,7 @@ export function createClaudeAdapter(options = {}) {
         MAX_ARGUMENT_BYTES,
         true,
       );
-    const storage = await allocateClaudeStorage(request);
+    const storage = await allocateClaudeStorage(request, storageReaders);
     const providerCwd = join(storage.directory, "native");
     const observations = createClaudeObservations(
       request.onObservation,

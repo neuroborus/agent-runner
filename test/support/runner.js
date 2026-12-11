@@ -609,6 +609,7 @@ export function runnerFor(
     configuration = RUNNER_CONFIGURATION,
     git = createGitService(),
     inspectSessionProcesses,
+    providers,
     runStore = createRunStore({ stateRoot: fixture.stateRoot }),
     trustedValidation,
   } = {},
@@ -622,6 +623,7 @@ export function runnerFor(
     onActivity(activity) {
       activities.push(activity);
     },
+    ...(providers === undefined ? {} : { providers }),
     runStore,
     ...(trustedValidation === undefined ? {} : { trustedValidation }),
   });
