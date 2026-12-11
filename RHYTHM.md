@@ -7,6 +7,30 @@ remain in the owning documentation.
 
 ## 2026-12-11
 
+- **The ordinary fast primary batch schedules journal checkpoints eighth.**
+  The seven-priority candidate regressed the complete `npm run check` gate
+  by about 2.38 seconds versus the original CLI at `dbab3a1`. The later
+  order-balanced comparisons measured only the primary batch with the existing
+  `scripts/test-batch.js` helper. Both argument orders passed with the same 157
+  file arguments, 4,436 reporter test markers per run, and concurrency 12.
+  The eighth priority saved about 6.74 and 13.52 seconds versus the seven-file
+  prefix in the two eligible comparisons. The additional heavily contended
+  reversal was excluded.
+  The operator owns the post-commit comparison of the complete gate. Four
+  order-balanced complete `npm run check` runs on Node 24.14.0 compared the
+  exact isolated candidate against `dbab3a1`; the two pairs saved 11.02 and
+  6.49 seconds, a median of 8.76 seconds, measured only on that candidate and
+  not on this integrated lineage. Issue `380030ed` remains open while the
+  approximately 60-second budget is unproven.
+- **The ordered primary batch initially prioritized seven long-running files.**
+  The order uses each file's lower observed duration across two supported Node
+  versions on one host. Four exploratory passes ran the same 156 primary files
+  at concurrency 12, reversing alphabetical and priority order in the second
+  pair. The median wall-time saving for the primary batch was 13.44 seconds.
+  CPU time was 1206.51 versus 1202.03 seconds in the first pair and 1205.30
+  versus 1230.65 seconds in the second, in alphabetical then priority order.
+  The [harness routing rules](docs/testing/harness.md#fast-primary-batch-routing)
+  limit the experiment to environments with fixture parity.
 - **Claude loopback isolation and provider admission have separate gates.**
   Scripted offline turns establish denials and executed isolation. The live
   gate establishes provider admission for Git inspection and exact fast-path

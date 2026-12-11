@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import {
   closeSync,
   globSync,
+  lstatSync,
   mkdtempSync,
   openSync,
   readFileSync,
@@ -12,6 +13,7 @@ import {
 } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { claimTestAttribution } from "../src/trusted-validation/index.js";
 import { temporaryRoots } from "./test-storage.js";
@@ -20,6 +22,59 @@ const CONTAINMENT_TESTS = new Set([
   "test/platform/owned-process.test.js",
   "test/trusted-validation.test.js",
 ]);
+
+const PRIORITY_TESTS = [
+  "pipelines/plan-execution/test/replacement-execution.test.js",
+  "test/agents/claude.test.js",
+  "pipelines/plan-execution/test/convergence-and-finalization.test.js",
+  "test/runner-directory.test.js",
+  "test/runner-authoring.test.js",
+  "test/runner-audit-publication.test.js",
+  "test/agents/codex.test.js",
+  "test/state/journal-checkpoints.test.js",
+];
+const PROVEN_NODE_VERSIONS = new Set(["24.0.0", "24.14.0", "24.22.1"]);
+const TEST_BATCH = fileURLToPath(new URL("./test-batch.js", import.meta.url));
+
+function isLiteralTestFile(path) {
+  if (
+    !/^(?:[\w-][\w.-]*\/)+[\w-][\w.-]*\.test\.js$/u.test(path) ||
+    path.split("/").includes("node_modules")
+  ) {
+    return false;
+  }
+  try {
+    return lstatSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function canUseOrderedBatch(files) {
+  return (
+    process.platform === "linux" &&
+    process.arch === "x64" &&
+    PROVEN_NODE_VERSIONS.has(process.versions.node) &&
+    [
+      "AGENT_RUNNER_SCRATCH",
+      "NODE_OPTIONS",
+      "NODE_TEST_CONTEXT",
+      "NODE_V8_COVERAGE",
+      "NODE_COMPILE_CACHE",
+      "NODE_DEBUG",
+      "NODE_DEBUG_NATIVE",
+    ].every((name) => process.env[name] === undefined) &&
+    files.every(isLiteralTestFile)
+  );
+}
+
+function prioritize(files) {
+  const remaining = new Set(files);
+  return [
+    ...PRIORITY_TESTS.filter((path) => remaining.delete(path)),
+    ...remaining,
+  ];
+}
 
 function report(message) {
   writeSync(process.stderr.fd, `${message}\n`);
@@ -108,6 +163,7 @@ const batches = slow
       {
         concurrency,
         files: files.filter((path) => !CONTAINMENT_TESTS.has(path)),
+        ordered: argumentsList.length === 0 && canUseOrderedBatch(files),
       },
       {
         concurrency: Math.min(4, availableParallelism()),
@@ -133,12 +189,15 @@ try {
         `Test batch: ${batch.files.length} files; concurrency: ${batch.concurrency}`,
       );
     }
-    const testArguments = [
-      "--test",
-      `--test-concurrency=${batch.concurrency}`,
-      `--test-reporter=${attribution ? new URL("./test-reporter.js", import.meta.url).href : slow ? "spec" : "dot"}`,
-      ...batch.files,
-    ];
+    const concurrencyFlag = `--test-concurrency=${batch.concurrency}`;
+    const testArguments = batch.ordered
+      ? [concurrencyFlag, TEST_BATCH, ...prioritize(batch.files)]
+      : [
+          "--test",
+          concurrencyFlag,
+          `--test-reporter=${attribution ? new URL("./test-reporter.js", import.meta.url).href : slow ? "spec" : "dot"}`,
+          ...batch.files,
+        ];
     const captured = attribution
       ? {
           content: "",

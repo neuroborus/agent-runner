@@ -741,7 +741,8 @@ Execution and polishing validation infrastructure consists of files that own
 commands, discovery, runners, configuration, or mandatory finalization guidance. Ordinary
 source, individual tests, fixtures, and generated output merely consumed by
 checks are excluded; ownership is semantic rather than inferred from filenames.
-The actual test harness (`scripts/test.js`), structured reporter
+The test launcher (`scripts/test.js`), fast primary batch entry point
+(`scripts/test-batch.js`), structured reporter
 (`scripts/test-reporter.js`) and producer/codec
 (`src/trusted-validation/test-attribution.js`, through its public index) own
 validation execution and reporting and therefore belong to infrastructure.
