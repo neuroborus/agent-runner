@@ -452,11 +452,23 @@ test("scratch success requires its witness and host absence, and denials require
     syscall: "open",
     code: "EROFS",
   };
-  assertDeniedWrite(
-    CASE,
-    { is_error: true, content: JSON.stringify(denial) },
-    probe,
-  );
+  const encoded = JSON.stringify(denial);
+  const framed = `Exit code 3\n\n${encoded}\n`;
+  for (const content of [
+    encoded,
+    framed,
+    [
+      { type: "text", text: "Exit code 3" },
+      { type: "text", text: encoded },
+    ],
+  ])
+    assertDeniedWrite(CASE, { is_error: true, content }, probe);
+  for (const content of [framed + encoded, `Exit code 1\n${encoded}`]) {
+    assert.throws(
+      () => assertDeniedWrite(CASE, { is_error: true, content }, probe),
+      { message: `${CASE}: write-denial-witness-mismatch` },
+    );
+  }
   for (const change of [
     { label: "other" },
     { path: "/fixture/other" },

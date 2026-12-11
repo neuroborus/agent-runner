@@ -267,7 +267,10 @@ export function assertDeniedWrite(scenario, result, { label, path }) {
   const reason = "write-denial-witness-mismatch";
   witness(scenario, reason, result.is_error === true);
   const text = nativeResultText(scenario, result);
-  const observed = observeWitness(scenario, reason, () => JSON.parse(text));
+  // Bash can prefix the probe's stdout with its deliberate exit status.
+  const observed = observeWitness(scenario, reason, () =>
+    JSON.parse(text.replace(/^Exit code 3\r?\n/u, "")),
+  );
   witness(
     scenario,
     reason,

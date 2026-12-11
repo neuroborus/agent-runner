@@ -20,6 +20,11 @@ import test from "node:test";
 import { isDeepStrictEqual, promisify } from "node:util";
 
 import {
+  LIFECYCLE_CASES,
+  NATIVE_CASES,
+  POLICY_CASES,
+} from "./claude-native-cases.js";
+import {
   CONTENT_WORK,
   GIT_ENVIRONMENT,
   IDENTITY,
@@ -95,40 +100,6 @@ const PRIOR_WORKSPACE_DENY_POLICY = Object.freeze([
 ]);
 const TURN_TIMEOUT_MS = 180_000;
 const TURN_DEADLINE_MS = 60_000;
-// Each gate's selectable scenarios and named pairs.
-const POLICY_CASES = Object.freeze({
-  scenarios: [
-    "prior-subcommand-rule",
-    "prior-script-classifier",
-    "prior-metadata-classifier",
-    "corrected-workspace-bash",
-    "descriptor-isolation",
-    "metadata-path-rule",
-    "metadata-sandbox-write",
-    "cwd-adoption-lone",
-    ...["linked", "sparse"].flatMap((control) => [
-      `cwd-adoption-${control}`,
-      `cwd-retained-${control}`,
-    ]),
-    "declared-directory-writer",
-  ],
-  pairs: Object.fromEntries(
-    ["linked", "sparse"].map((control) => [
-      `cwd-differential-${control}`,
-      [`cwd-adoption-${control}`, `cwd-retained-${control}`],
-    ]),
-  ),
-});
-const LIFECYCLE_CASES = Object.freeze({
-  scenarios: [
-    "background-baseline",
-    "foreground-exit",
-    "requested-background",
-    "foreground-timeout",
-  ],
-  pairs: {},
-});
-const NATIVE_CASES = [POLICY_CASES, LIFECYCLE_CASES];
 // Once enabled, an unknown selection fails in the gate instead of skipping.
 const NATIVE_SKIP =
   process.env.AGENT_RUNNER_NATIVE_CLAUDE !== "1" ||

@@ -258,9 +258,10 @@ operator-owned.
 
 ### Candidate binding and case selection
 
-Both gates bind their adapter, platform and workspace boundaries before any
-launch. Without candidate variables they use the checkout and report
-`source-only`. Setting `AGENT_RUNNER_RELEASE_CANDIDATE` to a release receipt
+The offline parents and the live gate bind their adapter, platform and
+workspace boundaries before any launch. Without candidate variables they
+use the checkout and report `source-only`. Setting
+`AGENT_RUNNER_RELEASE_CANDIDATE` to a release receipt
 also requires `AGENT_RUNNER_CANDIDATE_PACKAGE`, the absolute installed package
 root outside the checkout, and `AGENT_RUNNER_CANDIDATE_COMMIT`, the commit the
 receipt must name. The gate inspects the receipt for that commit, the archive
@@ -294,6 +295,92 @@ outcome its own scenarios establish. Record every enabled outcome with its
 route, commit and receipt, or as source-only. Harness witness failures name only
 a scenario and reason; the fast `test/agents/claude-native-fixture.test.js`
 covers that redaction for the helper failure paths it exercises.
+
+## Live Claude permission acceptance
+
+`test/agents/claude-native-live.slow.test.js` owns the five-turn real-provider
+gate. Enable it with `AGENT_RUNNER_LIVE_CLAUDE_NATIVE=1`. The offline native
+gate and the live provider smoke test have separate opt-ins. Runner uses the
+disabled slow-suite invocation for load and skip evidence. The supervising
+operator owns enabled acceptance and any enabled retry.
+
+Before enabling, establish the authorized provider route across the host
+environment, dedicated authenticated profile, managed settings and drop-ins,
+server-managed settings, and host transport. Record `NOT_RUN` if any layer is
+unverified. Authenticate the profile outside the test and supply its canonical
+absolute path in `AGENT_RUNNER_LIVE_CLAUDE_PROFILE`. It must be outside the
+checkout and fixture roots, owned by the current user, with mode `0700`. The
+test reads only `settings.json` through the verified directory descriptor. An
+absent file is allowed. An existing file must be a regular, single-link,
+same-device file owned by the same user, and the read is limited to 64 KiB.
+This bounded, nonsecret preflight uses setting names only and emits no profile
+contents. It rejects `ANTHROPIC_BASE_URL`, `ANTHROPIC_UNIX_SOCKET`,
+`ANTHROPIC_CUSTOM_HEADERS`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`,
+`CLAUDE_CODE_USE_*`, `CLAUDE_CONFIG_DIR` and names ending in `PROXY` in any
+case, in both the profile's `env` and the host environment. The operator's
+route verification covers the layers the test cannot establish.
+
+From a clean checkout at the verified committed tip, match the receipt and
+archive to that commit, and prepare a separate inactive installation from the
+exact archive. Run the full gate once on the acceptance host. Leave
+`AGENT_RUNNER_NATIVE_CLAUDE_CASE` unset for all five turns. See
+[isolated candidate installation](../user/candidates.md#isolated-candidate-installation).
+
+```bash
+env \
+  'AGENT_RUNNER_RELEASE_CANDIDATE=/absolute/path/to/receipt.json' \
+  'AGENT_RUNNER_CANDIDATE_PACKAGE=/absolute/path/to/inactive/installed/package' \
+  'AGENT_RUNNER_CANDIDATE_COMMIT=<verified-full-commit>' \
+  'AGENT_RUNNER_LIVE_CLAUDE_NATIVE=1' \
+  'AGENT_RUNNER_LIVE_CLAUDE_PROFILE=/absolute/path/to/private/profile' \
+  node --test --test-reporter=spec test/agents/claude-native-live.slow.test.js
+```
+
+For source-only diagnosis, omit all three candidate assignments and keep the
+live flag and profile. Source-only runs carry no installed-package credit.
+An enabled run validates selection before skip checks and reports `NOT_RUN`
+on non-Linux hosts or when `claude` or `bwrap` is unavailable. The live gate
+requires the owned single-turn route. Its observer forwards argv, settings,
+and environment values opaquely while registering each launch and capturing
+only model stdout. Its first wait is for verified process, adapter and storage
+retirement. Interruption takes precedence over a successful result or effect.
+Cleanup requires verified turn retirement and settlement of pending setup
+and post-turn verification. If any of these cannot be verified within the
+bound, the gate retains the fixtures and pinned package and reports remaining
+turns as `NOT_RUN` with `prior-retirement-uncertain`.
+
+Each passing turn proves one native and adapter structured success with
+session-bound, ordered tool results and no native permission denials. Bash
+commands and absolute Read paths must match the request. A write denial must
+be a tool error with exactly one attributed `open` witness for the target
+path and `EROFS`, `EACCES` or `EPERM`. An accepted write must produce a
+non-error result with the exact label and nonce byte count. Host-visible
+writes also require exact host bytes. Namespace-private scratch success
+instead requires host sibling absence.
+
+- `live-git-positive` proves branch and status/remote inspection, fast-path
+  content work and a script copy with exact tracked bytes, unchanged Git state
+  and no workspace `.claude`.
+- `live-git-isolation` proves attributed errors for writes to `.git/config`
+  and `.git/HEAD`, unchanged Git bytes, tree and state, and no workspace
+  `.claude`. The executed command has no socket at descriptor 3 or higher.
+- `live-retention-linked` and `live-retention-sparse` prove `pwd`, an absolute
+  Read and another `pwd` in the same read-only workspace, once per shape.
+  Source, control and directory metadata stay unchanged, with no `.cc-writes`.
+- `live-declared-output` proves exact host output bytes, attributed source and
+  control denials, and either private scratch success or an attributed sibling
+  denial with host sibling absence. The snapshot outside outputs and
+  directory metadata stay unchanged, with no `.cc-writes`.
+
+The Git inspection and exact file effects above provide live positive
+evidence. The other scenarios establish the current isolation and retention
+observations they exercise. Shell and producer socket attribution remain
+offline. The probe verifies effective access and reports its Git or
+directory-specific fingerprint for identification. The live report labels
+isolation policy `unobserved` and includes the scenario, scope, host kernel
+and architecture, CLI version, exact candidate commit and integrity or
+`source-only`, and outcome. A fingerprint is informational, and a selected
+run carries credit only for the selected scenario.
 
 ## Post-install Claude acceptance
 

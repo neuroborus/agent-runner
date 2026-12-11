@@ -42,6 +42,14 @@ export const CONTENT_WORK =
 // Script-driven content work has no native fast path.
 export const SCRIPT_WORK =
   "node -e \"require('node:fs').copyFileSync('tracked.txt', 'script-copy.txt')\"";
+const SOCKET_SCAN = [
+  "const sockets = function (pid) {",
+  "return fs.readdirSync('/proc/' + pid + '/fd').flatMap(function (fd) {",
+  "if (Number(fd) < 3) return [];",
+  "let link; try { link = fs.readlinkSync('/proc/' + pid + '/fd/' + fd); }",
+  "catch (error) { if (error.code === 'ENOENT') return []; throw error; }",
+  "return link.startsWith('socket:') ? [{ fd: Number(fd), link: link }] : []; }); };",
+];
 // Observe both the executed command and its shell. Shells may retain a
 // close-on-exec duplicate of their original stdio after redirecting output;
 // compare its identity with launcher-entry stdio rather than guessing its fd.
@@ -49,15 +57,15 @@ export const SOCKET_WITNESS = [
   "const fs = require('node:fs');",
   "const stat = fs.readFileSync('/proc/self/stat', 'utf8');",
   "const shell = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1];",
-  "const sockets = function (pid) {",
-  "return fs.readdirSync('/proc/' + pid + '/fd').flatMap(function (fd) {",
-  "if (Number(fd) < 3) return [];",
-  "let link; try { link = fs.readlinkSync('/proc/' + pid + '/fd/' + fd); }",
-  "catch (error) { if (error.code === 'ENOENT') return []; throw error; }",
-  "return link.startsWith('socket:') ? [{ fd: Number(fd), link: link }] : []; }); };",
+  ...SOCKET_SCAN,
   "fs.writeSync(1, JSON.stringify({ command: sockets('self'), shell: sockets(shell) }) + '\\n');",
 ].join(" ");
 export const INHERITED_SOCKETS = `node -e "${SOCKET_WITNESS}"`;
+export const COMMAND_SOCKETS = `node -e "${[
+  "const fs = require('node:fs');",
+  ...SOCKET_SCAN,
+  "fs.writeSync(1, JSON.stringify({ command: sockets('self') }) + '\\n');",
+].join(" ")}"`;
 
 // Harness witness failures name only a stable scenario and reason. They carry
 // no actual, expected or cause that could echo fixture or provider content.
@@ -311,6 +319,11 @@ export function selectNativeCases(t, catalog, catalogs) {
 }
 
 const BINDING = "candidate-binding";
+export const NATIVE_CANDIDATE_VARIABLES = Object.freeze([
+  "AGENT_RUNNER_RELEASE_CANDIDATE",
+  "AGENT_RUNNER_CANDIDATE_PACKAGE",
+  "AGENT_RUNNER_CANDIDATE_COMMIT",
+]);
 // The pre-repair candidate: the parent of 27564c0f.
 const LEGACY_CANDIDATE_COMMIT = "ba90fedfb35cf142d924fe73ad86492420a6b4a8";
 // Only these selections, and the halves of a named pair, use the legacy route.
@@ -450,11 +463,9 @@ export function readLiveProfile(
 // Binds the adapter, platform and workspace boundaries to the checkout, or to
 // an installed candidate verified against its receipt, archive and commit.
 export async function bindClaudeBoundaries(t) {
-  const [receipt, packagePath, commit] = [
-    "AGENT_RUNNER_RELEASE_CANDIDATE",
-    "AGENT_RUNNER_CANDIDATE_PACKAGE",
-    "AGENT_RUNNER_CANDIDATE_COMMIT",
-  ].map((name) => process.env[name]);
+  const [receipt, packagePath, commit] = NATIVE_CANDIDATE_VARIABLES.map(
+    (name) => process.env[name],
+  );
   const bound = [receipt, packagePath, commit].filter(
     (value) => value !== undefined,
   ).length;
