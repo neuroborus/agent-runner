@@ -511,38 +511,60 @@ test("a disconnected MCP client cannot cancel publication or lose its retry rece
   const prepared = Promise.withResolvers();
   const release = Promise.withResolvers();
   const receipted = Promise.withResolvers();
-  t.after(() => release.resolve());
+  const service = f.createService({
+    async onPublicationBoundary(phase) {
+      if (phase === "prepared") {
+        prepared.resolve();
+        await release.promise;
+      }
+      if (phase === "receipted") receipted.resolve();
+    },
+  });
+  let original;
+  const before = (marker, source, message) =>
+    Promise.race([marker, source.then(() => assert.fail(message))]);
   const client = await connect(
     t,
-    control(
-      f,
-      f.createService({
-        async onPublicationBoundary(phase) {
-          if (phase === "prepared") {
-            prepared.resolve();
-            await release.promise;
-          }
-          if (phase === "receipted") receipted.resolve();
-        },
-      }),
-    ),
+    control(f, {
+      ...service,
+      update(input) {
+        original = service.update(input);
+        return original;
+      },
+    }),
   );
   const input = f.request("Durable project lesson.");
-  const waiting = client
-    .callTool({ name: "guidance_update", arguments: input })
-    .then(
-      () => assert.fail("the disconnected call must not return success"),
-      () => {},
+  try {
+    const outcome = Promise.allSettled([
+      client.callTool({ name: "guidance_update", arguments: input }),
+    ]);
+    await before(
+      prepared.promise,
+      outcome,
+      "the update ended before preparation",
     );
-  await prepared.promise;
-  await client.close();
-  await waiting;
-  release.resolve();
-  await receipted.promise;
-  const restarted = await connect(t, control(f));
-  const receipt = await call(restarted, "guidance_update", input);
-  assert.equal(receipt.localHash, hash(input.localContent));
-  assert.equal(await readFile(f.localPath, "utf8"), input.localContent);
+    await client.close();
+    const [{ status }] = await outcome;
+    assert.equal(
+      status,
+      "rejected",
+      "the disconnected call must not return success",
+    );
+    release.resolve();
+    await before(
+      receipted.promise,
+      original,
+      "the update settled before its receipt",
+    );
+    const restarted = await connect(t, control(f));
+    const receipt = await call(restarted, "guidance_update", input);
+    assert.equal(receipt.localHash, hash(input.localContent));
+    assert.equal(await readFile(f.localPath, "utf8"), input.localContent);
+    assert.equal((await original).localHash, receipt.localHash);
+  } finally {
+    release.resolve();
+    await original?.catch(() => {});
+  }
 });
 
 test("an incomplete MCP publication cannot overwrite a later CLI edit", async (t) => {
