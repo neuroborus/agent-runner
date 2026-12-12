@@ -19,7 +19,10 @@ import {
 } from "../../src/state/index.js";
 import { createRunStore as createRegistryRunStore } from "../../src/pipeline-registry.js";
 import { executeFile } from "../support/index.js";
-import { writableLossMigrationFixture } from "./writable-loss-migration-fixture.js";
+import {
+  saveEnvelope34,
+  writableLossMigrationFixture,
+} from "./writable-loss-migration-fixture.js";
 
 async function archiveReader(root, sourceCommit) {
   const reader = join(root, "deployed");
@@ -49,7 +52,7 @@ async function archiveReader(root, sourceCommit) {
   return (path) => import(pathToFileURL(join(reader, "src", path)));
 }
 
-test("the deployed reader rejects envelope 34 before stop or resume can change its files", async (t) => {
+test("the deployed reader rejects the current envelope before stop or resume can change its files", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "runner-predecessor-barrier-"));
   t.after(() => rm(root, { force: true, recursive: true }));
   const projectPath = join(root, "project");
@@ -107,7 +110,6 @@ test("the deployed reader rejects envelope 34 before stop or resume can change i
   );
   await lease.release();
   assert.equal(migrated.schemaVersion, RUN_STATE_SCHEMA_VERSION);
-  assert.equal(migrated.schemaVersion, 34);
   assert.deepEqual(migrated.pipelineState, predecessor.pipelineState);
   const newBytes = await readFile(statePath);
   const newJournal = await readFile(eventsPath, "utf8");
@@ -117,14 +119,17 @@ test("the deployed reader rejects envelope 34 before stop or resume can change i
   assert.ok(newJournal.startsWith(oldPrefix));
 
   for (const [bytes, message] of [
-    [newBytes, /^Unsupported run\.schemaVersion: 34/u],
-    [oldBytes, /^Unsupported event\.schemaVersion: 34/u],
+    [newBytes, `Unsupported run.schemaVersion: ${RUN_STATE_SCHEMA_VERSION};`],
+    [oldBytes, `Unsupported event.schemaVersion: ${RUN_STATE_SCHEMA_VERSION};`],
   ]) {
     await writeFile(statePath, bytes);
     const deployed = createDeployedStore({ stateRoot });
     const runner = createDeployedRunner({ runStore: deployed });
     const code = "ERR_RUNTIME_VERSION_SKEW";
-    await assert.rejects(deployed.loadRun(runId), { code, message });
+    await assert.rejects(
+      deployed.loadRun(runId),
+      (error) => error.code === code && error.message.startsWith(message),
+    );
     await assert.rejects(
       deployed.requestOperatorStop({
         runId,
@@ -163,12 +168,20 @@ test("the exact base reader refuses writable-loss migrations before stop or resu
     ["recorded", "Run recovery history is inconsistent."],
   ]) {
     await t.test(disposition, async (t) => {
-      const f = await writableLossMigrationFixture(t, disposition);
+      const f = await writableLossMigrationFixture(t, disposition, {
+        envelope34: true,
+      });
       try {
         const { runId, stateRoot, statePath, eventsPath } = f;
         const deployed = createDeployedStore({ stateRoot });
         assert.deepEqual(await deployed.loadRun(runId), f.predecessor.run);
-        const migrated = await f.migrate();
+        await f.migrate();
+        // Keep the historical reader focused on writable loss, within its envelope.
+        await saveEnvelope34(f);
+        const migrated = await createRegistryRunStore({ stateRoot }).loadRun(
+          runId,
+        );
+        assert.equal(migrated.schemaVersion, 34);
         assert.equal(
           getPipeline(migrated.pipelineId).stateVersion,
           migrated.pipelineStateVersion,

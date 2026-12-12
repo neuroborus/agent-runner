@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, fstatSync } from "node:fs";
 import { lstat, mkdir, open, realpath, rm, stat } from "node:fs/promises";
 import { hostname } from "node:os";
 import {
@@ -12,7 +12,14 @@ import {
   sep,
 } from "node:path";
 
+import { readProcessIdentity } from "../../platform/index.js";
 import { createWorkspaceService } from "../../workspace/index.js";
+import {
+  descriptorMountId,
+  mountDevice,
+  readMountInfo,
+  storageMounts,
+} from "./storage-mounts.js";
 import { checkClaudeStorageRemoval, environmentError } from "./storage-tree.js";
 
 // New allocations use the fixed platform temporary location so the provider
@@ -21,6 +28,7 @@ import { checkClaudeStorageRemoval, environmentError } from "./storage-tree.js";
 const STORAGE_PARENT = "/tmp";
 const DIRECTORY_FLAGS =
   constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
+const UUID_PATTERN = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u;
 
 // The execution-resource journal uses a frozen command identity for each owner.
 // This identity belongs to adapter preparation, never to a trusted check.
@@ -153,7 +161,7 @@ export async function recoverClaudeStorage(
     if (
       resource.commandIdentity !== CLAUDE_STORAGE_IDENTITY ||
       resource.hostname !== hostname() ||
-      !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u.test(resource.id) ||
+      !UUID_PATTERN.test(resource.id) ||
       !["allocating", "allocated"].includes(resource.phase) ||
       resource.root.path !==
         (await storageRoot(storageForbiddenPaths, {
@@ -206,13 +214,54 @@ export async function recoverClaudeStorage(
   }
 }
 
+async function allocationBootId(readBootId) {
+  try {
+    const bootId = await readBootId();
+    return typeof bootId === "string" && UUID_PATTERN.test(bootId)
+      ? bootId
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function isVolatileAllocation(
+  path,
+  fd,
+  { readTopology = readMountInfo, readDescriptorInfo },
+) {
+  try {
+    const topology = readTopology();
+    const mountId = descriptorMountId(fd, readDescriptorInfo);
+    const { dev } = fstatSync(fd, { bigint: true });
+    return (
+      storageMounts(topology).isVolatileRoot({
+        path,
+        mountId,
+        device: mountDevice(dev),
+        tail: [],
+      }) && topology === readTopology()
+    );
+  } catch {
+    return false;
+  }
+}
+
 export async function allocateClaudeStorage(
-  { cwd, storageForbiddenPaths = [], workspacePolicy, onResource, signal },
+  {
+    cwd,
+    access,
+    storageForbiddenPaths = [],
+    workspacePolicy,
+    onResource,
+    signal,
+  },
   {
     temporaryParent = STORAGE_PARENT,
     syncParent = (handle) => handle.sync(),
     readTopology,
     readDescriptorInfo,
+    readBootId = async () => (await readProcessIdentity(process.pid))?.bootId,
   } = {},
 ) {
   const forbiddenPaths = [cwd, ...storageForbiddenPaths];
@@ -240,6 +289,8 @@ export async function allocateClaudeStorage(
       parent = await pinnedRoot(root, entry);
       // A concurrent creator may not have synced the root entry yet.
       await syncParent(temporary);
+      const bootId =
+        access === "read-only" ? await allocationBootId(readBootId) : null;
       await verifyTemporaryParent(temporaryPath, temporaryIdentity);
       if (
         !same(await inspect(path), root) ||
@@ -254,6 +305,9 @@ export async function allocateClaudeStorage(
         phase: "allocating",
         root,
         directory: null,
+        ...(bootId !== null && isVolatileAllocation(path, parent.fd, evidence)
+          ? { provenance: { bootId, fileSystem: "tmpfs" } }
+          : {}),
       };
       // A rejected initial write may belong to another retained resource.
       // Do not acknowledge its removal or allocate before this intent is owned.

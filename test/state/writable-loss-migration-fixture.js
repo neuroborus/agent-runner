@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -17,7 +18,43 @@ const migrationActivity = {
   message: "Migrated the execution checkpoint.",
 };
 
-export async function writableLossMigrationFixture(t, disposition) {
+// Build a saved envelope-34 journal, including the witness for its exact bytes.
+export async function saveEnvelope34({ statePath, eventsPath }) {
+  const atEnvelope = (state) => ({
+    ...state,
+    schemaVersion: 34,
+    runtimeCompatibility: {
+      ...state.runtimeCompatibility,
+      runStateVersion: 34,
+    },
+  });
+  const lines = (await readFile(eventsPath, "utf8")).trimEnd().split("\n");
+  let prefixDigest = "";
+  const journal = lines
+    .map((line) => {
+      const event = JSON.parse(line);
+      event.schemaVersion = 34;
+      event.state = atEnvelope(event.state);
+      if (event.resourceWitness)
+        event.resourceWitness.prefixDigest = prefixDigest;
+      const encoded = `${JSON.stringify(event)}\n`;
+      prefixDigest = createHash("sha256")
+        .update(prefixDigest)
+        .update(encoded)
+        .digest("hex");
+      return encoded;
+    })
+    .join("");
+  const state = atEnvelope(JSON.parse(await readFile(statePath, "utf8")));
+  await writeFile(eventsPath, journal);
+  await writeFile(statePath, JSON.stringify(state));
+}
+
+export async function writableLossMigrationFixture(
+  t,
+  disposition,
+  { pipelineStateVersion = 45, envelope34 = false } = {},
+) {
   const root = await mkdtemp(join(tmpdir(), "runner-loss-migration-"));
   t.after(() => rm(root, { force: true, recursive: true }));
   const runId = "11111111-1111-4111-8111-111111111111";
@@ -49,11 +86,14 @@ export async function writableLossMigrationFixture(t, disposition) {
     projectPath,
     taskPath,
     pipelineId: "plan-execution",
-    pipelineStateVersion: 45,
+    pipelineStateVersion,
     roles,
     counters,
     hashes,
-    pipelineState,
+    pipelineState:
+      pipelineStateVersion === 45
+        ? pipelineState
+        : finalizationRun.pipelineState,
   });
   const turn = { role: "worker", phase: "finalize" };
   const checkpoint = "finalize:workspace-write:commit:1";
@@ -143,18 +183,19 @@ export async function writableLossMigrationFixture(t, disposition) {
       }),
     });
   }
-  const predecessor = await store.loadRunHistory(runId);
   const statePath = join(directoryPath, "state.json");
   const eventsPath = join(directoryPath, "events.jsonl");
+  if (envelope34) await saveEnvelope34({ statePath, eventsPath });
+  const predecessor = await store.loadRunHistory(runId);
   const saved = await readFile(statePath);
   const prefix = await readFile(eventsPath, "utf8");
-  const pipelineStateVersion = 50;
+  const targetVersion = Math.max(50, pipelineStateVersion);
   const migrate = (
-    state = migratePipelineState(predecessor.run, pipelineStateVersion),
+    state = migratePipelineState(predecessor.run, targetVersion),
   ) =>
     store.migrateRun(
       lease,
-      { pipelineState: state, pipelineStateVersion },
+      { pipelineState: state, pipelineStateVersion: targetVersion },
       { activity: migrationActivity },
     );
 
@@ -169,11 +210,10 @@ export async function writableLossMigrationFixture(t, disposition) {
     predecessor,
     proof,
     migrate,
-    async release() {
-      if (scope !== undefined) {
-        await recordLoss(true);
-        await scope.release();
-      }
+    async release(settle) {
+      if (scope !== undefined) await recordLoss(true);
+      await settle?.(store, lease);
+      await scope?.release();
       await lease.release();
     },
   };

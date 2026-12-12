@@ -83,6 +83,7 @@ export function storageMounts(source) {
       throw new Error("Unverifiable mount table.");
     mounts.set(id, {
       device,
+      fileSystem: fields[separator + 1],
       // Namespace handles use an opaque root such as "net:[123]".
       root:
         fields[separator + 1] === "nsfs" && /^\w+:\[\d+\]$/u.test(root)
@@ -170,6 +171,12 @@ export function storageMounts(source) {
   return {
     backingViews,
     locationViews,
+    isVolatileRoot(location) {
+      return (
+        mounts.get(location.mountId)?.fileSystem === "tmpfs" &&
+        locationViews(location, { allocation: true }).available
+      );
+    },
     assertNoNestedMounts(path) {
       for (const { point } of mounts.values()) {
         if (point !== path && containsPath(path, point))

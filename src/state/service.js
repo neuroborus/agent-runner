@@ -2920,10 +2920,14 @@ export function createRunStore({
     });
     return deepFreeze(next);
   }
-  async function recordExecutionResource(lease, resource) {
-    const normalized = normalizeExecutionResource(resource);
+  async function recordExecutionResource(lease, resource, { readOnly } = {}) {
     return runLeases.runExclusive(lease, async ({ record, runDirectory }) => {
       const snapshot = await loadSnapshot(runDirectory, record.runId);
+      const normalized = normalizeExecutionResource(
+        resource,
+        snapshot.state.schemaVersion,
+        { allocationClaim: true },
+      );
       if (snapshot.state.preparation != null) {
         throw new RunStoreError(
           "Preparation custody must settle before storage changes.",
@@ -2938,6 +2942,30 @@ export function createRunStore({
       const previous = snapshot.state.executionResource;
       if (hasStorageCustody(previous) || hasStorageCustody(normalized))
         throw storageCustodyError();
+      if (normalized?.provenance !== undefined) {
+        const claim = normalized.provenance;
+        delete normalized.provenance;
+        if (normalized.phase === "allocating" && readOnly === true) {
+          const attempt = activeTurnAttempt(
+            snapshot.state,
+            snapshot.activeTurnStart,
+          );
+          if (attempt !== null)
+            normalized.provenance = {
+              ...claim,
+              attemptId: attempt.id,
+              turnStartRevision: snapshot.activeTurnStart.previousRevision + 1,
+            };
+        } else if (
+          normalized.phase === "allocated" &&
+          previous?.provenance !== undefined
+        ) {
+          const { bootId, fileSystem } = previous.provenance;
+          // The exact transition below requires the stamps on a repeated claim.
+          if (isDeepStrictEqual(claim, { bootId, fileSystem }))
+            normalized.provenance = previous.provenance;
+        }
+      }
       const { owner: previousOwner, ...withoutOwner } = previous ?? {};
       const settlesAcquisition =
         previous?.phase === "acquiring" &&

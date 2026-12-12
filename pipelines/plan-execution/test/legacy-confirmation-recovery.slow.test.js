@@ -3,6 +3,7 @@ import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 
+import { RUN_STATE_SCHEMA_VERSION } from "../../../src/state/index.js";
 import { REVIEW_SCHEMA } from "../src/schemas.js";
 import { migratePipelineState } from "../../../src/pipeline-registry.js";
 import { createLegacyRecoveryFixture } from "./support/index.js";
@@ -121,7 +122,7 @@ test("cold legacy confirmation recovery retains a journal-scoped terminal overri
   assert.deepEqual(replayed, published);
   assert.deepEqual(replayed.runtimeCompatibility, {
     runnerVersion: 2,
-    runStateVersion: 34,
+    runStateVersion: RUN_STATE_SCHEMA_VERSION,
   });
   assert.deepEqual(replayed.pipelineState.findingOverrides, [scope]);
   assert.deepEqual(await fixture.recoveryAction(), [
@@ -142,11 +143,11 @@ test("cold legacy confirmation recovery retains a journal-scoped terminal overri
     (error) => error === lost,
   );
   const migrated = await fixture.openStore().loadRun(fixture.runId);
-  assert.equal(migrated.schemaVersion, 34);
+  assert.equal(migrated.schemaVersion, RUN_STATE_SCHEMA_VERSION);
   assert.equal(migrated.pipelineStateVersion, 51);
   assert.deepEqual(migrated.runtimeCompatibility, {
     runnerVersion: 3,
-    runStateVersion: 34,
+    runStateVersion: RUN_STATE_SCHEMA_VERSION,
   });
   assert.equal(migrated.pipelineState.workflowState, "FAILED");
   assert.deepEqual(migrated.pipelineState.findingOverrides, [scope]);

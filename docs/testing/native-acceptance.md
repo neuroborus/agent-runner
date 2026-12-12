@@ -40,8 +40,9 @@ Installed native acceptance has a separate operator gate.
 
 After the reviewed handoff and local commit, the supervising operator runs the
 release pack and package-install checks and the complete slow gate. The slow
-gate includes the genuine deployed reader test for an envelope-34 snapshot and
-for a new journal tail over an envelope-31 snapshot.
+gate checks that the deployed envelope-31 reader refuses a current-envelope
+snapshot or journal tail. A separate historical case keeps the journal at
+envelope 34 to exercise the writable-loss migration barrier.
 
 Use Node 24.14.0, installed stock Codex CLI 0.172.0 and the manifest-verified
 package. Set `AGENT_RUNNER_CANDIDATE_ARCHIVE` to the inspected tarball's absolute

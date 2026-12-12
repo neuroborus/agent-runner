@@ -2348,7 +2348,7 @@ test("cold custom acceptance settles the original receipt after a legacy gate mi
   assert.equal(run.pipelineStateVersion, 51);
   assert.deepEqual(run.runtimeCompatibility, {
     runnerVersion: 3,
-    runStateVersion: 34,
+    runStateVersion: RUN_STATE_SCHEMA_VERSION,
   });
   assert.deepEqual(run.pipelineState.reviewResult.findingReview, {
     legacy: true,

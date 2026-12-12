@@ -81,6 +81,14 @@ canonical path and both names for the root still match the pinned directories.
 A sync failure or identity mismatch before intent returns the preparation
 error, leaves the journal untouched, and preserves the shared root.
 
+For read-only requests, the adapter may claim allocation-time provenance.
+The pinned root's descriptor must match a same-device tmpfs mount row that
+contains the root, with no mount at or below it and two matching table reads.
+A readable boot ID completes the claim. Runner stamps the intent only for
+authorized read-only access and the current turn's own active observation
+attempt. The allocated record must repeat the stamped intent's boot and
+filesystem claim. Missing proof leaves the allocation on its ordinary path.
+
 After publishing `allocating`, the adapter creates the private child relative
 to the pinned root, syncs the root, and publishes `allocated` with the child's
 device and inode. The optional `onResource` request callback publishes both

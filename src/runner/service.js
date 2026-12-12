@@ -114,6 +114,7 @@ import {
   assertWorkspaceReadiness,
   capabilityAuthorityFingerprint,
   probeRequiredRoles,
+  roleAccess,
   roleAdapters,
   validateSourceRoles,
 } from "./roles.js";
@@ -1052,15 +1053,13 @@ export function createRunner(options = {}) {
     });
   }
 
-  async function recordAdapterResource(
+  async function recordAdapterStorageCustody(
     lease,
     runId,
     role,
     resource,
     operation,
   ) {
-    if (operation === undefined)
-      return runStore.recordExecutionResource(lease, resource);
     if (operation.kind === "intent") {
       if (heldScratch.has(lease)) throw codexCustodyFailure();
       heldScratch.set(lease, { id: resource.id, cleanup: operation.cleanup });
@@ -1735,14 +1734,28 @@ export function createRunner(options = {}) {
                             codexScratch,
                           ),
                           async onResource(value, operation) {
-                            const recorded = await recordAdapterResource(
+                            if (operation === undefined) {
+                              const readOnly =
+                                request.access === "read-only" &&
+                                roleAccess(
+                                  pipeline,
+                                  role,
+                                  run.workspace?.policy ?? undefined,
+                                ).includes("read-only");
+                              return runStore.recordExecutionResource(
+                                lease,
+                                value,
+                                { readOnly },
+                              );
+                            }
+                            const recorded = await recordAdapterStorageCustody(
                               lease,
                               run.runId,
                               role,
                               value,
                               operation,
                             );
-                            if (operation?.kind === "clear")
+                            if (operation.kind === "clear")
                               scratchFailure = recorded;
                             return recorded;
                           },

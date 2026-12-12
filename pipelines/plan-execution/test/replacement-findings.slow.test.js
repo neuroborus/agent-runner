@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
 import test from "node:test";
 
+import { RUN_STATE_SCHEMA_VERSION } from "../../../src/state/index.js";
 import { migratePipelineState } from "../../../src/pipeline-registry.js";
 import { preparePipelineMigration } from "../../../src/runner/migration.js";
 import { commitGatePassed } from "../src/gate-evidence.js";
@@ -716,7 +717,7 @@ test("an evicted legacy evidence override migrates only with its recorded dispos
     await coldLease.release();
   }
   const reloaded = await open().loadRun(state.runId);
-  assert.equal(reloaded.schemaVersion, 34);
+  assert.equal(reloaded.schemaVersion, RUN_STATE_SCHEMA_VERSION);
   assert.deepEqual(
     reloaded.pipelineState.findingOverrides,
     subsequentOverrides,
@@ -818,7 +819,7 @@ test("a consumed commit retains its saved legacy terminal finding review", async
       },
     },
   );
-  assert.equal(migrated.schemaVersion, 34);
+  assert.equal(migrated.schemaVersion, RUN_STATE_SCHEMA_VERSION);
   const before = await readBytes();
   await assert.rejects(
     store.transitionRun(lease, {

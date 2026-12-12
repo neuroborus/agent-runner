@@ -45,7 +45,7 @@ const ACCESS_CAPABILITIES = Object.freeze({
 });
 const ACCESS_ORDER = Object.freeze(Object.keys(ACCESS_CAPABILITIES));
 
-function roleAccess(pipeline, role, workspacePolicy) {
+export function roleAccess(pipeline, role, workspacePolicy) {
   const access =
     pipeline.resolveRoleAccess?.({ role, workspacePolicy }) ??
     (pipeline.roleAccess === undefined

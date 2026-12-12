@@ -77,6 +77,7 @@ export async function directoryFixture(
       assertOutputPreparation,
       initialRoleAccess,
       roleAccess = { planner: ["read-only", "workspace-write"] },
+      resolveRoleAccess,
       ...options
     } = {},
   ) {
@@ -97,6 +98,7 @@ export async function directoryFixture(
       assertOutputPreparation,
       resolveTaskInputs: undefined,
       roleAccess,
+      resolveRoleAccess,
       initialRoleAccess,
       projections: { status: () => ({}), pause: () => null },
       validateResumeAction() {},

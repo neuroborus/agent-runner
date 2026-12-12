@@ -117,6 +117,7 @@ export function terminalAdapterDiagnostic(
 export {
   CLAUDE_BACKEND_ID,
   CLAUDE_FAILURE_CLASSES,
+  CLAUDE_STORAGE_IDENTITY,
   ClaudeAdapterError,
   classifyClaudeFailure,
   createClaudeAdapter,

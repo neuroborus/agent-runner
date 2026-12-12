@@ -99,14 +99,14 @@ Read [State-owned operator stop protocol](architecture/recovery/operator-stops.m
 
 Read [Bounded ownership-failure diagnostics](architecture/recovery/ownership-diagnostics.md#bounded-ownership-failure-diagnostics).
 Its envelope 27 compatibility statement is historical. The
-[common envelope owner](architecture/migrations/common-envelope.md#audit-snapshot-race-barrier)
+[common envelope owner](architecture/migrations/common-envelope.md#claude-allocation-provenance)
 records current compatibility metadata.
 
 ### Common envelope and pipeline migrations
 
 Read [Common envelope and pipeline migrations](architecture/migrations/common-envelope.md).
 The [execution compatibility fence](architecture/migrations/common-envelope.md#terminal-precommit-ownership-barrier)
-defines the run-specific compatibility tuple within common envelope 34.
+defines the run-specific compatibility tuple, carried forward into common envelope 35.
 
 ## Agent Context Recovery
 

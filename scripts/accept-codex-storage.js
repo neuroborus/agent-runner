@@ -24,6 +24,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 import { inspectRuntimeArchive, prepareRuntime } from "../src/runtime/index.js";
+import { RUN_STATE_SCHEMA_VERSION as SOURCE_RUN_STATE_SCHEMA_VERSION } from "../src/state/index.js";
 
 const digest = (data) => createHash("sha256").update(data).digest("hex");
 const initialNamespace = "pid:[4026531836]";
@@ -98,7 +99,7 @@ const [
   installed("agents/codex/index.js"),
   installed("platform/index.js"),
 ]);
-assert.equal(RUN_STATE_SCHEMA_VERSION, 34);
+assert.equal(RUN_STATE_SCHEMA_VERSION, SOURCE_RUN_STATE_SCHEMA_VERSION);
 
 const identity = (stat) => ({
   device: String(stat.dev),

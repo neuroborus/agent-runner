@@ -8,6 +8,7 @@ import {
   ownershipDiagnosticFrom,
 } from "../platform/index.js";
 import {
+  CLAUDE_STORAGE_IDENTITY,
   clientAttributionFingerprint,
   CODEX_STORAGE_IDENTITY,
   DEFAULT_CLIENT_ATTRIBUTION,
@@ -36,7 +37,7 @@ import {
   validStopSettlement,
 } from "./stop-contract.js";
 
-export const RUN_STATE_SCHEMA_VERSION = 34;
+export const RUN_STATE_SCHEMA_VERSION = 35;
 export const RUNTIME_COMPATIBILITY_VERSION = 1;
 export const RUNTIME_COMPATIBILITY = Object.freeze({
   runnerVersion: RUNTIME_COMPATIBILITY_VERSION,
@@ -71,7 +72,7 @@ const LEGACY_RUN_STATE_SCHEMA_VERSION = 1;
 const ACTIVITY_RUN_STATE_SCHEMA_VERSION = 3;
 const PROVIDER_POLICY_SCHEMA_VERSION = 13;
 const CLIENT_ATTRIBUTION_SCHEMA_VERSION = 16;
-const SUPPORTED_RUN_STATE_SCHEMA_VERSIONS = new Set([
+export const SUPPORTED_RUN_STATE_SCHEMA_VERSIONS = new Set([
   LEGACY_RUN_STATE_SCHEMA_VERSION,
   2,
   3,
@@ -105,10 +106,12 @@ const SUPPORTED_RUN_STATE_SCHEMA_VERSIONS = new Set([
   31,
   // Version 32 was withdrawn and is not readable.
   33,
+  34,
   RUN_STATE_SCHEMA_VERSION,
 ]);
 
 const IDENTIFIER_PATTERN = /^[a-z][a-z0-9-]{0,63}$/u;
+const BOOT_ID_PATTERN = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const ACTIVITY_KIND_PATTERN = /^[a-z][a-z0-9.-]{0,63}$/u;
 const UNSAFE_TEXT_PATTERN = /[\p{Cc}\p{Zl}\p{Zp}]/u;
 const RUN_ID_PATTERN =
@@ -1320,7 +1323,7 @@ export function validateProcessIdentity(value) {
     Array.isArray(value) ||
     Object.keys(value).length !== 2 ||
     typeof value.bootId !== "string" ||
-    !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(value.bootId) ||
+    !BOOT_ID_PATTERN.test(value.bootId) ||
     typeof value.startTicks !== "string" ||
     !/^(?:0|[1-9][0-9]{0,31})$/u.test(value.startTicks)
   ) {
@@ -1657,14 +1660,51 @@ function normalizePreparation(value, state) {
   return cloneRecord(value, "run.preparation");
 }
 
+function normalizeExecutionResourceProvenance(value, allocationClaim) {
+  assertRecord(value, "resource.provenance");
+  const keys = Reflect.ownKeys(value);
+  const fields = allocationClaim
+    ? ["bootId", "fileSystem"]
+    : ["bootId", "fileSystem", "attemptId", "turnStartRevision"];
+  if (
+    keys.length !== fields.length ||
+    fields.some((field) => !keys.includes(field))
+  )
+    fail("Resource provenance is invalid.");
+
+  const { bootId, fileSystem } = value;
+  if (
+    typeof bootId !== "string" ||
+    !BOOT_ID_PATTERN.test(bootId) ||
+    fileSystem !== "tmpfs"
+  )
+    fail("Resource provenance is invalid.");
+  if (allocationClaim) return { bootId, fileSystem };
+
+  const { attemptId, turnStartRevision } = value;
+  if (
+    !Number.isSafeInteger(attemptId) ||
+    attemptId < 1 ||
+    !Number.isSafeInteger(turnStartRevision) ||
+    turnStartRevision < 1
+  )
+    fail("Resource provenance attempt binding is invalid.");
+  return { bootId, fileSystem, attemptId, turnStartRevision };
+}
+
 export function normalizeExecutionResource(
-  value,
+  resource,
   schemaVersion = RUN_STATE_SCHEMA_VERSION,
+  { allocationClaim = false } = {},
 ) {
-  if (value === null || (value === undefined && schemaVersion < 9)) return null;
+  if (resource === null || (resource === undefined && schemaVersion < 9))
+    return null;
   if (schemaVersion < 9) fail("Legacy runs cannot grant storage ownership.");
-  assertRecord(value, "run.executionResource");
-  if (value.commandIdentity === CODEX_STORAGE_IDENTITY)
+  assertRecord(resource, "run.executionResource");
+  const hasProvenance = Object.hasOwn(resource, "provenance");
+  // Capture the claim reference and its enclosing fields before validation.
+  const value = hasProvenance ? { ...resource } : resource;
+  if (!hasProvenance && value.commandIdentity === CODEX_STORAGE_IDENTITY)
     return normalizeStorageCustody(value, schemaVersion);
   const fields = [
     "id",
@@ -1674,9 +1714,15 @@ export function normalizeExecutionResource(
     "root",
     "directory",
     ...(value.phase === "acquiring" ? ["owner"] : []),
+    ...(schemaVersion >= 35 &&
+    value.commandIdentity === CLAUDE_STORAGE_IDENTITY &&
+    hasProvenance
+      ? ["provenance"]
+      : []),
   ];
   if (
-    Object.keys(value).length !== fields.length ||
+    (hasProvenance ? Reflect.ownKeys(resource) : Object.keys(value)).length !==
+      fields.length ||
     fields.some((key) => !Object.hasOwn(value, key)) ||
     typeof value.id !== "string" ||
     !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(
@@ -1691,6 +1737,11 @@ export function normalizeExecutionResource(
     !["allocating", "allocated", "acquiring"].includes(value.phase)
   )
     fail("Run execution resource is invalid.");
+  if (hasProvenance)
+    value.provenance = normalizeExecutionResourceProvenance(
+      value.provenance,
+      allocationClaim,
+    );
   if (value.phase === "acquiring") {
     if (schemaVersion < 10)
       fail("Legacy runs cannot grant acquisition ownership.");

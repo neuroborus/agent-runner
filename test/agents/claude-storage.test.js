@@ -21,6 +21,7 @@ import {
   recoverClaudeStorage,
 } from "../../src/agents/claude/index.js";
 import { allocateClaudeStorage } from "../../src/agents/claude/storage.js";
+import { mountDevice } from "../../src/agents/claude/storage-mounts.js";
 import {
   mountRow,
   provingTopology,
@@ -48,6 +49,84 @@ async function identity(path) {
   const { dev, ino } = await lstat(path, { bigint: true });
   return { device: String(dev), inode: String(ino) };
 }
+
+test("records Claude allocation provenance only with read-only tmpfs and boot evidence", async (t) => {
+  const bootId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+  for (const [name, options] of [
+    ["read-only tmpfs", {}],
+    ["writable access", { access: "workspace-write" }],
+    ["non-tmpfs row", { fileSystem: "ext4" }],
+    ["unavailable row", { mountId: "43" }],
+    ["device mismatch", { device: "0:0" }],
+    [
+      "unreadable table",
+      { readTopology: UNAVAILABLE_STORAGE_EVIDENCE.readTopology },
+    ],
+    ["changing table", { changes: true }],
+    [
+      "unreadable boot ID",
+      {
+        readBootId: () => {
+          throw new Error("No boot ID.");
+        },
+      },
+    ],
+    ["mount at the root", { nested: true }],
+  ]) {
+    await t.test(name, async (t) => {
+      const { cwd, temporaryParent, root, evidence } = await fixture(t);
+      const { dev } = await lstat(temporaryParent, { bigint: true });
+      const device = mountDevice(dev);
+      const topology = mountRow(
+        "42",
+        "/",
+        "/",
+        options.device ?? device,
+        options.fileSystem ?? "tmpfs",
+      );
+      const nested = mountRow("44", "/", root, device, "tmpfs");
+      let topologyReads = 0;
+      const records = [];
+      await allocateClaudeStorage(
+        {
+          cwd,
+          access: options.access ?? "read-only",
+          onResource: (record) => records.push(record),
+        },
+        {
+          temporaryParent,
+          readBootId: options.readBootId ?? (() => bootId),
+          readDescriptorInfo: () => `mnt_id: ${options.mountId ?? "42"}`,
+          readTopology:
+            options.readTopology ??
+            (() => {
+              topologyReads += 1;
+              return options.nested || (options.changes && topologyReads === 2)
+                ? topology + nested
+                : topology;
+            }),
+        },
+      );
+      const expected =
+        name === "read-only tmpfs"
+          ? { bootId, fileSystem: "tmpfs" }
+          : undefined;
+      assert.deepEqual(
+        records.map(({ phase, provenance }) => [phase, provenance]),
+        [
+          ["allocating", expected],
+          ["allocated", expected],
+        ],
+      );
+      if (expected !== undefined) assert.equal(topologyReads, 2);
+      if (options.access === "workspace-write") assert.equal(topologyReads, 0);
+      await recoverClaudeStorage(
+        { resource: records[1], storageForbiddenPaths: [cwd] },
+        evidence,
+      );
+    });
+  }
+});
 
 test("syncs the canonical parent before journaling for competing allocations", async (t) => {
   const { cwd, temporaryParent, root, evidence } = await fixture(t);

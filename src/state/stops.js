@@ -3,7 +3,10 @@ import { isDeepStrictEqual } from "node:util";
 import { createOwnershipDiagnostic } from "../platform/index.js";
 import { nextCatalogResume } from "./model-completion.js";
 import { STOP_TIMINGS } from "./stop-contract.js";
-import { interruptObservations } from "./observations.js";
+import {
+  interruptObservations,
+  writableTurnLossAttempt,
+} from "./observations.js";
 import {
   resolveCommitBoundary,
   assertRunCanAdvance,
@@ -279,9 +282,15 @@ export function createStopService({
           current.schemaVersion >= 23 &&
           current.pipelineId === "plan-execution" &&
           current.pipelineStateVersion < 50;
+        const retainWritableLoss =
+          current.activeTurn !== null &&
+          (snapshot.pendingRetainedWritableLoss !== null ||
+            writableTurnLossAttempt(current, snapshot.activeTurnStart) !==
+              null);
         const migrating =
           current.schemaVersion !== RUN_STATE_SCHEMA_VERSION &&
-          !retainExecutionPair;
+          !retainExecutionPair &&
+          !retainWritableLoss;
         const next = normalizeRunState(
           {
             ...current,

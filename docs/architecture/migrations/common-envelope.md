@@ -124,11 +124,11 @@ for the paired upgrade under the execution lease.
 ## Codex writable scratch barrier
 
 Envelope 34 adds the Codex writable-attempt reservation and proof-bound
-journal clears. Compatibility metadata records envelope 34 and common
-runtime token `1:34`. It accepts supported predecessors, including deployed
+journal clears. The release recorded envelope 34 and common
+runtime token `1:34`. It accepted supported predecessors, including deployed
 31/47, 33/49 and 34/49 execution checkpoints. Stop admission preserves those
 saved execution pairs while the leased migration is pending. The
-migration appends the current envelope and any applicable pipeline upgrade
+migration appends the supported target envelope and any applicable pipeline upgrade
 while preserving the checkpoint and original journal prefix. The deployed
 envelope-31 reader rejects a version-34 snapshot or a version-34 journal tail
 over a version-31 snapshot before stop admission or resume can write.
@@ -148,15 +148,31 @@ envelope version independently.
 Stop admission preserves 33/49 and 34/49 checkpoints under generation 1 until
 the execution lease appends their migration. A published 34/49-to-34/50 upgrade
 changes the pipeline version and runtime tuple within envelope 34. Polishing 28
-continues to use `1:34`.
+used `1:34` in that envelope.
 
 ## Terminal precommit ownership barrier
 
 Envelope 34 requires `3:34` for Execution 51 and retains `2:34` for Execution 50.
 A version-50 reader rejects the new tuple with `ERR_RUNTIME_VERSION_SKEW`
 before descriptor replay, including when a direct 49-to-51 migration is
-published and the snapshot still points to version 49. Release compatibility
-retains the common `1:34` tuple and records Execution 51 separately.
+published and the snapshot still points to version 49. The release retained
+the common `1:34` tuple and recorded Execution 51 separately.
+
+## Claude allocation provenance
+
+Envelope 35 adds optional Claude execution-resource provenance with the
+allocation boot ID, the filesystem type `tmpfs`, and the bound observation
+attempt and turn-start revisions. Runner binds it to the producing read-only
+request and its own active attempt. The two allocation records carry the same
+claim. Historical resources gain no provenance.
+
+Compatibility metadata records envelope 35 and common token `1:35`. Snapshot
+and journal readers use the same supported envelope set, which explicitly
+includes 34. The leased runtime migration upgrades 34 by identity, retaining
+the pipeline state when its version is unchanged and preserving the journal
+prefix. Stop admission keeps the saved envelope when the active turn has
+pending retained writable loss or an attempt with recorded writable loss.
+The execution lease owns the exact migration of that checkpoint.
 
 ## Catalog recovery evidence
 

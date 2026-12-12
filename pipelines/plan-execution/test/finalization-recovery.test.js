@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
+import { RUN_STATE_SCHEMA_VERSION } from "../../../src/state/index.js";
 import {
   createRunStore,
   migratePipelineState,
@@ -1843,7 +1844,7 @@ async function migratePartialEvidenceOverride(
       },
     });
     assert.deepEqual(await open().loadRun(state.runId), migrated);
-    assert.equal(migrated.schemaVersion, 34);
+    assert.equal(migrated.schemaVersion, RUN_STATE_SCHEMA_VERSION);
     const history = await cold.loadRunHistory(state.runId, {
       includeMigrationProof: true,
     });

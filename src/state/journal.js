@@ -65,6 +65,7 @@ import {
   normalizeRunState,
   deepFreeze,
   RUN_STATE_SCHEMA_VERSION,
+  SUPPORTED_RUN_STATE_SCHEMA_VERSIONS,
   RunStoreError,
   runRuntimeCompatibility,
 } from "./validation.js";
@@ -186,41 +187,7 @@ function normalizeEvent(value, runId, lineNumber) {
     if (
       Number.isSafeInteger(value.schemaVersion) &&
       value.schemaVersion > 0 &&
-      ![
-        1,
-        2,
-        3,
-        4,
-        5,
-        6,
-        7,
-        8,
-        9,
-        10,
-        11,
-        12,
-        13,
-        14,
-        15,
-        16,
-        17,
-        18,
-        19,
-        20,
-        21,
-        22,
-        23,
-        24,
-        25,
-        26,
-        27,
-        28,
-        29,
-        30,
-        31,
-        33,
-        RUN_STATE_SCHEMA_VERSION,
-      ].includes(value.schemaVersion)
+      !SUPPORTED_RUN_STATE_SCHEMA_VERSIONS.has(value.schemaVersion)
     ) {
       throw new RunStoreError(
         `Unsupported event.schemaVersion: ${String(value.schemaVersion)}; ` +

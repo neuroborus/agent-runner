@@ -48,6 +48,7 @@ import {
 } from "../../pipelines/plan-execution/src/validation-schedule.js";
 
 import {
+  CLAUDE_STORAGE_IDENTITY,
   clientAttributionFingerprint,
   DEFAULT_CLIENT_ATTRIBUTION,
 } from "../../src/agents/index.js";
@@ -71,6 +72,7 @@ import {
   runRuntimeCompatibility,
   RunStoreError,
 } from "../../src/state/index.js";
+import { normalizeExecutionResource } from "../../src/state/validation.js";
 
 function runInput(projectPath, taskPath) {
   return {
@@ -3642,6 +3644,213 @@ test("an audit race from a newer runtime or pipeline is refused before writing",
   }
 });
 
+const resourceClaim = {
+  bootId: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+  fileSystem: "tmpfs",
+};
+
+function claudeAllocation(root) {
+  return {
+    id: "55555555-5555-4555-8555-555555555555",
+    hostname: "fixture-host",
+    commandIdentity: CLAUDE_STORAGE_IDENTITY,
+    phase: "allocating",
+    root: { path: root, device: "1", inode: "2" },
+    directory: null,
+    provenance: resourceClaim,
+  };
+}
+
+test("only envelope 35 Claude resources accept an exact stamped claim", () => {
+  const intent = claudeAllocation("/fixture");
+  const provenance = { ...resourceClaim, attemptId: 3, turnStartRevision: 2 };
+  const resource = { ...intent, provenance };
+  assert.deepEqual(normalizeExecutionResource(resource), resource);
+  for (const invalid of [
+    resourceClaim,
+    { ...provenance, extra: true },
+    { ...provenance, fileSystem: "ext4" },
+    { ...provenance, bootId: "unknown" },
+    { ...provenance, attemptId: 0 },
+    { ...provenance, turnStartRevision: Number.MAX_SAFE_INTEGER + 1 },
+  ]) {
+    assert.throws(
+      () => normalizeExecutionResource({ ...resource, provenance: invalid }),
+      { code: "ERR_INVALID_RUN_STATE" },
+    );
+  }
+  assert.throws(() => normalizeExecutionResource(resource, 34), {
+    code: "ERR_INVALID_RUN_STATE",
+  });
+  assert.throws(
+    () =>
+      normalizeExecutionResource({
+        ...resource,
+        commandIdentity: "a".repeat(64),
+      }),
+    { code: "ERR_INVALID_RUN_STATE" },
+  );
+});
+
+test("Claude provenance rejects hidden keys and keeps the first validated reads", () => {
+  const intent = claudeAllocation("/fixture");
+  for (const allocationClaim of [true, false]) {
+    const provenance = allocationClaim
+      ? resourceClaim
+      : { ...resourceClaim, attemptId: 3, turnStartRevision: 2 };
+    const normalize = (resource) =>
+      normalizeExecutionResource(resource, RUN_STATE_SCHEMA_VERSION, {
+        allocationClaim,
+      });
+    for (const extra of ["hidden", Symbol("extra")]) {
+      assert.throws(
+        () =>
+          normalize({
+            ...intent,
+            provenance: Object.defineProperty({ ...provenance }, extra, {
+              value: true,
+            }),
+          }),
+        { code: "ERR_INVALID_RUN_STATE" },
+      );
+    }
+
+    let fileSystemReads = 0;
+    const changingClaim = {
+      ...provenance,
+      get fileSystem() {
+        return ++fileSystemReads === 1 ? "tmpfs" : "ext4";
+      },
+    };
+    assert.deepEqual(normalize({ ...intent, provenance: changingClaim }), {
+      ...intent,
+      provenance,
+    });
+    assert.equal(fileSystemReads, 1);
+
+    let claimReads = 0;
+    assert.deepEqual(
+      normalize({
+        ...intent,
+        get provenance() {
+          return ++claimReads === 1
+            ? provenance
+            : { ...provenance, fileSystem: "ext4" };
+        },
+      }),
+      { ...intent, provenance },
+    );
+    assert.equal(claimReads, 1);
+  }
+});
+
+test("binds Claude allocation claims to the read-only request's own attempt", async (t) => {
+  const { store, workspace, projectPath, taskPath, stateRoot } =
+    await createFixture(t);
+  for (const [pipelineId, role, checkpoint, readOnly, orphaned] of [
+    ["plan-authoring", "planner", "clarify:read-only:0", true, false],
+    ["audit", "auditor", "audit:clarify:read-only:0", true, false],
+    ["init", "planner", "init:planner:CLARIFY:0", true, false],
+    ["plan-authoring", "planner", "clarify:read-only:0", false, false],
+    ["init", "planner", "init:planner:CLARIFY:0", true, true],
+  ]) {
+    await t.test(
+      `${pipelineId}, readOnly=${readOnly}, orphaned=${orphaned}`,
+      async () => {
+        const { state, lease } = await store.createRun({
+          pipelineId,
+          pipelineStateVersion: 1,
+          projectPath,
+          taskPath,
+          roles: { [role]: { backend: "claude" } },
+          pipelineState: { workflowState: "CLARIFY" },
+        });
+        const turn = { role, phase: "clarify" };
+        const start = () =>
+          store.startAgentTurn(lease, turn, {
+            activity: {
+              actor: role,
+              phase: turn.phase,
+              kind: "turn-started",
+              message: "Role started.",
+            },
+          });
+        const started = await start();
+        const attempted = await store.startObservationAttempt(lease, {
+          role,
+          checkpoint,
+        });
+        if (orphaned) await start();
+        const intent = claudeAllocation(join(workspace, "storage"));
+        const allocated = {
+          ...intent,
+          phase: "allocated",
+          directory: { device: "1", inode: "3" },
+        };
+        const expected =
+          readOnly && !orphaned
+            ? {
+                ...resourceClaim,
+                attemptId: attempted.revision,
+                turnStartRevision: started.revision,
+              }
+            : undefined;
+        try {
+          await assert.rejects(
+            store.recordExecutionResource(
+              lease,
+              {
+                ...intent,
+                provenance: { ...resourceClaim, attemptId: attempted.revision },
+              },
+              { readOnly },
+            ),
+            { code: "ERR_INVALID_RUN_STATE" },
+          );
+          const recorded = await store.recordExecutionResource(lease, intent, {
+            readOnly,
+          });
+          assert.deepEqual(recorded.executionResource.provenance, expected);
+          if (expected !== undefined) {
+            const { provenance: _claim, ...missingClaim } = allocated;
+            for (const invalid of [
+              missingClaim,
+              {
+                ...allocated,
+                provenance: {
+                  ...resourceClaim,
+                  bootId: "aaaaaaaa-bbbb-cccc-dddd-ffffffffffff",
+                },
+              },
+            ]) {
+              await assert.rejects(
+                store.recordExecutionResource(lease, invalid, { readOnly }),
+                {
+                  code: "ERR_EXECUTION_RESOURCE_ACTIVE",
+                },
+              );
+              assert.deepEqual(await store.loadRun(state.runId), recorded);
+            }
+          }
+          const completed = await store.recordExecutionResource(
+            lease,
+            allocated,
+            { readOnly },
+          );
+          assert.deepEqual(completed.executionResource.provenance, expected);
+          assert.deepEqual(
+            await createRunStore({ stateRoot }).loadRun(state.runId),
+            completed,
+          );
+        } finally {
+          await store.recordExecutionResource(lease, null);
+          await lease.release();
+        }
+      },
+    );
+  }
+});
+
 function atEnvelope(
   state,
   schemaVersion,
@@ -3858,26 +4067,24 @@ async function copyEnvelopeReader(workspace, ceiling, generation = 1) {
     join(reader, "../node_modules"),
   );
   await writeFile(join(reader, "../package.json"), '{"type":"module"}\n');
-  for (const filename of ["validation.js", "journal.js"]) {
-    const path = join(reader, "state", filename);
-    const code = await readFile(path, "utf8");
-    const predecessor = code
-      .replace(/^ +(31|33),\n/gmu, (line, version) =>
-        Number(version) >= ceiling ? "" : line,
-      )
-      .replace(
-        `RUN_STATE_SCHEMA_VERSION = ${RUN_STATE_SCHEMA_VERSION}`,
-        `RUN_STATE_SCHEMA_VERSION = ${ceiling}`,
-      )
-      .replace(
-        "value.runnerVersion !== runRuntimeCompatibility(run).runnerVersion",
-        generation === 1
-          ? "value.runnerVersion !== RUNTIME_COMPATIBILITY.runnerVersion"
-          : "value.runnerVersion !== (usesScopedFindingEvidence(run) ? 2 : 1)",
-      );
-    if (filename === "validation.js") assert.notEqual(predecessor, code);
-    await writeFile(path, predecessor);
-  }
+  const path = join(reader, "state", "validation.js");
+  const code = await readFile(path, "utf8");
+  const predecessor = code
+    .replace(/^ +(31|33|34),\n/gmu, (line, version) =>
+      Number(version) >= ceiling ? "" : line,
+    )
+    .replace(
+      `RUN_STATE_SCHEMA_VERSION = ${RUN_STATE_SCHEMA_VERSION}`,
+      `RUN_STATE_SCHEMA_VERSION = ${ceiling}`,
+    )
+    .replace(
+      "value.runnerVersion !== runRuntimeCompatibility(run).runnerVersion",
+      generation === 1
+        ? "value.runnerVersion !== RUNTIME_COMPATIBILITY.runnerVersion"
+        : "value.runnerVersion !== (usesScopedFindingEvidence(run) ? 2 : 1)",
+    );
+  assert.notEqual(predecessor, code);
+  await writeFile(path, predecessor);
   const state = await import(pathToFileURL(join(reader, "state/index.js")));
   const runner = await import(pathToFileURL(join(reader, "runner/index.js")));
   assert.equal(state.RUN_STATE_SCHEMA_VERSION, ceiling);
@@ -4079,7 +4286,7 @@ test("envelope 34 predecessor readers fence direct migrations from execution 49 
   const first = JSON.parse(await readFile(eventsPath, "utf8"));
   assert.deepEqual(state.runtimeCompatibility, {
     runnerVersion: 3,
-    runStateVersion: 34,
+    runStateVersion: RUN_STATE_SCHEMA_VERSION,
   });
   const predecessor = atEnvelope(state, 34, 49);
   const predecessorBytes = JSON.stringify(predecessor);
@@ -4096,7 +4303,10 @@ test("envelope 34 predecessor readers fence direct migrations from execution 49 
     await reader.oldStore({ stateRoot }).loadRun(state.runId),
     predecessor,
   );
-  assert.deepEqual(await store.loadRun(state.runId), predecessor);
+  assert.deepEqual(
+    await createRegistryRunStore({ stateRoot }).loadRun(state.runId),
+    predecessor,
+  );
   const mismatched = structuredClone(state);
   mismatched.runtimeCompatibility.runnerVersion = 1;
   for (const bad of [atEnvelope(state, 33, 50), mismatched]) {
@@ -4134,7 +4344,7 @@ test("envelope 34 predecessor readers fence direct migrations from execution 49 
 
   const migrated = await store.migrateRun(lease, migration, { activity });
   await lease.release();
-  assert.equal(migrated.schemaVersion, 34);
+  assert.equal(migrated.schemaVersion, RUN_STATE_SCHEMA_VERSION);
   assert.equal(migrated.pipelineStateVersion, 51);
   assert.deepEqual(migrated.runtimeCompatibility, state.runtimeCompatibility);
   assert.deepEqual(migrated.pipelineState, predecessor.pipelineState);
@@ -4173,14 +4383,30 @@ test("envelope 34 predecessor readers fence direct migrations from execution 49 
     runnerVersion: 2,
     runStateVersion: 34,
   });
-  const version50Event = { ...event, state: version50 };
+  const version50Event = {
+    ...event,
+    schemaVersion: version50.schemaVersion,
+    state: version50,
+  };
   const version50Events = `${prefix}${JSON.stringify(version50Event)}\n`;
-  for (const [head, snapshot, journal, predecessorReaders] of [
-    [version50, JSON.stringify(version50), version50Events, [reader]],
-    [migrated, migratedBytes, eventBytes, [reader, v50Reader]],
+  const version51 = {
+    ...atEnvelope(migrated, 34),
+    revision: event.revision + 1,
+  };
+  const version51Event = {
+    ...event,
+    schemaVersion: version51.schemaVersion,
+    revision: version51.revision,
+    state: version51,
+  };
+  const version51Events = `${version50Events}${JSON.stringify(version51Event)}\n`;
+  for (const [head, prior, journal, predecessorReaders] of [
+    [version50, predecessor, version50Events, [reader]],
+    [version51, version50, version51Events, [v50Reader]],
+    [migrated, predecessor, eventBytes, [reader, v50Reader]],
   ]) {
     await writeFile(eventsPath, journal);
-    for (const stateBytes of [snapshot, predecessorBytes]) {
+    for (const stateBytes of [JSON.stringify(head), JSON.stringify(prior)]) {
       await writeFile(statePath, stateBytes);
       for (const predecessorReader of predecessorReaders) {
         await assertEnvelopeSkewBeforeWrites(
@@ -4197,6 +4423,7 @@ test("envelope 34 predecessor readers fence direct migrations from execution 49 
     }
     assert.deepEqual(await store.loadRun(state.runId), head);
   }
+  await writeFile(statePath, migratedBytes);
 
   const pending = await store.requestOperatorStop({
     runId: state.runId,

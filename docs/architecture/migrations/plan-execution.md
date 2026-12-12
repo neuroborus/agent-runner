@@ -36,11 +36,13 @@ The version fence evaluates it in that saved phase so existing cancellations
 remain readable with their primary history, deferred disputes and spent
 allowances. Answer-bound primary findings in `IMPLEMENT` still require state 50.
 One correction round can retain counts for both a full candidate batch and its deferred
-disputes. The leased migration publishes
-[34/50 with runtime tuple `2:34`](common-envelope.md#replacement-finding-evidence-barrier)
-together before new execution writes. The migration marks retained terminal
-finding receipts and records which saved candidate findings were covered by
-the predecessor's overrides. A journaled override that removes a finding
+disputes. The original leased migration published
+[34/50 with runtime tuple `2:34`](common-envelope.md#replacement-finding-evidence-barrier).
+Before new execution writes, the leased migration publishes the applicable
+pipeline state in the [current envelope](common-envelope.md#claude-allocation-provenance).
+The migration marks retained terminal finding receipts and records which saved
+candidate findings were covered by the predecessor's overrides. A journaled
+override that removes a finding
 from the active review or terminal feedback supplies its scope, payload and
 content fingerprint even when the disposition predates state 47. Leased
 migration binds those proofs to surviving grants, including
@@ -76,8 +78,11 @@ changes only the safety and stop disposition.
 ## Terminal precommit ownership diagnostic
 
 Execution state 51 adds the
-[terminal preparation pause](../../../pipelines/plan-execution/docs/commit.md#terminal-preparation-failure)
-and uses [runtime tuple `3:34`](common-envelope.md#terminal-precommit-ownership-barrier).
+[terminal preparation pause](../../../pipelines/plan-execution/docs/commit.md#terminal-preparation-failure).
+It uses runtime tuple `3:35` in the
+[current envelope](common-envelope.md#claude-allocation-provenance).
+Saved envelope-34 records use
+[runtime tuple `3:34`](common-envelope.md#terminal-precommit-ownership-barrier).
 The version-50 migration is an identity transformation. It preserves pauses,
 frozen inputs, receipts and custody without inferring any historical ownership
 evidence. Replay reconstructs each migration to the target version recorded in

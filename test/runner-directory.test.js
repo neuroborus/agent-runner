@@ -22,6 +22,7 @@ import {
   createCodexAdapter,
 } from "../src/agents/codex/index.js";
 import {
+  CLAUDE_STORAGE_IDENTITY,
   createProviderRegistry,
   PROVIDER_REGISTRY,
 } from "../src/agents/index.js";
@@ -374,6 +375,58 @@ test("near-limit directory declarations preserve compact storage exclusions at t
   assert.equal(result.run.pause, null);
   assert.equal(f.calls.length, 1);
   assert.equal(executions, 0);
+});
+
+test("directory execution with write-only resolved role access grants no read-only resource binding", async (t) => {
+  const f = await fixture(t);
+  const claims = [];
+  let allowedAccess = ["read-only"];
+  f.adapter.run = async (request) => {
+    assert.equal(request.access, "read-only");
+    // Drop resolved read-only access after request admission to exercise
+    // the resource callback's policy check independently of the request flag.
+    allowedAccess = ["workspace-write"];
+    try {
+      await request.onResource({
+        id: "55555555-5555-4555-8555-555555555555",
+        hostname: hostname(),
+        commandIdentity: CLAUDE_STORAGE_IDENTITY,
+        phase: "allocating",
+        root: { path: join(f.root, "storage"), device: "1", inode: "2" },
+        directory: null,
+        provenance: {
+          bootId: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+          fileSystem: "tmpfs",
+        },
+      });
+    } finally {
+      await request.onResource(null);
+      allowedAccess = ["read-only"];
+    }
+    return { structured: {}, sessionId: "opaque-child" };
+  };
+  const runner = f.runner(
+    async ({ run, runtime }) => {
+      await turn(runtime, run, "read-only", "inspect");
+      return runtime.transition({
+        pipelineState: { ...run.pipelineState, workflowState: "COMPLETED" },
+      });
+    },
+    {
+      resolveRoleAccess: ({ workspacePolicy }) =>
+        workspacePolicy ? allowedAccess : undefined,
+      runStore: {
+        ...f.store,
+        recordExecutionResource(lease, resource, options) {
+          if (resource !== null) claims.push(options);
+          return f.store.recordExecutionResource(lease, resource, options);
+        },
+      },
+    },
+  );
+  const { run } = await runner.run(f.input);
+  assert.equal(run.pipelineState.workflowState, "COMPLETED");
+  assert.deepEqual(claims, [{ readOnly: false }]);
 });
 
 test("directory lifecycle reconstructs interrupted output work without Git or configuration reload", async (t) => {
