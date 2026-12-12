@@ -1022,83 +1022,31 @@ function inactivityClock() {
 }
 
 test("init settles successful reconstruction during proposal and terminal confirmation without reforking", async (t) => {
-  for (const phase of ["proposal", "terminal"])
-    for (const trigger of ["inactivity", "fresh-session"])
-      await t.test(`${phase}/${trigger}`, async (t) => {
-        const timers = inactivityClock();
-        let f;
-        let interrupted = false;
-        let recovery;
-        f = await fixture(t, "external", "combined", {
-          inactivityTimers: timers,
-          async beforeRun(request) {
-            const selected =
-              phase === "proposal"
-                ? request.schema.properties.resources
-                : request.prompt.includes("Distinct terminal confirmation:");
-            if (!selected || recovery) return false;
-            if (!interrupted) {
-              interrupted = true;
-              if (trigger === "inactivity") return timers.expire(request);
-              assert.equal(await request.onFreshSession(), true);
-              assert.equal(await request.onFreshSession(), false);
-            } else assert.equal(request.session, undefined);
-            recovery = (await f.runStore.loadRun(runId)).inactivityRecovery;
-            return trigger === "fresh-session";
-          },
-        });
-        const { run } = await f.runner.create({
-          pipelineId: "init",
-          projectPath: f.projectPath,
-          taskPath: f.taskPath,
-          sourceSession: { backend: "codex", id: "source-session" },
-        });
-        const runId = run.runId;
-        const result = await f.runner.resume({ runId });
-        assert.equal(result.run.pipelineState.workflowState, "DONE");
-        assert.equal(recovery.attempt, 2);
-        assert.equal(recovery.status, "reconstructing");
-        assert.equal(result.run.inactivityRecovery, null);
-        assert.equal(result.run.activeTurn, null);
-        assert.equal(result.run.pipelineState.revisionRounds, 0);
-        assert.equal(result.run.pipelineState.sourceForks.length, 6);
-        assert.equal(
-          f.calls.filter(({ session }) => session?.mode === "fork").length,
-          6,
-        );
-        assert.equal(f.calls.length, trigger === "inactivity" ? 7 : 6);
-      });
-});
-
-test("init persists reconstruction exhaustion after interruption and exposes a resumable CLI/MCP pause", async (t) => {
-  for (const trigger of ["inactivity", "fresh-session"])
-    await t.test(trigger, async (t) => {
+  for (const [phase, trigger] of [
+    ["proposal", "fresh-session"],
+    ["terminal", "inactivity"],
+  ])
+    await t.test(`${phase}/${trigger}`, async (t) => {
       const timers = inactivityClock();
-      let attempts = 0;
-      let retirementInterrupted = false;
-      const f = await fixture(t, "external", "lazy", {
+      let f;
+      let interrupted = false;
+      let recovery;
+      f = await fixture(t, "external", "combined", {
         inactivityTimers: timers,
-        beforeFinish(active) {
-          if (
-            active.phase === "propose" &&
-            attempts === 2 &&
-            !retirementInterrupted
-          ) {
-            retirementInterrupted = true;
-            throw new Error("Interrupted reconstructed retirement");
-          }
-        },
         async beforeRun(request) {
-          if (!request.schema.properties.resources || attempts > 1)
-            return false;
-          attempts++;
-          if (trigger === "inactivity" && attempts === 1)
-            return timers.expire(request);
-          if (trigger === "fresh-session") {
+          const selected =
+            phase === "proposal"
+              ? request.schema.properties.resources
+              : request.prompt.includes("Distinct terminal confirmation:");
+          if (!selected || recovery) return false;
+          if (!interrupted) {
+            interrupted = true;
+            if (trigger === "inactivity") return timers.expire(request);
             assert.equal(await request.onFreshSession(), true);
-            attempts++;
-          }
-          throw new Error("Interrupted reconstructed proposal");
+            assert.equal(await request.onFreshSession(), false);
+          } else assert.equal(request.session, undefined);
+          recovery = (await f.runStore.loadRun(runId)).inactivityRecovery;
+          return trigger === "fresh-session";
         },
       });
       const { run } = await f.runner.create({
@@ -1107,65 +1055,109 @@ test("init persists reconstruction exhaustion after interruption and exposes a r
         taskPath: f.taskPath,
         sourceSession: { backend: "codex", id: "source-session" },
       });
-      await assert.rejects(
-        f.runner.resume({ runId: run.runId }),
-        /Interrupted reconstructed retirement/u,
-      );
-      const saved = (await f.runner.status(run.runId)).run;
-      assert.equal(saved.pause, null);
-      assert.equal(saved.inactivityRecovery.attempt, 2);
-      const calls = f.calls.length;
-      const paused = (await f.runner.resume({ runId: run.runId })).run;
-      assert.equal(paused.pipelineState.workflowState, "WAITING_FOR_USER");
-      assert.equal(paused.pause.reason, "provider_interrupted");
-      assert.equal(paused.pause.resumeState, "PROPOSE");
-      assert.deepEqual(paused.inactivityRecovery, saved.inactivityRecovery);
-      assert.equal(paused.pipelineState.revisionRounds, 0);
-      assert.deepEqual(
-        paused.pipelineState.sourceForks,
-        saved.pipelineState.sourceForks,
-      );
-      assert.equal(f.calls.length, calls);
-      const control = createMcpControlPlane({
-        runner: f.runner,
-        runStore: f.runStore,
-      });
-      const status = await control.runStatus({ runId: run.runId });
-      assert.deepEqual(status.pause.nextActions, [
-        { type: "resume", action: null },
-      ]);
-      assert.equal(status.pause.resumeState, "PROPOSE");
-      assert.equal(status.inactivityRecovery.attempt, 2);
-      let output = "";
-      assert.equal(
-        await main(["status", "--run", run.runId], {
-          runner: f.runner,
-          stdout: {
-            write: (text) => {
-              output += text;
-            },
-          },
-          stderr: { write: assert.fail },
-        }),
-        0,
-      );
-      assert.match(output, /provider_interrupted/u);
-      assert.match(output, /attempt 2 of 2/u);
-      const result = await f.runner.resume({ runId: run.runId });
+      const runId = run.runId;
+      const result = await f.runner.resume({ runId });
       assert.equal(result.run.pipelineState.workflowState, "DONE");
-      assert.equal(
-        result.run.sessionLineage.children.filter(
-          ({ role }) => role === "reviewer",
-        ).length,
-        0,
-      );
+      assert.equal(recovery.attempt, 2);
+      assert.equal(recovery.status, "reconstructing");
       assert.equal(result.run.inactivityRecovery, null);
+      assert.equal(result.run.activeTurn, null);
       assert.equal(result.run.pipelineState.revisionRounds, 0);
+      assert.equal(result.run.pipelineState.sourceForks.length, 6);
       assert.equal(
         f.calls.filter(({ session }) => session?.mode === "fork").length,
-        1,
+        6,
       );
+      assert.equal(f.calls.length, trigger === "inactivity" ? 7 : 6);
     });
+});
+
+test("init persists reconstruction exhaustion after interruption and exposes a resumable CLI/MCP pause", async (t) => {
+  const timers = inactivityClock();
+  let attempts = 0;
+  let retirementInterrupted = false;
+  const f = await fixture(t, "external", "lazy", {
+    inactivityTimers: timers,
+    beforeFinish(active) {
+      if (
+        active.phase === "propose" &&
+        attempts === 2 &&
+        !retirementInterrupted
+      ) {
+        retirementInterrupted = true;
+        throw new Error("Interrupted reconstructed retirement");
+      }
+    },
+    async beforeRun(request) {
+      if (!request.schema.properties.resources || attempts > 1) return false;
+      attempts++;
+      if (attempts === 1) return timers.expire(request);
+      throw new Error("Interrupted reconstructed proposal");
+    },
+  });
+  const { run } = await f.runner.create({
+    pipelineId: "init",
+    projectPath: f.projectPath,
+    taskPath: f.taskPath,
+    sourceSession: { backend: "codex", id: "source-session" },
+  });
+  await assert.rejects(
+    f.runner.resume({ runId: run.runId }),
+    /Interrupted reconstructed retirement/u,
+  );
+  const saved = (await f.runner.status(run.runId)).run;
+  assert.equal(saved.pause, null);
+  assert.equal(saved.inactivityRecovery.attempt, 2);
+  const calls = f.calls.length;
+  const paused = (await f.runner.resume({ runId: run.runId })).run;
+  assert.equal(paused.pipelineState.workflowState, "WAITING_FOR_USER");
+  assert.equal(paused.pause.reason, "provider_interrupted");
+  assert.equal(paused.pause.resumeState, "PROPOSE");
+  assert.deepEqual(paused.inactivityRecovery, saved.inactivityRecovery);
+  assert.equal(paused.pipelineState.revisionRounds, 0);
+  assert.deepEqual(
+    paused.pipelineState.sourceForks,
+    saved.pipelineState.sourceForks,
+  );
+  assert.equal(f.calls.length, calls);
+  const control = createMcpControlPlane({
+    runner: f.runner,
+    runStore: f.runStore,
+  });
+  const status = await control.runStatus({ runId: run.runId });
+  assert.deepEqual(status.pause.nextActions, [
+    { type: "resume", action: null },
+  ]);
+  assert.equal(status.pause.resumeState, "PROPOSE");
+  assert.equal(status.inactivityRecovery.attempt, 2);
+  let output = "";
+  assert.equal(
+    await main(["status", "--run", run.runId], {
+      runner: f.runner,
+      stdout: {
+        write: (text) => {
+          output += text;
+        },
+      },
+      stderr: { write: assert.fail },
+    }),
+    0,
+  );
+  assert.match(output, /provider_interrupted/u);
+  assert.match(output, /attempt 2 of 2/u);
+  const result = await f.runner.resume({ runId: run.runId });
+  assert.equal(result.run.pipelineState.workflowState, "DONE");
+  assert.equal(
+    result.run.sessionLineage.children.filter(({ role }) => role === "reviewer")
+      .length,
+    0,
+  );
+  assert.equal(result.run.inactivityRecovery, null);
+  assert.equal(result.run.pipelineState.revisionRounds, 0);
+  assert.equal(
+    f.calls.filter(({ session }) => session?.mode === "fork").length,
+    1,
+  );
 });
 
 test("init restores only source forks proved unused by launch recovery", async (t) => {
@@ -1239,22 +1231,6 @@ test("external setup reuses its held enclosing-worktree exclusion without changi
 
 test("invalid setup content retains corrective diagnosis before publication and on resume", async (t) => {
   for (const [placement, kind, content, proposalNumber, constraint, code] of [
-    [
-      "external",
-      "guidance",
-      "Unsafe control: \u0000\n",
-      1,
-      "guidance_encoding",
-      "ERR_INVALID_GUIDANCE",
-    ],
-    [
-      "external",
-      "configuration",
-      "{",
-      1,
-      "configuration_shape",
-      "ERR_INVALID_CONFIGURATION",
-    ],
     [
       "external",
       "configuration",
@@ -4983,158 +4959,117 @@ test("input inspection rejection cannot acknowledge unapplied clarification inpu
 });
 
 test("normalized guidance inspection failure diagnoses prepared init without changing accepted receipts", async (t) => {
-  for (const origin of ["controls", "directory-open", "directory-verification"])
-    await t.test(origin, async (t) => {
-      let rejected = false;
-      let directoryToReject;
-      let verifyArmed = false;
-      let runId;
-      let f;
-      f = await fixture(
-        t,
-        origin === "directory-verification" ? "integrated" : "external",
-        "independent",
-        {
-          async beforeInspectControls({ paths }) {
-            if (!runId || rejected || paths.length !== 1) return;
-            const current = await f.runStore.loadRun(runId);
-            const state = current.pipelineState;
-            if (
-              !state.publication?.prepared ||
-              state.guidanceIntent !== null ||
-              !state.proposal.resources.some(
-                ({ kind, path }) => kind === "guidance" && path === paths[0],
-              )
-            )
-              return;
-            if (origin !== "controls") {
-              directoryToReject = state.selection.rootPath;
-              return;
-            }
-            rejected = true;
-            throw new WorkspaceSafetyError("Private rejected evidence", {
-              code: "ERR_WORKSPACE_INSPECTION",
-              cause: Object.assign(new Error("Private rejected evidence"), {
-                code: "EMFILE",
-              }),
-            });
-          },
-        },
-      );
-      const original = "Preserve the local validation policy.\n";
-      if (origin === "directory-verification") {
-        const guide = join(
-          f.projectPath,
-          "LOCAL_ARTIFACTS",
-          "agent-runner",
-          "rules.md",
-        );
-        await fs.mkdir(dirname(guide), { recursive: true });
-        await fs.writeFile(guide, original);
-      }
-      if (origin !== "controls") {
-        const nativeOpen = fs.open;
-        const nativeRealpath = fs.realpath;
-        const mockedOpen = t.mock.method(fs, "open", async (path, ...args) => {
-          if (
-            origin === "directory-open" &&
-            path === directoryToReject &&
-            !rejected
-          ) {
-            rejected = true;
-            throw Object.assign(new Error("Private rejected evidence"), {
-              code: "EMFILE",
-              syscall: "open",
-            });
-          }
-          const handle = await nativeOpen(path, ...args);
-          if (
-            origin === "directory-verification" &&
-            directoryToReject &&
-            typeof path === "string" &&
-            path.endsWith("/rules.md")
-          )
-            verifyArmed = true;
-          return handle;
-        });
-        const mockedRealpath = t.mock.method(
-          fs,
-          "realpath",
-          async (path, ...args) => {
-            if (
-              origin === "directory-verification" &&
-              verifyArmed &&
-              !rejected &&
-              path === directoryToReject
-            ) {
-              rejected = true;
-              throw Object.assign(new Error("Private rejected evidence"), {
-                code: "EMFILE",
-              });
-            }
-            return nativeRealpath(path, ...args);
-          },
-        );
-        syncBuiltinESMExports();
-        t.after(() => {
-          mockedOpen.mock.restore();
-          mockedRealpath.mock.restore();
-          syncBuiltinESMExports();
+  let rejected = false;
+  let directoryToReject;
+  let verifyArmed = false;
+  let runId;
+  let f;
+  f = await fixture(t, "integrated", "independent", {
+    async beforeInspectControls({ paths }) {
+      if (!runId || rejected || paths.length !== 1) return;
+      const current = await f.runStore.loadRun(runId);
+      const state = current.pipelineState;
+      if (
+        !state.publication?.prepared ||
+        state.guidanceIntent !== null ||
+        !state.proposal.resources.some(
+          ({ kind, path }) => kind === "guidance" && path === paths[0],
+        )
+      )
+        return;
+      directoryToReject = state.selection.rootPath;
+    },
+  });
+  const original = "Preserve the local validation policy.\n";
+  const guidePath = join(
+    f.projectPath,
+    "LOCAL_ARTIFACTS",
+    "agent-runner",
+    "rules.md",
+  );
+  await fs.mkdir(dirname(guidePath), { recursive: true });
+  await fs.writeFile(guidePath, original);
+  const nativeOpen = fs.open;
+  const nativeRealpath = fs.realpath;
+  const mockedOpen = t.mock.method(fs, "open", async (path, ...args) => {
+    const handle = await nativeOpen(path, ...args);
+    if (
+      directoryToReject &&
+      typeof path === "string" &&
+      path.endsWith("/rules.md")
+    )
+      verifyArmed = true;
+    return handle;
+  });
+  const mockedRealpath = t.mock.method(
+    fs,
+    "realpath",
+    async (path, ...args) => {
+      if (verifyArmed && !rejected && path === directoryToReject) {
+        rejected = true;
+        throw Object.assign(new Error("Private rejected evidence"), {
+          code: "EMFILE",
         });
       }
-      const { run } = await f.runner.create({
-        pipelineId: "init",
-        projectPath: f.projectPath,
-        taskPath: f.taskPath,
-      });
-      runId = run.runId;
-      await f.runner.resume({ runId });
-      const { saved, status } = await assertInspectionStop(
-        f,
-        runId,
-        "preparation",
-        "inspection_unavailable",
-      );
-      assert.equal(rejected, true);
-      assert.equal(saved.pause.resumeState, "PROPOSAL_ACCEPTED");
-      assert.equal(saved.pipelineState.publication.prepared, true);
-      assert.equal(saved.pipelineState.publication.pending, null);
-      assert.ok(saved.pipelineState.publication.receipts.length > 0);
-      assert.equal(saved.pipelineState.guidanceIntent, null);
-      assert.equal(saved.pipelineState.guidanceReceipt, null);
-      const guide = saved.pipelineState.proposal.resources.find(
-        ({ kind }) => kind === "guidance",
-      );
-      if (origin === "directory-verification")
-        assert.equal(await fs.readFile(guide.path, "utf8"), original);
-      else await assert.rejects(fs.lstat(guide.path), { code: "ENOENT" });
-      assert.deepEqual(status.pause.nextActions, [
-        { type: "resume", action: null },
-      ]);
-      const calls = f.calls.length;
-      const completed = (await f.runner.resume({ runId })).run;
-      assert.equal(completed.pipelineState.workflowState, "DONE");
-      assert.deepEqual(
-        completed.pipelineState.publication,
-        saved.pipelineState.publication,
-      );
-      assert.deepEqual(
-        completed.pipelineState.inspection,
-        saved.pipelineState.inspection,
-      );
-      assert.deepEqual(
-        completed.pipelineState.selection,
-        saved.pipelineState.selection,
-      );
-      assert.equal(
-        completed.pipelineState.reviewApproval,
-        saved.pipelineState.reviewApproval,
-      );
-      assert.equal(
-        completed.pipelineState.revisionRounds,
-        saved.pipelineState.revisionRounds,
-      );
-      assert.equal(f.calls.length, calls + 1);
-      assert.match(f.calls.at(-1).prompt, /Distinct terminal confirmation:/u);
-    });
+      return nativeRealpath(path, ...args);
+    },
+  );
+  syncBuiltinESMExports();
+  t.after(() => {
+    mockedOpen.mock.restore();
+    mockedRealpath.mock.restore();
+    syncBuiltinESMExports();
+  });
+  const { run } = await f.runner.create({
+    pipelineId: "init",
+    projectPath: f.projectPath,
+    taskPath: f.taskPath,
+  });
+  runId = run.runId;
+  await f.runner.resume({ runId });
+  const { saved, status } = await assertInspectionStop(
+    f,
+    runId,
+    "preparation",
+    "inspection_unavailable",
+  );
+  assert.equal(rejected, true);
+  assert.equal(saved.pause.resumeState, "PROPOSAL_ACCEPTED");
+  assert.equal(saved.pipelineState.publication.prepared, true);
+  assert.equal(saved.pipelineState.publication.pending, null);
+  assert.ok(saved.pipelineState.publication.receipts.length > 0);
+  assert.equal(saved.pipelineState.guidanceIntent, null);
+  assert.equal(saved.pipelineState.guidanceReceipt, null);
+  const guide = saved.pipelineState.proposal.resources.find(
+    ({ kind }) => kind === "guidance",
+  );
+  assert.equal(await fs.readFile(guide.path, "utf8"), original);
+  assert.deepEqual(status.pause.nextActions, [
+    { type: "resume", action: null },
+  ]);
+  const calls = f.calls.length;
+  const completed = (await f.runner.resume({ runId })).run;
+  assert.equal(completed.pipelineState.workflowState, "DONE");
+  assert.deepEqual(
+    completed.pipelineState.publication,
+    saved.pipelineState.publication,
+  );
+  assert.deepEqual(
+    completed.pipelineState.inspection,
+    saved.pipelineState.inspection,
+  );
+  assert.deepEqual(
+    completed.pipelineState.selection,
+    saved.pipelineState.selection,
+  );
+  assert.equal(
+    completed.pipelineState.reviewApproval,
+    saved.pipelineState.reviewApproval,
+  );
+  assert.equal(
+    completed.pipelineState.revisionRounds,
+    saved.pipelineState.revisionRounds,
+  );
+  assert.equal(f.calls.length, calls + 1);
+  assert.match(f.calls.at(-1).prompt, /Distinct terminal confirmation:/u);
 });

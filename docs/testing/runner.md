@@ -871,8 +871,9 @@ reconstruction cases own lazy and combined completion, including lazy
 Reviewer-child absence. It also covers proven unused source-fork recovery
 without repeating possible effects, guidance-last publication, distinct
 terminal confirmation, CLI/MCP setup projections, repeatable guidance,
-resumable rejection of unsafe guidance, malformed configuration and invalid
-placement-specific procedures before publication,
+resumable rejection of an unsupported configuration version and invalid
+placement-specific procedures before publication (fast proposal tests own
+lexical guidance and configuration rejection),
 persisted semantic feedback across resume/reconstruction with matching CLI/MCP
 status, fresh/held waits, activity and role requests, callback/persistence code
 collisions, and terminal-feedback fingerprint binding with preserved publication,
@@ -903,11 +904,12 @@ Initial task/context read failures retain an unstarted durable pause and verify
 single initial capture on unchanged-input resume. Prepared-configuration read
 rejection retains verified prerequisite receipts and resumes only guidance and
 terminal confirmation.
-Actual guidance-service control inspection and native directory-open failures
-after prerequisite publication also cross normalization into a durable diagnosis, preserving
-accepted receipts, selection and approvals before guidance/terminal recovery.
-Returned directory verification covers trusted `ERR_GUIDANCE_STORAGE` metadata
-through the same registered lifecycle. A selected integrated configuration
+A returned directory-verification failure after prerequisite publication over
+existing guidance crosses normalization into a durable diagnosis with trusted
+`ERR_GUIDANCE_STORAGE` metadata, preserving accepted receipts, selection and
+approvals before guidance/terminal recovery; focused guidance and Init
+inspection-failure tests own control-inspection and native directory-open
+classification. A selected integrated configuration
 disappearing between discovery and loading retains the prior inspection and
 produces a non-resumable diagnosis without provider or publication effects.
 Foreground admission coverage observes the diagnosis while both execution and
@@ -929,9 +931,10 @@ Proposal-policy source-read rejection remains distinct from invalid provider
 content; persistent inspection rejection during stop settlement retains diagnosis.
 It retains interrupted question/decision publication, structured decision answers
 with frozen selections and renewed gates, and concrete CLI/MCP blocker projections.
-Successful inactivity and provider-requested reconstruction cover both proposal
-and terminal confirmation; interrupted second attempts retain consumption and
-produce a resumable CLI/MCP pause before another provider invocation. Managed
+Successful provider-requested reconstruction during proposal and inactivity
+reconstruction during terminal confirmation settle without reforking; an
+interrupted second inactivity attempt retains consumption and produces a
+resumable CLI/MCP pause before another provider invocation. Managed
 guidance coverage verifies the exact finalization path and preserved local text;
 the fast proposal suite also verifies metadata replacement when that path changes
 on rerun.
