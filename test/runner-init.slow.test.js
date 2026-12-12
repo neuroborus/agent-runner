@@ -471,137 +471,122 @@ async function fixture(
   };
 }
 
-test("init completes both placements in all modes, projects selectors and repeats without duplicate guidance", async (t) => {
+test("init completes both placements, projects selectors and repeats without duplicate guidance", async (t) => {
   for (const placement of ["integrated", "external"])
-    for (const mode of ["independent", "lazy", "combined"]) {
-      await t.test(`${placement}/${mode}`, async (t) => {
-        const f = await fixture(t, placement, mode);
-        const context = "Preserve the existing project validation policy.\n";
-        const clarifications = "# Clarifications\n\nUse the project root.\n";
-        await fs.writeFile(join(f.taskPath, "context.md"), context);
-        await fs.writeFile(
-          join(f.taskPath, "clarifications.md"),
-          clarifications,
-        );
-        const result = await f.start();
-        assert.equal(
-          result.run.pipelineState.workflowState,
-          "DONE",
-          JSON.stringify(result.run.pause),
-        );
-        const state = result.run.pipelineState;
-        assert.equal(
-          result.run.pipelineStateVersion,
-          initPipeline.stateVersion,
-        );
-        assert.equal(state.inspection.schemaVersion, 2);
-        assert.equal(state.publication.baseline.schemaVersion, 2);
-        assert.deepEqual(
-          (await f.runStore.loadRun(result.run.runId)).pipelineState
-            .publication,
-          state.publication,
-        );
-        assert.equal(state.completion.placement, placement);
-        assert.equal(state.terminal.status, "CLEAN");
-        assert.equal(
-          f.calls.length,
-          { independent: 4, lazy: 5, combined: 6 }[mode],
-        );
-        for (const request of f.calls)
-          for (const prompt of [request.prompt, request.recoveryPrompt]) {
-            const inputs = prompt
-              .split("\n")
-              .filter((line) => line.startsWith("{"))
-              .map((line) => JSON.parse(line))
-              .find((value) => Object.hasOwn(value, "task"));
-            assert.deepEqual(inputs, {
-              task: "Prepare reviewed infrastructure.\n",
-              context,
-              clarifications,
-            });
-          }
-        assert.equal(
-          result.run.sessionLineage.children.filter(
-            ({ role }) => role === "reviewer",
-          ).length > 0,
-          mode !== "lazy",
-        );
-        const path = state.guidanceIntent.path;
-        const guide = await fs.readFile(path, "utf8");
-        assert.equal(guide.split("## Runner setup").length, 2);
-        assert.ok(guide.includes("Preserve useful local instructions."));
-        assert.ok(
-          guide.includes(
-            `Finalization: ${state.proposal.resources.find(({ kind }) => kind === "finalization").path}\n`,
-          ),
-        );
-        if (placement === "external")
-          assert.deepEqual(await fs.readdir(f.projectPath), ["AGENTS.md"]);
-        const control = createMcpControlPlane({
-          runner: f.runner,
-          runStore: f.runStore,
-        });
-        const status = await control.runStatus({ runId: result.run.runId });
-        assert.equal(
-          status.setup.configurationPath,
-          state.selection.configurationPath,
-        );
-        let output = "";
-        assert.equal(
-          await main(["status", "--run", result.run.runId], {
-            runner: f.runner,
-            stdout: {
-              write: (text) => {
-                output += text;
-              },
-            },
-            stderr: { write: assert.fail },
-          }),
-          0,
-        );
-        assert.ok(output.includes(state.selection.configurationPath));
-        // An explicit external selector reuses its bound root. Integrated reruns
-        // retain conventional discovery and their existing selected procedure.
-        // Publication replay is mode-independent; prove it once per placement.
-        if (mode === "independent") {
-          const repeated = await f.start({
-            ...(placement === "external"
-              ? { projectConfigurationPath: state.selection.configurationPath }
-              : {}),
+    await t.test(placement, async (t) => {
+      const f = await fixture(t, placement, "independent");
+      const context = "Preserve the existing project validation policy.\n";
+      const clarifications = "# Clarifications\n\nUse the project root.\n";
+      await fs.writeFile(join(f.taskPath, "context.md"), context);
+      await fs.writeFile(join(f.taskPath, "clarifications.md"), clarifications);
+      const result = await f.start();
+      assert.equal(
+        result.run.pipelineState.workflowState,
+        "DONE",
+        JSON.stringify(result.run.pause),
+      );
+      const state = result.run.pipelineState;
+      assert.equal(result.run.pipelineStateVersion, initPipeline.stateVersion);
+      assert.equal(state.inspection.schemaVersion, 2);
+      assert.equal(state.publication.baseline.schemaVersion, 2);
+      assert.deepEqual(
+        (await f.runStore.loadRun(result.run.runId)).pipelineState.publication,
+        state.publication,
+      );
+      assert.equal(state.completion.placement, placement);
+      assert.equal(state.terminal.status, "CLEAN");
+      assert.equal(f.calls.length, 4);
+      for (const request of f.calls)
+        for (const prompt of [request.prompt, request.recoveryPrompt]) {
+          const inputs = prompt
+            .split("\n")
+            .filter((line) => line.startsWith("{"))
+            .map((line) => JSON.parse(line))
+            .find((value) => Object.hasOwn(value, "task"));
+          assert.deepEqual(inputs, {
+            task: "Prepare reviewed infrastructure.\n",
+            context,
+            clarifications,
           });
-          assert.equal(repeated.run.pipelineState.workflowState, "DONE");
-          assert.equal(await fs.readFile(path, "utf8"), guide);
-          assert.equal(
-            repeated.run.pipelineState.guidanceReceipt.receipt.updated,
-            false,
-          );
-          assert.ok(
-            repeated.run.pipelineState.completion.resources.every(
-              ({ status }) => status === "reused",
-            ),
-          );
-          const guidance = await createGuidanceService({
-            runStore: f.runStore,
-            loadConfiguration: async () =>
-              parseRunnerConfiguration('{"schemaVersion":1}'),
-          }).read({
-            projectPath: f.projectPath,
-            projectConfigurationPath: state.selection.configurationPath,
-          });
-          assert.equal(guidance.localContent, guide);
-          const consumer = await f.runner.create({
-            pipelineId: "audit",
-            projectPath: f.projectPath,
-            taskPath: f.taskPath,
-            projectConfigurationPath: state.selection.configurationPath,
-          });
-          assert.equal(
-            consumer.run.projectConfigurationProtection.path,
-            state.selection.configurationPath,
-          );
         }
+      assert.ok(
+        result.run.sessionLineage.children.some(
+          ({ role }) => role === "reviewer",
+        ),
+      );
+      const path = state.guidanceIntent.path;
+      const guide = await fs.readFile(path, "utf8");
+      assert.equal(guide.split("## Runner setup").length, 2);
+      assert.ok(guide.includes("Preserve useful local instructions."));
+      assert.ok(
+        guide.includes(
+          `Finalization: ${state.proposal.resources.find(({ kind }) => kind === "finalization").path}\n`,
+        ),
+      );
+      if (placement === "external")
+        assert.deepEqual(await fs.readdir(f.projectPath), ["AGENTS.md"]);
+      const control = createMcpControlPlane({
+        runner: f.runner,
+        runStore: f.runStore,
       });
-    }
+      const status = await control.runStatus({ runId: result.run.runId });
+      assert.equal(
+        status.setup.configurationPath,
+        state.selection.configurationPath,
+      );
+      let output = "";
+      assert.equal(
+        await main(["status", "--run", result.run.runId], {
+          runner: f.runner,
+          stdout: {
+            write: (text) => {
+              output += text;
+            },
+          },
+          stderr: { write: assert.fail },
+        }),
+        0,
+      );
+      assert.ok(output.includes(state.selection.configurationPath));
+      // An explicit external selector reuses its bound root. Integrated reruns
+      // retain conventional discovery and their existing selected procedure.
+      // Publication replay and downstream consumption run once per placement.
+      const repeated = await f.start({
+        ...(placement === "external"
+          ? { projectConfigurationPath: state.selection.configurationPath }
+          : {}),
+      });
+      assert.equal(repeated.run.pipelineState.workflowState, "DONE");
+      assert.equal(await fs.readFile(path, "utf8"), guide);
+      assert.equal(
+        repeated.run.pipelineState.guidanceReceipt.receipt.updated,
+        false,
+      );
+      assert.ok(
+        repeated.run.pipelineState.completion.resources.every(
+          ({ status }) => status === "reused",
+        ),
+      );
+      const guidance = await createGuidanceService({
+        runStore: f.runStore,
+        loadConfiguration: async () =>
+          parseRunnerConfiguration('{"schemaVersion":1}'),
+      }).read({
+        projectPath: f.projectPath,
+        projectConfigurationPath: state.selection.configurationPath,
+      });
+      assert.equal(guidance.localContent, guide);
+      const consumer = await f.runner.create({
+        pipelineId: "audit",
+        projectPath: f.projectPath,
+        taskPath: f.taskPath,
+        projectConfigurationPath: state.selection.configurationPath,
+      });
+      assert.equal(
+        consumer.run.projectConfigurationProtection.path,
+        state.selection.configurationPath,
+      );
+    });
 });
 
 test("init publishes terminal adapter failures with exact retained bindings and no retry authority", async (t) => {
@@ -1168,6 +1153,12 @@ test("init persists reconstruction exhaustion after interruption and exposes a r
       assert.match(output, /attempt 2 of 2/u);
       const result = await f.runner.resume({ runId: run.runId });
       assert.equal(result.run.pipelineState.workflowState, "DONE");
+      assert.equal(
+        result.run.sessionLineage.children.filter(
+          ({ role }) => role === "reviewer",
+        ).length,
+        0,
+      );
       assert.equal(result.run.inactivityRecovery, null);
       assert.equal(result.run.pipelineState.revisionRounds, 0);
       assert.equal(

@@ -865,7 +865,10 @@ boundary-only safe diagnosis. Fast session-naming coverage preserves Runner
 callback errors through wrapped/swallowed native failures. These focused cases
 do not attest unrun Runner-owned or live-provider checks.
 The registered lifecycle suite also covers both
-placements crossed with all three modes, proven unused source-fork recovery
+placements in independent mode with rerun reuse and downstream consumption;
+the fast proposal mode matrix and the retained external lazy and combined
+reconstruction cases own lazy and combined completion, including lazy
+Reviewer-child absence. It also covers proven unused source-fork recovery
 without repeating possible effects, guidance-last publication, distinct
 terminal confirmation, CLI/MCP setup projections, repeatable guidance,
 resumable rejection of unsafe guidance, malformed configuration and invalid

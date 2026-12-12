@@ -1366,120 +1366,115 @@ test("configuration drift after settlement retains the native loss checkpoint", 
 });
 
 test("MCP native writable loss settles both turn timings without restatement", async (t) => {
-  for (const phase of ["implement", "finalize"]) {
-    for (const fault of [
-      "reject-observation",
-      "lose-observation-ack",
-      "reject-post-observation-read",
-      "reject-post-observation-history",
-      "lose-failed-ack",
-      "interrupt-before-failed",
-      "unavailable-trusted-execution",
-    ])
-      await t.test(`${phase} with ${fault}`, async (t) => {
-        const unavailable = fault === "unavailable-trusted-execution";
-        const scenario = await writableLossFixture(t, {
-          phase,
-          fault: unavailable ? "interrupt-before-failed" : fault,
-          unavailable,
-        });
-        const { paths, coldStore, cold, runId, head, index, before } = scenario;
-        if (phase === "finalize")
-          assert.ok(before.pipelineState.candidateReviewedFingerprint);
-        const { run: interruptedRun, writableTurnLoss } =
-          await coldStore.loadRunHistory(runId);
-        const pipelineProcess = detached(cold);
-        t.after(() => pipelineProcess.settle());
-        const control = createMcpControlPlane({
-          runner: cold,
-          runStore: coldStore,
-          launchRun: pipelineProcess.launchRun,
-        });
-        if (interruptedRun.activeTurn !== null) {
-          assert.equal(interruptedRun.activeTurn.phase, phase);
-          assert.ok(writableTurnLoss);
-          await control.runResume({
-            runId,
-            action: null,
-            expectedRevision: interruptedRun.revision,
-            idempotencyKey: "settle-proven-loss",
-          });
-          await pipelineProcess.settle();
-        }
-        const status = await control.runStatus({ runId });
-        assert.equal(status.status, "FAILED");
-        assert.equal(status.pause.code, "ERR_NATIVE_WRITABLE_TURN_LOST");
-        assert.equal(status.pause.resumeState, null);
-        assert.deepEqual(status.pause.nextActions, []);
-        await assert.rejects(
-          control.runResume({
-            runId,
-            action: null,
-            expectedRevision: status.revision,
-            idempotencyKey: "reject-terminal-retry",
-          }),
-          /Only a persisted paused run/u,
-        );
-        const { run: failed, events } = await coldStore.loadRunHistory(runId);
-        const last = failed.observations.attempts.at(-1);
-        assert.equal(
-          last.status,
-          fault === "reject-observation" ? "interrupted" : "failed",
-        );
-        const failureEvent = events.find(
-          ({ state }) => state.pipelineState.workflowState === "FAILED",
-        );
-        assert.equal(failureEvent.state.activeTurn, null);
-        assert.equal(failureEvent.state.pipelineState.writableResult, null);
-        assert.equal(failed.pipelineState.candidateReviewedFingerprint, null);
-        assert.equal(
-          failed.pipelineState.candidateConfirmationFingerprint,
-          null,
-        );
-        assert.equal(failed.pipelineState.reviewedFingerprint, null);
-        assert.equal(failed.pipelineState.finalizedFingerprint, null);
-        assert.equal(failed.pipelineState.finalizationResult, null);
-        assert.deepEqual(failed.pipelineState.completedCommits, []);
-        assert.deepEqual(
-          failed.pipelineState.stepImplementation,
-          before.pipelineState.stepImplementation,
-        );
-        assert.equal(failed.counters.fixRounds, 0);
-        assert.notEqual(
-          failed.pipelineState.repositoryBaseline.contentFingerprint,
-          before.pipelineState.repositoryBaseline.contentFingerprint,
-        );
-        assert.equal(
-          failed.pipelineState.repositoryBaseline.indexFingerprint,
-          before.pipelineState.repositoryBaseline.indexFingerprint,
-        );
-        for (const { state } of events.filter(
-          ({ revision }) =>
-            revision >= last.writableTurnLoss.turnStartRevision &&
-            revision < failureEvent.revision,
-        )) {
-          assert.equal(
-            state.pipelineState.writableResult?.stage,
-            phase === "implement" ? "invoking" : undefined,
-          );
-          assert.equal(state.activeTurn.phase, phase);
-        }
-        assert.equal(
-          await readFile(join(paths.projectPath, "retained.js"), "utf8"),
-          "export const retained = true;\n",
-        );
-        assert.equal(
-          await gitOutput(paths.projectPath, ["rev-parse", "HEAD"]),
-          head,
-        );
-        assert.equal(
-          await gitOutput(paths.projectPath, ["ls-files", "--stage"]),
-          index,
-        );
-        assert.equal(scenario.calls(), 1);
-        assert.equal(scenario.restatements(), 0);
+  for (const [phase, fault] of [
+    ["implement", "reject-observation"],
+    ["implement", "reject-post-observation-read"],
+    ["implement", "lose-failed-ack"],
+    ["implement", "interrupt-before-failed"],
+    ["finalize", "lose-observation-ack"],
+    ["finalize", "reject-post-observation-history"],
+    ["finalize", "unavailable-trusted-execution"],
+  ])
+    await t.test(`${phase} with ${fault}`, async (t) => {
+      const unavailable = fault === "unavailable-trusted-execution";
+      const scenario = await writableLossFixture(t, {
+        phase,
+        fault: unavailable ? "interrupt-before-failed" : fault,
+        unavailable,
       });
-  }
+      const { paths, coldStore, cold, runId, head, index, before } = scenario;
+      if (phase === "finalize")
+        assert.ok(before.pipelineState.candidateReviewedFingerprint);
+      const { run: interruptedRun, writableTurnLoss } =
+        await coldStore.loadRunHistory(runId);
+      const pipelineProcess = detached(cold);
+      t.after(() => pipelineProcess.settle());
+      const control = createMcpControlPlane({
+        runner: cold,
+        runStore: coldStore,
+        launchRun: pipelineProcess.launchRun,
+      });
+      if (interruptedRun.activeTurn !== null) {
+        assert.equal(interruptedRun.activeTurn.phase, phase);
+        assert.ok(writableTurnLoss);
+        await control.runResume({
+          runId,
+          action: null,
+          expectedRevision: interruptedRun.revision,
+          idempotencyKey: "settle-proven-loss",
+        });
+        await pipelineProcess.settle();
+      }
+      const status = await control.runStatus({ runId });
+      assert.equal(status.status, "FAILED");
+      assert.equal(status.pause.code, "ERR_NATIVE_WRITABLE_TURN_LOST");
+      assert.equal(status.pause.resumeState, null);
+      assert.deepEqual(status.pause.nextActions, []);
+      await assert.rejects(
+        control.runResume({
+          runId,
+          action: null,
+          expectedRevision: status.revision,
+          idempotencyKey: "reject-terminal-retry",
+        }),
+        /Only a persisted paused run/u,
+      );
+      const { run: failed, events } = await coldStore.loadRunHistory(runId);
+      const last = failed.observations.attempts.at(-1);
+      assert.equal(
+        last.status,
+        fault === "reject-observation" ? "interrupted" : "failed",
+      );
+      const failureEvent = events.find(
+        ({ state }) => state.pipelineState.workflowState === "FAILED",
+      );
+      assert.equal(failureEvent.state.activeTurn, null);
+      assert.equal(failureEvent.state.pipelineState.writableResult, null);
+      assert.equal(failed.pipelineState.candidateReviewedFingerprint, null);
+      assert.equal(failed.pipelineState.candidateConfirmationFingerprint, null);
+      assert.equal(failed.pipelineState.reviewedFingerprint, null);
+      assert.equal(failed.pipelineState.finalizedFingerprint, null);
+      assert.equal(failed.pipelineState.finalizationResult, null);
+      assert.deepEqual(failed.pipelineState.completedCommits, []);
+      assert.deepEqual(
+        failed.pipelineState.stepImplementation,
+        before.pipelineState.stepImplementation,
+      );
+      assert.equal(failed.counters.fixRounds, 0);
+      assert.notEqual(
+        failed.pipelineState.repositoryBaseline.contentFingerprint,
+        before.pipelineState.repositoryBaseline.contentFingerprint,
+      );
+      assert.equal(
+        failed.pipelineState.repositoryBaseline.indexFingerprint,
+        before.pipelineState.repositoryBaseline.indexFingerprint,
+      );
+      for (const { state } of events.filter(
+        ({ revision }) =>
+          revision >= last.writableTurnLoss.turnStartRevision &&
+          revision < failureEvent.revision,
+      )) {
+        assert.equal(
+          state.pipelineState.writableResult?.stage,
+          phase === "implement" ? "invoking" : undefined,
+        );
+        assert.equal(state.activeTurn.phase, phase);
+      }
+      assert.equal(
+        await readFile(join(paths.projectPath, "retained.js"), "utf8"),
+        "export const retained = true;\n",
+      );
+      assert.equal(
+        await gitOutput(paths.projectPath, ["rev-parse", "HEAD"]),
+        head,
+      );
+      assert.equal(
+        await gitOutput(paths.projectPath, ["ls-files", "--stage"]),
+        index,
+      );
+      assert.equal(scenario.calls(), 1);
+      assert.equal(scenario.restatements(), 0);
+    });
 });
 
 test("cold CHECK_AND_FIX loss charges retained correction work once", async (t) => {

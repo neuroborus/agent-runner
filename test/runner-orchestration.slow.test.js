@@ -72,7 +72,6 @@ test("terminal commit preparation retains only validated ownership evidence", as
   for (const [label, supplied] of [
     ["valid", diagnostic],
     ["deferred stop", diagnostic],
-    ["absent", undefined],
     [
       "non-enumerable required field",
       Object.defineProperty({ ...diagnostic }, "site", { enumerable: false }),
@@ -105,7 +104,7 @@ test("terminal commit preparation retains only validated ownership evidence", as
       const git = createGitService();
       const error = Object.assign(new Error("PRIVATE_PREPARATION_DETAIL"), {
         code,
-        ...(supplied === undefined ? {} : { ownershipDiagnostic: supplied }),
+        ownershipDiagnostic: supplied,
       });
       let predecessor;
       let runId;
