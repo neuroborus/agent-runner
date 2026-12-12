@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 
 import { parseCommitPlan } from "@agent-runner/commit-plan";
 
+import { PlanExecutionWorkflowError } from "./errors.js";
 import { executionPolicy } from "./mode-policy.js";
 
 export const COMMIT_SIZE_DEFAULTS = Object.freeze({
@@ -126,30 +127,51 @@ export const COMMIT_SIZE_ASSESSMENT_SCHEMA = {
   additionalProperties: false,
 };
 
+// Output-dependent rejections carry fixed diagnostics only; neither rejected
+// keys nor values reach the error.
+export function invalidDecision(field, constraint, cause) {
+  return new PlanExecutionWorkflowError(
+    "Invalid commit-size assessment decision.",
+    {
+      cause,
+      code: "ERR_INVALID_PLAN_EXECUTION_OUTPUT",
+      diagnostic: { field, constraint },
+    },
+  );
+}
+
 export function normalizeCommitSizeDecision(value, binding) {
   assertBinding(binding);
-  if (
-    !exact(value, COMMIT_SIZE_ASSESSMENT_SCHEMA.required) ||
-    binding.changedLines <= binding.threshold ||
-    value.bindingFingerprint !== fingerprint(binding) ||
-    !["ATOMIC", "SPLIT"].includes(value.decision) ||
-    !text(value.reason, 4000) ||
-    typeof value.replacementPlan !== "string" ||
-    value.replacementPlan.length > 100000 ||
-    (value.decision === "ATOMIC" && value.replacementPlan !== "")
-  ) {
+  if (binding.changedLines <= binding.threshold)
     throw new Error("Invalid commit-size assessment decision.");
-  }
+  if (!exact(value, COMMIT_SIZE_ASSESSMENT_SCHEMA.required))
+    throw invalidDecision("result", "exact-assessment-fields");
+  if (value.bindingFingerprint !== fingerprint(binding))
+    throw invalidDecision("bindingFingerprint", "matches-binding");
+  if (!["ATOMIC", "SPLIT"].includes(value.decision))
+    throw invalidDecision("decision", "atomic-or-split");
+  if (!text(value.reason, 4000))
+    throw invalidDecision("reason", "bounded-text");
+  if (
+    typeof value.replacementPlan !== "string" ||
+    value.replacementPlan.length > 100000
+  )
+    throw invalidDecision("replacementPlan", "bounded-text");
+  if (value.decision === "ATOMIC" && value.replacementPlan !== "")
+    throw invalidDecision("replacementPlan", "empty-for-atomic");
   if (value.decision === "SPLIT") {
-    const plan = parseCommitPlan(value.replacementPlan);
+    let plan;
+    try {
+      plan = parseCommitPlan(value.replacementPlan);
+    } catch (cause) {
+      throw invalidDecision("replacementPlan", "valid-commit-plan", cause);
+    }
     if (
       plan.steps.length < 2 ||
       plan.steps.length > 16 ||
       plan.steps.some(({ body }) => !text(body, 100000))
     ) {
-      throw new Error(
-        "A size proposal requires two to sixteen scoped replacement commits.",
-      );
+      throw invalidDecision("replacementPlan", "two-to-sixteen-scoped-commits");
     }
   }
   return Object.freeze({ ...value });
@@ -339,4 +361,4 @@ export function recordCommitSizeDecision(
   };
 }
 
-export const COMMIT_SIZE_ASSESSMENT_INSTRUCTIONS = `Assess only the current unfinished commit against the supplied frozen scope, requirements, dependencies, measured text changes, separate binary/gitlink counts and repository evidence. This is a distinct read-only size assessment, before further convergence or review, including in combined mode. Do not edit, stage, run checks, commit, ask questions or approve implementation. Return ATOMIC with a concrete indivisibility reason and empty replacementPlan, or SPLIT with a cohesive ordered commit plan preserving all requirements, dependencies, checks, findings and later-step meaning. Use exact Conventional Commit subjects and independently valid intermediate states, never arbitrary file groups or fixed-size patch chunks. Echo the supplied bindingFingerprint. This proposal grants no revision, preservation, materialization or commit authority. Size alone is neither a failure nor a reason to demand an override.`;
+export const COMMIT_SIZE_ASSESSMENT_INSTRUCTIONS = `Assess only the current unfinished commit against the supplied frozen scope, requirements, dependencies, measured text changes, separate binary/gitlink counts and repository evidence. This is a distinct read-only size assessment, before further convergence or review, including in combined mode. Do not edit, stage, run checks, commit, ask questions or approve implementation. Return ATOMIC with a concrete indivisibility reason and empty replacementPlan, or SPLIT with a cohesive ordered commit plan preserving all requirements, dependencies, checks, findings and later-step meaning. Use exact Conventional Commit subjects and independently valid intermediate states, never arbitrary file groups or fixed-size patch chunks. Echo the supplied bindingFingerprint exactly. SPLIT requires two to sixteen commits, each with a non-blank body; the complete effective plan after splicing, including completed and later steps, must stay within 100,000 characters. This proposal grants no revision, preservation, materialization or commit authority. Size alone is neither a failure nor a reason to demand an override.`;

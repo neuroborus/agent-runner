@@ -8,15 +8,19 @@ import {
   COMMIT_SIZE_ASSESSMENT_INSTRUCTIONS,
   COMMIT_SIZE_ASSESSMENT_SCHEMA,
   createCommitSizeBinding,
+  invalidDecision as invalidCommitSizeDecision,
+  normalizeCommitSizeDecision,
   recordCommitSizeDecision,
   reserveCommitSizeAssessment,
 } from "./commit-size-assessment.js";
 import {
   acceptEffectivePlanRevision,
+  currentSplitExceedsEffectivePlan,
   EFFECTIVE_PLAN_CHECKPOINTS,
   EFFECTIVE_PLAN_REPAIR_EXHAUSTED,
   EFFECTIVE_PLAN_REVIEW_INSTRUCTIONS,
   EFFECTIVE_PLAN_REVIEW_SCHEMA,
+  effectivePlanProposalAvailable,
   effectivePlanRevisionCheckpoint,
   effectivePlanReviewPhases,
   exhaustedEffectivePlanProposal,
@@ -35,6 +39,7 @@ import {
   recordReplacementInputReview,
 } from "./replacement-inputs.js";
 import { validationEvidenceFingerprint as fingerprint } from "./validation-schedule.js";
+import { isOutputDiagnostic, MAX_ITEMS } from "./workflow-contract.js";
 
 // Assessment authority uses the original shared-plan text hash, not the stable
 // object canonicalization used for validation receipts.
@@ -48,6 +53,35 @@ const exact = (value, fields) =>
   fields.every((key) => Object.hasOwn(value, key));
 const phases = ["capture", "restore", "ready"];
 const MAX_PRESERVED_CONTEXT_BYTES = 64 * 1024;
+const COMMIT_SIZE_OUTPUT_INVALID =
+  "The read-only commit-size assessment result is invalid. Retry the same reserved assessment; no decision was recorded and its findings and allowances are unchanged.";
+
+// Fixed runner text derived from validated field/constraint labels only; rejected
+// payloads and native provider messages are never persisted.
+function commitSizeOutputEvidence(cause, context) {
+  const diagnostics =
+    Array.isArray(cause.diagnostics) && cause.diagnostics.length > 0
+      ? cause.diagnostics
+      : [cause.diagnostic];
+  const evidence = [
+    ...new Set(
+      diagnostics
+        .map((diagnostic) => ({
+          ...context,
+          field: diagnostic?.field,
+          constraint: diagnostic?.constraint,
+        }))
+        .filter(isOutputDiagnostic)
+        .map(
+          ({ field, constraint }) =>
+            `Commit-size assessment field ${field} violated ${constraint}.`,
+        ),
+    ),
+  ].slice(0, MAX_ITEMS);
+  return evidence.length > 0
+    ? evidence
+    : ["Commit-size assessment field result violated semantic-contract."];
+}
 
 export function assertReplacementExecution(state) {
   const value = state.replacementExecution;
@@ -777,16 +811,24 @@ export function createReplacementCoordinator({
         inputChanges: current.replacementExecution.inputChanges,
       },
     );
+    const lineage = current.commitSizeAssessment.lineages.find(
+      (item) => item.originalStep === position.originalStep,
+    );
+    const attempt = lineage?.attempts.at(-1);
+    // A spent proposal allowance settles the step unsplit: no new attempt is
+    // reserved, and a pending or journaled SPLIT stays a receipt without a
+    // proposal, after its exact reservation and output validation.
+    const proposalAvailable = effectivePlanProposalAvailable(
+      current,
+      position.originalStep,
+    );
     if (request === null) {
       measuredCandidate = candidate;
       // A result may have been journaled before proposal publication was observed.
-      const lineage = current.commitSizeAssessment.lineages.find(
-        (item) => item.originalStep === position.originalStep,
-      );
-      const attempt = lineage?.attempts.at(-1);
       if (
         attempt?.result?.decision === "SPLIT" &&
         isDeepStrictEqual(attempt.binding, binding) &&
+        proposalAvailable &&
         !current.effectivePlanRevisions.revisions.some(
           (entry) =>
             entry.accepted &&
@@ -794,6 +836,13 @@ export function createReplacementCoordinator({
             entry.assessmentAttempt === lineage.attempts.length,
         )
       ) {
+        if (
+          currentSplitExceedsEffectivePlan(
+            state(),
+            attempt.result.replacementPlan,
+          )
+        )
+          return "continue";
         await transition(
           proposeEffectivePlanRevision(
             state(),
@@ -808,28 +857,66 @@ export function createReplacementCoordinator({
       }
       return "continue";
     }
+    // Without proposal authority a new assessment could not refine the step.
+    if (attempt?.result !== null && !proposalAvailable) {
+      measuredCandidate = candidate;
+      return "continue";
+    }
     if (!isDeepStrictEqual(current.commitSizeAssessment, request.ledger))
       await transition({ ...state(), commitSizeAssessment: request.ledger });
-    const output = await runRole(
-      request.role,
-      COMMIT_SIZE_ASSESSMENT_SCHEMA,
-      (evidence) =>
-        `${COMMIT_SIZE_ASSESSMENT_INSTRUCTIONS}\nAssessment binding (data):\n${JSON.stringify({ binding, bindingFingerprint: request.bindingFingerprint })}\n${evidence}`,
-      { checkpoint: request.checkpoint },
+    const context = {
+      role: request.role,
+      phase: "commit-size",
+      contract: "commit-size",
+    };
+    const pauseInvalidOutput = async (cause) => {
+      // The exact reservation stays pending; an explicit resume retries it.
+      await pause("effective_plan_output_invalid", {
+        code: cause.code,
+        explanation: COMMIT_SIZE_OUTPUT_INVALID,
+        evidence: commitSizeOutputEvidence(cause, context),
+        resumeState: state().workflowState,
+      });
+      return "stop";
+    };
+    let output;
+    try {
+      output = await runRole(
+        request.role,
+        COMMIT_SIZE_ASSESSMENT_SCHEMA,
+        (evidence) =>
+          `${COMMIT_SIZE_ASSESSMENT_INSTRUCTIONS}\nAssessment binding (data):\n${JSON.stringify({ binding, bindingFingerprint: request.bindingFingerprint })}\n${evidence}`,
+        { checkpoint: request.checkpoint, contractContext: context },
+      );
+      // The role lifecycle already published its own disposition.
+      if (output === null) return "stop";
+      normalizeCommitSizeDecision(output, binding);
+    } catch (cause) {
+      if (cause?.code !== "ERR_INVALID_PLAN_EXECUTION_OUTPUT") throw cause;
+      return pauseInvalidOutput(cause);
+    }
+    // Validate the reservation and prepare its receipt without publishing it.
+    const decided = recordCommitSizeDecision(
+      state().commitSizeAssessment,
+      binding,
+      output,
+      current.settings,
+      state().replacementExecution.inputChanges,
     );
-    if (output === null) return "stop";
-    await transition({
-      ...state(),
-      commitSizeAssessment: recordCommitSizeDecision(
-        state().commitSizeAssessment,
-        binding,
-        output,
-        current.settings,
-        state().replacementExecution.inputChanges,
-      ),
-    });
+    if (
+      output.decision === "SPLIT" &&
+      proposalAvailable &&
+      currentSplitExceedsEffectivePlan(state(), output.replacementPlan)
+    ) {
+      return pauseInvalidOutput(
+        invalidCommitSizeDecision("replacementPlan", "fits-effective-plan"),
+      );
+    }
+    await transition({ ...state(), commitSizeAssessment: decided });
     measuredCandidate = candidate;
-    if (output.decision === "SPLIT")
+    if (output.decision === "SPLIT") {
+      // The truthful receipt stays recorded; the step continues unsplit.
+      if (!proposalAvailable) return "continue";
       await transition(
         proposeEffectivePlanRevision(
           state(),
@@ -840,6 +927,7 @@ export function createReplacementCoordinator({
           boundary(binding),
         ),
       );
+    }
     return "again";
   }
 

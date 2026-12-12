@@ -178,6 +178,34 @@ Reassessment requires changed implementation scope/dependencies or growth of
 strictly more than one further preferred target over the last assessment. Neither
 refinement nor reconstruction resets this lineage allowance or correction budgets.
 
+Recognized output failures persist no decision and pause at the retryable
+`effective_plan_output_invalid` checkpoint: classified provider structured-output
+failures, a missing structured result, and malformed or semantically invalid
+objects. Pause evidence names only fixed field/constraint labels, such as
+`bindingFingerprint` violating `matches-binding`; rejected payloads and native
+provider messages are never persisted or projected. Binding, ledger and other
+errors keep their existing paths, and role-owned stops such as output exhaustion
+keep their own pause. An explicit resume retries the same reservation, checkpoint
+and binding without consuming another attempt or changing findings, counters,
+revisions or Git state.
+
+Settlement checks the exact reservation, output validity, the lineage's proposal
+allowance, and effective-plan fit in that order. Exhausted proposal authority
+limits refinement only; it is not evidence about the candidate, and the role is
+never told to answer `ATOMIC`. A spent allowance reserves no new assessment.
+The step continues unsplit through its ordinary gates, as when assessments
+are exhausted. A pending reservation still records its validated decision
+exactly, and a pending or saved `SPLIT` remains a truthful receipt without a
+proposal while the step continues unsplit. `extra-fix-rounds` grants raise the
+allowance as before.
+
+With proposal allowance available, a pending `SPLIT` must fit the
+100,000-character effective plan after splicing before its decision is
+recorded. An overflow pauses with `replacementPlan` / `fits-effective-plan`
+evidence for retry of the exact pending reservation. A matching saved split
+that overflows keeps its receipt and the step continues unsplit. Progress
+withholds the reason until a proposal is published.
+
 State version 29 adds `commitSizeAssessment`, initially ineligible with no
 lineages. The ordered version-28 migration adds that same disabled record and
 default settings without reloading configuration or changing workflow, bootstrap,

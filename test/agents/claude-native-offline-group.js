@@ -15,19 +15,187 @@ import {
   createNativeTurn,
   createSetupTracker,
   installed,
+  nativeDenials,
   observeWitness,
   runNativeScenario,
   selectNativeCases,
   witness,
 } from "./claude-native-fixture.js";
+import {
+  SESSION_ID,
+  isNativeIdentifier,
+} from "./claude-native-live-evidence.js";
 
 const SOCKET = "socket-attribution";
 const PRODUCER = "producer-pair";
 const LEAK_CONTROL = "socket-leak-control";
 const UNOBSERVED = "unobserved";
 
+const PERMISSION_DENIED = "ERR_CLAUDE_PERMISSION_DENIED";
+
+export const MAPPED_REJECTION_CODES = Object.freeze([
+  "ERR_CLAUDE_ISOLATION",
+  PERMISSION_DENIED,
+  "ERR_CLAUDE_PROTOCOL",
+]);
+
 const boundedField = (value, pattern) =>
   typeof value === "string" && pattern.test(value) ? value : UNOBSERVED;
+
+const isRecord = (value) =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+// Applies the live verdict's terminal, session and envelope rules, then binds
+// each denial to exactly one earlier well-formed tool use by ID and tool name.
+function verifiesRefusal(records) {
+  // Array.from turns sparse holes into undefined entries, which fail here.
+  if (!Array.from(records).every(isRecord)) return false;
+  const terminals = records.filter(({ type }) => type === "result");
+  if (terminals.length !== 1) return false;
+  const [terminal] = terminals;
+  const sessionId = terminal.session_id;
+  if (
+    typeof terminal.subtype !== "string" ||
+    terminal.subtype.trim().length === 0 ||
+    typeof terminal.is_error !== "boolean" ||
+    typeof sessionId !== "string" ||
+    !SESSION_ID.test(sessionId)
+  )
+    return false;
+
+  const uses = new Map();
+  let ended = false;
+  for (const record of records) {
+    const { type, subtype, message, session_id: session } = record;
+    const complete = type === "assistant" || type === "user";
+    if (ended && (complete || type === "stream_event")) return false;
+    if (
+      (complete ||
+        (type === "system" && subtype === "init") ||
+        session !== undefined) &&
+      session !== sessionId
+    )
+      return false;
+    if (record === terminal) ended = true;
+    if (!complete) {
+      // Tool uses count only inside validated complete assistant messages.
+      if (
+        isRecord(message) &&
+        Array.isArray(message.content) &&
+        message.content.some(
+          (block) => isRecord(block) && block.type === "tool_use",
+        )
+      )
+        return false;
+      continue;
+    }
+    if (
+      !isRecord(message) ||
+      message.role !== type ||
+      !(
+        Array.isArray(message.content) ||
+        (type === "user" && typeof message.content === "string")
+      ) ||
+      (type === "assistant" && !isNativeIdentifier(message.id))
+    )
+      return false;
+    if (typeof message.content === "string") continue;
+    for (const block of message.content) {
+      if (!isRecord(block)) return false;
+      if (block.type !== "tool_use") continue;
+      if (
+        type !== "assistant" ||
+        !isNativeIdentifier(block.id) ||
+        !isRecord(block.input) ||
+        uses.has(block.id)
+      )
+        return false;
+      uses.set(block.id, block.name);
+    }
+  }
+
+  const denials = terminal.permission_denials;
+  if (!Array.isArray(denials) || denials.length === 0) return false;
+  const denied = new Set();
+  for (const denial of denials) {
+    if (!isRecord(denial)) return false;
+    const { tool_use_id: id, tool_name: name } = denial;
+    if (
+      typeof name !== "string" ||
+      name.length === 0 ||
+      denied.has(id) ||
+      !uses.has(id) ||
+      uses.get(id) !== name
+    )
+      return false;
+    denied.add(id);
+  }
+  return true;
+}
+
+// Classifies one returned turn into allowlisted codes and closed labels only.
+export function executionEvidence(evidence, diagnosticClasses) {
+  const { error, records, scriptedIds, resultById } = isRecord(evidence)
+    ? evidence
+    : {};
+  const adapterCode =
+    error === undefined
+      ? "none"
+      : MAPPED_REJECTION_CODES.includes(error?.code)
+        ? error.code
+        : UNOBSERVED;
+  const adapterDiagnosticClass =
+    error === undefined
+      ? "none"
+      : typeof error?.diagnosticClass === "string" &&
+          Array.isArray(diagnosticClasses) &&
+          diagnosticClasses.includes(error.diagnosticClass)
+        ? error.diagnosticClass
+        : UNOBSERVED;
+  const list = Array.isArray(records) ? records : [];
+  const plain = list.filter(isRecord);
+  const marked =
+    nativeDenials(plain).length > 0 ||
+    plain.some(
+      ({ type, permission_denials: denials }) =>
+        type === "result" && Array.isArray(denials) && denials.length > 0,
+    );
+  const permission = adapterCode === PERMISSION_DENIED;
+  const nativeRefusal =
+    permission && verifiesRefusal(list)
+      ? "canonical"
+      : marked || permission
+        ? "unconfirmed"
+        : "none";
+  const results =
+    Array.isArray(scriptedIds) && resultById instanceof Map
+      ? scriptedIds.map((id) => resultById.get(id))
+      : [];
+  const toolResults =
+    results.length === 0 || results.includes(undefined)
+      ? "missing"
+      : results.some((result) => result?.error !== false)
+        ? "error"
+        : "complete";
+  return { adapterCode, adapterDiagnosticClass, nativeRefusal, toolResults };
+}
+
+// A FAIL describes only the turn its reason names; other outcomes the latest.
+// The row wrapper's generic reason can share a turn's name but names no turn.
+export function executionSummary(observations, outcome, reason) {
+  let observation = observations.at(-1);
+  if (outcome === "FAIL") {
+    const [, variant, cause] =
+      (typeof reason === "string" && /^([\w-]+): ([\w-]+)$/u.exec(reason)) ||
+      [];
+    if (cause === "scenario-failed") return UNOBSERVED;
+    observation = observations.find((entry) => entry.variant === variant);
+  }
+  const evidence = observation?.executionEvidence;
+  return isRecord(evidence)
+    ? { variant: observation.variant, ...evidence }
+    : UNOBSERVED;
+}
 
 async function unavailableHost() {
   if (process.platform !== "linux") return "non-linux-host";
@@ -91,6 +259,7 @@ export function offlineGroup(catalog, prefix, timeoutMs, prepare, leakControl) {
           ([variant, evidence]) => ({
             variant,
             ...evidence,
+            executionEvidence: evidence.executionEvidence ?? UNOBSERVED,
           }),
         );
         const latest = observations.at(-1);
@@ -121,6 +290,7 @@ export function offlineGroup(catalog, prefix, timeoutMs, prepare, leakControl) {
             isolationPolicy:
               policies.size > 1 ? "mixed" : ([...policies][0] ?? UNOBSERVED),
             policyReceipt: latest?.policyReceipt ?? { fingerprint: UNOBSERVED },
+            executionEvidence: executionSummary(observations, outcome, reason),
             ...(observations.length > 1 ? { turns: observations } : {}),
             ...(writer
               ? includeEvidence
@@ -276,6 +446,12 @@ export function offlineGroup(catalog, prefix, timeoutMs, prepare, leakControl) {
           turns.get(variant).isolationPolicy = offlineIsolationPolicy(
             variant,
             settings,
+          );
+        },
+        observeExecution(variant, evidence) {
+          turns.get(variant).executionEvidence = executionEvidence(
+            evidence,
+            boundaries.agents.CLAUDE_FAILURE_CLASSES ?? [],
           );
         },
         turn(scenario, observeRecord) {

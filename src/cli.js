@@ -288,7 +288,9 @@ function refinementProgressLines(progress) {
       ...(entry.measurement
         ? [
             `  Measured: ${entry.measurement.changedLines} changed text lines; ${entry.measurement.binaryFiles} binary files; ${entry.measurement.gitlinks} gitlinks; decision: ${entry.decision ?? "pending"}`,
-            `  Reason: ${line(entry.reason ?? "No size decision recorded")}`,
+            entry.reasonWithheld
+              ? "  Reason withheld until its replacement proposal is published."
+              : `  Reason: ${line(entry.reason ?? "No size decision recorded")}`,
           ]
         : []),
       ...entry.replacements.map(

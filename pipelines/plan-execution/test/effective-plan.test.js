@@ -14,6 +14,7 @@ import {
 import { normalizePipelineState } from "../src/workflow-contract.js";
 import {
   createCommitSizeBinding,
+  normalizeCommitSizeDecision,
   reserveCommitSizeAssessment,
   recordCommitSizeDecision,
 } from "../src/commit-size-assessment.js";
@@ -21,6 +22,7 @@ import {
   acceptEffectivePlanRevision,
   assertEffectivePlanRevisions,
   createEffectivePlanRevisions,
+  currentSplitExceedsEffectivePlan,
   effectivePlanRevisionCheckpoint,
   mapEffectivePlanStopTarget,
   proposeEffectivePlanRevision,
@@ -33,6 +35,7 @@ import {
   clarificationReady,
   createFixture,
   matchesSchemaSubset,
+  overflowingReplacementPlan,
   reconciliationResolved,
 } from "./support/index.js";
 
@@ -57,6 +60,7 @@ function assessed(
   state = {},
   originalStep = state.currentStep ?? 2,
   changedLines = 3000,
+  bound = inspection,
 ) {
   let current = {
     ...createPlanExecutionState({ settings: { ...SETTINGS, mode } }),
@@ -71,10 +75,10 @@ function assessed(
     {
       originalStep,
       planFingerprint: hash(current.canonicalPlan),
-      ...inspection,
+      ...bound,
       measurement: {
         baseHead: current.repositoryBaseline.head,
-        contentFingerprint: inspection.contentFingerprint,
+        contentFingerprint: bound.contentFingerprint,
         changedLines,
         binaryPaths: [],
         gitlinkPaths: [],
@@ -138,8 +142,32 @@ function approve(state) {
   return acceptEffectivePlanRevision(state, boundary);
 }
 
+test("a normalized split can exceed the effective plan limit after splicing", () => {
+  const state = assessed();
+  const [{ binding, result }] = state.commitSizeAssessment.lineages[0].attempts;
+  assert.equal(
+    normalizeCommitSizeDecision(
+      { ...result, replacementPlan: overflowingReplacementPlan },
+      binding,
+    ).replacementPlan,
+    overflowingReplacementPlan,
+  );
+  assert.equal(
+    currentSplitExceedsEffectivePlan(state, overflowingReplacementPlan),
+    true,
+  );
+  assert.equal(currentSplitExceedsEffectivePlan(state, replacementPlan), false);
+  assert.throws(() => propose(state, [], overflowingReplacementPlan), {
+    message: "Invalid effective plan: plan size.",
+  });
+  assert.throws(
+    () => currentSplitExceedsEffectivePlan(state, "Missing a commit heading."),
+    { message: "Invalid commit plan." },
+  );
+});
+
 test("progress derives proposals, accepted replacements and verified completion without changing authority", () => {
-  const project = (state, changedLines = 3000) => {
+  const project = (state, changedLines = 3000, published = true) => {
     const run = {
       runId: "11111111-1111-4111-8111-111111111111",
       taskPath: "/task",
@@ -165,8 +193,16 @@ test("progress derives proposals, accepted replacements and verified completion 
     );
     assert.match(
       artifact.content,
-      /Decision: SPLIT\. Reason: Introduce the reader/u,
+      published
+        ? /Decision: SPLIT\. Reason: Introduce the reader/u
+        : /Decision: SPLIT\. Reason withheld until its replacement proposal is published\./u,
     );
+    assert.equal(progress.originalSteps[1].reasonWithheld, !published);
+    if (!published) {
+      assert.equal(progress.originalSteps[1].reason, null);
+      assert.deepEqual(progress.originalSteps[1].proposedReplacements, []);
+      assert.doesNotMatch(artifact.content, /Introduce the reader|Proposed/u);
+    }
     assert.equal(progress.preferredCommitLineLimit, 900);
     assert.equal(progress.threshold, 2700);
     assert.equal(
@@ -178,10 +214,15 @@ test("progress derives proposals, accepted replacements and verified completion 
     );
     return progress;
   };
-  const assessedProgress = project(assessed());
-  assert.equal(assessedProgress.originalSteps[1].refinement, "proposed");
+  const assessedProgress = project(assessed(), 3000, false);
+  assert.equal(assessedProgress.originalSteps[1].refinement, null);
+  assert.equal(assessedProgress.originalSteps[1].decision, "SPLIT");
+  let state = propose(assessed());
+  let progress = project(state);
+  assert.equal(progress.effectiveRevision, 0);
+  assert.equal(progress.originalSteps[1].refinement, "proposed");
   assert.deepEqual(
-    assessedProgress.originalSteps[1].proposedReplacements.map(
+    progress.originalSteps[1].proposedReplacements.map(
       ({ label, subject }) => ({ label, subject }),
     ),
     parseCommitPlan(replacementPlan).steps.map(({ number, subject }) => ({
@@ -189,10 +230,6 @@ test("progress derives proposals, accepted replacements and verified completion 
       subject,
     })),
   );
-  let state = propose(assessed());
-  let progress = project(state);
-  assert.equal(progress.effectiveRevision, 0);
-  assert.equal(progress.originalSteps[1].refinement, "proposed");
   assert.deepEqual(
     progress.originalSteps[1].proposedReplacements.map(({ status, head }) => ({
       status,
@@ -228,13 +265,16 @@ test("progress derives proposals, accepted replacements and verified completion 
     ],
   );
   const reassessed = assessed("combined", state, 2, 4000);
-  const reassessedProgress = project(reassessed, 4000);
-  assert.equal(reassessedProgress.originalSteps[1].refinement, "proposed");
+  const reassessedProgress = project(reassessed, 4000, false);
+  assert.equal(reassessedProgress.originalSteps[1].refinement, "executing");
   assert.deepEqual(
-    reassessedProgress.originalSteps[1].proposedReplacements.map(
-      ({ label }) => label,
+    reassessedProgress.originalSteps[1].replacements.map(
+      ({ label, subject }) => ({ label, subject }),
     ),
-    ["2.2", "2.3"],
+    parseCommitPlan(replacementPlan).steps.map(({ number, subject }) => ({
+      label: `2.${number}`,
+      subject,
+    })),
   );
   const nested = propose(reassessed);
   const nestedProgress = planExecutionPipeline.projections.status({
@@ -261,6 +301,48 @@ test("progress derives proposals, accepted replacements and verified completion 
   assert.equal(progress.originalSteps[1].refinement, "completed");
   assert.equal(progress.originalSteps[1].status, "completed");
   assert.equal(progress.originalSteps[2].status, "active");
+});
+
+test("progress withholds an unpublished split regardless of its binding or active step", () => {
+  const withheld = (state) => {
+    const run = {
+      runId: "11111111-1111-4111-8111-111111111111",
+      taskPath: "/task",
+      pipelineState: state,
+    };
+    const status = planExecutionPipeline.projections.status(run);
+    const [, entry] = status.refinementProgress.originalSteps;
+    assert.equal(entry.decision, "SPLIT");
+    assert.equal(entry.reasonWithheld, true);
+    assert.equal(entry.reason, null);
+    assert.equal(entry.refinement, null);
+    assert.deepEqual(entry.proposedReplacements, []);
+    const { content } = planExecutionPipeline.projections.planProgress(run);
+    assert.match(
+      content,
+      /Reason withheld until its replacement proposal is published\./u,
+    );
+    for (const rendered of [JSON.stringify(status), content])
+      assert.doesNotMatch(
+        rendered,
+        /Introduce the reader|add the reader|use the reader/u,
+      );
+  };
+  // Same step and HEAD; only the measured content or validation dependencies
+  // differ, which a read-only projection cannot re-establish.
+  for (const field of ["contentFingerprint", "dependenciesFingerprint"])
+    withheld(
+      assessed("combined", {}, 2, 3000, {
+        ...inspection,
+        [field]: hash(`changed ${field}`),
+      }),
+    );
+  // Input invalidation clears the active step but keeps the receipt.
+  withheld({
+    ...assessed(),
+    workflowState: "WAITING_FOR_USER",
+    currentStep: null,
+  });
 });
 
 test("progress preserves original body indentation and trailing Markdown whitespace", () => {
@@ -485,6 +567,7 @@ test("further refinement stays flat and retains committed replacement provenance
     { originalStep: 2, steps: [2, 3, 4] },
   );
   assert.equal(refined.commitSizeAssessment.lineages[0].attempts.length, 2);
+  assert.doesNotThrow(() => assertEffectivePlanRevisions(reload(refined)));
   assert.throws(
     () =>
       assertEffectivePlanRevisions({

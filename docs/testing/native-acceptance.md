@@ -239,6 +239,39 @@ outcome. The launch settings distinguish `runner-boundary` from `native`.
 Rows without a launch show `unobserved` for policy. Diagnostics exclude commands,
 paths, free-text provider reasons, payloads and credentials.
 
+Each turn that returns observations after verified retirement records
+`executionEvidence`. A turn that throws first has none: interruption,
+unverified retirement, a stream witness failure or an unmapped rejection. The
+row's top-level value names its `variant`. A `FAIL` describes the variant that
+prefixes its `scenario: reason` value, and any other outcome describes the
+latest turn. The value is `unobserved` when that variant has no evidence, the reason
+names no turn, no turn ran, the row is the model-free `socket-leak-control`, or
+the report predates this field. `turns` lists earlier variants' evidence only
+when a row has more than one observation, and not for rows reported without
+evidence. The fields hold only allowlisted or closed values:
+
+- `adapterCode` is `none` without an adapter error, one of
+  `ERR_CLAUDE_ISOLATION`, `ERR_CLAUDE_PERMISSION_DENIED` or
+  `ERR_CLAUDE_PROTOCOL`, or `unobserved` for any other code.
+- `adapterDiagnosticClass` is `none` without an adapter error, a member of the
+  bound adapter's failure-class allowlist, or `unobserved`.
+- `nativeRefusal` is `canonical` only for `ERR_CLAUDE_PERMISSION_DENIED` when
+  the harness verifies one well-formed, session-bound terminal with a nonblank
+  subtype and session-bound, well-formed message envelopes. Later assistant,
+  user or stream-event records invalidate the verification. Same-session init
+  replay is allowed. Each well-formed denial must match exactly one valid,
+  unique tool use before that terminal, by both ID and tool name. It is
+  `unconfirmed` when denial markers or the permission code are present but that
+  verification is inconclusive. The label alone does not establish that a
+  native denial marker was observed. Otherwise it is `none`.
+- `toolResults` is `missing` when no scripted call exists or any scripted call
+  lacks a stub result, `error` when any present result is an error, and
+  otherwise `complete`.
+
+The field is informational and changes no outcome, reason or credit. It is
+scoped to the offline loopback adapter launch boundary, and the redaction rules
+are unchanged.
+
 ### Candidate binding and case selection
 
 The supervising operator prepares the receipt bundle locally from the clean,
@@ -530,6 +563,30 @@ Keep issue `6d60f7d9` open until enabled evidence establishes all of the followi
 - Every affected guarantee passing on every acceptance host. Resolve any
   `offline-execution-missing`, `timeout-start-missing` and
   `prior-retirement-uncertain` rows before claiming full acceptance.
+
+Record each `offline-execution-missing` row with its `executionEvidence`, and
+read it as follows.
+
+- `nativeRefusal: "canonical"` is a canonical native permission refusal.
+- A mapped `adapterCode` without a canonical refusal is a known bounded adapter
+  rejection. A class other than `unobserved` adds detail. `unconfirmed` adds
+  only that refusal verification was inconclusive, not that a native refusal or
+  marker was observed.
+- `nativeRefusal: "none"` with `toolResults: "missing"` and adapter `none` is
+  absent tool-result evidence.
+- Any other combination, including `toolResults: "complete"` with no refusal and
+  no adapter rejection, or a top-level `unobserved`, leaves the cause
+  unexplained by this field. Examples are a missing native terminal or
+  correlated native tool result, a missing probe witness, or a missing marker or
+  effect. Such a row stays an open finding.
+
+To diagnose a failing row, repeat the
+[offline invocation](#native-claude-permission-policy) with the same receipt,
+candidate package and commit, keep `AGENT_RUNNER_NATIVE_CLAUDE=1`, and set
+`AGENT_RUNNER_NATIVE_CLAUDE_CASE` to the failing row ID or alias. Run
+`node --test --test-reporter=spec test/agents/claude-native-policy.slow.test.js`
+and read the row's `executionEvidence`. The run has selected scope and earns no full-gate
+credit.
 
 Full acceptance requires both full gates on each acceptance host and the
 outstanding proof above.

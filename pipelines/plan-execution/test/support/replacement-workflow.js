@@ -29,6 +29,7 @@ import {
   finalizationPassed,
   hash,
   implementationCompleted,
+  PLAN,
   reconsideration,
   resolution,
   reviewFindings,
@@ -43,6 +44,22 @@ Implement the reader.
 ## Commit 2: feat(runtime): use the reader
 
 Integrate the reader and retained future work.
+`;
+
+export const sizeAssessmentPlan = `${PLAN}
+
+## Commit 2: feat(output): add reporting
+
+Report the results.
+`;
+
+export const overflowingReplacementPlan = `## Commit 1: feat(parser): add the hidden parser
+
+${"x".repeat(99_850)}
+
+## Commit 2: feat(parser): adopt the hidden parser
+
+Switch callers to the parser.
 `;
 
 // Workspace effects are controlled here; state/Git preservation suites own real
@@ -74,6 +91,8 @@ export async function createReplacementWorkflowFixture(
     reconsiderOwnedFinding = false,
     futureContent = "retained future work\n",
     candidatePackageJson,
+    rejectedProposals = 0,
+    postCaptureLines = 1,
   } = {},
 ) {
   let failed = false;
@@ -282,7 +301,7 @@ export async function createReplacementWorkflowFixture(
   }) => ({
     baseHead,
     contentFingerprint: expectedContentFingerprint,
-    changedLines: captured.size ? 1 : boundaryLines,
+    changedLines: captured.size ? postCaptureLines : boundaryLines,
     changedPaths: candidatePaths,
     additions: boundaryLines,
     deletions: 0,
@@ -376,16 +395,18 @@ export async function createReplacementWorkflowFixture(
         await writeFile(join(request.cwd, "source.js"), "Unexpected edit.\n");
       }
       if (
-        (unchangedPlanRepair || exhaustPlanRepairs) &&
+        (unchangedPlanRepair || exhaustPlanRepairs || rejectedProposals) &&
         request.schema?.properties?.replacementPlan &&
         !request.schema.properties.bindingFingerprint
       ) {
         turns.push([role, f.currentRun.activeTurn.phase, request.access]);
         planRepairs++;
-        const unchanged = planRepairs === (exhaustPlanRepairs ? 4 : 1);
-        const repair = exhaustPlanRepairs
-          ? `Implement the reader with dependency detail ${planRepairs}.`
-          : "Implement the reader while preserving dependencies.";
+        const unchanged =
+          !rejectedProposals && planRepairs === (exhaustPlanRepairs ? 4 : 1);
+        const repair =
+          exhaustPlanRepairs || rejectedProposals
+            ? `Implement the reader with dependency detail ${planRepairs}.`
+            : "Implement the reader while preserving dependencies.";
         const latest =
           f.currentRun.pipelineState.effectivePlanRevisions.revisions.at(-1);
         return {
@@ -421,6 +442,8 @@ export async function createReplacementWorkflowFixture(
           const data = JSON.parse(
             /Proposed authority \(data\):\n([^\n]+)/u.exec(request.prompt)[1],
           );
+          const { revisions } =
+            f.currentRun.pipelineState.effectivePlanRevisions;
           structured = {
             fingerprint: data.fingerprint,
             status: "CLEAN",
@@ -433,7 +456,11 @@ export async function createReplacementWorkflowFixture(
               findings: true,
             },
           };
-          if (exhaustPlanRepairs || (unchangedPlanRepair && !rejectedPlan)) {
+          if (
+            exhaustPlanRepairs ||
+            (unchangedPlanRepair && !rejectedPlan) ||
+            revisions.length <= rejectedProposals
+          ) {
             rejectedPlan = true;
             structured.status = "FINDINGS";
             structured.reason = "State the dependency-preservation obligation.";

@@ -8,6 +8,7 @@ import {
 import { normalizePipelineState } from "../src/workflow-contract.js";
 import { selectRoleSession } from "../src/mode-policy.js";
 import {
+  COMMIT_SIZE_ASSESSMENT_INSTRUCTIONS,
   COMMIT_SIZE_DEFAULTS,
   assertCommitSizeAssessment,
   createCommitSizeAssessment,
@@ -232,37 +233,111 @@ test("decision evidence is exact, fingerprint-bound and cannot authorize malform
   const scope = binding();
   const request = reserve(eligible(), scope);
   const result = settle(request, scope).lineages[0].attempts[0].result;
-  for (const patch of [
-    { bindingFingerprint: "f".repeat(64) },
-    { decision: "APPROVED" },
-    { reason: " " },
-    { replacementPlan: "unexpected" },
-    { commitAuthorized: true },
-    {
-      decision: "SPLIT",
-      replacementPlan: "## Commit 1: invalid subject\n\nChange the reader.",
-    },
-    {
-      decision: "SPLIT",
-      replacementPlan:
-        "## Commit 1: feat(reader): add a reader\n\nChange the reader.",
-    },
-  ])
-    assert.throws(() =>
-      normalizeCommitSizeDecision({ ...result, ...patch }, scope),
+  const step = (subject, body = "Change the reader.") =>
+    `## Commit 1: ${subject}\n\n${body}\n`;
+  const plan = (...bodies) =>
+    bodies
+      .map(
+        (body, index) =>
+          `## Commit ${index + 1}: feat(reader): add part ${index + 1}\n\n${body}\n`,
+      )
+      .join("\n");
+  const split = (replacementPlan) => ({ decision: "SPLIT", replacementPlan });
+  const { reason, ...missing } = result;
+  for (const [patch, field, constraint, base = result] of [
+    [{ commitAuthorized: true }, "result", "exact-assessment-fields"],
+    [{}, "result", "exact-assessment-fields", missing],
+    [
+      { bindingFingerprint: "f".repeat(64) },
+      "bindingFingerprint",
+      "matches-binding",
+    ],
+    [{ decision: "APPROVED" }, "decision", "atomic-or-split"],
+    [{ decision: 1 }, "decision", "atomic-or-split"],
+    [{ reason: " " }, "reason", "bounded-text"],
+    [{ reason: "r".repeat(4001) }, "reason", "bounded-text"],
+    [{ replacementPlan: null }, "replacementPlan", "bounded-text"],
+    [
+      { replacementPlan: "x".repeat(100001) },
+      "replacementPlan",
+      "bounded-text",
+    ],
+    [{ replacementPlan: "unexpected" }, "replacementPlan", "empty-for-atomic"],
+    [split(step("invalid subject")), "replacementPlan", "valid-commit-plan"],
+    [split("Not a plan."), "replacementPlan", "valid-commit-plan"],
+    [
+      split(step("feat(reader): add a reader")),
+      "replacementPlan",
+      "two-to-sixteen-scoped-commits",
+    ],
+    [
+      split(plan("Change the reader.", "   ")),
+      "replacementPlan",
+      "two-to-sixteen-scoped-commits",
+    ],
+    [
+      split(plan(...Array.from({ length: 17 }, () => "Change the reader."))),
+      "replacementPlan",
+      "two-to-sixteen-scoped-commits",
+    ],
+  ]) {
+    assert.throws(
+      () => normalizeCommitSizeDecision({ ...base, ...patch }, scope),
+      (error) => {
+        assert.equal(error.code, "ERR_INVALID_PLAN_EXECUTION_OUTPUT");
+        assert.deepEqual(error.diagnostic, { field, constraint });
+        assert.equal(error.message, "Invalid commit-size assessment decision.");
+        // Rejected keys and values never reach the diagnostic text.
+        assert.doesNotMatch(
+          JSON.stringify([error.message, error.diagnostic]),
+          /commitAuthorized|APPROVED|unexpected|invalid subject/u,
+        );
+        return true;
+      },
     );
+  }
+  assert.equal(
+    normalizeCommitSizeDecision(
+      { ...result, ...split(plan("Change the reader.", "Use the reader.")) },
+      scope,
+    ).decision,
+    "SPLIT",
+  );
   assert.throws(
     () => recordCommitSizeDecision(eligible(), scope, result, settings),
     /reservation/u,
   );
+  // Binding failures remain runner invariants, never output diagnostics.
+  for (const invalid of [
+    { ...scope, threshold: 0 },
+    binding(2700),
+    { ...scope, contentFingerprint: "invalid" },
+  ])
+    assert.throws(
+      () => normalizeCommitSizeDecision(result, invalid),
+      (error) => error.code === undefined,
+    );
   assert.throws(
     () =>
       normalizeCommitSizeDecision(result, {
         ...scope,
         contentFingerprint: "f".repeat(64),
       }),
-    /decision/u,
+    { code: "ERR_INVALID_PLAN_EXECUTION_OUTPUT", message: /decision/u },
   );
+  const forged = settle(request, scope);
+  forged.lineages[0].attempts[0].result = { ...result, decision: "APPROVED" };
+  assert.throws(
+    () => assertCommitSizeAssessment(forged, settings),
+    /Invalid commit-size assessment decision/u,
+  );
+  for (const constraint of [
+    "Echo the supplied bindingFingerprint exactly",
+    "concrete indivisibility reason and empty replacementPlan",
+    "two to sixteen commits, each with a non-blank body",
+    "including completed and later steps, must stay within 100,000 characters",
+  ])
+    assert.ok(COMMIT_SIZE_ASSESSMENT_INSTRUCTIONS.includes(constraint));
 });
 
 test("new runs are eligible, intermediate migration stays disabled and resume retains resolved settings", () => {

@@ -20,7 +20,9 @@ export {
   createExhaustedReplacementReviewCheckpoint,
   createFindingOverrideBatch,
   createReplacementWorkflowFixture,
+  overflowingReplacementPlan,
   replacementPlan,
+  sizeAssessmentPlan,
 } from "./replacement-workflow.js";
 export {
   MISSING_BOOTSTRAP_RESPONSE,

@@ -31,6 +31,26 @@ remain in the owning documentation.
   to update tools, change supported version contracts, drop compatibility
   coverage or edit frozen state. Role and mode defaults are unchanged.
   [Delegation skill](.agents/skills/delegation/SKILL.md)
+- **Invalid commit-size assessment results pause at their exact reservation.**
+  Classified provider structured-output failures and malformed or semantically
+  invalid assessment objects previously ended after turn release with neither a
+  decision nor a pause, so an action-free resume reinvoked the same reservation
+  into the same dead end. They now reuse the retryable
+  `effective_plan_output_invalid` pause with fixed field/constraint evidence.
+  The pending reservation, attempt count, findings, counters and Git state stay
+  unchanged, and rejected payloads are never persisted. Binding and ledger
+  errors and role-owned stops keep their existing paths. The historical payload
+  and failure cause remain unestablished. A spent proposal allowance was a
+  second dead end: a changed-scope reassessment recorded a `SPLIT` whose
+  proposal construction then failed, also on resume. Exhausted proposal
+  authority limits refinement rather than judging the candidate, so the runner
+  now reserves no new assessment, records a pending decision as its truthful
+  receipt without a proposal, and continues the step unsplit through its
+  ordinary gates. Progress withholds an unpublished split's reason and subjects.
+  With allowance available, a split must also fit the 100,000-character
+  effective plan after splicing. A pending overflow pauses at its exact
+  reservation before decision publication. A saved overflow retains its receipt
+  and continues unsplit with its reason withheld in progress.
 - **The ordinary fast primary batch schedules journal checkpoints eighth.**
   The seven-priority candidate regressed the complete `npm run check` gate
   by about 2.38 seconds versus the original CLI at `dbab3a1`. The later

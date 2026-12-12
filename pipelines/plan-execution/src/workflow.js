@@ -3157,6 +3157,7 @@ Include every listed command exactly once in requiredChecks with its actual cano
             "review",
             "implementation",
             "finding-resolution",
+            "commit-size",
           ].includes(outputContext.contract) ||
             outputContext.contract.startsWith("lazy-")
             ? {

@@ -43,14 +43,23 @@ the immutable step-start HEAD. It binds the exact effective step, sorted changed
 paths, frozen inputs, validation infrastructure and inspected content. Repeated
 unchanged checkpoints in the same invocation need no repeat measurement. The
 strict threshold and three-assessment original lineage ledger still apply.
-Atomic decisions continue through ordinary gates; size alone never pauses work.
-Split results are proposals only. Distinct read-only mode-specific plan gates
-precede acceptance. Rejected plans return to bounded read-only Worker draft
-correction without arbitration or writable authority. Neither reconstruction
-nor a corrected draft renews consumed proposal allowances.
+Atomic decisions continue through ordinary gates. Measured size alone never
+pauses work.
+A fitting split with proposal allowance may produce a proposal. Distinct
+read-only mode-specific plan gates precede acceptance. Rejected plans return
+to bounded read-only Worker draft correction without arbitration or writable
+authority. Neither reconstruction nor a corrected draft renews consumed
+proposal allowances.
 An unchanged repair retains its rejected proposal and findings, pausing at
 `effective_plan_output_invalid` for an explicit retry of the same read-only
 repair. It cannot attempt acceptance or retire the rejected report.
+The same pause covers an invalid read-only size-assessment result: no decision
+is recorded, and an explicit resume retries the exact pending reservation.
+Proposal allowance takes precedence over fit. With allowance available, a
+pending split that would grow the spliced effective plan beyond 100,000
+characters pauses for retry at its exact reservation before decision publication.
+A matching saved oversized split keeps its receipt and candidate, continues
+unsplit through the ordinary gates, and has its reason withheld in progress.
 
 When distinct rejected proposals exhaust the original step's allowance, the
 `fix_limit_reached` pause binds the latest rejected proposal fingerprint and

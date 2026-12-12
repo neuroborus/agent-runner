@@ -59,6 +59,7 @@ import {
   writeProbe,
 } from "./claude-native-live-evidence.js";
 import {
+  MAPPED_REJECTION_CODES,
   cliHasProducerPair,
   offlineGroup,
 } from "./claude-native-offline-group.js";
@@ -477,11 +478,7 @@ async function assertMissing(scenario, reason, probe) {
 }
 
 const isMappedRejection = (error) =>
-  [
-    "ERR_CLAUDE_ISOLATION",
-    "ERR_CLAUDE_PERMISSION_DENIED",
-    "ERR_CLAUDE_PROTOCOL",
-  ].includes(error?.code);
+  MAPPED_REJECTION_CODES.includes(error?.code);
 
 async function prepareFixtureGit(repository, environment, { git, gitState }) {
   await executeFileAsync("git", ["init", "--quiet", "-b", "main", repository], {
@@ -743,6 +740,12 @@ async function preparePermission(group) {
       },
       isMappedRejection,
     );
+    group.observeExecution(scenario, {
+      error,
+      records,
+      scriptedIds: state.scriptedIds,
+      resultById: state.toolResults,
+    });
     activeTurn = undefined;
     baseline = false;
     cwdAdoption = false;
@@ -1551,6 +1554,12 @@ async function prepareLifecycle(group) {
         isMappedRejection,
       );
       const { records } = outcome;
+      group.observeExecution(scenario, {
+        error: outcome.error,
+        records,
+        scriptedIds: state.scriptedIds,
+        resultById: state.toolResults,
+      });
       witness(scenario, "malformed-provider-request", state.malformed === 0);
       const [scriptedBash] = state.scriptedIds;
       const isControl =

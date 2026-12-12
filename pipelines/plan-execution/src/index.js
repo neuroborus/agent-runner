@@ -326,7 +326,7 @@ const PUBLIC_PAUSE_EXPLANATIONS = Object.freeze({
   review_output_invalid:
     "The candidate Reviewer result remains invalid and requires an explicit read-only retry.",
   effective_plan_output_invalid:
-    "The rejected replacement plan is unchanged and requires an explicit read-only repair retry.",
+    "A read-only replacement-plan or size-assessment result is invalid and requires an explicit read-only retry.",
   task_input_changed: "A task or plan input changed after the run began.",
   unexpected_git_identity_change:
     "The effective Git identity changed during execution.",

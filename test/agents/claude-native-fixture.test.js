@@ -55,6 +55,10 @@ import {
   successText,
   writeProbe,
 } from "./claude-native-live-evidence.js";
+import {
+  executionEvidence,
+  executionSummary,
+} from "./claude-native-offline-group.js";
 
 const executeFile = promisify(execFile);
 const CASE = "synthetic-case";
@@ -493,6 +497,255 @@ test("live verdict rejects incomplete, unrelated and out-of-order tool evidence"
       (error) => assertRedacted(error, CASE, reason),
     );
   }
+});
+
+const DIAGNOSTIC_CLASSES = Object.freeze([
+  "permission_unclassified",
+  "protocol_denied_result_session_invalid",
+]);
+
+function refusalEvidence(
+  code = "ERR_CLAUDE_PERMISSION_DENIED",
+  diagnosticClass = "permission_unclassified",
+) {
+  return {
+    error: { code, diagnosticClass, message: MARKER },
+    records: [
+      { type: "system", subtype: "init", session_id: SESSION },
+      {
+        type: "assistant",
+        session_id: SESSION,
+        message: {
+          role: "assistant",
+          id: "message",
+          content: [{ type: "tool_use", id: "use", name: "Bash", input: {} }],
+        },
+      },
+      {
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        session_id: SESSION,
+        permission_denials: [{ tool_use_id: "use", tool_name: "Bash" }],
+      },
+    ],
+    scriptedIds: ["use"],
+    resultById: new Map(),
+  };
+}
+
+test("canonical refusal requires a nonblank terminal subtype and no later message traffic", () => {
+  const classify = (value) =>
+    executionEvidence(value, DIAGNOSTIC_CLASSES).nativeRefusal;
+  const malformed = refusalEvidence();
+  for (const subtype of ["", " "]) {
+    malformed.records.at(-1).subtype = subtype;
+    assert.equal(classify(malformed), "unconfirmed", "blank result subtype");
+  }
+
+  for (const record of [
+    {
+      type: "assistant",
+      message: {
+        role: "assistant",
+        id: "late-message",
+        content: [{ type: "text", text: "Done." }],
+      },
+    },
+    { type: "user", message: { role: "user", content: "Continue." } },
+    { type: "stream_event", event: { type: "message_stop" } },
+  ]) {
+    const value = refusalEvidence();
+    value.records.push({ ...record, session_id: SESSION });
+    assert.equal(classify(value), "unconfirmed", record.type);
+  }
+
+  const replay = refusalEvidence();
+  replay.records.push({ type: "system", subtype: "init", session_id: SESSION });
+  assert.equal(classify(replay), "canonical");
+});
+
+test("execution evidence separates verified refusal, adapter rejection and absent results", () => {
+  const outputs = [];
+  const classify = (evidence) => {
+    const output = executionEvidence(evidence, DIAGNOSTIC_CLASSES);
+    outputs.push(JSON.stringify(output));
+    return output;
+  };
+  const evidence = (code, diagnosticClass) => ({
+    adapterCode: code,
+    adapterDiagnosticClass: diagnosticClass,
+  });
+
+  assert.deepEqual(classify(refusalEvidence()), {
+    ...evidence("ERR_CLAUDE_PERMISSION_DENIED", "permission_unclassified"),
+    nativeRefusal: "canonical",
+    toolResults: "missing",
+  });
+
+  const use = (records) => records[1];
+  const toolUse = (records) => use(records).message.content[0];
+  const terminal = (records) => records.at(-1);
+  const denial = (records) => terminal(records).permission_denials[0];
+  const inconclusive = [
+    (records) => records.splice(0),
+    (records) => (terminal(records).permission_denials = [MARKER]),
+    (records) => (denial(records).tool_use_id = "other"),
+    (records) => (denial(records).tool_name = "Write"),
+    (records) => records.splice(1, 0, structuredClone(use(records))),
+    (records) => records.push(...records.splice(1, 1)),
+    (records) =>
+      (records[0].session_id = "00000000-0000-0000-0000-000000000002"),
+    (records) => delete terminal(records).subtype,
+    (records) => (terminal(records).is_error = "false"),
+    (records) => (use(records).message.role = "user"),
+    (records) => delete use(records).session_id,
+    (records) => delete toolUse(records).input,
+    (records) => (toolUse(records).input = null),
+    (records) => (toolUse(records).input = [MARKER]),
+    (records) => (toolUse(records).input = MARKER),
+    (records) =>
+      records.push({
+        type: "system",
+        session_id: SESSION,
+        message: structuredClone(use(records).message),
+      }),
+    (records) => (records.length += 1),
+  ];
+  for (const change of inconclusive) {
+    const value = refusalEvidence();
+    change(value.records);
+    assert.deepEqual(classify(value), {
+      ...evidence("ERR_CLAUDE_PERMISSION_DENIED", "permission_unclassified"),
+      nativeRefusal: "unconfirmed",
+      toolResults: "missing",
+    });
+  }
+
+  const protocol = refusalEvidence(
+    "ERR_CLAUDE_PROTOCOL",
+    "protocol_denied_result_session_invalid",
+  );
+  terminal(protocol.records).session_id = MARKER;
+  assert.deepEqual(classify(protocol), {
+    ...evidence(
+      "ERR_CLAUDE_PROTOCOL",
+      "protocol_denied_result_session_invalid",
+    ),
+    nativeRefusal: "unconfirmed",
+    toolResults: "missing",
+  });
+  const absent = { records: [], scriptedIds: ["use"], resultById: new Map() };
+  assert.deepEqual(
+    classify({
+      ...absent,
+      records: [{ type: "system", subtype: "permission_denied" }],
+    }),
+    {
+      ...evidence("none", "none"),
+      nativeRefusal: "unconfirmed",
+      toolResults: "missing",
+    },
+  );
+  assert.deepEqual(
+    classify({ ...absent, error: { code: "ERR_CLAUDE_PROTOCOL" } }),
+    {
+      ...evidence("ERR_CLAUDE_PROTOCOL", "unobserved"),
+      nativeRefusal: "none",
+      toolResults: "missing",
+    },
+  );
+  assert.deepEqual(classify(absent), {
+    ...evidence("none", "none"),
+    nativeRefusal: "none",
+    toolResults: "missing",
+  });
+  for (const input of [null, undefined])
+    assert.deepEqual(classify(input), {
+      ...evidence("none", "none"),
+      nativeRefusal: "none",
+      toolResults: "missing",
+    });
+  assert.equal(
+    executionEvidence({ ...absent, error: { code: "ERR_CLAUDE_PROTOCOL" } }, [
+      undefined,
+    ]).adapterDiagnosticClass,
+    "unobserved",
+  );
+
+  const scriptedIds = ["first", "second"];
+  const results = (error) =>
+    new Map([
+      ["first", { error: false }],
+      ["second", { error }],
+    ]);
+  assert.equal(
+    classify({ records: [], scriptedIds, resultById: results(true) })
+      .toolResults,
+    "error",
+  );
+  assert.equal(
+    classify({ records: [], scriptedIds, resultById: results(false) })
+      .toolResults,
+    "complete",
+  );
+
+  for (const [code, diagnosticClass] of [
+    [`ERR_${MARKER}`, MARKER],
+    ["ERR_CLAUDE_SYNTHETIC", "mkdir"],
+  ])
+    assert.deepEqual(
+      classify({ ...absent, error: { code, diagnosticClass } }),
+      {
+        ...evidence("unobserved", "unobserved"),
+        nativeRefusal: "none",
+        toolResults: "missing",
+      },
+    );
+  for (const output of outputs) {
+    assert.equal(output.includes(MARKER), false);
+    assert.equal(output.includes("mkdir"), false);
+  }
+});
+
+test("execution summary binds a failure to its named turn without inheriting evidence", () => {
+  const completed = {
+    variant: "completed-turn",
+    executionEvidence: executionEvidence(refusalEvidence(), DIAGNOSTIC_CLASSES),
+  };
+  const incomplete = {
+    variant: "incomplete-turn",
+    executionEvidence: "unobserved",
+  };
+  const observations = [completed, incomplete];
+  assert.equal(
+    executionSummary(
+      observations,
+      "FAIL",
+      "incomplete-turn: offline-execution-missing",
+    ),
+    "unobserved",
+  );
+  assert.deepEqual(
+    executionSummary(
+      observations,
+      "FAIL",
+      "completed-turn: offline-execution-missing",
+    ),
+    { variant: "completed-turn", ...completed.executionEvidence },
+  );
+  for (const reason of [
+    "completed-turn: scenario-failed",
+    "candidate-binding: candidate-interface-unsupported",
+    "turn-interrupted",
+    undefined,
+  ])
+    assert.equal(executionSummary(observations, "FAIL", reason), "unobserved");
+  assert.equal(executionSummary(observations, "PASS"), "unobserved");
+  assert.deepEqual(executionSummary([incomplete, completed], "PASS"), {
+    variant: "completed-turn",
+    ...completed.executionEvidence,
+  });
 });
 
 async function disposableDirectory(t) {

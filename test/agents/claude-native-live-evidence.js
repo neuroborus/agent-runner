@@ -10,7 +10,7 @@ import {
   witness,
 } from "./claude-native-fixture.js";
 
-const SESSION_ID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu;
+export const SESSION_ID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu;
 const SANDBOX_WRITE_ERRORS = new Set(["EROFS", "EACCES", "EPERM"]);
 const BACKGROUND_TASK_RECORDS = new Set([
   "task_started",
@@ -23,7 +23,7 @@ function isObject(value) {
 }
 
 // Match the native stream parser's bound for message and tool identifiers.
-function isNativeIdentifier(value) {
+export function isNativeIdentifier(value) {
   return typeof value === "string" && value.length > 0 && value.length <= 512;
 }
 
