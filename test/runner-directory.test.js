@@ -996,6 +996,7 @@ test("directory drift retires interrupted execution before durably blocking furt
       const bootA = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
       const bootB = "bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee";
       const f = await fixture(t, {
+        shouldDeclareClarificationArtifact: false,
         storeOptions: {
           hostName: "fixture-host",
           processId: 100,
@@ -1255,7 +1256,9 @@ test("trusted directory cleanup retains Runner leases across control and configu
     ]) {
       const name = `${entry}/${operation}: ${target}, configuration drift: ${configurationDrift}`;
       await t.test(name, async (t) => {
-        const f = await fixture(t);
+        const f = await fixture(t, {
+          shouldDeclareClarificationArtifact: false,
+        });
         const configurationPath = join(f.projectPath, "project.json");
         const configuration = JSON.stringify({ schemaVersion: 1 });
         if (configurationDrift)

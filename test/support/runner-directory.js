@@ -23,7 +23,12 @@ export const noGit = new Proxy(
 
 export async function directoryFixture(
   t,
-  { contained = false, storeOptions = {}, bindClarificationRoot = false } = {},
+  {
+    contained = false,
+    storeOptions = {},
+    bindClarificationRoot = false,
+    shouldDeclareClarificationArtifact = true,
+  } = {},
 ) {
   const root = await mkdtemp(join(tmpdir(), "runner-directory-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -84,7 +89,9 @@ export async function directoryFixture(
         lease: "exclusive",
         inputPaths: ["input.txt"],
         outputPaths: ["out"],
-        artifactPaths: [join(taskPath, "clarifications.md")],
+        artifactPaths: shouldDeclareClarificationArtifact
+          ? [join(taskPath, "clarifications.md")]
+          : [],
       },
       resolveWorkspace: selection,
       assertOutputPreparation,
