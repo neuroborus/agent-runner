@@ -23,7 +23,7 @@ export const noGit = new Proxy(
 
 export async function directoryFixture(
   t,
-  { contained = false, storeOptions = {} } = {},
+  { contained = false, storeOptions = {}, bindClarificationRoot = false } = {},
 ) {
   const root = await mkdtemp(join(tmpdir(), "runner-directory-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -94,10 +94,11 @@ export async function directoryFixture(
       projections: { status: () => ({}), pause: () => null },
       validateResumeAction() {},
       workflow: {
-        createState: ({ settings }) => ({
+        createState: ({ settings, clarificationRoot }) => ({
           workflowState: "CLARIFY",
           settings,
           repositoryBaseline: null,
+          ...(bindClarificationRoot ? { clarificationRoot } : {}),
         }),
         validateRun() {},
         run: workflow,

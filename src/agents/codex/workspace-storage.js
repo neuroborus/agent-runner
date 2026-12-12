@@ -54,20 +54,18 @@ export const CODEX_STORAGE_IDENTITY = createHash("sha256")
   .digest("hex");
 
 export class CodexWorkspaceStorageError extends Error {
-  constructor(message, { cause } = {}) {
+  constructor(message, { cause, site = "adapter-resource-custody" } = {}) {
     super(message, { cause });
     this.name = "CodexWorkspaceStorageError";
     this.code = "ERR_CODEX_WORKSPACE_STORAGE";
-    this.ownershipDiagnostic = createOwnershipDiagnostic(
-      "adapter-resource-custody",
-    );
+    this.ownershipDiagnostic = createOwnershipDiagnostic(site);
   }
 }
 
-function storageError(cause) {
+function storageError(cause, site) {
   return new CodexWorkspaceStorageError(
     "Codex writable-attempt storage custody is held.",
-    { cause },
+    { cause, site },
   );
 }
 
@@ -263,7 +261,7 @@ async function removeContents(directory, verify, removeDirectory, excluded) {
 
 export async function recoverCodexWorkspaceStorage() {
   // Process retirement and matching pathnames cannot restore live custody.
-  throw storageError();
+  throw storageError(undefined, "codex-cold-scratch-custody");
 }
 
 export function assertCodexWorkspaceStorage(value) {

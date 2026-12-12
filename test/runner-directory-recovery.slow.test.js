@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import {
+import filesystem from "node:fs";
+import filesystemPromises, {
   lstat,
   mkdir,
   readFile,
@@ -9,8 +10,9 @@ import {
   symlink,
   writeFile,
 } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { hostname } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import test from "node:test";
 
 import {
@@ -19,6 +21,7 @@ import {
 } from "../src/agents/claude/index.js";
 import { CODEX_STORAGE_IDENTITY } from "../src/agents/codex/index.js";
 import { parseRunnerConfiguration } from "../src/config/index.js";
+import { main } from "../src/index.js";
 import { createMcpControlPlane } from "../src/mcp/index.js";
 import { createRunStore } from "../src/state/index.js";
 import { createWorkspaceService } from "../src/workspace/index.js";
@@ -28,6 +31,7 @@ import {
   provingTopology,
   UNAVAILABLE_STORAGE_EVIDENCE,
 } from "./support/claude-storage-evidence.js";
+import { writeExternalClarificationConfiguration } from "./support/clarification-append.js";
 import {
   directoryFixture as fixture,
   turn,
@@ -741,11 +745,46 @@ test("interrupted Claude recovery refuses contradictory mount evidence before de
   await runLease.release();
 });
 
+async function allocateScratch(
+  request,
+  cleanup,
+  parent = "/tmp/agent-runner-codex-1000",
+) {
+  const id = "11111111-1111-4111-8111-111111111111";
+  const intent = await request.onResource(
+    {
+      id,
+      hostname: hostname(),
+      commandIdentity: CODEX_STORAGE_IDENTITY,
+      phase: "allocating",
+      path: join(parent, `agent-runner-codex-workspace-${id}`),
+      root: { path: parent, device: "1", inode: "2" },
+      directory: null,
+      children: null,
+    },
+    { kind: "intent", cleanup },
+  );
+  await request.onResource(intent, {
+    kind: "mkdir",
+    canIssue: () => true,
+    verify() {},
+    initiate() {},
+  });
+  return request.onResource(intent, {
+    kind: "allocated",
+    verify() {},
+    directory: { device: "1", inode: "3" },
+    children: {
+      tmp: { device: "1", inode: "4" },
+      cache: { device: "1", inode: "5" },
+      runtime: { device: "1", inode: "6" },
+    },
+  });
+}
+
 async function assertScratchRecovery(t, failPreparation) {
   const f = await fixture(t);
   await mkdir(join(f.projectPath, "out"));
-  const id = "11111111-1111-4111-8111-111111111111";
-  const parent = "/tmp/agent-runner-codex-1000";
   let runId;
   let clearCalls = 0;
   let removals = 0;
@@ -797,35 +836,7 @@ async function assertScratchRecovery(t, failPreparation) {
           return "synced-removal";
         },
       });
-    value = await request.onResource(
-      {
-        id,
-        hostname: hostname(),
-        commandIdentity: CODEX_STORAGE_IDENTITY,
-        phase: "allocating",
-        path: join(parent, `agent-runner-codex-workspace-${id}`),
-        root: { path: parent, device: "1", inode: "2" },
-        directory: null,
-        children: null,
-      },
-      { kind: "intent", cleanup },
-    );
-    await request.onResource(value, {
-      kind: "mkdir",
-      canIssue: () => true,
-      verify() {},
-      initiate() {},
-    });
-    value = await request.onResource(value, {
-      kind: "allocated",
-      verify() {},
-      directory: { device: "1", inode: "3" },
-      children: {
-        tmp: { device: "1", inode: "4" },
-        cache: { device: "1", inode: "5" },
-        runtime: { device: "1", inode: "6" },
-      },
-    });
+    value = await allocateScratch(request, cleanup);
     await cleanup();
     assert.fail("Scratch preparation or acknowledgement must fail.");
   };
@@ -889,4 +900,398 @@ test("same-owner resume verifies an appended Codex clear before releasing custod
 
 test("a separate observer reports journaled scratch cleanup pending under a live lease", async (t) => {
   await assertScratchRecovery(t, true);
+});
+
+function traceRecoveryLeases(store, trace) {
+  const originalLeases = new WeakMap();
+  const scopes = {
+    acquireRunLease: "run",
+    acquireWorktreeLease: "workspace",
+    acquireInfrastructureLease: "infrastructure",
+  };
+  return new Proxy(
+    {},
+    {
+      get(_target, name) {
+        const method = store[name];
+        if (typeof method !== "function") return method;
+        const unwrap = (args) =>
+          args.map((arg) => originalLeases.get(arg) ?? arg);
+        if (!Object.hasOwn(scopes, name))
+          return (...args) => method(...unwrap(args));
+        return async (...args) => {
+          const result = await method(...unwrap(args));
+          const scope = scopes[name];
+          trace.acquisitions.push([scope, args[0]]);
+          const handle = {
+            ...result,
+            async release() {
+              try {
+                await result.release();
+                trace.releases.push([scope, null, null]);
+              } catch (error) {
+                trace.releases.push([
+                  scope,
+                  error.code,
+                  error.ownershipDiagnostic?.site,
+                ]);
+                throw error;
+              }
+            },
+          };
+          originalLeases.set(handle, result);
+          return handle;
+        };
+      },
+    },
+  );
+}
+
+async function guardColdScratch(
+  t,
+  recordedParent,
+  fixtureRoot,
+  attempts,
+  operation,
+) {
+  const managedParent = `/tmp/agent-runner-codex-${process.geteuid()}`;
+  const mocks = [];
+  const { O_RDWR, O_WRONLY, O_CREAT, O_TRUNC, O_APPEND } = filesystem.constants;
+  const writeFlags = O_RDWR | O_WRONLY | O_CREAT | O_TRUNC | O_APPEND;
+  const controlNames = new Set([
+    ".git",
+    ".agents",
+    ".codex",
+    ".claude",
+    ".claude.json",
+  ]);
+
+  function isScratchPath(path, method, flags) {
+    if (typeof path !== "string") return false;
+    const descriptor = /^\/proc\/self\/fd\/\d+(?=\/|$)/u.exec(path)?.[0];
+    if (descriptor !== undefined) {
+      try {
+        path =
+          filesystem.readlinkSync(descriptor) + path.slice(descriptor.length);
+      } catch {
+        // An unavailable descriptor cannot address a pinned scratch entry.
+        return false;
+      }
+    }
+    const absolute = resolve(path);
+    if (
+      absolute === recordedParent ||
+      absolute.startsWith(`${recordedParent}/`)
+    )
+      return true;
+    if (absolute === managedParent) return true;
+    if (!absolute.startsWith(`${managedParent}/`)) return false;
+
+    // When TMPDIR is under the managed parent, Runner can still use the
+    // disposable fixture and inspect its ancestors' controls read-only.
+    if (absolute.startsWith(`${fixtureRoot}/`)) return false;
+    if (
+      (method === "open" || method === "openSync") &&
+      (flags === "r" ||
+        (typeof flags === "number" && (flags & writeFlags) === 0))
+    ) {
+      const pathParts = absolute.split("/");
+      const control = pathParts.findIndex((part) => controlNames.has(part));
+      if (control !== -1) {
+        const ancestor = pathParts.slice(0, control).join("/");
+        return !fixtureRoot.startsWith(`${ancestor}/`);
+      }
+    }
+    return true;
+  }
+  function guard(fs, method, pathCount) {
+    const original = fs[method];
+    mocks.push(
+      t.mock.method(fs, method, (...args) => {
+        if (
+          args
+            .slice(0, pathCount)
+            .some((path) => isScratchPath(path, method, args[1]))
+        ) {
+          attempts.push(method);
+          assert.fail(`Cold recovery attempted scratch access via ${method}.`);
+        }
+        return original(...args);
+      }),
+    );
+  }
+  // Guard descriptor acquisition for pinned cleanup as well as direct removal
+  // and staging of a retirement entry beneath either scratch parent.
+  for (const [method, pathCount] of [
+    ["open", 1],
+    ["mkdir", 1],
+    ["rename", 2],
+    ["rm", 1],
+    ["rmdir", 1],
+    ["unlink", 1],
+  ]) {
+    guard(filesystem, method, pathCount);
+    guard(filesystem, `${method}Sync`, pathCount);
+    guard(filesystemPromises, method, pathCount);
+  }
+  syncBuiltinESMExports();
+  try {
+    return await operation();
+  } finally {
+    for (const mock of mocks) mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+}
+
+test("cold Codex scratch custody survives external infrastructure recovery twice", async (t) => {
+  const bootId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+  const live = new Set([100, 300, 400]);
+  const ownerOptions = (processId) => ({
+    processId,
+    processIsAlive: (pid) => live.has(pid),
+    processIdentity: (pid) => ({ bootId, startTicks: String(pid) }),
+  });
+  const f = await fixture(t, {
+    storeOptions: ownerOptions(100),
+    bindClarificationRoot: true,
+  });
+  const infrastructure = join(f.root, "infrastructure");
+  const projectConfigurationPath =
+    await writeExternalClarificationConfiguration({
+      projectPath: f.projectPath,
+      rootPath: infrastructure,
+      artifactRoot: "artifacts",
+    });
+  const output = join(f.projectPath, "out");
+  await mkdir(output);
+  const candidate = join(output, "candidate.txt");
+  const bytes = Buffer.from("Retain candidate.\n");
+  const namespaceId = await readlink("/proc/self/ns/pid");
+  const failure = Object.assign(new Error("Fixture process ownership lost."), {
+    code: "ERR_EXECUTION_PROCESS_UNVERIFIABLE",
+  });
+  const scratchParent = "/tmp/agent-runner-codex-4294967294";
+  let resource;
+  f.adapter.run = async (request) => {
+    f.calls.push(request);
+    resource = await allocateScratch(
+      request,
+      () => assert.fail("The original owner cannot settle this fixture."),
+      scratchParent,
+    );
+    await request.onProcess(300, {
+      processIdentity: { bootId, startTicks: "300" },
+      namespaceId,
+      ancestryBaseline: [{ bootId, pid: 100, startTicks: "100" }],
+    });
+    await writeFile(candidate, bytes);
+    throw failure;
+  };
+  const initial = f.runner(({ run, runtime }) =>
+    turn(runtime, run, "workspace-write", "implement"),
+  );
+  const { run: created } = await initial.create({
+    ...f.input,
+    projectConfigurationPath,
+  });
+  const { runId } = created;
+  assert.equal(created.pipelineState.clarificationRoot, infrastructure);
+  assert.equal(
+    created.projectConfigurationProtection.infrastructureRoot,
+    infrastructure,
+  );
+  await assert.rejects(initial.resume({ runId }), { code: failure.code });
+  const interrupted = await f.store.loadRun(runId);
+  assert.equal(interrupted.executionProcess.pid, 300);
+  assert.deepEqual(interrupted.executionResource, resource);
+  live.delete(300);
+  live.delete(100);
+
+  const openStore = (pid) =>
+    createRunStore({ stateRoot: f.stateRoot, ...ownerOptions(pid) });
+  const observer = openStore(400);
+  const foreign = "22222222-2222-4222-8222-222222222222";
+  async function assertRetained() {
+    const saved = await observer.loadRun(runId);
+    assert.equal(saved.executionProcess, null);
+    assert.equal(saved.preparation, null);
+    assert.deepEqual(saved.executionResource, resource);
+    assert.deepEqual(saved.activeTurn, interrupted.activeTurn);
+    assert.deepEqual(saved.pipelineState, interrupted.pipelineState);
+    assert.deepEqual(await readFile(candidate), bytes);
+    await assert.rejects(
+      observer.acquireWorktreeLease(f.projectPath, foreign),
+      { code: "ERR_WORKTREE_LEASED" },
+    );
+    await assert.rejects(
+      observer.acquireInfrastructureLease(infrastructure, foreign),
+      { code: "ERR_WORKTREE_LEASED" },
+    );
+    assert.equal(f.calls.length, 1);
+    return saved;
+  }
+
+  const traces = [];
+  let processInspections = 0;
+  function openRecovery(pid) {
+    live.add(pid);
+    const store = openStore(pid);
+    const trace = {
+      stage: null,
+      acquisitions: [],
+      releases: [],
+      scratchAttempts: [],
+    };
+    traces.push(trace);
+    const runner = f.runner(
+      () => assert.fail("Recovery cannot replay the writable checkpoint."),
+      {
+        runStore: traceRecoveryLeases(store, trace),
+        inspectSessionProcesses(pid) {
+          assert.equal(pid, 300);
+          processInspections += 1;
+          return [];
+        },
+      },
+    );
+    async function resume(input, { onRecoveryStage = () => {} } = {}) {
+      try {
+        return await guardColdScratch(
+          t,
+          scratchParent,
+          f.root,
+          trace.scratchAttempts,
+          () =>
+            runner.resume(input, {
+              onRecoveryStage(stage) {
+                trace.stage = stage;
+                onRecoveryStage(stage);
+              },
+            }),
+        );
+      } catch (error) {
+        trace.error = error;
+        throw error;
+      }
+    }
+    return { store, trace, runner: { ...runner, resume } };
+  }
+
+  const first = openRecovery(200);
+  let stderr = "";
+  const exitCode = await main(["resume", "--run", runId], {
+    runner: first.runner,
+    environment: {},
+    stdout: { write: () => assert.fail("Recovery must not report success.") },
+    stderr: {
+      write(text) {
+        stderr += text;
+      },
+    },
+  });
+  assert.deepEqual(first.trace.scratchAttempts, []);
+  assert.equal(processInspections, 1);
+  const { activities } = await observer.readPublicActivity(runId, {
+    afterRevision: interrupted.revision,
+  });
+  assert.ok(
+    activities.some(
+      ({ phase, kind }) => phase === "execution" && kind === "stopped",
+    ),
+  );
+  assert.equal(await observer.runLeaseOwnerIsLive(runId), true);
+  live.delete(200);
+  assert.equal(await observer.runLeaseOwnerIsLive(runId), false);
+  const retired = await assertRetained();
+
+  const second = openRecovery(201);
+  let sidecar;
+  const control = createMcpControlPlane({
+    runner: second.runner,
+    runStore: observer,
+    async launchRun(
+      id,
+      action,
+      { dispatch, expectedRuntimeCompatibility, onSpawn, onExit },
+    ) {
+      const owner = {
+        pid: 201,
+        hostname: hostname(),
+        processIdentity: { bootId, startTicks: "201" },
+      };
+      await onSpawn(owner);
+      await assert.rejects(
+        second.runner.resume({
+          runId: id,
+          action,
+          dispatch,
+          expectedRuntimeCompatibility,
+        }),
+      );
+      sidecar = await second.store.recordRecoveryFailure(id, dispatch, {
+        stage: second.trace.stage,
+        error: second.trace.error,
+      });
+      assert.deepEqual(
+        await observer.readRecoveryFailure(id, { ...dispatch, owner }),
+        sidecar,
+      );
+      live.delete(201);
+      onExit(1, null);
+    },
+  });
+  let mcpFailure;
+  await assert.rejects(
+    control.runResume({
+      runId,
+      expectedRevision: retired.revision,
+      action: null,
+      idempotencyKey: "cold-scratch-recovery",
+    }),
+    (error) => {
+      mcpFailure = error;
+      return true;
+    },
+  );
+  await assertRetained();
+  assert.equal(processInspections, 1);
+  for (const trace of traces) {
+    assert.deepEqual(trace.scratchAttempts, []);
+    assert.deepEqual(trace.acquisitions, [
+      ["run", runId],
+      ["workspace", f.projectPath],
+      ["infrastructure", infrastructure],
+    ]);
+    assert.deepEqual(
+      trace.releases,
+      ["infrastructure", "infrastructure", "run"].map((scope) => [
+        scope,
+        "ERR_EXECUTION_PROCESS_ACTIVE",
+        "state-process-active",
+      ]),
+    );
+    assert.equal(trace.stage, "resource-recovery");
+    assert.equal(trace.error.code, "ERR_EXECUTION_RESOURCE_UNVERIFIABLE");
+    assert.equal(
+      trace.error.ownershipDiagnostic?.site,
+      "codex-cold-scratch-custody",
+    );
+  }
+  const explanation =
+    "Codex writable-attempt scratch remains held because live custody is unavailable.";
+  assert.equal(exitCode, 1);
+  assert.equal(
+    stderr,
+    `Recovery failed at resource-recovery (ERR_EXECUTION_RESOURCE_UNVERIFIABLE): ${explanation}\n` +
+      `Ownership diagnostic: ${JSON.stringify(first.trace.error.ownershipDiagnostic)}\n`,
+  );
+  assert.equal(mcpFailure.code, "ERR_DETACHED_START_FAILED");
+  assert.deepEqual(mcpFailure.dispatchFailure, { exitCode: 1, signal: null });
+  assert.deepEqual(mcpFailure.recoveryCause, {
+    stage: "resource-recovery",
+    code: "ERR_EXECUTION_RESOURCE_UNVERIFIABLE",
+    explanation,
+    ownershipDiagnostic: sidecar.ownershipDiagnostic,
+  });
+  assert.ok(mcpFailure.message.endsWith(explanation));
 });

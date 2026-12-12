@@ -7,6 +7,16 @@ remain in the owning documentation.
 
 ## 2026-12-12
 
+- **Cold Codex scratch refusals stay visible.** Cold recovery cannot restore
+  live scratch custody, so it raises the dedicated `codex-cold-scratch-custody`
+  site. When the retained scratch makes infrastructure release fail at
+  `state-process-active`, the Runner rethrows that original custody refusal
+  instead of the release guard. Both release layers still check ownership.
+  CLI resume and correlated MCP recovery output explain the scratch hold only
+  for that stage, code and site; legacy sidecars keep the generic text. The
+  allocation, checkpoint and leases stay retained, and the diagnostic grants
+  no cleanup or replay authority. The detached protocol version changes so
+  mixed runtimes cannot exchange the new site.
 - **Bootstrap catalog corrections preserve order and accepted applicability.**
   Fresh IDs can be inserted where the frozen procedure requires them. The
   replacement binds prior step assignments to new unit IDs after infrastructure

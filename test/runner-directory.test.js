@@ -1538,7 +1538,8 @@ test("cold Codex allocation intent holds the same run and excludes foreign work 
   await mkdir(join(f.projectPath, "out"));
   const loss = new Error("Owner lost before scratch allocation.");
   const id = "11111111-1111-4111-8111-111111111111";
-  const parent = "/tmp/agent-runner-codex-1000";
+  // The fixture's state directory can live under the real managed scratch root.
+  const parent = "/tmp/agent-runner-codex-4294967294";
   let runId;
   let issued = false;
   f.adapter.run = async (request) => {

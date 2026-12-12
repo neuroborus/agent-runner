@@ -32,6 +32,29 @@ export function appendReadFailure() {
   });
 }
 
+export async function writeExternalClarificationConfiguration({
+  projectPath,
+  rootPath,
+  artifactRoot,
+}) {
+  const configurationPath = join(rootPath, "agent-runner.json");
+  await mkdir(rootPath);
+  await writeFile(
+    configurationPath,
+    JSON.stringify({
+      schemaVersion: 1,
+      artifactRoot,
+      infrastructure: {
+        schemaVersion: 1,
+        placement: "external",
+        projectPath,
+        rootPath,
+      },
+    }),
+  );
+  return configurationPath;
+}
+
 // Real Runner, transcript service, journals and Git; only role replies and the
 // explicitly selected interruption boundary are injected by each owning test.
 export async function clarificationAppendFixture(
@@ -50,24 +73,12 @@ export async function clarificationAppendFixture(
     ? join(paths.workspace, "infrastructure")
     : paths.projectPath;
   const configurationPath = external
-    ? join(rootPath, "agent-runner.json")
-    : null;
-  if (external) {
-    await mkdir(rootPath);
-    await writeFile(
-      configurationPath,
-      JSON.stringify({
-        schemaVersion: 1,
+    ? await writeExternalClarificationConfiguration({
+        projectPath: paths.projectPath,
+        rootPath,
         artifactRoot,
-        infrastructure: {
-          schemaVersion: 1,
-          placement: "external",
-          projectPath: paths.projectPath,
-          rootPath,
-        },
-      }),
-    );
-  }
+      })
+    : null;
   const calls = [];
   const probes = [];
   const adapter = {

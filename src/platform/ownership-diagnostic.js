@@ -23,6 +23,7 @@ const SITES = new Set([
   "state-resource-custody",
   "trusted-resource-custody",
   "adapter-resource-custody",
+  "codex-cold-scratch-custody",
 ]);
 const BRANCHES = new Set([
   "finish-inspection-deadline",

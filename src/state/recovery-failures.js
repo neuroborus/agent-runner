@@ -71,14 +71,25 @@ const FIELDS = [
   "explanation",
 ];
 
+function explanationFor(stage, code, diagnostic) {
+  if (
+    stage === "resource-recovery" &&
+    code === "ERR_EXECUTION_RESOURCE_UNVERIFIABLE" &&
+    diagnostic?.site === "codex-cold-scratch-custody"
+  )
+    return "Codex writable-attempt scratch remains held because live custody is unavailable.";
+  return EXPLANATIONS.get(code) ?? UNAVAILABLE;
+}
+
 export function recoveryFailureDetails(stage, error) {
   if (!STAGES.has(stage)) invalid();
   const code = EXPLANATIONS.has(error?.code) ? error.code : null;
+  const ownershipDiagnostic = ownershipDiagnosticFrom(error);
   return Object.freeze({
     stage,
     code,
-    explanation: EXPLANATIONS.get(code) ?? UNAVAILABLE,
-    ownershipDiagnostic: ownershipDiagnosticFrom(error),
+    explanation: explanationFor(stage, code, ownershipDiagnostic),
+    ownershipDiagnostic,
   });
 }
 
@@ -113,17 +124,19 @@ function parseFailure(source) {
       ...(value.schemaVersion === 2 ? ["ownershipDiagnostic"] : []),
     ]) ||
     !STAGES.has(value.stage) ||
-    (value.code !== null && !EXPLANATIONS.has(value.code)) ||
-    value.explanation !== (EXPLANATIONS.get(value.code) ?? UNAVAILABLE)
+    (value.code !== null && !EXPLANATIONS.has(value.code))
   )
     invalid();
+  let diagnostic = null;
   if (value.schemaVersion === 2) {
     try {
-      normalizeOwnershipDiagnostic(value.ownershipDiagnostic);
+      diagnostic = normalizeOwnershipDiagnostic(value.ownershipDiagnostic);
     } catch {
       invalid();
     }
   }
+  if (value.explanation !== explanationFor(value.stage, value.code, diagnostic))
+    invalid();
   assertRunId(value.runId);
   normalizeRecoveryDispatch(value.dispatch);
   normalizeDispatchOwner(value.owner);

@@ -63,6 +63,12 @@ recovery. The live owner can confirm an exact clear that it still holds. A
 replacement owner keeps ambiguous scratch even after the process has retired
 and the path or inode agrees.
 
+When a cold resume reaches scratch recovery and live custody is unavailable,
+CLI resume and correlated MCP detached failures explain that the writable
+attempt's scratch remains held. The allocation and open checkpoint are
+preserved, and any held infrastructure and workspace leases continue to exclude
+foreign runs. The diagnostic grants no cleanup or replay authority.
+
 Use the run ID and the private state directory shown by CLI status or
 `run_status` to locate the run's `state.json` and `events*.jsonl`. Inspect the
 `executionResource` entry in the latest authoritative event. For certified

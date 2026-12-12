@@ -3399,16 +3399,37 @@ export function createRunner(options = {}) {
         code: "ERR_RUN_PATH_CHANGED",
       });
     heldInfrastructureLeases.set(runId, ownership);
+    let operationFailure = null;
     try {
       return await operation(ownership.lease);
+    } catch (cause) {
+      operationFailure = cause;
+      throw cause;
     } finally {
       // The enclosing workspace release will confirm any retained loss before
       // releasing either reservation.
       if (
         !heldWritableLosses.has(executionLease) &&
         !heldScratch.has(executionLease)
-      )
-        await releaseInfrastructureLease(ownership);
+      ) {
+        try {
+          await releaseInfrastructureLease(ownership);
+        } catch (cause) {
+          // Durable scratch alone triggers this release guard after process
+          // retirement. Preserve the refusal that explains the custody hold.
+          if (
+            operationFailure instanceof RunnerError &&
+            operationFailure.code === "ERR_EXECUTION_RESOURCE_UNVERIFIABLE" &&
+            ownershipDiagnosticFrom(operationFailure)?.site ===
+              "codex-cold-scratch-custody" &&
+            cause instanceof RunStoreError &&
+            cause.code === "ERR_EXECUTION_PROCESS_ACTIVE" &&
+            ownershipDiagnosticFrom(cause)?.site === "state-process-active"
+          )
+            throw operationFailure;
+          throw cause;
+        }
+      }
     }
   }
 

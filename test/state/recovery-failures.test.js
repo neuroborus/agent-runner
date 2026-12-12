@@ -17,7 +17,11 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { createOwnershipDiagnostic } from "../../src/platform/index.js";
-import { createRunStore, RunStoreError } from "../../src/state/index.js";
+import {
+  createRunStore,
+  recoveryFailureDetails,
+  RunStoreError,
+} from "../../src/state/index.js";
 
 const BOOT_ID = "11111111-1111-4111-8111-111111111111";
 const owner = {
@@ -377,8 +381,10 @@ test("stores only bounded allowlisted facts and rejects altered diagnostic shape
 
 test("correlated recovery sidecars retain validated ownership evidence, strict versions and legacy absence", async (t) => {
   const f = await fixture(t);
-  const diagnostic = createOwnershipDiagnostic("state-custody");
-  const input = failure();
+  const diagnostic = createOwnershipDiagnostic("adapter-resource-custody");
+  const code = "ERR_EXECUTION_RESOURCE_UNVERIFIABLE";
+  const stage = "resource-recovery";
+  const input = { ...failure(code), stage };
   input.error.ownershipDiagnostic = diagnostic;
   const recorded = await f.child.recordRecoveryFailure(
     f.runId,
@@ -419,10 +425,66 @@ test("correlated recovery sidecars retain validated ownership evidence, strict v
   const { ownershipDiagnostic: _diagnostic, ...legacy } = recorded;
   legacy.schemaVersion = 1;
   await writeFile(f.failurePath(), JSON.stringify(legacy));
-  assert.deepEqual(
-    await reader.readRecoveryFailure(f.runId, { ...f.dispatch, owner }),
-    legacy,
+  const historical = await reader.readRecoveryFailure(f.runId, {
+    ...f.dispatch,
+    owner,
+  });
+  assert.deepEqual(historical, legacy);
+  const generic = "Execution resource ownership could not be verified.";
+  assert.equal(legacy.explanation, generic);
+  assert.equal(recorded.explanation, generic);
+  assert.equal(
+    recoveryFailureDetails(historical.stage, historical).explanation,
+    generic,
   );
-  await f.child.recordRecoveryFailure(f.runId, f.dispatch, failure());
+  await f.child.recordRecoveryFailure(f.runId, f.dispatch, {
+    ...failure(code),
+    stage,
+  });
   assert.deepEqual(JSON.parse(await readFile(f.failurePath(), "utf8")), legacy);
+
+  const cold = createOwnershipDiagnostic("codex-cold-scratch-custody");
+  const specialized =
+    "Codex writable-attempt scratch remains held because live custody is unavailable.";
+  const cases = [
+    { stage, code, ownershipDiagnostic: cold, explanation: specialized },
+    {
+      stage: "process-recovery",
+      code,
+      ownershipDiagnostic: cold,
+      explanation: generic,
+    },
+    {
+      stage,
+      code: "ERR_EXECUTION_PROCESS_ACTIVE",
+      ownershipDiagnostic: cold,
+      explanation: "An execution process remains active.",
+    },
+    { stage, code, ownershipDiagnostic: diagnostic, explanation: generic },
+    {
+      stage,
+      code,
+      ownershipDiagnostic: { ...cold, raw: "private" },
+      explanation: generic,
+    },
+  ];
+  for (const { stage, code, ownershipDiagnostic, explanation } of cases) {
+    const projected = recoveryFailureDetails(stage, {
+      code,
+      ownershipDiagnostic,
+    });
+    assert.equal(projected.explanation, explanation);
+    await writeFile(
+      f.failurePath(),
+      JSON.stringify({
+        ...recorded,
+        ...projected,
+        explanation: explanation === specialized ? generic : specialized,
+      }),
+    );
+    await assert.rejects(
+      reader.readRecoveryFailure(f.runId, { ...f.dispatch, owner }),
+      { code: "ERR_INVALID_RECOVERY_FAILURE" },
+    );
+  }
 });

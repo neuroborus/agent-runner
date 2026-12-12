@@ -72,6 +72,16 @@ including pre-lease, reconstructed and operator-stop recovery failures.
 Publication failure never replaces the original error. Release compatibility
 metadata uses envelope 27, and the derived detached token rejects mixed runtimes.
 
+The cold Codex hook assigns `codex-cold-scratch-custody` when live scratch
+custody cannot be recovered. The Runner preserves that resource refusal when
+infrastructure release returns `ERR_EXECUTION_PROCESS_ACTIVE` at
+`state-process-active`. Both release layers still check ownership. A
+`resource-recovery` failure with `ERR_EXECUTION_RESOURCE_UNVERIFIABLE` and the
+validated cold site explains the scratch hold in CLI and MCP recovery output.
+Sidecar publication, validation and reprojection derive the same explanation
+from those facts. Legacy sidecars retain their generic text. The detached
+protocol version changes so mixed runtimes cannot exchange the new diagnostic.
+
 Runner results, CLI status/direct failures/recovery output and MCP status/wait
 or detached errors expose the same validated evidence. MCP tool errors preserve
 text JSON/structured-content parity; recovery stage/code/explanation and
