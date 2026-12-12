@@ -192,7 +192,6 @@ export async function customExecutionFixture(
     assertOutputReady = (request) =>
       PROVIDER_REGISTRY.get("codex").assertWorkspaceReady(request),
     outputStep = 2,
-    vendorFiles = 0,
     afterOutputPreparation,
     workspace,
     wrapRunStore = (runStore) => runStore,
@@ -252,22 +251,6 @@ export async function customExecutionFixture(
     );
   }
   await writeFile(join(projectPath, "source.md"), "Supplied evidence.\n");
-  if (vendorFiles > 0) {
-    // One ordinary dependency-like tree plus a small control file, written
-    // before creation and shared by every inspection of the run.
-    await mkdir(join(projectPath, ".agents"));
-    await writeFile(join(projectPath, ".agents", "notes.md"), "Notes.\n");
-    const packages = Array.from({ length: 50 }, (_, index) =>
-      join(projectPath, "vendor", `package-${index}`),
-    );
-    await Promise.all(
-      packages.map(async (directory, index) => {
-        await mkdir(directory, { recursive: true });
-        for (let file = index; file < vendorFiles; file += packages.length)
-          await writeFile(join(directory, `module-${file}.js`), "");
-      }),
-    );
-  }
   await writeFile(
     join(taskPath, "task.md"),
     `Analyze the evidence, then write a summary. Agreed result criterion: ${criteria[0].condition}\n`,
@@ -294,7 +277,6 @@ export async function customExecutionFixture(
   const probes = [];
   const trustedCalls = [];
   let runId;
-  let authoringRunId = null;
   let memoryRun;
   const result = (step) => ({
     analysis:
@@ -604,7 +586,7 @@ export async function customExecutionFixture(
         )
       : null;
   if (author) {
-    runId = authoringRunId = (
+    runId = (
       await runner.create({
         pipelineId: "plan-authoring",
         projectPath,
@@ -839,7 +821,6 @@ export async function customExecutionFixture(
     runner,
     store,
     runId,
-    authoringRunId,
     calls,
     probes,
     trustedCalls,

@@ -7,6 +7,22 @@ remain in the owning documentation.
 
 ## 2026-12-12
 
+- **Test pruning is an active duty.** The test-authoring skill now requires
+  periodic pruning and pruning of every touched test, prioritizing slow suites
+  and heavy fast tests. Each expensive test names the unique failure or
+  contract it protects. Equivalent combinations collapse to representative
+  cases, fixtures shrink to the smallest witness, and safe removal comes before
+  new broad repeat runs or launcher and gate changes. The roughly 1414.8 s slow
+  custom lifecycle over a 10,050-file tree was removed because cheaper owners
+  hold each of its guarantees. The durable combined authoring-to-execution case
+  keeps the real flow, compact baseline, interruption and receipts. The
+  authoring workflow and custom-results tests keep the baseline shape and output
+  fingerprints. The injected custom-workspace boundary now asserts the compact
+  shape, count and digest above the array limit. The fast legacy capacity stop
+  is unchanged. The Runner refusal of input drift after an accepted output keeps
+  a minimal durable slow witness on the normal small fixture, because no
+  retained case reached that checkpoint and a durable fast fixture would cost
+  about 50 s instead of under 1 s.
 - **Claude cwd retention is intended policy, not proven containment.** In
   both selected source-only Claude Code 2.1.345 retained-CWD turns, `pwd`,
   absolute `Read` and `pwd` completed without native refusal. The adapter then

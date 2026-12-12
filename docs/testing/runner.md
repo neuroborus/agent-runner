@@ -545,15 +545,17 @@ identity and journaled promotion before implementation, with startup
 policies and counters intact. Recovery from the next interruption retries
 only terminal confirmation, carrying its validation-policy guidance and
 preserving the writable policy, earlier accepted receipt and consumed budgets.
-One shared owned fixture writes 10,050 empty dependency-like `vendor/` files and
-a small `.agents/` control file before creation. Real authoring and execution
-pass preflight above the state array limit with compact baselines. Step 1
-prepares the absent output root and writes the declared output; its accepted
-receipt carries the output fingerprint and its baseline record the prepared
-identity with descendant evidence. An interrupted resume after a `vendor/` edit
-stops with the existing drift pause, no new provider turn and preserved
-receipts. Snapshots of that tree take seconds, so it stays slow; run it when
-changing custom baseline representations.
+This combined case owns the real flow, prepared identity, compact baseline
+without `entries`, interruption, both receipts and no replay.
+No custom lifecycle builds a high-cardinality tree. Pipeline `plan-authoring`
+`workflow.test.js` owns the authoring baseline shape; `plan-execution`
+`custom-results.test.js` owns accepted output paths and fingerprints, and its
+injected `custom-workspace.test.js` boundary owns compact state above the array
+limit with counts and descendant digests. The fast custom execution file owns
+the legacy capacity stop. A minimal durable case here accepts a step-1 output,
+pauses on the step-2 implementation outage and changes a frozen input. Its cold
+resume pauses with `workspace_changed` and `ERR_WORKSPACE_DRIFT`, no provider
+turn, equal accepted receipts and unchanged output bytes.
 Its slow invocation is `npm run test:slow -- test/runner-custom-execution.slow.test.js`.
 Fast recovery cases cover compatible authorized decisions before acceptance and
 after an earlier receipt, fresh gates for the new clarification version, and

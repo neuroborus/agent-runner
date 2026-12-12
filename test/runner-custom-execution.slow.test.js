@@ -2525,19 +2525,17 @@ test("durable custom authoring and execution settle reviewed steps across interr
   );
 });
 
-test("custom authoring and execution persist bounded baselines above the state array limit", async (t) => {
+test("a cold custom resume refuses input drift after an accepted output", async (t) => {
   let interrupt = true;
-  let accepted = null;
   const f = await customExecutionFixture(t, "combined", {
     durable: true,
-    author: true,
-    missingOutputRoot: true,
     outputStep: 1,
-    vendorFiles: 10_050,
     beforeTurn({ saved }) {
-      if (saved.pipelineState.currentStep !== 2) return;
-      accepted ??= structuredClone(saved.pipelineState.repositoryBaseline);
-      if (interrupt && saved.activeTurn.phase === "confirm") {
+      if (
+        interrupt &&
+        saved.pipelineState.currentStep === 2 &&
+        saved.activeTurn.phase === "implement"
+      ) {
         interrupt = false;
         throw Object.assign(new Error("Provider temporarily unavailable"), {
           recoverable: true,
@@ -2545,44 +2543,24 @@ test("custom authoring and execution persist bounded baselines above the state a
       }
     },
   });
-  const authored = (await f.store.loadRun(f.authoringRunId)).pipelineState
-    .repositoryBaseline;
-  const paused = await f.run();
-  assert.equal(paused.run.pause.reason, "backend_unavailable");
-  const state = paused.run.pipelineState;
-  for (const baseline of [authored, state.repositoryBaseline, accepted]) {
-    assert.equal(Object.hasOwn(baseline, "entries"), false);
-    assert.equal(Object.hasOwn(baseline, "linkResolutions"), false);
-    assert.ok(baseline.entryCount > 10_050);
-  }
-  const [prepared] = state.customResults.preparedRoots;
-  const record = accepted.outputs.find(({ path }) => path === prepared.path);
-  assert.equal(record.entry.kind, "directory");
-  assert.deepEqual(record.entry.identity, prepared.identity);
-  assert.equal(record.descendantCount, 1);
-  assert.match(record.descendantsHash, /^[0-9a-f]{64}$/u);
-  const written = await readFile(f.output, "utf8");
-  assert.match(written, /source.md/u);
-  const earlier = structuredClone(state.customResults.accepted);
-  assert.equal(earlier.length, 1);
-  assert.deepEqual(earlier[0].result.outputPaths, [f.output]);
+  const { run: paused } = await f.run();
+  assert.equal(paused.pause.reason, "backend_unavailable");
+  const accepted = paused.pipelineState.customResults.accepted;
   assert.deepEqual(
-    earlier[0].outputs.map(({ path }) => path),
-    [f.output],
+    accepted.map(({ outputs }) => outputs.map(({ path }) => path)),
+    [[f.output]],
   );
-  assert.match(earlier[0].outputs[0].fingerprint, /^[0-9a-f]{64}$/u);
+  const written = await readFile(f.output);
 
-  await writeFile(
-    join(f.projectPath, "vendor", "package-0", "module-0.js"),
-    "Changed.\n",
-  );
+  await writeFile(join(f.projectPath, "source.md"), "Changed evidence.\n");
   const calls = f.calls.length;
-  const { run } = await f.run();
+  const { run } = await f.run({ cold: true });
   assert.equal(run.pause.reason, "workspace_changed");
   assert.equal(run.pause.code, "ERR_WORKSPACE_DRIFT");
+  assert.equal(run.pause.workspaceDriftVerified, true);
   assert.equal(f.calls.length, calls);
-  assert.deepEqual(run.pipelineState.customResults.accepted, earlier);
-  assert.equal(await readFile(f.output, "utf8"), written);
+  assert.deepEqual(run.pipelineState.customResults.accepted, accepted);
+  assert.deepEqual(await readFile(f.output), written);
 });
 
 test("durable lazy custom execution keeps a precise candidate diagnostic through a cold null retry", async (t) => {

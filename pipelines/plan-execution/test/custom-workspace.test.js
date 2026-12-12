@@ -287,5 +287,9 @@ test("legacy full baselines keep entry comparison and stop explicitly above capa
   const compact = await customWorkspace(workspace, root).snapshot({
     allowedPaths,
   });
+  assert.equal(Object.hasOwn(compact, "entries"), false);
+  assert.equal(Object.hasOwn(compact, "linkResolutions"), false);
+  assert.ok(compact.entryCount > 10_000);
   assert.equal(compact.outputs[1].descendantCount, 10_001);
+  assert.match(compact.outputs[1].descendantsHash, /^[0-9a-f]{64}$/u);
 });
