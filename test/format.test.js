@@ -1,14 +1,23 @@
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { renameSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import {
+  mkdir,
+  mkdtemp,
+  open,
+  readFile,
+  readdir,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
+import { promisify, stripVTControlCharacters } from "node:util";
 
 import { listValidationFiles } from "../scripts/validation-files.js";
 
@@ -24,8 +33,21 @@ async function fixtureDirectory(t) {
 }
 
 test("formatter writes idempotently and rejects a non-ignored probe", async (t) => {
-  const repositoryPath = await fixtureDirectory(t);
-  await executeFile("git", ["init", "--quiet"], { cwd: repositoryPath });
+  const root = await realpath(await fixtureDirectory(t));
+  const repositoryPath = join(root, "repository");
+  const scratch = join(root, "scratch");
+  const home = join(root, "home");
+  await Promise.all([
+    mkdir(repositoryPath),
+    mkdir(scratch, { mode: 0o700 }),
+    mkdir(home),
+  ]);
+  const env = fixtureGitEnvironment(home);
+  env.TMPDIR = scratch;
+  delete env.PRETTIER_EXPERIMENTAL_CLI;
+  delete env.UV_THREADPOOL_SIZE;
+  const options = { cwd: repositoryPath, env };
+  await executeFile("git", ["init", "--quiet"], options);
   await Promise.all([
     writeFile(join(repositoryPath, ".gitignore"), "ignored.js\n"),
     writeFile(
@@ -47,9 +69,7 @@ test("formatter writes idempotently and rejects a non-ignored probe", async (t) 
     "export  const local={answer:42}\n",
   );
 
-  await executeFile(process.execPath, [FORMAT_SCRIPT, "--write"], {
-    cwd: repositoryPath,
-  });
+  await executeFile(process.execPath, [FORMAT_SCRIPT, "--write"], options);
   const formattedOnce = await readFile(
     join(repositoryPath, "source.js"),
     "utf8",
@@ -64,31 +84,78 @@ test("formatter writes idempotently and rejects a non-ignored probe", async (t) 
     "export  const local={answer:42}\n",
   );
 
-  await executeFile(process.execPath, [FORMAT_SCRIPT, "--write"], {
-    cwd: repositoryPath,
-  });
+  await executeFile(process.execPath, [FORMAT_SCRIPT, "--write"], options);
   assert.equal(
     await readFile(join(repositoryPath, "source.js"), "utf8"),
     formattedOnce,
   );
-  await executeFile(process.execPath, [FORMAT_SCRIPT, "--check"], {
-    cwd: repositoryPath,
-  });
+  await executeFile(process.execPath, [FORMAT_SCRIPT, "--check"], options);
 
-  await writeFile(
-    join(repositoryPath, "probe.js"),
-    "export  const probe={answer:42}\n",
-  );
-  await assert.rejects(
-    executeFile(process.execPath, [FORMAT_SCRIPT, "--check"], {
-      cwd: repositoryPath,
-    }),
-    (error) => error.code === 1,
+  const probePath = join(repositoryPath, "unformatted.js");
+  const probeBytes = Buffer.from("export  const probe={answer:42}\n");
+  await writeFile(probePath, probeBytes);
+  const stdoutPath = join(scratch, "stdout");
+  const stderrPath = join(scratch, "stderr");
+  const stdout = await open(stdoutPath, "w");
+  t.after(() => stdout.close());
+  const stderr = await open(stderrPath, "w");
+  t.after(() => stderr.close());
+  const checked = spawnSync(process.execPath, [FORMAT_SCRIPT, "--check"], {
+    ...options,
+    stdio: ["ignore", stdout.fd, stderr.fd],
+  });
+  assert.ifError(checked.error);
+  assert.equal(checked.signal, null);
+  assert.equal(checked.status, 1);
+  const warnings = stripVTControlCharacters(await readFile(stderrPath, "utf8"));
+  assert.deepEqual(
+    warnings.split("\n").filter((line) => line.endsWith("unformatted.js")),
+    ["[warn] unformatted.js"],
   );
   assert.equal(
-    await readFile(join(repositoryPath, "probe.js"), "utf8"),
-    "export  const probe={answer:42}\n",
+    (await readFile(stdoutPath, "utf8")).match(/^Checking formatting\.\.\.$/gmu)
+      ?.length,
+    Math.min(availableParallelism(), 3),
   );
+  assert.deepEqual(await readFile(probePath), probeBytes);
+});
+
+test("formatter removes unusable scratch before falling back to a serial check", async (t) => {
+  const root = await realpath(await fixtureDirectory(t));
+  const repositoryPath = join(root, "repository");
+  const scratch = join(root, "scratch");
+  await Promise.all([mkdir(repositoryPath), mkdir(scratch, { mode: 0o700 })]);
+  const env = fixtureGitEnvironment(root);
+  env.TMPDIR = scratch;
+  env.NODE_DISABLE_COMPILE_CACHE = "1";
+  delete env.PRETTIER_EXPERIMENTAL_CLI;
+  delete env.UV_THREADPOOL_SIZE;
+  const options = { cwd: repositoryPath, env };
+  await executeFile("git", ["init", "--quiet"], options);
+  await Promise.all([
+    writeFile(join(repositoryPath, "first.js"), "export const first = 1;\n"),
+    writeFile(join(repositoryPath, "second.js"), "export const second = 2;\n"),
+  ]);
+
+  const capture = await open(join(root, "output"), "w+");
+  t.after(() => capture.close());
+  const checked = spawnSync(
+    process.execPath,
+    [
+      "--import",
+      "data:text/javascript,process.umask(0o100)",
+      FORMAT_SCRIPT,
+      "--check",
+    ],
+    { ...options, stdio: ["ignore", capture.fd, capture.fd] },
+  );
+  const output = stripVTControlCharacters(
+    await readFile(join(root, "output"), "utf8"),
+  );
+  assert.ifError(checked.error);
+  assert.equal(checked.status, 0, output);
+  assert.equal(output.match(/^Checking formatting\.\.\.$/gmu)?.length, 1);
+  assert.deepEqual(await readdir(scratch), []);
 });
 
 function fixtureGitEnvironment(root) {

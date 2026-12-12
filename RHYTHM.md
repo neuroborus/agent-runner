@@ -5,6 +5,24 @@ sections are added immediately below this introduction. Entries describe the
 resulting behavior, rationale, and important consequences; current contracts
 remain in the owning documentation.
 
+## 2026-12-12
+
+- **Read-only formatting checks run in ordered groups.** Legacy Prettier
+  checks use up to four groups with at least one matchable path each. The
+  formatter replays bounded byte chunks in group order, interleaving stdout
+  before stderr for each group when both descriptors share a destination.
+  Separate destinations drain independently. A completed round containing
+  both status 1 and status 2 reruns the full list to recover serial diagnostics.
+  Grouped captures preserve the default cache, use non-TTY output without
+  progress redraw, and retain Prettier's color environment and per-group
+  summaries. Small inventories, the experimental CLI, unsuitable worker-pool
+  settings, and failed scratch preparation use inherited stdio and a serial
+  check. Writes keep their original serial route. Historical observation
+  `67a40ea` checked 716 paths on Node 24.14.0 in four groups of 179. In ABBA
+  order all samples passed, with serial times of 11.86 and 10.91 seconds and
+  grouped times of 4.53 and 4.32 seconds. These read-only prefix measurements
+  set neither an admission threshold nor a complete-gate expectation.
+
 ## 2026-12-11
 
 - **Claude cleanup refuses contradictory mount evidence before deletion.**
