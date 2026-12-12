@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 
-import { auditPipeline } from "../src/index.js";
+import { auditPipeline, createAuditState } from "../src/index.js";
 import { publicationContent } from "../src/publication-contract.js";
 import {
   READY,
@@ -14,6 +14,23 @@ import {
   recheck,
   withLegacyOverlap,
 } from "./support/index.js";
+
+test("volatile absence requires audit clarification and publication to be quiescent", () => {
+  const { quiescentCheckpoint } = auditPipeline;
+  const state = createAuditState();
+  const check = (patch) =>
+    quiescentCheckpoint({ pipelineState: { ...state, ...patch } });
+  assert.equal(
+    check({ publication: { ...state.publication, published: {} } }),
+    true,
+  );
+  for (const pending of [
+    { pendingEdit: {} },
+    { pendingClarificationAppend: {} },
+    { publication: { ...state.publication, pending: {} } },
+  ])
+    assert.equal(check(pending), false);
+});
 
 for (const mode of ["lazy", "independent", "combined"]) {
   test(`${mode} publishes only rechecked findings and completes at its discovery gate`, async () => {

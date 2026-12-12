@@ -1513,6 +1513,19 @@ export const polishingPipeline = Object.freeze({
   id: POLISHING_PIPELINE_ID,
   assertInitialRun: assertInitialPolishRestatement,
   validateCheckpoint: assertCompletionCheckpoint,
+  quiescentCheckpoint(run) {
+    const state = run.pipelineState;
+    return (
+      state.pendingEdit === null &&
+      state.pendingClarificationAppend === null &&
+      state.workflowState !== "HANDOFF" &&
+      state.priorStaging === null &&
+      settlesConsumedAttempt(run) !== true &&
+      ![state.polishReportRestatement, state.resolutionCorrection].some(
+        (record) => ["correcting", "consumed"].includes(record?.stage),
+      )
+    );
+  },
   completedRestatementFingerprint,
   assertCatalogTransition(
     previous,

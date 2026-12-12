@@ -18,6 +18,10 @@ import test from "node:test";
 
 import { auditPipeline, createAuditState } from "@agent-runner/audit";
 import {
+  createPlanAuthoringState,
+  planAuthoringPipeline,
+} from "@agent-runner/plan-authoring";
+import {
   createPlanExecutionState,
   planExecutionPipeline,
 } from "@agent-runner/plan-execution";
@@ -30,6 +34,7 @@ import {
   recheck,
   withLegacyOverlap,
 } from "../../pipelines/audit/test/support/index.js";
+import { appendCheckpointFingerprint } from "../../pipelines/plan-authoring/src/workflow-contract.js";
 
 import { largeFinalizationResult } from "../support/index.js";
 import {
@@ -73,6 +78,9 @@ import {
   RunStoreError,
 } from "../../src/state/index.js";
 import { normalizeExecutionResource } from "../../src/state/validation.js";
+import { availabilityActivity } from "../../src/state/availability.js";
+import { dispatchActivity } from "../../src/state/dispatch.js";
+import { certifyVolatileAbsence } from "../../src/state/volatile-absence.js";
 
 function runInput(projectPath, taskPath) {
   return {
@@ -103,7 +111,13 @@ const workerLoss = Object.freeze({
 
 async function createFixture(
   t,
-  { taskInsideProject = false, effort, storeOptions = {} } = {},
+  {
+    taskInsideProject = false,
+    effort,
+    storeOptions = {},
+    makeInput = runInput,
+    makeStore = createRunStore,
+  } = {},
 ) {
   const workspace = await mkdtemp(join(tmpdir(), "agent-runner-state-"));
   const projectPath = join(workspace, "project");
@@ -117,8 +131,8 @@ async function createFixture(
   ]);
   t.after(() => rm(workspace, { recursive: true, force: true }));
 
-  const store = createRunStore({ stateRoot, ...storeOptions });
-  const input = runInput(projectPath, taskPath);
+  const store = makeStore({ stateRoot, ...storeOptions });
+  const input = makeInput(projectPath, taskPath);
   if (effort !== undefined) input.roles.worker.effort = effort;
   const created = await store.createRun(input);
   t.after(() => created.lease.release().catch(() => {}));
@@ -3849,6 +3863,446 @@ test("binds Claude allocation claims to the read-only request's own attempt", as
       },
     );
   }
+});
+
+const nextBoot = "11111111-2222-3333-4444-555555555555";
+
+async function volatileAbsenceFixture(t) {
+  let bootId = resourceClaim.bootId;
+  let now = Date.parse("2025-01-01T00:00:00.000Z");
+  const processIdentity = async (pid) =>
+    bootId === null ? null : { bootId, startTicks: String(pid) };
+  const storeOptions = {
+    clock: () => new Date(now),
+    hostName: "fixture-host",
+    processIdentity,
+  };
+  const { created, store, stateRoot, workspace } = await createFixture(t, {
+    storeOptions,
+    makeStore: createRegistryRunStore,
+    makeInput: (projectPath, taskPath) => ({
+      pipelineId: planAuthoringPipeline.id,
+      pipelineStateVersion: planAuthoringPipeline.stateVersion,
+      projectPath,
+      taskPath,
+      roles: { planner: { backend: "claude" } },
+      hashes: { clarifications: "a".repeat(64) },
+      pipelineState: createPlanAuthoringState(),
+    }),
+  });
+  const {
+    lease,
+    directoryPath,
+    state: { runId },
+  } = created;
+  const load = () => store.loadRun(runId);
+  const eventsPath = join(directoryPath, "events.jsonl");
+  const journal = () => readFile(eventsPath, "utf8");
+  const role = "planner";
+  const checkpoint = "clarify:read-only:0";
+  const intent = claudeAllocation(join(workspace, "storage"));
+  const observe = () =>
+    store.startObservationAttempt(lease, { role, checkpoint });
+  const transition = (activity, patch = {}) =>
+    store.transitionRun(lease, patch, { activity });
+  return {
+    lease,
+    load,
+    journal,
+    store,
+    runId,
+    cold: () => createRegistryRunStore({ stateRoot, ...storeOptions }),
+    reboot(boot = nextBoot) {
+      bootId = boot;
+    },
+    async open(blocker) {
+      let state = await load();
+      if (blocker === "availability") {
+        state = await store.scheduleAvailabilityRetry(lease, {
+          role,
+          checkpoint,
+          reason: "temporarily_overloaded",
+          contentFingerprint: "b".repeat(64),
+          expectedRevision: state.revision,
+        });
+        now = Date.parse(state.availabilityRetry.nextRetryAt);
+        await transition(
+          availabilityActivity(state.availabilityRetry, "retry-started"),
+        );
+      } else if (blocker === "append") {
+        await transition(null, {
+          pipelineState: {
+            ...state.pipelineState,
+            pendingClarificationAppend: {
+              kind: "questions",
+              questions: [
+                {
+                  question: "Which behavior applies?",
+                  whyItMatters: "Both are available.",
+                },
+              ],
+              decision: null,
+              number: 1,
+              expectedHash: state.hashes.clarifications,
+              resultHash: "c".repeat(64),
+              checkpoint: {
+                workflowState: "CLARIFY",
+                fingerprint: appendCheckpointFingerprint(state, "CLARIFY"),
+                arbitrationUsed: false,
+              },
+            },
+          },
+        });
+      }
+      await store.startAgentTurn(
+        lease,
+        { role, phase: "clarify" },
+        {
+          activity: {
+            actor: role,
+            phase: "clarify",
+            kind: "turn-started",
+            message: "Planner started.",
+          },
+        },
+      );
+      return observe();
+    },
+    observe,
+    async extend() {
+      const { observations } = await load();
+      return store.recordObservationBatch(
+        lease,
+        { id: observations.attempts.at(-1).id, role, checkpoint },
+        [],
+        { incomplete: true },
+      );
+    },
+    async allocate() {
+      await store.recordExecutionResource(lease, intent, { readOnly: true });
+      return store.recordExecutionResource(lease, {
+        ...intent,
+        phase: "allocated",
+        directory: { device: "1", inode: "3" },
+      });
+    },
+    start: () => store.recordExecutionProcess(lease, 41001),
+    stop: () => store.recordExecutionProcess(lease, null),
+    stopRequest: async () =>
+      store.requestOperatorStop({
+        runId,
+        kind: "pause_requested",
+        expectedRevision: (await load()).revision,
+        idempotencyKey: "pause-recovery",
+      }),
+    async admit(id = "66666666-6666-4666-8666-666666666666") {
+      const dispatch = { id, expectedRevision: (await load()).revision };
+      await store.recordRecoveryDispatch(lease, dispatch);
+      return dispatch;
+    },
+    transition,
+    async addObservationDrift(attemptRevision) {
+      const events = (await journal())
+        .trimEnd()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      for (const event of events)
+        if (event.revision >= attemptRevision)
+          event.state.counters = { ...event.state.counters, fixture: 1 };
+      await writeFile(
+        eventsPath,
+        `${events.map((event) => JSON.stringify(event)).join("\n")}\n`,
+      );
+      await writeFile(
+        join(directoryPath, "state.json"),
+        `${JSON.stringify(events.at(-1).state)}\n`,
+      );
+    },
+  };
+}
+
+const replacementDispatchId = "77777777-7777-4777-8777-777777777777";
+
+test("volatile absence clears a certified retirement and cold-replays the journal", async (t) => {
+  for (const mode of ["supplied", "journal-only", "detached", "superseded"]) {
+    await t.test(mode, async (t) => {
+      const f = await volatileAbsenceFixture(t);
+      await f.open();
+      const { executionResource } = await f.allocate();
+      const { executionProcess } = await f.start();
+      await f.extend();
+      let dispatch = null;
+      if (mode === "detached" || mode === "superseded")
+        dispatch = await f.admit();
+      if (mode === "superseded")
+        dispatch = await f.admit(replacementDispatchId);
+      const stopped = await f.stop();
+      f.reboot();
+      const before = await f.journal();
+      const candidate = await f.store.assessVolatileAbsence(f.lease, {
+        retired: mode === "journal-only" ? null : executionProcess,
+        dispatch,
+      });
+      assert.deepEqual(candidate, {
+        kind: "candidate",
+        revision: stopped.revision,
+        resource: executionResource,
+        retired: executionProcess,
+      });
+      assert.equal(await f.journal(), before);
+      let calls = 0;
+      const cleared = await f.store.clearAbsentExecutionResource(
+        f.lease,
+        { ...candidate, dispatch },
+        async () => {
+          calls++;
+          assert.equal(await f.journal(), before);
+          return "absent";
+        },
+      );
+      assert.equal(calls, 1);
+      assert.equal(cleared.revision, stopped.revision + 1);
+      assert.equal(cleared.executionResource, null);
+      await f.lease.release();
+      const cold = await f.cold().loadRunHistory(f.runId);
+      assert.deepEqual(cold.run, cleared);
+      assert.equal(cold.events.at(-1).activity.kind, "resource-cleaned");
+    });
+  }
+});
+
+test(
+  "volatile absence refuses an unproven history without touching custody",
+  { concurrency: 4 },
+  async (t) => {
+    const faults = [
+      "unavailable boot",
+      "same boot",
+      "process boot differs from provenance",
+      "different retirement",
+      "inspection-only retirement fields",
+      "no retirement",
+      "start before allocation",
+      "second process",
+      "observation drift",
+      "ready receipt",
+      "non-preparation between admissions",
+      "unbound dispatch",
+      "cleanup pending",
+      "attempt mismatch",
+    ];
+    const checks = faults.map((fault) =>
+      t.test(fault, async (t) => {
+        const f = await volatileAbsenceFixture(t);
+        const attempt = await f.open();
+        if (fault !== "start before allocation") await f.allocate();
+        let retired = null;
+        let dispatch = null;
+        if (fault !== "no retirement") {
+          if (fault === "process boot differs from provenance")
+            f.reboot("99999999-8888-7777-6666-555555555555");
+          ({ executionProcess: retired } = await f.start());
+          if (
+            [
+              "ready receipt",
+              "non-preparation between admissions",
+              "unbound dispatch",
+            ].includes(fault)
+          )
+            dispatch = await f.admit();
+          if (fault === "non-preparation between admissions") {
+            await f.extend();
+            dispatch = await f.admit(replacementDispatchId);
+          }
+          await f.stop();
+        }
+        switch (fault) {
+          case "different retirement":
+            retired = { ...retired, pid: retired.pid + 1 };
+            break;
+          case "inspection-only retirement fields":
+            retired = { ...retired, status: "dead", previousBoot: true };
+            break;
+          case "start before allocation":
+            await f.allocate();
+            break;
+          case "second process":
+            await f.start();
+            await f.stop();
+            break;
+          case "observation drift":
+            await f.addObservationDrift(attempt.revision);
+            break;
+          case "ready receipt":
+            await f.transition(dispatchActivity(dispatch, true));
+            dispatch = await f.admit(replacementDispatchId);
+            break;
+          case "unbound dispatch":
+            dispatch = null;
+            break;
+          case "cleanup pending":
+            await f.transition({
+              actor: "runner",
+              phase: "environment",
+              kind: "cleanup-pending",
+              message: "Execution storage remains pending.",
+            });
+            break;
+          case "attempt mismatch":
+            await f.observe();
+            break;
+        }
+        if (fault !== "same boot")
+          f.reboot(fault === "unavailable boot" ? null : nextBoot);
+        const before = await f.journal();
+        const state = await f.load();
+        assert.equal(
+          await f.store.assessVolatileAbsence(f.lease, { retired, dispatch }),
+          null,
+        );
+        await assert.rejects(
+          f.store.clearAbsentExecutionResource(
+            f.lease,
+            {
+              revision: state.revision,
+              resource: state.executionResource,
+              retired,
+              dispatch,
+            },
+            assert.fail,
+          ),
+          { code: "ERR_EXECUTION_RESOURCE_ACTIVE" },
+        );
+        assert.equal(await f.journal(), before);
+        assert.deepEqual(await f.load(), state);
+      }),
+    );
+    await Promise.all(checks);
+  },
+);
+
+test("volatile absence refuses blockers that predate the attempt", async (t) => {
+  for (const blocker of ["availability", "append"]) {
+    await t.test(blocker, async (t) => {
+      const f = await volatileAbsenceFixture(t);
+      await f.open(blocker);
+      await f.allocate();
+      await f.start();
+      const retired = await f.stop();
+      f.reboot();
+      const before = await f.journal();
+      assert.equal(await f.store.assessVolatileAbsence(f.lease), null);
+      await assert.rejects(
+        f.store.clearAbsentExecutionResource(
+          f.lease,
+          { revision: retired.revision, resource: retired.executionResource },
+          assert.fail,
+        ),
+        { code: "ERR_EXECUTION_RESOURCE_ACTIVE" },
+      );
+      assert.equal(await f.journal(), before);
+    });
+  }
+});
+
+test("volatile absence refuses retained writable-loss and scratch metadata", async (t) => {
+  const f = await volatileAbsenceFixture(t);
+  await f.open();
+  await f.allocate();
+  await f.start();
+  await f.stop();
+  f.reboot();
+  const { run: state, ...history } = await f.store.loadRunHistory(f.runId, {
+    stream: true,
+    includeMigrationProof: true,
+  });
+  assert.equal(
+    (await f.store.assessVolatileAbsence(f.lease)).kind,
+    "candidate",
+  );
+  // Journal continuity restricts new attempts and resource transitions while
+  // these proofs are retained. Exercise the certificate's metadata guard on
+  // an otherwise qualifying prefix from the real store.
+  for (const field of [
+    "pendingRetainedWritableLoss",
+    "retainedScratchFailure",
+  ]) {
+    assert.equal(
+      await certifyVolatileAbsence(
+        { ...history, state, [field]: { retained: true } },
+        {},
+        nextBoot,
+        () => true,
+      ),
+      null,
+    );
+  }
+});
+
+test("volatile absence clear requires the same revision and exact confirmation", async (t) => {
+  const f = await volatileAbsenceFixture(t);
+  await f.open();
+  await f.allocate();
+  await f.start();
+  await f.stop();
+  f.reboot();
+  const candidate = await f.store.assessVolatileAbsence(f.lease);
+  assert.equal(candidate.kind, "candidate");
+  const before = await f.journal();
+  for (const confirm of [undefined, "absent", () => "present"]) {
+    await assert.rejects(
+      f.store.clearAbsentExecutionResource(f.lease, candidate, confirm),
+      { code: "ERR_EXECUTION_RESOURCE_ACTIVE" },
+    );
+  }
+  await assert.rejects(
+    f.store.clearAbsentExecutionResource(f.lease, candidate, () => {
+      throw new Error("Confirmation failed.");
+    }),
+    /Confirmation failed/u,
+  );
+  await assert.rejects(
+    f.store.clearAbsentExecutionResource(
+      f.lease,
+      {
+        ...candidate,
+        resource: {
+          ...candidate.resource,
+          directory: { device: "1", inode: "7" },
+        },
+      },
+      assert.fail,
+    ),
+    { code: "ERR_EXECUTION_RESOURCE_ACTIVE" },
+  );
+  assert.equal(await f.journal(), before);
+
+  const changed = await f.extend();
+  assert.equal(
+    (await f.store.assessVolatileAbsence(f.lease)).kind,
+    "candidate",
+  );
+  const edited = await f.journal();
+  await assert.rejects(
+    f.store.clearAbsentExecutionResource(f.lease, candidate, assert.fail),
+    { code: "ERR_RUN_REVISION_CHANGED" },
+  );
+  assert.equal(await f.journal(), edited);
+
+  const current = await f.store.assessVolatileAbsence(f.lease);
+  await f.stopRequest();
+  const stopped = await f.journal();
+  assert.deepEqual(await f.store.assessVolatileAbsence(f.lease), {
+    kind: "stop",
+  });
+  await assert.rejects(
+    f.store.clearAbsentExecutionResource(f.lease, current, assert.fail),
+    { code: "ERR_STOP_RECONCILIATION_REQUIRED" },
+  );
+  assert.equal(await f.journal(), stopped);
+  const replayed = await f.cold().loadRun(f.runId);
+  assert.deepEqual(replayed.executionResource, changed.executionResource);
+  assert.equal(replayed.stopRequest.kind, "pause_requested");
 });
 
 function atEnvelope(

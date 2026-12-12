@@ -49,6 +49,11 @@ const LAZY_ROLES = Object.freeze(["auditor"]);
 
 export const auditPipeline = Object.freeze({
   id: "audit",
+  quiescentCheckpoint: ({ pipelineState: state }) =>
+    state.pendingEdit === null &&
+    state.pendingClarificationAppend === null &&
+    state.publication.pending === null &&
+    state.publication.temporary === null,
   stateVersion: 12,
   migrations: Object.freeze({
     1: ({ pipelineState }) => ({

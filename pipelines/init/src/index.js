@@ -53,6 +53,15 @@ const ROLES = Object.freeze(["planner", "reviewer"]);
 const LAZY_ROLES = Object.freeze(["planner"]);
 export const initPipeline = Object.freeze({
   id: "init",
+  quiescentCheckpoint: ({ pipelineState: state }) =>
+    state.pendingEdit === null &&
+    !state.questionAppendPending &&
+    state.productDecision === null &&
+    state.transcriptAppendHash === null &&
+    (state.publication === null ||
+      (state.publication.pending === null &&
+        state.publication.prepared === true)) &&
+    (state.guidanceIntent === null || state.guidanceReceipt !== null),
   stateVersion: 4,
   // Existing evidence and its binding algorithm remain authentic. Reinspection
   // follows the saved inspection version; migration grants no new allowance.

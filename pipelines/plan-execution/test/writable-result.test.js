@@ -731,6 +731,7 @@ for (const phase of ["IMPLEMENT", "RESOLVE_FINDINGS"]) {
     let exhausted = false;
     let publicationInterrupted = false;
     let resumeInterrupted = false;
+    let activeRestatement;
     let retryCheckpoint;
     const fixture = await createFixture(t, {
       workWorker: [
@@ -758,6 +759,8 @@ for (const phase of ["IMPLEMENT", "RESOLVE_FINDINGS"]) {
             "preserved candidate\n",
           );
         else if (!exhausted) {
+          if (phase === "RESOLVE_FINDINGS" && request.access === "read-only")
+            activeRestatement = fixture.currentRun;
           exhausted = true;
           throw outputExhaustion();
         } else {
@@ -838,6 +841,30 @@ for (const phase of ["IMPLEMENT", "RESOLVE_FINDINGS"]) {
       );
     }
     if (phase === "RESOLVE_FINDINGS") {
+      assert.ok(activeRestatement);
+      assert.doesNotThrow(() =>
+        planExecutionPipeline.workflow.validateRun(activeRestatement),
+      );
+      assert.equal(activeRestatement.pause, null);
+      assert.deepEqual(activeRestatement.activeTurn, {
+        role: "worker",
+        phase: "writable-result",
+      });
+      assert.equal(activeRestatement.pipelineState.workflowState, phase);
+      assert.equal(activeRestatement.pipelineState.pendingCommit, null);
+      assert.equal(activeRestatement.pipelineState.pendingEdit, null);
+      assert.equal(
+        activeRestatement.pipelineState.pendingClarificationAppend,
+        null,
+      );
+      assert.equal(
+        activeRestatement.pipelineState.writableResult.stage,
+        "correcting",
+      );
+      assert.equal(
+        planExecutionPipeline.quiescentCheckpoint(activeRestatement),
+        false,
+      );
       await assert.rejects(
         fixture.run(),
         /Resume publication response interrupted/u,

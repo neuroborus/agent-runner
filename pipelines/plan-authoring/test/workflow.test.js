@@ -63,6 +63,20 @@ import {
 } from "../../../test/support/authentication.js";
 
 const executeFile = promisify(execFile);
+
+test("volatile absence requires a quiescent authoring checkpoint", () => {
+  const { quiescentCheckpoint } = planAuthoringPipeline;
+  const state = createPlanAuthoringState();
+  assert.equal(quiescentCheckpoint({ pipelineState: state }), true);
+  for (const field of ["pendingEdit", "pendingClarificationAppend"]) {
+    assert.equal(
+      quiescentCheckpoint({ pipelineState: { ...state, [field]: {} } }),
+      false,
+      field,
+    );
+  }
+});
+
 const SOURCE_SESSION = "11111111-1111-4111-8111-111111111111";
 const ROLE_SESSIONS = Object.freeze({
   planner: "22222222-2222-4222-8222-222222222222",

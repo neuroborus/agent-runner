@@ -49,6 +49,38 @@ without changing stale-revision, ownership, compatibility, or receipt rules.
 The owning [execution specification](../../../pipelines/plan-execution/docs/SPEC.md)
 defines eligibility and revalidation; the state layer owns all journal I/O.
 
+## Volatile absence certificate
+
+The leased state store can assess an envelope-35 Claude allocation whose
+tmpfs provenance is bound to the active read-only turn's own attempt. It
+drains the byte-certified replay from the same snapshot used for assessment.
+The proof requires an exact process registration and retirement. The
+retirement event supplies the persisted process record even after a crash
+between retirement and assessment. Its boot ID must match the allocation
+claim, and a separately available current boot ID must differ.
+
+The turn's attempt may open and extend observation evidence while it remains
+the latest active attempt. Resource events may only publish the bound intent
+and complete that allocation. One start and one stop may only set and clear
+the process record. Detached recovery admissions change no state fields and
+must follow registration. Those event rules permit revision and timestamp
+updates. Every superseded admission's interval up to its successor must also
+contain only recovery preparation, with no ready receipt. The final admission
+must match the supplied dispatch and its expected revision. An ordinary
+resume without a dispatch requires a history without admissions.
+
+All other activity after the turn start, including a prior cleanup refusal,
+invalidates the proof. A terminal checkpoint, a pipeline-owned pending
+interaction or effect, or retained pause, retry, preparation or scratch
+evidence also refuses certification. A pending stop takes precedence and
+leaves resource custody for stop reconciliation.
+
+Clearing re-certifies under the same mutation lock used for stop admission.
+The assessed revision and exact resource must still match. The journal
+requires an exact `"absent"` result from the caller's confirmation callback
+immediately before appending the resource-cleaned event. A stale assessment,
+refusal or exception appends no clear.
+
 ## Write-ahead publication and certified replay
 
 Each state transition is a small write-ahead transaction:

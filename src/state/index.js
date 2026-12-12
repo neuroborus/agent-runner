@@ -1,3 +1,4 @@
+// The store also exposes leased volatile-absence assessment and clearing.
 export {
   createRunStore,
   matchesRunMigration,

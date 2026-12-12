@@ -34,6 +34,7 @@ import {
   CHECK_AND_FIX_SCHEMA,
   CLEAN_CONFIRM_SCHEMA,
   FINALIZATION_SCHEMA,
+  FINDING_RECOVERY_SCHEMA,
   FINDING_RESOLUTION_SCHEMA,
   STAGNATION_SCHEMA,
 } from "../src/schemas.js";
@@ -210,7 +211,16 @@ test("accepts only runner-owned hygiene failures and exact whitespace handoff st
       return { status: "whitespace", tracked: false, paths: [], omitted: 3 };
     },
   });
+  let handoffRun;
+  const transition = fixture.runtime.transition;
+  fixture.runtime.transition = async (...args) => {
+    const run = await transition(...args);
+    if (run.pipelineState.workflowState === "HANDOFF") handoffRun = run;
+    return run;
+  };
   await fixture.run();
+  assert.doesNotThrow(() => polishingPipeline.workflow.validateRun(handoffRun));
+  assert.equal(polishingPipeline.quiescentCheckpoint(handoffRun), false);
   const failed = fixture.transitions.find(
     ({ patch }) => patch.pipelineState.finalizationResult?.status === "FAIL",
   ).patch.pipelineState;
@@ -240,9 +250,7 @@ test("accepts only runner-owned hygiene failures and exact whitespace handoff st
     );
   }
 
-  const handoff = fixture.transitions.findLast(
-    ({ patch }) => patch.pipelineState.workflowState === "HANDOFF",
-  ).patch.pipelineState;
+  const handoff = handoffRun.pipelineState;
   const stopped = (pause, workflowState = "FAILED") => ({
     ...fixture.currentRun,
     pipelineState: { ...handoff, workflowState },
@@ -2236,10 +2244,17 @@ test("stagnation rationale follows the strict plain-text contract", () => {
   }
 });
 
-async function exhaustedResolutionRun(t) {
+async function exhaustedResolutionRun(t, onRestatement) {
   const invalid = resolution("FIX", "R1");
   invalid.decisions[0].reason = "";
   const fixture = await createFixture(t, {
+    onRoleRun(_role, request) {
+      if (
+        request.schema === FINDING_RECOVERY_SCHEMA &&
+        request.access === "read-only"
+      )
+        onRestatement?.(fixture.currentRun);
+    },
     reviewer: [
       bootstrapReady("Reviewer"),
       candidateApproved(),
@@ -2289,7 +2304,26 @@ test("version 20 migrates pending and terminal runs without inferring a report c
 });
 
 test("finding-resolution correction checkpoints and pauses stay strictly bound", async (t) => {
-  const run = await exhaustedResolutionRun(t);
+  let restating;
+  const run = await exhaustedResolutionRun(t, (checkpoint) => {
+    restating = checkpoint;
+  });
+  assert.ok(restating);
+  assert.doesNotThrow(() => polishingPipeline.workflow.validateRun(restating));
+  assert.equal(restating.pause, null);
+  assert.deepEqual(restating.activeTurn, {
+    role: "worker",
+    phase: "resolve-findings",
+  });
+  assert.equal(restating.pipelineState.priorStaging, null);
+  assert.equal(restating.pipelineState.pendingEdit, null);
+  assert.equal(restating.pipelineState.pendingClarificationAppend, null);
+  assert.equal(restating.pipelineState.polishReportRestatement, null);
+  assert.equal(
+    restating.pipelineState.resolutionCorrection.stage,
+    "correcting",
+  );
+  assert.equal(polishingPipeline.quiescentCheckpoint(restating), false);
   const correction = run.pipelineState.resolutionCorrection;
   assert.equal(correction.stage, "exhausted");
   assert.deepEqual(correction.diagnostics, [
@@ -2917,7 +2951,7 @@ test("v27 restatement state is initialized, bounded and bound to its offer", asy
   const initial = createPolishingState({ settings: SETTINGS });
   assert.equal(initial.polishStarted, false);
   assert.equal(initial.polishReportRestatement, null);
-  const { offered } = await restatementOffer(t);
+  const { fixture, offered } = await restatementOffer(t);
   const record = offered.pipelineState.polishReportRestatement;
   const withRecord = (patch, run = offered) => ({
     ...run,
@@ -2993,9 +3027,19 @@ test("v27 restatement state is initialized, bounded and bound to its offer", asy
       },
     }),
   );
-  // A settled record is inert beside later ordinary turns.
-  const { fixture } = await restatementOffer(t);
+  let consumed;
+  const transition = fixture.runtime.transition;
+  fixture.runtime.transition = async (...args) => {
+    const run = await transition(...args);
+    if (run.pipelineState.polishReportRestatement?.stage === "consumed")
+      consumed = run;
+    return run;
+  };
   await fixture.run();
+  assert.doesNotThrow(() => polishingPipeline.workflow.validateRun(consumed));
+  assert.equal(polishingPipeline.quiescentCheckpoint(consumed), false);
+
+  // A settled record is inert beside later ordinary turns.
   const settled = fixture.currentRun;
   assert.equal(settled.pipelineState.polishReportRestatement.stage, "settled");
   assert.doesNotThrow(() =>

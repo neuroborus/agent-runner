@@ -1651,20 +1651,27 @@ test("version 13 migration invalidates active gates and preserves terminal proof
         consumed === undefined &&
         run.pipelineState.pendingCommit?.status === "consumed"
       ) {
-        consumed = run.pipelineState;
+        consumed = run;
       }
     },
   });
   await consumedFixture.run();
+  assert.doesNotThrow(() =>
+    planExecutionPipeline.workflow.validateRun(consumed),
+  );
+  assert.equal(planExecutionPipeline.quiescentCheckpoint(consumed), false);
   const verificationOnly = migratePlanExecutionStateV13({
-    pipelineState: versionThirteenState(consumed),
+    pipelineState: versionThirteenState(consumed.pipelineState),
   });
   assert.equal(verificationOnly.workflowState, "COMMIT");
   assert.equal(verificationOnly.pendingCommit.status, "consumed");
-  assert.deepEqual(verificationOnly.pendingCommit, consumed.pendingCommit);
+  assert.deepEqual(
+    verificationOnly.pendingCommit,
+    consumed.pipelineState.pendingCommit,
+  );
   assert.equal(
     verificationOnly.candidateReviewedFingerprint,
-    consumed.reviewedFingerprint,
+    consumed.pipelineState.reviewedFingerprint,
   );
   assert.doesNotThrow(() => normalizePipelineState(verificationOnly));
 });
@@ -3299,14 +3306,34 @@ test("pending clarification append is closed, checkpoint-bound and grants no leg
   const fixture = await createFixture(t, {
     worker: [clarificationQuestions()],
     onTransition(run) {
-      if (run.pipelineState.pendingClarificationAppend !== null) {
+      if (
+        saved === undefined &&
+        run.pipelineState.pendingClarificationAppend !== null
+      ) {
         saved = structuredClone(run);
         throw interruption;
       }
     },
   });
+  assert.doesNotThrow(() =>
+    planExecutionPipeline.workflow.validateRun(fixture.currentRun),
+  );
+  assert.equal(
+    planExecutionPipeline.quiescentCheckpoint(fixture.currentRun),
+    true,
+  );
   await assert.rejects(fixture.run(), (cause) => cause === interruption);
   assert.doesNotThrow(() => planExecutionPipeline.workflow.validateRun(saved));
+  assert.equal(saved.pause, null);
+  assert.equal(saved.pipelineState.pendingCommit, null);
+  assert.equal(saved.pipelineState.pendingEdit, null);
+  assert.equal(saved.pipelineState.writableResult, null);
+  assert.equal(saved.pipelineState.workflowState, "CLARIFY");
+  assert.equal(
+    saved.pipelineState.pendingClarificationAppend.checkpoint.workflowState,
+    saved.pipelineState.workflowState,
+  );
+  assert.equal(planExecutionPipeline.quiescentCheckpoint(saved), false);
 
   for (const mutate of [
     (run) => {
@@ -3382,6 +3409,14 @@ test("pending clarification append is closed, checkpoint-bound and grants no leg
     }),
   );
   assert.throws(() => planExecutionPipeline.migrations[42](saved));
+
+  const waiting = await fixture.run();
+  assert.doesNotThrow(() =>
+    planExecutionPipeline.workflow.validateRun(waiting),
+  );
+  assert.equal(waiting.pipelineState.pendingClarificationAppend, null);
+  assert.notEqual(waiting.pipelineState.pendingEdit, null);
+  assert.equal(planExecutionPipeline.quiescentCheckpoint(waiting), false);
 });
 
 test("legacy clarification ownership is explicit and preflight-paused state never selects current resources", () => {

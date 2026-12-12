@@ -1759,6 +1759,15 @@ for (const [kind, boundary, mode] of [
     });
     const service = fixture.runtime.clarifications;
     const transition = fixture.runtime.transition;
+    if (questions && boundary === "intent") {
+      assert.doesNotThrow(() =>
+        polishingPipeline.workflow.validateRun(fixture.currentRun),
+      );
+      assert.equal(
+        polishingPipeline.quiescentCheckpoint(fixture.currentRun),
+        true,
+      );
+    }
     let editors = 0;
     fixture.runtime.transition = async (patch, options) => {
       const result = await transition(patch, options);
@@ -1803,6 +1812,22 @@ for (const [kind, boundary, mode] of [
       assert.notEqual(saved.pipelineState.pendingClarificationAppend, null);
       assert.equal(saved.pipelineState.pendingEdit, null);
       assert.equal(saved.counters[counter], 0);
+      if (questions && boundary === "intent") {
+        assert.doesNotThrow(() =>
+          polishingPipeline.workflow.validateRun(saved),
+        );
+        assert.equal(saved.pause, null);
+        assert.equal(saved.pipelineState.workflowState, "CLARIFY");
+        assert.equal(
+          saved.pipelineState.pendingClarificationAppend.checkpoint
+            .workflowState,
+          saved.pipelineState.workflowState,
+        );
+        assert.equal(saved.pipelineState.priorStaging, null);
+        assert.equal(saved.pipelineState.resolutionCorrection, null);
+        assert.equal(saved.pipelineState.polishReportRestatement, null);
+        assert.equal(polishingPipeline.quiescentCheckpoint(saved), false);
+      }
       if (!questions) {
         for (const field of ["decision", "workReport"]) {
           const malformed = structuredClone(saved);
@@ -1839,6 +1864,11 @@ for (const [kind, boundary, mode] of [
         : "product_decision_required",
     );
     assert.equal(paused.pipelineState.pendingClarificationAppend, null);
+    if (questions && boundary === "intent") {
+      assert.doesNotThrow(() => polishingPipeline.workflow.validateRun(paused));
+      assert.notEqual(paused.pipelineState.pendingEdit, null);
+      assert.equal(polishingPipeline.quiescentCheckpoint(paused), false);
+    }
     assert.equal(paused.counters[counter], 1);
     const resultBytes = await readFile(path, "utf8");
     assert.equal(paused.hashes.executionClarifications, hash(resultBytes));

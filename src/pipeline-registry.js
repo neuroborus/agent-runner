@@ -189,6 +189,16 @@ function validatePipelineCheckpoint(run) {
   getPipeline(run.pipelineId)?.validateCheckpoint?.(run);
 }
 
+function allowsVolatileAbsence(run) {
+  const pipeline = getPipeline(run.pipelineId);
+  try {
+    pipeline?.validateCheckpoint?.(run);
+    return pipeline?.quiescentCheckpoint?.(run) === true;
+  } catch {
+    return false;
+  }
+}
+
 function mayRetireConfigurationGuard(run) {
   return (
     getPipeline(run.pipelineId)?.mayRetireConfigurationGuard?.(run) === true
@@ -220,6 +230,7 @@ export function createRunStore(options) {
     mayRetireConfigurationGuard,
     validatePipelineCheckpoint,
     allowsWritableTurnLoss,
+    allowsVolatileAbsence,
   });
 }
 

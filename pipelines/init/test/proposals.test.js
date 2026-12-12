@@ -47,6 +47,30 @@ import {
 const HASH = "a".repeat(64);
 const OTHER = "b".repeat(64);
 
+test("volatile absence requires init clarification and setup to be quiescent", () => {
+  const { quiescentCheckpoint } = initPipeline;
+  const state = createInitState();
+  const check = (patch) =>
+    quiescentCheckpoint({ pipelineState: { ...state, ...patch } });
+  assert.equal(check({}), true);
+  for (const pending of [
+    { pendingEdit: {} },
+    { questionAppendPending: true },
+    { productDecision: {} },
+    { publication: { pending: {} } },
+    { guidanceIntent: {} },
+  ])
+    assert.equal(check(pending), false);
+  assert.equal(
+    check({
+      publication: { pending: null, prepared: true },
+      guidanceIntent: {},
+      guidanceReceipt: {},
+    }),
+    true,
+  );
+});
+
 test("external finalization references only the target's finalization skills", () => {
   const finalization = ".agents/skills/finalization/SKILL.md";
   const unrelated = ".agents/skills/test-authoring/SKILL.md";

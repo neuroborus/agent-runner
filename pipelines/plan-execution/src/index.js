@@ -2624,6 +2624,11 @@ export const planExecutionPipeline = Object.freeze({
     )
       migrateRecoveryCheckpoint(run);
   },
+  quiescentCheckpoint: ({ pipelineState: state }) =>
+    state.pendingEdit === null &&
+    state.pendingClarificationAppend === null &&
+    state.pendingCommit === null &&
+    !["correcting", "consumed"].includes(state.writableResult?.stage),
   async prepareRecovery(run, history) {
     await prepareLegacyConfirmationRecovery(
       run,

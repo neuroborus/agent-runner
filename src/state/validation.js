@@ -1315,6 +1315,10 @@ export function normalizeStopRequest(value, state) {
   };
 }
 
+export function isBootId(value) {
+  return typeof value === "string" && BOOT_ID_PATTERN.test(value);
+}
+
 export function validateProcessIdentity(value) {
   if (value === null) return null;
   if (
@@ -1322,8 +1326,7 @@ export function validateProcessIdentity(value) {
     typeof value !== "object" ||
     Array.isArray(value) ||
     Object.keys(value).length !== 2 ||
-    typeof value.bootId !== "string" ||
-    !BOOT_ID_PATTERN.test(value.bootId) ||
+    !isBootId(value.bootId) ||
     typeof value.startTicks !== "string" ||
     !/^(?:0|[1-9][0-9]{0,31})$/u.test(value.startTicks)
   ) {
@@ -1673,11 +1676,7 @@ function normalizeExecutionResourceProvenance(value, allocationClaim) {
     fail("Resource provenance is invalid.");
 
   const { bootId, fileSystem } = value;
-  if (
-    typeof bootId !== "string" ||
-    !BOOT_ID_PATTERN.test(bootId) ||
-    fileSystem !== "tmpfs"
-  )
+  if (!isBootId(bootId) || fileSystem !== "tmpfs")
     fail("Resource provenance is invalid.");
   if (allocationClaim) return { bootId, fileSystem };
 

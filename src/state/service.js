@@ -99,6 +99,7 @@ import {
   createWorkspacePreparation,
   createWorkspacePreparationService,
 } from "./workspace-preparation.js";
+import { certifyVolatileAbsence } from "./volatile-absence.js";
 import {
   canMigrateRun,
   isMigrationActivity,
@@ -334,6 +335,7 @@ export function createRunStore({
   mayRetireConfigurationGuard = null,
   validatePipelineCheckpoint = null,
   allowsWritableTurnLoss = null,
+  allowsVolatileAbsence = null,
   ownerProbeIntervalMs = 1000,
 } = {}) {
   if (typeof stateRoot !== "string" || !isAbsolute(stateRoot)) {
@@ -366,6 +368,8 @@ export function createRunStore({
       typeof validatePipelineCheckpoint !== "function") ||
     (allowsWritableTurnLoss !== null &&
       typeof allowsWritableTurnLoss !== "function") ||
+    (allowsVolatileAbsence !== null &&
+      typeof allowsVolatileAbsence !== "function") ||
     typeof onStorageClearBoundary !== "function" ||
     typeof clock !== "function" ||
     typeof runIdFactory !== "function" ||
@@ -3038,6 +3042,102 @@ export function createRunStore({
             record.processIdentity.bootId !== localIdentity.bootId,
         });
   }
+
+  async function certifyAbsentResource(
+    runDirectory,
+    snapshot,
+    { retired, dispatch },
+  ) {
+    if (stopIsPending(snapshot.state)) return { kind: "stop" };
+    const identity = await processIdentity(processId);
+    return certifyVolatileAbsence(
+      {
+        ...snapshot,
+        events: journal.replaySnapshot(runDirectory, snapshot, true),
+      },
+      {
+        retired,
+        dispatch: dispatch == null ? null : normalizeRecoveryDispatch(dispatch),
+      },
+      identity?.bootId,
+      allowsVolatileAbsence,
+    );
+  }
+
+  async function assessVolatileAbsence(lease, options = {}) {
+    return runLeases.runExclusive(lease, async ({ record, runDirectory }) => {
+      const snapshot = await loadSnapshot(runDirectory, record.runId);
+      return deepFreeze(
+        await certifyAbsentResource(runDirectory, snapshot, options),
+      );
+    });
+  }
+
+  async function clearAbsentExecutionResource(
+    lease,
+    { revision, resource, retired, dispatch } = {},
+    confirm,
+  ) {
+    if (typeof confirm !== "function")
+      throw new RunStoreError("An absence confirmation callback is required.", {
+        code: "ERR_EXECUTION_RESOURCE_ACTIVE",
+      });
+
+    // The run lease uses the same mutation lock as operator stop admission.
+    return runLeases.runExclusive(lease, async ({ record, runDirectory }) => {
+      const snapshot = await loadSnapshot(runDirectory, record.runId);
+      const candidate = await certifyAbsentResource(runDirectory, snapshot, {
+        retired,
+        dispatch,
+      });
+      if (candidate?.kind === "stop")
+        throw new RunStoreError(
+          "Operator stop must reconcile execution storage.",
+          { code: "ERR_STOP_RECONCILIATION_REQUIRED" },
+        );
+      if (snapshot.state.revision !== revision)
+        throw new RunStoreError("Absence assessment revision is stale.", {
+          code: "ERR_RUN_REVISION_CHANGED",
+        });
+      const refuse = () =>
+        new RunStoreError("Execution storage absence cannot be confirmed.", {
+          code: "ERR_EXECUTION_RESOURCE_ACTIVE",
+        });
+      if (
+        candidate?.kind !== "candidate" ||
+        !isDeepStrictEqual(candidate.resource, resource)
+      )
+        throw refuse();
+
+      const next = normalizeRunState(
+        {
+          ...snapshot.state,
+          executionResource: null,
+          revision: revision + 1,
+          updatedAt: timestamp(snapshot.state.updatedAt),
+        },
+        record.runId,
+      );
+      await journal.appendTransition(
+        runDirectory,
+        next,
+        snapshot,
+        {
+          actor: "runner",
+          phase: "execution",
+          kind: "resource-cleaned",
+          message: "Owned execution storage confirmed absent.",
+        },
+        {
+          beforeAppend: async () => {
+            if ((await confirm()) !== "absent") throw refuse();
+          },
+        },
+      );
+      return deepFreeze(next);
+    });
+  }
+
   return Object.freeze({
     captureWorkspacePreparation: workspacePreparation.capture,
     capturePreservation: preservation.capture,
@@ -3051,6 +3151,8 @@ export function createRunStore({
     startObservationAttempt,
     recordObservationBatch,
     recordExecutionResource,
+    assessVolatileAbsence,
+    clearAbsentExecutionResource,
     recordStorageCustody: storageCustody.record,
     confirmStorageProcessClear: storageCustody.confirmProcessClear,
     hasPendingRetainedWritableLoss,

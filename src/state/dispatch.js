@@ -83,13 +83,17 @@ export function isRecoveryPreparation(previous, event) {
       event.state.executionResource !== null)
   )
     return false;
+  return changesOnly(previous, event.state, fields);
+}
+
+export function changesOnly(previous, next, fields) {
   const omit = (state) =>
     Object.fromEntries(
       Object.entries(state).filter(
         ([field]) => !["revision", "updatedAt", ...fields].includes(field),
       ),
     );
-  return isDeepStrictEqual(omit(previous), omit(event.state));
+  return isDeepStrictEqual(omit(previous), omit(next));
 }
 
 export function normalizeRecoveryDispatch(value) {

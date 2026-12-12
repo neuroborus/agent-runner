@@ -14,6 +14,12 @@ through its static descriptor. The descriptor also selects the active roles
 from its resolved settings, including all mode semantics; pipeline states remain
 workspace-owned rather than becoming root runtime policy.
 
+For [volatile absence certification](../recovery/journal.md#volatile-absence-certificate),
+`quiescentCheckpoint(run)` declares whether the pipeline has any pending
+interaction, effect or consumed restatement at that checkpoint. The registry
+requires checkpoint validation to pass and the predicate to return true.
+Without the predicate, the checkpoint cannot qualify.
+
 The root CLI owns `--clarify` as a common run-lifecycle option. Role and
 pipeline-specific options remain in pipeline descriptors.
 

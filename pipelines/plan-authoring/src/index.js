@@ -420,6 +420,8 @@ export function migratePlanAuthoringStateV6(run) {
 
 export const planAuthoringPipeline = Object.freeze({
   id: PLAN_AUTHORING_PIPELINE_ID,
+  quiescentCheckpoint: ({ pipelineState: state }) =>
+    state.pendingEdit === null && state.pendingClarificationAppend === null,
   assertCatalogTransition,
   matchesCatalogReservation,
   stateVersion: PLAN_AUTHORING_STATE_VERSION,
