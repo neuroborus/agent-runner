@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { migratePlanExecutionStateV27 } from "../src/index.js";
+import {
+  migratePlanExecutionStateV27,
+  planExecutionPipeline,
+} from "../src/index.js";
 import {
   APPLICABILITY_BATCH_SCHEMA,
   REPOSITORY_DISCOVERY_SCHEMA,
@@ -1256,6 +1259,94 @@ test("one-step discovery correction and Reviewer-only checks derive singleton co
     Object.values(fixture.calls)
       .flat()
       .every(({ access }) => access === "read-only"),
+  );
+});
+
+test("a catalog report after the spent Worker correction fails with its initial bootstrap boundary", async (t) => {
+  const missing = "node validation.js";
+  const fixture = await createFixture(t, {
+    worker: [
+      clarificationReady(),
+      {
+        ...bootstrapReady("Worker"),
+        requiredChecks: [{ id: "C1", command: "git diff --cached --check" }],
+      },
+      bootstrapReady("Corrected Worker"),
+    ],
+    onRoleRun(role, request) {
+      if (
+        role !== "worker" ||
+        request.schema !== SINGLETON_APPLICABILITY_SCHEMA
+      )
+        return;
+      return {
+        result: {
+          status: "CATALOG_CORRECTION_REQUIRED",
+          unitId: supplied(request).unitId,
+          missingCommands: [missing],
+          missingInfrastructure: [],
+          capabilityRequirements: [],
+          environmentBlockers: [],
+        },
+      };
+    },
+    onTransition: pauseBeforeWrites,
+  });
+  const code = "ERR_INVALID_PLAN_EXECUTION_OUTPUT";
+  await assert.rejects(fixture.run(), (error) => error.code === code);
+  const failed = fixture.currentRun;
+  assert.equal(failed.pipelineState.workflowState, "FAILED");
+  assertExecutionRun(failed);
+  assert.deepEqual(failed.pause, {
+    reason: "internal_failure",
+    code,
+    diagnostic: {
+      role: "worker",
+      phase: "bootstrap",
+      contract: "bootstrap-catalog-correction",
+      field: "catalogCorrection",
+      constraint: "role-correction-exhausted",
+    },
+  });
+  const projection = planExecutionPipeline.projections.pause(failed);
+  assert.deepEqual(projection.evidence, [
+    "bootstrap catalog-correction: worker catalogCorrection (role-correction-exhausted).",
+  ]);
+  assert.deepEqual(projection.nextActions, []);
+  const saved = structuredClone(failed);
+  saved.pause.diagnostic.contract = "bootstrap";
+  assert.deepEqual(planExecutionPipeline.projections.pause(saved).evidence, []);
+  const activity = fixture.transitions.find(
+    ({ options }) => options?.activity?.kind === "failed",
+  ).options.activity;
+  assert.ok(
+    activity.message.includes(
+      "(worker/bootstrap catalogCorrection: role-correction-exhausted)",
+    ),
+  );
+  const state = failed.pipelineState;
+  assert.equal(state.bootstrapCorrections.length, 1);
+  assert.ok(
+    state.bootstrapCorrections
+      .flatMap(({ diagnostics }) => diagnostics)
+      .every(({ contract }) => contract === "bootstrap"),
+  );
+  assert.ok(
+    fixture.calls.worker.every(
+      ({ prompt }) => !prompt.includes("Correct this accepted catalog"),
+    ),
+  );
+  assert.equal(state.workerValidation, null);
+  assert.ok(
+    [
+      ...Object.values(fixture.calls).flat(),
+      ...fixture.applicabilityCalls,
+      ...fixture.contextCalls,
+    ].every(({ access }) => access === "read-only"),
+  );
+  assert.doesNotMatch(
+    JSON.stringify([projection, activity]),
+    /node validation\.js/u,
   );
 });
 

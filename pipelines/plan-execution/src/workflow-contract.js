@@ -250,6 +250,12 @@ const OUTPUT_DIAGNOSTIC_FIELDS = Object.freeze([
   "field",
   "constraint",
 ]);
+// Terminal-only initial bootstrap boundaries; correction ledgers keep `bootstrap`.
+export const BOOTSTRAP_FAILURE_CONTRACTS = Object.freeze({
+  discovery: "bootstrap-discovery",
+  "catalog-correction": "bootstrap-catalog-correction",
+  applicability: "bootstrap-applicability",
+});
 const LEGACY_OUTPUT_FAILURE_FIELDS = Object.freeze(["reason", "code"]);
 const OUTPUT_FAILURE_FIELDS = Object.freeze([
   ...LEGACY_OUTPUT_FAILURE_FIELDS,

@@ -514,6 +514,11 @@ only for a wholly new bounded diagnostic batch. Repetition or further invalid
 output pauses for explicit recovery. These limits prevent rejected provider
 output from becoming an unbounded hidden retry loop and do not consume the
 separate code-fix or semantic-evidence budgets.
+When the Runner proves the initial plan-execution bootstrap discovery,
+catalog-correction or applicability boundary of a terminal invalid-output
+failure, status names that boundary and the violated field and constraint,
+without granting a retry; failures without such proof keep their existing
+evidence.
 
 When either coding pipeline resumes candidate review or candidate clean
 confirmation after a model catalog miss, the retry stays bound to the validation

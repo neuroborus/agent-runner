@@ -93,6 +93,7 @@ import {
   WORKFLOW_STATES,
 } from "./workflow.js";
 import {
+  BOOTSTRAP_FAILURE_CONTRACTS,
   CLARIFICATION_CHECKS,
   DEFAULT_FINALIZATION_POLICY,
   EMPTY_TRUSTED_VALIDATION,
@@ -507,6 +508,23 @@ function publicEvidence(
   ) {
     const { field, constraint } = pause.diagnostic;
     return Object.freeze([`finalization: ${field} (${constraint}).`]);
+  }
+  const bootstrapBoundary =
+    pause.reason === "internal_failure" &&
+    pause.code === "ERR_INVALID_PLAN_EXECUTION_OUTPUT" &&
+    isOutputDiagnostic(pause.diagnostic) &&
+    ["worker", "reviewer"].includes(pause.diagnostic.role) &&
+    pause.diagnostic.phase === "bootstrap"
+      ? Object.keys(BOOTSTRAP_FAILURE_CONTRACTS).find(
+          (boundary) =>
+            BOOTSTRAP_FAILURE_CONTRACTS[boundary] === pause.diagnostic.contract,
+        )
+      : undefined;
+  if (bootstrapBoundary !== undefined) {
+    const { role, field, constraint } = pause.diagnostic;
+    return Object.freeze([
+      `bootstrap ${bootstrapBoundary}: ${role} ${field} (${constraint}).`,
+    ]);
   }
   if (pause.reason === "writable_output_invalid") {
     const phase = pause.resumeState;

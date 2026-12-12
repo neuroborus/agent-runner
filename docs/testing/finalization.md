@@ -60,7 +60,8 @@ The fast execution `bounded-bootstrap.test.js` uses lightweight effects to cover
 multi-step discovery and batch acceptance, one-step singleton applicability
 with Reviewer-only checks and legacy assignment-correction replay, persisted
 interruption and reload, role isolation in all modes, output subdivision,
-migration exhaustion pauses, catalog correction, drift, read-only mutation
+migration exhaustion pauses, catalog correction, the labelled terminal
+catalog-correction exhaustion failure, drift, read-only mutation
 guards, compatible inventory migration, and confirmation provenance after
 rediscovery. Pure `bootstrap-units.test.js` owns partition, binding, singleton
 classification, derived coverage, and malformed-coverage rejection. Durable

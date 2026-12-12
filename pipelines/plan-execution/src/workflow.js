@@ -859,6 +859,7 @@ export async function runPlanExecution({
   let legacyRecoveryPersistence = false;
   let commitCheckpointSettlement = false;
   let terminalPreparationFailure;
+  let terminalBootstrapFailure;
   let customCheckpointSettlement = false;
   let replacementCheckpoint = false;
   let writableCheckpointPersistence = false;
@@ -1347,7 +1348,9 @@ Include every listed command exactly once in requiredChecks with its actual cano
     const race = snapshotRace?.describe(cause) ?? null;
     const diagnostic =
       cause?.code === "ERR_INVALID_PLAN_EXECUTION_OUTPUT"
-        ? persistedOutputDiagnostic(cause.diagnostic)
+        ? terminalBootstrapFailure?.cause === cause
+          ? terminalBootstrapFailure.diagnostic
+          : persistedOutputDiagnostic(cause.diagnostic)
         : undefined;
     const diagnosticClass = adapterDiagnosticClass(cause);
     // Runner-owned bootstrap precheck labels never combine with other diagnostics.
@@ -5506,7 +5509,11 @@ ${JSON.stringify(
     return true;
   }
 
-  async function boundedBootstrapRole(role, checkpoint) {
+  async function boundedBootstrapRole(
+    role,
+    checkpoint,
+    { initial = false } = {},
+  ) {
     try {
       return await runBoundedBootstrap({
         role,
@@ -5542,6 +5549,12 @@ ${JSON.stringify(
         fingerprintInfrastructure: validationInfrastructureFingerprint,
         guidance: () =>
           `${finalizationBootstrapInstructions({ ...state().finalizationGuidance, planKind: stepPolicy.kind })}\n\n${trustedValidationInstructions()}`,
+        // Only initial bootstrap labels its terminal failure boundary.
+        recordTerminalFailure: initial
+          ? (cause, diagnostic) => {
+              terminalBootstrapFailure = { cause, diagnostic };
+            }
+          : undefined,
       });
     } catch (cause) {
       if (cause?.code !== "ERR_BOOTSTRAP_UNIT_CAPACITY_EXHAUSTED") throw cause;
@@ -5556,7 +5569,9 @@ ${JSON.stringify(
   }
 
   async function bootstrapRole(role) {
-    const result = await boundedBootstrapRole(role, "bootstrap");
+    const result = await boundedBootstrapRole(role, "bootstrap", {
+      initial: true,
+    });
     if (result === null) {
       return false;
     }

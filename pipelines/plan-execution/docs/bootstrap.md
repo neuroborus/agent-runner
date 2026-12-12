@@ -531,6 +531,23 @@ IDs in frozen procedure order and include every reported requirement. An
 effective revision keeps its inherited command prefix fixed and retains its
 separate applicability and receipt rules.
 
+Initial bounded bootstrap alone records a terminal output failure with a
+terminal-only `diagnostic.contract`: `bootstrap-discovery`,
+`bootstrap-catalog-correction` or `bootstrap-applicability`. The boundary is
+bound at the failing operation's call site, and only for pipeline-constructed
+invalid-output errors carrying this run's contextual diagnostic or a Runner
+assertion's field and constraint; Runner assertions gain the role and
+checkpoint. Catalog-correction exhaustion is the one throw-site label: a catalog
+report made after the shared role attempt is spent fails closed before any
+correction turn, and the Runner records
+`catalogCorrection`/`role-correction-exhausted` before rethrowing the unchanged
+error, which carries no diagnostic. Correction ledgers and pending
+corrections keep `bootstrap`. CLI and MCP status add one evidence line,
+`bootstrap <boundary>: <role> <field> (<constraint>).`, with the unchanged
+explanation, code and next actions. Provider errors, missing or malformed
+diagnostics, validation migration, replacement discovery and legacy records stay
+generic, and nothing grants a retry.
+
 After canonical infrastructure inspection and fingerprinting, verify the prior
 infrastructure binding again. Drift discards the affected work and restarts
 discovery with the same spent allowances. With unchanged prior infrastructure,

@@ -7,6 +7,13 @@ remain in the owning documentation.
 
 ## 2026-12-12
 
+- **Initial bootstrap failures name their Runner-proven boundary.** Terminal
+  output failures in initial bounded bootstrap carry a discovery,
+  catalog-correction or applicability contract into public status through the
+  existing diagnostic record, including catalog-correction exhaustion after the
+  shared role attempt. Unlabelled, provider and legacy failures stay generic,
+  correction ledgers keep `bootstrap`, and nothing is inferred from the
+  top-level code.
 - **Test pruning is an active duty.** The test-authoring skill now requires
   periodic pruning and pruning of every touched test, prioritizing slow suites
   and heavy fast tests. Each expensive test names the unique failure or

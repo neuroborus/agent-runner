@@ -21,7 +21,12 @@ import {
 } from "./bootstrap-progress.js";
 import { validationEvidenceFingerprint as fingerprint } from "./validation-schedule.js";
 import { acceptRevisionValidation } from "./revision-validation.js";
+import { PlanExecutionWorkflowError } from "./errors.js";
 import {
+  BOOTSTRAP_FAILURE_CONTRACTS,
+  hasExactFields,
+  isOutputDiagnostic,
+  isRecord,
   normalizeBootstrapResultCandidate,
   workflowError,
 } from "./workflow-contract.js";
@@ -32,6 +37,37 @@ import {
   REPOSITORY_DISCOVERY_INSTRUCTIONS,
   SINGLETON_APPLICABILITY_INSTRUCTIONS,
 } from "./prompts.js";
+
+// Only a pipeline-constructed invalid-output error proves a Runner-owned
+// violation; provider, foreign and malformed diagnostics stay unlabelled.
+function terminalDiagnostic(cause, context, boundary) {
+  if (
+    !(cause instanceof PlanExecutionWorkflowError) ||
+    cause.code !== "ERR_INVALID_PLAN_EXECUTION_OUTPUT"
+  )
+    return undefined;
+  const contract = BOOTSTRAP_FAILURE_CONTRACTS[boundary];
+  const { diagnostic } = cause;
+  if (isOutputDiagnostic(diagnostic))
+    return diagnostic.role === context.role &&
+      diagnostic.phase === context.phase &&
+      diagnostic.contract === context.contract
+      ? Object.freeze({ ...diagnostic, contract })
+      : undefined;
+  if (
+    !isRecord(diagnostic) ||
+    !hasExactFields(diagnostic, ["field", "constraint"])
+  )
+    return undefined;
+  const labelled = Object.freeze({
+    role: context.role,
+    phase: context.phase,
+    contract,
+    field: diagnostic.field,
+    constraint: diagnostic.constraint,
+  });
+  return isOutputDiagnostic(labelled) ? labelled : undefined;
+}
 
 export async function runBoundedBootstrap({
   role,
@@ -44,8 +80,21 @@ export async function runBoundedBootstrap({
   chargeCorrection,
   fingerprintInfrastructure,
   guidance,
+  recordTerminalFailure,
 }) {
   const context = { role, phase: checkpoint, contract: "bootstrap" };
+  // Report a Runner-proven boundary, then rethrow the unchanged cause.
+  const at = async (boundary, operation) => {
+    try {
+      return await operation();
+    } catch (cause) {
+      const diagnostic = terminalDiagnostic(cause, context, boundary);
+      if (diagnostic !== undefined) recordTerminalFailure?.(cause, diagnostic);
+      throw cause;
+    }
+  };
+  const contractAt = (boundary, request) =>
+    at(boundary, () => runContract(request));
   // A pending correction diagnostic retires only with the work its accepted
   // replacement publishes, so an interruption replays the same correction.
   const retirement = () =>
@@ -103,16 +152,28 @@ export async function runBoundedBootstrap({
       continue;
     }
     if (work === null || work.catalogCorrection !== null) {
+      const boundary = work === null ? "discovery" : "catalog-correction";
       if (work !== null && work.pendingCorrection !== "catalog") {
-        if (correctionAttempt(context) !== 0)
-          throw workflowError(
+        if (correctionAttempt(context) !== 0) {
+          const error = workflowError(
             "Bootstrap catalog correction allowance exhausted.",
             "ERR_INVALID_PLAN_EXECUTION_OUTPUT",
           );
-        await chargeCorrection(context, correctionPatch());
+          recordTerminalFailure?.(
+            error,
+            Object.freeze({
+              ...context,
+              contract: BOOTSTRAP_FAILURE_CONTRACTS["catalog-correction"],
+              field: "catalogCorrection",
+              constraint: "role-correction-exhausted",
+            }),
+          );
+          throw error;
+        }
+        await at(boundary, () => chargeCorrection(context, correctionPatch()));
         work = state().bootstrapProgress[role].work;
       }
-      const result = await runContract({
+      const result = await contractAt(boundary, {
         role,
         checkpoint,
         context,
@@ -203,36 +264,38 @@ export async function runBoundedBootstrap({
       );
       // Catalog replacement invalidates all coverage while retaining both ledgers
       // and the response contract of the work it replaces.
-      work =
-        previous === null
-          ? createBootstrapWork(
-              verifiedScope,
-              result,
-              LIMITS,
-              correctionAttempt(context),
-            )
-          : correctBootstrapCatalog(scope, previous, result, verifiedScope);
-      await save(work, true);
+      await at(boundary, () =>
+        save(
+          previous === null
+            ? createBootstrapWork(
+                verifiedScope,
+                result,
+                LIMITS,
+                correctionAttempt(context),
+              )
+            : correctBootstrapCatalog(scope, previous, result, verifiedScope),
+          true,
+        ),
+      );
       continue;
     }
-    if (work.accepted.length === work.units.length) {
-      if (scope.binding.effectivePlan)
-        await transition(acceptRevisionValidation(state(), role, scope, work));
-      return assembleBootstrapInventory(scope, work);
-    }
+    if (work.accepted.length === work.units.length)
+      return at("applicability", async () => {
+        if (scope.binding.effectivePlan)
+          await transition(
+            acceptRevisionValidation(state(), role, scope, work),
+          );
+        return assembleBootstrapInventory(scope, work);
+      });
     const unit = work.units[work.accepted.length];
-    const request = applicabilityRequest(
-      scope,
-      work.discovery,
-      unit.start,
-      unit.end,
-      work,
+    const request = await at("applicability", () =>
+      applicabilityRequest(scope, work.discovery, unit.start, unit.end, work),
     );
     const previousSubdivisions = state().bootstrapProgress[role].subdivisions;
     // Only persisted singleton work uses the singleton response; all other work,
     // including legacy records, keeps assignment batches.
     const singleton = work.applicability !== undefined;
-    const result = await runContract({
+    const result = await contractAt("applicability", {
       role,
       checkpoint,
       context,
@@ -293,6 +356,6 @@ export async function runBoundedBootstrap({
       if (progress.subdivisions === previousSubdivisions) return null;
       continue;
     }
-    await save(result, true);
+    await at("applicability", () => save(result, true));
   }
 }

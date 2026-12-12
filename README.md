@@ -85,6 +85,9 @@ Read [Candidate gates for execution and polishing](docs/user/pipelines.md#candid
 Read [Plan execution](docs/user/pipelines.md#plan-execution).
 CLI and MCP status report available ownership evidence for terminal precommit
 failures.
+For terminal output failures whose
+[initial-bootstrap boundary](pipelines/plan-execution/docs/bootstrap.md) the
+Runner proves, they name that boundary and the violated field and constraint.
 
 ### Polishing
 

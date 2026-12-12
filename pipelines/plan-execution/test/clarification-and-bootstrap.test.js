@@ -728,7 +728,7 @@ test("fails closed when a classified structured-output correction is also invali
   assert.deepEqual(fixture.currentRun.pause.diagnostic, {
     role: "worker",
     phase: "bootstrap",
-    contract: "bootstrap",
+    contract: "bootstrap-discovery",
     field: "result",
     constraint: "semantic-contract",
   });
@@ -1111,12 +1111,18 @@ test("fails closed after a repeated invalid bootstrap result", async (t) => {
   assert.deepEqual(fixture.currentRun.pause.diagnostic, {
     role: "worker",
     phase: "bootstrap",
-    contract: "bootstrap",
+    contract: "bootstrap-discovery",
     field: "result",
     constraint: "single-object-wrapper",
   });
   assert.deepEqual(fixture.currentRun.pipelineState.bootstrapCorrections, [
-    bootstrapCorrection(fixture.currentRun.pause.diagnostic),
+    bootstrapCorrection({
+      role: "worker",
+      phase: "bootstrap",
+      contract: "bootstrap",
+      field: "result",
+      constraint: "single-object-wrapper",
+    }),
   ]);
   assert.doesNotMatch(JSON.stringify(fixture.transitions), /DO_NOT_PERSIST/u);
 });
@@ -1167,7 +1173,7 @@ test("does not retain bootstrap serialization errors in the workflow cause", asy
   assert.deepEqual(fixture.currentRun.pause.diagnostic, {
     role: "worker",
     phase: "bootstrap",
-    contract: "bootstrap",
+    contract: "bootstrap-discovery",
     field: "result",
     constraint: "serializable-json",
   });
