@@ -50,9 +50,16 @@ read-only mode-specific plan gates precede acceptance. Rejected plans return
 to bounded read-only Worker draft correction without arbitration or writable
 authority. Neither reconstruction nor a corrected draft renews consumed
 proposal allowances.
-An unchanged repair retains its rejected proposal and findings, pausing at
-`effective_plan_output_invalid` for an explicit retry of the same read-only
-repair. It cannot attempt acceptance or retire the rejected report.
+Each repair prompt requires 2–16 commits with exact Conventional Commit
+subjects and nonblank bodies, with separate 100,000 UTF-16 code-unit caps for
+the draft and the full spliced plan. An unchanged repair or a changed draft
+that fails these structural or size constraints pauses at
+`effective_plan_output_invalid`. Runner retains the previous rejected proposal,
+findings, assessment reservation, spent allowances, and suspended checkpoint.
+For changed-draft rejection, Runner reports fixed field and constraint evidence
+and keeps rejected text and parser details out of status and logs. An explicit
+`null` resume retries the same read-only repair. Rejection publishes no new
+proposal or approval and performs no Git or preservation effects.
 The same pause covers an invalid read-only size-assessment result: no decision
 is recorded, and an explicit resume retries the exact pending reservation.
 Proposal allowance takes precedence over fit. With allowance available, a

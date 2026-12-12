@@ -15,6 +15,7 @@ import {
 } from "./commit-size-assessment.js";
 import {
   acceptEffectivePlanRevision,
+  currentRepairOutputConstraint,
   currentSplitExceedsEffectivePlan,
   EFFECTIVE_PLAN_CHECKPOINTS,
   EFFECTIVE_PLAN_REPAIR_EXHAUSTED,
@@ -696,7 +697,7 @@ export function createReplacementCoordinator({
         "worker",
         DRAFT_SCHEMA,
         (evidence) =>
-          `Correct this replacement plan using its review findings. Return a flat plan with exact subjects preserving all requirements, dependencies, findings, checks and later steps. Do not edit files, run checks, or grant approval.\n${JSON.stringify(revision)}\n${evidence}`,
+          `Correct this replacement plan using its review findings. Return a flat plan of 2–16 commits with exact Conventional Commit subjects and nonblank bodies. Preserve all requirements, dependencies, findings, checks and later steps. The draft and the full plan after splicing must each fit within 100,000 UTF-16 code units. Do not edit files, run checks, or grant approval.\n${JSON.stringify(revision)}\n${evidence}`,
         { checkpoint: `effective-plan:${revision.number}:repair` },
       );
       if (draft === null) return false;
@@ -705,6 +706,21 @@ export function createReplacementCoordinator({
         await pause("effective_plan_output_invalid", {
           explanation:
             "The replacement-plan repair is unchanged and still has unresolved review findings. Retry the same read-only repair without retiring its findings or renewing its allowances.",
+          resumeState: state().workflowState,
+        });
+        return false;
+      }
+      const constraint = currentRepairOutputConstraint(
+        state(),
+        draft.replacementPlan,
+      );
+      if (constraint !== null) {
+        await pause("effective_plan_output_invalid", {
+          explanation:
+            "The replacement-plan repair is invalid. Retry the same read-only repair with the rejected proposal, its findings and its allowances intact.",
+          evidence: [
+            `Replacement-plan repair field replacementPlan violated ${constraint}.`,
+          ],
           resumeState: state().workflowState,
         });
         return false;

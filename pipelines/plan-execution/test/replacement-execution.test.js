@@ -2911,8 +2911,8 @@ test("a journaled split under a spent allowance continues unsplit and stays with
       assert.equal(rendered.includes(text), false, text);
 });
 
-test("an unchanged rejected plan repair pauses without losing findings or accepting authority", async (t) => {
-  const { f, captured, commits } = await fixture(t, {
+test("unchanged and invalid repair drafts preserve the rejected proposal until a valid retry", async (t) => {
+  const { f, turns, captured, restored, commits } = await fixture(t, {
     unchangedPlanRepair: true,
   });
   const paused = await f.run();
@@ -2930,7 +2930,72 @@ test("an unchanged rejected plan repair pauses without losing findings or accept
   const proposal = paused.pipelineState.effectivePlanRevisions.revisions[0];
   assert.equal(proposal.accepted, false);
   assert.equal(proposal.reports[0].status, "FINDINGS");
-  const resumed = await f.run();
+
+  const { git, adapters } = f.runtime;
+  const snapshot = await git.snapshot({ allowedPaths: [] });
+  const turnOffset = turns.length;
+  const transitionOffset = f.transitions.length;
+  const runWorker = adapters.worker.run;
+  t.mock.method(
+    adapters.worker,
+    "run",
+    async (request) => {
+      assert.equal(request.access, "read-only");
+      const response = await runWorker(request);
+      return {
+        ...response,
+        structured: {
+          replacementPlan:
+            "## Commit 1: feat(reader): add a redaction witness\n\nKeep this draft private.\n",
+        },
+      };
+    },
+    { times: 1 },
+  );
+
+  const rejected = await f.run({}, null);
+  const projected = planExecutionPipeline.projections.pause(rejected);
+  assert.equal(projected.reason, "effective_plan_output_invalid");
+  assert.equal(projected.resumeState, paused.pause.resumeState);
+  assert.deepEqual(projected.evidence, [
+    "Replacement-plan repair field replacementPlan violated two-to-sixteen-scoped-commits.",
+  ]);
+  assert.deepEqual(projected.nextActions, [{ type: "resume", action: null }]);
+  assert.equal(rejected.activeTurn, null);
+  assert.deepEqual(rejected.pipelineState, paused.pipelineState);
+  assert.deepEqual(rejected.counters, paused.counters);
+  assert.deepEqual(turns.slice(turnOffset), [
+    ["worker", "effective-plan", "read-only"],
+  ]);
+  const rejectionTransitions = f.transitions.slice(transitionOffset);
+  for (const { patch } of rejectionTransitions) {
+    if (patch?.pipelineState)
+      assert.deepEqual(
+        patch.pipelineState.effectivePlanRevisions,
+        paused.pipelineState.effectivePlanRevisions,
+      );
+  }
+  assert.doesNotMatch(
+    JSON.stringify([
+      rejected.pause,
+      planExecutionPipeline.projections.status(rejected),
+      rejectionTransitions,
+    ]),
+    /redaction witness|Keep this draft private|Invalid (?:commit|effective) plan/u,
+  );
+  await git.assertUnchanged(snapshot);
+  assert.equal(captured.size, 0);
+  assert.equal(restored.size, 0);
+  assert.equal(commits(), 0);
+
+  const retryTurnOffset = turns.length;
+  const resumed = await f.run({}, null);
+  assert.deepEqual(turns.slice(retryTurnOffset, retryTurnOffset + 4), [
+    ["worker", "effective-plan", "read-only"],
+    ["worker", "effective-plan", "read-only"],
+    ["worker", "effective-plan", "read-only"],
+    ["reviewer", "effective-plan", "read-only"],
+  ]);
   assert.equal(
     resumed.pipelineState.workflowState,
     "DONE",

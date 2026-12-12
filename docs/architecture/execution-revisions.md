@@ -182,8 +182,16 @@ intermediate runs disabled; it supplies no revision approval or preserved bytes.
 Output-exhaustion pauses validate the exact pending refinement checkpoint rather
 than treating its read-only phase as the suspended content phase. Reconstruction
 retains assessment reservations and correction accounting.
-An unchanged repair of a rejected plan preserves its report and offers an
-explicit read-only repair retry through the shared CLI/MCP pause projection.
+After the read-only repair turn settles, Runner validates the new draft's
+structure and the size of both the draft and the splice before publishing a
+proposal. An unchanged repair or a changed draft that fails this validation
+preserves the previous rejected proposal and its exact finding bindings,
+assessment reservation, spent allowances and suspended checkpoint. The
+`effective_plan_output_invalid` pause offers an explicit read-only retry through
+the shared CLI/MCP projection. Changed-draft evidence names only the field and
+constraint. State and finding validation and transition publication retain
+their existing failure handling. Proposal publication, approval and workspace
+effects require the ordinary gates.
 An exhausted proposal repair persists the suspended content checkpoint and the
 latest rejected proposal fingerprint. Strict reload checks the rejected proposal
 against the current step and its original-step proposal allowance. The descriptor
