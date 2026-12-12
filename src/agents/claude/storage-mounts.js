@@ -171,6 +171,17 @@ export function storageMounts(source) {
   return {
     backingViews,
     locationViews,
+    isVolatileMount({ path, mountId, device }) {
+      const mount = mounts.get(mountId);
+      return (
+        mount?.fileSystem === "tmpfs" &&
+        mount.root !== null &&
+        mount.device === device &&
+        containsPath(mount.point, path) &&
+        (mount.point === path ||
+          ![...mounts.values()].some(({ point }) => point === path))
+      );
+    },
     isVolatileRoot(location) {
       return (
         mounts.get(location.mountId)?.fileSystem === "tmpfs" &&

@@ -7,13 +7,20 @@ import {
   readFileSync,
   readlinkSync,
   renameSync,
+  writeFileSync,
 } from "node:fs";
 import { open } from "node:fs/promises";
+import { hostname } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
 import {
+  CLAUDE_STORAGE_IDENTITY,
+  reconcileClaudeStorageAbsence,
+} from "../../src/agents/claude/index.js";
+import {
   mountDevice,
+  readDescriptorInfo,
   readMountId,
   storageMounts,
   storageViewsOverlap,
@@ -23,6 +30,7 @@ import {
   checkClaudeStorageRemoval,
   removeClaudeStorageContents,
 } from "../../src/agents/claude/storage-tree.js";
+import { createWorkspaceService } from "../../src/workspace/index.js";
 import { mountRow } from "../support/claude-storage-evidence.js";
 import { claudeCustodyFixture } from "./claude-custody-fixture.js";
 
@@ -528,3 +536,437 @@ test(
     refusesBeforeReading(tree.owned, [], { readTopology: unreadable });
   },
 );
+
+const allocationBoot = "11111111-1111-4111-8111-111111111111";
+const recoveryBoot = "22222222-2222-4222-8222-222222222222";
+
+function absenceFixture(t) {
+  const tree = claudeCustodyFixture(t);
+  for (const name of [
+    "parent",
+    "workspace",
+    "metadata",
+    "common",
+    "other",
+    "spare",
+  ])
+    tree.directory(name);
+  tree.file("workspace/.git", "gitdir: ../metadata\n");
+  tree.file("metadata/commondir", "../common\n");
+  const temporaryParent = join(tree.path, "parent");
+  const workspacePath = join(tree.path, "workspace");
+  const rootName = `agent-runner-claude-${process.getuid()}`;
+  const root = join(temporaryParent, rootName);
+  const topology = mountRow(
+    tree.mountId,
+    "/",
+    "/",
+    mountDevice(tree.dev),
+    "tmpfs",
+  );
+  const nested =
+    topology + nestedMount(tree.mountId, join(workspacePath, "nested"));
+  const workspace = createWorkspaceService();
+  const query = {
+    workspacePath,
+    paths: [],
+    stateRoot: join(tree.path, "state"),
+  };
+  async function controls(reacquisition) {
+    const result = await workspace.inspectControls({ ...query, reacquisition });
+    // The injected mount table models only fixture paths. Still exercise the
+    // real route verifier, including every entry that discovery recorded.
+    return {
+      ...result,
+      controlPaths: result.controlPaths.filter((path) =>
+        path.startsWith(`${tree.path}/`),
+      ),
+    };
+  }
+  const observations = {
+    samples: 0,
+    replays: 0,
+    reads: 0,
+    verifies: [],
+    commits: 0,
+  };
+  let liveTopology = topology;
+  const options = {
+    temporaryParent,
+    readBootId: () => recoveryBoot,
+    readTopology() {
+      observations.reads++;
+      return liveTopology;
+    },
+  };
+  const request = {
+    resource: {
+      id: allocationBoot,
+      commandIdentity: CLAUDE_STORAGE_IDENTITY,
+      hostname: hostname(),
+      phase: "allocated",
+      root: { path: root, device: "1", inode: "2" },
+      directory: { device: "1", inode: "3" },
+      provenance: {
+        bootId: allocationBoot,
+        fileSystem: "tmpfs",
+        attemptId: 3,
+        turnStartRevision: 2,
+      },
+    },
+    storageForbiddenPaths: [workspacePath],
+    async sampleControls() {
+      observations.samples++;
+      const sample = await controls(null);
+      observations.evidence = sample.evidence;
+      return sample;
+    },
+    replayControls(reacquisition) {
+      observations.replays++;
+      assert.equal(reacquisition, observations.evidence);
+      return controls(reacquisition);
+    },
+    verifyControlRoutes({ evidence }) {
+      observations.verifies.push(observations.reads);
+      assert.equal(evidence, observations.evidence);
+      workspace.verifyControlRoutesSync({ evidence });
+    },
+    async commit(confirm) {
+      observations.commits++;
+      observations.confirmation = await confirm();
+    },
+  };
+
+  function replace(name) {
+    const path = join(tree.path, name);
+    const previous = join(tree.path, "previous");
+    const spare = join(tree.path, "spare");
+    renameSync(path, previous);
+    renameSync(spare, path);
+    return () => {
+      renameSync(path, spare);
+      renameSync(previous, path);
+    };
+  }
+  return {
+    ...tree,
+    nested,
+    observations,
+    options,
+    replace,
+    request,
+    root,
+    rootName,
+    topology,
+    workspacePath,
+    addMount() {
+      liveTopology = nested;
+    },
+    reconcile: () => reconcileClaudeStorageAbsence(request, options),
+  };
+}
+
+test(
+  "volatile storage absence confirms a stable route with two discoveries and two closing route checks",
+  linuxOnly,
+  async (t) => {
+    const f = absenceFixture(t);
+    const replay = f.request.replayControls;
+    f.request.replayControls = async (evidence) => {
+      const result = await replay(evidence);
+      return {
+        ...result,
+        evidence: {
+          ...result.evidence,
+          entries: result.evidence.entries.toReversed(),
+        },
+      };
+    };
+    assert.equal(await f.reconcile(), "cleared");
+    assert.deepEqual(
+      { ...f.observations, evidence: undefined },
+      {
+        evidence: undefined,
+        samples: 1,
+        replays: 1,
+        reads: 4,
+        verifies: [3, 4],
+        commits: 1,
+        confirmation: "absent",
+      },
+    );
+  },
+);
+
+test(
+  "a present storage root bypasses topology and control discovery",
+  linuxOnly,
+  async (t) => {
+    const f = absenceFixture(t);
+    f.directory(`parent/${f.rootName}`);
+    f.options.readTopology = () =>
+      assert.fail("Presence must precede topology.");
+    f.request.sampleControls = () =>
+      assert.fail("Presence must precede controls.");
+    assert.equal(await f.reconcile(), "present");
+    assert.equal(f.observations.commits, 0);
+  },
+);
+
+test(
+  "volatile storage absence refuses missing proofs and drift at each closing boundary",
+  linuxOnly,
+  async (t) => {
+    const cases = [
+      [
+        "same boot",
+        0,
+        (f) => {
+          f.options.readBootId = () => allocationBoot;
+        },
+      ],
+      [
+        "unavailable boot",
+        0,
+        (f) => {
+          f.options.readBootId = () => null;
+        },
+      ],
+      [
+        "no provenance",
+        0,
+        (f) => {
+          delete f.request.resource.provenance;
+        },
+      ],
+      [
+        "non-tmpfs parent",
+        0,
+        (f) => {
+          f.options.readTopology = () => f.topology.replace("tmpfs", "ext4");
+        },
+      ],
+      [
+        "unavailable parent row",
+        0,
+        (f) => {
+          f.options.readTopology = () =>
+            mountRow(
+              BigInt(f.mountId) + 1n,
+              "/",
+              "/",
+              mountDevice(f.dev),
+              "tmpfs",
+            );
+        },
+      ],
+      [
+        "unavailable exclusion binding",
+        0,
+        (f) => {
+          f.options.readDescriptorInfo = (fd) =>
+            readlinkSync(`/proc/self/fd/${fd}`) === f.workspacePath
+              ? ""
+              : readDescriptorInfo(fd);
+        },
+      ],
+      [
+        "unavailable missing-root binding",
+        0,
+        (f) => {
+          let parentBindings = 0;
+          f.options.readDescriptorInfo = (fd) =>
+            readlinkSync(`/proc/self/fd/${fd}`) === f.options.temporaryParent &&
+            ++parentBindings === 2
+              ? ""
+              : readDescriptorInfo(fd);
+        },
+      ],
+      [
+        "lexical overlap",
+        0,
+        (f) => {
+          f.request.storageForbiddenPaths.push(f.root);
+        },
+      ],
+      [
+        "canonical overlap through a symlink",
+        0,
+        (f) => {
+          f.symlink("parent-link", f.options.temporaryParent);
+          f.request.storageForbiddenPaths.push(
+            join(f.path, "parent-link", f.rootName),
+          );
+        },
+      ],
+      [
+        "discovered control overlaps the root",
+        0,
+        (f) => {
+          f.request.sampleControls = async () => ({
+            controlPaths: [f.root],
+            evidence: { entries: [] },
+          });
+        },
+      ],
+      [
+        "final pair differs from sample",
+        1,
+        (f) => {
+          f.options.readTopology = () =>
+            ++f.observations.reads >= 2 ? f.nested : f.topology;
+        },
+      ],
+      [
+        "unequal topology pair",
+        1,
+        (f) => {
+          f.options.readTopology = () =>
+            ++f.observations.reads === 3 ? f.nested : f.topology;
+        },
+      ],
+      [
+        "nested mount arrives during replay",
+        1,
+        (f) => {
+          afterReplay(f, f.addMount);
+        },
+      ],
+      [
+        "pointer rewritten during the final pair",
+        1,
+        (f) => {
+          afterTopology(f, 3, () =>
+            writeFileSync(join(f.workspacePath, ".git"), "gitdir: ../other\n"),
+          );
+        },
+        [3],
+      ],
+      [
+        "routing directory arrives during the final pair",
+        1,
+        (f) => {
+          afterTopology(f, 3, () => {
+            f.directory("metadata/new");
+            f.directory("metadata/new/.git");
+          });
+        },
+        [3],
+      ],
+      [
+        "nested mount arrives during the first route recheck",
+        1,
+        (f) => {
+          const verify = f.request.verifyControlRoutes;
+          f.request.verifyControlRoutes = (request) => {
+            verify(request);
+            f.addMount();
+          };
+        },
+        [3],
+      ],
+      [
+        "pointer rewritten during the closing mount read",
+        1,
+        (f) => {
+          afterTopology(f, 4, () =>
+            writeFileSync(join(f.path, "metadata", "commondir"), "../other\n"),
+          );
+        },
+        [3, 4],
+      ],
+      [
+        "parent replaced during the closing mount read",
+        1,
+        (f) => {
+          afterTopology(f, 4, () => (f.restore = f.replace("parent")));
+        },
+        [3, 4],
+      ],
+      [
+        "added evidence key",
+        1,
+        (f) => {
+          const replay = f.request.replayControls;
+          f.request.replayControls = async (evidence) => {
+            const sample = await replay(evidence);
+            return {
+              ...sample,
+              evidence: {
+                ...sample.evidence,
+                entries: [
+                  ...sample.evidence.entries,
+                  ["probe:/extra", "missing"],
+                ],
+              },
+            };
+          };
+        },
+      ],
+      [
+        "exclusion binding replaced during replay",
+        1,
+        (f) => {
+          f.request.storageForbiddenPaths.push(join(f.path, "other"));
+          afterReplay(f, () => {
+            f.restore = f.replace("other");
+          });
+        },
+        [3],
+      ],
+      [
+        "parent replaced during replay",
+        1,
+        (f) => {
+          afterReplay(f, () => {
+            f.restore = f.replace("parent");
+          });
+        },
+        [3],
+      ],
+      [
+        "storage arrives before final ENOENT",
+        1,
+        (f) => {
+          const verify = f.request.verifyControlRoutes;
+          f.request.verifyControlRoutes = (request) => {
+            verify(request);
+            if (f.observations.reads === 4) f.directory(`parent/${f.rootName}`);
+          };
+        },
+        [3, 4],
+      ],
+    ];
+    for (const [name, commits, change, verifies = []] of cases)
+      await t.test(name, async (t) => {
+        const f = absenceFixture(t);
+        try {
+          change(f);
+          await assert.rejects(f.reconcile(), cleanupError);
+          assert.equal(f.observations.commits, commits);
+          assert.deepEqual(f.observations.verifies, verifies);
+          assert.equal(f.observations.confirmation, undefined);
+        } finally {
+          f.restore?.();
+        }
+      });
+  },
+);
+
+function afterReplay(f, change) {
+  const replay = f.request.replayControls;
+  f.request.replayControls = async (evidence) => {
+    const result = await replay(evidence);
+    change();
+    return result;
+  };
+}
+
+function afterTopology(f, count, change) {
+  const read = f.options.readTopology;
+  f.options.readTopology = () => {
+    const topology = read();
+    if (f.observations.reads === count) change();
+    return topology;
+  };
+}

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import * as syncFs from "node:fs";
 import { constants } from "node:fs";
 import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -2670,4 +2671,236 @@ test("capture scopes a root-parent race to the parent and control-set changes to
     { snapshotRace: null },
   );
   assert.equal(describeSnapshotRaceDetail(new Error("Other failure")), null);
+});
+
+test("full control reacquisition binds exclusions, selected paths and external declarations", async (t) => {
+  const { root, workspacePath, stateRoot } = await fixture(t);
+  const external = join(root, "external");
+  await fs.mkdir(external);
+  await fs.mkdir(join(root, "git-a"));
+  await fs.mkdir(join(root, "git-b"));
+  await fs.mkdir(join(workspacePath, "selected"));
+  const pointer = join(external, ".git");
+  await fs.writeFile(pointer, "gitdir: ../git-a\n");
+  const declarations = {
+    workspacePath,
+    stateRoot,
+    artifactPaths: [external],
+    inspectionPaths: ["selected"],
+    excludePaths: ["excluded"],
+  };
+  const workspace = createWorkspaceService();
+  const first = await workspace.inspect({
+    ...declarations,
+    reacquisition: null,
+  });
+  assert.ok(first.controlPaths.includes(join(root, "git-a")));
+  assert.ok(
+    first.controlEvidence.entries.some(([key]) => key === `pointer:${pointer}`),
+  );
+  const replay = (changed) =>
+    workspace.inspect({
+      ...declarations,
+      ...changed,
+      reacquisition: first.controlEvidence,
+    });
+  const { controlEvidence: replayed, ...inspection } = await replay();
+  const { controlEvidence: recorded, ...initial } = first;
+  assert.deepEqual(inspection, initial);
+  assert.deepEqual(replayed.declarations, recorded.declarations);
+  assert.deepEqual(new Map(replayed.entries), new Map(recorded.entries));
+  workspace.verifyControlRoutesSync({ evidence: first.controlEvidence });
+  assert.equal(
+    Object.hasOwn(await workspace.inspect(declarations), "controlEvidence"),
+    false,
+  );
+  for (const changed of [
+    { inspectionPaths: ["."] },
+    { excludePaths: ["other"] },
+  ])
+    await assert.rejects(
+      replay(changed),
+      /reacquisition declarations changed/iu,
+    );
+  await fs.writeFile(pointer, "gitdir: ../git-b\n");
+  await assert.rejects(replay(), unsafe(SNAPSHOT_RACE_CODE));
+});
+
+test("bounded synchronous route verification detects drift without traversing new listings", async (t) => {
+  for (const drift of ["pointer text", "alias hop", "routing subdirectory"]) {
+    await t.test(drift, async (t) => {
+      const { root, workspacePath, stateRoot } = await fixture(t);
+      const pointer = join(workspacePath, ".git");
+      const metadata = join(root, "metadata-a");
+      await fs.mkdir(join(metadata, "target", "inner"), { recursive: true });
+      await fs.symlink("target", join(metadata, "hop"));
+      await fs.symlink("hop/../hop/inner", join(metadata, ".codex"));
+      await fs.writeFile(pointer, "gitdir: ../metadata-a\n");
+      const pointerStat = await fs.lstat(pointer, { bigint: true });
+      // Isolate the byte comparison from the selecting probe's stat guard.
+      const workspace = createWorkspaceService({
+        syncFileSystem:
+          drift === "pointer text"
+            ? {
+                ...syncFs,
+                lstatSync: (path, options) =>
+                  path === pointer
+                    ? pointerStat
+                    : syncFs.lstatSync(path, options),
+                fstatSync: (fd, options) =>
+                  syncFs.readlinkSync(`/proc/self/fd/${fd}`) === pointer
+                    ? pointerStat
+                    : syncFs.fstatSync(fd, options),
+              }
+            : undefined,
+      });
+      const query = { workspacePath, stateRoot, paths: [] };
+      const { controlPaths, evidence } = await workspace.inspectControls({
+        ...query,
+        reacquisition: null,
+      });
+      const alias = new Map(evidence.entries).get(
+        `alias:${join(metadata, ".codex")}`,
+      );
+      assert.deepEqual(alias.links, ["hop/../hop/inner", "target", "target"]);
+      assert.deepEqual(await workspace.inspectControls(query), controlPaths);
+      const verify = () => workspace.verifyControlRoutesSync({ evidence });
+      verify();
+      verify();
+      if (drift === "pointer text") {
+        await fs.writeFile(pointer, "gitdir: ../metadata-b\n");
+      } else if (drift === "alias hop") {
+        const hop = join(metadata, "hop");
+        await fs.unlink(hop);
+        await fs.symlink("./target", hop);
+      } else {
+        await fs.mkdir(join(metadata, "new", ".git"), { recursive: true });
+      }
+      assert.throws(verify, unsafe(SNAPSHOT_RACE_CODE));
+    });
+  }
+});
+
+test("control sampling and replay refuse pointer substitutions before opening them for I/O", async (t) => {
+  for (const replay of [false, true]) {
+    await t.test(
+      replay ? "full inspection replay" : "controls-only sample",
+      async (t) => {
+        const { root, workspacePath, stateRoot } = await fixture(t);
+        const git = join(workspacePath, ".git");
+        const metadata = join(root, "metadata");
+        const common = join(metadata, "commondir");
+        const pointer = replay ? common : git;
+        const pipe = join(root, "pipe");
+        await fs.mkdir(metadata);
+        await fs.writeFile(git, "gitdir: ../metadata\n");
+        if (replay) await fs.writeFile(common, ".\n");
+        await executeFile("mkfifo", [pipe]);
+        const query = { workspacePath, stateRoot };
+        const sample = replay
+          ? await createWorkspaceService().inspect({
+              ...query,
+              reacquisition: null,
+            })
+          : null;
+        let substituted = false;
+        let ioOpens = 0;
+        const workspace = createWorkspaceService({
+          fileSystem: {
+            ...fs,
+            async lstat(path, options) {
+              const stat = await fs.lstat(path, options);
+              if (
+                !substituted &&
+                path.startsWith("/proc/self/fd/") &&
+                path.endsWith(replay ? "/commondir" : "/.git")
+              ) {
+                assert.ok(stat.isFile());
+                assert.equal(await fs.realpath(path), pointer);
+                await fs.rename(pipe, pointer);
+                substituted = true;
+              }
+              return stat;
+            },
+            async open(path, flags) {
+              if (
+                substituted &&
+                (flags & 0x200000) === 0 && // Linux O_PATH
+                (await fs.realpath(path)) === pointer
+              )
+                ioOpens++;
+              return fs.open(path, flags);
+            },
+          },
+        });
+        await assert.rejects(
+          replay
+            ? workspace.inspect({
+                ...query,
+                reacquisition: sample.controlEvidence,
+              })
+            : workspace.inspectControls({
+                ...query,
+                paths: [],
+                reacquisition: null,
+              }),
+          {
+            code: SNAPSHOT_RACE_CODE,
+            message: "Workspace file changed before reading.",
+          },
+        );
+        assert.ok(substituted);
+        assert.equal(ioOpens, 0);
+      },
+    );
+  }
+});
+
+test("synchronous pointer verification refuses a FIFO substituted after the probe before opening it for I/O", async (t) => {
+  const { root, workspacePath, stateRoot } = await fixture(t);
+  const pointer = join(workspacePath, ".git");
+  const pipe = join(root, "pipe");
+  await fs.mkdir(join(root, "metadata"));
+  await fs.writeFile(pointer, "gitdir: ../metadata\n");
+  await executeFile("mkfifo", [pipe]);
+  const { evidence } = await createWorkspaceService().inspectControls({
+    workspacePath,
+    stateRoot,
+    paths: [],
+    reacquisition: null,
+  });
+  let probed = false;
+  let substituted = false;
+  let ioOpens = 0;
+  const workspace = createWorkspaceService({
+    syncFileSystem: {
+      ...syncFs,
+      lstatSync(path, options) {
+        const stat = syncFs.lstatSync(path, options);
+        if (path === pointer && stat.isFile()) probed = true;
+        return stat;
+      },
+      openSync(path, flags) {
+        if (path === pointer) {
+          assert.ok(probed);
+          syncFs.renameSync(pipe, pointer);
+          substituted = true;
+        }
+        if (
+          (path === pointer ||
+            (path.startsWith("/proc/self/fd/") &&
+              syncFs.readlinkSync(path) === pointer)) &&
+          (flags & 0x200000) === 0 // Linux O_PATH
+        )
+          ioOpens++;
+        return syncFs.openSync(path, flags);
+      },
+    },
+  });
+  assert.throws(
+    () => workspace.verifyControlRoutesSync({ evidence }),
+    unsafe(SNAPSHOT_RACE_CODE),
+  );
+  assert.ok(substituted);
+  assert.equal(ioOpens, 0);
 });

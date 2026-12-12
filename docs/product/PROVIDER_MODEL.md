@@ -226,8 +226,10 @@ Both native and fallback policy receipts bind this complete lifecycle under
 their immutable evidence and budgets. A receipt from an older policy is
 incompatible; adopting this policy requires a fresh run.
 
-Allocation is journaled before a turn launches. Normal teardown and owner-loss
-recovery require verified process retirement and identity-checked deletion.
+Allocation is journaled before a turn launches. Teardown and owner-loss
+recovery require verified process retirement and identity-checked cleanup.
+An ordinary action-free resume can settle Claude storage through
+[verified volatile absence](../architecture/providers/claude-storage.md#verified-volatile-absence).
 Cleanup uncertainty retains ownership and prevents content acceptance. Safe
 preparation/cleanup failures preserve the exact suspended checkpoint; stronger
 containment or ambiguous-effect failures retain their original classification.

@@ -7,6 +7,7 @@ import test from "node:test";
 import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 
 import { createAdapterContract } from "../../src/agents/adapter-contract.js";
+import { reconcileClaudeStorageAbsence } from "../../src/agents/claude/index.js";
 import {
   AUTHENTICATION_REQUIRED_DISPOSITION,
   AgentBoundaryError,
@@ -328,6 +329,33 @@ test("optional workspace readiness is validated and retained by descriptors", as
     typeof PROVIDER_REGISTRY.get("claude").assertWorkspaceReady,
     "function",
   );
+});
+
+test("resource descriptors project only registered recovery hooks", () => {
+  const descriptor = PROVIDER_REGISTRY.get("claude");
+  assert.equal(
+    descriptor.resources.reconcileAbsence,
+    reconcileClaudeStorageAbsence,
+  );
+  const { identity, recover } = descriptor.resources;
+  for (const resources of [
+    { identity, recover },
+    { identity, recover, reconcileAbsence: async () => "present" },
+  ]) {
+    const projected = createProviderRegistry([
+      { ...descriptor, resources },
+    ]).get("claude").resources;
+    assert.deepEqual(projected, resources);
+    assert.ok(Object.isFrozen(projected));
+  }
+  for (const invalid of [{ unknown: true }, { reconcileAbsence: undefined }])
+    assert.throws(
+      () =>
+        createProviderRegistry([
+          { ...descriptor, resources: { identity, recover, ...invalid } },
+        ]),
+      { code: "ERR_INVALID_PROVIDER_REGISTRY" },
+    );
 });
 
 test("client attribution is strict, frozen, and descriptor-driven", () => {

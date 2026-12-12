@@ -1083,7 +1083,45 @@ export function createRunner(options = {}) {
       held.retired = true;
   }
 
-  async function cleanupExecutionResource(run, lease) {
+  function inspectDirectoryCleanup(run, options) {
+    const { kind: _kind, ...declarations } = run.workspace.policy;
+    // Deleted inputs still contribute their paths and discovered controls.
+    return workspace.inspect({
+      ...declarations,
+      inputPaths: [],
+      sourcePaths: [],
+      configurationPaths: [],
+      artifactPaths: [
+        ...declarations.artifactPaths,
+        ...declarations.inputPaths,
+        ...declarations.sourcePaths,
+        ...declarations.configurationPaths,
+      ],
+      ...options,
+    });
+  }
+
+  async function inspectGitCleanup(run, reacquisition) {
+    const result = await workspace.inspectControls({
+      workspacePath: run.projectPath,
+      paths: [
+        run.taskPath,
+        run.projectConfigurationProtection?.infrastructureRoot,
+      ].filter((path) => typeof path === "string"),
+      stateRoot: runStore.rootPath,
+      reacquisition,
+    });
+    const gitPath = join(run.projectPath, ".git");
+    const entries = new Map(result.evidence.entries);
+    if (
+      entries.get(`probe:${gitPath}`)?.kind !== "directory" &&
+      !entries.has(`pointer:${gitPath}`)
+    )
+      throw new WorkspaceSafetyError("Git control route is unavailable.");
+    return result;
+  }
+
+  async function cleanupExecutionResource(run, lease, absence = null) {
     const held = heldScratch.get(lease);
     const resource = run.executionResource;
     if (
@@ -1116,9 +1154,10 @@ export function createRunner(options = {}) {
       throw codexCustodyFailure();
     }
     if (resource === null) return run;
-    const adapterRecovery = providers.ids
+    const owner = providers.ids
       .map((id) => providers.get(id).resources)
-      .find((owner) => owner?.identity === resource.commandIdentity)?.recover;
+      .find((owner) => owner?.identity === resource.commandIdentity);
+    const adapterRecovery = owner?.recover;
     const recover = adapterRecovery ?? trustedValidation.recoverResources;
     if (
       run.preparation != null ||
@@ -1135,28 +1174,62 @@ export function createRunner(options = {}) {
         },
       );
     }
+    const assessAbsence =
+      absence !== null &&
+      resource.provenance !== undefined &&
+      typeof owner?.reconcileAbsence === "function";
     try {
       const forbiddenPaths = storageForbiddenPaths(run);
+      let directoryInspection;
+      if (assessAbsence) {
+        const candidate = await runStore.assessVolatileAbsence(lease, absence);
+        let outcome;
+        if (candidate?.kind === "candidate") {
+          const inspect = async (reacquisition) => {
+            if (run.workspace?.kind !== "directory")
+              return inspectGitCleanup(run, reacquisition);
+            const inspection = await inspectDirectoryCleanup(run, {
+              reacquisition,
+            });
+            directoryInspection ??= inspection;
+            return {
+              controlPaths: inspection.controlPaths,
+              evidence: inspection.controlEvidence,
+            };
+          };
+          outcome = await owner.reconcileAbsence({
+            resource: candidate.resource,
+            storageForbiddenPaths: forbiddenPaths,
+            sampleControls: () => inspect(null),
+            replayControls: inspect,
+            verifyControlRoutes: workspace.verifyControlRoutesSync,
+            commit: (confirm) =>
+              runStore.clearAbsentExecutionResource(
+                lease,
+                { ...candidate, dispatch: absence.dispatch },
+                confirm,
+              ),
+          });
+        }
+        run = await runStore.loadRun(run.runId);
+        if (stopPending(run) || run.executionResource === null) return run;
+        if (candidate?.kind === "candidate" && outcome !== "present")
+          throw new RunnerError(
+            "Execution storage absence could not be reconciled.",
+            { code: "ERR_EXECUTION_RESOURCE_UNVERIFIABLE" },
+          );
+      }
       if (
         adapterRecovery !== undefined &&
         run.workspace?.kind === "directory"
       ) {
-        const { kind: _kind, ...declarations } = run.workspace.policy;
-        // Cleanup protects current controls without accepting frozen inputs.
-        // Deleted inputs still contribute their paths and discovered controls.
-        const inspection = await workspace.inspect({
-          ...declarations,
-          inputPaths: [],
-          sourcePaths: [],
-          configurationPaths: [],
-          artifactPaths: [
-            ...declarations.artifactPaths,
-            ...declarations.inputPaths,
-            ...declarations.sourcePaths,
-            ...declarations.configurationPaths,
-          ],
-        });
+        const inspection =
+          directoryInspection ?? (await inspectDirectoryCleanup(run));
         forbiddenPaths.push(...inspection.controlPaths);
+        if (assessAbsence) {
+          run = await runStore.loadRun(run.runId);
+          if (stopPending(run)) return run;
+        }
       }
       await recover({
         resource: run.executionResource,
@@ -1166,6 +1239,8 @@ export function createRunner(options = {}) {
         onResource: (value) => runStore.recordExecutionResource(lease, value),
       });
     } catch (cause) {
+      const current = assessAbsence ? await runStore.loadRun(run.runId) : null;
+      if (current !== null && stopPending(current)) return current;
       // A consumed restatement must be able to retry cleanup with the same
       // lease if retirement is still unconfirmed.
       if (
@@ -1173,15 +1248,21 @@ export function createRunner(options = {}) {
         getPipeline(run.pipelineId)?.settlesConsumedAttempt?.(run) === true
       )
         markResourceRetained(cause);
-      try {
-        if (adapterRecovery !== undefined)
+      if (adapterRecovery !== undefined) {
+        try {
           await recordAdapterCleanupPending(
-            await runStore.loadRun(run.runId),
+            current ?? (await runStore.loadRun(run.runId)),
             lease,
           );
-      } finally {
-        throw cause;
+        } catch {
+          // A stop can acquire the mutation lock between the read and append.
+          if (assessAbsence) {
+            const latest = await runStore.loadRun(run.runId);
+            if (stopPending(latest)) return latest;
+          }
+        }
       }
+      throw cause;
     }
     return runStore.loadRun(run.runId);
   }
@@ -2578,6 +2659,7 @@ export function createRunner(options = {}) {
       onRecoveryStage = () => {},
       configurationFailure = null,
       workspaceCaptured = false,
+      volatileAbsence = false,
     } = {},
   ) {
     if (run.pipelineState.workflowState === "CANCELED") return run;
@@ -2619,8 +2701,8 @@ export function createRunner(options = {}) {
       run.workspacePreparation == null
         ? runtimeFor(pipeline, lease, run, selected)
         : null;
-    if (stopPending(run))
-      return reconcileOperatorStop({
+    const reconcileStop = () =>
+      reconcileOperatorStop({
         onRecoveryStage,
         inspectSessionProcesses,
         onRetiredProcess: (current) => noteScratchRetirement(lease, current),
@@ -2634,12 +2716,24 @@ export function createRunner(options = {}) {
         configurationFailure,
         heldWritableTurnLoss: heldWritableLosses.get(lease),
       });
+    if (stopPending(run)) return reconcileStop();
     // Recover an orphaned supervised process before examining or replaying work.
+    let absence =
+      volatileAbsence && run.preparation == null && !isNonResumable(run)
+        ? { retired: null, dispatch }
+        : null;
     run = await retirePreparation(run, lease, onRecoveryStage);
-    const hadProcess = run.executionProcess !== null;
-    if (hadProcess) {
+    const retired = run.executionProcess;
+    if (retired !== null) {
       onRecoveryStage("process-recovery");
       const owner = await runStore.inspectExecutionProcess(run.runId);
+      if (absence !== null) {
+        const { status: _status, previousBoot, ...record } = owner ?? {};
+        absence =
+          previousBoot === true && isDeepStrictEqual(record, retired)
+            ? { retired, dispatch }
+            : null;
+      }
       await terminateOwnedProcess(
         owner.pid,
         () => runStore.inspectExecutionProcess(run.runId),
@@ -2651,8 +2745,10 @@ export function createRunner(options = {}) {
       run = checked.run;
       if (checked.failure !== null) configurationFailure = checked.failure;
     }
+    if (configurationFailure !== null) absence = null;
     onRecoveryStage("resource-recovery");
-    run = await cleanupExecutionResource(run, lease);
+    run = await cleanupExecutionResource(run, lease, absence);
+    if (absence !== null && stopPending(run)) return reconcileStop();
     onRecoveryStage("state-recovery");
     run = await confirmHeldWritableLoss(lease, run);
     if (run.observations?.attempts.at(-1).status === "active")
@@ -4028,6 +4124,7 @@ export function createRunner(options = {}) {
     }
     validatePreparedRun?.(prepared.run);
     let deferMigration = false;
+    let migrated = false;
     if (requiresRunMigration(storedRun, prepared.run)) {
       // Custody binds the issued envelope and original journal prefix. Settle
       // it under that contract before publishing either kind of migration.
@@ -4072,8 +4169,10 @@ export function createRunner(options = {}) {
             const compatible = pipelineForRun(current, prepared.pipeline, {
               allowMigration: true,
             }).run;
-            if (requiresRunMigration(current, compatible))
+            if (requiresRunMigration(current, compatible)) {
               await migrateCompatibleRun(lease, prepared.pipeline, compatible);
+              migrated = true;
+            }
           },
           lease,
           { requireWorkspaceLease: true },
@@ -4095,6 +4194,7 @@ export function createRunner(options = {}) {
           onRecoveryStage("state-recovery");
         }
         await migrateCompatibleRun(lease, prepared.pipeline, prepared.run);
+        migrated = true;
       }
     }
     let run = await runStore.loadRun(runId);
@@ -4117,6 +4217,7 @@ export function createRunner(options = {}) {
       run,
       configurationBlocked: false,
       configurationFailure,
+      migrated,
     });
   }
 
@@ -4509,6 +4610,7 @@ export function createRunner(options = {}) {
       configurationBlocked,
       configurationFailure,
       inspectionBlocked,
+      migrated,
     } = await recoverCompatibleRun(lease, normalized.runId, {
       onRecoveryStage,
     });
@@ -4710,7 +4812,19 @@ export function createRunner(options = {}) {
           normalized.action,
           true,
           normalized.dispatch,
-          { onRecoveryStage, workspaceCaptured: verifyBeforeUnpause },
+          {
+            onRecoveryStage,
+            workspaceCaptured: verifyBeforeUnpause,
+            volatileAbsence:
+              normalized.action === null &&
+              normalized.stopCheckpointRevision === null &&
+              operatorRestore === null &&
+              configurationFailure === null &&
+              !safetyPaused &&
+              !migrated &&
+              !heldWritableLosses.has(lease) &&
+              !heldScratch.has(lease),
+          },
         );
       },
       lease,

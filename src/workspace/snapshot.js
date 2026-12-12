@@ -12,6 +12,7 @@ import {
   metadata,
   observation,
   openDirectory,
+  O_PATH,
   overlaps,
   readDirectory,
   same,
@@ -28,7 +29,7 @@ async function readRegularFile(
   limit,
   retain,
   checkpoint = async () => {},
-  guard,
+  { guard, verifyControlProbe } = {},
 ) {
   await checkpoint("capture");
   const before = await fs.lstat(sourcePath, { bigint: true });
@@ -36,11 +37,31 @@ async function readRegularFile(
     before.isFile() && before.nlink === 1n && before.size <= BigInt(limit),
     "Workspace content must be a singly linked regular file within its read limit.",
   );
-  const handle = await fs.open(
-    sourcePath,
-    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-  );
+  verifyControlProbe?.(before);
+  const pin =
+    verifyControlProbe === undefined
+      ? null
+      : await fs.open(sourcePath, O_PATH | constants.O_NOFOLLOW);
+  let handle;
   try {
+    if (pin !== null) {
+      assertStable(
+        same(
+          observation(before),
+          observation(await pin.stat({ bigint: true })),
+        ),
+        "Workspace file changed before reading.",
+        guard,
+        [path],
+      );
+      // Reopen the verified inode through its procfs descriptor.
+      handle = await fs.open(`/proc/self/fd/${pin.fd}`, constants.O_RDONLY);
+    } else {
+      handle = await fs.open(
+        sourcePath,
+        constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+      );
+    }
     assertStable(
       same(
         observation(before),
@@ -90,7 +111,11 @@ async function readRegularFile(
       bytes: retain ? Buffer.concat(chunks) : null,
     };
   } finally {
-    await handle.close();
+    try {
+      await handle?.close();
+    } finally {
+      await pin?.close();
+    }
   }
 }
 
@@ -98,7 +123,7 @@ export async function readTextFile(
   fs,
   path,
   limit = Number.MAX_SAFE_INTEGER,
-  { withStat = false, guards = {} } = {},
+  { guards = {}, verifyControlProbe } = {},
 ) {
   const parent = await openDirectory(fs, dirname(path));
   try {
@@ -109,7 +134,7 @@ export async function readTextFile(
       limit,
       true,
       undefined,
-      guards.file,
+      { guard: guards.file, verifyControlProbe },
     );
     await assertBindings(fs, [parent.binding]);
     assertStable(
@@ -118,22 +143,18 @@ export async function readTextFile(
       guards.parent,
       [dirname(path)],
     );
-    const text = new TextDecoder("utf-8", {
+    return new TextDecoder("utf-8", {
       fatal: true,
       ignoreBOM: true,
     }).decode(result.bytes);
-    // The returned stat was verified against the descriptor and the full read.
-    return withStat ? { text, stat: result.stat } : text;
   } finally {
     await parent.handle.close();
   }
 }
 
 const CONTROL_READ = { file: "control-file", parent: "control-file-parent" };
-export const readControlFile = (fs, path) =>
-  readTextFile(fs, path, 8192, { guards: CONTROL_READ });
-export const readControlFileWithStat = (fs, path) =>
-  readTextFile(fs, path, 8192, { withStat: true, guards: CONTROL_READ });
+export const readControlFile = (fs, path, verifyControlProbe = () => {}) =>
+  readTextFile(fs, path, 8192, { guards: CONTROL_READ, verifyControlProbe });
 
 export async function capture(
   fs,
@@ -299,7 +320,7 @@ export async function capture(
         Number.MAX_SAFE_INTEGER,
         false,
         checkpoint,
-        "capture-file",
+        { guard: "capture-file" },
       );
       assertStable(
         same(observation(before), observation(result.stat)),

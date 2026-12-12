@@ -4,6 +4,7 @@ import {
   CLAUDE_BACKEND_ID,
   CLAUDE_STORAGE_IDENTITY,
   recoverClaudeStorage,
+  reconcileClaudeStorageAbsence,
   CLAUDE_FAILURE_CLASSES,
   assertClaudeWorkspaceReady,
   classifyClaudeFailure,
@@ -136,6 +137,7 @@ const BUILTIN_PROVIDER_DESCRIPTORS = Object.freeze([
     resources: Object.freeze({
       identity: CLAUDE_STORAGE_IDENTITY,
       recover: recoverClaudeStorage,
+      reconcileAbsence: reconcileClaudeStorageAbsence,
     }),
     createAdapter: createClaudeAdapter,
     clientAttribution: Object.freeze({ supportsCustom: false }),
@@ -153,6 +155,33 @@ const BUILTIN_PROVIDER_DESCRIPTORS = Object.freeze([
   }),
 ]);
 
+function normalizeResources(value, path) {
+  if (value === undefined) return undefined;
+  const invalid = () =>
+    new ProviderRegistryError(`${path}.resources is invalid.`);
+  if (
+    !isRecord(value) ||
+    Reflect.ownKeys(value).some(
+      (key) => !["identity", "recover", "reconcileAbsence"].includes(key),
+    ) ||
+    !Object.hasOwn(value, "identity") ||
+    !Object.hasOwn(value, "recover")
+  )
+    throw invalid();
+  const { identity, recover } = value;
+  if (
+    typeof identity !== "string" ||
+    !/^[a-f0-9]{64}$/u.test(identity) ||
+    typeof recover !== "function"
+  )
+    throw invalid();
+  if (!Object.hasOwn(value, "reconcileAbsence"))
+    return Object.freeze({ identity, recover });
+  const { reconcileAbsence } = value;
+  if (typeof reconcileAbsence !== "function") throw invalid();
+  return Object.freeze({ identity, recover, reconcileAbsence });
+}
+
 function normalizeDescriptor(value, index) {
   const path = `providerDescriptors[${index}]`;
   if (
@@ -160,12 +189,6 @@ function normalizeDescriptor(value, index) {
     !BACKEND_ID_PATTERN.test(value.id) ||
     (value.assertWorkspaceReady !== undefined &&
       typeof value.assertWorkspaceReady !== "function") ||
-    (value.resources !== undefined &&
-      (!isRecord(value.resources) ||
-        Reflect.ownKeys(value.resources).length !== 2 ||
-        typeof value.resources.identity !== "string" ||
-        !/^[a-f0-9]{64}$/u.test(value.resources.identity) ||
-        typeof value.resources.recover !== "function")) ||
     typeof value.createAdapter !== "function" ||
     !isRecord(value.clientAttribution) ||
     Reflect.ownKeys(value.clientAttribution).length !== 1 ||
@@ -207,19 +230,13 @@ function normalizeDescriptor(value, index) {
   ) {
     throw new ProviderRegistryError(`${path} is invalid.`);
   }
+  const resources = normalizeResources(value.resources, path);
   return Object.freeze({
     id: value.id,
     ...(value.assertWorkspaceReady === undefined
       ? {}
       : { assertWorkspaceReady: value.assertWorkspaceReady }),
-    ...(value.resources === undefined
-      ? {}
-      : {
-          resources: Object.freeze({
-            identity: value.resources.identity,
-            recover: value.resources.recover,
-          }),
-        }),
+    ...(resources === undefined ? {} : { resources }),
     createAdapter: value.createAdapter,
     clientAttribution: Object.freeze({
       supportsCustom: value.clientAttribution.supportsCustom,

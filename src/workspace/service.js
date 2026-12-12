@@ -19,6 +19,7 @@ import {
   CONTROL_NAMES,
   controlFailureKind,
   discoverControls,
+  verifyControlRoutesSync,
 } from "./controls.js";
 import { exclusions, inspectScope } from "./scope.js";
 import { traversalCheckpoints } from "./traversal.js";
@@ -99,7 +100,10 @@ async function scopedRace(declarations, operation) {
 }
 
 /** Filesystem inspection and confined output preparation; no provider authority. */
-export function createWorkspaceService({ fileSystem = filesystem } = {}) {
+export function createWorkspaceService({
+  fileSystem = filesystem,
+  syncFileSystem,
+} = {}) {
   const fs = fileSystem;
   async function boundary(action, signal) {
     try {
@@ -133,7 +137,9 @@ export function createWorkspaceService({ fileSystem = filesystem } = {}) {
       "Workspace declarations are required.",
     );
     assertSafe(
-      Object.keys(options).every((key) => DECLARATIONS.includes(key)),
+      Object.keys(options).every(
+        (key) => key === "reacquisition" || DECLARATIONS.includes(key),
+      ),
       "Unknown workspace declaration.",
     );
     const workspacePath = location(process.cwd(), options.workspacePath);
@@ -231,7 +237,22 @@ export function createWorkspaceService({ fileSystem = filesystem } = {}) {
         .every((path) => !overlaps(path, stateRoot)),
       "State storage must be disjoint from workspace, task, infrastructure and declared read trees.",
     );
-    const controls = await discoverControls(fs, declarations, { checkpoint });
+    const { reacquisition } = options;
+    assertSafe(
+      reacquisition === undefined ||
+        reacquisition === null ||
+        Array.isArray(reacquisition?.entries),
+      "Control reacquisition evidence is invalid.",
+    );
+    assertSafe(
+      !reacquisition || same(reacquisition.declarations, declarations),
+      "Control reacquisition declarations changed.",
+    );
+    const discovery = await discoverControls(fs, declarations, {
+      checkpoint,
+      reacquisition,
+    });
+    const controls = discovery.controlPaths ?? discovery;
     // Inspection bindings feed provider projections, which never follow aliases.
     for (const path of controls)
       assertSafe(
@@ -291,6 +312,9 @@ export function createWorkspaceService({ fileSystem = filesystem } = {}) {
       schemaVersion: 1,
       ...declarations,
       controlPaths: controls,
+      ...(reacquisition === undefined
+        ? {}
+        : { controlEvidence: discovery.evidence }),
       protectedPaths,
       readPaths: compactPaths([
         ...(declarations.inspectionPaths ?? [workspacePath]),
@@ -623,6 +647,8 @@ export function createWorkspaceService({ fileSystem = filesystem } = {}) {
     inspectPath: inspectLocalPath,
     hasFileIsolationDrift,
     inspectControls,
+    verifyControlRoutesSync: ({ evidence }) =>
+      verifyControlRoutesSync(evidence, syncFileSystem),
     classifyControlFailure: controlFailureKind,
     readFile,
     exclusionPath,

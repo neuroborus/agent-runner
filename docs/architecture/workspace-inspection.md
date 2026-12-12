@@ -139,8 +139,10 @@ and the short-circuit listing guard. Every routing probe (bare markers, the
 enclosing `.git`, each control name and `commondir`) is normalized by basename
 and stat alone: missing, full metadata for links and pointer files, otherwise
 kind and identity, so directory timestamps never enter evidence. A confined
-pointer read must observe its selecting probe. Each inspected or queued
-directory carries the binding verified by its selecting step: the probe
+pointer read must observe its selecting probe. Discovery verifies the regular
+file through a metadata-only descriptor before opening that pinned inode for
+reading. Each inspected or queued directory carries the binding verified by
+its selecting step: the probe
 identity, the last resolved pointer component, a bare parent captured with its
 markers, or an alias's final resolved hop, whose first hop must match the
 selecting link probe. Later inspection and opening must match it, as must an
@@ -155,6 +157,25 @@ listing, entries so far and accumulated protected paths. A bound attempt must
 reproduce every earlier entry. Any other change fails closed, and
 `classifyControlFailure` distinguishes `listing_race` and `binding_changed` by
 class only.
+
+Full `inspect` accepts its own optional `reacquisition`. Set it to `null`
+to record `controlEvidence`, or supply prior evidence to bind a replay. The
+evidence binds the complete normalized declarations, including workspace and
+state paths, inputs, sources, configuration, artifacts, infrastructure,
+outputs, task path, inspection paths, file-only selection and exclusions.
+Replay requires equal declarations and the same control route entries.
+Omitting the option returns the ordinary inspection without route evidence.
+
+`verifyControlRoutesSync({ evidence })` rechecks evidence captured by either
+query. Each recorded listing binds subdirectory names and routing entries, so
+a new directory can invalidate the proof without traversal. The recheck reads
+probe and scope bindings, pointer text and resolved targets, and each bounded
+alias walk with its hop identities and ordered link observations. It pins and
+verifies each pointer as the recorded regular file before opening the pinned
+descriptor path for reading. The recheck uses synchronous reads of the
+recorded routes and can recheck the same evidence repeatedly without consuming
+it.
+
 The state location's existing ancestors are also inspected for control overlap.
 Git and shared metadata targets inside the workspace remain protected; unrelated
 external state-ancestor metadata is traversed for nested Git pointers without

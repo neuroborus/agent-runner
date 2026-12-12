@@ -20,7 +20,11 @@ import {
   readMountInfo,
   storageMounts,
 } from "./storage-mounts.js";
-import { checkClaudeStorageRemoval, environmentError } from "./storage-tree.js";
+import {
+  checkClaudeStorageRemoval,
+  environmentError,
+  proveClaudeStorageAbsence,
+} from "./storage-tree.js";
 
 // New allocations use the fixed platform temporary location so the provider
 // TMPDIR leaves room for Claude's Unix-socket bridge names (sun_path is 108
@@ -29,6 +33,8 @@ const STORAGE_PARENT = "/tmp";
 const DIRECTORY_FLAGS =
   constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 const UUID_PATTERN = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u;
+const currentBootId = async () =>
+  (await readProcessIdentity(process.pid))?.bootId;
 
 // The execution-resource journal uses a frozen command identity for each owner.
 // This identity belongs to adapter preparation, never to a trusted check.
@@ -50,6 +56,15 @@ function identity(info) {
 
 function same(left, right) {
   return left?.device === right?.device && left?.inode === right?.inode;
+}
+
+function ownsResource(resource) {
+  return (
+    resource.commandIdentity === CLAUDE_STORAGE_IDENTITY &&
+    resource.hostname === hostname() &&
+    UUID_PATTERN.test(resource.id) &&
+    ["allocating", "allocated"].includes(resource.phase)
+  );
 }
 
 async function inspect(path) {
@@ -159,10 +174,7 @@ export async function recoverClaudeStorage(
       ];
     }
     if (
-      resource.commandIdentity !== CLAUDE_STORAGE_IDENTITY ||
-      resource.hostname !== hostname() ||
-      !UUID_PATTERN.test(resource.id) ||
-      !["allocating", "allocated"].includes(resource.phase) ||
+      !ownsResource(resource) ||
       resource.root.path !==
         (await storageRoot(storageForbiddenPaths, {
           recordedPath: resource.root.path,
@@ -214,7 +226,51 @@ export async function recoverClaudeStorage(
   }
 }
 
-async function allocationBootId(readBootId) {
+export async function reconcileClaudeStorageAbsence(
+  {
+    resource,
+    storageForbiddenPaths = [],
+    sampleControls,
+    replayControls,
+    verifyControlRoutes,
+    commit,
+  },
+  {
+    readTopology,
+    readDescriptorInfo,
+    readBootId = currentBootId,
+    temporaryParent = STORAGE_PARENT,
+  } = {},
+) {
+  try {
+    if (
+      !ownsResource(resource) ||
+      resource.provenance?.fileSystem !== "tmpfs" ||
+      !UUID_PATTERN.test(resource.provenance.bootId)
+    )
+      throw environmentError("cleanup");
+    const bootId = await verifiedBootId(readBootId);
+    if (bootId === null || bootId === resource.provenance.bootId)
+      throw environmentError("cleanup");
+    const root = await storageRoot(storageForbiddenPaths, { temporaryParent });
+    if (root !== resource.root.path) throw environmentError("cleanup");
+    return await proveClaudeStorageAbsence(
+      root,
+      {
+        storageForbiddenPaths,
+        sampleControls,
+        replayControls,
+        verifyControlRoutes,
+        commit,
+      },
+      { temporaryParent, readTopology, readDescriptorInfo },
+    );
+  } catch {
+    throw environmentError("cleanup");
+  }
+}
+
+async function verifiedBootId(readBootId) {
   try {
     const bootId = await readBootId();
     return typeof bootId === "string" && UUID_PATTERN.test(bootId)
@@ -261,7 +317,7 @@ export async function allocateClaudeStorage(
     syncParent = (handle) => handle.sync(),
     readTopology,
     readDescriptorInfo,
-    readBootId = async () => (await readProcessIdentity(process.pid))?.bootId,
+    readBootId = currentBootId,
   } = {},
 ) {
   const forbiddenPaths = [cwd, ...storageForbiddenPaths];
@@ -290,7 +346,7 @@ export async function allocateClaudeStorage(
       // A concurrent creator may not have synced the root entry yet.
       await syncParent(temporary);
       const bootId =
-        access === "read-only" ? await allocationBootId(readBootId) : null;
+        access === "read-only" ? await verifiedBootId(readBootId) : null;
       await verifyTemporaryParent(temporaryPath, temporaryIdentity);
       if (
         !same(await inspect(path), root) ||

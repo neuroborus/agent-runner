@@ -4,6 +4,10 @@ import { isDeepStrictEqual } from "node:util";
 
 import { markSnapshotRace, SNAPSHOT_RACE_CODE } from "./snapshot-race.js";
 
+// Node does not expose Linux O_PATH, which pins an entry without opening it
+// for I/O.
+export const O_PATH = 0x200000;
+
 export class WorkspaceSafetyError extends Error {
   constructor(message, { code = "ERR_WORKSPACE_PATH", cause } = {}) {
     super(message, { cause });
@@ -109,6 +113,10 @@ export async function readDirectory(fs, path) {
     withFileTypes: true,
     encoding: "buffer",
   });
+  return directoryEntries(entries);
+}
+
+export function directoryEntries(entries) {
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   return entries
     .map((entry) => ({

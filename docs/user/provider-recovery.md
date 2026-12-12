@@ -91,14 +91,19 @@ allocation without that marker, such as one awaiting process retirement or
 stop reconciliation, shows neither. The status is observational: it carries no
 path, identity, code, or action.
 
-Recovery is unchanged. An action-free resume of the same run retries the
-identity-verified cleanup only when the caller may own the run lease: it has no
-live owner, the previous owner is proved gone, or the same Runner retains the
-lease. A competing resume under a live lease is rejected. Cleanup at a terminal
-checkpoint leaves the terminal outcome in place. A manual deletion alone leaves
-the hold in place. The status neither explains the original cleanup failure
-nor settles earlier runs. See the cleanup contract
-(`docs/architecture/providers/claude-storage.md#cleanup-and-recovery`).
+An action-free resume can retry identity-verified cleanup when no live owner
+holds the run lease, the previous owner is proved gone, or the same Runner
+retains the lease. A competing resume under a live lease is rejected. Cleanup
+at a terminal checkpoint preserves the terminal outcome.
+
+After a reboot, an ordinary action-free resume can also clear a missing Claude
+root when the journal proves that the retired read-only turn allocated it on
+tmpfs and its checkpoint is quiescent. Runner also requires stable mount and
+control evidence. Manual deletion alone leaves the hold in place, and an
+operator stop takes precedence over this proof.
+In the matching source checkout, open
+`docs/architecture/providers/claude-storage.md` under **Cleanup and Recovery**
+for the storage proof contract.
 
 ## Model catalog misses
 

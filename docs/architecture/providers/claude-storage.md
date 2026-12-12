@@ -113,6 +113,30 @@ identity, pins the root descriptor, removes only the recorded child, syncs the
 parent, and journals removal. Missing children permit interrupted-removal
 recovery; replaced or unverifiable storage remains blocking.
 
+### Verified volatile absence
+
+Ordinary action-free resume can clear a retired read-only allocation whose
+per-user root disappeared across a boot change. The
+[journal certificate](../recovery/journal.md#volatile-absence-certificate)
+binds the allocation to its own
+quiescent attempt and the exact durable process retirement. Claude checks for
+the root through a pinned temporary-parent descriptor before discovering
+controls. A present root takes the existing identity-verified recovery path.
+An absent root requires a verified tmpfs parent and available, disjoint
+filesystem views for the missing root and every exclusion, including resolved
+Git metadata and provider controls.
+
+The pre-append confirmation replays control discovery once against the sampled
+routes. It then synchronously reads the mount table twice, rechecks the
+recorded routes, and revalidates the exclusion bindings and pinned parent. A
+closing mount read covers that work. The provider checks the recorded routes
+and canonical parent again after the closing mount read, then requires
+anchored `ENOENT`. A refusal retains custody and the proof is tried only once.
+The clear writes only the journaled storage settlement. A pending stop takes
+precedence and its existing reconciliation owns cleanup.
+
+### Identity-verified cleanup
+
 Before removing an existing child, cleanup checks mount evidence bound to the
 pinned root. On every pass the root descriptor must name the recorded path and
 identity with the user's ownership and mode 0700, and the child, opened

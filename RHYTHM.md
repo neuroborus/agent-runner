@@ -7,6 +7,12 @@ remain in the owning documentation.
 
 ## 2026-12-12
 
+- **Ordinary resume can settle verified volatile Claude storage absence.** A
+  read-only attempt's journaled tmpfs provenance and exact process retirement
+  can establish eligibility across a reboot. Bounded control-route and mount
+  rechecks confirm that the absent root is disjoint from protected paths before
+  Runner clears custody. Present roots follow existing cleanup, and a pending
+  stop retains its cleanup ownership.
 - **Initial bootstrap failures name their Runner-proven boundary.** Terminal
   output failures in initial bounded bootstrap carry a discovery,
   catalog-correction or applicability contract into public status through the

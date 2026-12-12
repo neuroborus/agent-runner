@@ -11,6 +11,7 @@ import {
   unlinkSync,
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 import { createOwnershipDiagnostic } from "../../platform/index.js";
 import {
@@ -145,6 +146,160 @@ function location(path, readMount) {
     readMount,
   );
   return { binding: observed, canonical: join(canonical, ...tail) };
+}
+
+function controlProof({ controlPaths, evidence }) {
+  const entries = new Map(evidence.entries);
+  if (entries.size !== evidence.entries.length)
+    throw new Error("Duplicate control route evidence.");
+  return {
+    paths: [...controlPaths].sort(),
+    declarations: evidence.declarations,
+    entries: [...entries.keys()].sort().map((key) => [key, entries.get(key)]),
+  };
+}
+
+function absentBindings(mounts, path, parent, forbiddenPaths, readMount) {
+  const storage = location(path, readMount);
+  const { binding, canonical } = storage;
+  const { views, available } = mounts.locationViews(binding, {
+    allocation: true,
+  });
+  if (
+    !available ||
+    canonical !== path ||
+    binding.path !== dirname(path) ||
+    binding.tail.length !== 1 ||
+    binding.device !== mountDevice(parent.dev) ||
+    binding.inode !== String(parent.ino)
+  )
+    throw new Error("Missing storage location is unverified.");
+  const excluded = forbiddenPaths.map((entry) => {
+    const spelling = resolve(entry);
+    const candidate = location(spelling, readMount);
+    const checked = mounts.locationViews(candidate.binding, {
+      allocation: false,
+    });
+    if (
+      !checked.available ||
+      pathsOverlap(path, spelling) ||
+      pathsOverlap(path, candidate.canonical) ||
+      storageViewsOverlap(views, checked.views)
+    )
+      throw new Error("Protected path cannot be proved disjoint from storage.");
+    return candidate.binding;
+  });
+  return { storage: binding, excluded };
+}
+
+export async function proveClaudeStorageAbsence(
+  path,
+  {
+    storageForbiddenPaths,
+    sampleControls,
+    replayControls,
+    verifyControlRoutes,
+    commit,
+  },
+  {
+    temporaryParent,
+    readTopology = readMountInfo,
+    readDescriptorInfo = readFdinfo,
+  },
+) {
+  const parentPath = dirname(path);
+  const fd = openSync(
+    parentPath,
+    constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+  );
+  try {
+    const anchor = `/proc/self/fd/${fd}`;
+    const parent = fstatSync(fd, { bigint: true });
+    const entry = join(anchor, basename(path));
+    const readMount = (fd) => descriptorMountId(fd, readDescriptorInfo);
+    function verifyParent(mounts) {
+      if (
+        canonicalPath(temporaryParent) !== parentPath ||
+        !descriptorNames(anchor, parentPath) ||
+        !sameEntry(parent, lstatSync(parentPath, { bigint: true }))
+      )
+        throw new Error("Storage parent binding changed.");
+      if (mounts === undefined) return;
+      const mountId = readMount(fd);
+      if (
+        !mounts.isVolatileMount({
+          path: parentPath,
+          mountId,
+          device: mountDevice(parent.dev),
+        })
+      )
+        throw new Error("Storage parent has no verified tmpfs binding.");
+      return mountId;
+    }
+
+    verifyParent();
+    if (inspectIfPresent(entry) !== undefined) return "present";
+
+    const sample = await sampleControls();
+    const proof = controlProof(sample);
+    const topology = readTopology();
+    const mounts = storageMounts(topology);
+    const parentMount = verifyParent(mounts);
+    const bindings = absentBindings(
+      mounts,
+      path,
+      parent,
+      [...storageForbiddenPaths, ...proof.paths],
+      readMount,
+    );
+    if (bindings.storage.mountId !== parentMount)
+      throw new Error("Storage location and parent mounts differ.");
+
+    await commit(async () => {
+      const replay = controlProof(await replayControls(sample.evidence));
+      if (!isDeepStrictEqual(replay, proof))
+        throw new Error("Control route evidence changed.");
+
+      // The closing section is synchronous. Each observation covers drift
+      // that could have occurred during the preceding filesystem reads.
+      const finalTopology = readTopology();
+      const repeatedTopology = readTopology();
+      if (finalTopology !== topology || repeatedTopology !== finalTopology)
+        throw new Error("Storage mount evidence changed.");
+      const finalMounts = storageMounts(finalTopology);
+      const verifyRoutes = () => {
+        const result = verifyControlRoutes({ evidence: sample.evidence });
+        if (result === false || typeof result?.then === "function")
+          throw new Error("Control routes were not verified synchronously.");
+      };
+      verifyRoutes();
+      const finalBindings = absentBindings(
+        finalMounts,
+        path,
+        parent,
+        [...storageForbiddenPaths, ...replay.paths],
+        readMount,
+      );
+      if (
+        !isDeepStrictEqual(finalBindings, bindings) ||
+        verifyParent(finalMounts) !== parentMount
+      )
+        throw new Error("Storage path evidence changed.");
+      const closingTopology = readTopology();
+      if (closingTopology !== finalTopology)
+        throw new Error("Storage mount evidence changed.");
+      verifyRoutes();
+      if (
+        verifyParent(finalMounts) !== parentMount ||
+        inspectIfPresent(entry) !== undefined
+      )
+        throw new Error("Storage absence changed.");
+      return "absent";
+    });
+    return "cleared";
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function proveExclusions(mounts, path, forbiddenPaths) {
