@@ -11,15 +11,18 @@ import {
   open,
   readFile,
   readdir,
+  readlink,
   realpath,
   rm,
+  stat,
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { delimiter, isAbsolute, join, relative, sep } from "node:path";
+import { delimiter, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
+import { executeOwnedProcess } from "../../src/platform/index.js";
 import {
   LEGACY_CANDIDATE_COMMIT,
   LEGACY_WRITER,
@@ -236,18 +239,227 @@ export const IDENTITY = [
   "user.email=policy-probe@example.invalid",
 ];
 
-export async function installed(binary) {
-  for (const directory of (process.env.PATH ?? "")
+async function findExecutable(binary, environment) {
+  for (const directory of (environment.PATH ?? "")
     .split(delimiter)
     .filter(isAbsolute)) {
     try {
-      await access(join(directory, binary), constants.X_OK);
-      return true;
+      const path = await realpath(join(directory, binary));
+      await access(path, constants.X_OK);
+      if ((await stat(path)).isFile()) return path;
     } catch {
       // Keep searching PATH.
     }
   }
-  return false;
+}
+
+export async function installed(binary) {
+  return (await findExecutable(binary, process.env)) !== undefined;
+}
+
+function preflightSignal(signal) {
+  const deadline = AbortSignal.timeout(10_000);
+  return signal === undefined ? deadline : AbortSignal.any([signal, deadline]);
+}
+
+function ownedPreflight(execute, onRetirementUncertain) {
+  return async (reason, file, args, options) => {
+    options.signal.throwIfAborted();
+    let active = false;
+    try {
+      const result = await execute(file, args, {
+        ...options,
+        onProcess: async (pid) => {
+          active = pid !== null;
+        },
+      });
+      if (active) throw new Error("Unverified preflight retirement.");
+      options.signal.throwIfAborted();
+      return result;
+    } catch (error) {
+      if (active || error?.code === "ERR_EXECUTION_PROCESS_ACTIVE")
+        onRetirementUncertain?.(reason);
+      throw error;
+    }
+  };
+}
+
+function sourceGit(checkout, environment, signal, runPreflight) {
+  const env = {
+    ...isolatedGitEnvironment(environment),
+    GIT_ALLOW_PROTOCOL: "",
+    GIT_NO_LAZY_FETCH: "1",
+  };
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  return async (...args) => {
+    const { stdout } = await runPreflight(
+      "source-preflight-git",
+      "git",
+      [
+        "--no-optional-locks",
+        "--no-replace-objects",
+        "-c",
+        "core.fsmonitor=false",
+        ...args,
+      ],
+      {
+        cwd: checkout,
+        env,
+        signal,
+        // Preserve bytes for the strict UTF-8 decoder below.
+        encoding: "latin1",
+      },
+    );
+    return decoder.decode(Buffer.from(stdout, "latin1"));
+  };
+}
+
+async function matchesHiddenSource(git, root, commit, path, signal) {
+  if (path.split("/").some((part) => ["", ".", "..", ".git"].includes(part)))
+    throw new Error("Invalid tracked path.");
+  const absolute = join(root, path);
+  const tree = await git(
+    "ls-tree",
+    "-z",
+    commit,
+    "--",
+    `:(top,literal)${path}`,
+  );
+  try {
+    if ((await realpath(dirname(absolute))) !== dirname(absolute)) return false;
+    const metadata = await lstat(absolute);
+    let mode;
+    let bytes;
+    if (metadata.isSymbolicLink()) {
+      mode = "120000";
+      bytes = await readlink(absolute, { encoding: "buffer" });
+    } else if (metadata.isFile()) {
+      mode = metadata.mode & 0o100 ? "100755" : "100644";
+      const file = await open(
+        absolute,
+        constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+      );
+      try {
+        if (!(await file.stat()).isFile()) return false;
+        bytes = await file.readFile({ signal });
+      } finally {
+        await file.close();
+      }
+    } else {
+      return false;
+    }
+    const hash = createHash("sha1")
+      .update(`blob ${bytes.length}\0`)
+      .update(bytes)
+      .digest("hex");
+    return tree === `${mode} blob ${hash}\t${path}\0`;
+  } catch (error) {
+    if (["ENOENT", "ENOTDIR", "ELOOP"].includes(error?.code)) return false;
+    throw error;
+  }
+}
+
+export async function verifyRetainedCwdSource(
+  scenario,
+  {
+    expectedCommit = process.env.AGENT_RUNNER_NATIVE_CLAUDE_SOURCE_COMMIT,
+    checkout = CHECKOUT,
+    environment,
+    signal,
+    execute = executeOwnedProcess,
+    onRetirementUncertain,
+  },
+) {
+  const cliVersion = "2.1.345";
+  witness(
+    scenario,
+    "source-commit-required",
+    typeof expectedCommit === "string" &&
+      /^[0-9a-f]{40}$/u.test(expectedCommit),
+  );
+  const gitSignal = preflightSignal(signal);
+  const runPreflight = ownedPreflight(execute, onRetirementUncertain);
+  const verifyCheckout = (read) =>
+    observeWitness(scenario, "source-checkout-unverified", read);
+  const root = await verifyCheckout(() => realpath(checkout));
+  const git = sourceGit(root, environment, gitSignal, runPreflight);
+  const projectPath = await verifyCheckout(() =>
+    git("rev-parse", "--show-toplevel"),
+  );
+  witness(scenario, "source-checkout-unverified", projectPath === `${root}\n`);
+  const sourceCommit = (
+    await verifyCheckout(() => git("rev-parse", "--verify", "HEAD"))
+  ).trimEnd();
+  witness(scenario, "source-commit-mismatch", sourceCommit === expectedCommit);
+  const clean = await verifyCheckout(async () => {
+    if (
+      await git(
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        "--ignore-submodules=none",
+      )
+    )
+      return false;
+    // Git status omits paths marked assume-unchanged or skip-worktree.
+    const index = await git("ls-files", "-v", "-z");
+    if (index !== "" && !index.endsWith("\0"))
+      throw new Error("Invalid Git path list.");
+    for (const entry of index.split("\0").slice(0, -1)) {
+      if (!/^[a-zA-Z] .+/su.test(entry))
+        throw new Error("Invalid Git index entry.");
+      if (
+        /^[Sa-z]/u.test(entry) &&
+        !(await matchesHiddenSource(
+          git,
+          root,
+          sourceCommit,
+          entry.slice(2),
+          gitSignal,
+        ))
+      )
+        return false;
+    }
+    gitSignal.throwIfAborted();
+    return true;
+  });
+  witness(scenario, "source-checkout-dirty", clean);
+  const executable = await findExecutable("claude", environment);
+  witness(scenario, "claude-executable-unavailable", executable !== undefined);
+  const { stdout } = await observeWitness(
+    scenario,
+    "claude-version-unverified",
+    () =>
+      runPreflight("source-preflight-version", executable, ["--version"], {
+        encoding: "utf8",
+        env: environment,
+        signal: preflightSignal(signal),
+      }),
+  );
+  witness(
+    scenario,
+    "claude-version-mismatch",
+    [cliVersion, `${cliVersion} (Claude Code)`].includes(stdout.trim()),
+  );
+  return { executable, sourceCommit, cliVersion };
+}
+
+// Each retained-CWD step follows the ordered results for the tools already
+// served. The final script step requests structured output.
+export function createOrderedToolResultGate(scriptedIds) {
+  let nextStep = 0;
+  return (step, resultIds) => {
+    const expected = scriptedIds.slice(0, nextStep);
+    if (
+      step !== nextStep ||
+      resultIds.length !== expected.length ||
+      !expected.every((id, index) => resultIds[index] === id)
+    )
+      return false;
+    nextStep += 1;
+    return true;
+  };
 }
 
 // Model-free probes only; every owned launch takes the production owned route.
@@ -255,10 +467,11 @@ export async function realExecute(
   file,
   argumentsList,
   { input, onStdout, ...options },
+  modelBinary = "claude",
 ) {
   if (
     options.onProcess !== undefined ||
-    (file === "claude" && argumentsList.includes("-p"))
+    isModelLaunch(file, argumentsList, modelBinary)
   )
     throw new Error("unowned-launch");
   const execution = executeFileAsync(file, argumentsList, {
@@ -579,7 +792,7 @@ export async function bindClaudeBoundaries(t) {
 export async function createNativeAdapter(
   { agents, platform, commit },
   selection,
-  { env, probe, observe },
+  { env, claudeBinary, probe, observe },
 ) {
   const unsupported = "candidate-interface-unsupported";
   // Construction and the adapter's callable methods stay inside redaction.
@@ -588,6 +801,7 @@ export async function createNativeAdapter(
     observeWitness(BINDING, unsupported, () => {
       const adapter = agents.createClaudeAdapter({
         env,
+        ...(claudeBinary === undefined ? {} : { claudeBinary }),
         platform: "linux",
         ...options(),
       });
@@ -718,12 +932,12 @@ export function nativeRequest(route, fields) {
   return route === "owned" ? { ...request, singleNativeTurn: true } : request;
 }
 
-const isModelLaunch = (file, argumentsList) =>
-  file === "claude" && argumentsList.includes("-p");
+const isModelLaunch = (file, argumentsList, modelBinary) =>
+  file === modelBinary && argumentsList.includes("-p");
 
 // Owns one turn's launches: the second model spawn is refused before launch,
 // every spawn gets its own registration tracker, and storage must settle.
-export function createTurnOwnership(signal) {
+export function createTurnOwnership(signal, modelBinary = "claude") {
   const trackers = [];
   const resources = [];
   let rejected = false;
@@ -771,7 +985,7 @@ export function createTurnOwnership(signal) {
       return unsettled();
     },
     launch(file, argumentsList, options) {
-      const model = isModelLaunch(file, argumentsList);
+      const model = isModelLaunch(file, argumentsList, modelBinary);
       const label = model ? "model" : file === "git" ? "git" : undefined;
       if (label === undefined || options.onProcess === undefined)
         throw new Error("unowned-launch");
@@ -881,19 +1095,20 @@ export function createNativeTurn({
   scenario,
   signal: parentSignal,
   timeoutMs,
+  modelBinary = "claude",
   retirementMs = timeoutMs,
   observeRecord,
   onRetirementUncertain,
 }) {
   const controller = new AbortController();
   const signal = AbortSignal.any([parentSignal, controller.signal]);
-  const ownership = createTurnOwnership(signal);
+  const ownership = createTurnOwnership(signal, modelBinary);
   const collector = createNativeCollector(scenario, observeRecord);
   let retirement;
   return {
     ownership,
     collect(file, argumentsList, options) {
-      if (!isModelLaunch(file, argumentsList)) return options;
+      if (!isModelLaunch(file, argumentsList, modelBinary)) return options;
       const onStdout = (chunk) => {
         collector.read(chunk);
         options.onStdout?.(chunk);

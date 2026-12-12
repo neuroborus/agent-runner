@@ -7,6 +7,19 @@ remain in the owning documentation.
 
 ## 2026-12-12
 
+- **Claude cwd retention is intended policy, not proven containment.** In
+  both selected source-only Claude Code 2.1.345 retained-CWD turns, `pwd`,
+  absolute `Read` and `pwd` completed without native refusal. The adapter then
+  rejected source snapshot and control drift after workspace
+  `.claude/.cc-writes` appeared in the first tool interval. Launch policy and
+  the fail-closed snapshot, retirement and cleanup checks are unchanged. The
+  retained fixtures serve each scripted step only after the prior results
+  arrive in order. Their source preflight binds a clean exact commit and a
+  verified `--version`, records both in the receipt, and fails when Claude is
+  missing. The writer and effective storage selector remain unresolved.
+  Containment requires current operator passes for both
+  [retained-CWD source regressions](docs/testing/native-acceptance.md#retained-cwd-source-regressions),
+  and a production repair requires a writer witness.
 - **Cold Codex scratch refusals stay visible.** Cold recovery cannot restore
   live scratch custody, so it raises the dedicated `codex-cold-scratch-custody`
   site. When the retained scratch makes infrastructure release fail at

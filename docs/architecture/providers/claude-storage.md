@@ -16,10 +16,15 @@ session cwd. Without cwd retention it adopts a command's projected workspace cwd
 inside the declared root, so a later command creates an empty mode-0700
 `.claude/.cc-writes` in the workspace. Launches force
 `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR=1` in both the isolated process
-environment and inline settings, overriding inherited values, to return Claude
-to its private native startup directory after every command. The installed-CLI
-differential described in `docs/TESTING.md` proves this sequence and its
-prevention; a lone command does not reproduce it.
+environment and inline settings, overriding inherited values, with the intent
+of keeping subsequent staging in the private native directory. In selected
+source-only Claude Code 2.1.345 observations, both retained-CWD variants
+completed `pwd`, an absolute `Read`, and `pwd` without native refusal.
+The adapter then rejected source snapshot and control drift after
+`.claude/.cc-writes` appeared in the first tool interval. The writer and
+effective storage selector remain unresolved. The
+[retained-CWD acceptance procedure](../../testing/native-acceptance.md#retained-cwd-source-regressions)
+owns the passing criteria and the witness required for a production repair.
 Launches also force `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` in both the
 isolated process environment and inline settings so tool work completes in
 the foreground before the result. Conflicting inherited values are discarded;

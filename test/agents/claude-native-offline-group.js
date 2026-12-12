@@ -287,6 +287,9 @@ export function offlineGroup(catalog, prefix, timeoutMs, prepare, leakControl) {
             architecture: arch(),
             cliVersion: latest?.cliVersion ?? cliVersion,
             candidate,
+            ...(latest?.sourceCommit === undefined
+              ? {}
+              : { sourceCommit: latest.sourceCommit }),
             isolationPolicy:
               policies.size > 1 ? "mixed" : ([...policies][0] ?? UNOBSERVED),
             policyReceipt: latest?.policyReceipt ?? { fingerprint: UNOBSERVED },
@@ -309,7 +312,22 @@ export function offlineGroup(catalog, prefix, timeoutMs, prepare, leakControl) {
 
       const hostSkip = await unavailableHost();
       if (hostSkip !== undefined) {
+        const cwdDifferential = "cwd-retention-differential";
+        const missingRetainedCli =
+          hostSkip === "claude-unavailable" &&
+          candidate === "source-only" &&
+          selection.scenarios.includes(cwdDifferential) &&
+          offlineVariants(cwdDifferential, selection).some((variant) =>
+            variant.startsWith("cwd-retained-"),
+          );
+        if (missingRetainedCli)
+          report(cwdDifferential, "FAIL", "claude-executable-unavailable");
         reportUnrun(hostSkip);
+        witness(
+          cwdDifferential,
+          "claude-executable-unavailable",
+          !missingRetainedCli,
+        );
         return t.skip(hostSkip);
       }
 
@@ -414,12 +432,16 @@ export function offlineGroup(catalog, prefix, timeoutMs, prepare, leakControl) {
         setup,
         selection,
         writerEvidence,
+        get signal() {
+          return caseSignal;
+        },
         checkActive() {
           caseSignal.throwIfAborted();
         },
         reportCleanup(message) {
           t.diagnostic(message);
         },
+        noteRetirementUncertain: noteUncertainty,
         async startStub(create) {
           await setup.track(() => {
             stub = create();
@@ -429,10 +451,14 @@ export function offlineGroup(catalog, prefix, timeoutMs, prepare, leakControl) {
           t.signal.throwIfAborted();
           return stub;
         },
+        observeSourceBinding(variant, { sourceCommit, cliVersion }) {
+          turns.set(variant, { sourceCommit, cliVersion });
+        },
         probe(variant, capabilities) {
           cliVersion = boundedField(capabilities.version, /^[\w.+-]{1,128}$/u);
           turns.set(variant, {
             cliVersion,
+            ...turns.get(variant),
             isolationPolicy: UNOBSERVED,
             policyReceipt: {
               fingerprint: boundedField(
@@ -454,12 +480,13 @@ export function offlineGroup(catalog, prefix, timeoutMs, prepare, leakControl) {
             boundaries.agents.CLAUDE_FAILURE_CLASSES ?? [],
           );
         },
-        turn(scenario, observeRecord) {
+        turn(scenario, observeRecord, modelBinary) {
           caseSignal.throwIfAborted();
           activeTurn = createNativeTurn({
             scenario,
             signal: caseSignal,
             timeoutMs,
+            modelBinary,
             observeRecord,
             onRetirementUncertain: (reason, interrupted) =>
               noteUncertainty(scenario, reason, interrupted),

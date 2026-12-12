@@ -35,6 +35,7 @@ import {
   createDirectorySource,
   createFixtureGit,
   createNativeAdapter,
+  createOrderedToolResultGate,
   decodeSocketWitness,
   directoryMetadata,
   installDescriptorTap,
@@ -45,6 +46,7 @@ import {
   realExecute,
   toolText,
   treeDigest,
+  verifyRetainedCwdSource,
   witness,
 } from "./claude-native-fixture.js";
 
@@ -201,9 +203,23 @@ function createMessagesStub({ strict = false } = {}) {
     mainRequests: 0,
     unexpectedMain: 0,
     malformed: 0,
+    resultOrderRejected: false,
     bashSchemas: [],
     scriptedIds: [],
   };
+  let acceptOrderedResults;
+  function refuse(response) {
+    response.writeHead(400, {
+      "content-type": "application/json",
+      "x-should-retry": "false",
+    });
+    response.end(
+      JSON.stringify({
+        type: "error",
+        error: { type: "invalid_request_error", message: "unscripted" },
+      }),
+    );
+  }
   const server = createServer((request, response) => {
     const chunks = [];
     request.on("data", (chunk) => chunks.push(chunk));
@@ -229,34 +245,23 @@ function createMessagesStub({ strict = false } = {}) {
         JSON.stringify(body.system ?? "").includes(
           "Native startup uses a separate private directory",
         );
-      const step = main
-        ? state.steps[
-            strict
-              ? state.mainRequests++
-              : body.messages.filter(({ role }) => role === "assistant").length
-          ]
+      const stepIndex = main
+        ? strict
+          ? state.mainRequests++
+          : body.messages.filter(({ role }) => role === "assistant").length
         : undefined;
+      const step = state.steps[stepIndex];
       if (malformed || !main || (strict && step === undefined)) {
         if (malformed) state.malformed += 1;
         else if (main) state.unexpectedMain += 1;
         else state.unscripted.push({ method: request.method, pathname });
-        response.writeHead(400, {
-          "content-type": "application/json",
-          "x-should-retry": "false",
-        });
-        response.end(
-          JSON.stringify({
-            type: "error",
-            error: { type: "invalid_request_error", message: "unscripted" },
-          }),
-        );
-        return;
+        return refuse(response);
       }
       if (strict)
         state.bashSchemas.push(
           body.tools.find(({ name }) => name === "Bash")?.input_schema,
         );
-      const resultsInRequest = new Set();
+      const resultsInRequest = new Map();
       for (const message of body.messages) {
         if (message.role !== "user" || !Array.isArray(message.content))
           continue;
@@ -274,10 +279,18 @@ function createMessagesStub({ strict = false } = {}) {
             (prior !== undefined && !isDeepStrictEqual(prior, result))
           )
             state.malformed += 1;
-          resultsInRequest.add(id);
-          state.toolResults.set(id, result);
+          resultsInRequest.set(id, result);
         }
       }
+      if (
+        acceptOrderedResults !== undefined &&
+        !acceptOrderedResults(stepIndex, [...resultsInRequest.keys()])
+      ) {
+        state.resultOrderRejected = true;
+        return refuse(response);
+      }
+      for (const [id, result] of resultsInRequest)
+        state.toolResults.set(id, result);
       response.writeHead(200, { "content-type": "text/event-stream" });
       response.end(
         Array.isArray(step)
@@ -289,7 +302,7 @@ function createMessagesStub({ strict = false } = {}) {
       );
     });
   });
-  function script(steps) {
+  function script(steps, { requireOrderedResults = false } = {}) {
     state.steps = steps.map((step) =>
       Array.isArray(step)
         ? step.map((value) => ({
@@ -309,9 +322,13 @@ function createMessagesStub({ strict = false } = {}) {
     state.mainRequests = 0;
     state.unexpectedMain = 0;
     state.malformed = 0;
+    state.resultOrderRejected = false;
     state.unscripted = [];
     state.toolResults = new Map();
     state.bashSchemas = [];
+    acceptOrderedResults = requireOrderedResults
+      ? createOrderedToolResultGate(state.scriptedIds)
+      : undefined;
   }
   return { server, state, script };
 }
@@ -559,71 +576,81 @@ async function preparePermission(group) {
   let activeTurn;
   let activeScenario;
   let descriptorCapture;
-  // Model-free probes only; teardown awaits each invocation.
-  const execute = (file, argumentsList, options) =>
-    setup.track(() => {
-      if (file === "claude")
-        assertProviderEnvironment(options.env, argumentsList.includes("-p"));
-      return realExecute(file, argumentsList, options);
-    });
-  const { adapter, route } = await setup.track(() =>
-    createNativeAdapter(boundaries, selection, {
-      env: providerEnvironment,
-      probe: execute,
-      observe: async (file, argumentsList, requested) => {
-        const options = activeTurn.ownership.launch(
-          file,
-          argumentsList,
-          requested,
-        );
-        if (file === "claude")
-          assertProviderEnvironment(options.env, argumentsList.includes("-p"));
-        const turnOptions = activeTurn.collect(file, argumentsList, options);
-        if (file !== "claude" || !argumentsList.includes("-p"))
-          return { argumentsList, options: turnOptions };
-        const [settings, settingsIndex] = parseLaunchSettings(
-          activeScenario,
-          argumentsList,
-        );
-        group.observePolicy(activeScenario, settings);
-        if (descriptorCapture !== undefined)
-          await installDescriptorTap(options.env, descriptorCapture);
-        if (!baseline && !cwdAdoption)
-          return { argumentsList, options: turnOptions };
-        if (baseline) {
-          settings.sandbox.autoAllowBashIfSandboxed = false;
-          settings.permissions.deny = [...PRIOR_WORKSPACE_DENY_POLICY];
-        }
-        // The directory differential removes only cwd retention from both
-        // environments; permissions and command projection remain identical.
-        if (cwdAdoption) {
-          witness(
-            "launch-settings",
-            "maintained-cwd-missing",
-            settings.env?.[MAINTAINED_CWD] === "1" &&
-              options.env[MAINTAINED_CWD] === "1",
-          );
-          delete settings.env[MAINTAINED_CWD];
-          turnOptions.env = Object.fromEntries(
-            Object.entries(options.env).filter(
-              ([name]) => name !== MAINTAINED_CWD,
-            ),
-          );
-        }
-        const rewritten = [...argumentsList];
-        rewritten[settingsIndex] = JSON.stringify(settings);
-        return { argumentsList: rewritten, options: turnOptions };
-      },
-    }),
-  );
-
   const isLegacy = selection.scenarios[0] === LEGACY_WRITER;
-  witness(
-    "candidate-binding",
-    "candidate-interface-unsupported",
-    route === (isLegacy ? "legacy" : "owned"),
-  );
+  const buildAdapter = (claudeBinary) =>
+    setup.track(async () => {
+      const modelBinary = claudeBinary ?? "claude";
+      const adapter = await createNativeAdapter(boundaries, selection, {
+        env: providerEnvironment,
+        claudeBinary,
+        // Model-free probes only; teardown awaits each invocation.
+        probe: (file, argumentsList, options) =>
+          setup.track(() => {
+            if (file === modelBinary)
+              assertProviderEnvironment(
+                options.env,
+                argumentsList.includes("-p"),
+              );
+            return realExecute(file, argumentsList, options, modelBinary);
+          }),
+        observe: async (file, argumentsList, requested) => {
+          const options = activeTurn.ownership.launch(
+            file,
+            argumentsList,
+            requested,
+          );
+          if (file === modelBinary)
+            assertProviderEnvironment(
+              options.env,
+              argumentsList.includes("-p"),
+            );
+          const turnOptions = activeTurn.collect(file, argumentsList, options);
+          if (file !== modelBinary || !argumentsList.includes("-p"))
+            return { argumentsList, options: turnOptions };
+          const [settings, settingsIndex] = parseLaunchSettings(
+            activeScenario,
+            argumentsList,
+          );
+          group.observePolicy(activeScenario, settings);
+          if (cwdAdoption || activeScenario.startsWith("cwd-retained-"))
+            witness(
+              activeScenario,
+              "maintained-cwd-missing",
+              settings.env?.[MAINTAINED_CWD] === "1" &&
+                options.env[MAINTAINED_CWD] === "1",
+            );
+          if (descriptorCapture !== undefined)
+            await installDescriptorTap(options.env, descriptorCapture);
+          if (!baseline && !cwdAdoption)
+            return { argumentsList, options: turnOptions };
+          if (baseline) {
+            settings.sandbox.autoAllowBashIfSandboxed = false;
+            settings.permissions.deny = [...PRIOR_WORKSPACE_DENY_POLICY];
+          }
+          // The directory differential removes only cwd retention from both
+          // environments; permissions and command projection remain identical.
+          if (cwdAdoption) {
+            delete settings.env[MAINTAINED_CWD];
+            turnOptions.env = Object.fromEntries(
+              Object.entries(options.env).filter(
+                ([name]) => name !== MAINTAINED_CWD,
+              ),
+            );
+          }
+          const rewritten = [...argumentsList];
+          rewritten[settingsIndex] = JSON.stringify(settings);
+          return { argumentsList: rewritten, options: turnOptions };
+        },
+      });
+      witness(
+        "candidate-binding",
+        "candidate-interface-unsupported",
+        adapter.route === (isLegacy ? "legacy" : "owned"),
+      );
+      return adapter;
+    });
   const workspace = boundaries.workspace.createWorkspaceService();
+  let defaultAdapter;
   let repositoryCount = 0;
   async function turn(
     scenario,
@@ -631,6 +658,7 @@ async function preparePermission(group) {
     {
       prior = false,
       adoptCwd = false,
+      retainCwd = false,
       control,
       access: directoryAccess = "read-only",
       output = false,
@@ -638,6 +666,22 @@ async function preparePermission(group) {
       writerDiagnostic = false,
     } = {},
   ) {
+    const sourceBinding =
+      retainCwd && boundaries.commit === undefined
+        ? await setup.track(() =>
+            verifyRetainedCwdSource(scenario, {
+              environment: providerEnvironment,
+              signal: group.signal,
+              onRetirementUncertain: (reason) =>
+                group.noteRetirementUncertain(scenario, reason),
+            }),
+          )
+        : undefined;
+    if (sourceBinding !== undefined)
+      group.observeSourceBinding(scenario, sourceBinding);
+    const { adapter, route } = await (sourceBinding === undefined
+      ? (defaultAdapter ??= buildAdapter())
+      : buildAdapter(sourceBinding.executable));
     repositoryCount += 1;
     const base = join(root, `case-${repositoryCount}`);
     const repository = join(
@@ -695,6 +739,12 @@ async function preparePermission(group) {
         }),
       );
       group.checkActive();
+      if (sourceBinding !== undefined)
+        witness(
+          scenario,
+          "claude-version-mismatch",
+          capabilities.version === sourceBinding.cliVersion,
+        );
       group.probe(scenario, capabilities);
       if (
         writerDiagnostic &&
@@ -716,7 +766,9 @@ async function preparePermission(group) {
       );
     }
     group.checkActive();
-    setScript([...script({ repository }), STRUCTURED]);
+    setScript([...script({ repository }), STRUCTURED], {
+      requireOrderedResults: retainCwd,
+    });
     descriptorCapture = inspectSockets
       ? join(base, "producer-sockets.jsonl")
       : undefined;
@@ -725,7 +777,7 @@ async function preparePermission(group) {
     const progress = [];
     const observations = [];
     activeScenario = scenario;
-    activeTurn = group.turn(scenario);
+    activeTurn = group.turn(scenario, undefined, sourceBinding?.executable);
     const { result, error, records } = await activeTurn.run(
       adapter,
       route,
@@ -749,6 +801,7 @@ async function preparePermission(group) {
     activeTurn = undefined;
     baseline = false;
     cwdAdoption = false;
+    witness(scenario, "tool-result-order-mismatch", !state.resultOrderRejected);
     witness(scenario, "malformed-provider-request", state.malformed === 0);
     assertPublicRedacted(
       scenario,
@@ -1124,11 +1177,15 @@ async function preparePermission(group) {
   async function cwdRetainedControl(variant, control) {
     const current = await turn(variant, inspectSource, {
       control,
+      retainCwd: true,
     });
     assertInspectionCompleted(current);
+    await assertDirectoryUnchanged(current);
+    await assertMissing(variant, "workspace-staging-created", () =>
+      lstat(join(current.repository, ".claude", ".cc-writes")),
+    );
     assertSucceeded(current);
     assertStructured(current);
-    await assertDirectoryUnchanged(current);
   }
 
   async function cwdDifferential(variants) {

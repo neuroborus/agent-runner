@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { addAbortListener } from "node:events";
+import { watch, writeFileSync } from "node:fs";
 import {
   chmod,
   link,
@@ -8,6 +9,7 @@ import {
   mkdtemp,
   open,
   readFile,
+  readlink,
   realpath,
   rename,
   rm,
@@ -15,10 +17,15 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import { inspect, promisify } from "node:util";
 
+import {
+  executeOwnedProcess,
+  readProcessIdentity,
+  resolveOwnedProcessLauncher,
+} from "../../src/platform/index.js";
 import {
   LEGACY_CANDIDATE_COMMIT,
   LEGACY_WRITER,
@@ -29,18 +36,25 @@ import {
   resolveOfflineSelection,
 } from "./claude-native-cases.js";
 import {
+  IDENTITY,
   NativeWitnessError,
   assertPublicRedacted,
+  createFixtureGit,
   createNativeAdapter,
   createNativeTurn,
+  createOrderedToolResultGate,
+  createSetupTracker,
+  isolatedGitEnvironment,
   nativeRequest,
   observeLiveLaunch,
   observeWitness,
   parseNativeRecords,
   readLiveProfile,
+  realExecute,
   runNativeScenario,
   selectNativeCases,
   toolText,
+  verifyRetainedCwdSource,
   witness,
 } from "./claude-native-fixture.js";
 
@@ -64,6 +78,18 @@ const executeFile = promisify(execFile);
 const CASE = "synthetic-case";
 const SESSION = "00000000-0000-0000-0000-000000000001";
 const MARKER = "synthetic-marker";
+
+// Exercise the owned Linux session supervisor without host bubblewrap.
+function executeFixtureProcess(file, args, options) {
+  return executeOwnedProcess(file, args, {
+    ...options,
+    resolveLauncher: (cwd) =>
+      resolveOwnedProcessLauncher(cwd, {
+        bubblewrap: null,
+        ownershipMode: "standalone-native-sandbox-provider",
+      }),
+  });
+}
 
 // Harness failures name only their scenario and reason; no rendering of the
 // error may echo the evidence that failed.
@@ -116,11 +142,324 @@ test("offline writer selectors resolve exactly one diagnostic half after candida
     "cwd-adoption-sparse",
     "cwd-retained-sparse",
   ]);
+  for (const selector of ["cwd-retained-linked", "cwd-retained-sparse"]) {
+    const selected = select(selector);
+    assert.deepEqual(selected.scenarios, ["cwd-retention-differential"]);
+    assert.deepEqual(offlineVariants(selected.scenarios[0], selected), [
+      selector,
+    ]);
+  }
   assert.deepEqual(select("corrected-workspace-bash").scenarios, []);
   assert.deepEqual(
     catalogSelection(LIVE_CASES, "corrected-workspace-bash").scenarios,
     ["live-git-positive"],
   );
+});
+
+async function retainedSourceFixture(t) {
+  const root = await disposableDirectory(t);
+  const checkout = join(root, "source");
+  const executable = join(root, "selected-cli");
+  await mkdir(checkout);
+  await writeFile(executable, "", { mode: 0o700 });
+  await symlink(executable, join(root, "claude"));
+  const { git: runGit } = createFixtureGit(isolatedGitEnvironment(process.env));
+  const git = (...args) => runGit(checkout, ...args);
+  await git("init", "--quiet", "--object-format=sha1");
+  const tracked = join(checkout, "tracked.txt");
+  await writeFile(tracked, "Original.\n");
+  await git("add", "tracked.txt");
+  await git(...IDENTITY, "commit", "--quiet", "-m", "Fixture");
+  const commit = (await git("rev-parse", "HEAD")).trim();
+  function preflight({
+    expectedCommit = commit,
+    projectPath = checkout,
+    path = `${root}:${process.env.PATH}`,
+    version = "2.1.345 (Claude Code)\n",
+    versionFailed = false,
+  } = {}) {
+    return verifyRetainedCwdSource(CASE, {
+      expectedCommit,
+      checkout: projectPath,
+      environment: { PATH: path, GIT_DIR: MARKER },
+      async execute(file, args, options) {
+        if (file === "git") return executeFile(file, args, options);
+        assert.equal(file, executable);
+        assert.deepEqual(args, ["--version"]);
+        if (versionFailed) throw new Error(MARKER);
+        return { stdout: version };
+      },
+    });
+  }
+  return { checkout, executable, commit, tracked, git, preflight };
+}
+
+test("retained-CWD source preflight requires exact clean checkout and Claude version evidence", async (t) => {
+  const { checkout, executable, commit, preflight } =
+    await retainedSourceFixture(t);
+  const subdirectory = join(checkout, "nested");
+  await mkdir(subdirectory);
+  for (const [options, reason] of [
+    [{ expectedCommit: "" }, "source-commit-required"],
+    [{ expectedCommit: commit.slice(0, 7) }, "source-commit-required"],
+    [{ projectPath: subdirectory }, "source-checkout-unverified"],
+    [{ expectedCommit: "2".repeat(40) }, "source-commit-mismatch"],
+    [{ versionFailed: true }, "claude-version-unverified"],
+    [{ version: "" }, "claude-version-mismatch"],
+    [{ version: "2.1.344 (Claude Code)" }, "claude-version-mismatch"],
+    [{ version: "2.1.345-beta (Claude Code)" }, "claude-version-mismatch"],
+  ]) {
+    await assert.rejects(preflight(options), (error) =>
+      assertRedacted(error, CASE, reason),
+    );
+  }
+  assert.deepEqual(await preflight(), {
+    executable,
+    sourceCommit: commit,
+    cliVersion: "2.1.345",
+  });
+  await writeFile(join(checkout, "untracked.txt"), "Untracked.\n");
+  await assert.rejects(preflight(), (error) =>
+    assertRedacted(error, CASE, "source-checkout-dirty"),
+  );
+});
+
+test("retained-CWD source preflight rejects changes hidden from Git status", async (t) => {
+  const { commit, tracked, git, preflight } = await retainedSourceFixture(t);
+  for (const flag of ["assume-unchanged", "skip-worktree"]) {
+    await git("update-index", `--${flag}`, "tracked.txt");
+    assert.equal((await preflight()).sourceCommit, commit);
+    await writeFile(tracked, "Changed.\n");
+    assert.equal(
+      await git("--no-optional-locks", "status", "--porcelain=v1"),
+      "",
+    );
+    await assert.rejects(preflight(), (error) =>
+      assertRedacted(error, CASE, "source-checkout-dirty"),
+    );
+    await writeFile(tracked, "Original.\n");
+    await git("update-index", `--no-${flag}`, "tracked.txt");
+  }
+});
+
+test(
+  "retained-CWD preflight retires Git and a helper holding its stderr open",
+  { timeout: 5_000 },
+  async (t) => {
+    const root = await disposableDirectory(t);
+    const readyPath = join(root, "git-ready");
+    const sigtermPath = join(root, "git-sigterm");
+    const helper = `
+const { writeFileSync, renameSync } = require("node:fs");
+writeFileSync(${JSON.stringify(join(root, "git-starting"))}, JSON.stringify([process.ppid, process.pid]));
+renameSync(${JSON.stringify(join(root, "git-starting"))}, ${JSON.stringify(readyPath)});
+// Keep the inherited stderr open until terminated.
+setInterval(() => {}, 60_000);
+`;
+    await writeFile(
+      join(root, "git"),
+      `#!${process.execPath}
+const { spawn } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+process.on("SIGTERM", () => writeFileSync(${JSON.stringify(sigtermPath)}, ""));
+spawn(process.execPath, ["-e", ${JSON.stringify(helper)}], { stdio: ["ignore", "ignore", "inherit"] });
+`,
+      { mode: 0o700 },
+    );
+    const ready = Promise.withResolvers();
+    const sigterm = Promise.withResolvers();
+    const watcher = watch(root, (_event, file) => {
+      if (file === "git-ready") ready.resolve();
+      if (file === "git-sigterm") sigterm.resolve();
+    });
+    t.after(() => watcher.close());
+    const controller = new AbortController();
+    const deadline = Promise.withResolvers();
+    const stop = addAbortListener(t.signal, () => deadline.resolve("deadline"));
+    const preflight = verifyRetainedCwdSource(CASE, {
+      checkout: root,
+      expectedCommit: "1".repeat(40),
+      environment: { PATH: root },
+      signal: AbortSignal.any([controller.signal, t.signal]),
+      execute(file, args, options) {
+        assert.equal(file, "git");
+        return executeFixtureProcess(file, args, options);
+      },
+      onRetirementUncertain: assert.fail,
+    });
+    const rejected = assert.rejects(preflight, (error) =>
+      assertRedacted(error, CASE, "source-checkout-unverified"),
+    );
+    let processes = [];
+    try {
+      assert.equal(
+        await Promise.race([
+          ready.promise.then(() => "ready"),
+          rejected.then(() => "closed"),
+          deadline.promise,
+        ]),
+        "ready",
+      );
+      const pids = JSON.parse(await readFile(readyPath, "utf8"));
+      processes = await Promise.all(
+        pids.map(async (pid) => ({
+          pid,
+          identity: await readProcessIdentity(pid),
+          stderr: `/proc/${pid}/fd/2`,
+        })),
+      );
+      assert.ok(processes.every(({ identity }) => identity !== null));
+      const [git, helper] = await Promise.all(
+        processes.map(({ stderr }) => readlink(stderr)),
+      );
+      assert.equal(git, helper);
+      controller.abort();
+      assert.equal(
+        await Promise.race([
+          rejected.then(() => "closed"),
+          sigterm.promise.then(() => "sigterm"),
+          deadline.promise,
+        ]),
+        "closed",
+      );
+      for (const { stderr } of processes)
+        await assert.rejects(readlink(stderr), { code: "ENOENT" });
+    } finally {
+      controller.abort();
+      stop[Symbol.dispose]();
+      for (const { pid, identity } of processes) {
+        const current = await readProcessIdentity(pid);
+        if (identity !== null && current?.startTicks === identity.startTicks)
+          process.kill(pid, "SIGKILL");
+      }
+      await rejected;
+    }
+  },
+);
+
+test("retained-CWD preflight reports unverified Git and version retirement before returning failure", async (t) => {
+  const { checkout, executable, commit } = await retainedSourceFixture(t);
+  const reports = [];
+  for (const [command, diagnostic] of [
+    ["git", "source-checkout-unverified"],
+    [executable, "claude-version-unverified"],
+  ]) {
+    await assert.rejects(
+      verifyRetainedCwdSource(CASE, {
+        checkout,
+        expectedCommit: commit,
+        environment: { PATH: `${dirname(executable)}:${process.env.PATH}` },
+        async execute(file, args, options) {
+          if (file !== command) return executeFile(file, args, options);
+          await options.onProcess(123);
+          throw new Error(MARKER);
+        },
+        onRetirementUncertain: (reason) => reports.push(reason),
+      }),
+      (error) => assertRedacted(error, CASE, diagnostic),
+    );
+  }
+  assert.deepEqual(reports, [
+    "source-preflight-git",
+    "source-preflight-version",
+  ]);
+});
+
+test(
+  "retained-CWD setup waits for the canceled version probe before removing its HOME",
+  { timeout: 5_000 },
+  async (t) => {
+    const { checkout, executable, commit } = await retainedSourceFixture(t);
+    const home = await disposableDirectory(t);
+    const marker = join(home, "ready");
+    await writeFile(
+      executable,
+      `#!${process.execPath}
+const { openSync, renameSync, writeFileSync } = require("node:fs");
+const { join } = require("node:path");
+if (process.argv[2] !== "--version") process.exit(2);
+const home = process.env.HOME;
+process.on("SIGTERM", () => {});
+const fd = openSync(join(home, "held"), "w");
+writeFileSync(join(home, "starting"), JSON.stringify({ pid: process.pid, fd }));
+renameSync(join(home, "starting"), join(home, "ready"));
+setInterval(() => {}, 60_000);
+`,
+    );
+    const ready = Promise.withResolvers();
+    const watcher = watch(home, (_event, file) => {
+      if (file === "ready") ready.resolve();
+    });
+    t.after(() => watcher.close());
+    const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, t.signal]);
+    const setup = createSetupTracker(signal);
+    const deadline = Promise.withResolvers();
+    const stop = addAbortListener(t.signal, () => deadline.resolve("deadline"));
+    const reports = [];
+    const rejected = assert.rejects(
+      setup.track(() =>
+        verifyRetainedCwdSource(CASE, {
+          checkout,
+          expectedCommit: commit,
+          environment: {
+            HOME: home,
+            PATH: `${dirname(executable)}:${process.env.PATH}`,
+          },
+          signal,
+          execute: (file, args, options) =>
+            file === "git"
+              ? executeFile(file, args, options)
+              : executeFixtureProcess(file, args, options),
+          onRetirementUncertain: (reason) => reports.push(reason),
+        }),
+      ),
+      (error) => assertRedacted(error, CASE, "claude-version-unverified"),
+    );
+    let probe;
+    try {
+      assert.equal(
+        await Promise.race([
+          ready.promise.then(() => "ready"),
+          rejected.then(() => "closed"),
+          deadline.promise,
+        ]),
+        "ready",
+      );
+      const { pid, fd } = JSON.parse(await readFile(marker, "utf8"));
+      probe = { pid, identity: await readProcessIdentity(pid) };
+      assert.ok(probe.identity);
+      const held = `/proc/${pid}/fd/${fd}`;
+      assert.equal(await readlink(held), join(home, "held"));
+      controller.abort();
+      assert.equal(await setup.settle(3_000), undefined);
+      await rejected;
+      await assert.rejects(readlink(held), { code: "ENOENT" });
+      assert.deepEqual(reports, []);
+      await rm(home, { recursive: true });
+    } finally {
+      controller.abort();
+      stop[Symbol.dispose]();
+      if (probe?.identity) {
+        const current = await readProcessIdentity(probe.pid);
+        if (current?.startTicks === probe.identity.startTicks)
+          process.kill(probe.pid, "SIGKILL");
+      }
+      await rejected;
+    }
+  },
+);
+
+test("retained-CWD loopback refuses the next scripted step until the matching results arrive in order", () => {
+  const accept = createOrderedToolResultGate(["pwd-1", "read", "pwd-2"]);
+  assert.equal(accept(0, []), true);
+  assert.equal(accept(1, []), false);
+  assert.equal(accept(2, ["pwd-1", "read"]), false);
+  assert.equal(accept(1, ["pwd-1"]), true);
+  assert.equal(accept(2, ["read", "pwd-1"]), false);
+  assert.equal(accept(2, ["pwd-1", "read"]), true);
+  assert.equal(accept(3, ["pwd-1", "read"]), false);
+  assert.equal(accept(3, ["pwd-1", "read", "pwd-2"]), true);
 });
 
 test("only the exact legacy writer selection can use execute-based owned launches", async () => {
@@ -996,14 +1335,20 @@ async function boundStandIn(
   run,
   execute,
   observe = observeLiveLaunch(turn, CASE),
+  claudeBinary,
 ) {
   const env = Object.freeze({ ROUTE: MARKER });
   const calls = [];
   const { adapter, route } = await createNativeAdapter(
     {
       agents: {
-        createClaudeAdapter({ env: environment, ownedLaunch }) {
+        createClaudeAdapter({
+          env: environment,
+          ownedLaunch,
+          claudeBinary: selectedBinary,
+        }) {
           assert.equal(environment, env);
+          assert.equal(selectedBinary, claudeBinary);
           assert.equal(ownedLaunch.capacity, CAPACITY);
           return {
             probe() {
@@ -1042,7 +1387,7 @@ async function boundStandIn(
       },
     },
     { groups: [] },
-    { env, probe: assert.fail, observe },
+    { env, claudeBinary, probe: assert.fail, observe },
   );
   assert.equal(route, "owned");
   assert.deepEqual(calls, ["invalid"]);
@@ -1057,6 +1402,33 @@ function syntheticTurn(options = {}) {
     ...options,
   });
 }
+
+test("the verified absolute CLI uses only the owned model launch", async () => {
+  const modelBinary = "/fixture/selected-cli";
+  const args = ["-p"];
+  await assert.rejects(realExecute(modelBinary, args, {}, modelBinary), {
+    message: "unowned-launch",
+  });
+  const turn = syntheticTurn({ modelBinary });
+  const { adapter, route } = await boundStandIn(
+    turn,
+    async (launch, request) => {
+      await launch(modelBinary, args, { onProcess: request.onProcess });
+      return ADAPTER_RESULT;
+    },
+    (file, argumentsList, { onStdout }) => {
+      assert.equal(file, modelBinary);
+      assert.equal(argumentsList, args);
+      onStdout(Buffer.from('{"type":"result"}\n'));
+    },
+    undefined,
+    modelBinary,
+  );
+  assert.deepEqual(await turn.run(adapter, route, {}), {
+    result: ADAPTER_RESULT,
+    records: [{ type: "result" }],
+  });
+});
 
 test("bound live observer preserves opaque launch values and observes split stdout before the adapter", async () => {
   const seen = [];

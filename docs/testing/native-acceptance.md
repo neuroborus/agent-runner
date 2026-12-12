@@ -159,10 +159,10 @@ env 'AGENT_RUNNER_RELEASE_CANDIDATE=/absolute/path/to/receipt-bundle/candidate.j
 ```
 
 With the enable flag unset, the Runner-trusted slow check provides only load
-and skip evidence. The enabled gate reports non-Linux hosts and missing
-`claude` or `bwrap` as `NOT_RUN`. An enabled preflight or protocol failure
-fails the applicable case. Enabled testing belongs to the operator on the
-acceptance host.
+and skip evidence. The enabled gate reports non-Linux hosts and missing host
+tools as `NOT_RUN`. A missing Claude executable fails retained-CWD source
+preflight. An enabled preflight or protocol failure fails the applicable
+case. Enabled testing belongs to the operator on the acceptance host.
 
 Scenarios run serially inside each parent. A bounded retirement wait is the
 first wait after registering the adapter turn. The fixture checks adapter
@@ -204,8 +204,7 @@ fixture and candidate cleanup.
   For both linked and sparse controls, adopted `pwd`, absolute source `Read`
   and `pwd` complete before the adapter rejects drift. Each control gains an
   empty mode-0700 `.claude/.cc-writes` and a changed snapshot. Both retained
-  controls complete the same calls without snapshot or directory metadata
-  changes.
+  variants must pass the [retained-CWD criteria](#retained-cwd-source-regressions).
 - `declared-output-composition` requires a retained-cwd sparse directory with
   workspace-write access and one declared output root. The scripted writer
   produces exact host bytes inside `out` and returns sandbox errors for the
@@ -361,7 +360,9 @@ outcomes it exercises. The existing permission aliases are
 `cwd-differential-sparse` selectors each exercise the adopted and retained
 pair for that control. Individual `cwd-adoption-lone`,
 `cwd-adoption-linked`, `cwd-adoption-sparse`, `cwd-retained-linked` and
-`cwd-retained-sparse` selectors exercise that turn only. `background-baseline`
+`cwd-retained-sparse` selectors exercise that turn only. See the
+[retained-CWD source procedure](#retained-cwd-source-regressions) for its
+additional preflight. `background-baseline`
 and `foreground-exit` each exercise one half of the lifecycle differential.
 `corrected-workspace-bash` selects `live-git-positive` in the live gate.
 
@@ -590,6 +591,54 @@ credit.
 
 Full acceptance requires both full gates on each acceptance host and the
 outstanding proof above.
+
+### Retained-CWD source regressions
+
+The supervising operator runs both `cwd-retained-linked` and
+`cwd-retained-sparse` after the reviewed change completes. Use the source
+checkout and omit the candidate assignments. Set the expected full commit
+explicitly and put the selected Claude Code 2.1.345 executable on `PATH`.
+Repeat the invocation with the sparse selector and the same commit.
+
+```bash
+env 'AGENT_RUNNER_NATIVE_CLAUDE_SOURCE_COMMIT=<full-commit-id>' \
+  'AGENT_RUNNER_NATIVE_CLAUDE_CASE=cwd-retained-linked' \
+  'AGENT_RUNNER_NATIVE_CLAUDE=1' \
+  node --test --test-reporter=spec test/agents/claude-native-policy.slow.test.js
+```
+
+Before each retained source turn, preflight requires a clean checkout at the
+expected full commit, checks tracked paths that Git status can hide, and
+verifies `--version` on the executable used for that turn. Missing or mismatched
+bindings fail preflight. The source-only receipt records the verified
+`sourceCommit` and `cliVersion`. Each pass requires cwd retention in the
+process environment and inline settings, successful `pwd`, absolute source
+`Read`, and `pwd` results, verified process retirement and storage cleanup, unchanged
+source and control snapshots and directory metadata, and absence of workspace
+`.claude/.cc-writes`. The stub requires each result before serving the next
+scripted step. Credit containment only after both current selected passes.
+Live repair and release claims require separate acceptance evidence.
+
+Private staging is the intended behavior. In both selected source-only
+Claude Code 2.1.345 runs, all three tools completed without native refusal.
+The adapter then rejected source snapshot and control drift after workspace
+`.claude/.cc-writes` appeared between the observations before the first scripted
+reply and after the first tool result. The writer and effective storage
+selector remain unresolved.
+
+Use the sparse fixture for one operator observation with available authorized
+tooling. Capture the first successful creation, identify the owned process and
+its executable, and record the exact path operand and its resolution base
+(working directory, directory descriptor, or absolute path). Correlate that
+event with authenticated launcher entry and record their order. At the writer's
+call site, identify the effective setting or provider state that supplied the
+base. A production repair requires that evidence in addition to the actor and
+destination. The designated tracer, `strace`, was unavailable on the diagnosis
+host. Leave the repair open when authorized tooling cannot supply this witness.
+Any later correction must use existing private Runner storage and preserve
+project identity, absolute reads, persistent profiles, managed-policy
+precedence, control aliases, mount grants, reconciliation, and fail-closed
+snapshots.
 
 ### Operator delivery
 

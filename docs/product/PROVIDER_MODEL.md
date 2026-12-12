@@ -198,14 +198,19 @@ not expose either string.
 
 Claude owns its tool HOME/config projections, launcher, and temporary
 scaffolding outside project/task trees. Native startup also uses the owned
-allocation so atomic `.claude/.cc-writes` initialization precedes tools without
-changing an audited source. The real workspace remains an explicit tool directory;
-file tools use absolute workspace paths and sandboxed Bash starts there.
-Launches return Claude to its private native startup directory after each
-command so per-command staging stays outside the workspace. They also disable
-background tasks in both the process environment and inline CLI settings,
-overriding conflicting caller and ordinary user/project settings without
-editing them. Native managed policy retains precedence; strict post-result
+allocation to keep atomic `.claude/.cc-writes` initialization outside audited
+source. The real workspace remains an explicit tool directory. File tools use
+absolute workspace paths and sandboxed Bash starts there. Launches set cwd
+retention in the process environment and inline CLI settings to keep
+per-command staging private. In both selected source-only Claude Code 2.1.345
+retained-CWD turns, `pwd`, absolute `Read`, and `pwd` completed without native
+refusal. The adapter rejected source snapshot and control drift after workspace
+`.claude/.cc-writes` appeared in the first tool interval. The writer and
+effective storage selector remain unresolved. Containment requires current
+passes for both [operator-owned regressions](../testing/native-acceptance.md#retained-cwd-source-regressions).
+Launches also disable background tasks in both the process environment and
+inline CLI settings, overriding conflicting caller and ordinary user/project
+settings without editing them. Native managed policy retains precedence; strict post-result
 protocol rejection remains the backstop. A long command may stop at the native
 Bash timeout instead of moving to the background. Required checks must finish
 successfully to qualify finalization; unfinished or timed-out work cannot pass.
@@ -213,7 +218,7 @@ Runner-trusted checks retain their separate execution authority. The
 operator-owned native differential described in [testing](../TESTING.md)
 requires causal late effects and traffic with background execution enabled and
 completed foreground effects before the sole result with the repaired policy.
-It supplements the cwd proof and does not establish a historical failure cause.
+It supplements the cwd differential's evidence about launch behavior.
 Missing optional paths never authorize cwd-relative placeholders. Existing project restrictions remain effective;
 provider authentication, profiles, and native sessions retain their own access.
 Both native and fallback policy receipts bind this complete lifecycle under
