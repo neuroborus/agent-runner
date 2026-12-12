@@ -309,9 +309,9 @@ The fast replacement suite also covers sibling finding ownership, version
 changes, bounded overrides and disputes, and same-ID precedence with injected
 effects. It retains injected confirmation, completed-step mapping and
 verification-only routing for consumed commits, along with evidence binding
-and acceptance and refusal at finding checkpoints. All modes retain coverage
-for default eligibility on new commit-plan runs, disabled legacy eligibility,
-and an explicit opt-out after runtime settings change.
+and acceptance and refusal at finding checkpoints. Representative coverage
+retains default eligibility on new commit-plan runs, disabled legacy
+eligibility, and an explicit opt-out after runtime settings change.
 
 The slow `replacement-findings.slow.test.js` suite verifies historical finding
 dispositions through strict append and cold replay, including decisions restored

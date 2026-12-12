@@ -60,8 +60,9 @@ fresh-session recovery.
 
 ## Permission failure classification
 
-The Claude test also owns factual permission classes through completed and
-failed processes, order-independent mixed batches and local-commit
+The Claude test also owns factual permission classes and native-reason
+binding, with representative failed-process cases where the envelopes converge,
+order-independent mixed batches and local-commit
 `not_started` proof; the registry, persistence, polishing recovery and CLI
 tests own their terminal registration, legacy loading, redaction, cold pause
 and printed line.

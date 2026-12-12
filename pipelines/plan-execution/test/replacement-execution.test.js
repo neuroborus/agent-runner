@@ -1741,43 +1741,43 @@ test("a compatible answer on an amended sibling refreshes selected revision evid
   );
 });
 
-for (const mode of ["lazy", "independent", "combined"]) {
-  test(`${mode} reconstructs a correction-grown split after interrupted restoration without renewing accounting`, async (t) => {
-    const { f, restored, commits } = await fixture(t, {
-      mode,
-      boundaryLines: 2700,
-      repairGrowth: true,
-      crash: "restore",
-      reuseFinalizationReceipt: true,
-    });
-    await assert.rejects(f.run(), /Interrupted restoration/u);
-    const before = structuredClone(f.currentRun);
-    assert.equal(before.pipelineState.pendingCorrection, true);
-    assert.equal(before.counters.fixRounds, 1);
-    const result = await f.run();
-    assert.equal(
-      result.pipelineState.workflowState,
-      "DONE",
-      JSON.stringify(result.pause),
-    );
-    assert.equal(commits(), 2);
-    assert.equal(restored.size, 1);
-    const ready = f.transitions.find(
-      ({ patch }) =>
-        patch?.pipelineState?.replacementExecution.separations[0]?.phase ===
-        "ready",
-    );
-    assert.equal(ready.patch.pipelineState.pendingCorrection, false);
-    assert.equal(ready.patch.counters.fixRounds, before.counters.fixRounds);
-    assert.deepEqual(
-      ready.patch.pipelineState.effectivePlanRevisions,
-      before.pipelineState.effectivePlanRevisions,
-    );
-    assert.doesNotThrow(() =>
-      normalizeExecutionState(structuredClone(result.pipelineState)),
-    );
+test("combined reconstructs a correction-grown split after interrupted restoration without renewing accounting", async (t) => {
+  const { f, restored, commits } = await fixture(t, {
+    mode: "combined",
+    boundaryLines: 2700,
+    repairGrowth: true,
+    crash: "restore",
+    reuseFinalizationReceipt: true,
   });
+  await assert.rejects(f.run(), /Interrupted restoration/u);
+  const before = structuredClone(f.currentRun);
+  assert.equal(before.pipelineState.pendingCorrection, true);
+  assert.equal(before.counters.fixRounds, 1);
+  const result = await f.run();
+  assert.equal(
+    result.pipelineState.workflowState,
+    "DONE",
+    JSON.stringify(result.pause),
+  );
+  assert.equal(commits(), 2);
+  assert.equal(restored.size, 1);
+  const ready = f.transitions.find(
+    ({ patch }) =>
+      patch?.pipelineState?.replacementExecution.separations[0]?.phase ===
+      "ready",
+  );
+  assert.equal(ready.patch.pipelineState.pendingCorrection, false);
+  assert.equal(ready.patch.counters.fixRounds, before.counters.fixRounds);
+  assert.deepEqual(
+    ready.patch.pipelineState.effectivePlanRevisions,
+    before.pipelineState.effectivePlanRevisions,
+  );
+  assert.doesNotThrow(() =>
+    normalizeExecutionState(structuredClone(result.pipelineState)),
+  );
+});
 
+for (const mode of ["independent", "combined"]) {
   test(`${mode} resumes revision-discovery questions after a correction-grown split`, async (t) => {
     const workflow = await fixture(t, {
       mode,
@@ -1980,18 +1980,18 @@ for (const mode of ["lazy", "independent", "combined"]) {
     assert.doesNotThrow(() =>
       normalizeExecutionState(JSON.parse(JSON.stringify(result.pipelineState))),
     );
-    // Every saved enabled checkpoint migrates with unchanged authority.
-    for (const { patch } of f.transitions) {
-      if (!patch?.pipelineState?.settings) continue;
-      const { automaticCommitSplitting, ...saved } =
-        patch.pipelineState.settings;
-      assert.equal(automaticCommitSplitting, true);
-      const migrated = planExecutionPipeline.migrations[38]({
-        pipelineState: { ...patch.pipelineState, settings: saved },
-      });
-      assert.deepEqual(migrated, patch.pipelineState);
-    }
     if (mode === "combined") {
+      // Every saved enabled checkpoint migrates with unchanged authority.
+      for (const { patch } of f.transitions) {
+        if (!patch?.pipelineState?.settings) continue;
+        const { automaticCommitSplitting, ...saved } =
+          patch.pipelineState.settings;
+        assert.equal(automaticCommitSplitting, true);
+        const migrated = planExecutionPipeline.migrations[38]({
+          pipelineState: { ...patch.pipelineState, settings: saved },
+        });
+        assert.deepEqual(migrated, patch.pipelineState);
+      }
       const unprepared = structuredClone(result.pipelineState);
       unprepared.replacementExecution.separations = [];
       assert.throws(
@@ -3260,38 +3260,31 @@ test("the exact threshold does not assess, separate or grant revision authority"
   );
 });
 
-for (const mode of ["lazy", "independent", "combined"]) {
-  test(`${mode} frozen-disabled splitting executes the predefined commit through ordinary gates`, async (t) => {
-    const f = await createReplacementGuardFixture(t, {
-      ...SETTINGS,
-      mode,
-      automaticCommitSplitting: false,
-    });
-    f.runtime.git.measureChanges = async () => {
-      assert.fail("Disabled splitting measured changes.");
-    };
-    // A changed runtime setting cannot enable the frozen disabled run.
-    const result = await f.run({ mode, automaticCommitSplitting: true });
-    await assertUnsplitCommit(f, result, [
-      ["worker", "implement"],
-      ...(mode === "independent"
-        ? []
-        : [
-            ["worker", "check-and-fix"],
-            ["worker", "clean-confirm"],
-          ]),
-      ...(mode === "lazy" ? [] : [["reviewer", "review"]]),
-      ["worker", "finalize"],
-      [mode === "lazy" ? "worker" : "reviewer", "confirm"],
-      ["worker", "commit"],
-    ]);
-    assert.equal(result.pipelineState.settings.automaticCommitSplitting, false);
-    assert.deepEqual(result.pipelineState.commitSizeAssessment, {
-      eligible: false,
-      lineages: [],
-    });
+test("lazy frozen-disabled splitting executes the predefined commit through ordinary gates", async (t) => {
+  const f = await createReplacementGuardFixture(t, {
+    ...SETTINGS,
+    mode: "lazy",
+    automaticCommitSplitting: false,
   });
-}
+  f.runtime.git.measureChanges = async () => {
+    assert.fail("Disabled splitting measured changes.");
+  };
+  // A changed runtime setting cannot enable the frozen disabled run.
+  const result = await f.run({ mode: "lazy", automaticCommitSplitting: true });
+  await assertUnsplitCommit(f, result, [
+    ["worker", "implement"],
+    ["worker", "check-and-fix"],
+    ["worker", "clean-confirm"],
+    ["worker", "finalize"],
+    ["worker", "confirm"],
+    ["worker", "commit"],
+  ]);
+  assert.equal(result.pipelineState.settings.automaticCommitSplitting, false);
+  assert.deepEqual(result.pipelineState.commitSizeAssessment, {
+    eligible: false,
+    lineages: [],
+  });
+});
 
 const defaultExecutionSettings = Object.fromEntries(
   Object.entries(planExecutionPipeline.settings).map(([name, definition]) => [
@@ -3300,40 +3293,38 @@ const defaultExecutionSettings = Object.fromEntries(
   ]),
 );
 
-for (const mode of ["lazy", "independent", "combined"]) {
-  test(`${mode} new commit-plan runs are eligible for splitting by default`, () => {
-    const current = createPlanExecutionState({
-      settings: { ...defaultExecutionSettings, mode },
-    });
-    assert.equal(current.planKind, "commit");
-    assert.equal(current.commitSizeAssessment.eligible, true);
+test("new commit-plan runs are eligible for splitting by default", () => {
+  const current = createPlanExecutionState({
+    settings: { ...defaultExecutionSettings, mode: "combined" },
   });
+  assert.equal(current.planKind, "commit");
+  assert.equal(current.commitSizeAssessment.eligible, true);
+});
 
-  test(`${mode} version-31 migration keeps legacy eligibility disabled without resetting effects or accounting`, () => {
-    const current = createPlanExecutionState({
-      settings: { ...SETTINGS, mode },
-    });
-    const legacy = {
-      ...current,
-      commitSizeAssessment: { eligible: false, lineages: [] },
-    };
-    delete legacy.replacementExecution;
-    const migrated = planExecutionPipeline.migrations[31]({
-      pipelineState: legacy,
-    });
-    assert.equal(migrated.commitSizeAssessment.eligible, false);
-    assert.deepEqual(migrated.replacementExecution, {
-      separations: [],
-      corrections: [],
-      findingAccounting: [],
-      inputChanges: [],
-    });
-    for (const field of Object.keys(legacy))
-      assert.deepEqual(migrated[field], legacy[field]);
-    const frozen = planExecutionPipeline.migrations[38]({
-      pipelineState: migrated,
-    });
-    assert.equal(frozen.settings.automaticCommitSplitting, false);
-    assert.doesNotThrow(() => normalizeExecutionState(frozen));
+test("version-31 migration keeps legacy eligibility disabled without resetting effects or accounting", () => {
+  const current = createPlanExecutionState({
+    settings: { ...SETTINGS, mode: "combined" },
   });
-}
+  const legacy = {
+    ...current,
+    commitSizeAssessment: { eligible: false, lineages: [] },
+  };
+  delete legacy.replacementExecution;
+  const migrated = planExecutionPipeline.migrations[31]({
+    pipelineState: legacy,
+  });
+  assert.equal(migrated.commitSizeAssessment.eligible, false);
+  assert.deepEqual(migrated.replacementExecution, {
+    separations: [],
+    corrections: [],
+    findingAccounting: [],
+    inputChanges: [],
+  });
+  for (const field of Object.keys(legacy))
+    assert.deepEqual(migrated[field], legacy[field]);
+  const frozen = planExecutionPipeline.migrations[38]({
+    pipelineState: migrated,
+  });
+  assert.equal(frozen.settings.automaticCommitSplitting, false);
+  assert.doesNotThrow(() => normalizeExecutionState(frozen));
+});

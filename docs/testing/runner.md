@@ -87,10 +87,12 @@ valid despite a different runner default, while invalid final combinations and
 individual paths still reject before traversal or probing. The directory
 completion case passes Runner's request through both real adapters' normalization
 and filesystem preparation, using a controlled CLI-capability failure before any
-provider invocation; relative exclusions never enter storage protection. Both
-provider suites cross 256 inspection roots through scoped receipt preparation and
-reject a directory substituted for the final file-only root, retaining the 10,000
-inspection-root bound and the 256-path bounds on other declarations.
+provider invocation; relative exclusions never enter storage protection. Over
+the shared workspace service, the Codex suite crosses 256 inspection roots
+through scoped receipt preparation and rejects a directory substituted for the
+final file-only root; the Claude suite retains its own receipt binding and policy
+rejection. Coverage retains the 10,000 inspection-root bound and the 256-path
+bounds on other declarations.
 The final integrated change requires the complete slow gate; these focused cases
 do not attest unrun slow or opt-in live-provider acceptance.
 

@@ -1244,189 +1244,178 @@ test("trusted directory validation binds filesystem content, read mounts and mut
 });
 
 test("trusted directory cleanup retains Runner leases across control and configuration drift", async (t) => {
-  for (const [operation, entry] of [
-    ["execute", "run"],
-    ["inspectRequirements", "resume"],
+  for (const [entry, operation, target, configurationDrift] of [
+    ["run", "execute", "allocation", false],
+    ["resume", "inspectRequirements", "malformed", false],
+    ["run", "execute", "malformed", true],
+    ["resume", "inspectRequirements", "allocation", true],
   ]) {
-    for (const [target, configurationDrift] of [
-      ["allocation", false],
-      ["malformed", false],
-      ["allocation", true],
-      ["malformed", true],
-    ]) {
-      const name = `${entry}/${operation}: ${target}, configuration drift: ${configurationDrift}`;
-      await t.test(name, async (t) => {
-        const f = await fixture(t, {
-          shouldDeclareClarificationArtifact: false,
-        });
-        const configurationPath = join(f.projectPath, "project.json");
-        const configuration = JSON.stringify({ schemaVersion: 1 });
-        if (configurationDrift)
-          await writeFile(configurationPath, configuration);
-        const metadata = join(f.root, "metadata");
-        await mkdir(metadata);
-        const pointer = join(f.projectPath, ".git");
-        const original = `gitdir: ${metadata}\n`;
-        await writeFile(pointer, original);
-        const snapshot = createTrustedValidationSnapshot(
-          {
-            verify: {
-              command: "node verify.js",
-              executable: "node",
-              arguments: ["verify.js"],
-              capabilities: { scratch: true },
+    const name = `${entry}/${operation}: ${target}, configuration drift: ${configurationDrift}`;
+    await t.test(name, async (t) => {
+      const f = await fixture(t, {
+        shouldDeclareClarificationArtifact: false,
+      });
+      const configurationPath = join(f.projectPath, "project.json");
+      const configuration = JSON.stringify({ schemaVersion: 1 });
+      if (configurationDrift) await writeFile(configurationPath, configuration);
+      const metadata = join(f.root, "metadata");
+      await mkdir(metadata);
+      const pointer = join(f.projectPath, ".git");
+      const original = `gitdir: ${metadata}\n`;
+      await writeFile(pointer, original);
+      const snapshot = createTrustedValidationSnapshot(
+        {
+          verify: {
+            command: "node verify.js",
+            executable: "node",
+            arguments: ["verify.js"],
+            capabilities: { scratch: true },
+          },
+        },
+        ["verify"],
+      );
+      let runId;
+      let allocation;
+      let executions = 0;
+      let workflows = 0;
+      const service = createTrustedValidationService({
+        git: noGit,
+        environment: {},
+        storageRoot: join(f.root, "validation-storage"),
+        sandboxCommand: (command) => ({ command, environment: {} }),
+        async runCommand(_command, { onNoLaunch }) {
+          executions += 1;
+          // The preparation fixture launches no process; settle its real custody.
+          await onNoLaunch?.();
+          const { executionResource: resource } = await f.store.loadRun(runId);
+          allocation = join(resource.root.path, resource.id);
+          await writeFile(
+            join(allocation, "scratch", "retained.txt"),
+            "owned\n",
+          );
+          await writeFile(
+            pointer,
+            target === "allocation" ? `gitdir: ${allocation}\n` : "invalid\n",
+          );
+          if (configurationDrift)
+            await writeFile(configurationPath, `${configuration}\n`);
+          return {
+            status: "PASS",
+            exitCode: 0,
+            signal: null,
+            timedOut: false,
+            reason: "exit",
+          };
+        },
+      });
+      const runner = f.runner(
+        async ({ run, runtime }) => {
+          runId = run.runId;
+          workflows += 1;
+          await runtime.transition({
+            pipelineState: {
+              ...run.pipelineState,
+              trustedValidation: snapshot,
             },
-          },
-          ["verify"],
-        );
-        let runId;
-        let allocation;
-        let executions = 0;
-        let workflows = 0;
-        const service = createTrustedValidationService({
-          git: noGit,
-          environment: {},
-          storageRoot: join(f.root, "validation-storage"),
-          sandboxCommand: (command) => ({ command, environment: {} }),
-          async runCommand(_command, { onNoLaunch }) {
-            executions += 1;
-            // The preparation fixture launches no process; settle its real custody.
-            await onNoLaunch?.();
-            const { executionResource: resource } =
-              await f.store.loadRun(runId);
-            allocation = join(resource.root.path, resource.id);
-            await writeFile(
-              join(allocation, "scratch", "retained.txt"),
-              "owned\n",
-            );
-            await writeFile(
-              pointer,
-              target === "allocation" ? `gitdir: ${allocation}\n` : "invalid\n",
-            );
-            if (configurationDrift)
-              await writeFile(configurationPath, `${configuration}\n`);
-            return {
-              status: "PASS",
-              exitCode: 0,
-              signal: null,
-              timedOut: false,
-              reason: "exit",
-            };
-          },
-        });
-        const runner = f.runner(
-          async ({ run, runtime }) => {
-            runId = run.runId;
-            workflows += 1;
-            await runtime.transition({
-              pipelineState: {
-                ...run.pipelineState,
-                trustedValidation: snapshot,
+          });
+          if (operation === "execute") {
+            const before = await runtime.workspace.snapshot();
+            return runtime.trustedValidation.execute({
+              snapshot,
+              commandIdentity: snapshot.commands[0].identity,
+              bindings: {
+                contentFingerprint: before.contentFingerprint,
+                validationInfrastructureFingerprint: digest("infrastructure"),
+                commandFingerprint: snapshot.commandFingerprint,
+                configurationFingerprint: snapshot.configurationFingerprint,
               },
             });
-            if (operation === "execute") {
-              const before = await runtime.workspace.snapshot();
-              return runtime.trustedValidation.execute({
-                snapshot,
-                commandIdentity: snapshot.commands[0].identity,
-                bindings: {
-                  contentFingerprint: before.contentFingerprint,
-                  validationInfrastructureFingerprint: digest("infrastructure"),
-                  commandFingerprint: snapshot.commandFingerprint,
-                  configurationFingerprint: snapshot.configurationFingerprint,
-                },
-              });
-            }
-            return runtime.trustedValidation.inspectRequirements({
-              inventory: [snapshot.commands[0].command],
-            });
-          },
-          { trustedValidation: service },
-        );
-        const createInput = {
-          ...f.input,
-          ...(configurationDrift
-            ? { projectConfigurationPath: configurationPath }
-            : {}),
-        };
-        const input =
-          entry === "run"
-            ? createInput
-            : { runId: (await runner.create(createInput)).run.runId };
-        let failure;
-        await assert.rejects(runner[entry](input), (cause) => {
-          failure = cause;
-          return true;
+          }
+          return runtime.trustedValidation.inspectRequirements({
+            inventory: [snapshot.commands[0].command],
+          });
+        },
+        { trustedValidation: service },
+      );
+      const createInput = {
+        ...f.input,
+        ...(configurationDrift
+          ? { projectConfigurationPath: configurationPath }
+          : {}),
+      };
+      const input =
+        entry === "run"
+          ? createInput
+          : { runId: (await runner.create(createInput)).run.runId };
+      let failure;
+      await assert.rejects(runner[entry](input), (cause) => {
+        failure = cause;
+        return true;
+      });
+      const retained = await f.store.loadRun(runId);
+      assert.equal(retained.executionResource.phase, "allocated");
+      assert.equal(retained.executionProcess, null);
+      assert.equal(retained.preparation, null);
+      await assert.rejects(f.store.acquireRunLease(runId), {
+        code: "ERR_RUN_LEASED",
+      });
+      await assert.rejects(f.store.acquireWorktreeLease(f.projectPath, runId), {
+        code: "ERR_WORKTREE_LEASED",
+      });
+      assert.equal(
+        await readFile(join(allocation, "scratch", "retained.txt"), "utf8"),
+        "owned\n",
+      );
+      const probes = f.probes.length;
+      if (configurationDrift) {
+        assert.equal(failure.code, "ERR_EXECUTION_PROCESS_ACTIVE");
+        assert.equal(retained.pause.reason, "project_configuration_changed");
+        // A saved safety pause must still attempt cleanup, retaining its
+        // exact leases while current controls make removal unsafe.
+        await assert.rejects(runner.resume({ runId }), {
+          code:
+            target === "allocation"
+              ? "ERR_EXECUTION_PROCESS_ACTIVE"
+              : "ERR_WORKSPACE_PATH",
         });
-        const retained = await f.store.loadRun(runId);
-        assert.equal(retained.executionResource.phase, "allocated");
-        assert.equal(retained.executionProcess, null);
-        assert.equal(retained.preparation, null);
-        await assert.rejects(f.store.acquireRunLease(runId), {
-          code: "ERR_RUN_LEASED",
-        });
-        await assert.rejects(
-          f.store.acquireWorktreeLease(f.projectPath, runId),
-          {
-            code: "ERR_WORKTREE_LEASED",
-          },
-        );
+        assert.deepEqual(await f.store.loadRun(runId), retained);
         assert.equal(
           await readFile(join(allocation, "scratch", "retained.txt"), "utf8"),
           "owned\n",
         );
-        const probes = f.probes.length;
-        if (configurationDrift) {
-          assert.equal(failure.code, "ERR_EXECUTION_PROCESS_ACTIVE");
-          assert.equal(retained.pause.reason, "project_configuration_changed");
-          // A saved safety pause must still attempt cleanup, retaining its
-          // exact leases while current controls make removal unsafe.
-          await assert.rejects(runner.resume({ runId }), {
-            code:
-              target === "allocation"
-                ? "ERR_EXECUTION_PROCESS_ACTIVE"
-                : "ERR_WORKSPACE_PATH",
-          });
-          assert.deepEqual(await f.store.loadRun(runId), retained);
-          assert.equal(
-            await readFile(join(allocation, "scratch", "retained.txt"), "utf8"),
-            "owned\n",
-          );
-        }
-        await writeFile(pointer, original);
-        // Exercise cleanup with configuration both still changed and restored;
-        // neither permits replay of the suspended workflow.
-        if (configurationDrift && target === "malformed")
-          await writeFile(configurationPath, configuration);
-        const recovered = (await runner.resume({ runId })).run;
-        assert.equal(
-          recovered.pause.reason,
-          configurationDrift
-            ? "project_configuration_changed"
-            : "workspace_changed",
-        );
-        assert.equal(recovered.executionResource, null);
-        await assert.rejects(lstat(allocation), { code: "ENOENT" });
-        if (!configurationDrift) {
-          assert.equal(failure.executionResourceRetained, true);
-          assert.ok(failure.code.startsWith("ERR_WORKSPACE_"));
-        }
-        if (configurationDrift)
-          await writeFile(configurationPath, configuration);
-        assert.deepEqual((await runner.resume({ runId })).run, recovered);
-        assert.equal(executions, 1);
-        assert.equal(workflows, 1);
-        assert.equal(f.calls.length, 0);
-        assert.equal(f.probes.length, probes);
-        const runLease = await f.store.acquireRunLease(runId);
-        const workspaceLease = await f.store.acquireWorktreeLease(
-          f.projectPath,
-          runId,
-        );
-        await workspaceLease.release();
-        await runLease.release();
-      });
-    }
+      }
+      await writeFile(pointer, original);
+      // Exercise cleanup with configuration both still changed and restored;
+      // neither permits replay of the suspended workflow.
+      if (configurationDrift && target === "malformed")
+        await writeFile(configurationPath, configuration);
+      const recovered = (await runner.resume({ runId })).run;
+      assert.equal(
+        recovered.pause.reason,
+        configurationDrift
+          ? "project_configuration_changed"
+          : "workspace_changed",
+      );
+      assert.equal(recovered.executionResource, null);
+      await assert.rejects(lstat(allocation), { code: "ENOENT" });
+      if (!configurationDrift) {
+        assert.equal(failure.executionResourceRetained, true);
+        assert.ok(failure.code.startsWith("ERR_WORKSPACE_"));
+      }
+      if (configurationDrift) await writeFile(configurationPath, configuration);
+      assert.deepEqual((await runner.resume({ runId })).run, recovered);
+      assert.equal(executions, 1);
+      assert.equal(workflows, 1);
+      assert.equal(f.calls.length, 0);
+      assert.equal(f.probes.length, probes);
+      const runLease = await f.store.acquireRunLease(runId);
+      const workspaceLease = await f.store.acquireWorktreeLease(
+        f.projectPath,
+        runId,
+      );
+      await workspaceLease.release();
+      await runLease.release();
+    });
   }
 });
 

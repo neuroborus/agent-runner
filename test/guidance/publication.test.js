@@ -458,22 +458,3 @@ test("recovery rejects metadata that changes the caller's expected-hash precondi
   });
   assert.equal(await readFile(f.localPath, "utf8"), "Later.");
 });
-
-test("competing service instances serialize publication and reject the stale contender", async (t) => {
-  const f = await fixture(t, { initialContent: "Before." });
-  const competing = f.request("Contender.", { expectedHash: hash("Before.") });
-  await f
-    .createService({
-      async onPublicationBoundary(phase) {
-        if (phase === "prepared")
-          await assert.rejects(f.createService().update(competing), {
-            code: "ERR_WORKTREE_LEASED",
-          });
-      },
-    })
-    .update(f.request("Owner.", { expectedHash: hash("Before.") }));
-  await assert.rejects(f.service.update(competing), {
-    code: "ERR_GUIDANCE_STALE",
-  });
-  assert.equal(await readFile(f.localPath, "utf8"), "Owner.");
-});

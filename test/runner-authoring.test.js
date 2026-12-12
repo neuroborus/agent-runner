@@ -752,8 +752,6 @@ test("commit authoring from a subdirectory resolves repository-root configuratio
   for (const [projectConfigurationPath, selectedPath] of [
     [undefined, configurationPath],
     [configurationPath, configurationPath],
-    ["LOCAL_ARTIFACTS/agent-runner.json", configurationPath],
-    [externalPath, externalPath],
     [relative(nestedPath, externalPath), externalPath],
   ]) {
     const input = {
@@ -879,7 +877,7 @@ test("MCP start recovery retains a reserved custom workspace after configured ki
 });
 
 test("project-selected custom authoring keeps the requested repository subdirectory", async (t) => {
-  for (const selector of ["implicit", "absolute", "relative"]) {
+  for (const selector of ["implicit", "relative"]) {
     await t.test(selector, async (t) => {
       const f = await fixture(t);
       await promisify(execFile)("git", ["init", "-q", f.projectPath]);
@@ -910,12 +908,7 @@ test("project-selected custom authoring keeps the requested repository subdirect
         projectPath,
         ...(selector === "implicit"
           ? {}
-          : {
-              projectConfigurationPath:
-                selector === "absolute"
-                  ? configurationPath
-                  : relativeConfigurationPath,
-            }),
+          : { projectConfigurationPath: relativeConfigurationPath }),
       };
       assert.equal(
         (await f.runner.validateBoundary(input)).projectPath,

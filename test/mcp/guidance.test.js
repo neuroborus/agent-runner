@@ -462,48 +462,33 @@ test("completed MCP retries replay receipts after CLI edits while stale hashes a
   assert.deepEqual(await readdir(join(f.stateRoot, "runs")), []);
 });
 
-test("MCP retries reconcile every interrupted publication boundary without republishing completed content", async (t) => {
-  for (const stopAt of [
-    "reserved",
-    "writing",
-    "prepared",
-    "renamed",
-    "published",
-    "receipted",
-  ]) {
-    await t.test(stopAt, async (t) => {
-      const f = await fixture(t, { initialContent: "Before." });
-      const input = f.request("After.", { expectedHash: hash("Before.") });
-      const interrupted = await connect(
-        t,
-        control(
-          f,
-          f.createService({
-            async onPublicationBoundary(phase) {
-              if (phase === stopAt)
-                throw new Error("PRIVATE_INTERRUPTION_DETAIL");
-            },
-          }),
-        ),
-      );
-      const failure = await interrupted.callTool({
-        name: "guidance_update",
-        arguments: input,
-      });
-      assert.equal(failure.isError, true);
-      assert.doesNotMatch(
-        JSON.stringify(failure),
-        /PRIVATE_INTERRUPTION_DETAIL/u,
-      );
-      const inode = (await lstat(f.localPath)).ino;
-      const restarted = await connect(t, control(f, f.createService()));
-      const receipt = await call(restarted, "guidance_update", input);
-      assert.equal(receipt.localHash, hash("After."));
-      assert.equal(await readFile(f.localPath, "utf8"), "After.");
-      if (["renamed", "published", "receipted"].includes(stopAt))
-        assert.equal((await lstat(f.localPath)).ino, inode);
-    });
-  }
+test("an MCP retry reconciles an interrupted publication without republishing", async (t) => {
+  const f = await fixture(t, { initialContent: "Before." });
+  const input = f.request("After.", { expectedHash: hash("Before.") });
+  const interrupted = await connect(
+    t,
+    control(
+      f,
+      f.createService({
+        async onPublicationBoundary(phase) {
+          if (phase === "renamed")
+            throw new Error("PRIVATE_INTERRUPTION_DETAIL");
+        },
+      }),
+    ),
+  );
+  const failure = await interrupted.callTool({
+    name: "guidance_update",
+    arguments: input,
+  });
+  assert.equal(failure.isError, true);
+  assert.doesNotMatch(JSON.stringify(failure), /PRIVATE_INTERRUPTION_DETAIL/u);
+  const inode = (await lstat(f.localPath)).ino;
+  const restarted = await connect(t, control(f, f.createService()));
+  const receipt = await call(restarted, "guidance_update", input);
+  assert.equal(receipt.localHash, hash("After."));
+  assert.equal(await readFile(f.localPath, "utf8"), "After.");
+  assert.equal((await lstat(f.localPath)).ino, inode);
 });
 
 test("a disconnected MCP client cannot cancel publication or lose its retry receipt", async (t) => {

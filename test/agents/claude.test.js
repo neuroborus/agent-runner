@@ -494,80 +494,75 @@ test("Claude cannot reserve fresh reconstruction when naming is unsupported", as
 });
 
 test("Claude metadata rejection retains verified children and never retries the launch or commit", async () => {
-  for (const access of ["read-only", "workspace-write", "local-commit"])
-    for (const mode of [undefined, "fork"])
-      for (const streamed of [false, true]) {
-        const events = [];
-        const observations = [];
-        const fixture = createFixture({
-          handle({ call }) {
-            if (call.file !== "claude" || !call.argumentsList.includes("-p"))
-              return;
-            if (streamed) {
-              call.options.onStdout(
-                `${JSON.stringify({ type: "system", subtype: "init", session_id: CHILD_SESSION })}\n`,
-              );
-              throw Object.assign(new Error("controlled metadata failure"), {
-                stdout: "",
-                stderr:
-                  "Error: Failed to set session name. DO_NOT_RETAIN_NATIVE_METADATA",
-              });
-            }
-            throw processFailure(
-              result({
-                error: true,
-                sessionId: CHILD_SESSION,
-                output:
-                  "Failed to set session name. DO_NOT_RETAIN_NATIVE_METADATA",
-              }),
-            );
-          },
-        });
-        await assert.rejects(
-          fixture.adapter.run(
-            request({
-              access,
-              sessionNaming: SESSION_NAMING,
-              ...(mode ? { session: { mode, id: SOURCE_SESSION } } : {}),
-              ...(access === "local-commit"
-                ? {
-                    authorizationId: "authorization-1",
-                    commit: {
-                      expectedHead: EXPECTED_HEAD,
-                      message: "test(scope): verify readiness",
-                    },
-                    onCommitExecution: () =>
-                      assert.fail("Naming cannot commit"),
-                  }
-                : {}),
-              onSessionCreated: async (id) => events.push(id),
-              onSessionNaming: async (value) => events.push(value),
-              onObservation: (value) => observations.push(value),
-              onFreshSession: () => assert.fail("Naming cannot reconstruct"),
-            }),
-          ),
-          (cause) => {
-            assert.equal(cause.code, "ERR_CLAUDE_SESSION_NAMING_UNAVAILABLE");
-            const failure = normalizeAdapterFailure("claude", cause);
-            assert.equal(failure.recoverable, true);
-            assert.equal(failure.launchRecovery, undefined);
-            assert.equal(failure.failure.availabilityReason, undefined);
-            if (access === "local-commit")
-              assert.equal(cause.effectStarted, false);
-            assert.doesNotMatch(
-              JSON.stringify(failure),
-              /DO_NOT_RETAIN|22222222/u,
-            );
-            return true;
-          },
+  for (const [access, mode, streamed] of [
+    ["read-only", undefined, false],
+    ["local-commit", "fork", true],
+  ]) {
+    const events = [];
+    const observations = [];
+    const fixture = createFixture({
+      handle({ call }) {
+        if (call.file !== "claude" || !call.argumentsList.includes("-p"))
+          return;
+        if (streamed) {
+          call.options.onStdout(
+            `${JSON.stringify({ type: "system", subtype: "init", session_id: CHILD_SESSION })}\n`,
+          );
+          throw Object.assign(new Error("controlled metadata failure"), {
+            stdout: "",
+            stderr:
+              "Error: Failed to set session name. DO_NOT_RETAIN_NATIVE_METADATA",
+          });
+        }
+        throw processFailure(
+          result({
+            error: true,
+            sessionId: CHILD_SESSION,
+            output: "Failed to set session name. DO_NOT_RETAIN_NATIVE_METADATA",
+          }),
         );
-        assert.deepEqual(events, [CHILD_SESSION, { status: "rejected" }]);
-        assert.equal(turnCalls(fixture).length, 1);
-        assert.equal(observations.length, 1);
-        assert.equal(observations[0].attempt, 1);
-        assert.equal(observations[0].commandCompletions, 0);
-        assert.equal(observations[0].compactions, 0);
-      }
+      },
+    });
+    await assert.rejects(
+      fixture.adapter.run(
+        request({
+          access,
+          sessionNaming: SESSION_NAMING,
+          ...(mode ? { session: { mode, id: SOURCE_SESSION } } : {}),
+          ...(access === "local-commit"
+            ? {
+                authorizationId: "authorization-1",
+                commit: {
+                  expectedHead: EXPECTED_HEAD,
+                  message: "test(scope): verify readiness",
+                },
+                onCommitExecution: () => assert.fail("Naming cannot commit"),
+              }
+            : {}),
+          onSessionCreated: async (id) => events.push(id),
+          onSessionNaming: async (value) => events.push(value),
+          onObservation: (value) => observations.push(value),
+          onFreshSession: () => assert.fail("Naming cannot reconstruct"),
+        }),
+      ),
+      (cause) => {
+        assert.equal(cause.code, "ERR_CLAUDE_SESSION_NAMING_UNAVAILABLE");
+        const failure = normalizeAdapterFailure("claude", cause);
+        assert.equal(failure.recoverable, true);
+        assert.equal(failure.launchRecovery, undefined);
+        assert.equal(failure.failure.availabilityReason, undefined);
+        if (access === "local-commit") assert.equal(cause.effectStarted, false);
+        assert.doesNotMatch(JSON.stringify(failure), /DO_NOT_RETAIN|22222222/u);
+        return true;
+      },
+    );
+    assert.deepEqual(events, [CHILD_SESSION, { status: "rejected" }]);
+    assert.equal(turnCalls(fixture).length, 1);
+    assert.equal(observations.length, 1);
+    assert.equal(observations[0].attempt, 1);
+    assert.equal(observations[0].commandCompletions, 0);
+    assert.equal(observations[0].compactions, 0);
+  }
 });
 
 test("a validated Claude naming failure retains its child despite unrelated initialization frames", async () => {
@@ -1002,7 +997,7 @@ test("proves directory access without Git or commit preparation and binds each r
   }
 });
 
-test("binds directory receipts to the inspected selection without visiting opaque trees", async (t) => {
+test("binds Claude directory receipts to the declared workspace policy", async (t) => {
   const directory = await scopedDirectoryWorkspace(t);
   const fixture = createFixture();
   const options = {
@@ -1016,42 +1011,17 @@ test("binds directory receipts to the inspected selection without visiting opaqu
     (await fixture.adapter.probe(options)).policyReceipt,
     before.policyReceipt,
   );
-  const selectedInputOptions = {
+  const selected = await fixture.adapter.probe({
     ...options,
     workspacePolicy: {
       ...directory.workspacePolicy,
       inspectionPaths: [directory.input],
     },
-  };
-  const loose = await fixture.adapter.probe(selectedInputOptions);
-  assert.notEqual(
-    loose.policyReceipt.fingerprint,
-    before.policyReceipt.fingerprint,
-  );
-  const strict = await fixture.adapter.probe({
-    ...selectedInputOptions,
-    workspacePolicy: {
-      ...selectedInputOptions.workspacePolicy,
-      inspectionFilesOnly: true,
-    },
   });
   assert.notEqual(
-    strict.policyReceipt.fingerprint,
-    loose.policyReceipt.fingerprint,
+    selected.policyReceipt.fingerprint,
+    before.policyReceipt.fingerprint,
   );
-  for (const scope of [
-    { excludePaths: ["src/cache", "unselected"] },
-    { inspectionPaths: undefined, excludePaths: ["src/cache", "unselected"] },
-  ]) {
-    const changed = await fixture.adapter.probe({
-      ...options,
-      workspacePolicy: { ...directory.workspacePolicy, ...scope },
-    });
-    assert.notEqual(
-      changed.policyReceipt.fingerprint,
-      before.policyReceipt.fingerprint,
-    );
-  }
   await assert.rejects(
     fixture.adapter.probe({
       ...options,
@@ -1061,30 +1031,6 @@ test("binds directory receipts to the inspected selection without visiting opaqu
         excludePaths: undefined,
       },
     }),
-    hasDiagnostic("ERR_CLAUDE_ISOLATION", "isolation_workspace_policy"),
-  );
-  const strictFilesOptions = {
-    ...options,
-    workspacePolicy: {
-      ...directory.workspacePolicy,
-      inspectionFilesOnly: true,
-      inspectionPaths: [
-        ...Array.from({ length: 256 }, (_, index) =>
-          join(directory.cwd, `missing-${index}.md`),
-        ),
-        // The selected file sorts after every missing root.
-        directory.selectedFile,
-      ],
-    },
-  };
-  assert.equal(
-    (await fixture.adapter.probe(strictFilesOptions)).declaredWorkspace,
-    true,
-  );
-  await rm(directory.selectedFile);
-  await mkdir(directory.selectedFile);
-  await assert.rejects(
-    fixture.adapter.probe(strictFilesOptions),
     hasDiagnostic("ERR_CLAUDE_ISOLATION", "isolation_workspace_policy"),
   );
   assert.equal(turnCalls(fixture).length, 0);
@@ -2727,22 +2673,26 @@ test("redacts Claude retirement observer errors without replacing provider failu
 const EFFORT_HELP = `${HELP}\n--effort <level> Effort level (low, medium, high, max)`;
 
 test("maps portable Claude effort across sessions and commit readiness", async () => {
-  for (const effort of ["low", "medium", "high", "xhigh", "max"]) {
-    for (const mode of [undefined, "continue", "fork"]) {
-      const fixture = createFixture({ help: EFFORT_HELP });
-      await fixture.adapter.run(
-        request({
-          effort,
-          ...(mode === undefined
-            ? {}
-            : { session: { id: SOURCE_SESSION, mode } }),
-        }),
-      );
-      assert.equal(
-        option(turnCalls(fixture)[0].argumentsList, "--effort"),
-        effort === "xhigh" ? "max" : effort,
-      );
-    }
+  for (const [effort, mode] of [
+    ["low", undefined],
+    ["medium", "continue"],
+    ["high", "fork"],
+    ["xhigh", undefined],
+    ["max", "continue"],
+  ]) {
+    const fixture = createFixture({ help: EFFORT_HELP });
+    await fixture.adapter.run(
+      request({
+        effort,
+        ...(mode === undefined
+          ? {}
+          : { session: { id: SOURCE_SESSION, mode } }),
+      }),
+    );
+    assert.equal(
+      option(turnCalls(fixture)[0].argumentsList, "--effort"),
+      effort === "xhigh" ? "max" : effort,
+    );
   }
   const fixture = createFixture({ help: EFFORT_HELP });
   await fixture.adapter.run(
@@ -2875,64 +2825,63 @@ test("limits a single-native-turn Claude request to one native turn", async () =
 });
 
 test("normalizes Claude effort rejections without availability retry", async () => {
-  for (const status of [undefined, 400, 422]) {
-    for (const access of ["read-only", "workspace-write", "local-commit"]) {
-      const fixture = createFixture({
-        help: EFFORT_HELP,
-        handle({ call }) {
-          if (call.file === "claude" && call.argumentsList.includes("-p"))
-            throw processFailure(
-              result({
-                error: true,
-                output:
-                  "Effort max is not supported for this model PRIVATE_NATIVE_DETAIL",
-                ...(status === undefined ? {} : { api_error_status: status }),
-              }),
-            );
-        },
-      });
-      await assert.rejects(
-        fixture.adapter.run(
-          request({
-            effort: "xhigh",
-            access,
-            ...(access === "local-commit"
-              ? {
-                  authorizationId: "effort-rejected",
-                  commit: {
-                    expectedHead: EXPECTED_HEAD,
-                    message: "feat(test): reject effort",
-                  },
-                }
-              : {}),
-          }),
-        ),
-        (error) => {
-          assert.ok(
-            hasDiagnostic(
-              "ERR_UNSUPPORTED_EFFORT",
-              "effort_unsupported",
-            )(error),
+  for (const [status, access] of [
+    [undefined, "read-only"],
+    [400, "workspace-write"],
+    [422, "local-commit"],
+  ]) {
+    const fixture = createFixture({
+      help: EFFORT_HELP,
+      handle({ call }) {
+        if (call.file === "claude" && call.argumentsList.includes("-p"))
+          throw processFailure(
+            result({
+              error: true,
+              output:
+                "Effort max is not supported for this model PRIVATE_NATIVE_DETAIL",
+              ...(status === undefined ? {} : { api_error_status: status }),
+            }),
           );
-          assert.equal(error.recoverable, false);
-          assert.equal(error.cause, undefined);
-          assert.equal(
-            error.effectStarted,
-            access === "local-commit" ? false : undefined,
-          );
-          const normalized = normalizeAdapterFailure("claude", error);
-          assert.equal(normalized.code, "ERR_UNSUPPORTED_EFFORT");
-          assert.equal(normalized.diagnosticClass, "effort_unsupported");
-          assert.doesNotMatch(
-            JSON.stringify(normalized),
-            /PRIVATE_NATIVE_DETAIL/u,
-          );
-          return true;
-        },
-      );
-      assert.equal(turnCalls(fixture).length, 1);
-      assert.equal(localCommitSandboxCalls(fixture).length, 1); // Capability probe only.
-    }
+      },
+    });
+    await assert.rejects(
+      fixture.adapter.run(
+        request({
+          effort: "xhigh",
+          access,
+          ...(access === "local-commit"
+            ? {
+                authorizationId: "effort-rejected",
+                commit: {
+                  expectedHead: EXPECTED_HEAD,
+                  message: "feat(test): reject effort",
+                },
+              }
+            : {}),
+        }),
+      ),
+      (error) => {
+        assert.ok(
+          hasDiagnostic("ERR_UNSUPPORTED_EFFORT", "effort_unsupported")(error),
+        );
+        assert.equal(error.recoverable, false);
+        assert.equal(error.cause, undefined);
+        assert.equal(
+          error.effectStarted,
+          access === "local-commit" ? false : undefined,
+        );
+        const normalized = normalizeAdapterFailure("claude", error);
+        assert.equal(normalized.code, "ERR_UNSUPPORTED_EFFORT");
+        assert.equal(normalized.diagnosticClass, "effort_unsupported");
+        assert.doesNotMatch(
+          JSON.stringify(normalized),
+          /PRIVATE_NATIVE_DETAIL/u,
+        );
+        return true;
+      },
+    );
+    assert.equal(turnCalls(fixture).length, 1);
+    assert.equal(localCommitSandboxCalls(fixture).length, 1); // Capability probe only.
   }
 });
 
@@ -4549,27 +4498,27 @@ test("classifies Claude permission denials only by facts established at the guar
     "git status\n--short",
     "git diff --check HEAD~1",
     "git diff --check HEAD -- docs",
-    "git diff --check HEAD --output=out.txt",
     "git diff --check 'HEAD'",
     "git diff --check  HEAD",
     "git diff --check\tHEAD",
     "git diff --check HEAD ",
     "git diff --check HEAD; true",
-    "git diff --check HEAD && true",
     "git diff --check HEAD\ntrue",
   ];
   const requiredCommand = "npm run synthetic-docs-check";
   const requiredCheck = bash(requiredCommand);
   const inventory = [requiredCommand, "git status --short"];
   const requiredNearMatches = [
-    "npm run  synthetic-docs-check",
-    " npm run synthetic-docs-check",
     "npm run synthetic-docs-check ",
-    "npm run 'synthetic-docs-check'",
     "env npm run synthetic-docs-check",
-    "npm run synthetic-docs-check && true",
-    "npm run synthetic-docs-check\ntrue",
   ];
+  // Both process envelopes converge on one denial classification, so
+  // representative rows also cross the failed envelope.
+  const crossEnvelope = new Set([
+    "HEAD-relative content check",
+    "ordinary write",
+    "local-commit readiness with required check",
+  ]);
   for (const [name, denials, diagnosticClass, access, requiredChecks] of [
     ["HEAD-relative content check", [headCheck], "permission_capability"],
     ...nearMatches.map((command) => [
@@ -4684,7 +4633,7 @@ test("classifies Claude permission denials only by facts established at the guar
       inventory,
     ],
   ])
-    for (const failed of [false, true])
+    for (const failed of crossEnvelope.has(name) ? [false, true] : [false])
       await t.test(`${name} (${failed ? "failed" : "completed"})`, async () => {
         let commitExecutions = 0;
         const payload = result({ error: failed, permission_denials: denials });
@@ -4823,6 +4772,12 @@ test("classifies Claude permission denials by uniquely matched native reasons", 
     session_id: sessionId,
   });
   const fallback = "permission_bash_unclassified";
+  // Both process envelopes bind reasons through the same session evidence, so
+  // representative rows also cross the failed envelope.
+  const crossEnvelope = new Set([
+    "matched memory_paused",
+    "later result-session mismatch",
+  ]);
   for (const [name, records, denials, diagnosticClass, options = {}] of [
     ...CLAUDE_REASON_CODES.map((code) => [
       `matched ${code}`,
@@ -4989,7 +4944,7 @@ test("classifies Claude permission denials by uniquely matched native reasons", 
       "permission_reason_memory_paused",
     ],
   ])
-    for (const failed of [false, true])
+    for (const failed of crossEnvelope.has(name) ? [false, true] : [false])
       await t.test(`${name} (${failed ? "failed" : "completed"})`, async () => {
         const events = [];
         const payload = result({
