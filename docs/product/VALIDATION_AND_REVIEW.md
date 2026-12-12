@@ -322,9 +322,12 @@ remain valid. Complete future-step coverage and capability preparation precede
 writable work. Output exhaustion subdivides only unfinished applicability work
 within a finite persisted allowance; discovery and indivisible exhaustion
 pause. Catalog correction and unexpected drift invalidate dependent evidence
-without renewing output or semantic correction allowances. Partial coverage
-never becomes an inventory. Compatible complete legacy inventories survive
-migration without fabricated batch proof, and consumed commits settle first.
+without renewing output or semantic correction allowances. Catalog correction
+inserts fresh checks in procedure order and preserves both the relative order
+of accepted checks and the applicability from accepted batches. Partial
+coverage never becomes an inventory. Compatible complete legacy inventories
+survive migration without fabricated batch proof, and consumed commits settle
+first.
 
 Execution finalization and terminal confirmation bind the active step and its
 exact ordered evidence. A confirmed inventory amendment affects only that

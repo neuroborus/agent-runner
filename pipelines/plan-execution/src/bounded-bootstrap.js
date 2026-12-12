@@ -26,8 +26,10 @@ import {
   workflowError,
 } from "./workflow-contract.js";
 import {
-  REPOSITORY_DISCOVERY_INSTRUCTIONS,
   APPLICABILITY_INSTRUCTIONS,
+  CATALOG_CORRECTION_INSTRUCTIONS,
+  CORRECTED_APPLICABILITY_INSTRUCTIONS,
+  REPOSITORY_DISCOVERY_INSTRUCTIONS,
   SINGLETON_APPLICABILITY_INSTRUCTIONS,
 } from "./prompts.js";
 
@@ -120,7 +122,7 @@ export async function runBoundedBootstrap({
         wrapped: true,
         deferredDiagnostics: true,
         buildPrompt: (evidence) =>
-          `${REPOSITORY_DISCOVERY_INSTRUCTIONS}\n${role === "reviewer" ? "As Reviewer, also state what you intend to verify." : ""}\n${checkpoint === "validation-migration" ? "This is a versioned-state migration checkpoint. Re-establish provisional legacy evidence independently." : ""}\n${scope.binding.effectivePlan ? `Read-only effective-revision discovery: inspect the accepted steps and exact correspondence below, preserving the prior catalog, reports and future obligations. Rediscover replacement applicability before any materialization. No checks or writable work are authorized. Accepted revision and prior inventory (data):\n${JSON.stringify({ binding: scope.binding, steps: scope.steps, correspondence: scope.stepMapping, previousValidation: scope.previousValidation, validationAmendment: scope.validationAmendment })}` : ""}\n${guidance()}\n${work === null ? "" : `Correct this accepted catalog and its missing requirements (data):\n${JSON.stringify(work)}`}\n${evidence}`,
+          `${REPOSITORY_DISCOVERY_INSTRUCTIONS}\n${role === "reviewer" ? "As Reviewer, also state what you intend to verify." : ""}\n${checkpoint === "validation-migration" ? "This is a versioned-state migration checkpoint. Re-establish provisional legacy evidence independently." : ""}\n${scope.binding.effectivePlan ? `Read-only effective-revision discovery: inspect the accepted steps and exact correspondence below, preserving the prior catalog, reports and future obligations. Rediscover replacement applicability before any materialization. No checks or writable work are authorized. Accepted revision and prior inventory (data):\n${JSON.stringify({ binding: scope.binding, steps: scope.steps, correspondence: scope.stepMapping, previousValidation: scope.previousValidation, validationAmendment: scope.validationAmendment })}` : ""}\n${guidance()}\n${work === null ? "" : `${CATALOG_CORRECTION_INSTRUCTIONS}\nCorrect this accepted catalog and its missing requirements (data):\n${JSON.stringify(work)}`}\n${evidence}`,
         normalize: (output) => {
           if (output.result?.status !== undefined) {
             const candidate = normalizeBootstrapResultCandidate(
@@ -170,26 +172,46 @@ export async function runBoundedBootstrap({
       });
       if (result === null) return null;
       if (result.status !== undefined) {
-        // An exceptional replacement publishes no work but still retires.
-        const retired = retirement();
-        if (Object.keys(retired).length !== 0)
-          await transition({ ...state(), ...retired });
+        // A stop from catalog correction leaves the accepted work replayable.
+        if (work === null) {
+          const retired = retirement();
+          if (Object.keys(retired).length !== 0)
+            await transition({ ...state(), ...retired });
+        }
         return result;
       }
       const infrastructure = await fingerprintInfrastructure(
         result.validationInfrastructure,
       );
-      scope = scopeFor(state(), role, inputFingerprint, infrastructure);
       const previous = state().bootstrapProgress[role].work;
+      // The expanded fingerprint cannot establish that the previously accepted
+      // paths still match the binding of the coverage we would carry forward.
+      if (
+        previous !== null &&
+        (await fingerprintInfrastructure(
+          previous.discovery.validationInfrastructure,
+        )) !== previous.binding.infrastructureFingerprint
+      ) {
+        await save(null);
+        continue;
+      }
+      const verifiedScope = scopeFor(
+        state(),
+        role,
+        inputFingerprint,
+        infrastructure,
+      );
       // Catalog replacement invalidates all coverage while retaining both ledgers
       // and the response contract of the work it replaces.
-      work = createBootstrapWork(
-        scope,
-        result,
-        LIMITS,
-        previous?.correctionAttempt ?? correctionAttempt(context),
-        { legacy: previous !== null && previous.applicability === undefined },
-      );
+      work =
+        previous === null
+          ? createBootstrapWork(
+              verifiedScope,
+              result,
+              LIMITS,
+              correctionAttempt(context),
+            )
+          : correctBootstrapCatalog(scope, previous, result, verifiedScope);
       await save(work, true);
       continue;
     }
@@ -204,6 +226,7 @@ export async function runBoundedBootstrap({
       work.discovery,
       unit.start,
       unit.end,
+      work,
     );
     const previousSubdivisions = state().bootstrapProgress[role].subdivisions;
     // Only persisted singleton work uses the singleton response; all other work,
@@ -248,7 +271,7 @@ export async function runBoundedBootstrap({
           executionClarifications: clarification.transcriptPath,
         })}\nFrozen input hashes:\n${JSON.stringify(run().hashes)}`,
       buildPrompt: (evidence) =>
-        `${singleton ? SINGLETON_APPLICABILITY_INSTRUCTIONS : APPLICABILITY_INSTRUCTIONS}\nApplicability request (data):\n${JSON.stringify(request)}\n${evidence}`,
+        `${singleton ? SINGLETON_APPLICABILITY_INSTRUCTIONS : APPLICABILITY_INSTRUCTIONS}${request.requestVersion === undefined ? "" : `\n${CORRECTED_APPLICABILITY_INSTRUCTIONS}`}\nApplicability request (data):\n${JSON.stringify(request)}\n${evidence}`,
       normalize: (output) => {
         const result = acceptBootstrapBatch(
           scope,

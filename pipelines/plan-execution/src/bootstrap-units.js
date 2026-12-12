@@ -25,6 +25,7 @@ import {
 } from "./workflow-contract.js";
 
 const VERSION = 1;
+const CORRECTED_REQUEST_VERSION = 2;
 const INVALID = "ERR_INVALID_PLAN_EXECUTION_OUTPUT";
 const exact = (value, keys) =>
   isRecord(value) &&
@@ -51,6 +52,7 @@ const WORK_FIELDS = [
   "accepted",
   "catalogCorrection",
 ];
+const CORRECTED_WORK_FIELDS = ["requestVersion", "minimumApplicability"];
 const BATCH_FIELDS = [
   "status",
   "unitId",
@@ -305,7 +307,42 @@ export function normalizeRepositoryDiscovery(
 
 // This exact request is the measured supplied JSON. Referenced file contents and
 // provider framing are not measured here and must not be reported as included.
-export function applicabilityRequest(scope, discovery, start, end) {
+export function applicabilityRequest(scope, discovery, start, end, work) {
+  return requestForRange(
+    scope,
+    discovery,
+    start,
+    end,
+    requestBinding(discovery, work),
+  );
+}
+
+function requestBinding(
+  discovery,
+  { requestVersion, minimumApplicability, applicability } = {},
+) {
+  return {
+    catalogFingerprint: fingerprint(discovery),
+    ...(requestVersion === undefined
+      ? {}
+      : {
+          corrected: {
+            requestVersion,
+            applicability: applicability ?? "batch",
+            minimumFingerprint: fingerprint(minimumApplicability),
+          },
+          minimumApplicability,
+        }),
+  };
+}
+
+function requestForRange(
+  scope,
+  discovery,
+  start,
+  end,
+  { catalogFingerprint, corrected, minimumApplicability },
+) {
   assert(
     Number.isSafeInteger(start) &&
       Number.isSafeInteger(end) &&
@@ -315,11 +352,11 @@ export function applicabilityRequest(scope, discovery, start, end) {
     "range",
     "contiguous-canonical-range",
   );
-  const catalogFingerprint = fingerprint(discovery);
   return {
     unitId: fingerprint({
       binding: scope.binding,
       catalogFingerprint,
+      ...corrected,
       start,
       end,
     }),
@@ -327,6 +364,16 @@ export function applicabilityRequest(scope, discovery, start, end) {
     catalogFingerprint,
     discovery,
     steps: scope.steps.slice(start - 1, end),
+    ...(corrected === undefined
+      ? {}
+      : {
+          requestVersion: corrected.requestVersion,
+          minimumApplicability: minimumForRange(
+            minimumApplicability,
+            start,
+            end,
+          ),
+        }),
     ...(scope.stepMapping === undefined
       ? {}
       : {
@@ -342,13 +389,32 @@ export function applicabilityRequest(scope, discovery, start, end) {
   };
 }
 
-function unitFor(scope, discovery, start, end) {
-  const request = applicabilityRequest(scope, discovery, start, end);
-  return {
-    id: request.unitId,
-    start,
-    end,
-    suppliedBytes: Buffer.byteLength(JSON.stringify(request)),
+function minimumForRange(minimum, start, end) {
+  return minimum.flatMap(({ checkId, steps }) => {
+    let first = 0;
+    let last = steps.length;
+    while (first < last) {
+      const middle = Math.floor((first + last) / 2);
+      if (steps[middle] < start) first = middle + 1;
+      else last = middle;
+    }
+    while (last < steps.length && steps[last] <= end) last++;
+    const inRange = steps.slice(first, last);
+    return inRange.length === 0 ? [] : [{ checkId, steps: inRange }];
+  });
+}
+
+function unitBuilder(scope, work) {
+  const { discovery } = work;
+  const binding = requestBinding(discovery, work);
+  return (start, end) => {
+    const request = requestForRange(scope, discovery, start, end, binding);
+    return {
+      id: request.unitId,
+      start,
+      end,
+      suppliedBytes: Buffer.byteLength(JSON.stringify(request)),
+    };
   };
 }
 
@@ -359,16 +425,13 @@ function capacity() {
   );
 }
 
-function children(scope, discovery, unit) {
+function children(buildUnit, unit) {
   if (unit.start === unit.end) capacity();
   const middle = Math.floor((unit.start + unit.end) / 2);
-  return [
-    unitFor(scope, discovery, unit.start, middle),
-    unitFor(scope, discovery, middle + 1, unit.end),
-  ];
+  return [buildUnit(unit.start, middle), buildUnit(middle + 1, unit.end)];
 }
 
-function boundedUnits(scope, discovery, limits) {
+function boundedUnits(scope, buildUnit, limits) {
   assert(
     exact(limits, ["maxSteps", "maxBytes"]) &&
       [limits.maxSteps, limits.maxBytes].every(
@@ -379,15 +442,13 @@ function boundedUnits(scope, discovery, limits) {
   );
   const fit = (unit) => {
     if (unit.suppliedBytes <= limits.maxBytes) return [unit];
-    return children(scope, discovery, unit).flatMap(fit);
+    return children(buildUnit, unit).flatMap(fit);
   };
   const units = [];
   for (let start = 1; start <= scope.steps.length; start += limits.maxSteps) {
     units.push(
       ...fit(
-        unitFor(
-          scope,
-          discovery,
+        buildUnit(
           start,
           Math.min(scope.steps.length, start + limits.maxSteps - 1),
         ),
@@ -414,7 +475,20 @@ export function createBootstrapWork(
   payload,
   limits,
   correctionAttempt,
-  { legacy = false } = {},
+  options,
+) {
+  return finish(
+    prepareBootstrapWork(scope, payload, limits, correctionAttempt, options)
+      .work,
+  );
+}
+
+function prepareBootstrapWork(
+  scope,
+  payload,
+  limits,
+  correctionAttempt,
+  { legacy = false, minimumApplicability } = {},
 ) {
   assert(
     [0, 1].includes(correctionAttempt),
@@ -422,20 +496,68 @@ export function createBootstrapWork(
     "existing-role-allowance",
   );
   const discovery = normalizeRepositoryDiscovery(payload, scope);
-  return finish({
+  if (minimumApplicability !== undefined) {
+    assert(
+      correctionAttempt === 1,
+      "correctionAttempt",
+      "consumed-catalog-authorization",
+    );
+    validateAssignments(
+      minimumApplicability,
+      discovery.requiredChecks,
+      1,
+      scope.steps.length,
+      "minimumApplicability",
+    );
+  }
+  const work = {
     binding: scope.binding,
     ...(!legacy && singletonApplicability(scope)
       ? { applicability: SINGLETON }
       : {}),
     discovery,
     catalogFingerprint: fingerprint(discovery),
-    limits,
-    correctionAttempt,
-    pendingCorrection: null,
-    units: boundedUnits(scope, discovery, limits),
-    accepted: [],
-    catalogCorrection: null,
-  });
+    ...(minimumApplicability === undefined
+      ? {}
+      : { requestVersion: CORRECTED_REQUEST_VERSION, minimumApplicability }),
+  };
+  const buildUnit = unitBuilder(scope, work);
+  return {
+    buildUnit,
+    work: {
+      ...work,
+      limits,
+      correctionAttempt,
+      pendingCorrection: null,
+      units: boundedUnits(scope, buildUnit, limits),
+      accepted: [],
+      catalogCorrection: null,
+    },
+  };
+}
+
+function validateAssignments(assignments, checks, start, end, field) {
+  assert(Array.isArray(assignments), field, "exact-assignment-list");
+  let previous = -1;
+  for (const assignment of assignments) {
+    assert(exact(assignment, ["checkId", "steps"]), field, "exact-field-set");
+    const index = checks.findIndex(({ id }) => id === assignment.checkId);
+    assert(index > previous, field, "unique-catalog-order");
+    previous = index;
+    assert(
+      Array.isArray(assignment.steps) &&
+        assignment.steps.length > 0 &&
+        Array.from(assignment.steps).every(
+          (step, offset, steps) =>
+            Number.isSafeInteger(step) &&
+            step >= start &&
+            step <= end &&
+            (offset === 0 || step > steps[offset - 1]),
+        ),
+      field,
+      "ascending-unit-steps",
+    );
+  }
 }
 
 function normalizeBatch(payload, scope, work, unit, legacy = false) {
@@ -527,38 +649,35 @@ function normalizeBatch(payload, scope, work, unit, legacy = false) {
       "ready-without-correction",
     );
     const checks = work.discovery.requiredChecks;
-    let previous = -1;
-    const coverage = new Set();
-    for (const assignment of payload.assignments) {
-      assert(
-        exact(assignment, ["checkId", "steps"]),
-        "assignments",
-        "exact-field-set",
-      );
-      const index = checks.findIndex(({ id }) => id === assignment.checkId);
-      assert(index > previous, "assignments", "unique-catalog-order");
-      previous = index;
-      assert(
-        Array.isArray(assignment.steps) &&
-          assignment.steps.length > 0 &&
-          assignment.steps.every(
-            (step, offset, steps) =>
-              Number.isSafeInteger(step) &&
-              step >= unit.start &&
-              step <= unit.end &&
-              (offset === 0 || step > steps[offset - 1]),
-          ),
-        "assignments",
-        "ascending-unit-steps",
-      );
-      for (const step of assignment.steps) coverage.add(step);
-    }
+    validateAssignments(
+      payload.assignments,
+      checks,
+      unit.start,
+      unit.end,
+      "assignments",
+    );
+    const coverage = new Set(payload.assignments.flatMap(({ steps }) => steps));
     assert(
       scope.binding.planKind === "custom" ||
         coverage.size === unit.end - unit.start + 1,
       "assignments",
       "complete-unit-coverage",
     );
+    for (const { checkId, steps } of minimumForRange(
+      work.minimumApplicability ?? [],
+      unit.start,
+      unit.end,
+    )) {
+      const assigned = payload.assignments.find(
+        (assignment) => assignment.checkId === checkId,
+      );
+      assert(
+        assigned !== undefined &&
+          steps.every((step) => assigned.steps.includes(step)),
+        "assignments",
+        "preserve-prior-catalog-applicability",
+      );
+    }
     // Once the last descendant is inspected, an omitted inherited assignment
     // must fail here, while this unit can still repair it under its allowance.
     for (const { command, steps } of scope.inheritedAssignments ?? []) {
@@ -648,22 +767,35 @@ function normalizeSingleton(payload, scope, work, unit) {
 
 // Reload validates saved acceptance against current frozen inputs and the saved
 // role allowance. A session reset or a smaller batch cannot mint another attempt.
-export function normalizeBootstrapWork(value, scope, correctionAttempt) {
+export function normalizeBootstrapWork(
+  value,
+  scope,
+  correctionAttempt,
+  subdivisionAllowance = Infinity,
+) {
   const singleton = isRecord(value) && Object.hasOwn(value, "applicability");
+  const corrected = isRecord(value) && Object.hasOwn(value, "requestVersion");
   assert(
-    exact(value, singleton ? [...WORK_FIELDS, "applicability"] : WORK_FIELDS) &&
+    exact(value, [
+      ...WORK_FIELDS,
+      ...(singleton ? ["applicability"] : []),
+      ...(corrected ? CORRECTED_WORK_FIELDS : []),
+    ]) &&
       isDeepStrictEqual(value.binding, scope.binding) &&
+      (!corrected ||
+        (value.requestVersion === CORRECTED_REQUEST_VERSION &&
+          Array.isArray(value.minimumApplicability))) &&
       (!singleton ||
         (value.applicability === SINGLETON && singletonApplicability(scope))),
     "binding",
     "matching-frozen-context",
   );
-  const initial = createBootstrapWork(
+  const { work: initial, buildUnit } = prepareBootstrapWork(
     scope,
     value.discovery,
     value.limits,
     value.correctionAttempt,
-    { legacy: !singleton },
+    { legacy: !singleton, minimumApplicability: value.minimumApplicability },
   );
   assert(
     [0, 1].includes(correctionAttempt) &&
@@ -680,7 +812,8 @@ export function normalizeBootstrapWork(value, scope, correctionAttempt) {
   assert(
     Array.isArray(value.units) &&
       value.units.length > 0 &&
-      value.units.length <= scope.steps.length,
+      value.units.length <= scope.steps.length &&
+      value.units.length - initial.units.length <= subdivisionAllowance,
     "units",
     "bounded-complete-partition",
   );
@@ -691,8 +824,7 @@ export function normalizeBootstrapWork(value, scope, correctionAttempt) {
       return;
     }
     assert(unit.start < unit.end, "units", "deterministic-subdivision");
-    for (const child of children(scope, initial.discovery, unit))
-      inspectSubdivision(child);
+    for (const child of children(buildUnit, unit)) inspectSubdivision(child);
   };
   for (const unit of initial.units) inspectSubdivision(unit);
   assert(leaf === value.units.length, "units", "deterministic-subdivision");
@@ -789,7 +921,7 @@ export function subdivideBootstrapWork(scope, value) {
     ...work,
     units: [
       ...work.units.slice(0, index),
-      ...children(scope, work.discovery, work.units[index]),
+      ...children(unitBuilder(scope, work), work.units[index]),
       ...work.units.slice(index + 1),
     ],
   });
@@ -814,7 +946,12 @@ export function consumeBootstrapCorrection(scope, value) {
   });
 }
 
-export function correctBootstrapCatalog(scope, value, payload) {
+export function correctBootstrapCatalog(
+  scope,
+  value,
+  payload,
+  replacementScope = scope,
+) {
   const work = normalizeBootstrapWork(value, scope, value.correctionAttempt);
   const missing = work.catalogCorrection;
   assert(
@@ -822,18 +959,14 @@ export function correctBootstrapCatalog(scope, value, payload) {
     "catalogCorrection",
     "consumed-catalog-authorization",
   );
-  const replacement = createBootstrapWork(
-    scope,
-    payload,
-    work.limits,
-    work.correctionAttempt,
-    { legacy: work.applicability === undefined },
-  );
-  const discovery = replacement.discovery;
+  const discovery = normalizeRepositoryDiscovery(payload, replacementScope);
+  let preserved = 0;
+  for (const check of discovery.requiredChecks) {
+    if (isDeepStrictEqual(check, work.discovery.requiredChecks[preserved]))
+      preserved++;
+  }
   assert(
-    work.discovery.requiredChecks.every((check, index) =>
-      isDeepStrictEqual(check, discovery.requiredChecks[index]),
-    ) &&
+    preserved === work.discovery.requiredChecks.length &&
       [
         ...work.discovery.validationInfrastructure,
         ...missing.missingInfrastructure,
@@ -851,7 +984,20 @@ export function correctBootstrapCatalog(scope, value, payload) {
     "catalogCorrection",
     "preserve-and-complete-catalog",
   );
-  return replacement;
+  const minimumApplicability = discovery.requiredChecks.flatMap(({ id }) => {
+    const steps = work.accepted.flatMap(
+      ({ assignments }) =>
+        assignments.find(({ checkId }) => checkId === id)?.steps ?? [],
+    );
+    return steps.length === 0 ? [] : [{ checkId: id, steps }];
+  });
+  return createBootstrapWork(
+    replacementScope,
+    discovery,
+    work.limits,
+    work.correctionAttempt,
+    { legacy: work.applicability === undefined, minimumApplicability },
+  );
 }
 
 export function assembleBootstrapInventory(scope, value) {

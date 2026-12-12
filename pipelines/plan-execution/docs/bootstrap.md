@@ -525,13 +525,36 @@ reporting missing commands, infrastructure paths, capability requirements, or
 environment blockers. Before a correction invocation, the caller must persist
 `consumeBootstrapCorrection` and charge the existing producing-role bootstrap
 ledger. Catalog and invalid-unit repairs share its single attempt. Corrected
-discovery must retain accepted commands and reports and include every new
-requirement; it invalidates all dependent units and coverage. Reload takes the
-saved role attempt as a lower bound. Rebinding a corrected catalog to newly
-fingerprinted infrastructure, subdivision, rediscovery, reconstruction, and
-resume must retain the consumed attempt. Pending correction authorization permits reconstruction of that same
-attempt, never a new allowance. Subdivision replaces only an unaccepted leaf,
-so each catalog admits at most plan-step-count minus one splits. The workflow
+discovery must retain each normalized check ID and command together in relative
+order, plus accepted infrastructure and reports. Insert additions with fresh
+IDs in frozen procedure order and include every reported requirement. An
+effective revision keeps its inherited command prefix fixed and retains its
+separate applicability and receipt rules.
+
+After canonical infrastructure inspection and fingerprinting, verify the prior
+infrastructure binding again. Drift discards the affected work and restarts
+discovery with the same spent allowances. With unchanged prior infrastructure,
+one transition publishes the replacement, invalidates the old unit receipts,
+and retires the pending correction authorization and diagnostics. The corrected
+role's accepted batches provide the minimum applicability of the replacement.
+Its work record contains `requestVersion: 2` and a mandatory
+`minimumApplicability` array of exact `{checkId, steps}` rows in catalog order.
+The array can be empty. Every row has a unique check ID and nonempty, strictly
+ascending canonical step numbers.
+Each corrected unit ID binds the request version, response contract, and
+fingerprint of the full minimum. The byte-counted request shows only the minimum
+assignments within that unit, and each accepted response must preserve them on
+fresh acceptance and reload. Unversioned singleton and batch work reconstruct
+their original request bytes, unit IDs and response contracts. Accepted coverage
+and pending corrections remain available until replacement publication under
+unchanged bindings. The other role's evidence remains independent.
+
+Reload takes the saved role attempt as a lower bound. Rebinding a corrected
+catalog to newly fingerprinted infrastructure, subdivision, rediscovery,
+reconstruction, and resume must retain the consumed attempt. Pending correction
+authorization permits reconstruction of that same attempt. Subdivision
+replaces only an unaccepted leaf, so each catalog admits at most plan-step-count
+minus one splits. The workflow
 additionally retains at most 16 output-triggered subdivisions per role for the
 entire run, separately from semantic correction accounting. Accepted discovery
 and each accepted unit are journaled before advancement. Output exhaustion can

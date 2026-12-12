@@ -172,6 +172,11 @@ read-only applicability unit, with its allowance consumed in the same durable
 transition. Discovery and indivisible exhaustion pause; semantic corrections
 remain a separate shared producing-role allowance. Catalog corrections and
 unexpected drift invalidate dependent proof without replenishing allowances.
+The corrected-work request version binds prior accepted applicability to
+replacement units after infrastructure inspection and fingerprinting.
+Unversioned pending work retains its original request bytes, response contract,
+and correction authorization through replay. Both shapes use the same
+pipeline state envelope and publication boundary.
 
 Execution state version 28 adds per-role nullable bound work and consumed split
 counts. Its ordered version-27 migration preserves compatible complete

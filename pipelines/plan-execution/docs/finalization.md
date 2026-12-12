@@ -33,6 +33,12 @@ operator acceptance. `PASS` covers only the pipeline inventory, and the summary
 lists that acceptance as pending without claiming success. This never permits
 removing or weakening an established check.
 
+When a Worker-first schedule places a supplemental check after the frozen
+procedure's final check, Worker proposes a current-step amendment that moves
+it before the final check. The amended inventory preserves each active check's
+ID and exact command, and its evidence follows the amended order. The existing
+read-only terminal confirmation adopts the resulting validation tuple.
+
 Every non-availability result carries the complete inventory actually used and
 exactly one ordered result for each required check. `PASS` requires every result
 to be `PASS` after the runner replaces the exact selected trusted-command

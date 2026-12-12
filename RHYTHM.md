@@ -7,6 +7,12 @@ remain in the owning documentation.
 
 ## 2026-12-12
 
+- **Bootstrap catalog corrections preserve order and accepted applicability.**
+  Fresh IDs can be inserted where the frozen procedure requires them. The
+  replacement binds prior step assignments to new unit IDs after infrastructure
+  fingerprinting, so neither a stale receipt nor a reassigned check can satisfy
+  the replacement. Existing unfinished requests replay with their original
+  bytes and allowances.
 - **Read-only formatting checks run in ordered groups.** Legacy Prettier
   checks use up to four groups with at least one matchable path each. The
   formatter replays bounded byte chunks in group order, interleaving stdout

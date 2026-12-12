@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { migratePlanExecutionStateV27 } from "../src/index.js";
 import {
@@ -12,11 +12,12 @@ import {
   assertExecutionRun,
   normalizeExecutionState,
 } from "../src/bootstrap-progress.js";
+import { validationEvidenceFingerprint } from "../src/validation-schedule.js";
 import {
   canRecoverLegacyConfirmation,
   prepareLegacyConfirmationRecovery,
 } from "../src/legacy-confirmation-recovery.js";
-import { REVIEW_SCHEMA } from "../src/schemas.js";
+import { FINALIZATION_SCHEMA, REVIEW_SCHEMA } from "../src/schemas.js";
 import {
   createFixture,
   bootstrapReady,
@@ -25,6 +26,8 @@ import {
   finalizationPassed,
   implementationCompleted,
   reconciliationResolved,
+  reviewApproved,
+  terminalConfirmation,
   trustedValidationSnapshot,
 } from "./support/index.js";
 import {
@@ -45,10 +48,26 @@ const plan = Array.from(
 const stop = Object.assign(new Error("Interrupted durable checkpoint."), {
   code: "ERR_RUN_REVISION_CHANGED",
 });
-const supplied = (request) =>
-  JSON.parse(
-    /Applicability request \(data\):\n([^\n]+)/u.exec(request.prompt)[1],
-  );
+const suppliedJson = (request) =>
+  /Applicability request \(data\):\n([^\n]+)/u.exec(request.prompt)[1];
+const supplied = (request) => JSON.parse(suppliedJson(request));
+
+function unversionedRequest(steps, work, unit) {
+  const { binding, catalogFingerprint, discovery } = work;
+  const { start, end } = unit;
+  return JSON.stringify({
+    unitId: validationEvidenceFingerprint({
+      binding,
+      catalogFingerprint,
+      start,
+      end,
+    }),
+    binding,
+    catalogFingerprint,
+    discovery,
+    steps,
+  });
+}
 const ready = (unit) => ({
   result: {
     status: "READY",
@@ -241,7 +260,7 @@ test("output exhaustion subdivides only unfinished coverage and survives restart
   assert.equal(fixture.currentRun.counters.fixRounds, 0);
 });
 
-test("catalog correction invalidates coverage and preserves consumed output and semantic allowances", async (t) => {
+test("a charged unversioned catalog correction replays with its accepted batches and allowances", async (t) => {
   const original = bootstrapReady("Worker", [1, 2, 3, 4, 5, 6]);
   const corrected = {
     ...original,
@@ -252,6 +271,8 @@ test("catalog correction invalidates coverage and preserves consumed output and 
   };
   let exhausted = false;
   let reported = false;
+  const correctionPrompts = [];
+  let published;
   const fixture = await createFixture(t, {
     plan,
     worker: [
@@ -261,6 +282,14 @@ test("catalog correction invalidates coverage and preserves consumed output and 
       reconciliationResolved(),
     ],
     onRoleRun(role, request) {
+      if (
+        role === "worker" &&
+        request.schema === REPOSITORY_DISCOVERY_SCHEMA &&
+        request.prompt.includes("Correct this accepted catalog")
+      ) {
+        correctionPrompts.push(request.prompt);
+        if (correctionPrompts.length === 1) throw stop;
+      }
       if (role !== "worker" || request.schema !== APPLICABILITY_BATCH_SCHEMA)
         return;
       const unit = supplied(request);
@@ -280,10 +309,65 @@ test("catalog correction invalidates coverage and preserves consumed output and 
         };
       }
     },
-    onTransition: pauseBeforeWrites,
+    onTransition(run) {
+      const state = run.pipelineState;
+      if (state.bootstrapProgress.worker.work?.requestVersion !== undefined)
+        published ??= structuredClone(state);
+      pauseBeforeWrites(run);
+    },
   });
   attachOutputExhaustion(fixture);
   await assert.rejects(fixture.run(), (error) => error === stop);
+  const pending = JSON.parse(JSON.stringify(fixture.currentRun.pipelineState));
+  const saved = pending.bootstrapProgress.worker;
+  const { work } = saved;
+  assert.equal(work.requestVersion, undefined);
+  assert.equal(work.pendingCorrection, "catalog");
+  assert.equal(work.correctionAttempt, 1);
+  assert.equal(saved.subdivisions, 1);
+  assert.equal(work.accepted.length, 1);
+  assert.deepEqual(work.accepted[0].assignments, [
+    { checkId: "C1", steps: [1, 2] },
+  ]);
+  assert.deepEqual(
+    pending.pendingBootstrapCorrection,
+    pending.bootstrapCorrections[0],
+  );
+  for (const [index, call] of fixture.applicabilityCalls.slice(1).entries()) {
+    const unit = work.units[index];
+    const json = suppliedJson(call);
+    const { steps, unitId } = supplied(call);
+    assert.equal(json, unversionedRequest(steps, work, unit));
+    assert.equal(unitId, unit.id);
+    assert.equal(Buffer.byteLength(json), unit.suppliedBytes);
+  }
+  assert.deepEqual(
+    normalizeExecutionState(pending).bootstrapProgress.worker,
+    saved,
+  );
+  fixture.persistPipelineState(pending);
+  await assert.rejects(fixture.run(), (error) => error === stop);
+  assert.equal(correctionPrompts.length, 2);
+  const correctionData =
+    /Correct this accepted catalog and its missing requirements \(data\):\n([^\n]+)/u;
+  for (const prompt of correctionPrompts) {
+    assert.equal(correctionData.exec(prompt)[1], JSON.stringify(work));
+    assert.ok(
+      prompt.includes(
+        JSON.stringify(pending.pendingBootstrapCorrection, null, 2),
+      ),
+    );
+  }
+  assert.equal(published.pendingBootstrapCorrection, null);
+  assert.deepEqual(
+    published.bootstrapCorrections,
+    pending.bootstrapCorrections,
+  );
+  assert.deepEqual(published.bootstrapProgress.worker.work.accepted, []);
+  assert.deepEqual(
+    published.bootstrapProgress.worker.work.minimumApplicability,
+    work.accepted[0].assignments,
+  );
   const state = fixture.currentRun.pipelineState;
   assert.equal(state.bootstrapProgress.worker.subdivisions, 1);
   assert.equal(state.bootstrapCorrections.length, 1);
@@ -296,6 +380,93 @@ test("catalog correction invalidates coverage and preserves consumed output and 
   assert.notEqual(
     requests[1].catalogFingerprint,
     requests.at(-1).catalogFingerprint,
+  );
+});
+
+test("catalog correction discards prior coverage when an ignored infrastructure file changes", async (t) => {
+  const reference = "LOCAL_ARTIFACTS/validation.md";
+  const supplement = { id: "C2", command: "node validation.js" };
+  const original = bootstrapReady("Worker", [1, 2, 3, 4, 5, 6]);
+  const discovery = {
+    ...original,
+    validationInfrastructure: [...original.validationInfrastructure, reference],
+  };
+  const corrected = {
+    ...discovery,
+    requiredChecks: [...discovery.requiredChecks, supplement],
+  };
+  let charged;
+  let invalidated;
+  const attempts = [];
+  const fixture = await createFixture(t, {
+    plan,
+    async prepareProject(path) {
+      await mkdir(join(path, "LOCAL_ARTIFACTS"));
+      await writeFile(join(path, reference), "Original validation.\n");
+    },
+    worker: [
+      clarificationReady(),
+      discovery,
+      corrected,
+      corrected,
+      reconciliationResolved(),
+    ],
+    async onRoleRun(role, request) {
+      if (role !== "worker") return;
+      if (
+        request.schema === REPOSITORY_DISCOVERY_SCHEMA &&
+        request.prompt.includes("Correct this accepted catalog")
+      ) {
+        charged = fixture.currentRun.pipelineState;
+        await writeFile(join(request.cwd, reference), "Changed validation.\n");
+      }
+      if (request.schema !== APPLICABILITY_BATCH_SCHEMA) return;
+      const unit = supplied(request);
+      attempts.push(unit);
+      if (attempts.length === 1) throw outputExhaustion();
+      if (attempts.length === 3)
+        return {
+          result: {
+            ...ready(unit).result,
+            status: "CATALOG_CORRECTION_REQUIRED",
+            assignments: [],
+            missingCommands: [supplement.command],
+          },
+        };
+    },
+    onTransition(run) {
+      const state = run.pipelineState;
+      const work = state.bootstrapProgress.worker.work;
+      if (charged && invalidated === undefined) {
+        assert.equal(work?.requestVersion, undefined);
+        if (work === null) invalidated = state;
+      }
+      pauseBeforeWrites(run);
+    },
+  });
+  attachOutputExhaustion(fixture);
+  await assert.rejects(fixture.run(), (error) => error === stop);
+  assert.equal(charged.bootstrapProgress.worker.work.accepted.length, 1);
+  assert.deepEqual(
+    invalidated.pendingBootstrapCorrection,
+    charged.pendingBootstrapCorrection,
+  );
+  assert.deepEqual(
+    invalidated.bootstrapCorrections,
+    charged.bootstrapCorrections,
+  );
+  assert.equal(invalidated.bootstrapProgress.worker.subdivisions, 1);
+  assert.equal(attempts[3].minimumApplicability, undefined);
+  assert.notEqual(
+    attempts[3].binding.infrastructureFingerprint,
+    attempts[0].binding.infrastructureFingerprint,
+  );
+  const state = fixture.currentRun.pipelineState;
+  assert.deepEqual(state.bootstrapCorrections, charged.bootstrapCorrections);
+  assert.equal(state.bootstrapProgress.worker.subdivisions, 1);
+  assert.equal(
+    state.workerValidation.requiredChecks[1].command,
+    supplement.command,
   );
 });
 
@@ -1085,6 +1256,190 @@ test("one-step discovery correction and Reviewer-only checks derive singleton co
     Object.values(fixture.calls)
       .flat()
       .every(({ access }) => access === "read-only"),
+  );
+});
+
+test("independent confirmation preserves the Reviewer supplement ahead of final hygiene", async (t) => {
+  const fast = { id: "C1", command: "npm test" };
+  const hygiene = { id: "C2", command: "git diff --check HEAD" };
+  const supplement = { id: "C9", command: "node review-check.js" };
+  const reference = "review-guidance.md";
+  const trustedValidation = trustedValidationSnapshot([
+    {
+      alias: "head-hygiene",
+      command: hygiene.command,
+      executable: "git",
+      arguments: ["diff", "--check", "HEAD"],
+    },
+  ]);
+  const base = (role) => ({
+    ...bootstrapReady(role),
+    requiredChecks: [fast, hygiene],
+  });
+  const original = base("Reviewer");
+  const corrected = {
+    ...original,
+    requiredChecks: [fast, supplement, hygiene],
+    validationInfrastructure: [...original.validationInfrastructure, reference],
+  };
+  const activeSupplement = { ...supplement, id: "C3" };
+  const established = [fast, hygiene, activeSupplement];
+  const amended = [fast, activeSupplement, hygiene];
+  const confirmationCalls = [];
+  let originalWork;
+  let originalRequest;
+  let correctedWork;
+  let acceptedWorker;
+  let initialInventory;
+  let fingerprintedBeforePublication = false;
+  const fixture = await createFixture(t, {
+    prepareProject: (path) =>
+      writeFile(join(path, reference), "Review guidance.\n"),
+    trustedValidation,
+    worker: [clarificationReady(), base("Worker"), reconciliationResolved()],
+    reviewer: [original, corrected],
+    workWorker: [
+      implementationCompleted(),
+      {
+        ...finalizationPassed(),
+        requiredChecks: amended,
+        validationInfrastructure: corrected.validationInfrastructure,
+        checks: amended.map(({ id, command }) => ({
+          checkId: id,
+          command,
+          status: id === hygiene.id ? "NOT_RUN" : "PASS",
+          evidence: ["Model-free fixture evidence."],
+        })),
+      },
+    ],
+    workReviewer: [
+      reviewApproved(),
+      terminalConfirmation(reviewApproved("ACCEPTED")),
+    ],
+    onRoleRun(role, request) {
+      const state = fixture.currentRun.pipelineState;
+      if (request.schema === FINALIZATION_SCHEMA)
+        initialInventory = state.requiredChecks;
+      if (request.schema === REVIEW_SCHEMA)
+        confirmationCalls.push({ role, request });
+      if (role !== "reviewer" || !applicability(request.schema)) return;
+      assert.equal(request.access, "read-only");
+      assert.equal(request.schema, SINGLETON_APPLICABILITY_SCHEMA);
+      const work = state.bootstrapProgress.reviewer.work;
+      if (work.requestVersion !== undefined) {
+        correctedWork = work;
+        assert.deepEqual(state.workerValidation, acceptedWorker);
+        assert.equal(state.pendingBootstrapCorrection, null);
+        return;
+      }
+      const { unitId, steps } = supplied(request);
+      assert.equal(
+        suppliedJson(request),
+        unversionedRequest(steps, work, work.units[0]),
+      );
+      if (originalWork === undefined) {
+        originalWork = work;
+        originalRequest = suppliedJson(request);
+        acceptedWorker = state.workerValidation;
+        throw stop;
+      }
+      assert.equal(suppliedJson(request), originalRequest);
+      assert.deepEqual(work, originalWork);
+      return {
+        result: {
+          status: "CATALOG_CORRECTION_REQUIRED",
+          unitId,
+          missingCommands: [supplement.command],
+          missingInfrastructure: [reference],
+          capabilityRequirements: [],
+          environmentBlockers: [],
+        },
+      };
+    },
+    onTrustedValidation({ bindings, commandIdentity }) {
+      assert.equal(commandIdentity, trustedValidation.commands[0].identity);
+      assert.equal(fixture.currentRun.activeTurn, null);
+      return {
+        status: "PASS",
+        evidence: ["Model-free Runner receipt."],
+        commandIdentity,
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        ...bindings,
+      };
+    },
+    onTransition(run) {
+      if (run.pipelineState.workflowState === "COMMIT") throw stop;
+    },
+  });
+  const fingerprintInfrastructure =
+    fixture.runtime.git.validationInfrastructureFingerprint;
+  fixture.runtime.git.validationInfrastructureFingerprint = (options) => {
+    if (options.paths.includes(reference)) {
+      const state = fixture.currentRun.pipelineState;
+      const work = state.bootstrapProgress.reviewer.work;
+      if (work?.pendingCorrection === "catalog") {
+        assert.deepEqual(work.units, originalWork.units);
+        assert.ok(state.pendingBootstrapCorrection);
+        fingerprintedBeforePublication = true;
+      }
+    }
+    return fingerprintInfrastructure(options);
+  };
+  const settings = { trustedChecks: ["head-hygiene"] };
+  await assert.rejects(fixture.run(settings), (error) => error === stop);
+  fixture.persistPipelineState(
+    JSON.parse(JSON.stringify(fixture.currentRun.pipelineState)),
+  );
+  await assert.rejects(fixture.run(settings), (error) => error === stop);
+  const state = normalizeExecutionState(fixture.currentRun.pipelineState);
+  assert.ok(fingerprintedBeforePublication);
+  assert.ok(state.validationInfrastructure.includes(reference));
+  assert.notEqual(
+    correctedWork.binding.infrastructureFingerprint,
+    originalWork.binding.infrastructureFingerprint,
+  );
+  assert.equal(
+    correctedWork.binding.infrastructureFingerprint,
+    state.validationInfrastructureFingerprint,
+  );
+  assert.deepEqual(correctedWork.minimumApplicability, []);
+  assert.notEqual(originalWork.units[0].id, correctedWork.units[0].id);
+  assert.deepEqual(
+    state.reviewerValidation.requiredChecks,
+    corrected.requiredChecks.map((check) => ({ ...check, steps: [1] })),
+  );
+  assert.deepEqual(initialInventory, established);
+  assert.deepEqual(
+    state.validationSchedule.commands,
+    established.map(({ command }) => command),
+  );
+  assert.deepEqual(state.requiredChecks, amended);
+  assert.deepEqual(state.validationAmendment.requiredChecks, amended);
+  const { finalizationResult, reviewResult } = state;
+  assert.deepEqual(finalizationResult.requiredChecks, amended);
+  assert.deepEqual(
+    finalizationResult.checks.map(({ checkId, command }) => ({
+      id: checkId,
+      command,
+    })),
+    amended,
+  );
+  assert.equal(finalizationResult.checks.at(-1).executor, "runner");
+  assert.equal(reviewResult.validationChange, "ACCEPTED");
+  assert.equal(
+    reviewResult.validationTupleFingerprint,
+    validationEvidenceFingerprint(finalizationResult),
+  );
+  assert.deepEqual(
+    confirmationCalls.map(({ role, request }) => [role, request.access]),
+    [["reviewer", "read-only"]],
+  );
+  assert.ok(
+    confirmationCalls[0].request.prompt.includes(
+      JSON.stringify(finalizationResult, null, 2),
+    ),
   );
 });
 

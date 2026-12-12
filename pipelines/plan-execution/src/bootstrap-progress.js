@@ -1,10 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 
 import { assertReplacementExecution } from "./replacement-execution.js";
-import {
-  createBootstrapWork,
-  normalizeBootstrapWork,
-} from "./bootstrap-units.js";
+import { normalizeBootstrapWork } from "./bootstrap-units.js";
 import {
   assertRevisionValidation,
   revisionBootstrapScope,
@@ -84,20 +81,16 @@ export function validateBootstrapProgress(state) {
           diagnostics[0].phase === phase &&
           diagnostics[0].contract === "bootstrap",
       );
-      normalizeBootstrapWork(value.work, scope, consumed ? 1 : 0);
-      const original = createBootstrapWork(
-        scope,
-        value.work.discovery,
-        BOOTSTRAP_LIMITS,
-        consumed ? 1 : 0,
-      );
-      if (
-        value.work.correctionAttempt !== (consumed ? 1 : 0) ||
-        value.work.units.length - original.units.length > value.subdivisions
-      )
-        throw workflowError("Bootstrap allowance is inconsistent.");
       if (!isDeepStrictEqual(value.work.limits, BOOTSTRAP_LIMITS))
         throw workflowError("Invalid bootstrap limits.");
+      normalizeBootstrapWork(
+        value.work,
+        scope,
+        consumed ? 1 : 0,
+        value.subdivisions,
+      );
+      if (value.work.correctionAttempt !== (consumed ? 1 : 0))
+        throw workflowError("Bootstrap allowance is inconsistent.");
     } catch {
       throw workflowError("Invalid persisted bootstrap evidence.");
     }
