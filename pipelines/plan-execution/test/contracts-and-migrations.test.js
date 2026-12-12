@@ -20,6 +20,7 @@ import {
   migratePlanExecutionStateV21,
   migratePlanExecutionStateV22,
   planExecutionPipeline,
+  runPlanExecution,
 } from "../src/index.js";
 
 import {
@@ -37,7 +38,10 @@ import {
   normalizeCustomResult,
 } from "../src/custom-results.js";
 import { createWritableResult } from "../src/writable-result.js";
-import { normalizeExecutionState } from "../src/bootstrap-progress.js";
+import {
+  assertExecutionRun,
+  normalizeExecutionState,
+} from "../src/bootstrap-progress.js";
 import {
   MAX_BOOTSTRAP_ITEMS,
   appendCheckpointFingerprint,
@@ -2785,19 +2789,34 @@ Implement the second behavior.`;
 });
 
 test("rejects inconsistent persisted workflow state", async (t) => {
+  // One real workflow supplies the validated predecessor for every case.
+  let committed;
+  const fixture = await createFixture(t, {
+    onTransition(run, patch) {
+      if (patch?.pipelineState?.workflowState === "COMMIT")
+        committed = JSON.parse(JSON.stringify(run));
+    },
+  });
+  await fixture.run();
+  assert.notEqual(committed, undefined);
+  assertExecutionRun(structuredClone(committed));
+  // Validation must reject before the workflow reads any runtime authority.
+  const runtime = new Proxy(
+    {},
+    {
+      get() {
+        assert.fail("read runtime authority");
+      },
+    },
+  );
+
   async function rejectsState(name, mutate) {
-    await t.test(name, async (t) => {
-      const fixture = await createFixture(t);
-      await fixture.run();
-      const commitTransition = fixture.transitions.findLast(
-        ({ patch }) => patch?.pipelineState?.workflowState === "COMMIT",
-      );
-      assert.notEqual(commitTransition, undefined);
-      Object.assign(fixture.currentRun, commitTransition.patch);
-      mutate(fixture.currentRun);
+    await t.test(name, async () => {
+      const run = structuredClone(committed);
+      mutate(run);
 
       await assert.rejects(
-        fixture.run(),
+        runPlanExecution({ run, runtime, settings: SETTINGS }),
         (error) => error.code === "ERR_INVALID_PLAN_EXECUTION_STATE",
       );
     });
