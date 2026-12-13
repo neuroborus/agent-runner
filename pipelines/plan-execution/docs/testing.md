@@ -268,11 +268,27 @@ verified commit, and staged executor failure across resume. It also covers
 unauthorized history and remote changes, including remote drift that takes
 precedence over a provider availability error. The forbidden-trailer commit
 remains at HEAD across pause and resume with consumed authorization and zero
-completions. The cases run serially within the file.
+completions. It also reconstructs an interrupted writable turn with real staged
+partial content through `DONE`; the fast `recovery.test.js` suite keeps the
+injected drift and correction recovery. The cases run serially within the file.
 Run `npm run test:slow -- pipelines/plan-execution/test/commit-effects.slow.test.js`
-when changing these effects. The complete slow release gate also discovers it.
+when changing these effects or interrupted writable-turn reconstruction with
+staged partial content. The complete slow release gate also discovers it.
 The [Git service suite](../../../test/git/local-commit.test.js) owns direct
 verification of trailers, parents, the index, and Git controls.
+
+## Persisted migration history
+
+The slow `legacy-migrations.slow.test.js` suite owns the real-Git independent
+consumed-legacy-commit transition, which settles the first commit before step-2
+implementation evidence. It also owns the cold 31/47 and pending-clarification
+terminal-override migrations through a real run store and journal. The fast
+`implementation-evidence.test.js` and `finalization-recovery.test.js` suites
+keep the lazy and combined counterparts and the injected policy.
+Run `npm run test:slow -- pipelines/plan-execution/test/legacy-migrations.slow.test.js`
+when changing persisted plan-execution migration, implementation-evidence
+settlement of consumed legacy commits, or terminal finding-override migration
+and its journaled dispositions. The complete slow release gate also discovers it.
 
 ## Writable-result recovery
 

@@ -42,10 +42,8 @@ import {
   clarificationQuestions,
   cleanConfirmation,
   createFixture,
-  createRealGitFixture,
   createRevision55Fixture,
   environmentBlocked,
-  executeFile,
   finalizationFailed,
   finalizationPassed,
   implementationBlocked,
@@ -338,61 +336,6 @@ test("repository safety violations take precedence over opaque Codex failures", 
       );
     });
   }
-});
-
-test("reconstructs an interrupted writable turn with partial content and staging", async (t) => {
-  let interrupt = true;
-  let recovering = false;
-  const fixture = await createRealGitFixture(t, {
-    async onRoleRun(role, request) {
-      if (
-        role === "worker" &&
-        request.prompt.includes("Implement the changes")
-      ) {
-        if (interrupt) {
-          interrupt = false;
-          const error = new Error("Provider interrupted.");
-          error.recoverable = true;
-          throw error;
-        }
-        if (recovering) {
-          assert.equal(request.session, undefined);
-          assert.equal(request.prompt, request.recoveryPrompt);
-          assert.equal(
-            await readFile(join(fixture.projectPath, "partial.txt"), "utf8"),
-            "partial implementation\n",
-          );
-          const { stdout } = await executeFile("git", [
-            "-C",
-            fixture.projectPath,
-            "diff",
-            "--cached",
-            "--name-only",
-          ]);
-          assert.match(stdout, /^partial\.txt$/mu);
-          recovering = false;
-        }
-      }
-    },
-  });
-
-  const paused = await fixture.run();
-  assert.equal(paused.pause.resumeState, "IMPLEMENT");
-  await writeFile(
-    join(fixture.projectPath, "partial.txt"),
-    "partial implementation\n",
-  );
-  await executeFile("git", ["-C", fixture.projectPath, "add", "partial.txt"]);
-  Object.assign(fixture.currentRun, {
-    activeTurn: { role: "worker", phase: "implement" },
-    pause: null,
-    pipelineState: { ...paused.pipelineState, workflowState: "IMPLEMENT" },
-  });
-  recovering = true;
-
-  const completed = await fixture.run();
-  assert.equal(completed.pipelineState.workflowState, "DONE");
-  assert.equal(completed.activeTurn, null);
 });
 
 test("rejects task and Git-control drift before interrupted writable recovery", async (t) => {

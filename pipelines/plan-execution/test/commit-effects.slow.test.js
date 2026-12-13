@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import test from "node:test";
 
 import { isolateGitEnvironment } from "../../../src/git/index.js";
@@ -126,6 +128,61 @@ test("accepts a verified commit after an interrupted adapter result", async (t) 
       .length,
     1,
   );
+});
+
+test("reconstructs an interrupted writable turn with partial content and staging", async (t) => {
+  let interrupt = true;
+  let recovering = false;
+  const fixture = await createRealGitFixture(t, {
+    async onRoleRun(role, request) {
+      if (
+        role === "worker" &&
+        request.prompt.includes("Implement the changes")
+      ) {
+        if (interrupt) {
+          interrupt = false;
+          const error = new Error("Provider interrupted.");
+          error.recoverable = true;
+          throw error;
+        }
+        if (recovering) {
+          assert.equal(request.session, undefined);
+          assert.equal(request.prompt, request.recoveryPrompt);
+          assert.equal(
+            await readFile(join(fixture.projectPath, "partial.txt"), "utf8"),
+            "partial implementation\n",
+          );
+          const { stdout } = await executeFile("git", [
+            "-C",
+            fixture.projectPath,
+            "diff",
+            "--cached",
+            "--name-only",
+          ]);
+          assert.match(stdout, /^partial\.txt$/mu);
+          recovering = false;
+        }
+      }
+    },
+  });
+
+  const paused = await fixture.run();
+  assert.equal(paused.pause.resumeState, "IMPLEMENT");
+  await writeFile(
+    join(fixture.projectPath, "partial.txt"),
+    "partial implementation\n",
+  );
+  await executeFile("git", ["-C", fixture.projectPath, "add", "partial.txt"]);
+  Object.assign(fixture.currentRun, {
+    activeTurn: { role: "worker", phase: "implement" },
+    pause: null,
+    pipelineState: { ...paused.pipelineState, workflowState: "IMPLEMENT" },
+  });
+  recovering = true;
+
+  const completed = await fixture.run();
+  assert.equal(completed.pipelineState.workflowState, "DONE");
+  assert.equal(completed.activeTurn, null);
 });
 
 test("accounts for a verified commit before retaining configuration drift", async (t) => {

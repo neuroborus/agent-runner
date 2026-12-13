@@ -1,4 +1,16 @@
 export {
+  ESTABLISHED,
+  EXPANDED,
+  SUBSTITUTED,
+  finalized,
+  recoveryFixture,
+  rejected,
+} from "./finalization-recovery.js";
+export {
+  afterImplementation,
+  assertConsumedLegacyCommitSettles,
+} from "./implementation-evidence.js";
+export {
   createLegacyRecoveryFixture,
   removeUnchangedEvents,
 } from "./legacy-recovery.js";
