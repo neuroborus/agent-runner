@@ -90,25 +90,25 @@ non-null overrides (including both `transparent_tcp` Boolean values), inheritanc
 changed grants and scope. The suite uses ordinary temporary directories and
 model-free transport fixtures. Live provider/platform acceptance remains
 separate. Fast `test/agents/claude.test.js`
-also owns Git-free directory proofs, access-specific immutable receipts, native
-and fallback output-only command projection, protected external read mounts,
-execution of the fallback probe payload against its emitted mount topology,
-rejected write mounts, output substitution during allocation and admission,
-missing nested artifact/state exclusions, post-failure mutation guards,
-reconstruction and unsupported isolation. The
-[slow launcher suite](providers.md#restricted-host-launchers) owns the real
-fallback probes that use direct seccomp to permit Git inspection and deny
-mutation or writes outside the selected access, including pinned controls.
+also owns Git-free directory proofs, access-specific immutable receipts,
+protected external read mounts, execution of the fallback probe payload against
+its emitted mount topology, rejected write mounts, output substitution during
+allocation and admission, missing nested artifact/state exclusions, post-failure
+mutation guards, reconstruction and unsupported isolation. The
+[slow launcher suite](providers.md#restricted-host-launchers) owns native and
+fallback output-only command projection and the real fallback probes that use
+direct seccomp to permit Git inspection and deny mutation or writes outside the
+selected access, including pinned controls.
 The operator-owned [post-install Claude acceptance](native-acceptance.md) remains separate.
-Fast Claude fixtures retain allocations for completed and failed turns when
-changed control pointers reference storage or cannot be inspected. The same
-owner can clean up after restoring controls without replaying the turn.
 The [slow storage suite](providers.md#native-initialization-and-storage-custody)
-owns controlled 2.1.317-style initialization through the adapter's actual
-launch options before the tool launcher under both policies. It proves
-unchanged ordinary-directory sources, controls and selected inputs, private
-mode-0700 atomic staging, separate command cwd, continuation and retained
-allocations pending process retirement. It covers missing controls and
+retains allocations for completed and failed turns when changed control pointers
+reference storage or cannot be inspected. Under the same scope, the same owner
+can clean up after restoring controls, even with a missing input, without
+replaying the turn. The suite also owns controlled 2.1.317-style initialization
+through the adapter's actual launch options before the tool launcher under both
+policies. It proves unchanged ordinary-directory sources, controls and selected
+inputs, private mode-0700 atomic staging, separate command cwd, continuation and
+retained allocations pending process retirement. It covers missing controls and
 existing user bookkeeping using model-free fixtures. Storage custody coverage
 also checks that recovery preserves a replacement allocation and retires only
 the recorded identity. Changes to startup projection, private cwd or temporary
@@ -118,10 +118,10 @@ Scoped public-adapter fixtures use malformed control pointers and dangling links
 inside excluded and unselected trees to reject unrestricted preparation or
 verification. They bind receipts to inspection roots and exclusions, preserve
 frozen scope through reconstruction despite caller mutation, reject selected
-source/control drift and protected exclusions, and exercise Claude cleanup with
-missing inputs under the same scope. Scoped mount preparation uses the verified
-workspace binding even when capture omits that root. Omitted-scope fixtures retain
-the existing native initialization and whole-directory contracts.
+source/control drift and protected exclusions. Scoped mount preparation uses the
+verified workspace binding even when capture omits that root. Omitted-scope
+fixtures retain the existing native initialization and whole-directory
+contracts.
 
 Inspection coverage injects transient listing, file, parent and control-set
 changes at their actual filesystem checks. It asserts the hook fired and

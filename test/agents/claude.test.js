@@ -82,6 +82,7 @@ import {
   FRESH_SESSION,
   HELP,
   PROJECT_PATH,
+  READ_ONLY_TOOLS,
   SOURCE_SESSION,
   claudeArguments,
   createFixture,
@@ -93,6 +94,7 @@ import {
   isIsolationProbe,
   isNativeSandboxProbe,
   option,
+  processFailure,
   request,
   result,
   scopedDirectoryWorkspace,
@@ -150,7 +152,6 @@ const STRICT_SCHEMA = Object.freeze({
   additionalProperties: false,
 });
 
-const READ_ONLY_TOOLS = "Bash,Read,Glob,Grep";
 const PROJECT_EDIT_DENIALS = [
   `Edit(/${PROJECT_PATH}/.git)`,
   `Edit(/${PROJECT_PATH}/.git/**)`,
@@ -183,13 +184,6 @@ function hasFailureClass(code, failureClass) {
 function hasDiagnostic(code, diagnosticClass) {
   return (error) =>
     hasCode(code)(error) && error.diagnosticClass === diagnosticClass;
-}
-
-function processFailure(payload, stderr = "") {
-  return Object.assign(new Error("process failed"), {
-    stdout: payload === undefined ? "" : JSON.stringify(payload),
-    stderr,
-  });
 }
 
 function isolationProbeScripts(argumentsList) {
@@ -1189,184 +1183,6 @@ test("executes the fallback directory probe with a file reference inside private
   }
 });
 
-test("projects native and fallback directory commands onto declared outputs only", async (t) => {
-  const directory = await directoryWorkspace(t);
-  const metadata = join(directory.root, "metadata");
-  const shared = join(directory.root, "shared");
-  const pointer = join(directory.cwd, "nested", ".git");
-  await mkdir(dirname(pointer));
-  await mkdir(metadata);
-  await mkdir(shared);
-  await writeFile(pointer, `gitdir: ${metadata}\n`);
-  await writeFile(join(metadata, "commondir"), `${shared}\n`);
-  await writeFile(join(shared, "config"), "Control.\n");
-  for (const nativeSandbox of [true, "nested-denied"]) {
-    const fake = await createFakeBubblewrap(t);
-    const native = nativeSandbox === true;
-    const privateWrites = [];
-    for (const access of ["read-only", "workspace-write"]) {
-      let launcherError;
-      const fixture = createFixture({
-        nativeSandbox,
-        env: {
-          ...process.env,
-          ANTHROPIC_API_KEY: "provider-token",
-          CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR: "0",
-          CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "0",
-          AGENT_RUNNER_FAKE_BWRAP_NATIVE: native ? "1" : "0",
-          AGENT_RUNNER_FAKE_BWRAP_LOG: fake.logPath,
-          PATH: `${fake.directory}${delimiter}${process.env.PATH ?? ""}`,
-        },
-        async handle({ call }) {
-          if (call.file !== "claude" || !call.argumentsList.includes("-p"))
-            return;
-          try {
-            assert.equal(call.options.env.ANTHROPIC_API_KEY, "provider-token");
-            assert.equal(
-              option(call.argumentsList, "--tools"),
-              READ_ONLY_TOOLS,
-            );
-            const settings = JSON.parse(
-              option(call.argumentsList, "--settings"),
-            );
-            for (const name of [
-              "CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR",
-              "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS",
-            ]) {
-              assert.equal(call.options.env[name], "1");
-              assert.equal(settings.env[name], "1");
-            }
-            assert.deepEqual(settings.sandbox.filesystem.allowWrite, []);
-            assert.ok(
-              settings.sandbox.filesystem.denyWrite.includes(directory.source),
-            );
-            const args = directoryCommandArguments(directory, native);
-            // Claude's own temporary bind stays inside the private allocation.
-            const privateWrite = join(call.options.env.TMPDIR, "claude-temp");
-            privateWrites.push(privateWrite);
-            args.splice(
-              args.indexOf("--dev"),
-              0,
-              "--bind",
-              privateWrite,
-              privateWrite,
-            );
-            const runLauncher = (argumentsList) =>
-              executeFile(call.commandLauncherPath, argumentsList, {
-                env: call.options.env,
-                encoding: "utf8",
-                timeout: 10_000,
-              });
-            // Write access comes from the declared outputs at the reservation,
-            // never from a whole-workspace grant.
-            await runLauncher(args);
-            for (const forbidden of [
-              directory.input,
-              directory.source,
-              directory.control,
-              metadata,
-              directory.root,
-            ]) {
-              const forged = [...args];
-              forged.splice(
-                forged.indexOf("--dev"),
-                0,
-                "--bind",
-                forbidden,
-                forbidden,
-              );
-              await assert.rejects(runLauncher(forged), { code: 125 });
-            }
-            if (access === "workspace-write") {
-              // A missing reservation, even replaced by a whole-workspace
-              // grant, is refused before bubblewrap starts.
-              const log = await readFile(fake.logPath, "utf8");
-              const reservation = args.indexOf(directory.cwd) - 1;
-              for (const unreserved of [
-                args.toSpliced(reservation, 3),
-                args.toSpliced(reservation, 1, "--bind"),
-              ])
-                await assert.rejects(runLauncher(unreserved), { code: 125 });
-              assert.equal(await readFile(fake.logPath, "utf8"), log);
-              const held = join(directory.root, "original-output");
-              await rename(directory.output, held);
-              await mkdir(directory.output);
-              await assert.rejects(runLauncher(args), { code: 125 });
-              await rm(held, { recursive: true });
-              await writeFile(
-                join(directory.output, "result.md"),
-                "Written.\n",
-              );
-            }
-          } catch (cause) {
-            launcherError = cause;
-            throw cause;
-          }
-        },
-      });
-      await fixture.adapter
-        .run(
-          request({
-            cwd: directory.cwd,
-            access,
-            workspacePolicy: directory.workspacePolicy,
-          }),
-        )
-        .catch((cause) => {
-          throw launcherError ?? cause;
-        });
-      const turn = turnCalls(fixture)[0];
-      await assert.rejects(stat(turn.commandLauncherPath), { code: "ENOENT" });
-      assert.equal(
-        fixture.calls.some(({ file }) => file === "git"),
-        false,
-      );
-    }
-    const boundaries = (await readFile(fake.logPath, "utf8"))
-      .trim()
-      .split("\n")
-      .map(JSON.parse);
-    assert.equal(boundaries.length, 2);
-    for (const [index, args] of boundaries.entries()) {
-      const writes = args.flatMap((arg, i) =>
-        arg === "--bind" ? [args.slice(i + 1, i + 3)] : [],
-      );
-      // The fallback discards private mounts with its replaced runtime trees.
-      assert.deepEqual(writes, [
-        ...(index === 0 ? [] : [[directory.output, directory.output]]),
-        ...(native ? [[privateWrites[index], privateWrites[index]]] : []),
-      ]);
-      assert.ok(
-        includesSequence(args, ["--ro-bind", directory.cwd, directory.cwd]),
-      );
-      assert.ok(
-        includesSequence(args, [
-          "--ro-bind",
-          directory.control,
-          directory.control,
-        ]),
-      );
-      assert.ok(
-        includesSequence(args, [
-          "--ro-bind",
-          directory.source,
-          directory.source,
-        ]),
-      );
-      for (const control of [pointer, metadata, shared])
-        assert.ok(includesSequence(args, ["--ro-bind", control, control]));
-      const maskTarget = join(directory.control, "settings.json");
-      assert.ok(includesSequence(args, ["--ro-bind", "/dev/null", maskTarget]));
-      assert.ok(args.lastIndexOf(directory.control) < args.indexOf(maskTarget));
-      assert.ok(includesSequence(args, ["--setenv", "HOME"]));
-      if (!native) {
-        assert.ok(includesSequence(args, ["--seccomp", "3"]));
-        assert.ok(includesSequence(args, ["--unshare-net"]));
-      }
-    }
-  }
-});
-
 test("rejects unsafe directory outputs during storage allocation and launcher admission", async (t) => {
   // No nested-denied allocation row: it refuses before launcher policy use.
   for (const [nativeSandbox, stage] of [
@@ -1541,113 +1357,6 @@ test("rejects directory drift after failed attempts before reconstruction", asyn
     assert.equal(observations[0].outcome, "incomplete");
     await assert.rejects(stat(turnCalls(fixture)[0].commandLauncherPath), {
       code: "ENOENT",
-    });
-  }
-});
-
-test("retains retiring directory turns when current controls reference storage or cannot be inspected", async (t) => {
-  for (const outcome of ["completed", "failed", "malformed-control"]) {
-    await t.test(outcome, async (t) => {
-      let directory;
-      let pointer;
-      let original;
-      let resource;
-      const onResource = (value) => {
-        resource = value;
-      };
-      t.after(async () => {
-        if (resource) {
-          await writeFile(pointer, original);
-          await recoverClaudeStorage(
-            {
-              resource,
-              workspacePolicy: directory.workspacePolicy,
-              storageForbiddenPaths: [directory.cwd],
-              onResource,
-            },
-            UNAVAILABLE_STORAGE_EVIDENCE,
-          );
-        }
-      });
-      directory = await scopedDirectoryWorkspace(t);
-      const metadata = join(directory.root, "metadata");
-      pointer = join(directory.cwd, ".git");
-      await mkdir(metadata);
-      original = `gitdir: ${metadata}\n`;
-      await writeFile(pointer, original);
-      let retained;
-      let allocation;
-      const fixture = createFixture({
-        async handle({ call }) {
-          if (call.file !== "claude" || !call.argumentsList.includes("-p"))
-            return;
-          retained = resource;
-          allocation = join(resource.root.path, resource.id);
-          await writeFile(join(allocation, "protected.txt"), "Preserve.\n");
-          await writeFile(
-            pointer,
-            outcome === "malformed-control"
-              ? "invalid\n"
-              : `gitdir: ${allocation}\n`,
-          );
-          if (outcome === "failed")
-            throw processFailure(
-              result({ error: true, output: "authentication failed" }),
-            );
-        },
-      });
-      await assert.rejects(
-        fixture.adapter.run(
-          request({
-            cwd: directory.cwd,
-            access: "workspace-write",
-            workspacePolicy: directory.workspacePolicy,
-            onResource,
-          }),
-        ),
-        {
-          code:
-            outcome === "failed"
-              ? "ERR_CLAUDE_AUTHENTICATION_UNAVAILABLE"
-              : "ERR_EXECUTION_RESOURCE_UNVERIFIABLE",
-        },
-      );
-      assert.equal(resource, retained);
-      assert.equal(resource.phase, "allocated");
-      assert.equal(
-        await readFile(join(allocation, "protected.txt"), "utf8"),
-        "Preserve.\n",
-      );
-      await assert.rejects(
-        recoverClaudeStorage(
-          {
-            resource,
-            workspacePolicy: directory.workspacePolicy,
-            storageForbiddenPaths: [directory.cwd],
-            onResource,
-          },
-          UNAVAILABLE_STORAGE_EVIDENCE,
-        ),
-        { code: "ERR_EXECUTION_RESOURCE_UNVERIFIABLE" },
-      );
-      assert.equal(resource, retained);
-
-      // The same owner can retire storage after controls are restored, even
-      // when a frozen input disappeared. Cleanup grants no turn replay.
-      await writeFile(pointer, original);
-      await rm(directory.input);
-      await recoverClaudeStorage(
-        {
-          resource,
-          workspacePolicy: directory.workspacePolicy,
-          storageForbiddenPaths: [directory.cwd],
-          onResource,
-        },
-        UNAVAILABLE_STORAGE_EVIDENCE,
-      );
-      assert.equal(resource, null);
-      await assert.rejects(stat(allocation), { code: "ENOENT" });
-      assert.equal(turnCalls(fixture).length, 1);
     });
   }
 });

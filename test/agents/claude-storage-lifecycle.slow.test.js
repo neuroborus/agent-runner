@@ -31,7 +31,9 @@ import {
   directoryWorkspace,
   executeFile,
   option,
+  processFailure,
   request,
+  result,
   scopedDirectoryWorkspace,
   turnCalls,
 } from "./claude-fixture.js";
@@ -431,4 +433,111 @@ test("retains storage until process retirement and rejects replacement during ow
   await recover(clearResource);
   assert.equal(resource, null);
   await assert.rejects(access(directory), { code: "ENOENT" });
+});
+
+test("retains retiring directory turns when current controls reference storage or cannot be inspected", async (t) => {
+  for (const outcome of ["completed", "failed", "malformed-control"]) {
+    await t.test(outcome, async (t) => {
+      let directory;
+      let pointer;
+      let original;
+      let resource;
+      const onResource = (value) => {
+        resource = value;
+      };
+      t.after(async () => {
+        if (resource) {
+          await writeFile(pointer, original);
+          await recoverClaudeStorage(
+            {
+              resource,
+              workspacePolicy: directory.workspacePolicy,
+              storageForbiddenPaths: [directory.cwd],
+              onResource,
+            },
+            UNAVAILABLE_STORAGE_EVIDENCE,
+          );
+        }
+      });
+      directory = await scopedDirectoryWorkspace(t);
+      const metadata = join(directory.root, "metadata");
+      pointer = join(directory.cwd, ".git");
+      await mkdir(metadata);
+      original = `gitdir: ${metadata}\n`;
+      await writeFile(pointer, original);
+      let retained;
+      let allocation;
+      const fixture = createFixture({
+        async handle({ call }) {
+          if (call.file !== "claude" || !call.argumentsList.includes("-p"))
+            return;
+          retained = resource;
+          allocation = join(resource.root.path, resource.id);
+          await writeFile(join(allocation, "protected.txt"), "Preserve.\n");
+          await writeFile(
+            pointer,
+            outcome === "malformed-control"
+              ? "invalid\n"
+              : `gitdir: ${allocation}\n`,
+          );
+          if (outcome === "failed")
+            throw processFailure(
+              result({ error: true, output: "authentication failed" }),
+            );
+        },
+      });
+      await assert.rejects(
+        fixture.adapter.run(
+          request({
+            cwd: directory.cwd,
+            access: "workspace-write",
+            workspacePolicy: directory.workspacePolicy,
+            onResource,
+          }),
+        ),
+        {
+          code:
+            outcome === "failed"
+              ? "ERR_CLAUDE_AUTHENTICATION_UNAVAILABLE"
+              : "ERR_EXECUTION_RESOURCE_UNVERIFIABLE",
+        },
+      );
+      assert.equal(resource, retained);
+      assert.equal(resource.phase, "allocated");
+      assert.equal(
+        await readFile(join(allocation, "protected.txt"), "utf8"),
+        "Preserve.\n",
+      );
+      await assert.rejects(
+        recoverClaudeStorage(
+          {
+            resource,
+            workspacePolicy: directory.workspacePolicy,
+            storageForbiddenPaths: [directory.cwd],
+            onResource,
+          },
+          UNAVAILABLE_STORAGE_EVIDENCE,
+        ),
+        { code: "ERR_EXECUTION_RESOURCE_UNVERIFIABLE" },
+      );
+      assert.equal(resource, retained);
+
+      // The same owner can retire storage after controls are restored, even
+      // when a frozen input disappeared. Cleanup grants no turn replay.
+      await writeFile(pointer, original);
+      await rm(directory.input);
+      await recoverClaudeStorage(
+        {
+          resource,
+          workspacePolicy: directory.workspacePolicy,
+          storageForbiddenPaths: [directory.cwd],
+          onResource,
+        },
+        UNAVAILABLE_STORAGE_EVIDENCE,
+      );
+      assert.equal(resource, null);
+      await assert.rejects(stat(allocation), { code: "ENOENT" });
+      assert.equal(turnCalls(fixture).length, 1);
+    });
+  }
 });

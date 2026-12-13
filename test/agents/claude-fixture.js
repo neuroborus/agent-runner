@@ -51,6 +51,8 @@ export const HELP = [
   "--verbose",
 ].join("\n");
 
+export const READ_ONLY_TOOLS = "Bash,Read,Glob,Grep";
+
 export function hasCode(code) {
   return (error) => error instanceof ClaudeAdapterError && error.code === code;
 }
@@ -72,6 +74,13 @@ export function result({
     ...extra,
     ...(structured === undefined ? {} : { structured_output: structured }),
   };
+}
+
+export function processFailure(payload, stderr = "") {
+  return Object.assign(new Error("process failed"), {
+    stdout: payload === undefined ? "" : JSON.stringify(payload),
+    stderr,
+  });
 }
 
 export function option(argumentsList, name) {

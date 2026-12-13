@@ -2,9 +2,12 @@ import assert from "node:assert/strict";
 import {
   access,
   chmod,
+  mkdir,
   mkdtemp,
   readFile,
+  rename,
   rm,
+  stat,
   symlink,
   writeFile,
 } from "node:fs/promises";
@@ -17,7 +20,10 @@ import {
   COMMAND_LAUNCHER_TOKEN,
   HELP,
   PROJECT_PATH,
+  READ_ONLY_TOOLS,
   createFixture,
+  directoryCommandArguments,
+  directoryWorkspace,
   executeFile,
   hasCode,
   isCommandShell,
@@ -25,6 +31,7 @@ import {
   isRunnerBoundaryProbe,
   option,
   request,
+  turnCalls,
 } from "./claude-fixture.js";
 import {
   claudeBubblewrapArguments,
@@ -32,6 +39,7 @@ import {
   createFallbackProject,
   directSeccompBubblewrap,
   expectedSeccompFilter,
+  includesSequence,
   policyFingerprint,
 } from "./claude-launcher-fixture.js";
 
@@ -596,3 +604,181 @@ test(
     assert.equal(realProbeCount, 2);
   },
 );
+
+test("projects native and fallback directory commands onto declared outputs only", async (t) => {
+  const directory = await directoryWorkspace(t);
+  const metadata = join(directory.root, "metadata");
+  const shared = join(directory.root, "shared");
+  const pointer = join(directory.cwd, "nested", ".git");
+  await mkdir(dirname(pointer));
+  await mkdir(metadata);
+  await mkdir(shared);
+  await writeFile(pointer, `gitdir: ${metadata}\n`);
+  await writeFile(join(metadata, "commondir"), `${shared}\n`);
+  await writeFile(join(shared, "config"), "Control.\n");
+  for (const nativeSandbox of [true, "nested-denied"]) {
+    const fake = await createFakeBubblewrap(t);
+    const native = nativeSandbox === true;
+    const privateWrites = [];
+    for (const access of ["read-only", "workspace-write"]) {
+      let launcherError;
+      const fixture = createFixture({
+        nativeSandbox,
+        env: {
+          ...process.env,
+          ANTHROPIC_API_KEY: "provider-token",
+          CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR: "0",
+          CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "0",
+          AGENT_RUNNER_FAKE_BWRAP_NATIVE: native ? "1" : "0",
+          AGENT_RUNNER_FAKE_BWRAP_LOG: fake.logPath,
+          PATH: `${fake.directory}${delimiter}${process.env.PATH ?? ""}`,
+        },
+        async handle({ call }) {
+          if (call.file !== "claude" || !call.argumentsList.includes("-p"))
+            return;
+          try {
+            assert.equal(call.options.env.ANTHROPIC_API_KEY, "provider-token");
+            assert.equal(
+              option(call.argumentsList, "--tools"),
+              READ_ONLY_TOOLS,
+            );
+            const settings = JSON.parse(
+              option(call.argumentsList, "--settings"),
+            );
+            for (const name of [
+              "CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR",
+              "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS",
+            ]) {
+              assert.equal(call.options.env[name], "1");
+              assert.equal(settings.env[name], "1");
+            }
+            assert.deepEqual(settings.sandbox.filesystem.allowWrite, []);
+            assert.ok(
+              settings.sandbox.filesystem.denyWrite.includes(directory.source),
+            );
+            const args = directoryCommandArguments(directory, native);
+            // Claude's own temporary bind stays inside the private allocation.
+            const privateWrite = join(call.options.env.TMPDIR, "claude-temp");
+            privateWrites.push(privateWrite);
+            args.splice(
+              args.indexOf("--dev"),
+              0,
+              "--bind",
+              privateWrite,
+              privateWrite,
+            );
+            const runLauncher = (argumentsList) =>
+              executeFile(call.commandLauncherPath, argumentsList, {
+                env: call.options.env,
+                encoding: "utf8",
+                timeout: 10_000,
+              });
+            // Write access comes from the declared outputs at the reservation,
+            // never from a whole-workspace grant.
+            await runLauncher(args);
+            for (const forbidden of [
+              directory.input,
+              directory.source,
+              directory.control,
+              metadata,
+              directory.root,
+            ]) {
+              const forged = [...args];
+              forged.splice(
+                forged.indexOf("--dev"),
+                0,
+                "--bind",
+                forbidden,
+                forbidden,
+              );
+              await assert.rejects(runLauncher(forged), { code: 125 });
+            }
+            if (access === "workspace-write") {
+              // A missing reservation, even replaced by a whole-workspace
+              // grant, is refused before bubblewrap starts.
+              const log = await readFile(fake.logPath, "utf8");
+              const reservation = args.indexOf(directory.cwd) - 1;
+              for (const unreserved of [
+                args.toSpliced(reservation, 3),
+                args.toSpliced(reservation, 1, "--bind"),
+              ])
+                await assert.rejects(runLauncher(unreserved), { code: 125 });
+              assert.equal(await readFile(fake.logPath, "utf8"), log);
+              const held = join(directory.root, "original-output");
+              await rename(directory.output, held);
+              await mkdir(directory.output);
+              await assert.rejects(runLauncher(args), { code: 125 });
+              await rm(held, { recursive: true });
+              await writeFile(
+                join(directory.output, "result.md"),
+                "Written.\n",
+              );
+            }
+          } catch (cause) {
+            launcherError = cause;
+            throw cause;
+          }
+        },
+      });
+      await fixture.adapter
+        .run(
+          request({
+            cwd: directory.cwd,
+            access,
+            workspacePolicy: directory.workspacePolicy,
+          }),
+        )
+        .catch((cause) => {
+          throw launcherError ?? cause;
+        });
+      const turn = turnCalls(fixture)[0];
+      await assert.rejects(stat(turn.commandLauncherPath), { code: "ENOENT" });
+      assert.equal(
+        fixture.calls.some(({ file }) => file === "git"),
+        false,
+      );
+    }
+    const boundaries = (await readFile(fake.logPath, "utf8"))
+      .trim()
+      .split("\n")
+      .map(JSON.parse);
+    assert.equal(boundaries.length, 2);
+    for (const [index, args] of boundaries.entries()) {
+      const writes = args.flatMap((arg, i) =>
+        arg === "--bind" ? [args.slice(i + 1, i + 3)] : [],
+      );
+      // The fallback discards private mounts with its replaced runtime trees.
+      assert.deepEqual(writes, [
+        ...(index === 0 ? [] : [[directory.output, directory.output]]),
+        ...(native ? [[privateWrites[index], privateWrites[index]]] : []),
+      ]);
+      assert.ok(
+        includesSequence(args, ["--ro-bind", directory.cwd, directory.cwd]),
+      );
+      assert.ok(
+        includesSequence(args, [
+          "--ro-bind",
+          directory.control,
+          directory.control,
+        ]),
+      );
+      assert.ok(
+        includesSequence(args, [
+          "--ro-bind",
+          directory.source,
+          directory.source,
+        ]),
+      );
+      for (const control of [pointer, metadata, shared])
+        assert.ok(includesSequence(args, ["--ro-bind", control, control]));
+      const maskTarget = join(directory.control, "settings.json");
+      assert.ok(includesSequence(args, ["--ro-bind", "/dev/null", maskTarget]));
+      assert.ok(args.lastIndexOf(directory.control) < args.indexOf(maskTarget));
+      assert.ok(includesSequence(args, ["--setenv", "HOME"]));
+      if (!native) {
+        assert.ok(includesSequence(args, ["--seccomp", "3"]));
+        assert.ok(includesSequence(args, ["--unshare-net"]));
+      }
+    }
+  }
+});

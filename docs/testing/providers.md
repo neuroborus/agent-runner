@@ -96,7 +96,9 @@ admission, and direct seccomp execution. Its argument matrix rejects malformed
 and unauthenticated invocations without a payload marker or any bubblewrap
 invocation beyond the three initial probes. The suite compares every x64 and
 arm64 BPF instruction, rejects tampering before bubblewrap starts, and refuses
-access when setup fails.
+access when setup fails. Its "projects native and fallback directory commands
+onto declared outputs only" case runs the generated launcher against fake
+bubblewrap and selects this suite for directory command projection changes.
 Access-policy coverage also proves that one compound `git status`,
 `git branch --show-current`, `git branch -a`, `git remote -v`, `git tag --list`,
 `git log`, `git cat-file`, `git diff --check HEAD`, and `ls` inspection succeeds
@@ -193,6 +195,11 @@ check workspace isolation and storage lifetime. The fixtures use fake bubblewrap
 an injected temporary parent, and simulated unavailable mount evidence.
 Recovery refuses a substituted allocation and keeps its contents and custody
 record. After process retirement, recovery removes the restored allocation.
+Its "retains retiring directory turns when current controls reference storage
+or cannot be inspected" case keeps completed, failed and malformed-control
+allocations when a changed control references the storage or a malformed
+control cannot be inspected, and selects this suite for directory retirement
+changes.
 
 Run `npm run test:slow -- test/agents/claude-storage.slow.test.js` for changes to
 real-mount storage custody or Claude's temporary storage and cwd receipts.
