@@ -24,6 +24,22 @@ live-project hooks, network or live providers.
 
 `test/git/repository-safety.test.js` owns fingerprint and Git-control drift
 coverage. Authorized commit-hook refusal remains in `test/git/local-commit.test.js`.
+
+Fast `test/git/local-commit.test.js` keeps the exact positive, detached-HEAD and
+relocation semantics, the issue/consume gate, durable consume failure,
+full-staging recognition, the owner-execute index mismatch, and message,
+trailer, remote, identity, parent, merge, fingerprint, branch and post-commit
+index rejections. Its hygiene or hook refusal test owns unchanged HEAD and an
+unchanged snapshot after refusal. Run
+`npm run test:slow -- test/git/local-commit-effects.slow.test.js` when changing
+the commit verifier's index, staging-drift, conversion or stat-cache handling,
+or `test/git/local-commit-fixture.js`. That suite keeps every incomplete,
+mismatched and semantic index row and every post-staging content and control
+drift row with its exact rejection and reported effect, converted full staging
+refused by original and reconstructed verifiers with an unchanged staged
+snapshot and a refused consumed replay, and same-size wrong blobs behind a
+clean cached stat.
+
 The [Polishing tests](../../pipelines/polishing/docs/testing.md) own workflow
 effect routing and legacy handoff recovery.
 
