@@ -7,9 +7,8 @@ lifecycle composition: access-specific probes, output readiness before probes
 or allocation, frozen policy/configuration, task-input rejection before content
 reads or provider probes,
 near-limit declaration/storage-exclusion compatibility through the public adapter,
-confined clarification artifacts, interrupted output reconstruction, failed-turn
-mutation guards, canonical worktree exclusion, rejection of outputs
-inside nested ordinary/linked worktrees under a held Git lease, operator pause/resume
+confined clarification artifacts, failed-turn mutation guards, rejection of outputs
+inside nested ordinary/linked worktrees under a held Git lease
 and filesystem-bound trusted checks with exact external read mounts. Its injected
 publisher verifies no-copy and no-clobber flags, descriptor and process callback
 forwarding, and ambiguous exit handling.
@@ -18,16 +17,7 @@ and refusal of substituted or arriving roots.
 
 The fast Runner suite also covers
 rejection of sibling state storage inside an enclosing repository before provider
-probes or state creation, and trusted cleanup retaining allocations and Runner
-lease handles after control-pointer overlap or malformed-pointer drift during
-execution or preparation, followed by same-instance recovery without replay.
-Coincident configuration drift exercises both `run()` and `resume()`, including
-saved-blocker cleanup with configuration still changed or restored and release
-of both leases without new provider work.
-Other fast cases cover retirement of owned processes and resources before drift
-pauses or pending-stop settlement, including deleted inputs and confined storage
-cleanup. The cold Codex allocation intent remains held without a recovery hook
-and excludes foreign work.
+probes or state creation.
 Clarification submissions and resume also reject newly created optional task
 inputs without changing the transcript or pending authorization, or probing
 providers. Coincident and ancestor task roots retain drift protection for
@@ -36,6 +26,29 @@ Frozen-input identity drift blocks trusted
 execution and capability preparation before service invocation. Injected
 descriptor workflows isolate lifecycle behavior from pipeline execution; selected
 trusted command execution is faked rather than invoking project checks.
+
+Slow `test/runner-directory-lifecycle.slow.test.js` owns durable lifecycle
+composition through the real run store: interrupted output reconstruction from the
+durable store with frozen selection and configuration, and canonical lease
+contention where creation inside a repository records the enclosing worktree,
+resume is refused while a competing lease is held and completes after its release.
+Operator pause preserves the checkpoint, then resumes or cancels without Git.
+Run `npm run test:slow -- test/runner-directory-lifecycle.slow.test.js` when
+changing these boundaries.
+
+Slow `test/runner-directory-custody.slow.test.js` owns real trusted-validation
+custody recovery. Same-Runner trusted cleanup retains allocations and Runner
+lease handles after control-pointer overlap or malformed-pointer drift during
+execution or preparation, followed by same-instance recovery without replay.
+Coincident configuration drift exercises both `run()` and `resume()`, including
+saved-blocker cleanup with configuration still changed or restored and release
+of both leases without new provider work.
+Cross-owner recovery retires owned processes and resources before drift
+pauses or pending-stop settlement, including deleted inputs and confined storage
+cleanup. The cold Codex allocation intent remains held without a recovery hook
+and excludes foreign work.
+Run `npm run test:slow -- test/runner-directory-custody.slow.test.js` when
+changing these boundaries.
 
 Slow `test/runner-directory-recovery.slow.test.js` uses real Runner leases,
 journals and publication. It verifies the retired publisher revision, preserves
