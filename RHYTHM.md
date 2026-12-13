@@ -5,6 +5,21 @@ sections are added immediately below this introduction. Entries describe the
 resulting behavior, rationale, and important consequences; current contracts
 remain in the owning documentation.
 
+## 2026-12-13
+
+- **Delegated work continues until the requested plan is verified complete.**
+  The delegation skill's safe supervision now requires operators to recover and
+  retry within existing authority and budgets, continue independent unblocked
+  work and verify every requested deliverable and check before declaring
+  completion. A finished subtask, a green check, an isolated installation or
+  elapsed time alone does not count as completion, because such partial signals
+  could otherwise end supervision before the whole plan is done. When a
+  concrete blocker genuinely prevents progress, the operator records the
+  unfinished work and the exact blocker. The rule grants no authority and
+  leaves authorization, workflow pauses, effect safety, task scope, roles and
+  modes unchanged.
+  [Delegation skill](.agents/skills/delegation/SKILL.md)
+
 ## 2026-12-12
 
 - **Ordinary resume can settle verified volatile Claude storage absence.** A
