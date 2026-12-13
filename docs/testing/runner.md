@@ -305,24 +305,24 @@ admission and replay, COMMIT stop proofs and validation-migration arbitration (r
 The read-only restatement regressions reject generic, stale or mismatched
 attempts and preserve the candidate, frozen inputs, consumed reservation and
 recovery accounting from the first catalog pause through dispatch.
-Both coding pipelines pause on live validation-infrastructure drift before
-dispatching a saved candidate-review correction, preserving it and its allowance.
 Fast regressions also cover retained audit reservations
 and read-only restatement continuations after authentication,
 output exhaustion, availability backoff and inactivity. They cover lost
 acknowledgements when both coding pipelines resume a catalog retry after an
 environment pause and when polishing publishes or retires a reconciled finding
-resolution, including a no-effect miss with spent reconstruction. Both coding
-pipelines reject validation-infrastructure drift on initial candidate-review
-catalog retry before dispatch, during settlement, and after owner loss, with unchanged Git content.
-Fast `test/integration/availability.test.js` covers initial `CLEAN_CONFIRM` with
-ignored infrastructure drift during the pause, before provider invocation, and
-during the retried turn. It also covers the independent candidate review
-inspecting its own scope after the Worker settles a catalog retry. Plan execution
-also covers a catalog miss during validation-migration Arbiter correction,
-reloading the same disagreement and correction without repeating reconciliation.
-Polishing covers owner loss after resume acceptance in the saved migration phase.
-Plan-execution cold recovery distinguishes the current restatement's journaled expiry
+resolution, including a no-effect miss with spent reconstruction.
+Fast `test/integration/availability.test.js` covers a plan-execution catalog miss during
+validation-migration Arbiter correction, reloading the same disagreement and correction
+without repeating reconciliation, and polishing owner loss after resume acceptance in the
+saved migration phase. Slow `test/integration/availability-workflows.slow.test.js` owns the workflow matrices (run `npm run test:slow -- test/integration/availability-workflows.slow.test.js`).
+Both coding pipelines pause on live validation-infrastructure drift before dispatching a saved candidate-review
+correction, preserving it and its allowance, and reject drift on initial candidate-review catalog retry before
+dispatch, during settlement, and after owner loss, with unchanged Git content. Initial `CLEAN_CONFIRM` pauses on
+ignored infrastructure drift during the pause, before provider invocation, and during the retried turn, while the
+independent candidate review inspects its own scope after the Worker settles a catalog retry. Both retry exact
+partial-write checkpoints in every mode without recounting and, in lazy mode, keep a charged correction across
+owner loss during a delay or response reset.
+Plan-execution restatement recovery distinguishes the current journaled expiry
 from a stale expiry, and tests both remaining and spent reconstruction allowances.
 Version-27 coverage also tests recovery of the missing invocation marker across
 the writable-result migration, with stale and mismatched expiries rejected.
@@ -332,8 +332,8 @@ The Runner inactivity regression preserves that failed-attempt evidence when
 a distinct availability failure races watchdog expiry.
 Plan-execution stop settlement also verifies an expiry from an intentionally
 retained provider episode.
-Plan execution preserves the allowance across authentication with stale expiry evidence
-and recovers after a lost acknowledgement of reconstruction authorization.
+Fast plan execution preserves the allowance across authentication with stale expiry evidence;
+the slow expiry matrix recovers after a lost acknowledgement of reconstruction authorization.
 The catalog-resume reconstruction regression reloads a retained first expiry,
 requires the current provider observation, and rejects replay against the
 pre-reconciliation fingerprint. A native fresh request consumes the allowance
