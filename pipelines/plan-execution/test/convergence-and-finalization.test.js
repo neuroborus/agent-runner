@@ -1220,7 +1220,8 @@ test("reconstructs an interrupted pending terminal confirmation correction read-
   const processLoss = new Error("Process stopped during review correction.");
   let interrupted = false;
   let processStopped = false;
-  const fixture = await createFixture(t, {
+  const fixture = await createConvergenceFixture(t, {
+    reuseFinalizationReceipt: true,
     onRoleRun(role, request) {
       if (
         role === "reviewer" &&
@@ -1336,7 +1337,8 @@ test("rejects repository mutation and fingerprint drift during terminal confirma
 
   await t.test("validation-infrastructure fingerprint drift", async (t) => {
     let drifted = false;
-    const fixture = await createFixture(t, {
+    const fixture = await createConvergenceFixture(t, {
+      reuseFinalizationReceipt: true,
       onTransition(_run, _patch, options) {
         if (options.activity?.kind === "confirmation-correction") {
           drifted = true;
@@ -1346,11 +1348,7 @@ test("rejects repository mutation and fingerprint drift during terminal confirma
         terminalConfirmation(invalidReviewStatus()),
         terminalConfirmation(reviewApproved("ACCEPTED")),
       ],
-      workWorker: [
-        implementationCompleted(),
-        finalizationPassed(),
-        finalizationPassed(),
-      ],
+      workWorker: [finalizationPassed(), finalizationPassed()],
     });
     const validationInfrastructureFingerprint =
       fixture.runtime.git.validationInfrastructureFingerprint;
