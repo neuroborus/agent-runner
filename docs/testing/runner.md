@@ -433,8 +433,7 @@ lookup when commit authoring starts from a subdirectory, while explicit,
 globally configured and project-selected custom authoring retain their supplied
 directory scope. Supplemental commit-authoring reads tolerate unrelated ignored
 external links while detecting declared source-tree drift.
-Artifact separation also covers effective project overrides of global
-declarations.
+Artifact separation also covers effective project overrides of global declarations.
 Slow `test/runner-authoring.slow.test.js` owns three disk-backed cases. Its configured
 combined case publishes only the plan and asserts that preflight persists the compact
 baseline with exactly the artifact exemptions and no entries or link resolutions.
@@ -634,8 +633,7 @@ tracking, literal ignore checks, ancestor gitlinks and embedded repositories,
 collapsed sparse indexes and the object-free legacy fallback. Controlled
 overlapping publications cover serialization, stale-revision suppression,
 same-revision retry and consumed-commit deferral. CLI and MCP unit
-suites cover the shared projection and current-snapshot
-activity revision.
+suites cover the shared projection and current-snapshot activity revision.
 The slow Runner orchestration suite additionally proves interruption after
 durable state publication, deferral of artifact failures throughout consumed
 COMMIT, and regeneration after verified commit settlement without duplicate
@@ -984,6 +982,8 @@ Read the [current contract](finalization.md#finalization-applicability).
 ## MCP recovery diagnostics
 
 Read the [current contract](state.md#state-and-journal-coverage).
+The many-segment journal overflow and preparation-custody cases behind those
+diagnostics run in the [focused state slow check](slow-gates.md#state-journal-replay).
 
 ## CLI recovery diagnostics
 

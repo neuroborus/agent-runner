@@ -3,6 +3,8 @@ import {
   mkdir,
   mkdtemp,
   open,
+  readFile,
+  readdir,
   rm,
   stat,
   writeFile,
@@ -183,4 +185,29 @@ export async function publishDuringStreams(
     return captured ?? nativeRead.apply(this, args);
   });
   return prototype;
+}
+
+export function publishActivity(store, created, rounds) {
+  return store.transitionRun(
+    created.lease,
+    { counters: { rounds } },
+    { activity: concurrentActivity },
+  );
+}
+
+export async function readCanonicalFiles(directory) {
+  const names = (await readdir(directory))
+    .filter(
+      (name) =>
+        ["state.json", "progress.md", ".preparation-custody.jsonl"].includes(
+          name,
+        ) || /^events(?:-[0-9]+)?\.jsonl$/u.test(name),
+    )
+    .sort();
+  return Promise.all(
+    names.map(async (name) => [
+      name,
+      await readFile(join(directory, name), "utf8"),
+    ]),
+  );
 }

@@ -118,12 +118,9 @@ The same fast suite drives production projection collection in memory at the
 1,024-record and 1 MiB UTF-8 byte limits, separately and in one mixed activity
 sequence. It checks the cursor immediately before eviction and the exact
 retained activities and last evicted revision after each crossing. Its real
-store cases retain checkpoint entry and combined-byte eviction, monitored
-oversized registration, missing evidence before/during/after streaming, and
-repeated real control claims during overflow reads. Early-limit pages prove
-unread ranges. Atomic progress, callback failure, historical tampering with
-snapshot rollback, partial tails, and legacy/redaction equivalence retain
-their original-prefix checks. A controlled historical edit during
+store cases retain checkpoint entry and combined-byte eviction. Historical
+tampering with snapshot rollback, partial tails, and legacy/redaction
+equivalence retain their original-prefix checks. A controlled historical edit during
 lagging-snapshot matching also proves that canonical validation cannot replace
 the original publication certificate. A one-shot
 file-handle hook awaits a real lease-owner transition after a drain's stream
@@ -155,6 +152,14 @@ The same slow suite's bounded-heap case also covers overflowed projections,
 complete progress, old cursors and repeated transitions across segments.
 See the [focused state slow check](slow-gates.md#state-journal-replay) for
 applicability.
+
+`test/state/journal-checkpoints.slow.test.js` owns the many-segment real-store
+cases for monitored oversized registration, missing evidence before/during/after
+streaming, and repeated real control claims during overflow reads. Early-limit
+pages prove unread ranges. Atomic progress and callback failure, and
+interrupted publication that clears callback-populated projections before
+recovery, retain their exact decode and normalization counts and their
+original-prefix checks.
 
 Retirement settlement coverage checks the patch allowlist, stop and custody
 error order, active-turn matching, validation before append, and unchanged
@@ -282,7 +287,11 @@ endpoint-bound interrupted settlement/removal, and orphan custody after cold
 canonical rollback. Existing journal tamper/rollback/rotation,
 full result and process-custody proofs remain required. Runner orchestration covers both pipelines'
 preparation retirement and canonical settlement before pending-stop completion
-after owner replacement. This lifecycle affects every slow-suite
+after owner replacement. The warm and oversized monitored rows, the overflow
+custody-activity row and the stop-disposition prefix proof beside other live
+reservations run in `test/state/journal-checkpoints.slow.test.js`, with shared
+custody fixtures in `test/state/preparation-custody-support.js`; the remaining
+rows stay fast. This lifecycle affects every slow-suite
 row in the [slow coverage inventory](slow-gates.md), plus the complete slow release gate; focused synthetic regressions do
 not replace the operator's post-install saved-case acceptance.
 
