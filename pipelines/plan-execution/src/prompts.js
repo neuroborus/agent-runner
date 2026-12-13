@@ -1,4 +1,4 @@
-import { MAX_BOOTSTRAP_ITEMS } from "./workflow-contract.js";
+import { MAX_BOOTSTRAP_ITEMS, MAX_TEXT_LENGTH } from "./workflow-contract.js";
 
 export const AGENT_GUIDANCE_SCOPE_INSTRUCTIONS =
   "Do not make or approve project `.agents` changes unless both the user's task and the current plan step explicitly require them; treat a violation as a finding, not a user question. Do not modify the resolved project configuration during a run.";
@@ -304,9 +304,12 @@ ${VALIDATION_WORK_ADJUDICATION_INSTRUCTIONS}
 For WORKER_CORRECT or REVIEWER_CORRECT, set question and whyBlocked to "", and options and evidence to [].
 For REQUIREMENT_AMBIGUOUS, use the product-decision fields.`;
 
+// The exact shared normalizeText rule for stagnation rationale and reason.
+export const STAGNATION_TEXT_CONTRACT = `Rationale and any required reason must each be one nonblank plain-text line of at most ${MAX_TEXT_LENGTH.toLocaleString("en-US")} Unicode code points, counted before trimming. They must contain no tabs, newlines, other control characters or Unicode line or paragraph separators.`;
+
 export const STAGNATION_INSTRUCTIONS = `Diagnose why the implementation correction loop is not converging and choose the minimal valid next direction using the provided schema.
 ${HISTORICAL_VALIDATION_INSTRUCTIONS}
-Always provide rationale.
+Always provide rationale. ${STAGNATION_TEXT_CONTRACT}
 For CONTINUE_FIXES or REWORK_IMPLEMENTATION, set findingIds, options, and evidence to [], and reason, question, and whyBlocked to "".
 For RECONSIDER_FINDINGS, provide one or more unique current Reviewer findingIds; set reason, question, and whyBlocked to "", and options and evidence to [].
 For PLAN_REVISION_REQUIRED, set findingIds and options to [], and question and whyBlocked to ""; provide reason and evidence.

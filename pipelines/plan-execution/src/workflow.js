@@ -9185,6 +9185,12 @@ ${JSON.stringify(priorFindingDecisions([dispute.findingId]), null, 2)}`,
   async function arbitrateStagnation() {
     const current = state();
     let latestRejection = null;
+    // Only this closure's in-process correction names its validated label; a
+    // cold retry starts without one and relies on the static text contract.
+    const latestRejectionLine = () =>
+      latestRejection === null
+        ? ""
+        : `\n\nLatest Runner-validated rejection: ${latestRejection.field} (${latestRejection.constraint}).`;
     const result = await runBootstrapContract({
       role: "arbiter",
       schema: STAGNATION_SCHEMA,
@@ -9207,7 +9213,7 @@ ${JSON.stringify(
   },
   null,
   2,
-)}`,
+)}${latestRejectionLine()}`,
       checkpoint: "arbitration",
       recoveryContext: resolvedContext(),
       normalize: (output) => {

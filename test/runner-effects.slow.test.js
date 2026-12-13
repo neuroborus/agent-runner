@@ -61,6 +61,7 @@ import {
 } from "../pipelines/plan-execution/src/schemas.js";
 import {
   ACTIVE_STAGNATION_OUTPUT_EVIDENCE,
+  STAGNATION_TEXT_RULE,
   checkAndFix,
   cleanConfirmation,
   cleanConfirmationFindings,
@@ -3969,13 +3970,17 @@ test("Runner consumes a product answer with unowned reconsideration before read-
 });
 
 test("execution stagnation-output pause retries its spent correction from a fresh Runner", async (t) => {
+  const rationale = "Synthetic single-line rationale.";
   for (const retry of ["product decision", "rejected retry"])
     await t.test(retry, async (t) => {
       const f = await executionStagnationEffects(t, [
         executionStagnationRejected(),
-        { ...executionStagnation("CONTINUE_FIXES"), reason: "Not applicable." },
+        {
+          ...executionStagnation("CONTINUE_FIXES"),
+          rationale: "Synthetic-tab-marker first.\tSecond part.",
+        },
         retry === "product decision"
-          ? executionStagnationDecision()
+          ? { ...executionStagnationDecision(), rationale }
           : executionStagnationRejected(),
       ]);
       const { runId } = f.paused;
@@ -3986,6 +3991,12 @@ test("execution stagnation-output pause retries its spent correction from a fres
         resumeState: "RESOLVE_FINDINGS",
       });
       assert.equal(f.invocations.length, 2);
+      assert.ok(f.invocations[1].prompt.includes(STAGNATION_TEXT_RULE));
+      assert.ok(
+        f.invocations[1].prompt.includes(
+          "Latest Runner-validated rejection: findingIds (nonempty-for-reconsider-findings).",
+        ),
+      );
       assert.deepEqual(await f.repository(), f.before);
       assert.equal(
         await readFile(join(f.fixture.projectPath, "feature.js"), "utf8"),
@@ -4007,6 +4018,7 @@ test("execution stagnation-output pause retries its spent correction from a fres
       assert.deepEqual(status.pause.nextActions, [
         { type: "resume", action: null },
       ]);
+      assert.ok(!JSON.stringify(status.pause).includes("Synthetic-tab-marker"));
       await assert.rejects(
         f.open().resume({
           runId,
@@ -4014,62 +4026,95 @@ test("execution stagnation-output pause retries its spent correction from a fres
         }),
         /Stagnation arbitration retry is not applicable/u,
       );
+      const snapshot = () =>
+        createGitService().snapshot({ projectPath: f.fixture.projectPath });
+      const beforeResume = await snapshot();
 
       const { run: resumed } = await f.open().resume({ runId });
 
+      assert.equal(resumed.runId, runId);
       assert.equal(f.invocations.length, 3);
       assert.match(
         f.invocations[2].prompt,
         /Correction diagnostic batch:[\s\S]*stagnation-semantic-contract/u,
       );
+      // The cold retry relies on the static rule, not an old rejection.
+      assert.ok(f.invocations[2].prompt.includes(STAGNATION_TEXT_RULE));
+      assert.ok(
+        !f.invocations[2].prompt.includes("Latest Runner-validated rejection"),
+      );
+      for (const { prompt } of f.invocations)
+        assert.ok(!prompt.includes("Synthetic-tab-marker"));
+      assert.deepEqual(await snapshot(), beforeResume);
       assert.deepEqual(await f.repository(), f.before);
+      assert.equal(
+        await readFile(join(f.fixture.projectPath, "feature.js"), "utf8"),
+        "export const value = 1;\n",
+      );
       if (retry === "product decision") {
         assert.equal(resumed.pause.reason, "product_decision_required");
         assert.equal(resumed.pipelineState.pendingBootstrapCorrection, null);
+        assert.deepEqual(
+          resumed.pipelineState.workReports
+            .filter(({ phase }) => phase === "ARBITRATE_STAGNATION")
+            .map(({ arbitration }) => arbitration),
+          [{ direction: "PRODUCT_DECISION_REQUIRED", rationale }],
+        );
       } else {
         assert.deepEqual(resumed.pause, f.paused.pause);
         assert.deepEqual(
           resumed.pipelineState.pendingBootstrapCorrection,
           f.paused.pipelineState.pendingBootstrapCorrection,
         );
-        // Bind each published rejection to the revision that saved its pause.
-        const { events } = await f.store.loadRunHistory(runId);
-        const pauseRevision = (after, through) =>
-          events.find(
-            ({ revision, state }, index) =>
-              revision > after &&
-              revision <= through &&
-              state.pause?.reason === "arbitration_output_invalid" &&
-              events[index - 1]?.state.pause === null,
-          ).revision;
-        for (const [revision, rejection] of [
-          [
-            pauseRevision(0, f.paused.revision),
-            "reason (inactive-for-continue-fixes)",
-          ],
-          [
-            pauseRevision(f.paused.revision, resumed.revision),
-            "findingIds (nonempty-for-reconsider-findings)",
-          ],
-        ]) {
-          const { activities } = await control.runActivity({
-            runId,
-            cursor: revision - 1,
-            limit: 1,
-          });
-          assert.equal(activities.length, 1);
-          const [entry] = activities;
-          assert.equal(entry.revision, revision);
-          assert.deepEqual(
-            [entry.actor, entry.phase, entry.kind],
-            ["runner", "resolution", "paused"],
-          );
-          assert.equal(
-            entry.message,
-            `Plan execution paused: arbitration_output_invalid. Latest Arbiter rejection: ${rejection}.`,
-          );
-          assert.doesNotMatch(entry.message, /stagnation-semantic-contract/u);
-        }
+      }
+      // Bind each published rejection to the revision that saved its pause.
+      const { events } = await f.store.loadRunHistory(runId);
+      const pauseRevision = (after, through) =>
+        events.find(
+          ({ revision, state }, index) =>
+            revision > after &&
+            revision <= through &&
+            state.pause?.reason === "arbitration_output_invalid" &&
+            events[index - 1]?.state.pause === null,
+        ).revision;
+      for (const [revision, rejection] of [
+        [
+          pauseRevision(0, f.paused.revision),
+          "rationale (single-line-without-control-characters)",
+        ],
+        ...(retry === "rejected retry"
+          ? [
+              [
+                pauseRevision(f.paused.revision, resumed.revision),
+                "findingIds (nonempty-for-reconsider-findings)",
+              ],
+            ]
+          : []),
+      ]) {
+        const { activities } = await control.runActivity({
+          runId,
+          cursor: revision - 1,
+          limit: 1,
+        });
+        assert.equal(activities.length, 1);
+        const [entry] = activities;
+        assert.equal(entry.revision, revision);
+        assert.deepEqual(
+          [entry.actor, entry.phase, entry.kind],
+          ["runner", "resolution", "paused"],
+        );
+        assert.equal(
+          entry.message,
+          `Plan execution paused: arbitration_output_invalid. Latest Arbiter rejection: ${rejection}.`,
+        );
+        assert.doesNotMatch(entry.message, /stagnation-semantic-contract/u);
+      }
+      for (let cursor = 0, more = true; more;) {
+        const page = await control.runActivity({ runId, cursor, limit: 100 });
+        for (const { message } of page.activities)
+          assert.ok(!message.includes("Synthetic-tab-marker"));
+        more = page.activities.length === 100;
+        cursor = page.cursor;
       }
       assert.deepEqual(
         resumed.pipelineState.bootstrapCorrections,

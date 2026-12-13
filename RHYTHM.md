@@ -7,6 +7,22 @@ remain in the owning documentation.
 
 ## 2026-12-13
 
+- **Stagnation rationale rejections name the exact text rule.** The stagnation
+  pause labeled every invalid rationale with one generic text constraint, so a
+  multiline or control-character rationale stayed indistinguishable from a
+  blank or oversized one across the automatic correction and the null retry.
+  Every stagnation prompt and the status guidance now state the exact rule: one
+  nonblank plain-text line of at most 4,000 Unicode code points, without tabs,
+  newlines, other control characters or line or paragraph separators. The
+  shared text normalizer names its failed branch, so the pause activity labels
+  `nonblank-string`, `up-to-4000-code-points` or
+  `single-line-without-control-characters`. Only the in-process correction
+  prompt repeats the latest validated label. The schema is unchanged because
+  tightening it would move normalizer-owned rejections into provider-side
+  handling and change their dispositions. The historical raw result of the
+  reported pause remains unestablished. State, envelope version, budgets,
+  retry eligibility and provider-content exposure are unchanged.
+  [Finding resolution](pipelines/plan-execution/docs/findings.md)
 - **A rejected replacement discovery pauses for an explicit retry.** Replacement
   discovery reuses the role's spent bootstrap correction allowance, so a
   returned catalog that failed the inherited-requirement preservation check was

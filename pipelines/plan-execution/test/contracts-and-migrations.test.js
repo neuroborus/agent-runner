@@ -47,6 +47,7 @@ import {
   appendCheckpointFingerprint,
   assertRun,
   createPersistedFinalizationEvidence,
+  isStagnationRejection,
   normalizeBootstrapArbitration,
   normalizeBootstrapResult,
   normalizeCheckAndFixResult,
@@ -56,6 +57,7 @@ import {
   normalizeResolutionResult,
   normalizePipelineState,
   normalizeReconciliationResult,
+  normalizeStagnationResult,
 } from "../src/workflow-contract.js";
 import {
   ACTIVE_STAGNATION_OUTPUT_EVIDENCE,
@@ -3545,6 +3547,51 @@ test("clarification-check failures validate their fixed labels and project stati
       }),
     /Plan-execution clarification check is invalid/u,
   );
+});
+
+test("labels stagnation rationale text violations", () => {
+  const state = { findings: [] };
+  const valid = stagnation("CONTINUE_FIXES");
+  const accepted = "😀".repeat(4_000);
+  assert.equal(accepted.length, 8_000);
+  assert.equal(
+    normalizeStagnationResult({ ...valid, rationale: accepted }, state)
+      .rationale,
+    accepted,
+  );
+  const revision = {
+    ...stagnation("PLAN_REVISION_REQUIRED"),
+    evidence: ["Synthetic evidence."],
+  };
+  for (const [payload, field, constraint] of [
+    [{ ...valid, rationale: "   " }, "rationale", "nonblank-string"],
+    [{ ...valid, rationale: 7 }, "rationale", "nonblank-string"],
+    [
+      { ...valid, rationale: "😀".repeat(4_001) },
+      "rationale",
+      "up-to-4000-code-points",
+    ],
+    [
+      { ...valid, rationale: "a\u2028b" },
+      "rationale",
+      "single-line-without-control-characters",
+    ],
+    [
+      { ...revision, reason: "a\tb" },
+      "reason",
+      "single-line-without-control-characters",
+    ],
+  ]) {
+    assert.throws(
+      () => normalizeStagnationResult(payload, state),
+      (cause) => {
+        assert.equal(cause.code, "ERR_INVALID_PLAN_EXECUTION_OUTPUT");
+        assert.deepEqual(cause.rejection, { field, constraint });
+        assert.ok(isStagnationRejection(cause.rejection));
+        return true;
+      },
+    );
+  }
 });
 
 test("accepts only an exact retryable stagnation-output pause", async (t) => {

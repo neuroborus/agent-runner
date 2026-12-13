@@ -239,9 +239,14 @@ At minimum cover:
     keep their failure; saved-pause validation and resume admission share
     one predicate that rejects every single-field disqualifier; each pause and
     repause activity names its latest labeled rejection rather than the first
-    ledger marker, through the real store and MCP `run_activity`; and active
+    ledger marker, through the real store and MCP `run_activity`; active
     and retained operator-pause status carry the static guidance, with retry
-    wording only on the active pause.
+    wording only on the active pause; multiline and control-character
+    rationales get redacted, labeled guidance, and the pause publishes the
+    automatic attempt's latest label; the bounded automatic correction accepts
+    a valid single-line rationale with one spent correction; and the cold null
+    retry accepts one without restarting the run, preserves the candidate,
+    index, refs and remotes and grants no new Arbiter authority.
 
 Real Codex/Claude smoke tests should be opt-in integration tests. The owned
 Codex smoke registers its supervised process and must read and validate the

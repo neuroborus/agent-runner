@@ -53,6 +53,7 @@ import {
   ROLE_SESSIONS,
   SETTINGS,
   SOURCE_SESSION,
+  STAGNATION_TEXT_RULE,
   VALIDATION_INFRASTRUCTURE,
   bootstrapCorrection,
   bootstrapReady,
@@ -4211,7 +4212,13 @@ test("preserves stagnation rework while waiting for fix budget", async (t) => {
 
 test("pauses after stagnation recurs following its one arbitration", async (t) => {
   const fixture = await createFixture(t, {
-    arbiter: [stagnation("CONTINUE_FIXES")],
+    arbiter: [
+      {
+        ...stagnation("CONTINUE_FIXES"),
+        rationale: "Synthetic-multiline-marker first.\nSecond line.",
+      },
+      stagnation("CONTINUE_FIXES"),
+    ],
     workReviewer: [
       reviewFindings("R1"),
       reviewFindings("R2"),
@@ -4235,7 +4242,40 @@ test("pauses after stagnation recurs following its one arbitration", async (t) =
   assert.equal(result.pipelineState.workflowState, "WAITING_FOR_USER");
   assert.equal(result.pause.reason, "no_progress");
   assert.equal(result.pause.resumeState, "RESOLVE_FINDINGS");
-  assert.equal(fixture.calls.arbiter.length, 1);
+  // The bounded automatic correction accepts a valid single-line rationale.
+  assert.equal(fixture.calls.arbiter.length, 2);
+  assert.deepEqual(result.pipelineState.stagnationDirection, {
+    direction: "CONTINUE_FIXES",
+    rationale: "The minimal next direction is CONTINUE_FIXES.",
+  });
+  assert.deepEqual(
+    result.pipelineState.bootstrapCorrections.filter(({ diagnostics }) =>
+      diagnostics.every(({ phase }) => phase === "stagnation"),
+    ),
+    [
+      {
+        attempt: 1,
+        diagnostics: [
+          {
+            role: "arbiter",
+            phase: "stagnation",
+            contract: "stagnation",
+            field: "result",
+            constraint: "stagnation-semantic-contract",
+          },
+        ],
+      },
+    ],
+  );
+  assert.equal(result.pipelineState.pendingBootstrapCorrection, null);
+  const correctionPrompt = fixture.calls.arbiter[1].prompt;
+  assert.ok(correctionPrompt.includes(STAGNATION_TEXT_RULE));
+  assert.ok(
+    correctionPrompt.includes(
+      "Latest Runner-validated rejection: rationale (single-line-without-control-characters).",
+    ),
+  );
+  assert.ok(!correctionPrompt.includes("Synthetic-multiline-marker"));
 });
 
 const STAGNATION_OUTPUT_SETTINGS = Object.freeze({

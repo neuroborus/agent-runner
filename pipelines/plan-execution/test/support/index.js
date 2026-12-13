@@ -47,6 +47,7 @@ export {
   SETTINGS,
   SOURCE_SESSION,
   STAGNATION_OUTPUT_GUIDANCE,
+  STAGNATION_TEXT_RULE,
   VALIDATION_INFRASTRUCTURE,
   arbitrationProductDecision,
   arbitrationResolved,

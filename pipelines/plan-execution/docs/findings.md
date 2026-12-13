@@ -184,6 +184,15 @@ publishes, in its Runner `resolution` `paused` activity, the latest attempt's
 fixed field and constraint label from the normalizer's own rejection; the
 correction ledger keeps its first generic marker, provider content is never
 published, and a rejection without a validated label keeps the generic message.
+Every stagnation prompt and the status guidance carry the exact text rule for
+the rationale and any required reason. Each must be one nonblank plain-text line
+of at most 4,000 Unicode code points, counted before trimming. It must contain
+no tabs, newlines, other control characters or Unicode line or paragraph
+separators. Their rejections are labeled `nonblank-string`,
+`up-to-4000-code-points` or `single-line-without-control-characters` from the
+same shared text normalization. Only the in-process automatic correction prompt
+names the latest Runner-validated label. A cold null retry relies on the static
+rule and never on an old provider response.
 Status adds static guidance pointing to that activity and listing the permitted
 direction fields; a retained operator pause shows the same guidance with a
 blocker summary and no retry wording.

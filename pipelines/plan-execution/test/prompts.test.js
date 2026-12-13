@@ -31,7 +31,9 @@ import {
   APPLICABILITY_INSTRUCTIONS,
   customExecutionPrompt,
   REPOSITORY_DISCOVERY_INSTRUCTIONS,
+  STAGNATION_TEXT_CONTRACT,
 } from "../src/prompts.js";
+import { STAGNATION_TEXT_RULE } from "./support/index.js";
 
 test("bootstrap instructions preserve independent evidence and arbitration", () => {
   assert.match(
@@ -332,6 +334,8 @@ test("arbitration prompts preserve the mandatory cores", () => {
   );
   assert.match(FINDING_ARBITRATION_INSTRUCTIONS, /For REQUIREMENT_AMBIGUOUS/u);
   assert.match(STAGNATION_INSTRUCTIONS, /Always provide rationale/u);
+  assert.equal(STAGNATION_TEXT_CONTRACT, STAGNATION_TEXT_RULE);
+  assert.ok(STAGNATION_INSTRUCTIONS.includes(STAGNATION_TEXT_RULE));
   assert.match(
     STAGNATION_INSTRUCTIONS,
     /For CONTINUE_FIXES or REWORK_IMPLEMENTATION/u,

@@ -926,11 +926,15 @@ function findingArbitration(direction) {
   };
 }
 
+// Independent literal of the exact stagnation rationale and reason text rule.
+const STAGNATION_TEXT_RULE =
+  "Rationale and any required reason must each be one nonblank plain-text line of at most 4,000 Unicode code points, counted before trimming. They must contain no tabs, newlines, other control characters or Unicode line or paragraph separators.";
+
 // Expected static status guidance for a stagnation-output pause.
 const STAGNATION_OUTPUT_GUIDANCE = Object.freeze([
   'The latest rejected Arbiter field and constraint are in the latest Runner resolution paused activity beginning "Plan execution paused: arbitration_output_invalid"; read it in progress.md in the state directory printed by CLI status, or through MCP run_activity from a cursor before that pause.',
   "An operator stop or a later retry adds newer activities; match that Runner pause rather than the newest entry. Pauses recorded before this detail existed may not include the precise historical reason.",
-  "Every stagnation direction requires a rationale.",
+  `Every stagnation direction requires a rationale. ${STAGNATION_TEXT_RULE}`,
   'CONTINUE_FIXES or REWORK_IMPLEMENTATION: findingIds, options and evidence are []; reason, question and whyBlocked are "".',
   'RECONSIDER_FINDINGS: one or more unique current Reviewer findingIds; reason, question and whyBlocked are ""; options and evidence are [].',
   'PLAN_REVISION_REQUIRED: reason and evidence are required; findingIds and options are []; question and whyBlocked are "".',
@@ -2560,6 +2564,7 @@ export {
   SETTINGS,
   SOURCE_SESSION,
   STAGNATION_OUTPUT_GUIDANCE,
+  STAGNATION_TEXT_RULE,
   VALIDATION_INFRASTRUCTURE,
   arbitrationProductDecision,
   arbitrationResolved,

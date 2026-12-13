@@ -1144,16 +1144,19 @@ function normalizeText(
   code = "ERR_INVALID_PLAN_EXECUTION_STATE",
   diagnostic,
 ) {
-  if (
-    typeof value !== "string" ||
-    value.trim().length === 0 ||
-    characterLength(value) > maximumLength ||
-    /[\0\p{Cc}\p{Zl}\p{Zp}]/u.test(value)
-  ) {
-    throw workflowError(
-      `${name} must be concise plain text.`,
-      code,
-      diagnostic,
+  // A fixed branch label lets callers name the failed rule without the value.
+  const textViolation =
+    typeof value !== "string" || value.trim().length === 0
+      ? "invalid"
+      : characterLength(value) > maximumLength
+        ? "length"
+        : /[\0\p{Cc}\p{Zl}\p{Zp}]/u.test(value)
+          ? "control"
+          : undefined;
+  if (textViolation !== undefined) {
+    throw Object.assign(
+      workflowError(`${name} must be concise plain text.`, code, diagnostic),
+      { textViolation },
     );
   }
   return value.trim().replace(/\s+/gu, " ");
@@ -3537,10 +3540,16 @@ const INACTIVE_DECISION_FIELD = Object.freeze([
   "inactive-for-plan-revision",
   ...INACTIVE_FOR_DIRECTION,
 ]);
+// Fixed labels for the shared normalizeText branches, by its textViolation.
+const STAGNATION_TEXT_CONSTRAINTS = Object.freeze({
+  invalid: "nonblank-string",
+  length: `up-to-${MAX_TEXT_LENGTH}-code-points`,
+  control: "single-line-without-control-characters",
+});
 // Exactly the field/constraint pairs that the semantic branches below throw.
 const STAGNATION_REJECTION_PAIRS = Object.freeze({
   direction: ["stagnation-direction"],
-  rationale: ["nonempty-plain-text-up-to-4000-characters"],
+  rationale: Object.values(STAGNATION_TEXT_CONSTRAINTS),
   findingIds: [
     "inactive-for-product-decision",
     "inactive-for-plan-revision",
@@ -3554,7 +3563,7 @@ const STAGNATION_REJECTION_PAIRS = Object.freeze({
   ],
   reason: [
     "inactive-for-product-decision",
-    "nonempty-plain-text-up-to-4000-characters",
+    ...Object.values(STAGNATION_TEXT_CONSTRAINTS),
     ...INACTIVE_FOR_DIRECTION,
   ],
   question: INACTIVE_DECISION_FIELD,
@@ -3603,11 +3612,23 @@ function stagnationRejectionError(message, field, constraint) {
   });
 }
 
-function labeledStagnationText(normalize, field, constraint) {
+// A constraint map selects the label of the failed shared text rule; an
+// unresolved label attaches nothing and keeps the generic pause message.
+function labeledStagnationText(normalize, field, constraints) {
   try {
     return normalize();
   } catch (cause) {
-    if (cause?.code === INVALID_OUTPUT_CODE && cause.diagnostic === undefined)
+    const constraint =
+      typeof constraints === "string"
+        ? constraints
+        : Object.hasOwn(constraints, cause?.textViolation ?? "")
+          ? constraints[cause.textViolation]
+          : undefined;
+    if (
+      cause?.code === INVALID_OUTPUT_CODE &&
+      cause.diagnostic === undefined &&
+      constraint !== undefined
+    )
       cause.rejection = STAGNATION_REJECTIONS[field][constraint];
     throw cause;
   }
@@ -3639,7 +3660,7 @@ export function normalizeStagnationResult(payload, pipelineState) {
         INVALID_OUTPUT_CODE,
       ),
     "rationale",
-    "nonempty-plain-text-up-to-4000-characters",
+    STAGNATION_TEXT_CONSTRAINTS,
   );
   if (payload.direction === "PRODUCT_DECISION_REQUIRED") {
     const inactive = !emptyArray(payload.findingIds)
@@ -3686,7 +3707,7 @@ export function normalizeStagnationResult(payload, pipelineState) {
             INVALID_OUTPUT_CODE,
           ),
         "reason",
-        "nonempty-plain-text-up-to-4000-characters",
+        STAGNATION_TEXT_CONSTRAINTS,
       ),
       evidence: labeledStagnationText(
         () =>

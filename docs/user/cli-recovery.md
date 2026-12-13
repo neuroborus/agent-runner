@@ -302,9 +302,14 @@ marker in status, followed by guidance on the permitted direction fields. The
 latest rejected field and constraint are in the Runner `resolution` `paused`
 activity that saved the pause; read it in `progress.md` in the printed state
 directory or through MCP `run_activity` from a cursor before that pause. Pauses
-recorded before this detail existed may lack the precise historical reason. An
-offered null resume retries the same read-only correction; resuming an operator
-pause first restores this blocker.
+recorded before this detail existed may lack the precise historical reason. The
+guidance states the exact rationale rule. The rationale must be one nonblank
+plain-text line of at most 4,000 Unicode code points, without tabs, newlines,
+other control characters or Unicode line or paragraph separators. The paused
+activity distinguishes `nonblank-string`, `up-to-4000-code-points` and
+`single-line-without-control-characters`. An offered null resume retries the
+same read-only correction; resuming an operator pause first restores this
+blocker.
 
 ### Polishing
 
