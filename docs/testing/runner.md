@@ -455,43 +455,46 @@ and without drift, and keep the identity version-7 migration lossless.
 Fast `test/runner-custom-execution.test.js` starts policy cases from a validated
 created-run fixture and uses in-memory transitions and lightweight workspace
 effects. It covers sequential analysis and output steps in all three modes,
-chained receipts, criterion-bound gates, result-only repairs, bounded output
-correction, workspace-byte and semantic-result fingerprints, and drift rejection.
-Three interruption cases verify preparation before implementation after
-ledger initialization, retention of the compact baseline with the published
-output identity before implementation, and advancement of a published result
-without another implementation or confirmation for that step.
-Semantic-only finalization failures retain their issues across reconstruction
-and require result repair and fresh combined gates without invented checks.
+chained receipts, criterion-bound gates, bounded output correction,
+workspace-byte and semantic-result fingerprints, and drift rejection.
 Unselected external-guidance labels in custom bootstrap and finalization
 inventories receive bounded field diagnostics before workspace inspection.
-The fast custom execution outage case settles step 1 before pausing step 2
-at the first trusted preflight at `IMPLEMENT`. It keeps the accepted receipt
-through recovery, dispatches no provider turn or check inspection during
-the outage, and verifies that `ACCEPT` is an invalid pause target. The pipeline-local
-`custom-results.test.js` reconciliation case rejects a structurally valid
-receipt carrying stale validation evidence and retains the pending ledger
-and cursor.
 Focused real admission covers a project commit-kind override of a runner
 custom default before plan parsing, exact-file output authority, and canonical
 exclusion with untouched Git controls for a repository-contained workspace.
 Focused reconstruction coverage rejects writable provider-policy drift before
 another turn while preserving startup receipts, accepted results and permissions.
 The same fast owner distinguishes missing slashless rejection (no preparation or
-writable calls), explicit slash-directory preparation and a backend proving
-absent exact-file creation. A mixed-directory witness rejects a missing parent
-before preparing any root. `test/runner-directory.test.js` checks the configured
+writable calls) from a backend proving absent exact-file creation. A
+mixed-directory witness rejects a missing parent before preparing any root, and
+preparation cannot adopt content added before its identity checkpoint.
+`test/runner-directory.test.js` checks the configured
 descriptor readiness route against every root before preparation; adapter owners
 inspect exact Codex permission and Claude mount projections and reject missing
 unprepared roots before native work. The configured readiness route also rejects
 nonliteral output roots for both backends before probes, creation or invocation.
 Existing shape, parent, control and symlink witnesses retain their owners.
 Its lightweight workspace matches real capture: complete unfiltered identity,
-no synthetic missing-root entry and the real output projection. Cases assert the
-compact prepared-root record, reconstruct existing-root preparation after an
-authorized clarification edit without a drift stop, and stop an injected legacy
-full baseline above state capacity with `ERR_CUSTOM_BASELINE_CAPACITY` and no
-further provider turn.
+no synthetic missing-root entry and the real output projection. It stops an
+injected legacy full baseline above state capacity with
+`ERR_CUSTOM_BASELINE_CAPACITY` and no further provider turn.
+Combined-mode `test/runner-custom-execution-recovery.slow.test.js` owns
+successful result-only repair and semantic-only finalization failures that keep
+their issues across reconstruction and require result repair and fresh combined
+gates without invented checks. Interruptions prepare missing outputs after
+ledger initialization, retain the compact baseline with the published output
+identity and advance a published result without another implementation or
+confirmation. Its outage case settles step 1, pauses step 2 at the first trusted
+`IMPLEMENT` preflight with the accepted receipt, dispatches no provider turn or
+check inspection and verifies that `ACCEPT` is an invalid pause target. It also
+owns slash-directory preparation, the compact prepared-root record, existing-root
+preparation after an authorized clarification edit without a drift stop,
+compatible decisions before acceptance and after an earlier receipt with fresh
+gates for the new clarification version, and rejection of unauthorized drift or
+an answer invalidating accepted results. Run its owner with
+`npm run test:slow -- test/runner-custom-execution-recovery.slow.test.js`.
+Pipeline-local `custom-results.test.js` reconciliation rejects a structurally
+valid receipt with stale validation evidence, retaining the pending ledger and cursor.
 `test/runner-custom-execution.slow.test.js` owns real leased authoring-to-execution
 composition and accepted-result recovery without Git, plus a durable lazy
 candidate-review diagnostic through its cold null retry; run it when changing public
@@ -563,9 +566,6 @@ pauses on the step-2 implementation outage and changes a frozen input. Its cold
 resume pauses with `workspace_changed` and `ERR_WORKSPACE_DRIFT`, no provider
 turn, equal accepted receipts and unchanged output bytes.
 Its slow invocation is `npm run test:slow -- test/runner-custom-execution.slow.test.js`.
-Fast recovery cases cover compatible authorized decisions before acceptance and
-after an earlier receipt, fresh gates for the new clarification version, and
-rejection of unauthorized drift or an answer invalidating accepted results.
 The pure result-checkpoint suite rejects stale clarification approvals; execution
 contract tests retain legacy finalization/trusted-check defaults in every mode,
 accept only the legacy full or closed compact custom baseline and keep the
