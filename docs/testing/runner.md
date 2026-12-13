@@ -297,11 +297,11 @@ miss. A previous attempt at the same checkpoint cannot guard a later turn.
 Slow `test/integration/availability-cold-recovery.slow.test.js` uses disk-backed journal and
 lease recovery with fixture Git: cold resume and stop preserve both pipelines' original
 baselines, reservations, and counters on drift after a recorded no-effect rejection, and a
-cold terminal `CONFIRM` catalog retry pauses on ignored infrastructure drift (run
-`npm run test:slow -- test/integration/availability-cold-recovery.slow.test.js`). With the
-same recovery, slow `test/integration/availability-stop-restatement.slow.test.js` rejects or
-retains a catalog restatement during stop: cancel and drift settle at reconciliation, and retry
+cold terminal `CONFIRM` catalog retry pauses on ignored infrastructure drift (run `npm run test:slow -- test/integration/availability-cold-recovery.slow.test.js`). With the
+same recovery, slow `test/integration/availability-stop-restatement.slow.test.js` rejects or retains a catalog restatement during stop: cancel and drift settle at reconciliation, and retry
 resumes from the operator pause and continues the same catalog restatement (run `npm run test:slow -- test/integration/availability-stop-restatement.slow.test.js`).
+Slow `test/runner-catalog-journal.slow.test.js` owns the disk-backed catalog journal matrices: reservation, proof, correction, guidance and scope
+admission and replay, COMMIT stop proofs and validation-migration arbitration (run `npm run test:slow -- test/runner-catalog-journal.slow.test.js`).
 The read-only restatement regressions reject generic, stale or mismatched
 attempts and preserve the candidate, frozen inputs, consumed reservation and
 recovery accounting from the first catalog pause through dispatch.
@@ -694,30 +694,30 @@ owns the targeted invocation.
 
 The fast execution `replacement-execution.test.js` suite owns new-run activation,
 assessment admission including the exact threshold, all-mode replacement gates,
-preserved source reconstruction, interrupted acceptance/restoration, injected
+preserved source reconstruction, injected
 confirmation, completed-step mapping, consumed-commit verification without
 replay, correction isolation from later unsplit steps,
-bounded references for large cumulative captures, request admission before
-restoration, inaccessible binary sources and absent admission support without
-candidate removal, versioned sibling finding decisions, same-ID active version
+bounded references for large cumulative captures,
+versioned sibling finding decisions, same-ID active version
 changes and precedence, bounded overrides and disputes, revision-discovery
 capacity and product-decision outcomes, evidence binding and terminal-review
 acceptance and refusal, compatible-answer resume before and after a role receipt
 in all modes, its atomic-lineage primary repair count, and renamed owned-finding
 rejection, interrupted clarification-bound plan rejection before any new effects,
-correction-grown splits with interrupted restoration and revision-discovery
-answers in all modes,
-and suspended versioned reconsideration requests across reconstruction, mixed
-fix/dispute refinement in independent and combined modes through interrupted
-restoration and recorded withdrawal,
+correction-grown splits with revision-discovery answers in independent and
+combined modes, and suspended versioned reconsideration requests across
+reconstruction, mixed fix/dispute refinement in independent and combined modes
+through interrupted restoration and recorded withdrawal,
 read-only refinement contamination stops, exact output-exhaustion checkpoint
 reconstruction, unchanged rejected-plan repair pauses, exhausted `REVIEW` grant
 eligibility with unchanged content, spent rounds and zero restoration or commit
 effects, and disabled legacy migration. Input-drift and read-only-contamination
 cases retain historical inventories after revision preparation, including pending
-restoration.
-They also cover the interval after receipt archival and before rediscovery.
-Controlled effects keep it independent of native sessions. The fast state
+restoration, and the interval after receipt archival and before rediscovery.
+Controlled effects keep it independent of native sessions. The slow
+`pipelines/plan-execution/test/replacement-restoration.slow.test.js` suite owns
+ordered restore admission, interruption, ready rebinding and guidance-drift
+lifecycles with injected preservation and commit effects. The fast state
 `preservation.test.js` suite covers verified manifest/blob references for saved
 binary/deleted content, late index drift and new or changed restoration
 authority during stop reconciliation. The state `preservation.slow.test.js`

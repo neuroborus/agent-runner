@@ -79,3 +79,10 @@ export {
   unfinished,
   writeRepair,
 } from "./resolution-correction.js";
+export {
+  validationPolicyStop,
+  blockedOnlyDisclosureCase,
+  finalizeOnlyDisclosureCase,
+  fixReasonDisclosureCase,
+  terminalValidationEvidenceCase,
+} from "./historical-validation.js";

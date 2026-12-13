@@ -399,6 +399,28 @@ Run `npm run test:slow -- pipelines/plan-execution/test/replacement-repair.slow.
 when changing replacement repair pause binding, version floors, legacy migration
 or recovery.
 
+The slow `replacement-restoration.slow.test.js` suite owns the ordered
+workspace restoration and interruption lifecycles on the injected replacement
+workflow. Its preservation coordinator, commit effects, repository and run
+state are injected; real storage and Git preservation remain with the state
+`preservation*.slow.test.js` suites and `commit-effects.slow.test.js`. Restore
+admission keeps one restore intent and the candidate bytes across capacity and
+unavailable-source stops. Ordered assessment, acceptance, restoration and
+commit interruptions replay no effects, and a combined correction-grown split
+reconstructs after interrupted restoration without renewing correction
+accounting. Ready binds the restored baseline and validation before
+reconstruction, and confirmation detects later edits. A failed receipt,
+fingerprint read or snapshot recheck leaves the prior binding at restore.
+Operator-stop reconciliation and `finalization_skill_*` pauses for missing or
+invalid external guidance keep the verified restoration receipt. The fast suite
+keeps the paired discovery and review interruption, receipt-archival drift,
+all-mode preserved-replacement gates and a pending-restoration drift
+representative.
+Run `npm run test:slow -- pipelines/plan-execution/test/replacement-restoration.slow.test.js`
+when changing replacement restore admission, restoration or commit interruption
+recovery, validation rebinding at ready, or finalization guidance checks after
+restoration.
+
 ## Validation scheduling and diagnostics
 
 The fast `convergence-and-finalization.test.js` suite owns workflow routing,
