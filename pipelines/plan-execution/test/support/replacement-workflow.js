@@ -96,6 +96,7 @@ export async function createReplacementWorkflowFixture(
   } = {},
 ) {
   const crashes = [crash].flat();
+  const pendingExhaustion = [exhaustPhase ?? []].flat();
   let interruptions = 0;
   const interrupts = (kind) => crashes[interruptions] === kind;
   let failed = false;
@@ -392,8 +393,9 @@ export async function createReplacementWorkflowFixture(
           structured,
         };
       }
-      if (!failed && f.currentRun.activeTurn.phase === exhaustPhase) {
-        failed = true;
+      if (!failed && f.currentRun.activeTurn.phase === pendingExhaustion[0]) {
+        pendingExhaustion.shift();
+        failed = pendingExhaustion.length === 0;
         throw outputExhaustion();
       }
       if (!failed && f.currentRun.activeTurn.phase === mutatePhase) {

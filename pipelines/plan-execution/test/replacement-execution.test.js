@@ -192,37 +192,7 @@ test("large cumulative captures supply bounded verified references instead of fi
   });
 });
 
-test("reconstruction capacity is checked before any restoration removes the candidate", async (t) => {
-  const { f, captured, restored, commits } = await fixture(t);
-  const read = f.runtime.preservation.read;
-  f.runtime.preservation.read = async (id) => {
-    const saved = await read(id);
-    return {
-      ...saved,
-      source: { ...saved.source, manifestPath: "x".repeat(64 * 1024) },
-    };
-  };
-  const paused = await f.run();
-  assert.equal(paused.pause.code, "ERR_REPLACEMENT_CONTEXT_CAPACITY_EXHAUSTED");
-  assert.equal(captured.size, 1);
-  assert.equal(restored.size, 0);
-  assert.equal(commits(), 0);
-  assert.equal(
-    await readFile(join(f.projectPath, "future.txt"), "utf8"),
-    "retained future work\n",
-  );
-  assert.equal(
-    paused.pipelineState.replacementExecution.separations[0].phase,
-    "restore",
-  );
-  assert.equal((await f.run()).pause.code, paused.pause.code);
-  assert.equal(restored.size, 0);
-  f.runtime.preservation.read = read;
-  assert.equal((await f.run()).pipelineState.workflowState, "DONE");
-  assert.equal(captured.size, 1);
-});
-
-test("inaccessible preserved binary sources pause before restoration and are rechecked on resume", async (t) => {
+test("restore admission rejects oversized and inaccessible sources at one restore intent", async (t) => {
   const binary = Buffer.from([0, 255, 128, 13, 10]);
   const { f, captured, restored, commits } = await fixture(t, {
     futureContent: binary,
@@ -232,37 +202,69 @@ test("inaccessible preserved binary sources pause before restoration and are rec
     requests.push(request);
     return false;
   };
-  const paused = await f.run();
-  assert.equal(paused.pause.reason, "environment_blocked");
-  assert.equal(paused.pause.code, "ERR_REPLACEMENT_SOURCE_UNAVAILABLE");
-  const separation = paused.pipelineState.replacementExecution.separations[0];
+  const read = f.runtime.preservation.read;
+  f.runtime.preservation.read = async (id) => {
+    const saved = await read(id);
+    return {
+      ...saved,
+      source: { ...saved.source, manifestPath: "x".repeat(64 * 1024) },
+    };
+  };
+  let intent;
+  let authority;
+  // Every stop keeps the same recorded intent and leaves the candidate intact.
+  const assertRestoreStop = async (paused, code) => {
+    assert.equal(paused.pause.reason, "environment_blocked");
+    assert.equal(paused.pause.code, code);
+    assert.deepEqual(
+      paused.pipelineState.replacementExecution.separations[0],
+      intent,
+    );
+    assert.deepEqual(effectivePlanAuthority(paused.pipelineState), authority);
+    for (const { after } of captured.get(intent.preservationId).changes)
+      assert.equal(
+        hash(await readFile(join(f.projectPath, after.path))),
+        after.hash,
+      );
+    assert.deepEqual(await readFile(join(f.projectPath, "future.txt")), binary);
+    assert.equal(captured.size, 1);
+    assert.equal(restored.size, 0);
+    assert.equal(commits(), 0);
+  };
+  const capacity = await f.run();
+  const separation = capacity.pipelineState.replacementExecution.separations[0];
   assert.equal(separation.phase, "restore");
-  const saved = await f.runtime.preservation.read(separation.preservationId);
+  intent = structuredClone(separation);
+  authority = structuredClone(effectivePlanAuthority(capacity.pipelineState));
+  const capacityCode = "ERR_REPLACEMENT_CONTEXT_CAPACITY_EXHAUSTED";
+  await assertRestoreStop(capacity, capacityCode);
+  // Capacity is checked before any exact-file admission request.
+  assert.equal(requests.length, 0);
+  await assertRestoreStop(await f.run(), capacityCode);
+  f.runtime.preservation.read = read;
+  const unavailable = "ERR_REPLACEMENT_SOURCE_UNAVAILABLE";
+  await assertRestoreStop(await f.run(), unavailable);
+  const saved = await read(intent.preservationId);
   assert.equal(saved.changes[0].after.hash, hash(binary));
-  assert.deepEqual(requests, [
-    {
-      access: "workspace-write",
-      paths: [
-        saved.source.manifestPath,
-        ...saved.changes.map(({ after }) =>
-          join(saved.source.blobDirectory, after.hash),
-        ),
-      ],
-    },
-  ]);
-  assert.deepEqual(await readFile(join(f.projectPath, "future.txt")), binary);
-  assert.equal(captured.size, 1);
-  assert.equal(restored.size, 0);
-  assert.equal(commits(), 0);
-  assert.equal((await f.run()).pause.code, paused.pause.code);
-  assert.equal(requests.length, 2);
+  const request = {
+    access: "workspace-write",
+    paths: [
+      saved.source.manifestPath,
+      ...saved.changes.map(({ after }) =>
+        join(saved.source.blobDirectory, after.hash),
+      ),
+    ],
+  };
+  assert.deepEqual(requests, [request]);
+  await assertRestoreStop(await f.run(), unavailable);
+  assert.deepEqual(requests, [request, request]);
   // An adapter without exact-file admission cannot authorize separation.
   delete f.runtime.adapters.worker.canReadFiles;
-  assert.equal((await f.run()).pause.code, paused.pause.code);
-  assert.equal(restored.size, 0);
+  await assertRestoreStop(await f.run(), unavailable);
   f.runtime.adapters.worker.canReadFiles = async () => true;
   assert.equal((await f.run()).pipelineState.workflowState, "DONE");
   assert.equal(captured.size, 1);
+  assert.deepEqual([...restored.keys()], [intent.operationId]);
 });
 
 test("sibling findings reuse IDs without inheriting unrelated versioned decisions", () => {
@@ -2538,15 +2540,29 @@ for (const phase of ["commit-size", "effective-plan", "revision-validation"]) {
       planExecutionPipeline.validateResumeAction(paused, null),
     );
   });
+}
 
-  test(`output exhaustion preserves the ${phase} checkpoint for reconstruction`, async (t) => {
-    const { f, captured, commits } = await fixture(t, {
-      exhaustPhase: phase,
-    });
-    attachOutputExhaustion(f);
+test("output exhaustion preserves each refinement checkpoint for fresh reconstruction", async (t) => {
+  const pauses = [
+    { role: "reviewer", checkpoint: "commit-size:read-only:commit-size:1:1" },
+    {
+      role: "worker",
+      checkpoint: "effective-plan:read-only:effective-plan:1:CHECK_AND_FIX",
+    },
+    { role: "worker", checkpoint: "revision-validation:read-only:bootstrap" },
+  ];
+  const { f, captured, commits } = await fixture(t, {
+    exhaustPhase: ["commit-size", "effective-plan", "revision-validation"],
+  });
+  attachOutputExhaustion(f);
+  // Each pause is reconstructed by a fresh continuation in real workflow order.
+  for (const expected of pauses) {
     const paused = await f.run();
     assert.equal(paused.pause.reason, "output_exhausted");
-    assert.ok(paused.pause.checkpoint.startsWith(`${phase}:read-only:`));
+    assert.deepEqual(
+      { role: paused.pause.role, checkpoint: paused.pause.checkpoint },
+      expected,
+    );
     assert.equal(paused.activeTurn, null);
     assert.equal(commits(), 0);
     assert.equal(captured.size, 0);
@@ -2562,16 +2578,16 @@ for (const phase of ["commit-size", "effective-plan", "revision-validation"]) {
           }),
         /Invalid output-exhaustion pause/u,
       );
-    const resumed = await f.run();
-    assert.equal(resumed.pipelineState.workflowState, "DONE");
-    assert.equal(commits(), 2);
-    assert.equal(captured.size, 1);
-    assert.equal(
-      resumed.pipelineState.commitSizeAssessment.lineages[0].attempts.length,
-      1,
-    );
-  });
-}
+  }
+  const resumed = await f.run();
+  assert.equal(resumed.pipelineState.workflowState, "DONE");
+  assert.equal(commits(), 2);
+  assert.equal(captured.size, 1);
+  assert.equal(
+    resumed.pipelineState.commitSizeAssessment.lineages[0].attempts.length,
+    1,
+  );
+});
 
 // Rejects the first size-assessment turn after its reservation is published and
 // records the durable authority that the rejection must leave untouched.
