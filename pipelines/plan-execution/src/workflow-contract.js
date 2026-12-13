@@ -3526,6 +3526,93 @@ export function normalizeFindingArbitration(payload) {
   return Object.freeze({ direction: payload.direction, rationale });
 }
 
+// Fixed Runner-owned labels for the stagnation normalizer's own semantic
+// rejections; public activity never carries provider content.
+const INACTIVE_FOR_DIRECTION = Object.freeze([
+  "inactive-for-continue-fixes",
+  "inactive-for-rework-implementation",
+  "inactive-for-reconsider-findings",
+]);
+const INACTIVE_DECISION_FIELD = Object.freeze([
+  "inactive-for-plan-revision",
+  ...INACTIVE_FOR_DIRECTION,
+]);
+// Exactly the field/constraint pairs that the semantic branches below throw.
+const STAGNATION_REJECTION_PAIRS = Object.freeze({
+  direction: ["stagnation-direction"],
+  rationale: ["nonempty-plain-text-up-to-4000-characters"],
+  findingIds: [
+    "inactive-for-product-decision",
+    "inactive-for-plan-revision",
+    "finding-id-array",
+    "review-finding-id-pattern",
+    "nonempty-for-reconsider-findings",
+    "unique-finding-ids",
+    "current-finding-ids",
+    "inactive-for-continue-fixes",
+    "inactive-for-rework-implementation",
+  ],
+  reason: [
+    "inactive-for-product-decision",
+    "nonempty-plain-text-up-to-4000-characters",
+    ...INACTIVE_FOR_DIRECTION,
+  ],
+  question: INACTIVE_DECISION_FIELD,
+  whyBlocked: INACTIVE_DECISION_FIELD,
+  options: INACTIVE_DECISION_FIELD,
+  evidence: [
+    "nonempty-plain-text-list-up-to-32-items",
+    ...INACTIVE_FOR_DIRECTION,
+  ],
+});
+const STAGNATION_REJECTIONS = Object.freeze(
+  Object.fromEntries(
+    Object.entries(STAGNATION_REJECTION_PAIRS).map(([field, constraints]) => [
+      field,
+      Object.freeze(
+        Object.fromEntries(
+          constraints.map((constraint) => [
+            constraint,
+            outputConstraint(field, constraint),
+          ]),
+        ),
+      ),
+    ]),
+  ),
+);
+const STAGNATION_INACTIVE_CONSTRAINTS = Object.freeze({
+  CONTINUE_FIXES: "inactive-for-continue-fixes",
+  REWORK_IMPLEMENTATION: "inactive-for-rework-implementation",
+  RECONSIDER_FINDINGS: "inactive-for-reconsider-findings",
+});
+
+export function isStagnationRejection(value) {
+  return (
+    isRecord(value) &&
+    typeof value.field === "string" &&
+    typeof value.constraint === "string" &&
+    Object.hasOwn(STAGNATION_REJECTIONS, value.field) &&
+    Object.hasOwn(STAGNATION_REJECTIONS[value.field], value.constraint) &&
+    STAGNATION_REJECTIONS[value.field][value.constraint] === value
+  );
+}
+
+function stagnationRejectionError(message, field, constraint) {
+  return Object.assign(outputError(message), {
+    rejection: STAGNATION_REJECTIONS[field][constraint],
+  });
+}
+
+function labeledStagnationText(normalize, field, constraint) {
+  try {
+    return normalize();
+  } catch (cause) {
+    if (cause?.code === INVALID_OUTPUT_CODE && cause.diagnostic === undefined)
+      cause.rejection = STAGNATION_REJECTIONS[field][constraint];
+    throw cause;
+  }
+}
+
 export function normalizeStagnationResult(payload, pipelineState) {
   assertStepAssessment(payload?.stepAssessment);
   const directions = [
@@ -3536,18 +3623,36 @@ export function normalizeStagnationResult(payload, pipelineState) {
     "PRODUCT_DECISION_REQUIRED",
   ];
   if (!isRecord(payload) || !directions.includes(payload.direction)) {
-    throw outputError("Arbiter returned an invalid stagnation direction.");
+    throw stagnationRejectionError(
+      "Arbiter returned an invalid stagnation direction.",
+      "direction",
+      "stagnation-direction",
+    );
   }
   assertStructuredResultSize(payload);
-  const rationale = normalizeText(
-    payload.rationale,
-    "stagnation rationale",
-    MAX_TEXT_LENGTH,
-    INVALID_OUTPUT_CODE,
+  const rationale = labeledStagnationText(
+    () =>
+      normalizeText(
+        payload.rationale,
+        "stagnation rationale",
+        MAX_TEXT_LENGTH,
+        INVALID_OUTPUT_CODE,
+      ),
+    "rationale",
+    "nonempty-plain-text-up-to-4000-characters",
   );
   if (payload.direction === "PRODUCT_DECISION_REQUIRED") {
-    if (!emptyArray(payload.findingIds) || payload.reason !== "") {
-      throw outputError("Product decision contains inapplicable fields.");
+    const inactive = !emptyArray(payload.findingIds)
+      ? "findingIds"
+      : payload.reason !== ""
+        ? "reason"
+        : undefined;
+    if (inactive !== undefined) {
+      throw stagnationRejectionError(
+        "Product decision contains inapplicable fields.",
+        inactive,
+        "inactive-for-product-decision",
+      );
     }
     return Object.freeze({
       direction: payload.direction,
@@ -3556,47 +3661,89 @@ export function normalizeStagnationResult(payload, pipelineState) {
     });
   }
   if (payload.direction === "PLAN_REVISION_REQUIRED") {
-    if (
-      !emptyArray(payload.findingIds) ||
-      !emptyDecision(payload, { ignoreEvidence: true })
-    ) {
-      throw outputError("Plan revision contains inapplicable fields.");
+    const inactive = ["findingIds", "question", "whyBlocked", "options"].find(
+      (field) =>
+        field === "question" || field === "whyBlocked"
+          ? payload[field] !== ""
+          : !emptyArray(payload[field]),
+    );
+    if (inactive !== undefined) {
+      throw stagnationRejectionError(
+        "Plan revision contains inapplicable fields.",
+        inactive,
+        "inactive-for-plan-revision",
+      );
     }
     return Object.freeze({
       direction: payload.direction,
       rationale,
-      reason: normalizeText(
-        payload.reason,
-        "plan-revision reason",
-        MAX_TEXT_LENGTH,
-        INVALID_OUTPUT_CODE,
+      reason: labeledStagnationText(
+        () =>
+          normalizeText(
+            payload.reason,
+            "plan-revision reason",
+            MAX_TEXT_LENGTH,
+            INVALID_OUTPUT_CODE,
+          ),
+        "reason",
+        "nonempty-plain-text-up-to-4000-characters",
       ),
-      evidence: normalizeTextList(payload.evidence, "plan-revision evidence", {
-        code: INVALID_OUTPUT_CODE,
-      }),
+      evidence: labeledStagnationText(
+        () =>
+          normalizeTextList(payload.evidence, "plan-revision evidence", {
+            code: INVALID_OUTPUT_CODE,
+          }),
+        "evidence",
+        "nonempty-plain-text-list-up-to-32-items",
+      ),
     });
   }
-  if (payload.reason !== "" || !emptyDecision(payload)) {
-    throw outputError("Stagnation result contains inapplicable fields.");
+  const inactiveConstraint = STAGNATION_INACTIVE_CONSTRAINTS[payload.direction];
+  const inactive =
+    payload.reason !== "" ? "reason" : inactiveDecisionField(payload);
+  if (inactive !== undefined) {
+    throw stagnationRejectionError(
+      "Stagnation result contains inapplicable fields.",
+      inactive,
+      inactiveConstraint,
+    );
   }
   if (!Array.isArray(payload.findingIds)) {
-    throw outputError("Stagnation finding IDs are invalid.");
+    throw stagnationRejectionError(
+      "Stagnation finding IDs are invalid.",
+      "findingIds",
+      "finding-id-array",
+    );
   }
   const findingIds = payload.findingIds.map((id) => {
     if (!REVIEW_FINDING_ID_PATTERN.test(id)) {
-      throw outputError("Stagnation finding ID is invalid.");
+      throw stagnationRejectionError(
+        "Stagnation finding ID is invalid.",
+        "findingIds",
+        "review-finding-id-pattern",
+      );
     }
     return id;
   });
   const currentFindingIds = new Set(pipelineState.findings.map(({ id }) => id));
-  if (
-    (payload.direction === "RECONSIDER_FINDINGS" &&
-      (findingIds.length === 0 ||
-        new Set(findingIds).size !== findingIds.length ||
-        findingIds.some((id) => !currentFindingIds.has(id)))) ||
-    (payload.direction !== "RECONSIDER_FINDINGS" && findingIds.length !== 0)
-  ) {
-    throw outputError("Stagnation direction names inapplicable findings.");
+  const findingConstraint =
+    payload.direction !== "RECONSIDER_FINDINGS"
+      ? findingIds.length === 0
+        ? undefined
+        : inactiveConstraint
+      : findingIds.length === 0
+        ? "nonempty-for-reconsider-findings"
+        : new Set(findingIds).size !== findingIds.length
+          ? "unique-finding-ids"
+          : findingIds.some((id) => !currentFindingIds.has(id))
+            ? "current-finding-ids"
+            : undefined;
+  if (findingConstraint !== undefined) {
+    throw stagnationRejectionError(
+      "Stagnation direction names inapplicable findings.",
+      "findingIds",
+      findingConstraint,
+    );
   }
   return Object.freeze({
     direction: payload.direction,

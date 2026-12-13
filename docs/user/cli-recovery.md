@@ -294,6 +294,15 @@ finalization on the unchanged content. A repeated failure returns to resolution
 and needs another explicit resume if blocked again. Mixed blockers retain their
 ordinary resolution path; host check results never replace runner evidence.
 
+An `arbitration_output_invalid` pause keeps its generic stagnation-semantic
+marker in status, followed by guidance on the permitted direction fields. The
+latest rejected field and constraint are in the Runner `resolution` `paused`
+activity that saved the pause; read it in `progress.md` in the printed state
+directory or through MCP `run_activity` from a cursor before that pause. Pauses
+recorded before this detail existed may lack the precise historical reason. An
+offered null resume retries the same read-only correction; resuming an operator
+pause first restores this blocker.
+
 ### Polishing
 
 Completion reports `staged` or `no_change` through CLI and MCP. A

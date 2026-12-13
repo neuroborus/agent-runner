@@ -45,6 +45,7 @@ import {
   sha256,
 } from "../src/workflow-contract.js";
 import {
+  ACTIVE_STAGNATION_OUTPUT_EVIDENCE,
   PLAN,
   REBOOTSTRAPPED_WORKER_SESSION,
   REQUIRED_CHECKS,
@@ -4352,9 +4353,7 @@ test("pauses a repeated proven stagnation rejection and retries it on resume", a
   );
   assert.equal(paused.pipelineState.stagnationArbitrationUsed, false);
   const projection = planExecutionPipeline.projections.pause(paused);
-  assert.deepEqual(projection.evidence, [
-    "Arbiter field result violated stagnation-semantic-contract.",
-  ]);
+  assert.deepEqual(projection.evidence, ACTIVE_STAGNATION_OUTPUT_EVIDENCE);
   assert.deepEqual(projection.nextActions, [{ type: "resume", action: null }]);
 
   const completed = await fixture.run(STAGNATION_OUTPUT_SETTINGS);
@@ -4378,9 +4377,13 @@ test("pauses a repeated proven stagnation rejection and retries it on resume", a
 test("pauses again when the stagnation retry is rejected", async (t) => {
   const fixture = await stagnationOutputFixture(t, [
     rejectedStagnation(),
-    rejectedStagnation(),
+    { ...stagnation("CONTINUE_FIXES"), reason: "Not applicable." },
     rejectedStagnation(),
   ]);
+  const pausedActivities = () =>
+    fixture.transitions
+      .map(({ options }) => options?.activity)
+      .filter((activity) => activity?.kind === "paused");
 
   const paused = await fixture.run(STAGNATION_OUTPUT_SETTINGS);
   const repaused = await fixture.run(STAGNATION_OUTPUT_SETTINGS);
@@ -4388,13 +4391,34 @@ test("pauses again when the stagnation retry is rejected", async (t) => {
   assert.equal(repaused.pipelineState.workflowState, "WAITING_FOR_USER");
   assert.deepEqual(repaused.pause, paused.pause);
   assert.equal(fixture.calls.arbiter.length, 3);
+  // Each pause publishes its own latest rejection, not the first marker.
+  const prefix = "Plan execution paused: arbitration_output_invalid.";
+  assert.deepEqual(
+    pausedActivities(),
+    [
+      "reason (inactive-for-continue-fixes)",
+      "findingIds (nonempty-for-reconsider-findings)",
+    ].map((rejection) => ({
+      actor: "runner",
+      phase: "resolution",
+      kind: "paused",
+      message: `${prefix} Latest Arbiter rejection: ${rejection}.`,
+    })),
+  );
+  for (const { message } of pausedActivities())
+    assert.doesNotMatch(message, /stagnation-semantic-contract/u);
+  for (const run of [paused, repaused]) {
+    assert.deepEqual(stagnationCorrections(run), [
+      { attempt: 1, diagnostics: [STAGNATION_SEMANTIC] },
+    ]);
+    assert.deepEqual(
+      run.pipelineState.pendingBootstrapCorrection,
+      stagnationCorrections(run)[0],
+    );
+  }
   assert.deepEqual(
     repaused.pipelineState.bootstrapCorrections,
     paused.pipelineState.bootstrapCorrections,
-  );
-  assert.deepEqual(
-    repaused.pipelineState.pendingBootstrapCorrection,
-    paused.pipelineState.pendingBootstrapCorrection,
   );
 });
 

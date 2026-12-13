@@ -210,6 +210,7 @@ import {
   normalizeResumeAction,
   normalizeReviewResult,
   normalizeStagnationResult,
+  isStagnationRejection,
   normalizedCounters,
   sha256,
   snapshotChangeEvidence,
@@ -9154,6 +9155,7 @@ ${JSON.stringify(priorFindingDecisions([dispute.findingId]), null, 2)}`,
 
   async function arbitrateStagnation() {
     const current = state();
+    let latestRejection = null;
     const result = await runBootstrapContract({
       role: "arbiter",
       schema: STAGNATION_SCHEMA,
@@ -9180,6 +9182,7 @@ ${JSON.stringify(
       checkpoint: "arbitration",
       recoveryContext: resolvedContext(),
       normalize: (output) => {
+        latestRejection = null;
         try {
           return normalizeStagnationResult(output, current);
         } catch (cause) {
@@ -9191,6 +9194,9 @@ ${JSON.stringify(
             !hasExactFields(output, STAGNATION_SCHEMA.required)
           )
             throw cause;
+          latestRejection = isStagnationRejection(cause.rejection)
+            ? cause.rejection
+            : null;
           throw invalidRoleOutput(
             "Stagnation result violates its contract.",
             roleOutputContextFor("arbiter", STAGNATION_SCHEMA, "arbitration"),
@@ -9212,7 +9218,9 @@ ${JSON.stringify(
               "runner",
               "resolution",
               "paused",
-              "Plan execution paused: arbitration_output_invalid.",
+              latestRejection === null
+                ? "Plan execution paused: arbitration_output_invalid."
+                : `Plan execution paused: arbitration_output_invalid. Latest Arbiter rejection: ${latestRejection.field} (${latestRejection.constraint}).`,
             ),
           },
         );

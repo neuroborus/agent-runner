@@ -58,8 +58,10 @@ import {
   normalizeReconciliationResult,
 } from "../src/workflow-contract.js";
 import {
+  ACTIVE_STAGNATION_OUTPUT_EVIDENCE,
   REQUIRED_CHECKS,
   SETTINGS,
+  STAGNATION_OUTPUT_GUIDANCE,
   VALIDATION_INFRASTRUCTURE,
   arbitrationProductDecision,
   arbitrationResolved,
@@ -3572,10 +3574,36 @@ test("accepts only an exact retryable stagnation-output pause", async (t) => {
     projection.explanation,
     "The bounded automatic stagnation-Arbiter correction remains invalid. Resume retries the same read-only correction; the candidate, findings and budgets are preserved.",
   );
-  assert.deepEqual(projection.evidence, [
-    "Arbiter field result violated stagnation-semantic-contract.",
-  ]);
+  assert.deepEqual(projection.evidence, ACTIVE_STAGNATION_OUTPUT_EVIDENCE);
   assert.deepEqual(projection.nextActions, [{ type: "resume", action: null }]);
+  // A retained blocker restores before any retry, so it offers none itself.
+  for (const reason of ["operator_paused", "operator_canceled"]) {
+    const retained = planExecutionPipeline.projections.pause({
+      ...paused,
+      pause: {
+        reason,
+        resumeAction: null,
+        operatorResume: {
+          workflowState: "WAITING_FOR_USER",
+          pause: paused.pause,
+          activeTurn: null,
+        },
+      },
+    });
+    assert.deepEqual(
+      retained.evidence,
+      [
+        "Retained blocker: The bounded automatic stagnation-Arbiter correction remains invalid; the candidate, findings and budgets are preserved.",
+        ...STAGNATION_OUTPUT_GUIDANCE,
+      ],
+      reason,
+    );
+    assert.doesNotMatch(
+      retained.evidence.join("\n"),
+      /null resume|retries (only )?the same read-only correction/iu,
+      reason,
+    );
+  }
   assert.throws(
     () =>
       planExecutionPipeline.validateResumeAction(paused, {

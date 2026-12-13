@@ -236,8 +236,12 @@ At minimum cover:
     `arbitration_output_invalid` without commit effects; the null resume
     retries the same correction until a valid direction clears it; malformed
     envelopes, explicit diagnostics, non-output errors and provider failures
-    keep their failure; and saved-pause validation and resume admission share
-    one predicate that rejects every single-field disqualifier.
+    keep their failure; saved-pause validation and resume admission share
+    one predicate that rejects every single-field disqualifier; each pause and
+    repause activity names its latest labeled rejection rather than the first
+    ledger marker, through the real store and MCP `run_activity`; and active
+    and retained operator-pause status carry the static guidance, with retry
+    wording only on the active pause.
 
 Real Codex/Claude smoke tests should be opt-in integration tests. The owned
 Codex smoke registers its supervised process and must read and validate the

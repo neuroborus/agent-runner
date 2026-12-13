@@ -926,6 +926,22 @@ function findingArbitration(direction) {
   };
 }
 
+// Expected static status guidance for a stagnation-output pause.
+const STAGNATION_OUTPUT_GUIDANCE = Object.freeze([
+  'The latest rejected Arbiter field and constraint are in the latest Runner resolution paused activity beginning "Plan execution paused: arbitration_output_invalid"; read it in progress.md in the state directory printed by CLI status, or through MCP run_activity from a cursor before that pause.',
+  "An operator stop or a later retry adds newer activities; match that Runner pause rather than the newest entry. Pauses recorded before this detail existed may not include the precise historical reason.",
+  "Every stagnation direction requires a rationale.",
+  'CONTINUE_FIXES or REWORK_IMPLEMENTATION: findingIds, options and evidence are []; reason, question and whyBlocked are "".',
+  'RECONSIDER_FINDINGS: one or more unique current Reviewer findingIds; reason, question and whyBlocked are ""; options and evidence are [].',
+  'PLAN_REVISION_REQUIRED: reason and evidence are required; findingIds and options are []; question and whyBlocked are "".',
+  'PRODUCT_DECISION_REQUIRED: only for an unresolved choice between materially different product requirements or behaviors that makes progress impossible; provide question, whyBlocked and evidence; options may be []; findingIds is [] and reason is "".',
+]);
+const ACTIVE_STAGNATION_OUTPUT_EVIDENCE = Object.freeze([
+  "Arbiter field result violated stagnation-semantic-contract.",
+  ...STAGNATION_OUTPUT_GUIDANCE,
+  "When status offers a null resume for this pause, it retries only the same read-only correction.",
+]);
+
 function stagnation(direction, findingIds = []) {
   return {
     stepAssessment: currentStepAssessment(),
@@ -2534,6 +2550,7 @@ async function createRevision55Fixture(
 }
 
 export {
+  ACTIVE_STAGNATION_OUTPUT_EVIDENCE,
   MISSING_BOOTSTRAP_RESPONSE,
   PLAN,
   REBOOTSTRAPPED_WORKER_SESSION,
@@ -2542,6 +2559,7 @@ export {
   ROLE_SESSIONS,
   SETTINGS,
   SOURCE_SESSION,
+  STAGNATION_OUTPUT_GUIDANCE,
   VALIDATION_INFRASTRUCTURE,
   arbitrationProductDecision,
   arbitrationResolved,

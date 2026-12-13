@@ -25,6 +25,7 @@ export {
   sizeAssessmentPlan,
 } from "./replacement-workflow.js";
 export {
+  ACTIVE_STAGNATION_OUTPUT_EVIDENCE,
   MISSING_BOOTSTRAP_RESPONSE,
   PLAN,
   REBOOTSTRAPPED_WORKER_SESSION,
@@ -33,6 +34,7 @@ export {
   ROLE_SESSIONS,
   SETTINGS,
   SOURCE_SESSION,
+  STAGNATION_OUTPUT_GUIDANCE,
   VALIDATION_INFRASTRUCTURE,
   arbitrationProductDecision,
   arbitrationResolved,

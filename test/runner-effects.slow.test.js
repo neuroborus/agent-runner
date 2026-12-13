@@ -60,6 +60,7 @@ import {
   STAGNATION_SCHEMA as EXECUTION_STAGNATION,
 } from "../pipelines/plan-execution/src/schemas.js";
 import {
+  ACTIVE_STAGNATION_OUTPUT_EVIDENCE,
   checkAndFix,
   cleanConfirmation,
   cleanConfirmationFindings,
@@ -3972,7 +3973,7 @@ test("execution stagnation-output pause retries its spent correction from a fres
     await t.test(retry, async (t) => {
       const f = await executionStagnationEffects(t, [
         executionStagnationRejected(),
-        executionStagnationRejected(),
+        { ...executionStagnation("CONTINUE_FIXES"), reason: "Not applicable." },
         retry === "product decision"
           ? executionStagnationDecision()
           : executionStagnationRejected(),
@@ -3990,17 +3991,19 @@ test("execution stagnation-output pause retries its spent correction from a fres
         await readFile(join(f.fixture.projectPath, "feature.js"), "utf8"),
         "export const value = 1;\n",
       );
-      const status = await createMcpControlPlane({
+      const control = createMcpControlPlane({
         runner: f.open(),
         runStore: f.store,
-      }).runStatus({ runId });
+      });
+      const status = await control.runStatus({ runId });
       assert.equal(
         status.pause.explanation,
         "The bounded automatic stagnation-Arbiter correction remains invalid. Resume retries the same read-only correction; the candidate, findings and budgets are preserved.",
       );
-      assert.deepEqual(status.pause.evidence, [
-        "Arbiter field result violated stagnation-semantic-contract.",
-      ]);
+      assert.deepEqual(
+        status.pause.evidence,
+        ACTIVE_STAGNATION_OUTPUT_EVIDENCE,
+      );
       assert.deepEqual(status.pause.nextActions, [
         { type: "resume", action: null },
       ]);
@@ -4029,6 +4032,44 @@ test("execution stagnation-output pause retries its spent correction from a fres
           resumed.pipelineState.pendingBootstrapCorrection,
           f.paused.pipelineState.pendingBootstrapCorrection,
         );
+        // Bind each published rejection to the revision that saved its pause.
+        const { events } = await f.store.loadRunHistory(runId);
+        const pauseRevision = (after, through) =>
+          events.find(
+            ({ revision, state }, index) =>
+              revision > after &&
+              revision <= through &&
+              state.pause?.reason === "arbitration_output_invalid" &&
+              events[index - 1]?.state.pause === null,
+          ).revision;
+        for (const [revision, rejection] of [
+          [
+            pauseRevision(0, f.paused.revision),
+            "reason (inactive-for-continue-fixes)",
+          ],
+          [
+            pauseRevision(f.paused.revision, resumed.revision),
+            "findingIds (nonempty-for-reconsider-findings)",
+          ],
+        ]) {
+          const { activities } = await control.runActivity({
+            runId,
+            cursor: revision - 1,
+            limit: 1,
+          });
+          assert.equal(activities.length, 1);
+          const [entry] = activities;
+          assert.equal(entry.revision, revision);
+          assert.deepEqual(
+            [entry.actor, entry.phase, entry.kind],
+            ["runner", "resolution", "paused"],
+          );
+          assert.equal(
+            entry.message,
+            `Plan execution paused: arbitration_output_invalid. Latest Arbiter rejection: ${rejection}.`,
+          );
+          assert.doesNotMatch(entry.message, /stagnation-semantic-contract/u);
+        }
       }
       assert.deepEqual(
         resumed.pipelineState.bootstrapCorrections,

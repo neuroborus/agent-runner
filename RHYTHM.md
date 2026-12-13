@@ -7,6 +7,16 @@ remain in the owning documentation.
 
 ## 2026-12-13
 
+- **Stagnation-output pauses publish the latest rejection.** When the bounded
+  stagnation-Arbiter correction is rejected again, the Runner pause activity
+  now names the latest attempt's fixed field and constraint label from the
+  normalizer, and status points operators to that activity and the permitted
+  direction fields. The first correction-ledger marker previously was the only
+  detail, so a later, different rejection could not be diagnosed. The historical
+  cause and raw result of the reported pause remain unestablished; older pauses
+  may lack the precise reason. No state, envelope version, migration, retry
+  eligibility, budget or provider-content exposure changed.
+  [Finding resolution](pipelines/plan-execution/docs/findings.md)
 - **Delegated work continues until the requested plan is verified complete.**
   The delegation skill's safe supervision now requires operators to recover and
   retry within existing authority and budgets, continue independent unblocked

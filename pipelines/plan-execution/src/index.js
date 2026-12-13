@@ -368,6 +368,22 @@ const PUBLIC_DETAIL_REASONS = new Set([
 ]);
 const PUBLIC_FINALIZATION_ISSUE_ID_PATTERN = /^F[1-9][0-9]{0,8}$/u;
 const MAX_PUBLIC_EVIDENCE_ITEMS = 32;
+// Static stagnation-output guidance: the saved pause keeps only the generic
+// ledger marker, so status points to the Runner pause activity instead.
+const STAGNATION_OUTPUT_GUIDANCE = Object.freeze([
+  'The latest rejected Arbiter field and constraint are in the latest Runner resolution paused activity beginning "Plan execution paused: arbitration_output_invalid"; read it in progress.md in the state directory printed by CLI status, or through MCP run_activity from a cursor before that pause.',
+  "An operator stop or a later retry adds newer activities; match that Runner pause rather than the newest entry. Pauses recorded before this detail existed may not include the precise historical reason.",
+  "Every stagnation direction requires a rationale.",
+  'CONTINUE_FIXES or REWORK_IMPLEMENTATION: findingIds, options and evidence are []; reason, question and whyBlocked are "".',
+  'RECONSIDER_FINDINGS: one or more unique current Reviewer findingIds; reason, question and whyBlocked are ""; options and evidence are [].',
+  'PLAN_REVISION_REQUIRED: reason and evidence are required; findingIds and options are []; question and whyBlocked are "".',
+  'PRODUCT_DECISION_REQUIRED: only for an unresolved choice between materially different product requirements or behaviors that makes progress impossible; provide question, whyBlocked and evidence; options may be []; findingIds is [] and reason is "".',
+]);
+const ACTIVE_STAGNATION_OUTPUT_GUIDANCE = Object.freeze([
+  "When status offers a null resume for this pause, it retries only the same read-only correction.",
+]);
+const RETAINED_STAGNATION_OUTPUT_BLOCKER =
+  "The bounded automatic stagnation-Arbiter correction remains invalid; the candidate, findings and budgets are preserved.";
 
 function publicCode(value) {
   return typeof value === "string" && /^[A-Z0-9_]{1,64}$/u.test(value)
@@ -544,13 +560,16 @@ function publicEvidence(
   }
   if (pause.reason === "arbitration_output_invalid") {
     return Object.freeze(
-      (state.pendingBootstrapCorrection?.diagnostics ?? [])
-        .filter(isOutputDiagnostic)
-        .map(
-          ({ field, constraint }) =>
-            `Arbiter field ${field} violated ${constraint}.`,
-        )
-        .slice(0, MAX_PUBLIC_EVIDENCE_ITEMS),
+      [
+        ...(state.pendingBootstrapCorrection?.diagnostics ?? [])
+          .filter(isOutputDiagnostic)
+          .map(
+            ({ field, constraint }) =>
+              `Arbiter field ${field} violated ${constraint}.`,
+          ),
+        ...STAGNATION_OUTPUT_GUIDANCE,
+        ...ACTIVE_STAGNATION_OUTPUT_GUIDANCE,
+      ].slice(0, MAX_PUBLIC_EVIDENCE_ITEMS),
     );
   }
   if (finalizationIssueIds.length > 0) {
@@ -619,9 +638,16 @@ function projectPause(run, capabilities = {}) {
       code: publicCode(retained?.code),
       explanation,
       evidence: Object.freeze([
-        ...(Object.hasOwn(PUBLIC_PAUSE_EXPLANATIONS, retained?.reason ?? "")
-          ? [`Retained blocker: ${PUBLIC_PAUSE_EXPLANATIONS[retained.reason]}`]
-          : []),
+        ...(retained?.reason === "arbitration_output_invalid"
+          ? [
+              `Retained blocker: ${RETAINED_STAGNATION_OUTPUT_BLOCKER}`,
+              ...STAGNATION_OUTPUT_GUIDANCE,
+            ]
+          : Object.hasOwn(PUBLIC_PAUSE_EXPLANATIONS, retained?.reason ?? "")
+            ? [
+                `Retained blocker: ${PUBLIC_PAUSE_EXPLANATIONS[retained.reason]}`,
+              ]
+            : []),
         ...(retained?.ownershipDiagnostic === undefined
           ? []
           : (capabilities.trustedValidationFailureEvidence?.(retained) ?? [])),

@@ -179,7 +179,14 @@ pauses `arbitration_output_invalid` at `RESOLVE_FINDINGS` with the candidate,
 findings, budgets and spent correction preserved; malformed envelopes, explicit
 field diagnostics, provider failures and other errors keep their existing
 dispositions. The null resume retries the same read-only correction and renews
-no allowance; a further proven rejection pauses again.
+no allowance; a further proven rejection pauses again. Each such pause
+publishes, in its Runner `resolution` `paused` activity, the latest attempt's
+fixed field and constraint label from the normalizer's own rejection; the
+correction ledger keeps its first generic marker, provider content is never
+published, and a rejection without a validated label keeps the generic message.
+Status adds static guidance pointing to that activity and listing the permitted
+direction fields; a retained operator pause shows the same guidance with a
+blocker summary and no retry wording.
 
 ## Exact finding overrides
 
