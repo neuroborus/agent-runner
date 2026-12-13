@@ -40,12 +40,22 @@ policy controls inject repository and run-state effects.
 
 Run `npm run test:slow -- pipelines/polishing/test/recovery-effects.slow.test.js`
 when changing persisted `FINALIZE` diagnostics, interrupted writable-turn
-recovery, Git-control or index drift checks, or correction replay under a
-reacquired run lease. This suite reopens the run store to verify redacted
-status and activity for classified and unclassified failures without accepting
-finalization. It also checks that owner loss preserves safe partial edits,
-refuses index or control drift before dispatch, and preserves correction
-charges when a lost report is reconstructed read-only.
+recovery, read-only mutation guards, Git-control or index drift checks, or
+correction replay under a reacquired run lease. This suite reopens the run
+store to verify redacted status and activity for classified and unclassified
+failures without accepting finalization. It also checks that owner loss
+preserves safe partial edits, refuses index or control drift before dispatch,
+and preserves correction charges when a lost report is reconstructed read-only.
+It owns the cold lazy clean-confirmation null retry through a reopened store:
+the bounded diagnostic, accepted check/fix summaries, attempt and fix-round
+accounting, and redaction of persisted files. It also owns real-Git read-only
+content, ref, remote, and identity mutation detection, and the Codex-routed
+finalization correction that leaves a real index unchanged under a scripted
+adapter. Fast `test/convergence-and-review.test.js` keeps the in-memory
+Claude-routed correction, the in-memory lazy null retry, and injected read-only
+rejection. Fast `test/handoff.test.js` keeps injected writable drift, and root
+`test/git/repository-safety.test.js` keeps native ref, remote, and identity
+classification.
 
 Real run-store and Git services remain mandatory where persistence or repository
 behavior is the subject. Keep focused cases for journals, interrupted recovery,

@@ -96,10 +96,11 @@ bounds on other declarations.
 The final integrated change requires the complete slow gate; these focused cases
 do not attest unrun slow or opt-in live-provider acceptance.
 
-Fast polishing `convergence-and-review` owns the lazy clean-confirmation cold
-null retry through a reopened run store: its bounded candidate-review diagnostic
-and the latest accepted changed and unchanged check/fix summaries in the next
-primary requests and saved state.
+Slow polishing `recovery-effects.slow.test.js` owns the lazy clean-confirmation
+cold null retry through a reopened run store: its bounded candidate-review
+diagnostic and the latest accepted changed and unchanged check/fix summaries in
+the next primary requests and saved state. Fast polishing
+`convergence-and-review` keeps the in-memory lazy null retry.
 
 Fast polishing `finalization-diagnostics.test.js` owns valid controls and bounded
 field/constraint rejection details, ordered check identities, exact commands,

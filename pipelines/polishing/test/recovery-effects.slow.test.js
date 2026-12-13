@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile, writeFile } from "node:fs/promises";
+import { readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -10,6 +10,8 @@ import {
 import { createRunStore } from "../../../src/state/index.js";
 import { polishingPipeline } from "../src/index.js";
 import {
+  CANDIDATE_CLEAN_CONFIRM_SCHEMA,
+  CHECK_AND_FIX_SCHEMA,
   FINALIZATION_SCHEMA,
   FINDING_RECOVERY_SCHEMA,
   FINDING_RESOLUTION_SCHEMA,
@@ -22,11 +24,17 @@ import {
   VALIDATION_INFRASTRUCTURE,
   bootstrapReady,
   candidateApproved,
+  candidateClean,
+  candidateFindings,
+  checkAndFix,
   clarificationReady,
+  cleanConfirmation,
   createIntegrationFixture,
   createRealGitFixture,
+  createRealStoreFixture,
   finalizationPassed,
   hash,
+  invalidProductionFinalization,
   polishingCompleted,
   reconciliationResolved,
   resolution,
@@ -406,3 +414,202 @@ test("detects a native remote change even when the Worker reports provider failu
   assert.equal(paused.pause.reason, "unexpected_remote_configuration_change");
   assert.notEqual(paused.pause.reason, "backend_unavailable");
 });
+
+test("keeps a precise lazy diagnostic and accepted summaries through a cold null retry", async (t) => {
+  const sentinel = "sentinel-value";
+  const changed = { ...checkAndFix("CHANGED"), summary: "changed-marker" };
+  const unchanged = { ...checkAndFix(), summary: "unchanged-marker" };
+  const invalid = {
+    ...candidateClean(),
+    findings: candidateFindings("R1").findings.map((finding) => ({
+      ...finding,
+      problem: sentinel,
+    })),
+  };
+  const fixture = await createRealStoreFixture(t, {
+    mode: "lazy",
+    worker: [
+      clarificationReady(),
+      bootstrapReady("Worker"),
+      polishingCompleted(),
+      changed,
+      unchanged,
+      invalid,
+      invalid,
+      candidateClean(),
+      finalizationPassed(),
+      cleanConfirmation(),
+    ],
+    async onRoleRun(role, request, _turn, { projectPath }) {
+      if (role === "worker" && request.schema === CHECK_AND_FIX_SCHEMA) {
+        await writeFile(join(projectPath, "summary-fix.txt"), "fixed\n");
+      }
+    },
+  });
+  const diagnostic = {
+    role: "worker",
+    phase: "clean-confirm",
+    contract: "lazy-clean-confirm",
+    field: "findings",
+    constraint: "empty-when-clean",
+  };
+  const batch = JSON.stringify([diagnostic], null, 2);
+  const cleanCalls = () =>
+    fixture.calls.worker.filter(
+      ({ schema }) => schema === CANDIDATE_CLEAN_CONFIRM_SCHEMA,
+    );
+  const persisted = async () => {
+    const names = await readdir(fixture.directoryPath, { recursive: true });
+    const files = await Promise.all(
+      names.map((name) =>
+        readFile(join(fixture.directoryPath, name), "utf8").catch(() => ""),
+      ),
+    );
+    return files.join("\n");
+  };
+
+  const paused = await fixture.run();
+  const pending = paused.pipelineState.pendingLazyCorrection;
+  const projected = polishingPipeline.projections.pause(paused);
+  const [, secondCheck] = fixture.calls.worker.filter(
+    ({ schema }) => schema === CHECK_AND_FIX_SCHEMA,
+  );
+
+  assert.equal(paused.pause.reason, "lazy_output_invalid");
+  assert.equal(paused.pause.resumeState, "CLEAN_CONFIRM");
+  assert.ok(secondCheck.recoveryPrompt.includes(changed.summary));
+  assert.equal(
+    secondCheck.recoveryPrompt.includes(
+      `Worker polishing summary:\n${polishingCompleted().summary}`,
+    ),
+    false,
+  );
+  assert.deepEqual(
+    paused.pipelineState.workReports.map(({ summary }) => summary),
+    [polishingCompleted().summary, changed.summary, unchanged.summary],
+  );
+  assert.equal(paused.pipelineState.polishSummary, unchanged.summary);
+  assert.ok(cleanCalls()[1].prompt.includes(batch));
+  assert.deepEqual(pending.diagnostics, [diagnostic]);
+  assert.deepEqual(paused.pipelineState.lazyCorrections, [pending]);
+  assert.equal(pending.fixRoundCharged, false);
+  assert.deepEqual(projected.nextActions, [{ type: "resume", action: null }]);
+  assert.deepEqual(projected.evidence, [
+    "Worker field findings violated empty-when-clean.",
+  ]);
+  assert.equal(JSON.stringify(projected).includes(sentinel), false);
+
+  await fixture.recover();
+  assert.deepEqual(
+    fixture.currentRun.pipelineState.pendingLazyCorrection,
+    pending,
+  );
+  assert.equal(
+    fixture.currentRun.pipelineState.polishSummary,
+    unchanged.summary,
+  );
+  const completed = await fixture.run();
+  const retry = cleanCalls()[2];
+
+  assert.equal(completed.pipelineState.workflowState, "DONE");
+  assert.equal(completed.pipelineState.lazyCorrections.length, 1);
+  assert.equal(completed.pipelineState.pendingLazyCorrection, null);
+  assert.equal(completed.counters.fixRounds, paused.counters.fixRounds);
+  assert.equal(cleanCalls().length, 3);
+  assert.equal(retry.access, "read-only");
+  assert.equal(retry.session, undefined);
+  assert.ok(retry.prompt.includes(batch));
+  assert.ok(retry.recoveryPrompt.includes(unchanged.summary));
+  assert.ok(
+    retry.prompt.includes(
+      `Inspected candidate fingerprint: ${pending.contentFingerprint}`,
+    ),
+  );
+  assert.equal((await persisted()).includes(sentinel), false);
+});
+
+test("keeps the codex finalization correction turn index-read-only", async (t) => {
+  let corrected = false;
+  const fixture = await createRealGitFixture(t, {
+    // The in-memory Claude-routed counterpart stays in the fast
+    // convergence-and-review suite.
+    roleBackends: {
+      worker: "codex",
+      reviewer: "claude",
+      arbiter: "codex",
+    },
+    async onRoleRun(role, request, _turn, { projectPath }) {
+      if (
+        role === "worker" &&
+        request.prompt.includes("one read-only correction")
+      ) {
+        corrected = true;
+        assert.equal(request.access, "read-only");
+        const current = await fixture.runtime.git.snapshot({ projectPath });
+        assert.equal(current.indexFingerprint, baseline.indexFingerprint);
+        assert.equal(
+          (await runGit(projectPath, "diff", "--cached", "--name-only")).stdout,
+          "",
+        );
+      }
+    },
+    worker: [
+      clarificationReady(),
+      bootstrapReady("Worker"),
+      reconciliationResolved(),
+      polishingCompleted(),
+      invalidProductionFinalization(),
+      finalizationPassed(),
+    ],
+  });
+  const baseline = await fixture.runtime.git.snapshot({
+    projectPath: fixture.projectPath,
+  });
+
+  const completed = await fixture.run();
+
+  assert.equal(corrected, true);
+  assert.equal(completed.pipelineState.workflowState, "DONE");
+});
+
+for (const [name, mutate] of [
+  [
+    "content",
+    async ({ projectPath }) =>
+      writeFile(join(projectPath, "mutated.txt"), "mutated\n"),
+  ],
+  ["refs", async ({ projectPath }) => runGit(projectPath, "tag", "unexpected")],
+  [
+    "remotes",
+    async ({ projectPath }) =>
+      runGit(
+        projectPath,
+        "remote",
+        "add",
+        "origin",
+        "https://example.invalid/repository.git",
+      ),
+  ],
+  [
+    "identity",
+    async ({ projectPath }) =>
+      runGit(projectPath, "config", "user.name", "Changed Identity"),
+  ],
+]) {
+  test(`detects read-only ${name} mutation`, async (t) => {
+    let mutated = false;
+    const fixture = await createRealGitFixture(t, {
+      async onRoleRun(role, _request, _turn, paths) {
+        if (role === "worker" && !mutated) {
+          mutated = true;
+          await mutate(paths);
+        }
+      },
+    });
+
+    const result = await fixture.run();
+
+    assert.equal(result.pipelineState.workflowState, "WAITING_FOR_USER");
+    assert.equal(result.pause.reason, "read_only_agent_mutated_repository");
+  });
+}
