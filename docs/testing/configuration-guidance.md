@@ -79,6 +79,15 @@ published intents. Current external actions reject changed selector identities
 rather than adopting legacy resolution. MCP guidance tests cover the same
 selection through its thin transport.
 
+Slow `test/guidance/publication.slow.test.js` owns the independent two-process
+publication refusal and interruption at every durable publication phase. Run
+`npm run test:slow -- test/guidance/publication.slow.test.js` when changing
+guidance publication leases, phases, intents or receipts. Fast
+`test/guidance/publication.test.js` keeps atomic replacement, stale and hash
+preconditions, ownership, configuration, path, control and metadata policy, and
+completed receipt replay, legacy integrated intent, legacy Git-subdirectory
+receipt and published intent recovery.
+
 ## Bounded read constraints
 
 Fast configuration loading and clarification lifecycle coverage own the existing
