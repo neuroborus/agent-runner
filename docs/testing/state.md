@@ -150,6 +150,10 @@ pages and cursors, complete progress, segment rollover and partial tails,
 concurrent publication, and complete-prefix decode and normalization counts.
 The same slow suite's bounded-heap case also covers overflowed projections,
 complete progress, old cursors and repeated transitions across segments.
+It also owns the large retained-result case that crosses capacity migration,
+interrupted segment rotation and sealed-history rejection, while fast
+`test/state/persistence.test.js` keeps durable validation, replay, projection
+and migration coverage.
 See the [focused state slow check](slow-gates.md#state-journal-replay) for
 applicability.
 

@@ -36,7 +36,6 @@ import {
 } from "../../pipelines/audit/test/support/index.js";
 import { appendCheckpointFingerprint } from "../../pipelines/plan-authoring/src/workflow-contract.js";
 
-import { largeFinalizationResult } from "../support/index.js";
 import {
   recordCompletedModelTurn,
   recordReadOnlyCatalogMiss,
@@ -82,62 +81,12 @@ import { availabilityActivity } from "../../src/state/availability.js";
 import { dispatchActivity } from "../../src/state/dispatch.js";
 import { certifyVolatileAbsence } from "../../src/state/volatile-absence.js";
 
-function runInput(projectPath, taskPath) {
-  return {
-    pipelineId: "plan-execution",
-    pipelineStateVersion: 1,
-    projectPath,
-    taskPath,
-    roles: {
-      reviewer: { backend: "claude", model: "sonnet" },
-      worker: { backend: "codex", model: null },
-    },
-    counters: { fixRounds: 0 },
-    hashes: { plan: "sha256:plan", task: "sha256:task" },
-    pause: null,
-    sourceSession: "codex:source-session",
-    pipelineState: {
-      arbitrationEpisodes: [],
-      correctionRounds: [],
-      workflowState: "CLARIFY",
-    },
-  };
-}
+import { createFixture, runInput } from "./persistence-support.js";
 
 // The bare store binds a native loss only with affirmative authorization.
 const workerLoss = Object.freeze({
   allowsWritableTurnLoss: (_run, { role }) => role === "worker",
 });
-
-async function createFixture(
-  t,
-  {
-    taskInsideProject = false,
-    effort,
-    storeOptions = {},
-    makeInput = runInput,
-    makeStore = createRunStore,
-  } = {},
-) {
-  const workspace = await mkdtemp(join(tmpdir(), "agent-runner-state-"));
-  const projectPath = join(workspace, "project");
-  const taskPath = taskInsideProject
-    ? join(projectPath, "LOCAL_ARTIFACTS", "task")
-    : join(workspace, "task");
-  const stateRoot = join(workspace, "state");
-  await Promise.all([
-    mkdir(projectPath, { recursive: true }),
-    mkdir(taskPath, { recursive: true }),
-  ]);
-  t.after(() => rm(workspace, { recursive: true, force: true }));
-
-  const store = makeStore({ stateRoot, ...storeOptions });
-  const input = makeInput(projectPath, taskPath);
-  if (effort !== undefined) input.roles.worker.effort = effort;
-  const created = await store.createRun(input);
-  t.after(() => created.lease.release().catch(() => {}));
-  return { created, projectPath, stateRoot, store, taskPath, workspace };
-}
 
 test("external configuration protection round-trips and rejects malformed bindings", async (t) => {
   const { projectPath, taskPath, store, workspace } = await createFixture(t);
@@ -194,185 +143,6 @@ test("external configuration protection round-trips and rejects malformed bindin
       { code: "ERR_INVALID_RUN_STATE" },
     );
   }
-});
-
-test("retains large result copies across journal rotation, interruption, and rejected publication", async (t) => {
-  const { created, projectPath, taskPath, stateRoot } = await createFixture(t);
-  await created.lease.release();
-  // Seed a pre-segmentation run, then interrupt its explicit migration before
-  // state replacement. The original journal must already reject old readers.
-  const statePath = join(created.directoryPath, "state.json");
-  const eventsPath = join(created.directoryPath, "events.jsonl");
-  const legacy = structuredClone(created.state);
-  legacy.schemaVersion = 20;
-  legacy.runtimeCompatibility.runStateVersion = 20;
-  const initialEvent = JSON.parse((await readFile(eventsPath, "utf8")).trim());
-  initialEvent.schemaVersion = 20;
-  initialEvent.state = legacy;
-  await writeFile(statePath, JSON.stringify(legacy));
-  await writeFile(eventsPath, `${JSON.stringify(initialEvent)}\n`);
-  let crash = false;
-  const store = createRunStore({
-    stateRoot,
-    onTransitionBoundary(boundary) {
-      if (crash && boundary === "event-appended") {
-        crash = false;
-        throw new Error("Interrupted publication.");
-      }
-    },
-  });
-  const lease = await store.acquireRunLease(created.state.runId);
-  t.after(() => lease.release().catch(() => {}));
-  const migrate = () =>
-    store.migrateRun(
-      lease,
-      {
-        pipelineState: legacy.pipelineState,
-        pipelineStateVersion: legacy.pipelineStateVersion,
-      },
-      {
-        activity: {
-          actor: "runner",
-          phase: "runtime",
-          kind: "migrated",
-          message: "Migrated journal capacity.",
-        },
-      },
-    );
-  const originalEvent = `${JSON.stringify(initialEvent)}\n`;
-  // JSON whitespace fills a valid legacy segment without enlarging its state.
-  await writeFile(
-    eventsPath,
-    " ".repeat(64 * 1024 * 1024 - Buffer.byteLength(originalEvent)) +
-      originalEvent,
-  );
-  await assert.rejects(migrate(), { code: "ERR_EVENT_LOG_LIMIT" });
-  assert.equal((await store.loadRun(created.state.runId)).revision, 1);
-  assert.ok(
-    !(await readdir(created.directoryPath)).includes("events-000001.jsonl"),
-  );
-  await writeFile(eventsPath, originalEvent);
-  crash = true;
-  await assert.rejects(migrate(), /Interrupted publication/u);
-  assert.equal(JSON.parse(await readFile(statePath, "utf8")).schemaVersion, 20);
-  const barrierEvents = (await readFile(eventsPath, "utf8"))
-    .trim()
-    .split("\n")
-    .map(JSON.parse);
-  assert.deepEqual(
-    barrierEvents.map(({ schemaVersion }) => schemaVersion),
-    [20, RUN_STATE_SCHEMA_VERSION],
-  );
-  assert.equal(
-    (await store.recoverRun(lease)).schemaVersion,
-    RUN_STATE_SCHEMA_VERSION,
-  );
-  const result = largeFinalizationResult("é");
-  const retained = {
-    workflowState: "FINALIZE",
-    results: Array(4).fill(result),
-    summary: "x".repeat(20_000),
-  };
-  for (let index = 1; index <= 7; index += 1) {
-    await store.transitionRun(lease, {
-      pipelineState: retained,
-      counters: { fixRounds: index },
-    });
-  }
-  const originalJournal = await readFile(
-    join(created.directoryPath, "events.jsonl"),
-  );
-  // A wait installs its watcher before its timeout. Observe registration
-  // before publishing the new segment, and reject timeout-only wakeups.
-  const waitReady = Promise.withResolvers();
-  const scheduleTimeout = globalThis.setTimeout;
-  let timedOut = false;
-  const timeoutMock = t.mock.method(
-    globalThis,
-    "setTimeout",
-    (callback, ...args) => {
-      const timer = scheduleTimeout(
-        () => {
-          timedOut = true;
-          callback();
-        },
-        ...args,
-      );
-      waitReady.resolve();
-      return timer;
-    },
-  );
-  const abort = new AbortController();
-  t.after(() => abort.abort());
-  const waiting = store.waitForRunChange(created.state.runId, {
-    afterRevision: 9,
-    timeoutMs: 30_000,
-    signal: abort.signal,
-  });
-  await waitReady.promise;
-  timeoutMock.mock.restore();
-  crash = true;
-  await assert.rejects(
-    store.transitionRun(lease, {
-      counters: { fixRounds: 8 },
-    }),
-    /Interrupted publication/u,
-  );
-  assert.equal((await waiting).revision, 10);
-  assert.equal(timedOut, false);
-  const segmentPath = join(created.directoryPath, "events-000001.jsonl");
-  const publishedSegment = await readFile(segmentPath);
-  assert.ok(originalJournal.length <= 64 * 1024 * 1024);
-  assert.ok(publishedSegment.length <= 64 * 1024 * 1024);
-  assert.ok(
-    originalJournal.length + publishedSegment.length > 64 * 1024 * 1024,
-  );
-  assert.deepEqual(
-    await readFile(join(created.directoryPath, "events.jsonl")),
-    originalJournal,
-  );
-  // A reader can recover the complete new segment before state replacement.
-  const reloaded = createRunStore({ stateRoot });
-  const history = await reloaded.loadRunHistory(created.state.runId);
-  assert.deepEqual(
-    history.events.map(({ revision }) => revision),
-    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
-  );
-  assert.deepEqual(history.run.pipelineState, retained);
-  assert.equal(history.run.projectPath, projectPath);
-  assert.equal(history.run.taskPath, taskPath);
-  await appendFile(segmentPath, '{"revision":11');
-  const recovered = await store.recoverRun(lease);
-  assert.equal(recovered.revision, 10);
-  assert.deepEqual(await readFile(segmentPath), publishedSegment);
-  await assert.rejects(
-    store.transitionRun(lease, {
-      pipelineState: { ...retained, results: Array(17).fill(result) },
-    }),
-    { code: "ERR_INVALID_RUN_STATE" },
-  );
-  assert.equal((await store.loadRun(created.state.runId)).revision, 10);
-  assert.deepEqual(await readFile(segmentPath), publishedSegment);
-  // Missing, discontinuous, and incomplete sealed history fail closed.
-  await writeFile(
-    join(created.directoryPath, "events-000003.jsonl"),
-    publishedSegment,
-  );
-  await assert.rejects(store.loadRun(created.state.runId), {
-    code: "ERR_INVALID_EVENT_LOG",
-  });
-  await rm(join(created.directoryPath, "events-000003.jsonl"));
-  const discontinuous = JSON.parse(publishedSegment.toString("utf8"));
-  discontinuous.state.roles.worker.model = "other-model";
-  await writeFile(segmentPath, `${JSON.stringify(discontinuous)}\n`);
-  await assert.rejects(store.loadRun(created.state.runId), {
-    code: "ERR_INVALID_EVENT_LOG",
-  });
-  await writeFile(segmentPath, publishedSegment);
-  await appendFile(join(created.directoryPath, "events.jsonl"), "partial");
-  await assert.rejects(store.loadRun(created.state.runId), {
-    code: "ERR_INVALID_EVENT_LOG",
-  });
 });
 
 test("ownership waits end on owner loss", { timeout: 10_000 }, async (t) => {
