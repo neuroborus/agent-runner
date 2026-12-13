@@ -28,7 +28,10 @@ handoffs stage the complete mixed change set without leaving unstaged edits or
 changing HEAD. The suite also covers hidden and index-only task-input
 rejection, both hidden candidate flags, simultaneous native HEAD and index
 drift, preserved index bytes on refused or recovered effects, and late
-validation and guidance drift after reopening state.
+validation and guidance drift after reopening state. It also proves that a
+native `git add` during replacement `FINALIZE` pauses without evidence or
+handoff, and that a version-10 migrated untouched `HANDOFF` stages once and
+then settles `complete` with no role replay.
 
 Fast `test/recovery.test.js` covers terminal diagnostic disposition,
 repository-mutation precedence over provider recovery, invalidation of stale
@@ -224,6 +227,9 @@ separate malformed-output budgets, durable retry reservation and exhaustion,
 provider and interruption recovery, scope drift, formatter-bound whole and
 partial overrides, safe CLI/MCP projections, strict version-10 migration, and
 handoff blocked until replacement finalization and fresh confirmation pass.
+Fast `test/finalization-recovery.test.js` owns this injected policy;
+`test/handoff-recovery.slow.test.js` owns its native replacement-finalization
+index restriction and version-10 migrated handoff settlement.
 
 Stagnation tests cover route precedence, independent and combined correction,
 bounded diagnostic replacement, output exhaustion, drift in finalization-only

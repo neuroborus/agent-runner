@@ -18,7 +18,12 @@ import {
   runnerFor,
 } from "../../../test/support/index.js";
 
-import { migratePolishingStateV5, polishingPipeline } from "../src/index.js";
+import {
+  migratePolishingStateV10,
+  migratePolishingStateV5,
+  polishingPipeline,
+} from "../src/index.js";
+import { FINALIZATION_SCHEMA } from "../src/schemas.js";
 import {
   RUNNER_HYGIENE_ISSUE_COMMAND,
   assertCompletionTransition,
@@ -37,6 +42,7 @@ import {
   finalizationPassed,
   polishingCompleted,
   reconciliationResolved,
+  recoveryFixture,
   resolution,
   reviewApproved,
   runGit,
@@ -1108,5 +1114,118 @@ test("owner-execute drift replaces a reopened finalization correction with one f
   assert.equal(
     completed.pipelineState.finalizationResult.gitModeFingerprint,
     replacement.gitModeFingerprint,
+  );
+});
+
+test("replacement finalization retains the Worker index restriction", async (t) => {
+  const fixture = await recoveryFixture(t, {
+    repository: "git",
+    async onRoleRun(role, request) {
+      if (
+        request.schema === FINALIZATION_SCHEMA &&
+        request.prompt.includes("Accepted evidence findings:")
+      ) {
+        await runGit(request.cwd, "add", "change.txt");
+      }
+    },
+  });
+  const paused = await fixture.run();
+  assert.equal(paused.pause.reason, "unexpected_git_index_change");
+  assert.equal(paused.pipelineState.finalizationResult, null);
+  assert.equal(fixture.handoffs.length, 0);
+});
+
+test("version-10 migration resumes an untouched handoff and settles completed staging without role replay", async (t) => {
+  const fixture = await recoveryFixture(t, { repository: "git" });
+  const { projectPath, runtime } = fixture;
+  const indexPath = join(projectPath, ".git", "index");
+  const originalIndex = await readFile(indexPath);
+  const { stdout } = await runGit(projectPath, "rev-parse", "HEAD");
+  const originalHead = stdout.trim();
+  const transition = runtime.transition;
+
+  async function interruptAt(checkpoint, { afterPersistence = false } = {}) {
+    const stop = new Error(`Simulated interruption at ${checkpoint}.`);
+    let stopped = false;
+    runtime.transition = async (patch, options) => {
+      const atCheckpoint = patch.pipelineState.workflowState === checkpoint;
+      if (stopped || (atCheckpoint && !afterPersistence)) {
+        stopped = true;
+        throw stop;
+      }
+      const result = await transition(patch, options);
+      if (atCheckpoint) {
+        stopped = true;
+        throw stop;
+      }
+      return result;
+    };
+    try {
+      await assert.rejects(fixture.run(), (cause) => cause === stop);
+    } finally {
+      runtime.transition = transition;
+    }
+  }
+
+  async function migrateHandoff() {
+    const saved = fixture.currentRun.pipelineState;
+    const { finalizationRecovery, ...legacy } = saved;
+    assert.equal(legacy.workflowState, "HANDOFF");
+    const migrated = migratePolishingStateV10({ pipelineState: legacy });
+    assert.deepEqual({ ...migrated, finalizationRecovery }, saved);
+    return (await fixture.persistPipelineState(migrated)).pipelineState;
+  }
+
+  await interruptAt("HANDOFF", { afterPersistence: true });
+  assert.equal(fixture.handoffs.length, 0);
+  assert.deepEqual(await readFile(indexPath), originalIndex);
+  const roleCalls = () => Object.values(fixture.calls).flat().length;
+  const acceptedRoleCalls = roleCalls();
+  const inspections = [];
+  const inspectHandoff = runtime.git.inspectPolishingHandoff;
+  runtime.git.inspectPolishingHandoff = async (options, settings) => {
+    const inspected = await inspectHandoff(options, settings);
+    inspections.push(inspected);
+    return inspected;
+  };
+
+  const accepted = await migrateHandoff();
+  await interruptAt("DONE");
+  assert.deepEqual(fixture.currentRun.pipelineState, accepted);
+  assert.deepEqual(
+    inspections.map(({ status }) => status),
+    ["untouched"],
+  );
+  assert.equal(inspections[0].snapshot.head, originalHead);
+  assert.equal(
+    inspections[0].snapshot.contentFingerprint,
+    accepted.finalizedFingerprint,
+  );
+  assert.equal(roleCalls(), acceptedRoleCalls);
+  assert.equal(fixture.handoffs.length, 1);
+  const stagedIndex = await readFile(indexPath);
+  assert.notDeepEqual(stagedIndex, originalIndex);
+
+  await migrateHandoff();
+  const { pipelineState: completed } = await fixture.run();
+  assert.equal(completed.workflowState, "DONE");
+  assert.deepEqual(
+    inspections.map(({ status }) => status),
+    ["untouched", "complete"],
+  );
+  assert.equal(roleCalls(), acceptedRoleCalls);
+  assert.equal(fixture.handoffs.length, 1);
+  assert.deepEqual(await readFile(indexPath), stagedIndex);
+  assert.deepEqual(completed.repositoryBaseline, inspections[1].snapshot);
+  assert.equal(completed.repositoryBaseline.head, originalHead);
+  assert.notEqual(
+    completed.repositoryBaseline.indexFingerprint,
+    accepted.repositoryBaseline.indexFingerprint,
+  );
+  assert.equal(completed.finalizedFingerprint, accepted.finalizedFingerprint);
+  assert.equal(completed.reviewedFingerprint, accepted.reviewedFingerprint);
+  assert.equal(
+    completed.repositoryBaseline.contentFingerprint,
+    completed.reviewedFingerprint,
   );
 });

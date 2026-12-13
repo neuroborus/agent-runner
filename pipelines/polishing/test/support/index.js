@@ -62,3 +62,10 @@ export {
   invalidPolishCompletion,
   unconfirmedReportReceipt,
 } from "./report-restatement.js";
+export {
+  ESTABLISHED,
+  SUBSTITUTED,
+  finalized,
+  recoveryFixture,
+  rejected,
+} from "./finalization-recovery.js";

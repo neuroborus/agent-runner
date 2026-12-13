@@ -6,11 +6,6 @@ import test from "node:test";
 import { migratePolishingStateV10, polishingPipeline } from "../src/index.js";
 import { runPolishing } from "../src/workflow.js";
 import {
-  BOOTSTRAP_SCHEMA,
-  BOOTSTRAP_RECONCILIATION_SCHEMA,
-  CLARIFICATION_SCHEMA,
-  FINDING_RESOLUTION_SCHEMA,
-  POLISH_SCHEMA,
   CANDIDATE_CLEAN_CONFIRM_SCHEMA,
   CANDIDATE_REVIEW_SCHEMA,
   CHECK_AND_FIX_SCHEMA,
@@ -24,61 +19,22 @@ import {
   normalizeReviewResult,
 } from "../src/workflow-contract.js";
 import {
-  bootstrapReady,
-  candidateApproved,
-  candidateClean,
-  reviewFindingBatch,
-  runGit,
+  ESTABLISHED,
+  SUBSTITUTED,
+  finalized,
+  recoveryFixture,
+  rejected,
   trustedValidationSnapshot,
   checkAndFix,
-  clarificationReady,
   cleanConfirmation,
   createFixture,
   finalizationPassed,
-  polishingCompleted,
   productDecision,
-  reconciliationResolved,
   resolution,
   reviewApproved,
-  reviewFindings,
 } from "./support/index.js";
 
-const FINALIZATION_SKILL = ".agents/skills/finalization/SKILL.md";
-const ESTABLISHED = [
-  FINALIZATION_SKILL,
-  "package.json",
-  "docs/OPERATOR_GUIDE.md",
-];
-const SUBSTITUTED = [
-  FINALIZATION_SKILL,
-  "package.json",
-  "docs/ARCHITECTURE.md",
-];
 const EXPANDED = [...ESTABLISHED, "docs/ARCHITECTURE.md"];
-
-function finalized(infrastructure = ESTABLISHED) {
-  return { ...finalizationPassed(), validationInfrastructure: infrastructure };
-}
-
-function rejected({ mixed = false, ids = ["R1"] } = {}) {
-  const findings = reviewFindingBatch(ids).findings.map((finding) => ({
-    ...finding,
-    file: "docs/OPERATOR_GUIDE.md",
-    problem: "Finalization omitted or substituted established infrastructure.",
-    reason: "The reported inventory does not match the established inventory.",
-    suggestedAction:
-      "Return corrected finalization evidence; no repository edit is required.",
-  }));
-  return {
-    ...reviewFindings(),
-    findings: mixed
-      ? [...findings, ...reviewFindings("R9").findings]
-      : findings,
-    validationChange: "REJECTED",
-    validationEvidence: ["The inventory change is not authorized."],
-    finalizationFindingIds: ids,
-  };
-}
 
 function insufficientEvidence() {
   const rejection = rejected();
@@ -95,116 +51,6 @@ function insufficientEvidence() {
     ],
     validationEvidence: ["The check evidence remains insufficient."],
   };
-}
-
-async function recoveryFixture(
-  t,
-  {
-    mode = "lazy",
-    initialFinalization = finalized(SUBSTITUTED),
-    replacements = [finalized()],
-    rejections = [rejected()],
-    work = [],
-    requiredChecks = finalizationPassed().requiredChecks,
-    acceptance = mode === "lazy" ? cleanConfirmation() : reviewApproved(),
-    capabilityRequirements = [],
-    onRoleRun,
-    onTransition,
-    ...options
-  } = {},
-) {
-  const fixture = await createFixture(t, {
-    mode,
-    async prepareProject(path) {
-      await mkdir(join(path, "docs"));
-      await writeFile(join(path, "package.json"), "{}\n");
-      await writeFile(
-        join(path, "docs/OPERATOR_GUIDE.md"),
-        "Established guidance.\n",
-      );
-      await writeFile(join(path, "docs/ARCHITECTURE.md"), "Architecture.\n");
-    },
-    ...options,
-  });
-  const finalizations = [initialFinalization, ...replacements];
-  const confirmations = [...rejections, acceptance];
-  let confirmed = false;
-  let turn = 0;
-  for (const role of ["worker", "reviewer", "arbiter"]) {
-    fixture.runtime.adapters[role].run = async (request) => {
-      fixture.calls[role].push(request);
-      await onRoleRun?.(role, request);
-      let structured;
-      switch (request.schema) {
-        case CLARIFICATION_SCHEMA:
-          structured = clarificationReady();
-          break;
-        case BOOTSTRAP_SCHEMA:
-          structured = {
-            ...bootstrapReady(role),
-            requiredChecks,
-            validationInfrastructure: ESTABLISHED,
-            capabilityRequirements,
-          };
-          break;
-        case BOOTSTRAP_RECONCILIATION_SCHEMA:
-          structured = reconciliationResolved();
-          break;
-        case POLISH_SCHEMA:
-          structured = polishingCompleted();
-          break;
-        case CANDIDATE_REVIEW_SCHEMA:
-          structured = candidateApproved();
-          break;
-        case CANDIDATE_CLEAN_CONFIRM_SCHEMA:
-          structured = candidateClean();
-          break;
-        case CHECK_AND_FIX_SCHEMA:
-          structured = confirmed
-            ? (work.shift() ?? checkAndFix())
-            : checkAndFix();
-          break;
-        case FINDING_RESOLUTION_SCHEMA:
-          structured = work.shift();
-          break;
-        case FINALIZATION_SCHEMA:
-          structured = finalizations.shift();
-          break;
-        case CLEAN_CONFIRM_SCHEMA:
-        case REVIEW_SCHEMA:
-          confirmed = true;
-          structured = confirmations.shift();
-          break;
-        default:
-          assert.fail("Unexpected recovery role checkpoint.");
-      }
-      assert.ok(structured, `Unexpected ${role} recovery turn.`);
-      return {
-        output: "structured",
-        structured,
-        sessionId:
-          request.session?.mode === "continue"
-            ? request.session.id
-            : `${role}-recovery-${++turn}`,
-      };
-    };
-  }
-  const transition = fixture.runtime.transition;
-  fixture.runtime.transition = async (patch, options) => {
-    const run = await transition(patch, options);
-    await onTransition?.(run);
-    return run;
-  };
-  fixture.handoffs = [];
-  const git = fixture.runtime.git;
-  fixture.runtime.git = {
-    ...git,
-    async stagePolishingHandoff(options, witness, scope) {
-      fixture.handoffs.push(options);
-      return git.stagePolishingHandoff(options, witness, scope);
-    },
-  };
-  return fixture;
 }
 
 function calls(fixture, schema) {
@@ -1577,118 +1423,5 @@ test("projected replacement evidence resumes an externally blocked attempt and b
   assert.equal(
     completed.pipelineState.reviewedFingerprint,
     evidence.fingerprint,
-  );
-});
-
-test("replacement finalization retains the Worker index restriction", async (t) => {
-  const fixture = await recoveryFixture(t, {
-    repository: "git",
-    async onRoleRun(role, request) {
-      if (
-        request.schema === FINALIZATION_SCHEMA &&
-        request.prompt.includes("Accepted evidence findings:")
-      ) {
-        await runGit(request.cwd, "add", "change.txt");
-      }
-    },
-  });
-  const paused = await fixture.run();
-  assert.equal(paused.pause.reason, "unexpected_git_index_change");
-  assert.equal(paused.pipelineState.finalizationResult, null);
-  assert.equal(fixture.handoffs.length, 0);
-});
-
-test("version-10 migration resumes an untouched handoff and settles completed staging without role replay", async (t) => {
-  const fixture = await recoveryFixture(t, { repository: "git" });
-  const { projectPath, runtime } = fixture;
-  const indexPath = join(projectPath, ".git", "index");
-  const originalIndex = await readFile(indexPath);
-  const { stdout } = await runGit(projectPath, "rev-parse", "HEAD");
-  const originalHead = stdout.trim();
-  const transition = runtime.transition;
-
-  async function interruptAt(checkpoint, { afterPersistence = false } = {}) {
-    const stop = new Error(`Simulated interruption at ${checkpoint}.`);
-    let stopped = false;
-    runtime.transition = async (patch, options) => {
-      const atCheckpoint = patch.pipelineState.workflowState === checkpoint;
-      if (stopped || (atCheckpoint && !afterPersistence)) {
-        stopped = true;
-        throw stop;
-      }
-      const result = await transition(patch, options);
-      if (atCheckpoint) {
-        stopped = true;
-        throw stop;
-      }
-      return result;
-    };
-    try {
-      await assert.rejects(fixture.run(), (cause) => cause === stop);
-    } finally {
-      runtime.transition = transition;
-    }
-  }
-
-  async function migrateHandoff() {
-    const saved = fixture.currentRun.pipelineState;
-    const { finalizationRecovery, ...legacy } = saved;
-    assert.equal(legacy.workflowState, "HANDOFF");
-    const migrated = migratePolishingStateV10({ pipelineState: legacy });
-    assert.deepEqual({ ...migrated, finalizationRecovery }, saved);
-    return (await fixture.persistPipelineState(migrated)).pipelineState;
-  }
-
-  await interruptAt("HANDOFF", { afterPersistence: true });
-  assert.equal(fixture.handoffs.length, 0);
-  assert.deepEqual(await readFile(indexPath), originalIndex);
-  const roleCalls = () => Object.values(fixture.calls).flat().length;
-  const acceptedRoleCalls = roleCalls();
-  const inspections = [];
-  const inspectHandoff = runtime.git.inspectPolishingHandoff;
-  runtime.git.inspectPolishingHandoff = async (options, settings) => {
-    const inspected = await inspectHandoff(options, settings);
-    inspections.push(inspected);
-    return inspected;
-  };
-
-  const accepted = await migrateHandoff();
-  await interruptAt("DONE");
-  assert.deepEqual(fixture.currentRun.pipelineState, accepted);
-  assert.deepEqual(
-    inspections.map(({ status }) => status),
-    ["untouched"],
-  );
-  assert.equal(inspections[0].snapshot.head, originalHead);
-  assert.equal(
-    inspections[0].snapshot.contentFingerprint,
-    accepted.finalizedFingerprint,
-  );
-  assert.equal(roleCalls(), acceptedRoleCalls);
-  assert.equal(fixture.handoffs.length, 1);
-  const stagedIndex = await readFile(indexPath);
-  assert.notDeepEqual(stagedIndex, originalIndex);
-
-  await migrateHandoff();
-  const { pipelineState: completed } = await fixture.run();
-  assert.equal(completed.workflowState, "DONE");
-  assert.deepEqual(
-    inspections.map(({ status }) => status),
-    ["untouched", "complete"],
-  );
-  assert.equal(roleCalls(), acceptedRoleCalls);
-  assert.equal(fixture.handoffs.length, 1);
-  assert.deepEqual(await readFile(indexPath), stagedIndex);
-  assert.deepEqual(completed.repositoryBaseline, inspections[1].snapshot);
-  assert.equal(completed.repositoryBaseline.head, originalHead);
-  assert.notEqual(
-    completed.repositoryBaseline.indexFingerprint,
-    accepted.repositoryBaseline.indexFingerprint,
-  );
-  assert.equal(completed.finalizedFingerprint, accepted.finalizedFingerprint);
-  assert.equal(completed.reviewedFingerprint, accepted.reviewedFingerprint);
-  assert.equal(
-    completed.repositoryBaseline.contentFingerprint,
-    completed.reviewedFingerprint,
   );
 });
