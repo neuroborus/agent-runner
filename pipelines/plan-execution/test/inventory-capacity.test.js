@@ -141,53 +141,6 @@ test("expanded execution inventories retain structured-output and per-item byte 
   assert.throws(() => normalizeBootstrapResult(tooLong, "Worker"));
 });
 
-test("a finalization amendment cannot overflow the retained complete catalog", async (t) => {
-  const worker = inventory(256, "worker").requiredChecks;
-  const reviewer = inventory(256, "reviewer").requiredChecks;
-  const requiredChecks = [...worker, ...reviewer].map(({ command }, index) => ({
-    id: `C${index + 1}`,
-    command,
-  }));
-  const result = (checks) => ({
-    ...finalizationPassed(),
-    requiredChecks: checks,
-    checks: checks.map(({ id, command }) => ({
-      checkId: id,
-      command,
-      status: "PASS",
-      evidence: ["Passed."],
-    })),
-  });
-  const replacement = structuredClone(requiredChecks);
-  replacement[0].command = "node replacement-check.js";
-  const fixture = await createFixture(t, {
-    worker: [
-      clarificationReady(),
-      { ...bootstrapReady("Worker"), requiredChecks: worker },
-      reconciliationResolved(),
-    ],
-    reviewer: [{ ...bootstrapReady("Reviewer"), requiredChecks: reviewer }],
-    workWorker: [
-      implementationCompleted(),
-      result(replacement),
-      result(requiredChecks),
-    ],
-  });
-  const completed = await fixture.run();
-  assert.equal(completed.pipelineState.workflowState, "DONE");
-  assert.deepEqual(completed.pipelineState.requiredChecks, requiredChecks);
-  const correction = fixture.transitions.find(
-    ({ patch }) =>
-      patch?.pipelineState?.pendingFinalizationCorrection !== null &&
-      patch?.pipelineState?.pendingFinalizationCorrection !== undefined,
-  );
-  assert.equal(
-    correction.patch.pipelineState.pendingFinalizationCorrection.diagnostics[0]
-      .constraint,
-    "maximum-512-catalog-commands",
-  );
-});
-
 test("version-15 capacity migration preserves legacy 64/128 inventories and completed effects", async (t) => {
   const worker = inventory(64, "worker");
   worker.validationInfrastructure[0] = ".agents/skills/finalization/SKILL.md";

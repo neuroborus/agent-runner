@@ -399,6 +399,19 @@ Run `npm run test:slow -- pipelines/plan-execution/test/replacement-repair.slow.
 when changing replacement repair pause binding, version floors, legacy migration
 or recovery.
 
+The slow `bootstrap-capacity.slow.test.js` suite owns two maximum-inventory
+scenarios. The maximum-overlap bootstrap submits the same 256 commands and
+paths from both roles with the maximum Unicode Worker summary, and reaches
+implementation after deduplication and the frozen guidance fit check. The
+disjoint 512-item inventory adds the frozen guidance through one Reviewer
+correction, rejects a finalization amendment at 513 catalog commands, and
+reaches `DONE` with verified finalization bound to the guidance fingerprint.
+The fast suites keep the direct role, catalog and byte bounds, capacity pauses
+and the small deduplication derivation.
+Run `npm run test:slow -- pipelines/plan-execution/test/bootstrap-capacity.slow.test.js`
+when changing bootstrap or catalog capacity, the summary bound, inventory
+deduplication, frozen guidance derivation or finalization amendment limits.
+
 The slow `replacement-restoration.slow.test.js` suite owns the ordered
 workspace restoration and interruption lifecycles on the injected replacement
 workflow. Its preservation coordinator, commit effects, repository and run
