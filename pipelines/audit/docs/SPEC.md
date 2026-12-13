@@ -757,7 +757,9 @@ destination bytes, identity and continued temporary absence while the parent
 directory stays unchanged. A bounded read on the pinned parent serializes with
 entry mutations before the closing native sample of its isolated readback watch
 queue. The sample must find no notification and the Runner then revalidates the
-binding.
+binding. Only a complete, consistent closing sample delivered before the observer
+exits is authoritative; an observer error, exit or malformed sample before it
+refuses the receipt generically.
 Both paths must already be ignored and untracked when repository-local; the
 Runner never edits ignore rules. The publisher accepts only exact declared
 artifacts and bounded report text (32 MiB); agents cannot call it. It writes only

@@ -389,6 +389,56 @@ test("artifact publication reconciles only proven custody and preserves refused 
       }
     },
   );
+  await t.test(
+    "settles only a valid closing reply before same-dispatch exit",
+    async (t) => {
+      // Node drains a complete reply and then emits exit in one dispatch.
+      const { Worker } = workerThreads;
+      for (const [reply, cause] of [
+        [(values) => values, null],
+        [
+          () => [{ changed: false, temporaryOnly: true }],
+          "Invalid report readback observer reply.",
+        ],
+        [null, "Report readback observer stopped."],
+      ]) {
+        const mock = t.mock.method(
+          workerThreads,
+          "Worker",
+          class extends Worker {
+            constructor(source, options) {
+              super(source, options);
+              // The mock keeps the original prototype, so override per instance.
+              this.emit = (event, ...values) => {
+                if (event !== "message" || values[0] === null)
+                  return super.emit(event, ...values);
+                if (reply === null) return false;
+                super.emit("message", ...reply(values));
+                return super.emit("exit", 0);
+              };
+            }
+          },
+        );
+        syncBuiltinESMExports();
+        try {
+          const result = publish(content, first.contentHash);
+          if (cause === null) assert.deepEqual(await result, first);
+          else
+            await assert.rejects(
+              result,
+              (error) =>
+                error.code === "ERR_WORKSPACE_INSPECTION" &&
+                error.cause.message === cause,
+            );
+        } finally {
+          mock.mock.restore();
+          syncBuiltinESMExports();
+        }
+      }
+      assert.deepEqual(await custody(path), accepted);
+      await assert.rejects(filesystem.stat(temporaryPath), { code: "ENOENT" });
+    },
+  );
   beforeRead = null;
   let substitute = await custody(path);
   const atLastLookup = (observe) => ({

@@ -393,33 +393,33 @@ sanitized CLI/MCP pause evidence without a new storage or provider integration.
 Terminal provider fixtures retain registry-normalized classes, unknown/legacy
 absence and redaction, rejecting unsupported classes and contradictory pauses.
 Fast `pipelines/audit/test/publication.test.js` owns escaped report-size rejection
-before ledger acceptance and resumable retry, exact confirmed/pending
-projection, zero/Critical findings, all-mode completion, lost publication
-acknowledgement with its journaled prepared custody, completion binding, and
-rendering-change and custody pauses that keep a suspended checkpoint, with
-injected effects.
-Fast `test/runner-audit-publication.test.js` owns actual confined artifact
-replacement, prepared-custody and partial-write recovery without replaying
-accepted discovery, the inert equal-hash receipt, and preserved refusal of
-unproven custody, injected entry races, edits and temporary/destination/alias
-substitution, with generic unrelated descriptor errors. The final lookup fixtures
-hold sampled metadata equal, model pending entry notifications at the closing
-directory read, and check drift precedence for destination disappearance. One
-child process proves a quiet readback under adverse parent runtime options and
-preloads. Slow `test/runner-audit-publication.slow.test.js` owns public Runner/CLI
-metadata and MCP report projection for Git and ordinary directories.
-Its ordinary-directory terminal case reconstructs a failed audit from the real
-journal and checks matching CLI status, MCP status/wait and safe activity without
-replaying discovery or report publication on terminal continuation. Unexpected
-provider probes and agent turns are rejected after terminal failure.
+before ledger acceptance and resumable retry, exact confirmed/pending projection,
+zero/Critical findings, all-mode completion, lost publication acknowledgement with
+its journaled prepared custody, completion binding, and rendering-change and
+custody pauses that keep a suspended checkpoint, with injected effects. Fast
+`test/runner-audit-publication.test.js` owns actual confined artifact replacement,
+prepared-custody and partial-write recovery without replaying accepted discovery,
+the inert equal-hash receipt, and preserved refusal of unproven custody, injected
+entry races, edits and temporary/destination/alias substitution, with generic
+unrelated descriptor errors. The final lookup fixtures hold sampled metadata
+equal, model pending entry notifications at the closing directory read, and check
+drift precedence for destination disappearance. Injected observer replies accept a
+valid closing sample delivered with exit and refuse contradictory or missing
+samples. One child process proves a quiet readback under adverse parent runtime
+options and preloads. Slow `test/runner-audit-publication.slow.test.js` owns
+public Runner/CLI metadata and MCP report projection for Git and ordinary
+directories. Its ordinary-directory terminal case reconstructs a failed audit from
+the real journal and checks matching CLI status, MCP status/wait and safe activity
+without replaying discovery or report publication on terminal continuation.
+Unexpected provider probes and agent turns are rejected after terminal failure.
 Changed and missing protected configuration preserve the exact terminal run,
 diagnosis and revision without provider or report-publication calls
 (`npm run test:slow -- test/runner-audit-publication.slow.test.js`). The slow
 `test/mcp/control-plane.slow.test.js` suite owns actual audit MCP start/respond
 with optional and material clarification and persisted interactive CLI editor
-windows. These real journal/action/lease cases remain outside the fast gate.
-The existing slow CLI/MCP workflow, control-plane, runner and state-stop suites
-retain durable shared-runtime ownership; focused audit tests replace none of them.
+windows. These real journal/action/lease cases remain outside the fast gate. The
+existing slow CLI/MCP workflow, control-plane, runner and state-stop suites retain
+durable shared-runtime ownership; focused audit tests replace none of them.
 
 ## Custom authoring composition
 

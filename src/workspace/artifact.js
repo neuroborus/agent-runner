@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { once } from "node:events";
 import { constants } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { Worker } from "node:worker_threads";
@@ -109,24 +108,50 @@ async function observeDirectory(path, destination, temporary) {
     execArgv: [],
     env: {},
   });
-  const stopped = new Promise((_resolve, reject) => {
-    worker.once("error", reject);
-    worker.once("exit", () =>
-      reject(new Error("Report readback observer stopped.")),
-    );
+  // Replies settle directly because Node drains a complete reply before exit.
+  let pending = null;
+  let failure = null;
+  const fail = (cause) => {
+    failure ??= cause;
+    const slot = pending;
+    pending = null;
+    slot?.reject(failure);
+  };
+  const message = (accept) =>
+    failure
+      ? Promise.reject(failure)
+      : new Promise((resolve, reject) => {
+          pending = { accept, resolve, reject };
+        });
+  worker.on("message", (value) => {
+    const slot = pending;
+    if (!slot)
+      return fail(new Error("Unexpected report readback observer reply."));
+    if (!slot.accept(value))
+      return fail(new Error("Invalid report readback observer reply."));
+    pending = null;
+    slot.resolve(value);
   });
-  stopped.catch(() => {});
-  const message = async () =>
-    (await Promise.race([once(worker, "message"), stopped]))[0];
+  worker.on("error", fail);
+  worker.once("exit", () =>
+    fail(new Error("Report readback observer stopped.")),
+  );
   try {
-    await message();
+    await message((value) => value === null);
   } catch (cause) {
     await worker.terminate();
     throw cause;
   }
   return {
     collect: () => {
-      const result = message();
+      const result = message(
+        (value) =>
+          value !== null &&
+          typeof value === "object" &&
+          typeof value.changed === "boolean" &&
+          typeof value.temporaryOnly === "boolean" &&
+          (!value.temporaryOnly || value.changed),
+      );
       Atomics.store(closing, 0, 1);
       Atomics.notify(closing, 0);
       return result;
