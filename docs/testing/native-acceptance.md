@@ -625,8 +625,16 @@ source-only Claude Code 2.1.345 runs, all three tools completed without native
 refusal. The adapter then rejected source snapshot and control drift after
 workspace `.claude/.cc-writes` appeared between the observations before the
 first scripted reply and after the first tool result. The writer and effective
-storage selector remain unresolved. No Claude Code 2.1.346 retained-CWD outcome
-is recorded yet.
+storage selector remain unresolved.
+
+On 2026-12-13, both selected source-only Claude Code 2.1.346 runs,
+`cwd-retained-linked` and `cwd-retained-sparse`, used a clean checkout at
+`cf9b2eb`, the runner-boundary isolation policy and the existing synthetic
+loopback fixture. Each reported `toolResults: "complete"` and
+`nativeRefusal: "none"`, then failed `directory-source-changed` with
+`ERR_CLAUDE_ISOLATION` and `isolation_workspace_policy`. The failure remains
+current. These runs establish no exact 2.1.346 directory delta, writer, path
+basis, effective storage selector, live result or production repair.
 
 Use the sparse fixture for one operator observation with available authorized
 tooling. Capture the first successful creation, identify the owned process and
