@@ -249,26 +249,6 @@ function assertEvidenceDelivery(request) {
   }
 }
 
-test("uses and persists a configured runner artifact root", async (t) => {
-  const fixture = await createFixture(t, {
-    artifactRoot: "IGNORED_RUNS",
-  });
-
-  const result = await fixture.run();
-
-  assert.equal(result.pipelineState.artifactRoot, "IGNORED_RUNS");
-  assert.equal(
-    result.pipelineState.clarificationPath,
-    join(
-      fixture.projectPath,
-      "IGNORED_RUNS",
-      "agent-runner",
-      "run-1",
-      "clarifications.md",
-    ),
-  );
-});
-
 test("runs the dedicated finalization gate without skill guidance", async (t) => {
   const fixture = await createFixture(t, {
     workWorker: [implementationCompleted(), finalizationPassed("")],
@@ -1764,13 +1744,24 @@ test("falls back when automatic finalization discovery finds no skill", async (t
   );
 });
 
-test("uses an explicitly configured finalization skill", async (t) => {
+test("uses an explicit finalization skill under a configured artifact root", async (t) => {
   const skillPath = ".agents/skills/finalization/SKILL.md";
-  const fixture = await createFixture(t);
+  const fixture = await createFixture(t, { artifactRoot: "IGNORED_RUNS" });
 
   const result = await fixture.run({ finalization: skillPath });
 
   assert.equal(result.pipelineState.workflowState, "DONE");
+  assert.equal(result.pipelineState.artifactRoot, "IGNORED_RUNS");
+  assert.equal(
+    result.pipelineState.clarificationPath,
+    join(
+      fixture.projectPath,
+      "IGNORED_RUNS",
+      "agent-runner",
+      "run-1",
+      "clarifications.md",
+    ),
+  );
   assert.equal(result.pipelineState.settings.finalization, skillPath);
   assert.deepEqual(result.pipelineState.finalizationGuidance, {
     configuredPolicy: skillPath,
