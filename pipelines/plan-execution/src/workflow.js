@@ -7129,12 +7129,10 @@ ${JSON.stringify(correction, null, 2)}`;
               },
             );
           }
+          // Only inventory-bearing outcomes carry trusted commands; skill and
+          // product-decision outcomes have no normalized inventory.
           if (
-            !["SKILL_MISSING", "SKILL_INVALID"].includes(result.status) &&
-            !(
-              correction !== undefined &&
-              result.status === "PRODUCT_DECISION_REQUIRED"
-            ) &&
+            ["PASS", "FAIL", "BLOCKED"].includes(result.status) &&
             activeTrustedCommands(state()).some(
               ({ command }) =>
                 !result.requiredChecks.some(

@@ -466,6 +466,30 @@ typed check evidence. The fast `gate-evidence.test.js` suite owns formatter-boun
 candidate and terminal evidence, rejection of mismatched persisted evidence,
 and verification of a consumed commit without replay.
 
+## Historical validation
+
+The fast `historical-validation.test.js` suite keeps the arbitration,
+product-decision and adjudication disclosure matrices, stagnation history,
+blocked-only retries, all-mode policy-stop precedence, the direct and report
+normalizers, one contained repair without check credit, read-only restatement
+origin, the lazy repair checkpoint, IMPLEMENT and FINALIZE pause-publication
+loss, and a default-mode blocked FINALIZE check retry without check credit.
+
+The slow `historical-recovery.slow.test.js` suite owns the late disclosure
+workflows. Combined primary history survives unchanged containment and
+independent reconstruction. Summary-only, FINALIZE-only and accepted FIX
+disclosures reach later and reconstructed requests in every mode, and content
+repair retains no check credit. Separately, migration 40 initializes missing
+legacy `workReports` as an empty array. Terminal validation
+evidence survives rejection, repair and later steps through exactly two staged
+acknowledgement losses, four FINALIZE runs and two commits. Validation
+migration receives retained terminal history, and trusted placeholder
+disclosures survive a blocked receipt, retry and Runner receipt replacement.
+Run `npm run test:slow -- pipelines/plan-execution/test/historical-recovery.slow.test.js`
+when changing historical work-report retention, disclosure carry-over through
+repair or reconstruction, terminal validation evidence, or trusted placeholder
+replacement.
+
 ## Plan-kind policy
 
 Read the [current contract](#plan-execution-testing).

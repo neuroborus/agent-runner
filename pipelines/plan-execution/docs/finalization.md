@@ -39,8 +39,8 @@ it before the final check. The amended inventory preserves each active check's
 ID and exact command, and its evidence follows the amended order. The existing
 read-only terminal confirmation adopts the resulting validation tuple.
 
-Every non-availability result carries the complete inventory actually used and
-exactly one ordered result for each required check. `PASS` requires every result
+Every `PASS`, `FAIL` and `BLOCKED` result carries the complete inventory
+actually used and exactly one ordered result for each required check. `PASS` requires every result
 to be `PASS` after the runner replaces the exact selected trusted-command
 [placeholders](trusted-validation.md); every other omission, `NOT_RUN`, skip, exclusion,
 substitution, replacement, or weakening is invalid structured output. Evidence is bounded and direct;
@@ -115,6 +115,15 @@ the current procedure output. Guided results identify the frozen
 guidance label in `skillPath`; skill-less `PASS`, `FAIL`, and `BLOCKED`
 results carry no path. A blocked procedure retains resumable environment
 recovery; unavailable frozen guidance requires a new run.
+
+Every active selected Runner-trusted command must appear in the inventory of a
+`PASS`, `FAIL` or `BLOCKED` result from writable `FINALIZE`, its writable
+semantic recovery and read-only correction. A Worker
+`PRODUCT_DECISION_REQUIRED` response sets its inventory, infrastructure, check
+and issue fields to empty arrays and normalizes to its status and decision. In
+every mode it reaches the existing product-decision handler before any trusted
+execution, output correction, arbitration, finalization evidence or commit
+authorization.
 
 `BLOCKED` is reserved for a required check that cannot execute because of an
 external environment constraint and carries bounded reason and evidence. It
