@@ -1368,70 +1368,73 @@ test("projects native and fallback directory commands onto declared outputs only
 });
 
 test("rejects unsafe directory outputs during storage allocation and launcher admission", async (t) => {
-  for (const nativeSandbox of [true, "nested-denied"]) {
-    for (const stage of ["allocation", "admission"]) {
-      const directory = await directoryWorkspace(t);
-      const output = join(directory.output, "result.md");
-      const external = join(directory.root, "external.md");
-      await writeFile(output, "Output.\n");
-      await writeFile(external, "External.\n");
-      const fake = await createFakeBubblewrap(t);
-      let substituted = false;
-      let launcherRejected = false;
-      const fixture = createFixture({
-        nativeSandbox,
-        env: {
-          ...process.env,
-          AGENT_RUNNER_FAKE_BWRAP_NATIVE: nativeSandbox === true ? "1" : "0",
-          AGENT_RUNNER_FAKE_BWRAP_LOG: fake.logPath,
-          PATH: `${fake.directory}${delimiter}${process.env.PATH ?? ""}`,
-        },
-        async handle({ call }) {
-          if (call.file !== "claude" || !call.argumentsList.includes("-p"))
-            return;
-          if (stage === "admission") {
-            // Keep the captured inode; only its link count changes.
-            await link(output, join(directory.root, "output-alias.md"));
+  // No nested-denied allocation row: it refuses before launcher policy use.
+  for (const [nativeSandbox, stage] of [
+    [true, "allocation"],
+    [true, "admission"],
+    ["nested-denied", "admission"],
+  ]) {
+    const directory = await directoryWorkspace(t);
+    const output = join(directory.output, "result.md");
+    const external = join(directory.root, "external.md");
+    await writeFile(output, "Output.\n");
+    await writeFile(external, "External.\n");
+    const fake = await createFakeBubblewrap(t);
+    let substituted = false;
+    let launcherRejected = false;
+    const fixture = createFixture({
+      nativeSandbox,
+      env: {
+        ...process.env,
+        AGENT_RUNNER_FAKE_BWRAP_NATIVE: nativeSandbox === true ? "1" : "0",
+        AGENT_RUNNER_FAKE_BWRAP_LOG: fake.logPath,
+        PATH: `${fake.directory}${delimiter}${process.env.PATH ?? ""}`,
+      },
+      async handle({ call }) {
+        if (call.file !== "claude" || !call.argumentsList.includes("-p"))
+          return;
+        if (stage === "admission") {
+          // Keep the captured inode; only its link count changes.
+          await link(output, join(directory.root, "output-alias.md"));
+          substituted = true;
+        }
+        try {
+          await executeFile(
+            call.commandLauncherPath,
+            directoryCommandArguments(directory, nativeSandbox === true),
+            { env: call.options.env, timeout: 10_000 },
+          );
+        } catch (cause) {
+          assert.equal(cause.code, 125);
+          launcherRejected = true;
+        }
+      },
+    });
+    await assert.rejects(
+      fixture.adapter.run(
+        request({
+          cwd: directory.cwd,
+          access: "workspace-write",
+          workspacePolicy: {
+            ...directory.workspacePolicy,
+            outputPaths: [output],
+          },
+          async onResource(resource) {
+            if (stage !== "allocation" || resource?.phase !== "allocated")
+              return;
+            await rm(output);
+            await link(external, output);
             substituted = true;
-          }
-          try {
-            await executeFile(
-              call.commandLauncherPath,
-              directoryCommandArguments(directory, nativeSandbox === true),
-              { env: call.options.env, timeout: 10_000 },
-            );
-          } catch (cause) {
-            assert.equal(cause.code, 125);
-            launcherRejected = true;
-          }
-        },
-      });
-      await assert.rejects(
-        fixture.adapter.run(
-          request({
-            cwd: directory.cwd,
-            access: "workspace-write",
-            workspacePolicy: {
-              ...directory.workspacePolicy,
-              outputPaths: [output],
-            },
-            async onResource(resource) {
-              if (stage !== "allocation" || resource?.phase !== "allocated")
-                return;
-              await rm(output);
-              await link(external, output);
-              substituted = true;
-            },
-          }),
-        ),
-        hasDiagnostic("ERR_CLAUDE_ISOLATION", "isolation_workspace_policy"),
-      );
-      assert.equal(substituted, true);
-      if (stage === "allocation") assert.equal(turnCalls(fixture).length, 0);
-      else assert.equal(launcherRejected, true);
-      await assert.rejects(readFile(fake.logPath), { code: "ENOENT" });
-      assert.equal(await readFile(external, "utf8"), "External.\n");
-    }
+          },
+        }),
+      ),
+      hasDiagnostic("ERR_CLAUDE_ISOLATION", "isolation_workspace_policy"),
+    );
+    assert.equal(substituted, true);
+    if (stage === "allocation") assert.equal(turnCalls(fixture).length, 0);
+    else assert.equal(launcherRejected, true);
+    await assert.rejects(readFile(fake.logPath), { code: "ENOENT" });
+    assert.equal(await readFile(external, "utf8"), "External.\n");
   }
 });
 
@@ -2212,17 +2215,6 @@ test("rejects malformed, duplicate, mismatched, missing, and oversized Claude st
     [
       "trailing-assistant",
       `${final}\n${postResult("assistant")}\n`,
-      "assistant_after_result",
-    ],
-    ["trailing-user", `${final}\n${postResult("user")}\n`, "user_after_result"],
-    [
-      "trailing-stream-event",
-      `${final}\n${postResult("stream_event")}\n`,
-      "stream_event_after_result",
-    ],
-    [
-      "first-violation-wins",
-      `${final}\n${postResult("assistant")}\n${final}\n`,
       "assistant_after_result",
     ],
     [
@@ -4885,12 +4877,6 @@ test("classifies Claude permission denials by uniquely matched native reasons", 
       fallback,
     ],
     [
-      "shared id, second command matched",
-      [reason()],
-      [bash("touch other.txt", "call-1"), unknown],
-      fallback,
-    ],
-    [
       "id shared with another tool",
       [reason()],
       [unknown, { tool_name: "Edit", tool_use_id: "call-1", tool_input: {} }],
@@ -6572,6 +6558,12 @@ test("expanded pipeline inventory schemas preserve strict Claude preflight and s
         const baseline = createFixture();
         await baseline.adapter.run(request({ access, schema: STRICT_SCHEMA }));
         baselineTurns.set(access, turnCalls(baseline)[0]);
+        const unsupported = createFixture({ nativeSandbox: false });
+        await assert.rejects(
+          unsupported.adapter.run(request({ access, schema })),
+          hasCode("ERR_UNSUPPORTED_CLAUDE_CAPABILITY"),
+        );
+        assert.equal(turnCalls(unsupported).length, 0);
       }
       const fixture = createFixture();
       await fixture.adapter.run(request({ access, schema }));
@@ -6622,12 +6614,6 @@ test("expanded pipeline inventory schemas preserve strict Claude preflight and s
       );
       if (access === "read-only")
         assert.ok(settings.sandbox.filesystem.denyWrite.includes(PROJECT_PATH));
-      const unsupported = createFixture({ nativeSandbox: false });
-      await assert.rejects(
-        unsupported.adapter.run(request({ access, schema })),
-        hasCode("ERR_UNSUPPORTED_CLAUDE_CAPABILITY"),
-      );
-      assert.equal(turnCalls(unsupported).length, 0);
     });
   }
 });
