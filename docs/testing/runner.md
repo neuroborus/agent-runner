@@ -49,10 +49,12 @@ gate, separate exact-artifact package-install check or operator acceptance.
 
 ## Deferred workspace preparation
 
-Fast `test/runner-preparation.test.js` owns deferred audit activation through
-real state and workspace services: bounded creation/boundary validation,
-CLI identity before held traversal, and cancellation before capture or Git
-membership selection can grant provider access. Fast
+Fast `test/runner-preparation.test.js` owns bounded creation/boundary and
+project-overlay validation through real state and workspace services. Slow
+`test/runner-preparation.slow.test.js` owns CLI identity before held traversal,
+durable cancellation before capture or Git membership selection can grant provider
+access, and opaque-exclusion audit completion with issue capture and real-adapter
+normalization (`npm run test:slow -- test/runner-preparation.slow.test.js`). Fast
 `test/state/workspace-preparation.test.js` owns journaled selection, publication,
 and canonical or overlapping lease exclusion. Fast
 `test/workspace/inspection.test.js` owns traversal cancellation, handle cleanup,
@@ -396,25 +398,26 @@ projection, zero/Critical findings, all-mode completion, lost publication
 acknowledgement with its journaled prepared custody, completion binding, and
 rendering-change and custody pauses that keep a suspended checkpoint, with
 injected effects.
-Fast `test/runner-audit-publication.test.js` owns public Runner/CLI metadata and
-MCP report projection for Git and ordinary directories, plus actual
-confined artifact replacement, prepared-custody and partial-write recovery without
-replaying accepted discovery, the inert equal-hash receipt, and preserved
-refusal of unproven custody, injected entry races, edits and
-temporary/destination/alias substitution, with generic unrelated descriptor
-errors. The final lookup fixtures hold sampled metadata equal, model pending
-entry notifications at the closing directory read, and check drift precedence
-for destination disappearance. One child process proves a quiet readback under
-adverse parent runtime options and preloads.
+Fast `test/runner-audit-publication.test.js` owns actual confined artifact
+replacement, prepared-custody and partial-write recovery without replaying
+accepted discovery, the inert equal-hash receipt, and preserved refusal of
+unproven custody, injected entry races, edits and temporary/destination/alias
+substitution, with generic unrelated descriptor errors. The final lookup fixtures
+hold sampled metadata equal, model pending entry notifications at the closing
+directory read, and check drift precedence for destination disappearance. One
+child process proves a quiet readback under adverse parent runtime options and
+preloads. Slow `test/runner-audit-publication.slow.test.js` owns public Runner/CLI
+metadata and MCP report projection for Git and ordinary directories.
 Its ordinary-directory terminal case reconstructs a failed audit from the real
 journal and checks matching CLI status, MCP status/wait and safe activity without
 replaying discovery or report publication on terminal continuation. Unexpected
 provider probes and agent turns are rejected after terminal failure.
 Changed and missing protected configuration preserve the exact terminal run,
-diagnosis and revision without provider or report-publication calls.
-The slow `test/mcp/control-plane.slow.test.js` suite owns actual audit MCP
-start/respond with optional and material clarification and persisted interactive
-CLI editor windows. These real journal/action/lease cases remain outside the fast gate.
+diagnosis and revision without provider or report-publication calls
+(`npm run test:slow -- test/runner-audit-publication.slow.test.js`). The slow
+`test/mcp/control-plane.slow.test.js` suite owns actual audit MCP start/respond
+with optional and material clarification and persisted interactive CLI editor
+windows. These real journal/action/lease cases remain outside the fast gate.
 The existing slow CLI/MCP workflow, control-plane, runner and state-stop suites
 retain durable shared-runtime ownership; focused audit tests replace none of them.
 
@@ -423,9 +426,7 @@ retain durable shared-runtime ownership; focused audit tests replace none of the
 Fast `test/runner-authoring.test.js` owns public custom-authoring composition:
 configured selection before Git, read-only provider declarations, frozen criteria
 and source bindings, source-drift recovery, repository-local clarification ignore
-requirements, artifact-only publication and non-Git commit rejection. Its
-configured case asserts that preflight persists the compact baseline with
-exactly the artifact exemptions and no entries or link resolutions.
+requirements, artifact-only publication and non-Git commit rejection.
 It also covers configuration/artifact collisions without byte replacement,
 protected control destinations and canonical repository-root configuration
 lookup when commit authoring starts from a subdirectory, while explicit,
@@ -434,12 +435,15 @@ directory scope. Supplemental commit-authoring reads tolerate unrelated ignored
 external links while detecting declared source-tree drift.
 Artifact separation also covers effective project overrides of global
 declarations.
+Slow `test/runner-authoring.slow.test.js` owns three disk-backed cases. Its configured
+combined case publishes only the plan and asserts that preflight persists the compact
+baseline with exactly the artifact exemptions and no entries or link resolutions.
 MCP start recovery retains a reserved custom workspace after global plan-kind
 defaults change, while preserving exact-request idempotency.
 A cold attributed Reviewer permission settlement survives a failed terminal
 observation write and a lost acknowledgement in one journaled event, then stays
-provider-free through resume and protected-configuration drift, with matching
-CLI and MCP status projections.
+provider-free through resume and protected-configuration drift, with matching CLI
+and MCP status projections (`npm run test:slow -- test/runner-authoring.slow.test.js`).
 Pipeline-owned `workflow.test.js` covers all three
 custom authoring gates, missing criteria, declaration correction and legacy
 commit defaults with fake effects. Its regressions cover canonical criterion
@@ -953,14 +957,15 @@ complete slow gate remains required for integrated acceptance.
 
 ## Audit publication
 
-Snapshot-race coverage distinguishes adapter control discovery and capture
-from the post-turn baseline, preserves report bytes and receipts across
-reload, and checks matching CLI and MCP evidence and resume refusal. Operator
-stops retain the diagnostic through later inspection failures and configuration
-drift. Audit policy fixtures exercise input-drift precedence, unreconciled
-retirement and propagation of ownership and settlement failures. Shared
-journal and public CLI changes also require the affected
-[slow coverage](slow-gates.md).
+Slow `test/runner-audit-publication.slow.test.js` snapshot races distinguish
+adapter control discovery and capture from the post-turn baseline, preserve report
+bytes and receipts across reload, and match the pause in CLI status and MCP
+status/wait. The adapter races end in terminal failure with matching public
+activity. Only the baseline race pauses; it refuses CLI and MCP resume and reconciles
+operator pause and cancel through later inspection failures and configuration drift.
+Audit policy fixtures exercise input-drift precedence, unreconciled retirement and
+propagation of ownership and settlement failures. Shared journal and public CLI
+changes also require the affected [slow coverage](slow-gates.md).
 
 Read the [current contract](#runner-composition-coverage).
 
