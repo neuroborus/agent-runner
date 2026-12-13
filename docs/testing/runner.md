@@ -766,9 +766,9 @@ outside evidence, untouched or ambiguous presentations, removal of the newest
 repeated round, receipt-bound readback, byte-order-mark answers and no-ops,
 isolation constraints, pristine proof and append capacity before journaling or
 on proof of a prior oversized result.
-The registered init slow suite covers selector-shaped questions and durable large
-baselines, positive slot and outside-Context selection, corrections with stale
-requests and shortening near capacity. It covers submitted transcript drift,
+`test/runner-init-clarification.slow.test.js` covers selector-shaped questions,
+durable large baselines, positive slot and outside-Context selection, corrections
+with stale requests and shortening near capacity. It covers submitted transcript drift,
 including symlink and hard-link rejection at the workspace guard and a snapshot
 that encounters an in-scope alias first. The request, receipt and authorization
 are preserved. CLI status and MCP status/wait retain the blocker after
@@ -819,9 +819,9 @@ role projection in both placements, beyond-cap source and selected-input drift,
 explicit destination evidence, additive reinspection, and authentic version-1
 hash/approval migration without renewed accounting. These pure fixtures create
 no source files or provider turns. Proof-version changes require the ordinary
-gate, both init publication slow suites, registered init lifecycle, orchestration,
-state persistence/journal compatibility and release-pack coverage; the focused
-fixtures replace none of those gates.
+gate, both init publication slow suites, the registered Init lifecycle files,
+orchestration, state persistence/journal compatibility and release-pack coverage;
+the focused fixtures replace none of those gates.
 
 `pipelines/init/test/integrated-publication.slow.test.js` owns real-Git ignore
 semantics and durable multi-resource publication through the public workspace
@@ -853,11 +853,11 @@ beyond the former inspection cap before effects. Lost-root-receipt recovery
 covers both compact records and real version-1 bindings through migration,
 preserving identities, accepted approvals and accounting.
 
-`test/runner-init.slow.test.js` owns registered lifecycle composition: both
-placements' terminal provider failures, including early clarification/proposal,
-review/self-confirmation, repairs over prepared baselines and failed terminal
-confirmation retaining publication. Controlled failures cover exact reservation
-retirement, strict state reload, registry normalization/redaction, consumed
+The [registered Init lifecycle files](slow-gates.md#init-lifecycle) own registered
+lifecycle composition: both placements' terminal provider failures, including early
+clarification/proposal, review/self-confirmation, repairs over prepared baselines and
+failed terminal confirmation retaining publication. Controlled failures cover exact
+reservation retirement, strict state reload, registry normalization/redaction, consumed
 fork/revision/reconstruction accounting, disposition precedence, failed retirement,
 callback persistence, outcome writes and activity publication. A foreground CLI
 case holds a real shared MCP wait through provider rejection and owner release;
@@ -867,11 +867,11 @@ matching reservation/terminal shape policy and legacy absence; registry tests ow
 boundary-only safe diagnosis. Fast session-naming coverage preserves Runner
 callback errors through wrapped/swallowed native failures. These focused cases
 do not attest unrun Runner-owned or live-provider checks.
-The registered lifecycle suite also covers both
+These files also cover both
 placements in independent mode with rerun reuse and downstream consumption;
 the fast proposal mode matrix and the retained external lazy and combined
 reconstruction cases own lazy and combined completion, including lazy
-Reviewer-child absence. It also covers proven unused source-fork recovery
+Reviewer-child absence. They also cover proven unused source-fork recovery
 without repeating possible effects, guidance-last publication, distinct
 terminal confirmation, CLI/MCP setup projections, repeatable guidance,
 resumable rejection of an unsupported configuration version and invalid
@@ -887,7 +887,7 @@ same-run resume and stop settlement, lost prerequisite receipts,
 intervening guidance edits, authorized pre-closure read-scope extension, and
 retired terminal-turn recovery with identity-sensitive provider receipts, frozen
 backend authority, and identical-byte guide substitution after a lost acknowledgement.
-It also owns stop settlement during reserved proposal turns and clarification
+These files also own stop settlement during reserved proposal turns and clarification
 windows, pre-provider inspection rejection with zero provider/publication effects,
 durable CLI/MCP status/wait diagnoses, start and exact-key ownerless resume receipt
 replay, stale/live-owner rejection, transient unchanged-input recovery, post-turn
@@ -932,7 +932,7 @@ Publication preparation read rejection retains approvals
 without reserving an effect.
 Proposal-policy source-read rejection remains distinct from invalid provider
 content; persistent inspection rejection during stop settlement retains diagnosis.
-It retains interrupted question/decision publication, structured decision answers
+They retain interrupted question/decision publication, structured decision answers
 with frozen selections and renewed gates, and concrete CLI/MCP blocker projections.
 Successful provider-requested reconstruction during proposal and inactivity
 reconstruction during terminal confirmation settle without reforking; an
@@ -941,16 +941,16 @@ resumable CLI/MCP pause before another provider invocation. Managed
 guidance coverage verifies the exact finalization path and preserved local text;
 the fast proposal suite also verifies metadata replacement when that path changes
 on rerun.
-The fast clarification lifecycle suite owns exact append-hash replay and
-intervening-edit rejection for both shared append operations; the pure proposal
-suite covers exceptional decision contracts at every post-closure proposal gate.
-It uses neutral directories,
-fake providers and a controlled directory publisher; the workspace tests retain
-native publication safety ownership. Run it for init lifecycle, setup lease or
-guidance integration changes, in addition to the affected prerequisite suites.
-Provider/native-platform acceptance remains opt-in. Inspection-stop changes also
-affect CLI/MCP workflow and control-plane
-slow coverage, release packing and separate installed-package acceptance; the
+The fast clarification lifecycle suite owns exact append-hash replay and intervening-edit
+rejection for both shared append operations; the pure proposal suite covers exceptional decision
+contracts at every post-closure proposal gate. The Init lifecycle files use neutral directories,
+fake providers and a controlled directory publisher; the workspace tests retain native
+publication safety ownership. Run all four [Init lifecycle files](slow-gates.md#init-lifecycle)
+for Init lifecycle, setup lease or guidance integration changes, in addition to the affected
+prerequisite suites. Provider/native-platform acceptance remains opt-in. Init inspection-stop
+changes select `test/runner-init-recovery.slow.test.js`, and after a submitted answer also
+`test/runner-init-clarification.slow.test.js`; they also affect CLI/MCP workflow and
+control-plane slow coverage, release packing and separate installed-package acceptance; the
 complete slow gate remains required for integrated acceptance.
 
 ## Audit publication

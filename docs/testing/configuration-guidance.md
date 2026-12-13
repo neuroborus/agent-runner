@@ -94,8 +94,9 @@ Fast configuration loading and clarification lifecycle coverage own the existing
 bounded-file guards' finite constraint metadata while retaining their error
 codes. Configuration coverage also distinguishes explicit missing-file metadata
 from valid implicit absence. These read-contract fixtures establish no init pause/resume behavior or
-live-provider acceptance. Guidance integration changes also require the
-registered init slow suite; runtime-resource changes retain release-pack coverage.
+live-provider acceptance. Guidance integration changes also require all four
+[registered Init lifecycle files](slow-gates.md#init-lifecycle); runtime-resource
+changes retain release-pack coverage.
 
 ## Runner configuration
 
