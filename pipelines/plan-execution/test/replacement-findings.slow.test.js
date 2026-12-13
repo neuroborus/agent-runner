@@ -778,16 +778,143 @@ test("a consumed commit retains its saved legacy terminal finding review", async
   const checkpoint = await createFindingOverrideCheckpoint(t, {
     checkpoint: "CONFIRM",
     evidenceOnly: "override",
+    reuseFinalizationReceipt: true,
   });
-  assert.equal(
-    checkpoint.result.pause?.reason,
-    "finalization_evidence_rejected",
+  const {
+    f,
+    commits,
+    owned,
+    replacement,
+    fingerprint,
+    action,
+    result,
+    evidenceRejections,
+    evidenceFinalizations,
+  } = checkpoint;
+  assert.ok(evidenceRejections > 0);
+  const { patch } = f.transitions.find(
+    ({ options }) => options.activity?.kind === "evidence-rejected",
   );
-  const { legacy } = await createLegacyFindingReviewCheckpoint(checkpoint);
+  const recovery = patch.pipelineState;
+  assert.equal(recovery.workflowState, "FINALIZE");
+  assert.deepEqual(recovery.previousFindings, [owned]);
+  assert.deepEqual(recovery.findingOverrides, [
+    createContentFindingOverride(owned, fingerprint),
+  ]);
+  assert.deepEqual(recovery.finalizationRecovery.feedback.findings, [
+    replacement,
+  ]);
+  assert.equal(recovery.candidateReviewedFingerprint, fingerprint);
+  assert.equal(result.pause?.reason, "finalization_evidence_rejected");
+  assert.equal(evidenceFinalizations, 3);
+  assert.equal(commits(), 1);
+  const pausedPredecessor = atRepairVersions(
+    JSON.parse(JSON.stringify(result)),
+    33,
+    49,
+  );
+  delete pausedPredecessor.pipelineState.candidateReviewResult
+    .findingFingerprints;
+  pausedPredecessor.pipelineState.findingOverrides =
+    pausedPredecessor.pipelineState.findingOverrides.map(
+      ({ findingId, fingerprint }) => ({ findingId, fingerprint }),
+    );
+  for (const entry of pausedPredecessor.pipelineState.replacementExecution
+    .findingAccounting)
+    entry.findingOverrides = entry.findingOverrides.map(
+      ({ findingId, fingerprint }) => ({ findingId, fingerprint }),
+    );
+  const saved = preparePipelineMigration(
+    pausedPredecessor,
+    planExecutionPipeline,
+  );
+  assert.deepEqual(saved.pipelineState, {
+    ...pausedPredecessor.pipelineState,
+    candidateReviewResult: {
+      ...pausedPredecessor.pipelineState.candidateReviewResult,
+      legacyOverrideFindingIds: [owned.id],
+    },
+  });
+  assert.deepEqual(saved.pause, result.pause);
+  planExecutionPipeline.workflow.validateRun(saved);
+  planExecutionPipeline.validateResumeAction(saved, action);
+  assert.ok(
+    planExecutionPipeline.projections
+      .pause(saved)
+      .nextActions.some(
+        ({ action }) =>
+          action?.type === "override-finding" && action.findingId === owned.id,
+      ),
+  );
+
+  const terminal = await createLegacyFindingReviewCheckpoint(checkpoint);
+  const { completed, legacy } = terminal;
+  assert.equal(terminal.evidenceFinalizations, 4);
+  assert.equal(terminal.evidenceRejections, 4);
+  assert.equal(
+    completed.pipelineState.reviewResult.validationChange,
+    "REJECTED",
+  );
+  assert.deepEqual(completed.pipelineState.previousFindings, [owned]);
+  assert.deepEqual(completed.pipelineState.reviewResult.findingReview, {
+    findings: [replacement],
+    finalizationFindingIds: [owned.id],
+  });
+  assert.deepEqual(completed.pipelineState.findingOverrides, [
+    createContentFindingOverride(owned, fingerprint),
+    {
+      findingId: owned.id,
+      fingerprint,
+      findingFingerprint: hash(JSON.stringify(replacement)),
+    },
+  ]);
+  assert.throws(
+    () =>
+      planExecutionPipeline.validateCheckpoint(
+        atRepairVersions(completed, 33, 49),
+      ),
+    /Scoped finding evidence requires execution state 50/u,
+  );
+  const missingTerminalOverride = structuredClone(completed);
+  missingTerminalOverride.pipelineState.findingOverrides.pop();
+  assert.throws(() =>
+    planExecutionPipeline.workflow.validateRun(missingTerminalOverride),
+  );
+  const missingCandidateOverride = structuredClone(completed);
+  missingCandidateOverride.pipelineState.findingOverrides.shift();
+  for (const entry of missingCandidateOverride.pipelineState
+    .replacementExecution.findingAccounting)
+    entry.findingOverrides = entry.findingOverrides.filter(
+      (grant) =>
+        grant.contentFindingFingerprint !== hash(JSON.stringify(owned)),
+    );
+  assert.throws(() =>
+    planExecutionPipeline.workflow.validateRun(missingCandidateOverride),
+  );
+  const missingTerminalFindings = structuredClone(completed);
+  delete missingTerminalFindings.pipelineState.reviewResult.findingReview;
+  missingTerminalFindings.pipelineState.findingOverrides.pop();
+  assert.equal(commitGatePassed(missingTerminalFindings.pipelineState), false);
+  assert.throws(() =>
+    planExecutionPipeline.workflow.validateRun(missingTerminalFindings),
+  );
+  assert.throws(
+    () => planExecutionPipeline.validateCheckpoint(missingTerminalFindings),
+    /Rejected terminal review requires finding evidence/u,
+  );
+  assert.equal(completed.pipelineState.workflowState, "DONE");
+  assert.equal(commits(), 2);
+
   const { pipelineState } = preparePipelineMigration(
     legacy,
     planExecutionPipeline,
   );
+  assert.deepEqual(pipelineState.reviewResult.findingReview, { legacy: true });
+  assert.deepEqual(
+    pipelineState.pendingCommit,
+    legacy.pipelineState.pendingCommit,
+  );
+  assert.equal(commitGatePassed(pipelineState), true);
   const { store, open, lease, state, statePath, eventsPath, readBytes } =
     await repairPauseStore(
       t,

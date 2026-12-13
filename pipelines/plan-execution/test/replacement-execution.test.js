@@ -85,10 +85,8 @@ import {
   createFindingOverrideBatch,
   createFindingOverrideCheckpoint,
   createFixture,
-  createLegacyFindingReviewCheckpoint,
   createPrimaryFindingAnswerCheckpoints,
   createReplacementWorkflowFixture as fixture,
-  createSiblingDisputeAnswerCheckpoints,
   finalizationPassed,
   hash,
   implementationCompleted,
@@ -825,40 +823,6 @@ test("operator grants for distinct same-ID findings survive replacement reconver
   assert.equal(commitGatePassed(state), true);
 });
 
-test("answer recovery keeps a sibling-local dispute through combined primary convergence", async (t) => {
-  const { f, owned, local, disputes, resume } =
-    await createSiblingDisputeAnswerCheckpoints(t);
-
-  const { result, reportedPrimary, conflictReviews } = await resume();
-  assert.equal(
-    result.pause?.reason,
-    "output_exhausted",
-    JSON.stringify(result.pause),
-  );
-  assert.equal(result.pause.resumeState, "RESOLVE_FINDINGS");
-  assert.ok(reportedPrimary);
-  assert.equal(conflictReviews, 2);
-  assert.deepEqual(result.pipelineState.findings, [owned]);
-  assert.deepEqual(result.pipelineState.pendingDisputes, []);
-  const withdrawal = result.pipelineState.workReports.find(
-    ({ phase }) => phase === "RECONSIDER_DISPUTES",
-  );
-  assert.equal(withdrawal.decisions[0].direction, "WITHDRAW");
-  const confirmation = f.transitions.find(({ patch }) =>
-    patch?.pipelineState?.primaryFindings.some(
-      ({ problem }) => problem === owned.problem,
-    ),
-  ).patch.pipelineState;
-  assert.deepEqual(confirmation.pendingDisputes, disputes);
-  assert.deepEqual(confirmation.disputeCounts, { R1: 1 });
-  assert.deepEqual(confirmation.reviewReconsideration, []);
-  assert.deepEqual(confirmation.previousFindings, [local]);
-  assert.deepEqual(confirmation.sameFindingRounds, { R1: 1 });
-  const [record] = confirmation.replacementExecution.findingAccounting;
-  assert.deepEqual(record.pendingDisputes, []);
-  assert.deepEqual(record.sameFindingRounds, { R1: 1 });
-});
-
 async function assertFullBatchDispute(t, direction) {
   const { f } = await fixture(t, { mode: "independent" });
   const full = reviewFindings(
@@ -950,62 +914,46 @@ for (const direction of ["UPHOLD", "WITHDRAW"]) {
     assertFullBatchDispute(t, direction));
 }
 
-for (const atomicAssessment of [false, true]) {
-  test(`primary repairs retain the stable count across a compatible answer on ${atomicAssessment ? "an atomic" : "a replacement"} lineage`, async (t) => {
-    const { paused, interrupted, local, resume } =
-      await createPrimaryFindingAnswerCheckpoints(t, { atomicAssessment });
-    const predecessor = atRepairVersions(structuredClone(paused), 33, 49);
-    delete predecessor.pipelineState.findingHistory;
-    const migrated = preparePipelineMigration(
-      predecessor,
-      planExecutionPipeline,
-    );
-    assert.equal(
-      migrated.pipelineStateVersion,
-      planExecutionPipeline.stateVersion,
-    );
-    assert.deepEqual(migrated.pipelineState, predecessor.pipelineState);
-    assert.deepEqual(migrated.pause, paused.pause);
-    assert.equal(interrupted.pause?.reason, "output_exhausted");
-    assert.equal(
-      interrupted.pipelineStateVersion,
-      planExecutionPipeline.stateVersion,
-    );
-    assert.equal(interrupted.pipelineState.compatibilityCheckRequired, true);
-    planExecutionPipeline.workflow.validateRun(interrupted);
-    assert.throws(
-      () =>
-        planExecutionPipeline.validateCheckpoint(
-          atRepairVersions(interrupted, 33, 49),
-        ),
-      /Scoped finding evidence requires execution state 50/u,
-    );
-    const { result, repairs, confirmations } = await resume();
-    assert.equal(
-      result.pause?.reason,
-      "no_progress",
-      JSON.stringify(result.pause),
-    );
-    assert.equal(result.pause.resumeState, "CHECK_AND_FIX");
-    assert.deepEqual(result.pause.findingIds, [local.id]);
-    assert.equal(repairs, 3);
-    assert.equal(confirmations, 3);
-    assert.deepEqual(result.pipelineState.primaryFindings, [local]);
-    assert.deepEqual(result.pipelineState.sameFindingRounds, { R1: 3 });
-    if (atomicAssessment) {
-      assert.deepEqual(
-        result.pipelineState.effectivePlanRevisions.revisions,
-        [],
-      );
-    } else {
-      assert.deepEqual(
-        result.pipelineState.replacementExecution.findingAccounting[0]
-          .sameFindingRounds,
-        {},
-      );
-    }
-  });
-}
+test("primary repairs retain the stable count across a compatible answer on an atomic lineage", async (t) => {
+  const { paused, interrupted, local, resume } =
+    await createPrimaryFindingAnswerCheckpoints(t, { atomicAssessment: true });
+  const predecessor = atRepairVersions(structuredClone(paused), 33, 49);
+  delete predecessor.pipelineState.findingHistory;
+  const migrated = preparePipelineMigration(predecessor, planExecutionPipeline);
+  assert.equal(
+    migrated.pipelineStateVersion,
+    planExecutionPipeline.stateVersion,
+  );
+  assert.deepEqual(migrated.pipelineState, predecessor.pipelineState);
+  assert.deepEqual(migrated.pause, paused.pause);
+  assert.equal(interrupted.pause?.reason, "output_exhausted");
+  assert.equal(
+    interrupted.pipelineStateVersion,
+    planExecutionPipeline.stateVersion,
+  );
+  assert.equal(interrupted.pipelineState.compatibilityCheckRequired, true);
+  planExecutionPipeline.workflow.validateRun(interrupted);
+  assert.throws(
+    () =>
+      planExecutionPipeline.validateCheckpoint(
+        atRepairVersions(interrupted, 33, 49),
+      ),
+    /Scoped finding evidence requires execution state 50/u,
+  );
+  const { result, repairs, confirmations } = await resume();
+  assert.equal(
+    result.pause?.reason,
+    "no_progress",
+    JSON.stringify(result.pause),
+  );
+  assert.equal(result.pause.resumeState, "CHECK_AND_FIX");
+  assert.deepEqual(result.pause.findingIds, [local.id]);
+  assert.equal(repairs, 3);
+  assert.equal(confirmations, 3);
+  assert.deepEqual(result.pipelineState.primaryFindings, [local]);
+  assert.deepEqual(result.pipelineState.sameFindingRounds, { R1: 3 });
+  assert.deepEqual(result.pipelineState.effectivePlanRevisions.revisions, []);
+});
 
 for (const [checkpoint, atomicAssessment, evidenceOnly, unchangedRepair] of [
   ["REVIEW", false, false],
@@ -1013,22 +961,19 @@ for (const [checkpoint, atomicAssessment, evidenceOnly, unchangedRepair] of [
   ["REVIEW", true, false],
   ["REVIEW", true, false, true],
   ["CONFIRM", false, "retry"],
-  ["CONFIRM", false, "override"],
   ["CONFIRM", true, "mixed"],
   ["CONFIRM", true, "bounded"],
 ]) {
   const behavior =
-    evidenceOnly === "override"
-      ? "terminal evidence can be overridden after exhaustion without replacing the candidate override"
-      : evidenceOnly === "mixed"
-        ? "mixed evidence rejection preserves the exact candidate override through repair on an atomic lineage"
-        : evidenceOnly === "bounded"
-          ? "mixed fix and dispute retains its deferred payload with 32 candidate overrides"
-          : evidenceOnly
-            ? "evidence-only rejection retains exact candidate approval"
-            : unchangedRepair
-              ? "an unchanged repair after a compatible answer retains the exact candidate override"
-              : `a same-ID finding after a compatible answer needs its own override at ${checkpoint}${atomicAssessment ? " on an atomic lineage" : ""}`;
+    evidenceOnly === "mixed"
+      ? "mixed evidence rejection preserves the exact candidate override through repair on an atomic lineage"
+      : evidenceOnly === "bounded"
+        ? "mixed fix and dispute retains its deferred payload with 32 candidate overrides"
+        : evidenceOnly
+          ? "evidence-only rejection retains exact candidate approval"
+          : unchangedRepair
+            ? "an unchanged repair after a compatible answer retains the exact candidate override"
+            : `a same-ID finding after a compatible answer needs its own override at ${checkpoint}${atomicAssessment ? " on an atomic lineage" : ""}`;
   test(behavior, async (t) => {
     const evidence = await createFindingOverrideCheckpoint(t, {
       checkpoint,
@@ -1046,7 +991,6 @@ for (const [checkpoint, atomicAssessment, evidenceOnly, unchangedRepair] of [
       disputed,
       candidateFindings,
       fingerprint,
-      action,
       result,
       evidenceRejections,
       evidenceFinalizations,
@@ -1143,125 +1087,7 @@ for (const [checkpoint, atomicAssessment, evidenceOnly, unchangedRepair] of [
         replacement,
       ]);
       assert.equal(recovery.candidateReviewedFingerprint, fingerprint);
-      let completed = result;
-      if (evidenceOnly === "override") {
-        assert.equal(result.pause?.reason, "finalization_evidence_rejected");
-        assert.equal(evidenceFinalizations, 3);
-        assert.equal(commits(), 1);
-        const predecessor = atRepairVersions(
-          JSON.parse(JSON.stringify(result)),
-          33,
-          49,
-        );
-        delete predecessor.pipelineState.candidateReviewResult
-          .findingFingerprints;
-        predecessor.pipelineState.findingOverrides =
-          predecessor.pipelineState.findingOverrides.map(
-            ({ findingId, fingerprint }) => ({ findingId, fingerprint }),
-          );
-        for (const entry of predecessor.pipelineState.replacementExecution
-          .findingAccounting)
-          entry.findingOverrides = entry.findingOverrides.map(
-            ({ findingId, fingerprint }) => ({ findingId, fingerprint }),
-          );
-        const saved = preparePipelineMigration(
-          predecessor,
-          planExecutionPipeline,
-        );
-        assert.deepEqual(saved.pipelineState, {
-          ...predecessor.pipelineState,
-          candidateReviewResult: {
-            ...predecessor.pipelineState.candidateReviewResult,
-            legacyOverrideFindingIds: [owned.id],
-          },
-        });
-        assert.deepEqual(saved.pause, result.pause);
-        planExecutionPipeline.workflow.validateRun(saved);
-        planExecutionPipeline.validateResumeAction(saved, action);
-        assert.ok(
-          planExecutionPipeline.projections
-            .pause(saved)
-            .nextActions.some(
-              ({ action }) =>
-                action?.type === "override-finding" &&
-                action.findingId === owned.id,
-            ),
-        );
-        const terminal = await createLegacyFindingReviewCheckpoint(evidence);
-        completed = terminal.completed;
-        assert.equal(terminal.evidenceFinalizations, 4);
-        assert.equal(terminal.evidenceRejections, 4);
-        assert.equal(
-          completed.pipelineState.reviewResult.validationChange,
-          "REJECTED",
-        );
-        assert.deepEqual(completed.pipelineState.previousFindings, [owned]);
-        assert.deepEqual(completed.pipelineState.reviewResult.findingReview, {
-          findings: [replacement],
-          finalizationFindingIds: [owned.id],
-        });
-        assert.deepEqual(completed.pipelineState.findingOverrides, [
-          createContentFindingOverride(owned, fingerprint),
-          {
-            findingId: owned.id,
-            fingerprint,
-            findingFingerprint: hash(JSON.stringify(replacement)),
-          },
-        ]);
-        assert.throws(
-          () =>
-            planExecutionPipeline.validateCheckpoint(
-              atRepairVersions(completed, 33, 49),
-            ),
-          /Scoped finding evidence requires execution state 50/u,
-        );
-        const missingTerminalOverride = structuredClone(completed);
-        missingTerminalOverride.pipelineState.findingOverrides.pop();
-        assert.throws(() =>
-          planExecutionPipeline.workflow.validateRun(missingTerminalOverride),
-        );
-        const missingCandidateOverride = structuredClone(completed);
-        missingCandidateOverride.pipelineState.findingOverrides.shift();
-        for (const entry of missingCandidateOverride.pipelineState
-          .replacementExecution.findingAccounting)
-          entry.findingOverrides = entry.findingOverrides.filter(
-            (grant) =>
-              grant.contentFindingFingerprint !== hash(JSON.stringify(owned)),
-          );
-        assert.throws(() =>
-          planExecutionPipeline.workflow.validateRun(missingCandidateOverride),
-        );
-        const missingTerminalFindings = structuredClone(completed);
-        delete missingTerminalFindings.pipelineState.reviewResult.findingReview;
-        missingTerminalFindings.pipelineState.findingOverrides.pop();
-        assert.equal(
-          commitGatePassed(missingTerminalFindings.pipelineState),
-          false,
-        );
-        assert.throws(() =>
-          planExecutionPipeline.workflow.validateRun(missingTerminalFindings),
-        );
-        assert.throws(
-          () =>
-            planExecutionPipeline.validateCheckpoint(missingTerminalFindings),
-          /Rejected terminal review requires finding evidence/u,
-        );
-
-        const { legacy } = terminal;
-        const migrated = preparePipelineMigration(
-          legacy,
-          planExecutionPipeline,
-        );
-        assert.deepEqual(migrated.pipelineState.reviewResult.findingReview, {
-          legacy: true,
-        });
-        assert.deepEqual(
-          migrated.pipelineState.pendingCommit,
-          legacy.pipelineState.pendingCommit,
-        );
-        assert.equal(commitGatePassed(migrated.pipelineState), true);
-      }
-      assert.equal(completed.pipelineState.workflowState, "DONE");
+      assert.equal(result.pipelineState.workflowState, "DONE");
       assert.equal(commits(), 2);
       return;
     }
@@ -1714,33 +1540,6 @@ test("an interrupted clarification-bound plan rejection resumes without discover
   assert.equal(captured.size, 0);
   assert.equal(restored.size, 0);
   assert.equal(commits(), 0);
-});
-
-test("a compatible answer on an amended sibling refreshes selected revision evidence without restoring committed work", async (t) => {
-  const { f, captured, restored, commits } = await fixture(t, {
-    lateDecisionStep: 2,
-    amendment: 2,
-  });
-  const paused = await f.run();
-  assert.equal(paused.pause?.reason, "product_decision_required");
-  assert.equal(commits(), 1);
-  f.writeClarification(`${f.readClarification()}Behavior A.\n`);
-  const result = await f.run();
-  assert.equal(
-    result.pipelineState.workflowState,
-    "DONE",
-    JSON.stringify(result.pause),
-  );
-  assert.equal(commits(), 2);
-  assert.equal(captured.size, 1);
-  assert.equal(restored.size, 1);
-  assert.equal(
-    result.pipelineState.effectiveValidation[0].worker.binding.step,
-    2,
-  );
-  assert.doesNotThrow(() =>
-    normalizeExecutionState(structuredClone(result.pipelineState)),
-  );
 });
 
 test("combined reconstructs a correction-grown split after interrupted restoration without renewing accounting", async (t) => {

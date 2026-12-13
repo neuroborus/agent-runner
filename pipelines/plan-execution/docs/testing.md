@@ -352,24 +352,32 @@ genuine legacy receipts through migration and rejects forged receipt downgrades
 at append and cold replay. Legacy migration cases bind a journaled content
 grant to its original payload, require the recorded disposition for an evicted
 evidence grant, and retain the saved terminal review of a consumed commit.
-Both tiers share the injected replacement workflow, override-batch setup,
-and evidence-rejection and consumed-commit checkpoint builders.
+The same case owns the exhausted terminal evidence override: its evidence
+rejection, legacy override migration and resume projection, and refusals of a
+consumed terminal result that lacks its override or finding evidence.
+Both tiers share the injected replacement workflow, override-batch setup and
+evidence-rejection checkpoint builder; the consumed-commit builder is slow-only.
 Run `npm run test:slow -- pipelines/plan-execution/test/replacement-findings.slow.test.js`
 when changing historical finding dispositions, retained override replay,
-legacy finding migration or consumed-commit recovery that depends on retained
-finding receipts.
+legacy finding migration, terminal evidence overrides or consumed-commit
+recovery that depends on retained finding receipts.
 
-The fast replacement suite keeps compatible-answer routing, sibling disputes,
-interruption policy, and stable primary repair counts on atomic and replacement
-lineages under injected effects. The slow `replacement-answers.slow.test.js`
-suite builds the same checkpoints and verifies exact cancellation settlement
-and cold replay before and after the compatibility receipt, at blocked
-`IMPLEMENT`, and at resumed `CHECK_AND_FIX`. It retains the applicable
+The fast replacement suite keeps compatible-answer routing, full-batch
+disputes, interruption policy, and the stable primary repair count on an atomic
+lineage under injected effects. The slow `replacement-answers.slow.test.js`
+suite owns the replacement-lineage checkpoints. It verifies exact cancellation
+settlement and cold replay before and after the compatibility receipt, at
+blocked `IMPLEMENT`, and at resumed `CHECK_AND_FIX`. It retains the applicable
 predecessor envelopes and rejects forged versions of the direct and
-operator-retained implementation pauses.
+operator-retained implementation pauses. The same checkpoints resume a
+sibling-local dispute through combined primary convergence and keep the stable
+replacement-lineage repair count with its predecessor migration. The suite also
+refreshes selected revision evidence after a compatible answer on an amended
+sibling without restoring committed work.
 Run `npm run test:slow -- pipelines/plan-execution/test/replacement-answers.slow.test.js`
 when changing replacement answer settlement, retained implementation pauses,
-or migration and replay of these cancellation histories.
+sibling-dispute or repair-count recovery after an answer, or migration and
+replay of these cancellation histories.
 
 The slow `replacement-repair.slow.test.js` suite migrates the released
 fingerprint-free `IMPLEMENT` repair pause from envelopes 30 and 31 through a

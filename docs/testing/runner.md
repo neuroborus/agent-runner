@@ -667,15 +667,16 @@ cold final commit verification without renewing consumed authority. Genuine
 legacy receipts survive migration while unsupported downgrades fail at append
 and cold replay. The same suite verifies legacy content-grant payload binding,
 replays the recorded disposition for an evicted evidence grant and rejects its
-forged history, and preserves the consumed commit's saved terminal review.
-The [execution testing guide](../../pipelines/plan-execution/docs/testing.md#replacement-execution)
+forged history, and preserves the consumed commit's saved terminal review after
+an exhausted terminal evidence override and missing-evidence refusals. The [execution testing guide](../../pipelines/plan-execution/docs/testing.md#replacement-execution)
 owns the targeted invocation.
 
 Exact cancellation settlement and cold replay during replacement answer recovery
 belong to `pipelines/plan-execution/test/replacement-answers.slow.test.js`. It
 covers both sides of the compatibility receipt, blocked `IMPLEMENT`, and
 resumed `CHECK_AND_FIX`, retaining predecessor envelopes and refusing forged
-implementation pause versions. The [execution testing guide](../../pipelines/plan-execution/docs/testing.md#replacement-execution)
+implementation pause versions. It also owns sibling-dispute resume, the
+replacement-lineage repair count and migration, and the amended-sibling answer. The [execution testing guide](../../pipelines/plan-execution/docs/testing.md#replacement-execution)
 owns the targeted invocation.
 
 `pipelines/plan-execution/test/replacement-repair.slow.test.js` owns stop
@@ -701,12 +702,11 @@ restoration, inaccessible binary sources and absent admission support without
 candidate removal, versioned sibling finding decisions, same-ID active version
 changes and precedence, bounded overrides and disputes, revision-discovery
 capacity and product-decision outcomes, evidence binding and terminal-review
-acceptance and refusal, compatible-answer resume before and after
-a role receipt in all modes, sibling disputes and stable primary repair counts
-across that resume, refresh after a verified sibling, and renamed owned-finding
+acceptance and refusal, compatible-answer resume before and after a role receipt
+in all modes, its atomic-lineage primary repair count, and renamed owned-finding
 rejection, interrupted clarification-bound plan rejection before any new effects,
 correction-grown splits with interrupted restoration and revision-discovery
-answers in all modes, clarification after an amendment on a later sibling,
+answers in all modes,
 and suspended versioned reconsideration requests across reconstruction, mixed
 fix/dispute refinement in independent and combined modes through interrupted
 restoration and recorded withdrawal,
