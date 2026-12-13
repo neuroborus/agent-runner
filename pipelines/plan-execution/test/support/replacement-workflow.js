@@ -95,6 +95,9 @@ export async function createReplacementWorkflowFixture(
     postCaptureLines = 1,
   } = {},
 ) {
+  const crashes = [crash].flat();
+  let interruptions = 0;
+  const interrupts = (kind) => crashes[interruptions] === kind;
   let failed = false;
   let amended = false;
   let rejectedPlan = false;
@@ -159,9 +162,12 @@ export async function createReplacementWorkflowFixture(
       if (request.access === "local-commit") commits++;
     },
     onCommitVerify() {
-      if (crash === "commit" && !failed) {
+      if (interrupts("commit")) {
         failed = true;
-        throw new Error("Interrupted verification");
+        interruptions++;
+        throw Object.assign(new Error("Interrupted verification"), {
+          code: "ERR_TEST_INTERRUPTED_VERIFICATION",
+        });
       }
     },
     onTransition(run) {
@@ -240,42 +246,42 @@ export async function createReplacementWorkflowFixture(
         });
       }
       if (
-        crash === "assessment" &&
-        !failed &&
+        interrupts("assessment") &&
         run.pipelineState.commitSizeAssessment.lineages[0]?.attempts[0]?.result
           ?.decision === "SPLIT" &&
         run.pipelineState.effectivePlanRevisions.revisions.length === 0
       ) {
         failed = true;
+        interruptions++;
         throw new Error("Interrupted assessment publication");
       }
       if (
-        crash === "acceptance" &&
-        !failed &&
+        interrupts("acceptance") &&
         run.pipelineState.effectivePlanRevisions.revisions.at(-1)?.accepted
       ) {
         failed = true;
+        interruptions++;
         throw new Error("Interrupted acceptance publication");
       }
       if (
-        crash === "input-acceptance" &&
-        !failed &&
+        interrupts("input-acceptance") &&
         run.pipelineState.replacementExecution.inputChanges.at(-1)
           ?.validation &&
         run.pipelineState.replacementExecution.inputChanges.at(-1).reports
           .length
       ) {
         failed = true;
+        interruptions++;
         throw new Error("Interrupted input acceptance");
       }
       if (
-        crash === "input-review" &&
-        !failed &&
+        interrupts("input-review") &&
         run.pipelineState.replacementExecution.inputChanges
           .at(-1)
           ?.reports.some(({ status }) => status === "FINDINGS")
       ) {
         failed = true;
+        interruptions++;
         throw new Error("Interrupted input-review publication");
       }
       if (
@@ -556,8 +562,9 @@ export async function createReplacementWorkflowFixture(
           result: await f.runtime.git.snapshot({ allowedPaths: [] }),
         });
       }
-      if (crash === "restore" && !failed) {
+      if (interrupts("restore")) {
         failed = true;
+        interruptions++;
         throw new Error("Interrupted restoration publication");
       }
       return { run: f.currentRun, receipt: restored.get(operationId) };

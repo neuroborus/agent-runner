@@ -2145,36 +2145,92 @@ for (const mode of ["lazy", "independent", "combined"]) {
   });
 }
 
-for (const crash of ["assessment", "acceptance", "restore", "commit"]) {
-  test(`reconstruction after interrupted ${crash} retains saved work and does not replay commits`, async (t) => {
-    const { f, captured, restored, commits } = await fixture(t, {
-      crash,
-      reuseFinalizationReceipt: true,
-    });
-    if (crash === "commit") {
-      const stopped = await f.run();
-      assert.equal(stopped.pause.reason, "commit_failed");
-      assert.equal(stopped.pipelineState.pendingCommit.status, "consumed");
-      assert.equal(commits(), 1);
-    } else {
-      await assert.rejects(f.run(), /Interrupted/u);
-    }
-    const result = await f.run();
-    assert.equal(
-      result.pipelineState.workflowState,
-      "DONE",
-      JSON.stringify(result.pause),
-    );
-    assert.equal(commits(), 2);
-    assert.equal(captured.size, 1);
-    assert.equal(restored.size, 1);
-    assert.equal(result.pipelineState.completedCommits.length, 2);
-    assert.equal(
-      result.pipelineState.commitSizeAssessment.lineages[0].attempts.length,
-      1,
-    );
+test("reconstruction after ordered interruptions retains saved work and does not replay commits", async (t) => {
+  const { f, captured, restored, commits } = await fixture(t, {
+    crash: ["assessment", "acceptance", "restore", "commit"],
+    reuseFinalizationReceipt: true,
   });
-}
+  const assertNoEffects = () => {
+    assert.equal(captured.size, 0);
+    assert.equal(restored.size, 0);
+    assert.equal(commits(), 0);
+  };
+
+  await assert.rejects(f.run(), /Interrupted assessment publication/u);
+  let state = f.currentRun.pipelineState;
+  const [lineage] = state.commitSizeAssessment.lineages;
+  assert.equal(lineage.attempts.length, 1);
+  assert.equal(lineage.attempts[0].result.decision, "SPLIT");
+  assert.deepEqual(state.effectivePlanRevisions.revisions, []);
+  assertNoEffects();
+  const attempts = structuredClone(lineage.attempts);
+
+  await assert.rejects(f.run(), /Interrupted acceptance publication/u);
+  state = f.currentRun.pipelineState;
+  assert.deepEqual(state.commitSizeAssessment.lineages[0].attempts, attempts);
+  assert.ok(state.effectivePlanRevisions.revisions.at(-1).accepted);
+  assertNoEffects();
+  const accepted = structuredClone(state.effectivePlanRevisions);
+
+  await assert.rejects(f.run(), /Interrupted restoration publication/u);
+  state = f.currentRun.pipelineState;
+  assert.deepEqual(state.effectivePlanRevisions, accepted);
+  assert.deepEqual(state.commitSizeAssessment.lineages[0].attempts, attempts);
+  const separation = structuredClone(state.replacementExecution.separations[0]);
+  assert.equal(separation.phase, "restore");
+  const capture = captured.get(separation.preservationId);
+  const receipt = restored.get(separation.operationId);
+  assert.ok(capture);
+  assert.ok(receipt);
+  assert.equal(captured.size, 1);
+  assert.equal(restored.size, 1);
+  assert.equal(commits(), 0);
+
+  const stopped = await f.run();
+  assert.equal(stopped.pause.reason, "commit_failed");
+  assert.equal(stopped.pause.code, "ERR_TEST_INTERRUPTED_VERIFICATION");
+  assert.equal(stopped.pipelineState.pendingCommit.status, "consumed");
+  assert.equal(commits(), 1);
+  assert.deepEqual(stopped.pipelineState.effectivePlanRevisions, accepted);
+  assert.deepEqual(
+    stopped.pipelineState.commitSizeAssessment.lineages[0].attempts,
+    attempts,
+  );
+  const ready = f.transitions.find(
+    ({ patch }) =>
+      patch?.pipelineState?.replacementExecution.separations[0]?.phase ===
+      "ready",
+  ).patch.pipelineState;
+  assert.deepEqual(ready.replacementExecution.separations[0], {
+    ...separation,
+    phase: "ready",
+  });
+  assert.equal(captured.get(separation.preservationId), capture);
+  assert.equal(restored.get(separation.operationId), receipt);
+  assert.equal(captured.size, 1);
+  assert.equal(restored.size, 1);
+
+  const result = await f.run();
+  assert.equal(
+    result.pipelineState.workflowState,
+    "DONE",
+    JSON.stringify(result.pause),
+  );
+  assert.equal(commits(), 2);
+  assert.equal(captured.size, 1);
+  assert.equal(restored.size, 1);
+  assert.equal(result.pipelineState.completedCommits.length, 2);
+  assert.deepEqual(
+    result.pipelineState.commitSizeAssessment.lineages[0].attempts,
+    attempts,
+  );
+  assert.deepEqual(
+    result.pipelineState.effectivePlanRevisions.revisions,
+    accepted.revisions,
+  );
+  assert.equal(captured.get(separation.preservationId), capture);
+  assert.equal(restored.get(separation.operationId), receipt);
+});
 
 const candidatePackageJson = ' {"scripts":{"test":"node --test"}}\n';
 
