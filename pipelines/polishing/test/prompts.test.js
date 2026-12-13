@@ -16,7 +16,9 @@ import {
   FINALIZATION_CORRECTION_INSTRUCTIONS,
   FINALIZATION_INSTRUCTIONS,
   FINALIZATION_RECOVERY_INSTRUCTIONS,
+  FINALIZATION_RECOVERY_REFERENCE_INSTRUCTIONS,
   finalizationBootstrapInstructions,
+  finalizationCorrectionGuidanceInstructions,
   finalizationGuidanceInstructions,
   FINDING_ARBITRATION_INSTRUCTIONS,
   FINDING_RESOLUTION_INSTRUCTIONS,
@@ -284,6 +286,120 @@ test("polishing prompts preserve role and product-decision boundaries", () => {
   );
 });
 
+test("finalization correction is a self-contained read-only phase", () => {
+  const writableProcedure = /Run the complete project finalization procedure/u;
+  const executorPassage = /Worker runs agent-owned checks in FINALIZE/u;
+  assert.match(FINALIZATION_INSTRUCTIONS, writableProcedure);
+  assert.match(FINALIZATION_INSTRUCTIONS, /formatting or generated output/u);
+  for (const instructions of [
+    FINALIZATION_INSTRUCTIONS,
+    BOOTSTRAP_INSTRUCTIONS,
+  ]) {
+    assert.match(instructions, executorPassage);
+    assert.match(instructions, /Do not invent a later Worker phase/u);
+    assert.match(
+      instructions,
+      /Runner's serial executor is the only exception/u,
+    );
+  }
+  assert.match(BOOTSTRAP_INSTRUCTIONS, /without modifying the repository/u);
+
+  const correction = FINALIZATION_CORRECTION_INSTRUCTIONS;
+  assert.doesNotMatch(correction, writableProcedure);
+  assert.doesNotMatch(correction, executorPassage);
+  assert.doesNotMatch(correction, /project-required formatting/u);
+  assert.doesNotMatch(correction, /formatting or generated output/u);
+  assert.match(
+    correction,
+    /does not run the project finalization procedure, formatting, generation, full builds, or test passes/u,
+  );
+  assert.match(
+    correction,
+    /keeps its executor and checkpoint as reference only: agent-owned checks belong to the writable FINALIZE turn, and reserved checks stay NOT_RUN for Runner/u,
+  );
+  assert.match(correction, /array order proves no execution sequence/u);
+  assert.match(
+    correction,
+    /separately explicit physical sequencing requirement remains binding/u,
+  );
+  assert.match(correction, /covers only its Worker-owned part/u);
+  assert.match(
+    correction,
+    /Runner receipts and terminal confirmation establish their order/u,
+  );
+  assert.match(
+    correction,
+    /record the unproven order in summary or in the relevant per-check evidence, and keep the top-level evidence array \[\]/u,
+  );
+  assert.match(
+    correction,
+    /Missing order proof alone never makes a check BLOCKED/u,
+  );
+  assert.match(
+    correction,
+    /First, for every agent-owned required check, collect safe, current direct evidence available without executing anything/u,
+  );
+  assert.match(
+    correction,
+    /keep PASS with its evidence for each check already evidenced as passing/u,
+  );
+  assert.match(correction, /naming this turn's read-only access/u);
+  assert.match(correction, /deferred because of that blocker/u);
+  assert.match(
+    correction,
+    /If that execution reveals an environment or permission blocker and no check failed, return BLOCKED/u,
+  );
+  assert.match(
+    correction,
+    /observed environment or permission failure as its actual cause instead of read-only access/u,
+  );
+  assert.match(
+    correction,
+    /return FAIL with PASS and FAIL agent-owned entries and every reserved NOT_RUN entry unchanged/u,
+  );
+  assert.match(
+    correction,
+    /When every agent-owned check this turn reports passed, reserved entries stay NOT_RUN, and only proof of procedure order is missing, return PASS/u,
+  );
+  assert.match(correction, /never relabel a FAIL or BLOCKED entry/u);
+  assert.match(
+    correction,
+    /Return NOT_RUN only for a command explicitly listed as runner-trusted/u,
+  );
+  assert.match(
+    correction,
+    /For NOT_RUN, state in plain text that execution is reserved for Runner/u,
+  );
+  assert.match(
+    correction,
+    /For BLOCKED, use only when required validation cannot run/u,
+  );
+
+  for (const skillPath of [".agents/skills/finalization/SKILL.md", null]) {
+    const guidance = finalizationCorrectionGuidanceInstructions({ skillPath });
+    assert.doesNotMatch(guidance, /before following it/u);
+    assert.doesNotMatch(guidance, /Derive and run the complete gate/u);
+  }
+  assert.match(
+    finalizationCorrectionGuidanceInstructions({ skillPath: null }),
+    /only as reference[^\n]*; this correction runs no complete gate/u,
+  );
+  assert.match(
+    finalizationCorrectionGuidanceInstructions({
+      skillPath: ".agents/skills/finalization/SKILL.md",
+    }),
+    /must remain present in validationInfrastructure[^]*set skillPath to "\.agents\/skills\/finalization\/SKILL\.md"/u,
+  );
+  assert.doesNotMatch(
+    FINALIZATION_RECOVERY_REFERENCE_INSTRUCTIONS,
+    /complete project finalization procedure again/u,
+  );
+  assert.match(
+    FINALIZATION_RECOVERY_REFERENCE_INSTRUCTIONS,
+    /never authorize omitting, substituting, removing, or weakening/u,
+  );
+});
+
 test("the completion-report restatement is read-only and grants no product decision", () => {
   assert.ok(POLISH_INSTRUCTIONS.includes(POLISH_COMPLETED_RULES));
   assert.ok(POLISH_RESTATEMENT_INSTRUCTIONS.includes(POLISH_COMPLETED_RULES));
@@ -331,6 +447,7 @@ test("selected guidance requires controlling references within existing read aut
   for (const render of [
     finalizationBootstrapInstructions,
     finalizationGuidanceInstructions,
+    finalizationCorrectionGuidanceInstructions,
   ]) {
     const instructions = render({
       selection: "file",

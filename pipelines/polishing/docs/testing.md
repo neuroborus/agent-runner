@@ -131,7 +131,10 @@ semantics, and handoff behavior. Cover at least:
   turn, mandatory inventory capacity and omission correction, `BLOCKED`,
   `PASS`, and `FAIL` routes, interruption before and during the
   read-only correction, strict redaction, content-fingerprint reset, and
-  repeated-invalid terminal behavior;
+  repeated-invalid terminal behavior; phase-specific request text and access
+  for normal, semantic-recovery and correction requests, read-only correction
+  `BLOCKED` with reserved trusted checks, and resume of the ordinary or pending
+  replacement request;
 - read-only mutation plus ref, remote, and identity guards;
 - initial `POLISH` report patterns, valid outcome controls, fixed
   field/constraint rejections, and a durable terminal failure that keeps safe

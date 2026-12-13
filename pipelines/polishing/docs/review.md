@@ -84,7 +84,10 @@ or infrastructure scope drift discards stale feedback without replenishing the
 run allowance. Content repair still returns through candidate convergence;
 formatting within finalization retains its usual permissions and fingerprint
 rules. Accepted replacement finalization clears pending recovery and feedback,
-while the consumed allowance remains until the run ends.
+while the consumed allowance remains until the run ends. A structured-output
+correction of a replacement finalization receives the accepted findings as
+read-only reference only; its external blockage resumes the pending writable
+replacement.
 A blocking product decision retires the pending attempt and its feedback before
 returning through bootstrap and polishing; it does not restore
 consumed allowance or remove the replacement-finalization requirement.

@@ -45,7 +45,9 @@ import {
   FINALIZATION_CORRECTION_INSTRUCTIONS,
   FINALIZATION_INSTRUCTIONS,
   FINALIZATION_RECOVERY_INSTRUCTIONS,
+  FINALIZATION_RECOVERY_REFERENCE_INSTRUCTIONS,
   finalizationBootstrapInstructions,
+  finalizationCorrectionGuidanceInstructions,
   finalizationGuidanceInstructions,
   FINDING_ARBITRATION_INSTRUCTIONS,
   FINDING_RESOLUTION_INSTRUCTIONS,
@@ -6109,6 +6111,42 @@ ${evidence}`,
       );
       return invalidated;
     }
+    // Writable finalization and semantic replacement keep the full procedure;
+    // a structured-output correction receives the frozen contract as reference.
+    function finalizationRequestPrompt(evidence, selectedGuidance, correction) {
+      const findings = state().finalizationRecovery.required
+        ? `\n\nAccepted evidence findings:\n${JSON.stringify(finalizationFeedbackFindings(state()))}`
+        : null;
+      if (correction === undefined) {
+        return `${FINALIZATION_INSTRUCTIONS}
+
+${PRODUCT_DECISION_INSTRUCTIONS}
+${finalizationGuidanceInstructions(selectedGuidance)}
+
+${findings === null ? "" : FINALIZATION_RECOVERY_INSTRUCTIONS + findings}
+
+${trustedValidationInstructions()}
+
+${evidence}
+
+${establishedValidationPrompt(state())}`;
+      }
+      return `${FINALIZATION_CORRECTION_INSTRUCTIONS}
+
+${PRODUCT_DECISION_INSTRUCTIONS}
+${finalizationCorrectionGuidanceInstructions(selectedGuidance)}
+
+${findings === null ? "" : FINALIZATION_RECOVERY_REFERENCE_INSTRUCTIONS + findings}
+
+${trustedValidationInstructions()}
+
+${evidence}
+
+${establishedValidationPrompt(state())}
+
+Correction diagnostic:
+${JSON.stringify(correction, null, 2)}`;
+    }
     async function requestFinalization(selectedGuidance, guidanceScope) {
       const context = finalizationOutputContext();
       let fingerprint = await contentFingerprint();
@@ -6128,22 +6166,8 @@ ${evidence}`,
           const output = await runRole(
             "worker",
             FINALIZATION_SCHEMA,
-            (evidence) => `${FINALIZATION_INSTRUCTIONS}
-
-${PRODUCT_DECISION_INSTRUCTIONS}
-${finalizationGuidanceInstructions(selectedGuidance)}
-
-${state().finalizationRecovery.required ? FINALIZATION_RECOVERY_INSTRUCTIONS + "\n\nAccepted evidence findings:\n" + JSON.stringify(finalizationFeedbackFindings(state())) : ""}
-
-${trustedValidationInstructions()}
-
-${evidence}
-
-${establishedValidationPrompt(state())}${
-              correction === undefined
-                ? ""
-                : `\n\n${FINALIZATION_CORRECTION_INSTRUCTIONS}\n\nCorrection diagnostic:\n${JSON.stringify(correction, null, 2)}`
-            }`,
+            (evidence) =>
+              finalizationRequestPrompt(evidence, selectedGuidance, correction),
             {
               access:
                 correction === undefined ? "workspace-write" : "read-only",

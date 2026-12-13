@@ -135,7 +135,12 @@ that `FINALIZE` turn's agent-owned work; agent-owned and legacy entries
 establish no Runner order. A separately explicit physical sequencing
 requirement remains binding and uses existing blocking outcomes if incompatible
 with ownership/checkpoints, without new permissions or an invented product
-decision. Terminal roles never reject evidence for order this guarantee
+decision. A corrective request substantiates only the Worker-owned part of such
+a sequence: reserved checks stay `NOT_RUN`, Runner receipts and terminal
+confirmation establish their order, and with otherwise passing agent-owned
+checks missing order proof is recorded in the `PASS` summary or per-check
+evidence for the existing evidence-rejection and semantic-retry route rather
+than `BLOCKED`. Terminal roles never reject evidence for order this guarantee
 establishes or for missing telemetry. Insufficient proof that a mandatory
 sequence was met is never approved: evidence-only rejection uses the bounded
 recovery and [exhaustion pause](review.md#review-and-findings), while proven
@@ -145,7 +150,8 @@ Reviewer confirmation and lazy terminal clean confirmation read the
 actual selected guidance and mandatory references and assess the complete
 resulting procedure, including additions and their positions, even when all
 checks pass. The owning prompt instructions reach fresh, continued,
-reconstructed, corrective and evidence-recovery requests. This semantic
+reconstructed, corrective and evidence-recovery requests, in their read-only
+reference form for corrective requests. This semantic
 obligation changes neither first-seen bootstrap union nor schemas, bindings or
 budgets. It cannot guarantee model compliance or automatically repair historical
 runs; existing evidence-only recovery can correct ordering without content changes.
@@ -184,15 +190,31 @@ terminal errors; arbitrary exception prose is never parsed for a diagnosis.
 Unknown diagnostic-like identities reduce to `result / semantic-contract`.
 Reconstruct the complete request from durable inputs and ask the Worker for one
 complete replacement with the same finalization schema in a fresh-session,
-read-only turn. The correction may re-execute corrected staging-independent
-checks needed for complete direct evidence, but it does not execute the
+read-only turn. The correction request is its own phase: it carries the frozen
+guidance identity, infrastructure, established tuple and relevant requirements,
+including executor and checkpoint assignments, as reference only, and a
+correction of a semantic replacement receives the accepted findings the same
+way. It does not run the writable procedure, the recovery rerun, formatting,
+generation, full builds or test passes. The Worker first uses safe, current
+direct evidence and then re-executes only the corrected staging-independent
+checks still needed whose effects fit read-only access. It does not execute the
 rejected command or staging-dependent validation and cannot modify repository
-content, staging, history, refs, remotes, or Git identity. Interruption before
+content, staging, history, refs, remotes, or Git identity. A genuine blocker,
+known up front or revealed during execution, yields `BLOCKED`, never `PASS`:
+evidenced `PASS` entries stay, the blocked check's evidence names its actual
+cause (read-only access when that prevents execution, otherwise the observed
+environment or permission failure), deferred checks are explained and reserved
+checks stay `NOT_RUN`. `PASS` and `FAIL` apply to agent-owned entries and also
+keep every reserved entry `NOT_RUN`. An actual `FAIL`/`BLOCKED` mix remains
+rejected. Interruption before
 or during that turn preserves the pending attempt, reconciles it as read-only,
 and resumes without another attempt or a required native session. A valid
 corrected availability or product-decision result uses its existing route;
 corrected `BLOCKED`, `PASS`, and `FAIL` results rejoin the existing environment,
-fingerprint, trusted-validation, review, and handoff gates. A repeated invalid
+fingerprint, trusted-validation, review, and handoff gates. A corrected
+`BLOCKED` result pauses before trusted execution and resumes at `FINALIZE` with
+the writable request that durable state selects: ordinary finalization, or the
+pending semantic replacement without recounting its attempt. A repeated invalid
 result for the same content fails closed without retaining either rejected
 result. Shared CLI/MCP pause evidence projects only recognized finalization
 diagnostics from the latest rejected replacement, independently of the first

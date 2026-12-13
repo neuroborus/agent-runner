@@ -7,6 +7,20 @@ remain in the owning documentation.
 
 ## 2026-12-13
 
+- **Polishing finalization correction stays read-only.** The read-only
+  correction request also contained the writable finalization, operational
+  guidance and semantic-recovery instructions asking for the full procedure,
+  formatting and generation; this contradiction is established from source, and
+  historical provider behavior remains unverified. Polishing now assembles three phases:
+  initial writable finalization, writable semantic-evidence replacement and a
+  read-only structured-output correction. The correction receives the frozen
+  guidance, established tuple, executor assignments and accepted findings as
+  reference, uses current direct evidence before rerunning only permitted
+  checks, and returns truthful `BLOCKED` with reserved placeholders when
+  read-only access cannot complete the evidence. Resume selects ordinary
+  finalization or the pending replacement from durable state. Schema, budgets,
+  bindings and writable finalization text and order are unchanged.
+  [Finalization correction](pipelines/polishing/docs/finalization.md#finalize)
 - **Finalization correction uses read-only instructions.** Structured-output
   correction reconstructs the frozen inventory and guidance as references,
   includes accepted evidence findings when present, and asks for direct

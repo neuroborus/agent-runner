@@ -3,7 +3,13 @@ import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 
-import { migratePolishingStateV10, polishingPipeline } from "../src/index.js";
+import {
+  FINALIZATION_INSTRUCTIONS,
+  FINALIZATION_RECOVERY_INSTRUCTIONS,
+  FINALIZATION_RECOVERY_REFERENCE_INSTRUCTIONS,
+  migratePolishingStateV10,
+  polishingPipeline,
+} from "../src/index.js";
 import { runPolishing } from "../src/workflow.js";
 import {
   CANDIDATE_CLEAN_CONFIRM_SCHEMA,
@@ -63,6 +69,22 @@ function rejectionTransitions(fixture) {
   return fixture.transitions.filter(
     ({ options }) => options.activity?.kind === "evidence-rejected",
   );
+}
+
+function readOnlyBlocked(requiredChecks, checks) {
+  const evidence = "This correction's read-only access cannot run npm test.";
+  return {
+    ...finalized(),
+    status: "BLOCKED",
+    summary: "",
+    requiredChecks,
+    checks: [
+      { ...checks[0], status: "BLOCKED", evidence: [evidence] },
+      ...checks.slice(1),
+    ],
+    reason: "The agent-owned check needs writable FINALIZE access.",
+    evidence: [evidence],
+  };
 }
 
 // Injected receipts and scripted role responses exercise the durable gate.
@@ -208,6 +230,87 @@ for (const [mode, receipt] of [
     }
   });
 }
+
+test("a read-only correction blocks before trusted execution and resumes ordinary finalization", async (t) => {
+  const trusted = trustedValidationSnapshot();
+  const { alias, command, identity } = trusted.commands[0];
+  const selection = JSON.stringify([{ alias, command, identity }], null, 2);
+  const reserved = {
+    checkId: "C2",
+    command,
+    status: "NOT_RUN",
+    evidence: [`Execution is reserved for Runner as ${alias}.`],
+  };
+  const requiredChecks = [
+    ...finalizationPassed().requiredChecks,
+    { id: reserved.checkId, command },
+  ];
+  const [agentCheck] = finalized().checks;
+  let executions = 0;
+  const fixture = await recoveryFixture(t, {
+    requiredChecks,
+    trustedValidation: trusted,
+    modeSettings: { trustedChecks: [alias] },
+    initialFinalization: {
+      ...finalized(),
+      requiredChecks,
+      checks: [{ ...agentCheck, evidence: [] }, reserved],
+    },
+    replacements: [
+      readOnlyBlocked(requiredChecks, [agentCheck, reserved]),
+      { ...finalized(), requiredChecks, checks: [agentCheck, reserved] },
+    ],
+    rejections: [],
+    onTrustedValidation(options) {
+      executions++;
+      return {
+        ...options.bindings,
+        status: "PASS",
+        commandIdentity: identity,
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        evidence: ["The injected Runner check passed."],
+      };
+    },
+  });
+
+  const paused = await fixture.run();
+
+  assert.equal(paused.pause.reason, "environment_blocked");
+  assert.equal(paused.pause.resumeState, "FINALIZE");
+  assert.equal(executions, 0);
+  assert.equal(fixture.handoffs.length, 0);
+  assert.deepEqual(
+    paused.pipelineState.workReports.find(({ phase }) => phase === "FINALIZE")
+      .checks[1],
+    reserved,
+  );
+  const [initial, correction] = calls(fixture, FINALIZATION_SCHEMA);
+  assert.equal(initial.access, "workspace-write");
+  assert.equal(correction.access, "read-only");
+  for (const prompt of [correction.prompt, correction.recoveryPrompt]) {
+    assert.ok(prompt.includes(selection));
+    assert.match(prompt, /reserved checks stay NOT_RUN for Runner/u);
+    assert.match(prompt, /Decide in this order/u);
+    assert.match(prompt, /naming this turn's read-only access/u);
+    assert.doesNotMatch(prompt, /Run the complete project finalization/u);
+  }
+
+  const completed = await fixture.run();
+
+  assert.equal(completed.pipelineState.workflowState, "DONE");
+  assert.equal(executions, 1);
+  assert.equal(fixture.handoffs.length, 1);
+  const finalizations = calls(fixture, FINALIZATION_SCHEMA);
+  assert.equal(finalizations.length, 3);
+  assert.equal(finalizations[2].access, "workspace-write");
+  assert.ok(finalizations[2].prompt.includes(FINALIZATION_INSTRUCTIONS));
+  assert.doesNotMatch(
+    finalizations[2].prompt,
+    /Correction diagnostic|Accepted evidence findings/u,
+  );
+});
 
 for (const mode of ["independent", "lazy", "combined"]) {
   test(`${mode} recovers inventory order while Runner executes after Worker return`, async (t) => {
@@ -880,6 +983,66 @@ test("recovery rejects omitted checks and substituted infrastructure through the
     ).length,
     1,
   );
+});
+
+test("a blocked correction of a semantic replacement resumes the pending writable replacement", async (t) => {
+  const omitted = {
+    ...finalized(SUBSTITUTED),
+    requiredChecks: [{ id: "C1", command: "node --version" }],
+    checks: [
+      {
+        checkId: "C1",
+        command: "node --version",
+        status: "PASS",
+        evidence: ["Completed."],
+      },
+    ],
+  };
+  const { requiredChecks, checks } = finalized();
+  const fixture = await recoveryFixture(t, {
+    replacements: [
+      omitted,
+      readOnlyBlocked(requiredChecks, checks),
+      finalized(),
+    ],
+  });
+
+  const paused = await fixture.run();
+
+  assert.equal(paused.pause.reason, "environment_blocked");
+  assert.equal(paused.pause.resumeState, "FINALIZE");
+  assert.equal(paused.pipelineState.finalizationRecovery.pending, true);
+  assert.equal(paused.pipelineState.finalizationRecovery.attempts, 1);
+
+  const completed = await fixture.run();
+
+  assert.equal(completed.pipelineState.workflowState, "DONE");
+  assert.equal(completed.pipelineState.finalizationRecovery.attempts, 1);
+  assert.equal(
+    fixture.transitions.filter(
+      ({ options }) => options.activity?.kind === "evidence-retry",
+    ).length,
+    1,
+  );
+  const finalizations = calls(fixture, FINALIZATION_SCHEMA);
+  assert.deepEqual(
+    finalizations.map(({ access }) => access),
+    ["workspace-write", "workspace-write", "read-only", "workspace-write"],
+  );
+  assert.doesNotMatch(finalizations[0].prompt, /Accepted evidence findings/u);
+  for (const request of [finalizations[1], finalizations[3]]) {
+    assert.ok(request.prompt.includes(FINALIZATION_RECOVERY_INSTRUCTIONS));
+    assert.match(request.prompt, /Accepted evidence findings:\n\[\{"id":"R1"/u);
+  }
+  for (const prompt of [
+    finalizations[2].prompt,
+    finalizations[2].recoveryPrompt,
+  ]) {
+    assert.ok(prompt.includes(FINALIZATION_RECOVERY_REFERENCE_INSTRUCTIONS));
+    assert.match(prompt, /Accepted evidence findings:\n\[\{"id":"R1"/u);
+    assert.ok(!prompt.includes(FINALIZATION_RECOVERY_INSTRUCTIONS));
+    assert.doesNotMatch(prompt, /Run the complete project finalization/u);
+  }
 });
 
 test("terminal evidence classification is structured, bounded, and absent from candidate review", () => {

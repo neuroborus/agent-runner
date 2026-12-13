@@ -402,6 +402,13 @@ test("combined correction reconstructs actionable evidence without renewing its 
     assert.match(prompt, /Established validation tuple/u);
     for (const { command } of saved.pipelineState.requiredChecks)
       assert.ok(prompt.includes(command));
+    assert.doesNotMatch(prompt, /Run the complete project finalization/u);
+    assert.doesNotMatch(prompt, /Terminal confirmation rejected/u);
+    assert.doesNotMatch(prompt, /Worker runs agent-owned checks in FINALIZE/u);
+    assert.match(
+      prompt,
+      /separately explicit physical sequencing requirement remains binding/u,
+    );
   }
   const projection = polishingPipeline.projections.pause(failed);
   assert.deepEqual(projection.evidence, [

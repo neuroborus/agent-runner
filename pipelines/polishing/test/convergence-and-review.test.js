@@ -4,7 +4,11 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { createTrustedValidationService } from "../../../src/trusted-validation/index.js";
-import { HISTORICAL_VALIDATION_INSTRUCTIONS } from "../src/prompts.js";
+import {
+  FINALIZATION_INSTRUCTIONS,
+  FINALIZATION_RECOVERY_INSTRUCTIONS,
+  HISTORICAL_VALIDATION_INSTRUCTIONS,
+} from "../src/prompts.js";
 import { polishingPipeline } from "../src/index.js";
 import {
   CANDIDATE_CLEAN_CONFIRM_SCHEMA,
@@ -884,7 +888,17 @@ test("runs the dedicated finalization gate without skill guidance", async (t) =>
 });
 
 test("corrects an invalid finalization inventory into an environment pause", async (t) => {
+  const correctionFingerprints = [];
   const fixture = await createFixture(t, {
+    async onRoleRun(role, request) {
+      if (
+        request.schema === FINALIZATION_SCHEMA &&
+        request.access === "read-only"
+      )
+        correctionFingerprints.push(
+          await fixture.runtime.git.contentFingerprint(),
+        );
+    },
     reviewer: [bootstrapReady("Reviewer")],
     worker: [
       clarificationReady(),
@@ -933,6 +947,37 @@ test("corrects an invalid finalization inventory into an environment pause", asy
     /Resolved bootstrap context/u,
   );
   assert.doesNotMatch(finalizationCalls[1].prompt, /git status/u);
+  assert.ok(finalizationCalls[0].prompt.includes(FINALIZATION_INSTRUCTIONS));
+  assert.match(
+    finalizationCalls[0].prompt,
+    /SKILL\.md\. Validate that exact confined Markdown file before following it/u,
+  );
+  for (const prompt of [
+    finalizationCalls[1].prompt,
+    finalizationCalls[1].recoveryPrompt,
+  ]) {
+    assert.match(
+      prompt,
+      /The frozen finalization skill or Markdown procedure is \.agents\/skills\/finalization\/SKILL\.md\. Read that exact confined Markdown file as reference for this correction without executing its procedure/u,
+    );
+    assert.match(
+      prompt,
+      /set skillPath to "\.agents\/skills\/finalization\/SKILL\.md"/u,
+    );
+    assert.match(prompt, /Established validation tuple:/u);
+    assert.match(prompt, /"requiredChecks": \[/u);
+    assert.doesNotMatch(
+      prompt,
+      /Run the complete project finalization procedure/u,
+    );
+    assert.doesNotMatch(prompt, /before following it/u);
+    assert.ok(!prompt.includes(FINALIZATION_RECOVERY_INSTRUCTIONS));
+  }
+  assert.equal(correctionFingerprints.length, 1);
+  assert.equal(
+    correctionFingerprints[0],
+    await fixture.runtime.git.contentFingerprint(),
+  );
   const correctionActivity = fixture.transitions.find(
     ({ options }) => options.activity?.kind === "finalization-correction",
   )?.options.activity;
@@ -1036,6 +1081,17 @@ test("uses frozen guidance for bounded finalization correction", async (t) => {
     assert.equal(correction.guidance, "resolved");
     assert.equal(correction.field, "status");
     assert.equal(correction.constraint, "selected-finalization-guidance");
+    const corrective = fixture.calls.worker.find(
+      ({ schema, access }) =>
+        schema === FINALIZATION_SCHEMA && access === "read-only",
+    );
+    for (const prompt of [corrective.prompt, corrective.recoveryPrompt]) {
+      assert.match(
+        prompt,
+        /project-defined checks only as reference[^\n]*; this correction runs no complete gate/u,
+      );
+      assert.doesNotMatch(prompt, /Derive and run the complete gate/u);
+    }
   });
 
   await t.test("does not switch away from selected guidance", async (t) => {
