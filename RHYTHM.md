@@ -7,6 +7,17 @@ remain in the owning documentation.
 
 ## 2026-12-13
 
+- **A rejected replacement discovery pauses for an explicit retry.** Replacement
+  discovery reuses the role's spent bootstrap correction allowance, so a
+  returned catalog that failed the inherited-requirement preservation check was
+  rethrown and the run was left without an actionable disposition. Runner now
+  pauses at `effective_plan_output_invalid` only when the local normalizer
+  proves that rejection in the same attempt; the explicit `null` resume retries
+  the same read-only discovery. The correction budget, accepted revision,
+  candidate, receipts and state format are unchanged, and every other failure
+  keeps its route. The historical payload and rejected field of the reported
+  dead end remain unestablished.
+  [Replacement execution](pipelines/plan-execution/docs/replacement-execution.md)
 - **Stagnation-output pauses publish the latest rejection.** When the bounded
   stagnation-Arbiter correction is rejected again, the Runner pause activity
   now names the latest attempt's fixed field and constraint label from the

@@ -1879,6 +1879,135 @@ for (const result of [
   });
 }
 
+test("a rejected replacement discovery after a spent correction pauses for an explicit retry", async (t) => {
+  const { f, captured, restored, commits } = await fixture(t, {
+    mode: "independent",
+  });
+  const { git, adapters } = f.runtime;
+  const dispatches = [];
+  let spentInitial = false;
+  let saved = null;
+  let before = null;
+  for (const [role, adapter] of Object.entries(adapters)) {
+    if (role === "arbiter") continue;
+    const run = adapter.run;
+    t.mock.method(adapter, "run", async (request) => {
+      const { phase } = f.currentRun.activeTurn;
+      dispatches.push([role, request.schema, phase]);
+      if (role !== "reviewer" || request.schema !== REPOSITORY_DISCOVERY_SCHEMA)
+        return run(request);
+      if (!spentInitial) {
+        // Spend the Reviewer's only bootstrap correction without the queue.
+        spentInitial = true;
+        return {
+          sessionId: request.session?.id ?? "reviewer-synthetic",
+          structured: { result: { syntheticField: "synthetic" } },
+        };
+      }
+      if (phase !== "revision-validation") return run(request);
+      if (saved !== null) return structuredClone(saved);
+      const state = structuredClone(f.currentRun.pipelineState);
+      before = {
+        run: structuredClone(f.currentRun),
+        state,
+        snapshot: await git.snapshot({ allowedPaths: [] }),
+        dispatches: dispatches.length - 1,
+      };
+      const response = await run(request);
+      saved = structuredClone(response);
+      // Neutral synthetic catalog that drops the single inherited check.
+      response.structured.result.requiredChecks =
+        response.structured.result.requiredChecks.map((check) =>
+          check.command === "npm test"
+            ? { ...check, command: "node synthetic-check.js" }
+            : check,
+        );
+      return response;
+    });
+  }
+
+  const transitionOffset = f.transitions.length;
+  const paused = await f.run();
+  assert.ok(before !== null);
+  const initialCorrections = before.state.bootstrapCorrections.filter(
+    ({ diagnostics }) => diagnostics[0].role === "reviewer",
+  );
+  assert.equal(initialCorrections.length, 1);
+  assert.equal(before.state.pendingBootstrapCorrection, null);
+
+  const projected = planExecutionPipeline.projections.pause(paused);
+  assert.equal(projected.reason, "effective_plan_output_invalid");
+  assert.equal(projected.resumeState, before.state.workflowState);
+  assert.deepEqual(projected.evidence, [
+    "Replacement reviewer discovery field discovery violated preserve-prior-revision-requirements.",
+  ]);
+  assert.deepEqual(projected.nextActions, [{ type: "resume", action: null }]);
+  assert.equal(paused.activeTurn, null);
+  const state = paused.pipelineState;
+  for (const field of [
+    "effectivePlanRevisions",
+    "effectiveValidation",
+    "stepImplementation",
+    "repositoryBaseline",
+    "commitSizeAssessment",
+    "replacementExecution",
+    "bootstrapProgress",
+    "bootstrapCorrections",
+    "pendingBootstrapCorrection",
+  ])
+    assert.deepEqual(state[field], before.state[field], field);
+  assert.deepEqual(paused.counters, before.run.counters);
+  assert.ok(state.effectivePlanRevisions.revisions.at(-1).accepted);
+  assert.ok(state.effectiveValidation.at(-1).worker);
+  assert.deepEqual(dispatches.slice(before.dispatches), [
+    ["reviewer", REPOSITORY_DISCOVERY_SCHEMA, "revision-validation"],
+  ]);
+  await git.assertUnchanged(before.snapshot);
+  assert.equal(captured.size, 0);
+  assert.equal(restored.size, 0);
+  assert.equal(commits(), 0);
+  assert.doesNotMatch(
+    JSON.stringify([
+      paused.pause,
+      planExecutionPipeline.projections.status(paused),
+      f.transitions.slice(transitionOffset),
+    ]),
+    /synthetic-check/u,
+  );
+
+  const resumeOffset = dispatches.length;
+  const resumed = await f.run({}, null);
+  assert.deepEqual(dispatches[resumeOffset], [
+    "reviewer",
+    REPOSITORY_DISCOVERY_SCHEMA,
+    "revision-validation",
+  ]);
+  assert.ok(
+    !dispatches
+      .slice(resumeOffset)
+      .some(
+        ([role, schema]) =>
+          role === "worker" && schema === REPOSITORY_DISCOVERY_SCHEMA,
+      ),
+  );
+  assert.equal(
+    resumed.pipelineState.workflowState,
+    "DONE",
+    JSON.stringify(resumed.pause),
+  );
+  const [validation] = resumed.pipelineState.effectiveValidation;
+  assert.deepEqual(
+    validation.worker,
+    before.state.effectiveValidation.at(-1).worker,
+  );
+  assert.ok(validation.reviewer);
+  assert.deepEqual(
+    resumed.pipelineState.bootstrapCorrections,
+    before.state.bootstrapCorrections,
+  );
+  assert.equal(commits(), 2);
+});
+
 for (const mode of ["lazy", "independent", "combined"]) {
   test(`${mode} executes preserved replacements through separate complete gates and retains frozen inputs`, async (t) => {
     const { f, turns, captured, commits } = await fixture(t, { mode });

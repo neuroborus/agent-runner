@@ -316,6 +316,10 @@ verification-only routing for consumed commits, along with evidence binding
 and acceptance and refusal at finding checkpoints. Representative coverage
 retains default eligibility on new commit-plan runs, disabled legacy
 eligibility, and an explicit opt-out after runtime settings change.
+An independent fast case spends the Reviewer bootstrap correction, rejects its
+replacement catalog for a dropped inherited check and verifies the retryable
+pause, unchanged receipts and effects, and one `null` resume at the same
+discovery checkpoint.
 
 The slow `replacement-findings.slow.test.js` suite verifies historical finding
 dispositions through strict append and cold replay, including decisions restored

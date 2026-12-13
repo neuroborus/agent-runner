@@ -546,7 +546,9 @@ corrections keep `bootstrap`. CLI and MCP status add one evidence line,
 `bootstrap <boundary>: <role> <field> (<constraint>).`, with the unchanged
 explanation, code and next actions. Provider errors, missing or malformed
 diagnostics, validation migration, replacement discovery and legacy records stay
-generic, and nothing grants a retry.
+generic, and nothing grants a retry, except the proven spent-allowance
+[replacement-discovery rejection](replacement-execution.md), which pauses for an
+explicit read-only retry.
 
 After canonical infrastructure inspection and fingerprinting, verify the prior
 infrastructure binding again. Drift discards the affected work and restarts

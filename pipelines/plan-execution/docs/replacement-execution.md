@@ -93,7 +93,15 @@ future checks retain validated correspondence. Completed bootstrap work units
 are retired when their complete revision schedule is selected; their receipts,
 correction consumption and subdivision totals survive.
 Discovery capacity exhaustion retains its field/limit diagnostics under the
-ordinary capacity pause. A material product decision uses the clarification
+ordinary capacity pause. Replacement discovery reuses the role's `bootstrap`
+correction allowance. When that allowance is already spent and the local
+discovery normalizer rejects the same attempt's returned catalog for
+`discovery`/`preserve-prior-revision-requirements`, Runner pauses at
+`effective_plan_output_invalid` with that fixed field/constraint evidence and no
+payload text. The accepted revision, candidate, receipts, ledgers and any
+pending correction are retained. An explicit `null` resume retries the same
+read-only discovery without new allowance, approval or effect; every other
+replacement-discovery failure keeps its existing route. A material product decision uses the clarification
 service's `IMPLEMENT` compatibility route, preserving the suspended content
 checkpoint separately from accepted revision authority and lineage accounting.
 Recording a product question journals its prior input binding and checkpoint

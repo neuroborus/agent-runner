@@ -4292,10 +4292,13 @@ Include every listed command exactly once in requiredChecks with its actual cano
     correctionPatch = () => ({}),
     deferCorrectionClear = false,
     onSemanticExhaustion,
+    onSpentRejection,
   }) {
     const context =
       suppliedContext ?? roleOutputContextFor(role, schema, checkpoint);
     while (true) {
+      // Only this attempt's own normalizer rejection can reach the spent hook.
+      let normalizationRejected = false;
       if (!(await verifyFinalizationGuidance())) return null;
       const correction = pendingBootstrapCorrection(context);
       try {
@@ -4338,13 +4341,18 @@ Include every listed command exactly once in requiredChecks with its actual cano
           return null;
         let normalized;
         try {
-          normalized = wrapped
-            ? normalizeRoleOutput(
-                (value) => normalize({ result: value }),
-                output,
-                context,
-              )
-            : normalize(output);
+          try {
+            normalized = wrapped
+              ? normalizeRoleOutput(
+                  (value) => normalize({ result: value }),
+                  output,
+                  context,
+                )
+              : normalize(output);
+          } catch (cause) {
+            normalizationRejected = true;
+            throw cause;
+          }
           if (!hasExactFields(output, schema.required))
             throw invalidRoleOutput("Invalid context result fields.", context, {
               field: "result",
@@ -4403,6 +4411,12 @@ Include every listed command exactly once in requiredChecks with its actual cano
             )
           )
             return onSemanticExhaustion();
+          if (onSpentRejection !== undefined && normalizationRejected) {
+            const stopped = await onSpentRejection(
+              outputDiagnostics(cause, context),
+            );
+            if (stopped !== undefined) return stopped;
+          }
           throw cause;
         }
         const diagnostics = outputDiagnostics(cause, context).slice(
@@ -5513,7 +5527,7 @@ ${JSON.stringify(
   async function boundedBootstrapRole(
     role,
     checkpoint,
-    { initial = false } = {},
+    { initial = false, replacementDiscovery = false } = {},
   ) {
     try {
       return await runBoundedBootstrap({
@@ -5554,6 +5568,21 @@ ${JSON.stringify(
         recordTerminalFailure: initial
           ? (cause, diagnostic) => {
               terminalBootstrapFailure = { cause, diagnostic };
+            }
+          : undefined,
+        // A proven replacement-discovery rejection after the spent correction
+        // keeps every allowance and retries only on an explicit resume.
+        pauseRejectedDiscovery: replacementDiscovery
+          ? async () => {
+              await pause("effective_plan_output_invalid", {
+                explanation:
+                  "The read-only replacement repository-discovery result is invalid and this role's bootstrap correction is already spent. Retry the same read-only discovery; the accepted revision, candidate, validation receipts and allowances are unchanged.",
+                evidence: [
+                  `Replacement ${role} discovery field discovery violated preserve-prior-revision-requirements.`,
+                ],
+                resumeState: state().workflowState,
+              });
+              return null;
             }
           : undefined,
       });
@@ -10213,7 +10242,8 @@ ${step.subject}`),
       currentRun = next;
       assertRun(currentRun);
     },
-    discover: (role) => boundedBootstrapRole(role, "bootstrap"),
+    discover: (role) =>
+      boundedBootstrapRole(role, "bootstrap", { replacementDiscovery: true }),
     discoveryOutcome: async (role, result) => {
       switch (result.status) {
         case "CAPACITY_EXHAUSTED":

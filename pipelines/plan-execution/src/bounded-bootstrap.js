@@ -69,6 +69,11 @@ function terminalDiagnostic(cause, context, boundary) {
   return isOutputDiagnostic(labelled) ? labelled : undefined;
 }
 
+const PRESERVATION_REJECTION = Object.freeze({
+  field: "discovery",
+  constraint: "preserve-prior-revision-requirements",
+});
+
 export async function runBoundedBootstrap({
   role,
   checkpoint,
@@ -81,6 +86,7 @@ export async function runBoundedBootstrap({
   fingerprintInfrastructure,
   guidance,
   recordTerminalFailure,
+  pauseRejectedDiscovery,
 }) {
   const context = { role, phase: checkpoint, contract: "bootstrap" };
   // Report a Runner-proven boundary, then rethrow the unchanged cause.
@@ -173,6 +179,13 @@ export async function runBoundedBootstrap({
         await at(boundary, () => chargeCorrection(context, correctionPatch()));
         work = state().bootstrapProgress[role].work;
       }
+      // Only effective discovery may pause on this attempt's own normalizer
+      // proof of a dropped inherited requirement; nothing else is rerouted.
+      const pausable =
+        work === null &&
+        scope.binding.effectivePlan &&
+        pauseRejectedDiscovery !== undefined;
+      let proven = null;
       const result = await contractAt(boundary, {
         role,
         checkpoint,
@@ -184,7 +197,19 @@ export async function runBoundedBootstrap({
         deferredDiagnostics: true,
         buildPrompt: (evidence) =>
           `${REPOSITORY_DISCOVERY_INSTRUCTIONS}\n${role === "reviewer" ? "As Reviewer, also state what you intend to verify." : ""}\n${checkpoint === "validation-migration" ? "This is a versioned-state migration checkpoint. Re-establish provisional legacy evidence independently." : ""}\n${scope.binding.effectivePlan ? `Read-only effective-revision discovery: inspect the accepted steps and exact correspondence below, preserving the prior catalog, reports and future obligations. Rediscover replacement applicability before any materialization. No checks or writable work are authorized. Accepted revision and prior inventory (data):\n${JSON.stringify({ binding: scope.binding, steps: scope.steps, correspondence: scope.stepMapping, previousValidation: scope.previousValidation, validationAmendment: scope.validationAmendment })}` : ""}\n${guidance()}\n${work === null ? "" : `${CATALOG_CORRECTION_INSTRUCTIONS}\nCorrect this accepted catalog and its missing requirements (data):\n${JSON.stringify(work)}`}\n${evidence}`,
+        onSpentRejection: pausable
+          ? (diagnostics) =>
+              proven !== null &&
+              diagnostics.length === 1 &&
+              isDeepStrictEqual(diagnostics[0], {
+                ...context,
+                ...PRESERVATION_REJECTION,
+              })
+                ? pauseRejectedDiscovery(proven)
+                : undefined
+          : undefined,
         normalize: (output) => {
+          proven = null;
           if (output.result?.status !== undefined) {
             const candidate = normalizeBootstrapResultCandidate(
               output.result,
@@ -211,13 +236,25 @@ export async function runBoundedBootstrap({
             return candidate;
           }
           const pending = state().bootstrapProgress[role].work;
-          const candidate = normalizeRepositoryDiscovery(output.result, scope, {
-            deferredDiagnostics: true,
-            inherited:
-              pending === null
-                ? []
-                : [pending.discovery, pending.catalogCorrection],
-          });
+          let candidate;
+          try {
+            candidate = normalizeRepositoryDiscovery(output.result, scope, {
+              deferredDiagnostics: true,
+              inherited:
+                pending === null
+                  ? []
+                  : [pending.discovery, pending.catalogCorrection],
+            });
+          } catch (cause) {
+            if (
+              pausable &&
+              cause instanceof PlanExecutionWorkflowError &&
+              cause.code === "ERR_INVALID_PLAN_EXECUTION_OUTPUT" &&
+              isDeepStrictEqual(cause.diagnostic, PRESERVATION_REJECTION)
+            )
+              proven = PRESERVATION_REJECTION;
+            throw cause;
+          }
           // Validate preservation and publish only canonical corrected discovery.
           return pending === null
             ? candidate

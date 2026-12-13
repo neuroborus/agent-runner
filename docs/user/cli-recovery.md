@@ -105,6 +105,9 @@ subdivide on recognized output exhaustion, without renewing correction budgets.
 Combined execution requires complete independent Worker and Reviewer inventories
 before writable work. Keep every journal segment and use the offered resume
 action; never edit durable evidence or repeat a consumed commit effect.
+A replacement-discovery catalog that drops an inherited requirement after the
+role's correction is spent pauses at `effective_plan_output_invalid`; resume
+with the offered `null` action to retry the same read-only discovery.
 
 The [operator verification record](../OPERATOR_GUIDE.md#output-budget-verification-record)
 separates historical per-commit checks, supplied bytes, public usage, commands,
