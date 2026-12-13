@@ -104,8 +104,16 @@ setting from 0.171.0 through launch, selection, continuation, fork and
 reconstruction. They retain legacy omitted defaults and reject unknown fields,
 non-null overrides (including both `transparent_tcp` Boolean values), inheritance,
 changed grants and scope. The suite uses ordinary temporary directories and
-model-free transport fixtures. Live provider/platform acceptance remains
-separate. Fast `test/agents/claude.test.js`
+model-free transport fixtures. Fast mutation coverage keeps the source,
+selected-file replacement and reported-only arms. Slow
+`test/agents/codex-directory-lifecycle.slow.test.js` reuses the shared
+`test/agents/codex-fixture.js` transport for the 257-root strict-files capacity
+witness with its selected-file replacement rejection, and for the input,
+configuration, control and read-only output mutation arms. Run
+`npm run test:slow -- test/agents/codex-directory-lifecycle.slow.test.js` when
+changing scoped strict-files inspection capacity, protected directory mutation
+verification or `test/agents/codex-fixture.js`. Live provider/platform
+acceptance remains separate. Fast `test/agents/claude.test.js`
 also owns Git-free directory proofs, access-specific immutable receipts,
 protected external read mounts, execution of the fallback probe payload against
 its emitted mount topology, rejected write mounts, output substitution during
