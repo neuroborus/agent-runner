@@ -52,11 +52,9 @@ widening.
 
 Fast `test/guidance/external-infrastructure.test.js` owns selected infrastructure
 guidance for Git and ordinary directories: complete common/local reads without
-creation, external updates with unchanged target controls, competing placements,
-worktree-bound selectors from Git subdirectories, explicitly directory-bound
-targets, shared target/execution and external-destination leases across targets,
-stale writers, publication recovery and pinned
-configuration/ancestor identities. Pointer-resolved Git metadata, including
+creation, ordinary-directory admission, external updates with unchanged target
+controls, competing placements, wrong-target bindings and worktree-bound
+selectors from Git subdirectories. Pointer-resolved Git metadata, including
 nested control dependencies and state-ancestor pointers, and canonical ancestor
 provider alias targets cannot become external publication destinations.
 Existing guidance content, editor and publication suites retain integrated ignore,
@@ -87,6 +85,20 @@ guidance publication leases, phases, intents or receipts. Fast
 preconditions, ownership, configuration, path, control and metadata policy, and
 completed receipt replay, legacy integrated intent, legacy Git-subdirectory
 receipt and published intent recovery.
+
+Slow `test/guidance/external-infrastructure.slow.test.js` owns external
+publication recovery from partial writes, prepared files and unacknowledged
+renames; restart rejection of configuration, ancestor, target and root
+substitution for unpublished intents; original-receipt completion of published
+intents after configuration changes; target lease sharing across placements
+and stale writers; external-destination lease contention between different
+targets sharing external guidance; directory-bound targets inside a worktree
+that keep their binding and share its execution exclusion; and reuse of the
+enclosing worktree lease, without a second lease, for directory-bound
+infrastructure inside that worktree. Run
+`npm run test:slow -- test/guidance/external-infrastructure.slow.test.js` when
+changing external publication recovery, pinned intent identity, external or
+directory-bound lease sharing, or `test/guidance/support/external.js`.
 
 ## Bounded read constraints
 

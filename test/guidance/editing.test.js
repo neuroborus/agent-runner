@@ -154,15 +154,20 @@ test("unsafe, deleted, malformed, or oversized edited copies are never published
     "oversized",
   ]) {
     await t.test(kind, async (t) => {
-      const f = await fixture(t, { initialContent: "Before." });
+      const replaced = ["symlink", "hardlink", "directory", "missing"].includes(
+        kind,
+      );
+      const f = await fixture(t, {
+        initialContent: "Before.",
+        gitWorkspace: !replaced,
+      });
       const sentinel = join(f.root, "sentinel.md");
       await writeFile(sentinel, "Outside.");
       let temporary;
       await assert.rejects(
         editor(f, async (_, path) => {
           temporary = path;
-          if (["symlink", "hardlink", "directory", "missing"].includes(kind))
-            await rm(path);
+          if (replaced) await rm(path);
           if (kind === "symlink") await symlink(sentinel, path);
           if (kind === "hardlink") await link(sentinel, path);
           if (kind === "directory") await mkdir(path);
