@@ -34,6 +34,9 @@ retain the finite ledger. Existing contract/custom fixtures retain strict stored
 evidence and empty-inventory compatibility. These focused fixtures do not replace
 the affected journal, CLI/MCP, orchestration, recovery, release-pack, separate
 package-install and complete slow gates for the integrated repair.
+Request-composition coverage also verifies that initial and semantic-retry
+finalization use writable instructions and that selected and fallback guidance
+reach fresh and reconstructed read-only corrections as reference material.
 The fast execution `step-policy.test.js` covers explicit plan-contract selection,
 criterion context, analysis without an artificial diff, directory-only inspection,
 absence of custom Git effects and explicit execution entry points. Its lightweight

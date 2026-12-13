@@ -104,7 +104,10 @@ Use only the bounded accepted findings below as correction feedback. They never 
 
 export const FINALIZATION_CORRECTION_INSTRUCTIONS = `Your previous structured finalization result was rejected by deterministic validation. Make the requested bounded read-only correction and return a complete replacement result using the same finalization schema.
 Diagnostic fields identify schema names and zero-based positions, never rejected values. Correct every member of the batch; unavailable provider field details remain unknown. A mixed batch containing any repeated violation cannot authorize another correction.
-Correct every violation in the identified diagnostic batch using current repository evidence. Re-execute only corrected staging-independent checks as needed to produce complete direct evidence. Do not execute a rejected command, run staging-dependent validation, repeat or quote the rejected result, ask an ordinary clarification question, or modify repository content, staging, history, refs, remotes, or Git identity. Preserve the exceptional PRODUCT_DECISION_REQUIRED outcome and its required product-decision fields when its existing criteria are met. A second correction is available only for a wholly new diagnostic batch; a repeated diagnostic or another invalid result after that finite allowance fails closed.`;
+This is a fresh read-only session with no memory of the rejected result. Each agent-owned check in the replacement needs its own direct evidence from this turn. Execute only the staging-independent checks needed for the diagnosed correction: the checks implicated by the batch and any other checks without direct evidence from this turn. Run focused read-only checks when permitted. Do not run the formatter, generators, a full test pass or a full build pass. Do not execute checks that require writes to the repository, build outputs, caches or temporary files beyond this turn's authority.
+Honor explicit execution prerequisites and physical sequencing requirements for checks permitted in this turn. Record the observed sequence in the affected checks' direct evidence.
+Report each check from its own observation. Report PASS or FAIL for an executed check according to its observed result. Use BLOCKED only when this turn lacks the authority required to run the check or an actual prerequisite could not be met, including an explicit execution prerequisite or sequencing requirement in frozen guidance or project instructions that cannot be satisfied with read-only access. For each BLOCKED check, name the limit or unmet prerequisite, state whether the check executed or what was observed at its execution boundary, and state that writable FINALIZE still owns the check. Run any otherwise permitted check that has no explicit dependency on a blocked check and report its own result. Never infer a dependency from inventory order alone. Keep observed failures as FAIL. A limit of this turn establishes no requirement or executor capability claim and never justifies blocking a selected Runner check.
+Never claim PASS from inferred, remembered or rejected evidence. Do not execute a rejected command, run staging-dependent validation, repeat or quote the rejected result, ask an ordinary clarification question, or modify repository content, staging, history, refs, remotes, or Git identity. Preserve the exceptional PRODUCT_DECISION_REQUIRED outcome and its required product-decision fields when its existing criteria are met. A second correction is available only for a wholly new diagnostic batch; a repeated diagnostic or another invalid result after that finite allowance fails closed.`;
 
 const PREFINALIZATION_VALIDATION_INSTRUCTIONS = `The established required-check inventory is input only to the dedicated FINALIZE gate. Do not execute or attest it in this turn.
 Selected runner-trusted commands must never execute inside an agent turn. Their agent-sandbox limitations must not cause BLOCKED or prevent applicable content repairs and semantic review; the runner executes their persisted exact vectors during FINALIZE.
@@ -219,20 +222,26 @@ Do not weaken sandboxing or grant network or host temporary-directory access to 
 ${PRODUCT_DECISION_INSTRUCTIONS}
 Otherwise, return each FIX or DISPUTE decision using the provided schema.`;
 
+const FINALIZATION_CHECK_ENTRY_INSTRUCTIONS = `Each checks entry has exactly checkId, command, status and evidence. Match checkId and command exactly to requiredChecks at the same position, including each reserved NOT_RUN entry. Each check's evidence array is nonempty, at most 32 items, each concise plain text up to 4000 characters. For NOT_RUN, state in plain text that execution is reserved for Runner. If frozen guidance requests the reservation's identity, the exact ordered entry and the selected alias in its evidence identify it. The frozen selection and Runner receipt supply the authoritative digest; do not copy it into reservation prose. Only Runner replacement can supply execution evidence.`;
+
+const FINALIZATION_EXTERNAL_ACCEPTANCE_INSTRUCTIONS = `Post-completion acceptance that the task or clarifications explicitly assign to the supervising operator or another owner is not part of this inventory: do not add or run it. PASS covers only the pipeline-owned inventory; list that acceptance in the summary as pending external work with its owner and timing, never as run or passed. This never permits removing or weakening an established check.`;
+
+const FINALIZATION_STATUS_FIELD_INSTRUCTIONS = `For PASS, provide summary; set issues, options, and evidence to []; set reason, question, and whyBlocked to "".
+For FAIL, provide summary and one or more issues with unique stable F-prefixed numeric IDs, each with command, problem, and evidence; set options and evidence to []; set reason, question, and whyBlocked to "". Commit-plan FAIL requires a failing check; custom criterion failures may retain passing or empty checks. A FAIL result cannot contain BLOCKED checks.
+For SKILL_MISSING or SKILL_INVALID, provide the attempted selected guidance label in skillPath and reason; set summary, question, and whyBlocked to "", and issues, requiredChecks, validationInfrastructure, checks, and options to []; evidence may be [].
+For BLOCKED, use only when required validation cannot run because of sandbox, IPC, loopback, process-isolation, missing-service, permission, or comparable external constraints. Use the selected skillPath or "" when no skill is selected; preserve the complete inventory, report every check as PASS, BLOCKED, or reserved NOT_RUN, including at least one BLOCKED agent-executed check. Set summary, question, and whyBlocked to "", and issues and options to []; provide reason and evidence. A selected Runner check's sandbox limitations never justify Worker BLOCKED.
+For PRODUCT_DECISION_REQUIRED, set skillPath, summary, and reason to "", and issues, requiredChecks, validationInfrastructure, and checks to []; use the product-decision fields.`;
+
 const FINALIZATION_RESULT_INSTRUCTIONS = `${VALIDATION_POLICY_RESULT_INSTRUCTIONS}
 Use PASS only after every agent-executed required check succeeds without being skipped, excluded, substituted, replaced, or weakened. Return the complete requiredChecks and validationInfrastructure actually used, and exactly one ordered checks entry for every required check with bounded direct evidence. Return NOT_RUN only for a command explicitly listed as runner-trusted in the turn context; the runner executes that persisted vector before it accepts the gate. Do not use any other host-reported or user-attested results.
 ${PROCEDURE_ORDER_INSTRUCTIONS}
 ${FINALIZATION_EVIDENCE_INSTRUCTIONS}
-Each checks entry has exactly checkId, command, status and evidence. Match checkId and command exactly to requiredChecks at the same position, including each reserved NOT_RUN entry. Each check's evidence array is nonempty, at most 32 items, each concise plain text up to 4000 characters. For NOT_RUN, state in plain text that execution is reserved for Runner. If frozen guidance requests the reservation's identity, the exact ordered entry and the selected alias in its evidence identify it. The frozen selection and Runner receipt supply the authoritative digest; do not copy it into reservation prose. Only Runner replacement can supply execution evidence.
-Post-completion acceptance that the task or clarifications explicitly assign to the supervising operator or another owner is not part of this inventory: do not add or run it. PASS covers only the pipeline-owned inventory; list that acceptance in the summary as pending external work with its owner and timing, never as run or passed. This never permits removing or weakening an established check.
+${FINALIZATION_CHECK_ENTRY_INSTRUCTIONS}
+${FINALIZATION_EXTERNAL_ACCEPTANCE_INSTRUCTIONS}
 ${TRUSTED_TIMING_INSTRUCTIONS}
 Changes to package scripts, test discovery, test runners, validation configuration, the check inventory, or its infrastructure paths are allowed only when this planned commit requires them; never make them merely to evade an environmental blocker.
 Do not weaken sandboxing or grant network or host temporary-directory access to make validation pass.
-For PASS, provide summary; set issues, options, and evidence to []; set reason, question, and whyBlocked to "".
-For FAIL, provide summary and one or more issues with unique stable F-prefixed numeric IDs, each with command, problem, and evidence; set options and evidence to []; set reason, question, and whyBlocked to "". Commit-plan FAIL requires a failing check; custom criterion failures may retain passing or empty checks. A FAIL result cannot contain BLOCKED checks.
-For SKILL_MISSING or SKILL_INVALID, provide the attempted selected guidance label in skillPath and reason; set summary, question, and whyBlocked to "", and issues, requiredChecks, validationInfrastructure, checks, and options to []; evidence may be [].
-For BLOCKED, use only when required validation cannot run because of sandbox, IPC, loopback, process-isolation, missing-service, permission, or comparable external constraints. Use the selected skillPath or "" when no skill is selected; preserve the complete inventory, report every check as PASS, BLOCKED, or reserved NOT_RUN, including at least one BLOCKED agent-executed check. Set summary, question, and whyBlocked to "", and issues and options to []; provide reason and evidence. A selected Runner check's sandbox limitations never justify Worker BLOCKED.
-For PRODUCT_DECISION_REQUIRED, set skillPath, summary, and reason to "", and issues, requiredChecks, validationInfrastructure, and checks to []; use the product-decision fields.
+${FINALIZATION_STATUS_FIELD_INSTRUCTIONS}
 ${PRODUCT_DECISION_INSTRUCTIONS}`;
 
 export const FINALIZATION_INSTRUCTIONS = `Start with the established active-step inventory and preserve its required checks. The complete persisted schedule retains future requirements; do not add future-step checks unless the current planned change requires them. A justified current-step amendment may include an exact already selected runner-trusted command originally scheduled for another step. Return every selected command in the proposed inventory as NOT_RUN, including newly proposed checks; never execute any selected command in an agent turn. Selection reserves commands without requiring all of them in this step. Inventory amendments apply only to the current step and require distinct fingerprint-bound terminal confirmation. Any shared infrastructure change must remain valid for future requirements and receive explicit terminal confirmation.
@@ -255,6 +264,36 @@ ${VALIDATION_INFRASTRUCTURE_INSTRUCTIONS}
 ${FINALIZATION_RESULT_INSTRUCTIONS}`;
 
 const FINALIZATION_REFERENCE_INSTRUCTIONS = `Read the exact selected entry and its mandatory repository references under existing read authority. Include the selected entry and references controlling validation commands or gate behavior in validationInfrastructure; classify other documents by their actual responsibility. Selection grants no parent-directory or external sibling access, recursive retrieval, substitution, or late fallback.`;
+
+const FINALIZATION_CORRECTION_INVENTORY_INSTRUCTIONS = `For PASS, FAIL and BLOCKED, preserve every established check ID, exact command and obligation, and keep project-defined first, final and relative-order constraints in the declared inventory and ordered evidence. Amend only the active step to meet a justified requirement, including one identified by accepted evidence findings. An amendment may include an exact selected Runner-trusted command scheduled elsewhere. Additions are not automatically appended: position them where project inventory constraints require them. Preserve future assignments and established infrastructure. Amendments require distinct fingerprint-bound terminal confirmation, and shared infrastructure must remain valid for future requirements. Apply the same read-only execution rule to every agent-owned check an amendment adds. Array order proves no execution sequence. Do not stage, inspect the index or prepare a commit.`;
+
+export function finalizationCorrectionInstructions({ skillPath, planKind }) {
+  const guidance =
+    skillPath === null
+      ? 'No finalization guidance is selected. Read applicable project instructions as references for the inventory, explicit prerequisites and sequencing requirements. For PASS, FAIL or BLOCKED, set skillPath to "". Do not use SKILL_MISSING or SKILL_INVALID.'
+      : `The frozen finalization skill or Markdown procedure is ${skillPath}. Consult the exact selected entry and its mandatory repository references under existing read authority for the inventory, explicit check prerequisites and sequencing requirements. Do not follow the guidance's writable procedure. For PASS, FAIL or BLOCKED, set skillPath to ${JSON.stringify(skillPath)} and keep it in validationInfrastructure with references that control validation commands or gate behavior. Use SKILL_MISSING or SKILL_INVALID only when the frozen file is actually missing or invalid. For either skill status, echo the selected label in skillPath and leave the inventory and checks empty. Selection grants no parent-directory or external sibling access, recursive retrieval, substitution, or late fallback.`;
+  const aggregate =
+    planKind === "custom"
+      ? `A semantic-only inventory may be empty. Use PASS when every check is PASS or reserved NOT_RUN and every agreed criterion is met. An unmet agreed criterion requires FAIL with a concrete issue naming that criterion in its command field (for example, criterion:traceability), even when all checks pass or the inventory is empty. Do not invent an executable check or misreport a passing check. Use FAIL for an observed check failure when no check is BLOCKED.`
+      : `Use PASS when every check is PASS or reserved NOT_RUN. Use FAIL when at least one check is FAIL and none is BLOCKED.`;
+  return `${FINALIZATION_CORRECTION_INSTRUCTIONS}
+${FINALIZATION_CORRECTION_INVENTORY_INSTRUCTIONS}
+${VALIDATION_INFRASTRUCTURE_INSTRUCTIONS}
+${guidance}
+For VALIDATION_POLICY_BLOCKED and PRODUCT_DECISION_REQUIRED, set skillPath to "" and leave the inventory and checks empty.
+For PASS, FAIL and BLOCKED, report each selected Runner-trusted entry in the current inventory as NOT_RUN. Never execute selected commands in this turn. Runner executes their frozen vectors only when an accepted PASS or FAIL reaches trusted validation. BLOCKED pauses before any trusted execution.
+${aggregate}
+Use BLOCKED when at least one check is BLOCKED and none is FAIL${planKind === "custom" ? " and no criterion requires FAIL" : ""}. A FAIL outcome alongside a BLOCKED entry has no valid aggregate result. Return FAIL with the truthful per-check statuses and issues. Deterministic validation rejects the mix with checks / finalization-status-checks under the bounded correction ledger, which fails closed on repetition or exhaustion.
+${VALIDATION_POLICY_RESULT_INSTRUCTIONS}
+${FINALIZATION_EVIDENCE_INSTRUCTIONS}
+${FINALIZATION_CHECK_ENTRY_INSTRUCTIONS}
+${FINALIZATION_EXTERNAL_ACCEPTANCE_INSTRUCTIONS}
+${TRUSTED_TIMING_INSTRUCTIONS}
+Do not weaken sandboxing or grant network or host temporary-directory access to make validation pass.
+Use the correction-specific eligibility rules above for BLOCKED and the following rules for the result fields.
+${FINALIZATION_STATUS_FIELD_INSTRUCTIONS}
+${PRODUCT_DECISION_INSTRUCTIONS}`;
+}
 
 export function finalizationBootstrapInstructions({
   selection,

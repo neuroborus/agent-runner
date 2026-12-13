@@ -18,6 +18,7 @@ import {
   APPLICABILITY_INSTRUCTIONS,
   CHECK_AND_FIX_INSTRUCTIONS,
   FINALIZATION_INSTRUCTIONS,
+  finalizationCorrectionInstructions,
   IMPLEMENTATION_INSTRUCTIONS,
 } from "../src/prompts.js";
 import {
@@ -66,6 +67,26 @@ test("custom instructions preserve frozen task, criteria and evidence text verba
       false,
     );
   }
+  const correction = finalizationCorrectionInstructions({
+    skillPath: null,
+    planKind: "custom",
+  });
+  const correctionContext = `\n\nEstablished validation tuple:\n{}\n\n${context}\n\nCorrection diagnostic batch:\n{}`;
+  const correctedPrompt = customExecutionPrompt(correction + correctionContext);
+  assert.equal(correctedPrompt, correction + correctionContext);
+  assert.match(correctedPrompt, /A semantic-only inventory may be empty/u);
+  assert.match(
+    correctedPrompt,
+    /An unmet agreed criterion requires FAIL with a concrete issue naming that criterion in its command field \(for example, criterion:traceability\)/u,
+  );
+  const commitCorrection = finalizationCorrectionInstructions({
+    skillPath: null,
+    planKind: "commit",
+  });
+  assert.doesNotMatch(
+    commitCorrection,
+    /An unmet agreed criterion requires FAIL|criterion:traceability/u,
+  );
 });
 
 test("custom bootstrap derives checks from criteria without a mandatory coding gate", () => {

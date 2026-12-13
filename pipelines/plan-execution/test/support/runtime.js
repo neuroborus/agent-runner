@@ -644,6 +644,25 @@ function finalizationPassed(
   };
 }
 
+function focusedFinalization(result = finalizationPassed()) {
+  const command = "node --check source.js";
+  const [agentCheck, ...otherChecks] = result.checks;
+  const evidence = [
+    agentCheck.status === "PASS"
+      ? "The focused syntax check exited 0."
+      : "The focused syntax check exited 1.",
+  ];
+  return {
+    ...result,
+    requiredChecks: [
+      { id: agentCheck.checkId, command },
+      ...result.requiredChecks.slice(1),
+    ],
+    checks: [{ ...agentCheck, command, evidence }, ...otherChecks],
+    issues: result.issues.map((issue) => ({ ...issue, command, evidence })),
+  };
+}
+
 function finalizationWithTrustedCheck(trustedValidation) {
   const requiredChecks = [
     ...REQUIRED_CHECKS,
@@ -2481,7 +2500,9 @@ async function createRevision55Fixture(
   } = {},
 ) {
   const trustedValidation = trustedValidationSnapshot();
-  const finalization = finalizationWithTrustedCheck(trustedValidation);
+  const finalization = focusedFinalization(
+    finalizationWithTrustedCheck(trustedValidation),
+  );
   const refinalization =
     refinalizationSummary === undefined
       ? finalization
@@ -2594,6 +2615,7 @@ export {
   finalizationUnavailable,
   finalizationWithTrustedCheck,
   findingArbitration,
+  focusedFinalization,
   hash,
   implementationBlocked,
   implementationCompleted,

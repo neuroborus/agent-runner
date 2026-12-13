@@ -5,6 +5,7 @@ import test from "node:test";
 
 import { preparePipelineMigration } from "../../../src/runner/migration.js";
 import { candidateGatePassed } from "../src/gate-evidence.js";
+import { FINALIZATION_RECOVERY_INSTRUCTIONS } from "../src/prompts.js";
 import { findingOverrideApplies } from "../src/replacement-findings.js";
 import {
   migratePlanExecutionStateV14,
@@ -1059,38 +1060,56 @@ for (const mode of ["independent", "lazy"]) {
 }
 
 test("recovery rejects omitted checks and substituted infrastructure through the separate malformed-output correction", async (t) => {
-  const invalid = {
-    ...finalized(SUBSTITUTED),
-    requiredChecks: [{ id: "C1", command: "node --version" }],
+  const command = "node --check source.js";
+  const resultFor = (validationInfrastructure, command) => ({
+    ...finalized(validationInfrastructure),
+    requiredChecks: [{ id: "C1", command }],
     checks: [
       {
         checkId: "C1",
-        command: "node --version",
+        command,
         status: "PASS",
-        evidence: ["Completed."],
+        evidence: ["The focused syntax check exited 0."],
       },
     ],
-  };
+  });
+  const corrected = resultFor(ESTABLISHED, command);
   const fixture = await recoveryFixture(t, {
-    replacements: [invalid, finalized()],
+    requiredChecks: corrected.requiredChecks,
+    initialFinalization: resultFor(SUBSTITUTED, command),
+    replacements: [
+      resultFor(SUBSTITUTED, "node --check ./source.js"),
+      corrected,
+    ],
   });
   const result = await fixture.run();
   assert.equal(result.pipelineState.workflowState, "DONE");
   const finalizations = calls(fixture, FINALIZATION_SCHEMA);
   assert.equal(finalizations.length, 3);
+  assert.equal(finalizations[1].access, "workspace-write");
+  assert.ok(
+    finalizations[1].prompt.includes(FINALIZATION_RECOVERY_INSTRUCTIONS),
+  );
   assert.equal(finalizations[2].access, "read-only");
-  assert.match(finalizations[2].prompt, /preserves-established-checks/u);
   for (const prompt of [
     finalizations[2].prompt,
     finalizations[2].recoveryPrompt,
   ]) {
-    assert.match(prompt, /project-defined first, final and relative-order/u);
-    assert.match(prompt, /Additions are not automatically appended/u);
+    assert.match(
+      prompt,
+      /preserve every established check ID, exact command and obligation, and keep project-defined first, final and relative-order constraints/u,
+    );
+    assert.match(
+      prompt,
+      /Accepted evidence findings \(reference only\):\n.*Finalization omitted or substituted established infrastructure/u,
+    );
+    assert.doesNotMatch(
+      prompt,
+      /Run the complete project finalization procedure again and return fresh evidence|preserving ordinary finalization permissions/u,
+    );
+    assert.match(prompt, /preserves-established-checks/u);
+    assert.match(prompt, /preserves-established-infrastructure/u);
   }
-  assert.match(
-    finalizations[2].prompt,
-    /preserves-established-infrastructure/u,
-  );
   assert.equal(
     fixture.transitions.filter(
       ({ options }) => options.activity?.kind === "evidence-retry",

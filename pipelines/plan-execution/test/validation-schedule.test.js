@@ -568,6 +568,7 @@ test("confirmed supplemental insertion preserves the final check and next persis
 });
 
 test("terminal rejection admits a selected future check only in the amended step inventory", async (t) => {
+  const focused = "node --check source.js";
   const future = "npm run test:future";
   const trustedValidation = createTrustedValidationSnapshot(
     {
@@ -588,7 +589,7 @@ test("terminal rejection admits a selected future check only in the amended step
   const bootstrap = (role) => ({
     ...discovery(role, false, trustedValidation),
     requiredChecks: [
-      check("C1", fast, [1, 2]),
+      check("C1", focused, [1, 2]),
       check("C2", slow, [2]),
       check("C3", future, [2]),
     ],
@@ -612,7 +613,7 @@ test("terminal rejection admits a selected future check only in the amended step
       "The current step has incomplete validation evidence.",
     ],
   };
-  const attested = finalized([fast, slow]);
+  const attested = finalized([focused, slow]);
   attested.checks[1].status = "PASS";
   const executions = [];
   const finalizations = [];
@@ -633,11 +634,11 @@ test("terminal rejection admits a selected future check only in the amended step
     reviewer: [bootstrap("Reviewer")],
     workWorker: [
       implementationCompleted(),
-      finalized([fast]),
+      finalized([focused]),
       attested,
-      finalized([fast, slow]),
+      finalized([focused, slow]),
       implementationCompleted(),
-      finalized([fast, slow, future], [slow, future]),
+      finalized([focused, slow, future], [slow, future]),
     ],
     workReviewer: [
       reviewApproved(),
@@ -713,7 +714,7 @@ test("terminal rejection admits a selected future check only in the amended step
   assert.deepEqual(rejected.candidateReviewResult, candidate);
   assert.deepEqual(
     rejected.requiredChecks.map(({ command }) => command),
-    [fast],
+    [focused],
   );
   assert.deepEqual(executions, []);
   const schedule = structuredClone(rejected.validationSchedule);
@@ -732,13 +733,13 @@ test("terminal rejection admits a selected future check only in the amended step
       ],
     ),
     [
-      [fast, "agent", null],
+      [focused, "agent", null],
       [slow, "runner", trustedValidation.commands[0].identity],
     ],
   );
   assert.deepEqual(
     accepted.requiredChecks.map(({ command }) => command),
-    [fast, slow],
+    [focused, slow],
   );
   assert.deepEqual(accepted.candidateReviewResult, candidate);
   assert.deepEqual(accepted.validationSchedule, schedule);

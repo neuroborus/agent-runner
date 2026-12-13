@@ -130,11 +130,11 @@ import {
   COMMIT_INSTRUCTIONS,
   CONFIRMATION_CORRECTION_INSTRUCTIONS,
   DISPUTE_RECONSIDERATION_INSTRUCTIONS,
-  FINALIZATION_CORRECTION_INSTRUCTIONS,
   FINALIZATION_INSTRUCTIONS,
   customExecutionPrompt,
   FINALIZATION_RECOVERY_INSTRUCTIONS,
   finalizationBootstrapInstructions,
+  finalizationCorrectionInstructions,
   finalizationGuidanceInstructions,
   FINDING_ARBITRATION_INSTRUCTIONS,
   FINDING_RESOLUTION_INSTRUCTIONS,
@@ -975,14 +975,17 @@ ${JSON.stringify(commands)}`;
     );
   }
 
-  function trustedValidationInstructions() {
+  function trustedValidationInstructions({ correction = false } = {}) {
     const commands = trustedValidationIdentities(state());
     if (commands.length === 0) {
       return "No runner-trusted validation commands are selected for this run.";
     }
+    const instructions = correction
+      ? "Never execute these commands in this turn. Apply the correction's status-dependent reservation rule to selected entries in the current-step inventory."
+      : "Include every listed command exactly once in requiredChecks with its actual canonical plan-step applicability during discovery; selection does not make it applicable to every step. Do not execute these commands in an agent turn, including commands selected for other steps. During finalization, return NOT_RUN for every selected command explicitly included in the proposed current-step inventory, including newly proposed checks, with evidence that each is reserved for the runner. Do not add future checks unless this step requires them. The runner executes only the selected entries in that resulting inventory using their persisted exact vectors outside the agent turn.";
     return `Runner-trusted validation commands selected before agent work:
 ${JSON.stringify(commands, null, 2)}
-Include every listed command exactly once in requiredChecks with its actual canonical plan-step applicability during discovery; selection does not make it applicable to every step. Do not execute these commands in an agent turn, including commands selected for other steps. During finalization, return NOT_RUN for every selected command explicitly included in the proposed current-step inventory, including newly proposed checks, with evidence that each is reserved for the runner. Do not add future checks unless this step requires them. The runner executes only the selected entries in that resulting inventory using their persisted exact vectors outside the agent turn.`;
+${instructions}`;
   }
 
   async function checkpointAfterCandidateConvergence(fingerprint, evidence) {
@@ -6955,13 +6958,15 @@ ${plannedStepContext(step)}${
           context,
           guidanceScope,
         );
-        try {
-          const output = await runRole(
-            "worker",
-            FINALIZATION_SCHEMA,
-            (evidence) => `${FINALIZATION_INSTRUCTIONS}
+        const guidanceContext = {
+          ...selectedGuidance,
+          planKind: stepPolicy.kind,
+        };
+        const buildPrompt =
+          correction === undefined
+            ? (evidence) => `${FINALIZATION_INSTRUCTIONS}
 
-${finalizationGuidanceInstructions({ ...selectedGuidance, planKind: stepPolicy.kind })}
+${finalizationGuidanceInstructions(guidanceContext)}
 
 ${establishedValidationPrompt(state())}
 
@@ -6972,12 +6977,28 @@ ${trustedValidationInstructions()}
 ${evidence}
 
 ${plannedStepContext(step)}
-${
-  correction === undefined
-    ? ""
-    : `\n${FINALIZATION_CORRECTION_INSTRUCTIONS}\n\n` +
-      `Correction diagnostic batch:\n${JSON.stringify(correction, null, 2)}`
-}`,
+`
+            : (
+                evidence,
+              ) => `${finalizationCorrectionInstructions(guidanceContext)}
+
+${establishedValidationPrompt(state())}
+
+${state().finalizationRecovery.required ? "Accepted evidence findings (reference only):\n" + JSON.stringify(finalizationFeedbackFindings(state())) : ""}
+
+${trustedValidationInstructions({ correction: true })}
+
+${evidence}
+
+${plannedStepContext(step)}
+
+Correction diagnostic batch:
+${JSON.stringify(correction, null, 2)}`;
+        try {
+          const output = await runRole(
+            "worker",
+            FINALIZATION_SCHEMA,
+            buildPrompt,
             {
               access:
                 correction === undefined ? "workspace-write" : "read-only",
@@ -7110,6 +7131,10 @@ ${
           }
           if (
             !["SKILL_MISSING", "SKILL_INVALID"].includes(result.status) &&
+            !(
+              correction !== undefined &&
+              result.status === "PRODUCT_DECISION_REQUIRED"
+            ) &&
             activeTrustedCommands(state()).some(
               ({ command }) =>
                 !result.requiredChecks.some(

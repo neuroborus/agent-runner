@@ -11,7 +11,10 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import test from "node:test";
 
-import { HISTORICAL_VALIDATION_INSTRUCTIONS } from "../src/prompts.js";
+import {
+  FINALIZATION_INSTRUCTIONS,
+  HISTORICAL_VALIDATION_INSTRUCTIONS,
+} from "../src/prompts.js";
 import { REPOSITORY_DISCOVERY_SCHEMA } from "../src/bootstrap-unit-schemas.js";
 import { planExecutionPipeline } from "../src/index.js";
 import {
@@ -72,6 +75,7 @@ import {
   finalizationUnavailable,
   finalizationWithTrustedCheck,
   findingArbitration,
+  focusedFinalization,
   implementationCompleted,
   implementationProductDecision,
   invalidProductionFinalization,
@@ -93,6 +97,26 @@ import {
 
 const EDITED_PACKAGE =
   '{"scripts":{"test":"node --test --test-reporter=spec"}}\n';
+const FOCUSED_REQUIRED_CHECKS = focusedFinalization().requiredChecks;
+
+function createFinalizationCorrectionFixture(t, { steps = [1], ...options }) {
+  const bootstrap = (role) => ({
+    ...bootstrapReady(role, steps),
+    requiredChecks: FOCUSED_REQUIRED_CHECKS.map((check) => ({
+      ...check,
+      steps,
+    })),
+  });
+  return createFixture(t, {
+    worker: [
+      clarificationReady(),
+      bootstrap("Worker"),
+      reconciliationResolved(),
+    ],
+    reviewer: [bootstrap("Reviewer")],
+    ...options,
+  });
+}
 
 // Start after implementation for policy cases with fixed repository bytes.
 async function createConvergenceFixture(
@@ -100,6 +124,7 @@ async function createConvergenceFixture(
   {
     mode = "independent",
     settings = {},
+    requiredChecks = REQUIRED_CHECKS,
     workWorker = [finalizationPassed()],
     ...options
   },
@@ -113,7 +138,7 @@ async function createConvergenceFixture(
   });
   const { runtime, projectPath, clarificationPath, taskPath } = fixture;
   const validation = {
-    requiredChecks: bootstrapReady("Worker").requiredChecks,
+    requiredChecks: requiredChecks.map((check) => ({ ...check, steps: [1] })),
     validationInfrastructure: VALIDATION_INFRASTRUCTURE,
     capabilityRequirements: [],
     environmentBlockers: [],
@@ -185,7 +210,7 @@ async function createConvergenceFixture(
         resolvedSummary: "The current step has a scoped validation inventory.",
         workerValidation: validation,
         reviewerValidation,
-        requiredChecks: REQUIRED_CHECKS,
+        requiredChecks,
         validationSchedule: deriveValidationSchedule(
           [validation, reviewerValidation],
           1,
@@ -296,17 +321,18 @@ test("runs the dedicated finalization gate without skill guidance", async (t) =>
 
 test("corrects noncanonical finalization infrastructure before review", async (t) => {
   const aliasPath = ".claude/skills/finalization/SKILL.md";
-  const fixture = await createFixture(t, {
+  const passed = focusedFinalization();
+  const fixture = await createFinalizationCorrectionFixture(t, {
     async prepareProject(projectPath) {
       await symlink(".agents", join(projectPath, ".claude"));
     },
     workWorker: [
       implementationCompleted(),
       {
-        ...finalizationPassed(),
+        ...passed,
         validationInfrastructure: [aliasPath],
       },
-      finalizationPassed(),
+      passed,
     ],
   });
 
@@ -332,14 +358,15 @@ test("corrects noncanonical finalization infrastructure before review", async (t
 });
 
 test("corrects finalization inventory that omits frozen guidance", async (t) => {
-  const fixture = await createFixture(t, {
+  const passed = focusedFinalization();
+  const fixture = await createFinalizationCorrectionFixture(t, {
     workWorker: [
       implementationCompleted(),
       {
-        ...finalizationPassed(),
+        ...passed,
         validationInfrastructure: ["package.json"],
       },
-      finalizationPassed(),
+      passed,
     ],
   });
 
@@ -365,7 +392,7 @@ test("corrects finalization inventory that omits frozen guidance", async (t) => 
   for (const { requiredCheckCommands } of finalizationCalls)
     assert.deepEqual(
       requiredCheckCommands,
-      REQUIRED_CHECKS.map(({ command }) => command),
+      passed.requiredChecks.map(({ command }) => command),
     );
   assert.equal(fixture.calls.worker[0].requiredCheckCommands, undefined);
   assert.equal(
@@ -420,22 +447,56 @@ test("corrects narrative infrastructure in blocked finalization output", async (
 });
 
 test("corrects the production git status finalization inventory into an environment pause", async (t) => {
-  const fixture = await createConvergenceFixture(t, {
-    workReviewer: [],
-    workWorker: [
-      invalidProductionFinalization(),
-      finalizationBlocked(
-        "The required process-isolation facility is unavailable.",
-        "The validation process could not start in the sandbox.",
-      ),
+  const trustedValidation = trustedValidationSnapshot();
+  const reserved = finalizationWithTrustedCheck(trustedValidation);
+  const requiredChecks = [
+    ...reserved.requiredChecks,
+    { id: "C3", command: "git diff --check HEAD" },
+  ];
+  const blocked = finalizationBlocked(
+    "The full test pass requires writable finalization.",
+    "npm test did not run. A full test pass exceeds correction authority and remains owned by writable FINALIZE.",
+  );
+  const corrected = {
+    ...blocked,
+    requiredChecks,
+    checks: [
+      ...blocked.checks,
+      reserved.checks[1],
+      {
+        checkId: "C3",
+        command: "git diff --check HEAD",
+        status: "PASS",
+        evidence: ["The HEAD-relative diff check exited 0 with no output."],
+      },
     ],
+  };
+  let trustedExecutions = 0;
+  const fixture = await createConvergenceFixture(t, {
+    settings: { trustedChecks: ["service-check"] },
+    trustedValidation,
+    requiredChecks,
+    workReviewer: [],
+    workWorker: [invalidProductionFinalization(), corrected],
+    onTrustedValidation() {
+      trustedExecutions += 1;
+    },
   });
 
   const paused = await fixture.run();
 
   assert.equal(paused.pipelineState.workflowState, "WAITING_FOR_USER");
   assert.equal(paused.pause.reason, "environment_blocked");
-  assert.equal(paused.pause.resumeState, "FINALIZE");
+  const projection = planExecutionPipeline.projections.pause(paused);
+  assert.equal(projection.resumeState, "FINALIZE");
+  assert.deepEqual(projection.nextActions, [{ type: "resume", action: null }]);
+  assert.deepEqual(
+    paused.pipelineState.workReports.find(({ phase }) => phase === "FINALIZE")
+      .checks,
+    corrected.checks,
+  );
+  assert.equal(trustedExecutions, 0);
+  assert.equal(paused.pipelineState.finalizationResult, null);
   const correction = paused.pipelineState.finalizationCorrections[0];
   assert.match(correction.contentFingerprint, /^[a-f0-9]{64}$/u);
   assert.deepEqual(correction, {
@@ -458,13 +519,51 @@ test("corrects the production git status finalization inventory into an environm
     ({ schema }) => schema === FINALIZATION_SCHEMA,
   );
   assert.equal(finalizationCalls.length, 2);
-  assert.equal(finalizationCalls[0].access, "workspace-write");
-  assert.equal(finalizationCalls[1].access, "read-only");
-  assert.equal(finalizationCalls[0].schema, finalizationCalls[1].schema);
-  assert.match(finalizationCalls[1].prompt, /bounded read-only correction/u);
-  assert.equal(finalizationCalls[1].session, undefined);
-  assert.match(finalizationCalls[1].recoveryPrompt, /Current planned commit/u);
-  assert.doesNotMatch(finalizationCalls[1].prompt, /git status/u);
+  const [writable, readOnly] = finalizationCalls;
+  assert.equal(writable.access, "workspace-write");
+  assert.equal(readOnly.access, "read-only");
+  assert.equal(writable.schema, readOnly.schema);
+  for (const prompt of [writable.prompt, writable.recoveryPrompt]) {
+    assert.ok(prompt.startsWith(FINALIZATION_INSTRUCTIONS));
+    assert.match(
+      prompt,
+      /Validate that exact confined Markdown file before following it/u,
+    );
+  }
+  for (const prompt of [readOnly.prompt, readOnly.recoveryPrompt]) {
+    assert.match(prompt, /bounded read-only correction/u);
+    assert.match(prompt, /Current planned commit/u);
+    assert.match(
+      prompt,
+      /For PASS, FAIL or BLOCKED, set skillPath to "\.agents\/skills\/finalization\/SKILL\.md" and keep it in validationInfrastructure/u,
+    );
+    assert.match(
+      prompt,
+      /Use SKILL_MISSING or SKILL_INVALID only when the frozen file is actually missing or invalid/u,
+    );
+    assert.match(prompt, /BLOCKED pauses before any trusted execution/u);
+    for (const { command, identity } of trustedValidation.commands) {
+      assert.ok(prompt.includes(JSON.stringify(command)));
+      assert.ok(prompt.includes(JSON.stringify(identity)));
+    }
+    assert.match(
+      prompt,
+      /Each agent-owned check in the replacement needs its own direct evidence from this turn/u,
+    );
+    assert.match(
+      prompt,
+      /an explicit execution prerequisite or sequencing requirement in frozen guidance or project instructions that cannot be satisfied with read-only access/u,
+    );
+    for (const directive of [
+      "Run the complete project finalization procedure in this dedicated turn",
+      "Worker runs agent-owned checks in FINALIZE",
+      "Validate that exact confined Markdown file before following it",
+      "Include every listed command exactly once in requiredChecks with its actual canonical plan-step applicability during discovery",
+    ])
+      assert.equal(prompt.includes(directive), false, directive);
+  }
+  assert.equal(readOnly.session, undefined);
+  assert.doesNotMatch(readOnly.prompt, /git status/u);
   const correctionActivity = fixture.transitions.find(
     ({ options }) => options.activity?.kind === "finalization-correction",
   )?.options.activity;
@@ -485,8 +584,10 @@ test("corrects the production git status finalization inventory into an environm
 
 test("routes corrected finalization PASS and FAIL through the existing gate", async (t) => {
   await t.test("PASS", async (t) => {
+    const passed = focusedFinalization();
     const fixture = await createConvergenceFixture(t, {
-      workWorker: [invalidProductionFinalization(), finalizationPassed()],
+      requiredChecks: passed.requiredChecks,
+      workWorker: [invalidProductionFinalization(), passed],
     });
 
     const completed = await fixture.run();
@@ -497,7 +598,22 @@ test("routes corrected finalization PASS and FAIL through the existing gate", as
       ({ schema }) => schema === FINALIZATION_SCHEMA,
     );
     assert.equal(requests.length, 2);
-    assert.equal(requests[1].access, "read-only");
+    const correction = requests[1];
+    assert.equal(correction.access, "read-only");
+    assert.deepEqual(
+      correction.requiredCheckCommands,
+      passed.requiredChecks.map(({ command }) => command),
+    );
+    for (const prompt of [correction.prompt, correction.recoveryPrompt]) {
+      assert.match(
+        prompt,
+        /Honor explicit execution prerequisites and physical sequencing requirements for checks permitted in this turn/u,
+      );
+      assert.match(
+        prompt,
+        /Record the observed sequence in the affected checks' direct evidence/u,
+      );
+    }
     for (const request of requests) assertEvidenceDelivery(request);
     assert.deepEqual(completed.pipelineState.finalizationCorrections, []);
     assert.equal(
@@ -510,11 +626,12 @@ test("routes corrected finalization PASS and FAIL through the existing gate", as
 
   await t.test("FAIL", async (t) => {
     const fixture = await createConvergenceFixture(t, {
+      requiredChecks: FOCUSED_REQUIRED_CHECKS,
       workWorker: [
         invalidProductionFinalization(),
-        finalizationFailed("F1"),
+        focusedFinalization(finalizationFailed("F1")),
         resolution({ id: "F1", decision: "FIX" }),
-        finalizationPassed(),
+        focusedFinalization(),
       ],
     });
 
@@ -539,9 +656,10 @@ test("batches every staging-dependent finalization command into one correction",
     "git ls-files --others --exclude-standard",
   ];
   const fixture = await createConvergenceFixture(t, {
+    requiredChecks: FOCUSED_REQUIRED_CHECKS,
     workWorker: [
       invalidProductionFinalization(...rejectedCommands),
-      finalizationPassed(),
+      focusedFinalization(),
     ],
   });
 
@@ -580,7 +698,7 @@ test("batches every staging-dependent finalization command into one correction",
 });
 
 test("starts a new finalization correction scope after content changes", async (t) => {
-  const fixture = await createFixture(t, {
+  const fixture = await createFinalizationCorrectionFixture(t, {
     async onRoleRun(role, request) {
       if (
         role === "worker" &&
@@ -595,10 +713,10 @@ test("starts a new finalization correction scope after content changes", async (
     workWorker: [
       implementationCompleted(),
       invalidProductionFinalization(),
-      finalizationFailed("F1"),
+      focusedFinalization(finalizationFailed("F1")),
       resolution({ id: "F1", decision: "FIX" }),
       invalidProductionFinalization(),
-      finalizationPassed(),
+      focusedFinalization(),
     ],
   });
 
@@ -623,11 +741,11 @@ test("starts a new finalization correction scope after content changes", async (
 test("reconstructs finalization correction before and during interruption", async (t) => {
   await t.test("before correction", async (t) => {
     const processLoss = new Error("Process stopped before correction.");
-    const fixture = await createFixture(t, {
+    const fixture = await createFinalizationCorrectionFixture(t, {
       workWorker: [
         implementationCompleted(),
         invalidProductionFinalization(),
-        finalizationPassed(),
+        focusedFinalization(),
       ],
     });
     const transition = fixture.runtime.transition;
@@ -684,7 +802,7 @@ test("reconstructs finalization correction before and during interruption", asyn
     const processLoss = new Error("Process stopped during second correction.");
     let interruptionTriggered = false;
     let processStopped = false;
-    const fixture = await createFixture(t, {
+    const fixture = await createFinalizationCorrectionFixture(t, {
       onRoleRun(role, request) {
         if (
           role === "worker" &&
@@ -700,11 +818,13 @@ test("reconstructs finalization correction before and during interruption", asyn
       workWorker: [
         implementationCompleted(),
         invalidProductionFinalization("git diff --check"),
-        invalidProductionFinalization(
-          "git diff-tree --check HEAD",
-          "git ls-files --others --exclude-standard",
+        focusedFinalization(
+          invalidProductionFinalization(
+            "git diff-tree --check HEAD",
+            "git ls-files --others --exclude-standard",
+          ),
         ),
-        finalizationPassed(),
+        focusedFinalization(),
       ],
     });
     const transition = fixture.runtime.transition;
@@ -765,16 +885,17 @@ test("reconstructs finalization correction before and during interruption", asyn
 
 test("scopes finalization correction attempts to the current commit step", async (t) => {
   const plan = `${PLAN}\n\n## Commit 2: fix(test): finish behavior\n\nFinish the requested behavior.`;
-  const fixture = await createFixture(t, {
+  const fixture = await createFinalizationCorrectionFixture(t, {
     plan,
+    steps: [1, 2],
     workReviewer: [reviewApproved(), reviewApproved()],
     workWorker: [
       implementationCompleted(),
       invalidProductionFinalization(),
-      finalizationPassed(),
+      focusedFinalization(),
       implementationCompleted(),
       invalidProductionFinalization(),
-      finalizationPassed(),
+      focusedFinalization(),
     ],
   });
 
@@ -2067,11 +2188,11 @@ test("requires a new run after an explicit skill is corrected", async (t) => {
 });
 
 test("corrects a skill availability status without selected guidance", async (t) => {
-  const fixture = await createFixture(t, {
+  const fixture = await createFinalizationCorrectionFixture(t, {
     workWorker: [
       implementationCompleted(),
       { ...finalizationUnavailable("SKILL_MISSING"), skillPath: "" },
-      finalizationPassed(""),
+      focusedFinalization(finalizationPassed("")),
     ],
   });
 
@@ -2086,6 +2207,17 @@ test("corrects a skill availability status without selected guidance", async (t)
     correction.diagnostics[0].constraint,
     "selected-finalization-guidance",
   );
+  const request = fixture.calls.worker.find(
+    ({ schema, access }) =>
+      schema === FINALIZATION_SCHEMA && access === "read-only",
+  );
+  for (const prompt of [request.prompt, request.recoveryPrompt]) {
+    assert.match(
+      prompt,
+      /For PASS, FAIL or BLOCKED, set skillPath to ""\. Do not use SKILL_MISSING or SKILL_INVALID/u,
+    );
+    assert.doesNotMatch(prompt, /Derive and run the complete gate/u);
+  }
 });
 
 test("rejects a child session shared by Worker and Reviewer", async (t) => {
@@ -2134,12 +2266,12 @@ test("rejects a fresh role turn that reuses its previous session", async (t) => 
 });
 
 test("binds corrected candidate and finalization evidence across formatting", async (t) => {
-  const fixture = await createFixture(t, {
+  const fixture = await createFinalizationCorrectionFixture(t, {
     workReviewer: [{ ...reviewApproved(), unexpected: true }],
     workWorker: [
       implementationCompleted(),
       invalidProductionFinalization(),
-      finalizationPassed(),
+      focusedFinalization(),
     ],
     async onRoleRun(role, request) {
       if (

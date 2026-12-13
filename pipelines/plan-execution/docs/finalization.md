@@ -244,11 +244,58 @@ including every staging-dependent required command. Persist the version-8
 bounded diagnostic batch and publish one redacted `finalization-correction`
 activity without rejected content. Reconstruct the complete request from
 durable inputs and ask the Worker for a complete replacement with the same
-finalization schema in a fresh-session, read-only turn. The correction may
-re-execute corrected staging-independent checks needed for complete direct
-evidence, but it does not execute a rejected command or staging-dependent
-validation and cannot modify repository content, staging, history, refs,
-remotes, or Git identity.
+finalization schema in a fresh-session, read-only turn. The request starts with
+correction instructions and includes the established validation tuple, selected
+trusted-command identities, evidence, current step and diagnostic batch. During
+semantic recovery it includes accepted evidence findings as reference feedback.
+Writable `FINALIZE` and its full semantic retry use their existing instructions
+and permissions.
+
+Each agent-owned check in the replacement requires direct evidence from the
+correction turn. Execute only the staging-independent checks implicated by the
+diagnostic batch or lacking direct evidence in this turn, within read-only
+authority. This allows focused read-only checks and excludes the formatter,
+generators, full test or build passes, and commands requiring writes beyond
+the turn's authority. Rejected commands and staging-dependent validation are
+prohibited. Correction cannot modify content, staging, history, refs, remotes
+or Git identity.
+
+Honor explicit execution prerequisites and physical sequencing requirements
+for permitted checks, and record the observed sequence directly in the
+affected check evidence. Report observed checks as `PASS` or `FAIL` according
+to their results. Use `BLOCKED` only for an actual authority limit or an unmet
+prerequisite, including an explicit execution or sequencing requirement that
+read-only correction cannot satisfy. Follow the
+[project sequencing rule](../../../docs/product/VALIDATION_AND_REVIEW.md#finalization-and-semantic-review).
+The blocked entry's evidence names the limit or prerequisite, records whether
+execution occurred or what was observed at its boundary, and leaves execution
+with writable `FINALIZE`. Otherwise permitted checks without an explicit
+dependency still run. Inventory order alone establishes no dependency or
+execution sequence. A correction's access limit does not establish a new
+requirement or capability need for an assigned executor.
+
+Preserve established check IDs, exact commands, obligations, infrastructure
+and project-defined inventory order. Existing current-step amendment rules
+still apply, and added agent-owned checks follow the same evidence rule. Read
+frozen guidance and mandatory references for the inventory, explicit
+prerequisites and sequencing requirements. For `PASS`, `FAIL` and `BLOCKED`,
+echo the selected label and retain it in validation infrastructure, or use an
+empty `skillPath` with fallback guidance. `SKILL_MISSING` and `SKILL_INVALID`
+require an actually unavailable selected file, its label and empty inventory
+and check fields.
+`VALIDATION_POLICY_BLOCKED` and `PRODUCT_DECISION_REQUIRED` use an empty label
+and inventory. Selected Runner-trusted checks in the current inventory stay
+`NOT_RUN`. Only an accepted `PASS` or `FAIL` can reach trusted execution.
+
+For commit plans, `PASS` requires all entries to pass or be reserved
+`NOT_RUN`. `FAIL` requires a failing check and no blocked entry. For custom
+plans, `PASS` also requires every criterion to be met. An unmet criterion is a
+`FAIL` issue naming the criterion in its `command` field, such as
+`criterion:traceability`, even with passing checks or an empty semantic-only
+inventory. `BLOCKED` requires a blocked check and no failure. When a failure
+coexists with a blocked check, return `FAIL` with the observed statuses and
+issues. Normalization rejects this combination as `checks` /
+`finalization-status-checks` under the same finite ledger.
 
 Allow at most two such attempts for the current step and request content
 fingerprint. The first diagnostic batch authorizes attempt `1`; a correction
@@ -259,9 +306,12 @@ durable request-reconstruction metadata and does not create a separate budget.
 A later content change starts a new fingerprint scope. Interruption before or
 during an attempt preserves its pending ledger entry, reconciles it as
 read-only, and resumes that same attempt without replay, recounting, or a
-required native session. A valid corrected `BLOCKED` result uses
-`environment_blocked`; corrected `PASS` and `FAIL` results rejoin the existing
-fingerprint, trusted-validation, review, and commit paths unchanged. Rejected
+required native session. A valid corrected `BLOCKED` result clears pending
+correction and pauses as `environment_blocked` before trusted execution. Its
+retry builds a writable `FINALIZE` request. A valid corrected
+`PRODUCT_DECISION_REQUIRED` reaches its existing handler even with active
+trusted checks. Corrected `PASS` and `FAIL` still require all active trusted
+commands and rejoin the existing fingerprint, validation and review paths. Rejected
 values, commands, paths, provider output, and transcripts are never persisted
 or published. This bounded ledger is independent of bootstrap and validation-
 migration correction ledgers.

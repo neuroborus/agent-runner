@@ -77,6 +77,7 @@ export {
   finalizationUnavailable,
   finalizationWithTrustedCheck,
   findingArbitration,
+  focusedFinalization,
   hash,
   implementationBlocked,
   implementationCompleted,

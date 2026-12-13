@@ -7,6 +7,23 @@ remain in the owning documentation.
 
 ## 2026-12-13
 
+- **Finalization correction uses read-only instructions.** Structured-output
+  correction reconstructs the frozen inventory and guidance as references,
+  includes accepted evidence findings when present, and asks for direct
+  per-check evidence within read-only authority, including observed order when
+  permitted checks have explicit sequencing requirements. Writable finalization
+  and semantic recovery still use the full procedure. A corrected product decision
+  reaches its existing handler with active Runner-trusted checks. A corrected
+  authority or prerequisite block pauses before trusted execution and resumes
+  with writable authority. That retry cannot repair an unusable frozen check
+  definition. A typed stop for that case remains separate work. The reported
+  historical commands and tool outcomes remain unestablished. If the frozen
+  inventory is unusable, the operator can cancel, verify execution ownership
+  has ended, and preserve useful work through polishing and separate commit
+  authority before starting a new run from a clean base with a remaining plan
+  and corrected discovery.
+  [Finalization correction](pipelines/plan-execution/docs/finalization.md#structured-output-correction) ·
+  [Operator recovery](docs/OPERATOR_GUIDE.md#5-recover-a-pause-without-taking-over-the-work)
 - **Stagnation rationale rejections name the exact text rule.** The stagnation
   pause labeled every invalid rationale with one generic text constraint, so a
   multiline or control-character rationale stayed indistinguishable from a
