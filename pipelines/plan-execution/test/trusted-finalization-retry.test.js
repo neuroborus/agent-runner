@@ -9,8 +9,10 @@ import {
   clarificationReady,
   createFixture,
   environmentBlocked,
+  finalizationUnavailable,
   finalizationWithTrustedCheck,
   implementationCompleted,
+  implementationProductDecision,
   reconciliationResolved,
   trustedValidationSnapshot,
 } from "./support/index.js";
@@ -131,6 +133,78 @@ for (const mode of ["lazy", "independent", "combined"]) {
     if (mode === "lazy") assert.equal(fixture.calls.reviewer.length, 0);
   });
 }
+
+test("writable finalization pauses for a product decision before any trusted execution", async (t) => {
+  const trustedValidation = trustedValidationSnapshot();
+  const { requiredChecks } = finalizationWithTrustedCheck(trustedValidation);
+  const bootstrap = (role) => ({ ...bootstrapReady(role), requiredChecks });
+  const decision = implementationProductDecision();
+  const turns = [];
+  let executions = 0;
+  const fixture = await createFixture(t, {
+    modeSettings: { trustedChecks: ["service-check"] },
+    trustedValidation,
+    worker: [
+      clarificationReady(),
+      bootstrap("Worker"),
+      reconciliationResolved(),
+    ],
+    reviewer: [bootstrap("Reviewer")],
+    workWorker: [
+      implementationCompleted(),
+      {
+        ...finalizationUnavailable("SKILL_MISSING"),
+        ...decision,
+        skillPath: "",
+      },
+    ],
+    onRoleRun(role, request) {
+      turns.push([role, fixture.currentRun.activeTurn.phase, request.access]);
+    },
+    onTrustedValidation() {
+      executions += 1;
+    },
+  });
+
+  const paused = await fixture.run({ trustedChecks: ["service-check"] });
+
+  assert.equal(paused.pipelineState.workflowState, "WAITING_FOR_USER");
+  assert.equal(paused.pause.reason, "product_decision_required");
+  assert.deepEqual(paused.pause.inputRequest, {
+    id: "edit-1",
+    artifactPath: paused.pipelineState.clarificationPath,
+    kind: "product-decision",
+    questions: [
+      {
+        id: "decision",
+        question: decision.question,
+        options: decision.options,
+      },
+    ],
+    rationale: decision.whyBlocked,
+  });
+  assert.equal(paused.pipelineState.pendingEdit.action, "product-decision");
+  assert.equal(paused.pipelineState.pendingEdit.suspendedState, "IMPLEMENT");
+  assert.equal(executions, 0);
+  assert.deepEqual(turns.at(-1), ["worker", "finalize", "workspace-write"]);
+  assert.equal(turns.filter(([, phase]) => phase === "finalize").length, 1);
+  assert.deepEqual(paused.pipelineState.finalizationCorrections, []);
+  assert.equal(paused.pipelineState.pendingFinalizationCorrection, null);
+  assert.equal(
+    fixture.transitions.some(
+      ({ options }) => options.activity?.kind === "finalization-correction",
+    ),
+    false,
+  );
+  assert.equal(fixture.calls.arbiter.length, 0);
+  assert.equal(paused.pipelineState.finalizationResult, null);
+  assert.equal(paused.pipelineState.finalizedFingerprint, null);
+  assert.equal(paused.pipelineState.pendingCommit, null);
+  assert.equal(
+    fixture.calls.worker.some(({ access }) => access === "local-commit"),
+    false,
+  );
+});
 
 for (const trustedOutcome of ["FAIL", "PASS"]) {
   test(`agent blockers with trusted ${trustedOutcome} resume resolution without executing finalization`, async (t) => {
