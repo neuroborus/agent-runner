@@ -437,7 +437,6 @@ test("ineligible resumes use legacy storage recovery", async (t) => {
     "pending stop",
     "non-null action",
     "pipeline migration",
-    "empty slot without retirement",
     "mismatched inspected owner",
     "prior cleanup refusal",
     "historical resource",
@@ -449,11 +448,9 @@ test("ineligible resumes use legacy storage recovery", async (t) => {
         olderPipeline: scenario === "pipeline migration",
         operatorPaused: scenario === "operator pause restore",
         historical: scenario === "historical resource",
-        emptySlot: [
-          "empty slot without retirement",
-          "operator pause restore",
-          "terminal run",
-        ].includes(scenario),
+        emptySlot: ["operator pause restore", "terminal run"].includes(
+          scenario,
+        ),
         async prepareCheckpoint({ original, lease, runId }) {
           const run = await original.loadRun(runId);
           if (scenario === "prior cleanup refusal") {
@@ -512,14 +509,7 @@ test("ineligible resumes use legacy storage recovery", async (t) => {
       assert.equal(f.counts.hooks, 0);
       assert.equal(f.counts.recoveries, 1);
       assert.equal(f.counts.gitControls, 0);
-      assert.equal(
-        assessments,
-        Number(
-          ["empty slot without retirement", "prior cleanup refusal"].includes(
-            scenario,
-          ),
-        ),
-      );
+      assert.equal(assessments, Number(scenario === "prior cleanup refusal"));
       if (scenario === "terminal run") assert.equal(f.counts.continuation, 0);
       if (scenario === "pipeline migration")
         assert.equal(

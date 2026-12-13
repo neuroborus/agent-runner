@@ -4205,21 +4205,19 @@ test("volatile absence refuses blockers that predate the attempt", async (t) => 
   }
 });
 
-test("volatile absence refuses retained writable-loss and scratch metadata", async (t) => {
+test("volatile absence refuses retained metadata and clears only the same revision with exact confirmation", async (t) => {
   const f = await volatileAbsenceFixture(t);
   await f.open();
   await f.allocate();
   await f.start();
   await f.stop();
   f.reboot();
+  const candidate = await f.store.assessVolatileAbsence(f.lease);
+  assert.equal(candidate.kind, "candidate");
   const { run: state, ...history } = await f.store.loadRunHistory(f.runId, {
     stream: true,
     includeMigrationProof: true,
   });
-  assert.equal(
-    (await f.store.assessVolatileAbsence(f.lease)).kind,
-    "candidate",
-  );
   // Journal continuity restricts new attempts and resource transitions while
   // these proofs are retained. Exercise the certificate's metadata guard on
   // an otherwise qualifying prefix from the real store.
@@ -4237,17 +4235,6 @@ test("volatile absence refuses retained writable-loss and scratch metadata", asy
       null,
     );
   }
-});
-
-test("volatile absence clear requires the same revision and exact confirmation", async (t) => {
-  const f = await volatileAbsenceFixture(t);
-  await f.open();
-  await f.allocate();
-  await f.start();
-  await f.stop();
-  f.reboot();
-  const candidate = await f.store.assessVolatileAbsence(f.lease);
-  assert.equal(candidate.kind, "candidate");
   const before = await f.journal();
   for (const confirm of [undefined, "absent", () => "present"]) {
     await assert.rejects(
