@@ -297,11 +297,11 @@ miss. A previous attempt at the same checkpoint cannot guard a later turn.
 Slow `test/integration/availability-cold-recovery.slow.test.js` uses disk-backed journal and
 lease recovery with fixture Git: cold resume and stop preserve both pipelines' original
 baselines, reservations, and counters on drift after a recorded no-effect rejection, and a
-cold terminal `CONFIRM` catalog retry pauses on ignored infrastructure drift (run
-`npm run test:slow -- test/integration/availability-cold-recovery.slow.test.js`). With the
-same recovery, slow `test/integration/availability-stop-restatement.slow.test.js` rejects or
-retains a catalog restatement during stop: cancel and drift settle at reconciliation, and retry
+cold terminal `CONFIRM` catalog retry pauses on ignored infrastructure drift (run `npm run test:slow -- test/integration/availability-cold-recovery.slow.test.js`). With the
+same recovery, slow `test/integration/availability-stop-restatement.slow.test.js` rejects or retains a catalog restatement during stop: cancel and drift settle at reconciliation, and retry
 resumes from the operator pause and continues the same catalog restatement (run `npm run test:slow -- test/integration/availability-stop-restatement.slow.test.js`).
+Slow `test/runner-catalog-journal.slow.test.js` owns the disk-backed catalog journal matrices: reservation, proof, correction, guidance and scope
+admission and replay, COMMIT stop proofs and validation-migration arbitration (run `npm run test:slow -- test/runner-catalog-journal.slow.test.js`).
 The read-only restatement regressions reject generic, stale or mismatched
 attempts and preserve the candidate, frozen inputs, consumed reservation and
 recovery accounting from the first catalog pause through dispatch.

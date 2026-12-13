@@ -247,26 +247,30 @@ state, journal, progress, and directory membership.
 
 Fast regressions cover journal recovery between resume acceptance and turn
 start. Admission and replay reject a turn that bypasses resume acceptance or
-supplies a mismatched checkpoint, phase or reservation, including a replaced
-candidate-review step or correction scope, changed candidate-review fix
-accounting, COMMIT step or authorization, authoring draft or revision budget,
-audit pass or budget, or init revision budget.
-The journal rejects a COMMIT catalog pause backed only by a model receipt or
-an unproven authorization and preserves verified retirement through
-operator-stop settlement. It also rejects an initial IMPLEMENT pause without
+supplies a mismatched checkpoint, phase or reservation, including an authoring
+draft or revision budget or an init revision budget.
+Slow `test/runner-catalog-journal.slow.test.js` owns the disk-backed journal
+matrix whose admission and replay reject a replaced candidate-review step,
+correction scope or infrastructure scope, changed candidate-review fix
+accounting, COMMIT step, or audit pass or budget, and whose turn-start admission
+rejects a substituted COMMIT authorization (run
+`npm run test:slow -- test/runner-catalog-journal.slow.test.js`). Its journal
+rejects a COMMIT catalog pause backed only by a model receipt or an unproven
+authorization and preserves verified retirement through operator-stop settlement.
+The fast journal regressions reject an initial IMPLEMENT pause without
 verified retirement of its active invocation or with a changed baseline.
 Admission and replay also reject changes to frozen input hashes, the
 candidate, or spent fix rounds on initial `CHECK_AND_FIX` pause publication.
 The journal rejects replacement of the saved candidate-review infrastructure
-scope. Admission and replay also reject replacing the saved candidate,
+scope in a later review pause. Admission and replay also reject replacing the saved candidate,
 correction or spent fix budget during a `CHECK_AND_FIX` catalog retry in either
 coding pipeline or a polishing `POLISH` catalog retry.
 State persistence covers rejecting receipts without a completed attempt for the
 current invocation at admission and replay. Execution clarification tests
 cover recovery of a pending append from versions 43 and 45 and rejection of
-invalid original proof or a changed append intent. Journal tests reject a
-redirected resume or a changed arbitration checkpoint and preserve a paused
-COMMIT reservation through migration.
+invalid original proof or a changed append intent. The slow catalog journal
+owner also rejects a redirected resume or a changed validation-migration
+arbitration checkpoint and preserves a paused COMMIT reservation through migration.
 State tests cover a deferred stop recorded before a plan-execution restatement
 starts, for both catalog retry admission and atomic availability scheduling.
 In both coding pipelines, atomic backoff admission and replay reject a failed
