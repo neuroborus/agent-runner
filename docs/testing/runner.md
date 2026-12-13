@@ -692,29 +692,29 @@ read-only proposal retry under the explicit grant. The
 [execution testing guide](../../pipelines/plan-execution/docs/testing.md#replacement-execution)
 owns the targeted invocation.
 
-The fast execution `replacement-execution.test.js` suite owns new-run activation,
-assessment admission including the exact threshold, all-mode replacement gates,
-preserved source reconstruction, injected
-confirmation, completed-step mapping, consumed-commit verification without
-replay, correction isolation from later unsplit steps,
-bounded references for large cumulative captures,
-versioned sibling finding decisions, same-ID active version
-changes and precedence, bounded overrides and disputes, revision-discovery
-capacity and product-decision outcomes, evidence binding and terminal-review
-acceptance and refusal, compatible-answer resume before and after a role receipt
-in all modes, its atomic-lineage primary repair count, and renamed owned-finding
-rejection, interrupted clarification-bound plan rejection before any new effects,
-correction-grown splits with revision-discovery answers in independent and
-combined modes, and suspended versioned reconsideration requests across
-reconstruction, mixed fix/dispute refinement in independent and combined modes
-through interrupted restoration and recorded withdrawal,
+The fast execution `replacement-execution.test.js` suite owns new-run
+activation, assessment admission including the exact threshold, all-mode
+replacement gates, preserved source reconstruction, injected confirmation,
+completed-step mapping, consumed-commit verification without replay, correction
+isolation from later unsplit steps, bounded references for large cumulative
+captures, versioned sibling finding decisions, same-ID version switching and
+precedence without relabel or renewal, bounded projections for repeated grants,
+separate correction and dispute decisions for step-local shared IDs,
+revision-discovery capacity and product-decision outcomes, compatible-answer
+resume before and after a role receipt in all modes, its atomic-lineage primary
+repair count, and renamed owned-finding rejection, interrupted
+clarification-bound plan rejection before any new effects, correction-grown
+splits with revision-discovery answers in independent and combined modes,
 read-only refinement contamination stops, exact output-exhaustion checkpoint
 reconstruction, unchanged rejected-plan repair pauses, exhausted `REVIEW` grant
 eligibility with unchanged content, spent rounds and zero restoration or commit
 effects, and disabled legacy migration. Input-drift and read-only-contamination
-cases retain historical inventories after revision preparation, including pending
-restoration, and the interval after receipt archival and before rediscovery.
-Controlled effects keep it independent of native sessions. The slow
+cases retain historical inventories after revision preparation, including
+pending restoration, and the interval after receipt archival and before
+rediscovery. Controlled effects keep it independent of native sessions. The slow
+`replacement-finding-flows.slow.test.js` suite owns versioned-decision reload,
+full-batch deferred dispute settlement, same-ID and evidence-override acceptance
+and refusal, and interrupted mixed fix/dispute reconstruction. The
 `pipelines/plan-execution/test/replacement-restoration.slow.test.js` suite owns
 ordered restore admission, interruption, ready rebinding and guidance-drift
 lifecycles with injected preservation and commit effects. The fast state

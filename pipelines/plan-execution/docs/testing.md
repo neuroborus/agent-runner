@@ -331,10 +331,10 @@ Run `npm run test:slow -- pipelines/plan-execution/test/replacement-assessment.s
 when changing pending assessment reservation, cold continuation or settlement.
 
 The fast replacement suite also covers sibling finding ownership, version
-changes, bounded overrides and disputes, and same-ID precedence with injected
-effects. It retains injected confirmation, completed-step mapping and
-verification-only routing for consumed commits, along with evidence binding
-and acceptance and refusal at finding checkpoints. Representative coverage
+changes, bounded projections for repeated grants, step-local shared-ID
+decisions and same-ID precedence with injected effects. It retains injected
+confirmation, completed-step mapping and verification-only routing for consumed
+commits. Representative coverage
 retains default eligibility on new commit-plan runs, disabled legacy
 eligibility, and an explicit opt-out after runtime settings change.
 An independent fast case spends the Reviewer bootstrap correction, rejects its
@@ -355,16 +355,31 @@ evidence grant, and retain the saved terminal review of a consumed commit.
 The same case owns the exhausted terminal evidence override: its evidence
 rejection, legacy override migration and resume projection, and refusals of a
 consumed terminal result that lacks its override or finding evidence.
-Both tiers share the injected replacement workflow, override-batch setup and
-evidence-rejection checkpoint builder; the consumed-commit builder is slow-only.
+Both tiers share the injected replacement workflow and override-batch setup;
+the evidence-rejection and consumed-commit checkpoint builders are slow-only.
 Run `npm run test:slow -- pipelines/plan-execution/test/replacement-findings.slow.test.js`
 when changing historical finding dispositions, retained override replay,
 legacy finding migration, terminal evidence overrides or consumed-commit
 recovery that depends on retained finding receipts.
 
-The fast replacement suite keeps compatible-answer routing, full-batch
-disputes, interruption policy, and the stable primary repair count on an atomic
-lineage under injected effects. The slow `replacement-answers.slow.test.js`
+The slow `replacement-finding-flows.slow.test.js` suite owns the coordinator
+finding lifecycles on the injected replacement workflow. Versioned finding
+decisions survive replacement execution, an interrupted compatibility check and
+strict reload without activating in a sibling. A full batch preserves spent
+rounds when a deferred dispute returns `UPHOLD` or `WITHDRAW`. After a
+compatible answer, a same-ID finding needs its own override at `REVIEW` and
+`CONFIRM`, including on an atomic lineage; evidence-only and mixed evidence
+rejections and an unchanged repair retain the exact candidate override, and a
+mixed fix and dispute keeps its deferred payload with 32 candidate overrides.
+Independent and combined runs retain a mixed fix/dispute through interrupted
+replacement reconstruction until reconsideration records the withdrawal.
+Run `npm run test:slow -- pipelines/plan-execution/test/replacement-finding-flows.slow.test.js`
+when changing replacement finding decision carry-over, deferred dispute
+settlement, same-ID or evidence overrides, or mixed fix/dispute reconstruction.
+
+The fast replacement suite keeps compatible-answer routing, interruption
+policy, and the stable primary repair count on an atomic lineage under injected
+effects. The slow `replacement-answers.slow.test.js`
 suite owns the replacement-lineage checkpoints. It verifies exact cancellation
 settlement and cold replay before and after the compatibility receipt, at
 blocked `IMPLEMENT`, and at resumed `CHECK_AND_FIX`. It retains the applicable
