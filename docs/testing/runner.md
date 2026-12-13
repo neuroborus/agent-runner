@@ -293,9 +293,15 @@ finding decisions or, in plan execution, replace custom criterion evidence.
 The regressions reject a generic failure at the matching checkpoint, a
 completed attempt even if another failure follows, another checkpoint and a
 failure with possible effects. They recover the exact checkpoint after a valid
-miss. Cold resume and stop regressions preserve both pipelines' original baselines,
-reservations, and counters on drift after a recorded no-effect rejection.
-A previous attempt at the same checkpoint cannot guard a later turn.
+miss. A previous attempt at the same checkpoint cannot guard a later turn.
+Slow `test/integration/availability-cold-recovery.slow.test.js` uses disk-backed journal and
+lease recovery with fixture Git: cold resume and stop preserve both pipelines' original
+baselines, reservations, and counters on drift after a recorded no-effect rejection, and a
+cold terminal `CONFIRM` catalog retry pauses on ignored infrastructure drift (run
+`npm run test:slow -- test/integration/availability-cold-recovery.slow.test.js`). With the
+same recovery, slow `test/integration/availability-stop-restatement.slow.test.js` rejects or
+retains a catalog restatement during stop: cancel and drift settle at reconciliation, and retry
+resumes from the operator pause and continues the same catalog restatement (run `npm run test:slow -- test/integration/availability-stop-restatement.slow.test.js`).
 The read-only restatement regressions reject generic, stale or mismatched
 attempts and preserve the candidate, frozen inputs, consumed reservation and
 recovery accounting from the first catalog pause through dispatch.
@@ -308,19 +314,16 @@ acknowledgements when both coding pipelines resume a catalog retry after an
 environment pause and when polishing publishes or retires a reconciled finding
 resolution, including a no-effect miss with spent reconstruction. Both coding
 pipelines reject validation-infrastructure drift on initial candidate-review
-catalog retry before dispatch, during settlement, and after owner loss, with
-unchanged Git content.
-The same integration suite covers initial candidate clean confirmation with
+catalog retry before dispatch, during settlement, and after owner loss, with unchanged Git content.
+Fast `test/integration/availability.test.js` covers initial `CLEAN_CONFIRM` with
 ignored infrastructure drift during the pause, before provider invocation, and
 during the retried turn. It also covers the independent candidate review
-inspecting its own scope after the Worker settles a catalog retry.
-Plan execution
+inspecting its own scope after the Worker settles a catalog retry. Plan execution
 also covers a catalog miss during validation-migration Arbiter correction,
 reloading the same disagreement and correction without repeating reconciliation.
-Polishing covers owner loss after resume acceptance in the saved migration
-phase. Plan-execution cold recovery distinguishes
-the current restatement's journaled expiry from a stale expiry, and tests both
-remaining and spent reconstruction allowances.
+Polishing covers owner loss after resume acceptance in the saved migration phase.
+Plan-execution cold recovery distinguishes the current restatement's journaled expiry
+from a stale expiry, and tests both remaining and spent reconstruction allowances.
 Version-27 coverage also tests recovery of the missing invocation marker across
 the writable-result migration, with stale and mismatched expiries rejected.
 Both coding pipelines also verify those distinctions when a pause is accepted
@@ -336,8 +339,7 @@ requires the current provider observation, and rejects replay against the
 pre-reconciliation fingerprint. A native fresh request consumes the allowance
 once without replacing the read-only reservation.
 Both coding pipelines cover the advertised exhaustion pause and subsequent
-read-only retry after a catalog miss during a continued repair with a spent
-restatement allowance.
+read-only retry after a catalog miss during a continued repair with a spent restatement allowance.
 Polishing covers a first watchdog expiry racing a no-effect catalog miss with
 the ready acknowledgement lost; cold recovery keeps the unspent reconstruction.
 Polishing recovery covers loss before and after atomic backoff publication,
@@ -346,16 +348,14 @@ expiry evidence, including lost acknowledgements of first-expiry retirement
 and reconstruction authorization. A live reconciled-turn retry rejects an expiry
 that predates the restatement marker or observed other content. It also covers
 live inactivity exhaustion and retained availability backoff after output
-exhaustion, with loss of the resume
-acknowledgement before either continuation starts.
+exhaustion, with loss of the resume acknowledgement before either continuation starts.
 Authentication retires backoff and inactivity preserves the consumed attempt.
 Legacy polishing fixtures migrate common version 27 and polishing version 24
 together. Journal replay resumes the existing backoff after its bound
 restatement retired and rejects it after a later invocation. Watchdog recovery
 uses the certified provider attempt during cold resume and operator-stop
 settlement, and rejects stale or mismatched expiry.
-Runner orchestration covers
-completion and source-fork eligibility.
+Runner orchestration covers completion and source-fork eligibility.
 Runner effects covers cold restatement and retained provider episodes,
 including backoff progression after narrative reconstruction. It verifies that
 configuration drift after a proven no-effect miss preserves the original
