@@ -57,6 +57,18 @@ rejection. Fast `test/handoff.test.js` keeps injected writable drift, and root
 `test/git/repository-safety.test.js` keeps native ref, remote, and identity
 classification.
 
+Run `npm run test:slow -- pipelines/polishing/test/resolution-recovery.slow.test.js`
+when changing finding-resolution repair authorization or publication
+acknowledgements, blocked restatement cold reload or retry, or version-27
+restatement backoff or watchdog journal replay. The suite reopens the real run
+store after a lost repair authorization or invocation, reconciliation,
+retirement, session or restatement acknowledgement: unstarted authority survives,
+and consumed authority recovers read-only with one fix charge. It also
+retries a cold-reloaded blocked restatement once and migrates common version 27
+journals for backoff resume or rejection and watchdog cold, stop, mismatched and
+stale recovery. Fast `test/resolution-correction.test.js` keeps the injected
+policy matrix.
+
 Real run-store and Git services remain mandatory where persistence or repository
 behavior is the subject. Keep focused cases for journals, interrupted recovery,
 index ownership, staging, and handoff serial within their integration files.

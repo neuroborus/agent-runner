@@ -41,8 +41,8 @@ reusable unstarted reservation from a consumed invocation requiring reconciliati
 retirement and explicit read-only recovery. A newly authorized repair still passes
 primary convergence, independent candidate review, finalization and distinct
 terminal confirmation before one exact second commit. No sleep, polling, model
-or surviving native session supplies correctness. The focused polishing
-`resolution-correction` journal fixture additionally cold-loads its distinct
+or surviving native session supplies correctness. The slow polishing
+`resolution-recovery` journal fixture additionally cold-loads its distinct
 repair-required/authorized checkpoints and retains unfinished history in terminal
 reconstruction. These development regressions do not replace the complete slow
 gate, separate exact-artifact package-install check or operator acceptance.
@@ -165,8 +165,8 @@ Fast polishing `resolution-correction` owns finding-resolution report recovery
 in independent and combined modes: one fresh read-only restatement after an
 invalid, lost or interrupted report, once-only fix charges, operator-stop
 settlement, blocked, product-decision, drift and exhaustion stops, and the
-explicit null retry. That suite also owns the
-[cold repair continuation](#interrupted-finding-repair-continuation) fixture.
+explicit null retry. Slow `resolution-recovery` owns the blocked cold retry,
+lost-acknowledgement and [cold repair continuation](#interrupted-finding-repair-continuation) fixtures.
 `contracts-and-migrations` owns the version-20 checkpoint validator, migration
 and diagnostic allowlist.
 
@@ -350,8 +350,8 @@ that predates the restatement marker or observed other content. It also covers
 live inactivity exhaustion and retained availability backoff after output
 exhaustion, with loss of the resume acknowledgement before either continuation starts.
 Authentication retires backoff and inactivity preserves the consumed attempt.
-Legacy polishing fixtures migrate common version 27 and polishing version 24
-together. Journal replay resumes the existing backoff after its bound
+Slow `resolution-recovery` legacy fixtures migrate common version 27 and
+polishing version 24 together. Journal replay resumes the existing backoff after its bound
 restatement retired and rejects it after a later invocation. Watchdog recovery
 uses the certified provider attempt during cold resume and operator-stop
 settlement, and rejects stale or mismatched expiry.

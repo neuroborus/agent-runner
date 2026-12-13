@@ -69,3 +69,13 @@ export {
   recoveryFixture,
   rejected,
 } from "./finalization-recovery.js";
+export {
+  REJECTED,
+  LOST_EVIDENCE,
+  invalidResolution,
+  isResolution,
+  resolutionCalls,
+  terminalFindingFlow,
+  unfinished,
+  writeRepair,
+} from "./resolution-correction.js";
