@@ -202,9 +202,9 @@ allocation to keep atomic `.claude/.cc-writes` initialization outside audited
 source. The real workspace remains an explicit tool directory. File tools use
 absolute workspace paths and sandboxed Bash starts there. Launches set cwd
 retention in the process environment and inline CLI settings to keep
-per-command staging private. In both selected source-only Claude Code 2.1.345
-retained-CWD turns, `pwd`, absolute `Read`, and `pwd` completed without native
-refusal. The adapter rejected source snapshot and control drift after workspace
+per-command staging private. On 2026-12-12, in both selected source-only Claude
+Code 2.1.345 retained-CWD turns, `pwd`, absolute `Read`, and `pwd` completed
+without native refusal. The adapter rejected source snapshot and control drift after workspace
 `.claude/.cc-writes` appeared in the first tool interval. The writer and
 effective storage selector remain unresolved. Containment requires current
 passes for both [operator-owned regressions](../testing/native-acceptance.md#retained-cwd-source-regressions).

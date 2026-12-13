@@ -370,7 +370,7 @@ export async function verifyRetainedCwdSource(
     onRetirementUncertain,
   },
 ) {
-  const cliVersion = "2.1.345";
+  const cliVersion = "2.1.346";
   witness(
     scenario,
     "source-commit-required",

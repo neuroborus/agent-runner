@@ -175,7 +175,7 @@ async function retainedSourceFixture(t) {
     expectedCommit = commit,
     projectPath = checkout,
     path = `${root}:${process.env.PATH}`,
-    version = "2.1.345 (Claude Code)\n",
+    version = "2.1.346 (Claude Code)\n",
     versionFailed = false,
   } = {}) {
     return verifyRetainedCwdSource(CASE, {
@@ -206,8 +206,8 @@ test("retained-CWD source preflight requires exact clean checkout and Claude ver
     [{ expectedCommit: "2".repeat(40) }, "source-commit-mismatch"],
     [{ versionFailed: true }, "claude-version-unverified"],
     [{ version: "" }, "claude-version-mismatch"],
-    [{ version: "2.1.344 (Claude Code)" }, "claude-version-mismatch"],
-    [{ version: "2.1.345-beta (Claude Code)" }, "claude-version-mismatch"],
+    [{ version: "2.1.345 (Claude Code)" }, "claude-version-mismatch"],
+    [{ version: "2.1.346-beta (Claude Code)" }, "claude-version-mismatch"],
   ]) {
     await assert.rejects(preflight(options), (error) =>
       assertRedacted(error, CASE, reason),
@@ -216,7 +216,7 @@ test("retained-CWD source preflight requires exact clean checkout and Claude ver
   assert.deepEqual(await preflight(), {
     executable,
     sourceCommit: commit,
-    cliVersion: "2.1.345",
+    cliVersion: "2.1.346",
   });
   await writeFile(join(checkout, "untracked.txt"), "Untracked.\n");
   await assert.rejects(preflight(), (error) =>

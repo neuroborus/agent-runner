@@ -17,9 +17,9 @@ inside the declared root, so a later command creates an empty mode-0700
 `.claude/.cc-writes` in the workspace. Launches force
 `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR=1` in both the isolated process
 environment and inline settings, overriding inherited values, with the intent
-of keeping subsequent staging in the private native directory. In selected
-source-only Claude Code 2.1.345 observations, both retained-CWD variants
-completed `pwd`, an absolute `Read`, and `pwd` without native refusal.
+of keeping subsequent staging in the private native directory. On 2026-12-12,
+in selected source-only Claude Code 2.1.345 observations, both retained-CWD
+variants completed `pwd`, an absolute `Read`, and `pwd` without native refusal.
 The adapter then rejected source snapshot and control drift after
 `.claude/.cc-writes` appeared in the first tool interval. The writer and
 effective storage selector remain unresolved. The

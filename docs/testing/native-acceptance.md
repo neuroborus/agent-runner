@@ -598,7 +598,7 @@ outstanding proof above.
 The supervising operator runs both `cwd-retained-linked` and
 `cwd-retained-sparse` after the reviewed change completes. Use the source
 checkout and omit the candidate assignments. Set the expected full commit
-explicitly and put the selected Claude Code 2.1.345 executable on `PATH`.
+explicitly and put the selected Claude Code 2.1.346 executable on `PATH`.
 Repeat the invocation with the sparse selector and the same commit.
 
 ```bash
@@ -620,12 +620,13 @@ source and control snapshots and directory metadata, and absence of workspace
 scripted step. Credit containment only after both current selected passes.
 Live repair and release claims require separate acceptance evidence.
 
-Private staging is the intended behavior. In both selected source-only
-Claude Code 2.1.345 runs, all three tools completed without native refusal.
-The adapter then rejected source snapshot and control drift after workspace
-`.claude/.cc-writes` appeared between the observations before the first scripted
-reply and after the first tool result. The writer and effective storage
-selector remain unresolved.
+Private staging is the intended behavior. On 2026-12-12, in both selected
+source-only Claude Code 2.1.345 runs, all three tools completed without native
+refusal. The adapter then rejected source snapshot and control drift after
+workspace `.claude/.cc-writes` appeared between the observations before the
+first scripted reply and after the first tool result. The writer and effective
+storage selector remain unresolved. No Claude Code 2.1.346 retained-CWD outcome
+is recorded yet.
 
 Use the sparse fixture for one operator observation with available authorized
 tooling. Capture the first successful creation, identify the owned process and
