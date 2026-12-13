@@ -69,6 +69,24 @@ journals for backoff resume or rejection and watchdog cold, stop, mismatched and
 stale recovery. Fast `test/resolution-correction.test.js` keeps the injected
 policy matrix.
 
+Fast `test/historical-validation.test.js` keeps the in-memory historical
+validation coverage: independent and lazy disclosure matrices, combined blocked
+`CHECK_AND_FIX`, arbitration, stagnation and adjudication history, policy stops,
+and the strict report normalizers. Both tiers share their case runners through
+`test/support/index.js`. Run
+`npm run test:slow -- pipelines/polishing/test/historical-validation-recovery.slow.test.js`
+when changing historical work-report retention or policy-stop publication
+across a reopened run store. Its combined cases reopen the real run store after
+blocked `RESOLVE_FINDINGS` restatement and after FINALIZE-only, accepted FIX and
+terminal validation disclosures. Recovered state equals the published record
+after acknowledgement or publication loss, and disclosures reach later prompts
+through repair, retry and reconstruction without check credit. An independent
+case proves that a policy stop published before a lost acknowledgement gets no
+retry and no replacement failure. The suite also owns the combined
+primary-history `workReports` reload, the version-21 migration that initializes
+missing reports as empty, and a trusted placeholder disclosure through a blocked
+receipt and its Runner replacement.
+
 Real run-store and Git services remain mandatory where persistence or repository
 behavior is the subject. Keep focused cases for journals, interrupted recovery,
 index ownership, staging, and handoff serial within their integration files.
