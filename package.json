@@ -1,6 +1,6 @@
 {
   "name": "@your-scope/agent-runner",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Local CLI and STDIO MCP server for durable agent pipelines",
   "type": "module",
