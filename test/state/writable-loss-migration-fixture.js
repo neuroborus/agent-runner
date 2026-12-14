@@ -76,9 +76,16 @@ export async function writableLossMigrationFixture(
     roles,
     counters,
     hashes,
-    pipelineState: { validationMigrationDisagreement, ...pipelineState },
+    pipelineState: {
+      validationMigrationDisagreement,
+      inventoryChangeCertificate,
+      ...pipelineState
+    },
   } = finalizationRun;
   assert.equal(validationMigrationDisagreement, null);
+  assert.equal(inventoryChangeCertificate, null);
+  // State 52 introduced the certificate, so these historical checkpoints never own it.
+  assert.ok(pipelineStateVersion < 52);
   const stateRoot = join(root, "state");
   const store = createRunStore({ stateRoot });
   const { directoryPath, lease } = await store.createRun({
@@ -93,7 +100,7 @@ export async function writableLossMigrationFixture(
     pipelineState:
       pipelineStateVersion === 45
         ? pipelineState
-        : finalizationRun.pipelineState,
+        : { ...pipelineState, validationMigrationDisagreement: null },
   });
   const turn = { role: "worker", phase: "finalize" };
   const checkpoint = "finalize:workspace-write:commit:1";

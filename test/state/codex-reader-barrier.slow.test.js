@@ -190,6 +190,10 @@ test("the exact base reader refuses writable-loss migrations before stop or resu
           runRuntimeCompatibility(migrated),
           migrated.runtimeCompatibility,
         );
+        assert.equal(
+          Object.hasOwn(migrated.pipelineState, "inventoryChangeCertificate"),
+          false,
+        );
         const currentBytes = await readFile(statePath);
         const journal = await readFile(eventsPath);
         const progressPath = join(
