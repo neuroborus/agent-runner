@@ -1,12 +1,9 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import * as syncFs from "node:fs";
 import { constants } from "node:fs";
 import * as fs from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { promisify } from "node:util";
 
 import {
   createWorkspaceService,
@@ -15,15 +12,19 @@ import {
   WorkspaceSafetyError,
 } from "../../src/workspace/index.js";
 
-async function fixture(t) {
-  const root = await fs.mkdtemp(join(tmpdir(), "agent-runner-workspace-"));
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
-  const workspacePath = join(root, "project");
-  await fs.mkdir(workspacePath);
-  return { root, workspacePath, stateRoot: join(root, "state") };
-}
+import {
+  after,
+  churn,
+  executeFile,
+  fixture,
+  LISTING_CHANGED,
+  raceGit,
+  raceOn,
+  rebind,
+  routeService,
+  runRouteCase,
+} from "./inspection-route-support.js";
 
-const executeFile = promisify(execFile);
 const unsafe = (code) => (error) =>
   error instanceof WorkspaceSafetyError &&
   (code === undefined || error.code === code);
@@ -1964,112 +1965,7 @@ test("snapshot capture preserves the original declared input identity", async (t
   assert.equal(replace, false);
 });
 
-const LISTING_CHANGED =
-  "Workspace directories changed during control discovery.";
-
-// Replace a directory's identity while keeping its children and their identity.
-async function rebind(path) {
-  await fs.rename(path, `${path}.old`);
-  await fs.mkdir(path);
-  for (const name of await fs.readdir(`${path}.old`))
-    await fs.rename(join(`${path}.old`, name), join(path, name));
-  await fs.rmdir(`${path}.old`);
-}
-
-async function identityOf(path) {
-  const stat = await fs.lstat(path, { bigint: true });
-  return {
-    device: String(stat.dev),
-    inode: String(stat.ino),
-    mode: String(stat.mode),
-  };
-}
-
-// Hooks see resolved descriptor anchors. `stat` replaces fields of a listing
-// guard's second descriptor stat; `realpath` may replace a resolved value.
-function routeService(hooks) {
-  const counts = new Map();
-  const resolve = async (path) => {
-    const match = /^(\/proc\/self\/fd\/\d+)(.*)$/u.exec(path);
-    return match ? `${await fs.realpath(match[1])}${match[2]}` : path;
-  };
-  return createWorkspaceService({
-    fileSystem: {
-      ...fs,
-      async lstat(path, options) {
-        const resolved = await resolve(path);
-        counts.set(resolved, (counts.get(resolved) ?? 0) + 1);
-        await hooks.lstat?.(resolved, counts.get(resolved), path);
-        return fs.lstat(path, options);
-      },
-      async readdir(path, options) {
-        const resolved = await resolve(path);
-        await hooks.beforeList?.(resolved);
-        const entries = await fs.readdir(path, options);
-        await hooks.afterList?.(resolved);
-        return entries;
-      },
-      async realpath(path, options) {
-        const value = await fs.realpath(path, options);
-        return (await hooks.realpath?.(path, value)) ?? value;
-      },
-      async open(path, flags) {
-        const handle = await fs.open(path, flags);
-        const { close, stat } = handle;
-        let calls = 0;
-        handle.stat = async (options) => {
-          const value = await stat.call(handle, options);
-          const change =
-            ++calls === 2 ? await hooks.stat?.(path, value) : undefined;
-          return change === undefined
-            ? value
-            : Object.assign(
-                Object.create(Object.getPrototypeOf(value)),
-                value,
-                change,
-              );
-        };
-        handle.close = async () => {
-          await close.call(handle);
-          await hooks.close?.(path);
-        };
-        return handle;
-      },
-    },
-  });
-}
-
-const churn = (value) => ({
-  mtimeNs: value.mtimeNs + 1n,
-  ctimeNs: value.ctimeNs + 1n,
-});
-const raceOn =
-  (selected, change = churn) =>
-  (f) => ({
-    stat: (path, value) => (path === selected(f) ? change(value) : undefined),
-  });
-const raceGit = raceOn((f) => f.git);
-const raceMetadata = raceOn((f) => f.metadata);
-// Probe-to-use substitutions fail inside the first attempt.
-const after = (selected, mutate) => (f) => {
-  let done = false;
-  return {
-    async lstat(path, count, raw) {
-      if (!done && selected(f, path, count, raw)) {
-        done = true;
-        await mutate(f);
-      }
-    },
-  };
-};
-
 const ROUTE_CASES = [
-  {
-    name: "a clean linked worktree retries a metadata listing race",
-    layout: "linked",
-    hooks: raceMetadata,
-    expect: "retry",
-  },
   {
     name: "a transient lock retries with controls equal to an undisturbed query",
     layout: "rooted",
@@ -2117,62 +2013,6 @@ const ROUTE_CASES = [
     expect: "terminal",
   },
   {
-    name: "a substituted linked pointer before its read",
-    layout: "linked-with-alternate",
-    hooks: after(
-      (f, path, count, raw) => path === join(f.linked, ".git") && raw !== path,
-      async (f) => {
-        const pointer = join(f.linked, ".git");
-        const target = join(f.git, "worktrees", "other");
-        await fs.writeFile(`${pointer}.new`, `gitdir: ${target}\n`);
-        await fs.rename(`${pointer}.new`, pointer);
-      },
-    ),
-    expect: "binding_changed",
-  },
-  {
-    name: "a substituted commondir before its read",
-    layout: "linked",
-    setup: (f) => executeFile("git", ["init", "-q", join(f.root, "spare")]),
-    hooks: after(
-      (f, path, count, raw) =>
-        path === join(f.metadata, "commondir") && raw !== path,
-      async (f) => {
-        const pointer = join(f.metadata, "commondir");
-        await fs.writeFile(
-          `${pointer}.new`,
-          `${join(f.root, "spare", ".git")}\n`,
-        );
-        await fs.rename(`${pointer}.new`, pointer);
-      },
-    ),
-    expect: "binding_changed",
-  },
-  {
-    name: "a replaced gitdir target before directory inspection",
-    layout: "linked",
-    hooks: after(
-      (f, path, count) => path === f.metadata && count === 2,
-      (f) => rebind(f.metadata),
-    ),
-    expect: "binding_changed",
-  },
-  {
-    name: "a replaced shared directory before its open",
-    layout: "linked",
-    hooks: (f) => {
-      let done = false;
-      return {
-        async close(path) {
-          if (done || path !== f.metadata) return;
-          done = true;
-          await rebind(f.git);
-        },
-      };
-    },
-    expect: "binding_changed",
-  },
-  {
     name: "a replaced bare parent after its markers matched",
     layout: "rooted",
     hooks: (f) => {
@@ -2186,222 +2026,17 @@ const ROUTE_CASES = [
     expect: "binding_changed",
   },
   {
-    name: "a replaced provider listing root before its open",
-    layout: "rooted",
-    setup: (f) => fs.mkdir(join(f.workspacePath, ".claude")),
-    hooks: after(
-      (f, path) => path === join(f.workspacePath, ".claude", "HEAD"),
-      (f) => rebind(join(f.workspacePath, ".claude")),
-    ),
-    expect: "binding_changed",
-  },
-  {
-    name: "a replaced nested control reached through its parent listing",
-    layout: "rooted",
-    setup: (f) =>
-      fs.mkdir(join(f.workspacePath, ".claude", ".codex"), { recursive: true }),
-    // The next sibling probe follows selection and precedes the open.
-    hooks: after(
-      (f, path) => path === join(f.workspacePath, ".claude", ".agents"),
-      (f) => rebind(join(f.workspacePath, ".claude", ".codex")),
-    ),
-    expect: "binding_changed",
-  },
-  {
-    name: "a pointer to a replaced directory found after its visit",
-    // `.git` and its worktree metadata are visited before `.claude/wt/.git`.
-    layout: "nested",
-    hooks: after(
-      (f, path) => path === join(f.workspacePath, ".claude", "wt", ".git"),
-      (f) => rebind(join(f.git, "worktrees", "wt")),
-    ),
-    expect: "binding_changed",
-  },
-  {
-    name: "a replaced internal alias target before inspection",
-    layout: "rooted",
-    alias: true,
-    hooks: (f) => {
-      let done = false;
-      return {
-        async realpath(path) {
-          if (done || path !== join(f.workspacePath, ".codex")) return;
-          done = true;
-          await rebind(join(f.workspacePath, "shared", "provider"));
-        },
-      };
-    },
-    expect: "binding_changed",
-  },
-  {
-    name: "a replaced alias before its first resolution hop",
-    layout: "rooted",
-    alias: true,
-    hooks: after(
-      (f, path, count) =>
-        path === join(f.workspacePath, ".codex") && count === 2,
-      async (f) => {
-        await fs.rm(join(f.workspacePath, ".codex"));
-        await fs.symlink("shared/provider", join(f.workspacePath, ".codex"));
-      },
-    ),
-    expect: "binding_changed",
-  },
-  {
     name: "replaced refs between attempts",
     layout: "rooted",
     hooks: raceGit,
     between: (f) => rebind(join(f.git, "refs")),
     expect: "retry",
   },
-  {
-    name: "a swapped routing ancestor between attempts",
-    layout: "linked",
-    hooks: raceMetadata,
-    between: (f) => rebind(join(f.git, "worktrees")),
-    expect: "retry",
-  },
-  {
-    name: "a replaced transcript parent between attempts",
-    layout: "rooted",
-    transcript: true,
-    hooks: raceGit,
-    between: (f) => rebind(dirname(f.transcript)),
-    expect: "retry",
-  },
-  {
-    name: "a new commondir between attempts",
-    layout: "rooted",
-    hooks: raceGit,
-    between: (f) => fs.writeFile(join(f.git, "commondir"), ".\n"),
-    expect: "retry",
-  },
-  {
-    name: "a commondir seen only by the listing",
-    layout: "rooted",
-    hooks: (f) => ({
-      async beforeList(path) {
-        if (path === f.git) await fs.writeFile(join(f.git, "commondir"), ".\n");
-      },
-      afterList: (path) =>
-        path === f.git && fs.rm(join(f.git, "commondir"), { force: true }),
-    }),
-    expect: "binding_changed",
-  },
-  {
-    name: "an ignored sibling write",
-    layout: "rooted",
-    hooks: (f) => ({
-      async beforeList(path) {
-        if (path === f.git)
-          await fs.writeFile(join(f.workspacePath, "ignored.log"), "");
-      },
-    }),
-    expect: "pass",
-  },
 ];
 
 test("controls-only reacquisition retries only timestamp-only listing races of a bound route", async (t) => {
   for (const scenario of ROUTE_CASES)
-    await t.test(scenario.name, async (t) => {
-      const f = await fixture(t);
-      const git = (...args) =>
-        executeFile("git", ["-C", f.workspacePath, ...args]);
-      await git("init", "-q");
-      const { layout } = scenario;
-      const isLinked =
-        layout === "linked" || layout === "linked-with-alternate";
-      const linked = join(f.root, "linked");
-      if (layout !== "rooted") {
-        await git(
-          ...["-c", "user.name=Test", "-c", "user.email=test@example.com"],
-          ...["commit", "-q", "--allow-empty", "-m", "initial"],
-        );
-        if (isLinked) await git("worktree", "add", "-q", linked);
-        if (layout === "linked-with-alternate")
-          await git("worktree", "add", "-q", join(f.root, "other"));
-        if (layout === "nested")
-          await git(
-            "worktree",
-            "add",
-            "-q",
-            join(f.workspacePath, ".claude", "wt"),
-          );
-      }
-      const workspacePath = isLinked ? linked : f.workspacePath;
-      Object.assign(f, {
-        git: join(f.workspacePath, ".git"),
-        linked,
-        metadata: join(f.workspacePath, ".git", "worktrees", "linked"),
-        // Linked transcripts probe the linked `.git` file in both roles.
-        transcript: join(workspacePath, "artifacts", "run", "notes.md"),
-      });
-      if (scenario.alias) {
-        await fs.mkdir(join(f.workspacePath, "shared", "provider"), {
-          recursive: true,
-        });
-        await fs.symlink("shared/provider", join(f.workspacePath, ".codex"));
-      }
-      if (scenario.transcript) {
-        await fs.mkdir(dirname(f.transcript), { recursive: true });
-        await fs.writeFile(f.transcript, "");
-      }
-      await scenario.setup?.(f);
-      const query = {
-        workspacePath,
-        paths: [f.transcript],
-        stateRoot: f.stateRoot,
-      };
-      const plain = createWorkspaceService();
-      const undisturbed = await plain.inspectControls(query);
-      const service = routeService(scenario.hooks(f));
-      const first = await service
-        .inspectControls({ ...query, reacquisition: null })
-        .catch((error) => error);
-      if (scenario.expect === "pass") {
-        assert.deepEqual(first.controlPaths, undisturbed);
-        return;
-      }
-      assert.ok(first instanceof WorkspaceSafetyError);
-      assert.equal(first.message, LISTING_CHANGED);
-      assert.equal(first.code, "ERR_WORKSPACE_SNAPSHOT_RACE");
-      const kind = plain.classifyControlFailure(first);
-      if (scenario.expect !== "retry") {
-        assert.equal(
-          kind,
-          scenario.expect === "terminal" ? null : "binding_changed",
-        );
-        return;
-      }
-      assert.equal(kind, "listing_race");
-      assert.equal(Object.keys(first).includes("evidence"), false);
-      await scenario.between?.(f);
-      const retry = plain.inspectControls({
-        ...query,
-        reacquisition: first.evidence,
-      });
-      if (scenario.between) {
-        const error = await retry.catch((error) => error);
-        assert.equal(plain.classifyControlFailure(error), "binding_changed");
-        return;
-      }
-      const { controlPaths, evidence } = await retry;
-      assert.deepEqual(controlPaths, undisturbed);
-      if (!isLinked) return;
-      // Pointer targets bind their resolved directories, never the pointer file.
-      const entries = new Map(evidence.entries);
-      const pointer = entries.get(`pointer:${join(f.linked, ".git")}`);
-      assert.deepEqual(pointer.binding.identity, await identityOf(f.metadata));
-      assert.notDeepEqual(
-        pointer.binding.identity,
-        await identityOf(join(f.linked, ".git")),
-      );
-      assert.deepEqual(
-        entries.get(`pointer:${join(f.metadata, "commondir")}`).binding
-          .identity,
-        await identityOf(f.git),
-      );
-    });
+    await t.test(scenario.name, (t) => runRouteCase(t, scenario));
 });
 
 test("default control queries and full inspection keep the short-circuit listing guard", async (t) => {
