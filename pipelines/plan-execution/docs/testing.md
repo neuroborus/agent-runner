@@ -299,6 +299,30 @@ and its journaled dispositions. The complete slow release gate also discovers it
 
 Read the [current contract](#plan-execution-testing).
 
+The slow `writable-result-recovery.slow.test.js` suite owns publication
+interruption across the writable-result family with the existing injected
+fixture. A product decision survives faults at the IMPLEMENT intent,
+append-reserved and appended boundaries and the RESOLVE_FINDINGS
+before-suspension and suspended boundaries with refused forged intents, an exact
+receipt and transcript and no writable replay. Restatement output exhaustion in
+both phases preserves its consumed read-only checkpoint. Interruption at the
+invoking, ready, correcting and accepted boundaries neither replays a writable
+turn nor renews correction accounting, and lost session publication preserves
+the retired writable checkpoint for restatement. The fast
+`writable-result.test.js` suite keeps the policy: unstarted reservation
+registration and legacy continuation, repeated operator-stop reconciliation,
+read-only correction before the original gates in every mode, availability
+recovery within restatement, the explicit read-only retry charge, candidate
+drift and mutation refusal, independent finding blockers and accounting, exact
+custom authority and receipts, validation-scope, frozen-input and native-policy
+rechecks, and recovery diagnostics and migration. The real disk and Git proofs stay in the slow
+`test/runner-effects.slow.test.js` and `test/runner-operator-stops.slow.test.js`
+suites.
+Run `npm run test:slow -- pipelines/plan-execution/test/writable-result-recovery.slow.test.js`
+when changing writable-result publication, interruption recovery,
+product-decision settlement or restatement output exhaustion. The complete slow
+release gate also discovers it.
+
 ## Trusted timing
 
 Read the [current contract](#plan-execution-testing).

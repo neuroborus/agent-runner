@@ -116,3 +116,4 @@ export {
   stagnationCorrections,
   stagnationOutputFixture,
 } from "./stagnation-output.js";
+export { malformed, resultCalls } from "./writable-result.js";

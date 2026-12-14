@@ -3,12 +3,12 @@
 Read the affected sections before changing this contract. Use the [topic map](README.md)
 for related owners and required reading routes.
 
-Fast `pipelines/plan-execution/test/writable-result.test.js` owns durable
-checkpoint policy with lightweight existing fixtures: read-only restatement,
-exhaustion and explicit authorization, interruption accounting, unchanged content,
-blocker ownership, unstarted registration recovery, legacy baseline reconciliation,
-custom criterion/output bindings and mode routing. It uses no
-provider or dependency installation. `test/runner-effects.slow.test.js` additionally
+Fast `pipelines/plan-execution/test/writable-result.test.js` owns durable checkpoint
+policy with lightweight fixtures and no provider or dependency installation:
+read-only restatement, explicit retry authorization, unchanged content, blocker
+ownership, unstarted registration recovery, legacy baseline reconciliation, custom
+criterion/output bindings and mode routing. Its slow interruption owner is
+[writable-result recovery](../../pipelines/plan-execution/docs/testing.md#writable-result-recovery). `test/runner-effects.slow.test.js` additionally
 owns real journal reconstruction preserving an earlier accepted commit and the
 candidate through exhausted result recovery, without a duplicate charge or
 commit. Changes to this lifecycle require that slow suite and the complete slow
