@@ -8,10 +8,16 @@ import {
 } from "./capability-requirements.js";
 import {
   candidateGatePassed,
+  clearedCandidateAndConfirmationGate,
+  clearedCandidateAndTerminalGate,
   finalizationGatePassed,
   handoffGatePassed,
 } from "./gate-evidence.js";
-import { combinedReview, polishingPolicy } from "./mode-policy.js";
+import {
+  candidateCheckpoint,
+  combinedReview,
+  polishingPolicy,
+} from "./mode-policy.js";
 
 export const MAX_CLARIFICATION_ROUNDS = 3;
 export const DEFAULT_FINALIZATION_POLICY = "auto";
@@ -55,6 +61,19 @@ const COUNTER_FIELDS = Object.freeze([
   "fixRounds",
   "correctionRounds",
 ]);
+export const COMPLETION_STATE_FIELDS = Object.freeze([
+  "indexByteBaseline",
+  "priorStaging",
+  "noChangeCompletion",
+]);
+export const POLISHING_TASK_INPUTS = Object.freeze({
+  task: Object.freeze({ filename: "task.md", optional: false }),
+  taskClarifications: Object.freeze({
+    filename: "clarifications.md",
+    optional: true,
+  }),
+  context: Object.freeze({ filename: "context.md", optional: true }),
+});
 const PIPELINE_STATE_FIELDS = new Set([
   "workflowState",
   "artifactRoot",
@@ -98,6 +117,8 @@ const PIPELINE_STATE_FIELDS = new Set([
   "cleanConfirmationFingerprint",
   "lazySourceForkConsumed",
   "authenticationSourceForkRecovery",
+  "polishStarted",
+  "polishReportRestatement",
   "polishSummary",
   "finalizationResult",
   "finalizedFingerprint",
@@ -126,6 +147,7 @@ const PIPELINE_STATE_FIELDS = new Set([
   "additionalFixRounds",
   "findingOverrides",
   "resolutionCorrection",
+  "stagnationCorrection",
 ]);
 const PENDING_EDIT_FIELDS = new Set([
   "schemaVersion",
@@ -229,10 +251,26 @@ const ADAPTER_FAILURE_FIELDS = Object.freeze([
   ...FAILURE_FIELDS,
   "diagnosticClass",
 ]);
+// Runner labels for a failed opted-in clarification freeze precheck.
+export const CLARIFICATION_CHECKS = Object.freeze([
+  "control_listing_race_repeated",
+  "control_binding_changed",
+  "protected_overlap",
+  "transcript_not_ignored",
+  "control_inspection",
+]);
+const CLARIFICATION_FAILURE_FIELDS = Object.freeze([
+  ...FAILURE_FIELDS,
+  "clarificationCheck",
+]);
 // Runner-owned FINALIZE hygiene issue; the only source of a persisted FAIL
 // whose checks all pass.
 export const RUNNER_HYGIENE_ISSUE_COMMAND =
   "Runner staging-independent whitespace hygiene";
+export const COMPLETION_PROOF_UNAVAILABLE =
+  "ERR_POLISHING_COMPLETION_PROOF_UNAVAILABLE";
+export const HANDOFF_EFFECT_UNCERTAIN =
+  "ERR_POLISHING_HANDOFF_EFFECT_UNCERTAIN";
 export const HANDOFF_WHITESPACE_CODES = Object.freeze([
   "ERR_POLISHING_HANDOFF_UNSTAGED_WHITESPACE",
   "ERR_POLISHING_HANDOFF_WHITESPACE",
@@ -364,6 +402,7 @@ const PAUSE_RESUME_STATES = Object.freeze({
   confirmation_output_invalid: Object.freeze(["CONFIRM"]),
   review_output_invalid: Object.freeze(["REVIEW"]),
   lazy_output_invalid: Object.freeze(["CHECK_AND_FIX", "CLEAN_CONFIRM"]),
+  arbitration_output_invalid: Object.freeze(["RESOLVE_FINDINGS"]),
   resolution_output_invalid: Object.freeze(["RESOLVE_FINDINGS"]),
   finding_repair_required: Object.freeze(["RESOLVE_FINDINGS"]),
   fix_limit_reached: Object.freeze([
@@ -372,6 +411,7 @@ const PAUSE_RESUME_STATES = Object.freeze({
     "RESOLVE_FINDINGS",
   ]),
   no_progress: Object.freeze(["CHECK_AND_FIX", "RESOLVE_FINDINGS"]),
+  polish_report_rejected: Object.freeze(["POLISH"]),
 });
 
 export class PolishingWorkflowError extends Error {
@@ -868,6 +908,688 @@ export function finalizationDiagnostic(value) {
     FINALIZATION_DIAGNOSTIC_CONSTRAINTS.has(value.constraint)
     ? outputConstraint(value.field, value.constraint)
     : outputConstraint("result", "semantic-contract");
+}
+
+export const POLISH_OUTPUT_CONTEXT = Object.freeze({
+  role: "worker",
+  phase: "polishing",
+  contract: "polishing",
+});
+
+const POLISH_PLAIN_TEXT = "nonempty-plain-text-up-to-4000-characters";
+const POLISH_TEXT_FIELD_CONSTRAINTS = new Set([
+  "empty-string",
+  POLISH_PLAIN_TEXT,
+]);
+// Exactly the field and constraint pairs that normalizePolishResult emits.
+const POLISH_DIAGNOSTIC_PAIRS = new Map([
+  [
+    "result",
+    new Set([
+      "exact-field-set",
+      "maximum-2-mebibytes",
+      "serializable-json",
+      "semantic-contract",
+    ]),
+  ],
+  ["status", new Set(["supported-status"])],
+  [
+    "summary",
+    new Set(["empty-string", "concise-markdown-up-to-20000-characters"]),
+  ],
+  ["reason", POLISH_TEXT_FIELD_CONSTRAINTS],
+  ["question", POLISH_TEXT_FIELD_CONSTRAINTS],
+  ["whyBlocked", POLISH_TEXT_FIELD_CONSTRAINTS],
+  ["options", new Set(["empty-array", "array-up-to-16-items"])],
+  [
+    "evidence",
+    new Set([
+      "empty-array",
+      "nonempty-array-up-to-32-items",
+      "exactly-three-policy-evidence-items",
+    ]),
+  ],
+]);
+const POLISH_ITEM_CONSTRAINTS = new Set([POLISH_PLAIN_TEXT]);
+const POLISH_ITEM_FIELD =
+  /^(?:options\[(?:[0-9]|1[0-5])\]|evidence\[(?:[0-9]|[12][0-9]|3[01])\])$/u;
+
+// Reduce unrecognized initial POLISH identities before errors, persisted
+// failures or public projections can expose them.
+export function polishDiagnostic(value) {
+  const constraints =
+    isRecord(value) && typeof value.field === "string"
+      ? POLISH_ITEM_FIELD.test(value.field)
+        ? POLISH_ITEM_CONSTRAINTS
+        : POLISH_DIAGNOSTIC_PAIRS.get(value.field)
+      : undefined;
+  return constraints?.has(value.constraint)
+    ? outputConstraint(value.field, value.constraint)
+    : outputConstraint("result", "semantic-contract");
+}
+
+// A published safety stop closes the consumed attempt.
+const RESTATEMENT_STOP_REASONS = new Set([
+  "read_only_agent_mutated_repository",
+  "task_input_changed",
+  "clarifications_changed",
+  "unsafe_git_state",
+  "finalization_skill_invalid",
+  "finalization_skill_missing",
+  "project_configuration_changed",
+]);
+
+// The supported bounded rejections of a structurally valid COMPLETED report
+// that one read-only restatement may correct.
+export const POLISH_RESTATEMENT_PAIRS = Object.freeze(
+  [
+    ["summary", "concise-markdown-up-to-20000-characters"],
+    ["reason", "empty-string"],
+    ["question", "empty-string"],
+    ["whyBlocked", "empty-string"],
+    ["options", "empty-array"],
+    ["evidence", "empty-array"],
+  ].map(([field, constraint]) => Object.freeze({ field, constraint })),
+);
+export const POLISH_RESTATEMENT_CHECKPOINT = "completion-report-restatement";
+const POLISH_RESTATEMENT_STAGES = Object.freeze([
+  "offered",
+  "consumed",
+  "settled",
+]);
+const POLISH_RESTATEMENT_FIELDS = Object.freeze([
+  "stage",
+  "diagnostic",
+  "infrastructureFingerprint",
+  "bindingFingerprint",
+  "startedAfter",
+]);
+const POLISH_RESTATEMENT_TURN = Object.freeze({
+  role: "worker",
+  phase: "polish",
+});
+const POLISH_OFFER_FIELDS = Object.freeze([
+  "reason",
+  "code",
+  "diagnostic",
+  "resumeState",
+]);
+
+function restatementPair(value) {
+  return POLISH_RESTATEMENT_PAIRS.find((pair) =>
+    isDeepStrictEqual({ ...value }, { ...pair }),
+  );
+}
+
+// Pure eligibility of a rejected first ordinary POLISH report for the one
+// restatement offer; returns the supported diagnostic pair or null.
+export function polishRestatementEligible({
+  firstStart,
+  output,
+  cause,
+  state,
+  counters,
+  source,
+}) {
+  if (
+    firstStart !== true ||
+    !isRecord(output) ||
+    output.status !== "COMPLETED" ||
+    cause?.code !== INVALID_OUTPUT_CODE ||
+    !polishRestatementScopeEligible(state, counters, source)
+  )
+    return null;
+  return restatementPair(polishDiagnostic(cause.diagnostic)) ?? null;
+}
+
+export function polishRestatementScopeEligible(state, counters, source) {
+  return (
+    !state.pendingCorrection &&
+    state.polishSummary === null &&
+    state.findings.length === 0 &&
+    state.previousFindings.length === 0 &&
+    state.stagnationDirection === null &&
+    normalizedCounters(counters).fixRounds === 0 &&
+    state.polishReportRestatement === null &&
+    source === null
+  );
+}
+
+export function polishRestatementFailure(record) {
+  return new PolishingWorkflowError(
+    "The completion-report restatement did not supply a valid completed report.",
+    {
+      code: INVALID_OUTPUT_CODE,
+      diagnostic: { ...POLISH_OUTPUT_CONTEXT, ...record.diagnostic },
+    },
+  );
+}
+
+export function isPolishRestatementOffer(pause, record) {
+  return (
+    record?.stage === "offered" &&
+    pause?.reason === "polish_report_rejected" &&
+    hasExactFields(pause, POLISH_OFFER_FIELDS) &&
+    pause.code === INVALID_OUTPUT_CODE &&
+    pause.resumeState === "POLISH" &&
+    isDeepStrictEqual(
+      { ...pause.diagnostic },
+      { ...POLISH_OUTPUT_CONTEXT, ...record.diagnostic },
+    )
+  );
+}
+
+function effectivePause(run) {
+  return ["operator_paused", "operator_canceled"].includes(run.pause?.reason)
+    ? (run.pause.operatorResume?.pause ?? null)
+    : run.pause;
+}
+
+function effectiveWorkflowState(run) {
+  return (
+    run.pause?.operatorResume?.workflowState ?? run.pipelineState.workflowState
+  );
+}
+
+function isUnpausedPolishCheckpoint(run) {
+  return (
+    effectivePause(run) === null && effectiveWorkflowState(run) === "POLISH"
+  );
+}
+
+// The consumed attempt settles without another turn at these checkpoints.
+export function settlesConsumedAttempt(run) {
+  return (
+    run.pipelineState?.polishReportRestatement?.stage === "consumed" &&
+    ["POLISH", "WAITING_FOR_USER"].includes(run.pipelineState.workflowState)
+  );
+}
+
+// The workflow runs dispatch probes itself only after consuming the offer.
+export function defersProviderProbes(run) {
+  return (
+    settlesConsumedAttempt(run) ||
+    (run.pipelineState?.workflowState === "WAITING_FOR_USER" &&
+      isPolishRestatementOffer(
+        run.pause,
+        run.pipelineState.polishReportRestatement,
+      ))
+  );
+}
+
+export function retainsRestatementContamination(run) {
+  return (
+    run.pipelineState?.polishReportRestatement?.stage === "consumed" &&
+    effectivePause(run)?.reason === "read_only_agent_mutated_repository"
+  );
+}
+
+export function retainsRestatementStop(run) {
+  return (
+    run.pipelineState?.polishReportRestatement?.stage === "consumed" &&
+    RESTATEMENT_STOP_REASONS.has(effectivePause(run)?.reason)
+  );
+}
+
+function normalizePolishRestatement(value) {
+  if (value === null) return;
+  if (
+    !hasExactFields(value, POLISH_RESTATEMENT_FIELDS) ||
+    !POLISH_RESTATEMENT_STAGES.includes(value.stage) ||
+    !hasExactFields(value.diagnostic, ["field", "constraint"]) ||
+    restatementPair(value.diagnostic) === undefined ||
+    typeof value.infrastructureFingerprint !== "string" ||
+    !HASH_PATTERN.test(value.infrastructureFingerprint) ||
+    typeof value.bindingFingerprint !== "string" ||
+    !HASH_PATTERN.test(value.bindingFingerprint) ||
+    (value.startedAfter === null
+      ? value.stage === "settled"
+      : value.stage === "offered" ||
+        !Number.isSafeInteger(value.startedAfter) ||
+        value.startedAfter < 0)
+  )
+    throw workflowError("Polishing report restatement is invalid.");
+}
+
+// Run-level restatement invariants; the effective operator checkpoint is
+// validated after assertRun unwraps an operator stop.
+function assertPolishRestatement(run, state) {
+  const record = state.polishReportRestatement;
+  if (
+    run.pause?.reason === "polish_report_rejected" &&
+    (state.workflowState !== "WAITING_FOR_USER" ||
+      run.activeTurn !== null ||
+      !isPolishRestatementOffer(run.pause, record))
+  )
+    throw workflowError("Polishing report restatement offer is invalid.");
+  if (record === null) return;
+  const states =
+    record.stage === "offered"
+      ? ["WAITING_FOR_USER", "CANCELED", "FAILED"]
+      : record.stage === "consumed"
+        ? ["POLISH", "WAITING_FOR_USER", "CANCELED", "FAILED"]
+        : WORKFLOW_STATES;
+  if (
+    run.revision === 1 ||
+    !state.polishStarted ||
+    run.sessionLineage.source !== null ||
+    (record.stage !== "settled" &&
+      (state.pendingCorrection || state.polishSummary !== null)) ||
+    !states.includes(state.workflowState) ||
+    (record.startedAfter !== null && record.startedAfter >= run.revision)
+  )
+    throw workflowError("Polishing report restatement is inconsistent.");
+}
+
+function sameExcept(left, right, fields) {
+  const omit = (value) =>
+    Object.fromEntries(
+      Object.entries(value).filter(([field]) => !fields.includes(field)),
+    );
+  return isDeepStrictEqual(omit(left), omit(right));
+}
+
+export function completedPolishState(
+  current,
+  summary,
+  restatement = current.polishReportRestatement,
+) {
+  return {
+    ...current,
+    workflowState: candidateCheckpoint(current.settings),
+    polishReportRestatement: restatement,
+    polishSummary: summary,
+    workReports: retainWorkReport(current.workReports, {
+      phase: "POLISH",
+      summary,
+    }),
+    ...clearedCandidateAndTerminalGate(),
+    previousFindings:
+      current.findings.length === 0
+        ? current.previousFindings
+        : current.findings,
+    findings: [],
+    pendingDisputes: [],
+    reviewReconsideration: [],
+    availabilityCorrectionCharged:
+      current.pendingCorrection && current.availabilityCorrectionCharged,
+  };
+}
+
+export function effectivePolishingCheckpoint(run) {
+  const wrapper = run.pause?.operatorResume;
+  const checkpoint = wrapper?.workflowState ?? run.pipelineState.workflowState;
+  return checkpoint === "WAITING_FOR_USER"
+    ? ((wrapper ? wrapper.pause : run.pause)?.resumeState ?? checkpoint)
+    : checkpoint;
+}
+
+export function assertCompletionTransition(previous, next, activity) {
+  if (next.pipelineStateVersion < 28) return;
+  const before = previous.pipelineState;
+  const after = next.pipelineState;
+  const checkpoint = effectivePolishingCheckpoint(next);
+  const oldCheckpoint = effectivePolishingCheckpoint(previous);
+  const beforeGitModes = before.finalizationResult?.gitModeFingerprint;
+  const afterGitModes = after.finalizationResult?.gitModeFingerprint;
+  const beforeCorrection = before.finalizationCorrection;
+  const afterCorrection = after.finalizationCorrection;
+  const updatesCorrectionForSameContent =
+    beforeCorrection != null &&
+    afterCorrection != null &&
+    afterCorrection.contentFingerprint ===
+      beforeCorrection.contentFingerprint &&
+    (afterCorrection.gitModeFingerprint !==
+      beforeCorrection.gitModeFingerprint ||
+      (before.pendingFinalizationCorrection === null &&
+        after.pendingFinalizationCorrection !== null));
+  if (
+    updatesCorrectionForSameContent &&
+    (beforeCorrection.gitModeFingerprint === undefined ||
+      afterCorrection.gitModeFingerprint === undefined ||
+      beforeCorrection.gitModeFingerprint ===
+        afterCorrection.gitModeFingerprint ||
+      before.pendingFinalizationCorrection !== null ||
+      !isDeepStrictEqual(
+        after.pendingFinalizationCorrection,
+        afterCorrection,
+      ) ||
+      oldCheckpoint !== "FINALIZE" ||
+      checkpoint !== "FINALIZE" ||
+      previous.activeTurn !== null ||
+      next.activeTurn !== null ||
+      activity?.actor !== "worker" ||
+      activity.phase !== "finalization" ||
+      activity.kind !== "finalization-correction")
+  )
+    throw workflowError(
+      "Polishing finalization correction provenance changed.",
+    );
+  if (
+    (beforeGitModes === undefined &&
+      afterGitModes !== undefined &&
+      (oldCheckpoint !== "FINALIZE" || checkpoint !== "CONFIRM")) ||
+    (beforeGitModes !== undefined &&
+      after.finalizationResult?.status === "PASS" &&
+      beforeGitModes !== afterGitModes) ||
+    (before.priorStaging === "possible" && after.priorStaging !== "possible") ||
+    (before.priorStaging === null &&
+      after.priorStaging === "possible" &&
+      checkpoint !== "HANDOFF") ||
+    (before.preflightComplete &&
+      !isDeepStrictEqual(before.indexByteBaseline, after.indexByteBaseline)) ||
+    (before.noChangeCompletion !== null
+      ? !isDeepStrictEqual(before.noChangeCompletion, after.noChangeCompletion)
+      : after.noChangeCompletion !== null &&
+        (oldCheckpoint !== "CONFIRM" ||
+          checkpoint !== "DONE" ||
+          beforeGitModes === undefined ||
+          previous.activeTurn !== null ||
+          next.activeTurn !== null ||
+          !isDeepStrictEqual(
+            before.repositoryBaseline,
+            after.repositoryBaseline,
+          ))) ||
+    (oldCheckpoint === "DONE" &&
+      (checkpoint !== "DONE" ||
+        !isDeepStrictEqual(
+          before.repositoryBaseline,
+          after.repositoryBaseline,
+        )))
+  )
+    throw workflowError("Polishing completion provenance changed.");
+}
+
+export function assertInitialPolishRestatement(run) {
+  if (
+    run.pipelineStateVersion >= 28 &&
+    run.revision === 1 &&
+    COMPLETION_STATE_FIELDS.some((field) => run.pipelineState[field] !== null)
+  )
+    throw workflowError(
+      "A new polishing run cannot carry completion provenance.",
+    );
+
+  if (
+    run.pipelineStateVersion >= 27 &&
+    run.revision === 1 &&
+    (run.pipelineState.polishStarted !== false ||
+      run.pipelineState.polishReportRestatement !== null)
+  )
+    throw workflowError(
+      "A new polishing run cannot carry a POLISH start or report restatement.",
+    );
+}
+
+export function assertPolishOfferProof(previous, next, proof) {
+  if (
+    next.pipelineStateVersion >= 27 &&
+    previous.pipelineState.polishReportRestatement == null &&
+    next.pipelineState.polishReportRestatement?.stage === "offered" &&
+    proof !== "retired"
+  )
+    throw workflowError(
+      "Polishing report restatement has no eligible retired turn.",
+    );
+}
+
+// Keep completion evidence in the certified journal prefix.
+export function certifyPolishReportHistory(
+  previous,
+  next,
+  activity,
+  proof,
+  completedReportRetired,
+) {
+  const before = previous.pipelineState;
+  const after = next.pipelineState;
+  assertPolishOfferProof(previous, next, proof);
+  const record = before.polishReportRestatement;
+  if (previous.pipelineStateVersion >= 27 && record?.stage === "consumed") {
+    if (after.polishReportRestatement?.stage === "settled") {
+      if (proof !== sha256(JSON.stringify(after.polishSummary)))
+        throw workflowError(
+          "Polishing restatement has no matching completed report.",
+        );
+      return null;
+    }
+    const atRestatementCheckpoint =
+      record.startedAfter !== null &&
+      before.workflowState === "POLISH" &&
+      after.workflowState === "POLISH" &&
+      previous.pause === null &&
+      next.pause === null &&
+      next.stopRequest?.reconciledRevision !== null &&
+      next.activeTurn === null;
+    if (typeof completedReportRetired === "string") {
+      if (
+        !atRestatementCheckpoint ||
+        !isDeepStrictEqual(previous.activeTurn, POLISH_RESTATEMENT_TURN) ||
+        previous.observations?.attempts.at(-1)?.checkpoint !==
+          `polish:read-only:${POLISH_RESTATEMENT_CHECKPOINT}`
+      )
+        throw workflowError(
+          "Completed report does not belong to the restatement turn.",
+        );
+      return completedReportRetired;
+    }
+    return atRestatementCheckpoint && previous.activeTurn === null
+      ? proof
+      : null;
+  }
+  if (typeof completedReportRetired === "string")
+    throw workflowError(
+      "Completed report does not belong to the restatement turn.",
+    );
+
+  // Neither migration nor a later writable start can certify the offer.
+  if (
+    previous.pipelineStateVersion < 27 ||
+    !isUnpausedPolishCheckpoint(previous) ||
+    !isUnpausedPolishCheckpoint(next) ||
+    previous.pause !== null ||
+    next.pause !== null ||
+    next.stopRequest?.reconciledRevision === null ||
+    !polishRestatementScopeEligible(
+      after,
+      next.counters,
+      next.sessionLineage.source,
+    )
+  )
+    return null;
+  if (activity?.kind === "turn-started")
+    return before.polishStarted === false &&
+      after.polishStarted === true &&
+      polishRestatementScopeEligible(
+        before,
+        previous.counters,
+        previous.sessionLineage.source,
+      )
+      ? "active"
+      : null;
+  if (proof === "active") {
+    if (!isDeepStrictEqual(previous.activeTurn, POLISH_RESTATEMENT_TURN))
+      return null;
+    if (next.activeTurn === null)
+      return completedReportRetired === true &&
+        previous.observations?.attempts.at(-1)?.checkpoint ===
+          "polish:workspace-write:work"
+        ? "retired"
+        : null;
+    return isDeepStrictEqual(next.activeTurn, POLISH_RESTATEMENT_TURN)
+      ? proof
+      : null;
+  }
+  if (proof === "retired" && next.activeTurn !== null) return null;
+  return proof;
+}
+
+// Certifies restatement records and their dispatch checkpoints on live writes
+// and replay.
+// `activity` is the event's public activity.
+export function assertPolishRestatementTransition(previous, next, activity) {
+  if (!(next.pipelineStateVersion >= 27)) return;
+  const fail = () => {
+    throw workflowError(
+      "Polishing report restatement history is inconsistent.",
+      "ERR_INVALID_POLISHING_STATE",
+    );
+  };
+  const beforeState = previous.pipelineState;
+  const afterState = next.pipelineState;
+  const after = afterState.polishReportRestatement;
+  // Every migration into v27 grants no restatement authority, including a
+  // legacy predecessor replayed without reconstruction.
+  if (!(previous.pipelineStateVersion >= 27)) {
+    if (afterState.polishStarted !== true || after !== null) fail();
+    return;
+  }
+  const before = beforeState.polishReportRestatement;
+  const workerPolishStart =
+    activity?.kind === "turn-started" &&
+    activity.actor === POLISH_RESTATEMENT_TURN.role &&
+    activity.phase === POLISH_RESTATEMENT_TURN.phase;
+  const firstPolishStart =
+    before === null &&
+    after === null &&
+    workerPolishStart &&
+    beforeState.workflowState === "POLISH" &&
+    !beforeState.validationMigrationPending &&
+    afterState.workflowState === "POLISH" &&
+    previous.pause === null &&
+    next.pause === null &&
+    previous.activeTurn === null &&
+    isDeepStrictEqual(next.activeTurn, POLISH_RESTATEMENT_TURN);
+  if (
+    afterState.polishStarted !== (beforeState.polishStarted || firstPolishStart)
+  )
+    fail();
+  if (
+    retainsRestatementStop(previous) &&
+    (!isDeepStrictEqual(effectivePause(previous), effectivePause(next)) ||
+      effectiveWorkflowState(next) !== "WAITING_FOR_USER")
+  )
+    fail();
+  const unchangedAccounting =
+    isDeepStrictEqual(
+      normalizedCounters(previous.counters),
+      normalizedCounters(next.counters),
+    ) && isDeepStrictEqual(previous.hashes, next.hashes);
+  if (before?.stage === "consumed" && activity?.kind === "turn-started") {
+    // The single restatement start, from an unpaused POLISH checkpoint.
+    if (
+      !workerPolishStart ||
+      before.startedAfter !== null ||
+      !isDeepStrictEqual(after, {
+        ...before,
+        startedAfter: previous.revision,
+      }) ||
+      beforeState.workflowState !== "POLISH" ||
+      previous.pause !== null ||
+      previous.activeTurn !== null ||
+      next.pause !== null ||
+      !isDeepStrictEqual(next.activeTurn, POLISH_RESTATEMENT_TURN) ||
+      !sameExcept(beforeState, afterState, ["polishReportRestatement"]) ||
+      !unchangedAccounting
+    )
+      fail();
+    return;
+  }
+  // Operator reconciliation retires a consumed attempt before wrapping the
+  // checkpoint. Neither an ordinary transition nor a stop can grant a turn.
+  if (
+    before?.stage === "consumed" &&
+    ((next.activeTurn !== null &&
+      !isDeepStrictEqual(previous.activeTurn, next.activeTurn)) ||
+      next.pause?.operatorResume?.activeTurn != null)
+  )
+    fail();
+  if (isDeepStrictEqual(before, after)) {
+    if (
+      (isPolishRestatementOffer(effectivePause(next), after) &&
+        !isPolishRestatementOffer(effectivePause(previous), before)) ||
+      (before?.stage === "consumed" &&
+        isUnpausedPolishCheckpoint(next) &&
+        !isUnpausedPolishCheckpoint(previous))
+    )
+      fail();
+    return;
+  }
+  if (
+    before !== null &&
+    after !== null &&
+    ["diagnostic", "infrastructureFingerprint", "bindingFingerprint"].some(
+      (field) => !isDeepStrictEqual(before[field], after[field]),
+    )
+  )
+    fail();
+  if (before === null) {
+    if (
+      after?.stage !== "offered" ||
+      beforeState.workflowState !== "POLISH" ||
+      previous.pause !== null ||
+      previous.activeTurn !== null ||
+      beforeState.polishStarted !== true ||
+      afterState.workflowState !== "WAITING_FOR_USER" ||
+      next.activeTurn !== null ||
+      !isPolishRestatementOffer(next.pause, after) ||
+      !sameExcept(beforeState, afterState, [
+        "polishReportRestatement",
+        "workflowState",
+      ]) ||
+      !unchangedAccounting ||
+      polishRestatementBindingFingerprint(previous) !== after.bindingFingerprint
+    )
+      fail();
+    return;
+  }
+  if (before.stage === "offered") {
+    if (
+      after?.stage !== "consumed" ||
+      after.startedAfter !== null ||
+      beforeState.workflowState !== "WAITING_FOR_USER" ||
+      !isPolishRestatementOffer(previous.pause, before) ||
+      previous.activeTurn !== null ||
+      afterState.workflowState !== "POLISH" ||
+      next.pause !== null ||
+      next.activeTurn !== null ||
+      !sameExcept(beforeState, afterState, [
+        "polishReportRestatement",
+        "workflowState",
+      ]) ||
+      !unchangedAccounting
+    )
+      fail();
+    return;
+  }
+  if (
+    before.stage !== "consumed" ||
+    after?.stage !== "settled" ||
+    before.startedAfter === null ||
+    after.startedAfter !== before.startedAfter ||
+    beforeState.workflowState !== "POLISH" ||
+    previous.pause !== null ||
+    previous.activeTurn !== null ||
+    previous.executionProcess != null ||
+    previous.executionResource != null ||
+    previous.preparation != null ||
+    !(previous.revision > before.startedAfter + 1) ||
+    next.activeTurn !== null ||
+    next.pause !== null ||
+    !unchangedAccounting ||
+    polishRestatementBindingFingerprint(previous) !==
+      before.bindingFingerprint ||
+    afterState.polishSummary !==
+      normalizeSummary(
+        afterState.polishSummary,
+        "Restated polishing summary",
+      ) ||
+    !isDeepStrictEqual(
+      afterState,
+      completedPolishState(beforeState, afterState.polishSummary, after),
+    )
+  )
+    fail();
 }
 
 function hasExactFields(value, fields) {
@@ -2037,6 +2759,23 @@ function normalizeValidationPolicyBlocked(payload) {
   });
 }
 
+// Report the first populated inactive field in POLISH schema order.
+function inactivePolishField(payload, fields) {
+  const field = fields.find((name) =>
+    name === "options" || name === "evidence"
+      ? !emptyArray(payload[name])
+      : payload[name] !== "",
+  );
+  return field === undefined
+    ? undefined
+    : outputConstraint(
+        field,
+        field === "options" || field === "evidence"
+          ? "empty-array"
+          : "empty-string",
+      );
+}
+
 export function normalizePolishResult(payload) {
   const fields = [
     "status",
@@ -2047,7 +2786,7 @@ export function normalizePolishResult(payload) {
     "whyBlocked",
     "evidence",
   ];
-  assertExactFields(payload, fields, "Polishing result", INVALID_OUTPUT_CODE);
+  assertExactOutputFields(payload, fields);
   assertStructuredResult(payload);
   if (
     ![
@@ -2057,13 +2796,30 @@ export function normalizePolishResult(payload) {
       "PRODUCT_DECISION_REQUIRED",
     ].includes(payload.status)
   ) {
-    throw outputError("Worker returned an invalid polishing result.");
+    throw outputError(
+      "Worker returned an invalid polishing result.",
+      outputConstraint("status", "supported-status"),
+    );
   }
-  if (payload.status === "VALIDATION_POLICY_BLOCKED")
+  if (payload.status === "VALIDATION_POLICY_BLOCKED") {
+    const inactive = inactivePolishField(payload, [
+      "summary",
+      "question",
+      "options",
+      "whyBlocked",
+    ]);
+    if (inactive !== undefined) {
+      throw outputError("Policy stop contains an inactive field.", inactive);
+    }
     return normalizeValidationPolicyBlocked(payload);
+  }
   if (payload.status === "PRODUCT_DECISION_REQUIRED") {
-    if (payload.summary !== "" || payload.reason !== "") {
-      throw outputError("Product decision contains inapplicable fields.");
+    const inactive = inactivePolishField(payload, ["summary", "reason"]);
+    if (inactive !== undefined) {
+      throw outputError(
+        "Product decision contains inapplicable fields.",
+        inactive,
+      );
     }
     return Object.freeze({
       status: payload.status,
@@ -2071,14 +2827,16 @@ export function normalizePolishResult(payload) {
     });
   }
   if (payload.status === "BLOCKED") {
-    if (
-      payload.summary !== "" ||
-      payload.question !== "" ||
-      payload.whyBlocked !== "" ||
-      !emptyArray(payload.options)
-    ) {
+    const inactive = inactivePolishField(payload, [
+      "summary",
+      "question",
+      "options",
+      "whyBlocked",
+    ]);
+    if (inactive !== undefined) {
       throw outputError(
         "Blocked polishing result contains inapplicable fields.",
+        inactive,
       );
     }
     return Object.freeze({
@@ -2087,16 +2845,26 @@ export function normalizePolishResult(payload) {
         payload.reason,
         "polishing blocker",
         INVALID_OUTPUT_CODE,
+        outputConstraint("reason", "nonempty-plain-text-up-to-4000-characters"),
       ),
       evidence: normalizeTextList(
         payload.evidence,
         "polishing blocker evidence",
+        { diagnosticField: "evidence" },
       ),
     });
   }
-  if (payload.reason !== "" || !emptyDecision(payload)) {
+  const inactive = inactivePolishField(payload, [
+    "reason",
+    "question",
+    "options",
+    "whyBlocked",
+    "evidence",
+  ]);
+  if (inactive !== undefined) {
     throw outputError(
       "Completed polishing result contains inapplicable fields.",
+      inactive,
     );
   }
   return Object.freeze({
@@ -2105,8 +2873,20 @@ export function normalizePolishResult(payload) {
       payload.summary,
       "polishing summary",
       INVALID_OUTPUT_CODE,
+      outputConstraint("summary", "concise-markdown-up-to-20000-characters"),
     ),
   });
+}
+
+export function completedRestatementFingerprint(payload) {
+  try {
+    const report = normalizePolishResult(payload);
+    if (report.status === "COMPLETED")
+      return sha256(JSON.stringify(report.summary));
+  } catch {
+    // The workflow owns the disposition of a rejected response.
+  }
+  return undefined;
 }
 
 export function normalizeCheckAndFixResult(payload) {
@@ -3477,7 +4257,17 @@ export function assertDirectReadOnlyCatalogPause(
       "finalization-correction",
     RESOLVE_FINDINGS:
       role === "arbiter"
-        ? policy.arbitration && "arbitration"
+        ? previous.pipelineStateVersion < 26
+          ? policy.arbitration && "arbitration"
+          : before.stagnationCorrection !== null
+            ? matchesStagnationCatalogAttempt(
+                previous,
+                pause,
+                turnStart,
+                attempt,
+              ) && before.stagnationCorrection.checkpoint.split(":").at(-1)
+            : selectResolutionRoute(before).kind === "finding-arbitration" &&
+              "arbitration"
         : role === "reviewer"
           ? policy.independentReview &&
             before.pendingDisputes?.length > 0 &&
@@ -3487,7 +4277,9 @@ export function assertDirectReadOnlyCatalogPause(
   if (
     !purpose ||
     pause.checkpoint !== `${phase}:read-only:${purpose}` ||
-    previous.activeTurn?.phase !== phase ||
+    previous.activeTurn?.role !== role ||
+    previous.activeTurn.phase !== phase ||
+    !isDeepStrictEqual(previous.hashes, next.hashes) ||
     attempt?.role !== role ||
     attempt.checkpoint !== pause.checkpoint ||
     (turnStart?.catalogCheckpoint !== undefined &&
@@ -4035,21 +4827,917 @@ export function normalizeFindingArbitration(payload) {
   return Object.freeze({ direction: payload.direction, rationale });
 }
 
-export function normalizeStagnationResult(payload, pipelineState) {
-  assertExactFields(
-    payload,
-    [
-      "direction",
-      "rationale",
-      "findingIds",
-      "question",
-      "options",
-      "whyBlocked",
-      "evidence",
-    ],
-    "Stagnation arbitration",
-    INVALID_OUTPUT_CODE,
+export const STAGNATION_CHECKPOINT = "resolve-findings:read-only:stagnation";
+export const LEGACY_ARBITRATION_CHECKPOINT =
+  "resolve-findings:read-only:arbitration";
+const STAGNATION_TURN = activeTurn("arbiter", "RESOLVE_FINDINGS");
+
+export const STAGNATION_OUTPUT_CONTEXT = Object.freeze({
+  role: "arbiter",
+  phase: "stagnation",
+  contract: "stagnation-arbitration",
+});
+export const INTERRUPTED_STAGNATION_DIAGNOSTIC = Object.freeze({
+  ...STAGNATION_OUTPUT_CONTEXT,
+  field: "result",
+  constraint: "interrupted-response",
+});
+
+const STAGNATION_DIAGNOSTIC_CONSTRAINTS = new Set([
+  "single-object",
+  "object",
+  "exact-field-set",
+  "provider-structured-output",
+  "maximum-2-mebibytes",
+  "serializable-json",
+  "interrupted-response",
+  "semantic-contract",
+  "stagnation-direction",
+  "current-finding-ids",
+  "empty-inactive-fields",
+  "nonempty-plain-text-up-to-4000-characters",
+  "array-up-to-16-items",
+  "nonempty-array-up-to-32-items",
+]);
+const STAGNATION_DIAGNOSTIC_FIELD =
+  /^(?:result|direction|rationale|findingIds|question|whyBlocked|options|evidence|options\[(?:[0-9]|1[0-5])\]|evidence\[(?:[0-9]|[12][0-9]|3[01])\])$/u;
+
+export function stagnationDiagnostic(value) {
+  const allowed =
+    typeof value?.field === "string" &&
+    STAGNATION_DIAGNOSTIC_FIELD.test(value.field) &&
+    STAGNATION_DIAGNOSTIC_CONSTRAINTS.has(value.constraint);
+  return {
+    ...STAGNATION_OUTPUT_CONTEXT,
+    field: allowed ? value.field : "result",
+    constraint: allowed ? value.constraint : "semantic-contract",
+  };
+}
+
+export const STAGNATION_PAUSE_DETAILS = Object.freeze({
+  code: INVALID_OUTPUT_CODE,
+  resumeState: "RESOLVE_FINDINGS",
+});
+
+// Binds the restatement to the verified candidate's inputs, counters,
+// settings, guidance, validation, baseline and Worker configuration.
+export function polishRestatementBindingFingerprint(run) {
+  return appendCheckpointFingerprint(
+    {
+      ...run,
+      sessionLineage: {
+        source: run.sessionLineage.source,
+        worker: run.roles.worker,
+      },
+    },
+    "POLISH",
+    { includeCompletion: false },
   );
+}
+
+function stagnationBindingFingerprint(run) {
+  return appendCheckpointFingerprint(
+    {
+      ...run,
+      pipelineState: { ...run.pipelineState, stagnationCorrection: null },
+      sessionLineage: {
+        source: run.sessionLineage.source,
+        arbiter: run.roles.arbiter,
+      },
+    },
+    "RESOLVE_FINDINGS",
+    { includeCompletion: false },
+  );
+}
+
+export function startStagnationAttempt(
+  run,
+  checkpoint,
+  infrastructure,
+  revision,
+) {
+  const prior = run.pipelineState.stagnationCorrection;
+  return {
+    stage: "invoked",
+    checkpoint,
+    bindingFingerprint:
+      prior?.bindingFingerprint ?? stagnationBindingFingerprint(run),
+    contentFingerprint: run.pipelineState.repositoryBaseline.contentFingerprint,
+    infrastructureFingerprint: infrastructure,
+    startedAfter: revision,
+    attempts: (prior?.attempts ?? 0) + (prior?.stage === "invoked" ? 0 : 1),
+    additionalAttempts: prior?.additionalAttempts ?? 0,
+    retryAuthorized: false,
+    retryReadyAt: null,
+    outputDiagnostics: prior?.outputDiagnostics ?? [],
+    direction: null,
+    decisionIntent: null,
+  };
+}
+
+export function stagnationAppendPayload(intent) {
+  return {
+    kind: "product-decision",
+    questions: [],
+    decision: intent.decision,
+    number: intent.number,
+    expectedHash: intent.expectedHash,
+    suspendedState: "BOOTSTRAP",
+    workReport: {
+      phase: "ARBITRATE_STAGNATION",
+      arbitration: {
+        direction: "PRODUCT_DECISION_REQUIRED",
+        rationale: intent.rationale,
+      },
+    },
+  };
+}
+
+export function productDecisionInputRequest(decision) {
+  return {
+    kind: "product-decision",
+    questions: [
+      {
+        id: "decision",
+        question: decision.question,
+        options: decision.options,
+      },
+    ],
+    rationale: decision.whyBlocked,
+  };
+}
+
+function matchesStagnationAppend(correction, append) {
+  const intent = correction.decisionIntent;
+  if (intent === null) return false;
+  const payload = stagnationAppendPayload(intent);
+  return (
+    isDeepStrictEqual(append.decision, payload.decision) &&
+    append.kind === payload.kind &&
+    isDeepStrictEqual(append.questions, payload.questions) &&
+    append.number === payload.number &&
+    append.expectedHash === payload.expectedHash &&
+    append.checkpoint.workflowState === "RESOLVE_FINDINGS" &&
+    append.checkpoint.suspendedState === payload.suspendedState &&
+    append.checkpoint.infrastructureFingerprint ===
+      correction.infrastructureFingerprint &&
+    isDeepStrictEqual(append.checkpoint.workReport, payload.workReport)
+  );
+}
+
+function validStagnationDisposition(run, correction) {
+  const { direction, decisionIntent } = correction;
+  if (direction === null && decisionIntent === null) return true;
+  if (
+    correction.stage !== "invoked" ||
+    correction.retryAuthorized ||
+    correction.outputDiagnostics.length !== 0
+  )
+    return false;
+  try {
+    if (direction !== null) {
+      return (
+        decisionIntent === null &&
+        isDeepStrictEqual(
+          direction,
+          normalizeStagnationResult(
+            {
+              question: "",
+              options: [],
+              whyBlocked: "",
+              evidence: [],
+              ...direction,
+            },
+            run.pipelineState,
+          ),
+        ) &&
+        direction.direction !== "PRODUCT_DECISION_REQUIRED"
+      );
+    }
+    const { decision, rationale, number, expectedHash } = decisionIntent;
+    return (
+      hasExactFields(decisionIntent, [
+        "decision",
+        "rationale",
+        "number",
+        "expectedHash",
+      ]) &&
+      Number.isSafeInteger(number) &&
+      number === normalizedCounters(run.counters).productDecisions + 1 &&
+      expectedHash === run.hashes.executionClarifications &&
+      isDeepStrictEqual(
+        { direction: "PRODUCT_DECISION_REQUIRED", rationale, decision },
+        normalizeStagnationResult(
+          {
+            ...decision,
+            direction: "PRODUCT_DECISION_REQUIRED",
+            rationale,
+            findingIds: [],
+          },
+          run.pipelineState,
+        ),
+      )
+    );
+  } catch {
+    return false;
+  }
+}
+
+function assertStagnationCheckpoint(run, state) {
+  const correction = state.stagnationCorrection;
+  const pause = run.pause?.operatorResume?.pause ?? run.pause;
+  if (correction === null) {
+    if (pause?.reason === "arbitration_output_invalid")
+      throw workflowError("Missing polishing stagnation correction.");
+    return;
+  }
+  if (
+    !hasExactFields(correction, [
+      "stage",
+      "checkpoint",
+      "bindingFingerprint",
+      "contentFingerprint",
+      "infrastructureFingerprint",
+      "startedAfter",
+      "attempts",
+      "additionalAttempts",
+      "retryAuthorized",
+      "retryReadyAt",
+      "outputDiagnostics",
+      "direction",
+      "decisionIntent",
+    ]) ||
+    !["RESOLVE_FINDINGS", "WAITING_FOR_USER", "CANCELED", "FAILED"].includes(
+      state.workflowState,
+    ) ||
+    !state.preflightComplete ||
+    state.validationMigrationPending ||
+    state.pendingEdit !== null ||
+    state.resolutionCorrection !== null ||
+    state.stagnationArbitrationUsed ||
+    selectResolutionRoute(state).kind !== "stagnation-arbitration" ||
+    !["ready", "invoked", "exhausted"].includes(correction.stage) ||
+    ![STAGNATION_CHECKPOINT, LEGACY_ARBITRATION_CHECKPOINT].includes(
+      correction.checkpoint,
+    ) ||
+    correction.bindingFingerprint !== stagnationBindingFingerprint(run) ||
+    correction.contentFingerprint !==
+      state.repositoryBaseline.contentFingerprint ||
+    typeof correction.infrastructureFingerprint !== "string" ||
+    !HASH_PATTERN.test(correction.infrastructureFingerprint) ||
+    !Number.isSafeInteger(correction.startedAfter) ||
+    correction.startedAfter < 1 ||
+    correction.startedAfter >= run.revision ||
+    !Number.isSafeInteger(correction.attempts) ||
+    correction.attempts < 1 ||
+    !Number.isSafeInteger(correction.additionalAttempts + 2) ||
+    !Number.isSafeInteger(correction.additionalAttempts) ||
+    correction.additionalAttempts < 0 ||
+    correction.attempts > correction.additionalAttempts + 2 ||
+    (correction.stage === "ready" && correction.additionalAttempts > 0) !==
+      (correction.retryReadyAt !== null) ||
+    (correction.retryReadyAt !== null &&
+      (!Number.isSafeInteger(correction.retryReadyAt) ||
+        correction.retryReadyAt <= correction.startedAfter + 1 ||
+        correction.retryReadyAt > run.revision)) ||
+    typeof correction.retryAuthorized !== "boolean" ||
+    (correction.retryAuthorized &&
+      (correction.stage !== "invoked" || run.activeTurn !== null)) ||
+    !Array.isArray(correction.outputDiagnostics) ||
+    correction.outputDiagnostics.length > MAX_DIAGNOSTIC_ITEMS ||
+    (correction.stage !== "invoked" &&
+      correction.outputDiagnostics.length === 0) ||
+    (correction.stage === "exhausted" &&
+      state.workflowState === "RESOLVE_FINDINGS") ||
+    correction.outputDiagnostics.some(
+      (entry) => !isDeepStrictEqual(entry, stagnationDiagnostic(entry)),
+    ) ||
+    (run.activeTurn != null &&
+      !isDeepStrictEqual(run.activeTurn, STAGNATION_TURN)) ||
+    !validStagnationDisposition(run, correction) ||
+    (state.pendingClarificationAppend !== null &&
+      (run.activeTurn !== null ||
+        !matchesStagnationAppend(
+          correction,
+          state.pendingClarificationAppend,
+        ))) ||
+    (pause?.reason === "arbitration_output_invalid" &&
+      (correction.stage !== "exhausted" ||
+        run.activeTurn !== null ||
+        !isDeepStrictEqual(pause, {
+          reason: "arbitration_output_invalid",
+          ...STAGNATION_PAUSE_DETAILS,
+        })))
+  )
+    throw workflowError("Polishing stagnation correction is invalid.");
+}
+
+function isStagnationAppend(append) {
+  return append?.checkpoint?.workReport?.phase === "ARBITRATE_STAGNATION";
+}
+
+function matchesStagnationEditPublication(previous, next, append) {
+  const { checkpoint, decision, number, resultHash } = append;
+  const edit = next.pipelineState.pendingEdit;
+  return (
+    previous.activeTurn === null &&
+    next.activeTurn === null &&
+    next.pipelineState.workflowState === "WAITING_FOR_USER" &&
+    next.pipelineState.pendingClarificationAppend === null &&
+    edit?.action === "product-decision" &&
+    edit.suspendedState === checkpoint.suspendedState &&
+    edit.artifactRoot === previous.pipelineState.clarificationRoot &&
+    edit.transcriptPath === previous.pipelineState.clarificationPath &&
+    edit.preEditorHash === resultHash &&
+    isDeepStrictEqual(next.pause, {
+      reason: "product_decision_required",
+      authorizationId: edit.id,
+      inputRequest: {
+        id: edit.id,
+        ...productDecisionInputRequest(decision),
+        artifactPath: edit.transcriptPath,
+      },
+    }) &&
+    isDeepStrictEqual(next.counters, {
+      ...normalizedCounters(previous.counters),
+      productDecisions: number,
+      fixRounds: 0,
+      correctionRounds: 0,
+    }) &&
+    isDeepStrictEqual(next.hashes, {
+      ...previous.hashes,
+      executionClarifications: resultHash,
+    }) &&
+    isDeepStrictEqual(
+      next.pipelineState.workReports,
+      retainWorkReport(
+        previous.pipelineState.workReports,
+        checkpoint.workReport,
+      ),
+    )
+  );
+}
+
+function isLegacyStagnationRoute(state) {
+  return (
+    state.workflowState === "RESOLVE_FINDINGS" &&
+    state.validationMigrationPending === false &&
+    state.resolutionCorrection === null &&
+    state.stagnationCorrection == null &&
+    selectResolutionRoute(state).kind === "stagnation-arbitration"
+  );
+}
+
+export function isLegacyStagnationTurn(state, turn) {
+  return (
+    isDeepStrictEqual(turn, STAGNATION_TURN) && isLegacyStagnationRoute(state)
+  );
+}
+
+// A retired legacy episode bounds the lost attempt but proves no continuation
+// through the v26 stagnation reservation.
+export function legacyStagnationRecoveryBoundary(run) {
+  const state = run.pipelineState;
+  if (
+    run.activeTurn !== null ||
+    run.modelCatalogResume != null ||
+    state.pendingClarificationAppend !== null ||
+    !isLegacyStagnationRoute(state)
+  )
+    return undefined;
+  const matches = (episode) =>
+    episode?.role === "arbiter" &&
+    episode.checkpoint === LEGACY_ARBITRATION_CHECKPOINT &&
+    episode.contentFingerprint === state.repositoryBaseline?.contentFingerprint;
+  const backoff = run.availabilityRetry;
+  const inactivity = run.inactivityRecovery;
+  if (
+    matches(inactivity) &&
+    inactivity.configurationFingerprint === run.providerInactivityFingerprint
+  ) {
+    const boundary = Math.max(
+      inactivity.expiryRevision ?? 0,
+      inactivity.reconstructionRevision ?? 0,
+      matches(backoff) ? backoff.reconciledRevision : 0,
+    );
+    if (boundary > 0) return boundary;
+  }
+  return matches(backoff) ? backoff.reconciledRevision : undefined;
+}
+
+export function applyStagnationDirection(state, result) {
+  const direction = {
+    direction: result.direction,
+    rationale: result.rationale,
+  };
+  const settled = {
+    ...state,
+    blockedSinceStagnation: 0,
+    stagnationArbitrationUsed: true,
+    stagnationDirection: direction,
+    stagnationCorrection: null,
+    workReports: retainWorkReport(state.workReports, {
+      phase: "ARBITRATE_STAGNATION",
+      arbitration: direction,
+    }),
+  };
+  if (result.direction === "REWORK_IMPLEMENTATION")
+    return {
+      ...settled,
+      workflowState: "POLISH",
+      ...clearedCandidateAndTerminalGate(),
+      previousFindings: state.findings,
+      findings: [],
+      pendingDisputes: [],
+      pendingCorrection: true,
+      reviewReconsideration: [],
+    };
+  if (result.direction === "RECONSIDER_FINDINGS")
+    return {
+      ...settled,
+      ...(finalizationGatePassed(state) || combinedReview(state.settings)
+        ? {
+            ...clearedCandidateAndConfirmationGate(state),
+            previousFindings: state.findings,
+            findings: [],
+          }
+        : {
+            reviewCorrection: null,
+            pendingReviewCorrection: null,
+            candidateReviewResult: null,
+            candidateReviewedFingerprint: null,
+          }),
+      workflowState: candidateCheckpoint(state.settings),
+      reviewReconsideration: result.findingIds,
+    };
+  return settled;
+}
+
+export function lostStagnationAttempt(run, infrastructure, startedAfter) {
+  return {
+    ...startStagnationAttempt(
+      run,
+      LEGACY_ARBITRATION_CHECKPOINT,
+      infrastructure,
+      startedAfter,
+    ),
+    stage: "exhausted",
+    outputDiagnostics: [INTERRUPTED_STAGNATION_DIAGNOSTIC],
+  };
+}
+
+// Configuration drift during stop reconciliation supersedes the correction
+// pause with a non-resumable blocker; the consumed attempt stays exhausted.
+function settlesStagnationExhaustion(run, activity) {
+  const pause = run.pause?.operatorResume?.pause ?? run.pause;
+  if (pause?.reason === "arbitration_output_invalid") return true;
+  return (
+    activity?.actor === "runner" &&
+    activity.phase === "stop" &&
+    activity.kind === "reconciled" &&
+    ["operator_paused", "operator_canceled"].includes(run.pause?.reason) &&
+    run.stopRequest?.reconciledRevision === run.revision &&
+    isDeepStrictEqual(pause, {
+      reason: "project_configuration_changed",
+      code: "ERR_PROJECT_CONFIGURATION_CHANGED",
+    })
+  );
+}
+
+export function assertStagnationTransition(
+  previous,
+  next,
+  activity,
+  turnStart,
+) {
+  if (next.pipelineStateVersion < 26) return;
+  const append = next.pipelineState.pendingClarificationAppend;
+  if (previous.pipelineStateVersion < 26) {
+    if (isStagnationAppend(append))
+      throw workflowError("Stagnation append has no verified predecessor.");
+    return;
+  }
+  const before = previous.pipelineState.stagnationCorrection;
+  const after = next.pipelineState.stagnationCorrection;
+  const fail = () => {
+    throw workflowError("Stagnation attempt history is inconsistent.");
+  };
+  // General availability episodes may schedule after a retired turn.
+  // Stagnation requires the scheduling event itself to retire its turn.
+  const episode = next.availabilityRetry;
+  if (
+    episode !== null &&
+    !isDeepStrictEqual(episode, previous.availabilityRetry) &&
+    (episode.checkpoint === STAGNATION_CHECKPOINT ||
+      (episode.role === "arbiter" &&
+        episode.checkpoint === LEGACY_ARBITRATION_CHECKPOINT &&
+        (before !== null || after !== null))) &&
+    !matchesStagnationAvailabilityRetirement(previous, next, turnStart)
+  )
+    fail();
+
+  const priorAppend = previous.pipelineState.pendingClarificationAppend;
+  if (isStagnationAppend(priorAppend)) {
+    if (
+      append === null
+        ? !matchesStagnationEditPublication(previous, next, priorAppend)
+        : !isDeepStrictEqual(append, priorAppend) ||
+          next.pipelineState.pendingEdit !== null
+    )
+      fail();
+  } else if (
+    isStagnationAppend(append) &&
+    (priorAppend !== null ||
+      before?.decisionIntent == null ||
+      !isDeepStrictEqual(before, after))
+  ) {
+    fail();
+  }
+  const starting =
+    activity?.kind === "turn-started" &&
+    isDeepStrictEqual(next.activeTurn, STAGNATION_TURN) &&
+    !next.pipelineState.validationMigrationPending;
+  if (
+    starting &&
+    selectResolutionRoute(previous.pipelineState).kind ===
+      "stagnation-arbitration" &&
+    previous.pipelineState.resolutionCorrection === null
+  ) {
+    const catalog = previous.modelCatalogResume;
+    const catalogMatches =
+      catalog?.role === "arbiter" && catalog.checkpoint === after?.checkpoint;
+    const legacyAuthorized =
+      catalogMatches ||
+      (before?.checkpoint === LEGACY_ARBITRATION_CHECKPOINT &&
+        (before.stage === "invoked" ||
+          [previous.availabilityRetry, previous.inactivityRecovery].some(
+            (episode) => episode?.checkpoint === LEGACY_ARBITRATION_CHECKPOINT,
+          )));
+    if (
+      previous.activeTurn !== null ||
+      after === null ||
+      (!legacyAuthorized &&
+        after.checkpoint === LEGACY_ARBITRATION_CHECKPOINT) ||
+      before?.stage === "exhausted" ||
+      (before?.stage === "invoked" &&
+        (before.checkpoint !== after.checkpoint ||
+          before.direction !== null ||
+          before.decisionIntent !== null ||
+          !(
+            catalogMatches ||
+            before.retryAuthorized ||
+            matchesStagnationBackoff(previous)
+          ))) ||
+      !isDeepStrictEqual(
+        after,
+        startStagnationAttempt(
+          previous,
+          after.checkpoint,
+          before?.infrastructureFingerprint ?? after.infrastructureFingerprint,
+          previous.revision,
+        ),
+      )
+    )
+      fail();
+    assertStagnationCheckpoint(next, next.pipelineState);
+    return;
+  }
+  if (isDeepStrictEqual(before, after)) {
+    if (
+      after != null &&
+      !isDeepStrictEqual(
+        previous.pipelineState.pendingClarificationAppend,
+        next.pipelineState.pendingClarificationAppend,
+      )
+    ) {
+      assertStagnationCheckpoint(next, next.pipelineState);
+      assertClarificationAppend(next.pipelineState);
+      if (
+        append !== null &&
+        append.checkpoint.fingerprint !==
+          appendCheckpointFingerprint(next, append.checkpoint.workflowState)
+      )
+        fail();
+    }
+    return;
+  }
+  if (before === null) {
+    const legacyTurnBoundary =
+      turnStart?.pipelineStateVersion < 26 &&
+      isLegacyStagnationTurn(previous.pipelineState, previous.activeTurn) &&
+      (turnStart.pipelineState === null ||
+        isLegacyStagnationTurn(turnStart.pipelineState, previous.activeTurn))
+        ? turnStart.previousRevision
+        : legacyStagnationRecoveryBoundary(previous);
+    if (
+      after?.stage !== "exhausted" ||
+      !settlesStagnationExhaustion(next, activity) ||
+      next.activeTurn !== null ||
+      legacyTurnBoundary === undefined ||
+      !isDeepStrictEqual(
+        after,
+        lostStagnationAttempt(
+          previous,
+          after.infrastructureFingerprint,
+          legacyTurnBoundary,
+        ),
+      )
+    )
+      fail();
+    assertStagnationCheckpoint(next, next.pipelineState);
+    return;
+  }
+  if (after === null) {
+    if (previous.activeTurn !== null || next.activeTurn !== null) fail();
+    if (before.direction !== null) {
+      if (
+        !isDeepStrictEqual(
+          next.pipelineState,
+          applyStagnationDirection(previous.pipelineState, before.direction),
+        ) ||
+        !isDeepStrictEqual(previous.counters, next.counters) ||
+        !isDeepStrictEqual(previous.hashes, next.hashes) ||
+        next.pause !== null
+      )
+        fail();
+    } else if (
+      before.decisionIntent === null ||
+      priorAppend === null ||
+      !matchesStagnationAppend(before, priorAppend) ||
+      !matchesStagnationEditPublication(previous, next, priorAppend)
+    )
+      fail();
+    return;
+  }
+  assertStagnationCheckpoint(next, next.pipelineState);
+  if (before.stage === "exhausted") {
+    if (
+      previous.pause?.reason !== "arbitration_output_invalid" ||
+      next.pause !== null ||
+      !isDeepStrictEqual(after, {
+        ...before,
+        stage: "ready",
+        additionalAttempts: before.additionalAttempts + 1,
+        retryReadyAt: next.revision,
+      })
+    )
+      fail();
+    return;
+  }
+  if (
+    before.stage !== "invoked" ||
+    before.direction !== null ||
+    before.decisionIntent !== null
+  )
+    fail();
+  if (after.stage === "exhausted") {
+    if (
+      !settlesStagnationExhaustion(next, activity) ||
+      next.activeTurn !== null ||
+      !isDeepStrictEqual(after, {
+        ...before,
+        stage: "exhausted",
+        retryAuthorized: false,
+        outputDiagnostics: after.outputDiagnostics,
+      })
+    )
+      fail();
+    return;
+  }
+  if (after.retryAuthorized) {
+    if (
+      !["authentication_required", "output_exhausted"].includes(
+        previous.pause?.reason,
+      ) ||
+      next.pause !== null ||
+      !isDeepStrictEqual(after, { ...before, retryAuthorized: true })
+    )
+      fail();
+    return;
+  }
+  if (
+    !isDeepStrictEqual(previous.activeTurn, STAGNATION_TURN) ||
+    !isDeepStrictEqual(next.activeTurn, STAGNATION_TURN) ||
+    (after.stage === "ready"
+      ? before.attempts !== 1 ||
+        before.additionalAttempts !== 0 ||
+        !isDeepStrictEqual(after, {
+          ...before,
+          stage: "ready",
+          outputDiagnostics: after.outputDiagnostics,
+        })
+      : (after.direction === null && after.decisionIntent === null) ||
+        !isDeepStrictEqual(after, {
+          ...before,
+          direction: after.direction,
+          decisionIntent: after.decisionIntent,
+          outputDiagnostics: [],
+        }))
+  )
+    fail();
+}
+
+export function stagnationInactivityRetry(run, checkpoint) {
+  const correction = run.pipelineState.stagnationCorrection;
+  const recovery = run.inactivityRecovery;
+  if (
+    run.activeTurn !== null ||
+    correction?.stage !== "ready" ||
+    correction.retryReadyAt === null ||
+    recovery?.role !== "arbiter" ||
+    recovery.checkpoint !== checkpoint ||
+    recovery.contentFingerprint !== correction.contentFingerprint ||
+    recovery.configurationFingerprint !== run.providerInactivityFingerprint
+  )
+    return null;
+  // The ready grant survives until the turn start. An exact later
+  // reconstruction is already durable and must not spend another allowance.
+  return recovery.status === "reconstructing" &&
+    recovery.reconstructionRevision > correction.retryReadyAt
+    ? "continue"
+    : "authorize";
+}
+
+export function matchesStagnationBackoff(run) {
+  const correction = run.pipelineState.stagnationCorrection;
+  const episode = run.availabilityRetry;
+  return (
+    run.activeTurn === null &&
+    correction?.stage === "invoked" &&
+    correction.direction === null &&
+    correction.decisionIntent === null &&
+    episode?.role === "arbiter" &&
+    episode.checkpoint === correction.checkpoint &&
+    episode.contentFingerprint === correction.contentFingerprint &&
+    episode.reconciledRevision > correction.startedAfter + 1
+  );
+}
+
+function matchesStagnationTurn(run, turnStart) {
+  const correction = run.pipelineState.stagnationCorrection;
+  return (
+    correction?.stage === "invoked" &&
+    correction.direction === null &&
+    correction.decisionIntent === null &&
+    isDeepStrictEqual(run.activeTurn, STAGNATION_TURN) &&
+    correction.startedAfter === turnStart?.previousRevision &&
+    isDeepStrictEqual(
+      correction,
+      turnStart?.pipelineState?.stagnationCorrection,
+    ) &&
+    correction.bindingFingerprint === stagnationBindingFingerprint(run)
+  );
+}
+
+export function matchesStagnationCatalogAttempt(
+  run,
+  binding,
+  turnStart,
+  attempt,
+) {
+  return (
+    binding.role === "arbiter" &&
+    binding.resumeState === "RESOLVE_FINDINGS" &&
+    matchesStagnationTurn(run, turnStart) &&
+    binding.checkpoint === run.pipelineState.stagnationCorrection.checkpoint &&
+    attempt?.role === binding.role &&
+    attempt.checkpoint === binding.checkpoint
+  );
+}
+
+export function matchesStagnationAvailabilityRetirement(
+  previous,
+  next,
+  turnStart,
+) {
+  const correction = previous.pipelineState.stagnationCorrection;
+  const episode = next.availabilityRetry;
+  return (
+    matchesStagnationTurn(previous, turnStart) &&
+    next.activeTurn === null &&
+    episode?.role === "arbiter" &&
+    episode.checkpoint === correction.checkpoint &&
+    episode.contentFingerprint === correction.contentFingerprint &&
+    isDeepStrictEqual(next.pipelineState, previous.pipelineState) &&
+    isDeepStrictEqual(next.hashes, previous.hashes) &&
+    isDeepStrictEqual(next.counters, previous.counters)
+  );
+}
+
+export function matchesStagnationCatalogReservation(previous, next, binding) {
+  if (
+    ![STAGNATION_CHECKPOINT, LEGACY_ARBITRATION_CHECKPOINT].includes(
+      binding.checkpoint,
+    )
+  )
+    return undefined;
+  if (previous.pipelineStateVersion < 26) return undefined;
+  const before = previous.pipelineState;
+  const after = next.pipelineState;
+  const correction = before.stagnationCorrection;
+  if (
+    binding.role !== "arbiter" ||
+    binding.resumeState !== "RESOLVE_FINDINGS" ||
+    before.resolutionCorrection !== null ||
+    !isDeepStrictEqual(previous.hashes, next.hashes) ||
+    !isDeepStrictEqual(previous.counters, next.counters)
+  )
+    return false;
+
+  const starting = next.activeTurn !== null;
+  const route = selectResolutionRoute(before).kind;
+  let expected = correction;
+  if (correction === null && binding.checkpoint === STAGNATION_CHECKPOINT)
+    return false;
+  if (
+    correction !== null &&
+    (correction.stage !== "invoked" ||
+      correction.checkpoint !== binding.checkpoint ||
+      correction.direction !== null ||
+      correction.decisionIntent !== null)
+  )
+    return false;
+  if (starting && route === "stagnation-arbitration") {
+    expected = startStagnationAttempt(
+      previous,
+      binding.checkpoint,
+      correction?.infrastructureFingerprint ??
+        after.stagnationCorrection?.infrastructureFingerprint,
+      previous.revision,
+    );
+  } else if (
+    starting &&
+    (route !== "finding-arbitration" || correction !== null)
+  ) {
+    return false;
+  }
+  return isDeepStrictEqual(after, {
+    ...before,
+    workflowState: after.workflowState,
+    stagnationCorrection: expected,
+  });
+}
+
+export function selectResolutionRoute(current) {
+  if (current.findings.length === 0 && finalizationGatePassed(current)) {
+    return { kind: "candidate-reconvergence" };
+  }
+  if (current.finalizationResult?.status !== "FAIL") {
+    const arbitration = current.pendingDisputes.find(({ findingId }) => {
+      const latest = [...current.disputeHistory]
+        .reverse()
+        .find((entry) => entry.findingId === findingId);
+      return (
+        current.disputeCounts[findingId] >=
+          current.settings.maxDisputesPerFinding &&
+        latest?.attempt === current.disputeCounts[findingId] &&
+        latest.direction === "UPHOLD"
+      );
+    });
+    if (arbitration !== undefined) {
+      return { kind: "finding-arbitration", arbitration };
+    }
+    if (current.pendingDisputes.length > 0) {
+      return { kind: "reconsider-disputes" };
+    }
+  }
+  const stableFindingIds = current.findings
+    .filter(
+      ({ id }) =>
+        (current.sameFindingRounds[id] ?? 0) >=
+        current.settings.maxSameFindingRounds,
+    )
+    .map(({ id }) => id);
+  if (stableFindingIds.length > 0) {
+    return { kind: "stable-findings", findingIds: stableFindingIds };
+  }
+  if (
+    current.blockedSinceStagnation >= current.settings.stagnationWindowRounds
+  ) {
+    if (
+      !polishingPolicy(current.settings).arbitration ||
+      (combinedReview(current.settings) &&
+        (current.findings.length === 0 ||
+          current.finalizationResult?.status === "FAIL")) ||
+      current.stagnationArbitrationUsed
+    ) {
+      return { kind: "recurrent-stagnation" };
+    }
+    return { kind: "stagnation-arbitration" };
+  }
+  return { kind: "resolution" };
+}
+
+export function normalizeStagnationResult(payload, pipelineState) {
+  assertExactOutputFields(payload, [
+    "direction",
+    "rationale",
+    "findingIds",
+    "question",
+    "options",
+    "whyBlocked",
+    "evidence",
+  ]);
   assertStructuredResult(payload);
   if (
     !isRecord(payload) ||
@@ -4060,16 +5748,23 @@ export function normalizeStagnationResult(payload, pipelineState) {
       "PRODUCT_DECISION_REQUIRED",
     ].includes(payload.direction)
   ) {
-    throw outputError("Arbiter returned an invalid stagnation direction.");
+    throw outputError("Arbiter returned an invalid stagnation direction.", {
+      field: "direction",
+      constraint: "stagnation-direction",
+    });
   }
   const rationale = normalizeText(
     payload.rationale,
     "stagnation rationale",
     INVALID_OUTPUT_CODE,
+    outputConstraint("rationale", "nonempty-plain-text-up-to-4000-characters"),
   );
   if (payload.direction === "PRODUCT_DECISION_REQUIRED") {
     if (!emptyArray(payload.findingIds)) {
-      throw outputError("Product decision contains inapplicable fields.");
+      throw outputError(
+        "Product decision contains inapplicable fields.",
+        outputConstraint("findingIds", "empty-inactive-fields"),
+      );
     }
     return Object.freeze({
       direction: payload.direction,
@@ -4078,11 +5773,20 @@ export function normalizeStagnationResult(payload, pipelineState) {
     });
   }
   if (!emptyDecision(payload) || !Array.isArray(payload.findingIds)) {
-    throw outputError("Stagnation result contains inapplicable fields.");
+    throw outputError(
+      "Stagnation result contains inapplicable fields.",
+      outputConstraint(
+        inactiveDecisionField(payload) ?? "findingIds",
+        "empty-inactive-fields",
+      ),
+    );
   }
   const findingIds = payload.findingIds.map((id) => {
-    if (!REVIEW_FINDING_ID_PATTERN.test(id)) {
-      throw outputError("Stagnation finding ID is invalid.");
+    if (typeof id !== "string" || !REVIEW_FINDING_ID_PATTERN.test(id)) {
+      throw outputError(
+        "Stagnation finding ID is invalid.",
+        outputConstraint("findingIds", "current-finding-ids"),
+      );
     }
     return id;
   });
@@ -4094,7 +5798,10 @@ export function normalizeStagnationResult(payload, pipelineState) {
         findingIds.some((id) => !currentIds.has(id)))) ||
     (payload.direction !== "RECONSIDER_FINDINGS" && findingIds.length !== 0)
   ) {
-    throw outputError("Stagnation direction names inapplicable findings.");
+    throw outputError("Stagnation direction names inapplicable findings.", {
+      field: "findingIds",
+      constraint: "current-finding-ids",
+    });
   }
   return Object.freeze({
     direction: payload.direction,
@@ -4325,15 +6032,28 @@ function normalizeBootstrapCorrections(value) {
   return value;
 }
 
-function normalizeFinalizationCorrection(value) {
+function normalizeFinalizationCorrection(value, version) {
   if (value === null) {
     return null;
   }
+  const hasGitModeFingerprint = Object.hasOwn(
+    value ?? {},
+    "gitModeFingerprint",
+  );
   if (
-    !hasExactFields(value, FINALIZATION_CORRECTION_FIELDS) ||
+    !hasExactFields(
+      value,
+      hasGitModeFingerprint
+        ? [...FINALIZATION_CORRECTION_FIELDS, "gitModeFingerprint"]
+        : FINALIZATION_CORRECTION_FIELDS,
+    ) ||
     value.attempt !== 1 ||
     !["resolved", "fallback"].includes(value.guidance) ||
-    !HASH_PATTERN.test(value.contentFingerprint)
+    !HASH_PATTERN.test(value.contentFingerprint) ||
+    (hasGitModeFingerprint &&
+      (version < 28 ||
+        typeof value.gitModeFingerprint !== "string" ||
+        !HASH_PATTERN.test(value.gitModeFingerprint)))
   ) {
     throw workflowError("Polishing finalization correction is invalid.");
   }
@@ -4817,6 +6537,9 @@ function normalizePersistedFinalization(value) {
       "trustedConfigurationFingerprint",
       "validationChanged",
       "fingerprint",
+      ...(Object.hasOwn(value ?? {}, "gitModeFingerprint")
+        ? ["gitModeFingerprint"]
+        : []),
     ],
     "Polishing finalization result",
   );
@@ -5222,15 +6945,117 @@ function assertSnapshot(value) {
   return value;
 }
 
-export function normalizePipelineState(value) {
+export function assertCompletionCheckpoint(run) {
+  assertCompletionState(
+    {
+      ...run.pipelineState,
+      workflowState: effectivePolishingCheckpoint(run),
+    },
+    run.pipelineStateVersion,
+  );
+}
+
+function assertCompletionState(state, version) {
+  const finalization = state.finalizationResult;
+  if (
+    Object.hasOwn(finalization ?? {}, "gitModeFingerprint") &&
+    (version < 28 ||
+      finalization.status !== "PASS" ||
+      typeof finalization.gitModeFingerprint !== "string" ||
+      !HASH_PATTERN.test(finalization.gitModeFingerprint))
+  )
+    throw workflowError("Polishing finalization Git mode evidence is invalid.");
+  const correction = state.finalizationCorrection;
+  const pendingCorrection = state.pendingFinalizationCorrection;
+  if (
+    correction?.gitModeFingerprint !== undefined ||
+    pendingCorrection?.gitModeFingerprint !== undefined
+  ) {
+    normalizeFinalizationCorrection(correction, version);
+    if (
+      pendingCorrection != null &&
+      !isDeepStrictEqual(pendingCorrection, correction)
+    )
+      throw workflowError(
+        "Polishing pending finalization correction is inconsistent.",
+      );
+  }
+  if (version < 28) {
+    if (COMPLETION_STATE_FIELDS.some((field) => Object.hasOwn(state, field)))
+      throw workflowError(
+        "Legacy polishing state cannot own completion fields.",
+      );
+    return;
+  }
+  const {
+    indexByteBaseline,
+    priorStaging,
+    noChangeCompletion,
+    repositoryBaseline,
+  } = state;
+  if (
+    (indexByteBaseline !== null &&
+      (!state.preflightComplete ||
+        !isRecord(indexByteBaseline) ||
+        !hasExactFields(indexByteBaseline, ["kind", "sha256"]) ||
+        (!(
+          indexByteBaseline.kind === "absent" &&
+          indexByteBaseline.sha256 === null
+        ) &&
+          !(
+            indexByteBaseline.kind === "file" &&
+            typeof indexByteBaseline.sha256 === "string" &&
+            HASH_PATTERN.test(indexByteBaseline.sha256)
+          )))) ||
+    ![null, "possible"].includes(priorStaging) ||
+    (!state.preflightComplete && priorStaging !== null) ||
+    (state.workflowState === "HANDOFF" && priorStaging !== "possible") ||
+    (state.workflowState === "DONE" &&
+      (noChangeCompletion === null) !== (priorStaging === "possible")) ||
+    (noChangeCompletion !== null &&
+      (state.workflowState !== "DONE" ||
+        indexByteBaseline === null ||
+        finalization?.gitModeFingerprint === undefined ||
+        !handoffGatePassed(state) ||
+        !isRecord(noChangeCompletion) ||
+        !hasExactFields(noChangeCompletion, [
+          "indexByteBaseline",
+          "indexFingerprint",
+          "head",
+          "finalizedFingerprint",
+          "reviewedFingerprint",
+          "hasPreexistingStagedEntries",
+        ]) ||
+        !isDeepStrictEqual(
+          noChangeCompletion.indexByteBaseline,
+          indexByteBaseline,
+        ) ||
+        noChangeCompletion.indexFingerprint !==
+          repositoryBaseline?.indexFingerprint ||
+        noChangeCompletion.head !== repositoryBaseline?.head ||
+        noChangeCompletion.finalizedFingerprint !==
+          state.finalizedFingerprint ||
+        noChangeCompletion.reviewedFingerprint !== state.reviewedFingerprint ||
+        typeof noChangeCompletion.hasPreexistingStagedEntries !== "boolean"))
+  )
+    throw workflowError("Polishing completion state is invalid.");
+}
+
+export function normalizePipelineState(value, version = 28) {
   if (isRecord(value) && !Object.hasOwn(value, "artifactRoot")) {
     value = { ...value, artifactRoot: "LOCAL_ARTIFACTS" };
   }
   if (!isRecord(value)) throw workflowError("Polishing state is invalid.");
   const { catalogReviewInfrastructureFingerprint, ...fields } = value;
+  const completionFields = version >= 28 ? COMPLETION_STATE_FIELDS : [];
+  assertCompletionState(value, version);
   if (
-    Object.keys(fields).length !== PIPELINE_STATE_FIELDS.size ||
-    Object.keys(fields).some((field) => !PIPELINE_STATE_FIELDS.has(field)) ||
+    Object.keys(fields).length !==
+      PIPELINE_STATE_FIELDS.size + completionFields.length ||
+    Object.keys(fields).some(
+      (field) =>
+        !PIPELINE_STATE_FIELDS.has(field) && !completionFields.includes(field),
+    ) ||
     (Object.hasOwn(value, "catalogReviewInfrastructureFingerprint") &&
       (typeof catalogReviewInfrastructureFingerprint !== "string" ||
         !HASH_PATTERN.test(catalogReviewInfrastructureFingerprint) ||
@@ -5280,6 +7105,7 @@ export function normalizePipelineState(value) {
     "pendingCorrection",
     "availabilityCorrectionCharged",
     "stagnationArbitrationUsed",
+    "polishStarted",
   ]) {
     if (typeof value[field] !== "boolean") {
       throw workflowError(`Polishing state field ${field} is invalid.`);
@@ -5502,9 +7328,11 @@ export function normalizePipelineState(value) {
   );
   const finalizationCorrection = normalizeFinalizationCorrection(
     value.finalizationCorrection,
+    version,
   );
   const pendingFinalizationCorrection = normalizeFinalizationCorrection(
     value.pendingFinalizationCorrection,
+    version,
   );
   if (
     pendingFinalizationCorrection !== null &&
@@ -6315,17 +8143,30 @@ export function normalizePipelineState(value) {
   if (!validResolutionCorrection(value)) {
     throw workflowError("Polishing finding-resolution correction is invalid.");
   }
+  normalizePolishRestatement(value.polishReportRestatement);
   assertClarificationAppend(value);
   return value;
 }
 
 // Bind recovery to the complete producing checkpoint, independent of a native session.
-export function appendCheckpointFingerprint(run, workflowState) {
+export function appendCheckpointFingerprint(
+  run,
+  workflowState,
+  { includeCompletion = true } = {},
+) {
+  // v27 restatement fields are omitted so earlier digests stay byte-stable.
+  const {
+    polishStarted: _polishStarted,
+    polishReportRestatement: _polishReportRestatement,
+    ...state
+  } = run.pipelineState;
+  if (!includeCompletion || run.pipelineStateVersion < 28)
+    for (const field of COMPLETION_STATE_FIELDS) delete state[field];
   return sha256(
     JSON.stringify(
       {
         state: {
-          ...run.pipelineState,
+          ...state,
           workflowState,
           pendingClarificationAppend: null,
         },
@@ -6502,6 +8343,9 @@ export function createPolishingState({
             }),
       finalizationGuidance: null,
       repositoryBaseline: null,
+      indexByteBaseline: null,
+      priorStaging: null,
+      noChangeCompletion: null,
       backendVersions: null,
       proactiveClarification,
       proactiveClarificationComplete: !proactiveClarification,
@@ -6537,6 +8381,8 @@ export function createPolishingState({
       cleanConfirmationFingerprint: null,
       lazySourceForkConsumed: false,
       authenticationSourceForkRecovery: null,
+      polishStarted: false,
+      polishReportRestatement: null,
       polishSummary: null,
       finalizationResult: null,
       finalizedFingerprint: null,
@@ -6565,6 +8411,7 @@ export function createPolishingState({
       additionalFixRounds: 0,
       findingOverrides: [],
       resolutionCorrection: null,
+      stagnationCorrection: null,
     }),
   );
 }
@@ -6694,7 +8541,7 @@ export function assertRun(run) {
     typeof run.runId !== "string" ||
     !RUN_ID_PATTERN.test(run.runId) ||
     run.pipelineId !== "polishing" ||
-    run.pipelineStateVersion !== 25 ||
+    ![27, 28].includes(run.pipelineStateVersion) ||
     typeof run.projectPath !== "string" ||
     !isAbsolute(run.projectPath) ||
     resolve(run.projectPath) !== run.projectPath ||
@@ -6708,7 +8555,10 @@ export function assertRun(run) {
   ) {
     throw workflowError("Polishing run envelope is invalid.");
   }
-  const state = normalizePipelineState(run.pipelineState);
+  const state = normalizePipelineState(
+    run.pipelineState,
+    run.pipelineStateVersion,
+  );
   const activeRoles = resolveActiveRoles(state.settings);
   assertExactFields(run.roles, activeRoles, "Polishing roles");
   for (const role of activeRoles) {
@@ -6853,7 +8703,9 @@ export function assertRun(run) {
     state.workflowState === "FAILED" &&
     run.pause?.reason === "internal_failure" &&
     run.pause.code === INVALID_OUTPUT_CODE;
-  const hasOutputDiagnostic = Object.hasOwn(run.pause ?? {}, "diagnostic");
+  const hasOutputDiagnostic =
+    Object.hasOwn(run.pause ?? {}, "diagnostic") &&
+    run.pause.reason !== "polish_report_rejected";
   if (
     (hasOutputDiagnostic &&
       (!outputFailure ||
@@ -6877,6 +8729,19 @@ export function assertRun(run) {
     run.pause ?? {},
     "diagnosticClass",
   );
+  const hasClarificationCheck = Object.hasOwn(
+    run.pause ?? {},
+    "clarificationCheck",
+  );
+  if (
+    hasClarificationCheck &&
+    (!adapterFailure ||
+      hasAdapterDiagnostic ||
+      !hasExactFields(run.pause, CLARIFICATION_FAILURE_FIELDS) ||
+      !CLARIFICATION_CHECKS.includes(run.pause.clarificationCheck))
+  ) {
+    throw workflowError("Polishing clarification check is invalid.");
+  }
   if (
     (hasAdapterDiagnostic &&
       (!adapterFailure ||
@@ -6886,15 +8751,40 @@ export function assertRun(run) {
     (adapterFailure &&
       !hasExactFields(
         run.pause,
-        hasAdapterDiagnostic ? ADAPTER_FAILURE_FIELDS : FAILURE_FIELDS,
+        hasAdapterDiagnostic
+          ? ADAPTER_FAILURE_FIELDS
+          : hasClarificationCheck
+            ? CLARIFICATION_FAILURE_FIELDS
+            : FAILURE_FIELDS,
       ))
   ) {
     throw workflowError("Polishing adapter diagnostic is invalid.");
   }
+  const proofStop = {
+    handoff_effect_uncertain: HANDOFF_EFFECT_UNCERTAIN,
+    completion_proof_unavailable: COMPLETION_PROOF_UNAVAILABLE,
+  }[run.pause?.reason];
+  if (
+    proofStop !== undefined &&
+    (run.pipelineStateVersion < 28 ||
+      state.workflowState !== "FAILED" ||
+      !hasExactFields(run.pause, FAILURE_FIELDS) ||
+      run.pause.code !== proofStop ||
+      !handoffGatePassed(state) ||
+      (state.priorStaging === "possible") !==
+        (proofStop === HANDOFF_EFFECT_UNCERTAIN))
+  )
+    throw workflowError("Polishing completion refusal is invalid.");
   if (
     run.pause?.reason === "handoff_whitespace_rejected" &&
     (state.workflowState !== "FAILED" ||
-      !hasExactFields(run.pause, FAILURE_FIELDS) ||
+      !(
+        hasExactFields(run.pause, FAILURE_FIELDS) ||
+        (run.pipelineStateVersion >= 28 &&
+          hasExactFields(run.pause, [...FAILURE_FIELDS, "indexChanged"]) &&
+          typeof run.pause.indexChanged === "boolean" &&
+          run.pause.code === "ERR_POLISHING_HANDOFF_WHITESPACE")
+      ) ||
       !HANDOFF_WHITESPACE_CODES.includes(run.pause.code) ||
       state.finalizedFingerprint === null ||
       state.reviewedFingerprint !== state.finalizedFingerprint)
@@ -7095,10 +8985,13 @@ export function assertRun(run) {
       throw workflowError("Polishing launch recovery pause is invalid.");
     }
     if (hasResumeState && !state.candidateMigrationPending) {
-      normalizePipelineState({
-        ...state,
-        workflowState: run.pause.resumeState,
-      });
+      normalizePipelineState(
+        {
+          ...state,
+          workflowState: run.pause.resumeState,
+        },
+        run.pipelineStateVersion,
+      );
     }
   }
   assertInputRequest(run, state);
@@ -7125,11 +9018,14 @@ export function assertRun(run) {
   }
   const append = state.pendingClarificationAppend;
   if (append !== null) {
-    normalizePipelineState({
-      ...state,
-      pendingClarificationAppend: null,
-      workflowState: append.checkpoint.workflowState,
-    });
+    normalizePipelineState(
+      {
+        ...state,
+        pendingClarificationAppend: null,
+        workflowState: append.checkpoint.workflowState,
+      },
+      run.pipelineStateVersion,
+    );
     if (
       append.expectedHash !== run.hashes.executionClarifications ||
       append.number !==
@@ -7160,6 +9056,8 @@ export function assertRun(run) {
     throw workflowError(
       "Invalid clarification append interruption diagnostic.",
     );
+  assertStagnationCheckpoint(run, state);
+  assertPolishRestatement(run, state);
   const counters = normalizedCounters(run.counters);
   const correction = state.resolutionCorrection;
   if (
@@ -7322,7 +9220,9 @@ export function assertRuntime(runtime, activeRoles = ROLES) {
     }
   }
   for (const name of [
+    "checkConfiguration",
     "finishAgentTurn",
+    "protectedInputPaths",
     "readInputs",
     "recordChildSession",
     "startAgentTurn",
@@ -7339,6 +9239,8 @@ export function assertRuntime(runtime, activeRoles = ROLES) {
     "inspectPath",
     "preflight",
     "snapshot",
+    "beginPolishingAcceptance",
+    "observePolishingAcceptance",
     "stagePolishingHandoff",
     "validationInfrastructureFingerprint",
   ]) {

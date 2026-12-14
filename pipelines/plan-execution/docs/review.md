@@ -85,6 +85,11 @@ Machine-actionable review output:
 
 All findings are blocking until resolved. Severity is unnecessary for V1 workflow logic.
 
+The terminal `REVIEW_SCHEMA` also carries the required `inventoryChangeRequest`
+array: `[]` for ordinary replies, or one typed
+[frozen-check change request](finalization.md#frozen-check-change-requests)
+that stops the run instead of entering finding resolution.
+
 Finding IDs must remain stable across re-review:
 
 - reuse an existing ID when the same finding remains;

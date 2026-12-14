@@ -250,9 +250,16 @@ test("legacy inspection bindings and accepted approvals migrate without new evid
     findings: [],
   });
   state = { ...state, revisionRounds: 3, sourceForks: [HASH] };
-  delete state.correctiveFeedback;
+  for (const key of [
+    "correctiveFeedback",
+    "answerRound",
+    "selectorBaseline",
+    "selectorCorrection",
+  ])
+    delete state[key];
   const run = {
     pipelineId: "init",
+    taskPath: inspection.taskPath,
     pipelineStateVersion: 1,
     pipelineState: state,
     pause: null,
@@ -263,6 +270,9 @@ test("legacy inspection bindings and accepted approvals migrate without new evid
   assert.deepEqual(migrated.pipelineState, {
     ...original.pipelineState,
     correctiveFeedback: null,
+    answerRound: null,
+    selectorBaseline: null,
+    selectorCorrection: null,
   });
   assert.deepEqual(run, original);
   assert.deepEqual(

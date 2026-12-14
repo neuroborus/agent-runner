@@ -16,10 +16,15 @@ session cwd. Without cwd retention it adopts a command's projected workspace cwd
 inside the declared root, so a later command creates an empty mode-0700
 `.claude/.cc-writes` in the workspace. Launches force
 `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR=1` in both the isolated process
-environment and inline settings, overriding inherited values, to return Claude
-to its private native startup directory after every command. The installed-CLI
-differential described in `docs/TESTING.md` proves this sequence and its
-prevention; a lone command does not reproduce it.
+environment and inline settings, overriding inherited values, with the intent
+of keeping subsequent staging in the private native directory. On 2026-12-12,
+in selected source-only Claude Code 2.1.345 observations, both retained-CWD
+variants completed `pwd`, an absolute `Read`, and `pwd` without native refusal.
+The adapter then rejected source snapshot and control drift after
+`.claude/.cc-writes` appeared in the first tool interval. The writer and
+effective storage selector remain unresolved. The
+[retained-CWD acceptance procedure](../../testing/native-acceptance.md#retained-cwd-source-regressions)
+owns the passing criteria and the witness required for a production repair.
 Launches also force `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` in both the
 isolated process environment and inline settings so tool work completes in
 the foreground before the result. Conflicting inherited values are discarded;
@@ -67,10 +72,28 @@ budgets; adopting the new policy requires a fresh run rather than rebinding evid
 
 ## Journaled Allocation
 
-Before a turn launches, the adapter journals allocation intent and then the
-private directory's device/inode identity through the optional `onResource`
-request callback. The stop monitor serializes that callback with process and
-stop-activity writes; cancellation does not cancel cleanup persistence.
+Before publishing `allocating`, the adapter resolves protected-path exclusions
+and opens the canonical target of `/tmp` without following a final symlink. It
+creates the mode-0700 per-user root relative to that descriptor and matches the
+opened root to its canonical entry, including when a concurrent allocator
+created it. The adapter syncs the temporary parent and rechecks that its
+canonical path and both names for the root still match the pinned directories.
+A sync failure or identity mismatch before intent returns the preparation
+error, leaves the journal untouched, and preserves the shared root.
+
+For read-only requests, the adapter may claim allocation-time provenance.
+The pinned root's descriptor must match a same-device tmpfs mount row that
+contains the root, with no mount at or below it and two matching table reads.
+A readable boot ID completes the claim. Runner stamps the intent only for
+authorized read-only access and the current turn's own active observation
+attempt. The allocated record must repeat the stamped intent's boot and
+filesystem claim. Missing proof leaves the allocation on its ordinary path.
+
+After publishing `allocating`, the adapter creates the private child relative
+to the pinned root, syncs the root, and publishes `allocated` with the child's
+device and inode. The optional `onResource` request callback publishes both
+records. The stop monitor serializes that callback with process and stop-activity
+writes. Cancellation does not cancel cleanup persistence.
 `storageForbiddenPaths` supplies the task/state exclusions in
 addition to cwd. The existing execution-resource slot holds the frozen adapter
 preparation identity in `commandIdentity`; this identity never selects or
@@ -88,7 +111,66 @@ control pointer remains retained until that overlap is resolved.
 Cleanup verifies the host, canonical private root, owner, permissions, and child
 identity, pins the root descriptor, removes only the recorded child, syncs the
 parent, and journals removal. Missing children permit interrupted-removal
-recovery; replaced or unverifiable storage remains blocking. Cleanup occurs
+recovery; replaced or unverifiable storage remains blocking.
+
+### Verified volatile absence
+
+Ordinary action-free resume can clear a retired read-only allocation whose
+per-user root disappeared across a boot change. The
+[journal certificate](../recovery/journal.md#volatile-absence-certificate)
+binds the allocation to its own
+quiescent attempt and the exact durable process retirement. Claude checks for
+the root through a pinned temporary-parent descriptor before discovering
+controls. A present root takes the existing identity-verified recovery path.
+An absent root requires a verified tmpfs parent and available, disjoint
+filesystem views for the missing root and every exclusion, including resolved
+Git metadata and provider controls.
+
+The pre-append confirmation replays control discovery once against the sampled
+routes. It then synchronously reads the mount table twice, rechecks the
+recorded routes, and revalidates the exclusion bindings and pinned parent. A
+closing mount read covers that work. The provider checks the recorded routes
+and canonical parent again after the closing mount read, then requires
+anchored `ENOENT`. A refusal retains custody and the proof is tried only once.
+The clear writes only the journaled storage settlement. A pending stop takes
+precedence and its existing reconciliation owns cleanup.
+
+### Identity-verified cleanup
+
+Before removing an existing child, cleanup checks mount evidence bound to the
+pinned root. On every pass the root descriptor must name the recorded path and
+identity with the user's ownership and mode 0700, and the child, opened
+relative to it without following links, must keep its recorded identity, owner
+and mode 0700. Some checks never need the mount table
+and always run: spelling and canonical overlap between the allocation and every
+exclusion, parent and child identity, and equal parent and child descriptor
+mount IDs whenever both are readable. Each binding is classified on its own:
+the parent's descriptor mount ID, the allocation, and each exclusion. A read
+error or a missing `mnt_id` field leaves a descriptor ID unavailable. A
+repeated or malformed field is a contradiction. A location is unavailable when
+its ID is unavailable, has no row, or names a row with a path root on another
+device. An unreadable table skips only the checks that consume its rows.
+
+With a usable table, a mount at or inside the allocation refuses, as does a
+mount point on a missing tail. Every row whose mount point equals an exclusion
+path is first checked for an opaque root, which refuses on any device. Each
+remaining row is a known backing view and is compared with storage. It proves
+the exclusion only when the exclusion's descriptor ID names that effective row
+with the same device; a disjoint row alone, or a descriptor naming an ancestor
+row, leaves the exclusion unavailable. That ancestor row's same-device view is
+still compared with storage.
+Nested views beneath any binding are compared too, and nested opaque roots
+refuse. So do table parse failures, an opaque descriptor root, a path outside
+its mount point, and any known view overlap. The result is `proved` only when
+the table is usable, the parent and child IDs are readable and equal, and the
+child and every exclusion name their own effective rows with disjoint views.
+Any other non-contradictory result is `unavailable`. A second pass must
+reproduce the same table text, entry identities, classes and values; lost,
+gained or changed evidence refuses. A refusal removes no byte and keeps the
+record, so retained-lease and cleanup-pending handling apply, and a retry
+repeats every check. Both classes then use the unchanged identity-checked
+recursive removal, which the check does not confine. Allocation and the
+private mount-aware remover are unchanged. Cleanup occurs
 only after process and descendant retirement, before a response, fingerprint,
 trusted validation, or commit executor can be accepted. Owner-loss resume and
 operator stops use the same adapter cleanup under exclusive leases. A still-live
@@ -104,6 +186,8 @@ including proven not-started source-fork recovery. Errors retain only finite
 `environment_preparation` or `environment_cleanup` class/checkpoint evidence.
 A journaled `environment/cleanup-pending` activity distinguishes unfinished
 adapter cleanup from a repository check without retaining raw diagnostics.
+CLI status and `run_status`/`run_wait` project it while the journaled
+allocation is unchanged ([user recovery](../../user/provider-recovery.md#claude-environment-cleanup)).
 A stronger provider or containment failure is preserved; the root marks retained
 resource ownership so pipelines cannot accept content or finish the turn over
 it. Terminal provider failures are persisted as failed checkpoints while their

@@ -40,11 +40,19 @@ import {
 import {
   acceptRecheck,
   assertAuditRun,
+  AUDIT_RACE_ADAPTER_CHECKPOINTS,
+  AUDIT_SNAPSHOT_RACE_CODE,
   finishRecheck,
   reserveRecheck,
 } from "./verification-contract.js";
 
 const STRUCTURED_OUTPUT_FAILURE_CLASS = "structured-output";
+
+function raceFailureMessage({ auditSnapshotRace: race }) {
+  return race === undefined
+    ? `Audit failed: ${AUDIT_SNAPSHOT_RACE_CODE}.`
+    : `Audit failed: ${AUDIT_SNAPSHOT_RACE_CODE} (guard ${race.guard}, checkpoint ${race.checkpoint}, workspace guard ${race.workspaceGuard ?? "unavailable"}, scope ${race.scopes?.join(",") ?? "unavailable"}).`;
+}
 
 function isOwnershipFailure(cause) {
   return (
@@ -75,18 +83,47 @@ export async function runAuditDiscovery({
     current = await runtime.transition({ pipelineState, ...patch }, options);
     assertAuditRun(current);
   };
-  const pause = async (
+  const pausePatch = (
     reason,
     resumeState = state().workflowState,
     details = {},
     settled = {},
-  ) => {
+  ) => ({
+    pipelineState: {
+      ...state(),
+      ...settled,
+      workflowState: "WAITING_FOR_USER",
+    },
+    pause: { reason, resumeState, ...details },
+  });
+  const pause = async (...args) => {
+    const { pipelineState, pause: next } = pausePatch(...args);
+    // A labeled race stop is validated in the same write that settles it.
     await save(
-      { ...state(), ...settled, workflowState: "WAITING_FOR_USER" },
-      { pause: { reason, resumeState, ...details } },
+      pipelineState,
+      { pause: next },
+      Object.hasOwn(next, "auditSnapshotRace")
+        ? { validate: assertAuditRun }
+        : {},
     );
     return current;
   };
+  // Workspace evidence is path-free; other causes keep code-less pauses.
+  function baselineRace(cause, checkpoint) {
+    if (cause?.code !== AUDIT_SNAPSHOT_RACE_CODE) return null;
+    const detail = runtime.workspace.snapshotRace?.describe(cause) ?? null;
+    return {
+      code: AUDIT_SNAPSHOT_RACE_CODE,
+      auditSnapshotRace: {
+        guard: "audit-workflow",
+        checkpoint,
+        ...(detail?.workspaceGuard === undefined
+          ? {}
+          : { workspaceGuard: detail.workspaceGuard }),
+        ...(detail?.scopes === undefined ? {} : { scopes: detail.scopes }),
+      },
+    };
+  }
   async function rejectResult(phase, cause) {
     const recovery = state().outputRecovery;
     // A rejected identity without an acknowledged replacement must not expose
@@ -120,7 +157,8 @@ export async function runAuditDiscovery({
     );
     return current;
   }
-  async function inspectInputs({ allowPendingAppend = false } = {}) {
+  // Write-free input check: returns the inputs or the pause to persist.
+  async function readInputState({ allowPendingAppend = false } = {}) {
     const inputs = await runtime.readInputs({ taskPath: run.taskPath });
     let clarification;
     try {
@@ -128,22 +166,22 @@ export async function runAuditDiscovery({
         await runtime.clarifications.inspectTranscript(transcript);
     } catch (cause) {
       if (state().pendingClarificationAppend === null) throw cause;
-      if (cause?.code === "ERR_CLARIFICATION_READ") {
-        await pause("clarification_append_interrupted", "CLARIFY", {
-          code: cause.code,
-        });
-        return null;
-      }
+      if (cause?.code === "ERR_CLARIFICATION_READ")
+        return {
+          pause: [
+            "clarification_append_interrupted",
+            "CLARIFY",
+            { code: cause.code },
+          ],
+        };
       if (
         [
           "ERR_CLARIFICATION_NOT_FOUND",
           "ERR_UNSAFE_CLARIFICATION_PATH",
           "ERR_INVALID_CLARIFICATION",
         ].includes(cause?.code)
-      ) {
-        await pause("input_changed", "CLARIFY");
-        return null;
-      }
+      )
+        return { pause: ["input_changed", "CLARIFY"] };
       throw cause;
     }
     const hashes = {
@@ -163,11 +201,15 @@ export async function runAuditDiscovery({
             hashes[key] === state().pendingClarificationAppend.resultHash
           ),
       )
-    ) {
-      await pause("input_changed");
-      return null;
-    }
+    )
+      return { pause: ["input_changed"] };
     return { inputs, clarification, hashes };
+  }
+  async function inspectInputs(options) {
+    const result = await readInputState(options);
+    if (result.pause === undefined) return result;
+    await pause(...result.pause);
+    return null;
   }
   async function prepareEdit(
     action,
@@ -375,30 +417,65 @@ export async function runAuditDiscovery({
     }
   }
   const retry = Symbol("retry");
-  async function turn(phase, evidence) {
+  const nextPassNumber = (history) =>
+    history.length + (history.at(-1)?.outcome === "running" ? 0 : 1);
+
+  async function probePausedPass(stage) {
+    const stateAtPause = state();
+    const { history, recheckHistory, settings } = stateAtPause;
+    if (stage === "VERIFY_FINDINGS") {
+      const number = nextPassNumber(recheckHistory);
+      if (number <= settings.maxFindingRecheckPasses) {
+        const role = recheckRole(stateAtPause, number);
+        await runtime.adapters[role]?.probe?.();
+      }
+    } else if (
+      stage === "DISCOVER" &&
+      nextPassNumber(history) <= settings.maxDiscoveryPasses
+    ) {
+      await runtime.adapters.auditor.probe?.();
+    }
+  }
+
+  async function turn(phase, evidence, role = "auditor") {
     for (;;) {
-      const result = await attempt(phase, evidence);
+      const result = await attempt(phase, evidence, role);
       if (result !== retry) return result;
     }
   }
-  async function attempt(phase, evidence) {
+  async function attempt(phase, evidence, role) {
     const recheck = phase === "recheck";
-    const role = recheck ? recheckRole(state()) : "auditor";
     const resumeState = CORRECTION_STATES[phase];
+    // A clarification turn without output recovery holds no reservation.
+    const unreserved = () =>
+      phase === "clarify" && state().outputRecovery === null;
+    const reservedState = (outcome) => ({
+      ...(recheck
+        ? finishRecheck(state(), outcome)
+        : phase === "discovery"
+          ? finishPass(state(), outcome)
+          : state()),
+      outputRecovery: null,
+    });
+    // Exactly what an interrupted reservation saves, for a combined write.
+    const settlement = () =>
+      unreserved() ? state() : reservedState("interrupted");
     const finishReserved = async (outcome) => {
-      if (phase === "clarify" && state().outputRecovery === null) return;
-      await save({
-        ...(recheck
-          ? finishRecheck(state(), outcome)
-          : phase === "discovery"
-            ? finishPass(state(), outcome)
-            : state()),
-        outputRecovery: null,
-      });
+      if (unreserved()) return;
+      await save(reservedState(outcome));
     };
     try {
       await runtime.workspace.assertUnchanged(state().repositoryBaseline);
-    } catch {
+    } catch (cause) {
+      const race = baselineRace(cause, "audit-pre-turn-baseline");
+      if (race !== null)
+        return {
+          failure: "workspace_changed",
+          details: race,
+          ...(current.modelCatalogResume == null
+            ? { settled: settlement() }
+            : {}),
+        };
       if (current.modelCatalogResume == null) {
         await finishReserved("interrupted");
       }
@@ -558,11 +635,80 @@ export async function runAuditDiscovery({
       await runtime.workspace.assertUnchanged(state().repositoryBaseline);
     } catch (cause) {
       if (isOwnershipFailure(cause)) throw cause;
+      const race = baselineRace(cause, "audit-post-turn-baseline");
+      if (race !== null) {
+        current = await runtime.finishAgentTurn(activeTurn, {
+          repositoryReconciled: false,
+          patch: pausePatch(
+            "workspace_changed",
+            resumeState,
+            race,
+            settlement(),
+          ),
+        });
+        return { paused: true };
+      }
       current = await runtime.finishAgentTurn(activeTurn, {
         repositoryReconciled: false,
       });
       await finishReserved("interrupted");
       return { failure: "workspace_changed" };
+    }
+    // A wrapper race replaced the response or error. Settle it with the turn,
+    // accepting nothing; verified input drift keeps its own pause.
+    if (
+      agentError?.code === AUDIT_SNAPSHOT_RACE_CODE &&
+      agentError.failureClass !== STRUCTURED_OUTPUT_FAILURE_CLASS &&
+      !runtime.inactivity?.eligible(agentError) &&
+      !runtime.availability?.eligible(agentError) &&
+      agentError.recoverable !== true
+    ) {
+      let inputState = null;
+      try {
+        inputState = await readInputState();
+      } catch (cause) {
+        if (isOwnershipFailure(cause)) throw cause;
+      }
+      if (inputState?.pause !== undefined) {
+        current = await runtime.finishAgentTurn(activeTurn, {
+          repositoryReconciled: false,
+          patch: pausePatch(...inputState.pause),
+        });
+        return { paused: true };
+      }
+      const detail = runtime.workspace.snapshotRace?.describe(agentError);
+      const labels = detail?.snapshotRace;
+      const failure = {
+        reason: "internal_failure",
+        code: AUDIT_SNAPSHOT_RACE_CODE,
+        ...(labels?.guard === "runner-adapter" &&
+        AUDIT_RACE_ADAPTER_CHECKPOINTS.includes(labels.checkpoint)
+          ? {
+              auditSnapshotRace: {
+                ...labels,
+                ...Object.fromEntries(
+                  ["workspaceGuard", "scopes", "turnResult"]
+                    .filter((field) => Object.hasOwn(detail, field))
+                    .map((field) => [field, detail[field]]),
+                ),
+              },
+            }
+          : {}),
+      };
+      current = await runtime.finishAgentTurn(activeTurn, {
+        repositoryReconciled: false,
+        patch: {
+          pipelineState: { ...settlement(), workflowState: "FAILED" },
+          pause: failure,
+        },
+        activity: {
+          actor: "runner",
+          phase: "audit",
+          kind: "failed",
+          message: raceFailureMessage(failure),
+        },
+      });
+      throw agentError;
     }
     if ((await inspectInputs()) === null) {
       current = await runtime.finishAgentTurn(activeTurn, {
@@ -816,6 +962,8 @@ export async function runAuditDiscovery({
       ].includes(current.pause?.reason)
     )
       return current;
+    // Keep the existing pause and any retry evidence until the role can run.
+    await probePausedPass(current.pause.resumeState);
     await save(
       { ...state(), workflowState: current.pause.resumeState },
       { pause: null },
@@ -887,13 +1035,15 @@ export async function runAuditDiscovery({
     }
     const evidence = await inspectInputs();
     if (evidence === null) return current;
+    await runtime.adapters.auditor.probe?.();
     const result = await turn("clarify", {
       task: evidence.inputs.task.content,
       context: evidence.inputs.context?.content ?? "",
       clarifications: evidence.clarification.content,
     });
     if (result.paused) return current;
-    if (result.failure) return pause(result.failure, "CLARIFY", result.details);
+    if (result.failure)
+      return pause(result.failure, "CLARIFY", result.details, result.settled);
     if ((await inspectInputs()) === null) return current;
     let output;
     try {
@@ -947,28 +1097,28 @@ export async function runAuditDiscovery({
 
   while (["DISCOVER", "VERIFY_FINDINGS"].includes(state().workflowState)) {
     if (state().workflowState === "VERIFY_FINDINGS") {
-      if (
-        recheckRole(state(), state().recheckHistory.length + 1) ===
-          "reviewer" &&
-        current.roles.reviewer === undefined
-      )
+      const history = state().recheckHistory;
+      const reserved = history.at(-1)?.outcome === "running";
+      const role = recheckRole(state(), nextPassNumber(history));
+      if (role === "reviewer" && current.roles.reviewer === undefined)
         return pause("audit_reviewer_required", "VERIFY_FINDINGS", {
           code: "ERR_AUDIT_REVIEWER_REQUIRED",
           explanation:
             "This run has no frozen finding Reviewer. Start a new independent audit run to verify findings.",
         });
-      const reserved = state().recheckHistory.at(-1)?.outcome === "running";
       if (
         !reserved &&
-        state().recheckHistory.length >=
-          state().settings.maxFindingRecheckPasses
+        history.length >= state().settings.maxFindingRecheckPasses
       )
         return pause("finding_recheck_limit_reached");
       const evidence = await inspectInputs();
       if (evidence === null) return current;
+      // Publication recovery has already run. Prove the selected role's
+      // capability before charging a pass or journaling a turn.
+      await runtime.adapters[role].probe?.();
       if (!reserved)
         await save(reserveOutputRecovery(current, reserveRecheck(current)));
-      const result = await turn("recheck", {
+      const recheckEvidence = {
         task: evidence.inputs.task.content,
         context: evidence.inputs.context?.content ?? "",
         clarifications: evidence.clarification.content,
@@ -985,10 +1135,16 @@ export async function runAuditDiscovery({
         priorDecisions: state().recheckHistory.filter(({ outcome }) =>
           ["corrected", "clean"].includes(outcome),
         ),
-      });
+      };
+      const result = await turn("recheck", recheckEvidence, role);
       if (result.paused) return current;
       if (result.failure)
-        return pause(result.failure, "VERIFY_FINDINGS", result.details);
+        return pause(
+          result.failure,
+          "VERIFY_FINDINGS",
+          result.details,
+          result.settled,
+        );
       let accepted;
       try {
         accepted = {
@@ -1018,6 +1174,7 @@ export async function runAuditDiscovery({
       return pause("discovery_limit_reached");
     const evidence = await inspectInputs();
     if (evidence === null) return current;
+    await runtime.adapters.auditor.probe?.();
     const number = state().history.length + 1;
     const contextKey = sessionContextKey(current, "discovery", number);
     // Write-ahead reservation charges interrupted launches exactly once.
@@ -1063,7 +1220,7 @@ export async function runAuditDiscovery({
     });
     if (result.paused) return current;
     if (result.failure)
-      return pause(result.failure, "DISCOVER", result.details);
+      return pause(result.failure, "DISCOVER", result.details, result.settled);
     if ((await inspectInputs()) === null) return current;
     let accepted;
     try {

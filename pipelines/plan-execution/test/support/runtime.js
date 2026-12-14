@@ -82,7 +82,9 @@ import {
 import {
   REPOSITORY_DISCOVERY_SCHEMA,
   APPLICABILITY_BATCH_SCHEMA,
+  SINGLETON_APPLICABILITY_SCHEMA,
 } from "../../src/bootstrap-unit-schemas.js";
+import { SINGLETON_AFFIRMATION } from "../../src/bootstrap-units.js";
 
 const executeFile = promisify(execFile);
 const SOURCE_SESSION = "11111111-1111-4111-8111-111111111111";
@@ -118,9 +120,10 @@ const SETTINGS = Object.freeze({
 const REQUIRED_CHECKS = Object.freeze([
   Object.freeze({ id: "C1", command: "npm test" }),
 ]);
+const FINALIZATION_SKILL_PATH = ".agents/skills/finalization/SKILL.md";
 const VALIDATION_INFRASTRUCTURE = Object.freeze([
   "package.json",
-  ".agents/skills/finalization/SKILL.md",
+  FINALIZATION_SKILL_PATH,
 ]);
 const WRAPPED_BOOTSTRAP_SCHEMAS = new Set([
   BOOTSTRAP_SCHEMA,
@@ -641,6 +644,25 @@ function finalizationPassed(
   };
 }
 
+function focusedFinalization(result = finalizationPassed()) {
+  const command = "node --check source.js";
+  const [agentCheck, ...otherChecks] = result.checks;
+  const evidence = [
+    agentCheck.status === "PASS"
+      ? "The focused syntax check exited 0."
+      : "The focused syntax check exited 1.",
+  ];
+  return {
+    ...result,
+    requiredChecks: [
+      { id: agentCheck.checkId, command },
+      ...result.requiredChecks.slice(1),
+    ],
+    checks: [{ ...agentCheck, command, evidence }, ...otherChecks],
+    issues: result.issues.map((issue) => ({ ...issue, command, evidence })),
+  };
+}
+
 function finalizationWithTrustedCheck(trustedValidation) {
   const requiredChecks = [
     ...REQUIRED_CHECKS,
@@ -922,6 +944,26 @@ function findingArbitration(direction) {
     ...emptyDecision(),
   };
 }
+
+// Independent literal of the exact stagnation rationale and reason text rule.
+const STAGNATION_TEXT_RULE =
+  "Rationale and any required reason must each be one nonblank plain-text line of at most 4,000 Unicode code points, counted before trimming. They must contain no tabs, newlines, other control characters or Unicode line or paragraph separators.";
+
+// Expected static status guidance for a stagnation-output pause.
+const STAGNATION_OUTPUT_GUIDANCE = Object.freeze([
+  'The latest rejected Arbiter field and constraint are in the latest Runner resolution paused activity beginning "Plan execution paused: arbitration_output_invalid"; read it in progress.md in the state directory printed by CLI status, or through MCP run_activity from a cursor before that pause.',
+  "An operator stop or a later retry adds newer activities; match that Runner pause rather than the newest entry. Pauses recorded before this detail existed may not include the precise historical reason.",
+  `Every stagnation direction requires a rationale. ${STAGNATION_TEXT_RULE}`,
+  'CONTINUE_FIXES or REWORK_IMPLEMENTATION: findingIds, options and evidence are []; reason, question and whyBlocked are "".',
+  'RECONSIDER_FINDINGS: one or more unique current Reviewer findingIds; reason, question and whyBlocked are ""; options and evidence are [].',
+  'PLAN_REVISION_REQUIRED: reason and evidence are required; findingIds and options are []; question and whyBlocked are "".',
+  'PRODUCT_DECISION_REQUIRED: only for an unresolved choice between materially different product requirements or behaviors that makes progress impossible; provide question, whyBlocked and evidence; options may be []; findingIds is [] and reason is "".',
+]);
+const ACTIVE_STAGNATION_OUTPUT_EVIDENCE = Object.freeze([
+  "Arbiter field result violated stagnation-semantic-contract.",
+  ...STAGNATION_OUTPUT_GUIDANCE,
+  "When status offers a null resume for this pause, it retries only the same read-only correction.",
+]);
 
 function stagnation(direction, findingIds = []) {
   return {
@@ -1261,6 +1303,8 @@ async function createFixture(
     prepareProject,
     proactiveClarification = false,
     repository = "memory",
+    reuseFinalizationReceipt = false,
+    runId = "run-1",
     reviewer = [
       bootstrapReady(
         "Reviewer",
@@ -1288,7 +1332,6 @@ async function createFixture(
 ) {
   const projectPath = await mkdtemp(join(tmpdir(), "agent-runner-execution-"));
   const taskPath = join(projectPath, "task");
-  const runId = "run-1";
   const clarificationPath = join(
     projectPath,
     artifactRoot,
@@ -1320,11 +1363,10 @@ async function createFixture(
   );
   await writeFile(join(taskPath, "plan.md"), plan);
   if (finalizationSkill) {
-    await mkdir(join(projectPath, ".agents", "skills", "finalization"), {
-      recursive: true,
-    });
+    const skillPath = join(projectPath, FINALIZATION_SKILL_PATH);
+    await mkdir(dirname(skillPath), { recursive: true });
     await writeFile(
-      join(projectPath, ".agents", "skills", "finalization", "SKILL.md"),
+      skillPath,
       "---\nname: finalization\ndescription: Test validation.\n---\n\nRun tests.\n",
     );
   }
@@ -1348,14 +1390,15 @@ async function createFixture(
       "test: fixture",
     ]);
   }
-  let committedContentFingerprint = await repositoryFingerprint(projectPath, [
-    artifactRoot,
-  ]);
+  let fixedFinalization;
+  let fixedContentFingerprint;
+  const readContent = () =>
+    fixedContentFingerprint ??
+    repositoryFingerprint(projectPath, [artifactRoot]);
+  let committedContentFingerprint = readContent();
   if (dirty) {
     await writeFile(join(projectPath, "dirty.txt"), "dirty\n");
   }
-  t.after(() => rm(projectPath, { recursive: true, force: true }));
-
   const memoryRepository = {
     branch: "refs/heads/main",
     commit: null,
@@ -1366,13 +1409,53 @@ async function createFixture(
     remoteConfigurationFingerprint: hash("fixture-remotes"),
     stagedContentFingerprint: null,
   };
+  const expectedMemoryRepository =
+    reuseFinalizationReceipt && repository === "memory"
+      ? { ...memoryRepository }
+      : null;
+
+  function assertFixedRepositoryControls() {
+    if (expectedMemoryRepository !== null) {
+      assert.deepEqual(
+        memoryRepository,
+        expectedMemoryRepository,
+        "Fixed finalization repository controls changed.",
+      );
+    }
+  }
+
+  t.after(async () => {
+    try {
+      if (fixedFinalization !== undefined) {
+        const binding = {
+          path: FINALIZATION_SKILL_PATH,
+          policy: "auto",
+          projectPath,
+          infrastructureRoot: projectPath,
+        };
+        assert.deepEqual(
+          { ...binding, receipt: await inspectFinalizationFile(binding) },
+          fixedFinalization,
+          "A fixed finalization file changed its binding or receipt.",
+        );
+      }
+      if (fixedContentFingerprint !== undefined)
+        assert.equal(
+          repositoryFingerprint(projectPath, [artifactRoot]),
+          fixedContentFingerprint,
+          "A fixed-content fixture changed repository bytes.",
+        );
+      assertFixedRepositoryControls();
+    } finally {
+      await rm(projectPath, { recursive: true, force: true });
+    }
+  });
+
   const realCommitAuthorizations = new Map();
 
-  async function commitMemoryRepository(subject) {
+  function commitMemoryRepository(subject) {
     const parent = memoryRepository.head;
-    committedContentFingerprint = await repositoryFingerprint(projectPath, [
-      artifactRoot,
-    ]);
+    committedContentFingerprint = readContent();
     memoryRepository.head = hash(
       JSON.stringify({ parent, subject, committedContentFingerprint }),
     );
@@ -1382,7 +1465,7 @@ async function createFixture(
 
   const repositoryControl = Object.freeze({
     async commit(subject) {
-      await commitMemoryRepository(subject);
+      commitMemoryRepository(subject);
     },
     changeIdentity(value = "changed-identity") {
       memoryRepository.identityFingerprint = hash(value);
@@ -1398,10 +1481,7 @@ async function createFixture(
       memoryRepository.stagedContentFingerprint = null;
     },
     async stageAll() {
-      memoryRepository.stagedContentFingerprint = await repositoryFingerprint(
-        projectPath,
-        [artifactRoot],
-      );
+      memoryRepository.stagedContentFingerprint = readContent();
       memoryRepository.indexFingerprint = hash(
         `staged:${memoryRepository.stagedContentFingerprint}`,
       );
@@ -1524,7 +1604,10 @@ async function createFixture(
               sessionId: request.session?.id ?? nextFreshSessionId(role),
             };
           }
-          if (request.schema === APPLICABILITY_BATCH_SCHEMA) {
+          if (
+            request.schema === APPLICABILITY_BATCH_SCHEMA ||
+            request.schema === SINGLETON_APPLICABILITY_SCHEMA
+          ) {
             applicabilityCalls.push({ role, ...request });
             const override = await onRoleRun?.(
               role,
@@ -1538,6 +1621,17 @@ async function createFixture(
               )[1],
             );
             const steps = new Set(supplied.steps.map(({ number }) => number));
+            if (request.schema === SINGLETON_APPLICABILITY_SCHEMA)
+              return {
+                structured: override ?? {
+                  result: {
+                    status: "READY",
+                    unitId: supplied.unitId,
+                    catalogAffirmation: SINGLETON_AFFIRMATION,
+                  },
+                },
+                sessionId: request.session?.id ?? nextFreshSessionId(role),
+              };
             return {
               structured: override ?? {
                 result: {
@@ -1588,7 +1682,17 @@ async function createFixture(
                   { env },
                 );
               } else {
-                await commitMemoryRepository(request.commit.message);
+                assertFixedRepositoryControls();
+                commitMemoryRepository(request.commit.message);
+                // Only the runner-modeled commit advances expected controls.
+                if (expectedMemoryRepository !== null) {
+                  const { head, refsFingerprint, commit } = memoryRepository;
+                  Object.assign(expectedMemoryRepository, {
+                    head,
+                    refsFingerprint,
+                    commit: { ...commit },
+                  });
+                }
               }
             } else {
               await onCommitRun(request, repositoryControl);
@@ -1684,6 +1788,14 @@ async function createFixture(
               ({ steps, ...check }) => check,
             );
           }
+          // Ordinary terminal Reviewer replies request no inventory change.
+          if (
+            request.schema === REVIEW_SCHEMA &&
+            structured !== null &&
+            typeof structured === "object" &&
+            !Object.hasOwn(structured, "inventoryChangeRequest")
+          )
+            structured = { ...structured, inventoryChangeRequest: [] };
           const candidateStructured = [
             CANDIDATE_REVIEW_SCHEMA,
             CANDIDATE_CLEAN_CONFIRM_SCHEMA,
@@ -1699,6 +1811,16 @@ async function createFixture(
                 ),
               )
             : structured;
+          // The Runner's completed-attempt binding, derived from the reply
+          // of the terminal Reviewer attempt recorded within this turn.
+          const responseBinding =
+            request.schema === REVIEW_SCHEMA
+              ? planExecutionPipeline.responseBinding(
+                  withTerminalAttempt(currentRun),
+                  structured,
+                  { turnStartRevision, attemptId: turnStartRevision + 1 },
+                )
+              : null;
           return {
             output: "structured",
             structured:
@@ -1714,6 +1836,7 @@ async function createFixture(
               request.session?.mode === "continue"
                 ? request.session.id
                 : nextFreshSessionId(role),
+            ...(responseBinding === null ? {} : { responseBinding }),
           };
         },
       },
@@ -1725,7 +1848,7 @@ async function createFixture(
       .map((path) => (isAbsolute(path) ? relative(projectPath, path) : path))
       .sort();
     if (repository === "memory") {
-      const content = await repositoryFingerprint(projectPath, [artifactRoot]);
+      const content = readContent();
       const clean =
         content === committedContentFingerprint &&
         memoryRepository.indexFingerprint === hash("fixture-index");
@@ -1786,7 +1909,7 @@ async function createFixture(
           "^user\\.(name|email)$",
         ]),
       ]);
-    const content = await repositoryFingerprint(projectPath, [artifactRoot]);
+    const content = readContent();
     const snapshot = {
       schemaVersion: 1,
       projectPath,
@@ -1813,6 +1936,33 @@ async function createFixture(
     };
   }
 
+  let turnStartRevision = null;
+  // The leased view of the terminal Reviewer attempt the Runner records
+  // within the current turn; the fake run itself keeps no observations.
+  const withTerminalAttempt = (run) => {
+    const state = run.pipelineState;
+    if (state.workflowState !== "CONFIRM" || turnStartRevision === null)
+      return run;
+    return {
+      ...run,
+      observations: {
+        ...run.observations,
+        attempts: [
+          ...(run.observations?.attempts ?? []),
+          {
+            id: turnStartRevision + 1,
+            role: "reviewer",
+            checkpoint: `confirm:read-only:${
+              state.pendingConfirmationCorrection == null
+                ? "commit"
+                : "confirmation-correction"
+            }:${state.currentStep}`,
+            status: "completed",
+          },
+        ],
+      },
+    };
+  };
   let currentRun = {
     revision: 1,
     runId,
@@ -1829,6 +1979,8 @@ async function createFixture(
     hashes: {},
     pause: null,
     activeTurn: null,
+    executionProcess: null,
+    executionResource: null,
     sessionLineage: { source: sourceSession, children: [] },
     pipelineState: createPlanExecutionState({
       artifactRoot,
@@ -1850,7 +2002,36 @@ async function createFixture(
   });
   const runtime = {
     finalization: {
-      inspectFile: ({ path }) => inspectFinalizationFile({ path, projectPath }),
+      async inspectFile({ path, policy }) {
+        if (
+          expectedMemoryRepository === null ||
+          path !== FINALIZATION_SKILL_PATH ||
+          policy !== "auto" ||
+          currentRun.projectPath !== projectPath
+        )
+          return inspectFinalizationFile({ path, projectPath });
+
+        const guidance = currentRun.pipelineState.finalizationGuidance;
+        const receipt = fixedFinalization?.receipt;
+        if (
+          receipt?.exists &&
+          guidance?.selection === "file" &&
+          guidance.configuredPolicy === policy &&
+          guidance.skillPath === receipt.inventoryPath &&
+          guidance.selectedFileFingerprint === receipt.fingerprint
+        )
+          return receipt;
+
+        const binding = {
+          path,
+          policy,
+          projectPath,
+          infrastructureRoot: projectPath,
+        };
+        const inspected = await inspectFinalizationFile(binding);
+        fixedFinalization ??= Object.freeze({ ...binding, receipt: inspected });
+        return inspected;
+      },
     },
     adapters,
     clarifications,
@@ -2078,10 +2259,7 @@ async function createFixture(
         if (!snapshot.clean) {
           changes.push("worktree-or-index");
         }
-        if (
-          (await repositoryFingerprint(projectPath, [artifactRoot])) !==
-          authorization.expectedContentFingerprint
-        ) {
+        if (readContent() !== authorization.expectedContentFingerprint) {
           changes.push("content");
         }
         if (changes.length > 0) {
@@ -2098,7 +2276,7 @@ async function createFixture(
         });
       },
       async contentFingerprint() {
-        return repositoryFingerprint(projectPath, [artifactRoot]);
+        return readContent();
       },
       async validationInfrastructureFingerprint({ paths }) {
         const entries = await Promise.all(
@@ -2252,6 +2430,7 @@ async function createFixture(
         activeTurn,
         revision: currentRun.revision + 1,
       };
+      turnStartRevision = currentRun.revision;
       transitions.push({ activeTurn, kind: "turn-started", options: {} });
       return currentRun;
     },
@@ -2276,6 +2455,25 @@ async function createFixture(
       };
       transitions.push({ child, options });
       return currentRun;
+    },
+    async recordInventoryChangeCertificate(resolve, options) {
+      return this.transition(resolve(withTerminalAttempt(currentRun)), {
+        ...options,
+        kind: "inventory-change-certified",
+      });
+    },
+    // The fake runtime has no provider recovery to reset before settlement.
+    async settleCertifiedInventoryChange() {
+      const settlement = planExecutionPipeline.certifiedSettlement(currentRun);
+      assert.notEqual(settlement, null);
+      return this.transition(
+        {
+          pipelineState: settlement.pipelineState,
+          pause: settlement.pause,
+          activeTurn: null,
+        },
+        { activity: settlement.activity, kind: "inventory-change-settled" },
+      );
     },
     async writeRunArtifact({ path, content }) {
       artifacts.set(path, content);
@@ -2340,6 +2538,11 @@ async function createFixture(
     probeCalls,
     projectPath,
     repository: repositoryControl,
+    retainFixedContent(fingerprint) {
+      assert.equal(repository, "memory");
+      assert.equal(fingerprint, readContent());
+      fixedContentFingerprint = fingerprint;
+    },
     persistPipelineState,
     run,
     runtime,
@@ -2365,7 +2568,9 @@ async function createRevision55Fixture(
   } = {},
 ) {
   const trustedValidation = trustedValidationSnapshot();
-  const finalization = finalizationWithTrustedCheck(trustedValidation);
+  const finalization = focusedFinalization(
+    finalizationWithTrustedCheck(trustedValidation),
+  );
   const refinalization =
     refinalizationSummary === undefined
       ? finalization
@@ -2438,6 +2643,7 @@ async function createRevision55Fixture(
 }
 
 export {
+  ACTIVE_STAGNATION_OUTPUT_EVIDENCE,
   MISSING_BOOTSTRAP_RESPONSE,
   PLAN,
   REBOOTSTRAPPED_WORKER_SESSION,
@@ -2446,6 +2652,8 @@ export {
   ROLE_SESSIONS,
   SETTINGS,
   SOURCE_SESSION,
+  STAGNATION_OUTPUT_GUIDANCE,
+  STAGNATION_TEXT_RULE,
   VALIDATION_INFRASTRUCTURE,
   arbitrationProductDecision,
   arbitrationResolved,
@@ -2475,6 +2683,7 @@ export {
   finalizationUnavailable,
   finalizationWithTrustedCheck,
   findingArbitration,
+  focusedFinalization,
   hash,
   implementationBlocked,
   implementationCompleted,

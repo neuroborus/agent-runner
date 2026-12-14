@@ -13,6 +13,80 @@ Shared builders are exposed only through `test/support/index.js`, and the
 workflow suite is split by contracts and migrations, bootstrap, convergence and
 review, recovery, and handoff.
 
+Fast `test/handoff.test.js` covers the injected handoff decisions: unavailable
+completion proof prevents any `HANDOFF` transition or stage call, ref-change
+diagnosis takes precedence over simultaneous index drift, and the same content
+fingerprint binds approval, finalization, terminal confirmation, and staging.
+It also verifies one lazy Worker source fork and one staging call.
+
+Run `npm run test:slow -- pipelines/polishing/test/handoff-recovery.slow.test.js`
+when changing native staging, index or hidden-path guards, saved handoff
+settlement, or the pre-add validation and guidance guards. The suite verifies
+whitespace repair before the first index write, a single stage of the accepted
+content, and formatter binding with unchanged HEAD. Independent and lazy
+handoffs stage the complete mixed change set without leaving unstaged edits or
+changing HEAD. The suite also covers hidden and index-only task-input
+rejection, both hidden candidate flags, simultaneous native HEAD and index
+drift, preserved index bytes on refused or recovered effects, and late
+validation and guidance drift after reopening state. It also proves that a
+native `git add` during replacement `FINALIZE` pauses without evidence or
+handoff, and that a version-10 migrated untouched `HANDOFF` stages once and
+then settles `complete` with no role replay.
+
+Fast `test/recovery.test.js` covers terminal diagnostic disposition,
+repository-mutation precedence over provider recovery, invalidation of stale
+evidence after partial edits, and correction accounting across replay. These
+policy controls inject repository and run-state effects.
+
+Run `npm run test:slow -- pipelines/polishing/test/recovery-effects.slow.test.js`
+when changing persisted `FINALIZE` diagnostics, interrupted writable-turn
+recovery, read-only mutation guards, Git-control or index drift checks, or
+correction replay under a reacquired run lease. This suite reopens the run
+store to verify redacted status and activity for classified and unclassified
+failures without accepting finalization. It also checks that owner loss
+preserves safe partial edits, refuses index or control drift before dispatch,
+and preserves correction charges when a lost report is reconstructed read-only.
+It owns the cold lazy clean-confirmation null retry through a reopened store:
+the bounded diagnostic, accepted check/fix summaries, attempt and fix-round
+accounting, and redaction of persisted files. It also owns real-Git read-only
+content, ref, remote, and identity mutation detection, and the Codex-routed
+finalization correction that leaves a real index unchanged under a scripted
+adapter. Fast `test/convergence-and-review.test.js` keeps the in-memory
+Claude-routed correction, the in-memory lazy null retry, and injected read-only
+rejection. Fast `test/handoff.test.js` keeps injected writable drift, and root
+`test/git/repository-safety.test.js` keeps native ref, remote, and identity
+classification.
+
+Run `npm run test:slow -- pipelines/polishing/test/resolution-recovery.slow.test.js`
+when changing finding-resolution repair authorization or publication
+acknowledgements, blocked restatement cold reload or retry, or version-27
+restatement backoff or watchdog journal replay. The suite reopens the real run
+store after a lost repair authorization or invocation, reconciliation,
+retirement, session or restatement acknowledgement: unstarted authority survives,
+and consumed authority recovers read-only with one fix charge. It also
+retries a cold-reloaded blocked restatement once and migrates common version 27
+journals for backoff resume or rejection and watchdog cold, stop, mismatched and
+stale recovery. Fast `test/resolution-correction.test.js` keeps the injected
+policy matrix.
+
+Fast `test/historical-validation.test.js` keeps the in-memory historical
+validation coverage: independent and lazy disclosure matrices, combined blocked
+`CHECK_AND_FIX`, arbitration, stagnation and adjudication history, policy stops,
+and the strict report normalizers. Both tiers share their case runners through
+`test/support/index.js`. Run
+`npm run test:slow -- pipelines/polishing/test/historical-validation-recovery.slow.test.js`
+when changing historical work-report retention or policy-stop publication
+across a reopened run store. Its combined cases reopen the real run store after
+blocked `RESOLVE_FINDINGS` restatement and after FINALIZE-only, accepted FIX and
+terminal validation disclosures. Recovered state equals the published record
+after acknowledgement or publication loss, and disclosures reach later prompts
+through repair, retry and reconstruction without check credit. An independent
+case proves that a policy stop published before a lost acknowledgement gets no
+retry and no replacement failure. The suite also owns the combined
+primary-history `workReports` reload, the version-21 migration that initializes
+missing reports as empty, and a trusted placeholder disclosure through a blocked
+receipt and its Runner replacement.
+
 Real run-store and Git services remain mandatory where persistence or repository
 behavior is the subject. Keep focused cases for journals, interrupted recovery,
 index ownership, staging, and handoff serial within their integration files.
@@ -57,8 +131,23 @@ semantics, and handoff behavior. Cover at least:
   turn, mandatory inventory capacity and omission correction, `BLOCKED`,
   `PASS`, and `FAIL` routes, interruption before and during the
   read-only correction, strict redaction, content-fingerprint reset, and
-  repeated-invalid terminal behavior;
+  repeated-invalid terminal behavior; phase-specific request text and access
+  for normal, semantic-recovery and correction requests, read-only correction
+  `BLOCKED` with reserved trusted checks, and resume of the ordinary or pending
+  replacement request;
 - read-only mutation plus ref, remote, and identity guards;
+- initial `POLISH` report patterns, valid outcome controls, fixed
+  field/constraint rejections, and a durable terminal failure that keeps safe
+  Worker edits, the index and counters while projecting redacted CLI/MCP
+  evidence after recovery;
+- the completion-report restatement: the eligibility table, the offer and its
+  late proofs, deferred probe dispositions, success with `startedAfter` in the
+  turn-start write, the lazy child's continuation, fail-closed outcomes,
+  scope stops that retire the started turn, binding mismatches, contamination
+  with retirement, transition policy, version-27 migration and digest stability,
+  operator-stop projections, the refusal recovery scan, and a settled record
+  under a later writable `POLISH` in the fast tier. The slow tier owns real-Runner
+  [dispatch, custody, live-store and cold-replay boundaries](../../../docs/testing/runner.md#runner-composition-coverage);
 - durable transitions, interrupted turns, and journal recovery;
 - action-free owner-loss continuation, input and Git-control drift rejection,
   read-only replay guards, preserved partial Worker content with rejected index drift,
@@ -162,6 +251,13 @@ semantics, and handoff behavior. Cover at least:
   runner handoffs, version-5 complete, untouched, and contaminated handoff
   migration, correction turns that leave the index unchanged for both
   backends, and every staging postcondition;
+- literal empty and stageable completion, index-byte preservation and split
+  storage, helper-free Git evidence, late content and control drift, frozen
+  scope drift, saved effects and verified whitespace, journal interruption
+  before and after append, v27/v28 migration and replay, and public completion
+  dispositions;
+- immediate operator pause accepted during real Runner handoff preparation,
+  with the original index preserved, in `test/handoff-recovery.slow.test.js`;
 - the invariant that `HEAD` never changes and completion never commits.
 
 Root tests cover workspace imports and metadata, static registration,
@@ -174,3 +270,12 @@ separate malformed-output budgets, durable retry reservation and exhaustion,
 provider and interruption recovery, scope drift, formatter-bound whole and
 partial overrides, safe CLI/MCP projections, strict version-10 migration, and
 handoff blocked until replacement finalization and fresh confirmation pass.
+Fast `test/finalization-recovery.test.js` owns this injected policy;
+`test/handoff-recovery.slow.test.js` owns its native replacement-finalization
+index restriction and version-10 migrated handoff settlement.
+
+Stagnation tests cover route precedence, independent and combined correction,
+bounded diagnostic replacement, output exhaustion, drift in finalization-only
+infrastructure, and recovery through durable attempt and decision publication.
+The [Runner stagnation effects coverage](../../../docs/testing/runner.md#polishing-stagnation-recovery)
+owns cold catalog, availability, migration, and editor authorization cases.

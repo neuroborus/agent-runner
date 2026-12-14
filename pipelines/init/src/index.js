@@ -10,7 +10,11 @@ import {
 } from "./workflow.js";
 import { defaultExternalRoot } from "./inspection.js";
 import { runInit, inspectInitWorkspace } from "./lifecycle.js";
-import { initProjections, validateResumeAction } from "./projections.js";
+import {
+  initProjections,
+  initStructuredInput,
+  validateResumeAction,
+} from "./projections.js";
 import {
   initInspectionFailure,
   inspectInitOperation,
@@ -39,15 +43,26 @@ export {
   assertInitState,
   authorizeInitEdit,
   closeInitClarification,
+  correctInitSelection,
   createInitState,
   prepareInitTurn,
 } from "./workflow.js";
+export { evaluateInitSelectors, summarizeSelectors } from "./selectors.js";
 
 const ROLES = Object.freeze(["planner", "reviewer"]);
 const LAZY_ROLES = Object.freeze(["planner"]);
 export const initPipeline = Object.freeze({
   id: "init",
-  stateVersion: 3,
+  quiescentCheckpoint: ({ pipelineState: state }) =>
+    state.pendingEdit === null &&
+    !state.questionAppendPending &&
+    state.productDecision === null &&
+    state.transcriptAppendHash === null &&
+    (state.publication === null ||
+      (state.publication.pending === null &&
+        state.publication.prepared === true)) &&
+    (state.guidanceIntent === null || state.guidanceReceipt !== null),
+  stateVersion: 4,
   // Existing evidence and its binding algorithm remain authentic. Reinspection
   // follows the saved inspection version; migration grants no new allowance.
   migrations: Object.freeze({
@@ -59,19 +74,30 @@ export const initPipeline = Object.freeze({
       );
       return { ...structuredClone(pipelineState), correctiveFeedback: null };
     },
+    // Legacy rounds stay unbound and legacy windows keep unknown baselines.
+    3: ({ pipelineState }) => {
+      assertInit(
+        ["answerRound", "selectorBaseline", "selectorCorrection"].every(
+          (key) => !Object.hasOwn(pipelineState, key),
+        ),
+        "Legacy init cannot contain selector provenance.",
+      );
+      return {
+        ...structuredClone(pipelineState),
+        answerRound: null,
+        selectorBaseline: null,
+        selectorCorrection: null,
+      };
+    },
   }),
   setup: true,
   inspectWorkspace: inspectInitWorkspace,
   inspectOperation: inspectInitOperation,
   inspectionFailure(run, cause, phase) {
     if (run.pause != null) {
-      // Inspection may diagnose a retry, never replace a blocker, a submitted
-      // answer receipt or the one-shot restoration of an operator checkpoint.
-      if (
-        run.pause.reason === "operator_paused" ||
-        run.pause.inputResponse !== undefined
-      )
-        return null;
+      // Inspection retries retain submitted receipts. Blockers and operator
+      // checkpoint restoration keep their original disposition.
+      if (run.pause.reason === "operator_paused") return null;
       try {
         validateResumeAction(run, null);
       } catch {
@@ -81,6 +107,7 @@ export const initPipeline = Object.freeze({
     return initInspectionFailure(run, cause, phase);
   },
   projections: initProjections,
+  structuredInput: initStructuredInput,
   validateResumeAction,
   assertCatalogTransition: assertInitCatalogTransition,
   matchesCatalogReservation: matchesInitCatalogReservation,

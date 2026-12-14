@@ -45,14 +45,24 @@ observer and lineage rejection, including unchanged local-commit `not_started`
 proof, while replayed completed-session init and accepted streams stay accepted.
 `test/agents/registry.test.js` owns bounded boundary messages and rejection of
 unregistered classes and native text; `test/cli.test.js` owns the printed line.
-`pipelines/polishing/test/recovery.test.js` owns cold persisted FINALIZE
-diagnosis, status and activity, classified and unclassified, without
-finalization acceptance, fingerprints, staging, retry or resume.
+Fast `pipelines/polishing/test/recovery.test.js` covers terminal diagnostic
+disposition with injected effects. Slow
+`pipelines/polishing/test/recovery-effects.slow.test.js` owns reopened
+`FINALIZE` diagnostics in status and activity, including classified and
+unclassified failures with provider text redacted, no accepted finalization
+or finalized fingerprint, no staging, and no retry or resume action. Run it
+when changing persisted polishing finalization diagnostics or their public
+projection.
+Codex and Claude tests prove that a `singleNativeTurn` request rejects a
+non-boolean flag and makes exactly one native turn after context exhaustion,
+an interruption or unavailable continuation, without compaction or
+fresh-session recovery.
 
 ## Permission failure classification
 
-The Claude test also owns factual permission classes through completed and
-failed processes, order-independent mixed batches and local-commit
+The Claude test also owns factual permission classes and native-reason
+binding, with representative failed-process cases where the envelopes converge,
+order-independent mixed batches and local-commit
 `not_started` proof; the registry, persistence, polishing recovery and CLI
 tests own their terminal registration, legacy loading, redaction, cold pause
 and printed line.
@@ -75,13 +85,20 @@ owns composed retry and pause regressions.
 
 ## Restricted-host launchers
 
-Claude restricted-host launcher changes use deterministic public-adapter tests
-with controlled bubblewrap processes for the commit gate. That coverage must
-compare every x64 and arm64 BPF instruction, reject unsupported architectures
-and filter tampering or setup failure, prove direct bubblewrap execution with
-one user namespace and no fallback Claude helper, and retain provider
-connectivity, environment scrubbing, argument rejection before payload
-execution, and the complete command-isolation argument contract.
+Fast `test/agents/claude.test.js` covers shell proof admission with injected
+outcomes, access-specific fallback proof, unsupported architectures, and redacted
+launcher refusal without another turn. The launch-vector fixtures retain one
+user namespace, no fallback Claude helper, provider connectivity, environment
+scrubbing, and the complete command-isolation argument contract.
+Run `npm run test:slow -- test/agents/claude-launcher.slow.test.js` for changes to
+shell authentication, fallback argument validation, filter serialization or
+admission, and direct seccomp execution. Its argument matrix rejects malformed
+and unauthenticated invocations without a payload marker or any bubblewrap
+invocation beyond the three initial probes. The suite compares every x64 and
+arm64 BPF instruction, rejects tampering before bubblewrap starts, and refuses
+access when setup fails. Its "projects native and fallback directory commands
+onto declared outputs only" case runs the generated launcher against fake
+bubblewrap and selects this suite for directory command projection changes.
 Access-policy coverage also proves that one compound `git status`,
 `git branch --show-current`, `git branch -a`, `git remote -v`, `git tag --list`,
 `git log`, `git cat-file`, `git diff --check HEAD`, and `ls` inspection succeeds
@@ -109,55 +126,125 @@ same-destination bind removing a mask,
 weakened restrictions, and symlinked controls must exit before bubblewrap
 starts. A temporary managed-settings directory proves that an administrator
 `bwrapPath`, policy helper, or invalid drop-in leaves every access unavailable
-before any isolation proof starts. A non-file override is modeled by Claude's
-credential denial removing the shell proof: the generated shell must refuse that
-command, run Claude's unsandboxed use, and run the same command through the
-authenticated launcher. Probes require the same refusal with real execution.
+before any isolation proof starts. The fast probe requires `['-c', 'exit 0']`
+without the shell proof and admits otherwise proved access only on exit 125.
+The slow launcher suite models a non-file override by removing the shell proof
+as Claude's credential denial would. The generated shell refuses the command
+without writing its payload marker, permits Claude's unsandboxed use, and runs
+the payload through the authenticated launcher.
 Directory-probe simulations execute the generated probe script against the
 same mount view. A read-only fallback turn proves that Claude's existing
 owner-only temporary self-bind follows the private `/tmp` and `/run` mounts
 while no other allocation path is bound, and that the descriptor bind keeps
 the validated directory when the path is substituted afterward; a substituted
 symlink and a regular file at that destination exit before bubblewrap starts.
-A separate authenticated producer stand-in runs both generated launchers
-against controlled bubblewrap with Claude's end and info sockets as descriptors
-5 and 6. Bubblewrap must receive only the info socket, as descriptor 3 natively and after the filter
-and retained bind descriptors under the fallback, with no `--sync-fd`; its
-record must reach the producer, and the end must arrive only after bubblewrap
-has exited. Killing the launcher while bubblewrap still runs must still close
-the end descriptor. The still-running bubblewrap is registered before that
-kill and, even after a failure, signaled only under its recorded identity;
-after its standard error ends, its process state must show it exiting or gone
-before the launcher and fixtures are removed; uncertain retirement retains
-those fixtures. Producer completion and stderr EOF waits have deadlines. The
-supervisor also records producer and launcher identities, and kills all verified
-owners before awaiting their shared stderr during failure cleanup. An injected
-event regression proves bounded stalled-producer and EOF failure while retaining
-unverified owners. Older programs omitting both options still run without
-forwarding any socket. A closed, standard, non-canonical, swapped, shared,
-repeated or unpaired descriptor, an unsupported descriptor option, a regular file, the launcher's own Node control channel or
-an unrelated process's live control channel relayed as the info descriptor,
+
+Run `npm run test:slow -- test/agents/claude-descriptors.slow.test.js` for
+Claude sandbox descriptor passage, producer authentication, or process
+retirement changes. An authenticated producer stand-in runs both generated
+launchers against controlled bubblewrap with Claude's end and info sockets as
+descriptors 5 and 6. Bubblewrap must receive only the info socket, as descriptor
+3 natively and after the filter and retained bind descriptors under the
+fallback, without `--sync-fd`. The info record must reach the producer, and
+the end must arrive only after bubblewrap has exited. Killing the launcher
+while bubblewrap still runs must still close the end descriptor. The
+supervisor registers the still-running bubblewrap before that kill and
+signals it only under its recorded identity, including during failure cleanup.
+After stderr closes, its process state must show it exiting or gone before
+the launcher and fixtures are removed. Uncertain retirement retains those
+fixtures. Producer completion and stderr EOF waits have deadlines. The
+supervisor also records producer and launcher identities and kills all
+verified owners before awaiting their shared stderr during failure cleanup.
+
+Older programs omitting both options still run without forwarding any socket.
+A closed, standard, non-canonical, swapped, shared, repeated or unpaired
+descriptor, an unsupported descriptor option, a regular file, the launcher's
+own Node control channel or an unrelated process's live control channel
+relayed as the info descriptor,
 a relay of both endpoints whose peers belong to an enclosing supervisor
 without the producer proof, a proof-bearing process that does not match the
 configured producer file, a copied foreign interpreter running the pinned script,
 an interpreter evaluating code with that script path as ordinary argument data,
-and a pair beside a control channel or another
-inherited socket must exit before bubblewrap starts while the producer descriptors end. Named,
-listening and non-Unix sockets fail through the same socket-table rule; they
-are not constructed because host socket policy may forbid it.
+and a pair beside a control channel or another inherited socket must exit
+before bubblewrap starts while the producer descriptors end. The same
+socket-table rule rejects named, listening and non-Unix sockets. Host socket
+policy may forbid constructing those sockets in the fixture.
 Running the pinned shebang script through its pinned interpreter must still
 pass the producer gate, covering both direct and `/usr/bin/env` shebangs.
-Two bounded capability-gated Linux process regressions exercise the installed
-bubblewrap direct-filter boundary without a model request, sleep, retry loop,
-or slow-tier promotion. In the first, read-only and workspace-write fallback
-probes run for real, confirming source changes and pinned-control denial with
-actual syscalls. The second runs both generated launchers with a literal
-Claude TMPDIR and requires a parent-readable cwd receipt, unchanged project
-content, and a hidden restricted-host launcher. They do not replace post-install acceptance: after the
-finalized commit is installed, the supervising agent starts a fresh real Claude
-lazy plan-authoring run and requires preflight to advertise read-only,
-workspace-write, and local-commit access plus a provider response before
-dependent provider work continues.
+
+Fast `test/agents/claude.test.js` injects process and timer events through the
+shared descriptor fixture to prove bounded stalled-producer and EOF failure
+while retaining unverified owners.
+
+The slow launcher suite runs capability-gated read-only and workspace-write
+fallback probes on Linux with installed bubblewrap, confirming source changes
+and pinned-control denial with actual syscalls. The separate installed and live
+gates are covered in the [Claude native evidence map](native-acceptance.md#claude-native-evidence-map).
+
+After the finalized commit is installed, the supervising agent
+starts a fresh real Claude lazy plan-authoring run and requires preflight to
+advertise read-only, workspace-write, and local-commit access plus a provider
+response before dependent provider work continues.
+
+## Native initialization and storage custody
+
+Run `npm run test:slow -- test/agents/claude-storage-lifecycle.slow.test.js` for
+changes to Claude's native startup directory, allocation retirement, or owner
+recovery. A stand-in uses the adapter's launch options under both policies to
+check workspace isolation and storage lifetime. The fixtures use fake bubblewrap,
+an injected temporary parent, and simulated unavailable mount evidence.
+Recovery refuses a substituted allocation and keeps its contents and custody
+record. After process retirement, recovery removes the restored allocation.
+Its "retains retiring directory turns when current controls reference storage
+or cannot be inspected" case keeps completed, failed and malformed-control
+allocations when a changed control references the storage or a malformed
+control cannot be inspected, and selects this suite for directory retirement
+changes.
+
+Run `npm run test:slow -- test/agents/claude-storage.slow.test.js` for changes to
+real-mount storage custody or Claude's temporary storage and cwd receipts.
+The capability-gated Linux tests use real mounts in a private namespace.
+The custody fixtures refuse bind aliases and file and directory mounts.
+The receipt test runs both generated launchers with a literal Claude `TMPDIR`.
+It requires a parent-readable cwd receipt, unchanged project bytes, and a
+hidden restricted-host launcher.
+
+Fast `test/agents/claude.test.js` retains injected storage refusal and cleanup
+disposition, along with failure precedence, redaction, session lineage, mount
+vectors, and capacity. The fixture uses the test-only `storageEvidence` option
+to simulate an unavailable mount table. The adapter rejects invalid options
+at construction and retains the allocation and its record when an injected
+reader reports contradictory evidence after a turn.
+
+Fast `test/agents/claude-storage-tree.test.js` checks pre-deletion mount evidence
+using synthetic rows and injected `fdinfo` text. It covers per-binding `proved`
+and `unavailable` evidence, proof through the effective descriptor row for a
+mounted exclusion, and refusals that need no mount table. It also checks known
+overlaps alongside unavailable bindings, opaque exact-path roots on any
+device, and refusals when evidence is lost or gained on recheck.
+
+Fast `test/agents/claude-storage.test.js` checks that recovery refusals keep
+bytes and records under both evidence classes and that removal forwards its
+evidence readers. `test/support/claude-storage-evidence.js` provides shared
+readers and the recovery registry fixture. The separate installed and live
+acceptance remains opt-in.
+
+## Settings capacity
+
+Fast `test/platform/owned-process.test.js` owns the auxv capacity parser and a
+model-free native boundary: with proven aggregate headroom, an owned vector at
+capacity launches, one byte over fails with `E2BIG`, and a control with the same
+footprint split below the per-string limit succeeds. It skips with a stated reason
+only for unknown capacity or missing headroom. Fast `test/agents/claude.test.js`
+owns settings measured from the serialized payload on the unowned route (exact
+limit with every protection, one byte over with settled storage, the
+pre-allocation lower bound), the fixture-only owned route and its `{}` control,
+unknown capacity, route selection, option validation, path-free messages and
+local-commit `not_started` proof. The registry, stop-retention, commit-safety and
+provider-policy tests own registration, reduced COMMIT stop evidence, protected
+non-retryable pause publication and one-call `FAILED` CLI/MCP parity. The slow
+`test/runner-effects.slow.test.js` variant owns interrupted publication and cold
+recovery through the real store. Native Claude acceptance remains opt-in.
 
 ## Directory policies and scoped adapters
 

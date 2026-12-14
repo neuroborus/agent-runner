@@ -4,6 +4,7 @@ import {
   CLAUDE_BACKEND_ID,
   CLAUDE_STORAGE_IDENTITY,
   recoverClaudeStorage,
+  reconcileClaudeStorageAbsence,
   CLAUDE_FAILURE_CLASSES,
   assertClaudeWorkspaceReady,
   classifyClaudeFailure,
@@ -12,7 +13,10 @@ import {
 } from "./claude/index.js";
 import {
   CODEX_BACKEND_ID,
+  CODEX_STORAGE_IDENTITY,
+  recoverCodexWorkspaceStorage,
   CODEX_FAILURE_CLASSES,
+  CODEX_NATIVE_LOSS_CLASSES,
   assertCodexWorkspaceReady,
   classifyCodexFailure,
   createCodexAdapter,
@@ -108,6 +112,10 @@ const BUILTIN_PROVIDER_DESCRIPTORS = Object.freeze([
   Object.freeze({
     id: CODEX_BACKEND_ID,
     assertWorkspaceReady: assertCodexWorkspaceReady,
+    resources: Object.freeze({
+      identity: CODEX_STORAGE_IDENTITY,
+      recover: recoverCodexWorkspaceStorage,
+    }),
     createAdapter: createCodexAdapter,
     clientAttribution: Object.freeze({ supportsCustom: true }),
     validateExecutionOptions: validateCodexExecutionOptions,
@@ -119,6 +127,7 @@ const BUILTIN_PROVIDER_DESCRIPTORS = Object.freeze([
     sourceSession: Object.freeze({ fork: true }),
     failures: Object.freeze({
       classes: new Set(CODEX_FAILURE_CLASSES),
+      nativeLossClasses: new Set(CODEX_NATIVE_LOSS_CLASSES),
       classify: classifyCodexFailure,
     }),
   }),
@@ -128,6 +137,7 @@ const BUILTIN_PROVIDER_DESCRIPTORS = Object.freeze([
     resources: Object.freeze({
       identity: CLAUDE_STORAGE_IDENTITY,
       recover: recoverClaudeStorage,
+      reconcileAbsence: reconcileClaudeStorageAbsence,
     }),
     createAdapter: createClaudeAdapter,
     clientAttribution: Object.freeze({ supportsCustom: false }),
@@ -145,6 +155,33 @@ const BUILTIN_PROVIDER_DESCRIPTORS = Object.freeze([
   }),
 ]);
 
+function normalizeResources(value, path) {
+  if (value === undefined) return undefined;
+  const invalid = () =>
+    new ProviderRegistryError(`${path}.resources is invalid.`);
+  if (
+    !isRecord(value) ||
+    Reflect.ownKeys(value).some(
+      (key) => !["identity", "recover", "reconcileAbsence"].includes(key),
+    ) ||
+    !Object.hasOwn(value, "identity") ||
+    !Object.hasOwn(value, "recover")
+  )
+    throw invalid();
+  const { identity, recover } = value;
+  if (
+    typeof identity !== "string" ||
+    !/^[a-f0-9]{64}$/u.test(identity) ||
+    typeof recover !== "function"
+  )
+    throw invalid();
+  if (!Object.hasOwn(value, "reconcileAbsence"))
+    return Object.freeze({ identity, recover });
+  const { reconcileAbsence } = value;
+  if (typeof reconcileAbsence !== "function") throw invalid();
+  return Object.freeze({ identity, recover, reconcileAbsence });
+}
+
 function normalizeDescriptor(value, index) {
   const path = `providerDescriptors[${index}]`;
   if (
@@ -152,12 +189,6 @@ function normalizeDescriptor(value, index) {
     !BACKEND_ID_PATTERN.test(value.id) ||
     (value.assertWorkspaceReady !== undefined &&
       typeof value.assertWorkspaceReady !== "function") ||
-    (value.resources !== undefined &&
-      (!isRecord(value.resources) ||
-        Reflect.ownKeys(value.resources).length !== 2 ||
-        typeof value.resources.identity !== "string" ||
-        !/^[a-f0-9]{64}$/u.test(value.resources.identity) ||
-        typeof value.resources.recover !== "function")) ||
     typeof value.createAdapter !== "function" ||
     !isRecord(value.clientAttribution) ||
     Reflect.ownKeys(value.clientAttribution).length !== 1 ||
@@ -178,7 +209,9 @@ function normalizeDescriptor(value, index) {
     !isRecord(value.sourceSession) ||
     typeof value.sourceSession.fork !== "boolean" ||
     !isRecord(value.failures) ||
-    Reflect.ownKeys(value.failures).length !== 2 ||
+    Reflect.ownKeys(value.failures).some(
+      (field) => !["classes", "classify", "nativeLossClasses"].includes(field),
+    ) ||
     !Object.hasOwn(value.failures, "classes") ||
     !Object.hasOwn(value.failures, "classify") ||
     !(value.failures.classes instanceof Set) ||
@@ -188,23 +221,22 @@ function normalizeDescriptor(value, index) {
         typeof failureClass !== "string" ||
         !FAILURE_CLASS_PATTERN.test(failureClass),
     ) ||
+    (Object.hasOwn(value.failures, "nativeLossClasses") &&
+      (!(value.failures.nativeLossClasses instanceof Set) ||
+        [...value.failures.nativeLossClasses].some(
+          (entry) => !value.failures.classes.has(entry),
+        ))) ||
     typeof value.failures.classify !== "function"
   ) {
     throw new ProviderRegistryError(`${path} is invalid.`);
   }
+  const resources = normalizeResources(value.resources, path);
   return Object.freeze({
     id: value.id,
     ...(value.assertWorkspaceReady === undefined
       ? {}
       : { assertWorkspaceReady: value.assertWorkspaceReady }),
-    ...(value.resources === undefined
-      ? {}
-      : {
-          resources: Object.freeze({
-            identity: value.resources.identity,
-            recover: value.resources.recover,
-          }),
-        }),
+    ...(resources === undefined ? {} : { resources }),
     createAdapter: value.createAdapter,
     clientAttribution: Object.freeze({
       supportsCustom: value.clientAttribution.supportsCustom,
@@ -218,6 +250,9 @@ function normalizeDescriptor(value, index) {
     sourceSession: Object.freeze({ fork: value.sourceSession.fork }),
     failures: Object.freeze({
       classes: readonlySet(value.failures.classes),
+      ...(value.failures.nativeLossClasses === undefined
+        ? {}
+        : { nativeLossClasses: readonlySet(value.failures.nativeLossClasses) }),
       classify: value.failures.classify,
     }),
   });
@@ -350,6 +385,9 @@ export function createProviderRegistry(
         PROVIDER_NEUTRAL_LAUNCH_FAILURE_CLASSES.includes(value) ||
         normalized.some((descriptor) => descriptor.failures.classes.has(value))
       );
+    },
+    isNativeLossClass(backend, value) {
+      return get(backend)?.failures.nativeLossClasses?.has(value) === true;
     },
   });
 }

@@ -1,13 +1,21 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
+import { CLAUDE_STORAGE_IDENTITY } from "../../src/agents/claude/index.js";
 import { createOwnershipDiagnostic } from "../../src/platform/index.js";
 import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 
 import {
+  createRunner,
+  createRunStore,
   DETACHED_RUNTIME_COMPATIBILITY_TOKEN,
+  getPipeline,
+  main,
   RUNTIME_VERSION_SKEW_EXIT_CODE,
 } from "../../src/index.js";
 import {
@@ -24,6 +32,56 @@ import {
 } from "../../src/state/index.js";
 
 const RUN_ID = "11111111-1111-4111-8111-111111111111";
+
+test("terminal native process loss projects only the bounded MCP diagnosis", async () => {
+  const run = {
+    runId: RUN_ID,
+    revision: 5,
+    pipelineId: "plan-execution",
+    taskPath: "/task",
+    activeTurn: null,
+    executionProcess: null,
+    pipelineState: { workflowState: "FAILED", completedCommits: [] },
+    pause: {
+      reason: "internal_failure",
+      code: "ERR_NATIVE_WRITABLE_TURN_LOST",
+      diagnosticClass: "app_server_unexpected_close",
+    },
+    observations: {
+      omittedAttempts: 0,
+      attempts: [
+        {
+          role: "worker",
+          checkpoint: "implement:workspace-write:commit:1",
+          id: 3,
+          status: "failed",
+          accounting: "incomplete",
+          incomplete: true,
+          observations: [],
+          writableTurnLoss: {
+            failure: { failureClass: "app_server_unexpected_close" },
+          },
+        },
+      ],
+    },
+    processOutcome: { exitCode: 23 },
+    providerMessage: "private frame",
+  };
+  const control = createMcpControlPlane({
+    runner: { status: async () => ({ run, directoryPath: "/state/run" }) },
+    runStore: { inspectRunLeaseOwner: async () => ({ status: "none" }) },
+  });
+  const status = await control.runStatus({ runId: RUN_ID });
+  assert.equal(status.status, "FAILED");
+  assert.equal(status.pause.code, "ERR_NATIVE_WRITABLE_TURN_LOST");
+  assert.match(status.pause.explanation, /app_server_unexpected_close/u);
+  assert.deepEqual(status.pause.nextActions, []);
+  assert.equal(status.pause.resumeState, null);
+  assert.doesNotMatch(
+    JSON.stringify(status),
+    /writableTurnLoss|processOutcome|private frame/u,
+  );
+});
 
 test("MCP exposes only proved observation exhaustion as a retryable tool result", async (t) => {
   let failure;
@@ -203,6 +261,119 @@ test("status and wait expose bounded observation evidence without private run or
   assert.deepEqual(waited.observations, status.observations);
 });
 
+test("status reports journaled agent environment cleanup only for the unchanged current resource", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "environment-cleanup-"));
+  let lease;
+  let store;
+  let runId;
+  t.after(async () => {
+    try {
+      if (lease !== undefined) {
+        // A failed assertion can leave a synthetic allocation recorded.
+        if ((await store.loadRun(runId)).executionResource !== null)
+          await store.recordExecutionResource(lease, null);
+        await lease.release();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+  const projectPath = join(root, "project");
+  const stateRoot = join(root, "state");
+  await mkdir(projectPath);
+  // Synthetic owner facts; no host boot, PID or liveness state is consulted.
+  const storeOptions = {
+    stateRoot,
+    hostName: "fixture-host",
+    processId: 100,
+    processIsAlive: (pid) => pid === 100,
+    processIdentity: (pid) => ({
+      bootId: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+      startTicks: String(pid),
+    }),
+  };
+  store = createRunStore(storeOptions);
+  const pipeline = getPipeline("plan-authoring");
+  const created = await store.createRun({
+    pipelineId: pipeline.id,
+    pipelineStateVersion: pipeline.stateVersion,
+    projectPath,
+    taskPath: projectPath,
+    roles: Object.fromEntries(
+      pipeline.roles.map((role) => [role, { backend: "claude" }]),
+    ),
+    counters: {},
+    hashes: {},
+    pipelineState: pipeline.workflow.createState(),
+  });
+  ({ lease } = created);
+  ({ runId } = created.state);
+  // Synthetic allocations only; nothing is created below this root.
+  const storagePath = join(root, "claude-storage");
+  const allocation = (id) => ({
+    id,
+    hostname: "fixture-host",
+    commandIdentity: CLAUDE_STORAGE_IDENTITY,
+    phase: "allocating",
+    root: { path: storagePath, device: "1", inode: "2" },
+    directory: null,
+  });
+  const firstId = "33333333-3333-4333-8333-333333333333";
+  const inspect = async (runStore = store) => {
+    const runner = createRunner({ runStore });
+    const status = await createMcpControlPlane({ runner, runStore }).runStatus({
+      runId,
+    });
+    let output = "";
+    assert.equal(
+      await main(["status", "--run", runId], {
+        runner,
+        stdout: { write: (chunk) => (output += chunk) },
+        stderr: { write: (chunk) => assert.fail(chunk) },
+      }),
+      0,
+    );
+    return { status, output };
+  };
+  const line =
+    "Agent environment cleanup is pending for the current execution resource.";
+  const assertAbsent = ({ status, output }) => {
+    assert.equal(status.environmentCleanup, null);
+    assert.ok(!output.includes(line));
+  };
+
+  await store.recordExecutionResource(lease, allocation(firstId));
+  assertAbsent(await inspect());
+  await store.transitionRun(
+    lease,
+    {},
+    {
+      activity: {
+        actor: "runner",
+        phase: "environment",
+        kind: "cleanup-pending",
+        message:
+          "Agent environment_cleanup remains pending before checkpoint acceptance.",
+      },
+    },
+  );
+  const pending = await inspect(createRunStore(storeOptions));
+  assert.deepEqual(pending.status.environmentCleanup, { status: "pending" });
+  assert.equal(pending.status.storageCustody, null);
+  assert.ok(pending.output.includes(line));
+  for (const value of [storagePath, firstId, "Resume"])
+    assert.ok(!pending.output.includes(value));
+
+  await store.recordExecutionResource(lease, null);
+  assertAbsent(await inspect());
+  await store.recordExecutionResource(
+    lease,
+    allocation("44444444-4444-4444-8444-444444444444"),
+  );
+  assertAbsent(await inspect(createRunStore(storeOptions)));
+  await store.recordExecutionResource(lease, null);
+});
+
 test("empty checkpoint projections preserve terminal, input and conservative ownership semantics", async () => {
   const run = {
     runId: RUN_ID,
@@ -368,8 +539,17 @@ test("admits a detached child only after its identity is durable", async () => {
     },
   });
   const launch = createDetachedLauncher({
+    environment: {
+      [DETACHED_RUNTIME_COMPATIBILITY_ENV]: "stale-compatibility",
+      [DETACHED_STOP_CHECKPOINT_ENV]: "3",
+    },
     spawnProcess(_command, _args, options) {
       assert.deepEqual(options.stdio, ["ignore", "ignore", "ignore", "ipc"]);
+      assert.deepEqual(options.env, {
+        AGENT_RUNNER_PARENT_DISPATCH: "1",
+        [DETACHED_RUNTIME_COMPATIBILITY_ENV]:
+          DETACHED_RUNTIME_COMPATIBILITY_TOKEN,
+      });
       queueMicrotask(() => {
         child.emit("spawn");
         child.emit("message", { type: "dispatch-listening" });
@@ -526,12 +706,22 @@ test("MCP separates dispatch exit facts from safe correlated causes and leaves f
     explanation: "The saved run journal is invalid.",
     ownershipDiagnostic: null,
   };
+  const policyCause = {
+    stage: "checkpoint-continuation",
+    code: "ERR_PROVIDER_POLICY_CHANGED",
+    explanation: "The frozen provider policy changed.",
+    ownershipDiagnostic: null,
+  };
+  const otherRun = "22222222-2222-4222-8222-222222222222";
+  const policyGuidance = `Detached continuation for run ${RUN_ID} exited before durable acknowledgement. The run's frozen provider policy cannot be refreshed; retry the same idempotency key only after the provider and workspace readiness it recorded is restored. Otherwise inspect run ${RUN_ID} with run_status and cancel it with run_cancel at the inspected revision; after cancellation settles, start a replacement run with a new idempotency key.`;
   for (const [
     exitCode,
     signal,
     diagnostic,
     admissionFailure = false,
     inspection,
+    stop = false,
+    worktreeOwner = null,
   ] of [
     [1, null, cause],
     [0, null, null],
@@ -539,6 +729,9 @@ test("MCP separates dispatch exit facts from safe correlated causes and leaves f
     [RUNTIME_VERSION_SKEW_EXIT_CODE, null, null, true],
     [1, null, journalCause, false, "status"],
     [null, "SIGTERM", journalCause, false, "proof"],
+    [1, null, policyCause],
+    [1, null, policyCause, false, undefined, false, otherRun],
+    [1, null, policyCause, false, undefined, true],
   ]) {
     let completed = false;
     let released = false;
@@ -573,6 +766,17 @@ test("MCP separates dispatch exit facts from safe correlated causes and leaves f
               pause: null,
               pipelineId: "plan-authoring",
               pipelineState: { workflowState: "CLARIFY" },
+              ...(worktreeOwner === null
+                ? {}
+                : { workspace: { lease: "exclusive", leasePath: "/lease" } }),
+              ...(stop
+                ? {
+                    stopRequest: {
+                      reconciledRevision: null,
+                      checkpoint: { revision: 1 },
+                    },
+                  }
+                : {}),
             },
           };
         },
@@ -586,6 +790,11 @@ test("MCP separates dispatch exit facts from safe correlated causes and leaves f
         },
         async runLeaseOwnerIsLive() {
           return false;
+        },
+        async worktreeLeaseOwner(leasePath, id) {
+          assert.deepEqual([leasePath, id], ["/lease", RUN_ID]);
+          // Only the post-exit inspection sees the conflicting owner.
+          return launched ? worktreeOwner : null;
         },
         async inspectDispatchOwner() {
           return "live";
@@ -651,6 +860,25 @@ test("MCP separates dispatch exit facts from safe correlated causes and leaves f
         diagnostic?.explanation ?? "The recovery cause is unavailable.",
       ),
     );
+    if (diagnostic === policyCause && !stop) {
+      assert.equal(
+        response.structuredContent.message,
+        `${policyGuidance}${worktreeOwner === null ? "" : ` The conflicting canonical worktree lease belongs to run ${worktreeOwner}.`} ${policyCause.explanation}`,
+      );
+      assert.doesNotMatch(
+        response.structuredContent.message,
+        /; retry the same idempotency key\./u,
+      );
+    } else
+      assert.doesNotMatch(
+        response.structuredContent.message,
+        /cannot be refreshed/u,
+      );
+    if (stop)
+      assert.equal(
+        response.structuredContent.message,
+        `Detached stop reconciliation for run ${RUN_ID} exited before durable stop settlement; retry the same idempotency key. ${policyCause.explanation}`,
+      );
     assert.doesNotMatch(
       JSON.stringify(response),
       /private|transcript|processIdentity/u,

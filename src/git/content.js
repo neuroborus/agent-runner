@@ -4,6 +4,7 @@ import { lstat, open, readlink, realpath } from "node:fs/promises";
 import { dirname, relative, resolve, sep } from "node:path";
 
 import {
+  decodeLine,
   decodeNullList,
   decodeUtf8,
   GitSafetyError,
@@ -153,7 +154,7 @@ function metadataChanged(before, after) {
   );
 }
 
-async function hashRegularFile(filePath, includeContent = false) {
+async function hashRegularFile(filePath, { includeContent, includeGitMode }) {
   try {
     let handle;
     try {
@@ -177,9 +178,14 @@ async function hashRegularFile(filePath, includeContent = false) {
       ) {
         throw snapshotRace();
       }
+      const mode = (before.mode & 0o111n) === 0n ? "100644" : "100755";
+      const gitMode = (before.mode & 0o100n) === 0n ? "100644" : "100755";
       return {
         hash: hash.digest("hex"),
-        mode: Number(before.mode & 0o111n) === 0 ? "100644" : "100755",
+        mode,
+        // Keep the historical mode in fingerprints. Git's owner-execute mode
+        // is transient evidence for literal and staged entry comparisons.
+        ...(includeGitMode && gitMode !== mode ? { gitMode } : {}),
         size: Number(before.size),
         ...(includeContent ? { content: Buffer.concat(chunks) } : {}),
       };
@@ -344,6 +350,141 @@ export async function inspectPathAtRoot(
   });
 }
 
+export async function inspectPathMetadataAtRoot(
+  { currentHead, runGit },
+  repositoryPath,
+  requestedPath,
+) {
+  const { relativePath } = await normalizeRepositoryPath(
+    repositoryPath,
+    requestedPath,
+  );
+  const verify = await inspectContentDirectories(repositoryPath, [
+    `${relativePath}/`,
+  ]);
+  const head = await currentHead(repositoryPath);
+  const treeEntries = async (tree, path) => {
+    if (tree === null) return [];
+    const result = await runGit(repositoryPath, [
+      "--no-replace-objects",
+      "ls-tree",
+      "-z",
+      tree,
+      "--",
+      literalPathspec(path),
+    ]);
+    return decodeNullList(result.stdout, "Git tree entries");
+  };
+  let supportsSparseListing = true;
+  const listIndex = async (args) => {
+    if (supportsSparseListing) {
+      const result = await runGit(
+        repositoryPath,
+        [
+          "-c",
+          "sparse.expectFilesOutsideOfPatterns=true",
+          "ls-files",
+          "--sparse",
+          ...args,
+        ],
+        { allowedExitCodes: [0, 129] },
+      );
+      if (result.exitCode === 0) return result.stdout;
+      if (
+        !/^error: unknown option `sparse'\n/u.test(result.stderr.toString())
+      ) {
+        throw new GitSafetyError("Git command failed.", {
+          code: "ERR_GIT_COMMAND_FAILED",
+        });
+      }
+      supportsSparseListing = false;
+    }
+    // A plain listing can expand sparse directories. Keep the real index
+    // selected but make all object stores and transports unavailable. Linux
+    // fdinfo contains only descriptor metadata, with no Git object fanout.
+    const result = await runGit(
+      repositoryPath,
+      ["-c", "core.sparseCheckout=false", "ls-files", ...args],
+      {
+        allowedExitCodes: [0, 128],
+        extraEnv: {
+          GIT_ALTERNATE_OBJECT_DIRECTORIES: "",
+          GIT_ALLOW_PROTOCOL: "",
+          GIT_NO_LAZY_FETCH: "1",
+          GIT_OBJECT_DIRECTORY: "/proc/self/fdinfo",
+        },
+      },
+    );
+    // Git can report a missing sparse tree on stderr and still exit zero.
+    if (result.exitCode !== 0 || result.stderr.length !== 0)
+      throw new GitSafetyError(
+        "Git could not complete the legacy index query without object access.",
+        { code: "ERR_UNSUPPORTED_GIT_PATH" },
+      );
+    return result.stdout;
+  };
+  const paths = [];
+  for (let path = relativePath; path !== "."; path = dirname(path))
+    paths.push(path);
+  let sparseDirectory = null;
+  let tracked = false;
+  // Find a containing sparse directory before asking Git for entries beneath it.
+  for (const path of paths.reverse()) {
+    const target = path === relativePath;
+    let indexEntries;
+    if (sparseDirectory !== null) {
+      indexEntries = await treeEntries(
+        sparseDirectory.tree,
+        path.slice(sparseDirectory.prefix.length),
+      );
+    } else {
+      const args = ["--stage", "-z", "--", literalPathspec(path)];
+      if (!target) {
+        // Exclude descendants while retaining exact entries, including sparse
+        // directories whose index names end with a slash.
+        const escapedPath = path.replace(/[\\*?[]/gu, "\\$&");
+        args.push(
+          `:(top,glob,exclude)${escapedPath}/**/?*`,
+          `:(top,glob,exclude)${escapedPath}/?*/**`,
+        );
+      }
+      indexEntries = decodeNullList(await listIndex(args), "Git index entries");
+      if (!target) {
+        const prefix = `${path}/`;
+        const directoryEntry = indexEntries.find(
+          (entry) => entry.slice(entry.indexOf("\t") + 1) === prefix,
+        );
+        if (directoryEntry !== undefined) {
+          const match = /^040000 ([a-f0-9]{40}(?:[a-f0-9]{24})?) 0\t/u.exec(
+            directoryEntry,
+          );
+          if (match === null) {
+            throw new GitSafetyError("Git sparse index entry is invalid.", {
+              code: "ERR_UNSUPPORTED_GIT_PATH",
+            });
+          }
+          sparseDirectory = { prefix, tree: match[1] };
+        }
+      }
+    }
+    const headEntries = await treeEntries(head, path);
+    if (
+      [indexEntries, headEntries].some((entries) =>
+        entries.some((entry) => entry.startsWith("160000 ")),
+      )
+    )
+      throw unsupportedNestedRepository();
+    if (target) tracked = indexEntries.length > 0 || headEntries.length > 0;
+  }
+  const ignored = await runGit(
+    repositoryPath,
+    ["check-ignore", "--no-index", "-q", "--", `./${relativePath}`],
+    { allowedExitCodes: [0, 1] },
+  );
+  await verify();
+  return Object.freeze({ tracked, ignored: ignored.exitCode === 0 });
+}
+
 export async function normalizeAllowedPaths(repositoryPath, allowedPaths) {
   const locations = await Promise.all(
     allowedPaths.map((path) => normalizeRepositoryPath(repositoryPath, path)),
@@ -357,11 +498,14 @@ export async function fileContentEntry(
   absolutePath,
   path,
   metadata,
-  { includeContent = false } = {},
+  { includeContent = false, includeGitMode = false } = {},
 ) {
   if (metadata.isFile()) {
     return Object.freeze({
-      ...(await hashRegularFile(absolutePath, includeContent)),
+      ...(await hashRegularFile(absolutePath, {
+        includeContent,
+        includeGitMode,
+      })),
       kind: "file",
       path,
     });
@@ -395,7 +539,7 @@ export async function contentEntry(
   context,
   repositoryPath,
   path,
-  { missingAllowed, includeContent = false },
+  { missingAllowed, includeContent = false, includeGitMode = false },
 ) {
   const absolutePath = resolve(repositoryPath, ...path.split("/"));
   if (
@@ -419,6 +563,7 @@ export async function contentEntry(
   }
   const file = await fileContentEntry(absolutePath, path, metadata, {
     includeContent,
+    includeGitMode,
   });
   if (file !== null) return file;
   if (metadata.isDirectory()) {
@@ -585,19 +730,69 @@ async function stagedEntriesAtRoot(
   return { changedPaths, entries };
 }
 
+// Unlike check-attr's display values, this reports Git's effective text action.
+export async function effectiveLineEndingAttribute(
+  runGit,
+  repositoryPath,
+  path,
+) {
+  const { stdout } = await runGit(repositoryPath, [
+    "ls-files",
+    "--eol",
+    "-z",
+    "--",
+    literalPathspec(path),
+  ]);
+  if (stdout.length === 0) return null;
+  const records = decodeNullList(stdout, "Git line endings");
+  if (records.length !== 1 || stdout.at(-1) !== 0) return null;
+  const match =
+    /^i\/(?:-text|none|lf|crlf|mixed)? +w\/(?:-text|none|lf|crlf|mixed)? +attr\/([^\t]*)\t(.*)$/su.exec(
+      records[0],
+    );
+  return match?.[2] === path ? match[1].trimEnd() : null;
+}
+
+export function withGitMode(entry) {
+  return entry.gitMode === undefined
+    ? entry
+    : { ...entry, mode: entry.gitMode };
+}
+
+function hashGitModeEntries(entries) {
+  return hashEntries(entries.map(withGitMode));
+}
+
+export async function gitTrustsExecutableBit(runGit, repositoryPath) {
+  const { stdout } = await runGit(
+    repositoryPath,
+    ["config", "--type=bool", "--default=true", "--get", "core.filemode"],
+    { extraEnv: { GIT_CONFIG: undefined } },
+  );
+  return decodeLine(stdout, "core.filemode") === "true";
+}
+
 export async function stagedContentMatchesAtRoot(
   context,
   repositoryPath,
   allowedPaths,
   fingerprint,
+  gitModeFingerprint,
 ) {
   const { runGit, hashCheckin } = context;
   const worktree = await inspectContentChangesAtRoot(
     context,
     repositoryPath,
     allowedPaths,
+    { includeGitMode: gitModeFingerprint !== undefined },
   );
-  if (worktree.contentFingerprint !== fingerprint) return false;
+  if (
+    worktree.contentFingerprint !== fingerprint ||
+    (gitModeFingerprint !== undefined &&
+      (worktree.hasHiddenGitModeChanges ||
+        worktree.gitModeFingerprint !== gitModeFingerprint))
+  )
+    return false;
   const { changedPaths, entries } = await stagedEntriesAtRoot(
     context,
     repositoryPath,
@@ -612,10 +807,15 @@ export async function stagedContentMatchesAtRoot(
       indexContentEntry(runGit, repositoryPath, path, entries.get(path)),
     ),
   );
-  if (hashEntries(staged) === fingerprint) return true;
-  const accepted = new Map(
-    worktree.entries.map((entry) => [entry.path, entry]),
-  );
+  const useGitMode =
+    worktree.entries.some((entry) => entry.gitMode !== undefined) &&
+    (await gitTrustsExecutableBit(runGit, repositoryPath));
+  const comparable = useGitMode
+    ? worktree.entries.map(withGitMode)
+    : worktree.entries;
+  if (hashEntries(staged) === (useGitMode ? gitModeFingerprint : fingerprint))
+    return true;
+  const accepted = new Map(comparable.map((entry) => [entry.path, entry]));
   if (accepted.size !== staged.length) return false;
   let configuration;
   for (const stored of staged) {
@@ -625,25 +825,12 @@ export async function stagedContentMatchesAtRoot(
     if (entriesMatch(entry, stored)) continue;
     if (entry.kind !== "file" || entries.get(entry.path).objectId.length !== 40)
       return false;
-    const pathspec = literalPathspec(entry.path);
-    const eol = await runGit(repositoryPath, [
-      "ls-files",
-      "--eol",
-      "-z",
-      "--",
-      pathspec,
-    ]);
-    const records = decodeNullList(eol.stdout, "Git line endings");
-    if (records.length !== 1 || eol.stdout.at(-1) !== 0) return false;
-    const match =
-      /^i\/(?:-text|none|lf|crlf|mixed)? +w\/(?:-text|none|lf|crlf|mixed)? +attr\/([^\t]*)\t(.*)$/su.exec(
-        records[0],
-      );
-    const attributes = match?.[1].replace(/ +$/u, "");
-    if (
-      match?.[2] !== entry.path ||
-      !["text", "text eol=lf", "text eol=crlf"].includes(attributes)
-    )
+    const attributes = await effectiveLineEndingAttribute(
+      runGit,
+      repositoryPath,
+      entry.path,
+    );
+    if (!["text", "text eol=lf", "text eol=crlf"].includes(attributes))
       return false;
     // check-attr takes literal filenames, unlike ls-files pathspecs.
     const result = await runGit(repositoryPath, [
@@ -683,8 +870,9 @@ export async function stagedContentMatchesAtRoot(
     const candidate = await contentEntry(context, repositoryPath, entry.path, {
       missingAllowed: false,
       includeContent: true,
+      includeGitMode: useGitMode,
     });
-    if (!entriesMatch(candidate, entry)) return false;
+    if (!entriesMatch(withGitMode(candidate), entry)) return false;
     if (
       (await hashCheckin(
         repositoryPath,
@@ -752,11 +940,11 @@ export async function isFullStagingAtRoot(
   );
 }
 
-async function inspectContentChangesAtRoot(
+export async function inspectContentChangesAtRoot(
   context,
   repositoryPath,
   allowedPaths,
-  { baseHead } = {},
+  { baseHead, observePaths, includeGitMode = false } = {},
 ) {
   const { currentHead, runGit } = context;
   const excludedPaths = new Set(allowedPaths);
@@ -772,6 +960,7 @@ async function inspectContentChangesAtRoot(
       ...(await supportedTrackedPaths(context, repositoryPath, current)),
     );
   }
+  await observePaths?.(sourcePaths);
   const trackedResult =
     head === null
       ? await runGit(repositoryPath, ["ls-files", "--cached", "-z"])
@@ -793,9 +982,16 @@ async function inspectContentChangesAtRoot(
     "--exclude-standard",
     "-z",
   ]);
+  const untrackedSelection = decodeNullList(
+    untrackedResult.stdout,
+    "Untracked Git paths",
+  );
+  await observePaths?.(
+    untrackedSelection.map((path) => path.replace(/\/$/u, "")),
+  );
   const verifyDirectories = await inspectContentDirectories(repositoryPath, [
     ...sourcePaths,
-    ...decodeNullList(untrackedResult.stdout, "Untracked Git paths"),
+    ...untrackedSelection,
   ]);
   const indexResult = await runGit(repositoryPath, ["ls-files", "-v", "-z"]);
   const trackedPaths = new Set(
@@ -803,6 +999,7 @@ async function inspectContentChangesAtRoot(
       (path) => !excludedPaths.has(path),
     ),
   );
+  const hiddenGitModeChanges = [];
   for (const path of hiddenIndexPaths(indexResult.stdout)) {
     if (excludedPaths.has(path) || trackedPaths.has(path)) {
       continue;
@@ -814,6 +1011,7 @@ async function inspectContentChangesAtRoot(
     const entry = await contentEntry(context, repositoryPath, path, {
       allowedPaths,
       missingAllowed: true,
+      includeGitMode,
     });
     const headEntry = await headContentEntry(
       context,
@@ -823,12 +1021,15 @@ async function inspectContentChangesAtRoot(
     );
     if (!entriesMatch(entry, headEntry)) {
       trackedPaths.add(path);
+    } else if (includeGitMode && !entriesMatch(withGitMode(entry), headEntry)) {
+      // Owner-only differences belong to polishing's separate mode evidence.
+      hiddenGitModeChanges.push(entry);
     }
   }
   const untrackedPaths = [
     ...new Set(
-      decodeNullList(untrackedResult.stdout, "Untracked Git paths").map(
-        (path) => (path.endsWith("/") ? path.slice(0, -1) : path),
+      untrackedSelection.map((path) =>
+        path.endsWith("/") ? path.slice(0, -1) : path,
       ),
     ),
   ].filter((path) => !excludedPaths.has(path));
@@ -837,6 +1038,7 @@ async function inspectContentChangesAtRoot(
     const entry = await contentEntry(context, repositoryPath, path, {
       allowedPaths,
       missingAllowed: true,
+      includeGitMode,
     });
     if (head !== null || entry.kind !== "deleted") {
       trackedEntries.push(entry);
@@ -848,6 +1050,7 @@ async function inspectContentChangesAtRoot(
       await contentEntry(context, repositoryPath, path, {
         allowedPaths,
         missingAllowed: false,
+        includeGitMode,
       }),
     );
   }
@@ -864,6 +1067,15 @@ async function inspectContentChangesAtRoot(
     trackedContentFingerprint: hashEntries(trackedEntries),
     untrackedContentFingerprint: hashEntries(untrackedEntries),
     entries: Object.freeze([...combinedEntries.values()]),
+    ...(includeGitMode
+      ? {
+          gitModeFingerprint: hashGitModeEntries([
+            ...combinedEntries.values(),
+            ...hiddenGitModeChanges,
+          ]),
+          hasHiddenGitModeChanges: hiddenGitModeChanges.length > 0,
+        }
+      : {}),
   });
 }
 

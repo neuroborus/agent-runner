@@ -19,7 +19,13 @@ For PRODUCT_DECISION_REQUIRED, set questions to [] and reason to ""; use the pro
 
 const VALIDATION_INFRASTRUCTURE_INSTRUCTIONS = `Validation infrastructure means files that own validation commands, discovery, runners, configuration, or mandatory finalization guidance. Exclude ordinary source, individual tests, fixtures, and generated output merely consumed by checks. Classify by the file's responsibility, not its name or extension.`;
 
-const PROCEDURE_ORDER_INSTRUCTIONS = `Preserve project-defined first, final and relative-order constraints in the declared inventory and ordered evidence, including current-inventory reordering and amendments. Additions are not automatically appended: position supplemental checks where project inventory constraints require them, retaining every established check identity, exact command and obligation. Reordering the current inventory never rewrites original discovery or future assignments. Inventory and evidence order are not a global physical command timeline and array order proves no execution sequence. Preserve each check's existing executor and checkpoint: Worker runs agent-owned checks in FINALIZE and reports reserved checks NOT_RUN; Runner executes their frozen vectors after Worker returns and replaces placeholders in inventory positions under unchanged-content and infrastructure guards. Do not invent a later Worker phase. Runner's serial executor is the only exception to that array-order rule: after Worker returns, Runner executes one finalization's selected entries one at a time in inventory order, each admitted attempt completes and retires before the next starts under the same bound content, infrastructure, command and configuration fingerprints, and a pause, block, guard failure or interruption persists no partial finalization evidence. Within one persisted finalization record, entries whose Runner-owned executor is "runner" therefore establish their relative physical order, after that FINALIZE turn's agent-owned work. This covers only Runner-attributed entries and does not change how agent-owned checks are assessed; legacy entries establish no Runner order and unknown order stays unknown. A separately explicit physical sequencing requirement remains binding; if incompatible with existing ownership/checkpoints, such as an agent-owned check required after a Runner-trusted one, use the existing blocking outcome without silently reinterpreting it, granting permissions, waiving a check, executing reserved commands in an agent turn or inventing a product decision. Discovery roles surface a foreseeable incompatibility through their existing outcomes.`;
+const INVENTORY_ORDER_INSTRUCTIONS = `Preserve project-defined first, final and relative-order constraints in the declared inventory and ordered evidence, including current-inventory reordering and amendments. Additions are not automatically appended: position supplemental checks where project inventory constraints require them, retaining every established check identity, exact command and obligation. Reordering the current inventory never rewrites original discovery or future assignments. Inventory and evidence order are not a global physical command timeline and array order proves no execution sequence.`;
+
+const EXECUTOR_ASSIGNMENT_INSTRUCTIONS = `Preserve each check's existing executor and checkpoint: Worker runs agent-owned checks in FINALIZE and reports reserved checks NOT_RUN; Runner executes their frozen vectors after Worker returns and replaces placeholders in inventory positions under unchanged-content and infrastructure guards. Do not invent a later Worker phase.`;
+
+const PHYSICAL_ORDER_INSTRUCTIONS = `Runner's serial executor is the only exception to that array-order rule: after Worker returns, Runner executes one finalization's selected entries one at a time in inventory order, each admitted attempt completes and retires before the next starts under the same bound content, infrastructure, command and configuration fingerprints, and a pause, block, guard failure or interruption persists no partial finalization evidence. Within one persisted finalization record, entries whose Runner-owned executor is "runner" therefore establish their relative physical order, after that FINALIZE turn's agent-owned work. This covers only Runner-attributed entries and does not change how agent-owned checks are assessed; legacy entries establish no Runner order and unknown order stays unknown. A separately explicit physical sequencing requirement remains binding; if incompatible with existing ownership/checkpoints, such as an agent-owned check required after a Runner-trusted one, use the existing blocking outcome without silently reinterpreting it, granting permissions, waiving a check, executing reserved commands in an agent turn or inventing a product decision. Discovery roles surface a foreseeable incompatibility through their existing outcomes.`;
+
+const PROCEDURE_ORDER_INSTRUCTIONS = `${INVENTORY_ORDER_INSTRUCTIONS} ${EXECUTOR_ASSIGNMENT_INSTRUCTIONS} ${PHYSICAL_ORDER_INSTRUCTIONS}`;
 
 const CHECK_OWNERSHIP_INSTRUCTIONS = `Before putting any command in requiredChecks, determine the owner and checkpoint that the task, clarifications, repository instructions, and applicable skills assign to each validation obligation. requiredChecks contains only checks owned by this pipeline's finalization: ordinary checks run by the Worker FINALIZE turn, and selected Runner-trusted commands, which remain pipeline-owned with their frozen identities and capabilities even though Runner executes them on the host. A check that the task or clarifications explicitly assign to the supervising operator or another owner only after this run completes is mandatory external acceptance, not a pipeline check: record its owner, timing, and pending status in the summary, never run it, and never report it as run or passed. An operator-owned witness expected to fail never becomes a PASS-required command; negative assertions inside in-scope test commands remain required. A task's command list never drops other genuine in-scope requirements from repository conventions or applicable skills. Neither a label alone nor the machine that physically runs a check decides ownership; resolve a genuine conflict only through the existing bounded outcomes.`;
 
@@ -55,12 +61,15 @@ For READY, provide summary, requiredChecks, and validationInfrastructure; set ca
 For CAPACITY_EXHAUSTED, set summary, reason, question, and whyBlocked to "", requiredChecks, validationInfrastructure, options, and evidence to [], and provide capacityField and capacityLimit as described above.
 For PRODUCT_DECISION_REQUIRED, set summary, capacityField, and reason to "", capacityLimit to 0, and requiredChecks and validationInfrastructure to []; use the product-decision fields.`;
 
+const PLAIN_TEXT_INSTRUCTIONS = `Plain text is single-line text that is nonblank after trimming, at most 4000 UTF-16 code units, and free of control characters U+0000–U+001F and U+007F–U+009F and of U+2028/U+2029.`;
+
 export const BOOTSTRAP_RECONCILIATION_INSTRUCTIONS = `Reconcile the independent Worker and Reviewer bootstrap summaries using the task, existing changes, repository, clarifications, and evidence.
 Do not force agreement or modify the repository. Keep every resolved summary staging-independent. Staging, staged handoff, and index-relative checks belong only to HANDOFF; alternate-index workarounds and commit preparation are prohibited. Established checks are input only to the dedicated FINALIZE gate.
 The runner derives the final required-check and validation-infrastructure inventories from the independently accepted role evidence. Do not propose, select, or repeat commands or repository paths. Every accepted role capability requirement and environment blocker is retained independently of this summary; reconciliation or arbitration cannot omit them or replace frozen authority.
 ${EXTERNAL_ACCEPTANCE_SUMMARY_INSTRUCTIONS}
+${PLAIN_TEXT_INSTRUCTIONS}
 For RESOLVED, provide summary; set disagreement, reason, question, and whyBlocked to "", and options and evidence to [].
-For DISAGREEMENT, provide disagreement and evidence; set summary, reason, question, and whyBlocked to "", and options to [].
+For DISAGREEMENT, provide disagreement as a plain-text description of the material disagreement, and evidence; set summary, reason, question, and whyBlocked to "", and options to [].
 For PRODUCT_DECISION_REQUIRED, set summary, disagreement, and reason to ""; use the product-decision fields.`;
 
 export const BOOTSTRAP_ARBITRATION_INSTRUCTIONS = `Resolve the bootstrap disagreement from the task, existing changes, repository, clarifications, and evidence, choosing the minimal valid direction using the provided schema.
@@ -79,21 +88,24 @@ Correct only the identified contract violation using current repository evidence
 export const FINALIZATION_RECOVERY_INSTRUCTIONS = `Terminal confirmation rejected the previous finalization evidence. Run the complete project finalization procedure again and return fresh evidence under the unchanged full contract.
 Use only the bounded accepted findings below as correction feedback. They never authorize omitting, substituting, removing, or weakening an established check or infrastructure entry. Reinspect the repository and both inventories; do not reuse the rejected PASS or infer its native output. Apply only project-required formatting or generation, preserving ordinary finalization permissions. Content concerns have their own repair route; this turn is not discretionary code fixing.`;
 
-export const FINALIZATION_CORRECTION_INSTRUCTIONS = `Your previous structured finalization result was rejected by deterministic validation. Make one read-only correction and return a complete replacement result using the same finalization schema.
-Correct only the identified contract violation using current repository evidence. Re-execute only corrected staging-independent checks as needed to produce complete direct evidence. Do not execute the rejected command, run staging-dependent validation, repeat or quote the rejected result, ask an ordinary clarification question, or modify repository content, staging, history, refs, remotes, or Git identity. Preserve the exceptional PRODUCT_DECISION_REQUIRED outcome and its required product-decision fields when its existing criteria are met. A repeated invalid result fails closed.`;
+export const FINALIZATION_RECOVERY_REFERENCE_INSTRUCTIONS = `Terminal confirmation rejected earlier finalization evidence; this correction replaces the result of the requested replacement finalization. Use the bounded accepted findings below only as read-only reference for this correction. They never authorize omitting, substituting, removing, or weakening an established check or infrastructure entry, and they do not authorize rerunning the project finalization procedure, formatting, or generation in this turn.`;
 
 const PREFINALIZATION_VALIDATION_INSTRUCTIONS = `The established required-check inventory is input only to the dedicated FINALIZE gate. Do not execute or attest it in this turn.
 Selected runner-trusted commands must never execute inside an agent turn. Their agent-sandbox limitations must not cause BLOCKED or prevent applicable content repairs and semantic review; the runner executes their persisted exact vectors during FINALIZE.
 ${VALIDATION_WORK_OWNERSHIP_INSTRUCTIONS} ${VALIDATION_POLICY_RESULT_INSTRUCTIONS} Do not run reserved work in this turn or claim that it ran. Report development work only as development evidence, never as reserved-check coverage, and leave reserved checks pending with their owner and timing. The reservations above and selected commands' capabilities are unchanged.`;
+
+export const POLISH_COMPLETED_RULES = `${PLAIN_TEXT_INSTRUCTIONS}
+For COMPLETED, provide summary as nonblank concise Markdown of at most 20000 UTF-16 code units; ordinary Markdown newlines are allowed, but NUL, U+2028 and U+2029 are not. Set reason, question, and whyBlocked to "", and options and evidence to []; put completion detail only in summary.`;
 
 export const POLISH_INSTRUCTIONS = `Polish the existing local repository changes into a correct, idiomatic, minimal result that satisfies the task and follows the target project's conventions.
 
 You may modify safe workspace content when correctness requires it. Do not stage or unstage changes or alter the Git index or other Git metadata. Do not create a commit, change HEAD or refs, alter remotes or Git identity, or perform a remote write. The runner alone stages the finalized and reviewed content during handoff. Preserve unrelated work. Before returning, perform a concise self-review.
 ${PREFINALIZATION_VALIDATION_INSTRUCTIONS}
 Do not perform generic commit preparation.
-For COMPLETED, provide summary; set reason, question, and whyBlocked to "", and options and evidence to [].
-For BLOCKED, use only for external environment constraints affecting work not delegated to a selected runner-trusted command. Set summary, question, and whyBlocked to "", and options to []; provide reason and evidence.
-For PRODUCT_DECISION_REQUIRED, set summary and reason to ""; use the product-decision fields.
+${POLISH_COMPLETED_RULES}
+For BLOCKED, use only for external environment constraints affecting work not delegated to a selected runner-trusted command. Set summary, question, and whyBlocked to "", and options to []; provide a plain-text reason and 1–32 plain-text evidence entries.
+For VALIDATION_POLICY_BLOCKED, reason and each of the exactly three ordered evidence entries are plain text.
+For PRODUCT_DECISION_REQUIRED, set summary and reason to ""; use the product-decision fields: question and whyBlocked are plain text, evidence has 1–32 plain-text entries, and options has at most 16 plain-text entries.
 Do not weaken sandboxing or grant network or host temporary-directory access to make validation pass.`;
 
 const TRUSTED_TIMING_INSTRUCTIONS = `Runner-trusted elapsed evidence measures the admitted attempt including preparation, retirement, cleanup and safety checks, not child runtime alone. Use only the persisted Runner measurement; unavailable legacy/controller timing stays unknown. Never measure a reserved command yourself, invent historical timing or rerun solely for missing telemetry.`;
@@ -102,22 +114,38 @@ const FINALIZATION_EVIDENCE_INSTRUCTIONS = `Runner owns persisted finalization p
 The supplied finalizationGuidance identifies the fingerprint domain. When selection is "file" and its skillPath is included in validationInfrastructure, validationInfrastructureFingerprint is SHA256(JSON.stringify({infrastructure, finalizationFile})): infrastructure is the existing infrastructure digest with that selected label excluded, and finalizationFile is the verified identity-bound selected-file fingerprint. A raw digest over all inventory paths is a different domain; that difference alone is not evidence of drift. Legacy "skill" and fallback decisions retain their existing fingerprint algorithms. Do not recompute or replace Runner bindings.
 Review content, complete ordered checks and direct evidence, task-authorized inventory changes, and exact content, infrastructure, selected-guidance, command and configuration bindings independently. Reject actual mismatches and insufficient evidence; Runner ownership is not semantic approval. Never rerun reserved checks or manage Runner CLI or admission to review or repair evidence.`;
 
-export const FINALIZATION_INSTRUCTIONS = `${VALIDATION_POLICY_RESULT_INSTRUCTIONS}
-Run the complete project finalization procedure in this dedicated turn, including project-required formatting or generated output and staging-independent content review. Do not perform unrelated fixes, stage or unstage changes, alter the Git index or other Git metadata, or create a commit.
-${PROCEDURE_ORDER_INSTRUCTIONS}
-${TRUSTED_TIMING_INSTRUCTIONS}
+const FINALIZATION_CONTRACT_INSTRUCTIONS = `${TRUSTED_TIMING_INSTRUCTIONS}
 ${FINALIZATION_EVIDENCE_INSTRUCTIONS}
 ${VALIDATION_INFRASTRUCTURE_INSTRUCTIONS}
 Keep the finalization inventory staging-independent. When project finalization guidance includes staging or generic commit preparation, defer staging, staged/index-relative inspection, and staged handoff to the runner-owned HANDOFF; omit alternate-index workarounds and commit preparation because polishing prohibits them. Do not run git add or inspect the staged diff in this turn. Express each applicable content check against HEAD or explicit trees. This phase-owned deferral is neither a validation blocker nor a skipped required check and must not prevent PASS. After candidate convergence and the fingerprint-bound finalization and terminal-confirmation gate pass, HANDOFF alone stages and performs fixed runner-owned staged-handoff hygiene; it never creates a commit.
 Post-completion acceptance that the task or clarifications explicitly assign to the supervising operator or another owner is not part of this inventory: do not add or run it. PASS covers only the pipeline-owned inventory; list that acceptance in the summary as pending external work with its owner and timing, never as run or passed. This never permits removing or weakening an established check.
 Use PASS only after every agent-executed required check succeeds without being skipped, excluded, substituted, replaced, or weakened. Return the complete requiredChecks and validationInfrastructure actually used, and exactly one ordered checks entry for every required check with bounded direct evidence. Return NOT_RUN only for a command explicitly listed as runner-trusted in the turn context; the runner executes that persisted vector before it accepts the gate. Do not use any other host-reported or user-attested results.
-Changes to package scripts, test discovery, test runners, validation configuration, the check inventory, or its infrastructure paths are allowed only when the task requires them; never make them merely to evade an environmental blocker.
-Do not weaken sandboxing or grant network or host temporary-directory access to make validation pass.
+Match checkId and command exactly to requiredChecks at the same position, including each reserved NOT_RUN entry. For NOT_RUN, state in plain text that execution is reserved for Runner. If frozen guidance requests the reservation's identity, the exact ordered entry and the selected alias in its evidence identify it. The frozen selection and Runner receipt supply the authoritative digest; do not copy it into reservation prose.`;
+
+const FINALIZATION_STATUS_INSTRUCTIONS = `Do not weaken sandboxing or grant network or host temporary-directory access to make validation pass.
 For PASS, provide summary; set issues, options, and evidence to []; set reason, question, and whyBlocked to "".
 For FAIL, provide summary and one or more issues with unique stable F-prefixed numeric IDs, each with command, problem, and evidence; set options and evidence to []; set reason, question, and whyBlocked to "".
 For SKILL_MISSING or SKILL_INVALID, provide the attempted selected guidance label in skillPath and reason; set summary, question, and whyBlocked to "", and issues, requiredChecks, validationInfrastructure, checks, and options to []; evidence may be [].
 For BLOCKED, use only when required validation cannot run because of sandbox, IPC, loopback, process-isolation, missing-service, permission, or comparable external constraints. Use the selected skillPath or "" when no skill is selected; preserve the complete inventory, report every check as PASS, BLOCKED, or NOT_RUN, set summary, question, and whyBlocked to "", and issues and options to []; provide reason and evidence.
 For PRODUCT_DECISION_REQUIRED, set skillPath, summary, and reason to "", and issues, requiredChecks, validationInfrastructure, and checks to []; use the product-decision fields.`;
+
+export const FINALIZATION_INSTRUCTIONS = `${VALIDATION_POLICY_RESULT_INSTRUCTIONS}
+Run the complete project finalization procedure in this dedicated turn, including project-required formatting or generated output and staging-independent content review. Do not perform unrelated fixes, stage or unstage changes, alter the Git index or other Git metadata, or create a commit.
+${PROCEDURE_ORDER_INSTRUCTIONS}
+${FINALIZATION_CONTRACT_INSTRUCTIONS}
+Changes to package scripts, test discovery, test runners, validation configuration, the check inventory, or its infrastructure paths are allowed only when the task requires them; never make them merely to evade an environmental blocker.
+${FINALIZATION_STATUS_INSTRUCTIONS}`;
+
+export const FINALIZATION_CORRECTION_INSTRUCTIONS = `${VALIDATION_POLICY_RESULT_INSTRUCTIONS}
+Your previous structured finalization result was rejected by deterministic validation. Make one read-only correction and return a complete replacement result using the same finalization schema.
+Correct only the identified contract violation using current repository evidence. This turn does not run the project finalization procedure, formatting, generation, full builds, or test passes whose effects fall outside this read-only request; the frozen guidance and the established checks are reference only. Read safe, current direct evidence, and Re-execute only corrected staging-independent checks whose effects stay inside this read-only request; no other operation is permitted. Do not execute the rejected command, run staging-dependent validation, repeat or quote the rejected result, ask an ordinary clarification question, or modify repository content, staging, history, refs, remotes, or Git identity. Preserve the exceptional PRODUCT_DECISION_REQUIRED outcome and its required product-decision fields when its existing criteria are met. A repeated invalid result fails closed.
+Decide in this order. First, for every agent-owned required check, collect safe, current direct evidence available without executing anything, then determine which checks still need execution. If a check that still needs execution cannot run through a permitted read-only operation, do not attempt other optional checks and return BLOCKED: keep PASS with its evidence for each check already evidenced as passing; report that check BLOCKED with truthful evidence naming this turn's read-only access, which is the permission constraint of the BLOCKED rule; report each other unresolved agent-owned check BLOCKED with evidence that it was deferred because of that blocker; and keep every Runner-trusted NOT_RUN placeholder. Otherwise, rerun only the corrected read-only checks needed to complete the evidence. If that execution reveals an environment or permission blocker and no check failed, return BLOCKED with the same entry handling, but give the blocked check's evidence the observed environment or permission failure as its actual cause instead of read-only access. If an agent-owned check genuinely fails and none is blocked, return FAIL with PASS and FAIL agent-owned entries and every reserved NOT_RUN entry unchanged. Otherwise, return PASS only when every agent-owned check has direct evidence of passing and every reserved entry stays NOT_RUN, applying the sequencing-evidence rule below to any order proof. Never return PASS without direct evidence, and never relabel a FAIL or BLOCKED entry to fit a status: an actual mix of FAIL and BLOCKED entries has no valid status, and deterministic validation rejects it and fails closed.
+${INVENTORY_ORDER_INSTRUCTIONS}
+Each established check keeps its executor and checkpoint as reference only: agent-owned checks belong to the writable FINALIZE turn, and reserved checks stay NOT_RUN for Runner. This correction runs neither kind beyond the permitted read-only operations.
+${PHYSICAL_ORDER_INSTRUCTIONS}
+For an explicit execution sequence, this correction covers only its Worker-owned part: substantiate through permitted direct evidence only the relative order of the agent-owned checks this turn reports. Reserved checks stay NOT_RUN; Runner receipts and terminal confirmation establish their order after Worker returns. Never claim an order the evidence does not show. When every agent-owned check this turn reports passed, reserved entries stay NOT_RUN, and only proof of procedure order is missing, return PASS, record the unproven order in summary or in the relevant per-check evidence, and keep the top-level evidence array [] as the PASS rule requires; terminal confirmation receives them and applies the existing evidence-rejection and semantic-retry route. Missing order proof alone never makes a check BLOCKED; a proven incompatibility with ownership or checkpoints keeps its existing blocking outcome.
+${FINALIZATION_CONTRACT_INSTRUCTIONS}
+${FINALIZATION_STATUS_INSTRUCTIONS}`;
 
 const FINALIZATION_REFERENCE_INSTRUCTIONS = `Read the exact selected entry and its mandatory repository references under existing read authority. Include the selected entry and references controlling validation commands or gate behavior in validationInfrastructure; classify other documents by their actual responsibility. Selection grants no parent-directory or external sibling access, recursive retrieval, substitution, or late fallback.`;
 
@@ -128,15 +156,32 @@ export function finalizationBootstrapInstructions({ selection, skillPath }) {
   return `The frozen finalization skill or Markdown procedure is ${skillPath}. ${FINALIZATION_REFERENCE_INSTRUCTIONS}`;
 }
 
+function finalizationSkillPathInstructions(skillPath) {
+  if (skillPath === null) {
+    return `For PASS, FAIL, or BLOCKED, set skillPath to "". Do not use SKILL_MISSING or SKILL_INVALID when no skill is selected.`;
+  }
+  return `This frozen skill must remain present in validationInfrastructure. If it is missing or invalid, report SKILL_MISSING or SKILL_INVALID; repairing guidance requires a new run.
+For PASS, FAIL, SKILL_MISSING, SKILL_INVALID, or BLOCKED, set skillPath to ${JSON.stringify(skillPath)}.`;
+}
+
 export function finalizationGuidanceInstructions({ skillPath }) {
   if (skillPath === null) {
     return `No finalization skill guidance is available for this turn. Derive and run the complete gate from repository instructions and project-defined checks; inspect relevant scripts and established validation commands instead of skipping validation.
-For PASS, FAIL, or BLOCKED, set skillPath to "". Do not use SKILL_MISSING or SKILL_INVALID when no skill is selected.`;
+${finalizationSkillPathInstructions(skillPath)}`;
   }
   return `The frozen finalization skill or Markdown procedure is ${skillPath}. Validate that exact confined Markdown file before following it; do not substitute another path or fall back to different guidance.
 ${FINALIZATION_REFERENCE_INSTRUCTIONS}
-This frozen skill must remain present in validationInfrastructure. If it is missing or invalid, report SKILL_MISSING or SKILL_INVALID; repairing guidance requires a new run.
-For PASS, FAIL, SKILL_MISSING, SKILL_INVALID, or BLOCKED, set skillPath to ${JSON.stringify(skillPath)}.`;
+${finalizationSkillPathInstructions(skillPath)}`;
+}
+
+export function finalizationCorrectionGuidanceInstructions({ skillPath }) {
+  if (skillPath === null) {
+    return `No finalization skill guidance is available for this turn. Use repository instructions and project-defined checks only as reference for the established inventory, ownership and explicit sequencing requirements; this correction runs no complete gate.
+${finalizationSkillPathInstructions(skillPath)}`;
+  }
+  return `The frozen finalization skill or Markdown procedure is ${skillPath}. Read that exact confined Markdown file as reference for this correction without executing its procedure; do not substitute another path or fall back to different guidance.
+${FINALIZATION_REFERENCE_INSTRUCTIONS}
+${finalizationSkillPathInstructions(skillPath)}`;
 }
 
 export const CANDIDATE_REVIEW_INSTRUCTIONS = `In combined mode, independently review the complete candidate even after Worker clean confirmation; primary approval does not replace this gate.
@@ -151,6 +196,7 @@ For PRODUCT_DECISION_REQUIRED, set findings to []; use the product-decision fiel
 
 const TERMINAL_EVIDENCE_INSTRUCTIONS = `${TRUSTED_TIMING_INSTRUCTIONS}
 ${FINALIZATION_EVIDENCE_INSTRUCTIONS}
+For each applicable required check, match its persisted result by exact check ID, command and position. For a command in the frozen Runner-trusted selection, verify executor: "runner" and that the typed commandIdentity equals the selected identity for that exact command. Missing, mismatched or unavailable receipts cannot satisfy the gate, even if historical prose names the expected identity. Preserve historical reports and actual policy disclosures. A typo confined to reservation prose does not invalidate a matching typed receipt.
 Read the actual selected finalization guidance and its mandatory references under existing read authority, or applicable repository guidance when none is selected. Assess the resulting complete procedure, including added checks and their positions, against that guidance. Reject ordering violations; passing checks alone do not establish procedural compliance. ${PROCEDURE_ORDER_INSTRUCTIONS}
 Verify the exact required-check evidence and reject omissions, skips, substitutions, weakening, fingerprint mismatch, or validation-infrastructure changes that the task does not authorize.
 ${EXTERNAL_ACCEPTANCE_CONFIRMATION_INSTRUCTIONS}
@@ -220,6 +266,11 @@ export const RESOLUTION_CORRECTION_INSTRUCTIONS = `Finding-resolution report res
 This turn is repository-read-only and replaces only that report. It overrides any instruction above to modify content: do not edit files, change the index or Git state, run validation, tests, or the finalization procedure, or repair anything.
 Restate the original turn from current repository content and the runner facts above. Preserve its factual claims and any uncertainty. For RESOLVED, return only FIX or DISPUTE dispositions supported by the original work, including authorized containment without a content edit. For this recovery turn only, return UNFINISHED when inspection establishes an observable still-required repair permitted by frozen authority: set decisions, options to [], question and whyBlocked to "", and provide bounded reason and nonempty current-blocker evidence. This establishes current repair need, never historical completion, dispositions, containment or validation credit. Runner pauses for explicit authorization of a new repair; no write or replenished allowance is granted here. Preserve a supported VALIDATION_POLICY_BLOCKED or genuinely required product decision under its unchanged contract; never invent a disposition or acceptance to advance. Return BLOCKED with bounded reason and evidence for an external environment constraint or missing provenance that prevents safe continuation; do not offer an identical retry without a valid next step. Satisfy every listed field-and-constraint diagnostic; do not quote a rejected report.`;
 
+export const POLISH_RESTATEMENT_INSTRUCTIONS = `Completion-report restatement: the runner rejected the structured COMPLETED report of the initial polishing turn after its work was verified and retained. The operator authorized exactly one restatement of that report.
+This turn is repository-read-only and replaces only the report. Restate the completion report for the current verified candidate only, from current repository content and the runner facts below. Do not edit files, stage or unstage changes, change the index or Git state, run validation, tests or the finalization procedure, or repair anything.
+Return COMPLETED with a summary that satisfies the field-and-constraint diagnostic below; do not quote the rejected report. Any status other than COMPLETED ends the run.
+${POLISH_COMPLETED_RULES}`;
+
 export const DISPUTE_RECONSIDERATION_INSTRUCTIONS = `Reconsider each disputed finding from the current repository evidence and the Worker's evidence.
 
 Do not modify the repository. Withdraw findings whose ongoing blocker is resolved or unsupported; uphold remaining actionable blockers. Return exactly one decision for every dispute with reason and optional evidence.
@@ -234,5 +285,5 @@ ${VALIDATION_WORK_ADJUDICATION_INSTRUCTIONS}`;
 
 export const STAGNATION_INSTRUCTIONS = `Resolve a stalled polishing correction loop from the current blockers and compact correction history.
 
-Do not modify the repository. This result cannot approve the changes or satisfy review. Choose CONTINUE_FIXES, REWORK_IMPLEMENTATION, or RECONSIDER_FINDINGS. Name only current Reviewer finding IDs for RECONSIDER_FINDINGS. Use PRODUCT_DECISION_REQUIRED only for a genuinely blocking unresolved product requirement. Always provide rationale.
+Do not modify the repository. This result cannot approve the changes or satisfy review. Choose CONTINUE_FIXES, REWORK_IMPLEMENTATION, or RECONSIDER_FINDINGS. Name only current Reviewer finding IDs for RECONSIDER_FINDINGS. Use PRODUCT_DECISION_REQUIRED only for a genuinely blocking unresolved product requirement. Always provide rationale as nonempty single-line plain text without control characters or line or paragraph separators, at most 4000 UTF-16 code units.
 ${HISTORICAL_VALIDATION_INSTRUCTIONS}`;

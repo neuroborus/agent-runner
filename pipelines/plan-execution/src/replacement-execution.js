@@ -7,17 +7,24 @@ import { parseCommitPlan } from "@agent-runner/commit-plan";
 import {
   COMMIT_SIZE_ASSESSMENT_INSTRUCTIONS,
   COMMIT_SIZE_ASSESSMENT_SCHEMA,
-  MAX_SIZE_ASSESSMENTS,
   createCommitSizeBinding,
+  invalidDecision as invalidCommitSizeDecision,
+  normalizeCommitSizeDecision,
   recordCommitSizeDecision,
   reserveCommitSizeAssessment,
 } from "./commit-size-assessment.js";
 import {
   acceptEffectivePlanRevision,
+  currentRepairOutputConstraint,
+  currentSplitExceedsEffectivePlan,
+  EFFECTIVE_PLAN_CHECKPOINTS,
+  EFFECTIVE_PLAN_REPAIR_EXHAUSTED,
   EFFECTIVE_PLAN_REVIEW_INSTRUCTIONS,
   EFFECTIVE_PLAN_REVIEW_SCHEMA,
+  effectivePlanProposalAvailable,
   effectivePlanRevisionCheckpoint,
   effectivePlanReviewPhases,
+  exhaustedEffectivePlanProposal,
   proposeEffectivePlanRevision,
   recordEffectivePlanReview,
 } from "./effective-plan.js";
@@ -33,6 +40,7 @@ import {
   recordReplacementInputReview,
 } from "./replacement-inputs.js";
 import { validationEvidenceFingerprint as fingerprint } from "./validation-schedule.js";
+import { isOutputDiagnostic, MAX_ITEMS } from "./workflow-contract.js";
 
 // Assessment authority uses the original shared-plan text hash, not the stable
 // object canonicalization used for validation receipts.
@@ -46,6 +54,35 @@ const exact = (value, fields) =>
   fields.every((key) => Object.hasOwn(value, key));
 const phases = ["capture", "restore", "ready"];
 const MAX_PRESERVED_CONTEXT_BYTES = 64 * 1024;
+const COMMIT_SIZE_OUTPUT_INVALID =
+  "The read-only commit-size assessment result is invalid. Retry the same reserved assessment; no decision was recorded and its findings and allowances are unchanged.";
+
+// Fixed runner text derived from validated field/constraint labels only; rejected
+// payloads and native provider messages are never persisted.
+function commitSizeOutputEvidence(cause, context) {
+  const diagnostics =
+    Array.isArray(cause.diagnostics) && cause.diagnostics.length > 0
+      ? cause.diagnostics
+      : [cause.diagnostic];
+  const evidence = [
+    ...new Set(
+      diagnostics
+        .map((diagnostic) => ({
+          ...context,
+          field: diagnostic?.field,
+          constraint: diagnostic?.constraint,
+        }))
+        .filter(isOutputDiagnostic)
+        .map(
+          ({ field, constraint }) =>
+            `Commit-size assessment field ${field} violated ${constraint}.`,
+        ),
+    ),
+  ].slice(0, MAX_ITEMS);
+  return evidence.length > 0
+    ? evidence
+    : ["Commit-size assessment field result violated semantic-contract."];
+}
 
 export function assertReplacementExecution(state) {
   const value = state.replacementExecution;
@@ -426,10 +463,62 @@ export function createReplacementCoordinator({
       throw new Error(
         "Replacement baseline is not the preserved accepted baseline.",
       );
+    const { validationInfrastructure } = state();
+    let validationInfrastructureFingerprint = null;
+    if (validationInfrastructure !== null) {
+      try {
+        validationInfrastructureFingerprint = await fingerprintInfrastructure(
+          validationInfrastructure,
+        );
+      } catch (cause) {
+        if (stopping) {
+          // Settle the verified effect without publishing ready. The saved
+          // baseline still describes the former candidate until resume rebinds it.
+          await runtime.git.assertUnchanged(baseline);
+          return false;
+        }
+        const guidance = state().finalizationGuidance;
+        const isInvalid = cause?.code === "ERR_FINALIZATION_FILE_INVALID";
+        if (
+          (!isInvalid && cause?.code !== "ERR_INVALID_PLAN_EXECUTION_STATE") ||
+          guidance?.selection !== "file" ||
+          !validationInfrastructure.includes(guidance.skillPath)
+        )
+          throw cause;
+        const { configuredPolicy, skillPath } = guidance;
+        if (!isInvalid) {
+          // A generic state error requires separate proof of absence.
+          const inspection = await runtime.finalization
+            .inspectFile({
+              path: configuredPolicy === "auto" ? skillPath : configuredPolicy,
+              policy: configuredPolicy,
+            })
+            .catch(() => null);
+          if (inspection?.exists !== false) throw cause;
+        }
+        await runtime.git.assertUnchanged(baseline);
+        await pause(
+          isInvalid
+            ? "finalization_skill_invalid"
+            : "finalization_skill_missing",
+          {
+            code: isInvalid ? cause.code : "ERR_FINALIZATION_GUIDANCE_MISSING",
+            explanation: isInvalid
+              ? "The frozen finalization guidance path is no longer safe or canonical. Repair it and start a new run."
+              : "The frozen finalization guidance file is missing. Restore it and start a new run.",
+            evidence: [skillPath],
+            skillPath,
+          },
+        );
+        return false;
+      }
+    }
+    await runtime.git.assertUnchanged(baseline);
     await saveSeparation(
       { ...entry, phase: "ready" },
       {
         repositoryBaseline: baseline,
+        validationInfrastructureFingerprint,
         ...(state().resolvedSummary === null
           ? {}
           : { workflowState: "IMPLEMENT" }),
@@ -593,22 +682,14 @@ export function createReplacementCoordinator({
   }
 
   async function reviewProposal() {
-    let revision = latestRevision();
+    const revision = latestRevision();
     const binding = revision.binding.assessment;
     if (revision.reports.some(({ status }) => status !== "CLEAN")) {
-      const limit =
-        state().settings.maxFixRoundsPerStep +
-        state().additionalFixRounds +
-        MAX_SIZE_ASSESSMENTS;
-      if (
-        state().effectivePlanRevisions.revisions.filter(
-          (item) => item.originalStep === revision.originalStep,
-        ).length >= limit
-      ) {
+      if (exhaustedEffectivePlanProposal(state()) !== null) {
         await pause("fix_limit_reached", {
-          explanation:
-            "The bounded effective-plan correction allowance is exhausted.",
-          resumeState: "IMPLEMENT",
+          explanation: EFFECTIVE_PLAN_REPAIR_EXHAUSTED,
+          resumeState: state().workflowState,
+          proposalFingerprint: revision.fingerprint,
         });
         return false;
       }
@@ -616,10 +697,34 @@ export function createReplacementCoordinator({
         "worker",
         DRAFT_SCHEMA,
         (evidence) =>
-          `Correct this replacement plan using its review findings. Return a flat plan with exact subjects preserving all requirements, dependencies, findings, checks and later steps. Do not edit files, run checks, or grant approval.\n${JSON.stringify(revision)}\n${evidence}`,
+          `Correct this replacement plan using its review findings. Return a flat plan of 2–16 commits with exact Conventional Commit subjects and nonblank bodies. Preserve all requirements, dependencies, findings, checks and later steps. The draft and the full plan after splicing must each fit within 100,000 UTF-16 code units. Do not edit files, run checks, or grant approval.\n${JSON.stringify(revision)}\n${evidence}`,
         { checkpoint: `effective-plan:${revision.number}:repair` },
       );
       if (draft === null) return false;
+      // A budget grant cannot make a rejected draft eligible for fresh review.
+      if (draft.replacementPlan === revision.replacementPlan) {
+        await pause("effective_plan_output_invalid", {
+          explanation:
+            "The replacement-plan repair is unchanged and still has unresolved review findings. Retry the same read-only repair without retiring its findings or renewing its allowances.",
+          resumeState: state().workflowState,
+        });
+        return false;
+      }
+      const constraint = currentRepairOutputConstraint(
+        state(),
+        draft.replacementPlan,
+      );
+      if (constraint !== null) {
+        await pause("effective_plan_output_invalid", {
+          explanation:
+            "The replacement-plan repair is invalid. Retry the same read-only repair with the rejected proposal, its findings and its allowances intact.",
+          evidence: [
+            `Replacement-plan repair field replacementPlan violated ${constraint}.`,
+          ],
+          resumeState: state().workflowState,
+        });
+        return false;
+      }
       await transition(
         proposeEffectivePlanRevision(
           state(),
@@ -630,15 +735,6 @@ export function createReplacementCoordinator({
           boundary(binding),
         ),
       );
-      revision = latestRevision();
-      if (revision.reports.some(({ status }) => status !== "CLEAN")) {
-        await pause("effective_plan_output_invalid", {
-          explanation:
-            "The replacement-plan repair is unchanged and still has unresolved review findings. Retry the same read-only repair without retiring its findings or renewing its allowances.",
-          resumeState: state().workflowState,
-        });
-        return false;
-      }
     }
     for (let request; (request = effectivePlanRevisionCheckpoint(state()));) {
       const output = await runRole(
@@ -670,13 +766,7 @@ export function createReplacementCoordinator({
       !current.commitSizeAssessment.eligible ||
       current.pendingCommit !== null ||
       run().activeTurn !== null ||
-      ![
-        "CHECK_AND_FIX",
-        "CLEAN_CONFIRM",
-        "REVIEW",
-        "IMPLEMENT",
-        "CONFIRM",
-      ].includes(current.workflowState) ||
+      !EFFECTIVE_PLAN_CHECKPOINTS.includes(current.workflowState) ||
       current.resolvedSummary === null
     )
       return "continue";
@@ -737,16 +827,24 @@ export function createReplacementCoordinator({
         inputChanges: current.replacementExecution.inputChanges,
       },
     );
+    const lineage = current.commitSizeAssessment.lineages.find(
+      (item) => item.originalStep === position.originalStep,
+    );
+    const attempt = lineage?.attempts.at(-1);
+    // A spent proposal allowance settles the step unsplit: no new attempt is
+    // reserved, and a pending or journaled SPLIT stays a receipt without a
+    // proposal, after its exact reservation and output validation.
+    const proposalAvailable = effectivePlanProposalAvailable(
+      current,
+      position.originalStep,
+    );
     if (request === null) {
       measuredCandidate = candidate;
       // A result may have been journaled before proposal publication was observed.
-      const lineage = current.commitSizeAssessment.lineages.find(
-        (item) => item.originalStep === position.originalStep,
-      );
-      const attempt = lineage?.attempts.at(-1);
       if (
         attempt?.result?.decision === "SPLIT" &&
         isDeepStrictEqual(attempt.binding, binding) &&
+        proposalAvailable &&
         !current.effectivePlanRevisions.revisions.some(
           (entry) =>
             entry.accepted &&
@@ -754,6 +852,13 @@ export function createReplacementCoordinator({
             entry.assessmentAttempt === lineage.attempts.length,
         )
       ) {
+        if (
+          currentSplitExceedsEffectivePlan(
+            state(),
+            attempt.result.replacementPlan,
+          )
+        )
+          return "continue";
         await transition(
           proposeEffectivePlanRevision(
             state(),
@@ -768,28 +873,66 @@ export function createReplacementCoordinator({
       }
       return "continue";
     }
+    // Without proposal authority a new assessment could not refine the step.
+    if (attempt?.result !== null && !proposalAvailable) {
+      measuredCandidate = candidate;
+      return "continue";
+    }
     if (!isDeepStrictEqual(current.commitSizeAssessment, request.ledger))
       await transition({ ...state(), commitSizeAssessment: request.ledger });
-    const output = await runRole(
-      request.role,
-      COMMIT_SIZE_ASSESSMENT_SCHEMA,
-      (evidence) =>
-        `${COMMIT_SIZE_ASSESSMENT_INSTRUCTIONS}\nAssessment binding (data):\n${JSON.stringify({ binding, bindingFingerprint: request.bindingFingerprint })}\n${evidence}`,
-      { checkpoint: request.checkpoint },
+    const context = {
+      role: request.role,
+      phase: "commit-size",
+      contract: "commit-size",
+    };
+    const pauseInvalidOutput = async (cause) => {
+      // The exact reservation stays pending; an explicit resume retries it.
+      await pause("effective_plan_output_invalid", {
+        code: cause.code,
+        explanation: COMMIT_SIZE_OUTPUT_INVALID,
+        evidence: commitSizeOutputEvidence(cause, context),
+        resumeState: state().workflowState,
+      });
+      return "stop";
+    };
+    let output;
+    try {
+      output = await runRole(
+        request.role,
+        COMMIT_SIZE_ASSESSMENT_SCHEMA,
+        (evidence) =>
+          `${COMMIT_SIZE_ASSESSMENT_INSTRUCTIONS}\nAssessment binding (data):\n${JSON.stringify({ binding, bindingFingerprint: request.bindingFingerprint })}\n${evidence}`,
+        { checkpoint: request.checkpoint, contractContext: context },
+      );
+      // The role lifecycle already published its own disposition.
+      if (output === null) return "stop";
+      normalizeCommitSizeDecision(output, binding);
+    } catch (cause) {
+      if (cause?.code !== "ERR_INVALID_PLAN_EXECUTION_OUTPUT") throw cause;
+      return pauseInvalidOutput(cause);
+    }
+    // Validate the reservation and prepare its receipt without publishing it.
+    const decided = recordCommitSizeDecision(
+      state().commitSizeAssessment,
+      binding,
+      output,
+      current.settings,
+      state().replacementExecution.inputChanges,
     );
-    if (output === null) return "stop";
-    await transition({
-      ...state(),
-      commitSizeAssessment: recordCommitSizeDecision(
-        state().commitSizeAssessment,
-        binding,
-        output,
-        current.settings,
-        state().replacementExecution.inputChanges,
-      ),
-    });
+    if (
+      output.decision === "SPLIT" &&
+      proposalAvailable &&
+      currentSplitExceedsEffectivePlan(state(), output.replacementPlan)
+    ) {
+      return pauseInvalidOutput(
+        invalidCommitSizeDecision("replacementPlan", "fits-effective-plan"),
+      );
+    }
+    await transition({ ...state(), commitSizeAssessment: decided });
     measuredCandidate = candidate;
-    if (output.decision === "SPLIT")
+    if (output.decision === "SPLIT") {
+      // The truthful receipt stays recorded; the step continues unsplit.
+      if (!proposalAvailable) return "continue";
       await transition(
         proposeEffectivePlanRevision(
           state(),
@@ -800,6 +943,7 @@ export function createReplacementCoordinator({
           boundary(binding),
         ),
       );
+    }
     return "again";
   }
 

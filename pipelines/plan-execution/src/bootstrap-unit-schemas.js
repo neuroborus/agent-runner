@@ -13,6 +13,7 @@ import {
   MAX_BOOTSTRAP_ITEMS,
   MAX_SUMMARY_LENGTH,
 } from "./workflow-contract.js";
+import { SINGLETON_AFFIRMATION } from "./bootstrap-units.js";
 
 const object = (properties) => ({
   type: "object",
@@ -86,6 +87,36 @@ export const APPLICABILITY_BATCH_SCHEMA = freezeReport(
       anyOf: [
         batch("READY", false),
         batch("CATALOG_CORRECTION_REQUIRED", true),
+      ],
+    },
+  }),
+);
+
+// A validated original one-step commit plan has exactly one valid applicability.
+// The role affirms its catalog for step 1; the runner derives canonical coverage.
+const singleton = (status, properties) =>
+  object({
+    status: { type: "string", enum: [status] },
+    unitId: hash,
+    ...properties,
+  });
+
+export const SINGLETON_APPLICABILITY_SCHEMA = freezeReport(
+  object({
+    result: {
+      anyOf: [
+        singleton("READY", {
+          catalogAffirmation: { type: "string", enum: [SINGLETON_AFFIRMATION] },
+        }),
+        singleton("CATALOG_CORRECTION_REQUIRED", {
+          missingCommands: commands,
+          missingInfrastructure: paths,
+          capabilityRequirements: CAPABILITY_REQUIREMENTS,
+          environmentBlockers: ENVIRONMENT_BLOCKERS,
+        }),
+        singleton("OUT_OF_SCOPE_CATALOG_ENTRIES", {
+          checkIds: { ...list(REQUIRED_CHECK.properties.id), minItems: 1 },
+        }),
       ],
     },
   }),

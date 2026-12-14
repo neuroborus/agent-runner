@@ -1,4 +1,10 @@
-export { createRunStore, resolveStateRoot } from "./service.js";
+// The store also exposes leased volatile-absence assessment and clearing.
+export {
+  createRunStore,
+  matchesRunMigration,
+  resolveStateRoot,
+} from "./service.js";
+export { normalizeRunMigration } from "./migration.js";
 export {
   availabilityActivity,
   availabilityDelayMs,
@@ -15,6 +21,8 @@ export {
 export { projectOperatorStop } from "./stop-projection.js";
 export { projectObservations, observationActivity } from "./observations.js";
 export {
+  CONFIGURATION_REFUSAL_ACTIVITY,
+  COMPLETED_REPORT_RETIREMENT_ACTIVITY,
   deepFreeze,
   MAX_WORKSPACE_PREPARATION_BYTES,
   RUNTIME_COMPATIBILITY,
@@ -23,6 +31,7 @@ export {
   RUN_STATE_SCHEMA_VERSION,
   RunObservationBusyError,
   RunStoreError,
+  runRuntimeCompatibility,
 } from "./validation.js";
 
 export { normalizeRecoveryDispatch } from "./dispatch.js";
@@ -37,3 +46,5 @@ export {
   matchesObservedInactivityExpiry,
   projectInactivityRecovery,
 } from "./inactivity.js";
+
+export { projectStorageCustody } from "./storage-custody.js";

@@ -16,7 +16,9 @@ import { planExecutionPipeline } from "../../src/index.js";
 import {
   REPOSITORY_DISCOVERY_SCHEMA,
   APPLICABILITY_BATCH_SCHEMA,
+  SINGLETON_APPLICABILITY_SCHEMA,
 } from "../../src/bootstrap-unit-schemas.js";
+import { SINGLETON_AFFIRMATION } from "../../src/bootstrap-units.js";
 import * as schemas from "../../src/schemas.js";
 import {
   bootstrapReady,
@@ -29,6 +31,7 @@ import {
   reconciliationResolved,
   reviewApproved,
   reviewFindings,
+  reviewRejected,
   cleanConfirmationFindings,
   resolution,
 } from "./runtime.js";
@@ -47,6 +50,7 @@ export async function createLegacyRecoveryFixture(
     ignoredInfrastructure = false,
     trusted = false,
     pendingConfirmation = false,
+    terminalOverride = false,
   } = {},
 ) {
   const root = await mkdtemp(
@@ -100,6 +104,7 @@ export async function createLegacyRecoveryFixture(
   let terminalFindings = false;
   let trustedExecutions = 0;
   let invalidConfirmation = false;
+  let evidenceRejections = 0;
   const adapter = {
     async probe() {
       return {
@@ -163,6 +168,17 @@ export async function createLegacyRecoveryFixture(
             validationInfrastructure: infrastructure,
             capabilityRequirements: [],
             environmentBlockers: [],
+          },
+        };
+      } else if (schema === SINGLETON_APPLICABILITY_SCHEMA) {
+        const unit = JSON.parse(
+          /Applicability request \(data\):\n([^\n]+)/u.exec(request.prompt)[1],
+        );
+        structured = {
+          result: {
+            status: "READY",
+            unitId: unit.unitId,
+            catalogAffirmation: SINGLETON_AFFIRMATION,
           },
         };
       } else if (schema === APPLICABILITY_BATCH_SCHEMA) {
@@ -245,7 +261,17 @@ export async function createLegacyRecoveryFixture(
         schema === schemas.CLEAN_CONFIRM_SCHEMA
       ) {
         await onConfirmation?.(request);
-        if (step === steps && pendingConfirmation && !invalidConfirmation) {
+        if (step === steps && terminalOverride && evidenceRejections < 3) {
+          evidenceRejections += 1;
+          structured = {
+            ...reviewRejected("R1"),
+            finalizationFindingIds: ["R1"],
+          };
+        } else if (
+          step === steps &&
+          pendingConfirmation &&
+          !invalidConfirmation
+        ) {
           invalidConfirmation = true;
           structured = { status: "INVALID" };
         } else if (step === steps && reuseFinalization && !terminalFindings) {
@@ -264,6 +290,12 @@ export async function createLegacyRecoveryFixture(
               ? reviewApproved()
               : cleanConfirmation();
       } else throw new Error("Unexpected fixture phase.");
+      // Ordinary terminal Reviewer replies request no inventory change.
+      if (
+        schema === schemas.REVIEW_SCHEMA &&
+        !Object.hasOwn(structured, "inventoryChangeRequest")
+      )
+        structured = { ...structured, inventoryChangeRequest: [] };
       if (
         (schema.properties?.result?.anyOf?.[0]?.properties ?? schema.properties)
           ?.stepAssessment
@@ -342,7 +374,13 @@ export async function createLegacyRecoveryFixture(
       : {}),
   });
   const runId = created.run.runId;
-  await assert.rejects(runner.resume({ runId }), {
+  let action;
+  if (terminalOverride) {
+    const { run } = await runner.resume({ runId });
+    assert.equal(run.pause.reason, "finalization_evidence_rejected");
+    action = { type: "override-finding", findingId: "R1" };
+  }
+  await assert.rejects(runner.resume({ runId, action }), {
     code: "ERR_CODEX_TURN_FAILED",
   });
   const failed = await store.loadRun(runId);

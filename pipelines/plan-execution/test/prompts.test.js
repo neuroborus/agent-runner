@@ -31,7 +31,9 @@ import {
   APPLICABILITY_INSTRUCTIONS,
   customExecutionPrompt,
   REPOSITORY_DISCOVERY_INSTRUCTIONS,
+  STAGNATION_TEXT_CONTRACT,
 } from "../src/prompts.js";
+import { STAGNATION_TEXT_RULE } from "./support/index.js";
 
 test("bootstrap instructions preserve independent evidence and arbitration", () => {
   assert.match(
@@ -73,7 +75,23 @@ test("bootstrap instructions preserve independent evidence and arbitration", () 
   );
   assert.match(
     FINALIZATION_CORRECTION_INSTRUCTIONS,
-    /Re-execute only corrected staging-independent checks/u,
+    /Each agent-owned check in the replacement needs its own direct evidence from this turn/u,
+  );
+  assert.match(
+    FINALIZATION_CORRECTION_INSTRUCTIONS,
+    /Execute only the staging-independent checks needed for the diagnosed correction/u,
+  );
+  assert.match(
+    FINALIZATION_CORRECTION_INSTRUCTIONS,
+    /Do not run the formatter, generators, a full test pass or a full build pass/u,
+  );
+  assert.match(
+    FINALIZATION_CORRECTION_INSTRUCTIONS,
+    /an explicit execution prerequisite or sequencing requirement in frozen guidance or project instructions that cannot be satisfied with read-only access/u,
+  );
+  assert.match(
+    FINALIZATION_CORRECTION_INSTRUCTIONS,
+    /Keep observed failures as FAIL/u,
   );
   assert.match(
     FINALIZATION_CORRECTION_INSTRUCTIONS,
@@ -264,6 +282,27 @@ test("finalization and dispute prompts preserve their narrow roles", () => {
     FINALIZATION_INSTRUCTIONS,
     /For PRODUCT_DECISION_REQUIRED, set skillPath, summary, and reason to ""/u,
   );
+  const resultLines = FINALIZATION_INSTRUCTIONS.split("\n");
+  let position = -1;
+  for (const prefix of [
+    "Use PASS only after every agent-executed required check succeeds",
+    "Preserve project-defined first, final and relative-order constraints",
+    "Runner owns persisted finalization properties",
+    "Each checks entry has exactly checkId, command, status and evidence.",
+    "Post-completion acceptance that the task or clarifications explicitly assign",
+    "Runner-trusted elapsed evidence",
+    "Changes to package scripts, test discovery, test runners, validation configuration",
+    "Do not weaken sandboxing or grant network or host temporary-directory access",
+    "For PASS, provide summary",
+    "For FAIL, provide summary",
+    "For SKILL_MISSING or SKILL_INVALID, provide the attempted selected guidance label",
+    "For BLOCKED, use only when required validation cannot run",
+    "For PRODUCT_DECISION_REQUIRED, set skillPath, summary, and reason to",
+  ]) {
+    const index = resultLines.findIndex((line) => line.startsWith(prefix));
+    assert.ok(index > position, prefix);
+    position = index;
+  }
   assert.match(
     finalizationBootstrapInstructions({
       selection: "fallback",
@@ -332,6 +371,8 @@ test("arbitration prompts preserve the mandatory cores", () => {
   );
   assert.match(FINDING_ARBITRATION_INSTRUCTIONS, /For REQUIREMENT_AMBIGUOUS/u);
   assert.match(STAGNATION_INSTRUCTIONS, /Always provide rationale/u);
+  assert.equal(STAGNATION_TEXT_CONTRACT, STAGNATION_TEXT_RULE);
+  assert.ok(STAGNATION_INSTRUCTIONS.includes(STAGNATION_TEXT_RULE));
   assert.match(
     STAGNATION_INSTRUCTIONS,
     /For CONTINUE_FIXES or REWORK_IMPLEMENTATION/u,

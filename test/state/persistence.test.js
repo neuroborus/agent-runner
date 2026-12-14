@@ -2,23 +2,48 @@ import assert from "node:assert/strict";
 import {
   access,
   appendFile,
+  cp,
   mkdir,
   mkdtemp,
   readFile,
   readdir,
   rm,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 
-import { largeFinalizationResult } from "../support/index.js";
+import { auditPipeline, createAuditState } from "@agent-runner/audit";
+import {
+  createPlanAuthoringState,
+  planAuthoringPipeline,
+} from "@agent-runner/plan-authoring";
+import {
+  createPlanExecutionState,
+  planExecutionPipeline,
+} from "@agent-runner/plan-execution";
+
+import {
+  READY,
+  complete,
+  finding,
+  fixture as auditFixture,
+  recheck,
+  withLegacyOverlap,
+} from "../../pipelines/audit/test/support/index.js";
+import { appendCheckpointFingerprint } from "../../pipelines/plan-authoring/src/workflow-contract.js";
+
 import {
   recordCompletedModelTurn,
   recordReadOnlyCatalogMiss,
 } from "../support/model-catalog.js";
-import { createRunStore as createRegistryRunStore } from "../../src/pipeline-registry.js";
+import {
+  createRunStore as createRegistryRunStore,
+  migratePipelineState,
+} from "../../src/pipeline-registry.js";
 import { bootstrapReady } from "../../pipelines/plan-execution/test/support/index.js";
 import { normalizeBootstrapResult } from "../../pipelines/plan-execution/src/workflow-contract.js";
 import {
@@ -27,6 +52,7 @@ import {
 } from "../../pipelines/plan-execution/src/validation-schedule.js";
 
 import {
+  CLAUDE_STORAGE_IDENTITY,
   clientAttributionFingerprint,
   DEFAULT_CLIENT_ATTRIBUTION,
 } from "../../src/agents/index.js";
@@ -38,6 +64,8 @@ import {
   restoreOperatorPause,
   stopSettlement,
 } from "../../src/runner/stops.js";
+import { createRunner } from "../../src/runner/index.js";
+import { createWorkspaceService } from "../../src/workspace/index.js";
 import {
   createRunStore,
   normalizeLaunchRecovery,
@@ -45,51 +73,21 @@ import {
   resolveStateRoot,
   RUNTIME_COMPATIBILITY,
   RUN_STATE_SCHEMA_VERSION,
+  runRuntimeCompatibility,
   RunStoreError,
 } from "../../src/state/index.js";
+import { normalizeExecutionResource } from "../../src/state/validation.js";
+import { availabilityActivity } from "../../src/state/availability.js";
+import { createOwnershipDiagnostic } from "../../src/platform/index.js";
+import { dispatchActivity } from "../../src/state/dispatch.js";
+import { certifyVolatileAbsence } from "../../src/state/volatile-absence.js";
 
-function runInput(projectPath, taskPath) {
-  return {
-    pipelineId: "plan-execution",
-    pipelineStateVersion: 1,
-    projectPath,
-    taskPath,
-    roles: {
-      reviewer: { backend: "claude", model: "sonnet" },
-      worker: { backend: "codex", model: null },
-    },
-    counters: { fixRounds: 0 },
-    hashes: { plan: "sha256:plan", task: "sha256:task" },
-    pause: null,
-    sourceSession: "codex:source-session",
-    pipelineState: {
-      arbitrationEpisodes: [],
-      correctionRounds: [],
-      workflowState: "CLARIFY",
-    },
-  };
-}
+import { createFixture, runInput } from "./persistence-support.js";
 
-async function createFixture(t, { taskInsideProject = false, effort } = {}) {
-  const workspace = await mkdtemp(join(tmpdir(), "agent-runner-state-"));
-  const projectPath = join(workspace, "project");
-  const taskPath = taskInsideProject
-    ? join(projectPath, "LOCAL_ARTIFACTS", "task")
-    : join(workspace, "task");
-  const stateRoot = join(workspace, "state");
-  await Promise.all([
-    mkdir(projectPath, { recursive: true }),
-    mkdir(taskPath, { recursive: true }),
-  ]);
-  t.after(() => rm(workspace, { recursive: true, force: true }));
-
-  const store = createRunStore({ stateRoot });
-  const input = runInput(projectPath, taskPath);
-  if (effort !== undefined) input.roles.worker.effort = effort;
-  const created = await store.createRun(input);
-  t.after(() => created.lease.release().catch(() => {}));
-  return { created, projectPath, stateRoot, store, taskPath, workspace };
-}
+// The bare store binds a native loss only with affirmative authorization.
+const workerLoss = Object.freeze({
+  allowsWritableTurnLoss: (_run, { role }) => role === "worker",
+});
 
 test("external configuration protection round-trips and rejects malformed bindings", async (t) => {
   const { projectPath, taskPath, store, workspace } = await createFixture(t);
@@ -146,185 +144,6 @@ test("external configuration protection round-trips and rejects malformed bindin
       { code: "ERR_INVALID_RUN_STATE" },
     );
   }
-});
-
-test("retains large result copies across journal rotation, interruption, and rejected publication", async (t) => {
-  const { created, projectPath, taskPath, stateRoot } = await createFixture(t);
-  await created.lease.release();
-  // Seed a pre-segmentation run, then interrupt its explicit migration before
-  // state replacement. The original journal must already reject old readers.
-  const statePath = join(created.directoryPath, "state.json");
-  const eventsPath = join(created.directoryPath, "events.jsonl");
-  const legacy = structuredClone(created.state);
-  legacy.schemaVersion = 20;
-  legacy.runtimeCompatibility.runStateVersion = 20;
-  const initialEvent = JSON.parse((await readFile(eventsPath, "utf8")).trim());
-  initialEvent.schemaVersion = 20;
-  initialEvent.state = legacy;
-  await writeFile(statePath, JSON.stringify(legacy));
-  await writeFile(eventsPath, `${JSON.stringify(initialEvent)}\n`);
-  let crash = false;
-  const store = createRunStore({
-    stateRoot,
-    onTransitionBoundary(boundary) {
-      if (crash && boundary === "event-appended") {
-        crash = false;
-        throw new Error("Interrupted publication.");
-      }
-    },
-  });
-  const lease = await store.acquireRunLease(created.state.runId);
-  t.after(() => lease.release().catch(() => {}));
-  const migrate = () =>
-    store.migrateRun(
-      lease,
-      {
-        pipelineState: legacy.pipelineState,
-        pipelineStateVersion: legacy.pipelineStateVersion,
-      },
-      {
-        activity: {
-          actor: "runner",
-          phase: "runtime",
-          kind: "migrated",
-          message: "Migrated journal capacity.",
-        },
-      },
-    );
-  const originalEvent = `${JSON.stringify(initialEvent)}\n`;
-  // JSON whitespace fills a valid legacy segment without enlarging its state.
-  await writeFile(
-    eventsPath,
-    " ".repeat(64 * 1024 * 1024 - Buffer.byteLength(originalEvent)) +
-      originalEvent,
-  );
-  await assert.rejects(migrate(), { code: "ERR_EVENT_LOG_LIMIT" });
-  assert.equal((await store.loadRun(created.state.runId)).revision, 1);
-  assert.ok(
-    !(await readdir(created.directoryPath)).includes("events-000001.jsonl"),
-  );
-  await writeFile(eventsPath, originalEvent);
-  crash = true;
-  await assert.rejects(migrate(), /Interrupted publication/u);
-  assert.equal(JSON.parse(await readFile(statePath, "utf8")).schemaVersion, 20);
-  const barrierEvents = (await readFile(eventsPath, "utf8"))
-    .trim()
-    .split("\n")
-    .map(JSON.parse);
-  assert.deepEqual(
-    barrierEvents.map(({ schemaVersion }) => schemaVersion),
-    [20, RUN_STATE_SCHEMA_VERSION],
-  );
-  assert.equal(
-    (await store.recoverRun(lease)).schemaVersion,
-    RUN_STATE_SCHEMA_VERSION,
-  );
-  const result = largeFinalizationResult("é");
-  const retained = {
-    workflowState: "FINALIZE",
-    results: Array(4).fill(result),
-    summary: "x".repeat(20_000),
-  };
-  for (let index = 1; index <= 7; index += 1) {
-    await store.transitionRun(lease, {
-      pipelineState: retained,
-      counters: { fixRounds: index },
-    });
-  }
-  const originalJournal = await readFile(
-    join(created.directoryPath, "events.jsonl"),
-  );
-  // A wait installs its watcher before its timeout. Observe registration
-  // before publishing the new segment, and reject timeout-only wakeups.
-  const waitReady = Promise.withResolvers();
-  const scheduleTimeout = globalThis.setTimeout;
-  let timedOut = false;
-  const timeoutMock = t.mock.method(
-    globalThis,
-    "setTimeout",
-    (callback, ...args) => {
-      const timer = scheduleTimeout(
-        () => {
-          timedOut = true;
-          callback();
-        },
-        ...args,
-      );
-      waitReady.resolve();
-      return timer;
-    },
-  );
-  const abort = new AbortController();
-  t.after(() => abort.abort());
-  const waiting = store.waitForRunChange(created.state.runId, {
-    afterRevision: 9,
-    timeoutMs: 30_000,
-    signal: abort.signal,
-  });
-  await waitReady.promise;
-  timeoutMock.mock.restore();
-  crash = true;
-  await assert.rejects(
-    store.transitionRun(lease, {
-      counters: { fixRounds: 8 },
-    }),
-    /Interrupted publication/u,
-  );
-  assert.equal((await waiting).revision, 10);
-  assert.equal(timedOut, false);
-  const segmentPath = join(created.directoryPath, "events-000001.jsonl");
-  const publishedSegment = await readFile(segmentPath);
-  assert.ok(originalJournal.length <= 64 * 1024 * 1024);
-  assert.ok(publishedSegment.length <= 64 * 1024 * 1024);
-  assert.ok(
-    originalJournal.length + publishedSegment.length > 64 * 1024 * 1024,
-  );
-  assert.deepEqual(
-    await readFile(join(created.directoryPath, "events.jsonl")),
-    originalJournal,
-  );
-  // A reader can recover the complete new segment before state replacement.
-  const reloaded = createRunStore({ stateRoot });
-  const history = await reloaded.loadRunHistory(created.state.runId);
-  assert.deepEqual(
-    history.events.map(({ revision }) => revision),
-    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
-  );
-  assert.deepEqual(history.run.pipelineState, retained);
-  assert.equal(history.run.projectPath, projectPath);
-  assert.equal(history.run.taskPath, taskPath);
-  await appendFile(segmentPath, '{"revision":11');
-  const recovered = await store.recoverRun(lease);
-  assert.equal(recovered.revision, 10);
-  assert.deepEqual(await readFile(segmentPath), publishedSegment);
-  await assert.rejects(
-    store.transitionRun(lease, {
-      pipelineState: { ...retained, results: Array(17).fill(result) },
-    }),
-    { code: "ERR_INVALID_RUN_STATE" },
-  );
-  assert.equal((await store.loadRun(created.state.runId)).revision, 10);
-  assert.deepEqual(await readFile(segmentPath), publishedSegment);
-  // Missing, discontinuous, and incomplete sealed history fail closed.
-  await writeFile(
-    join(created.directoryPath, "events-000003.jsonl"),
-    publishedSegment,
-  );
-  await assert.rejects(store.loadRun(created.state.runId), {
-    code: "ERR_INVALID_EVENT_LOG",
-  });
-  await rm(join(created.directoryPath, "events-000003.jsonl"));
-  const discontinuous = JSON.parse(publishedSegment.toString("utf8"));
-  discontinuous.state.roles.worker.model = "other-model";
-  await writeFile(segmentPath, `${JSON.stringify(discontinuous)}\n`);
-  await assert.rejects(store.loadRun(created.state.runId), {
-    code: "ERR_INVALID_EVENT_LOG",
-  });
-  await writeFile(segmentPath, publishedSegment);
-  await appendFile(join(created.directoryPath, "events.jsonl"), "partial");
-  await assert.rejects(store.loadRun(created.state.runId), {
-    code: "ERR_INVALID_EVENT_LOG",
-  });
 });
 
 test("ownership waits end on owner loss", { timeout: 10_000 }, async (t) => {
@@ -2908,4 +2727,2116 @@ test("version-9 state cannot carry the version-10 acquiring phase", async (t) =>
   await assert.rejects(store.loadRun(legacy.runId), {
     code: "ERR_INVALID_RUN_STATE",
   });
+});
+
+test("guarded agent retirement validates its settlement before publishing one event", async (t) => {
+  const { created, store, workspace, stateRoot } = await createFixture(t);
+  const {
+    lease,
+    directoryPath,
+    state: { runId },
+  } = created;
+  const eventsPath = join(directoryPath, "events.jsonl");
+  const turn = { role: "worker", phase: "clarify" };
+  const started = await store.startAgentTurn(lease, turn, {
+    activity: {
+      actor: turn.role,
+      phase: turn.phase,
+      kind: "turn-started",
+      message: "Worker turn started.",
+    },
+  });
+  const patch = {
+    pause: { reason: "workspace_changed" },
+    pipelineState: {
+      ...started.pipelineState,
+      workflowState: "WAITING_FOR_USER",
+    },
+  };
+  const finish = (options = { patch }, activeTurn = turn) =>
+    store.finishAgentTurn(lease, activeTurn, options);
+  async function reject(operation, expected) {
+    const before = await readFile(eventsPath, "utf8");
+    await assert.rejects(operation(), expected);
+    assert.equal(await readFile(eventsPath, "utf8"), before);
+  }
+  for (const extra of [
+    { ...patch, hashes: {} },
+    Object.defineProperty({ ...patch }, "hashes", { value: {} }),
+  ]) {
+    await reject(() => finish({ patch: extra }), {
+      code: "ERR_INVALID_AGENT_TURN",
+    });
+  }
+  await reject(() => finish({ patch }, { ...turn, phase: "bootstrap" }), {
+    code: "ERR_INVALID_AGENT_TURN",
+  });
+  await reject(() => finish({ patch: { pipelineState: null } }), {
+    code: "ERR_INVALID_RUN_STATE",
+  });
+  const denied = new Error("Pipeline refused the settlement");
+  await reject(
+    () =>
+      finish({
+        patch,
+        validate() {
+          throw denied;
+        },
+      }),
+    (cause) => cause === denied,
+  );
+
+  await store.recordExecutionProcess(lease, 4242);
+  try {
+    await reject(
+      () =>
+        finish(
+          { patch: { pipelineState: null } },
+          { ...turn, phase: "bootstrap" },
+        ),
+      {
+        code: "ERR_EXECUTION_PROCESS_ACTIVE",
+      },
+    );
+  } finally {
+    await store.recordExecutionProcess(lease, null);
+  }
+
+  await store.recordExecutionResource(lease, {
+    id: "55555555-5555-4555-8555-555555555555",
+    hostname: "fixture-host",
+    commandIdentity: "a".repeat(64),
+    phase: "allocating",
+    root: { path: join(workspace, "storage"), device: "1", inode: "2" },
+    directory: null,
+  });
+  try {
+    await reject(() => finish(), { code: "ERR_INVALID_AGENT_TURN" });
+    const retired = await store.finishAgentTurn(lease, turn);
+    assert.equal(retired.activeTurn, null);
+    assert.equal(retired.pause, null);
+    assert.deepEqual(retired.pipelineState, started.pipelineState);
+    assert.equal(retired.executionResource.phase, "allocating");
+  } finally {
+    await store.recordExecutionResource(lease, null);
+  }
+  await store.startAgentTurn(lease, turn, {
+    activity: {
+      actor: turn.role,
+      phase: turn.phase,
+      kind: "turn-started",
+      message: "Worker turn started.",
+    },
+  });
+  const observing = await store.startObservationAttempt(lease, {
+    role: "worker",
+    checkpoint: "clarify:read-only:0",
+  });
+  const activity = {
+    actor: "runner",
+    phase: "workflow",
+    kind: "failed",
+    message: "Synthetic checkpoint settled.",
+  };
+  const retired = await finish({
+    patch,
+    activity,
+    validate(next, prior) {
+      assert.deepEqual(prior, observing);
+      assert.equal(next.activeTurn, null);
+      assert.deepEqual(next.pause, patch.pause);
+      assert.equal(next.observations.attempts.at(-1).status, "interrupted");
+    },
+  });
+  assert.equal(retired.revision, observing.revision + 1);
+  const replay = await createRunStore({ stateRoot }).loadRunHistory(runId);
+  assert.deepEqual(replay.run, retired);
+  assert.deepEqual(replay.events.at(-1).activity, activity);
+});
+
+test("pending operator stops take precedence over a patched retirement", async (t) => {
+  const { created, store } = await createFixture(t);
+  const {
+    lease,
+    directoryPath,
+    state: { runId },
+  } = created;
+  const turn = { role: "worker", phase: "clarify" };
+  const started = await store.startAgentTurn(lease, turn, {
+    activity: {
+      actor: turn.role,
+      phase: turn.phase,
+      kind: "turn-started",
+      message: "Worker turn started.",
+    },
+  });
+  const owned = await store.recordExecutionProcess(lease, 4242);
+  try {
+    await store.requestOperatorStop({
+      runId,
+      kind: "pause_requested",
+      expectedRevision: owned.revision,
+      idempotencyKey: "retirement-stop",
+    });
+    const eventsPath = join(directoryPath, "events.jsonl");
+    const before = await readFile(eventsPath, "utf8");
+    await assert.rejects(
+      store.finishAgentTurn(
+        lease,
+        { ...turn, phase: "bootstrap" },
+        {
+          patch: { pipelineState: null },
+        },
+      ),
+      { code: "ERR_STOP_RECONCILIATION_REQUIRED" },
+    );
+    assert.equal(await readFile(eventsPath, "utf8"), before);
+    assert.deepEqual(
+      (await store.loadRun(runId)).activeTurn,
+      started.activeTurn,
+    );
+  } finally {
+    await store.recordExecutionProcess(lease, null);
+    await store.settleCheckpoint(lease, (current) =>
+      stopSettlement(current, {
+        pipelineState: started.pipelineState,
+        pause: null,
+        activeTurn: null,
+      }),
+    );
+  }
+});
+
+test("audit version-10 pauses replay and migrate through the version-28 envelope", async (t) => {
+  const { store, projectPath, taskPath } = await createFixture(t);
+  for (const [workflowState, pause] of [
+    [
+      "WAITING_FOR_USER",
+      { reason: "workspace_changed", resumeState: "CLARIFY" },
+    ],
+    [
+      "FAILED",
+      { reason: "internal_failure", code: "ERR_WORKSPACE_SNAPSHOT_RACE" },
+    ],
+  ]) {
+    const { state, directoryPath, lease } = await store.createRun({
+      ...runInput(projectPath, taskPath),
+      pipelineId: "audit",
+      pipelineStateVersion: 10,
+      roles: { auditor: { backend: "codex" }, reviewer: { backend: "codex" } },
+      pipelineState: { ...createAuditState(), workflowState },
+      pause,
+    });
+    await lease.release();
+    const eventsPath = join(directoryPath, "events.jsonl");
+    const statePath = join(directoryPath, "state.json");
+    const predecessor = {
+      ...state,
+      schemaVersion: 28,
+      runtimeCompatibility: {
+        ...state.runtimeCompatibility,
+        runStateVersion: 28,
+      },
+    };
+    const event = JSON.parse((await readFile(eventsPath, "utf8")).trim());
+    const prefix = `${JSON.stringify({ ...event, schemaVersion: 28, state: predecessor })}\n`;
+    await writeFile(eventsPath, prefix);
+    await writeFile(statePath, JSON.stringify(predecessor));
+    const loaded = await store.loadRun(state.runId);
+    assert.deepEqual(loaded, predecessor);
+    const migratedState = migratePipelineState(
+      loaded,
+      auditPipeline.stateVersion,
+    );
+    const locked = await store.acquireRunLease(state.runId);
+    try {
+      const migrated = await store.migrateRun(
+        locked,
+        {
+          pipelineState: migratedState,
+          pipelineStateVersion: auditPipeline.stateVersion,
+        },
+        {
+          activity: {
+            actor: "runner",
+            phase: "runtime",
+            kind: "migrated",
+            message: "Migrated the audit checkpoint.",
+          },
+        },
+      );
+      assert.equal(migrated.schemaVersion, RUN_STATE_SCHEMA_VERSION);
+      assert.equal(
+        migrated.runtimeCompatibility.runStateVersion,
+        RUN_STATE_SCHEMA_VERSION,
+      );
+      assert.equal(migrated.pipelineStateVersion, auditPipeline.stateVersion);
+      assert.deepEqual(migrated.pipelineState, loaded.pipelineState);
+      assert.deepEqual(migrated.pause, pause);
+      auditPipeline.workflow.validateRun(migrated);
+      assert.ok((await readFile(eventsPath, "utf8")).startsWith(prefix));
+    } finally {
+      await locked.release();
+    }
+  }
+});
+
+test("envelope 29 migrates by identity with a saved audit snapshot-race pause", async (t) => {
+  const { store, projectPath, stateRoot, taskPath } = await createFixture(t);
+  const pause = {
+    reason: "workspace_changed",
+    resumeState: "CLARIFY",
+    code: "ERR_WORKSPACE_SNAPSHOT_RACE",
+    auditSnapshotRace: {
+      guard: "audit-workflow",
+      checkpoint: "audit-pre-turn-baseline",
+    },
+  };
+  const { state, directoryPath, lease } = await store.createRun({
+    ...runInput(projectPath, taskPath),
+    pipelineId: "audit",
+    pipelineStateVersion: auditPipeline.stateVersion,
+    roles: { auditor: { backend: "codex" }, reviewer: { backend: "codex" } },
+    pipelineState: { ...createAuditState(), workflowState: "WAITING_FOR_USER" },
+    pause,
+  });
+  await lease.release();
+  const eventsPath = join(directoryPath, "events.jsonl");
+  const statePath = join(directoryPath, "state.json");
+  const event = JSON.parse(await readFile(eventsPath, "utf8"));
+  const predecessor = {
+    ...state,
+    schemaVersion: 29,
+    pipelineStateVersion: 11,
+    runtimeCompatibility: {
+      ...state.runtimeCompatibility,
+      runStateVersion: 29,
+    },
+  };
+  const prefix = `${JSON.stringify({ ...event, schemaVersion: 29, state: predecessor })}\n`;
+  await writeFile(eventsPath, prefix);
+  await writeFile(statePath, JSON.stringify(predecessor));
+  assert.deepEqual(await store.loadRun(state.runId), predecessor);
+  const locked = await store.acquireRunLease(state.runId);
+  try {
+    const migrated = await store.migrateRun(
+      locked,
+      {
+        pipelineState: auditPipeline.migrations[11](predecessor),
+        pipelineStateVersion: state.pipelineStateVersion,
+      },
+      {
+        activity: {
+          actor: "runner",
+          phase: "runtime",
+          kind: "migrated",
+          message:
+            "Migrated the envelope without changing the saved audit pause.",
+        },
+      },
+    );
+    assert.equal(
+      migrated.runtimeCompatibility.runStateVersion,
+      RUN_STATE_SCHEMA_VERSION,
+    );
+    assert.equal(migrated.pipelineStateVersion, state.pipelineStateVersion);
+    assert.deepEqual(migrated.pause, pause);
+    assert.deepEqual(migrated.pipelineState, state.pipelineState);
+    assert.ok((await readFile(eventsPath, "utf8")).startsWith(prefix));
+    await writeFile(statePath, JSON.stringify(predecessor));
+    const cold = createRunStore({ stateRoot });
+    assert.deepEqual(await cold.loadRun(state.runId), migrated);
+  } finally {
+    await locked.release();
+  }
+});
+
+test("guarded failed settlement validates its carried observation before append", async (t) => {
+  const {
+    store,
+    created: { lease, directoryPath, state },
+    stateRoot,
+  } = await createFixture(t, { storeOptions: workerLoss });
+  const turn = { role: "worker", phase: "implement" };
+  const checkpoint = "implement:workspace-write:commit:1";
+  const started = await store.startAgentTurn(lease, turn, {
+    pipelineState: { ...state.pipelineState, workflowState: "IMPLEMENT" },
+    activity: {
+      actor: turn.role,
+      phase: turn.phase,
+      kind: "turn-started",
+      message: "Worker started.",
+    },
+    writableLossCheckpoint: checkpoint,
+  });
+  const attempted = await store.startObservationAttempt(lease, {
+    role: turn.role,
+    checkpoint,
+  });
+  const writableTurnLoss = {
+    attemptId: attempted.revision,
+    turnStartRevision: started.revision,
+    role: turn.role,
+    access: "workspace-write",
+    checkpoint,
+    failure: {
+      failureClass: "app_server_stdin_fault",
+      checkpoint: "turn",
+      outcome: "ambiguous",
+      effect: "possible",
+      retry: "terminal",
+    },
+  };
+  const eventsPath = join(directoryPath, "events.jsonl");
+  const prefix = await readFile(eventsPath, "utf8");
+  const patch = {
+    pipelineState: {
+      ...attempted.pipelineState,
+      workflowState: "FAILED",
+      writableResult: null,
+    },
+    activeTurn: null,
+    pause: {
+      reason: "internal_failure",
+      code: "ERR_NATIVE_WRITABLE_TURN_LOST",
+      diagnosticClass: writableTurnLoss.failure.failureClass,
+    },
+  };
+  const settle = (options = {}) =>
+    store.transitionRun(
+      lease,
+      patch,
+      { expectedRevision: attempted.revision },
+      {
+        retireTurnObservation: true,
+        writableTurnLoss,
+        validate() {},
+        ...options,
+      },
+    );
+  await assert.rejects(
+    settle({ writableTurnLoss: { ...writableTurnLoss, turnStartRevision: 1 } }),
+    /observations are invalid/u,
+  );
+  await assert.rejects(
+    settle({
+      validate(next, prior) {
+        assert.equal(next.activeTurn, null);
+        assert.deepEqual(
+          next.observations.attempts.at(-1).writableTurnLoss,
+          writableTurnLoss,
+        );
+        assert.equal(prior.observations.attempts.at(-1).status, "active");
+        throw new Error("test validator rejected candidate");
+      },
+    }),
+    /test validator rejected candidate/u,
+  );
+  assert.equal(await readFile(eventsPath, "utf8"), prefix);
+  const failed = await settle();
+  const cold = createRunStore({ stateRoot, ...workerLoss });
+  assert.deepEqual(await cold.loadRun(state.runId), failed);
+  assert.equal(failed.revision, attempted.revision + 1);
+  assert.equal(failed.observations.attempts.at(-1).status, "interrupted");
+  assert.deepEqual(
+    failed.observations.attempts.at(-1).writableTurnLoss,
+    writableTurnLoss,
+  );
+});
+
+test("separately retiring a durable writable loss leaves the authoritative attempt intact", async (t) => {
+  const {
+    store,
+    created: { lease, state, directoryPath },
+  } = await createFixture(t, { storeOptions: workerLoss });
+  const turn = { role: "worker", phase: "implement" };
+  const checkpoint = "implement:workspace-write:commit:1";
+  const started = await store.startAgentTurn(lease, turn, {
+    writableLossCheckpoint: checkpoint,
+    activity: {
+      actor: turn.role,
+      phase: turn.phase,
+      kind: "turn-started",
+      message: "Worker started.",
+    },
+    pipelineState: { ...state.pipelineState, workflowState: "IMPLEMENT" },
+  });
+  const { revision: id } = await store.startObservationAttempt(lease, {
+    role: turn.role,
+    checkpoint,
+  });
+  const recorded = await store.recordObservationBatch(
+    lease,
+    { id, role: turn.role, checkpoint },
+    [],
+    {
+      status: "failed",
+      writableTurnLoss: {
+        turnStartRevision: started.revision,
+        attemptId: id,
+        role: turn.role,
+        access: "workspace-write",
+        checkpoint,
+        failure: {
+          failureClass: "app_server_stdin_fault",
+          checkpoint: "turn",
+          outcome: "ambiguous",
+          effect: "possible",
+          retry: "terminal",
+        },
+      },
+    },
+  );
+  const eventsPath = join(directoryPath, "events.jsonl");
+  const prefix = await readFile(eventsPath, "utf8");
+  await assert.rejects(store.finishAgentTurn(lease, turn), {
+    code: "ERR_INVALID_EVENT_LOG",
+  });
+  assert.equal(await readFile(eventsPath, "utf8"), prefix);
+  assert.deepEqual(await store.loadRun(state.runId), recorded);
+});
+
+test("registered writable-loss authority binds only the exact writable checkpoint", async (t) => {
+  const { projectPath, taskPath, stateRoot } = await createFixture(t);
+  const store = createRegistryRunStore({ stateRoot });
+  // Bypasses pipeline authority to append history that replay must refuse.
+  const permissive = createRunStore({
+    stateRoot,
+    allowsWritableTurnLoss: () => true,
+  });
+  const reservation = (phase, budgetExhausted = false) => ({
+    stage: "invoking",
+    phase,
+    step: 1,
+    budgetExhausted,
+  });
+  const implement = {
+    role: "worker",
+    phase: "implement",
+    checkpoint: "commit:1",
+    state: { writableResult: reservation("IMPLEMENT") },
+  };
+  const checkAndFix = {
+    role: "worker",
+    phase: "check-and-fix",
+    checkpoint: "lazy-commit:1",
+    state: { workflowState: "CHECK_AND_FIX", settings: { mode: "lazy" } },
+  };
+  for (const [label, scenario, accepted] of [
+    ["implementation", implement, true],
+    ["reviewer", { ...implement, role: "reviewer" }, false],
+    ["polishing", { ...implement, pipelineId: "polishing" }, false],
+    [
+      "exhausted rework",
+      {
+        ...implement,
+        fixRounds: 1,
+        state: { ...implement.state, implementationDirection: "Rework." },
+      },
+      false,
+    ],
+    [
+      "waiting reservation",
+      {
+        ...implement,
+        state: { ...implement.state, workflowState: "WAITING_FOR_USER" },
+      },
+      false,
+    ],
+    [
+      "exhausted resolution",
+      {
+        ...implement,
+        phase: "resolve-findings",
+        state: {
+          workflowState: "RESOLVE_FINDINGS",
+          writableResult: reservation("RESOLVE_FINDINGS", true),
+        },
+      },
+      false,
+    ],
+    [
+      "finalization",
+      { ...implement, phase: "finalize", state: { workflowState: "FINALIZE" } },
+      true,
+    ],
+    [
+      "finalization correction",
+      {
+        ...implement,
+        phase: "finalize",
+        state: {
+          workflowState: "FINALIZE",
+          pendingFinalizationCorrection: { step: 1 },
+        },
+      },
+      false,
+    ],
+    ["check and fix", checkAndFix, true],
+    ["exhausted check and fix", { ...checkAndFix, fixRounds: 1 }, false],
+    [
+      "clean confirmation",
+      {
+        ...implement,
+        phase: "clean-confirm",
+        checkpoint: "primary:1",
+        state: { workflowState: "CLEAN_CONFIRM" },
+      },
+      false,
+    ],
+  ]) {
+    await t.test(label, async () => {
+      const { pipelineId = "plan-execution", role, phase } = scenario;
+      const input = runInput(projectPath, taskPath);
+      const { state: created, lease } = await store.createRun({
+        ...input,
+        pipelineId,
+        counters: { fixRounds: scenario.fixRounds ?? 0 },
+      });
+      const start = (owner, ownerLease) =>
+        owner.startAgentTurn(
+          ownerLease,
+          { role, phase },
+          {
+            writableLossCheckpoint: `${phase}:workspace-write:${scenario.checkpoint}`,
+            pipelineState: {
+              ...input.pipelineState,
+              workflowState: "IMPLEMENT",
+              currentStep: 1,
+              writableResult: null,
+              implementationDirection: null,
+              pendingFinalizationCorrection: null,
+              pendingLazyCorrection: null,
+              availabilityCorrectionCharged: false,
+              additionalFixRounds: 0,
+              ...scenario.state,
+              settings: { maxFixRoundsPerStep: 1, ...scenario.state.settings },
+            },
+            activity: {
+              actor: role,
+              phase,
+              kind: "turn-started",
+              message: "Started.",
+            },
+          },
+        );
+      try {
+        if (accepted) await start(store, lease);
+        else
+          await assert.rejects(start(store, lease), {
+            code: "ERR_INVALID_EVENT_LOG",
+          });
+      } finally {
+        await lease.release();
+      }
+      const reader = () =>
+        createRegistryRunStore({ stateRoot }).loadRun(created.runId);
+      if (accepted) {
+        assert.equal((await reader()).activeTurn.phase, phase);
+        return;
+      }
+      const forged = await permissive.acquireRunLease(created.runId);
+      try {
+        await start(permissive, forged);
+      } finally {
+        await forged.release();
+      }
+      await assert.rejects(reader(), { code: "ERR_INVALID_EVENT_LOG" });
+    });
+  }
+});
+
+test("an audit race from a newer runtime or pipeline is refused before writing", async (t) => {
+  const { projectPath, taskPath, store, stateRoot } = await createFixture(t);
+  const configurationPath = join(projectPath, "project.json");
+  const configuration = parseRunnerConfiguration('{"schemaVersion":1}');
+  await writeFile(configurationPath, '{"schemaVersion":1}\n');
+  const { protection } = await loadProjectConfiguration({
+    configurationPath,
+    projectPath,
+    runnerConfiguration: configuration,
+    workspaceKind: "directory",
+    inspectPath: createWorkspaceService().inspectPath,
+  });
+  const pause = {
+    reason: "workspace_changed",
+    resumeState: "CLARIFY",
+    code: "ERR_WORKSPACE_SNAPSHOT_RACE",
+    auditSnapshotRace: {
+      guard: "audit-workflow",
+      checkpoint: "audit-pre-turn-baseline",
+    },
+  };
+  const { state, directoryPath, lease } = await store.createRun({
+    ...runInput(projectPath, taskPath),
+    pipelineId: "audit",
+    pipelineStateVersion: auditPipeline.stateVersion,
+    roles: { auditor: { backend: "codex" }, reviewer: { backend: "codex" } },
+    projectConfigurationProtection: protection,
+    pipelineState: { ...createAuditState(), workflowState: "WAITING_FOR_USER" },
+    pause,
+  });
+  await lease.release();
+  const eventsPath = join(directoryPath, "events.jsonl");
+  const statePath = join(directoryPath, "state.json");
+  const event = JSON.parse((await readFile(eventsPath, "utf8")).trim());
+  await writeFile(
+    configurationPath,
+    '{"schemaVersion":1,"defaultModel":"changed"}\n',
+  );
+  const { runId, revision: expectedRevision } = state;
+  for (const code of [
+    "ERR_RUNTIME_VERSION_SKEW",
+    "ERR_PIPELINE_VERSION_SKEW",
+  ]) {
+    const runtimeSkew = code === "ERR_RUNTIME_VERSION_SKEW";
+    const ahead = structuredClone(state);
+    if (runtimeSkew) {
+      ahead.schemaVersion++;
+      ahead.runtimeCompatibility.runStateVersion = ahead.schemaVersion;
+    } else {
+      ahead.pipelineStateVersion++;
+    }
+    const stateBytes = `${JSON.stringify(ahead)}\n`;
+    const eventBytes = `${JSON.stringify({
+      ...event,
+      schemaVersion: ahead.schemaVersion,
+      state: ahead,
+    })}\n`;
+    await writeFile(statePath, stateBytes);
+    await writeFile(eventsPath, eventBytes);
+    const cold = createRunStore({ stateRoot });
+    const runner = createRunner({
+      runStore: cold,
+      loadConfiguration: async () => configuration,
+    });
+    if (runtimeSkew) {
+      await assert.rejects(cold.loadRun(runId), { code });
+      await assert.rejects(
+        cold.requestOperatorStop({
+          runId,
+          expectedRevision,
+          kind: "pause_requested",
+          idempotencyKey: "skew-stop",
+        }),
+        { code },
+      );
+    }
+    await assert.rejects(runner.status(runId), { code });
+    await assert.rejects(runner.resume({ runId, action: null }), { code });
+    assert.equal(await readFile(statePath, "utf8"), stateBytes);
+    assert.equal(await readFile(eventsPath, "utf8"), eventBytes);
+  }
+});
+
+const resourceClaim = {
+  bootId: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+  fileSystem: "tmpfs",
+};
+
+function claudeAllocation(root) {
+  return {
+    id: "55555555-5555-4555-8555-555555555555",
+    hostname: "fixture-host",
+    commandIdentity: CLAUDE_STORAGE_IDENTITY,
+    phase: "allocating",
+    root: { path: root, device: "1", inode: "2" },
+    directory: null,
+    provenance: resourceClaim,
+  };
+}
+
+test("only envelope 35 Claude resources accept an exact stamped claim", () => {
+  const intent = claudeAllocation("/fixture");
+  const provenance = { ...resourceClaim, attemptId: 3, turnStartRevision: 2 };
+  const resource = { ...intent, provenance };
+  assert.deepEqual(normalizeExecutionResource(resource), resource);
+  for (const invalid of [
+    resourceClaim,
+    { ...provenance, extra: true },
+    { ...provenance, fileSystem: "ext4" },
+    { ...provenance, bootId: "unknown" },
+    { ...provenance, attemptId: 0 },
+    { ...provenance, turnStartRevision: Number.MAX_SAFE_INTEGER + 1 },
+  ]) {
+    assert.throws(
+      () => normalizeExecutionResource({ ...resource, provenance: invalid }),
+      { code: "ERR_INVALID_RUN_STATE" },
+    );
+  }
+  assert.throws(() => normalizeExecutionResource(resource, 34), {
+    code: "ERR_INVALID_RUN_STATE",
+  });
+  assert.throws(
+    () =>
+      normalizeExecutionResource({
+        ...resource,
+        commandIdentity: "a".repeat(64),
+      }),
+    { code: "ERR_INVALID_RUN_STATE" },
+  );
+});
+
+test("Claude provenance rejects hidden keys and keeps the first validated reads", () => {
+  const intent = claudeAllocation("/fixture");
+  for (const allocationClaim of [true, false]) {
+    const provenance = allocationClaim
+      ? resourceClaim
+      : { ...resourceClaim, attemptId: 3, turnStartRevision: 2 };
+    const normalize = (resource) =>
+      normalizeExecutionResource(resource, RUN_STATE_SCHEMA_VERSION, {
+        allocationClaim,
+      });
+    for (const extra of ["hidden", Symbol("extra")]) {
+      assert.throws(
+        () =>
+          normalize({
+            ...intent,
+            provenance: Object.defineProperty({ ...provenance }, extra, {
+              value: true,
+            }),
+          }),
+        { code: "ERR_INVALID_RUN_STATE" },
+      );
+    }
+
+    let fileSystemReads = 0;
+    const changingClaim = {
+      ...provenance,
+      get fileSystem() {
+        return ++fileSystemReads === 1 ? "tmpfs" : "ext4";
+      },
+    };
+    assert.deepEqual(normalize({ ...intent, provenance: changingClaim }), {
+      ...intent,
+      provenance,
+    });
+    assert.equal(fileSystemReads, 1);
+
+    let claimReads = 0;
+    assert.deepEqual(
+      normalize({
+        ...intent,
+        get provenance() {
+          return ++claimReads === 1
+            ? provenance
+            : { ...provenance, fileSystem: "ext4" };
+        },
+      }),
+      { ...intent, provenance },
+    );
+    assert.equal(claimReads, 1);
+  }
+});
+
+test("binds Claude allocation claims to the read-only request's own attempt", async (t) => {
+  const { store, workspace, projectPath, taskPath, stateRoot } =
+    await createFixture(t);
+  for (const [pipelineId, role, checkpoint, readOnly, orphaned] of [
+    ["plan-authoring", "planner", "clarify:read-only:0", true, false],
+    ["audit", "auditor", "audit:clarify:read-only:0", true, false],
+    ["init", "planner", "init:planner:CLARIFY:0", true, false],
+    ["plan-authoring", "planner", "clarify:read-only:0", false, false],
+    ["init", "planner", "init:planner:CLARIFY:0", true, true],
+  ]) {
+    await t.test(
+      `${pipelineId}, readOnly=${readOnly}, orphaned=${orphaned}`,
+      async () => {
+        const { state, lease } = await store.createRun({
+          pipelineId,
+          pipelineStateVersion: 1,
+          projectPath,
+          taskPath,
+          roles: { [role]: { backend: "claude" } },
+          pipelineState: { workflowState: "CLARIFY" },
+        });
+        const turn = { role, phase: "clarify" };
+        const start = () =>
+          store.startAgentTurn(lease, turn, {
+            activity: {
+              actor: role,
+              phase: turn.phase,
+              kind: "turn-started",
+              message: "Role started.",
+            },
+          });
+        const started = await start();
+        const attempted = await store.startObservationAttempt(lease, {
+          role,
+          checkpoint,
+        });
+        if (orphaned) await start();
+        const intent = claudeAllocation(join(workspace, "storage"));
+        const allocated = {
+          ...intent,
+          phase: "allocated",
+          directory: { device: "1", inode: "3" },
+        };
+        const expected =
+          readOnly && !orphaned
+            ? {
+                ...resourceClaim,
+                attemptId: attempted.revision,
+                turnStartRevision: started.revision,
+              }
+            : undefined;
+        try {
+          await assert.rejects(
+            store.recordExecutionResource(
+              lease,
+              {
+                ...intent,
+                provenance: { ...resourceClaim, attemptId: attempted.revision },
+              },
+              { readOnly },
+            ),
+            { code: "ERR_INVALID_RUN_STATE" },
+          );
+          const recorded = await store.recordExecutionResource(lease, intent, {
+            readOnly,
+          });
+          assert.deepEqual(recorded.executionResource.provenance, expected);
+          if (expected !== undefined) {
+            const { provenance: _claim, ...missingClaim } = allocated;
+            for (const invalid of [
+              missingClaim,
+              {
+                ...allocated,
+                provenance: {
+                  ...resourceClaim,
+                  bootId: "aaaaaaaa-bbbb-cccc-dddd-ffffffffffff",
+                },
+              },
+            ]) {
+              await assert.rejects(
+                store.recordExecutionResource(lease, invalid, { readOnly }),
+                {
+                  code: "ERR_EXECUTION_RESOURCE_ACTIVE",
+                },
+              );
+              assert.deepEqual(await store.loadRun(state.runId), recorded);
+            }
+          }
+          const completed = await store.recordExecutionResource(
+            lease,
+            allocated,
+            { readOnly },
+          );
+          assert.deepEqual(completed.executionResource.provenance, expected);
+          assert.deepEqual(
+            await createRunStore({ stateRoot }).loadRun(state.runId),
+            completed,
+          );
+        } finally {
+          await store.recordExecutionResource(lease, null);
+          await lease.release();
+        }
+      },
+    );
+  }
+});
+
+const nextBoot = "11111111-2222-3333-4444-555555555555";
+
+async function volatileAbsenceFixture(t) {
+  let bootId = resourceClaim.bootId;
+  let now = Date.parse("2025-01-01T00:00:00.000Z");
+  const processIdentity = async (pid) =>
+    bootId === null ? null : { bootId, startTicks: String(pid) };
+  const storeOptions = {
+    clock: () => new Date(now),
+    hostName: "fixture-host",
+    processIdentity,
+  };
+  const { created, store, stateRoot, workspace } = await createFixture(t, {
+    storeOptions,
+    makeStore: createRegistryRunStore,
+    makeInput: (projectPath, taskPath) => ({
+      pipelineId: planAuthoringPipeline.id,
+      pipelineStateVersion: planAuthoringPipeline.stateVersion,
+      projectPath,
+      taskPath,
+      roles: { planner: { backend: "claude" } },
+      hashes: { clarifications: "a".repeat(64) },
+      pipelineState: createPlanAuthoringState(),
+    }),
+  });
+  const {
+    lease,
+    directoryPath,
+    state: { runId },
+  } = created;
+  const load = () => store.loadRun(runId);
+  const eventsPath = join(directoryPath, "events.jsonl");
+  const journal = () => readFile(eventsPath, "utf8");
+  const role = "planner";
+  const checkpoint = "clarify:read-only:0";
+  const intent = claudeAllocation(join(workspace, "storage"));
+  const observe = () =>
+    store.startObservationAttempt(lease, { role, checkpoint });
+  const transition = (activity, patch = {}) =>
+    store.transitionRun(lease, patch, { activity });
+  return {
+    lease,
+    load,
+    journal,
+    store,
+    runId,
+    cold: () => createRegistryRunStore({ stateRoot, ...storeOptions }),
+    reboot(boot = nextBoot) {
+      bootId = boot;
+    },
+    async open(blocker) {
+      let state = await load();
+      if (blocker === "availability") {
+        state = await store.scheduleAvailabilityRetry(lease, {
+          role,
+          checkpoint,
+          reason: "temporarily_overloaded",
+          contentFingerprint: "b".repeat(64),
+          expectedRevision: state.revision,
+        });
+        now = Date.parse(state.availabilityRetry.nextRetryAt);
+        await transition(
+          availabilityActivity(state.availabilityRetry, "retry-started"),
+        );
+      } else if (blocker === "append") {
+        await transition(null, {
+          pipelineState: {
+            ...state.pipelineState,
+            pendingClarificationAppend: {
+              kind: "questions",
+              questions: [
+                {
+                  question: "Which behavior applies?",
+                  whyItMatters: "Both are available.",
+                },
+              ],
+              decision: null,
+              number: 1,
+              expectedHash: state.hashes.clarifications,
+              resultHash: "c".repeat(64),
+              checkpoint: {
+                workflowState: "CLARIFY",
+                fingerprint: appendCheckpointFingerprint(state, "CLARIFY"),
+                arbitrationUsed: false,
+              },
+            },
+          },
+        });
+      }
+      await store.startAgentTurn(
+        lease,
+        { role, phase: "clarify" },
+        {
+          activity: {
+            actor: role,
+            phase: "clarify",
+            kind: "turn-started",
+            message: "Planner started.",
+          },
+        },
+      );
+      return observe();
+    },
+    observe,
+    async extend() {
+      const { observations } = await load();
+      return store.recordObservationBatch(
+        lease,
+        { id: observations.attempts.at(-1).id, role, checkpoint },
+        [],
+        { incomplete: true },
+      );
+    },
+    async allocate() {
+      await store.recordExecutionResource(lease, intent, { readOnly: true });
+      return store.recordExecutionResource(lease, {
+        ...intent,
+        phase: "allocated",
+        directory: { device: "1", inode: "3" },
+      });
+    },
+    start: () => store.recordExecutionProcess(lease, 41001),
+    stop: () => store.recordExecutionProcess(lease, null),
+    stopRequest: async () =>
+      store.requestOperatorStop({
+        runId,
+        kind: "pause_requested",
+        expectedRevision: (await load()).revision,
+        idempotencyKey: "pause-recovery",
+      }),
+    async admit(id = "66666666-6666-4666-8666-666666666666") {
+      const dispatch = { id, expectedRevision: (await load()).revision };
+      await store.recordRecoveryDispatch(lease, dispatch);
+      return dispatch;
+    },
+    transition,
+    async addObservationDrift(attemptRevision) {
+      const events = (await journal())
+        .trimEnd()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      for (const event of events)
+        if (event.revision >= attemptRevision)
+          event.state.counters = { ...event.state.counters, fixture: 1 };
+      await writeFile(
+        eventsPath,
+        `${events.map((event) => JSON.stringify(event)).join("\n")}\n`,
+      );
+      await writeFile(
+        join(directoryPath, "state.json"),
+        `${JSON.stringify(events.at(-1).state)}\n`,
+      );
+    },
+  };
+}
+
+const replacementDispatchId = "77777777-7777-4777-8777-777777777777";
+
+test("volatile absence clears a certified retirement and cold-replays the journal", async (t) => {
+  for (const mode of ["supplied", "journal-only", "detached", "superseded"]) {
+    await t.test(mode, async (t) => {
+      const f = await volatileAbsenceFixture(t);
+      await f.open();
+      const { executionResource } = await f.allocate();
+      const { executionProcess } = await f.start();
+      await f.extend();
+      let dispatch = null;
+      if (mode === "detached" || mode === "superseded")
+        dispatch = await f.admit();
+      if (mode === "superseded")
+        dispatch = await f.admit(replacementDispatchId);
+      const stopped = await f.stop();
+      f.reboot();
+      const before = await f.journal();
+      const candidate = await f.store.assessVolatileAbsence(f.lease, {
+        retired: mode === "journal-only" ? null : executionProcess,
+        dispatch,
+      });
+      assert.deepEqual(candidate, {
+        kind: "candidate",
+        revision: stopped.revision,
+        resource: executionResource,
+        retired: executionProcess,
+      });
+      assert.equal(await f.journal(), before);
+      let calls = 0;
+      const cleared = await f.store.clearAbsentExecutionResource(
+        f.lease,
+        { ...candidate, dispatch },
+        async () => {
+          calls++;
+          assert.equal(await f.journal(), before);
+          return "absent";
+        },
+      );
+      assert.equal(calls, 1);
+      assert.equal(cleared.revision, stopped.revision + 1);
+      assert.equal(cleared.executionResource, null);
+      await f.lease.release();
+      const cold = await f.cold().loadRunHistory(f.runId);
+      assert.deepEqual(cold.run, cleared);
+      assert.equal(cold.events.at(-1).activity.kind, "resource-cleaned");
+    });
+  }
+});
+
+test(
+  "volatile absence refuses an unproven history without touching custody",
+  { concurrency: 4 },
+  async (t) => {
+    const faults = [
+      "unavailable boot",
+      "same boot",
+      "process boot differs from provenance",
+      "different retirement",
+      "inspection-only retirement fields",
+      "no retirement",
+      "start before allocation",
+      "second process",
+      "observation drift",
+      "ready receipt",
+      "non-preparation between admissions",
+      "unbound dispatch",
+      "cleanup pending",
+      "attempt mismatch",
+    ];
+    const checks = faults.map((fault) =>
+      t.test(fault, async (t) => {
+        const f = await volatileAbsenceFixture(t);
+        const attempt = await f.open();
+        if (fault !== "start before allocation") await f.allocate();
+        let retired = null;
+        let dispatch = null;
+        if (fault !== "no retirement") {
+          if (fault === "process boot differs from provenance")
+            f.reboot("99999999-8888-7777-6666-555555555555");
+          ({ executionProcess: retired } = await f.start());
+          if (
+            [
+              "ready receipt",
+              "non-preparation between admissions",
+              "unbound dispatch",
+            ].includes(fault)
+          )
+            dispatch = await f.admit();
+          if (fault === "non-preparation between admissions") {
+            await f.extend();
+            dispatch = await f.admit(replacementDispatchId);
+          }
+          await f.stop();
+        }
+        switch (fault) {
+          case "different retirement":
+            retired = { ...retired, pid: retired.pid + 1 };
+            break;
+          case "inspection-only retirement fields":
+            retired = { ...retired, status: "dead", previousBoot: true };
+            break;
+          case "start before allocation":
+            await f.allocate();
+            break;
+          case "second process":
+            await f.start();
+            await f.stop();
+            break;
+          case "observation drift":
+            await f.addObservationDrift(attempt.revision);
+            break;
+          case "ready receipt":
+            await f.transition(dispatchActivity(dispatch, true));
+            dispatch = await f.admit(replacementDispatchId);
+            break;
+          case "unbound dispatch":
+            dispatch = null;
+            break;
+          case "cleanup pending":
+            await f.transition({
+              actor: "runner",
+              phase: "environment",
+              kind: "cleanup-pending",
+              message: "Execution storage remains pending.",
+            });
+            break;
+          case "attempt mismatch":
+            await f.observe();
+            break;
+        }
+        if (fault !== "same boot")
+          f.reboot(fault === "unavailable boot" ? null : nextBoot);
+        const before = await f.journal();
+        const state = await f.load();
+        assert.equal(
+          await f.store.assessVolatileAbsence(f.lease, { retired, dispatch }),
+          null,
+        );
+        await assert.rejects(
+          f.store.clearAbsentExecutionResource(
+            f.lease,
+            {
+              revision: state.revision,
+              resource: state.executionResource,
+              retired,
+              dispatch,
+            },
+            assert.fail,
+          ),
+          { code: "ERR_EXECUTION_RESOURCE_ACTIVE" },
+        );
+        assert.equal(await f.journal(), before);
+        assert.deepEqual(await f.load(), state);
+      }),
+    );
+    await Promise.all(checks);
+  },
+);
+
+test("volatile absence refuses blockers that predate the attempt", async (t) => {
+  for (const blocker of ["availability", "append"]) {
+    await t.test(blocker, async (t) => {
+      const f = await volatileAbsenceFixture(t);
+      await f.open(blocker);
+      await f.allocate();
+      await f.start();
+      const retired = await f.stop();
+      f.reboot();
+      const before = await f.journal();
+      assert.equal(await f.store.assessVolatileAbsence(f.lease), null);
+      await assert.rejects(
+        f.store.clearAbsentExecutionResource(
+          f.lease,
+          { revision: retired.revision, resource: retired.executionResource },
+          assert.fail,
+        ),
+        { code: "ERR_EXECUTION_RESOURCE_ACTIVE" },
+      );
+      assert.equal(await f.journal(), before);
+    });
+  }
+});
+
+test("volatile absence refuses retained metadata and clears only the same revision with exact confirmation", async (t) => {
+  const f = await volatileAbsenceFixture(t);
+  await f.open();
+  await f.allocate();
+  await f.start();
+  await f.stop();
+  f.reboot();
+  const candidate = await f.store.assessVolatileAbsence(f.lease);
+  assert.equal(candidate.kind, "candidate");
+  const { run: state, ...history } = await f.store.loadRunHistory(f.runId, {
+    stream: true,
+    includeMigrationProof: true,
+  });
+  // Journal continuity restricts new attempts and resource transitions while
+  // these proofs are retained. Exercise the certificate's metadata guard on
+  // an otherwise qualifying prefix from the real store.
+  for (const field of [
+    "pendingRetainedWritableLoss",
+    "retainedScratchFailure",
+  ]) {
+    assert.equal(
+      await certifyVolatileAbsence(
+        { ...history, state, [field]: { retained: true } },
+        {},
+        nextBoot,
+        () => true,
+      ),
+      null,
+    );
+  }
+  const before = await f.journal();
+  for (const confirm of [undefined, "absent", () => "present"]) {
+    await assert.rejects(
+      f.store.clearAbsentExecutionResource(f.lease, candidate, confirm),
+      { code: "ERR_EXECUTION_RESOURCE_ACTIVE" },
+    );
+  }
+  await assert.rejects(
+    f.store.clearAbsentExecutionResource(f.lease, candidate, () => {
+      throw new Error("Confirmation failed.");
+    }),
+    /Confirmation failed/u,
+  );
+  await assert.rejects(
+    f.store.clearAbsentExecutionResource(
+      f.lease,
+      {
+        ...candidate,
+        resource: {
+          ...candidate.resource,
+          directory: { device: "1", inode: "7" },
+        },
+      },
+      assert.fail,
+    ),
+    { code: "ERR_EXECUTION_RESOURCE_ACTIVE" },
+  );
+  assert.equal(await f.journal(), before);
+
+  const changed = await f.extend();
+  assert.equal(
+    (await f.store.assessVolatileAbsence(f.lease)).kind,
+    "candidate",
+  );
+  const edited = await f.journal();
+  await assert.rejects(
+    f.store.clearAbsentExecutionResource(f.lease, candidate, assert.fail),
+    { code: "ERR_RUN_REVISION_CHANGED" },
+  );
+  assert.equal(await f.journal(), edited);
+
+  const current = await f.store.assessVolatileAbsence(f.lease);
+  await f.stopRequest();
+  const stopped = await f.journal();
+  assert.deepEqual(await f.store.assessVolatileAbsence(f.lease), {
+    kind: "stop",
+  });
+  await assert.rejects(
+    f.store.clearAbsentExecutionResource(f.lease, current, assert.fail),
+    { code: "ERR_STOP_RECONCILIATION_REQUIRED" },
+  );
+  assert.equal(await f.journal(), stopped);
+  const replayed = await f.cold().loadRun(f.runId);
+  assert.deepEqual(replayed.executionResource, changed.executionResource);
+  assert.equal(replayed.stopRequest.kind, "pause_requested");
+});
+
+function atEnvelope(
+  state,
+  schemaVersion,
+  pipelineStateVersion = state.pipelineStateVersion,
+) {
+  const version = { pipelineId: state.pipelineId, pipelineStateVersion };
+  return {
+    ...state,
+    schemaVersion,
+    pipelineStateVersion,
+    runtimeCompatibility: {
+      ...runRuntimeCompatibility(version),
+      runStateVersion: schemaVersion,
+    },
+  };
+}
+
+test("envelope 30 writable loss proof survives an identity migration and cold journal replay", async (t) => {
+  const { projectPath, taskPath, stateRoot } = await createFixture(t);
+  // The registered descriptor authorizes this exact finalization checkpoint.
+  const store = createRegistryRunStore({ stateRoot });
+  const input = runInput(projectPath, taskPath);
+  const { state, directoryPath, lease } = await store.createRun({
+    ...input,
+    pipelineId: "plan-execution",
+  });
+  t.after(() => lease.release().catch(() => {}));
+  const turn = { role: "worker", phase: "finalize" };
+  const checkpoint = "finalize:workspace-write:commit:1";
+  const started = await store.startAgentTurn(lease, turn, {
+    writableLossCheckpoint: checkpoint,
+    activity: {
+      actor: turn.role,
+      phase: turn.phase,
+      kind: "turn-started",
+      message: "Worker started.",
+    },
+    pipelineState: {
+      ...input.pipelineState,
+      workflowState: "FINALIZE",
+      currentStep: 1,
+      pendingFinalizationCorrection: null,
+    },
+  });
+  const attempted = await store.startObservationAttempt(lease, {
+    role: turn.role,
+    checkpoint,
+  });
+  const proof = {
+    turnStartRevision: started.revision,
+    attemptId: attempted.revision,
+    role: turn.role,
+    access: "workspace-write",
+    checkpoint,
+    failure: {
+      failureClass: "app_server_stdin_fault",
+      checkpoint: "turn",
+      outcome: "ambiguous",
+      effect: "possible",
+      retry: "terminal",
+    },
+  };
+  const recorded = await store.recordObservationBatch(
+    lease,
+    { id: attempted.revision, role: turn.role, checkpoint },
+    [],
+    { status: "failed", writableTurnLoss: proof },
+  );
+  const eventsPath = join(directoryPath, "events.jsonl");
+  const statePath = join(directoryPath, "state.json");
+  const prefix = `${(await readFile(eventsPath, "utf8"))
+    .trimEnd()
+    .split("\n")
+    .map(JSON.parse)
+    .map((event) =>
+      JSON.stringify({
+        ...event,
+        schemaVersion: 30,
+        state: atEnvelope(event.state, 30),
+      }),
+    )
+    .join("\n")}\n`;
+  const predecessor = atEnvelope(recorded, 30);
+  await writeFile(eventsPath, prefix);
+  await writeFile(statePath, JSON.stringify(predecessor));
+  assert.deepEqual(await store.loadRun(state.runId), predecessor);
+  const migrated = await store.migrateRun(
+    lease,
+    {
+      pipelineState: predecessor.pipelineState,
+      pipelineStateVersion: predecessor.pipelineStateVersion,
+    },
+    {
+      activity: {
+        actor: "runner",
+        phase: "runtime",
+        kind: "migrated",
+        message: "Migrated the envelope.",
+      },
+    },
+  );
+  assert.equal(migrated.schemaVersion, RUN_STATE_SCHEMA_VERSION);
+  assert.deepEqual(migrated.observations, predecessor.observations);
+  assert.ok((await readFile(eventsPath, "utf8")).startsWith(prefix));
+  await writeFile(statePath, JSON.stringify(predecessor));
+  const cold = createRegistryRunStore({ stateRoot });
+  const history = await cold.loadRunHistory(state.runId);
+  assert.deepEqual(history.run, migrated);
+  assert.deepEqual(history.writableTurnLoss, proof);
+});
+
+async function legacyCombinedAudit(t, predecessorEnvelope = 30) {
+  const { store, workspace, projectPath, taskPath, stateRoot } =
+    await createFixture(t);
+  const f = auditFixture(
+    [
+      READY,
+      complete({ candidates: [finding()] }),
+      recheck,
+      recheck,
+      complete(),
+      complete(),
+    ],
+    { mode: "combined" },
+  );
+  const saved = await f.execute();
+  const configurationPath = join(projectPath, "project.json");
+  const configuration = parseRunnerConfiguration('{"schemaVersion":1}');
+  await writeFile(configurationPath, '{"schemaVersion":1}\n');
+  const { protection } = await loadProjectConfiguration({
+    configurationPath,
+    projectPath,
+    runnerConfiguration: configuration,
+    workspaceKind: "directory",
+    inspectPath: createWorkspaceService().inspectPath,
+  });
+  const { state, directoryPath, lease } = await store.createRun({
+    pipelineId: "audit",
+    pipelineStateVersion: 11,
+    projectPath,
+    taskPath,
+    roles: { auditor: { backend: "codex" }, reviewer: { backend: "codex" } },
+    hashes: saved.hashes,
+    childSessions: saved.sessionLineage.children,
+    pipelineState: withLegacyOverlap(saved.pipelineState),
+    projectConfigurationProtection: protection,
+  });
+  await lease.release();
+  const eventsPath = join(directoryPath, "events.jsonl");
+  const statePath = join(directoryPath, "state.json");
+  const first = JSON.parse(await readFile(eventsPath, "utf8"));
+  const predecessor = atEnvelope(state, predecessorEnvelope);
+  const prefix = `${JSON.stringify({ ...first, schemaVersion: predecessorEnvelope, state: predecessor })}\n`;
+  await writeFile(eventsPath, prefix);
+  await writeFile(statePath, JSON.stringify(predecessor));
+  const writer = createRegistryRunStore({ stateRoot });
+  const locked = await writer.acquireRunLease(state.runId);
+  const pause = {
+    reason: "audit_report_identity_conflict",
+    resumeState: "DISCOVERY_CLEAN",
+  };
+  let paused;
+  try {
+    await writer.migrateRun(
+      locked,
+      {
+        pipelineState: auditPipeline.migrations[11](predecessor),
+        pipelineStateVersion: 12,
+      },
+      {
+        activity: {
+          actor: "runner",
+          phase: "runtime",
+          kind: "migrated",
+          message: "Migrated audit and envelope.",
+        },
+      },
+    );
+    paused = await writer.transitionRun(locked, {
+      pipelineState: {
+        ...state.pipelineState,
+        workflowState: "WAITING_FOR_USER",
+      },
+      pause,
+    });
+  } finally {
+    await locked.release();
+  }
+  const exactState = await readFile(statePath, "utf8");
+  const exactEvents = await readFile(eventsPath, "utf8");
+  assert.ok(exactEvents.startsWith(prefix));
+  return {
+    workspace,
+    stateRoot,
+    configuration,
+    configurationPath,
+    statePath,
+    eventsPath,
+    predecessor,
+    prefix,
+    pause,
+    paused,
+    exactState,
+    exactEvents,
+  };
+}
+
+async function copyEnvelopeReader(workspace, ceiling, generation = 1) {
+  const source = fileURLToPath(new URL("../../src", import.meta.url));
+  const reader = join(workspace, `envelope-${generation}-${ceiling}`, "src");
+  await cp(source, reader, { recursive: true });
+  await symlink(
+    fileURLToPath(new URL("../../node_modules", import.meta.url)),
+    join(reader, "../node_modules"),
+  );
+  await writeFile(join(reader, "../package.json"), '{"type":"module"}\n');
+  const path = join(reader, "state", "validation.js");
+  const code = await readFile(path, "utf8");
+  const predecessor = code
+    .replace(/^ +(31|33|34),\n/gmu, (line, version) =>
+      Number(version) >= ceiling ? "" : line,
+    )
+    .replace(
+      `RUN_STATE_SCHEMA_VERSION = ${RUN_STATE_SCHEMA_VERSION}`,
+      `RUN_STATE_SCHEMA_VERSION = ${ceiling}`,
+    )
+    .replace(
+      "value.runnerVersion !== runRuntimeCompatibility(run).runnerVersion",
+      generation === 1
+        ? "value.runnerVersion !== RUNTIME_COMPATIBILITY.runnerVersion"
+        : generation === 2
+          ? "value.runnerVersion !== (usesScopedFindingEvidence(run) ? 2 : 1)"
+          : 'value.runnerVersion !== (run.pipelineId === "plan-execution" && run.pipelineStateVersion >= 51 ? 3 : usesScopedFindingEvidence(run) ? 2 : 1)',
+    );
+  assert.notEqual(predecessor, code);
+  await writeFile(path, predecessor);
+  const state = await import(pathToFileURL(join(reader, "state/index.js")));
+  const runner = await import(pathToFileURL(join(reader, "runner/index.js")));
+  assert.equal(state.RUN_STATE_SCHEMA_VERSION, ceiling);
+  return { oldStore: state.createRunStore, oldRunner: runner.createRunner };
+}
+
+async function assertEnvelopeSkewBeforeWrites(
+  f,
+  { oldStore, oldRunner },
+  { stateBytes, eventBytes, runId, expectedRevision },
+) {
+  const store = oldStore({ stateRoot: f.stateRoot });
+  const runner = oldRunner({
+    runStore: store,
+    loadConfiguration: async () => f.configuration,
+  });
+  const skew = { code: "ERR_RUNTIME_VERSION_SKEW" };
+  await assert.rejects(store.loadRun(runId), skew);
+  await assert.rejects(
+    store.requestOperatorStop({
+      runId,
+      expectedRevision,
+      kind: "pause_requested",
+      idempotencyKey: "envelope-skew",
+    }),
+    skew,
+  );
+  await assert.rejects(runner.resume({ runId, action: null }), skew);
+  assert.equal(await readFile(f.statePath, "utf8"), stateBytes);
+  assert.equal(await readFile(f.eventsPath, "utf8"), eventBytes);
+  await assert.rejects(access(join(f.stateRoot, "actions")), {
+    code: "ENOENT",
+  });
+}
+
+test("an envelope-30 reader rejects envelope 31 before stop admission or drifted resume", async (t) => {
+  const f = await legacyCombinedAudit(t);
+  const reader = await copyEnvelopeReader(f.workspace, 30);
+  // Use real envelope-31 records for both the snapshot and journal witnesses.
+  const state = atEnvelope(f.paused, 31);
+  const eventBytes = f.exactEvents.replace(/[^\n]+/gu, (line) => {
+    const event = JSON.parse(line);
+    return event.schemaVersion === 30
+      ? line
+      : JSON.stringify({
+          ...event,
+          schemaVersion: 31,
+          state: atEnvelope(event.state, 31),
+        });
+  });
+  await writeFile(f.eventsPath, eventBytes);
+  await writeFile(f.statePath, JSON.stringify(state));
+  assert.deepEqual(
+    await createRegistryRunStore({ stateRoot: f.stateRoot }).loadRun(
+      state.runId,
+    ),
+    state,
+  );
+  await writeFile(
+    f.configurationPath,
+    '{"schemaVersion":1,"defaultModel":"changed"}\n',
+  );
+  for (const stateBytes of [
+    JSON.stringify(state),
+    JSON.stringify(f.predecessor),
+  ]) {
+    await writeFile(f.statePath, stateBytes);
+    await assertEnvelopeSkewBeforeWrites(f, reader, {
+      stateBytes,
+      eventBytes,
+      runId: state.runId,
+      expectedRevision: state.revision,
+    });
+  }
+});
+
+test("the released envelope-31 reader fences 33/49 and the current reader refuses reserved versions 32 and 48", async (t) => {
+  const { projectPath, taskPath, stateRoot, workspace } =
+    await createFixture(t);
+  const input = runInput(projectPath, taskPath);
+  const store = createRegistryRunStore({ stateRoot });
+  const { directoryPath, lease, state } = await store.createRun({
+    ...input,
+    pipelineStateVersion: 47,
+    roles: { ...input.roles, arbiter: { backend: "codex" } },
+    hashes: {},
+    pipelineState: createPlanExecutionState(),
+  });
+  t.after(() => lease.release().catch(() => {}));
+  const { runId } = state;
+  const statePath = join(directoryPath, "state.json");
+  const eventsPath = join(directoryPath, "events.jsonl");
+  const first = JSON.parse(await readFile(eventsPath, "utf8"));
+  const predecessor = atEnvelope(state, 31, 47);
+  const predecessorBytes = JSON.stringify(predecessor);
+  const prefix = `${JSON.stringify({
+    ...first,
+    schemaVersion: 31,
+    state: predecessor,
+  })}\n`;
+  await writeFile(statePath, predecessorBytes);
+  await writeFile(eventsPath, prefix);
+  const current = await store.migrateRun(
+    lease,
+    { pipelineState: predecessor.pipelineState, pipelineStateVersion: 49 },
+    {
+      activity: {
+        actor: "runner",
+        phase: "runtime",
+        kind: "migrated",
+        message: "Migrated the execution checkpoint.",
+      },
+    },
+  );
+  await lease.release();
+  const currentEvents = await readFile(eventsPath, "utf8");
+  assert.equal(current.schemaVersion, RUN_STATE_SCHEMA_VERSION);
+  assert.equal(current.pipelineStateVersion, 49);
+  assert.ok(currentEvents.startsWith(prefix));
+  assert.deepEqual(
+    await createRegistryRunStore({ stateRoot }).loadRun(runId),
+    current,
+  );
+  const last = JSON.parse(currentEvents.trimEnd().split("\n").at(-1));
+  const cumulative = atEnvelope(current, 33, 49);
+  const cumulativeState = JSON.stringify(cumulative);
+  const cumulativeEvents = `${prefix}${JSON.stringify({
+    ...last,
+    schemaVersion: 33,
+    state: cumulative,
+  })}\n`;
+  await writeFile(eventsPath, cumulativeEvents);
+  await writeFile(statePath, cumulativeState);
+  assert.deepEqual(
+    await createRegistryRunStore({ stateRoot }).loadRun(runId),
+    cumulative,
+  );
+  const f = { stateRoot, statePath, eventsPath };
+  const reader = await copyEnvelopeReader(workspace, 31);
+  for (const stateBytes of [cumulativeState, predecessorBytes]) {
+    await writeFile(statePath, stateBytes);
+    await assertEnvelopeSkewBeforeWrites(f, reader, {
+      stateBytes,
+      eventBytes: cumulativeEvents,
+      runId,
+      expectedRevision: current.revision,
+    });
+  }
+
+  for (const [schemaVersion, executionVersion] of [
+    [32, 49],
+    [33, 48],
+    [RUN_STATE_SCHEMA_VERSION, 48],
+  ]) {
+    const withdrawn = atEnvelope(current, schemaVersion, executionVersion);
+    const eventBytes = `${prefix}${JSON.stringify({
+      ...last,
+      schemaVersion,
+      state: withdrawn,
+    })}\n`;
+    await writeFile(eventsPath, eventBytes);
+    for (const stateBytes of [JSON.stringify(withdrawn), predecessorBytes]) {
+      await writeFile(statePath, stateBytes);
+      await assertEnvelopeSkewBeforeWrites(
+        f,
+        { oldStore: createRegistryRunStore, oldRunner: createRunner },
+        { stateBytes, eventBytes, runId, expectedRevision: withdrawn.revision },
+      );
+    }
+  }
+});
+
+test("envelope 31 migrates directly with its original journal prefix", async (t) => {
+  const f = await legacyCombinedAudit(t, 31);
+  assert.equal(f.paused.schemaVersion, RUN_STATE_SCHEMA_VERSION);
+  assert.ok(f.exactEvents.startsWith(f.prefix));
+  await writeFile(f.statePath, JSON.stringify(f.predecessor));
+  const recovered = await createRegistryRunStore({
+    stateRoot: f.stateRoot,
+  }).loadRun(f.paused.runId);
+  assert.deepEqual(recovered, f.paused);
+});
+
+test("state 52 publishes precommit ownership evidence that cold replay accepts and state-51 readers fence", async (t) => {
+  const { projectPath, taskPath, stateRoot, workspace } =
+    await createFixture(t);
+  const store = createRunStore({ stateRoot });
+  const { directoryPath, lease, state } = await store.createRun({
+    ...runInput(projectPath, taskPath),
+    pipelineId: "plan-execution",
+    pipelineStateVersion: planExecutionPipeline.stateVersion,
+    pipelineState: {
+      planKind: "commit",
+      workflowState: "COMMIT",
+      pendingCommit: null,
+    },
+  });
+  t.after(() => lease.release().catch(() => {}));
+  assert.equal(state.pipelineStateVersion, 52);
+  assert.deepEqual(state.runtimeCompatibility, {
+    runnerVersion: 4,
+    runStateVersion: RUN_STATE_SCHEMA_VERSION,
+  });
+  const ownershipDiagnostic = createOwnershipDiagnostic(
+    "trusted-resource-custody",
+  );
+  const failed = await store.transitionRun(
+    lease,
+    {
+      pipelineState: { ...state.pipelineState, workflowState: "FAILED" },
+      pause: {
+        reason: "internal_failure",
+        code: "ERR_TRUSTED_VALIDATION_RESOURCE_UNVERIFIABLE",
+        ownershipDiagnostic,
+      },
+    },
+    {
+      activity: {
+        actor: "runner",
+        phase: "plan-execution",
+        kind: "failed",
+        message: "Recorded terminal failure.",
+      },
+    },
+  );
+  await lease.release();
+  assert.deepEqual(failed.pause.ownershipDiagnostic, ownershipDiagnostic);
+  // Cold replay accepts the state-52 publication from the journal alone.
+  const statePath = join(directoryPath, "state.json");
+  const eventsPath = join(directoryPath, "events.jsonl");
+  const stateBytes = await readFile(statePath, "utf8");
+  const eventBytes = await readFile(eventsPath, "utf8");
+  await writeFile(statePath, JSON.stringify(state));
+  assert.deepEqual(
+    await createRunStore({ stateRoot }).loadRun(state.runId),
+    failed,
+  );
+  await writeFile(statePath, stateBytes);
+  assert.deepEqual(
+    await createRunStore({ stateRoot }).loadRun(state.runId),
+    failed,
+  );
+  const v51Reader = await copyEnvelopeReader(
+    workspace,
+    RUN_STATE_SCHEMA_VERSION,
+    3,
+  );
+  await assertEnvelopeSkewBeforeWrites(
+    { stateRoot, statePath, eventsPath },
+    v51Reader,
+    {
+      stateBytes,
+      eventBytes,
+      runId: state.runId,
+      expectedRevision: failed.revision,
+    },
+  );
+});
+
+test("envelope 34 predecessor readers fence direct migrations from execution 49 before admission", async (t) => {
+  const { projectPath, taskPath, stateRoot, workspace } =
+    await createFixture(t);
+  const input = runInput(projectPath, taskPath);
+  const store = createRegistryRunStore({ stateRoot });
+  const { directoryPath, lease, state } = await store.createRun({
+    ...input,
+    pipelineStateVersion: planExecutionPipeline.stateVersion,
+    roles: { ...input.roles, arbiter: { backend: "codex" } },
+    hashes: {},
+    pipelineState: createPlanExecutionState(),
+  });
+  t.after(() => lease.release().catch(() => {}));
+  const statePath = join(directoryPath, "state.json");
+  const eventsPath = join(directoryPath, "events.jsonl");
+  const first = JSON.parse(await readFile(eventsPath, "utf8"));
+  assert.deepEqual(state.runtimeCompatibility, {
+    runnerVersion: 4,
+    runStateVersion: RUN_STATE_SCHEMA_VERSION,
+  });
+  assert.deepEqual(
+    atEnvelope(state, RUN_STATE_SCHEMA_VERSION, 51).runtimeCompatibility,
+    {
+      runnerVersion: 3,
+      runStateVersion: RUN_STATE_SCHEMA_VERSION,
+    },
+  );
+  // Genuine predecessor shape: the certificate field arrives in state 52.
+  const { inventoryChangeCertificate: _, ...legacyState } = state.pipelineState;
+  const predecessor = {
+    ...atEnvelope(state, 34, 49),
+    pipelineState: legacyState,
+  };
+  const predecessorBytes = JSON.stringify(predecessor);
+  const prefix = `${JSON.stringify({
+    ...first,
+    schemaVersion: 34,
+    state: predecessor,
+  })}\n`;
+  await writeFile(statePath, predecessorBytes);
+  await writeFile(eventsPath, prefix);
+  const reader = await copyEnvelopeReader(workspace, 34);
+  const v50Reader = await copyEnvelopeReader(workspace, 34, 2);
+  // A state-51 runtime reads envelope 35 but must refuse the state-52 fence.
+  const v51Reader = await copyEnvelopeReader(
+    workspace,
+    RUN_STATE_SCHEMA_VERSION,
+    3,
+  );
+  assert.deepEqual(
+    await reader.oldStore({ stateRoot }).loadRun(state.runId),
+    predecessor,
+  );
+  assert.deepEqual(
+    await createRegistryRunStore({ stateRoot }).loadRun(state.runId),
+    predecessor,
+  );
+  const mismatched = structuredClone(state);
+  mismatched.runtimeCompatibility.runnerVersion = 1;
+  for (const bad of [atEnvelope(state, 33, 50), mismatched]) {
+    await writeFile(statePath, JSON.stringify(bad));
+    await assert.rejects(store.loadRun(state.runId), {
+      code: "ERR_RUNTIME_VERSION_SKEW",
+    });
+  }
+  await writeFile(statePath, predecessorBytes);
+
+  const migration = {
+    pipelineState: migratePipelineState(
+      predecessor,
+      planExecutionPipeline.stateVersion,
+    ),
+    pipelineStateVersion: planExecutionPipeline.stateVersion,
+  };
+  const activity = {
+    actor: "runner",
+    phase: "runtime",
+    kind: "migrated",
+    message: "Migrated the finding evidence boundary.",
+  };
+  const findingOverrides = [{ findingId: "R1", fingerprint: "a".repeat(64) }];
+  const injected = { ...migration.pipelineState, findingOverrides };
+  const invalidAuthority =
+    /Migrated finding authority must match the predecessor/u;
+  await assert.rejects(
+    store.migrateRun(
+      lease,
+      { ...migration, pipelineState: injected },
+      { activity },
+    ),
+    invalidAuthority,
+  );
+  assert.equal(await readFile(eventsPath, "utf8"), prefix);
+  assert.equal(await readFile(statePath, "utf8"), predecessorBytes);
+
+  const migrated = await store.migrateRun(lease, migration, { activity });
+  await lease.release();
+  assert.equal(migrated.schemaVersion, RUN_STATE_SCHEMA_VERSION);
+  assert.equal(migrated.pipelineStateVersion, 52);
+  assert.deepEqual(migrated.runtimeCompatibility, state.runtimeCompatibility);
+  assert.deepEqual(migrated.pipelineState, {
+    ...predecessor.pipelineState,
+    inventoryChangeCertificate: null,
+  });
+  planExecutionPipeline.workflow.validateRun(migrated);
+  const eventBytes = await readFile(eventsPath, "utf8");
+  assert.ok(eventBytes.startsWith(prefix));
+  const migratedBytes = await readFile(statePath, "utf8");
+  const event = JSON.parse(eventBytes.slice(prefix.length));
+  const forgedEvent = {
+    ...event,
+    state: { ...event.state, pipelineState: injected },
+  };
+  await writeFile(eventsPath, `${prefix}${JSON.stringify(forgedEvent)}\n`);
+  await writeFile(statePath, predecessorBytes);
+  await assert.rejects(
+    createRegistryRunStore({ stateRoot }).loadRun(state.runId),
+    (error) =>
+      error.code === "ERR_INVALID_EVENT_LOG" &&
+      invalidAuthority.test(error.cause?.message),
+  );
+  await writeFile(eventsPath, eventBytes);
+  await writeFile(statePath, predecessorBytes);
+  // The reader can replay the prefix through version 49, but must reject the
+  // current-version event before reaching the migration callback.
+  await assert.rejects(
+    v50Reader
+      .oldStore({ stateRoot, assertProposedTransition: assert.fail })
+      .loadRun(state.runId),
+    { code: "ERR_RUNTIME_VERSION_SKEW" },
+  );
+  const version50 = {
+    ...atEnvelope(migrated, 34, 50),
+    pipelineState: migratePipelineState(predecessor, 50),
+  };
+  assert.deepEqual(version50.runtimeCompatibility, {
+    runnerVersion: 2,
+    runStateVersion: 34,
+  });
+  const version50Event = {
+    ...event,
+    schemaVersion: version50.schemaVersion,
+    state: version50,
+  };
+  const version50Events = `${prefix}${JSON.stringify(version50Event)}\n`;
+  const version51 = {
+    ...atEnvelope(migrated, 34, 51),
+    pipelineState: migratePipelineState(predecessor, 51),
+    revision: event.revision + 1,
+  };
+  assert.equal(
+    Object.hasOwn(version51.pipelineState, "inventoryChangeCertificate"),
+    false,
+  );
+  const version51Event = {
+    ...event,
+    schemaVersion: version51.schemaVersion,
+    revision: version51.revision,
+    state: version51,
+  };
+  const version51Events = `${version50Events}${JSON.stringify(version51Event)}\n`;
+  for (const [head, prior, journal, predecessorReaders] of [
+    [version50, predecessor, version50Events, [reader]],
+    [version51, version50, version51Events, [v50Reader]],
+    [migrated, predecessor, eventBytes, [reader, v50Reader, v51Reader]],
+  ]) {
+    await writeFile(eventsPath, journal);
+    for (const stateBytes of [JSON.stringify(head), JSON.stringify(prior)]) {
+      await writeFile(statePath, stateBytes);
+      for (const predecessorReader of predecessorReaders) {
+        await assertEnvelopeSkewBeforeWrites(
+          { stateRoot, statePath, eventsPath },
+          predecessorReader,
+          {
+            stateBytes,
+            eventBytes: journal,
+            runId: state.runId,
+            expectedRevision: head.revision,
+          },
+        );
+      }
+    }
+    assert.deepEqual(await store.loadRun(state.runId), head);
+  }
+  await writeFile(statePath, migratedBytes);
+
+  const pending = await store.requestOperatorStop({
+    runId: state.runId,
+    expectedRevision: migrated.revision,
+    kind: "pause_requested",
+    idempotencyKey: "current-reader",
+  });
+  const stopped = await store.loadRun(state.runId);
+  assert.equal(stopped.revision, pending.revision);
+  assert.deepEqual(stopped.runtimeCompatibility, migrated.runtimeCompatibility);
+});
+
+test("stop admission refuses direct and retained identity pauses below either saved minimum", async (t) => {
+  const f = await legacyCombinedAudit(t);
+  const event = JSON.parse(f.exactEvents.trimEnd().split("\n").at(-1));
+  const prefix = f.exactEvents.slice(
+    0,
+    f.exactEvents.trimEnd().lastIndexOf("\n") + 1,
+  );
+  const retained = {
+    reason: "operator_paused",
+    operatorResume: {
+      workflowState: "WAITING_FOR_USER",
+      pause: f.pause,
+      activeTurn: null,
+    },
+  };
+  for (const pause of [f.pause, retained]) {
+    for (const [envelope, audit] of [
+      [30, 12],
+      [31, 11],
+    ]) {
+      const bad = atEnvelope({ ...f.paused, pause }, envelope, audit);
+      const eventBytes = `${prefix}${JSON.stringify({ ...event, schemaVersion: envelope, state: bad })}\n`;
+      await writeFile(f.eventsPath, eventBytes);
+      for (const stateBytes of [
+        JSON.stringify(bad),
+        JSON.stringify(f.predecessor),
+      ]) {
+        await writeFile(f.statePath, stateBytes);
+        const cold = createRunStore({ stateRoot: f.stateRoot });
+        await assert.rejects(
+          cold.requestOperatorStop({
+            runId: bad.runId,
+            expectedRevision: bad.revision,
+            kind: "cancel_requested",
+            idempotencyKey: "invalid-identity-minimum",
+          }),
+          (error) =>
+            /requires envelope 31 and audit state 12/u.test(
+              error.cause?.message ?? "",
+            ),
+        );
+        assert.equal(await readFile(f.statePath, "utf8"), stateBytes);
+        assert.equal(await readFile(f.eventsPath, "utf8"), eventBytes);
+      }
+    }
+  }
+});
+
+test("identity pauses whose clean passes bind different reports are refused on append and cold replay", async (t) => {
+  const f = await legacyCombinedAudit(t);
+  const mismatched = structuredClone(f.paused.pipelineState);
+  mismatched.history.at(-2).reportFingerprint = "b".repeat(64);
+  const refused = (error) =>
+    error.code === "ERR_INVALID_RUN_STATE" &&
+    /settled combined discovery checkpoint/u.test(error.cause?.message);
+  const writer = createRegistryRunStore({ stateRoot: f.stateRoot });
+  const lease = await writer.acquireRunLease(f.paused.runId);
+  try {
+    await assert.rejects(
+      writer.transitionRun(
+        lease,
+        { pipelineState: mismatched },
+        { expectedRevision: f.paused.revision },
+      ),
+      refused,
+    );
+  } finally {
+    await lease.release();
+  }
+  assert.equal(await readFile(f.statePath, "utf8"), f.exactState);
+  assert.equal(await readFile(f.eventsPath, "utf8"), f.exactEvents);
+
+  const lines = f.exactEvents.trimEnd().split("\n");
+  const event = JSON.parse(lines.at(-1));
+  const state = { ...event.state, pipelineState: mismatched };
+  const eventBytes = `${[...lines.slice(0, -1), JSON.stringify({ ...event, state })].join("\n")}\n`;
+  await writeFile(f.eventsPath, eventBytes);
+  for (const stateBytes of [JSON.stringify(state), f.exactState]) {
+    await writeFile(f.statePath, stateBytes);
+    const cold = createRegistryRunStore({ stateRoot: f.stateRoot });
+    await assert.rejects(cold.loadRunHistory(f.paused.runId), refused);
+    assert.equal(await readFile(f.statePath, "utf8"), stateBytes);
+    assert.equal(await readFile(f.eventsPath, "utf8"), eventBytes);
+  }
 });

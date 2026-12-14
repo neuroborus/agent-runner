@@ -198,14 +198,19 @@ not expose either string.
 
 Claude owns its tool HOME/config projections, launcher, and temporary
 scaffolding outside project/task trees. Native startup also uses the owned
-allocation so atomic `.claude/.cc-writes` initialization precedes tools without
-changing an audited source. The real workspace remains an explicit tool directory;
-file tools use absolute workspace paths and sandboxed Bash starts there.
-Launches return Claude to its private native startup directory after each
-command so per-command staging stays outside the workspace. They also disable
-background tasks in both the process environment and inline CLI settings,
-overriding conflicting caller and ordinary user/project settings without
-editing them. Native managed policy retains precedence; strict post-result
+allocation to keep atomic `.claude/.cc-writes` initialization outside audited
+source. The real workspace remains an explicit tool directory. File tools use
+absolute workspace paths and sandboxed Bash starts there. Launches set cwd
+retention in the process environment and inline CLI settings to keep
+per-command staging private. On 2026-12-12, in both selected source-only Claude
+Code 2.1.345 retained-CWD turns, `pwd`, absolute `Read`, and `pwd` completed
+without native refusal. The adapter rejected source snapshot and control drift after workspace
+`.claude/.cc-writes` appeared in the first tool interval. The writer and
+effective storage selector remain unresolved. Containment requires current
+passes for both [operator-owned regressions](../testing/native-acceptance.md#retained-cwd-source-regressions).
+Launches also disable background tasks in both the process environment and
+inline CLI settings, overriding conflicting caller and ordinary user/project
+settings without editing them. Native managed policy retains precedence; strict post-result
 protocol rejection remains the backstop. A long command may stop at the native
 Bash timeout instead of moving to the background. Required checks must finish
 successfully to qualify finalization; unfinished or timed-out work cannot pass.
@@ -213,7 +218,7 @@ Runner-trusted checks retain their separate execution authority. The
 operator-owned native differential described in [testing](../TESTING.md)
 requires causal late effects and traffic with background execution enabled and
 completed foreground effects before the sole result with the repaired policy.
-It supplements the cwd proof and does not establish a historical failure cause.
+It supplements the cwd differential's evidence about launch behavior.
 Missing optional paths never authorize cwd-relative placeholders. Existing project restrictions remain effective;
 provider authentication, profiles, and native sessions retain their own access.
 Both native and fallback policy receipts bind this complete lifecycle under
@@ -221,8 +226,10 @@ Both native and fallback policy receipts bind this complete lifecycle under
 their immutable evidence and budgets. A receipt from an older policy is
 incompatible; adopting this policy requires a fresh run.
 
-Allocation is journaled before a turn launches. Normal teardown and owner-loss
-recovery require verified process retirement and identity-checked deletion.
+Allocation is journaled before a turn launches. Teardown and owner-loss
+recovery require verified process retirement and identity-checked cleanup.
+An ordinary action-free resume can settle Claude storage through
+[verified volatile absence](../architecture/providers/claude-storage.md#verified-volatile-absence).
 Cleanup uncertainty retains ownership and prevents content acceptance. Safe
 preparation/cleanup failures preserve the exact suspended checkpoint; stronger
 containment or ambiguous-effect failures retain their original classification.
@@ -321,7 +328,12 @@ Read-only turns cannot change repository content or Git control state.
 Workspace-write turns may change safe content but cannot write Git metadata.
 Codex uses a runner-owned private temporary root for writable attempts; Claude
 advertises each access mode only after its effective isolation policy is proven.
-Remote writes remain blocked in every access mode.
+Remote writes remain blocked in every access mode. The Codex adapter rejects
+the turn when the command display reported by the App Server matches its
+remote-write restriction, keeping the
+`ERR_CODEX_REMOTE_WRITE_ATTEMPT`/`operation_remote_write` diagnostic with a
+fixed message saying the reported command matched the restriction; the match
+alone does not establish that a remote write was attempted.
 
 Claude prefers its full native sandbox. If and only if the exact effective
 probe recognizes nested-user-namespace denial, it may use Claude's weaker
@@ -358,8 +370,15 @@ filter. There is no configuration switch that forces or weakens this selection.
 
 The runner holds one provider-neutral receipt slot per resolved role and
 persists only a fingerprint and supported-access list when that role is first
-required. Resume and reconstruction must reproduce the receipt before later
+required. Receipts are first established from native readiness observed in the
+current Runner operation: at creation for immediately bound workspaces and at
+the first binding for deferred Audit preparation. A long-lived MCP server
+therefore never freezes a fresh run from an earlier operation's probe.
+Resume and reconstruction must reproduce the receipt before later
 provider work, so a host or CLI policy change cannot silently widen authority.
+A native provider mismatch, including a binary change between creation and a
+detached launch, rejects before provider work and never refreshes or replaces
+the frozen receipt.
 Pipeline descriptors declare their role access needs; unsupported access uses
 the same early bounded diagnosis through CLI and MCP for every provider.
 
@@ -433,13 +452,16 @@ deadline and fails closed when a silent socket cannot prove isolation. Codex's
 pre-effect local-commit Git metadata lookup uses a 60-second bound; Claude's
 pre-effect local-commit Git metadata lookup retains the 10-second bound.
 These preparation deadlines do not cap the authorized commit effect
-after it begins. Codex MCP configuration discovery needed to construct
-isolation gets at most two attempts with a 30-second subprocess deadline apiece
-and no added retry delay; exhaustion reports provider unavailability before a
-model turn. Codex model-catalog discovery makes at most 32 page requests, each
-asking for 100 entries, so a malformed or cyclic provider response cannot make
-discovery unbounded. These are protocol and safety bounds rather than user-work
-budgets, so they are intentionally not configuration settings.
+after it begins. Codex MCP configuration discovery for isolation is scratch-free
+and allows at most two attempts with a 30-second subprocess deadline each. This
+monotonic deadline covers launcher selection through the fixed query. Verified
+retirement precedes retry or App Server launch. Exhaustion reports recoverable
+provider unavailability before a model turn.
+[Codex scratch custody](../architecture/providers/codex-isolation.md#workspace-writes-and-private-storage)
+governs writable attempts on all supported Linux routes. Codex model-catalog
+discovery makes at most 32 page requests, each asking for 100 entries, so a
+malformed or cyclic provider response cannot make discovery unbounded. These
+protocol and safety bounds are fixed independently of user-work budgets.
 
 Structured role results have 2 MiB of serialized UTF-8 JSON headroom in every
 pipeline. This byte ceiling does not describe native output tokens, change
@@ -500,6 +522,14 @@ session guards and the first violated predicate determine rejection. The legacy
 and recovery but is no longer emitted. No raw native records or transcripts
 cross the public or durable boundary.
 
+The provider-neutral `operation_settings_capacity` class reports that Claude's
+inline settings proved too large to launch; its
+[directory-policy contract](../architecture/providers/directory-policy.md#claude-inline-settings-capacity)
+owns attribution. It is terminal and adds no retry, recovery or new effect proof.
+Ordinary turns keep their existing possible-effect record. A local-commit
+readiness rejection keeps the existing proof that the executor never started, so
+a consumed COMMIT authorization is verified and paused without a fresh attempt.
+
 A Claude `ERR_CLAUDE_PERMISSION_DENIED` failure names only the fact its guard
 established from structured native `permission_denials`:
 
@@ -525,7 +555,9 @@ The adapter examines every entry and reports the first present fact in the
 table order, independent of entry order, so no recoverable entry hides another.
 Only `permission_capability` is recoverable. No class claims a task-authority
 violation, a harmless command, or an integration defect, and a label grants no
-retry, approval, resume or acceptance.
+retry, approval, resume or acceptance. Only a typed Claude adapter error carries
+a permission class; untyped causes and prebuilt records presenting one take the
+terminal unclassified fallback.
 
 Polishing and plan-execution role requests carry their established persisted
 required-check commands for this diagnosis only. A denied Bash command outside

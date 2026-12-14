@@ -450,10 +450,12 @@ The runtime floor is Node.js `>=24 <25`; keep `package.json` engines aligned.
 The [documentation-structure skill](../.agents/skills/documentation-structure/SKILL.md)
 is the procedure for applying these rules.
 
-- Maintained Markdown is tracked or non-ignored untracked `.md` and `.markdown`
-  content, discovered as the formatter discovers files; symlink aliases are
-  not separate documents. Ignored Runner task, report, and clarification
-  artifacts keep their own contracts and are never truncated to fit here.
+- Maintained Markdown is HEAD-tracked or non-ignored worktree `.md` and
+  `.markdown` content. The shared `scripts/validation-files.js` discovery,
+  which the formatter also uses, finds it without reading the index; symlink
+  aliases are not separate documents. Ignored Runner task, report, and
+  clarification artifacts keep their own contracts and are never truncated to
+  fit here.
 - A README entry point, `README.md` or `README.markdown`, has at most 150
   physical lines. Every other topical document has at most 1,000. Skill-tree
   Markdown follows the 100-line rule of the

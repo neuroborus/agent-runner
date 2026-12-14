@@ -81,9 +81,10 @@ provider-neutral. Production registration is static and frozen.
 │   │   └── service.js
 │   ├── pipeline-registry.js
 │   ├── platform/
+│   │   ├── process-facts/
+│   │   │   └── index.js
 │   │   ├── index.js
-│   │   ├── linux-owned-process.js
-│   │   └── linux-process.js
+│   │   └── linux-owned-process.js
 │   ├── runner/
 │   │   ├── index.js
 │   │   ├── input.js
@@ -93,6 +94,8 @@ provider-neutral. Production registration is static and frozen.
 │   │   └── service.js
 │   ├── state/
 │   │   ├── location/
+│   │   │   └── index.js
+│   │   ├── runtime-selection/
 │   │   │   └── index.js
 │   │   ├── actions.js
 │   │   ├── files.js
@@ -209,7 +212,7 @@ Run the fast tests:
 npm test
 ```
 
-Format every supported tracked or non-ignored repository file:
+Format every supported HEAD-tracked or non-ignored worktree file:
 
 ```bash
 npm run format

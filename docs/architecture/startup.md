@@ -11,19 +11,26 @@ inspection and atomic preparation, and `bootstrap.js` selects the root before
 dynamically importing its public `src/index.js`.
 The standard-library-only `src/state/location/index.js` shares the existing
 state-root mapping with bootstrap. `runtime/selection.js` reads the bounded,
-private state-owned selection without creating storage. Normal startup verifies
-that selected payload and Node identity before imports, retaining the original
-installation path for configuration fallback. Detached launches bypass this
+private state-owned selection without creating storage. The
+standard-library-only `src/state/runtime-selection/index.js` shares projection
+validation and namespaced owner classification between state admission and
+bootstrap, and `src/platform/process-facts/index.js` supplies the Linux
+identity, namespace and liveness probes. Normal startup verifies that selected
+payload and Node identity before imports, retaining the original installation
+path for configuration fallback. Detached launches bypass this
 selection and verify their exact frozen context. Unknown selection versions fail
 clearly before any command; admission rechecks the selection under its mutation
 boundary before effects, so a stale startup observation grants no admission.
 
 An installed package requires the assembler's manifest, native-ESM metadata,
 Node.js `>=24 <25`, the executable entry, runtime bootstrap, complete operator
-guide and complete declared production dependency graph. All bootstrap modules
-are mandatory manifest entries. Every declared file's
-bytes, size and executable status must match; unlisted files/directories, links,
-hard links, missing dependencies and changing inputs fail closed. The manifest
+guide and complete declared production dependency graph. The `src/runtime/`
+index, bootstrap, admission, contract, files and payload modules are mandatory
+manifest entries. The shared state selection and process-facts dependencies are
+not, so a compatible older payload whose bootstrap predates them still verifies
+against its own manifest. Every declared file's bytes, size and executable
+status must match; unlisted files/directories, links, hard links, missing
+dependencies and changing inputs fail closed. The manifest
 is limited to 2 MiB, 10,000 files and 64 MiB of payload bytes. Its SHA-256 is the
 payload identity. The optional outer `.agent-runner.json` is excluded from
 capture and remains a configuration-owned mutable legacy fallback.
@@ -125,6 +132,24 @@ runtime remains live. After the last user retires, admission selects only that
 proved pending payload, reconciling its original deferred action receipt first;
 an obsolete racing start is deferred. A later successful explicit activation
 supersedes any older pending request. Unknown ownership remains blocking.
+
+Startup applies the same rule before imports. Version 1 and an unbound version 2
+select active. For a bound pending operation, bootstrap first validates distinct
+active and pending operation IDs, an active payload distinct from pending, and
+the complete bounded user list: unique valid IDs, kinds and owner identities,
+and runtimes exactly equal to active. Only then does it classify recorded
+owners. A read retries a bounded number of times only when the
+descriptor-bound reader proves that a concurrent admission atomically replaced
+the projection: the retired inode is unlinked with unchanged identity, size and
+mtime, still holds exactly the captured bytes, and the path names another
+file. A file changed in place, even after such a replacement or when a later
+rename follows an observed change, fails closed. Only initial absence means no
+selection; a projection, directory or ancestor that disappears after the
+projection was observed fails verification. It keeps active while a verified user remains and
+selects pending only after every association has retired or is proved dead or
+replaced. Malformed, foreign, unsupported or unverifiable evidence fails before
+any application import. The selection is an observation only; admission still
+rechecks it, resolves races and records promotion under its mutation boundary.
 This changes only the selector and admission record. It does not rewrite or
 remove trees, restart a process, reload frozen configuration, migrate or resume
 a run. Older software that cannot read the new projection must fail closed;

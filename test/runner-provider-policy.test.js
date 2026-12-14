@@ -1,28 +1,36 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { hostname, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 
+import { planAuthoringPipeline } from "@agent-runner/plan-authoring";
 import { planExecutionPipeline } from "@agent-runner/plan-execution";
 
 import {
   AgentBoundaryError,
   AUTHENTICATION_REQUIRED_DISPOSITION,
+  ClaudeAdapterError,
+  CodexAdapterError,
   createProviderRegistry,
   deriveLaunchRecovery,
+  normalizeAdapterFailure,
   normalizeFailureRecord,
   PROVIDER_REGISTRY,
 } from "../src/agents/index.js";
 import { main } from "../src/cli.js";
+import { createClarificationService } from "../src/clarifications/index.js";
 import { parseRunnerConfiguration } from "../src/config/index.js";
 import { createMcpControlPlane } from "../src/mcp/index.js";
+import { readProcessIdentity } from "../src/platform/index.js";
 import { createRunner } from "../src/runner/index.js";
 import { createDispositionPolicy } from "../src/runner/dispositions.js";
 import { createAuthenticationPolicy } from "../src/runner/authentication.js";
 import { RunnerError } from "../src/runner/input.js";
 import { probeRequiredRoles, roleAdapters } from "../src/runner/roles.js";
 import { createRunStore, projectLaunchRecovery } from "../src/state/index.js";
+import { createFixture as createExecutionFixture } from "../pipelines/plan-execution/test/support/index.js";
+import { executeFile, operatorFixture } from "./support/runner.js";
 
 const CONFIGURATION = Object.freeze({
   backend: "codex",
@@ -956,4 +964,423 @@ test("output-exhaustion policy rejects raw causes and contradictory commit proof
     assert.equal(policy.eligible(invalid), false);
     assert.equal(policy.preEffect(invalid), null);
   }
+});
+
+test("settings capacity fails an ordinary turn once with one CLI and MCP diagnostic", async (t) => {
+  const capacityError = () =>
+    new ClaudeAdapterError("PRIVATE_SETTINGS_PAYLOAD", {
+      code: "ERR_CLAUDE_SETTINGS_CAPACITY",
+      diagnosticClass: "operation_settings_capacity",
+    });
+  const requests = [];
+  const receipts = [];
+  const worker = roleAdapters(
+    {
+      runId: "11111111-1111-4111-8111-111111111111",
+      projectPath: "/workspace/project",
+      pipelineId: planExecutionPipeline.id,
+      roles: { worker: { ...CONFIGURATION, backend: "claude" } },
+      sessionLineage: { source: null },
+    },
+    planExecutionPipeline,
+    {
+      claude: {
+        async probe() {
+          return capabilities();
+        },
+        async run(request) {
+          requests.push(request);
+          throw capacityError();
+        },
+      },
+    },
+    PROVIDER_REGISTRY,
+    async (_role, receipt) => receipts.push(receipt),
+  ).worker;
+  await worker.probe();
+  const request = { access: "workspace-write", prompt: "Implement." };
+  await assert.rejects(worker.run(request), (error) => {
+    assert.equal(error.code, "ERR_CLAUDE_SETTINGS_CAPACITY");
+    assert.equal(error.diagnosticClass, "operation_settings_capacity");
+    assert.equal(error.recoverable, false);
+    assert.equal(error.launchRecovery, undefined);
+    assert.deepEqual(error.failure, {
+      failureClass: "operation_settings_capacity",
+      checkpoint: "turn",
+      outcome: "rejected",
+      effect: "possible",
+      retry: "terminal",
+    });
+    assert.doesNotMatch(JSON.stringify(error), /PRIVATE_SETTINGS/u);
+    return true;
+  });
+  // The rejection neither widens access nor renews the policy receipt.
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].access, "workspace-write");
+  await worker.probe();
+  assert.equal(receipts.length, 1);
+
+  const cause = normalizeAdapterFailure("claude", capacityError());
+  const fixture = await createExecutionFixture(t, {
+    onRoleRun(_role, turn) {
+      if (turn.access === "workspace-write") throw cause;
+    },
+  });
+  await assert.rejects(fixture.run(), (error) => error === cause);
+  assert.equal(fixture.currentRun.pipelineState.workflowState, "FAILED");
+  assert.deepEqual(fixture.currentRun.pause, {
+    reason: "internal_failure",
+    code: "ERR_CLAUDE_SETTINGS_CAPACITY",
+    diagnosticClass: "operation_settings_capacity",
+  });
+  assert.equal((await fixture.run()).pipelineState.workflowState, "FAILED");
+  assert.equal(
+    fixture.calls.worker.filter(({ access }) => access === "workspace-write")
+      .length,
+    1,
+  );
+
+  const projected = projectionFixture(undefined);
+  projected.run.pause = fixture.currentRun.pause;
+  projected.run.pipelineState.workflowState = "FAILED";
+  const runner = {
+    async status() {
+      return projected;
+    },
+  };
+  let output = "";
+  assert.equal(
+    await main(["status", "--run", projected.run.runId], {
+      runner,
+      stdout: {
+        write(value) {
+          output += value;
+        },
+      },
+      stderr: { write() {} },
+    }),
+    0,
+  );
+  const control = createMcpControlPlane({
+    runner,
+    runStore: {
+      async inspectRunLeaseOwner() {
+        return { status: "none" };
+      },
+    },
+  });
+  const status = await control.runStatus({ runId: projected.run.runId });
+  const explanation =
+    "Plan execution failed. Adapter diagnostic: operation_settings_capacity.";
+  assert.equal(status.pause.explanation, explanation);
+  assert.ok(output.includes(explanation));
+  assert.equal(status.launchRecovery, null);
+  assert.doesNotMatch(output, /Launch recovery/u);
+});
+
+// Adapters memoize their native inspection like the production adapters do;
+// only the version reported by the next inspection follows `native.version`.
+function versionedProviders(native) {
+  const adapters = [];
+  const descriptors = PROVIDER_REGISTRY.list().map((descriptor) =>
+    descriptor.id !== "codex"
+      ? descriptor
+      : {
+          ...descriptor,
+          createAdapter() {
+            let probePromise;
+            const adapter = {
+              inspections: 0,
+              requests: [],
+              probe() {
+                probePromise ??= Promise.resolve().then(() => {
+                  adapter.inspections += 1;
+                  return capabilities({ version: native.version });
+                });
+                return probePromise;
+              },
+              async run(request) {
+                adapter.requests.push(request.access);
+                throw new CodexAdapterError("Synthetic unavailable backend.", {
+                  code: "ERR_CODEX_SESSION_UNAVAILABLE",
+                  recoverable: true,
+                });
+              },
+            };
+            adapters.push(adapter);
+            return adapter;
+          },
+        },
+  );
+  return { adapters, providers: createProviderRegistry(descriptors) };
+}
+
+test("a long-lived service binds each fresh start to current provider policy", async (t) => {
+  const children = [];
+  const settlementErrors = [];
+  const drain = () => Promise.all(children.splice(0));
+  const report = () => {
+    const [error] = settlementErrors.splice(0);
+    if (error !== undefined) throw error;
+  };
+  const settle = async () => {
+    await drain();
+    report();
+  };
+  // Hooks run in registration order and a throwing hook skips later ones:
+  // drain children before fixture removal, and report errors only after it.
+  t.after(drain);
+  const paths = await operatorFixture(t, "plan-authoring");
+  t.after(report);
+  const native = { version: "fixture-1" };
+  const { adapters, providers } = versionedProviders(native);
+  const services = (runStore) => ({
+    clarifications: createClarificationService({ interactive: false }),
+    loadConfiguration: async () =>
+      parseRunnerConfiguration(
+        JSON.stringify({ schemaVersion: 1, defaultBackend: "codex" }),
+        providers,
+      ),
+    providers,
+    runStore,
+  });
+  const store = createRunStore({ stateRoot: paths.stateRoot });
+  const runner = createRunner(services(store));
+  let creations = 0;
+  const launches = [];
+  const childFailures = [];
+  let beforeChild = () => {};
+  const control = createMcpControlPlane({
+    runner: {
+      ...runner,
+      create(...args) {
+        creations += 1;
+        return runner.create(...args);
+      },
+    },
+    runStore: store,
+    providers,
+    async launchRun(runId, action, options) {
+      launches.push({
+        runId,
+        dispatch: options.dispatch,
+        stopCheckpointRevision: options.stopCheckpointRevision,
+        sets: adapters.length,
+      });
+      await options.onSpawn({
+        pid: process.pid,
+        hostname: hostname(),
+        processIdentity: await readProcessIdentity(process.pid),
+      });
+      beforeChild();
+      // The admitted child is a fresh context; it settles after admission.
+      const childStore = createRunStore({ stateRoot: paths.stateRoot });
+      const child = createRunner(services(childStore));
+      let stage;
+      children.push(
+        child
+          .resume(
+            {
+              runId,
+              action,
+              dispatch: options.dispatch,
+              expectedRuntimeCompatibility:
+                options.expectedRuntimeCompatibility,
+              // Like the real launcher, bind a stop child to its checkpoint.
+              ...(options.stopCheckpointRevision === null
+                ? {}
+                : { stopCheckpointRevision: options.stopCheckpointRevision }),
+            },
+            {
+              onRecoveryStage(value) {
+                stage = value;
+              },
+            },
+          )
+          .then(
+            ({ run }) =>
+              options.onExit(
+                run.pipelineState.workflowState === "WAITING_FOR_USER" ? 2 : 0,
+              ),
+            async (error) => {
+              childFailures.push(error);
+              try {
+                await childStore.recordRecoveryFailure(
+                  runId,
+                  options.dispatch,
+                  { stage, error },
+                );
+              } finally {
+                options.onExit(1);
+              }
+            },
+          )
+          .catch((error) => settlementErrors.push(error)),
+      );
+    },
+  });
+  const sourceBytes = await readFile(join(paths.projectPath, "source.js"));
+  const gitStatus = () =>
+    executeFile("git", ["-C", paths.projectPath, "status", "--porcelain"]);
+  const statusBefore = (await gitStatus()).stdout;
+  const start = (idempotencyKey) =>
+    control.runStart({
+      pipelineId: "plan-authoring",
+      projectPath: paths.projectPath,
+      taskPath: paths.taskPath,
+      proactiveClarification: false,
+      roleOverrides: {},
+      sourceSession: null,
+      idempotencyKey,
+    });
+  const creationSets = (from) => adapters.slice(from, launches.at(-1).sets);
+  // MCP must receive the correlated child exit, not another start failure.
+  const policyChangedExit = (error) => {
+    assert.equal(error.code, "ERR_DETACHED_START_FAILED");
+    assert.deepEqual(error.dispatchFailure, { exitCode: 1, signal: null });
+    assert.equal(error.recoveryCause?.stage, "checkpoint-continuation");
+    assert.equal(error.recoveryCause?.code, "ERR_PROVIDER_POLICY_CHANGED");
+    return true;
+  };
+  const journal = async (runId, dispatch) =>
+    (await store.loadRunHistory(runId)).events
+      .filter(({ activity }) => activity?.message?.includes(dispatch.id))
+      .map(({ activity }) => activity.kind);
+
+  let sets = adapters.length;
+  const { runId: first } = await start("start-a");
+  await settle();
+  assert.equal(creationSets(sets).length, 1);
+  const paused = await store.loadRun(first);
+  assert.equal(paused.pipelineState.workflowState, "WAITING_FOR_USER");
+  assert.equal(paused.pause.resumeState, "CLARIFY");
+  assert.deepEqual(childFailures, []);
+
+  native.version = "fixture-2";
+  sets = adapters.length;
+  const receipt = await start("start-b");
+  const second = receipt.runId;
+  const bound = creationSets(sets);
+  assert.equal(bound.length, 1);
+  assert.equal(bound[0].inspections, 1);
+  assert.deepEqual(await journal(second, launches.at(-1).dispatch), [
+    "dispatch-started",
+    "dispatch-ready",
+  ]);
+  await settle();
+  assert.deepEqual(childFailures, []);
+  const current = await store.loadRun(second);
+  assert.notDeepEqual(current.providerPolicies, paused.providerPolicies);
+  const direct = await probeRequiredRoles(
+    planAuthoringPipeline,
+    current.roles,
+    providers.createAdapters(),
+    null,
+    providers,
+  );
+  assert.deepEqual(current.providerPolicies, direct);
+  const launched = launches.length;
+  const created = creations;
+  assert.deepEqual(await start("start-b"), receipt);
+  assert.equal(launches.length, launched);
+  assert.equal(creations, created);
+
+  // The old run keeps its frozen receipt; the fresh child rejects it.
+  const requests = adapters.flatMap((adapter) => adapter.requests).length;
+  await assert.rejects(
+    control.runResume({
+      runId: first,
+      action: null,
+      expectedRevision: paused.revision,
+      idempotencyKey: "resume-a",
+    }),
+    policyChangedExit,
+  );
+  await settle();
+  assert.deepEqual(
+    childFailures.splice(0).map(({ code }) => code),
+    ["ERR_PROVIDER_POLICY_CHANGED"],
+  );
+  assert.deepEqual(await journal(first, launches.at(-1).dispatch), [
+    "dispatch-started",
+  ]);
+  const rejected = await store.loadRun(first);
+  assert.equal(rejected.revision, paused.revision + 1);
+  assert.deepEqual(rejected.providerPolicies, paused.providerPolicies);
+  assert.deepEqual(rejected.pipelineState, paused.pipelineState);
+  assert.deepEqual(rejected.pause, paused.pause);
+
+  // A binary change between a fresh probe and launch remains a mismatch.
+  beforeChild = () => {
+    native.version = "fixture-3";
+  };
+  let startFailure;
+  await assert.rejects(start("start-c"), (error) => {
+    startFailure = error;
+    return policyChangedExit(error);
+  });
+  await settle();
+  assert.deepEqual(
+    childFailures.splice(0).map(({ code }) => code),
+    ["ERR_PROVIDER_POLICY_CHANGED"],
+  );
+  const third = launches.at(-1).runId;
+  // The child-exit projection qualifies the plain same-key retry.
+  assert.ok(
+    startFailure.message.includes(
+      `Detached continuation for run ${third} exited before durable acknowledgement. The run's frozen provider policy cannot be refreshed; retry the same idempotency key only after the provider and workspace readiness it recorded is restored. Otherwise inspect run ${third} with run_status and cancel it with run_cancel at the inspected revision; after cancellation settles, start a replacement run with a new idempotency key.`,
+    ),
+  );
+  assert.deepEqual(await journal(third, launches.at(-1).dispatch), [
+    "dispatch-started",
+  ]);
+  assert.deepEqual(
+    (await store.loadRun(third)).providerPolicies,
+    current.providerPolicies,
+  );
+  assert.equal(
+    adapters.flatMap((adapter) => adapter.requests).length,
+    requests,
+  );
+  assert.deepEqual(
+    [...new Set(adapters.flatMap((adapter) => adapter.requests))],
+    ["read-only"],
+  );
+
+  // The qualified guidance settles C and admits a fresh-key replacement.
+  beforeChild = () => {};
+  const inspected = await control.runStatus({ runId: third });
+  await control.runCancel({
+    runId: third,
+    expectedRevision: inspected.revision,
+    idempotencyKey: "cancel-c",
+  });
+  assert.equal(launches.at(-1).runId, third);
+  assert.equal(launches.at(-1).stopCheckpointRevision, inspected.revision);
+  await settle();
+  assert.deepEqual(childFailures, []);
+  assert.equal(
+    (await store.loadRun(third)).pipelineState.workflowState,
+    "CANCELED",
+  );
+  const replacement = await start("start-d");
+  assert.notEqual(replacement.runId, third);
+  await settle();
+  assert.deepEqual(childFailures, []);
+  const fresh = await store.loadRun(replacement.runId);
+  assert.deepEqual(
+    fresh.providerPolicies,
+    await probeRequiredRoles(
+      planAuthoringPipeline,
+      fresh.roles,
+      providers.createAdapters(),
+      null,
+      providers,
+    ),
+  );
+  assert.deepEqual(
+    await readFile(join(paths.projectPath, "source.js")),
+    sourceBytes,
+  );
+  assert.equal((await gitStatus()).stdout, statusBefore);
 });

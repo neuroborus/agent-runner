@@ -162,6 +162,58 @@ the isolated executor as a proven pre-effect rejection.
 Executor outcomes remain on their verification-only path and are never
 replayed.
 
+## Single Native Turn
+
+The provider-neutral request accepts an optional boolean `singleNativeTurn`;
+non-boolean input is rejected and `true` is retained in the normalized request
+that adapters read. Such a request makes exactly one native turn. Codex throws
+its context-exhaustion error instead of compacting and starting a second turn,
+and never recovers with a fresh thread. Claude rethrows context exhaustion and
+unavailable continuation instead of a compacted continuation or a fresh
+session. Classification of the single failure is unchanged, and pipelines add
+no provider branch.
+
+## Codex App Server loss
+
+The adapter distinguishes unexpected transport close (`app_server_unexpected_close`),
+input and output faults (`app_server_stdin_fault`, `app_server_stdout_fault`),
+exhausted close waiting (`app_server_close_timeout`), and unsuccessful
+explicit-model settlement (`app_server_model_settlement`).
+
+When shutdown requires stdout EOF, the adapter records
+`app_server_stdout_undrained_on_child_close` if the child closes during shutdown
+while that EOF is still unobserved. It records
+`app_server_stdout_undrained_before_termination` if EOF is still unobserved when
+`close()` checks the stream immediately before requesting termination. A
+synchronous `stdin.end()` fault can reach that check without the initial timed
+wait. Existing error precedence applies to both diagnoses.
+
+The adapter still validates and projects `app_server_incomplete_drain` for saved
+records. Issue `af49cfd9-d019-4c25-833b-ff62def5d769` records the earlier
+ambiguous diagnosis. The historical cause remains undetermined.
+
+Catalog failures keep their own class.
+An exit during a pending catalog page or settlement of a provisional miss
+retains `model_catalog_invalid`.
+
+A failure may carry one normalized `processOutcome` containing an exit code
+or signal when the supervised target outcome or direct-child exit ties it to
+that failure and establishes ordering before Runner termination. A launcher
+exit, missing target status, or a status known only from cleanup supplies no
+such evidence. The diagnosis survives without a process outcome.
+
+Loss after a native turn may have started, including before acknowledgement,
+while awaiting completion, during hydration, or during compaction, carries
+`ambiguous`/`possible`/`terminal`. It grants neither native reconstruction
+nor Runner availability retry. Before any native turn can start the loss
+remains rejected. Forking, continuing, and naming preserve their session
+codes and retry eligibility alongside the transport diagnosis. COMMIT
+retains its separate executor proof and Git
+verification. Public workflow diagnostics retain only the bounded class
+alongside the error code.
+Only opted-in plan execution can bind this normalized classification to a
+[private writable attempt](../state/observations.md#writable-native-loss-proof).
+
 ## Explicit-Model Catalog Misses
 
 Codex emits the redacted `model_unavailable` class only after a well-formed

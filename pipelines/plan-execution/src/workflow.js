@@ -11,7 +11,11 @@ import {
   legacyWritableExpiryStart,
   matchesWritableRestatementCatalogAttempt,
   originalWritableCheckpoint,
+  recoveredWritableTurnLoss,
   rebindWritableRepair,
+  checkAndFixBudgetExhausted,
+  implementationBudgetExhausted,
+  writableLossCheckpoint,
   writableResultDiagnostic,
 } from "./writable-result.js";
 import { customWorkspace } from "./custom-workspace.js";
@@ -29,11 +33,22 @@ import {
   replacementCorrectionConsumed,
 } from "./replacement-execution.js";
 import {
+  effectivePlanRepairGrant,
+  isEffectivePlanRepairPause,
+} from "./effective-plan.js";
+import {
+  createContentFindingOverride,
+  createFinalizationFindingOverride,
+  findingDisputeState,
+  findingOverrideApplies,
+  findingPayloadFingerprint,
   retainReplacementFindingAccounting,
   replacementSameFindingRounds,
+  tracksReplacementFindingVersions,
 } from "./replacement-findings.js";
 import {
   acceptReplacementInputs,
+  preservesProductDecisionLineage,
   suspendReplacementInputs,
 } from "./replacement-inputs.js";
 
@@ -43,7 +58,6 @@ import {
 } from "./implementation-evidence.js";
 import {
   effectivePlanAuthority,
-  effectiveStepPosition,
   selectedPlanPosition,
   validStepAssessment,
   matchesPlanPosition,
@@ -70,8 +84,11 @@ import {
   primaryFindings,
   executionPolicy,
   findingResolutionCheckpoint,
+  isStagnationSemanticDiagnostic,
   roleProducingPhase,
+  selectResolutionRoute,
   selectRoleSession,
+  STAGNATION_SEMANTIC_CONSTRAINT,
 } from "./mode-policy.js";
 import {
   candidateGatePassed,
@@ -94,11 +111,16 @@ import {
 } from "./validation-schedule.js";
 import {
   isCatalogCommitRejection,
+  isNonRetryableCommitLaunchRejection,
   isNonRetryableCommitModelRejection,
   isNonRetryableCommitRejection,
   verifiedCommitCheckpoint,
 } from "./commit-checkpoint.js";
 import { canRecoverLegacyConfirmation } from "./legacy-confirmation-recovery.js";
+import {
+  certifiedPipelineState,
+  inventoryChangeCertificateFor,
+} from "./inventory-change.js";
 import {
   AGENT_GUIDANCE_SCOPE_INSTRUCTIONS,
   BOOTSTRAP_ARBITRATION_INSTRUCTIONS,
@@ -112,15 +134,16 @@ import {
   COMMIT_INSTRUCTIONS,
   CONFIRMATION_CORRECTION_INSTRUCTIONS,
   DISPUTE_RECONSIDERATION_INSTRUCTIONS,
-  FINALIZATION_CORRECTION_INSTRUCTIONS,
   FINALIZATION_INSTRUCTIONS,
   customExecutionPrompt,
   FINALIZATION_RECOVERY_INSTRUCTIONS,
   finalizationBootstrapInstructions,
+  finalizationCorrectionInstructions,
   finalizationGuidanceInstructions,
   FINDING_ARBITRATION_INSTRUCTIONS,
   FINDING_RESOLUTION_INSTRUCTIONS,
   IMPLEMENTATION_INSTRUCTIONS,
+  INVENTORY_CHANGE_REQUEST_INSTRUCTIONS,
   WRITABLE_RESULT_RESTATEMENT_INSTRUCTIONS,
   LAZY_CHECKPOINT_CORRECTION_INSTRUCTIONS,
   NO_DELEGATION_INSTRUCTIONS,
@@ -151,10 +174,12 @@ import {
   STAGNATION_SCHEMA,
 } from "./schemas.js";
 import {
+  CLARIFICATION_CHECKS,
   CONVENTIONAL_FINALIZATION_SKILL_PATHS,
   INVALID_EXECUTION_INPUT_CODE,
   MAX_CLARIFICATION_ROUNDS,
   MAX_DIAGNOSTIC_ITEMS,
+  MAX_ITEMS,
   MAX_FINALIZATION_CORRECTION_ATTEMPTS,
   MAX_SEMANTIC_FINALIZATION_RETRIES,
   MAX_VALIDATION_ITEMS,
@@ -166,9 +191,14 @@ import {
   createFinalizationGuidanceDecision,
   createFinalizationRecovery,
   finalizationFeedbackFindings,
-  findingFingerprint,
+  findingOverrideTarget,
   createPersistedFinalizationEvidence,
   createPlanExecutionState,
+  hasExactFields,
+  INVENTORY_CHANGE_REQUESTED,
+  inventoryChangeBindingDigest,
+  inventoryChangeCheckpoints,
+  inventoryChangeRequestApplies,
   isRecord,
   isOutputDiagnostic,
   normalizeAdapterCapabilities,
@@ -187,8 +217,10 @@ import {
   normalizeReconciliationResult,
   normalizeResolutionResult,
   normalizeResumeAction,
-  normalizeReviewResult,
+  normalizeTerminalReviewResult,
+  confirmationValidationChangeDiagnostics,
   normalizeStagnationResult,
+  isStagnationRejection,
   normalizedCounters,
   sha256,
   snapshotChangeEvidence,
@@ -212,6 +244,10 @@ const INPUT_DRIFT_ERROR_CODES = new Set([
   "ENOTDIR",
   "EPERM",
 ]);
+// Runner-labeled clarification precheck failures are terminal before drift.
+function isLabeledClarificationCheck(cause) {
+  return CLARIFICATION_CHECKS.includes(cause?.clarificationCheck);
+}
 const NON_RESUMABLE_APPEND_PAUSES = new Set([
   "task_input_changed",
   "clarifications_changed",
@@ -226,6 +262,7 @@ const NON_RESUMABLE_APPEND_PAUSES = new Set([
   "unexpected_git_identity_change",
 ]);
 const RETRYABLE_PAUSE_REASONS = new Set([
+  "arbitration_output_invalid",
   "authentication_required",
   "output_exhausted",
   "backend_unavailable",
@@ -713,7 +750,7 @@ function normalizeConfirmationRoleOutput(
   try {
     result = clean
       ? normalizeCleanConfirmationResult(output, previousFindings)
-      : normalizeReviewResult(output, previousFindings);
+      : normalizeTerminalReviewResult(output, previousFindings);
   } catch (cause) {
     if (cause?.code !== "ERR_INVALID_PLAN_EXECUTION_OUTPUT") {
       throw cause;
@@ -728,35 +765,10 @@ function normalizeConfirmationRoleOutput(
       },
     );
   }
-  if (result.status === "PRODUCT_DECISION_REQUIRED") {
-    return result;
-  }
-  const diagnostics = [
-    ...(validationChanged && result.validationChange === "UNCHANGED"
-      ? [
-          {
-            field: "validationChange",
-            constraint: "matches-finalization-change",
-          },
-        ]
-      : []),
-    ...(!validationChanged && result.validationChange === "ACCEPTED"
-      ? [
-          {
-            field: "validationChange",
-            constraint: "matches-finalization-change",
-          },
-        ]
-      : []),
-    ...(result.validationChange === "REJECTED" && result.status !== "FINDINGS"
-      ? [
-          {
-            field: "status",
-            constraint: "findings-when-validation-rejected",
-          },
-        ]
-      : []),
-  ];
+  const diagnostics = confirmationValidationChangeDiagnostics(
+    result,
+    validationChanged,
+  );
   if (diagnostics.length !== 0) {
     throw invalidRoleOutputBatch(
       "Reviewer returned an inconsistent validation-change decision.",
@@ -780,7 +792,11 @@ export async function runPlanExecution({
   assertRun(run);
   const stepPolicy = planKindPolicy(run.pipelineState.planKind);
   const custom = stepPolicy.kind === "custom";
-  if (run.pipelineState.workflowState === "CANCELED") return run;
+  if (
+    run.pipelineState.workflowState === "CANCELED" ||
+    (!operatorStop && custom && run.pause?.reason === "workspace_changed")
+  )
+    return run;
   assertRuntime(runtime, Object.keys(run.roles), stepPolicy.kind);
   const safety = custom
     ? customWorkspace(
@@ -789,10 +805,33 @@ export async function runPlanExecution({
         run.pipelineState.repositoryBaseline,
       )
     : runtime.git;
+  const snapshotRace = custom ? runtime.workspace.snapshotRace : undefined;
+  const observeSnapshot = (checkpoint, operation) =>
+    snapshotRace === undefined
+      ? operation()
+      : snapshotRace.observe(checkpoint, operation);
   const resumeAction = normalizeResumeAction(action);
+  const proposalRepairPause = isEffectivePlanRepairPause(run.pause);
+  const proposalRepairGrant = proposalRepairPause
+    ? effectivePlanRepairGrant(run, resumeAction)
+    : null;
+  if (!operatorStop && proposalRepairPause && proposalRepairGrant === null) {
+    throw workflowError(
+      "Replacement proposal repair requires an applicable positive extra-fix-rounds grant.",
+    );
+  }
   if (!operatorStop && run.pause?.reason === "validation_policy_blocked")
     throw workflowError(
       "A validation-policy stop has no retry or override under frozen authority.",
+    );
+  if (!operatorStop && run.pause?.reason === INVENTORY_CHANGE_REQUESTED)
+    throw workflowError(
+      "An inventory change request cannot resume; start fresh discovery in a new run.",
+    );
+  // The Runner settles a durable certificate state-only before any workflow.
+  if (run.pipelineState.inventoryChangeCertificate != null)
+    throw workflowError(
+      "A certified inventory change request requires state-only settlement.",
     );
   if (run.pipelineState.settings === null) {
     assertSettings(settings);
@@ -814,9 +853,16 @@ export async function runPlanExecution({
   let workReportPublicationFailure = null;
   let legacyRecoveryPersistence = false;
   let commitCheckpointSettlement = false;
+  // A certified inventory change owns its turn once certification begins; an
+  // unacknowledged write propagates for Runner recovery from the journal.
+  let inventoryChangePersistence = false;
+  let terminalPreparationFailure;
+  let terminalBootstrapFailure;
   let customCheckpointSettlement = false;
   let replacementCheckpoint = false;
   let writableCheckpointPersistence = false;
+  let writableLossSettlementPending = false;
+  const interruptedWritableLoss = recoveredWritableTurnLoss(run);
   let writableDecisionSettlement = false;
   let clarificationAppendInProgress = false;
   // Journal publication can succeed before its caller observes completion.
@@ -902,6 +948,16 @@ ${JSON.stringify(state().customResults?.accepted.map(({ step, result, receipt })
     return [...replacementFindings(current), ...findings];
   }
 
+  function terminalFindingHistory(current) {
+    const report = current.workReports.findLast(
+      ({ step, phase, findings }) =>
+        step === current.currentStep &&
+        phase === "CONFIRM" &&
+        findings !== undefined,
+    );
+    return [...reviewFindingHistory(current), ...(report?.findings ?? [])];
+  }
+
   function prefinalizationTrustedCommands() {
     const commands = state().trustedValidation.commands.map(
       ({ command }) => command,
@@ -910,16 +966,23 @@ ${JSON.stringify(state().customResults?.accepted.map(({ step, result, receipt })
 ${JSON.stringify(commands)}`;
   }
 
-  function trustedValidationInstructions() {
-    const commands = state().trustedValidation.commands.map(
+  function trustedValidationIdentities(current) {
+    return current.trustedValidation.commands.map(
       ({ alias, command, identity }) => ({ alias, command, identity }),
     );
+  }
+
+  function trustedValidationInstructions({ correction = false } = {}) {
+    const commands = trustedValidationIdentities(state());
     if (commands.length === 0) {
       return "No runner-trusted validation commands are selected for this run.";
     }
+    const instructions = correction
+      ? "Never execute these commands in this turn. Apply the correction's status-dependent reservation rule to selected entries in the current-step inventory."
+      : "Include every listed command exactly once in requiredChecks with its actual canonical plan-step applicability during discovery; selection does not make it applicable to every step. Do not execute these commands in an agent turn, including commands selected for other steps. During finalization, return NOT_RUN for every selected command explicitly included in the proposed current-step inventory, including newly proposed checks, with evidence that each is reserved for the runner. Do not add future checks unless this step requires them. The runner executes only the selected entries in that resulting inventory using their persisted exact vectors outside the agent turn.";
     return `Runner-trusted validation commands selected before agent work:
 ${JSON.stringify(commands, null, 2)}
-Include every listed command exactly once in requiredChecks with its actual canonical plan-step applicability during discovery; selection does not make it applicable to every step. Do not execute these commands in an agent turn, including commands selected for other steps. During finalization, return NOT_RUN for every selected command explicitly included in the proposed current-step inventory, including newly proposed checks, with evidence that each is reserved for the runner. Do not add future checks unless this step requires them. The runner executes only the selected entries in that resulting inventory using their persisted exact vectors outside the agent turn.`;
+${instructions}`;
   }
 
   async function checkpointAfterCandidateConvergence(fingerprint, evidence) {
@@ -1009,6 +1072,9 @@ Include every listed command exactly once in requiredChecks with its actual cano
       expectedRevision,
       nextActiveTurn,
       retainProviderRecovery,
+      retireTurnObservation,
+      writableTurnLoss,
+      resetLocalDecisions,
     } = {},
   ) {
     if (workReportPublicationFailure !== null)
@@ -1032,8 +1098,9 @@ Include every listed command exactly once in requiredChecks with its actual cano
         finalizationRecovery: createFinalizationRecovery(),
       };
     } else if (
-      nextPipelineState.repositoryBaseline?.contentFingerprint !==
-      state().repositoryBaseline?.contentFingerprint
+      nextPipelineState.finalizationRecovery.feedback !== null &&
+      executionContentFingerprint(nextPipelineState) !==
+        executionContentFingerprint(state())
     ) {
       nextPipelineState = {
         ...nextPipelineState,
@@ -1053,6 +1120,11 @@ Include every listed command exactly once in requiredChecks with its actual cano
     nextPipelineState = retainReplacementFindingAccounting(
       state(),
       nextPipelineState,
+      MAX_ITEMS,
+      {
+        resetLocalDecisions,
+        inspectedFingerprint: executionContentFingerprint(nextPipelineState),
+      },
     );
     const patch = {
       counters: nextCounters,
@@ -1070,10 +1142,21 @@ Include every listed command exactly once in requiredChecks with its actual cano
       nextPipelineState.workReports,
     );
     try {
+      // Safety retirement clears the original attempt binding. Save its held
+      // proof first, while ordinary loss settlement still carries it atomically.
+      const safetyCheckpoint =
+        writableLossSettlementPending &&
+        nextActiveTurn === null &&
+        nextPipelineState.workflowState === "WAITING_FOR_USER"
+          ? await runtime.writableLoss?.persist(currentRun)
+          : undefined;
       currentRun = await runtime.transition(patch, {
         activity: publicActivity,
-        expectedRevision,
+        expectedRevision: safetyCheckpoint?.revision ?? expectedRevision,
         retainProviderRecovery,
+        ...(retireTurnObservation
+          ? { validate: assertRun, retireTurnObservation, writableTurnLoss }
+          : {}),
       });
     } catch (cause) {
       if (publishesWorkReports) workReportPublicationFailure = { cause };
@@ -1121,6 +1204,22 @@ Include every listed command exactly once in requiredChecks with its actual cano
     );
     dispositionPausePersistence = false;
     return currentRun;
+  }
+
+  function pauseForCustomWorkspaceDrift(cause, options) {
+    return pause(
+      "plan_revision_required",
+      {
+        code: cause.code,
+        explanation:
+          "Frozen custom inputs or earlier accepted outputs changed. Preserve the work, revise the plan and start a new run.",
+        evidence: [
+          "Custom acceptance bindings no longer match the inspected workspace.",
+        ],
+      },
+      {},
+      options,
+    );
   }
 
   async function validationPolicyBlocked(result) {
@@ -1200,7 +1299,8 @@ Include every listed command exactly once in requiredChecks with its actual cano
     dispositionPausePersistence =
       outputExhausted ||
       authenticationRequired ||
-      isNonRetryableCommitModelRejection(rejection);
+      isNonRetryableCommitModelRejection(rejection) ||
+      isNonRetryableCommitLaunchRejection(rejection);
     await transition(
       {
         ...state(),
@@ -1242,17 +1342,34 @@ Include every listed command exactly once in requiredChecks with its actual cano
 
   async function fail(cause) {
     const code = diagnosticCode(cause, "ERR_PLAN_EXECUTION_FAILED");
+    const ownershipDiagnostic =
+      terminalPreparationFailure && terminalPreparationFailure.cause === cause
+        ? terminalPreparationFailure.diagnostic
+        : undefined;
+    const race = snapshotRace?.describe(cause) ?? null;
     const diagnostic =
       cause?.code === "ERR_INVALID_PLAN_EXECUTION_OUTPUT"
-        ? persistedOutputDiagnostic(cause.diagnostic)
+        ? terminalBootstrapFailure?.cause === cause
+          ? terminalBootstrapFailure.diagnostic
+          : persistedOutputDiagnostic(cause.diagnostic)
         : undefined;
     const diagnosticClass = adapterDiagnosticClass(cause);
+    // Runner-owned bootstrap precheck labels never combine with other diagnostics.
+    const clarificationCheck =
+      race === null &&
+      diagnostic === undefined &&
+      diagnosticClass === undefined &&
+      isLabeledClarificationCheck(cause)
+        ? cause.clarificationCheck
+        : undefined;
+    const detail = diagnosticClass ?? clarificationCheck;
     const message =
-      diagnostic !== undefined
+      race?.message ??
+      (diagnostic !== undefined
         ? `Plan execution failed: ${code} (${diagnostic.role}/${diagnostic.phase} ${diagnostic.field}: ${diagnostic.constraint}).`
-        : diagnosticClass === undefined
+        : detail === undefined
           ? `Plan execution failed: ${code}.`
-          : `Plan execution failed: ${code} (${diagnosticClass}).`;
+          : `Plan execution failed: ${code} (${detail}).`);
     try {
       await transition(
         { ...state(), workflowState: "FAILED" },
@@ -1260,8 +1377,16 @@ Include every listed command exactly once in requiredChecks with its actual cano
           pause: {
             reason: "internal_failure",
             code,
-            ...(diagnostic === undefined ? {} : { diagnostic }),
-            ...(diagnosticClass === undefined ? {} : { diagnosticClass }),
+            ...(ownershipDiagnostic === undefined
+              ? {
+                  ...(diagnostic === undefined ? {} : { diagnostic }),
+                  ...(diagnosticClass === undefined ? {} : { diagnosticClass }),
+                  ...(clarificationCheck === undefined
+                    ? {}
+                    : { clarificationCheck }),
+                  ...(race === null ? {} : { snapshotRace: race.snapshotRace }),
+                }
+              : { ownershipDiagnostic }),
           },
           publicActivity: activity(
             "runner",
@@ -1361,6 +1486,10 @@ Include every listed command exactly once in requiredChecks with its actual cano
           ...(code === undefined ? {} : { code }),
           ...(snapshotChanges === null ? {} : { snapshotChanges }),
         },
+        ...(writableLossSettlementPending ||
+        interruptedWritableLoss !== undefined
+          ? { nextActiveTurn: null }
+          : {}),
         publicActivity: activity("runner", phase, "changed", message),
       },
     );
@@ -1384,6 +1513,7 @@ Include every listed command exactly once in requiredChecks with its actual cano
   async function readCurrentInputs({
     allowProductDecisionAppend = false,
     allowPendingAppend = false,
+    bootstrapControls = false,
   } = {}) {
     let input;
     try {
@@ -1401,12 +1531,20 @@ Include every listed command exactly once in requiredChecks with its actual cano
     }
     let clarification;
     try {
-      clarification = await runtime.clarifications.inspectTranscript({
+      const request = {
         artifactRoot: state().clarificationRoot,
         transcriptPath: state().clarificationPath,
-      });
+      };
+      clarification = await (bootstrapControls
+        ? runtime.clarifications.inspectTranscript(request, {
+            controlReacquisition: "bootstrap",
+          })
+        : runtime.clarifications.inspectTranscript(request));
     } catch (cause) {
-      if (!INPUT_DRIFT_ERROR_CODES.has(cause?.code)) {
+      if (
+        isLabeledClarificationCheck(cause) ||
+        !INPUT_DRIFT_ERROR_CODES.has(cause?.code)
+      ) {
         throw cause;
       }
       await invalidateInputs("clarifications_changed");
@@ -1450,7 +1588,12 @@ Include every listed command exactly once in requiredChecks with its actual cano
   async function verifyPersistedRepository() {
     if (!(await ensurePlanPosition())) return false;
     try {
-      await safety.assertUnchanged(state().repositoryBaseline);
+      await observeSnapshot(
+        state().workflowState === "IMPLEMENT" && currentRun.activeTurn === null
+          ? "implementation-baseline-before-turn"
+          : "role-baseline-before-turn",
+        () => safety.assertUnchanged(state().repositoryBaseline),
+      );
     } catch (cause) {
       if (cause?.code !== "ERR_READ_ONLY_REPOSITORY_CHANGED") {
         throw cause;
@@ -1529,6 +1672,10 @@ Include every listed command exactly once in requiredChecks with its actual cano
             "The runner-selected plan step conflicts with the observed HEAD. Revise the plan and start a new run.",
           evidence,
         },
+        ...(writableLossSettlementPending ||
+        interruptedWritableLoss !== undefined
+          ? { nextActiveTurn: null }
+          : {}),
         publicActivity: activity(
           "runner",
           "plan",
@@ -1626,18 +1773,24 @@ Include every listed command exactly once in requiredChecks with its actual cano
     return true;
   }
 
-  async function ensureCheckRequirements() {
+  async function ensureCheckRequirements(retainTerminalOwnership = false) {
     const current = state();
     const inventory = validationCatalog(current);
+    const requirements = inspectionRequirements(validationReports(current));
     let result;
     try {
       result = await runtime.trustedValidation.inspectRequirements({
         inventory,
-        requirements: inspectionRequirements(validationReports(current)),
+        requirements,
         snapshot: current.trustedValidation,
         projectPath: currentRun.projectPath,
       });
     } catch (cause) {
+      if (retainTerminalOwnership) {
+        const diagnostic = runtime.ownershipDiagnosticFrom?.(cause);
+        if (diagnostic != null)
+          terminalPreparationFailure = { cause, diagnostic };
+      }
       if (
         ![
           "ERR_TRUSTED_VALIDATION_CAPABILITY_UNAVAILABLE",
@@ -1791,6 +1944,13 @@ Include every listed command exactly once in requiredChecks with its actual cano
       return false;
     }
     if (!(await ensurePlanPosition())) return false;
+    if (
+      interruptedWritableLoss !== undefined &&
+      interruptedTurn === run.activeTurn
+    ) {
+      await settleWritableTurnLoss(interruptedWritableLoss);
+      return false;
+    }
     const hasNoEffectProof =
       interruptedWritableNoEffect && interruptedTurn === run.activeTurn;
     if (state().writableResult !== null) {
@@ -1952,7 +2112,7 @@ Include every listed command exactly once in requiredChecks with its actual cano
             repositoryBaseline: reconciledRepository,
             ...(contentChanged
               ? {
-                  ...clearedCandidateAndTerminalGate(),
+                  ...clearedRepairGates(current),
                   previousFindings:
                     current.findings.length === 0
                       ? current.previousFindings
@@ -1985,7 +2145,7 @@ Include every listed command exactly once in requiredChecks with its actual cano
       await transition(
         {
           ...current,
-          ...clearedCandidateAndTerminalGate(),
+          ...clearedRepairGates(current),
           workflowState: "CHECK_AND_FIX",
           repositoryBaseline: reconciledRepository,
           previousFindings:
@@ -2118,7 +2278,41 @@ Include every listed command exactly once in requiredChecks with its actual cano
   }
 
   const availabilityRetry = Symbol("availability-retry");
+  const inventoryChangeStop = Symbol("inventory-change-stop");
   let narrativeRecovery = null;
+
+  // Certification precedes any provider-recovery reset and binds the latest
+  // leased recovery episodes. The Runner then settles the exact blocker
+  // atomically with Reviewer retirement.
+  async function settleInventoryChangeRequest(certify) {
+    const { checkId, disposition } = certify.request;
+    currentRun = await runtime.recordInventoryChangeCertificate(
+      (latest) => {
+        const certificate = certify.at(latest);
+        if (certificate === null)
+          throw workflowError(
+            "The inventory change request no longer matches its checkpoint.",
+          );
+        return {
+          pipelineState: certifiedPipelineState(
+            latest.pipelineState,
+            certificate,
+          ),
+        };
+      },
+      {
+        activity: activity(
+          "reviewer",
+          "confirmation",
+          "inventory-change-certified",
+          `Terminal review requested ${disposition} for frozen check ${checkId}.`,
+        ),
+      },
+    );
+    assertRun(currentRun);
+    currentRun = await runtime.settleCertifiedInventoryChange();
+    assertRun(currentRun);
+  }
   async function runRole(role, schema, buildPrompt, options) {
     for (;;) {
       const result = await runRoleAttempt(role, schema, buildPrompt, options);
@@ -2146,6 +2340,7 @@ Include every listed command exactly once in requiredChecks with its actual cano
       resultRestatement = false,
       continueEpisode = false,
       writableFacts,
+      certifyResponse,
     } = {},
   ) {
     if (!stepPolicy.roleAccess[role]?.includes(access))
@@ -2193,7 +2388,13 @@ Include every listed command exactly once in requiredChecks with its actual cano
     const outputContext =
       contractContext ?? roleOutputContextFor(role, schema, checkpoint);
     await ensureRoleCapabilities(role);
-    const evidence = await readCurrentInputs();
+    // Only the pre-turn read of the frozen BOOTSTRAP transcript may reacquire
+    // controls; the unfrozen compatibility turn keeps the single pass.
+    const evidence = await readCurrentInputs({
+      bootstrapControls:
+        state().workflowState === "BOOTSTRAP" &&
+        state().clarificationFrozen === true,
+    });
     if (evidence === null) {
       return null;
     }
@@ -2220,15 +2421,21 @@ Include every listed command exactly once in requiredChecks with its actual cano
         );
       }
     }
+    const captureCandidate = (operation) =>
+      observeSnapshot(
+        turn.phase === "implement" && access === "workspace-write"
+          ? "implementation-candidate-before-turn"
+          : "role-candidate-before-turn",
+        operation,
+      );
     if (writableFacts !== undefined)
       await beginWritableResult({
         ...writableFacts,
-        beforeFingerprint: await contentFingerprint(),
+        beforeFingerprint: await captureCandidate(contentFingerprint),
       });
-    const turnSnapshot = await safety.snapshot({
-      allowedPaths: [],
-      projectPath: baseline.projectPath,
-    });
+    const turnSnapshot = await captureCandidate(() =>
+      safety.snapshot({ allowedPaths: [], projectPath: baseline.projectPath }),
+    );
     const turnFixRounds = counters().fixRounds;
     const beforeCustomFingerprint = custom
       ? executionContentFingerprint(state())
@@ -2474,6 +2681,7 @@ Include every listed command exactly once in requiredChecks with its actual cano
     let outputExhausted = false;
     let exhaustedWorkspace;
     let retireFailedWritable = false;
+    let provenWritableLoss = false;
     async function persistReconciledWorkspace(nextState, options = {}) {
       if (retireFailedWritable)
         nextState = { ...nextState, writableResult: null };
@@ -2505,10 +2713,61 @@ Include every listed command exactly once in requiredChecks with its actual cano
         return null;
       }
     }
+    let confirmationBaseline;
+    if (
+      certifyResponse !== undefined &&
+      safety.worktreeFingerprint !== undefined
+    ) {
+      const current = state().repositoryBaseline;
+      const worktreeFingerprint = await safety.worktreeFingerprint(
+        current.projectPath,
+      );
+      if (
+        current.worktreeFingerprint !== undefined &&
+        current.worktreeFingerprint !== worktreeFingerprint
+      ) {
+        await pause("unsafe_git_state", { code: "ERR_RUN_PATH_CHANGED" });
+        return null;
+      }
+      if (current.worktreeFingerprint === undefined)
+        confirmationBaseline = { ...current, worktreeFingerprint };
+    }
     writableCheckpointPersistence = originalWritableTurn || resultRestatement;
     if (catalogResume) dispositionPausePersistence = true;
+    // Bind only the checkpoint that the persisted turn-start state authorizes.
+    const lossCheckpoint =
+      access === "workspace-write"
+        ? writableLossCheckpoint(
+            {
+              ...currentRun,
+              pipelineState:
+                invocationResult === null
+                  ? state()
+                  : { ...state(), writableResult: invocationResult },
+            },
+            turn,
+          )
+        : null;
+    const turnState =
+      consumeSourceFork ||
+      invocationResult !== null ||
+      confirmationBaseline !== undefined
+        ? {
+            ...state(),
+            ...(consumeSourceFork ? { lazySourceForkConsumed: true } : {}),
+            ...(invocationResult !== null
+              ? { writableResult: invocationResult }
+              : {}),
+            ...(confirmationBaseline === undefined
+              ? {}
+              : { repositoryBaseline: confirmationBaseline }),
+          }
+        : undefined;
     currentRun = await runtime.startAgentTurn(turn, {
       ...(catalogResume ? { catalogCheckpoint } : {}),
+      ...(lossCheckpoint === turnCheckpoint
+        ? { writableLossCheckpoint: turnCheckpoint }
+        : {}),
       ...(resultRestatement
         ? {
             preparePipelineState: (pipelineState, revision) => ({
@@ -2521,21 +2780,12 @@ Include every listed command exactly once in requiredChecks with its actual cano
             }),
           }
         : {}),
-      ...(consumeSourceFork || invocationResult !== null
-        ? {
-            pipelineState: {
-              ...state(),
-              ...(consumeSourceFork ? { lazySourceForkConsumed: true } : {}),
-              ...(invocationResult !== null
-                ? { writableResult: invocationResult }
-                : {}),
-            },
-          }
-        : {}),
+      ...(turnState === undefined ? {} : { pipelineState: turnState }),
     });
     if (catalogResume) dispositionPausePersistence = false;
     writableCheckpointPersistence = false;
     assertRun(currentRun);
+    const turnStartRevision = currentRun.revision;
     interruptedTurn = null;
     interruptedRepositoryReconciled = false;
     try {
@@ -2545,6 +2795,22 @@ Include every listed command exactly once in requiredChecks with its actual cano
         response = await runtime.adapters[role].run(request);
       } catch (cause) {
         agentError = cause;
+        const heldLoss = runtime.writableLoss?.forTurn(turn, turnStartRevision);
+        if (heldLoss !== undefined) {
+          provenWritableLoss = true;
+          writableLossSettlementPending = true;
+          // A post-turn safety or custody failure outranks the native error.
+          // Leave its proven invocation intact for the owning disposition.
+          if (cause !== heldLoss.cause || isOwnershipFailure(cause))
+            throw cause;
+          if (
+            (await readCurrentInputs()) !== null &&
+            (await ensurePlanPosition())
+          )
+            await settleWritableTurnLoss(heldLoss.proof);
+          writableLossSettlementPending = false;
+          return null;
+        }
         writableNoEffect =
           access === "workspace-write" &&
           runtime.catalogRetry?.hasWritableNoEffect(turn) === true;
@@ -2566,8 +2832,12 @@ Include every listed command exactly once in requiredChecks with its actual cano
       const catalogMiss = runtime.catalogRetry?.eligible(agentError) === true;
       let nextRepositoryBaseline = baseline;
       if (access === "read-only") {
-        await safety.assertUnchanged(turnSnapshot);
-        await safety.assertUnchanged(baseline);
+        await observeSnapshot("role-turn-snapshot-after-invocation", () =>
+          safety.assertUnchanged(turnSnapshot),
+        );
+        await observeSnapshot("role-saved-baseline-after-invocation", () =>
+          safety.assertUnchanged(baseline),
+        );
       } else if (writableNoEffect) {
         try {
           await safety.assertUnchanged(turnSnapshot);
@@ -2705,7 +2975,7 @@ Include every listed command exactly once in requiredChecks with its actual cano
             changedCorrection || changedLazyCheck
               ? {
                   ...current,
-                  ...clearedCandidateAndTerminalGate(),
+                  ...clearedRepairGates(current),
                   workflowState: candidateCheckpoint(current.settings),
                   repositoryBaseline: nextRepositoryBaseline,
                   previousFindings:
@@ -2913,11 +3183,44 @@ Include every listed command exactly once in requiredChecks with its actual cano
         if (!(await publishRestatementInactivity(retry))) return null;
         return retry ? availabilityRetry : null;
       }
+      // A valid typed request settles while its Reviewer turn is active, so
+      // ordinary retirement cannot first reconcile its provider recovery.
+      if (
+        certifyResponse !== undefined &&
+        agentError === undefined &&
+        isRecord(response) &&
+        isRecord(response.structured)
+      ) {
+        const certify = await certifyResponse(
+          response,
+          turnStartRevision,
+          contextKey,
+        );
+        if (certify !== null) {
+          // From here the durable certificate or its blocker owns the turn.
+          // An unacknowledged write propagates without ordinary retirement;
+          // Runner recovery settles whichever outcome the journal holds.
+          inventoryChangePersistence = true;
+          resumedOutputCheckpoint = null;
+          await recordSession(
+            role,
+            response.sessionId,
+            acknowledgedSessions.has(response.sessionId)
+              ? response.sessionId
+              : previousSession,
+            contextKey,
+          );
+          await settleInventoryChangeRequest(certify);
+          return inventoryChangeStop;
+        }
+      }
     } finally {
       if (
         !dispositionPausePersistence &&
+        !provenWritableLoss &&
         !writableCheckpointPersistence &&
         !configurationChangedWithoutEffect &&
+        !inventoryChangePersistence &&
         currentRun.activeTurn != null &&
         !isOwnershipFailure(agentError)
       ) {
@@ -2949,6 +3252,7 @@ Include every listed command exactly once in requiredChecks with its actual cano
             "review",
             "implementation",
             "finding-resolution",
+            "commit-size",
           ].includes(outputContext.contract) ||
             outputContext.contract.startsWith("lazy-")
             ? {
@@ -3070,7 +3374,7 @@ Include every listed command exactly once in requiredChecks with its actual cano
           await transition(
             {
               ...current,
-              ...clearedCandidateAndTerminalGate(),
+              ...clearedRepairGates(current),
               customCandidate: candidate,
               ...(current.workflowState === "RESOLVE_FINDINGS"
                 ? {
@@ -3117,6 +3421,7 @@ Include every listed command exactly once in requiredChecks with its actual cano
       nextCounters = counters(),
       nextHashes = currentRun.hashes,
       inputRequest: requestedInputRequest,
+      resetLocalDecisions,
       publicActivity = activity(
         "runner",
         "clarification",
@@ -3143,6 +3448,7 @@ Include every listed command exactly once in requiredChecks with its actual cano
       {
         nextCounters,
         nextHashes,
+        resetLocalDecisions,
         pause: { reason, authorizationId: authorization.id, inputRequest },
         publicActivity,
       },
@@ -3204,6 +3510,10 @@ Include every listed command exactly once in requiredChecks with its actual cano
             : current.proactiveClarificationComplete,
         clarificationFrozen: false,
         pendingCorrection: productDecision ? false : current.pendingCorrection,
+        reviewReconsideration:
+          productDecision && result.suspendedState === "IMPLEMENT"
+            ? []
+            : current.reviewReconsideration,
         workerSummary: bootstrapDecision ? null : current.workerSummary,
         reviewerSummary: bootstrapDecision ? null : current.reviewerSummary,
         resolvedSummary: bootstrapDecision ? null : current.resolvedSummary,
@@ -3331,13 +3641,7 @@ Include every listed command exactly once in requiredChecks with its actual cano
     const inputFingerprint = validationEvidenceFingerprint(currentRun.hashes);
     const current = state();
     const bootstrapDecision = suspendedState === "BOOTSTRAP";
-    preserveLineage ||=
-      current.currentStep !== null &&
-      current.commitSizeAssessment.lineages.some(
-        ({ originalStep }) =>
-          originalStep ===
-          effectiveStepPosition(current, current.currentStep).originalStep,
-      );
+    preserveLineage ||= preservesProductDecisionLineage(current);
     return prepareEdit(
       "product-decision",
       suspendedState,
@@ -3437,8 +3741,12 @@ Include every listed command exactly once in requiredChecks with its actual cano
                 ].map((field) => [field, current[field]]),
               )
             : {}),
+          ...(preserveLineage && suspendedState === "IMPLEMENT"
+            ? { primaryFindings: current.primaryFindings }
+            : {}),
         },
         nextCounters: { ...counters(), productDecisions: count },
+        resetLocalDecisions: !preserveLineage,
         nextHashes: {
           ...currentRun.hashes,
           executionClarifications: transcript.hash,
@@ -3808,6 +4116,17 @@ Include every listed command exactly once in requiredChecks with its actual cano
     );
   }
 
+  function clearedRepairGates(current) {
+    return {
+      ...clearedCandidateAndTerminalGate(),
+      // The prior Worker payload owns its working count until the next clean
+      // confirmation, even when a repair invalidates gate proof.
+      ...(current.workflowState === "CHECK_AND_FIX"
+        ? { primaryFindings: current.primaryFindings }
+        : {}),
+    };
+  }
+
   function markPendingLazyCorrectionCharged(current) {
     const pending = current.pendingLazyCorrection;
     if (pending === null || pending.phase !== "CHECK_AND_FIX") {
@@ -4063,10 +4382,14 @@ Include every listed command exactly once in requiredChecks with its actual cano
     focusedContext,
     correctionPatch = () => ({}),
     deferCorrectionClear = false,
+    onSemanticExhaustion,
+    onSpentRejection,
   }) {
     const context =
       suppliedContext ?? roleOutputContextFor(role, schema, checkpoint);
     while (true) {
+      // Only this attempt's own normalizer rejection can reach the spent hook.
+      let normalizationRejected = false;
       if (!(await verifyFinalizationGuidance())) return null;
       const correction = pendingBootstrapCorrection(context);
       try {
@@ -4109,17 +4432,19 @@ Include every listed command exactly once in requiredChecks with its actual cano
           return null;
         let normalized;
         try {
-          normalized = wrapped
-            ? normalizeRoleOutput(
-                (value) => normalize({ result: value }),
-                output,
-                context,
-              )
-            : normalize(output);
-          if (
-            Object.keys(output).length !== schema.required.length ||
-            schema.required.some((field) => !Object.hasOwn(output, field))
-          )
+          try {
+            normalized = wrapped
+              ? normalizeRoleOutput(
+                  (value) => normalize({ result: value }),
+                  output,
+                  context,
+                )
+              : normalize(output);
+          } catch (cause) {
+            normalizationRejected = true;
+            throw cause;
+          }
+          if (!hasExactFields(output, schema.required))
             throw invalidRoleOutput("Invalid context result fields.", context, {
               field: "result",
               constraint: "exact-field-set",
@@ -4167,20 +4492,39 @@ Include every listed command exactly once in requiredChecks with its actual cano
           throw cause;
         }
         if (bootstrapCorrectionAttempt(context) !== undefined) {
+          // Only a proven semantic rejection of the spent correction pauses.
+          if (
+            onSemanticExhaustion !== undefined &&
+            correction !== undefined &&
+            correction.diagnostics.every(isStagnationSemanticDiagnostic) &&
+            outputDiagnostics(cause, context).every(
+              isStagnationSemanticDiagnostic,
+            )
+          )
+            return onSemanticExhaustion();
+          if (onSpentRejection !== undefined && normalizationRejected) {
+            const stopped = await onSpentRejection(
+              outputDiagnostics(cause, context),
+            );
+            if (stopped !== undefined) return stopped;
+          }
           throw cause;
         }
         const diagnostics = outputDiagnostics(cause, context).slice(
           0,
           MAX_VALIDATION_ITEMS,
         );
-        const correction = { attempt: 1, diagnostics };
+        const nextCorrection = { attempt: 1, diagnostics };
         const violationLabel =
           diagnostics.length === 1 ? "violation" : "violations";
         await transition(
           {
             ...state(),
-            bootstrapCorrections: [...state().bootstrapCorrections, correction],
-            pendingBootstrapCorrection: correction,
+            bootstrapCorrections: [
+              ...state().bootstrapCorrections,
+              nextCorrection,
+            ],
+            pendingBootstrapCorrection: nextCorrection,
             ...correctionPatch(),
           },
           {
@@ -4862,14 +5206,88 @@ ${JSON.stringify(
     return verifyFinalizationGuidance();
   }
 
-  function correctionUpdate({ fingerprint, finalizationIssueIds, findingIds }) {
+  function primaryCountPayloads(current) {
+    const payloads = new Map(
+      current.primaryFindings.map((finding) => [finding.id, finding]),
+    );
+    if (
+      payloads.size > 0 ||
+      !current.pendingCorrection ||
+      tracksReplacementFindingVersions(current)
+    )
+      return payloads;
+
+    // Older ordinary checkpoints may have cleared the active payload when
+    // publishing a repair. Reports are deduplicated, so their order cannot
+    // resolve conflicting evidence for an ID.
+    const reports = current.workReports.filter(
+      ({ step, findings }) =>
+        step === current.currentStep && findings?.length > 0,
+    );
+    const reviewerIds = new Set(
+      [...current.findings, ...current.previousFindings].map(({ id }) => id),
+    );
+    for (const id of current.correctionHistory.at(-1)?.findingIds ?? []) {
+      if (!Object.hasOwn(current.sameFindingRounds, id) || reviewerIds.has(id))
+        continue;
+      if (reports.length === 0) {
+        // A reportless checkpoint uses the saved ID until the next confirmation.
+        payloads.set(id, null);
+        continue;
+      }
+      const evidence = reports.flatMap(({ phase, findings }) =>
+        findings
+          .filter((finding) => finding.id === id)
+          .map((finding) => ({ phase, finding })),
+      );
+      const previous = evidence[0]?.finding;
+      if (
+        previous &&
+        evidence.every(({ phase }) => phase === "CLEAN_CONFIRM")
+      ) {
+        // Worker ownership is sufficient to retire the count on CLEAN, even
+        // when conflicting payloads prevent carrying it forward on FINDINGS.
+        const unambiguous = evidence.every(({ finding }) =>
+          isDeepStrictEqual(finding, previous),
+        );
+        payloads.set(id, unambiguous ? previous : undefined);
+      }
+    }
+    return payloads;
+  }
+
+  function correctionUpdate({
+    fingerprint,
+    finalizationIssueIds,
+    findingIds,
+    primaryFindings: confirmedPrimaryFindings,
+  }) {
     const current = state();
     const currentCounters = counters();
+    const priorPrimaryPayloads = confirmedPrimaryFindings
+      ? primaryCountPayloads(current)
+      : null;
+    const matchesPrimaryFinding = (finding) => {
+      const previous = priorPrimaryPayloads?.get(finding.id);
+      return previous === null || isDeepStrictEqual(previous, finding);
+    };
     if (!current.pendingCorrection) {
       return Object.freeze({
         counters: currentCounters,
         history: current.correctionHistory,
-        sameFindingRounds: current.sameFindingRounds,
+        sameFindingRounds:
+          confirmedPrimaryFindings === undefined
+            ? current.sameFindingRounds
+            : Object.fromEntries(
+                Object.entries(current.sameFindingRounds).filter(([id]) => {
+                  const finding = confirmedPrimaryFindings.find(
+                    (entry) => entry.id === id,
+                  );
+                  return (
+                    finding === undefined || matchesPrimaryFinding(finding)
+                  );
+                }),
+              ),
         blockedSinceStagnation: current.blockedSinceStagnation,
       });
     }
@@ -4889,18 +5307,24 @@ ${JSON.stringify(
         },
       ].slice(-MAX_DIAGNOSTIC_ITEMS),
       sameFindingRounds: Object.fromEntries(
-        findingIds.map((id) => [
-          id,
-          replacementSameFindingRounds(
-            current,
-            [
+        findingIds.map((id) => {
+          const finding = (
+            confirmedPrimaryFindings ?? [
               ...current.findings,
               ...current.primaryFindings,
               ...current.previousFindings,
-            ].find((finding) => finding.id === id),
+            ]
+          ).find((finding) => finding.id === id);
+          return [
             id,
-          ) + 1,
-        ]),
+            replacementSameFindingRounds(current, finding, id, {
+              includeWorking:
+                confirmedPrimaryFindings === undefined ||
+                matchesPrimaryFinding(finding),
+              includeLocal: confirmedPrimaryFindings === undefined,
+            }) + 1,
+          ];
+        }),
       ),
       blockedSinceStagnation: current.blockedSinceStagnation + 1,
     });
@@ -4910,16 +5334,11 @@ ${JSON.stringify(
     return findings
       .filter(
         (finding) =>
-          replacementSameFindingRounds(state(), finding) >=
-          state().settings.maxSameFindingRounds,
+          replacementSameFindingRounds(state(), finding, finding.id, {
+            includeLocal: false,
+          }) >= state().settings.maxSameFindingRounds,
       )
       .map(({ id }) => id);
-  }
-
-  function latestDispute(findingId) {
-    return [...state().disputeHistory]
-      .reverse()
-      .find((entry) => entry.findingId === findingId);
   }
 
   function priorFindingDecisions(findingIds) {
@@ -4937,37 +5356,31 @@ ${JSON.stringify(
     };
   }
 
-  function findingOverrideApplies(
-    findingId,
+  function terminalFindingOverrideApplies(
+    current,
+    result,
+    finding,
     fingerprint,
-    overrides = state().findingOverrides,
   ) {
-    return overrides.some(
-      (entry) =>
-        entry.findingId === findingId && entry.fingerprint === fingerprint,
-    );
-  }
-
-  function validationRejectionIsOverridden(
-    findings,
-    fingerprint,
-    overrides = state().findingOverrides,
-  ) {
-    return (
-      findings.length > 0 &&
-      findings.every(({ id }) =>
-        findingOverrideApplies(id, fingerprint, overrides),
-      )
+    return findingOverrideApplies(
+      current,
+      finding,
+      fingerprint,
+      result.finalizationFindingIds.includes(finding.id),
     );
   }
 
   function terminalDisputes(findings, current) {
-    return findings.flatMap(({ id }) => {
-      const latest = latestDispute(id);
+    return findings.flatMap((finding) => {
+      const { id } = finding;
+      const scoped = findingDisputeState(current, finding);
+      const latest = scoped?.disputeHistory.findLast(
+        ({ findingId }) => findingId === id,
+      );
       return latest?.direction === "UPHOLD" &&
-        latest.attempt === current.disputeCounts[id] &&
-        current.disputeCounts[id] >= current.settings.maxDisputesPerFinding &&
-        !current.findingArbitrations.some(({ findingId }) => findingId === id)
+        latest.attempt === scoped.disputeCounts[id] &&
+        scoped.disputeCounts[id] >= current.settings.maxDisputesPerFinding &&
+        !scoped.findingArbitrations.some(({ findingId }) => findingId === id)
         ? [
             {
               findingId: id,
@@ -4981,18 +5394,13 @@ ${JSON.stringify(
 
   async function routeFinalizationRejection(result, fingerprint) {
     const current = state();
-    if (
-      result.validationChange !== "REJECTED" ||
-      (executionPolicy(current.settings).independentReview &&
-        validationRejectionIsOverridden(result.findings, fingerprint))
-    ) {
-      return false;
-    }
+    if (result.validationChange !== "REJECTED") return false;
     const findings = result.findings.filter(
-      ({ id }) =>
+      (finding) =>
         !executionPolicy(current.settings).independentReview ||
-        !findingOverrideApplies(id, fingerprint),
+        !terminalFindingOverrideApplies(current, result, finding, fingerprint),
     );
+    if (findings.length === 0) return false;
     const evidenceIds = result.finalizationFindingIds.filter((id) =>
       findings.some((finding) => finding.id === id),
     );
@@ -5030,7 +5438,10 @@ ${JSON.stringify(
           feedback,
         },
         findings: contentFindings,
-        previousFindings: result.findings,
+        // Evidence findings belong to feedback and the terminal work report.
+        previousFindings: result.findings.filter(
+          ({ id }) => !result.finalizationFindingIds.includes(id),
+        ),
         workReports: reviewReportHistory(result),
         pendingDisputes:
           pure || !executionPolicy(current.settings).independentReview
@@ -5123,16 +5534,6 @@ ${JSON.stringify(
     };
   }
 
-  function disputeNeedsArbitration(dispute) {
-    const count = state().disputeCounts[dispute.findingId] ?? 0;
-    const latest = latestDispute(dispute.findingId);
-    return (
-      count >= state().settings.maxDisputesPerFinding &&
-      latest?.attempt === count &&
-      latest.direction === "UPHOLD"
-    );
-  }
-
   async function initializeInputs() {
     if (!(await ensureTrustedCapabilities())) return false;
     const input = await readInputs();
@@ -5214,7 +5615,11 @@ ${JSON.stringify(
     return true;
   }
 
-  async function boundedBootstrapRole(role, checkpoint) {
+  async function boundedBootstrapRole(
+    role,
+    checkpoint,
+    { initial = false, replacementDiscovery = false } = {},
+  ) {
     try {
       return await runBoundedBootstrap({
         role,
@@ -5250,6 +5655,27 @@ ${JSON.stringify(
         fingerprintInfrastructure: validationInfrastructureFingerprint,
         guidance: () =>
           `${finalizationBootstrapInstructions({ ...state().finalizationGuidance, planKind: stepPolicy.kind })}\n\n${trustedValidationInstructions()}`,
+        // Only initial bootstrap labels its terminal failure boundary.
+        recordTerminalFailure: initial
+          ? (cause, diagnostic) => {
+              terminalBootstrapFailure = { cause, diagnostic };
+            }
+          : undefined,
+        // A proven replacement-discovery rejection after the spent correction
+        // keeps every allowance and retries only on an explicit resume.
+        pauseRejectedDiscovery: replacementDiscovery
+          ? async () => {
+              await pause("effective_plan_output_invalid", {
+                explanation:
+                  "The read-only replacement repository-discovery result is invalid and this role's bootstrap correction is already spent. Retry the same read-only discovery; the accepted revision, candidate, validation receipts and allowances are unchanged.",
+                evidence: [
+                  `Replacement ${role} discovery field discovery violated preserve-prior-revision-requirements.`,
+                ],
+                resumeState: state().workflowState,
+              });
+              return null;
+            }
+          : undefined,
       });
     } catch (cause) {
       if (cause?.code !== "ERR_BOOTSTRAP_UNIT_CAPACITY_EXHAUSTED") throw cause;
@@ -5264,7 +5690,9 @@ ${JSON.stringify(
   }
 
   async function bootstrapRole(role) {
-    const result = await boundedBootstrapRole(role, "bootstrap");
+    const result = await boundedBootstrapRole(role, "bootstrap", {
+      initial: true,
+    });
     if (result === null) {
       return false;
     }
@@ -5602,14 +6030,16 @@ The runner will derive validation inventories from the independently accepted ro
     }
     if (resumeAction.type === "extra-fix-rounds") {
       if (
-        currentRun.pause.reason !== "fix_limit_reached" ||
-        !["IMPLEMENT", "CHECK_AND_FIX", "RESOLVE_FINDINGS"].includes(
-          currentRun.pause.resumeState,
-        )
+        !proposalRepairPause &&
+        (currentRun.pause.reason !== "fix_limit_reached" ||
+          !["IMPLEMENT", "CHECK_AND_FIX", "RESOLVE_FINDINGS"].includes(
+            currentRun.pause.resumeState,
+          ))
       ) {
         throw workflowError("Additional fix rounds are not applicable.");
       }
       const additionalFixRounds =
+        proposalRepairGrant ??
         state().additionalFixRounds + resumeAction.amount;
       if (
         !Number.isSafeInteger(additionalFixRounds) ||
@@ -5664,54 +6094,56 @@ The runner will derive validation inventories from the independently accepted ro
         "no_progress",
         "dispute_limit_reached",
         "finalization_evidence_rejected",
-      ].includes(currentRun.pause.reason) ||
-      findingFingerprint(state()) === null
+      ].includes(currentRun.pause.reason)
     ) {
       throw workflowError("Finding override is not applicable.");
     }
-    const fingerprint = findingFingerprint(state());
     const recovery = state().finalizationRecovery;
-    const finding = [
-      ...state().findings,
-      ...finalizationFeedbackFindings(state()),
-    ].find(({ id }) => id === resumeAction.findingId);
+    const target = findingOverrideTarget(
+      state(),
+      currentRun.pause,
+      resumeAction.findingId,
+    );
+    if (target === null)
+      throw workflowError("Finding override is stale or inapplicable.");
+    const { finding, fingerprint, finalizationEvidence } = target;
     if (
-      finding === undefined ||
       (await contentFingerprint()) !== fingerprint ||
-      findingOverrideApplies(resumeAction.findingId, fingerprint)
+      findingOverrideApplies(
+        state(),
+        finding,
+        fingerprint,
+        finalizationEvidence,
+      )
     ) {
       throw workflowError("Finding override is stale or inapplicable.");
     }
-    const findings = state().findings.filter(
-      ({ id }) => id !== resumeAction.findingId,
-    );
     const feedback =
-      recovery.feedback === null
-        ? null
+      recovery.feedback === null ||
+      (!finalizationEvidence &&
+        recovery.feedback.finalizationFindingIds.includes(finding.id))
+        ? recovery.feedback
         : {
             ...recovery.feedback,
             findings: recovery.feedback.findings.filter(
-              ({ id }) => id !== resumeAction.findingId,
+              (entry) => !isDeepStrictEqual(entry, finding),
             ),
             finalizationFindingIds:
               recovery.feedback.finalizationFindingIds.filter(
-                (id) => id !== resumeAction.findingId,
+                (id) => id !== finding.id,
               ),
           };
-    const pendingDisputes = state().pendingDisputes.filter(
-      ({ findingId }) => findingId !== resumeAction.findingId,
-    );
     const findingOverrides = [
       ...state().findingOverrides,
-      {
-        findingId: resumeAction.findingId,
-        fingerprint,
-      },
-    ].slice(-MAX_DIAGNOSTIC_ITEMS);
-    const blockersResolved =
-      findings.length === 0 && pendingDisputes.length === 0;
-    if (currentRun.pause.reason === "finalization_evidence_rejected") {
-      const resolved = feedback.finalizationFindingIds.length === 0;
+      finalizationEvidence
+        ? createFinalizationFindingOverride(finding, fingerprint)
+        : createContentFindingOverride(finding, fingerprint),
+    ];
+    if (finalizationEvidence) {
+      const exhausted =
+        currentRun.pause.reason === "finalization_evidence_rejected";
+      const resolved =
+        exhausted && feedback.finalizationFindingIds.length === 0;
       await transition(
         {
           ...state(),
@@ -5727,13 +6159,15 @@ The runner will derive validation inventories from the independently accepted ro
         {
           pause: resolved
             ? null
-            : {
-                ...currentRun.pause,
-                evidence: feedback.finalizationFindingIds.map(
-                  (id) =>
-                    `Finalization evidence finding ${id} remains unresolved.`,
-                ),
-              },
+            : exhausted
+              ? {
+                  ...currentRun.pause,
+                  evidence: feedback.finalizationFindingIds.map(
+                    (id) =>
+                      `Finalization evidence finding ${id} remains unresolved.`,
+                  ),
+                }
+              : currentRun.pause,
           publicActivity: activity(
             "runner",
             "finalization",
@@ -5744,6 +6178,12 @@ The runner will derive validation inventories from the independently accepted ro
       );
       return resolved;
     }
+    const findings = state().findings.filter(({ id }) => id !== finding.id);
+    const pendingDisputes = state().pendingDisputes.filter(
+      ({ findingId }) => findingId !== finding.id,
+    );
+    const blockersResolved =
+      findings.length === 0 && pendingDisputes.length === 0;
     await transition(
       {
         ...state(),
@@ -5879,33 +6319,76 @@ ${plannedStepContext(step)}${
     });
   }
 
-  async function reconcileWritableResult(repositoryBaseline) {
-    const current = state();
-    const checkpoint = current.writableResult;
+  function reconciledWritableWork(
+    current,
+    repositoryBaseline,
+    { reservation, phase, retainFailedChecks },
+  ) {
     const changed =
-      checkpoint.originalContentFingerprint !==
+      (reservation?.originalContentFingerprint ??
+        current.repositoryBaseline.contentFingerprint) !==
       repositoryBaseline.contentFingerprint;
+    const hasReservation = reservation !== null;
+    const lazyFix = phase === "check-and-fix";
+    const resolving = phase === "resolve-findings";
+    const fixing = lazyFix || resolving;
     const charge =
       changed &&
-      (checkpoint.rework ||
-        (checkpoint.phase === "RESOLVE_FINDINGS" &&
-          !current.pendingCorrection));
+      (hasReservation
+        ? reservation.rework ||
+          (reservation.phase === "RESOLVE_FINDINGS" &&
+            !current.pendingCorrection)
+        : lazyFix
+          ? !current.availabilityCorrectionCharged &&
+            current.pendingLazyCorrection?.fixRoundCharged !== true
+          : resolving && !current.pendingCorrection);
     const next = {
       ...current,
-      ...(changed ? clearedCandidateAndTerminalGate() : {}),
-      // A failed check is still a blocker, never an approval. Retain its
-      // ownership while invalidating every successful gate after mutation.
-      ...(changed && current.finalizationResult?.status === "FAIL"
+      repositoryBaseline,
+      ...(changed ? clearedRepairGates(current) : {}),
+      ...(reservation?.phase === "IMPLEMENT"
+        ? { primaryFindings: current.primaryFindings }
+        : {}),
+      // Only a reservation-backed caller retains evidence of failed checks.
+      ...(changed &&
+      retainFailedChecks &&
+      current.finalizationResult?.status === "FAIL"
         ? {
             finalizationResult: current.finalizationResult,
             finalizedFingerprint: current.finalizedFingerprint,
           }
         : {}),
-      repositoryBaseline,
       pendingCorrection:
         current.pendingCorrection ||
-        (charge && checkpoint.phase === "RESOLVE_FINDINGS"),
+        (hasReservation
+          ? charge && reservation.phase === "RESOLVE_FINDINGS"
+          : fixing && changed),
     };
+    if (changed && !hasReservation) {
+      Object.assign(next, {
+        finalizationRecovery: {
+          ...current.finalizationRecovery,
+          pending: false,
+        },
+        ...(lazyFix ? markPendingLazyCorrectionCharged(current) : {}),
+        previousFindings: current.findings.length
+          ? current.findings
+          : current.previousFindings,
+        findings: [],
+        reviewReconsideration: [],
+      });
+    }
+    return { next, charge, changed };
+  }
+
+  async function reconcileWritableResult(repositoryBaseline) {
+    const current = state();
+    const checkpoint = current.writableResult;
+    const { next, charge } = reconciledWritableWork(
+      current,
+      repositoryBaseline,
+      { reservation: checkpoint, retainFailedChecks: true },
+    );
     next.writableResult = {
       ...checkpoint,
       stage: "ready",
@@ -5915,9 +6398,127 @@ ${plannedStepContext(step)}${
     await transition(next, {
       nextCounters: {
         ...counters(),
-        fixRounds: counters().fixRounds + (charge ? 1 : 0),
+        fixRounds: counters().fixRounds + Number(charge),
       },
     });
+  }
+
+  async function settleWritableTurnLoss(proof) {
+    const readHistory = runtime.writableLoss?.read;
+    writableLossSettlementPending = !operatorStop;
+    const history = operatorStop ? null : await readHistory();
+    if (history !== null) {
+      const latest = history.run;
+      if (
+        history.activeTurnStart?.previousRevision !==
+          proof.turnStartRevision - 1 ||
+        !isDeepStrictEqual(latest.activeTurn, currentRun.activeTurn) ||
+        !isDeepStrictEqual(latest.pipelineState, currentRun.pipelineState) ||
+        !isDeepStrictEqual(latest.hashes, currentRun.hashes) ||
+        !isDeepStrictEqual(latest.counters, currentRun.counters) ||
+        latest.preparation !== null ||
+        latest.executionProcess !== null ||
+        latest.executionResource !== null ||
+        (history.writableTurnLoss !== null &&
+          !isDeepStrictEqual(history.writableTurnLoss, proof))
+      )
+        throw new PlanExecutionWorkflowError(
+          "Writable loss checkpoint changed before settlement.",
+          { code: "ERR_RUN_REVISION_CHANGED" },
+        );
+      currentRun = latest;
+    }
+    let inspected;
+    try {
+      inspected = await safety.reconcileInterrupted(
+        state().repositoryBaseline,
+        { allowWorkspaceChanges: true, allowIndexChanges: false },
+      );
+    } catch (cause) {
+      if (custom && cause?.code === "ERR_WORKSPACE_DRIFT") {
+        await pauseForCustomWorkspaceDrift(cause, { nextActiveTurn: null });
+      } else if (cause?.code === "ERR_INTERRUPTED_REPOSITORY_CONTROL_CHANGED") {
+        await pause(
+          interruptedControlChange(cause),
+          { code: cause.code },
+          {},
+          { nextActiveTurn: null },
+        );
+      } else {
+        throw cause;
+      }
+      writableLossSettlementPending = false;
+      return;
+    }
+    const current = state();
+    const { next, charge } = reconciledWritableWork(current, inspected, {
+      reservation: current.writableResult,
+      phase: currentRun.activeTurn.phase,
+      retainFailedChecks: current.writableResult !== null,
+    });
+    const failurePause = {
+      reason: "internal_failure",
+      code: "ERR_NATIVE_WRITABLE_TURN_LOST",
+      diagnosticClass: proof.failure.failureClass,
+    };
+    const expectedRevision = currentRun.revision;
+    const settle = () =>
+      transition(
+        { ...next, workflowState: "FAILED", writableResult: null },
+        {
+          expectedRevision,
+          nextCounters: {
+            ...counters(),
+            fixRounds: counters().fixRounds + Number(charge),
+          },
+          nextActiveTurn: null,
+          pause: failurePause,
+          publicActivity: activity(
+            "runner",
+            "plan-execution",
+            "failed",
+            `Writable native turn was lost (${failurePause.diagnosticClass}).`,
+          ),
+          retireTurnObservation: true,
+          ...(history?.writableTurnLoss === null
+            ? { writableTurnLoss: proof }
+            : {}),
+        },
+      );
+    if (operatorStop) {
+      await settle();
+    } else {
+      // Both rejected appends and lost acknowledgements are possible. Only
+      // the same guarded revision may retry an unpublished settlement.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          await settle();
+          break;
+        } catch (cause) {
+          const { run: latest } = await readHistory();
+          if (
+            latest.pipelineState.workflowState === "FAILED" &&
+            latest.activeTurn === null &&
+            isDeepStrictEqual(latest.pause, failurePause) &&
+            isDeepStrictEqual(
+              latest.observations?.attempts.at(-1)?.writableTurnLoss,
+              proof,
+            )
+          ) {
+            currentRun = latest;
+            break;
+          }
+          if (
+            attempt === 1 ||
+            latest.revision !== expectedRevision ||
+            latest.stopRequest?.reconciledRevision === null
+          )
+            throw cause;
+        }
+      }
+    }
+    writableLossSettlementPending = false;
+    interruptedTurn = null;
   }
 
   function normalizeWritableOutput(output, schema) {
@@ -6332,8 +6933,9 @@ ${plannedStepContext(step)}${
 
   async function runImplementationTurn() {
     const current = state();
-    const correction = current.implementationDirection !== null;
-    if (correction && counters().fixRounds >= fixBudget()) {
+    if (
+      implementationBudgetExhausted({ ...currentRun, pipelineState: current })
+    ) {
       await pause("fix_limit_reached", {
         fixRounds: counters().fixRounds,
         resumeState: "IMPLEMENT",
@@ -6390,9 +6992,12 @@ ${plannedStepContext(step)}${
         stepImplementation: custom ? null : { ...evidence, accepted: true },
         implementationDirection: null,
         ...clearedCandidateAndTerminalGate(),
+        primaryFindings: current.primaryFindings,
         lazyCorrections: [],
         findings: [],
-        pendingDisputes: correction ? current.pendingDisputes : [],
+        // The authorized answer can leave independent disputes deferred even
+        // when this implementation is not an Arbiter-directed rework.
+        pendingDisputes: current.pendingDisputes,
         pendingCorrection: correction,
         reviewReconsideration: [],
       },
@@ -6441,13 +7046,15 @@ ${plannedStepContext(step)}${
           context,
           guidanceScope,
         );
-        try {
-          const output = await runRole(
-            "worker",
-            FINALIZATION_SCHEMA,
-            (evidence) => `${FINALIZATION_INSTRUCTIONS}
+        const guidanceContext = {
+          ...selectedGuidance,
+          planKind: stepPolicy.kind,
+        };
+        const buildPrompt =
+          correction === undefined
+            ? (evidence) => `${FINALIZATION_INSTRUCTIONS}
 
-${finalizationGuidanceInstructions({ ...selectedGuidance, planKind: stepPolicy.kind })}
+${finalizationGuidanceInstructions(guidanceContext)}
 
 ${establishedValidationPrompt(state())}
 
@@ -6458,12 +7065,28 @@ ${trustedValidationInstructions()}
 ${evidence}
 
 ${plannedStepContext(step)}
-${
-  correction === undefined
-    ? ""
-    : `\n${FINALIZATION_CORRECTION_INSTRUCTIONS}\n\n` +
-      `Correction diagnostic batch:\n${JSON.stringify(correction, null, 2)}`
-}`,
+`
+            : (
+                evidence,
+              ) => `${finalizationCorrectionInstructions(guidanceContext)}
+
+${establishedValidationPrompt(state())}
+
+${state().finalizationRecovery.required ? "Accepted evidence findings (reference only):\n" + JSON.stringify(finalizationFeedbackFindings(state())) : ""}
+
+${trustedValidationInstructions({ correction: true })}
+
+${evidence}
+
+${plannedStepContext(step)}
+
+Correction diagnostic batch:
+${JSON.stringify(correction, null, 2)}`;
+        try {
+          const output = await runRole(
+            "worker",
+            FINALIZATION_SCHEMA,
+            buildPrompt,
             {
               access:
                 correction === undefined ? "workspace-write" : "read-only",
@@ -6594,8 +7217,10 @@ ${
               },
             );
           }
+          // Only inventory-bearing outcomes carry trusted commands; skill and
+          // product-decision outcomes have no normalized inventory.
           if (
-            !["SKILL_MISSING", "SKILL_INVALID"].includes(result.status) &&
+            ["PASS", "FAIL", "BLOCKED"].includes(result.status) &&
             activeTrustedCommands(state()).some(
               ({ command }) =>
                 !result.requiredChecks.some(
@@ -6967,8 +7592,8 @@ ${JSON.stringify(
   function confirmationValidationPrompt(current) {
     return `${establishedValidationPrompt(current)}
 
-${prefinalizationTrustedCommands()}
-Do not execute selected commands during confirmation; assess their exact persisted runner evidence.
+Frozen Runner-trusted selection (exact commands and identities):
+${JSON.stringify(trustedValidationIdentities(current), null, 2)}
 
 Complete persisted plan-step schedule (commandIndexes are zero-based references into commands; an inventory amendment affects only the current step):
 ${JSON.stringify(current.validationSchedule)}
@@ -7066,13 +7691,7 @@ ${JSON.stringify(current.finalizationResult, null, 2)}`;
 
   async function runCheckAndFixTurn() {
     let current = state();
-    if (
-      currentRun.availabilityRetry == null &&
-      currentRun.inactivityRecovery?.expiryRevision == null &&
-      !current.availabilityCorrectionCharged &&
-      current.pendingLazyCorrection === null &&
-      counters().fixRounds >= fixBudget()
-    ) {
+    if (checkAndFixBudgetExhausted({ ...currentRun, pipelineState: current })) {
       await pause("fix_limit_reached", {
         fixRounds: counters().fixRounds,
         resumeState: "CHECK_AND_FIX",
@@ -7201,15 +7820,16 @@ ${JSON.stringify(primaryFindings(state()), null, 2)}${lazyCorrectionPrompt(corre
           summary: result.summary,
         });
         if (changed) {
+          const reconciled = state();
           const nextCounters =
             alreadyCharged || counters().fixRounds > fixRoundsBeforeTurn
               ? counters()
               : { ...counters(), fixRounds: counters().fixRounds + 1 };
           await transition(
             {
-              ...state(),
+              ...reconciled,
               availabilityCorrectionCharged: false,
-              ...clearedCandidateAndTerminalGate(),
+              ...clearedRepairGates(reconciled),
               workflowState: "CHECK_AND_FIX",
               workReports,
               previousFindings:
@@ -7362,6 +7982,7 @@ ${JSON.stringify(primaryFindings(state()), null, 2)}${lazyCorrectionPrompt(corre
         return false;
       }
       try {
+        const combined = combinedReview(current.settings);
         const output = await runRole(
           "worker",
           CANDIDATE_CLEAN_CONFIRM_SCHEMA,
@@ -7374,7 +7995,7 @@ ${plannedStepContext(step)}
 Inspected candidate fingerprint: ${inspectedFingerprint}
 
 Previous candidate-confirmation findings for this step:
-${JSON.stringify(combinedReview(current.settings) ? current.primaryFindings : current.previousFindings, null, 2)}${lazyCorrectionPrompt(correction)}`,
+${JSON.stringify(combined ? current.primaryFindings : current.previousFindings, null, 2)}${lazyCorrectionPrompt(correction)}`,
           {
             checkpoint: roleCheckpoint,
             candidateInfrastructureFingerprint: inspectedValidationFingerprint,
@@ -7392,9 +8013,7 @@ ${JSON.stringify(combinedReview(current.settings) ? current.primaryFindings : cu
           output,
           reviewFindingHistory(
             current,
-            combinedReview(current.settings)
-              ? current.primaryFindings
-              : current.previousFindings,
+            combined ? current.primaryFindings : current.previousFindings,
           ),
           { clean: true },
         );
@@ -7434,12 +8053,20 @@ ${JSON.stringify(combinedReview(current.settings) ? current.primaryFindings : cu
               ? result.findings.map(({ id }) => id)
               : [],
           fingerprint: confirmedFingerprint,
+          ...(result.status === "FINDINGS"
+            ? {
+                findingFingerprints: result.findings.map(
+                  findingPayloadFingerprint,
+                ),
+              }
+            : {}),
         };
         if (result.status === "FINDINGS") {
           const progress = correctionUpdate({
             fingerprint: confirmedFingerprint,
             finalizationIssueIds: [],
             findingIds: result.findings.map(({ id }) => id),
+            primaryFindings: combined ? result.findings : undefined,
           });
           await transition(
             {
@@ -7451,7 +8078,7 @@ ${JSON.stringify(combinedReview(current.settings) ? current.primaryFindings : cu
                 findings: result.findings,
               }),
               pendingLazyCorrection: null,
-              ...(combinedReview(current.settings)
+              ...(combined
                 ? {
                     primaryFindings: result.findings,
                     candidateReviewResult: null,
@@ -7481,26 +8108,34 @@ ${JSON.stringify(combinedReview(current.settings) ? current.primaryFindings : cu
           );
           return true;
         }
-        const checkpoint = combinedReview(current.settings)
+        const checkpoint = combined
           ? { workflowState: "REVIEW" }
           : await checkpointAfterCandidateConvergence(confirmedFingerprint, {
               candidateReviewResult,
               candidateReviewedFingerprint: confirmedFingerprint,
               candidateConfirmationFingerprint: confirmedFingerprint,
             });
+        const primaryPayloads = combined ? primaryCountPayloads(current) : null;
         await transition(
           {
             ...state(),
             ...checkpoint,
             pendingLazyCorrection: null,
-            candidateReviewResult: combinedReview(current.settings)
-              ? null
-              : candidateReviewResult,
-            candidateReviewedFingerprint: combinedReview(current.settings)
+            candidateReviewResult: combined ? null : candidateReviewResult,
+            candidateReviewedFingerprint: combined
               ? null
               : confirmedFingerprint,
             candidateConfirmationFingerprint: confirmedFingerprint,
             primaryFindings: [],
+            ...(primaryPayloads?.size > 0
+              ? {
+                  sameFindingRounds: Object.fromEntries(
+                    Object.entries(current.sameFindingRounds).filter(
+                      ([id]) => !primaryPayloads.has(id),
+                    ),
+                  ),
+                }
+              : {}),
             findings: [],
             previousFindings: current.previousFindings,
             pendingCorrection: current.pendingCorrection,
@@ -7607,7 +8242,7 @@ ${JSON.stringify(state().previousFindings, null, 2)}${
         }
         const result = normalizeConfirmationRoleOutput(
           output,
-          reviewFindingHistory(current),
+          terminalFindingHistory(current),
           current.finalizationResult.validationChanged,
           { clean: true },
         );
@@ -7775,10 +8410,18 @@ ${JSON.stringify(state().previousFindings, null, 2)}${
     const step = planStep();
     const context = reviewOutputContext();
 
-    async function verifiedCandidateScope(catalogScope = null) {
+    async function verifiedCandidateScope(
+      catalogScope = null,
+      afterInvocation = false,
+    ) {
       const current = state();
       try {
-        await safety.assertUnchanged(current.repositoryBaseline);
+        await observeSnapshot(
+          afterInvocation
+            ? "role-saved-baseline-after-invocation"
+            : "role-baseline-before-turn",
+          () => safety.assertUnchanged(current.repositoryBaseline),
+        );
       } catch (cause) {
         if (cause?.code !== "ERR_READ_ONLY_REPOSITORY_CHANGED") {
           throw cause;
@@ -7786,7 +8429,13 @@ ${JSON.stringify(state().previousFindings, null, 2)}${
         await pause("unsafe_git_state", { code: cause.code });
         return null;
       }
-      const fingerprint = await contentFingerprint();
+      const candidateCheckpoint = afterInvocation
+        ? "role-candidate-after-invocation"
+        : "role-candidate-before-turn";
+      const fingerprint = await observeSnapshot(
+        candidateCheckpoint,
+        contentFingerprint,
+      );
       if (
         combinedReview(current.settings) &&
         current.candidateConfirmationFingerprint !== fingerprint
@@ -7802,7 +8451,9 @@ ${JSON.stringify(state().previousFindings, null, 2)}${
         !(await verifyFinalizationGuidance())
       )
         return null;
-      const correctionScope = await reviewCorrectionScope(current, fingerprint);
+      const correctionScope = await observeSnapshot(candidateCheckpoint, () =>
+        reviewCorrectionScope(current, fingerprint),
+      );
       const correctionDrifted =
         current.reviewCorrection !== null &&
         !reviewCorrectionMatchesScope(
@@ -7914,7 +8565,7 @@ User overrides are runner-owned audit decisions. Do not describe an override as 
           output,
           reviewFindingHistory(current),
         );
-        scope = await verifiedCandidateScope(catalogScope);
+        scope = await verifiedCandidateScope(catalogScope, true);
         if (scope === null) {
           return false;
         }
@@ -7928,7 +8579,7 @@ User overrides are runner-owned audit decisions. Do not describe an override as 
         }
         if (
           catalogScope !== null &&
-          !(await verifiedCandidateScope(catalogScope))
+          !(await verifiedCandidateScope(catalogScope, true))
         )
           return false;
         const diagnostics = outputDiagnostics(cause, context).slice(
@@ -8005,20 +8656,45 @@ User overrides are runner-owned audit decisions. Do not describe an override as 
       findingIds:
         result.status === "FINDINGS" ? result.findings.map(({ id }) => id) : [],
       fingerprint: reviewedFingerprint,
+      ...(result.status === "FINDINGS"
+        ? {
+            findingFingerprints: result.findings.map(findingPayloadFingerprint),
+          }
+        : {}),
     };
-    const reportedFindings =
-      result.status === "FINDINGS"
-        ? result.findings.filter(
-            ({ id }) => !findingOverrideApplies(id, reviewedFingerprint),
-          )
-        : [];
-    const deferredFindings = state().previousFindings.filter(
-      ({ id }) =>
-        state().pendingDisputes.some(({ findingId }) => findingId === id) &&
-        !reportedFindings.some((finding) => finding.id === id),
+    const current = state();
+    const deferredFindings = new Map(
+      current.previousFindings
+        .filter(({ id }) =>
+          current.pendingDisputes.some(({ findingId }) => findingId === id),
+        )
+        .map((finding) => [finding.id, finding]),
     );
-    const findings = [...reportedFindings, ...deferredFindings];
+    const reportedFindings = result.findings ?? [];
+    // A conflicting candidate report cannot dispose of the earlier dispute.
+    // Settle its exact payload, then review the candidate again as usual.
+    const reportBlockers = reportedFindings.flatMap((finding) => {
+      const deferred = deferredFindings.get(finding.id);
+      if (deferred) return [deferred];
+      return findingOverrideApplies(current, finding, reviewedFingerprint)
+        ? []
+        : [finding];
+    });
+    const findings = [
+      ...reportBlockers,
+      ...[...deferredFindings.values()].filter(
+        ({ id }) => !reportedFindings.some((finding) => finding.id === id),
+      ),
+    ];
     if (findings.length > 0) {
+      // Resolve the existing disputes first if the combined batch would exceed
+      // the resolution contract. Fresh candidate review follows disposition.
+      const settleDisputesFirst = findings.length > MAX_ITEMS;
+      const blockers = settleDisputesFirst
+        ? [...deferredFindings.values()]
+        : findings;
+      // Account for every unresolved payload even when the resolution queue
+      // can act only on deferred disputes before a fresh review.
       const correction = correctionUpdate({
         fingerprint: reviewedFingerprint,
         finalizationIssueIds: [],
@@ -8031,8 +8707,10 @@ User overrides are runner-owned audit decisions. Do not describe an override as 
           candidateReviewResult,
           workReports: reviewReportHistory(result),
           candidateReviewedFingerprint: reviewedFingerprint,
-          findings,
-          previousFindings: result.findings,
+          findings: blockers,
+          previousFindings: reportedFindings.map(
+            (finding) => deferredFindings.get(finding.id) ?? finding,
+          ),
           pendingDisputes: state().pendingDisputes,
           correctionHistory: correction.history,
           sameFindingRounds: correction.sameFindingRounds,
@@ -8048,7 +8726,9 @@ User overrides are runner-owned audit decisions. Do not describe an override as 
             "reviewer",
             "review",
             "findings",
-            `Candidate review left ${findings.length} blocking findings.`,
+            settleDisputesFirst
+              ? "Candidate review deferred its new findings until existing disputes are settled."
+              : `Candidate review left ${blockers.length} blocking findings.`,
           ),
         },
       );
@@ -8104,26 +8784,40 @@ User overrides are runner-owned audit decisions. Do not describe an override as 
       return null;
     }
 
-    async function verifiedReviewScope() {
+    async function verifiedReviewScope(afterInvocation = false) {
       const current = state();
       try {
-        await safety.assertUnchanged(current.repositoryBaseline);
+        await observeSnapshot(
+          afterInvocation
+            ? "role-saved-baseline-after-invocation"
+            : "role-baseline-before-turn",
+          () => safety.assertUnchanged(current.repositoryBaseline),
+        );
       } catch (cause) {
         if (cause?.code !== "ERR_READ_ONLY_REPOSITORY_CHANGED") {
           throw cause;
         }
         return pauseForReviewScopeDrift(cause.code);
       }
-      const fingerprint = await contentFingerprint();
+      const candidateCheckpoint = afterInvocation
+        ? "role-candidate-after-invocation"
+        : "role-candidate-before-turn";
+      const fingerprint = await observeSnapshot(
+        candidateCheckpoint,
+        contentFingerprint,
+      );
       if (fingerprint !== current.finalizedFingerprint) {
         return pauseForReviewScopeDrift(
           "ERR_REVIEW_CONTENT_FINGERPRINT_CHANGED",
         );
       }
-      const infrastructureFingerprint =
-        await validationInfrastructureFingerprint(
-          current.finalizationResult.validationInfrastructure,
-        );
+      const infrastructureFingerprint = await observeSnapshot(
+        candidateCheckpoint,
+        () =>
+          validationInfrastructureFingerprint(
+            current.finalizationResult.validationInfrastructure,
+          ),
+      );
       if (
         infrastructureFingerprint !==
         current.finalizationResult.validationInfrastructureFingerprint
@@ -8165,6 +8859,8 @@ ${confirmationValidationPrompt(current)}
 
 The Reviewer must return ACCEPTED only when any validation inventory or infrastructure change is authorized by this planned commit and remains complete; return REJECTED with a finding for evasive, omitted, substituted, or weakened validation evidence, even when inventories are unchanged. Return UNCHANGED only when finalizationResult.validationChanged is false and the validation evidence is sufficient.
 
+${INVENTORY_CHANGE_REQUEST_INSTRUCTIONS}
+
 Previous findings for this step:
 ${JSON.stringify(current.previousFindings, null, 2)}${
         current.reviewReconsideration.length === 0
@@ -8180,6 +8876,58 @@ User overrides are runner-owned audit decisions. Do not describe an override as 
           ? ""
           : `\n\n${CONFIRMATION_CORRECTION_INSTRUCTIONS}\n\nPending correction diagnostic batch:\n${JSON.stringify(correction, null, 2)}`
       }`;
+    }
+
+    // Certify only the attempt's own bound reply over the unchanged finalized
+    // scope; anything else returns to the ordinary terminal routes.
+    async function certifiedInventoryChange(
+      response,
+      turnStartRevision,
+      contextKey,
+    ) {
+      const current = state();
+      const binding = response.responseBinding;
+      if (binding?.turnStartRevision !== turnStartRevision) return null;
+      // The binding digest excludes root recovery episodes, which certification
+      // reads from the leased state with the Runner-recorded attempt. Workflow
+      // memory predates that attempt, so the prediction accepts only the
+      // terminal checkpoint that the digest confirms.
+      const at = (run, predictedCheckpoint) => {
+        const certificate = inventoryChangeCertificateFor(
+          run,
+          response.structured,
+          { ...binding, contextKey, predictedCheckpoint },
+        );
+        return certificate !== null &&
+          inventoryChangeBindingDigest(certificate) === binding.digest
+          ? certificate
+          : null;
+      };
+      const certificate =
+        inventoryChangeCheckpoints(current.currentStep)
+          .map((checkpoint) => at(currentRun, checkpoint))
+          .find((candidate) => candidate !== null) ?? null;
+      if (
+        certificate === null ||
+        (current.confirmationCorrection !== null &&
+          !reviewCorrectionMatchesScope(
+            current.confirmationCorrection,
+            confirmationCorrectionScope(current),
+          ))
+      )
+        return null;
+      const checkpoint = "role-candidate-after-invocation";
+      if (
+        (await observeSnapshot(checkpoint, contentFingerprint)) !==
+          current.finalizedFingerprint ||
+        (await observeSnapshot(checkpoint, () =>
+          validationInfrastructureFingerprint(
+            current.finalizationResult.validationInfrastructure,
+          ),
+        )) !== current.finalizationResult.validationInfrastructureFingerprint
+      )
+        return null;
+      return { request: certificate.request, at };
     }
 
     let scope;
@@ -8207,23 +8955,42 @@ User overrides are runner-owned audit decisions. Do not describe an override as 
                 : `confirmation-correction:${current.currentStep}`,
             freshSession: correction !== null,
             recoveryContext: resolvedContext(),
+            certifyResponse: certifiedInventoryChange,
           },
         );
-        if (output === null) {
+        if (output === null || output === inventoryChangeStop) {
           return false;
         }
         result = normalizeConfirmationRoleOutput(
           output,
-          reviewFindingHistory(current),
+          terminalFindingHistory(current),
           current.finalizationResult.validationChanged,
         );
-        scope = await verifiedReviewScope();
+        const request = result.inventoryChangeRequest?.[0];
+        if (
+          request !== undefined &&
+          !inventoryChangeRequestApplies(current, request)
+        )
+          throw invalidRoleOutput(
+            "Inventory change request names no current frozen check.",
+            context,
+            {
+              field: "inventoryChangeRequest[0]",
+              constraint: "current-inventory-check",
+            },
+          );
+        scope = await verifiedReviewScope(true);
         if (scope === null) {
           return false;
         }
         if (scope.restartFinalization === true) {
           return true;
         }
+        // A valid request is never accepted without its own completed reply.
+        if (request !== undefined)
+          throw workflowError(
+            "A valid inventory change request lacks its completed-response binding.",
+          );
         break;
       } catch (cause) {
         if (
@@ -8313,11 +9080,25 @@ User overrides are runner-owned audit decisions. Do not describe an override as 
         current.finalizationResult,
       ),
       fingerprint: reviewedFingerprint,
+      ...(result.status === "FINDINGS"
+        ? {
+            findingReview: {
+              findings: result.findings,
+              finalizationFindingIds: result.finalizationFindingIds,
+            },
+          }
+        : {}),
     };
     const findings =
       result.status === "FINDINGS"
         ? result.findings.filter(
-            ({ id }) => !findingOverrideApplies(id, reviewedFingerprint),
+            (finding) =>
+              !terminalFindingOverrideApplies(
+                current,
+                result,
+                finding,
+                reviewedFingerprint,
+              ),
           )
         : [];
     if (findings.length > 0) {
@@ -8368,7 +9149,12 @@ User overrides are runner-owned audit decisions. Do not describe an override as 
         reviewResult,
         reviewedFingerprint,
         findings: [],
-        previousFindings: result.status === "FINDINGS" ? result.findings : [],
+        previousFindings:
+          result.validationChange === "REJECTED"
+            ? current.previousFindings
+            : result.status === "FINDINGS"
+              ? result.findings
+              : [],
         workReports: reviewReportHistory(result),
         pendingDisputes: [],
         pendingCorrection: false,
@@ -8490,7 +9276,12 @@ ${JSON.stringify(current.pendingDisputes, null, 2)}`,
   async function arbitrateFinding(dispute) {
     const current = state();
     const finding = current.findings.find(({ id }) => id === dispute.findingId);
-    const reviewerResponse = latestDispute(dispute.findingId);
+    const reviewerResponse = findingDisputeState(
+      current,
+      finding,
+    )?.disputeHistory.findLast(
+      ({ findingId }) => findingId === dispute.findingId,
+    );
     const result = await runBootstrapContract({
       role: "arbiter",
       schema: FINDING_ARBITRATION_SCHEMA,
@@ -8556,7 +9347,7 @@ ${JSON.stringify(priorFindingDecisions([dispute.findingId]), null, 2)}`,
             direction: result.direction,
             rationale: result.rationale,
           },
-        ].slice(-MAX_DIAGNOSTIC_ITEMS),
+        ],
         workReports: retainWorkReport(current.workReports, {
           step: current.currentStep,
           phase: "ARBITRATE_FINDING",
@@ -8577,6 +9368,13 @@ ${JSON.stringify(priorFindingDecisions([dispute.findingId]), null, 2)}`,
 
   async function arbitrateStagnation() {
     const current = state();
+    let latestRejection = null;
+    // Only this closure's in-process correction names its validated label; a
+    // cold retry starts without one and relies on the static text contract.
+    const latestRejectionLine = () =>
+      latestRejection === null
+        ? ""
+        : `\n\nLatest Runner-validated rejection: ${latestRejection.field} (${latestRejection.constraint}).`;
     const result = await runBootstrapContract({
       role: "arbiter",
       schema: STAGNATION_SCHEMA,
@@ -8599,10 +9397,54 @@ ${JSON.stringify(
   },
   null,
   2,
-)}`,
+)}${latestRejectionLine()}`,
       checkpoint: "arbitration",
       recoveryContext: resolvedContext(),
-      normalize: (output) => normalizeStagnationResult(output, current),
+      normalize: (output) => {
+        latestRejection = null;
+        try {
+          return normalizeStagnationResult(output, current);
+        } catch (cause) {
+          // Mark only the normalizer's own rejection of an exact-shape result.
+          if (
+            cause?.code !== "ERR_INVALID_PLAN_EXECUTION_OUTPUT" ||
+            cause.diagnostic !== undefined ||
+            !isRecord(output) ||
+            !hasExactFields(output, STAGNATION_SCHEMA.required)
+          )
+            throw cause;
+          latestRejection = isStagnationRejection(cause.rejection)
+            ? cause.rejection
+            : null;
+          throw invalidRoleOutput(
+            "Stagnation result violates its contract.",
+            roleOutputContextFor("arbiter", STAGNATION_SCHEMA, "arbitration"),
+            { field: "result", constraint: STAGNATION_SEMANTIC_CONSTRAINT },
+          );
+        }
+      },
+      onSemanticExhaustion: async () => {
+        await pause(
+          "arbitration_output_invalid",
+          {
+            code: "ERR_INVALID_PLAN_EXECUTION_OUTPUT",
+            resumeState: "RESOLVE_FINDINGS",
+          },
+          {},
+          {
+            nextActiveTurn: null,
+            publicActivity: activity(
+              "runner",
+              "resolution",
+              "paused",
+              latestRejection === null
+                ? "Plan execution paused: arbitration_output_invalid."
+                : `Plan execution paused: arbitration_output_invalid. Latest Arbiter rejection: ${latestRejection.field} (${latestRejection.constraint}).`,
+            ),
+          },
+        );
+        return null;
+      },
     });
     if (result === null) {
       return false;
@@ -8749,46 +9591,41 @@ ${JSON.stringify(
 
   async function runResolutionTurn() {
     const current = state();
-    if (
-      executionPolicy(current.settings).arbitration &&
-      current.finalizationResult?.status !== "FAIL"
-    ) {
-      const arbitration = current.pendingDisputes.find(disputeNeedsArbitration);
-      if (arbitration !== undefined) {
-        return arbitrateFinding(arbitration);
-      }
-      if (current.pendingDisputes.length > 0) {
-        return reconsiderDisputes();
-      }
+    const route = selectResolutionRoute(current);
+    if (route.kind === "retire-adjudicated-disputes") {
+      const { pendingDisputes } = route;
+      const blockersResolved =
+        current.findings.length === 0 && pendingDisputes.length === 0;
+      await transition({
+        ...current,
+        ...(blockersResolved ? clearedGateAfterResolvedFindings(current) : {}),
+        workflowState: blockersResolved
+          ? candidateCheckpoint(current.settings)
+          : "RESOLVE_FINDINGS",
+        pendingDisputes,
+      });
+      return true;
     }
-    const stableFindingIds = exhaustedStableFindingIds();
-    if (stableFindingIds.length > 0) {
+    if (route.kind === "finding-arbitration")
+      return arbitrateFinding(route.dispute);
+    if (route.kind === "dispute-reconsideration") return reconsiderDisputes();
+    if (route.kind === "stable-findings") {
       await pause("no_progress", {
-        findingIds: stableFindingIds,
+        findingIds: route.findingIds,
         reason: "stable_findings",
         resumeState: "RESOLVE_FINDINGS",
       });
       return false;
     }
-    if (
-      current.blockedSinceStagnation >= current.settings.stagnationWindowRounds
-    ) {
-      if (
-        !executionPolicy(current.settings).arbitration ||
-        (combinedReview(current.settings) &&
-          (current.findings.length === 0 ||
-            current.finalizationResult?.status === "FAIL")) ||
-        current.stagnationArbitrationUsed
-      ) {
-        await pause("no_progress", {
-          correctionRounds: counters().correctionRounds,
-          reason: "recurrent_stagnation",
-          resumeState: "RESOLVE_FINDINGS",
-        });
-        return false;
-      }
-      return arbitrateStagnation();
+    if (route.kind === "stagnation-pause") {
+      await pause("no_progress", {
+        correctionRounds: counters().correctionRounds,
+        reason: "recurrent_stagnation",
+        resumeState: "RESOLVE_FINDINGS",
+      });
+      return false;
     }
+    if (route.kind === "stagnation-arbitration") return arbitrateStagnation();
     const retryCheckpoint = retryCheckpointEvidence()?.checkpoint;
     const continuingRepair = current.writableResult?.repair != null;
     const budgetExhausted =
@@ -9025,6 +9862,7 @@ ${JSON.stringify(
   function checkpoint() {
     return createCustomResultCheckpoint({
       run: currentRun,
+      observeSnapshot,
       runtime: {
         ...runtime,
         workspace: {
@@ -9044,9 +9882,13 @@ ${JSON.stringify(
               ...patch,
               pipelineState: {
                 ...patch.pipelineState,
-                repositoryBaseline: await safety.preparationSnapshot(
-                  state().repositoryBaseline,
-                  preparation,
+                repositoryBaseline: await observeSnapshot(
+                  "output-prepared-baseline",
+                  () =>
+                    safety.preparationSnapshot(
+                      state().repositoryBaseline,
+                      preparation,
+                    ),
                 ),
               },
             };
@@ -9078,7 +9920,9 @@ ${JSON.stringify(
     });
     // Validate every directory's shape and existing parent before publishing any.
     for (const path of roots)
-      await runtime.workspace.inspectOutputDirectory(path);
+      await observeSnapshot("output-root-preflight", () =>
+        runtime.workspace.inspectOutputDirectory(path),
+      );
     const ledger = state().customResults;
     if (
       ledger === null ||
@@ -9088,7 +9932,9 @@ ${JSON.stringify(
       )
     ) {
       await checkpoint().prepareOutputRoots(roots);
-      await safety.assertUnchanged(state().repositoryBaseline);
+      await observeSnapshot("output-settled-baseline", () =>
+        safety.assertUnchanged(state().repositoryBaseline),
+      );
     }
     await runtime.adapters.worker.assertWorkspaceReady({
       preparableOutputPaths: [],
@@ -9139,9 +9985,13 @@ ${JSON.stringify(
         workflowState: done ? "DONE" : "IMPLEMENT",
         currentStep: done ? null : current.currentStep + 1,
         reviewerStep: null,
-        repositoryBaseline: await safety.snapshot({
-          allowedPaths: current.repositoryBaseline.allowedPaths,
-        }),
+        repositoryBaseline: await observeSnapshot(
+          "custom-accepted-baseline",
+          () =>
+            safety.snapshot({
+              allowedPaths: current.repositoryBaseline.allowedPaths,
+            }),
+        ),
       },
       {
         nextCounters: done
@@ -9179,7 +10029,7 @@ ${JSON.stringify(
     }
     if (
       pendingCommit?.status !== "consumed" &&
-      (!(await ensureCheckRequirements()) ||
+      (!(await ensureCheckRequirements(pendingCommit === null)) ||
         !(await ensureImplementationEvidence()))
     )
       return false;
@@ -9582,7 +10432,8 @@ ${step.subject}`),
       currentRun = next;
       assertRun(currentRun);
     },
-    discover: (role) => boundedBootstrapRole(role, "bootstrap"),
+    discover: (role) =>
+      boundedBootstrapRole(role, "bootstrap", { replacementDiscovery: true }),
     discoveryOutcome: async (role, result) => {
       switch (result.status) {
         case "CAPACITY_EXHAUSTED":
@@ -9643,9 +10494,13 @@ ${step.subject}`),
 
   // Reconfirmation requires new provider work. Check its saved capabilities
   // before changing journal-proven legacy recovery or active-turn evidence.
+  const interruptedResumeState =
+    currentRun.pause?.resumeState ?? state().workflowState;
   if (
     !operatorStop &&
+    interruptedWritableLoss === undefined &&
     state().pendingCommit?.status !== "consumed" &&
+    !(custom && interruptedResumeState === "ACCEPT") &&
     (canRecoverLegacyConfirmation(currentRun) ||
       (interruptedTurn !== null &&
         !["DONE", "FAILED", "CANCELED"].includes(state().workflowState) &&
@@ -9654,12 +10509,16 @@ ${step.subject}`),
     !(await ensureTrustedCapabilities(
       canRecoverLegacyConfirmation(currentRun)
         ? "CONFIRM"
-        : (currentRun.pause?.resumeState ?? state().workflowState),
+        : interruptedResumeState,
     ))
   )
     return currentRun;
 
   try {
+    if (!operatorStop && interruptedWritableLoss !== undefined) {
+      await recoverInterruptedTurn();
+      return currentRun;
+    }
     if (state().pendingClarificationAppend !== null) {
       if (NON_RESUMABLE_APPEND_PAUSES.has(currentRun.pause?.reason))
         return currentRun;
@@ -9774,6 +10633,11 @@ ${step.subject}`),
         await runCommitTurn();
         return currentRun;
       }
+      if (interruptedWritableLoss !== undefined) {
+        if ((await readCurrentInputs()) !== null)
+          await settleWritableTurnLoss(interruptedWritableLoss);
+        return currentRun;
+      }
       if (state().writableResult !== null) {
         if (interruptedTurn !== null) {
           if ((await readCurrentInputs()) === null) return currentRun;
@@ -9838,49 +10702,30 @@ ${step.subject}`),
           (await readCurrentInputs()) === null
         )
           return currentRun;
-        if (
-          inspected.contentFingerprint !==
-          current.repositoryBaseline.contentFingerprint
-        ) {
-          const fixing = ["check-and-fix", "resolve-findings"].includes(
-            interruptedTurn?.phase,
-          );
+        const { next, charge, changed } = reconciledWritableWork(
+          current,
+          inspected,
+          {
+            reservation: null,
+            phase: interruptedTurn?.phase,
+            retainFailedChecks: false,
+          },
+        );
+        if (changed) {
           const samePhase =
             current.workflowState === "IMPLEMENT" ||
             current.workflowState === "CHECK_AND_FIX";
-          const workflowState = samePhase
-            ? current.workflowState
-            : candidateCheckpoint(current.settings);
-          const alreadyCharged =
-            interruptedTurn?.phase === "check-and-fix"
-              ? current.availabilityCorrectionCharged ||
-                current.pendingLazyCorrection?.fixRoundCharged === true
-              : current.pendingCorrection;
           await transition(
             {
-              ...current,
-              ...clearedCandidateAndTerminalGate(),
-              workflowState,
-              repositoryBaseline: inspected,
-              finalizationRecovery: {
-                ...current.finalizationRecovery,
-                pending: false,
-              },
-              ...(interruptedTurn?.phase === "check-and-fix"
-                ? markPendingLazyCorrectionCharged(current)
-                : {}),
-              previousFindings: current.findings.length
-                ? current.findings
-                : current.previousFindings,
-              findings: [],
-              reviewReconsideration: [],
-              pendingCorrection: fixing || current.pendingCorrection,
+              ...next,
+              workflowState: samePhase
+                ? current.workflowState
+                : candidateCheckpoint(current.settings),
             },
             {
               nextCounters: {
                 ...counters(),
-                fixRounds:
-                  counters().fixRounds + (fixing && !alreadyCharged ? 1 : 0),
+                fixRounds: counters().fixRounds + Number(charge),
               },
             },
           );
@@ -9901,7 +10746,8 @@ ${step.subject}`),
     if (
       currentRun.pause?.reason === "commit_failed" &&
       state().pendingCommit === null &&
-      isNonRetryableCommitModelRejection(currentRun.pause)
+      (isNonRetryableCommitModelRejection(currentRun.pause) ||
+        isNonRetryableCommitLaunchRejection(currentRun.pause))
     )
       return currentRun;
     if (state().writableResult === null) {
@@ -9942,6 +10788,7 @@ ${step.subject}`),
         RETRYABLE_PAUSE_REASONS.has(currentRun.pause.reason) &&
         (!state().preflightComplete ||
           ([
+            "arbitration_output_invalid",
             "authentication_required",
             "output_exhausted",
             "backend_unavailable",
@@ -9968,6 +10815,7 @@ ${step.subject}`),
             ].includes(currentRun.pause.resumeState)))
       ) {
         dispositionPausePersistence =
+          currentRun.pause.reason === "arbitration_output_invalid" ||
           currentRun.modelCatalogResume != null ||
           (currentRun.pause.code !== undefined &&
             currentRun.pause.code === runtime.catalogRetry?.code);
@@ -10053,6 +10901,7 @@ ${step.subject}`),
         !["DONE", "FAILED", "WAITING_FOR_USER", "CANCELED"].includes(
           current.workflowState,
         ) &&
+        !(custom && current.workflowState === "ACCEPT") &&
         !(
           current.workflowState === "COMMIT" &&
           current.pendingCommit?.status === "consumed"
@@ -10336,6 +11185,8 @@ ${step.subject}`),
       throw workReportPublicationFailure.cause;
     if (
       dispositionPausePersistence ||
+      inventoryChangePersistence ||
+      writableLossSettlementPending ||
       [
         "ERR_AVAILABILITY_RECOVERY",
         "ERR_INACTIVITY_RECOVERY",
@@ -10359,14 +11210,7 @@ ${step.subject}`),
       custom &&
       ["ERR_CUSTOM_RESULT_DRIFT", "ERR_WORKSPACE_DRIFT"].includes(cause?.code)
     ) {
-      return pause("plan_revision_required", {
-        code: cause.code,
-        explanation:
-          "Frozen custom inputs or earlier accepted outputs changed. Preserve the work, revise the plan and start a new run.",
-        evidence: [
-          "Custom acceptance bindings no longer match the inspected workspace.",
-        ],
-      });
+      return pauseForCustomWorkspaceDrift(cause);
     }
     if (custom && cause?.code === "ERR_CUSTOM_BASELINE_CAPACITY") {
       return pause("plan_revision_required", {
@@ -10390,6 +11234,14 @@ ${step.subject}`),
         return currentRun;
       return pause("clarification_append_interrupted", { code: cause.code });
     }
+    if (customCheckpointSettlement) {
+      try {
+        await snapshotRace?.appendSettlement(currentRun, cause);
+      } catch {
+        // Diagnostics cannot replace the original failure or settle the intent.
+      }
+      throw cause;
+    }
     // Failed publications retain recovery authority; a verified read-only
     // violation still requires the ordinary contamination stop.
     if (
@@ -10397,7 +11249,6 @@ ${step.subject}`),
         cause?.code !== "ERR_READ_ONLY_REPOSITORY_CHANGED") ||
       (replacementCheckpoint &&
         cause?.code !== "ERR_READ_ONLY_REPOSITORY_CHANGED") ||
-      customCheckpointSettlement ||
       commitCheckpointSettlement ||
       commitAuthorizationPersistence ||
       legacyRecoveryPersistence ||
@@ -10508,6 +11359,7 @@ ${step.subject}`),
         restoreLazySourceFork ? { lazySourceForkConsumed: false } : {},
       );
     }
+    if (isLabeledClarificationCheck(cause)) return fail(cause);
     if (
       preflightComplete &&
       ([

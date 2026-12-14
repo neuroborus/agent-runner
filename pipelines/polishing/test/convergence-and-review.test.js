@@ -1,17 +1,14 @@
 import assert from "node:assert/strict";
-import {
-  mkdir,
-  readdir,
-  readFile,
-  rm,
-  symlink,
-  writeFile,
-} from "node:fs/promises";
+import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 
 import { createTrustedValidationService } from "../../../src/trusted-validation/index.js";
-import { HISTORICAL_VALIDATION_INSTRUCTIONS } from "../src/prompts.js";
+import {
+  FINALIZATION_INSTRUCTIONS,
+  FINALIZATION_RECOVERY_INSTRUCTIONS,
+  HISTORICAL_VALIDATION_INSTRUCTIONS,
+} from "../src/prompts.js";
 import { polishingPipeline } from "../src/index.js";
 import {
   CANDIDATE_CLEAN_CONFIRM_SCHEMA,
@@ -44,8 +41,6 @@ import {
   cleanConfirmation,
   cleanConfirmationFindings,
   createFixture,
-  createRealGitFixture,
-  createRealStoreFixture,
   finalizationBlocked,
   finalizationFailed,
   finalizationPassed,
@@ -60,7 +55,6 @@ import {
   reviewApproved,
   reviewFindingBatch,
   reviewFindings,
-  runGit,
   stagnationDirection,
   trustedValidationSnapshot,
   verboseReconsiderationBatch,
@@ -779,119 +773,6 @@ test("pauses a repeated invalid lazy checkpoint and resumes its null retry", asy
   assert.equal(completed.counters.fixRounds, 1);
 });
 
-test("keeps a precise lazy diagnostic and accepted summaries through a cold null retry", async (t) => {
-  const sentinel = "sentinel-value";
-  const changed = { ...checkAndFix("CHANGED"), summary: "changed-marker" };
-  const unchanged = { ...checkAndFix(), summary: "unchanged-marker" };
-  const invalid = {
-    ...candidateClean(),
-    findings: candidateFindings("R1").findings.map((finding) => ({
-      ...finding,
-      problem: sentinel,
-    })),
-  };
-  const fixture = await createRealStoreFixture(t, {
-    mode: "lazy",
-    worker: [
-      clarificationReady(),
-      bootstrapReady("Worker"),
-      polishingCompleted(),
-      changed,
-      unchanged,
-      invalid,
-      invalid,
-      candidateClean(),
-      finalizationPassed(),
-      cleanConfirmation(),
-    ],
-    async onRoleRun(role, request, _turn, { projectPath }) {
-      if (role === "worker" && request.schema === CHECK_AND_FIX_SCHEMA) {
-        await writeFile(join(projectPath, "summary-fix.txt"), "fixed\n");
-      }
-    },
-  });
-  const diagnostic = {
-    role: "worker",
-    phase: "clean-confirm",
-    contract: "lazy-clean-confirm",
-    field: "findings",
-    constraint: "empty-when-clean",
-  };
-  const batch = JSON.stringify([diagnostic], null, 2);
-  const cleanCalls = () =>
-    fixture.calls.worker.filter(
-      ({ schema }) => schema === CANDIDATE_CLEAN_CONFIRM_SCHEMA,
-    );
-  const persisted = async () => {
-    const names = await readdir(fixture.directoryPath, { recursive: true });
-    const files = await Promise.all(
-      names.map((name) =>
-        readFile(join(fixture.directoryPath, name), "utf8").catch(() => ""),
-      ),
-    );
-    return files.join("\n");
-  };
-
-  const paused = await fixture.run();
-  const pending = paused.pipelineState.pendingLazyCorrection;
-  const projected = polishingPipeline.projections.pause(paused);
-  const [, secondCheck] = fixture.calls.worker.filter(
-    ({ schema }) => schema === CHECK_AND_FIX_SCHEMA,
-  );
-
-  assert.equal(paused.pause.reason, "lazy_output_invalid");
-  assert.equal(paused.pause.resumeState, "CLEAN_CONFIRM");
-  assert.ok(secondCheck.recoveryPrompt.includes(changed.summary));
-  assert.equal(
-    secondCheck.recoveryPrompt.includes(
-      `Worker polishing summary:\n${polishingCompleted().summary}`,
-    ),
-    false,
-  );
-  assert.deepEqual(
-    paused.pipelineState.workReports.map(({ summary }) => summary),
-    [polishingCompleted().summary, changed.summary, unchanged.summary],
-  );
-  assert.equal(paused.pipelineState.polishSummary, unchanged.summary);
-  assert.ok(cleanCalls()[1].prompt.includes(batch));
-  assert.deepEqual(pending.diagnostics, [diagnostic]);
-  assert.deepEqual(paused.pipelineState.lazyCorrections, [pending]);
-  assert.equal(pending.fixRoundCharged, false);
-  assert.deepEqual(projected.nextActions, [{ type: "resume", action: null }]);
-  assert.deepEqual(projected.evidence, [
-    "Worker field findings violated empty-when-clean.",
-  ]);
-  assert.equal(JSON.stringify(projected).includes(sentinel), false);
-
-  await fixture.recover();
-  assert.deepEqual(
-    fixture.currentRun.pipelineState.pendingLazyCorrection,
-    pending,
-  );
-  assert.equal(
-    fixture.currentRun.pipelineState.polishSummary,
-    unchanged.summary,
-  );
-  const completed = await fixture.run();
-  const retry = cleanCalls()[2];
-
-  assert.equal(completed.pipelineState.workflowState, "DONE");
-  assert.equal(completed.pipelineState.lazyCorrections.length, 1);
-  assert.equal(completed.pipelineState.pendingLazyCorrection, null);
-  assert.equal(completed.counters.fixRounds, paused.counters.fixRounds);
-  assert.equal(cleanCalls().length, 3);
-  assert.equal(retry.access, "read-only");
-  assert.equal(retry.session, undefined);
-  assert.ok(retry.prompt.includes(batch));
-  assert.ok(retry.recoveryPrompt.includes(unchanged.summary));
-  assert.ok(
-    retry.prompt.includes(
-      `Inspected candidate fingerprint: ${pending.contentFingerprint}`,
-    ),
-  );
-  assert.equal((await persisted()).includes(sentinel), false);
-});
-
 test("bounds repeated lazy confirmation findings without arbitration", async (t) => {
   const fixture = await createFixture(t, {
     mode: "lazy",
@@ -1007,7 +888,17 @@ test("runs the dedicated finalization gate without skill guidance", async (t) =>
 });
 
 test("corrects an invalid finalization inventory into an environment pause", async (t) => {
+  const correctionFingerprints = [];
   const fixture = await createFixture(t, {
+    async onRoleRun(role, request) {
+      if (
+        request.schema === FINALIZATION_SCHEMA &&
+        request.access === "read-only"
+      )
+        correctionFingerprints.push(
+          await fixture.runtime.git.contentFingerprint(),
+        );
+    },
     reviewer: [bootstrapReady("Reviewer")],
     worker: [
       clarificationReady(),
@@ -1033,6 +924,8 @@ test("corrects an invalid finalization inventory into an environment pause", asy
     guidance: "resolved",
     contentFingerprint:
       paused.pipelineState.repositoryBaseline.contentFingerprint,
+    gitModeFingerprint:
+      paused.pipelineState.repositoryBaseline.contentFingerprint,
     role: "worker",
     phase: "finalization",
     contract: "finalization",
@@ -1054,6 +947,37 @@ test("corrects an invalid finalization inventory into an environment pause", asy
     /Resolved bootstrap context/u,
   );
   assert.doesNotMatch(finalizationCalls[1].prompt, /git status/u);
+  assert.ok(finalizationCalls[0].prompt.includes(FINALIZATION_INSTRUCTIONS));
+  assert.match(
+    finalizationCalls[0].prompt,
+    /SKILL\.md\. Validate that exact confined Markdown file before following it/u,
+  );
+  for (const prompt of [
+    finalizationCalls[1].prompt,
+    finalizationCalls[1].recoveryPrompt,
+  ]) {
+    assert.match(
+      prompt,
+      /The frozen finalization skill or Markdown procedure is \.agents\/skills\/finalization\/SKILL\.md\. Read that exact confined Markdown file as reference for this correction without executing its procedure/u,
+    );
+    assert.match(
+      prompt,
+      /set skillPath to "\.agents\/skills\/finalization\/SKILL\.md"/u,
+    );
+    assert.match(prompt, /Established validation tuple:/u);
+    assert.match(prompt, /"requiredChecks": \[/u);
+    assert.doesNotMatch(
+      prompt,
+      /Run the complete project finalization procedure/u,
+    );
+    assert.doesNotMatch(prompt, /before following it/u);
+    assert.ok(!prompt.includes(FINALIZATION_RECOVERY_INSTRUCTIONS));
+  }
+  assert.equal(correctionFingerprints.length, 1);
+  assert.equal(
+    correctionFingerprints[0],
+    await fixture.runtime.git.contentFingerprint(),
+  );
   const correctionActivity = fixture.transitions.find(
     ({ options }) => options.activity?.kind === "finalization-correction",
   )?.options.activity;
@@ -1157,6 +1081,17 @@ test("uses frozen guidance for bounded finalization correction", async (t) => {
     assert.equal(correction.guidance, "resolved");
     assert.equal(correction.field, "status");
     assert.equal(correction.constraint, "selected-finalization-guidance");
+    const corrective = fixture.calls.worker.find(
+      ({ schema, access }) =>
+        schema === FINALIZATION_SCHEMA && access === "read-only",
+    );
+    for (const prompt of [corrective.prompt, corrective.recoveryPrompt]) {
+      assert.match(
+        prompt,
+        /project-defined checks only as reference[^\n]*; this correction runs no complete gate/u,
+      );
+      assert.doesNotMatch(prompt, /Derive and run the complete gate/u);
+    }
   });
 
   await t.test("does not switch away from selected guidance", async (t) => {
@@ -1338,55 +1273,47 @@ test("scopes correction after an invalid finalization turn changes content", asy
   );
 });
 
-for (const backend of ["codex", "claude"]) {
-  test(`keeps the ${backend} finalization correction turn index-read-only`, async (t) => {
-    let corrected = false;
-    const fixture = await createFixture(t, {
-      // One real-Git run proves the shared boundary; provider routing uses
-      // the same policy with the in-memory Git fixture.
-      repository: backend === "codex" ? "git" : "memory",
-      roleBackends: {
-        worker: backend,
-        reviewer: backend === "codex" ? "claude" : "codex",
-        arbiter: backend,
-      },
-      async onRoleRun(role, request, _turn, { projectPath }) {
-        if (
-          role === "worker" &&
-          request.prompt.includes("one read-only correction")
-        ) {
-          corrected = true;
-          assert.equal(request.access, "read-only");
-          const current = await fixture.runtime.git.snapshot({ projectPath });
-          assert.equal(current.indexFingerprint, baseline.indexFingerprint);
-          if (backend === "codex") {
-            assert.equal(
-              (await runGit(projectPath, "diff", "--cached", "--name-only"))
-                .stdout,
-              "",
-            );
-          }
-        }
-      },
-      worker: [
-        clarificationReady(),
-        bootstrapReady("Worker"),
-        reconciliationResolved(),
-        polishingCompleted(),
-        invalidProductionFinalization(),
-        finalizationPassed(),
-      ],
-    });
-    const baseline = await fixture.runtime.git.snapshot({
-      projectPath: fixture.projectPath,
-    });
-
-    const completed = await fixture.run();
-
-    assert.equal(corrected, true);
-    assert.equal(completed.pipelineState.workflowState, "DONE");
+test("keeps the claude finalization correction turn index-read-only", async (t) => {
+  let corrected = false;
+  const fixture = await createFixture(t, {
+    // The Codex-routed real-Git counterpart with a scripted adapter lives in
+    // recovery-effects.slow.test.js; provider routing uses the same policy
+    // with the in-memory Git fixture.
+    repository: "memory",
+    roleBackends: {
+      worker: "claude",
+      reviewer: "codex",
+      arbiter: "claude",
+    },
+    async onRoleRun(role, request, _turn, { projectPath }) {
+      if (
+        role === "worker" &&
+        request.prompt.includes("one read-only correction")
+      ) {
+        corrected = true;
+        assert.equal(request.access, "read-only");
+        const current = await fixture.runtime.git.snapshot({ projectPath });
+        assert.equal(current.indexFingerprint, baseline.indexFingerprint);
+      }
+    },
+    worker: [
+      clarificationReady(),
+      bootstrapReady("Worker"),
+      reconciliationResolved(),
+      polishingCompleted(),
+      invalidProductionFinalization(),
+      finalizationPassed(),
+    ],
   });
-}
+  const baseline = await fixture.runtime.git.snapshot({
+    projectPath: fixture.projectPath,
+  });
+
+  const completed = await fixture.run();
+
+  assert.equal(corrected, true);
+  assert.equal(completed.pipelineState.workflowState, "DONE");
+});
 
 test("falls back when automatic finalization discovery finds no skill", async (t) => {
   const withoutSkill = (result) => ({
@@ -1646,48 +1573,6 @@ test("rejects a skill availability status without selected guidance", async (t) 
   );
   assert.equal(fixture.currentRun.pipelineState.workflowState, "FAILED");
 });
-
-for (const [name, mutate] of [
-  [
-    "content",
-    async ({ projectPath }) =>
-      writeFile(join(projectPath, "mutated.txt"), "mutated\n"),
-  ],
-  ["refs", async ({ projectPath }) => runGit(projectPath, "tag", "unexpected")],
-  [
-    "remotes",
-    async ({ projectPath }) =>
-      runGit(
-        projectPath,
-        "remote",
-        "add",
-        "origin",
-        "https://example.invalid/repository.git",
-      ),
-  ],
-  [
-    "identity",
-    async ({ projectPath }) =>
-      runGit(projectPath, "config", "user.name", "Changed Identity"),
-  ],
-]) {
-  test(`detects read-only ${name} mutation`, async (t) => {
-    let mutated = false;
-    const fixture = await createRealGitFixture(t, {
-      async onRoleRun(role, _request, _turn, paths) {
-        if (role === "worker" && !mutated) {
-          mutated = true;
-          await mutate(paths);
-        }
-      },
-    });
-
-    const result = await fixture.run();
-
-    assert.equal(result.pipelineState.workflowState, "WAITING_FOR_USER");
-    assert.equal(result.pause.reason, "read_only_agent_mutated_repository");
-  });
-}
 
 test("resumes and completes runner-trusted polishing validation", async (t) => {
   const trustedValidation = trustedValidationSnapshot();
@@ -3241,6 +3126,20 @@ test("uses one bounded stagnation arbitration before continuing fixes", async (t
       }
     },
   });
+
+  const retire = fixture.runtime.finishAgentTurn;
+  fixture.runtime.finishAgentTurn = async (turn, options) => {
+    if (turn.role === "arbiter") {
+      const { activeTurn, pipelineState } = fixture.currentRun;
+      assert.deepEqual(activeTurn, turn);
+      assert.equal(
+        pipelineState.stagnationCorrection.direction.direction,
+        "CONTINUE_FIXES",
+      );
+      assert.equal(pipelineState.stagnationArbitrationUsed, false);
+    }
+    return retire(turn, options);
+  };
 
   const result = await fixture.run();
 

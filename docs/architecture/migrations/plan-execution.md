@@ -3,6 +3,107 @@
 Read the affected sections before changing this contract. Use the [topic map](README.md)
 for related owners and required reading routes.
 
+## Replacement proposal repair pauses
+
+Execution state 49 adds the compatibility boundary for exhaustion pauses that
+bind the latest rejected replacement proposal to the suspended content
+checkpoint. The descriptor validates direct and operator-retained repair
+pauses on append and cold replay. A new pause in state 49 must name the preceding
+journal checkpoint's content phase and carry the latest exhausted proposal's
+fingerprint. Operator wrapping and restoration retain the exact repair pause
+unless input, repository, or configuration safety supersedes it. Supported
+fingerprint-free predecessors are validated after the existing ordered in-memory
+migration. A fingerprint-free pause from the deployed 31/47 release remains valid
+at `IMPLEMENT` and retains that checkpoint through migration.
+
+Execution versions 47 and 48 migrate by identity. The withdrawn 32/48 pair
+reserved version 48, which the migration crosses only in memory. The public
+load gate refuses a persisted execution state 48 under any envelope. The
+[33/49 pair](common-envelope.md#replacement-proposal-repair-barrier) and
+[34/49 scratch checkpoints](common-envelope.md#codex-writable-scratch-barrier)
+remain supported predecessors. Migration preserves historical journal bytes,
+pending effects, receipts and consumed allowances. An
+applicable positive additional-fix-round grant resumes the same read-only
+repair at its saved checkpoint.
+
+## Scoped finding evidence
+
+Execution state 50 permits exact content and terminal finding overrides, scoped
+review receipts, and retained primary findings during answer compatibility
+and resumed implementation, including direct and operator-retained pauses.
+Canceled runs keep the suspended checkpoint in their operator wrapper.
+The version fence evaluates it in that saved phase so existing cancellations
+remain readable with their primary history, deferred disputes and spent
+allowances. Answer-bound primary findings in `IMPLEMENT` still require state 50.
+One correction round can retain counts for both a full candidate batch and its deferred
+disputes. The original leased migration published
+[34/50 with runtime tuple `2:34`](common-envelope.md#replacement-finding-evidence-barrier).
+Before new execution writes, the leased migration publishes the applicable
+pipeline state in the [current envelope](common-envelope.md#claude-allocation-provenance).
+The migration marks retained terminal finding receipts and records which saved
+candidate findings were covered by the predecessor's overrides. A journaled
+override that removes a finding
+from the active review or terminal feedback supplies its scope, payload and
+content fingerprint even when the disposition predates state 47. Leased
+migration binds those proofs to surviving grants, including
+during clarification recovery. If a grant has left the working array, migration
+still removes any certified copy from candidate accounting. A saved legacy
+candidate approval expires when its receipt is cleared. Append and replay
+require exact finding evidence for fresh receipts regardless of activity
+labels. Legacy receipts can only carry their certified predecessor forward.
+The journal retains the original disposition. Migration verifies and
+recomputes a pending append's
+producing-checkpoint fingerprint with the scoped grants. It preserves the
+append intent, transcript hashes and editor authorization. Response recovery
+compares the complete migrated checkpoint using the same journal proof.
+Legacy confirmation recovery uses that proof at the published migration to
+compare the whole predecessor checkpoint without losing its read-only retry.
+Pending custom acceptance keeps its original receipt and verifies the
+predecessor gate digest by omitting only the certified migration annotations.
+Settlement still requires the current gates and live snapshot verification.
+Append and replay reject finding evidence that needs state 50 when a record
+advertises an earlier version. Step-scoped finding history also requires state 50. Displaced grants in that history must come from saved dispositions for
+the same step and effective revision. Changes to historical decisions require
+matching correction, dispute, or arbitration evidence for the exact finding.
+Within the same scope, append and replay preserve spent allowances and saved
+decisions. An authorized product-decision checkpoint can start a new local
+dispute episode when the step has no lineage to preserve.
+Every upgrade to state 50 checks the whole checkpoint against the deterministic
+predecessor, preserving the workflow
+position, terminal evidence, spent allowances and consumed effects. For a
+quiescent custom safety blocker, the migration may also publish the blocking
+pause and settle a pending operator stop in the same event. That exception
+changes only the safety and stop disposition.
+
+## Terminal precommit ownership diagnostic
+
+Execution state 51 adds the
+[terminal preparation pause](../../../pipelines/plan-execution/docs/commit.md#terminal-preparation-failure).
+It uses runtime tuple `3:35` in the
+[current envelope](common-envelope.md#claude-allocation-provenance).
+Saved envelope-34 records use
+[runtime tuple `3:34`](common-envelope.md#terminal-precommit-ownership-barrier).
+The version-50 migration is an identity transformation. It preserves pauses,
+frozen inputs, receipts and custody without inferring any historical ownership
+evidence. Replay reconstructs each migration to the target version recorded in
+its event. Legacy confirmation recovery applies the event's saved scope proof
+at that migration boundary before projecting the result to the current
+descriptor version, including for already-published version-50 migrations.
+
+## Inventory change certificates
+
+Execution state 52 adds the nullable
+[`inventoryChangeCertificate`](../../../pipelines/plan-execution/docs/persistence.md#state-52-inventory-change-certificate)
+and the private completed-attempt `responseBinding`. It uses runtime tuple
+`4:35` in the [current envelope](common-envelope.md#inventory-change-barrier).
+The version-51 migration only adds a null certificate; it rejects a non-null
+predecessor value and infers no request, binding or blocker. A migrated
+Reviewer `CONFIRM` model-catalog retry keeps its reservation except for
+recording the first verified worktree fingerprint at turn start; a recorded
+fingerprint is never replaced. Older states
+keep their tuples, and Execution 51 keeps `3:35`. The journal's terminal
+precommit ownership check admits Execution 51 and later predecessors.
+
 ## Commit-effect compatibility
 
 Plan execution persists each prepared or consumed one-shot commit authorization
@@ -90,6 +191,11 @@ read-only applicability unit, with its allowance consumed in the same durable
 transition. Discovery and indivisible exhaustion pause; semantic corrections
 remain a separate shared producing-role allowance. Catalog corrections and
 unexpected drift invalidate dependent proof without replenishing allowances.
+The corrected-work request version binds prior accepted applicability to
+replacement units after infrastructure inspection and fingerprinting.
+Unversioned pending work retains its original request bytes, response contract,
+and correction authorization through replay. Both shapes use the same
+pipeline state envelope and publication boundary.
 
 Execution state version 28 adds per-role nullable bound work and consumed split
 counts. Its ordered version-27 migration preserves compatible complete

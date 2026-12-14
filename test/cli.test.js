@@ -3,9 +3,11 @@ import test from "node:test";
 
 import { createOwnershipDiagnostic } from "../src/platform/index.js";
 import { createAuditState } from "@agent-runner/audit";
+import { createPlanExecutionState } from "@agent-runner/plan-execution";
 import packageMetadata from "../package.json" with { type: "json" };
 import {
   ClaudeAdapterError,
+  CodexAdapterError,
   normalizeAdapterFailure,
 } from "../src/agents/index.js";
 import {
@@ -13,6 +15,7 @@ import {
   createRunner,
   DETACHED_RUNTIME_COMPATIBILITY_ENV,
   DETACHED_RUNTIME_COMPATIBILITY_TOKEN,
+  DETACHED_STOP_CHECKPOINT_ENV,
   main,
   listPipelines,
   resolvePipelineConfiguration,
@@ -123,6 +126,7 @@ function commandResult({ pipelineId = "plan-execution", state = "DONE" } = {}) {
           ? { reason: "fix_limit_reached", resumeState: "IMPLEMENT" }
           : null,
       pipelineState: {
+        ...(pipelineId === "plan-execution" ? createPlanExecutionState() : {}),
         workflowState: state,
         pendingEdit: null,
         preflightComplete: state === "WAITING_FOR_USER",
@@ -135,7 +139,15 @@ function commandResult({ pipelineId = "plan-execution", state = "DONE" } = {}) {
           state === "WAITING_FOR_USER" ? { status: "PASS" } : null,
         findings:
           state === "WAITING_FOR_USER"
-            ? [{ id: "R1", problem: "Review is incomplete." }]
+            ? [
+                {
+                  id: "R1",
+                  file: "example.js",
+                  problem: "Review is incomplete.",
+                  reason: "The error path is missing.",
+                  suggestedAction: "Review the error path.",
+                },
+              ]
             : [],
         findingOverrides: [],
         finalizedFingerprint: "a".repeat(64),
@@ -314,10 +326,11 @@ test("guidance prints the complete shared rendering without constructing a pipel
 });
 
 test("guidance edit reports whole-document updates and unchanged closes", async () => {
+  const args = ["guidance", "--project=/project", "--", "edit"];
   for (const updated of [true, false]) {
     const stdout = createSink();
     const stderr = createSink();
-    const exitCode = await main(["guidance", "edit", "--project", "/project"], {
+    const exitCode = await main(args, {
       stdout: stdout.stream,
       stderr: stderr.stream,
       createCommandRunner: () => assert.fail("must not construct a runner"),
@@ -419,6 +432,125 @@ test("issues rejects malformed management commands before dispatch", async () =>
     assert.equal(stdout.read(), "");
     assert.notEqual(stderr.read(), "");
   }
+});
+
+test("every command rejects a repeated single-valued option before admission", async () => {
+  for (const [args, option] of [
+    [
+      [
+        "run",
+        "polishing",
+        "--project",
+        "/project",
+        "--project=/other",
+        "--task",
+        "/task",
+      ],
+      "project",
+    ],
+    ...["resume", "pause", "cancel", "status"].map((command) => [
+      [command, "--run", RUN_ID, "--run", RUN_ID],
+      "run",
+    ]),
+    [["guidance", "--project=/project", "--project=/other"], "project"],
+    [["config", "migrate", "--from", "a", "--from", "b"], "from"],
+    [["update", "--check", "--check"], "check"],
+    [["issues", "list", "--limit", "1", "--limit", "2"], "limit"],
+    [["pipelines", "-h", "--help"], "help"],
+    [["mcp", "--version", "-v"], "version"],
+    [["--help", "--run", RUN_ID, "--run", RUN_ID], "run"],
+  ]) {
+    const stdout = createSink();
+    const stderr = createSink();
+    assert.equal(
+      await main(args, {
+        stdout: stdout.stream,
+        stderr: stderr.stream,
+        get runtimeAdmission() {
+          return assert.fail("must not read runtime admission");
+        },
+        get runner() {
+          return assert.fail("must not enter command dispatch");
+        },
+      }),
+      1,
+      args.join(" "),
+    );
+    assert.equal(stdout.read(), "");
+    assert.equal(
+      stderr.read(),
+      `Option '--${option}' may be supplied only once.\n`,
+    );
+  }
+});
+
+test("issues pass repeatable options through in order", async () => {
+  const ISSUE = "11111111-1111-4111-8111-111111111111";
+  const calls = [];
+  const issues = {
+    async list(input) {
+      calls.push(["list", input]);
+      return { issues: [] };
+    },
+    async update(input) {
+      calls.push(["update", input]);
+      return { issueId: input.issueId };
+    },
+  };
+  const runtimeAdmission = {
+    withAdmission: (_kind, operation) => operation(),
+  };
+  for (const args of [
+    ["issues", "list", "--status=open", "--status", "resolved"],
+    [
+      "issues",
+      "update",
+      "--issue",
+      ISSUE,
+      "--expected-revision",
+      "1",
+      "--expected-hash",
+      "a".repeat(64),
+      "--idempotency-key",
+      "key",
+      "--status",
+      "resolved",
+      "--plan-reference",
+      "first.md",
+      "--plan-reference",
+      "second.md",
+      "--commit-reference",
+      "abc",
+      "--commit-reference",
+      "def",
+    ],
+  ]) {
+    assert.equal(
+      await main(args, {
+        stdout: createSink().stream,
+        stderr: createSink().stream,
+        runtimeAdmission,
+        issues,
+      }),
+      0,
+      args.join(" "),
+    );
+  }
+  assert.deepEqual(calls, [
+    ["list", { statuses: ["open", "resolved"] }],
+    [
+      "update",
+      {
+        idempotencyKey: "key",
+        issueId: ISSUE,
+        expectedRevision: 1,
+        expectedHash: "a".repeat(64),
+        status: "resolved",
+        planReferences: ["first.md", "second.md"],
+        commitReferences: ["abc", "def"],
+      },
+    ],
+  ]);
 });
 
 test("help describes the required commands", async () => {
@@ -685,9 +817,10 @@ test("unknown commands fail with usage", async () => {
   assert.match(stderr.read(), /Unknown command: launch/);
 });
 
-for (const args of [
-  ["status", "extra"],
-  ["run", "plan-authoring", "extra"],
+for (const [args, extra] of [
+  [["status", "extra"], "extra"],
+  [["run", "plan-authoring", "extra"], "extra"],
+  [["status", `--run=${RUN_ID}`, "--", "--run"], "--run"],
 ]) {
   test(`unexpected positional argument fails: ${args.join(" ")}`, async () => {
     const stdout = createSink();
@@ -700,7 +833,7 @@ for (const args of [
 
     assert.equal(exitCode, 1);
     assert.equal(stdout.read(), "");
-    assert.match(stderr.read(), /Unexpected argument: extra/);
+    assert.ok(stderr.read().startsWith(`Unexpected argument: ${extra}\n`));
   });
 }
 
@@ -718,8 +851,15 @@ test("version comes from package metadata", async () => {
   assert.equal(stderr.read(), "");
 });
 
-for (const args of [["--bogus"], ["status", "--bogus"]]) {
-  test(`unknown option fails: ${args.join(" ")}`, async () => {
+for (const [args, diagnostic] of [
+  [["--bogus"], /^Unknown option '--bogus'/u],
+  [["status", "--bogus"], /^Unknown option '--bogus'/u],
+  [
+    ["status", `--run=${RUN_ID}`, "--run"],
+    /^Option '--run <value>' argument missing\n/u,
+  ],
+]) {
+  test(`option syntax error fails: ${args.join(" ")}`, async () => {
     const stdout = createSink();
     const stderr = createSink();
 
@@ -730,7 +870,7 @@ for (const args of [["--bogus"], ["status", "--bogus"]]) {
 
     assert.equal(exitCode, 1);
     assert.equal(stdout.read(), "");
-    assert.match(stderr.read(), /Unknown option '--bogus'/);
+    assert.match(stderr.read(), diagnostic);
   });
 }
 
@@ -1010,7 +1150,7 @@ test("renders bounded finalization correction activity without rejected content"
 
 test("run reports a classified agent failure with only its bounded diagnosis", async () => {
   const marker = "PRIVATE_NATIVE_FRAME";
-  for (const [code, diagnosticClass] of [
+  for (const [code, diagnosticClass, backend = "claude"] of [
     ["ERR_CLAUDE_PROTOCOL", "protocol_assistant_after_result"],
     ["ERR_CLAUDE_PROTOCOL", "protocol_user_after_result"],
     ["ERR_CLAUDE_PROTOCOL", "protocol_stream_event_after_result"],
@@ -1021,6 +1161,7 @@ test("run reports a classified agent failure with only its bounded diagnosis", a
       "ERR_CLAUDE_PERMISSION_DENIED",
       "permission_reason_auto_mode_stop_no_verdict",
     ],
+    ["ERR_CODEX_TURN_INTERRUPTED", "app_server_stdin_fault", "codex"],
   ]) {
     const stdout = createSink();
     const stderr = createSink();
@@ -1032,12 +1173,15 @@ test("run reports a classified agent failure with only its bounded diagnosis", a
         stderr: stderr.stream,
         runner: fakeRunner({
           async run() {
+            const AdapterError =
+              backend === "codex" ? CodexAdapterError : ClaudeAdapterError;
             throw normalizeAdapterFailure(
-              "claude",
-              new ClaudeAdapterError(marker, {
+              backend,
+              new AdapterError(marker, {
                 cause: new Error(marker),
                 code,
                 diagnosticClass,
+                ambiguous: backend === "codex",
               }),
             );
           },
@@ -1395,33 +1539,39 @@ test("status renders bounded pause details without private provider data", async
   );
 });
 
-test("status explains a terminal forbidden-delegation diagnostic", async () => {
-  const stdout = createSink();
-  const result = commandResult({ state: "FAILED" });
-  result.run.pause = {
-    reason: "internal_failure",
-    code: "ERR_CODEX_ISOLATION",
-    diagnosticClass: "operation_multi_agent",
-  };
+test("status explains terminal adapter diagnoses without provider details", async (t) => {
+  for (const [code, diagnosticClass] of [
+    ["ERR_CODEX_ISOLATION", "operation_multi_agent"],
+    ["ERR_NATIVE_WRITABLE_TURN_LOST", "app_server_unexpected_close"],
+  ]) {
+    await t.test(diagnosticClass, async () => {
+      const stdout = createSink();
+      const result = commandResult({ state: "FAILED" });
+      result.run.pause = { reason: "internal_failure", code, diagnosticClass };
 
-  assert.equal(
-    await main(["status", "--run", RUN_ID], {
-      stdout: stdout.stream,
-      stderr: createSink().stream,
-      runner: fakeRunner({
-        async status() {
-          return result;
-        },
-      }),
-    }),
-    0,
-  );
-
-  assert.match(stdout.read(), /Pause code: ERR_CODEX_ISOLATION/u);
-  assert.match(
-    stdout.read(),
-    /Plan execution failed\. Adapter diagnostic: operation_multi_agent\./u,
-  );
+      assert.equal(
+        await main(["status", "--run", RUN_ID], {
+          stdout: stdout.stream,
+          stderr: createSink().stream,
+          runner: fakeRunner({
+            async status() {
+              return result;
+            },
+          }),
+        }),
+        0,
+      );
+      assert.ok(stdout.read().includes(`Pause code: ${code}`));
+      assert.ok(
+        stdout
+          .read()
+          .includes(
+            `Plan execution failed. Adapter diagnostic: ${diagnosticClass}.`,
+          ),
+      );
+      assert.doesNotMatch(stdout.read(), /agent-run resume|processOutcome/u);
+    });
+  }
 });
 
 test("status renders input and fresh-run pause actions", async () => {
@@ -1430,6 +1580,7 @@ test("status renders input and fresh-run pause actions", async () => {
     pause,
     state,
     expected,
+    expectedExplanation,
     alsoExpected,
     notExpected,
   } of [
@@ -1457,7 +1608,10 @@ test("status renders input and fresh-run pause actions", async () => {
         snapshotChanges: ["head", "untracked-content"],
       },
       state: {},
-      expected: /Abandon this run and start a fresh run/u,
+      expected:
+        /^Next actions:\n  Abandon this run and start a fresh run from an uncontaminated worktree\.$/mu,
+      expectedExplanation:
+        /^Explanation: A read-only check detected repository changes since the saved snapshot\. A fresh run from an uncontaminated worktree is required\.$/mu,
       alsoExpected: /Changed snapshot domains: head, untracked-content\./u,
     },
     {
@@ -1534,6 +1688,9 @@ test("status renders input and fresh-run pause actions", async () => {
       0,
     );
     assert.match(stdout.read(), expected);
+    if (expectedExplanation !== undefined) {
+      assert.match(stdout.read(), expectedExplanation);
+    }
     if (alsoExpected !== undefined) {
       assert.match(stdout.read(), alsoExpected);
     }
@@ -1591,11 +1748,16 @@ test("detached resume rejects runtime skew with a distinct exit code", async () 
     `${DETACHED_RUNTIME_COMPATIBILITY_TOKEN}-old`,
   );
   assert.match(stderr.read(), /The recovery runtime is incompatible/u);
+  assert.match(
+    stderr.read(),
+    /Restart the Agent Runner MCP server and retry the same idempotency key\./u,
+  );
   assert.doesNotMatch(stderr.read(), /Runtime mismatch/u);
 });
 
 test("resume reports the failed recovery boundary without native error content", async () => {
-  for (const stage of ["execution-lease", "state-recovery"]) {
+  for (const boundary of ["execution-lease", "initial-read", "recovery-read"]) {
+    const stage = boundary === "execution-lease" ? boundary : "state-recovery";
     const stdout = createSink();
     const stderr = createSink();
     const failure = Object.assign(new Error("private stderr and transcript"), {
@@ -1611,6 +1773,14 @@ test("resume reports the failed recovery boundary without native error content",
           return { async release() {} };
         },
         async loadRun() {
+          if (boundary === "recovery-read")
+            return {
+              ...commandResult({ state: "IMPLEMENT" }).run,
+              activeTurn: null,
+              get projectConfigurationProtection() {
+                throw failure;
+              },
+            };
           throw failure;
         },
       },
@@ -1653,6 +1823,136 @@ test("detached version-18 dispatch rejects before accessing run state", async ()
   });
   assert.equal(exitCode, RUNTIME_VERSION_SKEW_EXIT_CODE);
   assert.equal(accessed, false);
+});
+
+test("detached resume consumes its bindings before constructing the runner", async () => {
+  const environment = {
+    [DETACHED_RUNTIME_COMPATIBILITY_ENV]: DETACHED_RUNTIME_COMPATIBILITY_TOKEN,
+    [DETACHED_STOP_CHECKPOINT_ENV]: "7",
+  };
+  let request;
+  const exitCode = await main(["resume", "--run", RUN_ID], {
+    environment,
+    stdout: createSink().stream,
+    stderr: createSink().stream,
+    createCommandRunner() {
+      assert.equal(DETACHED_RUNTIME_COMPATIBILITY_ENV in environment, false);
+      assert.equal(DETACHED_STOP_CHECKPOINT_ENV in environment, false);
+      return fakeRunner({
+        async resume(input) {
+          request = input;
+          return commandResult();
+        },
+      });
+    },
+  });
+
+  assert.equal(exitCode, 0);
+  assert.deepEqual(request, {
+    runId: RUN_ID,
+    action: null,
+    stopCheckpointRevision: 7,
+    expectedRuntimeCompatibility: DETACHED_RUNTIME_COMPATIBILITY_TOKEN,
+  });
+});
+
+test("detached resume forwards an empty compatibility binding to the skew gate", async () => {
+  const environment = { [DETACHED_RUNTIME_COMPATIBILITY_ENV]: "" };
+  let request;
+  const exitCode = await main(["resume", "--run", RUN_ID], {
+    environment,
+    stdout: createSink().stream,
+    stderr: createSink().stream,
+    runner: fakeRunner({
+      async resume(input) {
+        request = input;
+        return commandResult();
+      },
+    }),
+  });
+
+  assert.equal(exitCode, 0);
+  assert.equal(request.expectedRuntimeCompatibility, "");
+  assert.deepEqual(environment, {});
+});
+
+test("detached resume rejects invalid stop checkpoints before recovery", async () => {
+  for (const binding of [
+    { compatibility: DETACHED_RUNTIME_COMPATIBILITY_TOKEN, checkpoint: "7a" },
+    { compatibility: DETACHED_RUNTIME_COMPATIBILITY_TOKEN, checkpoint: "0" },
+    {
+      compatibility: DETACHED_RUNTIME_COMPATIBILITY_TOKEN,
+      checkpoint: "9007199254740993",
+    },
+    { checkpoint: "7" },
+  ]) {
+    const environment = {
+      ...(binding.compatibility === undefined
+        ? {}
+        : { [DETACHED_RUNTIME_COMPATIBILITY_ENV]: binding.compatibility }),
+      [DETACHED_STOP_CHECKPOINT_ENV]: binding.checkpoint,
+    };
+    const stderr = createSink();
+    const exitCode = await main(["resume", "--run", RUN_ID], {
+      environment,
+      stdout: createSink().stream,
+      stderr: stderr.stream,
+      runner: fakeRunner({
+        async resume() {
+          assert.fail("Invalid checkpoint reached recovery.");
+        },
+      }),
+    });
+
+    assert.equal(exitCode, 1);
+    assert.equal(stderr.read(), "Detached stop checkpoint is invalid.\n");
+    assert.deepEqual(environment, {});
+  }
+});
+
+test("resume with only a compatibility binding reports unavailable recovery codes", async () => {
+  const stderr = createSink();
+  const exitCode = await main(["resume", "--run", RUN_ID], {
+    environment: {
+      [DETACHED_RUNTIME_COMPATIBILITY_ENV]:
+        DETACHED_RUNTIME_COMPATIBILITY_TOKEN,
+    },
+    stdout: createSink().stream,
+    stderr: stderr.stream,
+    runner: fakeRunner({
+      async resume() {
+        throw Object.assign(new Error("private native detail"), {
+          code: "ERR_SYNTHETIC_UNRECOGNIZED",
+        });
+      },
+    }),
+    createCommandRunStore() {
+      assert.fail("Non-IPC failure has no dispatch to publish.");
+    },
+  });
+
+  assert.equal(exitCode, 1);
+  assert.match(stderr.read(), /Recovery failed at \S+ \(unavailable\)/u);
+  assert.doesNotMatch(stderr.read(), /private native detail/u);
+});
+
+test("non-resume commands leave detached bindings untouched", async () => {
+  const environment = {
+    [DETACHED_RUNTIME_COMPATIBILITY_ENV]: DETACHED_RUNTIME_COMPATIBILITY_TOKEN,
+    [DETACHED_STOP_CHECKPOINT_ENV]: "7",
+  };
+  const exitCode = await main(["status", "--run", RUN_ID], {
+    environment,
+    stdout: createSink().stream,
+    stderr: createSink().stream,
+    runner: fakeRunner(),
+  });
+
+  assert.equal(exitCode, 0);
+  assert.deepEqual(environment, {
+    [DETACHED_RUNTIME_COMPATIBILITY_ENV]: DETACHED_RUNTIME_COMPATIBILITY_TOKEN,
+    [DETACHED_STOP_CHECKPOINT_ENV]: "7",
+  });
 });
 
 test("resume rejects conflicting or invalid fix actions", async () => {

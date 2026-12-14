@@ -289,7 +289,13 @@ summary, synthesize an evidence-supported result, or require a genuine product
 decision. Combined mode pauses unresolved disagreement for explicit retry
 without arbitration. In lazy mode, the accepted Worker summary is copied
 directly to the resolved context and no reconciliation or arbitration occurs. Only a resolved
-context permits the workflow to enter `POLISH`.
+context permits the workflow to enter `POLISH`. A `DISAGREEMENT` description is
+nonblank, single-line plain text of at most 4000 UTF-16 code units, and inactive
+statuses keep it empty; the provider schema adds only the portable single-line
+`pattern` to the existing `maxLength`, the normalizer stays authoritative for
+status, trim, whitespace and exact UTF-16 length, and a returned result that
+fails this deterministic validation still receives the existing single bounded
+correction.
 
 Each active bootstrap role independently returns the complete ordered inventory
 of stable `C`-prefixed required-check IDs and exact commands, plus every

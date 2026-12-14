@@ -15,6 +15,8 @@ non-repairing status semantics.
 Recovery still repairs incomplete tails and lagging snapshots only under the
 run lease. Optional expected-revision transitions reject stale evidence before
 appending anything.
+A pre-append transition validator receives frozen next and leased predecessor
+states; its rejection appends nothing.
 
 The runner supplies this private history to a pipeline's optional
 asynchronous `prepareRecovery` descriptor operation. Proofs consume events
@@ -22,6 +24,10 @@ incrementally and require the final replayed state to match the inspected run.
 When operator-stop recovery needs journal history, Runner prepares it against
 the certified stop snapshot, which can include a cancellation accepted during
 reconciliation activity publication.
+When a pipeline version advances, replay retains any predecessor pipeline
+proof at that migration revision. Recovery requests it through the same
+byte-certified event stream in strict reads and detached observations. The
+proof stays private and authorizes no mutation.
 Plan execution binds legacy terminal confirmation eligibility to the inspected
 run object and revision; no history or recovery authorization is serialized
 into public run data. Status may project supported migrations in memory, while
@@ -43,7 +49,44 @@ without changing stale-revision, ownership, compatibility, or receipt rules.
 The owning [execution specification](../../../pipelines/plan-execution/docs/SPEC.md)
 defines eligibility and revalidation; the state layer owns all journal I/O.
 
+## Volatile absence certificate
+
+The leased state store can assess an envelope-35 Claude allocation whose
+tmpfs provenance is bound to the active read-only turn's own attempt. It
+drains the byte-certified replay from the same snapshot used for assessment.
+The proof requires an exact process registration and retirement. The
+retirement event supplies the persisted process record even after a crash
+between retirement and assessment. Its boot ID must match the allocation
+claim, and a separately available current boot ID must differ.
+
+The turn's attempt may open and extend observation evidence while it remains
+the latest active attempt. Resource events may only publish the bound intent
+and complete that allocation. One start and one stop may only set and clear
+the process record. Detached recovery admissions change no state fields and
+must follow registration. Those event rules permit revision and timestamp
+updates. Every superseded admission's interval up to its successor must also
+contain only recovery preparation, with no ready receipt. The final admission
+must match the supplied dispatch and its expected revision. An ordinary
+resume without a dispatch requires a history without admissions.
+
+All other activity after the turn start, including a prior cleanup refusal,
+invalidates the proof. A terminal checkpoint, a pipeline-owned pending
+interaction or effect, or retained pause, retry, preparation or scratch
+evidence also refuses certification. A pending stop takes precedence and
+leaves resource custody for stop reconciliation.
+
+Clearing re-certifies under the same mutation lock used for stop admission.
+The assessed revision and exact resource must still match. The journal
+requires an exact `"absent"` result from the caller's confirmation callback
+immediately before appending the resource-cleaned event. A stale assessment,
+refusal or exception appends no clear.
+
 ## Write-ahead publication and certified replay
+
+Before publishing a certified transition or rotating into a new segment,
+the writer verifies and synchronizes the predecessor prefix. A readable
+predecessor can outlive a failed sync, and syncing the new segment alone
+cannot make those older bytes durable.
 
 Each state transition is a small write-ahead transaction:
 
@@ -75,9 +118,10 @@ number of segments, and no authoritative record is removed to save memory.
 
 Each store instance may retain at most eight validated journal checkpoints with
 a combined 16 MiB serialized footprint (counting shared references conservatively).
-A checkpoint contains only the last two adjacent events, the current stop's
-continuity proof, segment bindings, snapshot metadata, and bounded public
-projection records. Each stable validated scan produces an operation-local prefix
+A checkpoint contains only the last two adjacent events, current stop and
+pipeline continuity proofs, predecessor proofs for pipeline migrations,
+segment bindings, snapshot metadata, and bounded public projection records.
+Each stable validated scan produces an operation-local prefix
 certificate independently of optional checkpoint admission. It binds the run,
 first and last revisions, directory identity, ordered contiguous segment names,
 and each segment's revision endpoints, file identity, and exact `[0, length)`
@@ -106,6 +150,26 @@ tails are never cached, and failed publication discards retained checkpoints,
 including any populated by publication callbacks. No checkpoint is authoritative
 or persisted. Certificates retain no historical state sequence. Full history
 and recovery-proof APIs continue canonical replay.
+
+CLI `status` and MCP `run_status`, `run_activity`, and `run_wait` opt in to an
+advisory snapshot read. If atomic replacement unlinks an open `state.json`
+descriptor before its first handle stat, it may supply bytes only when it is
+the regular single-link file observed at the canonical path before open.
+Observation opens are read-only, nonblocking, and no-follow, and keep the
+five-attempt bound. Single-link snapshots use ordinary replay. Admission,
+resume, stop monitoring, recovery, progress publication, and other file reads
+keep their strict snapshot and file rules.
+
+For the detached case, both the opened predecessor and the canonical successor
+must pass snapshot validation and match their exact journal events. The journal
+must certify the consumed bytes, namespace, and endpoint against the run
+directory observed before probing `state.json`. Replay holds the successor
+open and checks its regular single-link identity, ownership, size, and
+nanosecond modification and change times across the read and through the final
+handle and path checks. It also rechecks the run-directory identity.
+Recertification, history reads, and any custody reload retain the original
+journal bindings. After the state-root and custody checks, the read returns the
+journal endpoint without publishing a snapshot or progress.
 
 Cold validation and validated suffixes collect public activities with their
 revision, timestamp, redacted dispatch message, event-specific public stop
@@ -215,10 +279,11 @@ state, prove every revision and cross-segment transition, and reject missing,
 misnamed, oversized, or incomplete sealed segments. Only the last segment may
 have an incomplete tail; leased recovery truncates that tail and republishes
 lagging state and derived progress. Existing single-file journals load without
-migration of their records on read. Common-envelope version 21 and detached
-compatibility token `1:21` established the segmented format. New runs use
-version 28 (`1:28`); legacy runs require an explicit leased migration publishing
-a version-21-or-newer record in the original journal before rollover is permitted.
+migration of their records on read. Common-envelope version 21 established the
+segmented format. New runs use the
+[current common envelope](../migrations/common-envelope.md#writable-native-loss-barrier).
+Legacy runs require an explicit leased migration publishing a
+version-21-or-newer record in the original journal before rollover is permitted.
 Even if state replacement is interrupted, older readers reject that original
 journal instead of ignoring later segments and appending conflicting revisions.
 If the original segment lacks space for the migration record, publication fails
@@ -253,6 +318,51 @@ only their generic form. Cursor-based readers expose this projection without
 returning private pipeline state, model output, credentials, or unhashed remote
 and identity values. Persist concise structured decisions and summaries, never
 raw model transcripts or chain-of-thought.
+
+## Durable writable native loss settlement
+
+For opted-in plan execution, the certified prefix binds
+[writable native loss proof](../state/observations.md#writable-native-loss-proof)
+to the active turn's own closed attempt. When the observation append loses
+its acknowledgement, the execution owner rereads the journal under the lease.
+A durable proof needs no second observation write. If publication was rejected,
+the owner can carry the held proof into a guarded `transitionRun` settlement
+that validates and retires the open attempt with `FAILED`. That event also
+clears the active turn, retires the reservation, and records the reconciled
+baseline and correction accounting.
+If the post-invocation state read fails, Runner retains the held failure
+and verifies custody against certified history before attempting settlement.
+The exact turn binding also survives a post-turn configuration, workspace,
+frozen-input, plan-position or Git-control failure. Runner records held
+proof before a safety blocker retires the turn, and the blocker keeps
+precedence.
+
+Append validation and replay reject an intervening turn start or retirement
+into a resumable checkpoint. Retirement requires the matching terminal
+settlement, a stop wrapping it, or a non-resumable safety blocker with
+precedence over the loss.
+
+Leased append and cold replay use the same exact check for a version advance
+while the active turn holds a writable-loss proof, including a proof carried by
+a retained scratch clear and still awaiting observation publication. Both
+recompute the registered migration from the normalized predecessor and its
+certified pipeline proof, using the writer's descriptor binding and envelope
+normalization. A migration preserves the active checkpoint, process and
+resource custody, command inventory, counters, effect accounting and stop
+state. The proof stays with its original attempt and keeps its pending or
+recorded disposition. Preparation and custody restrictions still apply.
+Append validates the candidate before repairing an incomplete journal tail.
+Safety-stop settlement, confirmation, retirement and resume keep their
+existing gates.
+
+If publication of `FAILED` loses its acknowledgement, the owner rereads
+the certified journal and accepts a matching durable settlement. It can retry
+a rejected append only under the same lease and revision guard. Pending stop
+reconciliation records a still-held proof on the interrupted attempt before
+generic retirement. The live execution lease keeps the proof available for a
+stop first discovered during lease release. After owner loss, certified history
+grants settlement authority only when the attempt proof was durable. Earlier
+or unproven interruptions follow the owning pipeline's ordinary recovery.
 
 ## Explicit-model catalog recovery
 
@@ -415,3 +525,51 @@ backoff episode, reconstruction allowance or source refork. Retained
 [availability episodes](availability.md#catalog-restatement-episodes) and
 [inactivity continuations](inactivity.md#catalog-restatement-continuations)
 keep their existing owners.
+
+## Codex writable scratch
+
+The Codex reservation occupies the ordinary execution-resource slot. Its unique
+attempt entry, parent identity and active turn are fixed before the stop-gated
+creation. Live custody binds both original lease handles and the intent's
+certified prefix. Issuance, allocation acknowledgement, process registration
+and retirement, and first settlement require that prefix or a verified extension.
+The resource stays bound to its exact attempt through process retirement.
+Runner records one supervisor before admitting the scratch retirement helper.
+The same helper owns all moves for the cleanup, so the number of directories
+does not add process records. Recovery retires that exact supervisor before
+examining scratch custody. A process-slot clear only confirms retirement and
+leaves the resource hold in force. If the helper's clear loses its
+acknowledgement, the live owner verifies that exact certified event under both
+original leases before completing filesystem settlement.
+
+Clear events certify synced removal, fenced non-issuance of creation, or
+retention of an allocated tree without cleanup. Replay binds each witness to
+the exact resource, active turn, predecessor revision and certified journal
+prefix. A clear changes only custody. The live owner retains proof before the
+first append. Same-owner recovery verifies the original bytes and any
+extension preserving the obligation, then publishes from the retained proof
+or confirms an already appended clear without repeating effects. A cold hold
+preserves the resource when live proof is missing. When intent preflight failed
+before publication could begin, the same owner verifies the empty resource slot
+and fences non-issuance under both leases without adding a clear event.
+
+A retained clear carries any classified writable loss for the exact open
+observation. The proof stays private and pending until the matching
+observation is durable. Replay rejects crossed observations and unrelated
+checkpoint changes. Generic retirement, checkpoint continuation and lease
+release wait for confirmation. Both the original and a replacement owner use
+the existing observation settlement before normal or stop-driven recovery.
+When that writable-loss rule does not apply, a retained clear can carry a
+bounded provider failure for a possibly writing invocation, including an
+inactivity expiry already in progress when the response arrives. Replay bars
+retry of that writable invocation. For malformed plan-execution output, the
+owning pipeline can recover only the exact existing read-only restatement,
+under its original attempt accounting. Until that result settles, no writable
+replay is authorized. Otherwise, a cold owner reports the preserved failure
+before continuation. Status offers cancellation of the open checkpoint, and
+operator stop settlement retains its existing ownership rules.
+
+Certified custody-only retention is detached recovery preparation. After
+proof of owner loss, the same MCP action and idempotency key can dispatch a
+fresh ID at the current certified revision. See
+[detached dispatch](../mcp/dispatch.md).

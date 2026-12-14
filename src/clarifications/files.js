@@ -26,7 +26,7 @@ export const CLARIFICATION_TEMPLATE = `# Clarifications
 <!-- Optional user context. -->
 `;
 
-const MAX_TRANSCRIPT_BYTES = 1024 * 1024;
+export const MAX_TRANSCRIPT_BYTES = 1024 * 1024;
 const NO_FOLLOW = constants.O_NOFOLLOW ?? 0;
 
 export class ClarificationError extends Error {
@@ -79,10 +79,11 @@ async function unlinkIfPresent(filePath) {
   }
 }
 
-function pathError(message, cause) {
+function pathError(message, cause, constraint) {
   return new ClarificationError(message, {
     cause,
     code: "ERR_UNSAFE_CLARIFICATION_PATH",
+    constraint,
   });
 }
 
@@ -224,7 +225,13 @@ export async function resolveTranscriptPath(
       !metadata.isFile() ||
       metadata.nlink !== 1
     ) {
-      throw pathError("Transcript path must be an isolated regular file.");
+      // A positively observed link, directory or shared inode is tagged so a
+      // receipt-bound close can settle it as replaced input.
+      throw pathError(
+        "Transcript path must be an isolated regular file.",
+        undefined,
+        "isolated_regular_file",
+      );
     }
   } catch (cause) {
     if (cause instanceof ClarificationError || cause?.code !== "ENOENT") {
@@ -238,7 +245,10 @@ export async function resolveTranscriptPath(
   });
 }
 
-export async function readTranscript(location) {
+export async function readTranscript(
+  location,
+  { includeByteOrderMark = false } = {},
+) {
   let handle;
   try {
     handle = await open(
@@ -271,13 +281,19 @@ export async function readTranscript(location) {
     } catch (cause) {
       throw new ClarificationError(
         "Clarification transcript must contain valid UTF-8.",
-        { cause },
+        { cause, constraint: "invalid_encoding" },
       );
     }
     return Object.freeze({
       ...location,
       content: source,
       hash: hashContent(content),
+      ...(includeByteOrderMark
+        ? {
+            hasByteOrderMark:
+              content[0] === 0xef && content[1] === 0xbb && content[2] === 0xbf,
+          }
+        : {}),
     });
   } catch (cause) {
     if (cause instanceof ClarificationError) {

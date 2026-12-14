@@ -11,9 +11,9 @@ arbitration eligibility, and primary session scope. Its workflow, persisted
 validator, resume checks, and legacy migrations share those decisions. Ordinary
 and interrupted repairs return through the same candidate checkpoint. Lazy keeps
 one run-wide Worker source fork; independent checkpoints remain isolated and
-Arbiter and correction contexts remain fresh. Persisted correction shapes and
-budgets do not change. No policy grants index authority: staging remains the
-runner-owned handoff effect. Polishing accepts independent, lazy, and combined.
+Arbiter and correction contexts remain fresh. Polishing accepts independent,
+lazy, and combined. Runner alone stages at `HANDOFF`. Proved no-change results
+complete directly from `CONFIRM` with the original index preserved.
 
 ## Gate Evidence and Handoff
 
@@ -26,8 +26,11 @@ Content repair clears dependent evidence. Unchanged resolution retains only
 fingerprint-bound passing finalization, subject to live content and infrastructure
 rechecks after reconvergence. Legacy active evidence reconverges under the lease;
 accepted handoff evidence survives migration and completed effects remain
-verification-only. No persisted shape, mode, correction budget, or index permission
-changes.
+verification-only. The no-change proof obtains protected configuration and
+guidance paths through the Runner. The Runner retains configuration ownership
+and uses the same guidance root for path binding and confined inspection.
+The [version 28 persistence rules](../../../pipelines/polishing/docs/persistence.md#persistence-and-resume)
+define the no-change receipt and the Git-mode binding for finalization corrections.
 
 ## Finding-Resolution Result Recovery
 
@@ -59,6 +62,22 @@ with stale failure or pause state; reconstruction uses the journal.
 Version-24 migration upgrades shape only and grants no writes or renewed
 allowances. Lazy resolution, candidate/terminal gates and runner-owned HANDOFF
 remain unchanged.
+
+## Stagnation Arbitration
+
+Polishing owns the resolution route and nullable stagnation correction.
+Runner publishes the reservation, attempt charge and invocation revision at
+turn start. It records a direction, decision intent, or redacted diagnostic
+before or with retirement. Availability retirement couples the attempt to its
+backoff in one event. Catalog retry binds the failed attempt to the same
+checkpoint. Lost publication acknowledgements defer to journal recovery.
+The checkpoint binds candidate and control state, inputs, Arbiter facts,
+guidance and the effective infrastructure shared with append recovery.
+
+A retained direction settles in one transition. A retained decision authorizes
+only the exact clarification append after retirement. Its verified publication
+creates the one-shot edit authorization and retires both the append and
+stagnation intent in the same event.
 
 ## Lazy Structured-Output Recovery
 

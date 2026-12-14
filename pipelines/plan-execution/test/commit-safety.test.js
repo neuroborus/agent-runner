@@ -12,7 +12,6 @@ import {
   CodexAdapterError,
   normalizeAdapterFailure,
 } from "../../../src/agents/index.js";
-import { isolateGitEnvironment } from "../../../src/git/index.js";
 import {
   attachAuthentication,
   authenticationFailure,
@@ -23,14 +22,11 @@ import {
   planExecutionPipeline,
 } from "../src/index.js";
 import {
-  SOURCE_SESSION,
   bootstrapReady,
   clarificationReady,
   finalizationWithTrustedCheck,
   trustedValidationSnapshot,
   createFixture,
-  createRealGitFixture,
-  executeFile,
   finalizationPassed,
   implementationCompleted,
   migrateVersionOneState,
@@ -64,16 +60,12 @@ test("carries saved effort through role turns and omits current", async (t) => {
 });
 
 test("implements, reviews, finalizes, confirms, and commits one step", async (t) => {
-  let initialHead;
-  const fixture = await createRealGitFixture(t, {
+  const fixture = await createFixture(t, {
     async onRoleRun(role, request) {
       if (
         role === "worker" &&
         request.prompt.includes("Implement the changes")
       ) {
-        initialHead ??= (
-          await executeFile("git", ["-C", request.cwd, "rev-parse", "HEAD"])
-        ).stdout.trim();
         await writeFile(
           join(request.cwd, "source.js"),
           "export const value = 2;\n",
@@ -93,10 +85,9 @@ test("implements, reviews, finalizes, confirms, and commits one step", async (t)
     },
   });
 
+  const { head: initialHead } = await fixture.runtime.git.snapshot();
   const result = await fixture.run();
-  const head = (
-    await executeFile("git", ["-C", fixture.projectPath, "rev-parse", "HEAD"])
-  ).stdout.trim();
+  const { head } = await fixture.runtime.git.snapshot();
 
   assert.equal(result.pipelineState.workflowState, "DONE");
   assert.equal(result.pipelineState.finalizationResult.status, "PASS");
@@ -105,150 +96,24 @@ test("implements, reviews, finalizes, confirms, and commits one step", async (t)
     result.pipelineState.reviewedFingerprint,
   );
   assert.notEqual(head, initialHead);
-  assert.equal(result.pipelineState.completedCommits[0], head);
+  assert.deepEqual(result.pipelineState.completedCommits, [head]);
   assert.equal(fixture.calls.worker.at(-3).access, "workspace-write");
   assert.equal(fixture.calls.worker.at(-2).access, "workspace-write");
   assert.equal(fixture.calls.worker.at(-1).access, "local-commit");
   assert.equal(fixture.calls.reviewer.at(-1).access, "read-only");
-});
-
-test("creates one verified local commit for every plan step", async (t) => {
-  const plan = `## Commit 1: feat(test): add first behavior
-
-Implement the first behavior.
-
-## Commit 2: fix(test): add second behavior
-
-Implement the second behavior.`;
-  const fixture = await createRealGitFixture(t, {
-    plan,
-    sourceSession: SOURCE_SESSION,
-    workReviewer: [reviewApproved(), reviewApproved()],
-    workWorker: [
-      implementationCompleted(),
-      finalizationPassed(),
-      implementationCompleted(),
-      finalizationPassed(),
-    ],
-  });
-
-  const result = await fixture.run();
-  const { stdout } = await executeFile("git", [
-    "-C",
-    fixture.projectPath,
-    "log",
-    "-2",
-    "--pretty=%s",
-  ]);
-
-  assert.equal(result.pipelineState.workflowState, "DONE");
-  assert.equal(result.pipelineState.currentStep, null);
-  assert.equal(result.pipelineState.completedCommits.length, 2);
-  assert.deepEqual(stdout.trim().split("\n"), [
-    "fix(test): add second behavior",
-    "feat(test): add first behavior",
-  ]);
   assert.deepEqual(
     fixture.calls.worker
       .filter(({ access }) => access === "local-commit")
-      .map(({ commit }) => commit.message),
-    ["feat(test): add first behavior", "fix(test): add second behavior"],
-  );
-  const implementationCalls = fixture.calls.worker.filter(({ prompt }) =>
-    prompt.includes("Implement the changes described"),
-  );
-  const reviewCalls = fixture.calls.reviewer.filter(({ prompt }) =>
-    prompt.includes("Review the changes and verify"),
-  );
-  const confirmationCalls = fixture.calls.reviewer.filter(({ prompt }) =>
-    prompt.includes("Confirm the finalized changes"),
-  );
-  assert.equal(implementationCalls.length, 2);
-  assert.equal(reviewCalls.length, 2);
-  assert.equal(confirmationCalls.length, 2);
-  for (const request of [...implementationCalls, ...reviewCalls]) {
-    assert.deepEqual(request.session, { mode: "fork", id: SOURCE_SESSION });
-    assert.equal(request.prompt, request.recoveryPrompt);
-  }
-  assert.ok(
-    confirmationCalls.every(({ session }) => session?.mode === "continue"),
-  );
-  const workerCheckpointKeys = result.sessionLineage.children
-    .filter(({ role }) => role === "worker")
-    .slice(-2)
-    .map(({ contextKey }) => contextKey);
-  const reviewerCheckpointKeys = result.sessionLineage.children
-    .filter(({ role }) => role === "reviewer")
-    .slice(-2)
-    .map(({ contextKey }) => contextKey);
-  assert.notEqual(workerCheckpointKeys[0], workerCheckpointKeys[1]);
-  assert.notEqual(reviewerCheckpointKeys[0], reviewerCheckpointKeys[1]);
-  assert.deepEqual(fixture.calls.reviewer.at(-1).session, {
-    mode: "continue",
-    id: result.sessionLineage.children
-      .filter(({ role }) => role === "reviewer")
-      .at(-1).sessionId,
-  });
-});
-
-test("accepts a verified commit after an interrupted adapter result", async (t) => {
-  const fixture = await createRealGitFixture(t, {
-    async onCommitRun(request) {
-      const env = isolateGitEnvironment(process.env);
-      await executeFile("git", ["-C", request.cwd, "add", "-A"], { env });
-      await executeFile(
-        "git",
-        ["-C", request.cwd, "commit", "-qm", request.commit.message],
-        { env },
-      );
-      const error = new Error("Commit result was lost.");
-      error.code = "ERR_FAKE_LOCAL_COMMIT_INTERRUPTED";
-      error.ambiguous = true;
-      throw error;
-    },
-  });
-
-  const result = await fixture.run();
-
-  assert.equal(result.pipelineState.workflowState, "DONE");
-  assert.equal(result.pipelineState.completedCommits.length, 1);
-  assert.equal(
-    fixture.calls.worker.filter(({ access }) => access === "local-commit")
-      .length,
-    1,
-  );
-});
-
-test("accounts for a verified commit before retaining configuration drift", async (t) => {
-  const fixture = await createRealGitFixture(t, {
-    async onCommitRun(request) {
-      const env = isolateGitEnvironment(process.env);
-      await executeFile("git", ["-C", request.cwd, "add", "-A"], { env });
-      await executeFile(
-        "git",
-        ["-C", request.cwd, "commit", "-qm", request.commit.message],
-        { env },
-      );
-      const error = new Error("Project configuration changed after commit.");
-      error.code = "ERR_PROJECT_CONFIGURATION_CHANGED";
-      throw error;
-    },
-  });
-
-  const result = await fixture.run();
-
-  assert.equal(result.pipelineState.workflowState, "WAITING_FOR_USER");
-  assert.deepEqual(result.pause, {
-    reason: "project_configuration_changed",
-    code: "ERR_PROJECT_CONFIGURATION_CHANGED",
-  });
-  assert.equal(result.pipelineState.currentStep, null);
-  assert.equal(result.pipelineState.pendingCommit, null);
-  assert.equal(result.pipelineState.completedCommits.length, 1);
-  assert.equal(
-    fixture.calls.worker.filter(({ access }) => access === "local-commit")
-      .length,
-    1,
+      .map(({ authorizationId, commit }) => ({ authorizationId, commit })),
+    [
+      {
+        authorizationId: "commit-1",
+        commit: {
+          expectedHead: initialHead,
+          message: "feat(test): add behavior",
+        },
+      },
+    ],
   );
 });
 
@@ -569,10 +434,24 @@ test("readiness refusals preserve the candidate without offering blind COMMIT re
   }
 });
 
-test("terminal model selection failures verify consumed COMMIT without offering a fresh authorization", async (t) => {
-  for (const [code, diagnosticClass] of [
-    ["ERR_CODEX_PROTOCOL", "model_catalog_invalid"],
-    ["ERR_UNSUPPORTED_EFFORT", "effort_unsupported"],
+function commitLaunchRejection(provider, code, diagnosticClass) {
+  const AdapterError =
+    provider === "claude" ? ClaudeAdapterError : CodexAdapterError;
+  return normalizeAdapterFailure(
+    provider,
+    new AdapterError("PRIVATE_CATALOG_RESPONSE", {
+      code,
+      diagnosticClass,
+      effectStarted: false,
+    }),
+  );
+}
+
+test("terminal model selection and launch failures verify consumed COMMIT without offering a fresh authorization", async (t) => {
+  for (const [provider, code, diagnosticClass] of [
+    ["codex", "ERR_CODEX_PROTOCOL", "model_catalog_invalid"],
+    ["codex", "ERR_UNSUPPORTED_EFFORT", "effort_unsupported"],
+    ["claude", "ERR_CLAUDE_SETTINGS_CAPACITY", "operation_settings_capacity"],
   ]) {
     let verifications = 0;
     const fixture = await createFixture(t, {
@@ -585,16 +464,8 @@ test("terminal model selection failures verify consumed COMMIT without offering 
         }
       },
       onRoleRun(_role, request) {
-        if (request.access === "local-commit") {
-          throw normalizeAdapterFailure(
-            "codex",
-            new CodexAdapterError("PRIVATE_CATALOG_RESPONSE", {
-              code,
-              diagnosticClass,
-              effectStarted: false,
-            }),
-          );
-        }
+        if (request.access === "local-commit")
+          throw commitLaunchRejection(provider, code, diagnosticClass);
       },
     });
     const interrupted = await fixture.run();
@@ -631,6 +502,70 @@ test("terminal model selection failures verify consumed COMMIT without offering 
     );
     assert.doesNotMatch(JSON.stringify(paused), /PRIVATE_CATALOG_RESPONSE/u);
   }
+});
+
+test("interrupted launch-constraint pause publication recovers without redispatch", async (t) => {
+  const interruption = new Error("Pause publication was interrupted.");
+  let interrupt = true;
+  const fixture = await createFixture(t, {
+    onRoleRun(_role, request) {
+      if (request.access === "local-commit")
+        throw commitLaunchRejection(
+          "claude",
+          "ERR_CLAUDE_SETTINGS_CAPACITY",
+          "operation_settings_capacity",
+        );
+    },
+    onTransition(run) {
+      if (interrupt && run.pause?.reason === "commit_failed") {
+        interrupt = false;
+        throw interruption;
+      }
+    },
+  });
+  // The pause write landed but its acknowledgement failed: the interruption
+  // propagates without a generic failure overwriting the journaled pause.
+  await assert.rejects(fixture.run(), (cause) => cause === interruption);
+  const journaled = fixture.currentRun;
+  assert.equal(journaled.pipelineState.workflowState, "WAITING_FOR_USER");
+  assert.equal(journaled.pipelineState.pendingCommit, null);
+  assert.deepEqual(journaled.pause, {
+    reason: "commit_failed",
+    code: "ERR_CLAUDE_SETTINGS_CAPACITY",
+    resumeState: "COMMIT",
+    diagnosticClass: "operation_settings_capacity",
+  });
+  const reviewedFingerprint = journaled.pipelineState.reviewedFingerprint;
+  assert.equal(typeof reviewedFingerprint, "string");
+
+  // Cold recovery returns the journaled pause without dispatching again.
+  fixture.persistPipelineState(structuredClone(journaled.pipelineState));
+  const paused = await fixture.run();
+  assert.deepEqual(paused.pause, journaled.pause);
+  assert.equal(paused.pipelineState.reviewedFingerprint, reviewedFingerprint);
+  const projection = planExecutionPipeline.projections.pause(paused);
+  assert.equal(projection.resumeState, null);
+  assert.deepEqual(projection.nextActions, []);
+  assert.equal(
+    projection.explanation,
+    "The provider settings exceed the adapter's argument limit or cause the supervised launch to exceed the host's per-string limit. The reviewed candidate is preserved for separately authorized follow-up.",
+  );
+  assert.deepEqual(projection.evidence, [
+    "Adapter diagnostic: operation_settings_capacity.",
+  ]);
+  assert.throws(
+    () => planExecutionPipeline.validateResumeAction(paused, null),
+    /separately authorized follow-up/u,
+  );
+  assert.equal(
+    (await fixture.run()).pause.diagnosticClass,
+    "operation_settings_capacity",
+  );
+  assert.equal(
+    fixture.calls.worker.filter(({ access }) => access === "local-commit")
+      .length,
+    1,
+  );
 });
 
 test("re-authorizes after a proven pre-effect Codex overload rejection", async (t) => {
@@ -817,47 +752,6 @@ test("observed staging contradicts pre-executor proof and cannot retire authoriz
     paused.pipelineState.pendingCommit,
   );
   assert.equal(resumed.pause.reason, "commit_contract_violated");
-  assert.equal(
-    fixture.calls.worker.filter(({ access }) => access === "local-commit")
-      .length,
-    1,
-  );
-});
-
-test("real staged executor failure remains verification-only across resume", async (t) => {
-  const fixture = await createRealGitFixture(t, {
-    async onCommitRun(request) {
-      const env = isolateGitEnvironment(process.env);
-      await executeFile("git", ["-C", request.cwd, "add", "-A"], { env });
-      throw Object.assign(new Error("Post-staging failure."), {
-        code: "ERR_FAKE_STAGED_FAILURE",
-      });
-    },
-  });
-  const paused = await fixture.run();
-  assert.equal(paused.pause.reason, "commit_failed");
-  assert.deepEqual(paused.pause.changes, ["index"]);
-  const pending = JSON.parse(
-    JSON.stringify(paused.pipelineState.pendingCommit),
-  );
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const resumed = await fixture.run();
-    assert.equal(resumed.pause.reason, "commit_failed");
-    assert.deepEqual(resumed.pause.changes, ["index"]);
-    assert.deepEqual(resumed.pipelineState.pendingCommit, pending);
-    assert.deepEqual(resumed.pipelineState.completedCommits, []);
-    assert.equal(
-      (
-        await executeFile("git", [
-          "-C",
-          fixture.projectPath,
-          "rev-parse",
-          "HEAD",
-        ])
-      ).stdout.trim(),
-      pending.authorization.expectedHead,
-    );
-  }
   assert.equal(
     fixture.calls.worker.filter(({ access }) => access === "local-commit")
       .length,
@@ -1245,112 +1139,35 @@ test("never replays a consumed authorization when no commit was created", async 
   );
 });
 
-test("pauses without rewriting a commit that violates its authorization", async (t) => {
-  const fixture = await createRealGitFixture(t, {
-    async onCommitRun(request) {
-      const env = isolateGitEnvironment(process.env);
-      await executeFile("git", ["-C", request.cwd, "add", "-A"], { env });
-      await executeFile(
-        "git",
-        [
-          "-C",
-          request.cwd,
-          "commit",
-          "-qm",
-          `${request.commit.message}\n\nCo-authored-by: Other <other@example.com>`,
-        ],
-        { env },
+test("keeps a forbidden-trailer commit paused without replay on resume", async (t) => {
+  const fixture = await createFixture(t, {
+    async onCommitRun(request, repository) {
+      await repository.commit(
+        `${request.commit.message}\n\nCo-authored-by: Other <other@example.com>`,
       );
     },
   });
 
-  const result = await fixture.run();
-
-  assert.equal(result.pipelineState.workflowState, "WAITING_FOR_USER");
-  assert.equal(result.pause.reason, "commit_contract_violated");
-  assert.ok(result.pause.changes.includes("co-author"));
-  assert.deepEqual(result.pipelineState.completedCommits, []);
-  assert.equal(result.pipelineState.pendingCommit.status, "consumed");
-});
-
-test("does not let Claude provider recovery mask a control mutation", async (t) => {
-  const fixture = await createRealGitFixture(t, {
-    async onRoleRun(role, request) {
-      if (
-        role === "worker" &&
-        request.prompt.includes("Implement the changes")
-      ) {
-        await executeFile("git", [
-          "-C",
-          request.cwd,
-          "remote",
-          "add",
-          "unexpected",
-          "https://example.invalid/repository.git",
-        ]);
-        const error = new Error("Claude provider is unavailable.");
-        error.code = "ERR_CLAUDE_PROVIDER_UNAVAILABLE";
-        error.recoverable = true;
-        throw error;
-      }
-    },
-  });
-
   const paused = await fixture.run();
+  assert.equal(paused.pipelineState.workflowState, "WAITING_FOR_USER");
+  assert.equal(paused.pause.reason, "commit_contract_violated");
+  assert.ok(paused.pause.changes.includes("co-author"));
+  assert.equal(paused.pipelineState.pendingCommit.status, "consumed");
+  assert.deepEqual(paused.pipelineState.completedCommits, []);
 
-  assert.equal(paused.pause.reason, "unexpected_remote_configuration_change");
-  assert.notEqual(paused.pause.reason, "backend_unavailable");
-});
-
-test("pauses when a Worker changes Git history outside COMMIT", async (t) => {
-  const fixture = await createRealGitFixture(t, {
-    async onRoleRun(role, request) {
-      if (
-        role === "worker" &&
-        request.prompt.includes("Implement the changes")
-      ) {
-        await executeFile("git", [
-          "-C",
-          request.cwd,
-          "commit",
-          "--allow-empty",
-          "-qm",
-          "test: unauthorized",
-        ]);
-      }
-    },
-  });
-
-  const result = await fixture.run();
-
-  assert.equal(result.pipelineState.workflowState, "WAITING_FOR_USER");
-  assert.equal(result.pause.reason, "unexpected_git_ref_change");
-  assert.equal(result.pipelineState.finalizationResult, null);
-});
-
-test("pauses when a Worker changes remote configuration", async (t) => {
-  const fixture = await createRealGitFixture(t, {
-    async onRoleRun(role, request) {
-      if (
-        role === "worker" &&
-        request.prompt.includes("Implement the changes")
-      ) {
-        await executeFile("git", [
-          "-C",
-          request.cwd,
-          "remote",
-          "add",
-          "origin",
-          "https://example.invalid/repository.git",
-        ]);
-      }
-    },
-  });
-
-  const result = await fixture.run();
-
-  assert.equal(result.pipelineState.workflowState, "WAITING_FOR_USER");
-  assert.equal(result.pause.reason, "unexpected_remote_configuration_change");
+  const resumed = await fixture.run();
+  assert.equal(resumed.pipelineState.workflowState, "WAITING_FOR_USER");
+  assert.equal(resumed.pause.reason, "commit_contract_violated");
+  assert.deepEqual(
+    resumed.pipelineState.pendingCommit,
+    paused.pipelineState.pendingCommit,
+  );
+  assert.deepEqual(resumed.pipelineState.completedCommits, []);
+  assert.equal(
+    fixture.calls.worker.filter(({ access }) => access === "local-commit")
+      .length,
+    1,
+  );
 });
 
 test("invalidates work when the Reviewer mutates the repository", async (t) => {

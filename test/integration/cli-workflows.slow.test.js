@@ -155,7 +155,10 @@ test(
         assert.fail(`Runner exited before append readback: ${stderr}`),
       ),
     ]);
-    assert.equal(await readFile(receiptPath, "utf8"), "append-readback\n");
+    assert.equal(
+      await readFile(receiptPath, "utf8"),
+      "append-readback\nleased=true\n",
+    );
     const retained = await initial.store.loadRun(runId);
     const intent = retained.pipelineState.pendingClarificationAppend;
     assert.ok(intent);
@@ -163,7 +166,6 @@ test(
     assert.equal(retained.counters.clarificationRounds, 0);
     const bytes = await f.transcript(retained);
     assert.equal(transcriptHash(bytes), intent.resultHash);
-    assert.equal(await initial.store.runIsLeased(runId), true);
     child.kill("SIGKILL");
     await child.ownedCompletion;
     assert.equal(owner, null);

@@ -5,8 +5,595 @@ sections are added immediately below this introduction. Entries describe the
 resulting behavior, rationale, and important consequences; current contracts
 remain in the owning documentation.
 
+## 2026-12-14
+
+- **Terminal review can stop on a frozen check it cannot accept.** A terminal
+  Reviewer that finds one frozen check must be removed or replaced, which
+  existing amendment rules cannot authorize, previously had only evidence
+  rejections that looped on an unusable inventory. The plan-execution terminal
+  Reviewer schema now carries at most one typed request naming the linked
+  content finding, exact check ID and command, and disposition. An invalid
+  request uses the existing read-only correction. A valid one is certified from
+  the completed attempt's private Runner binding while the Reviewer turn is
+  active, then published as `inventory_change_requested` after clearing only
+  that response's provider recovery. Runner changes no inventory, evidence or
+  allowance and grants no retry, override or commit; the certificate and the
+  published blocker outrank configuration and workspace recovery and survive
+  operator wrapping. Operators cancel, reconcile safe work and start fresh
+  discovery. Execution state 52 adds the certificate with a shape-only migration
+  and the `4:35` runtime fence.
+  [Frozen-check change requests](pipelines/plan-execution/docs/finalization.md#frozen-check-change-requests) ·
+  [State 52](pipelines/plan-execution/docs/persistence.md#state-52-inventory-change-certificate)
+
+## 2026-12-13
+
+- **Polishing finalization correction stays read-only.** The read-only
+  correction request also contained the writable finalization, operational
+  guidance and semantic-recovery instructions asking for the full procedure,
+  formatting and generation; this contradiction is established from source, and
+  historical provider behavior remains unverified. Polishing now assembles three phases:
+  initial writable finalization, writable semantic-evidence replacement and a
+  read-only structured-output correction. The correction receives the frozen
+  guidance, established tuple, executor assignments and accepted findings as
+  reference, uses current direct evidence before rerunning only permitted
+  checks, and returns truthful `BLOCKED` with reserved placeholders when
+  read-only access cannot complete the evidence. Resume selects ordinary
+  finalization or the pending replacement from durable state. Schema, budgets,
+  bindings and writable finalization text and order are unchanged.
+  [Finalization correction](pipelines/polishing/docs/finalization.md#finalize)
+- **Finalization correction uses read-only instructions.** Structured-output
+  correction reconstructs the frozen inventory and guidance as references,
+  includes accepted evidence findings when present, and asks for direct
+  per-check evidence within read-only authority, including observed order when
+  permitted checks have explicit sequencing requirements. Writable finalization
+  and semantic recovery still use the full procedure. A corrected product decision
+  reaches its existing handler with active Runner-trusted checks. A corrected
+  authority or prerequisite block pauses before trusted execution and resumes
+  with writable authority. That retry cannot repair an unusable frozen check
+  definition. A typed stop for that case remains separate work. The reported
+  historical commands and tool outcomes remain unestablished. If the frozen
+  inventory is unusable, the operator can cancel, verify execution ownership
+  has ended, and preserve useful work through polishing and separate commit
+  authority before starting a new run from a clean base with a remaining plan
+  and corrected discovery.
+  [Finalization correction](pipelines/plan-execution/docs/finalization.md#structured-output-correction) ·
+  [Operator recovery](docs/OPERATOR_GUIDE.md#5-recover-a-pause-without-taking-over-the-work)
+- **Stagnation rationale rejections name the exact text rule.** The stagnation
+  pause labeled every invalid rationale with one generic text constraint, so a
+  multiline or control-character rationale stayed indistinguishable from a
+  blank or oversized one across the automatic correction and the null retry.
+  Every stagnation prompt and the status guidance now state the exact rule: one
+  nonblank plain-text line of at most 4,000 Unicode code points, without tabs,
+  newlines, other control characters or line or paragraph separators. The
+  shared text normalizer names its failed branch, so the pause activity labels
+  `nonblank-string`, `up-to-4000-code-points` or
+  `single-line-without-control-characters`. Only the in-process correction
+  prompt repeats the latest validated label. The schema is unchanged because
+  tightening it would move normalizer-owned rejections into provider-side
+  handling and change their dispositions. The historical raw result of the
+  reported pause remains unestablished. State, envelope version, budgets,
+  retry eligibility and provider-content exposure are unchanged.
+  [Finding resolution](pipelines/plan-execution/docs/findings.md)
+- **A rejected replacement discovery pauses for an explicit retry.** Replacement
+  discovery reuses the role's spent bootstrap correction allowance, so a
+  returned catalog that failed the inherited-requirement preservation check was
+  rethrown and the run was left without an actionable disposition. Runner now
+  pauses at `effective_plan_output_invalid` only when the local normalizer
+  proves that rejection in the same attempt; the explicit `null` resume retries
+  the same read-only discovery. The correction budget, accepted revision,
+  candidate, receipts and state format are unchanged, and every other failure
+  keeps its route. The historical payload and rejected field of the reported
+  dead end remain unestablished.
+  [Replacement execution](pipelines/plan-execution/docs/replacement-execution.md)
+- **Stagnation-output pauses publish the latest rejection.** When the bounded
+  stagnation-Arbiter correction is rejected again, the Runner pause activity
+  now names the latest attempt's fixed field and constraint label from the
+  normalizer, and status points operators to that activity and the permitted
+  direction fields. The first correction-ledger marker previously was the only
+  detail, so a later, different rejection could not be diagnosed. The historical
+  cause and raw result of the reported pause remain unestablished; older pauses
+  may lack the precise reason. No state, envelope version, migration, retry
+  eligibility, budget or provider-content exposure changed.
+  [Finding resolution](pipelines/plan-execution/docs/findings.md)
+- **Delegated work continues until the requested plan is verified complete.**
+  The delegation skill's safe supervision now requires operators to recover and
+  retry within existing authority and budgets, continue independent unblocked
+  work and verify every requested deliverable and check before declaring
+  completion. A finished subtask, a green check, an isolated installation or
+  elapsed time alone does not count as completion, because such partial signals
+  could otherwise end supervision before the whole plan is done. When a
+  concrete blocker genuinely prevents progress, the operator records the
+  unfinished work and the exact blocker. The rule grants no authority and
+  leaves authorization, workflow pauses, effect safety, task scope, roles and
+  modes unchanged.
+  [Delegation skill](.agents/skills/delegation/SKILL.md)
+
+## 2026-12-12
+
+- **Ordinary resume can settle verified volatile Claude storage absence.** A
+  read-only attempt's journaled tmpfs provenance and exact process retirement
+  can establish eligibility across a reboot. Bounded control-route and mount
+  rechecks confirm that the absent root is disjoint from protected paths before
+  Runner clears custody. Present roots follow existing cleanup, and a pending
+  stop retains its cleanup ownership.
+- **Initial bootstrap failures name their Runner-proven boundary.** Terminal
+  output failures in initial bounded bootstrap carry a discovery,
+  catalog-correction or applicability contract into public status through the
+  existing diagnostic record, including catalog-correction exhaustion after the
+  shared role attempt. Unlabelled, provider and legacy failures stay generic,
+  correction ledgers keep `bootstrap`, and nothing is inferred from the
+  top-level code.
+- **Test pruning is an active duty.** The test-authoring skill now requires
+  periodic pruning and pruning of every touched test, prioritizing slow suites
+  and heavy fast tests. Each expensive test names the unique failure or
+  contract it protects. Equivalent combinations collapse to representative
+  cases, fixtures shrink to the smallest witness, and safe removal comes before
+  new broad repeat runs or launcher and gate changes. The roughly 1414.8 s slow
+  custom lifecycle over a 10,050-file tree was removed because cheaper owners
+  hold each of its guarantees. The durable combined authoring-to-execution case
+  keeps the real flow, compact baseline, interruption and receipts. The
+  authoring workflow and custom-results tests keep the baseline shape and output
+  fingerprints. The injected custom-workspace boundary now asserts the compact
+  shape, count and digest above the array limit. The fast legacy capacity stop
+  is unchanged. The Runner refusal of input drift after an accepted output keeps
+  a minimal durable slow witness on the normal small fixture, because no
+  retained case reached that checkpoint and a durable fast fixture would cost
+  about 50 s instead of under 1 s.
+- **Claude cwd retention is intended policy, not proven containment.** On
+  2026-12-12, in both selected source-only Claude Code 2.1.345 retained-CWD
+  turns, `pwd`, absolute `Read` and `pwd` completed without native refusal.
+  The adapter then rejected source snapshot and control drift after workspace
+  `.claude/.cc-writes` appeared in the first tool interval. Launch policy and
+  the fail-closed snapshot, retirement and cleanup checks are unchanged. The
+  retained fixtures serve each scripted step only after the prior results
+  arrive in order. Their source preflight binds a clean exact commit and a
+  verified `--version`, records both in the receipt, and fails when Claude is
+  missing. The writer and effective storage selector remain unresolved.
+  The source preflight now binds Claude Code 2.1.346.
+  Containment requires current operator passes for both
+  [retained-CWD source regressions](docs/testing/native-acceptance.md#retained-cwd-source-regressions),
+  and a production repair requires a writer witness.
+- **Cold Codex scratch refusals stay visible.** Cold recovery cannot restore
+  live scratch custody, so it raises the dedicated `codex-cold-scratch-custody`
+  site. When the retained scratch makes infrastructure release fail at
+  `state-process-active`, the Runner rethrows that original custody refusal
+  instead of the release guard. Both release layers still check ownership.
+  CLI resume and correlated MCP recovery output explain the scratch hold only
+  for that stage, code and site; legacy sidecars keep the generic text. The
+  allocation, checkpoint and leases stay retained, and the diagnostic grants
+  no cleanup or replay authority. The detached protocol version changes so
+  mixed runtimes cannot exchange the new site.
+- **Bootstrap catalog corrections preserve order and accepted applicability.**
+  Fresh IDs can be inserted where the frozen procedure requires them. The
+  replacement binds prior step assignments to new unit IDs after infrastructure
+  fingerprinting, so neither a stale receipt nor a reassigned check can satisfy
+  the replacement. Existing unfinished requests replay with their original
+  bytes and allowances.
+- **Read-only formatting checks run in ordered groups.** Legacy Prettier
+  checks use up to four groups with at least one matchable path each. The
+  formatter replays bounded byte chunks in group order, interleaving stdout
+  before stderr for each group when both descriptors share a destination.
+  Separate destinations drain independently. A completed round containing
+  both status 1 and status 2 reruns the full list to recover serial diagnostics.
+  Grouped captures preserve the default cache, use non-TTY output without
+  progress redraw, and retain Prettier's color environment and per-group
+  summaries. Small inventories, the experimental CLI, unsuitable worker-pool
+  settings, and failed scratch preparation use inherited stdio and a serial
+  check. Writes keep their original serial route. Historical observation
+  `67a40ea` checked 716 paths on Node 24.14.0 in four groups of 179. In ABBA
+  order all samples passed, with serial times of 11.86 and 10.91 seconds and
+  grouped times of 4.53 and 4.32 seconds. These read-only prefix measurements
+  set neither an admission threshold nor a complete-gate expectation.
+
+## 2026-12-11
+
+- **Claude cleanup refuses contradictory mount evidence before deletion.**
+  After owned processes retire, cleanup checks mount evidence against the
+  pinned storage root. Contradictions or changed evidence retain the bytes,
+  custody record, and lease protection. A retry repeats every check. A mounted
+  exclusion is proved only when its descriptor names the effective mount row.
+  A disjoint row alone leaves the exclusion unavailable. Stable `proved` and
+  `unavailable` results both use the existing identity-checked removal. The
+  `/tmp` route remains the default. Archived runs and actual cross-boot
+  evidence for the preferred route remain open.
+- **Claude makes the shared root entry durable before journaling allocation.**
+  The adapter pins the canonical temporary parent and the owned per-user
+  root. It syncs the parent even when another allocator created the root, then
+  rechecks both identities before journaling intent. A failed sync or identity
+  check leaves the journal untouched and preserves the shared root. Recovery
+  of a published allocation still uses its exact recorded path.
+- **Runner supervision focuses on current supported tool versions.** Research,
+  repair and validation effort now targets the active project's current
+  supported CLI/tool versions, spending effort and compute where it matters
+  instead of repeating work only for historical versions. The operator verifies
+  the version the project actually uses and records exact versions where they
+  matter. Historical reports remain context only. The rule grants no authority
+  to update tools, change supported version contracts, drop compatibility
+  coverage or edit frozen state. Role and mode defaults are unchanged.
+  [Delegation skill](.agents/skills/delegation/SKILL.md)
+- **Invalid commit-size assessment results pause at their exact reservation.**
+  Classified provider structured-output failures and malformed or semantically
+  invalid assessment objects previously ended after turn release with neither a
+  decision nor a pause, so an action-free resume reinvoked the same reservation
+  into the same dead end. They now reuse the retryable
+  `effective_plan_output_invalid` pause with fixed field/constraint evidence.
+  The pending reservation, attempt count, findings, counters and Git state stay
+  unchanged, and rejected payloads are never persisted. Binding and ledger
+  errors and role-owned stops keep their existing paths. The historical payload
+  and failure cause remain unestablished. A spent proposal allowance was a
+  second dead end: a changed-scope reassessment recorded a `SPLIT` whose
+  proposal construction then failed, also on resume. Exhausted proposal
+  authority limits refinement rather than judging the candidate, so the runner
+  now reserves no new assessment, records a pending decision as its truthful
+  receipt without a proposal, and continues the step unsplit through its
+  ordinary gates. Progress withholds an unpublished split's reason and subjects.
+  With allowance available, a split must also fit the 100,000-character
+  effective plan after splicing. A pending overflow pauses at its exact
+  reservation before decision publication. A saved overflow retains its receipt
+  and continues unsplit with its reason withheld in progress.
+- **The ordinary fast primary batch schedules journal checkpoints eighth.**
+  The seven-priority candidate regressed the complete `npm run check` gate
+  by about 2.38 seconds versus the original CLI at `dbab3a1`. The later
+  order-balanced comparisons measured only the primary batch with the existing
+  `scripts/test-batch.js` helper. Both argument orders passed with the same 157
+  file arguments, 4,436 reporter test markers per run, and concurrency 12.
+  The eighth priority saved about 6.74 and 13.52 seconds versus the seven-file
+  prefix in the two eligible comparisons. The additional heavily contended
+  reversal was excluded.
+  The operator owns the post-commit comparison of the complete gate. Four
+  order-balanced complete `npm run check` runs on Node 24.14.0 compared the
+  exact isolated candidate against `dbab3a1`; the two pairs saved 11.02 and
+  6.49 seconds, a median of 8.76 seconds, measured only on that candidate and
+  not on this integrated lineage. Issue `380030ed` remains open while the
+  approximately 60-second budget is unproven.
+- **The ordered primary batch initially prioritized seven long-running files.**
+  The order uses each file's lower observed duration across two supported Node
+  versions on one host. Four exploratory passes ran the same 156 primary files
+  at concurrency 12, reversing alphabetical and priority order in the second
+  pair. The median wall-time saving for the primary batch was 13.44 seconds.
+  CPU time was 1206.51 versus 1202.03 seconds in the first pair and 1205.30
+  versus 1230.65 seconds in the second, in alphabetical then priority order.
+  The [harness routing rules](docs/testing/harness.md#fast-primary-batch-routing)
+  limit the experiment to environments with fixture parity.
+- **Claude loopback isolation and provider admission have separate gates.**
+  Scripted offline turns establish denials and executed isolation. The live
+  gate establishes provider admission for Git inspection and exact fast-path
+  and script effects, alongside its own isolation and foreground observations.
+  The operator binds both gates to the exact inactive candidate on each host.
+  The silent legacy writer exit leaves historical attribution unresolved.
+  [Claude native evidence map](docs/testing/native-acceptance.md#claude-native-evidence-map)
+- **Ordinary fast test files run up to 12 at a time.** The launcher now caps
+  the ordinary fast batch at `min(12, availableParallelism())` concurrent file
+  workers, revising the cap of 8. The slow tier and the separate two-file
+  containment batch keep their caps of `min(4, availableParallelism())`. Hosts
+  with 8 or fewer available CPUs keep the same cap. The cap limits file
+  workers only and reserves no CPUs, so nested Git and Node processes can still
+  compete. Sequential batches keep containment inspection from overlapping
+  ordinary workers. Exploratory serial runs on a 16-CPU runtime-tmpfs host
+  showed a test component about 8 seconds faster; these are not accepted
+  `npm run check` measurements. Discovery, partition, storage, reporting and
+  failure statuses are unchanged.
+- **Status shows pending agent environment cleanup.** Runner already
+  journaled `environment/cleanup-pending` after verified retirement for every
+  descriptor-registered adapter resource, but status projected it only as
+  Codex storage custody, so a pending Claude cleanup was invisible. The
+  journal-derived fact now applies to every registered provider resource
+  identity while that resource stays unchanged, so a clear or fresh allocation
+  ends it without inferred ownership. For non-Codex resources, CLI status
+  prints one fixed pending-cleanup line only while that marker applies. MCP
+  status and wait always include `environmentCleanup`: `{ "status": "pending" }`
+  while the marker applies and `null` otherwise, including for a held resource
+  without the marker. Codex custody and reconciliation eligibility are
+  unchanged. The diagnostic grants no recovery authority, explains no
+  historical failure and settles no earlier run.
+
+## 2026-12-10
+
+- **Provider adapter reuse is scoped to one Runner operation.** A long-lived
+  MCP server previously reused production adapter sets, and their memoized
+  native probes, for every run with the same client attribution. After a native
+  provider upgrade, a fresh start could freeze a receipt from the old version
+  that its detached child then rejected with `ERR_PROVIDER_POLICY_CHANGED`
+  before acknowledgement. Adapter sets now belong to one run lease: creation
+  registers its probing set for the same foreground operation, and lease
+  release evicts it, including when the handle is retained. Frozen receipts
+  stay immutable; a stale run and a launch-time version change still reject
+  before provider work. Injected adapters, attribution validation and
+  operation-local probe deduplication are unchanged.
+- **Frozen provider-policy exits no longer promise a plain retry.** A detached
+  continuation that exited before acknowledgement with a correlated
+  `ERR_PROVIDER_POLICY_CHANGED` cause told MCP operators to retry the same
+  idempotency key. That cause can also come from a workspace-readiness
+  refusal, and receipts record no provider version, so a plain retry repairs
+  neither case. Only that retry clause is now qualified: retry after the
+  recorded provider and workspace readiness is restored, or inspect, cancel
+  at the inspected revision and start a fresh-key replacement. Stop, skew and
+  other-cause wording, error fields, incomplete intents and CLI resume are
+  unchanged; nothing refreshes, bypasses or cancels automatically.
+
+## 2026-12-04
+
+- **Terminal precommit failures retain bounded ownership evidence.** Execution
+  state 51 uses runtime tuple `3:34` so older readers stop before replay.
+  CLI and MCP status show the validated diagnostic when trusted requirements
+  inspection reaches the existing terminal failure. The evidence grants no
+  recovery or commit authority. Earlier failures keep their original evidence,
+  and legacy confirmation proof stays bound to its published migration.
+
+## 2026-12-03
+
+- **Codex retains scratch when cleanup authority is unavailable.** Managed
+  writable attempts acknowledge the synced allocation before launch. Optional
+  helper preparation follows verified App Server retirement. A clean refusal
+  can leave the intact tree with a distinct journal witness. Uncertain effects
+  retain custody. The envelope 34 reader barrier protects settlement and the
+  pending writable-loss proof during replay and detached recovery. Live custody
+  keeps both original leases and its certified journal prefix. A retained
+  possible-write failure cannot authorize a retry. Standalone Linux discovery
+  supervises the fixed MCP query even without system bubblewrap.
+
+- **Scoped execution finding evidence requires envelope 34 and state 50.**
+  The execution-specific runtime tuple `2:34` fences generation-1 readers
+  before stop or resume writes, including the cumulative 34/49 reader. The
+  leased upgrade preserves 33/49 history and 34/49 checkpoint authority.
+  Fresh overrides bind the exact finding payload and reviewed fingerprint.
+  Step-scoped history preserves displaced grants through candidate and terminal
+  reconvergence and keeps local correction and dispute decisions bound to the
+  exact finding.
+  The working and replacement ledgers stay bounded while the journal retains
+  retired decisions and their spent accounting.
+  Polishing stays at state 28 with `1:34`.
+
+- **Replacement repair pauses require compatibility fences at load.** Envelope
+  33 stops older readers before stop admission can write. Execution state 49
+  validates the repair checkpoint on append and replay, including operator
+  retention. The released 31/47 history remains readable, and the leased
+  migration preserves its paused checkpoint and spent allowances.
+
+- **Execution retires unowned reconsideration when consuming a product answer.**
+  Answer consumption records the new transcript hash and enters read-only
+  compatibility atomically. An assessed lineage without an accepted
+  replacement cannot carry an active reconsideration request into
+  `IMPLEMENT`. Exact replacement-owned requests survive compatibility pauses
+  in the versioned ledger and return at candidate convergence. Compatible
+  answers freeze before further work, with spent allowances intact.
+
+- **Replacement plan repair preserves its suspended checkpoint.** An exhausted
+  proposal allowance persists the actual content checkpoint and binds the latest
+  rejected proposal. A positive additional-round grant within the original
+  step's safe proposal limit resumes the same read-only repair with its findings,
+  assessment and spent allowances intact. Ordinary fix-limit pauses retain
+  their applicable fingerprint-bound overrides.
+
+- **Polishing completes proved empty results without staging.** Terminal
+  acceptance uses literal HEAD and the original index bytes. A positive
+  stageability witness guards native add. Version 28 preserves prior staging
+  across recovery, and a serialized journal append preserves the distinct
+  staged and no-change dispositions.
+
+- **Restoration checkpoints persist logarithmic record volume.** Every restore
+  checkpoint used to republish the whole operation, so a restoration of N files
+  wrote, read back and retained Θ(N²) record bytes. The intent is now written
+  once. Compact heads link it and at most ⌈log₂N⌉ immutable settled batches, and
+  completion publishes a compact receipt whose result is checked by the pure
+  `assertGitSnapshot` validator. Recovery reads each dependency once by hash and
+  validates the links, batch shape and entry folding. Read-bound metadata pins
+  are rechecked around saved-blob reads, before record writes, immediately
+  before and after each publication and after checkpoint and `restored`
+  boundaries. A change detected before publication keeps the prior head; a
+  failure after journaling stops the live call, and recovery resumes from the
+  new head. Legacy v1 records still recover, and the state envelope, journal
+  and reference schema are unchanged.
+
+- **Audit report hypotheses and ledger findings use distinct IDs.** Recovery
+  settles recorded report custody, or retires an unowned intent after proving
+  the last verified baseline. Read-only discovery can correct historical
+  overlaps within its original budget. A closed combined discovery gate retains
+  its report and requires a fresh audit in a separate task directory. Envelope
+  31 protects this checkpoint from older readers.
+
+- **Rejected Planner revisions pause instead of failing.** A retired Planner
+  `REVISE` result that failed semantic normalization ended the run as
+  `FAILED`/`internal_failure` with no evidence or next action, although its
+  draft and findings survived. It now pauses as `revision_output_invalid` at
+  `REVISE` with a finite field-and-constraint diagnostic, keeping the draft,
+  findings, budgets and Arbiter allowance; only an explicit null resume retries
+  the same read-only checkpoint. Diagnostics name only observed failures, and
+  an unmeasurable result falls back to `result`/`semantic-contract`. Shared
+  attribution now follows the checks' own order. Planner draft prompts state
+  their enforced bounds in UTF-8 bytes and UTF-16 code units. The identity
+  state version 12 admits the pause, historical `FAILED` runs stay terminal,
+  and the published compatibility metadata moves with it. The field rejected
+  in the recorded incident remains unknown.
+
+## 2026-12-02
+
+- **Durable writable native loss ends plan execution without redispatch.**
+  Codex reports bounded transport or settlement diagnoses and records only
+  ordered target exit evidence. Plan execution binds an ambiguous terminal
+  loss to the exact writable attempt and reconciles retained edits before one
+  guarded `FAILED` settlement. Lost acknowledgements use the certified
+  journal. Operator pauses can retain the underlying failure and restore it
+  without another turn. If neither proof write survives owner loss, ordinary
+  interruption policy applies. Envelope 30 protects the proof across runtime
+  versions. The three historical causes remain unknown.
+
+- **Audit snapshot races retain a bounded diagnosis.** Workspace guards identify
+  the failed check and declaration scopes without exposing checked paths. Audit
+  treats adapter capture failures and baseline blockers as distinct outcomes and
+  accepts no discarded response. A validated journal event settles the turn and
+  reservation together where applicable, keeping accepted findings and published
+  report bindings. Operator stops retain baseline blockers through later drift,
+  and resume refuses before changing their checkpoint. Common envelope 29 and
+  audit version 11 protect this disposition across runtime versions.
+
+- **Reviewer permission denials keep the unapproved draft.** A read-only
+  Reviewer's typed `permission_bash_unclassified` denial stays terminal
+  `FAILED`/`internal_failure`: neither the class nor a matched native reason
+  proves a checkpoint retry safe, so it grants no retry, resume or disposition.
+  The record now attributes the failure to the Reviewer, and one
+  leased-validated event retires the exact Reviewer turn with its own active
+  observation only after custody settles, keeping the draft, counters and any
+  recovery record; a failed precondition appends nothing. Plan-authoring
+  `FAILED` resumes provider-free, and untyped permission lookalikes take the
+  terminal unclassified fallback. State version 11 admits the record and the
+  published compatibility metadata moves with it. The denied operation remains
+  unknown and enforced; historical records are unchanged.
+
+- **Rejected independent authoring review output pauses instead of failing.** A
+  completed Reviewer or Arbiter result that fails semantic normalization used to
+  end the run as `FAILED`. It now pauses at once as `review_output_invalid` at
+  `REVIEW` or `arbitration_output_invalid` at `REVISE`, keeping the draft,
+  findings, budgets and unspent Arbiter allowance; there is no automatic
+  correction, and each explicit null resume retries the same read-only role.
+  Diagnostics are role-scoped field-and-constraint identities from a finite
+  catalog, and the role prompts state the enforced bounds. The incidents'
+  predicates remain unknown. The identity state version 10 admits the new
+  pauses, historical `FAILED` runs stay terminal, and the published
+  compatibility metadata moves with it.
+
+- **Startup keeps the active payload while deferred activation waits.**
+  Pre-import selection chose a bound pending payload from its operation ID
+  alone, while admission still required the active payload for live users, so
+  fresh launches failed with `ERR_RUNTIME_RESTART_REQUIRED`. Bootstrap now
+  applies admission's rule: it validates the complete projection before any peer
+  probe, keeps active while a verified user remains, and selects pending only
+  after every association has retired or is proved dead or replaced. State
+  admission and bootstrap share the standard-library-only
+  `src/state/runtime-selection/index.js` and `src/platform/process-facts/index.js`.
+  They are not mandatory manifest entries, so older compatible payloads still
+  verify. Admission alone resolves races and promotes under the original
+  pending operation.
+
+## 2026-11-25
+
+- **Oversized Claude inline settings are diagnosed before launch.** Protected
+  roots, Git metadata, discovered controls and credential denials all enter one
+  `--settings` argument, and monitored launches also pass the whole vector to the
+  owned supervisor as one string. Large directory declarations could fail with an
+  unclassified argument error after storage allocation, or with an undiagnosed
+  `E2BIG`. Settings-caused overflow now stops with the terminal
+  `operation_settings_capacity` class: a lower bound before storage allocation,
+  then an exact check on the launched vector, using the auxv per-string capacity
+  for owned launches and a `{}` settings control for attribution. Protections are
+  never trimmed and admitted arguments are unchanged. At COMMIT the rejection keeps
+  the existing executor-not-started proof, and its pause publication is protected
+  like model-selection constraints, so readiness is never replayed.
+
+- **Custom execution diagnoses workspace snapshot races durably.** A failed
+  capture keeps the original `ERR_WORKSPACE_SNAPSHOT_RACE` with closed guard and
+  checkpoint labels, distinct from verified drift. A cold boundary race saves a
+  blocking `workspace_changed` pause without settling pending intent or
+  dispatching a role. Under retained preparation, process or resource custody,
+  Runner saves the blocker against the saved checkpoint and any pending stop.
+  It migrates the checkpoint only after verified custody retirement. Journal
+  replay accepts such a blocker only when nothing else changes. Plan Execution
+  state 47 permits the labels through an identity migration; older pauses gain
+  no inferred cause.
+
+- **Proven invalid execution stagnation output pauses instead of failing.** When
+  the stagnation normalizer rejects an exact-shape Arbiter result on both the
+  automatic call and its one correction, the run pauses
+  `arbitration_output_invalid` at `RESOLVE_FINDINGS` with the spent correction,
+  candidate and budgets intact; the null resume retries that correction. The
+  marker names the validator only, so the incident's predicate remains unknown.
+  Other output failures keep their dispositions, historical FAILED runs stay
+  terminal, and state and compatibility versions are unchanged.
+
+- **Plan Execution bootstrap reads survive transient Git lock churn.** The
+  pre-turn read of the frozen transcript in Git `BOOTSTRAP` reuses the bound
+  controls-only reacquisition through explicit internal routing. Runner-labeled
+  precheck failures are terminal before both input-drift routes and persist an
+  exclusive `clarificationCheck` label with static guidance; unlabeled
+  transcript errors keep their drift routes. The demonstrated failure class is
+  fixed; the historical changed directory and its writer remain unknown.
+
+## 2026-11-24
+
+- **Init adopts only operator-authored clarification selectors.** Question
+  presentations carry unique instances bound to their append intent, receipt and
+  answer slots. Fixed-size selector baselines bind each window, so question text,
+  earlier rounds and older Context cannot change placement or configuration.
+  Unattributable choices and explicit-input conflicts pause for correction
+  with fresh slots. A submitted response binds its close hash and retains
+  its request and authorization if transcript drift stops the run. Oversized
+  presentations pause for authorized shortening without charging a round. Init
+  state version 4 keeps legacy rounds unbound. Recovery of an unbound legacy
+  receipt requires the same journaled `run_respond` action.
+
+- **One-step execution plans derive singleton check applicability.** On an
+  exact validated one-step commit plan, `[1]` is the only valid applicability
+  for every legitimately catalogued check, yet providers could still omit an
+  assignment and fail final assembly. A run on `296b563` failed that way on
+  `requiredChecks[7].steps`; the provider's value is unknown. Each role now
+  affirms its own catalog for step 1 without assignment fields, and the runner
+  derives canonical coverage. Catalog correction, out-of-scope diagnostics and
+  the shared correction allowance stay bounded. New work persists the contract,
+  while saved legacy work and its pending corrections replay unchanged without
+  a state-version bump. Multi-step, custom and effective-revision plans keep
+  assignment batches.
+
+- **Polishing freezes survive transient Git lock churn.** The Git READY freeze
+  and refreeze precheck may reacquire controls once, bound to the first pass's
+  normalized route evidence, when the only change in a controls-only listing is
+  directory timestamps. Overlap found before the retry and any route, pointer,
+  alias or listing substitution still fail closed with a fixed
+  `clarificationCheck` stop label. The demonstrated failure class is fixed; the
+  historical changed directory and its writer remain unknown.
+
+- **Workspace path compaction uses a component trie.** Sorted resolved paths
+  keep the same literal ancestor coverage without scanning every pair.
+  `outputBaseline` keeps the lexical guard for caller-supplied output roots.
+
+- **A rejected first polishing report can be restated once, read-only.** A
+  supported semantic rejection of the first normally settled `POLISH`
+  `COMPLETED` report pauses with one explicit offer. Resume durably consumes the
+  offer before deferred probes. The fresh read-only Worker is limited to one
+  native turn, and its start records `startedAfter` atomically. Valid completion
+  evidence advances only the bound candidate to ordinary review. Recovery
+  preserves safety stops and otherwise ends the attempt with its retained
+  diagnostic. Lost acknowledgements grant no second turn. Polishing state moves
+  to v27 with stable v26 digests and live and replay certification. The state
+  store owns a replay-certified configuration-refusal marker, and consumed
+  restatement safety stops retain precedence during operator settlement.
+
+- **Codex 0.171.0 directory profiles accept unset transparent TCP metadata.**
+  The adapter treats `transparent_tcp: null` in `config/read` as unset. Omission
+  remains compatible, and non-null values, including `false`, cause rejection.
+  Enforced permissions and launch arguments are unchanged. This addresses the
+  reproduced `config/read` profile mismatch. The historical audit's exact
+  failing predicate remains unknown.
+
+- **Bootstrap reconciliation disagreements are single-line plain text.**
+  Reconciliation guidance now shares the polishing plain-text rule, and its
+  `disagreement` field adds the portable plain-text-or-empty `pattern` to its
+  existing `maxLength`, closing the multiline schema gap. The authoritative
+  normalizer and the existing single correction for a returned result that
+  fails deterministic validation are unchanged.
+
+- **Initial polishing reports share portable patterns and diagnose rejections.**
+  The POLISH schema gains only anchored negated-class `pattern` keywords, which
+  both Codex and Claude structured outputs document, and its guidance states
+  every per-outcome rule. Length keywords are not shared, a provider `\s` need
+  not match JavaScript `trim()`, and Codex rejects conditional keywords, so
+  length, trim and status rules stay with the authoritative normalizer. A
+  rejected returned report still fails terminally without retry, now with one
+  bounded `worker/polishing` field and constraint as CLI/MCP evidence.
+
 ## 2026-11-23
 
+- **Polishing journals stagnation arbitration before retirement.** Read-only
+  Arbiter attempts keep their charge and candidate binding through recovery.
+  An invalid reply receives one correction, and lost results pause without
+  redispatch. Verified product-decision appends consume the retained intent
+  when Runner publishes the editor authorization. The provider-facing rationale
+  schema now carries the same single-line plain-text subset as the normalizer,
+  which stays strict because the schema cannot reject whitespace-only text.
+
+- **Validation discovery is independent of staging.** Formatter, Markdown
+  structure and product-map discovery now use validated paths from the exactly
+  resolved, literal `HEAD` tree and an anchored, ignore-pruned worktree walk
+  rather than index entries, so staging cannot change validation evidence.
 - **Exercised Codex model misses pause at the frozen checkpoint.** The Runner
   requires a journaled role completion and a complete catalog miss with no
   invocation effect. It preserves writable reservations and existing

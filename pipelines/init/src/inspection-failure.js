@@ -38,8 +38,13 @@ const BLOCKING_PAUSES = [
 ];
 
 export class InitInspectionError extends Error {
-  constructor(constraint, phase = null, message = CONSTRAINTS[constraint]) {
-    super(message);
+  constructor(
+    constraint,
+    phase = null,
+    message = CONSTRAINTS[constraint],
+    { cause } = {},
+  ) {
+    super(message, { cause });
     this.code = "ERR_INIT_INSPECTION";
     this.constraint = constraint;
     this.phase = phase;
@@ -119,6 +124,8 @@ export async function inspectInitOperation(phase, operation) {
     throw new InitInspectionError(
       constraint,
       cause instanceof InitInspectionError ? (cause.phase ?? phase) : phase,
+      undefined,
+      { cause },
     );
   }
 }
@@ -181,6 +188,12 @@ export function initInspectionFailure(run, cause, phase = "recovery") {
     reason: "init_inspection_failed",
     code: "ERR_INIT_INSPECTION",
     resumeState,
+    ...(run.pause?.inputResponse === undefined
+      ? {}
+      : {
+          inputRequest: run.pause.inputRequest,
+          inputResponse: run.pause.inputResponse,
+        }),
     inspectionFailure: {
       phase:
         cause instanceof InitInspectionError ? (cause.phase ?? phase) : phase,

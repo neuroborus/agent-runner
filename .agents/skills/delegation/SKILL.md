@@ -50,6 +50,25 @@ effect boundaries; this skill grants no additional access or operational authori
 - Follow supported stop/resume/new-run actions and preserve stopped bindings.
   Start fresh when required. Never clean or rebind a source directory to hide
   unexpected bookkeeping, or edit durable run state.
+- Spend research, repair and validation effort on the active project's current
+  supported CLI/tool versions. Before scheduling version-sensitive work, verify
+  the version the project will actually use against its current support
+  requirements. Record that exact version where it matters. Old-version reports
+  may stay as historical context. Do not schedule runs, comparisons or
+  compatibility research only to chase historical versions. This rule grants no
+  authority to update or change the user's tools, alter supported version
+  contracts, remove compatibility coverage or edit frozen run state. Any future
+  change of scope remains the user's decision.
+- Continue delegated work until the entire requested plan is actually completed
+  and verified, unless a concrete and substantial reason prevents progress.
+  Recover and retry within existing authority and budgets, and continue
+  independent unblocked work. Verify every requested deliverable and check
+  before declaring completion; a finished subtask, a green check, an isolated
+  installation or elapsed time alone does not complete the requested plan. When
+  a necessary prerequisite, real limit, user stop, required authority or
+  concrete technical blocker genuinely prevents progress, record what is
+  unfinished and the exact blocker. This rule grants no authority and preserves
+  existing authorization, workflow pauses, effect safety and task scope.
 
 ## Audit and artifact isolation
 

@@ -12,6 +12,11 @@ import {
   REVIEW_INSTRUCTIONS,
   STAGNATION_INSTRUCTIONS,
 } from "../src/index.js";
+import {
+  customAuthoringInstructions,
+  PLANNER_DRAFT_RESULT_RULES_INSTRUCTIONS,
+  ROLE_RESULT_RULES_INSTRUCTIONS,
+} from "../src/prompts.js";
 
 test("clarification instructions keep questions before planning", () => {
   assert.equal(
@@ -43,7 +48,8 @@ Use contiguous \`## Commit N: type(scope)[!]: imperative summary\` sections star
 Do not modify the repository or artifact files.
 ${PRODUCT_DECISION_INSTRUCTIONS}
 For DRAFT, provide plan; set question and whyBlocked to "", and options and evidence to [].
-For PRODUCT_DECISION_REQUIRED, set plan to ""; use the product-decision fields.`,
+For PRODUCT_DECISION_REQUIRED, set plan to ""; use the product-decision fields.
+${PLANNER_DRAFT_RESULT_RULES_INSTRUCTIONS}`,
   );
 });
 
@@ -59,7 +65,8 @@ ${PRODUCT_DECISION_INSTRUCTIONS}
 For APPROVED, set findings, options, and evidence to [], and question and whyBlocked to "".
 For FINDINGS, provide one or more findings with unique stable lowercase kebab-case IDs, descriptions, and evidence; set question and whyBlocked to "", and options and evidence to [].
 For PRODUCT_DECISION_REQUIRED, set findings to []; use the product-decision fields.
-Otherwise, return only the approval decision and actionable findings using the provided schema.`,
+Otherwise, return only the approval decision and actionable findings using the provided schema.
+${ROLE_RESULT_RULES_INSTRUCTIONS}`,
   );
 });
 
@@ -105,7 +112,8 @@ Use contiguous \`## Commit N: type(scope)[!]: imperative summary\` sections star
 Do not modify the repository or artifact files.
 ${PRODUCT_DECISION_INSTRUCTIONS}
 For DRAFT, provide plan; set question and whyBlocked to "", and options and evidence to [].
-For PRODUCT_DECISION_REQUIRED, set plan to ""; use the product-decision fields.`,
+For PRODUCT_DECISION_REQUIRED, set plan to ""; use the product-decision fields.
+${PLANNER_DRAFT_RESULT_RULES_INSTRUCTIONS}`,
   );
 });
 
@@ -116,6 +124,58 @@ test("stagnation instructions preserve the required core", () => {
 Always provide rationale.
 For CONTINUE_REVISION or RESTRUCTURE_PLAN, set findingIds, options, and evidence to [], and question and whyBlocked to "".
 For RECONSIDER_FINDINGS, provide exactly the current finding IDs; set question and whyBlocked to "", and options and evidence to [].
-For PRODUCT_DECISION_REQUIRED, set findingIds to []; use the product-decision fields.`,
+For PRODUCT_DECISION_REQUIRED, set findingIds to []; use the product-decision fields.
+${ROLE_RESULT_RULES_INSTRUCTIONS}`,
   );
+});
+
+test("each role's instructions state only its enforced result rules", () => {
+  for (const rules of [
+    ROLE_RESULT_RULES_INSTRUCTIONS,
+    PLANNER_DRAFT_RESULT_RULES_INSTRUCTIONS,
+  ])
+    assert.match(rules, /2 MiB \(2,097,152 bytes\) of serialized UTF-8 JSON/u);
+  for (const units of [
+    /at most 100,000 JavaScript string length units \(UTF-16 code units\)/u,
+    /at most 4,000 UTF-16 code units/u,
+  ])
+    assert.match(PLANNER_DRAFT_RESULT_RULES_INSTRUCTIONS, units);
+  const reviewRoles = [
+    REVIEW_INSTRUCTIONS,
+    STAGNATION_INSTRUCTIONS,
+    customAuthoringInstructions("REVIEW"),
+  ];
+  const plannerDrafts = [
+    DRAFT_INSTRUCTIONS,
+    FINDING_RESOLUTION_INSTRUCTIONS,
+    customAuthoringInstructions("DRAFT"),
+    customAuthoringInstructions("REVISE"),
+  ];
+  const others = [
+    CLARIFICATION_INSTRUCTIONS,
+    CHECK_AND_FIX_INSTRUCTIONS,
+    CLEAN_CONFIRM_INSTRUCTIONS,
+    LAZY_CHECKPOINT_CORRECTION_INSTRUCTIONS,
+    ...["CLARIFY", "CHECK_AND_FIX", "CLEAN_CONFIRM"].map(
+      customAuthoringInstructions,
+    ),
+  ];
+  for (const instructions of [...reviewRoles, ...plannerDrafts, ...others]) {
+    assert.equal(
+      instructions.endsWith(`\n${ROLE_RESULT_RULES_INSTRUCTIONS}`),
+      reviewRoles.includes(instructions),
+    );
+    assert.equal(
+      instructions.endsWith(`\n${PLANNER_DRAFT_RESULT_RULES_INSTRUCTIONS}`),
+      plannerDrafts.includes(instructions),
+    );
+    assert.ok(
+      !instructions.includes(ROLE_RESULT_RULES_INSTRUCTIONS) ||
+        reviewRoles.includes(instructions),
+    );
+    assert.ok(
+      !instructions.includes(PLANNER_DRAFT_RESULT_RULES_INSTRUCTIONS) ||
+        plannerDrafts.includes(instructions),
+    );
+  }
 });

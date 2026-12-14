@@ -71,6 +71,25 @@ export function isAdapterDiagnosticClass(value, providers = PROVIDER_REGISTRY) {
   return providers.isDiagnosticClass(value);
 }
 
+// Recovery needs the bounded loss classification without native process facts.
+export function normalizeNativeTurnLoss(
+  backend,
+  value,
+  providers = PROVIDER_REGISTRY,
+) {
+  const failureClass = value?.failureClass;
+  if (!providers.isNativeLossClass(backend, failureClass)) return null;
+  const { checkpoint, outcome, effect, retry } = normalizeFailureRecord(value, [
+    failureClass,
+  ]);
+  return checkpoint === "turn" &&
+    outcome === "ambiguous" &&
+    effect === "possible" &&
+    retry === "terminal"
+    ? { failureClass, checkpoint, outcome, effect, retry }
+    : null;
+}
+
 // Only an actual normalized turn failure can supply a durable diagnosis.
 export function terminalAdapterDiagnostic(
   cause,
@@ -98,6 +117,7 @@ export function terminalAdapterDiagnostic(
 export {
   CLAUDE_BACKEND_ID,
   CLAUDE_FAILURE_CLASSES,
+  CLAUDE_STORAGE_IDENTITY,
   ClaudeAdapterError,
   classifyClaudeFailure,
   createClaudeAdapter,
@@ -134,6 +154,7 @@ export {
   OUTPUT_EXHAUSTED_DISPOSITION,
   PROVIDER_NEUTRAL_LAUNCH_FAILURE_CLASSES,
   RETRY_ELIGIBILITY,
+  SETTINGS_CAPACITY_DIAGNOSTIC_CLASS,
   STRUCTURED_OUTPUT_FAILURE_CLASS,
 } from "./adapter-contract.js";
 export {
@@ -145,3 +166,5 @@ export {
 export const BACKEND_IDS = PROVIDER_REGISTRY.ids;
 
 export { normalizeProviderObservation } from "./observations.js";
+
+export { CODEX_STORAGE_IDENTITY } from "./codex/index.js";

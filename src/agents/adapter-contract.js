@@ -24,8 +24,10 @@ const REQUEST_FIELDS = Object.freeze([
   "session",
   "sessionNaming",
   "signal",
+  "singleNativeTurn",
   "onProcess",
   "onProgress",
+  "onNativeAttemptSettled",
   "onObservation",
   "onCommitExecution",
   "onFreshSession",
@@ -52,6 +54,9 @@ const WORKSPACE_POLICY_PATHS = Object.freeze([
 const MAX_WORKSPACE_PATHS = 256;
 // File selections match persisted directory policy capacity, not permission roots.
 const MAX_INSPECTION_PATHS = 10_000;
+// Include both complete inventories (bootstrap and retained finalization),
+// separately selected guidance, and the project, task, state and infrastructure roots.
+const MAX_GIT_STORAGE_PATHS = 4 * MAX_WORKSPACE_PATHS + 5;
 const MAX_DIRECTORY_STORAGE_PATHS =
   3 + WORKSPACE_POLICY_PATHS.length * MAX_WORKSPACE_PATHS;
 // Two disjoint maximum role inventories, matching pipeline validation capacity.
@@ -66,6 +71,7 @@ const EFFORT_VALUES = new Set([
   "max",
 ]);
 export const EFFORT_DIAGNOSTIC_CLASS = "effort_unsupported";
+export const SETTINGS_CAPACITY_DIAGNOSTIC_CLASS = "operation_settings_capacity";
 export const MODEL_CATALOG_INVALID_DIAGNOSTIC = "model_catalog_invalid";
 export const MODEL_UNAVAILABLE_DIAGNOSTIC = "model_unavailable";
 export const CATALOG_VALIDATED_MODEL = Symbol("catalog-validated model");
@@ -346,7 +352,7 @@ function isFailureClassList(value) {
   );
 }
 
-function normalizeProcessOutcome(value) {
+export function normalizeProcessOutcome(value) {
   if (
     !isRecord(value) ||
     !hasExactFields(value, PROCESS_OUTCOME_FIELDS, []) ||
@@ -931,6 +937,8 @@ export function createAdapterContract({
         typeof value.onSessionNaming !== "function") ||
       (value.onCommitExecution !== undefined &&
         typeof value.onCommitExecution !== "function") ||
+      (value.onNativeAttemptSettled !== undefined &&
+        typeof value.onNativeAttemptSettled !== "function") ||
       (value.onProgress !== undefined &&
         typeof value.onProgress !== "function") ||
       (value.onObservation !== undefined &&
@@ -941,8 +949,11 @@ export function createAdapterContract({
         (!Array.isArray(value.storageForbiddenPaths) ||
           value.storageForbiddenPaths.length >
             (value.workspacePolicy === undefined
-              ? 256
-              : MAX_DIRECTORY_STORAGE_PATHS) ||
+              ? MAX_WORKSPACE_PATHS
+              : MAX_DIRECTORY_STORAGE_PATHS) +
+              (value.access === "workspace-write"
+                ? MAX_GIT_STORAGE_PATHS
+                : 0) ||
           value.storageForbiddenPaths.some(
             (path) =>
               typeof path !== "string" ||
@@ -953,6 +964,11 @@ export function createAdapterContract({
     ) {
       throw optionsError("Execution cancellation boundary is invalid.");
     }
+    if (
+      value.singleNativeTurn !== undefined &&
+      typeof value.singleNativeTurn !== "boolean"
+    )
+      throw optionsError(`${backendName} single-turn limit is invalid.`);
     if (
       typeof value.cwd !== "string" ||
       !isAbsolute(value.cwd) ||
@@ -986,6 +1002,9 @@ export function createAdapterContract({
             ),
       schema: normalizeSchema(value.schema),
       session: normalizeSession(value.session),
+      // Limits the invocation to one native turn: no compaction continuation
+      // or fresh-session recovery.
+      ...(value.singleNativeTurn === true ? { singleNativeTurn: true } : {}),
       ...(value.requiredCheckCommands === undefined
         ? {}
         : {
@@ -1021,6 +1040,9 @@ export function createAdapterContract({
       ...(value.onCommitExecution === undefined
         ? {}
         : { onCommitExecution: value.onCommitExecution }),
+      ...(value.onNativeAttemptSettled === undefined
+        ? {}
+        : { onNativeAttemptSettled: value.onNativeAttemptSettled }),
       ...(value.onProgress === undefined
         ? {}
         : { onProgress: value.onProgress }),

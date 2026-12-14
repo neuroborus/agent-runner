@@ -4,7 +4,9 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { normalizePipelineState } from "../src/workflow-contract.js";
+import { createContentFindingOverride } from "../src/replacement-findings.js";
 import { FINALIZATION_SCHEMA } from "../src/schemas.js";
+import { validationEvidenceFingerprint } from "../src/validation-schedule.js";
 import {
   bootstrapReady,
   checkAndFix,
@@ -13,6 +15,7 @@ import {
   finalizationPassed,
   implementationCompleted,
   reconciliationResolved,
+  reviewFindings,
 } from "./support/index.js";
 
 function modeOptions(mode) {
@@ -69,6 +72,10 @@ for (const mode of ["independent", "lazy"]) {
     assert.equal(
       authorized.reviewResult.fingerprint,
       finalized.finalizedFingerprint,
+    );
+    assert.equal(
+      authorized.reviewResult.validationTupleFingerprint,
+      validationEvidenceFingerprint(finalized.finalizationResult),
     );
     assert.equal(
       authorized.pendingCommit.authorization.expectedContentFingerprint,
@@ -141,6 +148,12 @@ for (const mode of ["independent", "lazy"]) {
           }
         },
       ],
+      [
+        "terminal confirmation of different validation evidence",
+        (state) => {
+          state.reviewResult.validationTupleFingerprint = "0".repeat(64);
+        },
+      ],
       ...(mode === "lazy"
         ? [
             [
@@ -160,14 +173,19 @@ for (const mode of ["independent", "lazy"]) {
     ];
     if (mode === "independent") {
       const overridden = structuredClone(authorized);
+      const {
+        findings: [finding],
+      } = reviewFindings("R1");
+      const grant = createContentFindingOverride(
+        finding,
+        candidate.candidateReviewedFingerprint,
+      );
       overridden.candidateReviewResult.status = "FINDINGS";
       overridden.candidateReviewResult.findingIds = ["R1"];
-      overridden.findingOverrides = [
-        {
-          findingId: "R1",
-          fingerprint: candidate.candidateReviewedFingerprint,
-        },
+      overridden.candidateReviewResult.findingFingerprints = [
+        grant.contentFindingFingerprint,
       ];
+      overridden.findingOverrides = [grant];
       assert.doesNotThrow(() => normalizePipelineState(overridden));
       overridden.findingOverrides[0].fingerprint =
         finalized.finalizedFingerprint;

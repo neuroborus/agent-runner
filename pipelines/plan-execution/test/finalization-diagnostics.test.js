@@ -18,6 +18,7 @@ import {
   finalizationUnavailable,
   finalizationWithTrustedCheck,
   implementationCompleted,
+  implementationProductDecision,
   reconciliationResolved,
   trustedValidationSnapshot,
 } from "./support/index.js";
@@ -64,7 +65,14 @@ function rejectsWith(payload, expected, options) {
 
 test("finalization violations identify trusted fields without rejected values", () => {
   const passed = finalizationPassed();
+  const failed = finalizationFailed("F1");
   const check = passed.checks[0];
+  const blockedCheck = {
+    checkId: "C2",
+    command: "node --check source.js",
+    status: "BLOCKED",
+    evidence: ["The required formatter could not run with read-only access."],
+  };
   const checkPatch = (patch) => ({
     ...passed,
     checks: [{ ...check, ...patch }],
@@ -145,6 +153,18 @@ test("finalization violations identify trusted fields without rejected values", 
       "finalization-status-checks",
     ],
     [
+      {
+        ...failed,
+        requiredChecks: [
+          ...failed.requiredChecks,
+          { id: blockedCheck.checkId, command: blockedCheck.command },
+        ],
+        checks: [...failed.checks, blockedCheck],
+      },
+      "checks",
+      "finalization-status-checks",
+    ],
+    [
       { ...passed, issues: finalizationFailed("F1").issues },
       "issues",
       "finalization-status-issues",
@@ -153,7 +173,6 @@ test("finalization violations identify trusted fields without rejected values", 
   for (const [payload, field, constraint] of cases)
     rejectsWith(payload, [diagnostic(field, constraint)]);
 
-  const failed = finalizationFailed("F1");
   for (const [patch, field, constraint] of [
     [{ id: PRIVATE }, "id", "finalization-issue-id"],
     [{ command: "" }, "command", "nonempty-plain-text-up-to-4000-characters"],
@@ -257,10 +276,24 @@ test("reserved placeholders require NOT_RUN and preserve ordered identity", () =
 
 test("distinct finalization diagnostics survive interruption and Runner replacement", async (t) => {
   const trustedValidation = trustedValidationSnapshot();
-  const passed = finalizationWithTrustedCheck(trustedValidation);
+  const reserved = finalizationWithTrustedCheck(trustedValidation);
+  const command = "node --check source.js";
+  const passed = {
+    ...reserved,
+    requiredChecks: [{ id: "C1", command }, reserved.requiredChecks[1]],
+    checks: [
+      {
+        checkId: "C1",
+        command,
+        status: "PASS",
+        evidence: ["The focused syntax check exited 0."],
+      },
+      reserved.checks[1],
+    ],
+  };
   const invalid = (patch) => ({
     ...passed,
-    checks: [patch.checks[0], passed.checks[1]],
+    checks: [{ ...passed.checks[0], ...patch }, passed.checks[1]],
   });
   const bootstrap = (role) => ({
     ...bootstrapReady(role),
@@ -277,8 +310,8 @@ test("distinct finalization diagnostics survive interruption and Runner replacem
     reviewer: [bootstrap("Reviewer")],
     workWorker: [
       implementationCompleted(),
-      invalid(malformed({ id: true })),
-      invalid(malformed({ evidence: true })),
+      invalid({ checkId: PRIVATE }),
+      invalid({ evidence: [] }),
       passed,
     ],
     onTrustedValidation(options) {
@@ -347,11 +380,68 @@ test("distinct finalization diagnostics survive interruption and Runner replacem
   assert.equal(requests.length, 3);
   const correction = requests.at(-1);
   assert.equal(correction.access, "read-only");
-  assert.match(correction.prompt, /checks\[0\]\.evidence/u);
-  assert.doesNotMatch(
-    correction.prompt + correction.recoveryPrompt,
-    /PRIVATE_REJECTED_VALUE/u,
+  assert.equal(correction.session, undefined);
+  for (const prompt of [correction.prompt, correction.recoveryPrompt]) {
+    assert.match(prompt, /checks\[0\]\.evidence/u);
+    assert.match(
+      prompt,
+      /Each agent-owned check in the replacement needs its own direct evidence from this turn/u,
+    );
+    assert.match(prompt, /BLOCKED pauses before any trusted execution/u);
+    assert.doesNotMatch(
+      prompt,
+      /Run the complete project finalization procedure in this dedicated turn|PRIVATE_REJECTED_VALUE/u,
+    );
+  }
+});
+
+test("a read-only correction can report a product decision with an active trusted check", async (t) => {
+  const trustedValidation = trustedValidationSnapshot();
+  const { requiredChecks } = finalizationWithTrustedCheck(trustedValidation);
+  const bootstrap = (role) => ({ ...bootstrapReady(role), requiredChecks });
+  const decision = {
+    ...finalizationUnavailable("SKILL_MISSING"),
+    ...implementationProductDecision(),
+    skillPath: "",
+  };
+  let executed = 0;
+  const fixture = await createFixture(t, {
+    trustedValidation,
+    worker: [
+      clarificationReady(),
+      bootstrap("Worker"),
+      reconciliationResolved(),
+    ],
+    reviewer: [bootstrap("Reviewer")],
+    workWorker: [implementationCompleted(), finalizationPassed(), decision],
+    onTrustedValidation() {
+      executed += 1;
+    },
+  });
+
+  const paused = await fixture.run({ trustedChecks: ["service-check"] });
+  assert.equal(paused.pipelineState.workflowState, "WAITING_FOR_USER");
+  assert.equal(paused.pause.reason, "product_decision_required");
+  assert.equal(paused.pipelineState.pendingEdit.suspendedState, "IMPLEMENT");
+  assert.equal(paused.pipelineState.pendingFinalizationCorrection, null);
+  assert.equal(paused.pipelineState.finalizationResult, null);
+  assert.deepEqual(
+    fixture.transitions.find(
+      ({ options }) => options.activity?.kind === "finalization-correction",
+    ).patch.pipelineState.pendingFinalizationCorrection.diagnostics,
+    [
+      contextual(
+        diagnostic("requiredChecks", "includes-runner-trusted-commands"),
+      ),
+    ],
   );
+  assert.deepEqual(
+    fixture.calls.worker
+      .filter(({ schema }) => schema === FINALIZATION_SCHEMA)
+      .map(({ access }) => access),
+    ["workspace-write", "read-only"],
+  );
+  assert.equal(executed, 0);
 });
 
 for (const [name, invalid, attempts, field, constraint] of [
@@ -393,7 +483,22 @@ for (const [name, invalid, attempts, field, constraint] of [
     const failed = fixture.currentRun;
     assert.equal(failed.pipelineState.workflowState, "FAILED");
     assertRun(failed);
-    assert.equal(failed.pipelineState.finalizationCorrections.length, attempts);
+    const { finalizationCorrections, pendingFinalizationCorrection } =
+      failed.pipelineState;
+    assert.deepEqual(
+      finalizationCorrections.map(({ attempt }) => attempt),
+      Array.from({ length: attempts }, (_, index) => index + 1),
+    );
+    assert.deepEqual(
+      pendingFinalizationCorrection,
+      finalizationCorrections.at(-1),
+    );
+    assert.equal(
+      fixture.transitions.filter(
+        ({ options }) => options.activity?.kind === "finalization-correction",
+      ).length,
+      attempts,
+    );
     assert.deepEqual(
       failed.pause.diagnostic,
       contextual(diagnostic(field, constraint)),

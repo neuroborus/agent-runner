@@ -9,12 +9,14 @@ import {
 } from "../src/index.js";
 import { normalizePipelineState } from "../src/workflow-contract.js";
 import { candidateGatePassed, commitGatePassed } from "../src/gate-evidence.js";
+import { createContentFindingOverride } from "../src/replacement-findings.js";
 import {
   CANDIDATE_CLEAN_CONFIRM_SCHEMA,
   CANDIDATE_REVIEW_SCHEMA,
   CHECK_AND_FIX_SCHEMA,
   FINDING_RESOLUTION_SCHEMA,
   FINALIZATION_SCHEMA,
+  REVIEW_SCHEMA,
 } from "../src/schemas.js";
 import {
   findingArbitration,
@@ -28,6 +30,7 @@ import {
   cleanConfirmationFindings,
   createFixture,
   finalizationPassed,
+  hash,
   implementationCompleted,
   reconciliationDisagreement,
   reconciliationResolved,
@@ -40,6 +43,43 @@ const work = () => [
   checkAndFix(),
   finalizationPassed(),
 ];
+
+async function createFindingCountFixture(t, options) {
+  const fixture = await createFixture(t, {
+    mode: "combined",
+    modeSettings: {
+      maxFixRoundsPerStep: 10,
+      maxSameFindingRounds: 2,
+      stagnationWindowRounds: 8,
+    },
+    ...options,
+  });
+  const runWorker = fixture.runtime.adapters.worker.run;
+  let repairs = 0;
+  fixture.runtime.adapters.worker.run = async (request) => {
+    const response = await runWorker(request);
+    if (
+      request.schema === CHECK_AND_FIX_SCHEMA &&
+      response.structured.status === "CHANGED"
+    )
+      await writeFile(join(request.cwd, "repair.txt"), `Repair ${++repairs}\n`);
+    return response;
+  };
+  return fixture;
+}
+
+function assertPrimaryFindingPause(fixture, paused, finding, checkTurns) {
+  assert.equal(paused.pause.reason, "no_progress");
+  assert.equal(paused.pause.resumeState, "CHECK_AND_FIX");
+  assert.deepEqual(paused.pause.findingIds, [finding.id]);
+  assert.deepEqual(paused.pipelineState.primaryFindings, [finding]);
+  assert.deepEqual(paused.pipelineState.sameFindingRounds, { [finding.id]: 2 });
+  assert.equal(
+    fixture.calls.worker.filter(({ schema }) => schema === CHECK_AND_FIX_SCHEMA)
+      .length,
+    checkTurns,
+  );
+}
 
 test("combined binds both candidate gates before formatting and Reviewer terminal confirmation", async (t) => {
   const turns = [];
@@ -117,9 +157,8 @@ test("combined binds both candidate gates before formatting and Reviewer termina
 });
 
 test("combined self findings go directly to fixing; independent repairs reconverge both gates", async (t) => {
-  let fixes = 0;
-  const fixture = await createFixture(t, {
-    mode: "combined",
+  const fixture = await createFindingCountFixture(t, {
+    modeSettings: {},
     workWorker: [
       implementationCompleted(),
       checkAndFix(),
@@ -136,11 +175,8 @@ test("combined self findings go directly to fixing; independent repairs reconver
       if (
         request.schema === CHECK_AND_FIX_SCHEMA &&
         fixture.currentRun.pipelineState.primaryFindings.length > 0
-      ) {
+      )
         assert.deepEqual(fixture.currentRun.pipelineState.findings, []);
-        await writeFile(join(request.cwd, "self-fix.txt"), "fixed\n");
-        fixes++;
-      }
       if (request.schema === FINDING_RESOLUTION_SCHEMA) {
         assert.match(request.prompt, /R2/u);
         await writeFile(join(request.cwd, "review-fix.txt"), "fixed\n");
@@ -149,7 +185,14 @@ test("combined self findings go directly to fixing; independent repairs reconver
   });
   const result = await fixture.run();
   assert.equal(result.pipelineState.workflowState, "DONE");
-  assert.equal(fixes, 1);
+  assert.equal(
+    fixture.transitions.filter(
+      ({ options }) =>
+        options.activity?.phase === "check-and-fix" &&
+        options.activity.kind === "changed",
+    ).length,
+    1,
+  );
   assert.equal(
     fixture.calls.worker.filter(
       ({ schema }) => schema === FINDING_RESOLUTION_SCHEMA,
@@ -232,15 +275,360 @@ test("combined primary exhaustion cannot be overridden or arbitrated", async (t)
   );
 });
 
+test("combined fixes a new payload under the same ID and pauses on its exact repeat", async (t) => {
+  const first = cleanConfirmationFindings("R1");
+  const next = {
+    ...first,
+    findings: [
+      { ...first.findings[0], reason: "A different condition fails." },
+    ],
+  };
+  const fixture = await createFindingCountFixture(t, {
+    workWorker: [
+      implementationCompleted(),
+      checkAndFix("CHANGED"),
+      checkAndFix(),
+      first,
+      checkAndFix("CHANGED"),
+      checkAndFix(),
+      next,
+      checkAndFix("CHANGED"),
+      checkAndFix(),
+      next,
+    ],
+  });
+
+  assertPrimaryFindingPause(fixture, await fixture.run(), next.findings[0], 6);
+});
+
+const blockedCheckAndFix = () => ({
+  ...checkAndFix(),
+  status: "BLOCKED",
+  summary: "",
+  reason: "The external resource is unavailable.",
+  evidence: ["The synthetic resource is offline."],
+});
+
+for (const hasReport of [true, false]) {
+  test(`combined resumes a saved Worker count ${hasReport ? "with a matching report" : "without finding reports"}`, async (t) => {
+    const confirmation = cleanConfirmationFindings("R1");
+    const fixture = await createFindingCountFixture(t, {
+      workWorker: [
+        implementationCompleted(),
+        checkAndFix("CHANGED"),
+        checkAndFix(),
+        confirmation,
+        checkAndFix("CHANGED"),
+        blockedCheckAndFix(),
+        checkAndFix(),
+        confirmation,
+      ],
+    });
+
+    const paused = await fixture.run();
+    assert.equal(paused.pause.reason, "environment_blocked");
+    const saved = paused.pipelineState;
+    assert.equal(saved.pendingCorrection, true);
+    assert.deepEqual(saved.sameFindingRounds, { R1: 1 });
+    // Older repairs could publish the count without the active payload.
+    fixture.persistPipelineState({
+      ...saved,
+      primaryFindings: [],
+      workReports: hasReport
+        ? saved.workReports
+        : saved.workReports.filter(({ findings }) => findings === undefined),
+    });
+
+    assertPrimaryFindingPause(
+      fixture,
+      await fixture.run(),
+      confirmation.findings[0],
+      5,
+    );
+  });
+}
+
+test("combined retains a versioned Worker count across a blocked partial repair", async (t) => {
+  const confirmation = cleanConfirmationFindings("R1");
+  let writePartialRepair = false;
+  const fixture = await createFindingCountFixture(t, {
+    workWorker: [
+      implementationCompleted(),
+      checkAndFix("CHANGED"),
+      checkAndFix(),
+      confirmation,
+      blockedCheckAndFix(),
+      blockedCheckAndFix(),
+      checkAndFix(),
+      confirmation,
+    ],
+    async onRoleRun(role, request) {
+      if (request.schema === CHECK_AND_FIX_SCHEMA && writePartialRepair) {
+        writePartialRepair = false;
+        await writeFile(join(request.cwd, "partial.txt"), "Partial repair\n");
+      }
+    },
+  });
+  const saved = await fixture.run();
+  assert.equal(saved.pause.reason, "environment_blocked");
+  const state = saved.pipelineState;
+  fixture.persistPipelineState({
+    ...state,
+    replacementExecution: {
+      ...state.replacementExecution,
+      inputChanges: [
+        {
+          before: hash("pre-answer inputs"),
+          after: hash("accepted inputs"),
+          checkpoint: "CHECK_AND_FIX",
+          revision: 0,
+          validation: null,
+          reports: [],
+        },
+      ],
+    },
+  });
+
+  writePartialRepair = true;
+  const blocked = await fixture.run();
+  assert.equal(blocked.pause.reason, "environment_blocked");
+  assert.equal(blocked.counters.fixRounds, saved.counters.fixRounds + 1);
+  assert.deepEqual(
+    blocked.pipelineState.primaryFindings,
+    confirmation.findings,
+  );
+  assert.deepEqual(blocked.pipelineState.sameFindingRounds, { R1: 1 });
+  assertPrimaryFindingPause(
+    fixture,
+    await fixture.run(),
+    confirmation.findings[0],
+    5,
+  );
+});
+
+for (const hasReport of [true, false]) {
+  test(`combined keeps a Reviewer's same-ID count out of primary convergence ${hasReport ? "with an earlier Worker report" : "without finding reports"}`, async (t) => {
+    const confirmation = cleanConfirmationFindings("R1");
+    const reviewer = reviewFindings("R1");
+    reviewer.findings[0].problem = "A separate Reviewer blocker remains.";
+    const fixture = await createFindingCountFixture(t, {
+      workWorker: [
+        implementationCompleted(),
+        checkAndFix("CHANGED"),
+        checkAndFix(),
+        confirmation,
+        checkAndFix("CHANGED"),
+        checkAndFix(),
+        cleanConfirmation(),
+        resolution({ id: "R1", decision: "FIX" }),
+        blockedCheckAndFix(),
+        checkAndFix(),
+        confirmation,
+        checkAndFix("CHANGED"),
+        checkAndFix(),
+        cleanConfirmation(),
+        finalizationPassed(),
+      ],
+      workReviewer: [reviewer],
+    });
+
+    const paused = await fixture.run();
+    assert.equal(paused.pause.reason, "environment_blocked");
+    const saved = paused.pipelineState;
+    assert.equal(saved.pendingCorrection, true);
+    assert.deepEqual(saved.sameFindingRounds, { R1: 1 });
+    assert.deepEqual(saved.previousFindings, reviewer.findings);
+    if (!hasReport)
+      fixture.persistPipelineState({
+        ...saved,
+        workReports: saved.workReports.filter(
+          ({ findings }) => findings === undefined,
+        ),
+      });
+
+    const completed = await fixture.run();
+    assert.equal(completed.pipelineState.workflowState, "DONE");
+    const states = fixture.transitions.flatMap(({ patch }) =>
+      patch?.pipelineState ? [patch.pipelineState] : [],
+    );
+    const reviewedCandidates = states.filter(
+      ({ workflowState }) => workflowState === "REVIEW",
+    );
+    for (const candidate of reviewedCandidates)
+      assert.deepEqual(candidate.sameFindingRounds, {});
+    const finalized = states.find(
+      ({ workflowState }) => workflowState === "CONFIRM",
+    );
+    assert.equal(candidateGatePassed(finalized), true);
+    assert.equal(
+      finalized.candidateConfirmationFingerprint,
+      finalized.candidateReviewedFingerprint,
+    );
+    assert.deepEqual(
+      fixture.calls.reviewer
+        .filter(({ schema }) =>
+          [CANDIDATE_REVIEW_SCHEMA, REVIEW_SCHEMA].includes(schema),
+        )
+        .map(({ schema }) => schema),
+      [CANDIDATE_REVIEW_SCHEMA, CANDIDATE_REVIEW_SCHEMA, REVIEW_SCHEMA],
+    );
+  });
+}
+
+test("combined clean resume retires a Worker count with conflicting payload reports", async (t) => {
+  const first = cleanConfirmationFindings("R1");
+  const next = cleanConfirmationFindings("R1");
+  next.findings[0].reason = "A different condition fails.";
+  const fixture = await createFindingCountFixture(t, {
+    workWorker: [
+      implementationCompleted(),
+      checkAndFix("CHANGED"),
+      checkAndFix(),
+      first,
+      checkAndFix("CHANGED"),
+      checkAndFix(),
+      next,
+      blockedCheckAndFix(),
+      checkAndFix(),
+      cleanConfirmation(),
+      finalizationPassed(),
+    ],
+    async onRoleRun(role, request) {
+      if (
+        request.schema === CHECK_AND_FIX_SCHEMA &&
+        fixture.currentRun.pipelineState.primaryFindings[0]?.reason ===
+          next.findings[0].reason
+      )
+        await writeFile(join(request.cwd, "partial.txt"), "Partial repair\n");
+    },
+  });
+
+  const paused = await fixture.run();
+  assert.equal(paused.pause.reason, "environment_blocked");
+  const saved = paused.pipelineState;
+  assert.deepEqual(saved.sameFindingRounds, { R1: 1 });
+  assert.deepEqual(
+    saved.workReports
+      .filter(({ phase }) => phase === "CLEAN_CONFIRM")
+      .map(({ findings }) => findings),
+    [first.findings, next.findings],
+  );
+  // Older checkpoints could retain only the count and conflicting reports.
+  fixture.persistPipelineState({ ...saved, primaryFindings: [] });
+
+  assert.equal((await fixture.run()).pipelineState.workflowState, "DONE");
+  const review = fixture.transitions.find(
+    ({ patch }) => patch?.pipelineState.workflowState === "REVIEW",
+  ).patch.pipelineState;
+  assert.deepEqual(review.sameFindingRounds, {});
+});
+
+for (const outcome of ["CHANGED", "BLOCKED"]) {
+  test(`combined journals a ${outcome} repair without charging its Worker count to the Reviewer`, async (t) => {
+    const confirmation = cleanConfirmationFindings("R1");
+    const reviewer = reviewFindings("R1");
+    reviewer.findings[0].problem = "A separate Reviewer blocker remains.";
+    let beforeRepair;
+    const fixture = await createFindingCountFixture(t, {
+      modeSettings: {
+        maxFixRoundsPerStep: 10,
+        maxSameFindingRounds: 3,
+        stagnationWindowRounds: 8,
+      },
+      workWorker: [
+        implementationCompleted(),
+        checkAndFix("CHANGED"),
+        checkAndFix(),
+        cleanConfirmation(),
+        resolution({ id: "R1", decision: "FIX" }),
+        checkAndFix(),
+        confirmation,
+        checkAndFix("CHANGED"),
+        checkAndFix(),
+        confirmation,
+        outcome === "CHANGED" ? checkAndFix("CHANGED") : blockedCheckAndFix(),
+        ...(outcome === "CHANGED" ? [blockedCheckAndFix()] : []),
+        checkAndFix(),
+        confirmation,
+      ],
+      workReviewer: [reviewer],
+      async onRoleRun(role, request) {
+        if (
+          request.schema !== CHECK_AND_FIX_SCHEMA ||
+          fixture.currentRun.pipelineState.sameFindingRounds.R1 !== 2 ||
+          beforeRepair !== undefined
+        )
+          return;
+        beforeRepair = fixture.currentRun;
+        if (outcome === "BLOCKED")
+          await writeFile(join(request.cwd, "partial.txt"), "Partial repair\n");
+      },
+    });
+    const transition = fixture.runtime.transition.bind(fixture.runtime);
+    fixture.runtime.transition = (patch, options) => {
+      const before = fixture.currentRun;
+      planExecutionPipeline.assertProposedTransition(
+        before,
+        { ...before, ...patch },
+        options.activity,
+      );
+      return transition(patch, options);
+    };
+
+    const paused = await fixture.run();
+    assert.equal(paused.pause.reason, "environment_blocked");
+    assert.deepEqual(
+      beforeRepair.pipelineState.primaryFindings,
+      confirmation.findings,
+    );
+    assert.deepEqual(beforeRepair.pipelineState.sameFindingRounds, { R1: 2 });
+    assert.equal(
+      paused.counters.fixRounds,
+      beforeRepair.counters.fixRounds + 1,
+    );
+    assert.equal(
+      paused.counters.correctionRounds,
+      beforeRepair.counters.correctionRounds,
+    );
+    const decisions = paused.pipelineState.findingHistory.decisions;
+    assert.deepEqual(
+      decisions,
+      beforeRepair.pipelineState.findingHistory.decisions,
+    );
+    assert.deepEqual(decisions[0].sameFindingRounds, { R1: 1 });
+    assert.equal(paused.pipelineState.workReports.at(-1).status, "BLOCKED");
+    assert.deepEqual(
+      paused.pipelineState.primaryFindings,
+      confirmation.findings,
+    );
+    assert.deepEqual(paused.pipelineState.sameFindingRounds, { R1: 2 });
+    assert.equal(paused.pipelineState.candidateConfirmationFingerprint, null);
+    assert.equal(paused.pipelineState.candidateReviewResult, null);
+    assert.equal(paused.pipelineState.finalizationResult, null);
+    const reconciled = fixture.transitions.find(
+      ({ patch }) =>
+        patch?.pipelineState.repositoryBaseline?.contentFingerprint ===
+        paused.pipelineState.repositoryBaseline.contentFingerprint,
+    ).patch.pipelineState;
+    assert.deepEqual(reconciled.primaryFindings, confirmation.findings);
+    assert.deepEqual(reconciled.sameFindingRounds, { R1: 2 });
+
+    const resumed = await fixture.run();
+    assert.equal(resumed.pause.reason, "no_progress");
+    assert.equal(resumed.pause.resumeState, "CHECK_AND_FIX");
+    assert.deepEqual(resumed.pause.findingIds, ["R1"]);
+    assert.equal(
+      resumed.counters.correctionRounds,
+      paused.counters.correctionRounds + 1,
+    );
+    assert.deepEqual(resumed.pipelineState.sameFindingRounds, { R1: 3 });
+    assert.deepEqual(resumed.pipelineState.findingHistory.decisions, decisions);
+  });
+}
+
 for (const correcting of [false, true]) {
   test(`combined unchanged BLOCKED ${correcting ? "clears pending output correction atomically" : "retains its candidate without charging a repair"}`, async (t) => {
-    const blocked = {
-      ...checkAndFix(),
-      status: "BLOCKED",
-      summary: "",
-      reason: "The external resource is unavailable.",
-      evidence: ["The synthetic resource is offline."],
-    };
+    const blocked = blockedCheckAndFix();
     const fixture = await createFixture(t, {
       mode: "combined",
       workWorker: [
@@ -424,10 +812,28 @@ test("combined exact finding override still requires both candidate gates", asyn
   );
   assert.equal(result.pipelineState.workflowState, "DONE");
   assert.deepEqual(result.pipelineState.findingOverrides, [
-    { findingId: "R1", fingerprint: result.pipelineState.reviewedFingerprint },
+    createContentFindingOverride(
+      paused.pipelineState.findings[0],
+      result.pipelineState.reviewedFingerprint,
+    ),
   ]);
   assert.equal(result.pipelineState.candidateReviewResult.status, "FINDINGS");
   assert.equal(candidateGatePassed(result.pipelineState), true);
+  assert.equal(
+    candidateGatePassed({
+      ...result.pipelineState,
+      findingOverrides: [
+        createContentFindingOverride(
+          {
+            ...paused.pipelineState.findings[0],
+            problem: "A different finding.",
+          },
+          result.pipelineState.reviewedFingerprint,
+        ),
+      ],
+    }),
+    false,
+  );
   assert.ok(result.counters.fixRounds >= counters.fixRounds);
   assert.equal(
     fixture.calls.worker.filter(

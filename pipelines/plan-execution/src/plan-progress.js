@@ -31,13 +31,13 @@ export function projectPlanProgress(run) {
       const revision = revisions.findLast(
         (entry) => entry.originalStep === originalStep,
       );
+      // A read-only projection cannot re-establish a receipt's measured scope
+      // binding, so a SPLIT without its own published revision stays withheld.
+      const reasonWithheld =
+        attempt?.result?.decision === "SPLIT" &&
+        revision?.assessmentAttempt !== lineage.attempts.length;
       const proposalPlan =
-        revision && !revision.accepted
-          ? revision.replacementPlan
-          : attempt?.result?.decision === "SPLIT" &&
-              revision?.assessmentAttempt !== lineage.attempts.length
-            ? attempt.result.replacementPlan
-            : null;
+        revision && !revision.accepted ? revision.replacementPlan : null;
       const replacements = authority.mapping.flatMap((entry, index) =>
         entry.originalStep !== originalStep
           ? []
@@ -99,7 +99,8 @@ export function projectPlanProgress(run) {
             }
           : null,
         decision: attempt?.result?.decision ?? null,
-        reason: attempt?.result?.reason ?? null,
+        reason: reasonWithheld ? null : (attempt?.result?.reason ?? null),
+        reasonWithheld,
         head: accepted ? null : replacements[0].head,
         replacements: accepted ? replacements : [],
         proposedReplacements:
@@ -122,6 +123,9 @@ export function projectPlanProgress(run) {
     originalSteps,
   };
 }
+
+const REASON_WITHHELD =
+  "Reason withheld until its replacement proposal is published.";
 
 const inline = (value) =>
   String(value)
@@ -151,7 +155,7 @@ export function renderPlanProgress(run) {
       "",
       `[^${note}]: Measurement: ${entry.measurement ? `${entry.measurement.changedLines} changed text lines; ${entry.measurement.binaryFiles} binary files; ${entry.measurement.gitlinks} gitlinks` : "not assessed"}.`,
       `    Target: ${progress.preferredCommitLineLimit}; assessment threshold: >${progress.threshold}.`,
-      `    Decision: ${entry.decision ?? "pending"}. Reason: ${entry.reason ? inline(entry.reason) : "No size decision recorded"}.`,
+      `    Decision: ${entry.decision ?? "pending"}. ${entry.reasonWithheld ? REASON_WITHHELD : `Reason: ${entry.reason ? inline(entry.reason) : "No size decision recorded"}.`}`,
     );
     if (entry.replacements.length || entry.proposedReplacements.length)
       lines.push("");

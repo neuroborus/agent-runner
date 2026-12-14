@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import {
-  lstat,
   mkdir,
   mkdtemp,
   readFile,
@@ -15,6 +14,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
+import { listValidationFiles } from "../scripts/validation-files.js";
 import { assertPackagedRoutes, scanMarkdown } from "./support/index.js";
 
 const executeFile = promisify(execFile);
@@ -26,37 +26,6 @@ const TOPICAL_LIMIT = 1000;
 const MARKDOWN = /\.(?:md|markdown)$/iu;
 const README = /^readme\.(?:md|markdown)$/iu;
 const URL_SCHEME = /^(?:[a-z][a-z\d+.-]*:|\/\/)/iu;
-
-async function listDocumentationTargets(repositoryPath) {
-  const { stdout } = await executeFile(
-    "git",
-    ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-    { cwd: repositoryPath, maxBuffer: 16 * 1024 * 1024 },
-  );
-  const paths = [...new Set(stdout.split("\0"))].filter(Boolean);
-  const entries = new Map();
-  const directories = new Set(["."]);
-  function inspect(path) {
-    if (!entries.has(path)) entries.set(path, inspectEntry(path));
-    return entries.get(path);
-  }
-  async function inspectEntry(path) {
-    const parent = posix.dirname(path);
-    if (parent !== ".") {
-      if (!(await inspect(parent))?.isDirectory()) return;
-      directories.add(parent);
-    }
-    try {
-      return await lstat(join(repositoryPath, path));
-    } catch (error) {
-      if (error?.code !== "ENOENT") throw error;
-    }
-  }
-  const regular = await Promise.all(
-    paths.map(async (path) => (await inspect(path))?.isFile()),
-  );
-  return { files: paths.filter((_, index) => regular[index]), directories };
-}
 
 function countLines(text) {
   return (
@@ -77,7 +46,7 @@ function compare(left, right) {
 }
 
 async function checkDocumentation(repositoryPath) {
-  const { files, directories } = await listDocumentationTargets(repositoryPath);
+  const { files, directories } = await listValidationFiles(repositoryPath);
   const fileSet = new Set(files);
   const documents = new Map();
   for (const path of files.filter((file) => MARKDOWN.test(file))) {

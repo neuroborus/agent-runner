@@ -8,4 +8,8 @@ export {
   validateClaudeExecutionOptions,
 } from "./adapter.js";
 
-export { CLAUDE_STORAGE_IDENTITY, recoverClaudeStorage } from "./storage.js";
+export {
+  CLAUDE_STORAGE_IDENTITY,
+  reconcileClaudeStorageAbsence,
+  recoverClaudeStorage,
+} from "./storage.js";

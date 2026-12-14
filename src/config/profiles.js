@@ -4,14 +4,13 @@ export function selectedProfile(configuration, selection, path) {
   if (selection === CURRENT) {
     return null;
   }
-  const profile = configuration.profiles[selection];
-  if (profile === undefined) {
+  if (!Object.hasOwn(configuration.profiles, selection)) {
     throw new ConfigurationError(
       `${path} selects unknown profile: ${selection}.`,
       { code: "ERR_UNKNOWN_PROFILE" },
     );
   }
-  return profile;
+  return configuration.profiles[selection];
 }
 
 export function profileImplementation(profile, providers) {

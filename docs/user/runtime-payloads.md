@@ -37,8 +37,9 @@ admission boundary. Activation is deferred while positively associated users
 of another payload remain alive; an unverifiable owner remains blocking.
 Unrelated host processes are neither enumerated nor signaled. Explicit runtime
 activation selects a verified payload or durably queues it for the next safe
-admission. A racing obsolete start cannot bypass that selection. Previous
-payloads and saved progress remain intact. Resume remains an explicit operation
+admission; until then, new launches keep using the active payload. A racing
+obsolete start cannot bypass that selection. Previous payloads and saved
+progress remain intact. Resume remains an explicit operation
 using supported leased migrations and the run's original frozen configuration;
 unknown forward versions fail without modifying progress. The root capability
 adds no public update command, automatic update, migration or resume authority.

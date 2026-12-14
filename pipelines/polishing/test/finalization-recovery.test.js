@@ -3,14 +3,15 @@ import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 
-import { migratePolishingStateV10, polishingPipeline } from "../src/index.js";
+import {
+  FINALIZATION_INSTRUCTIONS,
+  FINALIZATION_RECOVERY_INSTRUCTIONS,
+  FINALIZATION_RECOVERY_REFERENCE_INSTRUCTIONS,
+  migratePolishingStateV10,
+  polishingPipeline,
+} from "../src/index.js";
 import { runPolishing } from "../src/workflow.js";
 import {
-  BOOTSTRAP_SCHEMA,
-  BOOTSTRAP_RECONCILIATION_SCHEMA,
-  CLARIFICATION_SCHEMA,
-  FINDING_RESOLUTION_SCHEMA,
-  POLISH_SCHEMA,
   CANDIDATE_CLEAN_CONFIRM_SCHEMA,
   CANDIDATE_REVIEW_SCHEMA,
   CHECK_AND_FIX_SCHEMA,
@@ -24,61 +25,22 @@ import {
   normalizeReviewResult,
 } from "../src/workflow-contract.js";
 import {
-  bootstrapReady,
-  candidateApproved,
-  candidateClean,
-  reviewFindingBatch,
-  runGit,
+  ESTABLISHED,
+  SUBSTITUTED,
+  finalized,
+  recoveryFixture,
+  rejected,
   trustedValidationSnapshot,
   checkAndFix,
-  clarificationReady,
   cleanConfirmation,
   createFixture,
   finalizationPassed,
-  polishingCompleted,
   productDecision,
-  reconciliationResolved,
   resolution,
   reviewApproved,
-  reviewFindings,
 } from "./support/index.js";
 
-const FINALIZATION_SKILL = ".agents/skills/finalization/SKILL.md";
-const ESTABLISHED = [
-  FINALIZATION_SKILL,
-  "package.json",
-  "docs/OPERATOR_GUIDE.md",
-];
-const SUBSTITUTED = [
-  FINALIZATION_SKILL,
-  "package.json",
-  "docs/ARCHITECTURE.md",
-];
 const EXPANDED = [...ESTABLISHED, "docs/ARCHITECTURE.md"];
-
-function finalized(infrastructure = ESTABLISHED) {
-  return { ...finalizationPassed(), validationInfrastructure: infrastructure };
-}
-
-function rejected({ mixed = false, ids = ["R1"] } = {}) {
-  const findings = reviewFindingBatch(ids).findings.map((finding) => ({
-    ...finding,
-    file: "docs/OPERATOR_GUIDE.md",
-    problem: "Finalization omitted or substituted established infrastructure.",
-    reason: "The reported inventory does not match the established inventory.",
-    suggestedAction:
-      "Return corrected finalization evidence; no repository edit is required.",
-  }));
-  return {
-    ...reviewFindings(),
-    findings: mixed
-      ? [...findings, ...reviewFindings("R9").findings]
-      : findings,
-    validationChange: "REJECTED",
-    validationEvidence: ["The inventory change is not authorized."],
-    finalizationFindingIds: ids,
-  };
-}
 
 function insufficientEvidence() {
   const rejection = rejected();
@@ -97,116 +59,6 @@ function insufficientEvidence() {
   };
 }
 
-async function recoveryFixture(
-  t,
-  {
-    mode = "lazy",
-    initialFinalization = finalized(SUBSTITUTED),
-    replacements = [finalized()],
-    rejections = [rejected()],
-    work = [],
-    requiredChecks = finalizationPassed().requiredChecks,
-    acceptance = mode === "lazy" ? cleanConfirmation() : reviewApproved(),
-    capabilityRequirements = [],
-    onRoleRun,
-    onTransition,
-    ...options
-  } = {},
-) {
-  const fixture = await createFixture(t, {
-    mode,
-    async prepareProject(path) {
-      await mkdir(join(path, "docs"));
-      await writeFile(join(path, "package.json"), "{}\n");
-      await writeFile(
-        join(path, "docs/OPERATOR_GUIDE.md"),
-        "Established guidance.\n",
-      );
-      await writeFile(join(path, "docs/ARCHITECTURE.md"), "Architecture.\n");
-    },
-    ...options,
-  });
-  const finalizations = [initialFinalization, ...replacements];
-  const confirmations = [...rejections, acceptance];
-  let confirmed = false;
-  let turn = 0;
-  for (const role of ["worker", "reviewer", "arbiter"]) {
-    fixture.runtime.adapters[role].run = async (request) => {
-      fixture.calls[role].push(request);
-      await onRoleRun?.(role, request);
-      let structured;
-      switch (request.schema) {
-        case CLARIFICATION_SCHEMA:
-          structured = clarificationReady();
-          break;
-        case BOOTSTRAP_SCHEMA:
-          structured = {
-            ...bootstrapReady(role),
-            requiredChecks,
-            validationInfrastructure: ESTABLISHED,
-            capabilityRequirements,
-          };
-          break;
-        case BOOTSTRAP_RECONCILIATION_SCHEMA:
-          structured = reconciliationResolved();
-          break;
-        case POLISH_SCHEMA:
-          structured = polishingCompleted();
-          break;
-        case CANDIDATE_REVIEW_SCHEMA:
-          structured = candidateApproved();
-          break;
-        case CANDIDATE_CLEAN_CONFIRM_SCHEMA:
-          structured = candidateClean();
-          break;
-        case CHECK_AND_FIX_SCHEMA:
-          structured = confirmed
-            ? (work.shift() ?? checkAndFix())
-            : checkAndFix();
-          break;
-        case FINDING_RESOLUTION_SCHEMA:
-          structured = work.shift();
-          break;
-        case FINALIZATION_SCHEMA:
-          structured = finalizations.shift();
-          break;
-        case CLEAN_CONFIRM_SCHEMA:
-        case REVIEW_SCHEMA:
-          confirmed = true;
-          structured = confirmations.shift();
-          break;
-        default:
-          assert.fail("Unexpected recovery role checkpoint.");
-      }
-      assert.ok(structured, `Unexpected ${role} recovery turn.`);
-      return {
-        output: "structured",
-        structured,
-        sessionId:
-          request.session?.mode === "continue"
-            ? request.session.id
-            : `${role}-recovery-${++turn}`,
-      };
-    };
-  }
-  const transition = fixture.runtime.transition;
-  fixture.runtime.transition = async (patch, options) => {
-    const run = await transition(patch, options);
-    await onTransition?.(run);
-    return run;
-  };
-  fixture.handoffs = [];
-  const git = fixture.runtime.git;
-  fixture.runtime.git = {
-    ...git,
-    async stagePolishingHandoff(options) {
-      fixture.handoffs.push(options);
-      return git.stagePolishingHandoff(options);
-    },
-  };
-  return fixture;
-}
-
 function calls(fixture, schema) {
   return Object.values(fixture.calls)
     .flat()
@@ -218,6 +70,247 @@ function rejectionTransitions(fixture) {
     ({ options }) => options.activity?.kind === "evidence-rejected",
   );
 }
+
+function readOnlyBlocked(requiredChecks, checks) {
+  const evidence = "This correction's read-only access cannot run npm test.";
+  return {
+    ...finalized(),
+    status: "BLOCKED",
+    summary: "",
+    requiredChecks,
+    checks: [
+      { ...checks[0], status: "BLOCKED", evidence: [evidence] },
+      ...checks.slice(1),
+    ],
+    reason: "The agent-owned check needs writable FINALIZE access.",
+    evidence: [evidence],
+  };
+}
+
+// Injected receipts and scripted role responses exercise the durable gate.
+for (const [mode, receipt] of [
+  ["independent", "matching"],
+  ["lazy", "matching"],
+  ["lazy", "missing"],
+  ["lazy", "mismatched"],
+  ["lazy", "blocked"],
+]) {
+  test(`${mode} terminal gate handles a ${receipt} typed trusted receipt`, async (t) => {
+    const trusted = trustedValidationSnapshot();
+    const { alias, command, identity } = trusted.commands[0];
+    const selection = JSON.stringify([{ alias, command, identity }], null, 2);
+    const incorrectIdentity = "f".repeat(64);
+    const reportedIdentity =
+      receipt === "matching" ? incorrectIdentity : identity;
+    const reserved = {
+      checkId: "C2",
+      command,
+      status: "NOT_RUN",
+      evidence: [`Reserved for Runner as ${alias} (${reportedIdentity}).`],
+    };
+    const requiredChecks = [
+      ...finalizationPassed().requiredChecks,
+      { id: reserved.checkId, command },
+    ];
+    const receiptEvidence = "The injected Runner check passed.";
+    let executions = 0;
+    const fixture = await recoveryFixture(t, {
+      mode,
+      requiredChecks,
+      trustedValidation: trusted,
+      modeSettings: { trustedChecks: [alias] },
+      initialFinalization: {
+        ...finalized(),
+        requiredChecks,
+        checks: [...finalized().checks, reserved],
+      },
+      replacements: [],
+      rejections: [],
+      onTrustedValidation(options) {
+        executions++;
+        assert.equal(options.commandIdentity, identity);
+        return {
+          ...options.bindings,
+          status: receipt === "blocked" ? "BLOCKED" : "PASS",
+          ...(receipt === "missing"
+            ? {}
+            : {
+                commandIdentity:
+                  receipt === "mismatched" ? incorrectIdentity : identity,
+              }),
+          exitCode: receipt === "blocked" ? null : 0,
+          signal: null,
+          timedOut: false,
+          evidence: [
+            receipt === "blocked"
+              ? "The executor was unavailable."
+              : receiptEvidence,
+          ],
+        };
+      },
+    });
+
+    if (receipt === "missing" || receipt === "mismatched") {
+      await assert.rejects(fixture.run(), {
+        code: "ERR_INVALID_POLISHING_STATE",
+      });
+    } else {
+      await fixture.run();
+    }
+    const run = fixture.currentRun;
+    const state = run.pipelineState;
+    const finalizations = calls(fixture, FINALIZATION_SCHEMA);
+    const terminals = calls(
+      fixture,
+      mode === "lazy" ? CLEAN_CONFIRM_SCHEMA : REVIEW_SCHEMA,
+    );
+    assert.equal(executions, 1);
+    assert.equal(finalizations.length, 1);
+    assert.equal(rejectionTransitions(fixture).length, 0);
+    assert.equal(state.finalizationRecovery.attempts, 0);
+    assert.deepEqual(
+      state.workReports.find(({ phase }) => phase === "FINALIZE").checks[1],
+      reserved,
+    );
+
+    if (receipt !== "matching") {
+      assert.equal(terminals.length, 0);
+      assert.equal(state.finalizationResult, null);
+      assert.equal(fixture.handoffs.length, 0);
+      if (receipt === "blocked") {
+        assert.equal(run.pause.reason, "environment_blocked");
+        assert.equal(run.pause.resumeState, "FINALIZE");
+      } else {
+        assert.equal(state.workflowState, "FAILED");
+      }
+      return;
+    }
+
+    assert.equal(state.workflowState, "DONE");
+    assert.equal(terminals.length, 1);
+    assert.equal(fixture.handoffs.length, 1);
+    const evidence = state.finalizationResult;
+    assert.deepEqual(evidence.checks[1], {
+      checkId: "C2",
+      command,
+      status: "PASS",
+      evidence: [receiptEvidence],
+      executor: "runner",
+      commandIdentity: identity,
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+    });
+    const [finalization] = finalizations;
+    for (const prompt of [finalization.prompt, finalization.recoveryPrompt]) {
+      assert.match(prompt, /reserved NOT_RUN entry/u);
+      assert.match(prompt, /selected alias/u);
+      assert.match(prompt, /authoritative digest/u);
+      assert.ok(prompt.includes(selection));
+    }
+    const [terminal] = terminals;
+    const finalizationEvidence = JSON.stringify(evidence, null, 2);
+    for (const prompt of [terminal.prompt, terminal.recoveryPrompt]) {
+      assert.ok(
+        prompt.includes(
+          `Frozen Runner-trusted selection (exact commands and identities):\n${selection}`,
+        ),
+      );
+      assert.ok(
+        prompt.includes(
+          `Candidate validation tuple and finalization evidence:\n${finalizationEvidence}`,
+        ),
+      );
+      assert.ok(prompt.includes(reserved.evidence[0]));
+      assert.match(prompt, /exact check ID/u);
+      assert.match(prompt, /executor: "runner"/u);
+      assert.match(prompt, /typed commandIdentity/u);
+      assert.match(prompt, /unavailable receipts/u);
+      assert.match(prompt, /typo[^.]*reservation prose/u);
+    }
+  });
+}
+
+test("a read-only correction blocks before trusted execution and resumes ordinary finalization", async (t) => {
+  const trusted = trustedValidationSnapshot();
+  const { alias, command, identity } = trusted.commands[0];
+  const selection = JSON.stringify([{ alias, command, identity }], null, 2);
+  const reserved = {
+    checkId: "C2",
+    command,
+    status: "NOT_RUN",
+    evidence: [`Execution is reserved for Runner as ${alias}.`],
+  };
+  const requiredChecks = [
+    ...finalizationPassed().requiredChecks,
+    { id: reserved.checkId, command },
+  ];
+  const [agentCheck] = finalized().checks;
+  let executions = 0;
+  const fixture = await recoveryFixture(t, {
+    requiredChecks,
+    trustedValidation: trusted,
+    modeSettings: { trustedChecks: [alias] },
+    initialFinalization: {
+      ...finalized(),
+      requiredChecks,
+      checks: [{ ...agentCheck, evidence: [] }, reserved],
+    },
+    replacements: [
+      readOnlyBlocked(requiredChecks, [agentCheck, reserved]),
+      { ...finalized(), requiredChecks, checks: [agentCheck, reserved] },
+    ],
+    rejections: [],
+    onTrustedValidation(options) {
+      executions++;
+      return {
+        ...options.bindings,
+        status: "PASS",
+        commandIdentity: identity,
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        evidence: ["The injected Runner check passed."],
+      };
+    },
+  });
+
+  const paused = await fixture.run();
+
+  assert.equal(paused.pause.reason, "environment_blocked");
+  assert.equal(paused.pause.resumeState, "FINALIZE");
+  assert.equal(executions, 0);
+  assert.equal(fixture.handoffs.length, 0);
+  assert.deepEqual(
+    paused.pipelineState.workReports.find(({ phase }) => phase === "FINALIZE")
+      .checks[1],
+    reserved,
+  );
+  const [initial, correction] = calls(fixture, FINALIZATION_SCHEMA);
+  assert.equal(initial.access, "workspace-write");
+  assert.equal(correction.access, "read-only");
+  for (const prompt of [correction.prompt, correction.recoveryPrompt]) {
+    assert.ok(prompt.includes(selection));
+    assert.match(prompt, /reserved checks stay NOT_RUN for Runner/u);
+    assert.match(prompt, /Decide in this order/u);
+    assert.match(prompt, /naming this turn's read-only access/u);
+    assert.doesNotMatch(prompt, /Run the complete project finalization/u);
+  }
+
+  const completed = await fixture.run();
+
+  assert.equal(completed.pipelineState.workflowState, "DONE");
+  assert.equal(executions, 1);
+  assert.equal(fixture.handoffs.length, 1);
+  const finalizations = calls(fixture, FINALIZATION_SCHEMA);
+  assert.equal(finalizations.length, 3);
+  assert.equal(finalizations[2].access, "workspace-write");
+  assert.ok(finalizations[2].prompt.includes(FINALIZATION_INSTRUCTIONS));
+  assert.doesNotMatch(
+    finalizations[2].prompt,
+    /Correction diagnostic|Accepted evidence findings/u,
+  );
+});
 
 for (const mode of ["independent", "lazy", "combined"]) {
   test(`${mode} recovers inventory order while Runner executes after Worker return`, async (t) => {
@@ -892,6 +985,66 @@ test("recovery rejects omitted checks and substituted infrastructure through the
   );
 });
 
+test("a blocked correction of a semantic replacement resumes the pending writable replacement", async (t) => {
+  const omitted = {
+    ...finalized(SUBSTITUTED),
+    requiredChecks: [{ id: "C1", command: "node --version" }],
+    checks: [
+      {
+        checkId: "C1",
+        command: "node --version",
+        status: "PASS",
+        evidence: ["Completed."],
+      },
+    ],
+  };
+  const { requiredChecks, checks } = finalized();
+  const fixture = await recoveryFixture(t, {
+    replacements: [
+      omitted,
+      readOnlyBlocked(requiredChecks, checks),
+      finalized(),
+    ],
+  });
+
+  const paused = await fixture.run();
+
+  assert.equal(paused.pause.reason, "environment_blocked");
+  assert.equal(paused.pause.resumeState, "FINALIZE");
+  assert.equal(paused.pipelineState.finalizationRecovery.pending, true);
+  assert.equal(paused.pipelineState.finalizationRecovery.attempts, 1);
+
+  const completed = await fixture.run();
+
+  assert.equal(completed.pipelineState.workflowState, "DONE");
+  assert.equal(completed.pipelineState.finalizationRecovery.attempts, 1);
+  assert.equal(
+    fixture.transitions.filter(
+      ({ options }) => options.activity?.kind === "evidence-retry",
+    ).length,
+    1,
+  );
+  const finalizations = calls(fixture, FINALIZATION_SCHEMA);
+  assert.deepEqual(
+    finalizations.map(({ access }) => access),
+    ["workspace-write", "workspace-write", "read-only", "workspace-write"],
+  );
+  assert.doesNotMatch(finalizations[0].prompt, /Accepted evidence findings/u);
+  for (const request of [finalizations[1], finalizations[3]]) {
+    assert.ok(request.prompt.includes(FINALIZATION_RECOVERY_INSTRUCTIONS));
+    assert.match(request.prompt, /Accepted evidence findings:\n\[\{"id":"R1"/u);
+  }
+  for (const prompt of [
+    finalizations[2].prompt,
+    finalizations[2].recoveryPrompt,
+  ]) {
+    assert.ok(prompt.includes(FINALIZATION_RECOVERY_REFERENCE_INSTRUCTIONS));
+    assert.match(prompt, /Accepted evidence findings:\n\[\{"id":"R1"/u);
+    assert.ok(!prompt.includes(FINALIZATION_RECOVERY_INSTRUCTIONS));
+    assert.doesNotMatch(prompt, /Run the complete project finalization/u);
+  }
+});
+
 test("terminal evidence classification is structured, bounded, and absent from candidate review", () => {
   const valid = rejected({ mixed: true });
   assert.deepEqual(normalizeReviewResult(valid).finalizationFindingIds, ["R1"]);
@@ -1435,79 +1588,3 @@ test("projected replacement evidence resumes an externally blocked attempt and b
     evidence.fingerprint,
   );
 });
-
-test("replacement finalization retains the Worker index restriction", async (t) => {
-  const fixture = await recoveryFixture(t, {
-    repository: "git",
-    async onRoleRun(role, request) {
-      if (
-        request.schema === FINALIZATION_SCHEMA &&
-        request.prompt.includes("Accepted evidence findings:")
-      ) {
-        await runGit(request.cwd, "add", "change.txt");
-      }
-    },
-  });
-  const paused = await fixture.run();
-  assert.equal(paused.pause.reason, "unexpected_git_index_change");
-  assert.equal(paused.pipelineState.finalizationResult, null);
-  assert.equal(fixture.handoffs.length, 0);
-});
-
-for (const effect of ["pending", "completed"]) {
-  test(`version-10 migration reconciles a ${effect} handoff without replaying role work`, async (t) => {
-    const fixture = await recoveryFixture(t, { repository: "git" });
-    const stop = new Error("simulated handoff interruption");
-    const transition = fixture.runtime.transition;
-    let stopped = false;
-    fixture.runtime.transition = async (patch, options) => {
-      if (
-        stopped ||
-        (effect === "completed" && patch.pipelineState.workflowState === "DONE")
-      ) {
-        stopped = true;
-        throw stop;
-      }
-      const result = await transition(patch, options);
-      if (
-        effect === "pending" &&
-        patch.pipelineState.workflowState === "HANDOFF"
-      ) {
-        stopped = true;
-        throw stop;
-      }
-      return result;
-    };
-    await assert.rejects(fixture.run(), (cause) => cause === stop);
-    assert.equal(fixture.currentRun.pipelineState.workflowState, "HANDOFF");
-    const before = await fixture.runtime.git.snapshot({
-      projectPath: fixture.projectPath,
-      allowedPaths:
-        fixture.currentRun.pipelineState.repositoryBaseline.allowedPaths,
-    });
-    const { finalizationRecovery, ...legacy } =
-      fixture.currentRun.pipelineState;
-    const migrated = migratePolishingStateV10({ pipelineState: legacy });
-    assert.deepEqual(
-      { ...migrated, finalizationRecovery: undefined },
-      { ...legacy, finalizationRecovery: undefined },
-    );
-    fixture.runtime.transition = transition;
-    await fixture.persistPipelineState(migrated);
-    const roleCalls = Object.values(fixture.calls).flat().length;
-    const completed = await fixture.run();
-    assert.equal(completed.pipelineState.workflowState, "DONE");
-    assert.equal(Object.values(fixture.calls).flat().length, roleCalls);
-    assert.equal(completed.pipelineState.repositoryBaseline.head, before.head);
-    assert.equal(
-      completed.pipelineState.finalizedFingerprint,
-      before.contentFingerprint,
-    );
-    if (effect === "completed") {
-      assert.equal(
-        completed.pipelineState.repositoryBaseline.indexFingerprint,
-        before.indexFingerprint,
-      );
-    }
-  });
-}

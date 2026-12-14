@@ -78,9 +78,10 @@ A still-prepared reservation with no published active turn proves invocation
 never began. After unchanged-input, content and authority checks, resume uses
 that same original reservation without consuming result-correction allowance.
 Once invocation is published, recovery cannot infer that native work was absent
-and uses read-only restatement. The only exception is the initial `IMPLEMENT`
-reservation after a durable [catalog miss](#explicit-model-catalog-recovery)
-proves that the Worker never started. Legacy interrupted writable turns retain their
+and normally uses read-only restatement. A durable
+[catalog miss](#explicit-model-catalog-recovery) can prove that initial
+`IMPLEMENT` never started. [Proven native loss](#proven-writable-native-loss)
+settles terminally. Legacy interrupted writable turns retain their
 existing continuation contract: persist the safely reconciled baseline and any
 pending fix charge before creating a new result checkpoint, keeping the original
 step-start implementation evidence and blocker ownership unchanged.
@@ -138,6 +139,57 @@ reconciliation preserve candidate bytes, prior accepted commits and receipts,
 fix/dispute accounting and consumed effect authority; they never renew a budget,
 transfer an approval, skip a blocker or duplicate a commit.
 
+## Proven writable native loss
+
+An eligible loss requires a registered native-loss class, a normalized
+`turn`/`ambiguous`/`possible`/`terminal` failure and actual
+workspace-write access. Envelope-30 observations bind it to the producing
+turn and attempt. This checkpoint grants no read-only restatement, acceptance
+of the lost result, or new invocation. COMMIT uses its own executor proof and
+Git verification.
+
+Warm failure routes the held proof to settlement before ordinary writable
+retirement. Cold recovery checks the durable proof after the existing
+separation, input and plan-position guards. Runner reads the certified proof
+before provider readiness probing and bypasses trusted-capability
+preflight for settlement. The same rule covers ordinary
+writable `FINALIZE` and `CHECK_AND_FIX` without a reservation.
+When project-configuration drift is already known, Runner records the
+configuration blocker before reconciling a proven loss. Cold resume and
+stop reconciliation retain the saved baseline, reservation and accounting.
+Drift first detected after settlement, including beneath an operator pause,
+cannot replace the settled `FAILED` checkpoint. Null resume restores it
+without provider work.
+After custody retires, Runner checks inputs and repository controls, disallows
+index changes, and reconciles retained edits. One guarded event publishes
+`FAILED`, clears the active turn, retires its reservation, advances the
+baseline and invalidates dependent approvals.
+Confirmed directory drift during reconciliation requires a revised plan.
+The pause retains the baseline, reservation and accounting. Runner saves any
+held loss proof before clearing the active turn.
+
+With a reservation, reconciliation retains failed-finalization evidence and its
+saved finalized fingerprint. Changed rework or qualifying finding resolution
+without a pending charge consumes one fix round. Without a reservation,
+content changes clear finalization evidence as part of ordinary gate
+invalidation. Only changed check/fix or finding resolution can charge, under
+the existing availability, lazy-correction and pending-correction guards.
+Initial implementation and ordinary finalization do not charge a fix round.
+
+After an observation acknowledgement fails, Runner reads the authoritative
+journal. If the attempt proof is unpublished and the owner still holds the
+lease, the guarded failure settlement records it on the cleared attempt as
+`interrupted`. A lost `FAILED` acknowledgement is resolved against the
+journal. A rejected settlement append can retry under the same revision guard.
+[Operator stops](operator-stops.md#operator-pause-and-cancellation) preserve the
+proof and wrap the reconciled failure after existing blocker precedence.
+
+If the owner disappears before either write is durable, the loss stays
+unproven. Ordinary interrupted reservations may receive read-only
+restatement. Ordinary reservationless `FINALIZE` and `CHECK_AND_FIX`
+may invoke a later writable turn after reconciliation. Legacy absence follows
+the same policy.
+
 ## Unfinished repair continuation
 
 State version 45 upgrades existing result checkpoints to schema version 2 with
@@ -173,9 +225,7 @@ stagnation, disputes or any other budget. An exhausted read-only turn gains no
 write permission without that grant. Repairs still return through independent
 review or combined/lazy convergence and every original terminal/effect gate.
 Polishing supports its own [unfinished finding repair](../../polishing/docs/review.md#unfinished-repair-continuation).
-Replacement-proposal
-pauses, clarification reconsideration retirement and stale polishing finalization
-markers remain separate pending scope.
+Stale polishing finalization markers remain separate pending scope.
 
 ## Resume
 
@@ -240,19 +290,46 @@ MCP journals child-correlated admission and readiness, waits through bounded
 state/ownership notifications, and retains retryable intents across disconnect
 or server restart. These acknowledgements confer no workflow or content approval.
 
+### Certified inventory change requests
+
+A durable certificate of a
+[frozen-check change request](finalization.md#frozen-check-change-requests)
+outranks configuration and workspace recovery for live, cold and stop paths.
+The workflow never continues from it. Certification requires a completed
+attempt with retired custody. Cold execution and a null resume verify the
+persisted boundary and quiescent custody under the worktree lease, clear only
+the bound provider episodes with one response-only reset event each, and
+publish the exact blocker. Spent accounting and unrelated episodes stay
+unchanged. A non-null resume action is
+inapplicable. Once published, the blocker, direct or beneath an operator
+wrapper, also outranks verified Git and directory drift and configuration
+changes; an unverifiable boundary keeps the checkpoint and reports its safety
+failure. Git settlement verifies the worktree and control directory identities
+bound at the Reviewer turn start. Directory settlement verifies declared paths
+and saved ancestor identities. Both preserve evidence across byte drift. After
+a lost acknowledgement, readback must extend the verified predecessor and
+preserve any certified publication bytes. A readable event cannot replace a
+failed journal sync. A lost acknowledgement for the bound Reviewer completion can continue
+certification once its synchronized event is verified from the original
+publication proof. If that proof is unavailable, the active turn remains
+recoverable. Detached MCP recovery accepts only state-store
+resets of the certificate's bound episodes as retryable preparation and binds
+dispatch readiness to blocker publication or restoration in the same event.
+
 ## Adapter environment recovery
 
 The root supplies adapter-owned resource journaling and cleanup. Unresolved
 cleanup uncertainty (`ERR_EXECUTION_RESOURCE_UNVERIFIABLE`) preserves the exact
-active checkpoint without accepting a provider result or fingerprint. The root
-retires owned processes and verifies/removes the allocation before another
-turn or trusted check. Fully cleaned pre-launch preparation failures use the
-existing safe provider pause and not-started launch proof, including source-fork
-recovery. Pipeline recovery then performs its existing repository
-and effect reconciliation. A stronger provider failure retains its class;
+active checkpoint without accepting a provider result or fingerprint. Before
+another turn or trusted check, the root verifies process retirement and the
+adapter's resource settlement. [Codex scratch custody](../../../docs/architecture/providers/codex-isolation.md#scratch-settlement)
+can settle through certified retention of an intact allocation. Fully settled
+pre-launch preparation failures use the existing safe provider pause and
+not-started launch proof, including source-fork recovery. Pipeline recovery then
+performs its existing repository and effect reconciliation. A stronger provider
+failure retains its class;
 retained-resource evidence prevents turn settlement over unfinished cleanup.
-Terminal provider failures remain durably failed after cleanup; only safe
-ownership uncertainty permits checkpoint continuation.
+Terminal provider failures remain durably failed after resource settlement.
 No agent receives cleanup authority and no ignore/fingerprint exception hides
 scaffolding. Read-only mutation, containment failure, and ambiguous consumed
 effects keep their existing precedence. Only bounded environment class/stage

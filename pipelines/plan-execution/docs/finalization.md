@@ -33,8 +33,14 @@ operator acceptance. `PASS` covers only the pipeline inventory, and the summary
 lists that acceptance as pending without claiming success. This never permits
 removing or weakening an established check.
 
-Every non-availability result carries the complete inventory actually used and
-exactly one ordered result for each required check. `PASS` requires every result
+When a Worker-first schedule places a supplemental check after the frozen
+procedure's final check, Worker proposes a current-step amendment that moves
+it before the final check. The amended inventory preserves each active check's
+ID and exact command, and its evidence follows the amended order. The existing
+read-only terminal confirmation adopts the resulting validation tuple.
+
+Every `PASS`, `FAIL` and `BLOCKED` result carries the complete inventory
+actually used and exactly one ordered result for each required check. `PASS` requires every result
 to be `PASS` after the runner replaces the exact selected trusted-command
 [placeholders](trusted-validation.md); every other omission, `NOT_RUN`, skip, exclusion,
 substitution, replacement, or weakening is invalid structured output. Evidence is bounded and direct;
@@ -66,6 +72,8 @@ and per-check `executor`, `commandIdentity`, `exitCode`, `signal`, `timedOut`;
 Runner binds terminal confirmation with `validationTupleFingerprint`.
 Roles return only the closed output schemas, never these persisted additions.
 Worker checks still have exactly `checkId`, `command`, `status`, `evidence`.
+Terminal confirmation also receives the frozen command-to-identity mapping and
+applies the [typed receipt provenance rule](../../../docs/architecture/validation/finalization.md#reserved-commands).
 
 When selection is `file` and its label is in the inventory, the existing workflow
 fingerprint owner computes `SHA256(JSON.stringify({infrastructure, finalizationFile}))`:
@@ -107,6 +115,15 @@ the current procedure output. Guided results identify the frozen
 guidance label in `skillPath`; skill-less `PASS`, `FAIL`, and `BLOCKED`
 results carry no path. A blocked procedure retains resumable environment
 recovery; unavailable frozen guidance requires a new run.
+
+Every active selected Runner-trusted command must appear in the inventory of a
+`PASS`, `FAIL` or `BLOCKED` result from writable `FINALIZE`, its writable
+semantic recovery and read-only correction. A Worker
+`PRODUCT_DECISION_REQUIRED` response sets its inventory, infrastructure, check
+and issue fields to empty arrays and normalizes to its status and decision. In
+every mode it reaches the existing product-decision handler before any trusted
+execution, output correction, arbitration, finalization evidence or commit
+authorization.
 
 `BLOCKED` is reserved for a required check that cannot execute because of an
 external environment constraint and carries bounded reason and evidence. It
@@ -228,6 +245,47 @@ resolving all recovery feedback authorizes one replacement attempt and still
 requires complete finalization and fresh confirmation. Lazy mode exposes no
 finding overrides. No retry grants commit authority.
 
+## Frozen-check change requests
+
+Only the plan-execution terminal Reviewer schema, used at independent and
+combined `CONFIRM`, carries the required `inventoryChangeRequest` array; lazy
+`CLEAN_CONFIRM` and candidate schemas do not. Ordinary replies and product
+decisions return `[]`. At most one record has exactly `findingId`, `checkId`,
+`command` and `disposition` (`REMOVE` or `REPLACE`). It requires `FINDINGS`
+with `validationChange: REJECTED` and names a reported content finding outside
+`finalizationFindingIds`. The check ID and exact command must match one entry
+of both the established inventory and the finalized evidence. A request never
+changes the inventory, evidence, budgets or authority; existing amendment rules
+alone can authorize inventory changes.
+
+A shape-, link- or inventory-invalid request uses the existing read-only
+confirmation correction. A valid request stops before overrides, finding
+resolution, repair, evidence retry or commit. The Runner derives a private
+binding from the completed read-only attempt's actual reply; the pipeline
+certifies only that bound reply over the unchanged finalized content and
+validation scope, while the Reviewer turn is still active and before any
+provider-recovery reset. Certification records the turn and attempt identity,
+step, request, finding and report digests, fingerprints and bound recovery
+episodes; it appends the whole CONFIRM report under the
+[report retention rule](validation-history.md#frozen-check-change-request-reports).
+The Runner then clears only the bound availability or inactivity episodes and
+publishes `inventory_change_requested`, code `ERR_INVENTORY_CHANGE_REQUESTED`,
+checkpoint `CONFIRM`, step, check ID, disposition and binding digest at
+`WAITING_FOR_USER`, retiring the Reviewer turn in the same event.
+
+The blocker preserves the inventory, frozen inputs, candidate, evidence,
+completed commits and consumed allowances. It has no retry, finding override or
+commit authority; direct resume is inapplicable. CLI and MCP project only the
+step, check ID, disposition and fresh-run guidance, never the command or
+finding prose, with a null resume state. The supported route is cancellation,
+verified ownership retirement and reconciliation of safe work (polishing where
+applicable), then fresh discovery from a clean Git base with a reviewed
+remaining plan; directory execution uses its existing input and output
+admission. Stop, cold-recovery and persistence rules are owned by
+[operator stops](operator-stops.md#frozen-check-change-requests),
+[recovery](recovery.md#certified-inventory-change-requests) and
+[persistence](persistence.md#state-52-inventory-change-certificate).
+
 ## Structured-output correction
 
 If deterministic normalization rejects a Worker finalization result, collect
@@ -236,11 +294,58 @@ including every staging-dependent required command. Persist the version-8
 bounded diagnostic batch and publish one redacted `finalization-correction`
 activity without rejected content. Reconstruct the complete request from
 durable inputs and ask the Worker for a complete replacement with the same
-finalization schema in a fresh-session, read-only turn. The correction may
-re-execute corrected staging-independent checks needed for complete direct
-evidence, but it does not execute a rejected command or staging-dependent
-validation and cannot modify repository content, staging, history, refs,
-remotes, or Git identity.
+finalization schema in a fresh-session, read-only turn. The request starts with
+correction instructions and includes the established validation tuple, selected
+trusted-command identities, evidence, current step and diagnostic batch. During
+semantic recovery it includes accepted evidence findings as reference feedback.
+Writable `FINALIZE` and its full semantic retry use their existing instructions
+and permissions.
+
+Each agent-owned check in the replacement requires direct evidence from the
+correction turn. Execute only the staging-independent checks implicated by the
+diagnostic batch or lacking direct evidence in this turn, within read-only
+authority. This allows focused read-only checks and excludes the formatter,
+generators, full test or build passes, and commands requiring writes beyond
+the turn's authority. Rejected commands and staging-dependent validation are
+prohibited. Correction cannot modify content, staging, history, refs, remotes
+or Git identity.
+
+Honor explicit execution prerequisites and physical sequencing requirements
+for permitted checks, and record the observed sequence directly in the
+affected check evidence. Report observed checks as `PASS` or `FAIL` according
+to their results. Use `BLOCKED` only for an actual authority limit or an unmet
+prerequisite, including an explicit execution or sequencing requirement that
+read-only correction cannot satisfy. Follow the
+[project sequencing rule](../../../docs/product/VALIDATION_AND_REVIEW.md#finalization-and-semantic-review).
+The blocked entry's evidence names the limit or prerequisite, records whether
+execution occurred or what was observed at its boundary, and leaves execution
+with writable `FINALIZE`. Otherwise permitted checks without an explicit
+dependency still run. Inventory order alone establishes no dependency or
+execution sequence. A correction's access limit does not establish a new
+requirement or capability need for an assigned executor.
+
+Preserve established check IDs, exact commands, obligations, infrastructure
+and project-defined inventory order. Existing current-step amendment rules
+still apply, and added agent-owned checks follow the same evidence rule. Read
+frozen guidance and mandatory references for the inventory, explicit
+prerequisites and sequencing requirements. For `PASS`, `FAIL` and `BLOCKED`,
+echo the selected label and retain it in validation infrastructure, or use an
+empty `skillPath` with fallback guidance. `SKILL_MISSING` and `SKILL_INVALID`
+require an actually unavailable selected file, its label and empty inventory
+and check fields.
+`VALIDATION_POLICY_BLOCKED` and `PRODUCT_DECISION_REQUIRED` use an empty label
+and inventory. Selected Runner-trusted checks in the current inventory stay
+`NOT_RUN`. Only an accepted `PASS` or `FAIL` can reach trusted execution.
+
+For commit plans, `PASS` requires all entries to pass or be reserved
+`NOT_RUN`. `FAIL` requires a failing check and no blocked entry. For custom
+plans, `PASS` also requires every criterion to be met. An unmet criterion is a
+`FAIL` issue naming the criterion in its `command` field, such as
+`criterion:traceability`, even with passing checks or an empty semantic-only
+inventory. `BLOCKED` requires a blocked check and no failure. When a failure
+coexists with a blocked check, return `FAIL` with the observed statuses and
+issues. Normalization rejects this combination as `checks` /
+`finalization-status-checks` under the same finite ledger.
 
 Allow at most two such attempts for the current step and request content
 fingerprint. The first diagnostic batch authorizes attempt `1`; a correction
@@ -251,9 +356,12 @@ durable request-reconstruction metadata and does not create a separate budget.
 A later content change starts a new fingerprint scope. Interruption before or
 during an attempt preserves its pending ledger entry, reconciles it as
 read-only, and resumes that same attempt without replay, recounting, or a
-required native session. A valid corrected `BLOCKED` result uses
-`environment_blocked`; corrected `PASS` and `FAIL` results rejoin the existing
-fingerprint, trusted-validation, review, and commit paths unchanged. Rejected
+required native session. A valid corrected `BLOCKED` result clears pending
+correction and pauses as `environment_blocked` before trusted execution. Its
+retry builds a writable `FINALIZE` request. A valid corrected
+`PRODUCT_DECISION_REQUIRED` reaches its existing handler even with active
+trusted checks. Corrected `PASS` and `FAIL` still require all active trusted
+commands and rejoin the existing fingerprint, validation and review paths. Rejected
 values, commands, paths, provider output, and transcripts are never persisted
 or published. This bounded ledger is independent of bootstrap and validation-
 migration correction ledgers.

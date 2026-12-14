@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { isDeepStrictEqual as same } from "node:util";
 
@@ -25,14 +26,19 @@ import { initGuidanceContent } from "./guidance.js";
 import { assertIntegratedPolicy } from "./integrated-policy.js";
 import { assertExternalPolicy } from "./external-policy.js";
 import { initCorrectiveFeedback, initResultRejection } from "./rejection.js";
+import { initSelectorGuidance } from "./projections.js";
+import { evaluateInitSelectors, selectorBaseline } from "./selectors.js";
 import {
   acceptInitEdit,
   acceptInitQuestionAppend,
   acceptInitResult,
   authorizeInitEdit,
   closeInitClarification,
+  correctInitSelection,
   failInitTurn,
+  initClarificationQuestions,
   initConfirmationReservation,
+  PLACEMENT_QUESTIONS,
   prepareInitTurn,
   rejectInitResult,
   requestInitDecision,
@@ -211,6 +217,24 @@ export async function runInit({ run, runtime, operatorStop = false }) {
   if (operatorStop || ["CANCELED", "FAILED"].includes(state().workflowState))
     return current;
 
+  // Each presentation has a unique instance bound to its append intent,
+  // receipt and answer slots; consumed rounds are never charged again.
+  const presentation = (value = state()) => ({
+    instance: randomUUID(),
+    number: Math.max(1, value.clarificationRounds),
+  });
+  const answerRound = () =>
+    state().answerRound === null
+      ? null
+      : { ...state().answerRound, questions: state().questions };
+  const placementQuestion = (value) => ({
+    ...value,
+    pauseReason: "clarification_required",
+    clarificationReady: false,
+    questions: structuredClone(PLACEMENT_QUESTIONS),
+  });
+  let shortened = false;
+
   async function consumeEdit(result) {
     if (result.action === "product-decision") {
       await runtime.clarifications.freezeTranscript({
@@ -223,83 +247,130 @@ export async function runInit({ run, runtime, operatorStop = false }) {
       });
       return;
     }
-    // Placement choices are explicit operator text, accepted only in an authorized window.
-    const content = await runtime.setup.workspace.readFile({
-      projectPath: run.taskPath,
-      path: transcript.transcriptPath,
+    const edit = state().pendingEdit;
+    let round = edit.action === "clarification-answers" ? answerRound() : null;
+    if (
+      round === null &&
+      edit.action === "clarification-answers" &&
+      state().pauseReason === "clarification_required"
+    )
+      round = {
+        number: Math.max(1, state().clarificationRounds),
+        questions: state().questions,
+      };
+    // The close snapshot and this readback must both be the accepted bytes.
+    const evidence = await runtime.clarifications.readEditAnswers(edit, {
+      expectedHash: result.hash,
+      contextAnchor: state().selectorBaseline?.contextAnchor,
+      answerRound: round,
     });
-    const placements = [
-      ...content.matchAll(/^placement: (integrated|external)$/gmu),
-    ];
-    const configurations = [
-      ...content.matchAll(/^configurationPath: (\/[^\r\n]+)$/gmu),
-    ];
-    const selection = {
-      ...state().clarificationSelection,
-      ...(placements.length ? { placement: placements.at(-1)[1] } : {}),
-      ...(configurations.length
-        ? { configurationPath: configurations.at(-1)[1] }
-        : {}),
-    };
-    await save(acceptInitEdit(state(), result, selection), {
-      hashes: { ...current.hashes, clarifications: result.hash },
-      pause: null,
-    });
+    const hashes = { ...current.hashes, clarifications: result.hash };
+    if (result.action === "transcript-shortening") {
+      shortened = true;
+      await save(acceptInitEdit(state(), result), { hashes, pause: null });
+      return;
+    }
+    // Placement choices are operator text attributable to this window only.
+    const legacyPlacement = state().pauseReason === "placement_conflict";
+    const outcome = result.changed
+      ? evaluateInitSelectors({
+          baseline: state().selectorBaseline,
+          evidence,
+          current: state().clarificationSelection,
+          explicit: {
+            placement: state().settings.placement,
+            configurationPath: state().requestedConfigurationPath,
+          },
+          candidates: state().inspection?.candidates ?? [],
+        })
+      : {};
+    if (outcome.correction !== undefined) {
+      await save(
+        correctInitSelection(
+          legacyPlacement ? placementQuestion(state()) : state(),
+          result,
+          outcome.correction,
+        ),
+        {
+          hashes,
+          pause: { reason: "selector_correction", resumeState: "CLARIFY" },
+        },
+      );
+      return;
+    }
+    const next = acceptInitEdit(state(), result, outcome.selection);
+    await save(
+      legacyPlacement && !result.changed
+        ? {
+            ...placementQuestion(next),
+            questionAppendPending: true,
+            answerRound: presentation(next),
+          }
+        : next,
+      { hashes, pause: null },
+    );
   }
-  async function edit(action) {
+  async function edit(action, open = true) {
     const decision = action === "product-decision";
+    const shortening = action === "transcript-shortening";
+    const correction = state().selectorCorrection;
     const suspendedState = decision ? "PROPOSE" : "CLARIFY";
+    const round = action === "clarification-answers" ? answerRound() : null;
+    assertInit(
+      action !== "clarification-answers" || round !== null,
+      "Init answer windows require a bound presentation.",
+    );
     const authorization = await inspectInitOperation("preparation", () =>
       runtime.clarifications.prepareEdit({
         ...transcript,
         expectedHash: state().transcriptHash,
         action,
         suspendedState,
-        persistPendingEdit: async (authorization) =>
-          save(authorizeInitEdit(state(), authorization), {
-            pause: {
-              reason: decision
-                ? "product_decision_required"
-                : action === "proactive-clarification"
-                  ? "proactive_clarification"
-                  : "clarification_required",
-              resumeState: suspendedState,
-              inputRequest: {
-                id: authorization.id,
-                kind: decision ? "product-decision" : "clarification",
-                artifactPath: authorization.transcriptPath,
-                rationale: decision
-                  ? state().productDecision.whyBlocked
-                  : "Resolve setup requirements before publication. For placement selection use an exact line: placement: integrated or placement: external; an explicit selector uses configurationPath: /absolute/path.",
-                questions: decision
-                  ? [
-                      {
-                        id: "decision",
-                        question: state().productDecision.question,
-                        options: state().productDecision.options,
-                      },
-                    ]
-                  : (state().pauseReason === "placement_conflict"
-                      ? [
-                          {
-                            question:
-                              "Select the infrastructure placement and exact configuration path from the inspected candidates.",
-                            whyItMatters:
-                              "Competing setups cannot be merged or selected implicitly.",
-                          },
-                        ]
-                      : state().questions
-                    ).map((entry, index) => ({
-                      id: `q${index + 1}`,
-                      question: entry.question,
-                      rationale: entry.whyItMatters,
-                      options: [],
-                    })),
-              },
+        ...(round === null ? {} : { answerRound: round }),
+        persistPendingEdit: async (authorization, verified) =>
+          save(
+            authorizeInitEdit(
+              state(),
+              authorization,
+              decision || shortening ? null : selectorBaseline(verified),
+            ),
+            {
+              pause: shortening
+                ? { reason: "clarification_required", resumeState: "CLARIFY" }
+                : {
+                    reason: decision
+                      ? "product_decision_required"
+                      : correction !== null
+                        ? "selector_correction"
+                        : action === "proactive-clarification"
+                          ? "proactive_clarification"
+                          : "clarification_required",
+                    resumeState: suspendedState,
+                    inputRequest: {
+                      id: authorization.id,
+                      kind: decision ? "product-decision" : "clarification",
+                      artifactPath: authorization.transcriptPath,
+                      rationale: decision
+                        ? state().productDecision.whyBlocked
+                        : correction !== null
+                          ? initSelectorGuidance(correction)
+                          : "Resolve setup requirements before publication. For placement selection use an exact line: placement: integrated or placement: external; an explicit selector uses configurationPath: /absolute/path.",
+                      questions: decision
+                        ? [
+                            {
+                              id: "decision",
+                              question: state().productDecision.question,
+                              options: state().productDecision.options,
+                            },
+                          ]
+                        : initClarificationQuestions(state().questions),
+                    },
+                  },
             },
-          }),
+          ),
       }),
     );
+    if (!open) return false;
     const result = await inspectInitOperation("preparation", () =>
       runtime.clarifications.openEditor(authorization, {
         consumePendingEdit: consumeEdit,
@@ -325,14 +396,60 @@ export async function runInit({ run, runtime, operatorStop = false }) {
     ? await inspectFrozenTranscript()
     : null;
   if (state().pendingEdit !== null) {
-    await inspectInitOperation("preparation", () =>
-      runtime.clarifications.acceptEdit(state().pendingEdit, {
-        consumePendingEdit: consumeEdit,
-      }),
+    const response = current.pause?.inputResponse ?? null;
+    assertInit(
+      response === null || response.requestId === state().pendingEdit.id,
+      "Init input receipt belongs to another authorization.",
     );
+    // A submitted response binds the close to its recorded transcript hash.
+    const drifted = await inspectInitOperation("preparation", async () => {
+      try {
+        await runtime.clarifications.acceptEdit(state().pendingEdit, {
+          consumePendingEdit: consumeEdit,
+          ...(response === null
+            ? {}
+            : { expectedHash: response.transcriptHash }),
+        });
+        return false;
+      } catch (cause) {
+        // Changed, removed or replaced bytes are proven drift; transient read
+        // failures keep their inspection retry path.
+        if (
+          response !== null &&
+          ([
+            "ERR_CLARIFICATIONS_CHANGED",
+            "ERR_CLARIFICATION_NOT_FOUND",
+          ].includes(cause?.code) ||
+            ([
+              "ERR_INVALID_CLARIFICATION",
+              "ERR_UNSAFE_CLARIFICATION_PATH",
+            ].includes(cause?.code) &&
+              [
+                "file_size",
+                "isolated_regular_file",
+                "invalid_encoding",
+              ].includes(cause.constraint)))
+        )
+          return true;
+        throw cause;
+      }
+    });
+    if (drifted) {
+      await save(state(), {
+        pause: {
+          reason: "workspace_changed",
+          code: "ERR_CLARIFICATIONS_CHANGED",
+          resumeState: current.pause.resumeState,
+          inputRequest: current.pause.inputRequest,
+          inputResponse: response,
+        },
+      });
+      return current;
+    }
     if (state().pendingEdit !== null) return current;
   } else if (state().workflowState === "WAITING_FOR_USER") {
     if (
+      state().selectorCorrection === null &&
       ![
         "clarification_required",
         "placement_conflict",
@@ -666,42 +783,83 @@ export async function runInit({ run, runtime, operatorStop = false }) {
         continue;
       }
       if (state().pauseReason === "placement_conflict") {
+        // Match Planner-question exhaustion: a blocker, not an input checkpoint.
         if (state().clarificationRounds === 3)
-          return pause("clarification_limit");
-        await save({
-          ...state(),
-          pauseReason: "clarification_required",
-          clarificationReady: false,
+          return pause("clarification_limit", "CLARIFY", {
+            ...state(),
+            pauseReason: "clarification_limit",
+          });
+        const next = {
+          ...placementQuestion(state()),
           clarificationRounds: state().clarificationRounds + 1,
           questionAppendPending: true,
-          questions: [
-            {
-              question:
-                "Select an inspected configuration using configurationPath: /absolute/path, or choose placement: integrated or placement: external.",
-              whyItMatters:
-                "Competing infrastructure cannot be merged or selected implicitly.",
-            },
-          ],
-        });
+        };
+        await save({ ...next, answerRound: presentation(next) });
+      }
+      if (state().selectorCorrection?.action === "proactive-clarification") {
+        if (!(await edit("proactive-clarification"))) return current;
+        continue;
       }
       if (state().questionAppendPending) {
+        // A journaled legacy intent settles with its original unmarked bytes.
+        if (
+          state().answerRound === null &&
+          state().transcriptAppendHash === null
+        )
+          await save({ ...state(), answerRound: presentation() });
         const expectedHash = state().transcriptHash;
-        const round = state().clarificationRounds;
-        const appended = await inspectInitOperation("preparation", () =>
-          runtime.clarifications.appendQuestionRound({
-            ...appendOptions(),
-            round,
-            questions: state().questions,
-          }),
-        );
+        const round =
+          state().answerRound?.number ?? state().clarificationRounds;
+        const instance = state().answerRound?.instance;
+        let appended;
+        try {
+          appended = await inspectInitOperation("preparation", () =>
+            runtime.clarifications.appendQuestionRound({
+              ...appendOptions(),
+              round,
+              questions: state().questions,
+              ...(instance === undefined ? {} : { instance }),
+            }),
+          );
+        } catch (cause) {
+          if (
+            cause?.code !== "ERR_INVALID_CLARIFICATION" ||
+            cause.constraint !== "append_capacity"
+          )
+            throw cause;
+          // The service proved that no journaled result can be written. Retire
+          // it and authorize one manual shortening against the accepted hash.
+          await save({
+            ...state(),
+            transcriptAppendHash: null,
+            answerRound: state().answerRound ?? presentation(),
+          });
+          if (!(await edit("transcript-shortening", !shortened)))
+            return current;
+          continue;
+        }
         await save(
           acceptInitQuestionAppend(state(), {
             round,
+            instance,
             expectedHash,
             transcript: appended,
           }),
           { hashes: { ...current.hashes, clarifications: appended.hash } },
         );
+      }
+      // Settled rounds lacking a binding, including legacy rounds and answer
+      // corrections, are journaled again as a marked fresh presentation.
+      if (
+        state().pauseReason === "clarification_required" &&
+        state().answerRound === null
+      ) {
+        await save({
+          ...state(),
+          questionAppendPending: true,
+          answerRound: presentation(),
+        });
+        continue;
       }
       if (
         ["clarification_required", "placement_conflict"].includes(
@@ -766,6 +924,9 @@ export async function runInit({ run, runtime, operatorStop = false }) {
     } catch (cause) {
       return reject(prepared.request, cause);
     }
+    // A new question round binds its unique presentation in the same transition.
+    if (next.questionAppendPending && next.answerRound === null)
+      next = { ...next, answerRound: presentation(next) };
     // Persistence/callback failures are never semantic result evidence.
     await save(next, {
       pause:

@@ -34,27 +34,39 @@ const RESERVED_RUN_PATHS = new Set([
 ]);
 const NO_FOLLOW = constants.O_NOFOLLOW ?? 0;
 const READ_REPLACEMENT_ATTEMPTS = 5;
+export const PENDING_PUBLICATION = Symbol("pending publication");
 
 export async function openRegularFile(filePath, flags, mode) {
-  const attempts = flags === constants.O_RDONLY ? READ_REPLACEMENT_ATTEMPTS : 1;
+  const { handle } = await openManagedFile(filePath, flags, mode);
+  return handle;
+}
+
+export function openObservationSnapshot(filePath, allowDetached) {
+  return openManagedFile(filePath, constants.O_RDONLY, undefined, {
+    allowDetached,
+  });
+}
+
+async function openManagedFile(filePath, flags, mode, observation) {
+  const attempts =
+    flags === constants.O_RDONLY && observation?.allowDetached !== false
+      ? READ_REPLACEMENT_ATTEMPTS
+      : 1;
+  const statOptions = observation ? [{ bigint: true }] : [];
+  const openFlags =
+    flags | NO_FOLLOW | (observation ? constants.O_NONBLOCK : 0);
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     let handle;
     try {
+      let before;
       try {
-        const metadata = await lstat(filePath);
-        if (
-          metadata.isFile() &&
-          metadata.nlink === 0 &&
-          attempt + 1 < attempts
-        ) {
+        before = await lstat(filePath, ...statOptions);
+        const links = Number(before.nlink);
+        if (before.isFile() && links === 0 && attempt + 1 < attempts) {
           // Atomic replacement may unlink the observed inode before it is opened.
           continue;
         }
-        if (
-          metadata.isSymbolicLink() ||
-          !metadata.isFile() ||
-          metadata.nlink !== 1
-        ) {
+        if (!before.isFile() || links !== 1) {
           throw new RunStoreError(
             `Managed state path is not a regular file: ${filePath}.`,
             { code: "ERR_UNSAFE_STATE_FILE" },
@@ -66,22 +78,31 @@ export async function openRegularFile(filePath, flags, mode) {
         }
       }
 
-      handle = await open(filePath, flags | NO_FOLLOW, mode);
-      const metadata = await handle.stat();
-      if (metadata.isFile() && metadata.nlink === 0 && attempt + 1 < attempts) {
+      handle = await open(filePath, openFlags, mode);
+      const metadata = await handle.stat(...statOptions);
+      const links = Number(metadata.nlink);
+      if (
+        observation?.allowDetached &&
+        metadata.isFile() &&
+        links === 0 &&
+        metadata.dev === before.dev &&
+        metadata.ino === before.ino
+      )
+        return { handle, metadata };
+      if (metadata.isFile() && links === 0 && attempt + 1 < attempts) {
         // Atomic replacement may unlink the validated inode before it is read.
         const replacedHandle = handle;
         handle = undefined;
         await replacedHandle.close();
         continue;
       }
-      if (!metadata.isFile() || metadata.nlink !== 1) {
+      if (!metadata.isFile() || links !== 1) {
         throw new RunStoreError(
           `Managed state path is not a regular file: ${filePath}.`,
           { code: "ERR_UNSAFE_STATE_FILE" },
         );
       }
-      return handle;
+      return { handle, metadata };
     } catch (cause) {
       await handle?.close();
       if (
@@ -104,13 +125,16 @@ export async function openRegularFile(filePath, flags, mode) {
   );
 }
 
-export async function syncDirectory(directoryPath) {
+export async function syncDirectory(directoryPath, { required = false } = {}) {
   let handle;
   try {
     handle = await open(directoryPath, "r");
     await handle.sync();
   } catch (cause) {
-    if (!["EINVAL", "ENOTSUP", "EPERM", "EISDIR"].includes(cause?.code)) {
+    if (
+      required ||
+      !["EINVAL", "ENOTSUP", "EPERM", "EISDIR"].includes(cause?.code)
+    ) {
       throw cause;
     }
   } finally {
@@ -128,7 +152,11 @@ async function unlinkIfPresent(filePath) {
   }
 }
 
-export async function atomicWriteFile(filePath, content) {
+export async function atomicWriteFile(
+  filePath,
+  content,
+  { requireDirectorySync = false } = {},
+) {
   const temporaryPath = join(
     dirname(filePath),
     `.${basename(filePath)}.${process.pid}.${randomUUID()}.tmp`,
@@ -142,7 +170,7 @@ export async function atomicWriteFile(filePath, content) {
     await handle.close();
     handle = undefined;
     await rename(temporaryPath, filePath);
-    await syncDirectory(dirname(filePath));
+    await syncDirectory(dirname(filePath), { required: requireDirectorySync });
   } catch (cause) {
     await handle?.close();
     await unlinkIfPresent(temporaryPath);
@@ -153,7 +181,7 @@ export async function atomicWriteFile(filePath, content) {
 export async function appendDurableLine(
   filePath,
   value,
-  { stable = false } = {},
+  { stable = false, requireDirectorySync = false } = {},
 ) {
   const handle = await openRegularFile(
     filePath,
@@ -166,7 +194,9 @@ export async function appendDurableLine(
     await handle.writeFile(line);
     await handle.sync();
     if (stable) {
-      await syncDirectory(dirname(filePath));
+      await syncDirectory(dirname(filePath), {
+        required: requireDirectorySync,
+      });
       const after = await handle.stat({ bigint: true });
       const path = await lstat(filePath, { bigint: true });
       const identity = ["dev", "ino", "mode", "uid", "gid", "nlink"];
@@ -186,7 +216,8 @@ export async function appendDurableLine(
   } finally {
     await handle.close();
   }
-  if (!stable) await syncDirectory(dirname(filePath));
+  if (!stable)
+    await syncDirectory(dirname(filePath), { required: requireDirectorySync });
 }
 
 function isPublicationTemporaryName(filePath, name) {
@@ -204,22 +235,23 @@ function isPublicationTemporaryName(filePath, name) {
   );
 }
 
-async function settleExclusivePublication(filePath) {
+async function findPublicationTemporary(filePath, observe = false) {
+  const statOptions = observe ? [{ bigint: true }] : [];
   let publishedMetadata;
   try {
-    publishedMetadata = await lstat(filePath);
+    publishedMetadata = await lstat(filePath, ...statOptions);
   } catch (cause) {
     if (cause?.code === "ENOENT") {
-      return;
+      return null;
     }
     throw cause;
   }
   if (
     publishedMetadata.isSymbolicLink() ||
     !publishedMetadata.isFile() ||
-    publishedMetadata.nlink !== 2
+    publishedMetadata.nlink !== (observe ? 2n : 2)
   ) {
-    return;
+    return null;
   }
 
   const directoryPath = dirname(filePath);
@@ -229,26 +261,47 @@ async function settleExclusivePublication(filePath) {
       continue;
     }
     const temporaryPath = join(directoryPath, name);
-    let temporaryMetadata;
     try {
-      temporaryMetadata = await lstat(temporaryPath);
+      const temporaryMetadata = await lstat(temporaryPath, ...statOptions);
+      if (
+        !temporaryMetadata.isFile() ||
+        temporaryMetadata.dev !== publishedMetadata.dev ||
+        temporaryMetadata.ino !== publishedMetadata.ino
+      )
+        continue;
+      if (!observe) return temporaryPath;
+      if (
+        temporaryMetadata.nlink !== 2n ||
+        temporaryMetadata.ctimeNs !== publishedMetadata.ctimeNs
+      )
+        return null;
+
+      // The directory scan may have raced a link or canonical replacement.
+      const current = await lstat(filePath, ...statOptions);
+      if (
+        !current.isFile() ||
+        current.nlink !== 2n ||
+        current.dev !== temporaryMetadata.dev ||
+        current.ino !== temporaryMetadata.ino ||
+        current.ctimeNs !== temporaryMetadata.ctimeNs
+      )
+        return null;
+      return temporaryPath;
     } catch (cause) {
       if (cause?.code === "ENOENT") {
         continue;
       }
       throw cause;
     }
-    if (
-      !temporaryMetadata.isSymbolicLink() &&
-      temporaryMetadata.isFile() &&
-      temporaryMetadata.dev === publishedMetadata.dev &&
-      temporaryMetadata.ino === publishedMetadata.ino
-    ) {
-      await unlinkIfPresent(temporaryPath);
-      await syncDirectory(directoryPath);
-      return;
-    }
   }
+  return null;
+}
+
+async function settleExclusivePublication(filePath) {
+  const temporaryPath = await findPublicationTemporary(filePath);
+  if (temporaryPath === null) return;
+  await unlinkIfPresent(temporaryPath);
+  await syncDirectory(dirname(filePath));
 }
 
 export async function publishExclusiveFile(
@@ -322,10 +375,18 @@ export async function publishExclusiveFile(
   }
 }
 
-export async function readOptionalText(filePath, { maxBytes = null } = {}) {
+export async function readOptionalText(
+  filePath,
+  { maxBytes = null, nonblocking = false } = {},
+) {
   let handle;
   try {
-    handle = await openRegularFile(filePath, constants.O_RDONLY);
+    ({ handle } = await openManagedFile(
+      filePath,
+      constants.O_RDONLY,
+      undefined,
+      nonblocking ? {} : undefined,
+    ));
     if (maxBytes === null) return await handle.readFile("utf8");
     const tooLarge = () =>
       new RunStoreError("Managed state file exceeds its size limit.", {
@@ -356,26 +417,35 @@ export async function readOptionalText(filePath, { maxBytes = null } = {}) {
   }
 }
 
-export async function readOptionalPublishedText(filePath, options) {
+export async function readOptionalPublishedText(
+  filePath,
+  { observe = false, ...options } = {},
+) {
   for (let attempt = 0; ; attempt += 1) {
-    await settleExclusivePublication(filePath);
+    if (!observe) await settleExclusivePublication(filePath);
     try {
-      return await readOptionalText(filePath, options);
+      return await readOptionalText(filePath, {
+        ...options,
+        nonblocking: observe,
+      });
     } catch (cause) {
       // A replacement can publish its temporary link after the settlement read.
-      // Retry settlement; every attempt still requires an isolated regular file.
-      if (
-        cause?.code !== "ERR_UNSAFE_STATE_FILE" ||
-        attempt + 1 >= READ_REPLACEMENT_ATTEMPTS
-      ) {
-        throw cause;
-      }
+      if (cause?.code !== "ERR_UNSAFE_STATE_FILE") throw cause;
+      // Observation cannot settle the publisher's link or read through it.
+      if (observe && (await findPublicationTemporary(filePath, true)) !== null)
+        return PENDING_PUBLICATION;
+      if (attempt + 1 >= READ_REPLACEMENT_ATTEMPTS) throw cause;
     }
   }
 }
 
 // Compact authority reads must bind the opened bytes to the current path.
 export async function readStableText(filePath, maxBytes) {
+  return (await readStableFile(filePath, maxBytes)).text;
+}
+
+// Returns the path metadata proven to describe the inode whose bytes were read.
+export async function readStableFile(filePath, maxBytes) {
   const handle = await openRegularFile(filePath, constants.O_RDONLY);
   try {
     const before = await handle.stat({ bigint: true });
@@ -424,7 +494,7 @@ export async function readStableText(filePath, maxBytes) {
       throw new RunStoreError("Compact state changed during inspection.", {
         code: "ERR_UNSAFE_STATE_FILE",
       });
-    return source;
+    return { text: source, metadata: path };
   } finally {
     await handle.close();
   }

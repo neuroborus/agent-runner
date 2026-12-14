@@ -14,10 +14,10 @@ import { planAuthoringPipeline } from "@agent-runner/plan-authoring";
 import { planExecutionPipeline } from "@agent-runner/plan-execution";
 import { polishingPipeline } from "@agent-runner/polishing";
 
-import { createFinalizationGuidanceDecision } from "../pipelines/plan-execution/src/workflow-contract.js";
 import {
   AgentBoundaryError,
   AUTHENTICATION_REQUIRED_DISPOSITION,
+  ClaudeAdapterError,
   CodexAdapterError,
   normalizeAdapterFailure,
   PROVIDER_REGISTRY,
@@ -29,6 +29,15 @@ import {
   recordReadOnlyCatalogMiss,
 } from "./support/model-catalog.js";
 import { outputExhaustion } from "./support/output-exhaustion.js";
+import {
+  assertRejectedJournalTransition,
+  createAvailabilityStoreFixture as fixture,
+  executionCheckpoints,
+  fingerprint,
+  recordCatalogAttempt,
+  writableCatalogFailure,
+} from "./support/runner-availability.js";
+import { getPipeline } from "../src/pipeline-registry.js";
 import { createRunner } from "../src/runner/index.js";
 import { parseRunnerConfiguration } from "../src/config/index.js";
 import { createModelCatalogRecovery } from "../src/runner/model-catalog.js";
@@ -40,10 +49,12 @@ import {
   reconcileOperatorStop,
   stopSettlement,
 } from "../src/runner/stops.js";
-import { projectAvailabilityRetry } from "../src/state/index.js";
+import {
+  projectAvailabilityRetry,
+  runRuntimeCompatibility,
+} from "../src/state/index.js";
 import { createWorkspaceService } from "../src/workspace/index.js";
 
-const fingerprint = "a".repeat(64);
 function unavailable(backend, overrides = {}) {
   return new AgentBoundaryError(
     { code: "ERR_BACKEND_UNAVAILABLE" },
@@ -86,116 +97,6 @@ function capabilities() {
     remoteWriteBlocked: true,
     nativeSessionContinuation: true,
     nativeSessionFork: true,
-  };
-}
-
-async function fixture(
-  t,
-  backend = "codex",
-  model,
-  {
-    pipelineId = "plan-execution",
-    pipelineStateVersion = 1,
-    pipelineState = { workflowState: "IMPLEMENT" },
-    role = "worker",
-  } = {},
-) {
-  const root = await mkdtemp(join(tmpdir(), "runner-availability-"));
-
-  const projectPath = join(root, "project");
-  const taskPath = join(root, "task");
-  await Promise.all([mkdir(projectPath), mkdir(taskPath)]);
-  let now = Date.parse("2026-09-29T10:00:00.000Z");
-  const options = {
-    stateRoot: join(root, "state"),
-    clock: () => new Date(now),
-    resolveStopBoundary: () => ({
-      capability: "verified-commit-v1",
-      step: 1,
-      completedCommits: 0,
-      baselineHead: null,
-    }),
-  };
-  let store = createRunStore(options);
-  let {
-    state: run,
-    lease,
-    directoryPath,
-  } = await store.createRun({
-    pipelineId,
-    pipelineStateVersion,
-    projectPath,
-    taskPath,
-    roles: { [role]: { backend, ...(model === undefined ? {} : { model }) } },
-    pipelineState,
-    availabilityPolicy: { initialDelayMs: 5_000, maxDelayMs: 7_000 },
-  });
-  t.after(async () => {
-    await lease.release();
-    await rm(root, { recursive: true, force: true });
-  });
-  const events = [];
-  const delays = [];
-  let changed = false;
-  const parameters = {
-    runId: run.runId,
-    lease,
-    runStore: store,
-    providers: PROVIDER_REGISTRY,
-    git: {
-      async assertUnchanged() {
-        assert.equal(changed, false, "unsafe repository");
-      },
-    },
-    publish: async (activity) => events.push(activity),
-    validateRun() {},
-    monitor: {
-      async check() {},
-      async wait(operation) {
-        return operation(new AbortController().signal);
-      },
-    },
-    clock: () => now,
-    wait: async (delay) => {
-      delays.push(delay);
-      now += delay;
-    },
-  };
-  return {
-    get store() {
-      return store;
-    },
-    get lease() {
-      return lease;
-    },
-    run,
-    directoryPath,
-    events,
-    delays,
-    parameters,
-    async restart() {
-      await lease.release();
-      store = createRunStore(options);
-      lease = await store.acquireRunLease(run.runId);
-      return createAvailabilityCoordinator({
-        ...parameters,
-        lease,
-        runStore: store,
-      });
-    },
-    coordinator: createAvailabilityCoordinator(parameters),
-    input: {
-      role: "worker",
-      checkpoint: "implement:1",
-      repository: { contentFingerprint: fingerprint },
-    },
-    reopen: () => createRunStore(options),
-    advance: (ms) => {
-      now += ms;
-    },
-    changeRepository: () => {
-      changed = true;
-    },
   };
 }
 
@@ -1368,71 +1269,93 @@ async function verifyCatalogResume(t, pipelineId) {
   }
 }
 
-async function assertRejectedJournalTransition(
-  f,
-  before,
-  patch,
-  activity = null,
-  catalogCheckpoint,
-  writableCatalogRejection,
-  commitCatalogRejection,
-) {
-  const eventPath = join(f.directoryPath, "events.jsonl");
-  const history = await readFile(eventPath, "utf8");
-  const revision = before.revision + 1;
-  const event = {
-    schemaVersion: before.schemaVersion,
-    runId: before.runId,
-    revision,
-    recordedAt: before.updatedAt,
-    activity,
-    ...(catalogCheckpoint === undefined ? {} : { catalogCheckpoint }),
-    ...(writableCatalogRejection === undefined
-      ? {}
-      : { writableCatalogRejection }),
-    ...(commitCatalogRejection === undefined ? {} : { commitCatalogRejection }),
-    state: { ...before, ...patch, revision },
-  };
-  try {
-    await writeFile(eventPath, history + JSON.stringify(event) + "\n");
-    await assert.rejects(f.reopen().loadRun(before.runId), {
-      code: "ERR_INVALID_EVENT_LOG",
-    });
-  } finally {
-    await writeFile(eventPath, history);
-  }
-}
-
-const writableCatalogFailure = normalizeAdapterFailure(
-  "codex",
-  modelCatalogMiss({ access: "workspace-write" }),
-).failure;
-
-async function recordCatalogAttempt(
-  f,
-  role,
-  checkpoint,
-  status = "failed",
-  rejection = {},
-) {
-  const started = await f.store.startObservationAttempt(f.lease, {
-    role,
-    checkpoint,
-  });
-  const { id } = started.observations.attempts.at(-1);
-  await f.store.recordObservationBatch(f.lease, { id, role, checkpoint }, [], {
-    status,
-    ...rejection,
-  });
-  return { attemptId: id, failure: writableCatalogFailure };
-}
-
 function recordWritableCatalogAttempt(f, role, checkpoint) {
   return recordCatalogAttempt(f, role, checkpoint, "failed", {
     writableRejection: writableCatalogFailure,
     writableRetryEligible: true,
   });
 }
+
+test("execution refuses terminal approval and progress added by migration", async (t) => {
+  const { CONFIRM: predecessor, COMMIT: approved } =
+    await executionCheckpoints(t);
+  const f = await fixture(t, "codex", undefined, {
+    pipelineStateVersion: 49,
+    pipelineState: predecessor.pipelineState,
+    checkpoint: predecessor,
+  });
+  const before = f.run;
+  const pipelineStateVersion = planExecutionPipeline.stateVersion;
+  const activity = {
+    actor: "runner",
+    phase: "runtime",
+    kind: "migrated",
+    message: "Migrated the saved confirmation checkpoint.",
+  };
+  const forgeApproval = {
+    ...before.pipelineState,
+    workflowState: "COMMIT",
+    reviewResult: approved.pipelineState.reviewResult,
+    reviewedFingerprint: approved.pipelineState.reviewedFingerprint,
+  };
+  // The missing provenance is the defect. The terminal state itself passes
+  // structural validation and binds the already saved finalization.
+  planExecutionPipeline.workflow.validateRun({
+    ...before,
+    pipelineStateVersion,
+    pipelineState: forgeApproval,
+  });
+  const migrate = (pipelineState) =>
+    f.store.migrateRun(
+      f.lease,
+      { pipelineState, pipelineStateVersion },
+      { activity },
+    );
+  const paths = ["state.json", "events.jsonl"].map((name) =>
+    join(f.directoryPath, name),
+  );
+  const bytes = () => Promise.all(paths.map((path) => readFile(path, "utf8")));
+  const original = await bytes();
+  const migrationMetadata = {
+    pipelineStateVersion,
+    runtimeCompatibility: runRuntimeCompatibility({
+      pipelineId: before.pipelineId,
+      pipelineStateVersion,
+    }),
+  };
+  for (const pipelineState of [
+    forgeApproval,
+    {
+      ...before.pipelineState,
+      additionalFixRounds: before.pipelineState.additionalFixRounds + 1,
+    },
+  ]) {
+    await assert.rejects(
+      migrate(pipelineState),
+      /Execution migration must preserve its predecessor checkpoint/u,
+    );
+    assert.deepEqual(await bytes(), original);
+    await assertRejectedJournalTransition(
+      f,
+      before,
+      { ...migrationMetadata, pipelineState },
+      activity,
+    );
+  }
+  await assertRejectedJournalTransition(
+    f,
+    before,
+    {
+      ...migrationMetadata,
+      counters: { ...before.counters, fixRounds: 1 },
+    },
+    activity,
+  );
+  const migrated = await migrate(before.pipelineState);
+  assert.deepEqual(migrated.pipelineState, before.pipelineState);
+  assert.deepEqual(migrated.counters, before.counters);
+  assert.deepEqual(await f.reopen().loadRun(before.runId), migrated);
+});
 
 test("plan-authoring catalog retry preserves the draft and revision budget", async (t) => {
   const model = "test-model";
@@ -1959,768 +1882,6 @@ for (const [pipelineId, workflowState, checkpoint, correction] of [
   });
 }
 
-for (const scenario of [
-  "discovery",
-  "commit",
-  "commit stop",
-  "commit stop after verification interruption",
-  "review",
-  "review correction",
-  "polishing review correction",
-  "clean confirmation",
-  "polishing clean confirmation",
-  "terminal confirmation",
-  "polishing terminal confirmation",
-  "finalization",
-  "polishing finalization",
-]) {
-  const stop = scenario.startsWith("commit stop");
-  const verificationInterrupted = scenario.endsWith(
-    "verification interruption",
-  );
-  const name = stop
-    ? `${scenario} journals a catalog retry after proof publication`
-    : `${scenario} catalog resume rejects replacement of its reservation in admission and replay`;
-  test(name, async (t) => {
-    const audit = scenario === "discovery";
-    const commit = scenario === "commit" || stop;
-    const polishing = scenario.startsWith("polishing");
-    const fixRoundLimit = polishing ? "maxFixRounds" : "maxFixRoundsPerStep";
-    const correction = scenario.endsWith("review correction");
-    const clean = scenario.endsWith("clean confirmation");
-    const terminal = scenario.endsWith("terminal confirmation");
-    const finalization = scenario.endsWith("finalization");
-    const pipelineId = audit
-      ? "audit"
-      : polishing
-        ? "polishing"
-        : "plan-execution";
-    const role = audit
-      ? "auditor"
-      : commit || clean || finalization
-        ? "worker"
-        : "reviewer";
-    const workflowState = audit
-      ? "DISCOVER"
-      : commit
-        ? "COMMIT"
-        : clean
-          ? "CLEAN_CONFIRM"
-          : terminal
-            ? "CONFIRM"
-            : finalization
-              ? "FINALIZE"
-              : "REVIEW";
-    const review = workflowState === "REVIEW";
-    // Review and writable finalization retain spent rounds and their limit.
-    const accounted = review || finalization;
-    const checkpoint = audit
-      ? "discovery:read-only:1"
-      : commit
-        ? "commit:1"
-        : clean
-          ? polishing
-            ? "clean-confirm:read-only:primary-clean"
-            : "clean-confirm:read-only:candidate:1"
-          : terminal
-            ? polishing
-              ? "confirm:read-only:review"
-              : "confirm:read-only:commit:1"
-            : finalization
-              ? polishing
-                ? "finalize:workspace-write:work"
-                : "finalize:workspace-write:commit:1"
-              : polishing
-                ? "review:read-only:candidate-review-correction"
-                : correction
-                  ? "review:read-only:candidate-review-correction:1"
-                  : "review:read-only:commit:1";
-    const pass = {
-      number: 1,
-      contextKey: fingerprint,
-      outcome: "running",
-      reportFingerprint: fingerprint,
-      candidateIds: [],
-    };
-    const reviewCorrection = correction
-      ? {
-          ...(polishing ? {} : { step: 1 }),
-          attempt: 1,
-          contentFingerprint: fingerprint,
-          validationInfrastructureFingerprint: fingerprint,
-          diagnostics: [
-            {
-              role: "reviewer",
-              phase: "review",
-              contract: "candidate-review",
-              field: "status",
-              constraint: "semantic-contract",
-            },
-          ],
-        }
-      : null;
-    const selectedGuidance = {
-      configuredPolicy: "finalize.md",
-      selection: "file",
-      skillPath: "finalize.md",
-      selectedFileFingerprint: fingerprint,
-    };
-    let pipelineState = audit
-      ? {
-          workflowState,
-          history: [pass],
-          settings: { mode: "combined", maxDiscoveryPasses: 4 },
-        }
-      : {
-          workflowState,
-          ...(polishing ? {} : { currentStep: 1, pendingCommit: null }),
-          ...(clean
-            ? { pendingLazyCorrection: null, settings: { mode: "combined" } }
-            : {}),
-          ...(accounted
-            ? {
-                additionalFixRounds: 2,
-                settings: { mode: "combined", [fixRoundLimit]: 4 },
-              }
-            : {}),
-          ...(terminal || finalization
-            ? { validationInfrastructure: ["checks.json"] }
-            : {}),
-          ...(finalization ? { pendingFinalizationCorrection: null } : {}),
-          ...(correction
-            ? {
-                finalizationGuidance:
-                  createFinalizationGuidanceDecision(selectedGuidance),
-              }
-            : {}),
-          reviewCorrection,
-          pendingReviewCorrection: reviewCorrection,
-        };
-    const model = "test-model";
-    const f = await fixture(t, "codex", model, {
-      pipelineId,
-      ...(scenario === "commit" ? { pipelineStateVersion: 45 } : {}),
-      pipelineState,
-      role,
-    });
-    const turn = {
-      role,
-      phase: audit
-        ? "discovery"
-        : workflowState.toLowerCase().replaceAll("_", "-"),
-    };
-    const activity = {
-      actor: role,
-      phase: turn.phase,
-      kind: "turn-started",
-      message: "Turn started.",
-    };
-    if (accounted || terminal)
-      await f.store.transitionRun(f.lease, {
-        hashes: { context: fingerprint },
-        ...(accounted ? { counters: { fixRounds: 3 } } : {}),
-      });
-    await f.store.startAgentTurn(f.lease, turn, { activity });
-    await recordCompletedModelTurn(f.store, f.lease, turn, { model });
-    let writableCatalogRejection;
-    if (review || clean)
-      pipelineState = {
-        ...pipelineState,
-        catalogReviewInfrastructureFingerprint: fingerprint,
-      };
-    const pausePatch = {
-      pipelineState: { ...pipelineState, workflowState: "WAITING_FOR_USER" },
-      activeTurn: null,
-      pause: {
-        reason: "backend_unavailable",
-        code: "ERR_MODEL_CATALOG_RETRY",
-        resumeState: workflowState,
-        role,
-        checkpoint,
-      },
-    };
-    const prepared = {
-      status: "prepared",
-      authorization: {
-        schemaVersion: 1,
-        id: "commit-1",
-        projectPath: f.run.projectPath,
-        expectedHead: "a".repeat(40),
-        expectedBranch: "refs/heads/main",
-        expectedRefsFingerprint: fingerprint,
-        expectedOtherRefsFingerprint: fingerprint,
-        expectedContentFingerprint: fingerprint,
-        expectedIndexFingerprint: fingerprint,
-        expectedRemoteConfigurationFingerprint: fingerprint,
-        expectedIdentityFingerprint: fingerprint,
-        expectedAuthorIdentityFingerprint: fingerprint,
-        expectedCommitterIdentityFingerprint: fingerprint,
-        subject: "fix(test): bind commit retries",
-      },
-      preEffectRejection: null,
-    };
-    const consumed = { ...prepared, status: "consumed" };
-    const retired = {
-      actor: "runner",
-      phase: "commit",
-      kind: "authorization-retired",
-      message: "Unused authorization retired.",
-    };
-    if (commit) {
-      // An earlier failure at the same checkpoint cannot prove a later turn.
-      await recordCatalogAttempt(f, role, checkpoint);
-      await f.store.finishAgentTurn(f.lease, turn);
-      if (!stop) {
-        const before = await f.store.loadRun(f.run.runId);
-        await assert.rejects(
-          f.store.transitionRun(f.lease, pausePatch, { activity: retired }),
-          { code: "ERR_INVALID_EVENT_LOG" },
-        );
-        await assertRejectedJournalTransition(f, before, pausePatch, retired);
-      }
-      for (const pendingCommit of [prepared, consumed]) {
-        await f.store.transitionRun(f.lease, {
-          pipelineState: { ...pipelineState, pendingCommit },
-        });
-      }
-      if (!stop) {
-        await assert.rejects(
-          f.store.transitionRun(f.lease, pausePatch, { activity: retired }),
-          { code: "ERR_INVALID_EVENT_LOG" },
-        );
-      }
-      await f.store.startAgentTurn(f.lease, turn, { activity });
-      const proofPatch = {
-        pipelineState: {
-          ...pipelineState,
-          pendingCommit: {
-            ...consumed,
-            preEffectRejection: {
-              code: "ERR_CODEX_MODEL_UNAVAILABLE",
-              recoverable: false,
-              catalog: { effect: "none", commitExecutor: "not_started" },
-            },
-          },
-        },
-      };
-      const proofActivity = {
-        ...retired,
-        kind: "pre-effect-rejection-recorded",
-      };
-      const commitFailure = normalizeAdapterFailure(
-        "codex",
-        modelCatalogMiss({ access: "local-commit" }),
-      ).failure;
-      const assertRejectedProof = async (commitCatalogRejection) => {
-        const before = await f.store.loadRun(f.run.runId);
-        await assert.rejects(
-          f.store.transitionRun(f.lease, proofPatch, {
-            activity: proofActivity,
-            commitCatalogRejection,
-          }),
-          { code: "ERR_INVALID_EVENT_LOG" },
-        );
-        await assertRejectedJournalTransition(
-          f,
-          before,
-          proofPatch,
-          proofActivity,
-          undefined,
-          undefined,
-          commitCatalogRejection,
-        );
-      };
-      // Only a failed attempt of this consumed turn at its checkpoint proves it.
-      for (const attempt of [
-        null,
-        [checkpoint, "completed"],
-        ["commit:2", "failed"],
-      ]) {
-        if (attempt !== null) await recordCatalogAttempt(f, role, ...attempt);
-        const latest = await f.store.loadRun(f.run.runId);
-        await assertRejectedProof({
-          attemptId: latest.observations.attempts.at(-1).id,
-          failure: commitFailure,
-        });
-      }
-      // A generic failure at the exact checkpoint cannot adopt a later claim.
-      for (const [status, rejection] of [
-        ["completed", commitFailure],
-        ["failed", { ...commitFailure, effect: "possible" }],
-      ])
-        await assert.rejects(
-          recordCatalogAttempt(f, role, checkpoint, status, {
-            commitRejection: rejection,
-          }),
-          { message: "Run observations are invalid." },
-        );
-      const generic = await recordCatalogAttempt(f, role, checkpoint);
-      await assertRejectedProof({
-        attemptId: generic.attemptId,
-        failure: commitFailure,
-      });
-      const { attemptId } = await recordCatalogAttempt(
-        f,
-        role,
-        checkpoint,
-        "failed",
-        { commitRejection: commitFailure },
-      );
-      const commitCatalogRejection = { attemptId, failure: commitFailure };
-      const { commitExecutor: _, ...startedFailure } = commitFailure;
-      for (const evidence of [
-        undefined,
-        { attemptId, failure: { ...startedFailure, effect: "possible" } },
-        { attemptId, failure: { ...commitFailure, failureClass: "other" } },
-        { ...commitCatalogRejection, attemptId: attemptId - 1 },
-      ])
-        await assertRejectedProof(evidence);
-      const proof = await f.store.transitionRun(f.lease, proofPatch, {
-        activity: proofActivity,
-        commitCatalogRejection,
-      });
-      if (stop) {
-        const stoppingFrom = verificationInterrupted
-          ? await f.store.transitionRun(f.lease, {
-              pipelineState: {
-                ...proof.pipelineState,
-                workflowState: "WAITING_FOR_USER",
-              },
-              pause: {
-                reason: "commit_failed",
-                code: "ERR_COMMIT_VERIFICATION_FAILED",
-              },
-            })
-          : proof;
-        await f.store.requestOperatorStop({
-          runId: f.run.runId,
-          kind: "pause_requested",
-          expectedRevision: stoppingFrom.revision,
-          idempotencyKey: "catalog-commit-stop",
-        });
-        const stopped = await f.store.settleCheckpoint(f.lease, (latest) =>
-          stopSettlement(latest, pausePatch, retired),
-        );
-        const recovered = await f.reopen().loadRun(f.run.runId);
-        assert.deepEqual(
-          recovered.pause.operatorResume.pause,
-          pausePatch.pause,
-        );
-        assert.equal(recovered.pipelineState.pendingCommit, null);
-        assert.equal(
-          stopped.stopRequest.reconciledRevision,
-          recovered.revision,
-        );
-        return;
-      }
-      await f.store.finishAgentTurn(f.lease, turn);
-      await assert.rejects(
-        f.store.transitionRun(f.lease, {
-          pipelineState: { ...proof.pipelineState, currentStep: 2 },
-        }),
-        { code: "ERR_INVALID_EVENT_LOG" },
-      );
-      await assert.rejects(f.store.transitionRun(f.lease, pausePatch), {
-        code: "ERR_INVALID_EVENT_LOG",
-      });
-      // The proof belongs only to the transition that records the rejection.
-      await assert.rejects(
-        f.store.transitionRun(f.lease, pausePatch, {
-          activity: retired,
-          commitCatalogRejection,
-        }),
-        { code: "ERR_INVALID_EVENT_LOG" },
-      );
-    }
-    if (finalization) {
-      // The rejected pause uses the sole failed attempt of a later invocation.
-      await f.store.finishAgentTurn(f.lease, turn);
-      await f.store.startAgentTurn(f.lease, turn, { activity });
-      const genericFailure = await recordCatalogAttempt(f, role, checkpoint);
-      const generic = await f.store.loadRun(f.run.runId);
-      await assert.rejects(
-        f.store.transitionRun(f.lease, pausePatch, {
-          writableCatalogRejection: genericFailure,
-        }),
-        { code: "ERR_INVALID_EVENT_LOG" },
-      );
-      await assertRejectedJournalTransition(
-        f,
-        generic,
-        pausePatch,
-        null,
-        undefined,
-        genericFailure,
-      );
-      await f.store.finishAgentTurn(f.lease, turn);
-      await f.store.startAgentTurn(f.lease, turn, { activity });
-      const started = await f.store.startObservationAttempt(f.lease, {
-        role,
-        checkpoint,
-      });
-      const attempt = started.observations.attempts.at(-1);
-      const identity = { id: attempt.id, role, checkpoint };
-      const possible = { ...writableCatalogFailure, effect: "possible" };
-      await assert.rejects(
-        f.store.recordObservationBatch(f.lease, identity, [], {
-          status: "failed",
-          writableRejection: possible,
-        }),
-        { message: "Run observations are invalid." },
-      );
-      await assertRejectedJournalTransition(f, started, {
-        observations: {
-          ...started.observations,
-          attempts: [
-            ...started.observations.attempts.slice(0, -1),
-            { ...attempt, status: "failed", writableRejection: possible },
-          ],
-        },
-      });
-      await f.store.recordObservationBatch(f.lease, identity, [], {
-        status: "failed",
-        writableRejection: writableCatalogFailure,
-        writableRetryEligible: true,
-      });
-      writableCatalogRejection = {
-        attemptId: attempt.id,
-        failure: writableCatalogFailure,
-      };
-      // The first pause already publishes the reservation resume preserves.
-      const before = await f.store.loadRun(f.run.runId);
-      const { pipelineState: waiting } = pausePatch;
-      for (const change of [
-        { pipelineState: { ...waiting, validationInfrastructure: ["b.json"] } },
-        {
-          pipelineState: {
-            ...waiting,
-            pendingFinalizationCorrection: { attempt: 1 },
-          },
-        },
-        { pipelineState: { ...waiting, additionalFixRounds: 3 } },
-        {
-          pipelineState: {
-            ...waiting,
-            settings: { ...waiting.settings, [fixRoundLimit]: 5 },
-          },
-        },
-        { counters: { ...before.counters, fixRounds: 0 } },
-        { hashes: { ...before.hashes, task: "b".repeat(64) } },
-      ]) {
-        const patch = { ...pausePatch, ...change };
-        await assert.rejects(
-          f.store.transitionRun(f.lease, patch, { writableCatalogRejection }),
-          { code: "ERR_INVALID_EVENT_LOG" },
-        );
-        await assertRejectedJournalTransition(
-          f,
-          before,
-          patch,
-          null,
-          undefined,
-          writableCatalogRejection,
-        );
-      }
-    }
-    if (review || clean || terminal) {
-      // Only this invocation's own recorded rejection retires a read-only gate.
-      const assertRejectedReadOnlyPause = async (patch = pausePatch) => {
-        const before = await f.store.loadRun(f.run.runId);
-        await assert.rejects(f.store.transitionRun(f.lease, patch), {
-          code: "ERR_INVALID_EVENT_LOG",
-        });
-        await assertRejectedJournalTransition(f, before, patch);
-      };
-      await assertRejectedReadOnlyPause();
-      await f.store.finishAgentTurn(f.lease, turn);
-      await f.store.startAgentTurn(f.lease, turn, { activity });
-      await recordCatalogAttempt(f, role, checkpoint);
-      await assertRejectedReadOnlyPause();
-      await recordReadOnlyCatalogMiss(f.store, f.lease, turn, {
-        activity,
-        checkpoint: `${checkpoint}:other`,
-      });
-      await assertRejectedReadOnlyPause();
-      // The same label recorded under another phase cannot retire the gate.
-      const otherTurn = { role, phase: "validation-migration" };
-      await recordReadOnlyCatalogMiss(f.store, f.lease, turn, {
-        activity,
-        checkpoint,
-        nextTurn: otherTurn,
-      });
-      await assertRejectedReadOnlyPause();
-      await recordReadOnlyCatalogMiss(f.store, f.lease, otherTurn, {
-        activity,
-        checkpoint,
-        nextTurn: turn,
-      });
-      // The first pause keeps the inputs and reservation resume preserves.
-      const before = await f.store.loadRun(f.run.runId);
-      for (const change of [
-        { hashes: { ...before.hashes, task: "b".repeat(64) } },
-        { counters: { ...before.counters, fixRounds: 7 } },
-        {
-          pipelineState: {
-            ...pausePatch.pipelineState,
-            previousFindings: [{ id: "R9" }],
-          },
-        },
-      ])
-        await assertRejectedReadOnlyPause({ ...pausePatch, ...change });
-    }
-    if (audit) {
-      // Discovery needs its own failed attempt at the observed audit checkpoint.
-      const assertRejectedAuditPause = async () => {
-        const before = await f.store.loadRun(f.run.runId);
-        await assert.rejects(f.store.transitionRun(f.lease, pausePatch), {
-          code: "ERR_INVALID_EVENT_LOG",
-        });
-        await assertRejectedJournalTransition(f, before, pausePatch);
-      };
-      await assertRejectedAuditPause();
-      await recordReadOnlyCatalogMiss(f.store, f.lease, turn, {
-        activity,
-        checkpoint,
-      });
-      await assertRejectedAuditPause();
-      await recordReadOnlyCatalogMiss(f.store, f.lease, turn, {
-        activity,
-        checkpoint: `audit:${checkpoint}`,
-      });
-    }
-    const paused = await f.store.transitionRun(
-      f.lease,
-      pausePatch,
-      commit ? { activity: retired } : { writableCatalogRejection },
-    );
-    if (scenario === "commit") {
-      const migrated = await f.store.migrateRun(
-        f.lease,
-        {
-          pipelineState: planExecutionPipeline.migrations[45](paused),
-          pipelineStateVersion: planExecutionPipeline.stateVersion,
-        },
-        {
-          activity: {
-            actor: "runner",
-            phase: "runtime",
-            kind: "migrated",
-            message: "Migrated the paused COMMIT checkpoint.",
-          },
-        },
-      );
-      assert.deepEqual(migrated.pause, paused.pause);
-      pipelineState = {
-        ...pipelineState,
-        validationMigrationDisagreement: null,
-      };
-    }
-    if (correction) {
-      const changedCorrection = {
-        ...reviewCorrection,
-        validationInfrastructureFingerprint: "b".repeat(64),
-      };
-      const patch = {
-        pipelineState: {
-          ...paused.pipelineState,
-          reviewCorrection: changedCorrection,
-          pendingReviewCorrection: changedCorrection,
-        },
-      };
-      await assert.rejects(f.store.transitionRun(f.lease, patch), {
-        code: "ERR_MODEL_CATALOG_CHECKPOINT_CHANGED",
-      });
-      await assertRejectedJournalTransition(f, paused, patch);
-      const changedGuidance = {
-        pipelineState: {
-          ...paused.pipelineState,
-          finalizationGuidance: createFinalizationGuidanceDecision({
-            ...selectedGuidance,
-            selectedFileFingerprint: "b".repeat(64),
-          }),
-        },
-      };
-      await assert.rejects(f.store.transitionRun(f.lease, changedGuidance), {
-        code: "ERR_MODEL_CATALOG_CHECKPOINT_CHANGED",
-      });
-      await assertRejectedJournalTransition(f, paused, changedGuidance);
-    }
-    if (review || clean) {
-      const changedScope = {
-        pipelineState: {
-          ...paused.pipelineState,
-          catalogReviewInfrastructureFingerprint: "b".repeat(64),
-        },
-      };
-      await assert.rejects(f.store.transitionRun(f.lease, changedScope), {
-        code: "ERR_MODEL_CATALOG_CHECKPOINT_CHANGED",
-      });
-      await assertRejectedJournalTransition(f, paused, changedScope);
-    }
-    const resumePatch = { pipelineState, pause: null };
-    const binding = { role, checkpoint, resumeState: workflowState };
-    const changedReservation = [];
-    if (accounted || terminal) {
-      changedReservation.push({
-        hashes: { ...paused.hashes, context: "b".repeat(64) },
-      });
-    }
-    if (finalization) {
-      changedReservation.push(
-        {
-          pipelineState: {
-            ...pipelineState,
-            validationInfrastructure: ["changed.json"],
-          },
-        },
-        {
-          pipelineState: {
-            ...pipelineState,
-            pendingFinalizationCorrection: { attempt: 1 },
-          },
-        },
-      );
-    }
-    if (accounted) {
-      changedReservation.push(
-        { counters: { ...paused.counters, fixRounds: 0 } },
-        { pipelineState: { ...pipelineState, additionalFixRounds: 3 } },
-        {
-          pipelineState: {
-            ...pipelineState,
-            settings: { ...pipelineState.settings, [fixRoundLimit]: 5 },
-          },
-        },
-      );
-    }
-    if (audit) {
-      changedReservation.push({
-        pipelineState: {
-          ...pipelineState,
-          settings: { ...pipelineState.settings, maxDiscoveryPasses: 5 },
-        },
-      });
-    }
-    for (const change of changedReservation) {
-      const patch = { ...resumePatch, ...change };
-      await assert.rejects(f.store.transitionRun(f.lease, patch), {
-        code: "ERR_MODEL_CATALOG_CHECKPOINT_CHANGED",
-      });
-      await assertRejectedJournalTransition(f, paused, {
-        ...patch,
-        modelCatalogResume: binding,
-      });
-    }
-    const resumed = await f.store.transitionRun(f.lease, resumePatch);
-    for (const change of changedReservation) {
-      const patch = { activeTurn: turn, ...change };
-      await assert.rejects(
-        f.store.transitionRun(f.lease, patch, {
-          activity,
-          catalogCheckpoint: checkpoint,
-        }),
-        { code: "ERR_MODEL_CATALOG_CHECKPOINT_CHANGED" },
-      );
-      await assertRejectedJournalTransition(
-        f,
-        resumed,
-        { ...patch, modelCatalogResume: null },
-        activity,
-        checkpoint,
-      );
-    }
-    const replacement = audit
-      ? {
-          ...pipelineState,
-          history: [
-            { ...pass, outcome: "interrupted" },
-            { ...pass, number: 2, contextKey: "b".repeat(64) },
-          ],
-        }
-      : clean || terminal || finalization
-        ? {
-            ...pipelineState,
-            validationInfrastructure: ["changed.json"],
-          }
-        : polishing
-          ? {
-              ...pipelineState,
-              reviewCorrection: null,
-              pendingReviewCorrection: null,
-            }
-          : { ...pipelineState, currentStep: 2 };
-    await assert.rejects(
-      f.store.transitionRun(f.lease, { pipelineState: replacement }),
-      { code: "ERR_MODEL_CATALOG_CHECKPOINT_CHANGED" },
-    );
-    await assertRejectedJournalTransition(f, resumed, {
-      pipelineState: replacement,
-    });
-
-    if (!audit && !commit) {
-      await assert.rejects(
-        f.store.startAgentTurn(f.lease, turn, {
-          activity,
-          catalogCheckpoint: checkpoint,
-          pipelineState: replacement,
-        }),
-        { code: "ERR_MODEL_CATALOG_CHECKPOINT_CHANGED" },
-      );
-    }
-    if (correction) {
-      await assert.rejects(
-        f.store.transitionRun(f.lease, {
-          pipelineState: { ...pipelineState, pendingReviewCorrection: null },
-        }),
-        { code: "ERR_MODEL_CATALOG_CHECKPOINT_CHANGED" },
-      );
-    }
-    if (commit) {
-      const authorization = { ...prepared.authorization, id: "commit-retry" };
-      for (const pendingCommit of [prepared, consumed]) {
-        await f.store.transitionRun(f.lease, {
-          pipelineState: {
-            ...pipelineState,
-            pendingCommit: { ...pendingCommit, authorization },
-          },
-        });
-      }
-      await assert.rejects(
-        f.store.startAgentTurn(f.lease, turn, {
-          activity,
-          catalogCheckpoint: checkpoint,
-          pipelineState: {
-            ...pipelineState,
-            pendingCommit: {
-              ...consumed,
-              authorization: { ...consumed.authorization, id: "other" },
-            },
-          },
-        }),
-        { code: "ERR_MODEL_CATALOG_CHECKPOINT_CHANGED" },
-      );
-    }
-
-    const started = await f.store.startAgentTurn(f.lease, turn, {
-      activity,
-      catalogCheckpoint: checkpoint,
-    });
-    assert.equal(started.modelCatalogResume, null);
-    const recovered = await f.reopen().loadRun(resumed.runId);
-    assert.deepEqual(recovered.activeTurn, turn);
-    if (accounted || terminal)
-      assert.deepEqual(recovered.hashes, paused.hashes);
-    if (accounted) {
-      assert.deepEqual(recovered.counters, paused.counters);
-      assert.equal(recovered.pipelineState.additionalFixRounds, 2);
-      assert.deepEqual(
-        recovered.pipelineState.settings,
-        pipelineState.settings,
-      );
-    }
-  });
-}
-
 test("an ordinary catalog pause requires the current failed attempt in admission and replay", async (t) => {
   const model = "test-model";
   const role = "worker";
@@ -2835,164 +1996,6 @@ test("matching catalog evidence cannot authorize combined bootstrap arbitration"
   await assertRejectedJournalTransition(f, before, patch);
 });
 
-// A narrative review observes `plan-context` but resumes its producing turn.
-for (const [checkpoint, observed, reviewPhase] of [
-  [
-    "validation-migration:read-only:validation-migration",
-    "validation-migration:read-only:validation-migration",
-    "validation-migration",
-  ],
-  [
-    "validation-migration:read-only:plan-context:validation-migration",
-    "plan-context:read-only:validation-migration",
-    "plan-context",
-  ],
-]) {
-  test(`validation migration catalog retry at ${checkpoint} binds the saved disagreement and correction in the journal`, async (t) => {
-    const model = "test-model";
-    const role = "arbiter";
-    const phase = "validation-migration";
-    const pipelineState = {
-      workflowState: "REVIEW",
-      validationMigrationPending: true,
-      validationMigrationDisagreement: {
-        description: "Validation requirements differ.",
-        evidence: ["The roles assigned different steps to a check."],
-      },
-      pendingBootstrapCorrection: {
-        attempt: 1,
-        diagnostics: [
-          {
-            role,
-            phase,
-            contract: "bootstrap-arbitration",
-            field: "direction",
-            constraint: "validation-migration-direction",
-          },
-        ],
-      },
-    };
-    const f = await fixture(t, "codex", model, {
-      pipelineState,
-      pipelineStateVersion: planExecutionPipeline.stateVersion,
-      role,
-    });
-    const turn = { role, phase };
-    const activity = {
-      actor: role,
-      phase,
-      kind: "turn-started",
-      message: "Validation migration arbitration started.",
-    };
-    await f.store.startAgentTurn(f.lease, turn, { activity });
-    await recordCompletedModelTurn(f.store, f.lease, turn, { model });
-    const pausePatch = {
-      pipelineState: { ...pipelineState, workflowState: "WAITING_FOR_USER" },
-      activeTurn: null,
-      pause: {
-        reason: "backend_unavailable",
-        code: "ERR_MODEL_CATALOG_RETRY",
-        resumeState: pipelineState.workflowState,
-        role,
-        checkpoint,
-      },
-    };
-    // Completion alone is no proof of the failed invocation's rejection.
-    const assertRejectedPause = async (patch = pausePatch) => {
-      const before = await f.store.loadRun(f.run.runId);
-      await assert.rejects(f.store.transitionRun(f.lease, patch), {
-        code: "ERR_INVALID_EVENT_LOG",
-      });
-      await assertRejectedJournalTransition(f, before, patch);
-    };
-    await assertRejectedPause();
-    const reviewTurn = { role, phase: reviewPhase };
-    await recordReadOnlyCatalogMiss(f.store, f.lease, turn, {
-      activity,
-      checkpoint: `${observed}:other`,
-      nextTurn: reviewTurn,
-    });
-    await assertRejectedPause();
-    await recordReadOnlyCatalogMiss(f.store, f.lease, reviewTurn, {
-      activity,
-      checkpoint: observed,
-    });
-    const failed = await f.store.loadRun(f.run.runId);
-    for (const change of [
-      { hashes: { ...failed.hashes, task: "b".repeat(64) } },
-      { counters: { ...failed.counters, fixRounds: 2 } },
-      ...[
-        { validationMigrationPending: false },
-        { validationMigrationDisagreement: null },
-        { pendingBootstrapCorrection: null },
-      ].map((change) => ({
-        pipelineState: { ...pausePatch.pipelineState, ...change },
-      })),
-      { pause: { ...pausePatch.pause, resumeState: "FINALIZE" } },
-    ])
-      await assertRejectedPause({ ...pausePatch, ...change });
-    const paused = await f.store.transitionRun(f.lease, pausePatch);
-    const replacement = {
-      pipelineState: {
-        ...pipelineState,
-        validationMigrationDisagreement: null,
-      },
-      pause: null,
-    };
-    await assert.rejects(f.store.transitionRun(f.lease, replacement), {
-      code: "ERR_MODEL_CATALOG_CHECKPOINT_CHANGED",
-    });
-    await assertRejectedJournalTransition(f, paused, replacement);
-    const resumed = await f.store.transitionRun(f.lease, {
-      pipelineState,
-      pause: null,
-    });
-    const redirectedPause = {
-      pipelineState: paused.pipelineState,
-      pause: { ...paused.pause, resumeState: "FINALIZE" },
-    };
-    await assert.rejects(f.store.transitionRun(f.lease, redirectedPause), {
-      code: "ERR_MODEL_CATALOG_CHECKPOINT_CHANGED",
-    });
-    await assertRejectedJournalTransition(f, resumed, {
-      ...redirectedPause,
-      modelCatalogResume: null,
-    });
-    await f.restart();
-    assert.deepEqual(
-      (await f.store.loadRun(resumed.runId)).pipelineState,
-      pipelineState,
-    );
-    await assert.rejects(
-      f.store.startAgentTurn(f.lease, turn, {
-        activity,
-        catalogCheckpoint: checkpoint,
-        pipelineState: { ...pipelineState, pendingBootstrapCorrection: null },
-      }),
-      { code: "ERR_MODEL_CATALOG_CHECKPOINT_CHANGED" },
-    );
-    await f.store.startAgentTurn(f.lease, turn, {
-      activity,
-      catalogCheckpoint: checkpoint,
-    });
-    assert.deepEqual(
-      (await f.reopen().loadRun(resumed.runId)).activeTurn,
-      turn,
-    );
-    if (reviewPhase === "plan-context") {
-      // A miss while rebuilding the prerequisite still observes plan-context.
-      await recordCatalogAttempt(f, role, observed, "failed", {
-        readOnlyRejection: writableCatalogFailure,
-      });
-      const pausedAgain = await f.store.transitionRun(f.lease, pausePatch);
-      assert.deepEqual(
-        (await f.reopen().loadRun(resumed.runId)).pause,
-        pausedAgain.pause,
-      );
-    }
-  });
-}
-
 // Polishing migration turns keep the suspended phase and share gate prefixes.
 for (const [workflowState, role] of [
   ["CHECK_AND_FIX", "worker"],
@@ -3008,6 +2011,11 @@ for (const [workflowState, role] of [
       settings: { mode: "combined" },
       validationMigrationPending: true,
       validationMigrationDisagreement: null,
+      indexByteBaseline: null,
+      priorStaging: null,
+      noChangeCompletion: null,
+      polishStarted: false,
+      polishReportRestatement: null,
       pendingLazyCorrection: null,
       pendingBootstrapCorrection: {
         attempt: 1,
@@ -3447,8 +2455,8 @@ test("reduced COMMIT stop evidence preserves terminal selection diagnostics with
     },
   });
   const request = { access: "local-commit", authorizationId: "commit-1" };
-  async function reject(cause, attempt = request) {
-    const error = normalizeAdapterFailure("codex", cause);
+  async function reject(cause, attempt = request, provider = "codex") {
+    const error = normalizeAdapterFailure(provider, cause);
     await assert.rejects(
       monitor.invoke(async () => {
         throw error;
@@ -3487,6 +2495,24 @@ test("reduced COMMIT stop evidence preserves terminal selection diagnostics with
         rejection: { code, diagnosticClass, recoverable: false },
       });
     }
+    // Settings capacity is retained through the provider-neutral class.
+    await reject(
+      new ClaudeAdapterError("Settings exceed capacity.", {
+        code: "ERR_CLAUDE_SETTINGS_CAPACITY",
+        diagnosticClass: "operation_settings_capacity",
+        effectStarted: false,
+      }),
+      request,
+      "claude",
+    );
+    assert.deepEqual(monitor.preEffectRejection, {
+      authorizationId: "commit-1",
+      rejection: {
+        code: "ERR_CLAUDE_SETTINGS_CAPACITY",
+        diagnosticClass: "operation_settings_capacity",
+        recoverable: false,
+      },
+    });
   } finally {
     await monitor.close();
   }
@@ -3754,5 +2780,149 @@ for (const disposition of ["authentication_required", "output_exhausted"]) {
         .map(({ kind }) => kind),
       ["retry-scheduled", "retry-started", "recovered"],
     );
+  });
+}
+
+for (const outcome of ["response", "failure"]) {
+  test(`guarded transitions ${outcome === "response" ? "refuse pending response reconciliation" : "keep a durable availability retry after a failure"}`, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "availability-guard-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const projectPath = join(root, "project"),
+      taskPath = join(root, "task");
+    await Promise.all([mkdir(projectPath), mkdir(taskPath)]);
+    await writeFile(join(taskPath, "task.md"), "Plan a change.\n");
+    let now = Date.parse("2026-09-29T10:00:00.000Z");
+    const store = createRunStore({
+      stateRoot: join(root, "state"),
+      clock: () => new Date(now),
+    });
+    // Typed provider errors pass through the Runner's real normalization.
+    const failure = (fields) =>
+      new CodexAdapterError("Provider turn failed.", {
+        code: "ERR_CODEX_TURN_FAILED",
+        ...fields,
+      });
+    let runId, before, guarded, previous, refusal;
+    let calls = 0;
+    const snapshot = ({ allowedPaths }) => ({
+      schemaVersion: 1,
+      projectPath,
+      allowedPaths,
+      contentFingerprint: fingerprint,
+    });
+    const load = () =>
+      createRunStore({ stateRoot: join(root, "state") }).loadRun(runId);
+    // A successful response arms reconciliation until the turn retires.
+    const guard = (runtime) =>
+      Object.freeze({
+        ...runtime,
+        async finishAgentTurn(turn, options) {
+          if (outcome === "response" && calls === 2 && before === undefined) {
+            before = await load();
+            refusal = await runtime
+              .transition({ activeTurn: null }, { validate() {} })
+              .catch((cause) => cause);
+            guarded = await load();
+          }
+          return runtime.finishAgentTurn(turn, options);
+        },
+        async transition(patch, options) {
+          if (outcome === "response" || calls !== 2 || before !== undefined)
+            return runtime.transition(patch, options);
+          before = await load();
+          guarded = await runtime.transition(patch, {
+            ...options,
+            validate(next, leased) {
+              previous = leased;
+            },
+          });
+          return guarded;
+        },
+      });
+    const runner = createRunner({
+      runStore: store,
+      availabilityClock: () => now,
+      availabilityWait: async (ms) => {
+        now += ms;
+      },
+      getPipeline: (id) =>
+        id === planAuthoringPipeline.id
+          ? Object.freeze({
+              ...planAuthoringPipeline,
+              workflow: Object.freeze({
+                ...planAuthoringPipeline.workflow,
+                run: (input) =>
+                  planAuthoringPipeline.workflow.run({
+                    ...input,
+                    runtime: guard(input.runtime),
+                  }),
+              }),
+            })
+          : getPipeline(id),
+      loadConfiguration: async () =>
+        parseRunnerConfiguration(
+          JSON.stringify({ schemaVersion: 1, defaultBackend: "codex" }),
+        ),
+      onActivity: async (event) => {
+        runId = event.runId;
+      },
+      git: {
+        async assertUnchanged() {},
+        async inspectPath({ path }) {
+          return { path, exists: false };
+        },
+        async snapshot(input) {
+          return snapshot(input);
+        },
+        async preflight(input) {
+          return { snapshot: snapshot(input) };
+        },
+      },
+      adapters: {
+        codex: {
+          async probe() {
+            return capabilities();
+          },
+          async run() {
+            if (++calls === 1)
+              throw failure({
+                diagnosticClass: "turn_server_overloaded",
+                availabilityReason: "temporarily_overloaded",
+                recoverable: true,
+              });
+            if (outcome === "failure")
+              throw failure({ diagnosticClass: "turn_bad_request" });
+            return { structured: null };
+          },
+        },
+      },
+    });
+    await assert.rejects(
+      runner.run({
+        pipelineId: "plan-authoring",
+        projectPath,
+        taskPath,
+        settingOverrides: { mode: "lazy" },
+      }),
+      outcome === "response"
+        ? { code: "ERR_INVALID_PLAN_AUTHORING_OUTPUT" }
+        : {
+            code: "ERR_CODEX_TURN_FAILED",
+            diagnosticClass: "turn_bad_request",
+          },
+    );
+    assert.equal(before.availabilityRetry.attempt, 1);
+    const settled = await store.loadRun(runId);
+    if (outcome === "response") {
+      assert.equal(refusal.code, "ERR_INVALID_TRANSITION_OPTIONS");
+      assert.deepEqual(guarded, before);
+      // The refused write left reconciliation pending for the turn's retirement.
+      assert.equal(settled.availabilityRetry, null);
+    } else {
+      assert.deepEqual(previous, before);
+      assert.equal(guarded.revision, before.revision + 1);
+      assert.deepEqual(guarded.availabilityRetry, before.availabilityRetry);
+      assert.deepEqual(settled, guarded);
+    }
   });
 }

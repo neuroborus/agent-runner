@@ -39,11 +39,39 @@ requiring a live native session. `status` remains lock-free.
 An optional descriptor-owned `workflow.nonResumableStates` list prevents further
 preparation, provider probing or workflow invocation at those states. Runner
 returns only after ordinary owned-process, resource and observation retirement;
-pending operator stops retain their separate reconciliation path. Audit and init
-declare `FAILED`; other pipelines retain their existing recovery gates.
+pending operator stops retain their separate reconciliation path. Audit, init,
+plan-authoring and polishing declare `FAILED`; other pipelines retain their
+existing recovery gates. A guarded settlement carrying a pre-append validator or
+observation retirement is refused while provider-response reconciliation is
+pending; that reconciliation is armed after a successful response and, among
+failed responses, only for authentication or output exhaustion.
+A pipeline may opt into patched `finishAgentTurn` retirement. Runner reconciles
+the provider response first and forwards the pipeline's run validator and
+optional activity. The store rejects keys outside `pipelineState` and `pause`
+before loading. Under its exclusive lease it checks pending stops, preparation
+or process custody, and the exact active turn in that order. Patched retirement
+then requires no retained execution resource. The normalized transition must
+pass stop-progress and pipeline validation before the single event that clears
+the turn and interrupts open observations. Unpatched retirement keeps the
+existing behavior.
 Configuration-drift handling preserves a declared nonresumable disposition and
 its terminal evidence. Recovery still validates saved state and canonical ownership
 and retires owned work; retaining the failure accepts no changed configuration.
+
+Three optional descriptor predicates let a pipeline settle an already consumed
+attempt without replay. `settlesConsumedAttempt(run)` selects the runs for
+which the Runner journals [configuration refusal evidence](configuration.md#runtime-configuration-checks)
+while their active turn's custody is unresolved; `defersProviderProbes(run)`
+skips the pre-workflow probe loop because the pipeline probes after durably
+consuming its offer; and `retainsRestatementStop(run)` preserves a published
+safety stop, including one retained by an operator stop, through configuration
+handling, resume admission and stop settlement. Polishing declares all three
+for its completion-report restatement.
+
+A descriptor may also declare `assertProposedTransition(previous, next,
+activity)`. The state journal calls it before every live append, so a rejected
+write publishes nothing and reports the descriptor's own error; replay
+certification of the same event reports `ERR_INVALID_EVENT_LOG`.
 
 Descriptors declare `workspace.kind` (`git` or `directory`) and `workspace.lease`
 (`none` or `exclusive`), alongside their existing role-access inventory. An
@@ -85,6 +113,55 @@ beneath their operator pause/cancellation without accepting changed inputs.
 Clarification submission revalidates frozen directory inputs under the workspace
 lease before writing answers or consuming the pending response authorization.
 
+In custom execution, a snapshot race during cold boundary validation uses the
+same blocking `workspace_changed` pause with the original
+`ERR_WORKSPACE_SNAPSHOT_RACE` and closed `snapshotRace` guard and checkpoint
+labels. The common pause validator checks the labels on write and on replay.
+CLI and MCP use one static diagnosis and offer no continuation. Verified drift
+keeps its drift diagnosis. Legacy unlabeled pauses keep their disposition and
+show an unknown cause. A blocked clarification retains its pending edit record
+while response and edit authority are suspended. Operator stop reconciliation
+retains a saved workspace blocker and classifies a newly observed failure from
+its cause. CLI and MCP display the resulting diagnosis with the stop.
+When no execution custody remains, one revision-checked event retires any open
+observations, clears the turn marker and saves the blocker. If an
+interrupted run still has a trusted-command preparation reservation or a
+recorded execution process or resource, Runner saves the blocker while
+retaining custody, open observations, and any pending stop. This applies
+without an operator stop. Runner verifies canonical paths, current control
+confinement, and the exclusion key under the workspace lease before retiring
+custody. The saved blocker prevents replay if cleanup loses its acknowledgement,
+and stop settlement retains it even after a clean snapshot. For a pending stop,
+Runner publishes a newly observed boundary race with the stop settlement and
+any required upgrade, so losing acknowledgement cannot lose the diagnosis.
+If reconciliation verifies workspace drift as well, CLI and MCP show both
+diagnoses. Runner verifies the full frozen capture before reopening a settled
+operator pause that could continue custom work. A race keeps the stop receipt
+and records the blocker in the retained checkpoint. A clean unpause restores
+that blocker without replay. Cancellation
+preserves a legacy blocker beneath a settled pause, including when migrating
+its checkpoint. When Runner has verified project configuration drift, the
+configuration blocker governs and CLI and MCP show the snapshot race as
+secondary evidence through clean retries. An existing validation-policy
+blocker keeps its disposition and evidence when workspace verification races.
+A race during full frozen capture preserves a terminal custom checkpoint's
+disposition, revision and saved diagnosis.
+
+Audit declares adapter snapshot diagnostics and a predicate for retaining its
+validated workspace blocker. Runner supplies only a read-only diagnostic
+description to audit, with a completed or failed turn marker for a race in
+post-invocation capture. Configuration checks and stop settlement preserve the
+exact audit blocker, including beneath an operator checkpoint. After explicit
+stop-checkpoint handling and before recovery can reinspect or restore an
+operator pause, resume checks the saved blocker and returns the descriptor's
+refusal without appending. A pending stop takes the normal reconciliation path.
+The [audit specification](../../pipelines/audit/docs/SPEC.md#workspace-snapshot-races)
+owns the diagnostic and disposition.
+After custody retirement and before frozen workspace inspection, Runner can
+persist a descriptor-owned `preInspectionPause` derived solely from saved state.
+Audit uses it to refuse an unreproducible report rendering before artifact
+inspection or provider work. Canonical boundary and lease checks remain in force.
+
 Directory bindings freeze normalized local inputs (including criterion files
 when declared), sources, outputs, configuration, infrastructure and artifact
 paths. Their fingerprints pin real ancestors, workspace/control identities and
@@ -97,6 +174,12 @@ Creation discovers task-input presence through confined metadata inspection
 before snapshotting; runtime input content uses guarded workspace reads.
 Provider turns additionally compare complete before/after snapshots, permitting
 only declared outputs for writable roles, including on failed retired attempts.
+Custom execution labels Runner captures immediately before native invocation
+and after adapter return separately from workflow checks of the turn snapshot
+and saved baseline. Before first implementation, workflow verification of the
+saved baseline and capture of the candidate precede the journaled turn start.
+The Runner's pre-invocation capture follows it. Ordinary race failures keep
+their existing turn disposition, with labels in the failure pause and activity.
 Trusted execution and capability preparation revalidate frozen directory bindings
 before invoking their service as well as after it returns.
 Access-specific provider proofs are combined into one immutable role receipt;
@@ -186,8 +269,9 @@ Public next actions are concrete descriptor-owned operations. `respond`
 identifies the exact pending request; `resume` carries either the validated
 null retry or one valid extra-round or finding-override payload; and
 `start-new-run` identifies a `revised-plan`, `uncontaminated-worktree`,
-`resolved-finalization-blockers`, `resolved-commit-readiness`, or
-`resolved-finalization-guidance` requirement. `resolved-finalization-blockers`
+`resolved-finalization-blockers`, `resolved-commit-readiness`,
+`resolved-finalization-guidance`, or `separate-task-directory` requirement.
+`resolved-finalization-blockers`
 applies when correction has stopped with unresolved finalization failures and
 no validated retry applies; it requires resolving the reported blockers,
 restoring a clean baseline, and preparing a plan for the remaining work before
@@ -201,7 +285,10 @@ invalid, or changed; it requires repairing that guidance before a fresh run of
 the same pipeline and is not an environment-recovery retry. The owning
 [plan-execution](../../pipelines/plan-execution/docs/SPEC.md) and
 [polishing](../../pipelines/polishing/docs/SPEC.md) specifications define the
-exact conditions. A submitted input awaiting detached continuation exposes no
+exact conditions. Audit projects `separate-task-directory` as the sole action
+for a direct or operator-retained report identity conflict. Preserve the
+original report and use a separate task directory for the fresh audit of
+either workspace kind. A submitted input awaiting detached continuation exposes no
 second action. Plan revision never projects resume of the stale run, and a
 read-only repository mutation never projects acceptance of contaminated or
 hybrid changes. This is a read-only projection of existing durable state and

@@ -25,6 +25,25 @@ parallelism. The two system-wide process containment suites run in a separate
 bounded batch so their process inspection cannot race unrelated file workers.
 The durable slow tier retains its proven four-file concurrency bound.
 
+## Fast primary batch routing
+
+On Linux x64 with Node 24.0.0, 24.14.0, or 24.22.1, an ordinary fast run
+without arguments uses `scripts/test-batch.js` for the primary batch when
+all discovered paths are unambiguous literal files. The launcher places eight
+long-running files first and keeps discovery order among the other files.
+The helper schedules isolated file workers through `node:test` at
+`min(12, availableParallelism())` and uses the built-in dot reporter.
+The same cap is passed as a Node flag so workers receive it in their arguments.
+
+Explicit file, directory and pattern selections, slow runs, the containment
+batch, and runs with a scratch binding use the Node test CLI. The primary
+batch also uses the CLI when any discovered path has ambiguous literal
+matching, the environment supplies Node options, test context, coverage,
+compile-cache or debug settings, or the Node version, platform or architecture
+lacks parity evidence. The launcher captures both ordinary routes and runs
+each recognized failed file once for diagnostics. A failed or interrupted
+batch stays on its original route.
+
 ## Scratch-request reporting
 
 The optional scratch-request reporter collects only bounded failure locations
@@ -37,7 +56,8 @@ Request allocation and report consumption by trusted execution are inactive;
 focused fixtures exercise the producer without granting check evidence.
 `test/trusted-attribution.test.js` owns codec, redaction, bounds, claim and stream
 coverage; `test/test-command.test.js` owns actual original-harness invocation,
-batch partitioning, selected slow files, nested claims and storage cleanup.
+batch routing and launch order, selected slow files, nested claims, worker
+retirement and storage cleanup.
 The [validation contract](../product/VALIDATION_AND_REVIEW.md) owns advisory limits.
 
 ## Interruption reporting

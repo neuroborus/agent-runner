@@ -31,6 +31,7 @@ export function createInactivityWatchdog({
   let pending;
   let stopped = false;
   let commands = 0;
+  let providerSettled = false;
   let suspensions = 0;
   function disarm() {
     if (timer !== undefined) timers.clearTimeout(timer);
@@ -40,6 +41,7 @@ export function createInactivityWatchdog({
     disarm();
     if (
       !stopped &&
+      !providerSettled &&
       pending === undefined &&
       commands === 0 &&
       suspensions === 0
@@ -66,9 +68,20 @@ export function createInactivityWatchdog({
         arm();
       }
     },
+    async settleProvider() {
+      providerSettled = true;
+      commands = 0;
+      disarm();
+      await pending;
+    },
+    restartProvider() {
+      providerSettled = false;
+      arm();
+    },
     progress(event) {
       if (
         stopped ||
+        providerSettled ||
         pending !== undefined ||
         event === null ||
         typeof event !== "object" ||
@@ -147,7 +160,9 @@ export function createInactivityCoordinator({
       // A journal append may have succeeded before publication threw.
       const recovery = (await runStore.loadRun(runId)).inactivityRecovery;
       pending = recovery !== null;
-      return recovery?.expiryRevision != null;
+      if (recovery?.expiryRevision == null) return false;
+      const retained = await runStore.loadRetainedScratchFailure?.(runId);
+      return retained == null || retained.restatement !== undefined;
     },
     eligible: (cause) =>
       cause?.code === "ERR_PROVIDER_INACTIVE" && cause.recoverable === true,
@@ -156,6 +171,7 @@ export function createInactivityCoordinator({
       checkpoint: selected,
       repository,
       continueEpisode = false,
+      authorizedRetry = false,
     }) {
       checkpoint = selected;
       catalogRetryRepository = undefined;
@@ -198,9 +214,11 @@ export function createInactivityCoordinator({
       }
       // Backoff can continue after a new availability failure, but a stale
       // episode cannot replenish a reconstruction lost with its owner.
+      // An explicit checkpoint retry can outlive the pause that authorized it.
       if (
         (recovery.attempt === 2 || recovery.expiryRevision == null) &&
         !manualRetry &&
+        !authorizedRetry &&
         !(
           recovery.status === "reconstructing" &&
           run.availabilityRetry?.role === role &&
@@ -228,6 +246,8 @@ export function createInactivityCoordinator({
     // marker and the unchanged content it observed.
     async retry({ repository, reconciledTurn = null, expiredAfter }) {
       await monitor.check();
+      const retained = await runStore.loadRetainedScratchFailure?.(runId);
+      if (retained != null && retained.restatement === undefined) return false;
       await git.assertUnchanged(repository);
       const run = await runStore.loadRun(runId);
       const recovery = run.inactivityRecovery;
@@ -249,7 +269,7 @@ export function createInactivityCoordinator({
         );
       return recovery?.attempt === 1 && recovery.expiryRevision != null;
     },
-    async invoke(role, operation, request) {
+    async invoke(role, operation, request, writableLoss, bindResponse) {
       const run = await runStore.loadRun(runId);
       if (run.activeTurn?.role !== role || checkpoint === undefined)
         throw new RunnerError("Inactivity attempt has no checkpoint.", {
@@ -268,6 +288,8 @@ export function createInactivityCoordinator({
         : undefined;
       catalogRetryRepository = undefined;
       let reservation;
+      let nativeAttempt = 1;
+      let nativeSettled = false;
       let persistenceFailure;
       const watchdog = createInactivityWatchdog({
         timeoutMs: run.providerInactivityTimeoutMs,
@@ -342,7 +364,13 @@ export function createInactivityCoordinator({
           );
         })();
         await reservation;
-        return !expired && !signal.aborted;
+        if (expired || signal.aborted) return false;
+        nativeAttempt++;
+        if (nativeSettled) {
+          nativeSettled = false;
+          watchdog.restartProvider();
+        }
+        return true;
       }
       const observedOperation = (value) =>
         runObservedAttempt({
@@ -370,12 +398,27 @@ export function createInactivityCoordinator({
             }
           },
           request: value,
+          writableLoss,
+          bindResponse,
         });
       try {
         response = await observedOperation({
           ...request,
           signal,
           onProgress: watchdog.progress,
+          async onNativeAttemptSettled(ordinal) {
+            if (nativeSettled || ordinal !== nativeAttempt)
+              throw new RunnerError("Native attempt settlement is stale.", {
+                code: "ERR_INACTIVITY_RECOVERY",
+              });
+            nativeSettled = true;
+            await watchdog.settleProvider();
+            if (expired)
+              return {
+                code: persistenceFailure?.code ?? "ERR_PROVIDER_INACTIVE",
+                recoverable: persistenceFailure === undefined,
+              };
+          },
           onFreshSession: reserveReconstruction,
           onCommitExecution: async () => {
             await watchdog.close();

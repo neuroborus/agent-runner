@@ -1,0 +1,421 @@
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { constants } from "node:fs";
+import {
+  access,
+  mkdir,
+  mkdtemp,
+  open,
+  realpath,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { delimiter, isAbsolute, join } from "node:path";
+
+import { COMMAND_LAUNCHER_TOKEN, PROJECT_PATH } from "./claude-fixture.js";
+
+export const CLAUDE_LOG_PATH = join(homedir(), ".npm/_logs");
+
+export const COMMON_DENY_POLICY = ["Agent", "Task", "WebFetch", "WebSearch"];
+export const PROTECTED_DIRECTORY_EDIT_DENIALS = [
+  "Edit(//<protected-directory>)",
+  "Edit(//<protected-directory>/**)",
+];
+
+const EXPECTED_SECCOMP_INSTRUCTIONS = Object.freeze({
+  arm64: Object.freeze([
+    [0x20, 0, 0, 4],
+    [0x15, 1, 0, 0xc00000b7],
+    [0x06, 0, 0, 0x80000000],
+    [0x20, 0, 0, 0],
+    [0x15, 6, 0, 425],
+    [0x15, 5, 0, 426],
+    [0x15, 4, 0, 427],
+    [0x15, 0, 2, 198],
+    [0x20, 0, 0, 16],
+    [0x15, 1, 0, 1],
+    [0x06, 0, 0, 0x7fff0000],
+    [0x06, 0, 0, 0x00050001],
+  ]),
+  x64: Object.freeze([
+    [0x20, 0, 0, 4],
+    [0x15, 1, 0, 0xc000003e],
+    [0x06, 0, 0, 0x80000000],
+    [0x20, 0, 0, 0],
+    [0x15, 10, 0, 425],
+    [0x15, 9, 0, 426],
+    [0x15, 8, 0, 427],
+    [0x15, 7, 0, 0x40000000 | 425],
+    [0x15, 6, 0, 0x40000000 | 426],
+    [0x15, 5, 0, 0x40000000 | 427],
+    [0x15, 1, 0, 41],
+    [0x15, 0, 2, 0x40000000 | 41],
+    [0x20, 0, 0, 16],
+    [0x15, 1, 0, 1],
+    [0x06, 0, 0, 0x7fff0000],
+    [0x06, 0, 0, 0x00050001],
+  ]),
+});
+
+export function expectedSeccompFilter(architecture) {
+  const instructions = EXPECTED_SECCOMP_INSTRUCTIONS[architecture];
+  const buffer = Buffer.alloc(instructions.length * 8);
+  for (const [
+    index,
+    [code, trueOffset, falseOffset, value],
+  ] of instructions.entries()) {
+    const offset = index * 8;
+    buffer.writeUInt16LE(code, offset);
+    buffer.writeUInt8(trueOffset, offset + 2);
+    buffer.writeUInt8(falseOffset, offset + 3);
+    buffer.writeUInt32LE(value, offset + 4);
+  }
+  return buffer;
+}
+
+function expectedSeccompIdentity(architecture) {
+  const sha256 = createHash("sha256")
+    .update(expectedSeccompFilter(architecture))
+    .digest("hex");
+  return `claude-restricted-host-seccomp-v1:${architecture}:${sha256}`;
+}
+
+export async function createFallbackProject(t, parentPath = tmpdir()) {
+  // The launcher validates real paths; do not depend on this checkout's Git layout.
+  const projectPath = await mkdtemp(
+    join(parentPath, "claude-fallback-project-"),
+  );
+  t.after(() => rm(projectPath, { force: true, recursive: true }));
+  await Promise.all([
+    mkdir(join(projectPath, ".git")),
+    mkdir(join(projectPath, ".claude")),
+  ]);
+  await Promise.all([
+    writeFile(join(projectPath, ".git/config"), "[core]\n\tbare = false\n"),
+    writeFile(join(projectPath, "package.json"), '{"private":true}\n'),
+    writeFile(join(projectPath, "README.md"), "Fixture project.\n"),
+  ]);
+  return projectPath;
+}
+
+export function claudeBubblewrapArguments({
+  access,
+  emptyMaskPath,
+  payload,
+  projectPath = PROJECT_PATH,
+  temporaryPath,
+}) {
+  const argumentsList = [
+    "--new-session",
+    "--die-with-parent",
+    "--unsetenv",
+    "ANTHROPIC_API_KEY",
+    "--unshare-net",
+    "--ro-bind",
+    "/",
+    "/",
+    // Claude self-binds the temporary directory its shell exports.
+    ...(temporaryPath === undefined
+      ? []
+      : ["--bind", temporaryPath, temporaryPath]),
+  ];
+  if (access === "workspace-write") {
+    argumentsList.push(
+      "--bind",
+      projectPath,
+      projectPath,
+      "--ro-bind",
+      projectPath,
+      projectPath,
+    );
+  }
+  argumentsList.push(
+    "--bind",
+    CLAUDE_LOG_PATH,
+    CLAUDE_LOG_PATH,
+    "--ro-bind",
+    `${projectPath}/.git`,
+    `${projectPath}/.git`,
+    ...(access !== "workspace-write"
+      ? []
+      : [
+          "--ro-bind",
+          `${projectPath}/.git/config`,
+          `${projectPath}/.git/config`,
+          "--ro-bind",
+          `${projectPath}/package.json`,
+          `${projectPath}/package.json`,
+          ...(emptyMaskPath === undefined
+            ? []
+            : ["--ro-bind", emptyMaskPath, `${projectPath}/.claude`]),
+        ]),
+    "--dev",
+    "/dev",
+    "--unshare-pid",
+    "--unshare-user",
+    "--bind",
+    "/proc",
+    "/proc",
+    "--",
+    "/bin/sh",
+    "-c",
+    payload,
+  );
+  return argumentsList;
+}
+
+export function shellArgument(value) {
+  return `'${value.replaceAll("'", `'\\''`)}'`;
+}
+
+export function includesSequence(argumentsList, sequence) {
+  return argumentsList.some((_, index) =>
+    sequence.every((value, offset) => argumentsList[index + offset] === value),
+  );
+}
+
+export async function createFakeBubblewrap(t, beforeRemove = () => {}) {
+  const directory = await mkdtemp(
+    join(tmpdir(), "agent-runner-fake-claude-bwrap-"),
+  );
+  const logPath = join(directory, "arguments.jsonl");
+  const filterLogPath = join(directory, "filters.jsonl");
+  const helperLogPath = join(directory, "helper.jsonl");
+  const bindLogPath = join(directory, "binds.jsonl");
+  await Promise.all([
+    writeFile(
+      join(directory, "claude"),
+      `#!${process.execPath}\n` +
+        `const { appendFileSync } = require("node:fs");\n` +
+        `appendFileSync(${JSON.stringify(helperLogPath)}, "invoked\\n");\n` +
+        `process.exit(125);\n`,
+      { mode: 0o700 },
+    ),
+    writeFile(
+      join(directory, "bwrap"),
+      `#!${process.execPath}\n` +
+        `const { spawnSync } = require("node:child_process");\n` +
+        `const { appendFileSync, fstatSync, readFileSync, writeSync, existsSync, mkdirSync, writeFileSync } = require("node:fs");\n` +
+        `if (process.env.ARGV0 !== undefined || ` +
+        `process.env.${COMMAND_LAUNCHER_TOKEN} !== undefined || ` +
+        `process.env.ANTHROPIC_API_KEY !== undefined || ` +
+        `process.env.HTTPS_PROXY !== undefined || ` +
+        `process.env.AGENT_RUNNER_CLAUDE_PROBE_CREDENTIAL !== undefined) ` +
+        `process.exit(12);\n` +
+        `const args = process.argv.slice(2);\n` +
+        // Record every non-standard socket received and, like bubblewrap,
+        // write the child-pid record to the info descriptor and close it.
+        `if (process.env.AGENT_RUNNER_FAKE_BWRAP_DESCRIPTORS) {\n` +
+        `  const { closeSync, readdirSync, readlinkSync } = require("node:fs");\n` +
+        `  const sockets = readdirSync("/proc/self/fd").filter((fd) => {\n` +
+        `    try { return Number(fd) > 2 && readlinkSync("/proc/self/fd/" + fd).startsWith("socket:"); } catch { return false; }\n` +
+        `  });\n` +
+        `  const info = args.includes("--info-fd") ? args[args.indexOf("--info-fd") + 1] : null;\n` +
+        `  appendFileSync(process.env.AGENT_RUNNER_FAKE_BWRAP_DESCRIPTORS, JSON.stringify({ info, sockets }) + "\\n");\n` +
+        `  if (info !== null) {\n` +
+        `    writeSync(Number(info), '{\\n    "child-pid": ' + process.pid + "\\n}\\n");\n` +
+        `    closeSync(Number(info));\n` +
+        `    if (process.env.AGENT_RUNNER_FAKE_BWRAP_HOLD === "1") Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);\n` +
+        `  }\n` +
+        `}\n` +
+        `if (process.env.AGENT_RUNNER_FAKE_BWRAP_MATERIALIZE) {\n` +
+        `  for (let i = 0; i < args.indexOf("--"); i++) {\n` +
+        `    if (args[i] !== "--ro-bind" || args[i+1] === args[i+2]) continue;\n` +
+        `    const target = args[i+2];\n` +
+        `    if (!target.startsWith(process.env.AGENT_RUNNER_FAKE_BWRAP_MATERIALIZE + "/") || existsSync(target)) continue;\n` +
+        `    mkdirSync(require("node:path").dirname(target), { recursive: true });\n` +
+        `    writeFileSync(target, "", { mode: 0o400 });\n` +
+        `  }\n` +
+        `}\n` +
+        `if (process.env.AGENT_RUNNER_FAKE_BWRAP_NATIVE === "1") {\n` +
+        `  appendFileSync(process.env.AGENT_RUNNER_FAKE_BWRAP_LOG, JSON.stringify(args) + "\\n");\n` +
+        `  writeSync(1, "agent-runner-claude-isolation-ok"); process.exit(0);\n` +
+        `}\n` +
+        `const seccompIndex = args.indexOf("--seccomp");\n` +
+        `if (seccompIndex === -1 || args[seccompIndex + 1] !== "3" || ` +
+        `args.indexOf("--seccomp", seccompIndex + 1) !== -1) process.exit(13);\n` +
+        `for (let i = 0; i < args.indexOf("--"); i++) {\n` +
+        `  if (args[i] !== "--bind-fd") continue;\n` +
+        `  const outside = process.env.AGENT_RUNNER_FAKE_BWRAP_SUBSTITUTE;\n` +
+        `  if (outside) { require("node:fs").renameSync(args[i+2], args[i+2] + "-validated"); ` +
+        `require("node:fs").symlinkSync(outside, args[i+2]); }\n` +
+        `  const { dev, ino } = fstatSync(Number(args[i+1]));\n` +
+        `  appendFileSync(${JSON.stringify(bindLogPath)}, JSON.stringify({ dev, ino }) + "\\n");\n` +
+        `}\n` +
+        `const filter = readFileSync(3);\n` +
+        `const metadata = fstatSync(3);\n` +
+        `let writeError;\n` +
+        `try { writeSync(3, Buffer.from([0])); } catch (cause) { writeError = cause?.code; }\n` +
+        `appendFileSync(${JSON.stringify(filterLogPath)}, ` +
+        `JSON.stringify({ base64: filter.toString("base64"), ` +
+        `descriptor: args[seccompIndex + 1], mode: metadata.mode & 0o777, ` +
+        `nlink: metadata.nlink, writeError }) + "\\n");\n` +
+        `appendFileSync(process.env.AGENT_RUNNER_FAKE_BWRAP_LOG, ` +
+        `JSON.stringify(args) + "\\n");\n` +
+        `if (process.env.AGENT_RUNNER_FAKE_BWRAP_REJECT_SECCOMP === "1") ` +
+        `process.exit(15);\n` +
+        `if (process.env.AGENT_RUNNER_FAKE_BWRAP_EXECUTE_PAYLOAD === "1") {\n` +
+        `  const separator = args.indexOf("--");\n` +
+        `  const environment = { ...process.env };\n` +
+        `  for (let index = 0; index < separator; index += 1) {\n` +
+        `    if (args[index] === "--unsetenv") {\n` +
+        `      delete environment[args[index + 1]];\n` +
+        `      index += 1;\n` +
+        `    } else if (args[index] === "--setenv") {\n` +
+        `      environment[args[index + 1]] = args[index + 2];\n` +
+        `      index += 2;\n` +
+        `    }\n` +
+        `  }\n` +
+        `  const result = spawnSync(args[separator + 1], args.slice(separator + 2), ` +
+        `{ env: environment, stdio: "inherit" });\n` +
+        `  process.exit(result.status ?? 125);\n` +
+        `}\n` +
+        `writeSync(1, "agent-runner-claude-isolation-ok");\n`,
+      { mode: 0o700 },
+    ),
+    writeFile(join(directory, "package.json"), '{"type":"commonjs"}\n'),
+  ]);
+  t.after(async () => {
+    beforeRemove();
+    await rm(directory, { force: true, recursive: true });
+  });
+  return { bindLogPath, directory, filterLogPath, helperLogPath, logPath };
+}
+
+export async function resolveTestExecutable(binary, path = process.env.PATH) {
+  for (const directory of (path ?? "").split(delimiter).filter(isAbsolute)) {
+    const candidate = join(directory, binary);
+    try {
+      await access(candidate, constants.X_OK);
+      const path = await realpath(candidate);
+      if ((await stat(path)).isFile()) return path;
+    } catch {
+      // The real-process regression is capability-gated.
+    }
+  }
+  return undefined;
+}
+
+// Real-process regressions need a supported architecture and a bubblewrap
+// that accepts the direct seccomp filter.
+export async function directSeccompBubblewrap() {
+  const bubblewrapBinary = await resolveTestExecutable("bwrap");
+  if (
+    bubblewrapBinary === undefined ||
+    !Object.hasOwn(EXPECTED_SECCOMP_INSTRUCTIONS, process.arch)
+  )
+    return undefined;
+  const capabilityDirectory = await mkdtemp(
+    join(tmpdir(), "agent-runner-bwrap-seccomp-"),
+  );
+  let capabilityResult;
+  try {
+    const filterPath = join(capabilityDirectory, "filter.bpf");
+    await writeFile(filterPath, expectedSeccompFilter(process.arch), {
+      mode: 0o400,
+    });
+    const descriptor = await open(filterPath, constants.O_RDONLY);
+    try {
+      await rm(filterPath);
+      capabilityResult = spawnSync(
+        bubblewrapBinary,
+        [
+          "--new-session",
+          "--die-with-parent",
+          "--unshare-net",
+          "--ro-bind",
+          "/",
+          "/",
+          "--dev",
+          "/dev",
+          "--unshare-pid",
+          "--unshare-user",
+          "--as-pid-1",
+          "--cap-drop",
+          "ALL",
+          "--proc",
+          "/proc",
+          "--seccomp",
+          "3",
+          "--",
+          "/bin/true",
+        ],
+        {
+          env: process.env,
+          stdio: ["ignore", "ignore", "ignore", descriptor.fd],
+          timeout: 10_000,
+        },
+      );
+    } finally {
+      await descriptor.close();
+    }
+  } finally {
+    await rm(capabilityDirectory, { force: true, recursive: true });
+  }
+  return capabilityResult.error === undefined && capabilityResult.status === 0
+    ? bubblewrapBinary
+    : undefined;
+}
+
+export function policyFingerprint(
+  contract,
+  policies,
+  version = "2.1.233",
+  architecture = "x64",
+) {
+  const fallbackFilterIdentity = Object.values(policies).includes(
+    "runner-boundary",
+  )
+    ? expectedSeccompIdentity(architecture)
+    : undefined;
+  const accessPolicies = Object.fromEntries(
+    Object.entries(policies).map(([access, isolationPolicy]) => {
+      const readOnly = access !== "workspace-write";
+      return [
+        access,
+        {
+          autoMode: { classifyAllShell: true },
+          disableBypassPermissionsMode: "disable",
+          permissionMode: "auto",
+          permissions: {
+            deny: COMMON_DENY_POLICY,
+            protectedDirectoryDeny: PROTECTED_DIRECTORY_EDIT_DENIALS,
+          },
+          sandbox: {
+            allowUnsandboxedCommands: false,
+            autoAllowBashIfSandboxed: true,
+            credentials: { denyDiscoveredEnvironment: true },
+            enabled: true,
+            enableWeakerNestedSandbox: isolationPolicy === "runner-boundary",
+            excludedCommands: [],
+            failIfUnavailable: true,
+            filesystem: {
+              disabled: false,
+              gitMetadataWrite: false,
+              outsideWrite: false,
+              workspaceWrite: !readOnly,
+            },
+            isolationPolicy,
+            ...(isolationPolicy === "runner-boundary"
+              ? { seccompFilter: fallbackFilterIdentity }
+              : {}),
+            network: {
+              allowedDomains: [],
+              allowAllUnixSockets: isolationPolicy === "runner-boundary",
+              deniedDomains: ["*"],
+              strictAllowlist: true,
+            },
+          },
+          tools: readOnly
+            ? "Bash,Read,Glob,Grep"
+            : "Bash,Read,Edit,Write,Glob,Grep",
+        },
+      ];
+    }),
+  );
+  return createHash("sha256")
+    .update(JSON.stringify({ accessPolicies, contract, policies, version }))
+    .digest("hex");
+}

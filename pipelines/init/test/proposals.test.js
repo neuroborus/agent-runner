@@ -47,6 +47,30 @@ import {
 const HASH = "a".repeat(64);
 const OTHER = "b".repeat(64);
 
+test("volatile absence requires init clarification and setup to be quiescent", () => {
+  const { quiescentCheckpoint } = initPipeline;
+  const state = createInitState();
+  const check = (patch) =>
+    quiescentCheckpoint({ pipelineState: { ...state, ...patch } });
+  assert.equal(check({}), true);
+  for (const pending of [
+    { pendingEdit: {} },
+    { questionAppendPending: true },
+    { productDecision: {} },
+    { publication: { pending: {} } },
+    { guidanceIntent: {} },
+  ])
+    assert.equal(check(pending), false);
+  assert.equal(
+    check({
+      publication: { pending: null, prepared: true },
+      guidanceIntent: {},
+      guidanceReceipt: {},
+    }),
+    true,
+  );
+});
+
 test("external finalization references only the target's finalization skills", () => {
   const finalization = ".agents/skills/finalization/SKILL.md";
   const unrelated = ".agents/skills/test-authoring/SKILL.md";
@@ -452,6 +476,7 @@ test("corrective feedback retains the rejected reservation and cannot cross bind
   assert.equal(paused.correctiveFeedback.constraint, rejection.constraint);
   const run = {
     pipelineId: "init",
+    taskPath: setup.taskPath,
     pipelineState: paused,
     pause: { reason: "invalid_result", resumeState: "CHECK_AND_FIX" },
   };
@@ -628,7 +653,7 @@ test("terminal pause validation preserves legacy absence and rejects contradicto
   }
 });
 
-test("version-2 init migration preserves pending editor authorization and consumed accounting", () => {
+test("version-2 and version-3 init migrations preserve pending editor authorization and consumed accounting", () => {
   const setup = inspection();
   const state = turn(
     createInitState({ settings: { mode: "lazy" } }),
@@ -644,9 +669,16 @@ test("version-2 init migration preserves pending editor authorization and consum
     action: "proactive-clarification",
     preEditorHash: HASH,
   });
-  delete authorized.correctiveFeedback;
+  const selectorFields = {
+    answerRound: null,
+    selectorBaseline: null,
+    selectorCorrection: null,
+  };
+  for (const key of ["correctiveFeedback", ...Object.keys(selectorFields)])
+    delete authorized[key];
   const legacy = {
     pipelineId: "init",
+    taskPath: setup.taskPath,
     pipelineStateVersion: 2,
     pipelineState: authorized,
     pause: null,
@@ -656,9 +688,32 @@ test("version-2 init migration preserves pending editor authorization and consum
   assert.deepEqual(migrated.pipelineState, {
     ...authorized,
     correctiveFeedback: null,
+    ...selectorFields,
   });
   assert.deepEqual(legacy, original);
-  assert.equal(migrated.pipelineStateVersion, 3);
+  assert.equal(migrated.pipelineStateVersion, 4);
+  // Version 3 gains only unknown selector provenance and rejects forged fields.
+  const version3 = {
+    ...legacy,
+    pipelineStateVersion: 3,
+    pipelineState: { ...authorized, correctiveFeedback: null },
+  };
+  assert.deepEqual(
+    preparePipelineMigration(version3, initPipeline).pipelineState,
+    migrated.pipelineState,
+  );
+  for (const key of Object.keys(selectorFields))
+    assert.throws(
+      () =>
+        preparePipelineMigration(
+          {
+            ...version3,
+            pipelineState: { ...version3.pipelineState, [key]: null },
+          },
+          initPipeline,
+        ),
+      { code: "ERR_PIPELINE_MIGRATION_FAILED" },
+    );
 });
 
 test("a proposal cannot select multiple finalization resources for guidance and repair", () => {
@@ -916,6 +971,154 @@ test("selection reuses one bound setup, defaults new targets, and never merges c
   );
 });
 
+test("placement conflict after three consumed rounds persists a non-resumable clarification limit", async () => {
+  const setup = inspection([
+    candidate("external", "/work/setup"),
+    candidate("external", "/work/other-setup"),
+  ]);
+  const transcriptPath = `${setup.taskPath}/clarifications.md`;
+  const bytes = (value) => createHash("sha256").update(value).digest("hex");
+  const conflict = (rounds) => {
+    let state = { ...createInitState(), transcriptHash: HASH };
+    for (let round = 1; round <= rounds; round += 1) {
+      state = turn(state, setup, {
+        status: "QUESTIONS",
+        questions: [
+          {
+            question: "Which checks define acceptance?",
+            whyItMatters: "The setup must preserve the agreed checks.",
+          },
+        ],
+        reason: "",
+      });
+      state = acceptInitQuestionAppend(state, {
+        round,
+        expectedHash: state.transcriptHash,
+        transcript: {
+          artifactRoot: setup.taskPath,
+          transcriptPath,
+          hash: bytes(`question-${round}`),
+        },
+      });
+      const authorization = {
+        schemaVersion: 1,
+        id: `answer-${round}`,
+        artifactRoot: setup.taskPath,
+        transcriptPath,
+        suspendedState: "CLARIFY",
+        action: "clarification-answers",
+        preEditorHash: state.transcriptHash,
+      };
+      state = acceptInitEdit(authorizeInitEdit(state, authorization), {
+        ...authorization,
+        authorizationId: authorization.id,
+        hash: bytes(`answer-${round}`),
+        changed: true,
+      });
+    }
+    state = turn(state, setup, ready);
+    assert.equal(state.pauseReason, "placement_conflict");
+    assert.equal(state.clarificationReady, true);
+    assert.equal(state.clarificationRounds, rounds);
+    return {
+      runId: "placement-run",
+      pipelineId: "init",
+      taskPath: setup.taskPath,
+      activeTurn: null,
+      hashes: { task: HASH, context: null, clarifications: OTHER },
+      pipelineState: state,
+      pause: { reason: "placement_conflict", resumeState: "CLARIFY" },
+    };
+  };
+  const drive = async (run, append = assert.fail) => {
+    let current = run;
+    const transitions = [];
+    const result = await initPipeline.workflow
+      .run({
+        run,
+        runtime: {
+          async transition(patch) {
+            transitions.push(patch);
+            current = { ...current, ...patch };
+            return current;
+          },
+          clarifications: {
+            ensureTranscript: async () => ({
+              hash: run.pipelineState.transcriptHash,
+            }),
+            appendQuestionRound: append,
+            prepareEdit: assert.fail,
+            openEditor: assert.fail,
+            acceptEdit: assert.fail,
+          },
+          setup: { discover: assert.fail },
+          workspace: { snapshot: assert.fail },
+        },
+      })
+      .catch((cause) => cause);
+    return { result, transitions, current };
+  };
+  const unavailable = Object.assign(new Error("Inspection unavailable."), {
+    code: "ERR_WORKSPACE_INSPECTION",
+    cause: { code: "EMFILE" },
+  });
+  const assertBlocked = (run) => {
+    initPipeline.workflow.validateRun(run);
+    assert.throws(
+      () => initPipeline.validateResumeAction(run, null),
+      /This init checkpoint cannot resume; preserve the setup and inspect its blocker\./u,
+    );
+    const projected = initPipeline.projections.pause(run);
+    assert.equal(projected.reason, "clarification_limit");
+    assert.equal(projected.resumeState, null);
+    assert.deepEqual(projected.nextActions, []);
+    assert.equal(initPipeline.inspectionFailure(run, unavailable), null);
+  };
+
+  const exhausted = conflict(3);
+  const { result, transitions } = await drive(exhausted);
+  assert.equal(transitions.length, 1);
+  assert.deepEqual(result.pipelineState, {
+    ...exhausted.pipelineState,
+    pauseReason: "clarification_limit",
+  });
+  assert.deepEqual(result.pause, {
+    reason: "clarification_limit",
+    resumeState: "CLARIFY",
+  });
+  assert.deepEqual(result.hashes, exhausted.hashes);
+  assertBlocked(result);
+  const repeated = await drive(result);
+  assert.equal(repeated.transitions.length, 0);
+  assert.equal(repeated.result, result);
+
+  // Earlier releases left the input reason beneath the root blocker.
+  assertBlocked({
+    ...exhausted,
+    pause: { reason: "clarification_limit", resumeState: "WAITING_FOR_USER" },
+  });
+
+  const open = conflict(2);
+  initPipeline.validateResumeAction(open, null);
+  assert.deepEqual(initPipeline.projections.pause(open).nextActions, [
+    { type: "resume", action: null },
+  ]);
+  assert.equal(
+    initPipeline.inspectionFailure(open, unavailable).pause.reason,
+    "init_inspection_failed",
+  );
+  const appended = await drive(open, async ({ round }) => {
+    assert.equal(round, 3);
+    throw new Error("Question append reached.");
+  });
+  assert.equal(appended.result.message, "Question append reached.");
+  assert.equal(appended.current.pipelineState.clarificationRounds, 3);
+  assert.equal(
+    appended.current.pipelineState.pauseReason,
+    "clarification_required",
+  );
+});
+
 test("read-only turns reject drift, stale results, premature closure and forged gate state", () => {
   const setup = inspection();
   assert.throws(
@@ -965,6 +1168,7 @@ test("read-only turns reject drift, stale results, premature closure and forged 
   for (const reason of ["workspace_changed", "project_configuration_changed"]) {
     const blocked = {
       pipelineId: "init",
+      taskPath: setup.taskPath,
       pipelineState: { ...reserved.state, workflowState: "WAITING_FOR_USER" },
       pause: { reason },
     };

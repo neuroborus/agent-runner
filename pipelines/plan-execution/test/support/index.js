@@ -1,8 +1,43 @@
 export {
+  ESTABLISHED,
+  EXPANDED,
+  SUBSTITUTED,
+  finalized,
+  recoveryFixture,
+  rejected,
+} from "./finalization-recovery.js";
+export {
+  afterImplementation,
+  assertConsumedLegacyCommitSettles,
+} from "./implementation-evidence.js";
+export {
   createLegacyRecoveryFixture,
   removeUnchangedEvents,
 } from "./legacy-recovery.js";
 export {
+  createPrimaryFindingAnswerCheckpoints,
+  createSiblingDisputeAnswerCheckpoints,
+} from "./replacement-answer-checkpoints.js";
+export {
+  createFindingOverrideCheckpoint,
+  createLegacyFindingReviewCheckpoint,
+} from "./replacement-finding-checkpoints.js";
+export {
+  atRepairVersions,
+  invalidRepairPause,
+  repairPauseStore,
+  withoutFindingHistory,
+} from "./replacement-history.js";
+export {
+  createExhaustedReplacementReviewCheckpoint,
+  createFindingOverrideBatch,
+  createReplacementWorkflowFixture,
+  overflowingReplacementPlan,
+  replacementPlan,
+  sizeAssessmentPlan,
+} from "./replacement-workflow.js";
+export {
+  ACTIVE_STAGNATION_OUTPUT_EVIDENCE,
   MISSING_BOOTSTRAP_RESPONSE,
   PLAN,
   REBOOTSTRAPPED_WORKER_SESSION,
@@ -11,6 +46,8 @@ export {
   ROLE_SESSIONS,
   SETTINGS,
   SOURCE_SESSION,
+  STAGNATION_OUTPUT_GUIDANCE,
+  STAGNATION_TEXT_RULE,
   VALIDATION_INFRASTRUCTURE,
   arbitrationProductDecision,
   arbitrationResolved,
@@ -40,6 +77,7 @@ export {
   finalizationUnavailable,
   finalizationWithTrustedCheck,
   findingArbitration,
+  focusedFinalization,
   hash,
   implementationBlocked,
   implementationCompleted,
@@ -70,3 +108,12 @@ export {
   versionOneState,
   versionThirteenState,
 } from "./runtime.js";
+export {
+  STAGNATION_FALLBACK,
+  STAGNATION_OUTPUT_SETTINGS,
+  STAGNATION_SEMANTIC,
+  rejectedStagnation,
+  stagnationCorrections,
+  stagnationOutputFixture,
+} from "./stagnation-output.js";
+export { malformed, resultCalls } from "./writable-result.js";

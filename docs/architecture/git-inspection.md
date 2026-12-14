@@ -46,6 +46,20 @@ durable migration is needed. Historical gitlink measurements, completed
 provenance and consumed effects remain historical evidence; they cannot approve
 a currently unsupported workspace or authorize replay.
 
+Plan progress publication uses `git.inspectPathMetadata({projectPath, path})`
+for repository-local destinations and temporary files. It reports tracking in
+the index or HEAD and applies ignore rules to the literal filename. Scoped
+filesystem probes cover the target and its ancestors. Exact ancestor entries
+in both the index and the replacement-disabled HEAD tree are checked for
+gitlinks. The index lookup keeps sparse directories collapsed and uses literal
+tree queries when an ancestor's sparse entry contains the target. Older Git
+versions without sparse listing support use the same path scopes on ordinary
+indexes. The fallback selects the real index and runs its listing without
+object access or transport, so Git cannot read unrelated trees for a sparse
+expansion. It accepts only a clean Git result, including empty stderr, because
+Git can report a missing tree even when the listing exits successfully.
+Callers that need change classification continue to use `git.inspectPath`.
+
 ## Complete Source Selection
 
 `git.selectSources({projectPath, expectedSelectionFingerprint?, signal?})` resolves an
@@ -134,3 +148,32 @@ safety facade offers that accessor. Root pause validation, including pauses
 retained by operator stops, rejects any value the normalizer would change, and
 pipeline validation accepts it only on that reason and code. Absent labels mean
 the diagnosis is unavailable, so state versions are unchanged.
+
+The Git capability also fingerprints the canonical worktree, its `.git`
+marker, and the resolved Git and common directories for certified plan-execution
+recovery. It checks routing and filesystem identity across the observation
+without binding mutable worktree content, refs, or index bytes. Plan execution
+binds this proof at the terminal Reviewer turn start and verifies it under the
+worktree lease before certification or settlement.
+
+## Polishing Completion Proof
+
+The Git capability brackets the existing terminal read-only snapshot with
+confined literal observations. It retains and checks the snapshot’s exact
+selection without an added worktree diff. It
+binds effective Git paths, object and index storage, refs, configuration,
+attributes, ignore sources, and the filesystem inputs of final membership.
+Local-only reads disable replacement objects, lazy fetch, transports and
+optional locks. Added fingerprints use listings and confined reads. Literal
+and staged comparisons use Git's owner-execute mode. The persisted fingerprint
+retains its existing mode representation. Polishing records a separate
+Git-mode fingerprint at finalization and verifies it during confirmation and
+handoff. Owner-execute differences on hidden paths enter only that mode proof
+when they leave the historical content unchanged. Plan-execution staging
+verification retains the mode comparison of its authorized content fingerprint.
+When a symlink replaces a directory, the proof binds the symlink as a leaf and
+records its former descendants as absent without looking through the link.
+A proof-scoped metadata reader supplies tracking and ignore status to the
+existing confined configuration and guidance consumers. The retained guard
+reads only previously bound paths immediately before journal publication or
+native staging. See the [polishing handoff](../../pipelines/polishing/docs/handoff.md).

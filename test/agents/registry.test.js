@@ -6,6 +6,8 @@ import test from "node:test";
 
 import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 
+import { createAdapterContract } from "../../src/agents/adapter-contract.js";
+import { reconcileClaudeStorageAbsence } from "../../src/agents/claude/index.js";
 import {
   AUTHENTICATION_REQUIRED_DISPOSITION,
   AgentBoundaryError,
@@ -143,7 +145,23 @@ test("boundary messages compose only validated codes and registered classes", ()
     normalizeAdapterFailure("claude", new Error(marker)).message,
     "Agent backend turn failed.",
   );
-  for (const boundary of [...classified, hostile, unclassified])
+  const capacity = normalizeAdapterFailure(
+    "claude",
+    new ClaudeAdapterError(marker, {
+      code: "ERR_CLAUDE_SETTINGS_CAPACITY",
+      diagnosticClass: "operation_settings_capacity",
+    }),
+  );
+  assert.equal(
+    capacity.message,
+    "Agent backend turn failed: ERR_CLAUDE_SETTINGS_CAPACITY (operation_settings_capacity).",
+  );
+  assert.equal(capacity.recoverable, false);
+  assert.deepEqual(terminalAdapterDiagnostic(capacity), {
+    code: "ERR_CLAUDE_SETTINGS_CAPACITY",
+    diagnosticClass: "operation_settings_capacity",
+  });
+  for (const boundary of [...classified, capacity, hostile, unclassified])
     assert.doesNotMatch(
       `${boundary.message}\n${JSON.stringify(boundary)}`,
       new RegExp(marker, "iu"),
@@ -251,6 +269,10 @@ test("built-in provider registration is static and frozen", () => {
       failures.classes.has("effort_unsupported"),
     ),
   );
+  assert.equal(
+    PROVIDER_REGISTRY.isDiagnosticClass("operation_settings_capacity"),
+    true,
+  );
   assert.deepEqual(
     PROVIDER_REGISTRY.list().map(({ id, clientAttribution }) => [
       id,
@@ -307,6 +329,33 @@ test("optional workspace readiness is validated and retained by descriptors", as
     typeof PROVIDER_REGISTRY.get("claude").assertWorkspaceReady,
     "function",
   );
+});
+
+test("resource descriptors project only registered recovery hooks", () => {
+  const descriptor = PROVIDER_REGISTRY.get("claude");
+  assert.equal(
+    descriptor.resources.reconcileAbsence,
+    reconcileClaudeStorageAbsence,
+  );
+  const { identity, recover } = descriptor.resources;
+  for (const resources of [
+    { identity, recover },
+    { identity, recover, reconcileAbsence: async () => "present" },
+  ]) {
+    const projected = createProviderRegistry([
+      { ...descriptor, resources },
+    ]).get("claude").resources;
+    assert.deepEqual(projected, resources);
+    assert.ok(Object.isFrozen(projected));
+  }
+  for (const invalid of [{ unknown: true }, { reconcileAbsence: undefined }])
+    assert.throws(
+      () =>
+        createProviderRegistry([
+          { ...descriptor, resources: { identity, recover, ...invalid } },
+        ]),
+      { code: "ERR_INVALID_PROVIDER_REGISTRY" },
+    );
 });
 
 test("client attribution is strict, frozen, and descriptor-driven", () => {
@@ -733,8 +782,15 @@ test("runner construction, attribution, probing, and source sessions use the reg
     runStore: createRunStore({ stateRoot }),
   });
 
+  const attribution = {
+    clientAttribution: {
+      name: "example/agent-runner",
+      title: "Example Agent Runner",
+    },
+  };
   for (const pipeline of listPipelines()) {
     const probesBefore = adapter.probes.length;
+    const constructionsBefore = adapterOptions.length;
     const { run } = await runner.create({
       pipelineId: pipeline.id,
       projectPath,
@@ -752,6 +808,11 @@ test("runner construction, attribution, probing, and source sessions use the reg
       new Set(["fake"]),
     );
     const deferred = pipeline.workspace?.preparation === "deferred";
+    // Each immediate creation is one operation with one adapter set.
+    assert.deepEqual(
+      adapterOptions.slice(constructionsBefore),
+      deferred ? [] : [attribution],
+    );
     if (deferred) {
       assert.ok(run.workspacePreparation);
       assert.equal(run.workspace, null);
@@ -768,14 +829,6 @@ test("runner construction, attribution, probing, and source sessions use the reg
   }
   assert.ok(adapter.probes.length > 0);
   assert.ok(adapter.probes.every(({ profile }) => profile === "native-work"));
-  assert.deepEqual(adapterOptions, [
-    {
-      clientAttribution: {
-        name: "example/agent-runner",
-        title: "Example Agent Runner",
-      },
-    },
-  ]);
 
   const normalized = normalizeAdapterFailure(
     "fake",
@@ -957,6 +1010,30 @@ test("provider failure hooks are finite and return strict records", () => {
       processOutcome: { signal: "SIGTERM" },
     },
   );
+});
+
+test("probe normalization preserves 257 distinct roots in a loose inspection scope", () => {
+  const { normalizeProbeOptions } = createAdapterContract({
+    AdapterError: Error,
+    backendName: "test",
+    declaredWorkspace: true,
+  });
+  const workspacePath = resolve("workspace");
+  const inspectionPaths = Array.from({ length: 257 }, (_, index) =>
+    join(workspacePath, `source-${index}.md`),
+  );
+  const expectedPaths = inspectionPaths.toSorted();
+  const { workspacePolicy } = normalizeProbeOptions({
+    access: "read-only",
+    workspacePolicy: {
+      kind: "directory",
+      workspacePath,
+      stateRoot: resolve("state"),
+      inspectionPaths,
+    },
+  });
+  assert.deepEqual(workspacePolicy.inspectionPaths, expectedPaths);
+  assert.equal(Object.hasOwn(workspacePolicy, "inspectionFilesOnly"), false);
 });
 
 test("capability proofs enforce exact fields and policy receipts", () => {

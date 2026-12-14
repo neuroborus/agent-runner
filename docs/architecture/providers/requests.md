@@ -14,13 +14,19 @@ metadata preparation uses the 10-second bound. Codex's pre-effect local-commit
 Git metadata lookup uses a 60-second bound; Claude's pre-effect local-commit
 Git metadata lookup retains the 10-second bound. These preparation deadlines
 do not cap the authorized commit effect after it begins. Codex MCP configuration
-discovery is the deliberate exception: it makes at most two `mcp list` attempts
-with a 30-second subprocess deadline apiece and no added retry delay, then reports
-recoverable provider unavailability. Codex model-catalog discovery issues at
-most 32 page requests with a requested limit of 100 entries per page, and
-rejects a repeated cursor. The 256-name MCP configuration capacity and
-catalog-page cap are schema and protocol defenses, not operator-configurable
-work budgets.
+discovery runs the fixed `mcp list --json` query before allocating writable
+scratch. It makes at most two attempts with a 30-second subprocess deadline
+each and no retry delay. The monotonic deadline covers launcher selection,
+capability probes, admission and query execution.
+The remaining time caps each launcher probe. On Linux, discovery uses supervised
+execution, including an owned host session when nested isolation is unavailable.
+Standalone discovery of the fixed query also works without system bubblewrap.
+Expiry closes admission and initiates termination. Verified retirement precedes
+retry or App Server launch. Two retired failures report recoverable provider
+unavailability. Codex model-catalog discovery issues at most 32 page requests
+with a requested limit of 100 entries per page and rejects a repeated cursor.
+The 256-name MCP configuration capacity and catalog-page cap are schema and
+protocol defenses, not operator-configurable work budgets.
 
 ## Portable Effort
 

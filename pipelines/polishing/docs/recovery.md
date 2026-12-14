@@ -23,6 +23,10 @@ the ordinary interrupted-turn input and Git reconciliation. Finalization then
 repeats at its saved checkpoint with fresh evidence. Begun handoff effects
 remain governed by their existing verification-only recovery rules.
 
+A consumed [completion-report restatement](workflow.md#completion-report-restatement)
+is never re-invoked by recovery: owner loss, a lost acknowledgement, a retried
+detached dispatch or a resumed provider pause settles it without a turn.
+
 CLI exact-revision resume and MCP action-free resume use that same recovery path.
 MCP journals child-correlated admission and readiness, waits through bounded
 state/ownership notifications, and retains retryable intents across disconnect
@@ -32,15 +36,16 @@ or server restart. These acknowledgements confer no workflow or content approval
 
 The root supplies adapter-owned resource journaling and cleanup. Unresolved
 cleanup uncertainty (`ERR_EXECUTION_RESOURCE_UNVERIFIABLE`) preserves the exact
-active checkpoint without accepting a provider result or fingerprint. The root
-retires owned processes and verifies/removes the allocation before another
-turn or trusted check. Fully cleaned pre-launch preparation failures use the
-existing safe provider pause and not-started launch proof, including source-fork
-recovery. Pipeline recovery then performs its existing repository
+active checkpoint without accepting a provider result or fingerprint. Before
+another turn or trusted check, the root verifies process retirement and the
+adapter's resource settlement. [Codex scratch custody](../../../docs/architecture/providers/codex-isolation.md#scratch-settlement)
+can settle through certified retention of an intact allocation. Fully settled
+pre-launch preparation failures use the existing safe provider pause and
+not-started launch proof, including source-fork recovery. Pipeline recovery then
+performs its existing repository
 and effect reconciliation. A stronger provider failure retains its class;
 retained-resource evidence prevents turn settlement over unfinished cleanup.
-Terminal provider failures remain durably failed after cleanup; only safe
-ownership uncertainty permits checkpoint continuation.
+Terminal provider failures remain durably failed after resource settlement.
 No agent receives cleanup authority and no ignore/fingerprint exception hides
 scaffolding. Read-only mutation, containment failure, and ambiguous consumed
 effects keep their existing precedence. Only bounded environment class/stage
@@ -70,7 +75,9 @@ turn retirement, and the exhaustion pause are persisted together. Content-changi
 check/fix and finding-resolution work is charged once across explicit retries;
 repairs require candidate convergence and fresh dependent gate evidence. A failed
 finalization preserves its safe content without accepting a finalization result;
-terminal confirmation remains distinct and read-only.
+terminal confirmation remains distinct and read-only. Adopting changed content
+clears a spent or pending finalization correction bound to the earlier content;
+unchanged content keeps it exactly.
 
 ## Provider inactivity recovery
 
@@ -88,6 +95,8 @@ marker before aborting the invocation. This pipeline reconciles its repository
 boundary before requesting a fresh reconstruction. It retains the same logical
 checkpoint and complete durable prompt, never reforks the source, and preserves
 partial-content correction accounting while invalidating stale approvals.
+Adopted changed content clears a spent or pending finalization correction bound
+to the earlier content; unchanged content keeps it exactly.
 Native fresh fallback and inactivity share one durably consumed allowance.
 Common-envelope version 20 distinguishes `reconstructionRevision` from proven
 `expiryRevision`. Generic and legacy reconstruction markers consume the same
@@ -125,3 +134,33 @@ prior work instead reconciles into the read-only
 which also owns restatement and gate retry bindings; validation-migration
 retries keep the [persisted](persistence.md#persistence-and-resume) phase,
 role and disagreement.
+
+## Stagnation Attempt Recovery
+
+The attempt start, disposition and retirement each protect uncertain
+acknowledgement. Recovery reads the journal before acting. It verifies the
+candidate, Git controls, inputs, guidance, Arbiter binding and effective
+infrastructure before a correction or settlement. Drift pauses with the
+checkpoint intact. A saved direction or decision settles without invoking the
+Arbiter. Stop reconciliation verifies evidence and leaves settlement for resume.
+
+Catalog continuation keeps the exact consumed attempt. A migrated legacy
+`arbitration` checkpoint can dispatch only the independently selected
+per-finding or stagnation route, using the retained provider checkpoint.
+Availability backoff atomically retires the matching Arbiter turn with its
+classified reason. Replay rejects a backoff scheduled after separate
+retirement. An older backoff or a failed observation alone grants no dispatch.
+A stopped or lost invocation without matching continuation proof records an
+interrupted-result diagnostic and pauses `arbitration_output_invalid`. Only
+reconciliation of an operator stop under project configuration drift may
+instead wrap the non-resumable `project_configuration_changed` blocker; the
+charge stays exhausted. The same disposition applies to a legacy active Arbiter
+turn whose recorded start and saved route identify stagnation arbitration,
+including a start preserved through the matching operator pause and resume. A
+retired legacy turn with a matching backoff or inactivity episode reaches the
+lost-result pause and requires explicit correction. Provider output exhaustion
+keeps its distinct pause.
+
+An explicit correction keeps its authorization until the turn start. Recovery
+reuses a matching inactivity reconstruction persisted after that authorization.
+Once the turn start is durable, owner loss follows the consumed-attempt path.

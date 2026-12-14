@@ -2,6 +2,12 @@ import { constants } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
+import { markSnapshotRace, SNAPSHOT_RACE_CODE } from "./snapshot-race.js";
+
+// Node does not expose Linux O_PATH, which pins an entry without opening it
+// for I/O.
+export const O_PATH = 0x200000;
+
 export class WorkspaceSafetyError extends Error {
   constructor(message, { code = "ERR_WORKSPACE_PATH", cause } = {}) {
     super(message, { cause });
@@ -12,6 +18,16 @@ export class WorkspaceSafetyError extends Error {
 
 export function assertSafe(condition, message, code) {
   if (!condition) throw new WorkspaceSafetyError(message, { code });
+}
+
+// A snapshot race records its failing check and the exact checked paths.
+export function assertStable(condition, message, workspaceGuard, paths) {
+  if (!condition)
+    throw markSnapshotRace(
+      new WorkspaceSafetyError(message, { code: SNAPSHOT_RACE_CODE }),
+      workspaceGuard,
+      paths,
+    );
 }
 
 export function within(parent, path) {
@@ -38,13 +54,27 @@ export function location(base, value) {
 }
 
 // A parent read already covers descendants; it never expands output authority.
+// Compaction requires resolved absolute paths.
 export function compactPaths(paths) {
-  return [...new Set(paths)]
-    .sort()
-    .filter(
-      (path, index, all) =>
-        !all.some((parent, other) => other !== index && within(parent, path)),
-    );
+  const sorted = [...new Set(paths)].sort();
+  if (sorted[0] === "/") return ["/"];
+
+  const root = new Map();
+  const selected = [];
+  // Ancestors sort first, and a null child marks an already selected path.
+  nextPath: for (const path of sorted) {
+    const components = path.slice(1).split("/");
+    const leaf = components.pop();
+    let node = root;
+    for (const component of components) {
+      if (!node.has(component)) node.set(component, new Map());
+      node = node.get(component);
+      if (node === null) continue nextPath;
+    }
+    node.set(leaf, null);
+    selected.push(path);
+  }
+  return selected;
 }
 
 export function identity(stat) {
@@ -83,6 +113,10 @@ export async function readDirectory(fs, path) {
     withFileTypes: true,
     encoding: "buffer",
   });
+  return directoryEntries(entries);
+}
+
+export function directoryEntries(entries) {
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   return entries
     .map((entry) => ({
@@ -179,12 +213,13 @@ export async function openDirectory(fs, path) {
   try {
     const stat = await handle.stat({ bigint: true });
     const anchor = `/proc/self/fd/${handle.fd}`;
-    assertSafe(
+    assertStable(
       stat.isDirectory() &&
         same(identity(stat), before.identity) &&
         (await fs.realpath(anchor)) === path,
       "Workspace directory changed during inspection.",
-      "ERR_WORKSPACE_SNAPSHOT_RACE",
+      "directory-open",
+      [path],
     );
     await assertBindings(fs, [before]);
     return { handle, anchor, stat, binding: before };

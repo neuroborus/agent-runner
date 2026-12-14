@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { rm, writeFile } from "node:fs/promises";
+import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 
+import { RUN_STATE_SCHEMA_VERSION } from "../../../src/state/index.js";
 import { REVIEW_SCHEMA } from "../src/schemas.js";
+import { migratePipelineState } from "../../../src/pipeline-registry.js";
 import { createLegacyRecoveryFixture } from "./support/index.js";
 
 test("legacy confirmation recovers through one verified commit", async (t) => {
@@ -60,6 +62,110 @@ test("legacy confirmation recovers through one verified commit", async (t) => {
     fixture.calls.length,
     completedCalls,
     "completed effects are never replayed",
+  );
+});
+
+test("cold legacy confirmation recovery retains a journal-scoped terminal override", async (t) => {
+  const fixture = await createLegacyRecoveryFixture(t, {
+    mode: "independent",
+    pendingCorrection: false,
+    steps: 1,
+    terminalOverride: true,
+  });
+  const [scope] = fixture.failed.pipelineState.findingOverrides;
+  assert.ok(scope.findingFingerprint);
+  await fixture.rewrite(({ events }) => {
+    for (const event of events) {
+      event.schemaVersion = event.state.schemaVersion = 33;
+      event.state.runtimeCompatibility = {
+        runnerVersion: 1,
+        runStateVersion: 33,
+      };
+      event.state.pipelineStateVersion = 49;
+      event.state.pipelineState.findingOverrides =
+        event.state.pipelineState.findingOverrides.map(
+          ({ findingId, fingerprint }) => ({ findingId, fingerprint }),
+        );
+    }
+  });
+  assert.deepEqual(await fixture.recoveryAction(), [
+    { type: "resume", action: null },
+  ]);
+  const callsBefore = fixture.calls.length;
+  const store = fixture.openStore();
+  const statePath = join(fixture.directoryPath, "state.json");
+  const lagging = await readFile(statePath);
+  const predecessor = await store.loadRun(fixture.runId);
+  const lease = await store.acquireRunLease(fixture.runId);
+  let published;
+  try {
+    published = await store.migrateRun(
+      lease,
+      {
+        pipelineStateVersion: 50,
+        pipelineState: migratePipelineState(predecessor, 50),
+      },
+      {
+        activity: {
+          actor: "runner",
+          phase: "runtime",
+          kind: "migrated",
+          message: "Migrated the saved finding evidence.",
+        },
+      },
+    );
+  } finally {
+    await lease.release();
+  }
+  await writeFile(statePath, lagging);
+  const replayed = await fixture.openStore().loadRun(fixture.runId);
+  assert.deepEqual(replayed, published);
+  assert.deepEqual(replayed.runtimeCompatibility, {
+    runnerVersion: 2,
+    runStateVersion: RUN_STATE_SCHEMA_VERSION,
+  });
+  assert.deepEqual(replayed.pipelineState.findingOverrides, [scope]);
+  assert.deepEqual(await fixture.recoveryAction(), [
+    { type: "resume", action: null },
+  ]);
+
+  const lost = new Error("Migration acknowledgment lost");
+  await assert.rejects(
+    fixture
+      .openRunner({
+        ...store,
+        async migrateRun(...args) {
+          await store.migrateRun(...args);
+          throw lost;
+        },
+      })
+      .resume({ runId: fixture.runId }),
+    (error) => error === lost,
+  );
+  const migrated = await fixture.openStore().loadRun(fixture.runId);
+  assert.equal(migrated.schemaVersion, RUN_STATE_SCHEMA_VERSION);
+  assert.equal(migrated.pipelineStateVersion, 52);
+  assert.deepEqual(migrated.runtimeCompatibility, {
+    runnerVersion: 4,
+    runStateVersion: RUN_STATE_SCHEMA_VERSION,
+  });
+  assert.equal(migrated.pipelineState.inventoryChangeCertificate, null);
+  assert.equal(migrated.pipelineState.workflowState, "FAILED");
+  assert.deepEqual(migrated.pipelineState.findingOverrides, [scope]);
+  assert.equal(fixture.calls.length, callsBefore);
+  assert.deepEqual(await fixture.recoveryAction(), [
+    { type: "resume", action: null },
+  ]);
+  const { run } = await fixture.openRunner().resume({ runId: fixture.runId });
+  assert.equal(run.pipelineState.workflowState, "DONE");
+  assert.deepEqual(
+    fixture.calls.slice(callsBefore).map(({ access }) => access),
+    ["read-only", "local-commit"],
+  );
+  assert.equal(fixture.calls[callsBefore].schema, REVIEW_SCHEMA);
+  assert.deepEqual(
+    run.pipelineState.finalizationResult,
+    migrated.pipelineState.finalizationResult,
   );
 });
 

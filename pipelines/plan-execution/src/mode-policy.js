@@ -1,4 +1,8 @@
 import { isDeepStrictEqual } from "node:util";
+import {
+  findingDisputeState,
+  replacementSameFindingRounds,
+} from "./replacement-findings.js";
 
 // Private execution decisions; the descriptor still validates supported modes.
 const INDEPENDENT = Object.freeze({
@@ -84,6 +88,25 @@ export function candidateCheckCheckpoint(state) {
   return `${phase}:${state.currentStep}`;
 }
 
+// A Reviewer confirmation reserved before state 52 records its first verified
+// worktree identity at turn start; a recorded identity stays frozen.
+function confirmationReservation(before, after, next, binding) {
+  const baseline = before.repositoryBaseline;
+  const worktreeFingerprint = after.repositoryBaseline?.worktreeFingerprint;
+  if (
+    binding.role !== "reviewer" ||
+    next.activeTurn === null ||
+    baseline == null ||
+    Object.hasOwn(baseline, "worktreeFingerprint") ||
+    worktreeFingerprint === undefined
+  )
+    return before;
+  return {
+    ...before,
+    repositoryBaseline: { ...baseline, worktreeFingerprint },
+  };
+}
+
 export function matchesGateCatalogReservation(previous, next, binding) {
   const before = previous.pipelineState;
   const after = next.pipelineState;
@@ -137,7 +160,7 @@ export function matchesGateCatalogReservation(previous, next, binding) {
         `confirm:read-only:${purpose}:${before.currentStep}` &&
       (next.activeTurn === null || after.workflowState === "CONFIRM") &&
       isDeepStrictEqual(after, {
-        ...before,
+        ...confirmationReservation(before, after, next, binding),
         workflowState: after.workflowState,
       }) &&
       isDeepStrictEqual(previous.counters, next.counters)
@@ -381,6 +404,115 @@ export function matchesValidationMigrationCatalogReservation(
       workflowState: after.workflowState,
     }) &&
     isDeepStrictEqual(previous.counters, next.counters)
+  );
+}
+
+export const STAGNATION_SEMANTIC_CONSTRAINT = "stagnation-semantic-contract";
+// Only the stagnation normalizer's proven rejection of an exact-shape result
+// carries this identity; every other output failure keeps its own diagnostic.
+export const STAGNATION_SEMANTIC_DIAGNOSTIC = Object.freeze({
+  role: "arbiter",
+  phase: "stagnation",
+  contract: "stagnation",
+  field: "result",
+  constraint: STAGNATION_SEMANTIC_CONSTRAINT,
+});
+
+export function isStagnationSemanticDiagnostic(diagnostic) {
+  return isDeepStrictEqual(diagnostic, STAGNATION_SEMANTIC_DIAGNOSTIC);
+}
+
+function disputeNeedsArbitration(scoped, dispute, limit) {
+  const count = scoped?.disputeCounts[dispute.findingId] ?? 0;
+  const latest = scoped?.disputeHistory.findLast(
+    (entry) => entry.findingId === dispute.findingId,
+  );
+  return (
+    count >= limit && latest?.attempt === count && latest.direction === "UPHOLD"
+  );
+}
+
+// Ordered leading resolution routes; the workflow dispatches each one.
+export function selectResolutionRoute(state) {
+  const policy = executionPolicy(state.settings);
+  if (policy.arbitration && state.finalizationResult?.status !== "FAIL") {
+    const unresolved = state.pendingDisputes
+      .map((dispute) => {
+        const { findingId } = dispute;
+        const finding =
+          state.findings.find(({ id }) => id === findingId) ??
+          state.previousFindings.find(({ id }) => id === findingId);
+        return { dispute, scoped: findingDisputeState(state, finding) };
+      })
+      .filter(
+        ({ dispute, scoped }) =>
+          !scoped?.findingArbitrations.some(
+            ({ findingId }) => findingId === dispute.findingId,
+          ),
+      );
+    if (unresolved.length !== state.pendingDisputes.length)
+      return {
+        kind: "retire-adjudicated-disputes",
+        pendingDisputes: unresolved.map(({ dispute }) => dispute),
+      };
+    const next = unresolved.find(({ dispute, scoped }) =>
+      disputeNeedsArbitration(
+        scoped,
+        dispute,
+        state.settings.maxDisputesPerFinding,
+      ),
+    );
+    if (next !== undefined)
+      return { kind: "finding-arbitration", dispute: next.dispute };
+    if (unresolved.length > 0) return { kind: "dispute-reconsideration" };
+  }
+  const findingIds = state.findings
+    .filter(
+      (finding) =>
+        replacementSameFindingRounds(state, finding) >=
+        state.settings.maxSameFindingRounds,
+    )
+    .map(({ id }) => id);
+  if (findingIds.length > 0) return { kind: "stable-findings", findingIds };
+  if (state.blockedSinceStagnation >= state.settings.stagnationWindowRounds) {
+    return !policy.arbitration ||
+      (combinedReview(state.settings) &&
+        (state.findings.length === 0 ||
+          state.finalizationResult?.status === "FAIL")) ||
+      state.stagnationArbitrationUsed
+      ? { kind: "stagnation-pause" }
+      : { kind: "stagnation-arbitration" };
+  }
+  return { kind: "finding-resolution" };
+}
+
+// A saved stagnation-output pause may only retry the same pending correction
+// when resume would reach stagnation arbitration before any other recovery.
+export function stagnationOutputRetryEligible(state) {
+  const correction = state.pendingBootstrapCorrection;
+  return (
+    state.preflightComplete === true &&
+    correction != null &&
+    correction.diagnostics.length > 0 &&
+    correction.diagnostics.every(isStagnationSemanticDiagnostic) &&
+    state.stagnationDirection === null &&
+    !state.replacementExecution.separations.some(
+      (entry) => entry.phase !== "ready",
+    ) &&
+    !state.candidateMigrationPending &&
+    !state.validationMigrationPending &&
+    state.writableResult === null &&
+    state.pendingCommit === null &&
+    state.pendingEdit === null &&
+    state.pendingClarificationAppend === null &&
+    !state.validationScopeLegacy &&
+    state.planContextVersion === 1 &&
+    ![state.workerValidation, state.reviewerValidation].some(
+      (validation) =>
+        validation != null && validation.capabilityRequirements === null,
+    ) &&
+    selectResolutionRoute({ ...state, workflowState: "RESOLVE_FINDINGS" })
+      .kind === "stagnation-arbitration"
   );
 }
 

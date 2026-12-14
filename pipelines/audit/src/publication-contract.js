@@ -100,6 +100,15 @@ export function publicationContent(state) {
   };
 }
 
+export function samePublicationProjection(left, right) {
+  return (
+    left !== null &&
+    left.snapshotFingerprint === right.snapshotFingerprint &&
+    left.reportFingerprint === right.reportFingerprint &&
+    left.complete === right.complete
+  );
+}
+
 export function assertPublication(run) {
   const { publication, workflowState } = run.pipelineState;
   exact(publication, ["pending", "published", "temporary"]);
@@ -142,14 +151,16 @@ export function assertPublication(run) {
       same(publication.pending, publicationContent(run.pipelineState).binding),
       "Pending audit publication is stale.",
     );
+  // The saved byte hash is evidence from the original publication. Resume
+  // diagnoses a rendering mismatch separately from a corrupt projection binding.
   if (workflowState === "DONE")
     assertAudit(
       publication.pending === null &&
         publication.published?.complete === true &&
-        same(
+        samePublicationProjection(
           publication.published,
           publicationContent(run.pipelineState).binding,
         ),
-      "Audit completion requires the exact published report.",
+      "Audit completion requires a receipt for its exact published projection.",
     );
 }

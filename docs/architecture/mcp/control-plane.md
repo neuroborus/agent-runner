@@ -25,6 +25,24 @@ constructing a pipeline or resolving project configuration; stdout contains one
 bounded JSON result. Before effects, apply prints an automatically generated retry
 key on stderr so an interrupted invocation remains retryable. Diagnostics stay on stderr.
 
+`run_status` exposes the bounded `storageCustody` status and code for an active
+or held Codex scratch reservation. A verified live execution owner covers
+allocation and helper preparation even when the process slot is empty. The
+journal's cleanup-pending activity lets separate observers report a hold for
+the current reservation while its owner is still live. The hold evidence is
+scoped to that reservation. The private resource identity and filesystem paths
+remain in the journal. A cold hold survives action-free recovery when the
+replacement owner cannot certify settlement.
+
+`run_status` and `run_wait` also expose nullable `environmentCleanup` for any
+other descriptor-registered agent resource, such as a Claude allocation. It is
+`{ "status": "pending" }` only while the journal's Runner
+`environment/cleanup-pending` activity still refers to the unchanged current
+execution resource; a clear or a new allocation ends it, otherwise it is `null`.
+It carries no code, path, resource identity, owner, or action, and does not
+establish a failure cause or recovery eligibility. Wait completion conditions
+are unchanged.
+
 ## STDIO and tool surface
 
 `agent-run mcp` exposes the same static pipeline registry and runner through the

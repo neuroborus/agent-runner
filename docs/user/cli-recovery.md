@@ -105,6 +105,9 @@ subdivide on recognized output exhaustion, without renewing correction budgets.
 Combined execution requires complete independent Worker and Reviewer inventories
 before writable work. Keep every journal segment and use the offered resume
 action; never edit durable evidence or repeat a consumed commit effect.
+A replacement-discovery catalog that drops an inherited requirement after the
+role's correction is spent pauses at `effective_plan_output_invalid`; resume
+with the offered `null` action to retry the same read-only discovery.
 
 The [operator verification record](../OPERATOR_GUIDE.md#output-budget-verification-record)
 separates historical per-commit checks, supplied bytes, public usage, commands,
@@ -274,9 +277,9 @@ writable Worker `CHECK_AND_FIX` turn with a separate read-only candidate
 `CLEAN_CONFIRM`. The stable candidate then runs the dedicated finalization gate
 using the configured guidance policy and one distinct read-only terminal
 confirmation over the resulting content and validation fingerprints. Content
-findings return through candidate convergence. Terminal rejection of validation
-evidence invalidates finalization immediately; pure evidence findings rerun
-complete finalization directly without code fixing. Mixed findings resolve
+findings return through candidate convergence. Ordinary terminal rejection of
+validation evidence invalidates finalization immediately. Pure evidence
+findings rerun complete finalization without code fixing. Mixed findings resolve
 content first, then require replacement finalization. Two automatic semantic
 retries per step are durable across interruption and provider unavailability;
 exhaustion pauses as `finalization_evidence_rejected` at `FINALIZE`, where an
@@ -288,13 +291,43 @@ If an unexpected runner-owned invariant rejects a finalization transition,
 status retains a resumable `FINALIZE` checkpoint and exposes only a bounded
 diagnostic through both the CLI and MCP.
 
+An `inventory_change_requested` pause means the terminal Reviewer asked to
+remove or replace one frozen check. A valid request stops before repair or
+finalization retry, even with other findings. Status shows the step, check ID
+and disposition. Resume is rejected; a null resume of an operator pause only
+restores the request. Cancel with `agent-run cancel --run <run-id>`. Once canceled,
+verify ownership retirement and reconcile the safe work. Start fresh discovery
+from a clean Git base with a reviewed remaining plan, or use the declared
+input and output admission for directory execution. The checkout's
+`pipelines/plan-execution/docs/finalization.md#frozen-check-change-requests`
+owns the execution contract.
+
 When plan execution is environment-blocked in finding resolution solely by
 opaque runner-trusted check failures, an explicit resume retries complete
 finalization on the unchanged content. A repeated failure returns to resolution
 and needs another explicit resume if blocked again. Mixed blockers retain their
 ordinary resolution path; host check results never replace runner evidence.
 
+An `arbitration_output_invalid` pause keeps its generic stagnation-semantic
+marker in status, followed by guidance on the permitted direction fields. The
+latest rejected field and constraint are in the Runner `resolution` `paused`
+activity that saved the pause; read it in `progress.md` in the printed state
+directory or through MCP `run_activity` from a cursor before that pause. Pauses
+recorded before this detail existed may lack the precise historical reason. The
+guidance states the exact rationale rule. The rationale must be one nonblank
+plain-text line of at most 4,000 Unicode code points, without tabs, newlines,
+other control characters or Unicode line or paragraph separators. The paused
+activity distinguishes `nonblank-string`, `up-to-4000-code-points` and
+`single-line-without-control-characters`. An offered null resume retries the
+same read-only correction; resuming an operator pause first restores this
+blocker.
+
 ### Polishing
+
+Completion reports `staged` or `no_change` through CLI and MCP. A
+`handoff_effect_uncertain` failure retains the workspace and index for
+inspection and cannot be resumed. See [polishing completion](pipelines.md#polishing)
+and the handoff contract in the linked specification from the source checkout.
 
 Polishing follows the same mode-specific, fingerprint-bound ordering and
 terminal evidence-rejection recovery, with two automatic semantic retries per
@@ -309,8 +342,8 @@ binds the resulting content and exact validation evidence before `HANDOFF`.
 Confirmation findings return through candidate convergence; matching
 successful finalization evidence is reused for a fresh confirmation, while a
 content or validation-infrastructure change reruns the complete finalization
-gate. Agent turns change content only; the runner then stages the complete
-confirmed change set and leaves it uncommitted for a separate commit workflow.
+gate. Agent turns change content only. Runner stages a proved nonempty
+confirmed result and leaves it uncommitted for a separate commit workflow.
 Invalid lazy polishing checkpoints receive one fresh correction with the same
 schema and exact content and validation-infrastructure scope. Check/fix
 corrections remain content-writable and are reconciled and charged once;
@@ -325,6 +358,23 @@ applicable tracked-content checks to `HEAD` or explicit trees and reject index
 mutation, index-relative inspection, alternate-index workarounds, and commit
 preparation. Staging and staged inspection in selected guidance are deferred to
 the runner-owned handoff.
+CLI and MCP status show one `polishing: <field> (<constraint>)` evidence line
+when deterministic validation rejects a returned initial `POLISH` report.
+Safe workspace edits and pre-existing staging are retained. An ineligible
+rejection ends the run without a resume action. A supported rejection of the
+first `COMPLETED` report pauses with `polish_report_rejected`. One null
+resume consumes the offer and authorizes a single read-only restatement for
+the verified candidate. Deferred provider probes can pause before dispatch
+with `authentication_required`, `output_exhausted` or `backend_unavailable`.
+Configuration, input, repository or guidance drift can leave a safety stop
+with its own reason and evidence. A valid
+`COMPLETED` restatement advances to ordinary candidate review. A rejected,
+missing or otherwise unusable restatement ends the run with the original
+diagnostic once safety checks pass. Recovery of a consumed attempt never
+dispatches another turn. Provider structured-output failures on the original
+turn keep their existing recovery routes. For the exact contract, open
+`pipelines/polishing/docs/workflow.md` in the matching source checkout and read
+**Completion-report restatement**.
 
 ## Pipeline recovery
 

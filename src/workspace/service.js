@@ -9,15 +9,27 @@ import {
   inspectPath,
   location,
   metadata,
+  openDirectory,
   overlaps,
   same,
   within,
   WorkspaceSafetyError,
 } from "./paths.js";
-import { CONTROL_NAMES, discoverControls } from "./controls.js";
+import {
+  CONTROL_NAMES,
+  controlFailureKind,
+  discoverControls,
+  verifyControlRoutesSync,
+} from "./controls.js";
 import { exclusions, inspectScope } from "./scope.js";
 import { traversalCheckpoints } from "./traversal.js";
 import { capture, fingerprints, readTextFile } from "./snapshot.js";
+import {
+  markSnapshotRace,
+  observeSnapshotRace,
+  scopeSnapshotRace,
+  SNAPSHOT_RACE_CODE,
+} from "./snapshot-race.js";
 import {
   assertBaselineUnchanged,
   assertSnapshotProof,
@@ -61,8 +73,37 @@ function freeze(value) {
   return value;
 }
 
+// Race evidence leaves the service with declaration scopes, never paths.
+async function scopedRace(declarations, operation) {
+  try {
+    return await operation();
+  } catch (cause) {
+    const trees = [
+      ["workspace", [declarations.workspacePath]],
+      ["inspection", declarations.inspectionPaths ?? []],
+      ["input", declarations.inputPaths],
+      ["source", declarations.sourcePaths],
+      ["configuration", declarations.configurationPaths],
+      ["artifact", declarations.artifactPaths],
+      ["infrastructure", declarations.infrastructurePaths],
+      ["output", declarations.outputPaths],
+      ["task", declarations.taskPath ? [declarations.taskPath] : []],
+      ["state", [declarations.stateRoot]],
+    ];
+    scopeSnapshotRace(cause, (path) =>
+      trees
+        .filter(([, roots]) => roots.some((root) => within(root, path)))
+        .map(([scope]) => scope),
+    );
+    throw cause;
+  }
+}
+
 /** Filesystem inspection and confined output preparation; no provider authority. */
-export function createWorkspaceService({ fileSystem = filesystem } = {}) {
+export function createWorkspaceService({
+  fileSystem = filesystem,
+  syncFileSystem,
+} = {}) {
   const fs = fileSystem;
   async function boundary(action, signal) {
     try {
@@ -96,7 +137,9 @@ export function createWorkspaceService({ fileSystem = filesystem } = {}) {
       "Workspace declarations are required.",
     );
     assertSafe(
-      Object.keys(options).every((key) => DECLARATIONS.includes(key)),
+      Object.keys(options).every(
+        (key) => key === "reacquisition" || DECLARATIONS.includes(key),
+      ),
       "Unknown workspace declaration.",
     );
     const workspacePath = location(process.cwd(), options.workspacePath);
@@ -137,6 +180,28 @@ export function createWorkspaceService({ fileSystem = filesystem } = {}) {
       taskPath,
       stateRoot,
     };
+    return scopedRace(declarations, () =>
+      inspectDeclaredScope(options, declarations, workspace, checkpoint),
+    );
+  }
+
+  async function inspectDeclaredScope(
+    options,
+    declarations,
+    workspace,
+    checkpoint,
+  ) {
+    const {
+      workspacePath,
+      inputPaths,
+      sourcePaths,
+      outputPaths,
+      configurationPaths,
+      artifactPaths,
+      infrastructurePaths,
+      taskPath,
+      stateRoot,
+    } = declarations;
     for (const output of outputPaths)
       assertSafe(
         output !== workspacePath &&
@@ -172,7 +237,22 @@ export function createWorkspaceService({ fileSystem = filesystem } = {}) {
         .every((path) => !overlaps(path, stateRoot)),
       "State storage must be disjoint from workspace, task, infrastructure and declared read trees.",
     );
-    const controls = await discoverControls(fs, declarations, { checkpoint });
+    const { reacquisition } = options;
+    assertSafe(
+      reacquisition === undefined ||
+        reacquisition === null ||
+        Array.isArray(reacquisition?.entries),
+      "Control reacquisition evidence is invalid.",
+    );
+    assertSafe(
+      !reacquisition || same(reacquisition.declarations, declarations),
+      "Control reacquisition declarations changed.",
+    );
+    const discovery = await discoverControls(fs, declarations, {
+      checkpoint,
+      reacquisition,
+    });
+    const controls = discovery.controlPaths ?? discovery;
     // Inspection bindings feed provider projections, which never follow aliases.
     for (const path of controls)
       assertSafe(
@@ -232,6 +312,9 @@ export function createWorkspaceService({ fileSystem = filesystem } = {}) {
       schemaVersion: 1,
       ...declarations,
       controlPaths: controls,
+      ...(reacquisition === undefined
+        ? {}
+        : { controlEvidence: discovery.evidence }),
       protectedPaths,
       readPaths: compactPaths([
         ...(declarations.inspectionPaths ?? [workspacePath]),
@@ -256,33 +339,80 @@ export function createWorkspaceService({ fileSystem = filesystem } = {}) {
     });
   }
 
+  // Diagnose the exact leaf without opening it or following a substituted link.
+  async function hasFileIsolationDrift({ path, projectPath }) {
+    return boundary(async () => {
+      assertSafe(
+        location(process.cwd(), projectPath) === projectPath &&
+          location(projectPath, path) === path &&
+          path !== projectPath &&
+          within(projectPath, path),
+        "Path must remain inside the workspace.",
+      );
+      const parentPath = dirname(path);
+      const parent = await openDirectory(fs, parentPath);
+      try {
+        const leaf = await metadata(fs, join(parent.anchor, basename(path)));
+        await assertBindings(fs, [parent.binding]);
+        assertSafe(
+          (await fs.realpath(parent.anchor)) === parentPath,
+          "File parent changed during inspection.",
+          "ERR_WORKSPACE_SNAPSHOT_RACE",
+        );
+        return leaf !== null && (!leaf.isFile() || leaf.nlink !== 1n);
+      } finally {
+        await parent.handle.close();
+      }
+    });
+  }
+
   // Exact infrastructure destinations need ancestor controls, including Git
   // pointer/shared metadata, without traversing unrelated project content.
-  async function inspectControls({ workspacePath, paths, stateRoot }) {
+  // An optional `reacquisition` records route evidence (`null`) or binds a
+  // fresh attempt to prior evidence, returning `{ controlPaths, evidence }`.
+  async function inspectControls({
+    workspacePath,
+    paths,
+    stateRoot,
+    reacquisition,
+  }) {
     return boundary(async () => {
       workspacePath = location(process.cwd(), workspacePath);
       assertSafe(Array.isArray(paths), "Control paths must be an array.");
       assertSafe(
+        reacquisition === undefined ||
+          reacquisition === null ||
+          Array.isArray(reacquisition?.entries),
+        "Control reacquisition evidence is invalid.",
+      );
+      assertSafe(
         (await inspectPath(fs, workspacePath)).kind === "directory",
         "Workspace must be an ordinary directory.",
       );
-      return freeze(
-        await discoverControls(
-          fs,
-          {
+      const declarations = {
+        workspacePath,
+        stateRoot: location(process.cwd(), stateRoot),
+        inputPaths: [],
+        sourcePaths: [],
+        configurationPaths: [],
+        artifactPaths: [],
+        infrastructurePaths: paths.map((path) => location(workspacePath, path)),
+        outputPaths: [],
+      };
+      assertSafe(
+        !reacquisition ||
+          same(reacquisition.declarations, {
             workspacePath,
-            stateRoot: location(process.cwd(), stateRoot),
-            inputPaths: [],
-            sourcePaths: [],
-            configurationPaths: [],
-            artifactPaths: [],
-            infrastructurePaths: paths.map((path) =>
-              location(workspacePath, path),
-            ),
-            outputPaths: [],
-          },
-          { recursive: false },
-        ),
+            paths: declarations.infrastructurePaths,
+            stateRoot: declarations.stateRoot,
+          }),
+        "Control reacquisition declarations changed.",
+      );
+      return freeze(
+        await discoverControls(fs, declarations, {
+          recursive: false,
+          ...(reacquisition === undefined ? {} : { reacquisition }),
+        }),
       );
     });
   }
@@ -389,29 +519,37 @@ export function createWorkspaceService({ fileSystem = filesystem } = {}) {
         ...current.protectedPaths,
       ]);
       const linkResolutions = [];
-      const entries = await capture(
-        fs,
-        roots,
-        current.outputPaths,
-        current.protectedPaths,
-        async () => {
-          await assertInspectionBindings(inspection);
-          assertSafe(
-            same(
-              await discoverControls(fs, inspection, { checkpoint }),
-              inspection.controlPaths,
-            ),
-            "Workspace controls changed during snapshot.",
-            "ERR_WORKSPACE_SNAPSHOT_RACE",
-          );
-        },
-        linkResolutions,
-        {
-          excludePaths: exclusions(current),
-          checkpoint,
-          linkPaths: current.inspectionPaths,
-          inspectionFilesOnly: current.inspectionFilesOnly,
-        },
+      const entries = await scopedRace(current, () =>
+        capture(
+          fs,
+          roots,
+          current.outputPaths,
+          current.protectedPaths,
+          async () => {
+            await assertInspectionBindings(inspection);
+            const controls = await discoverControls(fs, inspection, {
+              checkpoint,
+            });
+            if (!same(controls, inspection.controlPaths))
+              throw markSnapshotRace(
+                new WorkspaceSafetyError(
+                  "Workspace controls changed during snapshot.",
+                  { code: SNAPSHOT_RACE_CODE },
+                ),
+                "control-set",
+                new Set(controls).symmetricDifference(
+                  new Set(inspection.controlPaths),
+                ),
+              );
+          },
+          linkResolutions,
+          {
+            excludePaths: exclusions(current),
+            checkpoint,
+            linkPaths: current.inspectionPaths,
+            inspectionFilesOnly: current.inspectionFilesOnly,
+          },
+        ),
       );
       const scope =
         current.inspectionPaths === undefined
@@ -507,7 +645,11 @@ export function createWorkspaceService({ fileSystem = filesystem } = {}) {
   return Object.freeze({
     inspect,
     inspectPath: inspectLocalPath,
+    hasFileIsolationDrift,
     inspectControls,
+    verifyControlRoutesSync: ({ evidence }) =>
+      verifyControlRoutesSync(evidence, syncFileSystem),
+    classifyControlFailure: controlFailureKind,
     readFile,
     exclusionPath,
     snapshot,
@@ -532,7 +674,9 @@ export function createWorkspaceService({ fileSystem = filesystem } = {}) {
       }),
     inspectOutputDirectory: ({ inspection, path }) =>
       boundary(async () => {
-        await snapshot({ inspection });
+        await observeSnapshotRace({ guard: "workspace-service" }, () =>
+          snapshot({ inspection }),
+        );
         return freeze(await inspectOutputDirectory(fs, inspection, path));
       }),
     prepareOutputDirectory: ({
@@ -543,13 +687,27 @@ export function createWorkspaceService({ fileSystem = filesystem } = {}) {
       publishDirectory,
     }) =>
       boundary(async () => {
-        await snapshot({ inspection });
+        await observeSnapshotRace(
+          {
+            guard: "workspace-service",
+            checkpoint: "output-before-preparation",
+          },
+          () => snapshot({ inspection }),
+        );
         const result = await prepareOutputDirectory(fs, inspection, intent, {
           signal,
           beforeCreate,
           publishDirectory,
         });
-        await snapshot({ inspection });
+        await observeSnapshotRace(
+          {
+            guard: "workspace-service",
+            checkpoint: intent.before.exists
+              ? "output-after-existing-root-verification"
+              : "output-after-publication",
+          },
+          () => snapshot({ inspection }),
+        );
         return freeze(result);
       }),
   });

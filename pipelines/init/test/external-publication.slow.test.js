@@ -546,10 +546,17 @@ test("lost sibling-root receipts retain legacy or compact proof and reconcile on
     const before = await fs.stat(f.rootPath);
     f.runtime.persist = persist;
     const legacy = { ...f.state, publication: f.saved };
-    delete legacy.correctiveFeedback;
+    for (const key of [
+      "correctiveFeedback",
+      "answerRound",
+      "selectorBaseline",
+      "selectorCorrection",
+    ])
+      delete legacy[key];
     const recovered = preparePipelineMigration(
       {
         pipelineId: "init",
+        taskPath: legacy.inspection.taskPath,
         pipelineStateVersion: schemaVersion,
         pipelineState: legacy,
         pause: null,
@@ -557,6 +564,9 @@ test("lost sibling-root receipts retain legacy or compact proof and reconcile on
       initPipeline,
     ).pipelineState;
     assert.equal(recovered.correctiveFeedback, null);
+    assert.equal(recovered.answerRound, null);
+    assert.equal(recovered.selectorBaseline, null);
+    assert.equal(recovered.selectorCorrection, null);
     assert.deepEqual(recovered.publication, f.saved);
     assert.equal(recovered.reviewApproval, f.state.reviewApproval);
     assert.equal(recovered.revisionRounds, f.state.revisionRounds);

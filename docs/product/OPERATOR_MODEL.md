@@ -208,7 +208,19 @@ confirmation accepts the complete snapshot. Status reports created/reused/change
 resources and effective paths only after completion. Partial prerequisites are
 not a setup-completion receipt. Explicit migration retains the old setup and
 prepares the newly selected placement non-destructively. See the [init specification](../../pipelines/init/docs/SPEC.md).
-Setup pauses expose concrete blockers. Expected inspection rejection persists a
+Setup pauses expose concrete blockers. Clarification allows three question
+rounds; further Planner questions or a placement conflict after the third round
+stop as non-resumable `clarification_limit` without another answer window, with
+no resume state or next action. Placement and configuration selectors are adopted
+only from operator text in the closing authorized window: a fresh answer slot or
+new Context selectors. Question text, earlier rounds and older Context never
+select. Unattributable selectors or conflicts with explicit CLI/MCP input keep the
+current selection and pause at a `selector_correction` input checkpoint with fresh
+slots, without charging a round. A transcript that changes after a submitted
+response stops as non-resumable `workspace_changed`
+(`ERR_CLARIFICATIONS_CHANGED`), keeping the request, receipt and authorization. A
+transcript too large for the next question pauses for an authorized manual
+shortening that charges no round. Expected inspection rejection persists a
 bounded phase/constraint before ownership release, even before a provider attempt.
 CLI and MCP status/wait give the same supported next step: restore transient
 inspection access/resources without changing inputs and resume, or preserve work,
@@ -546,6 +558,10 @@ redacted evidence. Stage/code/explanation and separate exit/signal facts retain
 their meaning; use existing supported status/resume/stop guidance. These facts
 improve future discrimination, not historical attribution or recovery authority.
 See the [owning contract](../ARCHITECTURE.md#bounded-ownership-failure-diagnostics).
+CLI status and MCP status and wait also surface validated ownership evidence
+when trusted requirements inspection fails terminally before commit
+authorization. The failure remains nonresumable, and missing evidence remains
+unknown. See the [terminal preparation contract](../../pipelines/plan-execution/docs/commit.md#terminal-preparation-failure).
 Runner results and MCP status/wait expose this bounded `observations` evidence;
 CLI status shows the latest attempt, and activity records concise start,
 fallback, and terminal summaries. Optional measurements distinguish supplied
@@ -625,6 +641,12 @@ A settled pause rejects another pause but accepts cancellation with a new key
 at its current revision. Reconciliation retains its underlying checkpoint and
 blockers in terminal `CANCELED` without agent work or provider probes.
 
+Cold custom execution keeps pending intent when workspace verification blocks
+the run. CLI and MCP distinguish a failed snapshot capture from verified drift.
+If configuration drift is already verified, it remains the primary diagnosis
+and the snapshot race stays visible as secondary evidence. The workspace
+blocker offers no continuation. See [Run Lifecycle](../architecture/run-lifecycle.md).
+
 The runner service supports `after-current-commit` for a selected execution
 step, including suspended steps; other pipelines and pre-step checkpoints reject
 it. CLI pause/cancel accepts `--timing`; MCP stop tools accept `timing`, both
@@ -683,6 +705,10 @@ facts are unknown. Missing, invalid or mismatched causes are explicitly
 unavailable. Errors keep the intent incomplete, and live or unverifiable
 ownership still excludes another child. Retry the identical key and arguments
 after addressing the reported blocker; a retry itself is no repair guarantee.
+A continuation exit with a correlated `ERR_PROVIDER_POLICY_CHANGED` cause
+instead directs the operator to restore the recorded provider and workspace
+readiness before that retry, or to cancel the run and start a fresh-key
+replacement, because its frozen provider policy cannot be refreshed.
 
 Legacy opaque plan-execution failures during terminal confirmation can expose
 an action-free retry in either mode when durable history proves acceptance and
@@ -746,12 +772,26 @@ to the terminal content fingerprint; closing feedback still requires replacement
 finalization and fresh confirmation. Provider availability or interruption
 resumes an already pending attempt without charging another retry.
 
+Plan execution pauses as `inventory_change_requested` when its terminal
+Reviewer requests removal or replacement of one frozen check. CLI and MCP show
+the step, check ID, disposition and fresh-run guidance, with no command,
+finding prose, resume state, retry or override. A null resume of an operator
+pause only restores the request; cancellation preserves work for fresh
+discovery. See the
+[execution contract](../../pipelines/plan-execution/docs/finalization.md#frozen-check-change-requests).
+
 Public activity records the actor, phase, event kind, and concise message. The
 workflow checkpoint, active role and phase combine with lease ownership to
 distinguish running, interrupted, and idle work without polling a provider or
 depending on a heartbeat. MCP status and wait additionally report the finite
 lease-owner classification and whether a process record is persisted, without
-exposing a PID or process identity. A held or new MCP wait also completes
+exposing a PID or process identity. While the journal ties Runner's cleanup
+marker to the unchanged current non-Codex execution resource, CLI status prints
+one pending agent environment cleanup line and MCP status and wait set nullable
+`environmentCleanup` to pending; otherwise there is no line and the field is
+null. A held resource without that marker shows neither. It is observational
+only; wait completion conditions and recovery are unchanged.
+A held or new MCP wait also completes
 promptly and reports `interrupted` when the lease owner is positively observed dead or
 replaced at a checkpoint requiring continuation, even between turns with no
 active turn, execution process, preparation record, or revision change. Terminal
@@ -776,6 +816,12 @@ input, configured limits, and environmental blockers are not unexpected
 issues. Reports contain only caller-supplied bounded Markdown; the runner does
 not attach logs or secrets automatically. Reports are published to the
 [global issue store](#global-issue-store).
+
+An audit snapshot-race diagnostic reports only the failed stage and bounded
+workspace scopes. A baseline race blocks continuation even when retained by
+an operator pause or cancellation or followed by configuration drift. Published
+report bytes and receipts remain available. See
+[audit snapshot races](../user/pipelines.md#audit-snapshot-races).
 
 ## Global issue store
 

@@ -67,6 +67,12 @@ are lock-free and acquire neither lease.
 
 Machine-readable current state.
 
+Fingerprint-bound replacement proposal repair pauses require common envelope
+33 and execution state 49, including when retained inside an operator pause.
+The [compatibility migration](../../../docs/architecture/migrations/plan-execution.md#replacement-proposal-repair-pauses)
+preserves released 31/47 fingerprint-free pauses at `IMPLEMENT` and skips
+publication of the withdrawn 32/48 pair.
+
 Persist at least:
 
 - run ID;
@@ -131,6 +137,14 @@ Persist at least:
 - an optional finite adapter diagnostic class normalized by the root boundary
   for any terminal role turn or retired pre-effect `commit_failed` pause,
   without native provider data.
+
+Envelope 30 persists optional
+[writable native loss proof](../../../docs/architecture/state/observations.md#writable-native-loss-proof)
+on the producing attempt. The turn-start binding and terminal attempt survive
+restart and stop reconciliation. Clearing the active turn and any writable
+reservation for a proven loss publishes `FAILED` and its reconciled state in
+one event. This uses the common envelope and leaves the pipeline version
+unchanged.
 
 The common envelope also persists an optional opaque source-session reference,
 its resolved trusted profile when known, and every direct Worker, Reviewer, or
@@ -321,6 +335,40 @@ version-45 migration verifies the append binding against the original
 checkpoint before rebinding it to version 46 and rejects an invalid original
 binding. Journal replay verifies the same rebinding.
 
+Pipeline state version 47 permits the closed snapshot-race diagnosis on a
+custom execution failure or workspace blocker. The version-46 migration
+returns the saved pipeline state unchanged. Older pauses acquire no inferred
+cause, and pending output preparation and result acceptance keep their exact
+bindings. A saved validation-migration disagreement and its correction
+allowance compare by value across journal snapshots. If cold boundary
+verification races on a quiescent compatible predecessor, Runner records the
+migration and the validated workspace blocker in one journal event under the
+current execution and workspace leases and revision. An accepted catalog retry
+awaiting dispatch loses its active binding through the ordinary transition
+policy. Its completion receipts and historical events remain available.
+When execution custody remains, the blocker preserves the custody records and
+any pending stop. Any retained custody keeps the saved pipeline state version,
+and a preparation reservation also keeps its issued run envelope and journal
+binding. Before upgrading a custom predecessor, Runner retires its custody
+under both leases, including when no blocker has been saved. For a pending
+stop with a newly observed boundary race, Runner records the blocker, stop
+settlement and any required envelope or pipeline upgrade in one event after
+retirement. The accepted request and pending output intent survive the upgrade.
+Replay accepts historical migrations through version 46 with recorded process
+or resource custody when neither checkpoint has a snapshot-race blocker.
+It rejects later migrations with custody, version changes across custody-bound
+race blockers, and stop settlement before retirement. Without custody, a newly
+saved race blocker may retire the turn, settle a pending stop or migrate the
+checkpoint. It introduces no execution custody and keeps counters, hashes,
+completion receipts, preservation records and session lineage. Its pipeline state other than the workflow state
+must equal the predecessor's state after the descriptor's exact migrations. Cleanup requires a valid
+non-frozen workspace boundary.
+Stop settlement preserves the blocker after custody retirement. The closed race
+labels can coexist with a verified workspace-drift marker when stop
+reconciliation establishes both.
+Migration during cancellation preserves a legacy blocker from the settled
+operator pause's underlying checkpoint by value.
+
 Common run-envelope version 3 independently adds nullable bounded active
 provider role and phase. Version-1 and version-2 envelopes project it as `null`
 without rewriting; the next mutating continuation persists the explicit runtime
@@ -335,6 +383,37 @@ identifies neither. The bounded object separately reports `leaseOwner` as
 polling, daemon, or heartbeat. Same-host reads check owner process liveness
 immediately while exclusive acquisition and stale recovery retain their
 existing age threshold.
+
+### State 52 inventory change certificate
+
+Execution state 52 adds `inventoryChangeCertificate`, null outside the
+interval between certifying a valid
+[frozen-check change request](finalization.md#frozen-check-change-requests)
+and publishing its blocker. While non-null it binds the active Reviewer
+`CONFIRM` turn: turn-start revision, attempt ID, step, normalized request,
+finding and report digests, report byte length, finalized and validation-tuple
+fingerprints, report retention (`appended`, `duplicate` or `receipt`) and at
+most one digest each for the reviewer's `availabilityRetry` and
+`inactivityRecovery` episodes. The certificate requires no pause, no custody, a
+PASS finalization result at the same fingerprints and a request that still
+matches the inventory and evidence.
+
+The root records the private `responseBinding` `{turnStartRevision,
+attemptId, digest}` only on the active Independent or Combined terminal
+Reviewer's completed read-only attempt in execution state 52. Public
+observations omit it. The descriptor validates on append
+and replay that certification follows that exact completed attempt and changes
+only the certificate and permitted report. The Git worktree fingerprint in
+the repository baseline must match the one saved at that turn start, including
+when reconstruction replaces an interrupted Reviewer turn. Stop and detached
+admissions retain the entire checkpoint. Each response-only reset
+carries state-store-owned journal evidence naming the bound provider field it
+clears. A generic transition cannot clear a bound episode or advance the
+detached prefix.
+Settlement publishes the exact derived blocker, directly or in one operator
+wrapper with a quiescent stop receipt. A published blocker survives operator
+wrap, restoration and cancellation unchanged. A blocker without its
+certificate is rejected.
 
 ### Event journal
 

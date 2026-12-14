@@ -173,6 +173,30 @@ reset a budget, or satisfy the commit gate. Content changes remain Worker-only,
 and finding reconsideration remains Reviewer-only. If another complete blocked
 window accumulates after this arbitration, pause instead of invoking it again.
 
+An invalid stagnation result receives one automatic correction. When the
+stagnation normalizer itself rejects an exact-shape result both times, the run
+pauses `arbitration_output_invalid` at `RESOLVE_FINDINGS` with the candidate,
+findings, budgets and spent correction preserved; malformed envelopes, explicit
+field diagnostics, provider failures and other errors keep their existing
+dispositions. The null resume retries the same read-only correction and renews
+no allowance; a further proven rejection pauses again. Each such pause
+publishes, in its Runner `resolution` `paused` activity, the latest attempt's
+fixed field and constraint label from the normalizer's own rejection; the
+correction ledger keeps its first generic marker, provider content is never
+published, and a rejection without a validated label keeps the generic message.
+Every stagnation prompt and the status guidance carry the exact text rule for
+the rationale and any required reason. Each must be one nonblank plain-text line
+of at most 4,000 Unicode code points, counted before trimming. It must contain
+no tabs, newlines, other control characters or Unicode line or paragraph
+separators. Their rejections are labeled `nonblank-string`,
+`up-to-4000-code-points` or `single-line-without-control-characters` from the
+same shared text normalization. Only the in-process automatic correction prompt
+names the latest Runner-validated label. A cold null retry relies on the static
+rule and never on an old provider response.
+Status adds static guidance pointing to that activity and listing the permitted
+direction fields; a retained operator pause shows the same guidance with a
+blocker summary and no retry wording.
+
 ## Exact finding overrides
 
 Also support one explicit override of a currently open finding for the exact
@@ -187,14 +211,39 @@ agent-run resume \
 Both resume actions are valid only for an applicable paused run. The override
 removes only the named finding, does not approve any other finding, and becomes
 stale as soon as the reviewed content fingerprint changes.
+An `inventory_change_requested` blocker exposes no override: its linked finding
+asks for a change only a
+[fresh run](finalization.md#frozen-check-change-requests) can authorize.
 
-Override audit entries are unique by finding ID and reviewed fingerprint. A
-complete re-review deterministically suppresses only an exact applicable
-override; unrelated findings remain blocking. When a rejected validation
-change is represented only by overridden findings for that same fingerprint,
-the override resolves that blocker without changing the persisted Reviewer
-decision to `ACCEPTED`. The same applicable override is neither offered nor
-stored again.
+Every fresh override binds the finding ID, exact payload and reviewed content
+fingerprint. A later report that reuses the ID for a different payload requires
+its own disposition. Terminal evidence overrides apply only to terminal
+evidence, including findings selected from mixed rejection feedback.
+Each override uses the fingerprint of the selected finding's review scope.
+A custom result repair can change that scope without changing workspace files.
+It retires active terminal feedback and keeps the historical report and spent
+semantic retry allowance.
+Overriding evidence in a mixed pause leaves its content blockers and allowances
+in place. A complete re-review suppresses only an exact applicable override.
+The persisted candidate and terminal decisions retain exact finding evidence
+when findings are reported. When every finding in a validation rejection is
+overridden for that fingerprint, the terminal decision remains `REJECTED`.
+An applicable override is offered and stored once.
+
+Candidate and terminal findings can each need a full batch of content grants.
+Runner keeps displaced exact grants for the inspected content in separate
+step-scoped history so the two gates can reconverge without losing either
+disposition. Correction counts and dispute decisions follow the exact finding
+payload. A different payload starts with its own accounting even when it reuses
+an ID. The earlier payload retains its spent allowance if it returns.
+An evicted working grant retires any working dispute count that depended on it
+alone. The journal and exact finding history retain the spent count.
+When a finding returns, Runner restores its exact decisions while keeping the
+working dispute counts, Reviewer responses, and Arbiter decisions bounded.
+Pending disputes and active findings take priority. Displaced decisions stay in
+exact finding history. Terminal review and resolution consult that history
+before opening or routing a dispute. A pending request for an already adjudicated
+payload is retired before further finding resolution.
 
 A user override must be explicitly recorded in the event journal and `progress.md`.
 

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { readlinkSync } from "node:fs";
 import {
   mkdir,
@@ -43,6 +44,7 @@ import {
 } from "../../src/platform/index.js";
 
 import { resolveStopBoundary } from "../../src/pipeline-registry.js";
+import { createWorkspaceService } from "../../src/workspace/index.js";
 import {
   appendReadFailure,
   clarificationAppendFixture,
@@ -2134,6 +2136,86 @@ test("an admitted dispatch cannot replay after another admission or CLI turn", a
   }
 });
 
+test("refusal evidence before readiness keeps a detached resume retryable", async (t) => {
+  for (const boundary of ["admission", "cleanup"]) {
+    await t.test(boundary, async (t) => {
+      const paths = await workspace(t, "agent-runner-dispatch-refusal-");
+      const store = createRunStore({ stateRoot: paths.stateRoot });
+      await createStoredRun(store, paths, {
+        roles: { planner: { backend: "codex" } },
+      });
+      const turn = { role: "planner", phase: "clarify" };
+      const lease = await store.acquireRunLease(RUN_ID);
+      const interrupted = await store.startAgentTurn(lease, turn, {
+        activity: {
+          actor: "planner",
+          phase: "clarify",
+          kind: "turn-started",
+          message: "Interrupted clarification.",
+        },
+      });
+      if (boundary === "cleanup")
+        await store.startObservationAttempt(lease, {
+          role: "planner",
+          checkpoint: "clarify:read-only:clarification",
+        });
+      await lease.release();
+      const input = {
+        runId: RUN_ID,
+        expectedRevision: (await store.loadRun(RUN_ID)).revision,
+        action: null,
+        idempotencyKey: `refusal-${boundary}`,
+      };
+      let launches = 0;
+      let dispatch;
+      const options = {
+        runner: storedRunner(store, paths),
+        runStore: store,
+        async launchRun(id, _action, launch) {
+          launches++;
+          dispatch = launch.dispatch;
+          if (launches > 1) {
+            await advanceMutatingStoredRun(store, id, launch.dispatch);
+            return;
+          }
+          // The detached child journals refusal evidence during admission or
+          // cleanup and exits before dispatch readiness.
+          const childLease = await store.acquireRunLease(id);
+          try {
+            await store.recordRecoveryDispatch(childLease, launch.dispatch);
+            if (boundary === "cleanup") await store.recoverRun(childLease);
+            await store.recordConfigurationRefusal(childLease, {
+              activeTurn: turn,
+              startRevision: interrupted.revision,
+            });
+          } finally {
+            await childLease.release();
+          }
+          throw new Error("Child exited before readiness.");
+        },
+      };
+      await assert.rejects(
+        createMcpControlPlane(options).runResume(input),
+        (error) =>
+          error.code === "ERR_DETACHED_START_FAILED" &&
+          !error.message.includes("Child exited"),
+      );
+      assert.deepEqual(await store.inspectRecoveryDispatch(RUN_ID, dispatch), {
+        started: true,
+        ready: false,
+        retryable: true,
+      });
+      assert.deepEqual(await createMcpControlPlane(options).runResume(input), {
+        runId: RUN_ID,
+      });
+      assert.deepEqual(await createMcpControlPlane(options).runResume(input), {
+        runId: RUN_ID,
+      });
+      assert.equal(launches, 2);
+    });
+  }
+});
+
 test("durable readiness repairs interrupted receipts after later input or stops", async (t) => {
   for (const [tool, method] of [
     ["run_start", "runStart"],
@@ -2377,6 +2459,181 @@ test("keeps one detached owner after the MCP caller disconnects", async (t) => {
   assert.equal((await store.loadRun(RUN_ID)).revision, 3);
   releaseChild.resolve();
   await childFinished.promise;
+});
+
+test("MCP acknowledges audit preparation before capture and repairs a lost receipt after disconnect", async (t) => {
+  const { projectPath, taskPath, stateRoot } = await workspace(t);
+  await writeFile(join(taskPath, "task.md"), "Audit the workspace.\n");
+  const store = createRunStore({ stateRoot });
+  const captureEntered = deferred();
+  const receiptEntered = deferred();
+  const releaseReceipt = deferred();
+  const actionReleased = deferred();
+  const dispatchOutcome = deferred();
+  const client = new AbortController();
+  const teardown = new AbortController();
+  const workspaceService = createWorkspaceService();
+  let actionAcquired = false;
+  let launchedDispatch;
+  let completedReadiness = null;
+  let continuation;
+  let launches = 0;
+  const runner = createRunner({
+    runStore: {
+      ...store,
+      async recordRecoveryDispatch(lease, dispatch, ready) {
+        const run = await store.recordRecoveryDispatch(lease, dispatch, ready);
+        if (ready) completedReadiness = { runId: run.runId, dispatch };
+        return run;
+      },
+    },
+    loadConfiguration: async () =>
+      parseRunnerConfiguration('{"schemaVersion":1,"defaultBackend":"codex"}'),
+    adapters: {
+      codex: {
+        probe: () =>
+          assert.fail("Pending preparation cannot probe a provider."),
+        run: () => assert.fail("Pending preparation cannot invoke a provider."),
+      },
+    },
+    workspace: {
+      ...workspaceService,
+      async inspect(_declarations, { signal }) {
+        assert.deepEqual(
+          completedReadiness,
+          launchedDispatch,
+          "Capture must follow the completed readiness write for this dispatch.",
+        );
+        captureEntered.resolve();
+        const stopped = AbortSignal.any([signal, teardown.signal]);
+        if (!stopped.aborted) await once(stopped, "abort");
+        stopped.throwIfAborted();
+      },
+    },
+  });
+  const control = createMcpControlPlane({
+    runner,
+    runStore: {
+      ...store,
+      async beginAction(input) {
+        const action = await store.beginAction(input);
+        actionAcquired = true;
+        return {
+          ...action,
+          get record() {
+            return action.record;
+          },
+          async complete() {
+            receiptEntered.resolve();
+            await releaseReceipt.promise;
+            throw new Error("Receipt publication interrupted.");
+          },
+          async release() {
+            try {
+              await action.release();
+            } finally {
+              actionReleased.resolve();
+            }
+          },
+        };
+      },
+    },
+    launchRun(runId, _action, options) {
+      launches++;
+      launchedDispatch = { runId, dispatch: options.dispatch };
+      continuation = runner.resume({
+        runId,
+        dispatch: options.dispatch,
+        expectedRuntimeCompatibility: options.expectedRuntimeCompatibility,
+      });
+      dispatchOutcome.resolve(continuation);
+      continuation.then(
+        () => options.onExit(0, null),
+        () => options.onExit(1, null),
+      );
+    },
+  });
+  const args = {
+    pipelineId: "audit",
+    projectPath,
+    taskPath,
+    mode: "lazy",
+    proactiveClarification: false,
+  };
+  const key = "start-preparation";
+  const input = { ...args, idempotencyKey: key };
+  const actionInput = { key, tool: "run_start", arguments: args };
+  const starting = control.runStart(input, { signal: client.signal });
+  const preparing = Promise.race([starting, dispatchOutcome.promise]);
+  try {
+    await expectEvent(captureEntered.promise, preparing);
+    await expectEvent(receiptEntered.promise, preparing);
+    const action = await store.readAction(actionInput);
+    const { runId, dispatch } = action.context;
+    assert.equal(action.status, "intent");
+    const { id, expectedRevision } = dispatch;
+    assert.equal(
+      (await store.inspectRecoveryDispatch(runId, { id, expectedRevision }))
+        .ready,
+      true,
+    );
+    const status = await control.runStatus({ runId });
+    assert.deepEqual(status.workspacePreparation, { status: "pending" });
+    assert.equal(status.status, "CLARIFY");
+    assert.equal(status.execution.state, "running");
+
+    client.abort(new Error("Client disconnected."));
+    await assert.rejects(starting, /Client disconnected/u);
+    releaseReceipt.resolve();
+    await actionReleased.promise;
+    const coldStore = createRunStore({ stateRoot });
+    const beforeRepair = await coldStore.loadRun(runId);
+    assert.equal(beforeRepair.workspace, null);
+    assert.ok(beforeRepair.workspacePreparation);
+    assert.equal((await coldStore.readAction(actionInput)).status, "intent");
+    const recovered = createMcpControlPlane({
+      runner: {
+        ...runner,
+        validateBoundary: () =>
+          assert.fail("Receipt repair must not readmit the run."),
+      },
+      runStore: coldStore,
+      launchRun: () => assert.fail("Receipt repair must not dispatch again."),
+    });
+    assert.deepEqual(await recovered.runStart(input), { runId });
+    assert.deepEqual(await recovered.runStart(input), { runId });
+    assert.equal(launches, 1);
+    assert.deepEqual(await coldStore.loadRun(runId), beforeRepair);
+    const receipt = await coldStore.readAction(actionInput);
+    assert.equal(receipt.status, "completed");
+    assert.deepEqual(receipt.result, { runId });
+
+    await runner.requestOperatorStop({
+      runId,
+      kind: "cancel_requested",
+      expectedRevision: beforeRepair.revision,
+      idempotencyKey: "stop-detached-preparation",
+    });
+    const { run: canceled } = await continuation;
+    assert.equal(canceled.pipelineState.workflowState, "CANCELED");
+    assert.equal(canceled.workspace, null);
+    assert.deepEqual(
+      canceled.workspacePreparation,
+      beforeRepair.workspacePreparation,
+    );
+    assert.equal(await coldStore.runLeaseOwnerIsLive(runId), false);
+    assert.equal(await coldStore.worktreeLeaseOwner(projectPath, runId), null);
+    await assert.rejects(readFile(join(taskPath, "audit.md")), {
+      code: "ENOENT",
+    });
+  } finally {
+    client.abort();
+    teardown.abort();
+    releaseReceipt.resolve();
+    await starting.catch(() => {});
+    await continuation?.catch(() => {});
+    if (actionAcquired) await actionReleased.promise;
+  }
 });
 
 test("retries a simultaneous detached start that loses worktree ownership", async (t) => {

@@ -19,7 +19,13 @@ Atomic decisions retain their indivisibility justification. Split progress is
 proposed until mode-specific approval publishes accepted authority, accepted
 while validation/separation prepares, executing after preparation, and completed
 only when every mapped replacement has a verified SHA. Proposed replacements
-are explicitly pending and cannot supersede accepted work. Each accepted
+are explicitly pending and cannot supersede accepted work. They come only from
+a published, unaccepted revision. A read-only projection cannot re-establish a
+receipt's measured scope binding, so a `SPLIT` receipt without a published
+revision for its own attempt is unpublished: its reason and replacement subjects
+are withheld (`reasonWithheld: true`, `reason: null`), and CLI status and the
+Markdown print a fixed withheld-reason line instead. Earlier accepted refinement
+states and their replacement subjects persist. Each accepted
 replacement shows its exact subject, pending/active/completed state and verified
 SHA, when available. Decimal original/replacement labels appear only in the
 Markdown footnotes and are display-only;
@@ -52,7 +58,8 @@ resolved externally.
 
 CLI status and live activity expose the same `refinementProgress` projection as
 MCP status/wait and activity: artifact path, accepted effective revision, advisory
-target, threshold, each original step's decision/measurement/reason, and mapped
+target, threshold, each original step's decision/measurement/reason or
+`reasonWithheld` marker, and mapped
 replacement states/subjects/SHAs. MCP activity's progress describes its current
 snapshot, identified by `refinementProgressRevision`, separately from historical
 event pagination. These projections consume durable state without reading the

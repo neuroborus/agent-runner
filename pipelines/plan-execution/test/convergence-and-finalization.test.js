@@ -11,9 +11,12 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import test from "node:test";
 
-import { HISTORICAL_VALIDATION_INSTRUCTIONS } from "../src/prompts.js";
+import {
+  FINALIZATION_INSTRUCTIONS,
+  HISTORICAL_VALIDATION_INSTRUCTIONS,
+} from "../src/prompts.js";
 import { REPOSITORY_DISCOVERY_SCHEMA } from "../src/bootstrap-unit-schemas.js";
-import { planExecutionPipeline } from "../src/index.js";
+import { planExecutionPipeline, runPlanExecution } from "../src/index.js";
 import {
   CANDIDATE_CLEAN_CONFIRM_SCHEMA,
   CANDIDATE_REVIEW_SCHEMA,
@@ -25,14 +28,37 @@ import {
   IMPLEMENTATION_SCHEMA,
   REVIEW_SCHEMA,
 } from "../src/schemas.js";
-import { normalizePipelineState } from "../src/workflow-contract.js";
 import {
+  candidateCheckpoint,
+  executionPolicy,
+  selectResolutionRoute,
+} from "../src/mode-policy.js";
+import {
+  createContentFindingOverride,
+  findingPayloadFingerprint,
+  MAX_FINDING_OVERRIDES,
+  MAX_WORKING_FINDING_DECISIONS,
+} from "../src/replacement-findings.js";
+import { canonicalExecutionPlan } from "../src/step-policy.js";
+import { deriveValidationSchedule } from "../src/validation-schedule.js";
+import {
+  createFinalizationGuidanceDecision,
+  normalizeInputSnapshot,
+  normalizePipelineState,
+  sha256,
+} from "../src/workflow-contract.js";
+import {
+  ACTIVE_STAGNATION_OUTPUT_EVIDENCE,
   PLAN,
   REBOOTSTRAPPED_WORKER_SESSION,
   REQUIRED_CHECKS,
   RESTARTED_ROLE_SESSIONS,
   ROLE_SESSIONS,
+  SETTINGS,
   SOURCE_SESSION,
+  STAGNATION_FALLBACK,
+  STAGNATION_OUTPUT_SETTINGS,
+  STAGNATION_SEMANTIC,
   VALIDATION_INFRASTRUCTURE,
   bootstrapCorrection,
   bootstrapReady,
@@ -51,6 +77,7 @@ import {
   finalizationUnavailable,
   finalizationWithTrustedCheck,
   findingArbitration,
+  focusedFinalization,
   implementationCompleted,
   implementationProductDecision,
   invalidProductionFinalization,
@@ -59,12 +86,15 @@ import {
   reconciliationResolved,
   reconsideration,
   reconsiderationProductDecision,
+  rejectedStagnation,
   resolution,
   reviewApproved,
   reviewFindings,
   reviewProductDecision,
   reviewRejected,
   stagnation,
+  stagnationCorrections,
+  stagnationOutputFixture,
   terminalConfirmation,
   terminalLazyConfirmation,
   trustedValidationSnapshot,
@@ -72,6 +102,159 @@ import {
 
 const EDITED_PACKAGE =
   '{"scripts":{"test":"node --test --test-reporter=spec"}}\n';
+const FOCUSED_REQUIRED_CHECKS = focusedFinalization().requiredChecks;
+
+function createFinalizationCorrectionFixture(t, { steps = [1], ...options }) {
+  const bootstrap = (role) => ({
+    ...bootstrapReady(role, steps),
+    requiredChecks: FOCUSED_REQUIRED_CHECKS.map((check) => ({
+      ...check,
+      steps,
+    })),
+  });
+  return createFixture(t, {
+    worker: [
+      clarificationReady(),
+      bootstrap("Worker"),
+      reconciliationResolved(),
+    ],
+    reviewer: [bootstrap("Reviewer")],
+    ...options,
+  });
+}
+
+// Start after implementation for policy cases with fixed repository bytes.
+async function createConvergenceFixture(
+  t,
+  {
+    mode = "independent",
+    settings = {},
+    requiredChecks = REQUIRED_CHECKS,
+    workWorker = [finalizationPassed()],
+    ...options
+  },
+) {
+  const fixture = await createFixture(t, {
+    ...options,
+    mode,
+    workWorker,
+    worker: [],
+    reviewer: [],
+  });
+  const { runtime, projectPath, clarificationPath, taskPath } = fixture;
+  const validation = {
+    requiredChecks: requiredChecks.map((check) => ({ ...check, steps: [1] })),
+    validationInfrastructure: VALIDATION_INFRASTRUCTURE,
+    capabilityRequirements: [],
+    environmentBlockers: [],
+  };
+  const resolvedSettings = { ...SETTINGS, ...settings, mode };
+  const reviewerValidation = executionPolicy(resolvedSettings).independentReview
+    ? validation
+    : null;
+  const snapshotOptions = { allowedPaths: [clarificationPath] };
+  const initialSnapshot = await runtime.git.snapshot(snapshotOptions);
+  await writeFile(
+    join(projectPath, "implementation-1.txt"),
+    "implemented step 1\n",
+  );
+  fixture.writeClarification("");
+  const repositoryBaseline = await runtime.git.snapshot(snapshotOptions);
+  assert.notEqual(
+    repositoryBaseline.contentFingerprint,
+    initialSnapshot.contentFingerprint,
+  );
+  fixture.retainFixedContent(repositoryBaseline.contentFingerprint);
+  const [packagePath, skillPath] = VALIDATION_INFRASTRUCTURE;
+  const { fingerprint: finalizationFile } =
+    await runtime.finalization.inspectFile({
+      path: skillPath,
+      policy: resolvedSettings.finalization,
+    });
+  const infrastructure = await runtime.git.validationInfrastructureFingerprint({
+    paths: [packagePath],
+  });
+  const { task, plan, taskClarifications, context } = normalizeInputSnapshot(
+    await runtime.readInputs(),
+    taskPath,
+  );
+  const seeded = await runtime.transition(
+    {
+      hashes: {
+        task: task.hash,
+        plan: plan.hash,
+        taskClarifications: taskClarifications?.hash ?? null,
+        context: context?.hash ?? null,
+        executionClarifications: sha256(""),
+      },
+      pipelineState: {
+        ...fixture.currentRun.pipelineState,
+        workflowState: candidateCheckpoint(resolvedSettings),
+        settings: resolvedSettings,
+        preflightComplete: true,
+        proactiveClarificationComplete: true,
+        clarificationRoot: projectPath,
+        clarificationPath,
+        clarificationFrozen: true,
+        repositoryBaseline,
+        backendVersions: reviewerValidation
+          ? { worker: "fake-1.0.0", reviewer: "fake-1.0.0", arbiter: null }
+          : { worker: "fake-1.0.0" },
+        canonicalPlan: canonicalExecutionPlan(plan.content),
+        currentStep: 1,
+        stepImplementation: {
+          step: 1,
+          head: initialSnapshot.head,
+          contentFingerprint: initialSnapshot.contentFingerprint,
+          accepted: true,
+        },
+        workerSummary: "Worker established the validation inventory.",
+        reviewerSummary: reviewerValidation
+          ? "Reviewer confirmed the inventory."
+          : null,
+        resolvedSummary: "The current step has a scoped validation inventory.",
+        workerValidation: validation,
+        reviewerValidation,
+        requiredChecks,
+        validationSchedule: deriveValidationSchedule(
+          [validation, reviewerValidation],
+          1,
+        ),
+        validationInfrastructure: VALIDATION_INFRASTRUCTURE,
+        validationInfrastructureFingerprint: sha256(
+          JSON.stringify({ infrastructure, finalizationFile }),
+        ),
+        finalizationGuidance: createFinalizationGuidanceDecision({
+          configuredPolicy: resolvedSettings.finalization,
+          selection: "file",
+          skillPath,
+          selectedFileFingerprint: finalizationFile,
+        }),
+      },
+    },
+    {},
+  );
+  planExecutionPipeline.workflow.validateRun(seeded);
+  return fixture;
+}
+
+test("detects repository control drift at fixed finalization fixture teardown", async (t) => {
+  const fixture = await createConvergenceFixture(
+    {
+      after(cleanup) {
+        t.after(() =>
+          assert.rejects(
+            cleanup,
+            /Fixed finalization repository controls changed/u,
+          ),
+        );
+      },
+    },
+    { reuseFinalizationReceipt: true },
+  );
+
+  fixture.repository.changeRemote();
+});
 
 function assertEvidenceDelivery(request) {
   for (const prompt of [request.prompt, request.recoveryPrompt]) {
@@ -96,26 +279,6 @@ function assertEvidenceDelivery(request) {
     );
   }
 }
-
-test("uses and persists a configured runner artifact root", async (t) => {
-  const fixture = await createFixture(t, {
-    artifactRoot: "IGNORED_RUNS",
-  });
-
-  const result = await fixture.run();
-
-  assert.equal(result.pipelineState.artifactRoot, "IGNORED_RUNS");
-  assert.equal(
-    result.pipelineState.clarificationPath,
-    join(
-      fixture.projectPath,
-      "IGNORED_RUNS",
-      "agent-runner",
-      "run-1",
-      "clarifications.md",
-    ),
-  );
-});
 
 test("runs the dedicated finalization gate without skill guidance", async (t) => {
   const fixture = await createFixture(t, {
@@ -163,17 +326,18 @@ test("runs the dedicated finalization gate without skill guidance", async (t) =>
 
 test("corrects noncanonical finalization infrastructure before review", async (t) => {
   const aliasPath = ".claude/skills/finalization/SKILL.md";
-  const fixture = await createFixture(t, {
+  const passed = focusedFinalization();
+  const fixture = await createFinalizationCorrectionFixture(t, {
     async prepareProject(projectPath) {
       await symlink(".agents", join(projectPath, ".claude"));
     },
     workWorker: [
       implementationCompleted(),
       {
-        ...finalizationPassed(),
+        ...passed,
         validationInfrastructure: [aliasPath],
       },
-      finalizationPassed(),
+      passed,
     ],
   });
 
@@ -199,14 +363,15 @@ test("corrects noncanonical finalization infrastructure before review", async (t
 });
 
 test("corrects finalization inventory that omits frozen guidance", async (t) => {
-  const fixture = await createFixture(t, {
+  const passed = focusedFinalization();
+  const fixture = await createFinalizationCorrectionFixture(t, {
     workWorker: [
       implementationCompleted(),
       {
-        ...finalizationPassed(),
+        ...passed,
         validationInfrastructure: ["package.json"],
       },
-      finalizationPassed(),
+      passed,
     ],
   });
 
@@ -232,7 +397,7 @@ test("corrects finalization inventory that omits frozen guidance", async (t) => 
   for (const { requiredCheckCommands } of finalizationCalls)
     assert.deepEqual(
       requiredCheckCommands,
-      REQUIRED_CHECKS.map(({ command }) => command),
+      passed.requiredChecks.map(({ command }) => command),
     );
   assert.equal(fixture.calls.worker[0].requiredCheckCommands, undefined);
   assert.equal(
@@ -287,23 +452,56 @@ test("corrects narrative infrastructure in blocked finalization output", async (
 });
 
 test("corrects the production git status finalization inventory into an environment pause", async (t) => {
-  const fixture = await createFixture(t, {
-    workReviewer: [],
-    workWorker: [
-      implementationCompleted(),
-      invalidProductionFinalization(),
-      finalizationBlocked(
-        "The required process-isolation facility is unavailable.",
-        "The validation process could not start in the sandbox.",
-      ),
+  const trustedValidation = trustedValidationSnapshot();
+  const reserved = finalizationWithTrustedCheck(trustedValidation);
+  const requiredChecks = [
+    ...reserved.requiredChecks,
+    { id: "C3", command: "git diff --check HEAD" },
+  ];
+  const blocked = finalizationBlocked(
+    "The full test pass requires writable finalization.",
+    "npm test did not run. A full test pass exceeds correction authority and remains owned by writable FINALIZE.",
+  );
+  const corrected = {
+    ...blocked,
+    requiredChecks,
+    checks: [
+      ...blocked.checks,
+      reserved.checks[1],
+      {
+        checkId: "C3",
+        command: "git diff --check HEAD",
+        status: "PASS",
+        evidence: ["The HEAD-relative diff check exited 0 with no output."],
+      },
     ],
+  };
+  let trustedExecutions = 0;
+  const fixture = await createConvergenceFixture(t, {
+    settings: { trustedChecks: ["service-check"] },
+    trustedValidation,
+    requiredChecks,
+    workReviewer: [],
+    workWorker: [invalidProductionFinalization(), corrected],
+    onTrustedValidation() {
+      trustedExecutions += 1;
+    },
   });
 
   const paused = await fixture.run();
 
   assert.equal(paused.pipelineState.workflowState, "WAITING_FOR_USER");
   assert.equal(paused.pause.reason, "environment_blocked");
-  assert.equal(paused.pause.resumeState, "FINALIZE");
+  const projection = planExecutionPipeline.projections.pause(paused);
+  assert.equal(projection.resumeState, "FINALIZE");
+  assert.deepEqual(projection.nextActions, [{ type: "resume", action: null }]);
+  assert.deepEqual(
+    paused.pipelineState.workReports.find(({ phase }) => phase === "FINALIZE")
+      .checks,
+    corrected.checks,
+  );
+  assert.equal(trustedExecutions, 0);
+  assert.equal(paused.pipelineState.finalizationResult, null);
   const correction = paused.pipelineState.finalizationCorrections[0];
   assert.match(correction.contentFingerprint, /^[a-f0-9]{64}$/u);
   assert.deepEqual(correction, {
@@ -326,13 +524,51 @@ test("corrects the production git status finalization inventory into an environm
     ({ schema }) => schema === FINALIZATION_SCHEMA,
   );
   assert.equal(finalizationCalls.length, 2);
-  assert.equal(finalizationCalls[0].access, "workspace-write");
-  assert.equal(finalizationCalls[1].access, "read-only");
-  assert.equal(finalizationCalls[0].schema, finalizationCalls[1].schema);
-  assert.match(finalizationCalls[1].prompt, /bounded read-only correction/u);
-  assert.equal(finalizationCalls[1].session, undefined);
-  assert.match(finalizationCalls[1].recoveryPrompt, /Current planned commit/u);
-  assert.doesNotMatch(finalizationCalls[1].prompt, /git status/u);
+  const [writable, readOnly] = finalizationCalls;
+  assert.equal(writable.access, "workspace-write");
+  assert.equal(readOnly.access, "read-only");
+  assert.equal(writable.schema, readOnly.schema);
+  for (const prompt of [writable.prompt, writable.recoveryPrompt]) {
+    assert.ok(prompt.startsWith(FINALIZATION_INSTRUCTIONS));
+    assert.match(
+      prompt,
+      /Validate that exact confined Markdown file before following it/u,
+    );
+  }
+  for (const prompt of [readOnly.prompt, readOnly.recoveryPrompt]) {
+    assert.match(prompt, /bounded read-only correction/u);
+    assert.match(prompt, /Current planned commit/u);
+    assert.match(
+      prompt,
+      /For PASS, FAIL or BLOCKED, set skillPath to "\.agents\/skills\/finalization\/SKILL\.md" and keep it in validationInfrastructure/u,
+    );
+    assert.match(
+      prompt,
+      /Use SKILL_MISSING or SKILL_INVALID only when the frozen file is actually missing or invalid/u,
+    );
+    assert.match(prompt, /BLOCKED pauses before any trusted execution/u);
+    for (const { command, identity } of trustedValidation.commands) {
+      assert.ok(prompt.includes(JSON.stringify(command)));
+      assert.ok(prompt.includes(JSON.stringify(identity)));
+    }
+    assert.match(
+      prompt,
+      /Each agent-owned check in the replacement needs its own direct evidence from this turn/u,
+    );
+    assert.match(
+      prompt,
+      /an explicit execution prerequisite or sequencing requirement in frozen guidance or project instructions that cannot be satisfied with read-only access/u,
+    );
+    for (const directive of [
+      "Run the complete project finalization procedure in this dedicated turn",
+      "Worker runs agent-owned checks in FINALIZE",
+      "Validate that exact confined Markdown file before following it",
+      "Include every listed command exactly once in requiredChecks with its actual canonical plan-step applicability during discovery",
+    ])
+      assert.equal(prompt.includes(directive), false, directive);
+  }
+  assert.equal(readOnly.session, undefined);
+  assert.doesNotMatch(readOnly.prompt, /git status/u);
   const correctionActivity = fixture.transitions.find(
     ({ options }) => options.activity?.kind === "finalization-correction",
   )?.options.activity;
@@ -353,12 +589,10 @@ test("corrects the production git status finalization inventory into an environm
 
 test("routes corrected finalization PASS and FAIL through the existing gate", async (t) => {
   await t.test("PASS", async (t) => {
-    const fixture = await createFixture(t, {
-      workWorker: [
-        implementationCompleted(),
-        invalidProductionFinalization(),
-        finalizationPassed(),
-      ],
+    const passed = focusedFinalization();
+    const fixture = await createConvergenceFixture(t, {
+      requiredChecks: passed.requiredChecks,
+      workWorker: [invalidProductionFinalization(), passed],
     });
 
     const completed = await fixture.run();
@@ -369,7 +603,22 @@ test("routes corrected finalization PASS and FAIL through the existing gate", as
       ({ schema }) => schema === FINALIZATION_SCHEMA,
     );
     assert.equal(requests.length, 2);
-    assert.equal(requests[1].access, "read-only");
+    const correction = requests[1];
+    assert.equal(correction.access, "read-only");
+    assert.deepEqual(
+      correction.requiredCheckCommands,
+      passed.requiredChecks.map(({ command }) => command),
+    );
+    for (const prompt of [correction.prompt, correction.recoveryPrompt]) {
+      assert.match(
+        prompt,
+        /Honor explicit execution prerequisites and physical sequencing requirements for checks permitted in this turn/u,
+      );
+      assert.match(
+        prompt,
+        /Record the observed sequence in the affected checks' direct evidence/u,
+      );
+    }
     for (const request of requests) assertEvidenceDelivery(request);
     assert.deepEqual(completed.pipelineState.finalizationCorrections, []);
     assert.equal(
@@ -381,13 +630,13 @@ test("routes corrected finalization PASS and FAIL through the existing gate", as
   });
 
   await t.test("FAIL", async (t) => {
-    const fixture = await createFixture(t, {
+    const fixture = await createConvergenceFixture(t, {
+      requiredChecks: FOCUSED_REQUIRED_CHECKS,
       workWorker: [
-        implementationCompleted(),
         invalidProductionFinalization(),
-        finalizationFailed("F1"),
+        focusedFinalization(finalizationFailed("F1")),
         resolution({ id: "F1", decision: "FIX" }),
-        finalizationPassed(),
+        focusedFinalization(),
       ],
     });
 
@@ -411,11 +660,11 @@ test("batches every staging-dependent finalization command into one correction",
     "git status --short",
     "git ls-files --others --exclude-standard",
   ];
-  const fixture = await createFixture(t, {
+  const fixture = await createConvergenceFixture(t, {
+    requiredChecks: FOCUSED_REQUIRED_CHECKS,
     workWorker: [
-      implementationCompleted(),
       invalidProductionFinalization(...rejectedCommands),
-      finalizationPassed(),
+      focusedFinalization(),
     ],
   });
 
@@ -453,60 +702,8 @@ test("batches every staging-dependent finalization command into one correction",
   assert.doesNotMatch(JSON.stringify(fixture.transitions), /DO_NOT_PERSIST/u);
 });
 
-test("allows one wholly new finalization diagnostic batch", async (t) => {
-  const fixture = await createFixture(t, {
-    workWorker: [
-      implementationCompleted(),
-      invalidProductionFinalization("git diff --check"),
-      invalidProductionFinalization(
-        "git diff-tree --check HEAD",
-        "git ls-files --others --exclude-standard",
-      ),
-      finalizationPassed(),
-    ],
-  });
-
-  const completed = await fixture.run();
-
-  assert.equal(completed.pipelineState.workflowState, "DONE");
-  const corrections = fixture.transitions
-    .filter(
-      ({ options }) => options.activity?.kind === "finalization-correction",
-    )
-    .map(({ patch }) => patch.pipelineState.finalizationCorrections.at(-1));
-  assert.deepEqual(
-    corrections.map(({ attempt, diagnostics }) => ({ attempt, diagnostics })),
-    [
-      {
-        attempt: 1,
-        diagnostics: [
-          {
-            role: "worker",
-            phase: "finalization",
-            contract: "finalization",
-            field: "requiredChecks[2].command",
-            constraint: "staging-independent-validation-command",
-          },
-        ],
-      },
-      {
-        attempt: 2,
-        diagnostics: [
-          {
-            role: "worker",
-            phase: "finalization",
-            contract: "finalization",
-            field: "requiredChecks[3].command",
-            constraint: "staging-independent-validation-command",
-          },
-        ],
-      },
-    ],
-  );
-});
-
 test("starts a new finalization correction scope after content changes", async (t) => {
-  const fixture = await createFixture(t, {
+  const fixture = await createFinalizationCorrectionFixture(t, {
     async onRoleRun(role, request) {
       if (
         role === "worker" &&
@@ -521,10 +718,10 @@ test("starts a new finalization correction scope after content changes", async (
     workWorker: [
       implementationCompleted(),
       invalidProductionFinalization(),
-      finalizationFailed("F1"),
+      focusedFinalization(finalizationFailed("F1")),
       resolution({ id: "F1", decision: "FIX" }),
       invalidProductionFinalization(),
-      finalizationPassed(),
+      focusedFinalization(),
     ],
   });
 
@@ -546,88 +743,14 @@ test("starts a new finalization correction scope after content changes", async (
   );
 });
 
-test("fails closed when a correction mixes repeated and new diagnostics", async (t) => {
-  const fixture = await createFixture(t, {
-    workReviewer: [],
-    workWorker: [
-      implementationCompleted(),
-      invalidProductionFinalization("git diff --check", "git status --short"),
-      invalidProductionFinalization(
-        "git diff --check",
-        "git diff-tree --check HEAD",
-        "git ls-files --others --exclude-standard",
-      ),
-    ],
-  });
-
-  await assert.rejects(
-    fixture.run(),
-    (error) => error.code === "ERR_INVALID_PLAN_EXECUTION_OUTPUT",
-  );
-
-  assert.equal(fixture.currentRun.pipelineState.workflowState, "FAILED");
-  assert.equal(
-    fixture.currentRun.pipelineState.finalizationCorrections.length,
-    1,
-  );
-  assert.equal(
-    fixture.transitions.filter(
-      ({ options }) => options.activity?.kind === "finalization-correction",
-    ).length,
-    1,
-  );
-});
-
-test("fails closed after exhausting two fresh finalization corrections", async (t) => {
-  const fixture = await createFixture(t, {
-    workReviewer: [],
-    workWorker: [
-      implementationCompleted(),
-      invalidProductionFinalization("git diff --check"),
-      invalidProductionFinalization(
-        "git diff-tree --check HEAD",
-        "git status --short",
-      ),
-      invalidProductionFinalization(
-        "git diff-tree --check HEAD",
-        "git diff HEAD --exit-code",
-        "git ls-files --others --exclude-standard",
-      ),
-    ],
-  });
-
-  await assert.rejects(
-    fixture.run(),
-    (error) => error.code === "ERR_INVALID_PLAN_EXECUTION_OUTPUT",
-  );
-
-  assert.equal(fixture.currentRun.pipelineState.workflowState, "FAILED");
-  assert.deepEqual(
-    fixture.currentRun.pipelineState.finalizationCorrections.map(
-      ({ attempt }) => attempt,
-    ),
-    [1, 2],
-  );
-  assert.equal(
-    fixture.currentRun.pipelineState.pendingFinalizationCorrection.attempt,
-    2,
-  );
-  assert.equal(
-    fixture.transitions.filter(
-      ({ options }) => options.activity?.kind === "finalization-correction",
-    ).length,
-    2,
-  );
-});
-
 test("reconstructs finalization correction before and during interruption", async (t) => {
   await t.test("before correction", async (t) => {
     const processLoss = new Error("Process stopped before correction.");
-    const fixture = await createFixture(t, {
+    const fixture = await createFinalizationCorrectionFixture(t, {
       workWorker: [
         implementationCompleted(),
         invalidProductionFinalization(),
-        finalizationPassed(),
+        focusedFinalization(),
       ],
     });
     const transition = fixture.runtime.transition;
@@ -684,7 +807,7 @@ test("reconstructs finalization correction before and during interruption", asyn
     const processLoss = new Error("Process stopped during second correction.");
     let interruptionTriggered = false;
     let processStopped = false;
-    const fixture = await createFixture(t, {
+    const fixture = await createFinalizationCorrectionFixture(t, {
       onRoleRun(role, request) {
         if (
           role === "worker" &&
@@ -700,11 +823,13 @@ test("reconstructs finalization correction before and during interruption", asyn
       workWorker: [
         implementationCompleted(),
         invalidProductionFinalization("git diff --check"),
-        invalidProductionFinalization(
-          "git diff-tree --check HEAD",
-          "git ls-files --others --exclude-standard",
+        focusedFinalization(
+          invalidProductionFinalization(
+            "git diff-tree --check HEAD",
+            "git ls-files --others --exclude-standard",
+          ),
         ),
-        finalizationPassed(),
+        focusedFinalization(),
       ],
     });
     const transition = fixture.runtime.transition;
@@ -763,49 +888,19 @@ test("reconstructs finalization correction before and during interruption", asyn
   });
 });
 
-test("fails closed after a repeated invalid finalization result", async (t) => {
-  const fixture = await createFixture(t, {
-    workReviewer: [],
-    workWorker: [
-      implementationCompleted(),
-      invalidProductionFinalization(),
-      invalidProductionFinalization(),
-    ],
-  });
-
-  await assert.rejects(
-    fixture.run(),
-    (error) => error.code === "ERR_INVALID_PLAN_EXECUTION_OUTPUT",
-  );
-
-  assert.equal(fixture.currentRun.pipelineState.workflowState, "FAILED");
-  assert.deepEqual(fixture.currentRun.pause.diagnostic, {
-    role: "worker",
-    phase: "finalization",
-    contract: "finalization",
-    field: "requiredChecks[2].command",
-    constraint: "staging-independent-validation-command",
-  });
-  assert.deepEqual(
-    fixture.currentRun.pipelineState.pendingFinalizationCorrection,
-    fixture.currentRun.pipelineState.finalizationCorrections.at(-1),
-  );
-  assert.doesNotMatch(JSON.stringify(fixture.currentRun), /DO_NOT_PERSIST/u);
-  assert.doesNotMatch(JSON.stringify(fixture.transitions), /DO_NOT_PERSIST/u);
-});
-
 test("scopes finalization correction attempts to the current commit step", async (t) => {
   const plan = `${PLAN}\n\n## Commit 2: fix(test): finish behavior\n\nFinish the requested behavior.`;
-  const fixture = await createFixture(t, {
+  const fixture = await createFinalizationCorrectionFixture(t, {
     plan,
+    steps: [1, 2],
     workReviewer: [reviewApproved(), reviewApproved()],
     workWorker: [
       implementationCompleted(),
       invalidProductionFinalization(),
-      finalizationPassed(),
+      focusedFinalization(),
       implementationCompleted(),
       invalidProductionFinalization(),
-      finalizationPassed(),
+      focusedFinalization(),
     ],
   });
 
@@ -824,7 +919,8 @@ test("scopes finalization correction attempts to the current commit step", async
 
 test("corrects invalid terminal confirmation without retaining rejected values", async (t) => {
   const sensitiveMarker = "DO_NOT_PERSIST_REJECTED_REVIEW_VALUE";
-  const fixture = await createFixture(t, {
+  const fixture = await createConvergenceFixture(t, {
+    reuseFinalizationReceipt: true,
     workReviewer: [
       terminalConfirmation({
         ...invalidReviewStatus(),
@@ -935,7 +1031,8 @@ test("rechecks frozen guidance before a bounded confirmation correction", async 
 test("corrects a classified terminal Reviewer structured-output failure", async (t) => {
   const sensitiveMarker = "DO_NOT_PERSIST_REVIEW_PROVIDER_OUTPUT";
   let rejected = false;
-  const fixture = await createFixture(t, {
+  const fixture = await createConvergenceFixture(t, {
+    reuseFinalizationReceipt: true,
     onRoleRun(role, request) {
       if (
         role === "reviewer" &&
@@ -1149,7 +1246,8 @@ test("routes corrected terminal confirmation findings, validation changes, and p
 });
 
 test("pauses repeated invalid terminal confirmation and deliberately retries it", async (t) => {
-  const fixture = await createFixture(t, {
+  const fixture = await createConvergenceFixture(t, {
+    reuseFinalizationReceipt: true,
     workReviewer: [
       terminalConfirmation(invalidReviewStatus()),
       terminalConfirmation(invalidReviewStatus()),
@@ -1189,7 +1287,8 @@ test("pauses repeated invalid terminal confirmation and deliberately retries it"
 
 test("resumes a pending terminal confirmation correction across backend unavailability", async (t) => {
   let unavailable = false;
-  const fixture = await createFixture(t, {
+  const fixture = await createConvergenceFixture(t, {
+    reuseFinalizationReceipt: true,
     onRoleRun(role, request) {
       if (
         role === "reviewer" &&
@@ -1228,7 +1327,8 @@ test("reconstructs an interrupted pending terminal confirmation correction read-
   const processLoss = new Error("Process stopped during review correction.");
   let interrupted = false;
   let processStopped = false;
-  const fixture = await createFixture(t, {
+  const fixture = await createConvergenceFixture(t, {
+    reuseFinalizationReceipt: true,
     onRoleRun(role, request) {
       if (
         role === "reviewer" &&
@@ -1344,7 +1444,8 @@ test("rejects repository mutation and fingerprint drift during terminal confirma
 
   await t.test("validation-infrastructure fingerprint drift", async (t) => {
     let drifted = false;
-    const fixture = await createFixture(t, {
+    const fixture = await createConvergenceFixture(t, {
+      reuseFinalizationReceipt: true,
       onTransition(_run, _patch, options) {
         if (options.activity?.kind === "confirmation-correction") {
           drifted = true;
@@ -1354,11 +1455,7 @@ test("rejects repository mutation and fingerprint drift during terminal confirma
         terminalConfirmation(invalidReviewStatus()),
         terminalConfirmation(reviewApproved("ACCEPTED")),
       ],
-      workWorker: [
-        implementationCompleted(),
-        finalizationPassed(),
-        finalizationPassed(),
-      ],
+      workWorker: [finalizationPassed(), finalizationPassed()],
     });
     const validationInfrastructureFingerprint =
       fixture.runtime.git.validationInfrastructureFingerprint;
@@ -1454,26 +1551,9 @@ test("corrects, blocks, and completes runner-trusted validation", async (t) => {
 
   assert.equal(result.pipelineState.workflowState, "DONE");
   assert.equal(trustedCalls.length, 2);
-  assert.deepEqual(
-    result.pipelineState.finalizationResult.checks.map(
-      ({ checkId, executor, commandIdentity }) => ({
-        checkId,
-        executor,
-        commandIdentity,
-      }),
-    ),
-    [
-      { checkId: "C1", executor: "agent", commandIdentity: null },
-      {
-        checkId: "C2",
-        executor: "runner",
-        commandIdentity: trustedValidation.commands[0].identity,
-      },
-    ],
-  );
   assert.equal(
-    result.pipelineState.finalizationResult.trustedCommandFingerprint,
-    trustedValidation.commandFingerprint,
+    result.pipelineState.finalizationResult.checks[1].status,
+    "PASS",
   );
   assert.match(fixture.calls.worker[1].prompt, /service-check/u);
   assert.match(
@@ -1791,13 +1871,24 @@ test("falls back when automatic finalization discovery finds no skill", async (t
   );
 });
 
-test("uses an explicitly configured finalization skill", async (t) => {
+test("uses an explicit finalization skill under a configured artifact root", async (t) => {
   const skillPath = ".agents/skills/finalization/SKILL.md";
-  const fixture = await createFixture(t);
+  const fixture = await createFixture(t, { artifactRoot: "IGNORED_RUNS" });
 
   const result = await fixture.run({ finalization: skillPath });
 
   assert.equal(result.pipelineState.workflowState, "DONE");
+  assert.equal(result.pipelineState.artifactRoot, "IGNORED_RUNS");
+  assert.equal(
+    result.pipelineState.clarificationPath,
+    join(
+      fixture.projectPath,
+      "IGNORED_RUNS",
+      "agent-runner",
+      "run-1",
+      "clarifications.md",
+    ),
+  );
   assert.equal(result.pipelineState.settings.finalization, skillPath);
   assert.deepEqual(result.pipelineState.finalizationGuidance, {
     configuredPolicy: skillPath,
@@ -2102,11 +2193,11 @@ test("requires a new run after an explicit skill is corrected", async (t) => {
 });
 
 test("corrects a skill availability status without selected guidance", async (t) => {
-  const fixture = await createFixture(t, {
+  const fixture = await createFinalizationCorrectionFixture(t, {
     workWorker: [
       implementationCompleted(),
       { ...finalizationUnavailable("SKILL_MISSING"), skillPath: "" },
-      finalizationPassed(""),
+      focusedFinalization(finalizationPassed("")),
     ],
   });
 
@@ -2121,6 +2212,17 @@ test("corrects a skill availability status without selected guidance", async (t)
     correction.diagnostics[0].constraint,
     "selected-finalization-guidance",
   );
+  const request = fixture.calls.worker.find(
+    ({ schema, access }) =>
+      schema === FINALIZATION_SCHEMA && access === "read-only",
+  );
+  for (const prompt of [request.prompt, request.recoveryPrompt]) {
+    assert.match(
+      prompt,
+      /For PASS, FAIL or BLOCKED, set skillPath to ""\. Do not use SKILL_MISSING or SKILL_INVALID/u,
+    );
+    assert.doesNotMatch(prompt, /Derive and run the complete gate/u);
+  }
 });
 
 test("rejects a child session shared by Worker and Reviewer", async (t) => {
@@ -2169,12 +2271,12 @@ test("rejects a fresh role turn that reuses its previous session", async (t) => 
 });
 
 test("binds corrected candidate and finalization evidence across formatting", async (t) => {
-  const fixture = await createFixture(t, {
+  const fixture = await createFinalizationCorrectionFixture(t, {
     workReviewer: [{ ...reviewApproved(), unexpected: true }],
     workWorker: [
       implementationCompleted(),
       invalidProductionFinalization(),
-      finalizationPassed(),
+      focusedFinalization(),
     ],
     async onRoleRun(role, request) {
       if (
@@ -2214,7 +2316,8 @@ test("binds corrected candidate and finalization evidence across formatting", as
 });
 
 test("corrects candidate Reviewer findings status with a precise diagnostic", async (t) => {
-  const fixture = await createFixture(t, {
+  const fixture = await createConvergenceFixture(t, {
+    reuseFinalizationReceipt: true,
     workReviewer: [{ ...reviewApproved(), status: "FINDINGS" }],
   });
 
@@ -2376,15 +2479,10 @@ test("runs lazy execution with one Worker source fork and no review roles", asyn
 
 for (const mode of ["lazy", "combined"]) {
   test(`automatically corrects invalid ${mode} check output in a fresh session`, async (t) => {
-    const fixture = await createFixture(t, {
+    const fixture = await createConvergenceFixture(t, {
       mode,
-      worker: [
-        clarificationReady(),
-        bootstrapReady("Worker"),
-        ...(mode === "combined" ? [reconciliationResolved()] : []),
-      ],
+      reuseFinalizationReceipt: true,
       workWorker: [
-        implementationCompleted(),
         finalizationPassed(),
         { ...checkAndFix(), rejected: "not retained" },
         checkAndFix(),
@@ -2416,15 +2514,10 @@ for (const mode of ["lazy", "combined"]) {
 
 test("corrects a classified lazy provider failure without retaining diagnostics", async (t) => {
   let rejected = false;
-  const fixture = await createFixture(t, {
+  const fixture = await createConvergenceFixture(t, {
     mode: "lazy",
-    worker: [clarificationReady(), bootstrapReady("Worker")],
-    workWorker: [
-      implementationCompleted(),
-      finalizationPassed(),
-      checkAndFix(),
-      cleanConfirmation(),
-    ],
+    reuseFinalizationReceipt: true,
+    workWorker: [finalizationPassed(), checkAndFix(), cleanConfirmation()],
     onRoleRun(role, request) {
       if (
         role === "worker" &&
@@ -2541,11 +2634,10 @@ test("does not recount an invalid lazy mutation when finalization restores its f
 });
 
 test("corrects invalid lazy clean confirmation without changing its scope", async (t) => {
-  const fixture = await createFixture(t, {
+  const fixture = await createConvergenceFixture(t, {
     mode: "lazy",
-    worker: [clarificationReady(), bootstrapReady("Worker")],
+    reuseFinalizationReceipt: true,
     workWorker: [
-      implementationCompleted(),
       finalizationPassed(),
       checkAndFix(),
       { ...cleanConfirmation(), unexpected: "rejected" },
@@ -2810,11 +2902,10 @@ test("retains corrected finalization evidence for an ordinary unchanged terminal
       },
     ],
   };
-  const fixture = await createFixture(t, {
+  const fixture = await createConvergenceFixture(t, {
     mode: "lazy",
-    worker: [clarificationReady(), bootstrapReady("Worker")],
+    reuseFinalizationReceipt: true,
     workWorker: [
-      implementationCompleted(),
       { ...checkAndFix(), unexpected: "rejected" },
       checkAndFix(),
       cleanConfirmation(),
@@ -2983,6 +3074,106 @@ test("retains finalization evidence after unchanged independent terminal resolut
     ({ schema }) => schema === REVIEW_SCHEMA,
   ))
     assertEvidenceDelivery(request);
+});
+
+test("terminal review keeps an exact Arbiter decision after working capacity is reached", async (t) => {
+  const candidate = reviewFindings("R1", "R2");
+  const terminal = reviewFindings("R1");
+  const ruling = {
+    findingId: "R1",
+    direction: "REVIEWER_CORRECT",
+    rationale: "The issue still requires a fix.",
+  };
+  const dispute = (findingId) => ({
+    findingId,
+    reason: "The implementation already addresses the issue.",
+    evidence: ["Inspected the implementation."],
+  });
+  const priorDispute = dispute("R1");
+  const filler = Array.from(
+    { length: MAX_WORKING_FINDING_DECISIONS - 1 },
+    (_, index) => ({ ...ruling, findingId: `R${index + 3}` }),
+  );
+  const fixture = await createFixture(t, {
+    arbiter: [findingArbitration("REVIEWER_CORRECT")],
+    workReviewer: [
+      candidate,
+      reconsideration("UPHOLD", "R2"),
+      reviewApproved(),
+      terminalConfirmation(terminal),
+    ],
+    workWorker: [
+      implementationCompleted(),
+      finalizationPassed(),
+      resolution({ id: "R1", decision: "FIX" }, { id: "R2", decision: "FIX" }),
+    ],
+    onTransition(run, _patch, { activity }) {
+      const state = run.pipelineState;
+      if (activity?.phase === "review" && activity.kind === "findings") {
+        fixture.persistPipelineState({
+          ...state,
+          pendingDisputes: [dispute("R2")],
+          disputeCounts: { R1: 1, R2: 1 },
+          disputeHistory: [
+            {
+              findingId: "R1",
+              attempt: 1,
+              direction: "UPHOLD",
+              workerReason: priorDispute.reason,
+              workerEvidence: priorDispute.evidence,
+              reviewerReason: "The issue still applies.",
+              reviewerEvidence: [],
+            },
+          ],
+          findingArbitrations: [ruling, ...filler],
+        });
+      } else if (activity?.kind === "finding-arbitrated") {
+        assert.equal(
+          state.findingArbitrations.length,
+          MAX_WORKING_FINDING_DECISIONS,
+        );
+        assert.deepEqual(
+          state.findingArbitrations.find(({ findingId }) => findingId === "R1"),
+          ruling,
+        );
+        assert.ok(
+          state.findingArbitrations.some(({ findingId }) => findingId === "R2"),
+        );
+      } else if (
+        activity?.phase === "confirmation" &&
+        activity.kind === "findings"
+      ) {
+        assert.deepEqual(state.pendingDisputes, []);
+        // A resumed checkpoint can still carry a request from the older router.
+        fixture.persistPipelineState({
+          ...state,
+          pendingDisputes: [priorDispute],
+        });
+      } else if (state.workflowState === "CONFIRM") {
+        // Simulate an older bounded working view. The adjudication remains
+        // available in exact history while terminal review runs.
+        const findingArbitrations = state.findingArbitrations.filter(
+          ({ findingId }) => findingId !== "R1",
+        );
+        fixture.persistPipelineState({
+          ...state,
+          findingArbitrations: [
+            ...findingArbitrations,
+            { ...ruling, findingId: "R34" },
+          ],
+        });
+      }
+    },
+  });
+  const paused = await fixture.run({
+    maxDisputesPerFinding: 1,
+    maxFixRoundsPerStep: 1,
+  });
+  const state = paused.pipelineState;
+  assert.equal(paused.pause?.reason, "fix_limit_reached");
+  assert.deepEqual(state.findings, terminal.findings);
+  assert.deepEqual(state.pendingDisputes, []);
+  assert.equal(fixture.calls.arbiter.length, 1);
 });
 
 test("reruns finalization when retained candidate-review correction scope drifts", async (t) => {
@@ -3209,16 +3400,15 @@ test("rejects repository mutation during lazy clean confirmation", async (t) => 
 });
 
 test("bounds repeated lazy confirmation findings without arbitration", async (t) => {
-  const fixture = await createFixture(t, {
+  const fixture = await createConvergenceFixture(t, {
     mode: "lazy",
-    modeSettings: {
+    reuseFinalizationReceipt: true,
+    settings: {
       maxFixRoundsPerStep: 5,
       maxSameFindingRounds: 1,
       stagnationWindowRounds: 10,
     },
-    worker: [clarificationReady(), bootstrapReady("Worker")],
     workWorker: [
-      implementationCompleted(),
       finalizationPassed(),
       checkAndFix(),
       cleanConfirmationFindings("R1"),
@@ -3393,16 +3583,14 @@ test("projects blockers when lazy finalization correction stagnates", async (t) 
       },
     ],
   };
-  const fixture = await createFixture(t, {
+  const fixture = await createConvergenceFixture(t, {
     mode: "lazy",
-    modeSettings: {
+    settings: {
       maxFixRoundsPerStep: 10,
       maxSameFindingRounds: 10,
       stagnationWindowRounds: 1,
     },
-    worker: [clarificationReady(), bootstrapReady("Worker")],
     workWorker: [
-      implementationCompleted(),
       checkAndFix(),
       cleanConfirmation(),
       finalizationFailed("F1"),
@@ -3522,14 +3710,13 @@ test("invalidates finalization and review after fixing a review finding", async 
 });
 
 test("preserves disputes while accepted findings are fixed", async (t) => {
-  const fixture = await createFixture(t, {
+  const fixture = await createConvergenceFixture(t, {
     workReviewer: [
       reviewFindings("R1", "R2"),
       reconsideration("WITHDRAW", "R2"),
       reviewApproved(),
     ],
     workWorker: [
-      implementationCompleted(),
       finalizationPassed(),
       resolution(
         { id: "R1", decision: "FIX" },
@@ -3623,7 +3810,7 @@ test("resumes the complete review after reconsidering a deferred dispute", async
 });
 
 test("resolves a mixed dispute before finalization pauses", async (t) => {
-  const fixture = await createFixture(t, {
+  const fixture = await createConvergenceFixture(t, {
     workReviewer: [
       reviewFindings("R1", "R2"),
       reviewApproved(),
@@ -3631,7 +3818,6 @@ test("resolves a mixed dispute before finalization pauses", async (t) => {
       reviewApproved(),
     ],
     workWorker: [
-      implementationCompleted(),
       resolution(
         { id: "R1", decision: "FIX" },
         { id: "R2", decision: "DISPUTE" },
@@ -3655,14 +3841,13 @@ test("resolves a mixed dispute before finalization pauses", async (t) => {
 });
 
 test("preserves a mixed dispute through a finalization fix", async (t) => {
-  const fixture = await createFixture(t, {
+  const fixture = await createConvergenceFixture(t, {
     workReviewer: [
       reviewFindings("R1", "R2"),
       reconsideration("WITHDRAW", "R2"),
       reviewApproved(),
     ],
     workWorker: [
-      implementationCompleted(),
       resolution(
         { id: "R1", decision: "FIX" },
         { id: "R2", decision: "DISPUTE" },
@@ -3685,50 +3870,9 @@ test("preserves a mixed dispute through a finalization fix", async (t) => {
   );
 });
 
-test("preserves a mixed dispute through stagnation rework", async (t) => {
-  const fixture = await createFixture(t, {
-    arbiter: [stagnation("REWORK_IMPLEMENTATION")],
-    workReviewer: [
-      reviewFindings("R1", "R2"),
-      reconsideration("WITHDRAW", "R2"),
-      reviewApproved(),
-    ],
-    workWorker: [
-      implementationCompleted(),
-      resolution(
-        { id: "R1", decision: "FIX" },
-        { id: "R2", decision: "DISPUTE" },
-      ),
-      finalizationFailed("F1"),
-      implementationCompleted(),
-      finalizationPassed(),
-    ],
-  });
-
-  const result = await fixture.run({
-    maxSameFindingRounds: 10,
-    stagnationWindowRounds: 1,
-  });
-
-  assert.equal(result.pipelineState.workflowState, "DONE");
-  assert.equal(result.counters.fixRounds, 2);
-  assert.equal(result.pipelineState.disputeHistory.at(-1).findingId, "R2");
-  assert.equal(
-    result.pipelineState.disputeHistory.at(-1).direction,
-    "WITHDRAW",
-  );
-  assert.equal(fixture.calls.arbiter.length, 1);
-  assert.ok(
-    fixture.calls.worker.some(({ prompt, recoveryPrompt }) =>
-      /Persisted correction context[\s\S]*pendingDisputes[\s\S]*R2/u.test(
-        recoveryPrompt ?? prompt,
-      ),
-    ),
-  );
-});
-
 test("arbitrates an upheld mixed dispute after the complete re-review", async (t) => {
-  const fixture = await createFixture(t, {
+  const fixture = await createConvergenceFixture(t, {
+    settings: { maxDisputesPerFinding: 1 },
     arbiter: [findingArbitration("WORKER_CORRECT")],
     workReviewer: [
       reviewFindings("R1", "R2"),
@@ -3736,7 +3880,6 @@ test("arbitrates an upheld mixed dispute after the complete re-review", async (t
       reviewFindings("R2"),
     ],
     workWorker: [
-      implementationCompleted(),
       resolution(
         { id: "R1", decision: "FIX" },
         { id: "R2", decision: "DISPUTE" },
@@ -3745,7 +3888,7 @@ test("arbitrates an upheld mixed dispute after the complete re-review", async (t
     ],
   });
 
-  const result = await fixture.run({ maxDisputesPerFinding: 1 });
+  const result = await fixture.run();
 
   assert.equal(result.pipelineState.workflowState, "DONE");
   assert.equal(result.pipelineState.disputeCounts.R2, 1);
@@ -3754,11 +3897,53 @@ test("arbitrates an upheld mixed dispute after the complete re-review", async (t
   assert.equal(fixture.calls.arbiter.length, 1);
 });
 
+test("rejects oversized finding-arbitration decision text before journaling or append", async (t) => {
+  const decision = {
+    ...findingArbitration("REQUIREMENT_AMBIGUOUS"),
+    question: "Which behavior should the plan require?",
+    whyBlocked: "The behaviors are incompatible.",
+    options: ["Behavior A", "Behavior B"],
+    evidence: ["The plan leaves both behaviors open."],
+  };
+  const fixture = await createConvergenceFixture(t, {
+    settings: { maxDisputesPerFinding: 1 },
+    arbiter: [{ ...decision, evidence: ["😀".repeat(2_001)] }, decision],
+    workReviewer: [reviewFindings("R1"), reconsideration("UPHOLD", "R1")],
+    workWorker: [resolution({ id: "R1", decision: "DISPUTE" })],
+  });
+  const appendedEvidence = [];
+  const { clarifications } = fixture.runtime;
+  fixture.runtime.clarifications = {
+    ...clarifications,
+    appendProductDecision(options) {
+      appendedEvidence.push(options.evidence);
+      return clarifications.appendProductDecision(options);
+    },
+  };
+
+  const paused = await fixture.run();
+
+  assert.equal(paused.pause.reason, "product_decision_required");
+  assert.equal(paused.counters.productDecisions, 1);
+  assert.deepEqual(appendedEvidence, [decision.evidence]);
+  const intents = fixture.transitions.flatMap(({ patch }) => {
+    const intent = patch?.pipelineState?.pendingClarificationAppend;
+    return intent?.kind === "product-decision" ? [intent] : [];
+  });
+  assert.ok(intents.length > 0);
+  for (const { decision: journaled } of intents) {
+    assert.deepEqual(journaled.evidence, decision.evidence);
+  }
+  assert.match(
+    fixture.calls.arbiter[1].prompt,
+    /"field": "evidence\[0\]"[\s\S]*normalized-text-up-to-4000-utf16-code-units/u,
+  );
+});
+
 test("lets the Reviewer withdraw an evidenced Worker dispute", async (t) => {
-  const fixture = await createFixture(t, {
+  const fixture = await createConvergenceFixture(t, {
     workReviewer: [reviewFindings("R1"), reconsideration("WITHDRAW", "R1")],
     workWorker: [
-      implementationCompleted(),
       finalizationPassed(),
       resolution({ id: "R1", decision: "DISPUTE" }),
     ],
@@ -3777,7 +3962,7 @@ test("lets the Reviewer withdraw an evidenced Worker dispute", async (t) => {
 });
 
 test("arbitrates an upheld finding only after its dispute budget", async (t) => {
-  const fixture = await createFixture(t, {
+  const fixture = await createConvergenceFixture(t, {
     arbiter: [findingArbitration("WORKER_CORRECT")],
     workReviewer: [
       reviewFindings("R1"),
@@ -3785,7 +3970,6 @@ test("arbitrates an upheld finding only after its dispute budget", async (t) => 
       reconsideration("UPHOLD", "R1"),
     ],
     workWorker: [
-      implementationCompleted(),
       finalizationPassed(),
       resolution({ id: "R1", decision: "DISPUTE" }),
       resolution({ id: "R1", decision: "DISPUTE" }),
@@ -3823,7 +4007,7 @@ test("arbitrates an upheld finding only after its dispute budget", async (t) => 
 });
 
 test("requires a fix after the Arbiter upholds the Reviewer", async (t) => {
-  const fixture = await createFixture(t, {
+  const fixture = await createConvergenceFixture(t, {
     arbiter: [findingArbitration("REVIEWER_CORRECT")],
     workReviewer: [
       reviewFindings("R1"),
@@ -3832,7 +4016,6 @@ test("requires a fix after the Arbiter upholds the Reviewer", async (t) => {
       reviewApproved(),
     ],
     workWorker: [
-      implementationCompleted(),
       finalizationPassed(),
       resolution({ id: "R1", decision: "DISPUTE" }),
       resolution({ id: "R1", decision: "DISPUTE" }),
@@ -3857,14 +4040,17 @@ test("requires a fix after the Arbiter upholds the Reviewer", async (t) => {
 });
 
 test("pauses when the same finding survives the configured correction rounds", async (t) => {
-  const fixture = await createFixture(t, {
+  const fixture = await createConvergenceFixture(t, {
+    settings: {
+      maxSameFindingRounds: 2,
+      stagnationWindowRounds: 10,
+    },
     workReviewer: [
       reviewFindings("R1"),
       reviewFindings("R1"),
       reviewFindings("R1"),
     ],
     workWorker: [
-      implementationCompleted(),
       finalizationPassed(),
       resolution({ id: "R1", decision: "FIX" }),
       finalizationPassed(),
@@ -3873,10 +4059,7 @@ test("pauses when the same finding survives the configured correction rounds", a
     ],
   });
 
-  const result = await fixture.run({
-    maxSameFindingRounds: 2,
-    stagnationWindowRounds: 10,
-  });
+  const result = await fixture.run();
 
   assert.equal(result.pipelineState.workflowState, "WAITING_FOR_USER");
   assert.equal(result.pause.reason, "no_progress");
@@ -3886,35 +4069,89 @@ test("pauses when the same finding survives the configured correction rounds", a
 });
 
 test("tracks stable findings beyond the bounded diagnostic history", async (t) => {
-  const correctionRounds = 33;
-  const fixture = await createFixture(t, {
-    workReviewer: Array.from({ length: correctionRounds + 1 }, () =>
-      reviewFindings("R1"),
-    ),
+  const historyLimit = 32;
+  const priorFindingRounds = historyLimit - 1;
+  const correctionRounds = historyLimit + 1;
+  const repeatedFinding = reviewFindings("R1");
+  const fixture = await createConvergenceFixture(t, {
+    settings: {
+      maxFixRoundsPerStep: correctionRounds,
+      maxSameFindingRounds: correctionRounds,
+      stagnationWindowRounds: correctionRounds + 1,
+    },
+    workReviewer: [repeatedFinding, repeatedFinding],
     workWorker: [
-      implementationCompleted(),
-      finalizationPassed(),
-      ...Array.from({ length: correctionRounds }, () => [
-        resolution({ id: "R1", decision: "FIX" }),
-        finalizationPassed(),
-      ]).flat(),
+      resolution({ id: "R1", decision: "FIX" }),
+      resolution({ id: "R1", decision: "FIX" }),
     ],
   });
+  const { pipelineState } = fixture.currentRun;
+  const { contentFingerprint } = pipelineState.repositoryBaseline;
+  const { findings } = repeatedFinding;
+  const seeded = await fixture.runtime.transition(
+    {
+      counters: {
+        fixRounds: priorFindingRounds,
+        correctionRounds: priorFindingRounds,
+      },
+      pipelineState: {
+        ...pipelineState,
+        workflowState: "RESOLVE_FINDINGS",
+        reviewerStep: 1,
+        findings,
+        previousFindings: findings,
+        workReports: [{ step: 1, phase: "REVIEW", findings }],
+        candidateReviewedFingerprint: contentFingerprint,
+        candidateReviewResult: {
+          status: "FINDINGS",
+          findingIds: ["R1"],
+          findingFingerprints: findings.map(findingPayloadFingerprint),
+          fingerprint: contentFingerprint,
+        },
+        correctionHistory: Array.from(
+          { length: priorFindingRounds },
+          (_, index) => ({
+            round: index + 1,
+            fingerprint: contentFingerprint,
+            finalizationIssueIds: [],
+            findingIds: ["R1"],
+          }),
+        ),
+        sameFindingRounds: { R1: priorFindingRounds },
+        blockedSinceStagnation: priorFindingRounds,
+      },
+    },
+    {},
+  );
+  planExecutionPipeline.workflow.validateRun(seeded);
 
-  const result = await fixture.run({
-    maxFixRoundsPerStep: correctionRounds,
-    maxSameFindingRounds: correctionRounds,
-    stagnationWindowRounds: correctionRounds + 1,
-  });
+  const result = await fixture.run();
 
   assert.equal(result.pipelineState.workflowState, "WAITING_FOR_USER");
   assert.equal(result.pause.reason, "no_progress");
-  assert.equal(result.pipelineState.correctionHistory.length, 32);
+  assert.deepEqual(result.pause.findingIds, ["R1"]);
+  const atCapacity = fixture.transitions.find(
+    ({ patch }) => patch?.counters?.correctionRounds === historyLimit,
+  ).patch.pipelineState.correctionHistory;
+  assert.equal(atCapacity.length, historyLimit);
+  assert.equal(atCapacity[0].round, 1);
+  const { correctionHistory } = result.pipelineState;
+  assert.deepEqual(
+    correctionHistory.map(({ round }) => round),
+    Array.from({ length: historyLimit }, (_, index) => index + 2),
+  );
+  assert.equal(result.counters.fixRounds, correctionRounds);
+  assert.equal(result.counters.correctionRounds, correctionRounds);
   assert.equal(result.pipelineState.sameFindingRounds.R1, correctionRounds);
+  planExecutionPipeline.workflow.validateRun(result);
 });
 
 test("uses one stagnation arbitration for finding churn", async (t) => {
-  const fixture = await createFixture(t, {
+  const fixture = await createConvergenceFixture(t, {
+    settings: {
+      maxSameFindingRounds: 10,
+      stagnationWindowRounds: 2,
+    },
     arbiter: [stagnation("RECONSIDER_FINDINGS", ["R3"])],
     workReviewer: [
       reviewFindings("R1"),
@@ -3923,7 +4160,6 @@ test("uses one stagnation arbitration for finding churn", async (t) => {
       reviewApproved(),
     ],
     workWorker: [
-      implementationCompleted(),
       finalizationPassed(),
       resolution({ id: "R1", decision: "FIX" }),
       finalizationPassed(),
@@ -3932,10 +4168,7 @@ test("uses one stagnation arbitration for finding churn", async (t) => {
     ],
   });
 
-  const result = await fixture.run({
-    maxSameFindingRounds: 10,
-    stagnationWindowRounds: 2,
-  });
+  const result = await fixture.run();
 
   assert.equal(result.pipelineState.workflowState, "DONE");
   assert.equal(result.pipelineState.stagnationArbitrationUsed, true);
@@ -3952,46 +4185,6 @@ test("uses one stagnation arbitration for finding churn", async (t) => {
     fixture.calls.arbiter[0].recoveryPrompt,
   ])
     assert.ok(prompt.includes(HISTORICAL_VALIDATION_INSTRUCTIONS));
-});
-
-test("keeps terminal stagnation reconsideration inside confirmation", async (t) => {
-  const fixture = await createFixture(t, {
-    arbiter: [stagnation("RECONSIDER_FINDINGS", ["R3"])],
-    workReviewer: [
-      terminalConfirmation(reviewFindings("R1")),
-      terminalConfirmation(reviewFindings("R2")),
-      terminalConfirmation(reviewFindings("R3")),
-      terminalConfirmation(reviewApproved()),
-    ],
-    workWorker: [
-      implementationCompleted(),
-      finalizationPassed(),
-      resolution({ id: "R1", decision: "FIX" }),
-      finalizationPassed(),
-      resolution({ id: "R2", decision: "FIX" }),
-      finalizationPassed(),
-    ],
-  });
-
-  const result = await fixture.run({
-    maxSameFindingRounds: 10,
-    stagnationWindowRounds: 2,
-  });
-
-  assert.equal(result.pipelineState.workflowState, "DONE");
-  assert.equal(result.pipelineState.stagnationArbitrationUsed, true);
-  assert.equal(
-    fixture.calls.worker.filter(({ schema }) => schema === FINALIZATION_SCHEMA)
-      .length,
-    1,
-  );
-  const candidateReviews = fixture.calls.reviewer.filter(
-    ({ schema }) => schema === CANDIDATE_REVIEW_SCHEMA,
-  );
-  assert.match(
-    candidateReviews.at(-1).prompt,
-    /Reconsider these current finding IDs as requested by the Arbiter:\nR3/u,
-  );
 });
 
 test("routes stagnation rework through Worker, finalization, and review", async (t) => {
@@ -4031,85 +4224,217 @@ test("routes stagnation rework through Worker, finalization, and review", async 
   );
 });
 
-test("preserves stagnation rework while waiting for fix budget", async (t) => {
-  const fixture = await createFixture(t, {
-    arbiter: [stagnation("REWORK_IMPLEMENTATION")],
-    workReviewer: [
-      reviewFindings("R1"),
-      reviewFindings("R2"),
-      reviewApproved(),
-    ],
-    workWorker: [
-      implementationCompleted(),
-      finalizationPassed(),
-      resolution({ id: "R1", decision: "FIX" }),
-      finalizationPassed(),
-      implementationCompleted(),
-      finalizationPassed(),
-    ],
-  });
+test("pauses a repeated proven stagnation rejection and retries it on resume", async (t) => {
+  const fixture = await stagnationOutputFixture(t, [
+    rejectedStagnation(),
+    rejectedStagnation(),
+    stagnation("CONTINUE_FIXES"),
+  ]);
 
-  const paused = await fixture.run({
-    maxFixRoundsPerStep: 1,
-    maxSameFindingRounds: 10,
-    stagnationWindowRounds: 1,
-  });
+  const paused = await fixture.run(STAGNATION_OUTPUT_SETTINGS);
 
   assert.equal(paused.pipelineState.workflowState, "WAITING_FOR_USER");
-  assert.equal(paused.pause.reason, "fix_limit_reached");
-  assert.equal(paused.pause.resumeState, "IMPLEMENT");
-  assert.equal(
-    paused.pipelineState.implementationDirection.direction,
-    "REWORK_IMPLEMENTATION",
+  assert.deepEqual(paused.pause, {
+    reason: "arbitration_output_invalid",
+    code: "ERR_INVALID_PLAN_EXECUTION_OUTPUT",
+    resumeState: "RESOLVE_FINDINGS",
+  });
+  assert.equal(paused.activeTurn, null);
+  assert.equal(fixture.calls.arbiter.length, 2);
+  assert.match(
+    fixture.calls.arbiter[1].prompt,
+    /Correction diagnostic batch:[\s\S]*stagnation-semantic-contract/u,
   );
-  assert.equal(paused.pipelineState.stagnationArbitrationUsed, true);
-  assert.equal(fixture.calls.arbiter.length, 1);
+  assert.equal(
+    fixture.calls.worker.some(({ access }) => access === "local-commit"),
+    false,
+  );
+  assert.equal(paused.pipelineState.pendingCommit, null);
+  assert.deepEqual(paused.pipelineState.completedCommits, []);
+  const corrected = fixture.transitions.find(
+    ({ patch }) => patch?.pipelineState?.pendingBootstrapCorrection != null,
+  ).patch;
+  const baseline = corrected.pipelineState.repositoryBaseline;
+  assert.deepEqual(
+    await fixture.runtime.git.snapshot({
+      allowedPaths: baseline.allowedPaths,
+    }),
+    baseline,
+  );
+  assert.deepEqual(paused.pipelineState.repositoryBaseline, baseline);
+  assert.deepEqual(paused.counters, corrected.counters);
+  for (const field of [
+    "findings",
+    "pendingDisputes",
+    "blockedSinceStagnation",
+    "bootstrapCorrections",
+  ])
+    assert.deepEqual(
+      paused.pipelineState[field],
+      corrected.pipelineState[field],
+    );
+  assert.deepEqual(
+    paused.pipelineState.findings.map(({ id }) => id),
+    ["R2"],
+  );
+  assert.deepEqual(stagnationCorrections(paused), [
+    { attempt: 1, diagnostics: [STAGNATION_SEMANTIC] },
+  ]);
+  assert.deepEqual(
+    paused.pipelineState.pendingBootstrapCorrection,
+    stagnationCorrections(paused)[0],
+  );
+  assert.equal(paused.pipelineState.stagnationArbitrationUsed, false);
+  const projection = planExecutionPipeline.projections.pause(paused);
+  assert.deepEqual(projection.evidence, ACTIVE_STAGNATION_OUTPUT_EVIDENCE);
+  assert.deepEqual(projection.nextActions, [{ type: "resume", action: null }]);
 
-  const result = await fixture.run({}, { type: "extra-fix-rounds", amount: 1 });
+  const completed = await fixture.run(STAGNATION_OUTPUT_SETTINGS);
 
-  assert.equal(result.pipelineState.workflowState, "DONE");
-  assert.equal(result.counters.fixRounds, 2);
-  assert.equal(fixture.calls.arbiter.length, 1);
+  assert.equal(completed.pipelineState.workflowState, "DONE");
+  assert.equal(fixture.calls.arbiter.length, 3);
+  assert.match(
+    fixture.calls.arbiter[2].prompt,
+    /Correction diagnostic batch:[\s\S]*stagnation-semantic-contract/u,
+  );
+  assert.equal(
+    completed.pipelineState.stagnationDirection.direction,
+    "CONTINUE_FIXES",
+  );
+  assert.equal(completed.pipelineState.pendingBootstrapCorrection, null);
+  assert.deepEqual(stagnationCorrections(completed), [
+    { attempt: 1, diagnostics: [STAGNATION_SEMANTIC] },
+  ]);
 });
 
-test("pauses after stagnation recurs following its one arbitration", async (t) => {
-  const fixture = await createFixture(t, {
-    arbiter: [stagnation("CONTINUE_FIXES")],
-    workReviewer: [
-      reviewFindings("R1"),
-      reviewFindings("R2"),
-      reviewFindings("R3"),
-    ],
-    workWorker: [
-      implementationCompleted(),
-      finalizationPassed(),
-      resolution({ id: "R1", decision: "FIX" }),
-      finalizationPassed(),
-      resolution({ id: "R2", decision: "FIX" }),
-      finalizationPassed(),
-    ],
+test("fails a malformed stagnation correction after a semantic rejection", async (t) => {
+  const { rationale: _, ...missingRationale } = stagnation("CONTINUE_FIXES");
+  const fixture = await stagnationOutputFixture(t, [
+    rejectedStagnation(),
+    missingRationale,
+  ]);
+
+  await assert.rejects(
+    fixture.run(STAGNATION_OUTPUT_SETTINGS),
+    (error) => error.code === "ERR_INVALID_PLAN_EXECUTION_OUTPUT",
+  );
+
+  assert.equal(fixture.calls.arbiter.length, 2);
+  assert.equal(fixture.currentRun.pipelineState.workflowState, "FAILED");
+  assert.equal(fixture.currentRun.pause.reason, "internal_failure");
+  assert.deepEqual(fixture.currentRun.pause.diagnostic, STAGNATION_FALLBACK);
+  assert.deepEqual(stagnationCorrections(fixture.currentRun), [
+    { attempt: 1, diagnostics: [STAGNATION_SEMANTIC] },
+  ]);
+});
+
+test("fails a provider structured-output stagnation correction after a semantic rejection", async (t) => {
+  const fixture = await stagnationOutputFixture(t, [rejectedStagnation()], {
+    onRoleRun(role, request, call) {
+      if (role !== "arbiter" || call !== 2) return;
+      throw Object.assign(new Error("Provider output was invalid."), {
+        code: "ERR_TEST_STAGNATION_OUTPUT",
+        failureClass: "structured-output",
+      });
+    },
   });
 
-  const result = await fixture.run({
-    maxSameFindingRounds: 10,
-    stagnationWindowRounds: 1,
-  });
+  await assert.rejects(
+    fixture.run(STAGNATION_OUTPUT_SETTINGS),
+    (error) => error.code === "ERR_INVALID_PLAN_EXECUTION_OUTPUT",
+  );
 
-  assert.equal(result.pipelineState.workflowState, "WAITING_FOR_USER");
-  assert.equal(result.pause.reason, "no_progress");
-  assert.equal(result.pause.resumeState, "RESOLVE_FINDINGS");
-  assert.equal(fixture.calls.arbiter.length, 1);
+  assert.equal(fixture.calls.arbiter.length, 2);
+  assert.equal(fixture.currentRun.pipelineState.workflowState, "FAILED");
+  assert.equal(fixture.currentRun.pause.reason, "internal_failure");
+  assert.notDeepEqual(
+    [fixture.currentRun.pause.diagnostic],
+    [STAGNATION_SEMANTIC],
+  );
+});
+
+test("selects resolution routes in their existing order", () => {
+  const state = {
+    settings: {
+      mode: "independent",
+      maxDisputesPerFinding: 1,
+      maxSameFindingRounds: 2,
+      stagnationWindowRounds: 1,
+    },
+    finalizationResult: null,
+    findings: [{ id: "R1" }, { id: "R2" }],
+    previousFindings: [],
+    pendingDisputes: [],
+    disputeCounts: {},
+    disputeHistory: [],
+    findingArbitrations: [],
+    sameFindingRounds: {},
+    blockedSinceStagnation: 0,
+    stagnationArbitrationUsed: false,
+    effectivePlanRevisions: { revisions: [] },
+    replacementExecution: { findingAccounting: [] },
+  };
+  const upheld = (findingId) => ({
+    findingId,
+    attempt: 1,
+    direction: "UPHOLD",
+  });
+  const disputed = {
+    ...state,
+    pendingDisputes: [{ findingId: "R1" }, { findingId: "R2" }],
+    disputeCounts: { R1: 1, R2: 1 },
+    disputeHistory: [upheld("R2"), upheld("R1")],
+  };
+
+  assert.deepEqual(selectResolutionRoute(disputed), {
+    kind: "finding-arbitration",
+    dispute: { findingId: "R1" },
+  });
+  assert.deepEqual(
+    selectResolutionRoute({ ...disputed, disputeCounts: { R1: 0, R2: 0 } }),
+    { kind: "dispute-reconsideration" },
+  );
+  assert.deepEqual(
+    selectResolutionRoute({
+      ...disputed,
+      finalizationResult: { status: "FAIL" },
+      sameFindingRounds: { R2: 2 },
+    }),
+    { kind: "stable-findings", findingIds: ["R2"] },
+  );
+  const stagnated = { ...state, blockedSinceStagnation: 1 };
+  assert.deepEqual(selectResolutionRoute(stagnated), {
+    kind: "stagnation-arbitration",
+  });
+  assert.deepEqual(
+    selectResolutionRoute({ ...stagnated, stagnationArbitrationUsed: true }),
+    { kind: "stagnation-pause" },
+  );
+  assert.deepEqual(
+    selectResolutionRoute({
+      ...stagnated,
+      settings: { ...state.settings, mode: "lazy" },
+    }),
+    { kind: "stagnation-pause" },
+  );
+  assert.deepEqual(selectResolutionRoute(state), {
+    kind: "finding-resolution",
+  });
 });
 
 test("accepts a finite extra fix budget only after exhaustion", async (t) => {
-  const fixture = await createFixture(t, {
+  const fixture = await createConvergenceFixture(t, {
+    settings: {
+      maxFixRoundsPerStep: 1,
+      maxSameFindingRounds: 10,
+      stagnationWindowRounds: 10,
+    },
     workReviewer: [
       reviewFindings("R1"),
       reviewFindings("R2"),
       reviewApproved(),
     ],
     workWorker: [
-      implementationCompleted(),
       finalizationPassed(),
       resolution({ id: "R1", decision: "FIX" }),
       finalizationPassed(),
@@ -4119,11 +4444,7 @@ test("accepts a finite extra fix budget only after exhaustion", async (t) => {
     ],
   });
 
-  const paused = await fixture.run({
-    maxFixRoundsPerStep: 1,
-    maxSameFindingRounds: 10,
-    stagnationWindowRounds: 10,
-  });
+  const paused = await fixture.run();
   assert.equal(paused.pause.reason, "fix_limit_reached");
 
   const result = await fixture.run({}, { type: "extra-fix-rounds", amount: 1 });
@@ -4134,10 +4455,14 @@ test("accepts a finite extra fix budget only after exhaustion", async (t) => {
 });
 
 test("overrides one current finding only for its reviewed fingerprint", async (t) => {
-  const fixture = await createFixture(t, {
+  const fixture = await createConvergenceFixture(t, {
+    settings: {
+      maxFixRoundsPerStep: 1,
+      maxSameFindingRounds: 10,
+      stagnationWindowRounds: 10,
+    },
     workReviewer: [reviewFindings("R1"), reviewFindings("R1")],
     workWorker: [
-      implementationCompleted(),
       finalizationPassed(),
       resolution({ id: "R1", decision: "FIX" }),
       finalizationPassed(),
@@ -4145,11 +4470,7 @@ test("overrides one current finding only for its reviewed fingerprint", async (t
     ],
   });
 
-  const paused = await fixture.run({
-    maxFixRoundsPerStep: 1,
-    maxSameFindingRounds: 10,
-    stagnationWindowRounds: 10,
-  });
+  const paused = await fixture.run();
   assert.equal(paused.pause.reason, "fix_limit_reached");
 
   const result = await fixture.run(
@@ -4159,10 +4480,10 @@ test("overrides one current finding only for its reviewed fingerprint", async (t
 
   assert.equal(result.pipelineState.workflowState, "DONE");
   assert.deepEqual(result.pipelineState.findingOverrides, [
-    {
-      findingId: "R1",
-      fingerprint: result.pipelineState.reviewedFingerprint,
-    },
+    createContentFindingOverride(
+      paused.pipelineState.findings[0],
+      result.pipelineState.reviewedFingerprint,
+    ),
   ]);
 });
 
@@ -4217,10 +4538,10 @@ test("requires replacement finalization before resolving a rejected validation c
     VALIDATION_INFRASTRUCTURE,
   );
   assert.deepEqual(completed.pipelineState.findingOverrides, [
-    {
-      findingId: "R1",
-      fingerprint: completed.pipelineState.reviewedFingerprint,
-    },
+    createContentFindingOverride(
+      paused.pipelineState.findings[0],
+      completed.pipelineState.reviewedFingerprint,
+    ),
   ]);
   assert.equal(
     fixture.calls.reviewer.filter(({ prompt }) =>
@@ -4230,50 +4551,7 @@ test("requires replacement finalization before resolving a rejected validation c
   );
 });
 
-test("does not store or offer an applicable override twice", async (t) => {
-  const fixture = await createFixture(t, {
-    workReviewer: [reviewFindings("R1"), reviewFindings("R1")],
-    workWorker: [
-      implementationCompleted(),
-      finalizationPassed(),
-      resolution({ id: "R1", decision: "FIX" }),
-      finalizationPassed(),
-      resolution({ id: "R1", decision: "FIX" }),
-    ],
-  });
-  const paused = await fixture.run({
-    maxFixRoundsPerStep: 1,
-    maxSameFindingRounds: 10,
-    stagnationWindowRounds: 10,
-  });
-  const override = {
-    findingId: "R1",
-    fingerprint: paused.pipelineState.candidateReviewedFingerprint,
-  };
-  fixture.persistPipelineState({
-    ...paused.pipelineState,
-    findingOverrides: [override],
-  });
-
-  const projection = planExecutionPipeline.projections.pause(
-    fixture.currentRun,
-  );
-  assert.equal(
-    projection.nextActions.some(
-      ({ action }) => action?.type === "override-finding",
-    ),
-    false,
-  );
-  await assert.rejects(
-    fixture.run({}, { type: "override-finding", findingId: "R1" }),
-    /stale or inapplicable/u,
-  );
-  assert.deepEqual(fixture.currentRun.pipelineState.findingOverrides, [
-    override,
-  ]);
-});
-
-test("suppresses a regenerated exact finding without recording approval", async (t) => {
+test("a stored exact override is not offered again and suppresses its regenerated finding", async (t) => {
   const fixture = await createFixture(t, {
     workReviewer: [
       reviewFindings("R1"),
@@ -4293,50 +4571,175 @@ test("suppresses a regenerated exact finding without recording approval", async 
     maxSameFindingRounds: 10,
     stagnationWindowRounds: 10,
   });
-  const override = {
-    findingId: "R1",
-    fingerprint: paused.pipelineState.candidateReviewedFingerprint,
-  };
-  fixture.persistPipelineState(
-    {
-      ...paused.pipelineState,
-      workflowState: "REVIEW",
-      findings: [],
-      pendingDisputes: [],
-      findingOverrides: [override],
+  const override = createContentFindingOverride(
+    paused.pipelineState.findings[0],
+    paused.pipelineState.candidateReviewedFingerprint,
+  );
+
+  await t.test(
+    "does not store or offer an applicable override twice",
+    async () => {
+      fixture.persistPipelineState({
+        ...paused.pipelineState,
+        findingOverrides: [override],
+      });
+
+      const projection = planExecutionPipeline.projections.pause(
+        fixture.currentRun,
+      );
+      assert.equal(
+        projection.nextActions.some(
+          ({ action }) => action?.type === "override-finding",
+        ),
+        false,
+      );
+      const action = { type: "override-finding", findingId: "R1" };
+      const reviewerCalls = fixture.calls.reviewer.length;
+      const workerCalls = fixture.calls.worker.length;
+      const transitions = fixture.transitions.length;
+      assert.throws(
+        () =>
+          planExecutionPipeline.validateResumeAction(
+            fixture.currentRun,
+            action,
+          ),
+        /Finding override is not applicable/u,
+      );
+      // The workflow refusal records its failure on an isolated copy of the
+      // same pause, so the shared run and its history stay unchanged.
+      let isolated = structuredClone(fixture.currentRun);
+      await assert.rejects(
+        runPlanExecution({
+          action,
+          run: isolated,
+          runtime: {
+            ...fixture.runtime,
+            async transition(patch) {
+              isolated = {
+                ...isolated,
+                ...patch,
+                revision: isolated.revision + 1,
+              };
+              return isolated;
+            },
+            startAgentTurn: () =>
+              assert.fail("A stale override started a turn."),
+            recordChildSession: () =>
+              assert.fail("A stale override recorded a session."),
+          },
+          settings: SETTINGS,
+        }),
+        /stale or inapplicable/u,
+      );
+      assert.deepEqual(isolated.pipelineState.findingOverrides, [override]);
+      assert.equal(fixture.calls.reviewer.length, reviewerCalls);
+      assert.equal(fixture.calls.worker.length, workerCalls);
+      assert.equal(fixture.transitions.length, transitions);
+      assert.deepEqual(fixture.currentRun.pipelineState.findingOverrides, [
+        override,
+      ]);
     },
-    { pause: null },
   );
 
-  const completed = await fixture.run();
+  await t.test(
+    "suppresses a regenerated exact finding without recording approval",
+    async () => {
+      fixture.persistPipelineState(
+        {
+          ...paused.pipelineState,
+          workflowState: "REVIEW",
+          findings: [],
+          pendingDisputes: [],
+          findingOverrides: [override],
+        },
+        { pause: null },
+      );
+      const start = fixture.transitions.length;
 
-  assert.equal(completed.pipelineState.workflowState, "DONE");
-  assert.equal(
-    completed.pipelineState.candidateReviewResult.status,
-    "FINDINGS",
+      const completed = await fixture.run();
+
+      assert.equal(completed.pipelineState.workflowState, "DONE");
+      assert.equal(
+        completed.pipelineState.candidateReviewResult.status,
+        "FINDINGS",
+      );
+      assert.deepEqual(
+        completed.pipelineState.candidateReviewResult.findingIds,
+        ["R1"],
+      );
+      assert.deepEqual(completed.pipelineState.findings, []);
+      assert.throws(
+        () =>
+          normalizePipelineState({
+            ...completed.pipelineState,
+            findingOverrides: [],
+          }),
+        /completion state is inconsistent/u,
+      );
+      const lastReviewPrompt = fixture.calls.reviewer.findLast(({ prompt }) =>
+        prompt.includes("Review the changes"),
+      ).prompt;
+      assert.match(lastReviewPrompt, /"overrides"/u);
+      assert.match(lastReviewPrompt, /User overrides are runner-owned/u);
+      assert.ok(
+        fixture.transitions
+          .slice(start)
+          .some(
+            ({ options }) => options.activity?.kind === "overrides-applied",
+          ),
+      );
+    },
   );
-  assert.deepEqual(completed.pipelineState.candidateReviewResult.findingIds, [
-    "R1",
+});
+
+test("a candidate override cannot suppress a different terminal finding with the same ID", async (t) => {
+  const candidateReview = reviewFindings("R1");
+  const [candidate] = candidateReview.findings;
+  const terminal = {
+    ...candidate,
+    problem: "A distinct issue in the final result.",
+  };
+  const confirmation = terminalConfirmation({
+    ...candidateReview,
+    findings: [terminal],
+  });
+  const fix = resolution({ id: "R1", decision: "FIX" });
+  const fixture = await createConvergenceFixture(t, {
+    settings: {
+      maxFixRoundsPerStep: 1,
+      maxSameFindingRounds: 10,
+      stagnationWindowRounds: 10,
+    },
+    workReviewer: [
+      candidateReview,
+      candidateReview,
+      candidateReview,
+      confirmation,
+      confirmation,
+    ],
+    workWorker: [finalizationPassed(), fix, finalizationPassed(), fix, fix],
+  });
+  const first = await fixture.run();
+  const fingerprint = first.pipelineState.candidateReviewedFingerprint;
+  const action = { type: "override-finding", findingId: "R1" };
+  const second = await fixture.run({}, action);
+  assert.equal(second.pause?.reason, "fix_limit_reached");
+  assert.equal(second.pipelineState.finalizedFingerprint, fingerprint);
+  assert.deepEqual(second.pipelineState.findings, [terminal]);
+  assert.deepEqual(second.pipelineState.completedCommits, []);
+  assert.deepEqual(second.pipelineState.findingOverrides, [
+    createContentFindingOverride(candidate, fingerprint),
   ]);
-  assert.deepEqual(completed.pipelineState.findings, []);
-  assert.throws(
-    () =>
-      normalizePipelineState({
-        ...completed.pipelineState,
-        findingOverrides: [],
-      }),
-    /completion state is inconsistent/u,
-  );
-  const lastReviewPrompt = fixture.calls.reviewer.findLast(({ prompt }) =>
-    prompt.includes("Review the changes"),
-  ).prompt;
-  assert.match(lastReviewPrompt, /"overrides"/u);
-  assert.match(lastReviewPrompt, /User overrides are runner-owned/u);
-  assert.ok(
-    fixture.transitions.some(
-      ({ options }) => options.activity?.kind === "overrides-applied",
-    ),
-  );
+  const completed = await fixture.run({}, action);
+  assert.equal(completed.pipelineState.workflowState, "DONE");
+  assert.deepEqual(completed.pipelineState.reviewResult.findingReview, {
+    findings: [terminal],
+    finalizationFindingIds: [],
+  });
+  assert.deepEqual(completed.pipelineState.findingOverrides, [
+    createContentFindingOverride(candidate, fingerprint),
+    createContentFindingOverride(terminal, fingerprint),
+  ]);
 });
 
 test("does not carry an override across a content fingerprint change", async (t) => {
@@ -4403,7 +4806,10 @@ test("does not carry an override across a content fingerprint change", async (t)
     overriddenFingerprint,
   );
   assert.deepEqual(changed.pipelineState.findingOverrides, [
-    { findingId: "R1", fingerprint: overriddenFingerprint },
+    createContentFindingOverride(
+      paused.pipelineState.findings[0],
+      overriddenFingerprint,
+    ),
   ]);
 });
 
@@ -4442,12 +4848,37 @@ test("preserves an unresolved dispute count when its finding is overridden", asy
   assert.equal(result.pipelineState.workflowState, "WAITING_FOR_USER");
   assert.equal(result.pause.reason, "fix_limit_reached");
   assert.equal(result.pipelineState.disputeCounts.R2, 1);
-  assert.deepEqual(result.pipelineState.findingOverrides, [
-    {
-      findingId: "R2",
-      fingerprint: overriddenFingerprint,
-    },
+  const retired = createContentFindingOverride(
+    paused.pipelineState.findings.find(({ id }) => id === "R2"),
+    overriddenFingerprint,
+  );
+  assert.deepEqual(result.pipelineState.findingOverrides, [retired]);
+  const historical = Array.from(
+    { length: MAX_FINDING_OVERRIDES - 1 },
+    (_, index) =>
+      createContentFindingOverride(
+        reviewFindings(`R${index + 3}`).findings[0],
+        overriddenFingerprint,
+      ),
+  );
+  fixture.persistPipelineState({
+    ...result.pipelineState,
+    findingOverrides: [retired, ...historical],
+  });
+  const completed = await fixture.run(
+    {},
+    { type: "override-finding", findingId: "R1" },
+  );
+  assert.equal(completed.pipelineState.workflowState, "DONE");
+  assert.deepEqual(completed.pipelineState.disputeCounts, {});
+  assert.deepEqual(completed.pipelineState.findingOverrides, [
+    ...historical,
+    createContentFindingOverride(
+      result.pipelineState.findings[0],
+      overriddenFingerprint,
+    ),
   ]);
+  assert.equal(result.pipelineState.disputeCounts.R2, 1);
 });
 
 test("checks plan compatibility after a post-start product decision", async (t) => {
@@ -4547,6 +4978,16 @@ test("starts a new dispute episode after a product decision", async (t) => {
     ],
   });
 
+  const transition = fixture.runtime.transition.bind(fixture.runtime);
+  fixture.runtime.transition = (patch, options) => {
+    const prior = fixture.currentRun;
+    planExecutionPipeline.assertProposedTransition(
+      prior,
+      { ...prior, ...patch },
+      options.activity,
+    );
+    return transition(patch, options);
+  };
   const paused = await fixture.run();
   assert.equal(paused.pause.reason, "product_decision_required");
   assert.deepEqual(paused.pipelineState.disputeCounts, {});

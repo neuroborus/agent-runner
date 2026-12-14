@@ -425,6 +425,19 @@ async function detachedResult(operation) {
   try {
     return result(await operation());
   } catch (error) {
+    if (
+      error instanceof RunStoreError &&
+      error.code === "ERR_RETAINED_SCRATCH_RETRY_BLOCKED"
+    )
+      return {
+        ...result({
+          code: error.code,
+          message: error.message,
+          retainedScratchFailure: error.retainedScratchFailure,
+          retryable: false,
+        }),
+        isError: true,
+      };
     if (!(error instanceof RunStoreError) || !error.dispatchFailure) {
       const ownershipFailure = ownershipFailureResult(error);
       if (ownershipFailure !== null) return ownershipFailure;
@@ -519,7 +532,8 @@ function pendingInput(run) {
     run.pipelineState.workflowState !== "WAITING_FOR_USER" ||
     request === undefined ||
     request === null ||
-    run.pause?.inputResponse !== undefined
+    run.pause?.inputResponse !== undefined ||
+    getPipeline(run.pipelineId).structuredInput?.(run) === null
   ) {
     return null;
   }
@@ -545,6 +559,7 @@ function executionProjection(run, leaseOwner) {
           !waitIsTerminal(run)) ||
         run.activeTurn !== null ||
         run.executionProcess !== null ||
+        run.executionResource != null ||
         run.preparation != null
       ? "interrupted"
       : "idle";
@@ -560,7 +575,16 @@ function executionProjection(run, leaseOwner) {
   };
 }
 
-function statusProjection({ directoryPath, run }, leaseOwner) {
+function statusProjection(
+  {
+    directoryPath,
+    run,
+    storageCustody,
+    environmentCleanup,
+    retainedScratchFailure,
+  },
+  leaseOwner,
+) {
   const pipeline = getPipeline(run.pipelineId);
   const status = pipeline.projections.status(run);
   const clarification = pipeline.projections.clarification(run);
@@ -588,6 +612,9 @@ function statusProjection({ directoryPath, run }, leaseOwner) {
           }
         : null,
     execution: executionProjection(run, leaseOwner),
+    storageCustody: storageCustody ?? null,
+    environmentCleanup: environmentCleanup ?? null,
+    ...(retainedScratchFailure === undefined ? {} : { retainedScratchFailure }),
     workspacePreparation:
       run.workspacePreparation == null ? null : { status: "pending" },
     currentStep: status.currentStep,
@@ -597,6 +624,12 @@ function statusProjection({ directoryPath, run }, leaseOwner) {
     ...(status.auditReport ? { auditReport: status.auditReport } : {}),
     ...(status.auditSource ? { auditSource: status.auditSource } : {}),
     ...(status.setup ? { setup: status.setup } : {}),
+    ...(status.completionDisposition
+      ? {
+          completionDisposition: status.completionDisposition,
+          hasPreexistingStagedEntries: status.hasPreexistingStagedEntries,
+        }
+      : {}),
     refinementProgress: status.refinementProgress ?? null,
     pendingInput: pendingInput(run),
     findings: status.findings,
@@ -611,11 +644,18 @@ function statusProjection({ directoryPath, run }, leaseOwner) {
   };
 }
 
+// A saved blocker is settled even when it retains a submitted receipt.
 function waitIsTerminal(run) {
   const state = run.pipelineState.workflowState;
   return (
     ["DONE", "FAILED", "CANCELED"].includes(state) ||
-    (state === "WAITING_FOR_USER" && run.pause?.inputResponse === undefined)
+    (state === "WAITING_FOR_USER" &&
+      (run.pause?.inputResponse === undefined ||
+        [
+          "workspace_changed",
+          "project_configuration_changed",
+          "init_inspection_failed",
+        ].includes(run.pause.reason)))
   );
 }
 
@@ -692,7 +732,9 @@ export function createMcpControlPlane(options = {}) {
     return statusProjection(
       current,
       leaseOwner === undefined
-        ? await runStore.inspectRunLeaseOwner(current.run.runId)
+        ? await runStore.inspectRunLeaseOwner(current.run.runId, {
+            observe: true,
+          })
         : leaseOwner,
     );
   }
@@ -714,9 +756,11 @@ export function createMcpControlPlane(options = {}) {
         // Unavailable diagnostics cannot replace dispatch or ownership facts.
       }
     }
+    const text =
+      typeof message === "function" ? message(recoveryCause) : message;
     return Object.assign(
       new RunStoreError(
-        `${message} ${recoveryCause?.explanation ?? "The recovery cause is unavailable."}`,
+        `${text} ${recoveryCause?.explanation ?? "The recovery cause is unavailable."}`,
         { code },
       ),
       {
@@ -774,6 +818,14 @@ export function createMcpControlPlane(options = {}) {
     return true;
   }
 
+  async function requireStopSettlement(runId, checkpointRevision) {
+    if (!(await runStore.inspectStopRecovery(runId, checkpointRevision)))
+      throw new RunStoreError(
+        "Stop checkpoint settlement could not be verified.",
+        { code: "ERR_RUN_REVISION_CHANGED" },
+      );
+  }
+
   async function launchIfNeeded(
     runIdValue,
     baselineRevision,
@@ -811,23 +863,41 @@ export function createMcpControlPlane(options = {}) {
       const remaining = Math.ceil(deadline - dispatchClock());
       if (!Number.isFinite(remaining) || remaining <= 0) break;
       const exitedBeforeInspection = childExit !== undefined;
-      const run = (await inspect(() => runner.status(runIdValue))).run;
+      const { run, retainedScratchFailure } = await inspect(() =>
+        runner.status(runIdValue),
+      );
       if (
         stopCheckpointRevision !== null &&
         (run.stopRequest === null ||
           run.stopRequest.reconciledRevision !== null ||
           run.stopRequest.checkpoint.revision !== stopCheckpointRevision)
-      )
+      ) {
+        await inspect(() =>
+          requireStopSettlement(runIdValue, stopCheckpointRevision),
+        );
         return;
+      }
       let proof = { started: false, ready: false };
       if (dispatch !== undefined)
         proof = await inspect(() =>
-          runStore.inspectRecoveryDispatch(runIdValue, {
-            id: dispatch.id,
-            expectedRevision: dispatch.expectedRevision,
-          }),
+          runStore.inspectRecoveryDispatch(
+            runIdValue,
+            { id: dispatch.id, expectedRevision: dispatch.expectedRevision },
+            { stopCheckpointRevision },
+          ),
         );
       if (proof.ready && stopCheckpointRevision === null) return;
+      if (
+        stopCheckpointRevision === null &&
+        retainedScratchFailure?.nextAction === "cancel"
+      )
+        throw Object.assign(
+          new RunStoreError(
+            "The retained Codex attempt cannot retry. Use run_cancel at the inspected revision to close the open checkpoint.",
+            { code: "ERR_RETAINED_SCRATCH_RETRY_BLOCKED" },
+          ),
+          { retainedScratchFailure },
+        );
       if (childExit !== undefined) {
         if (!exitedBeforeInspection) continue;
         const skew = childExit.exitCode === RUNTIME_VERSION_SKEW_EXIT_CODE;
@@ -844,7 +914,14 @@ export function createMcpControlPlane(options = {}) {
             : null;
         throw await failure(
           skew ? "ERR_RUNTIME_VERSION_SKEW" : "ERR_DETACHED_START_FAILED",
-          `Detached ${stopCheckpointRevision === null ? "continuation" : "stop reconciliation"} for run ${runIdValue} exited before durable ${stopCheckpointRevision === null ? "acknowledgement" : "stop settlement"}; retry the same idempotency key.` +
+          (recoveryCause) =>
+            `Detached ${stopCheckpointRevision === null ? "continuation" : "stop reconciliation"} for run ${runIdValue} exited before durable ${stopCheckpointRevision === null ? "acknowledgement" : "stop settlement"}` +
+            // A frozen provider policy cannot be refreshed by a plain retry.
+            (stopCheckpointRevision === null &&
+            !skew &&
+            recoveryCause?.code === "ERR_PROVIDER_POLICY_CHANGED"
+              ? `. The run's frozen provider policy cannot be refreshed; retry the same idempotency key only after the provider and workspace readiness it recorded is restored. Otherwise inspect run ${runIdValue} with run_status and cancel it with run_cancel at the inspected revision; after cancellation settles, start a replacement run with a new idempotency key.`
+              : "; retry the same idempotency key.") +
             (skew
               ? " The runtime is incompatible; restart the Agent Runner MCP server."
               : "") +
@@ -1095,21 +1172,27 @@ export function createMcpControlPlane(options = {}) {
   }
 
   async function runStatus(input) {
-    return projectStatus(await runner.status(input.runId));
+    return projectStatus(await runner.status(input.runId, { observe: true }));
   }
 
   async function runActivity(input) {
-    const { run } = await runner.status(input.runId);
+    const { run } = await runner.status(input.runId, { observe: true });
     const page = await runStore.readPublicActivity(input.runId, {
       afterRevision: input.cursor,
       limit: input.limit,
+      observe: true,
     });
+    const status = getPipeline(run.pipelineId).projections.status(run);
     return {
       runId: input.runId,
       mode: resolvedMode(run),
-      refinementProgress:
-        getPipeline(run.pipelineId).projections.status(run)
-          .refinementProgress ?? null,
+      refinementProgress: status.refinementProgress ?? null,
+      ...(status.completionDisposition
+        ? {
+            completionDisposition: status.completionDisposition,
+            hasPreexistingStagedEntries: status.hasPreexistingStagedEntries,
+          }
+        : {}),
       refinementProgressRevision: run.revision,
       ...page,
     };
@@ -1118,9 +1201,10 @@ export function createMcpControlPlane(options = {}) {
   async function runWait(input, context = {}) {
     const deadline = Date.now() + input.timeoutMs;
     let cursor = input.cursor;
+    const status = () => runner.status(input.runId, { observe: true });
 
     while (true) {
-      let current = await runner.status(input.runId);
+      let current = await status();
       let { run } = current;
       if (cursor > run.revision) {
         throw new Error("Public activity cursor is ahead of the run.");
@@ -1129,6 +1213,7 @@ export function createMcpControlPlane(options = {}) {
         const page = await runStore.readPublicActivity(input.runId, {
           afterRevision: cursor,
           limit: 100,
+          observe: true,
         });
         cursor = page.cursor;
         if (input.progress && context.progressToken !== undefined) {
@@ -1147,14 +1232,19 @@ export function createMcpControlPlane(options = {}) {
           break;
         }
       }
-      current = await runner.status(input.runId);
+      current = await status();
       ({ run } = current);
       if (cursor < run.revision) {
         continue;
       }
-      const leaseOwner = await runStore.inspectRunLeaseOwner(input.runId);
+      const leaseOwner = await runStore.inspectRunLeaseOwner(input.runId, {
+        observe: true,
+      });
       const projection = await projectStatus(current, leaseOwner);
-      if (waitIsTerminal(run)) {
+      if (
+        waitIsTerminal(run) ||
+        projection.retainedScratchFailure?.nextAction === "cancel"
+      ) {
         return { ...projection, timedOut: false };
       }
       const { execution } = projection;
@@ -1178,6 +1268,7 @@ export function createMcpControlPlane(options = {}) {
         signal: context.signal,
         includeOwnership: true,
         ownerBaseline: execution.leaseOwner,
+        observe: true,
       });
     }
   }
@@ -1210,6 +1301,10 @@ export function createMcpControlPlane(options = {}) {
         return action.record.result;
       }
       let context = action.record.context;
+      // Only a retried action whose response hash was already journaled may
+      // recover a legacy receipt; a fresh action must preview fresh slots.
+      const recoverJournaledResponse =
+        !action.created && context.responseHash !== null;
       const completedReceipt = {
         runId: input.runId,
         requestId: input.requestId,
@@ -1231,22 +1326,41 @@ export function createMcpControlPlane(options = {}) {
         )
       ).run;
       let submittedRevision = context.submittedRevision;
+      let responseHash = context.responseHash;
       if (
         run.pause?.inputResponse?.requestId === input.requestId &&
         run.pause.inputResponse.transcriptHash === context.responseHash
       ) {
         submittedRevision = run.revision;
       } else if (
-        run.revision === input.expectedRevision &&
-        run.pause?.inputResponse === undefined
+        recoverJournaledResponse &&
+        context.runId === input.runId &&
+        context.requestId === input.requestId &&
+        context.expectedRevision === input.expectedRevision &&
+        context.submittedRevision === null &&
+        (await runner.matchesLegacyNoopReceipt?.(run, input, responseHash))
       ) {
-        ({ run } = await runner.submitInput({
-          ...actionArguments(input),
-          responseHash: context.responseHash,
-        }));
+        responseHash = run.pause.inputResponse.transcriptHash;
         submittedRevision = run.revision;
       } else if (
+        run.pause?.inputResponse === undefined &&
+        (run.revision === input.expectedRevision ||
+          (recoverJournaledResponse &&
+            run.revision > input.expectedRevision &&
+            run.pipelineState.pendingEdit?.id === input.requestId &&
+            getPipeline(run.pipelineId).structuredInput?.(run) === null))
+      ) {
+        ({ run } = await runner.submitInput(
+          { ...actionArguments(input), responseHash: context.responseHash },
+          recoverJournaledResponse
+            ? { respondAction: { key: input.idempotencyKey, handle: action } }
+            : {},
+        ));
+        submittedRevision = run.revision;
+        responseHash = run.pause.inputResponse.transcriptHash;
+      } else if (
         !action.created &&
+        run.pause?.inputResponse === undefined &&
         run.revision > input.expectedRevision &&
         clarificationHash(run) === context.responseHash
       ) {
@@ -1255,7 +1369,7 @@ export function createMcpControlPlane(options = {}) {
         throw new Error("Pending input request is stale.");
       }
       if (context.submittedRevision === null) {
-        context = { ...context, submittedRevision };
+        context = { ...context, responseHash, submittedRevision };
         await action.updateContext(context);
       }
       await launchIfNeeded(input.runId, submittedRevision, {
@@ -1312,12 +1426,14 @@ export function createMcpControlPlane(options = {}) {
           code: "ERR_INVALID_MCP_ACTION",
         });
       }
-      const applicableStop = projectOperatorStop(run)?.state === "applicable";
+      // Even a deferred stop needs checkpoint-bound settlement once its
+      // execution owner is gone.
+      const pendingStop = run.stopRequest?.reconciledRevision === null;
       if (stopCheckpointRevision !== undefined) {
         if (input.action !== null || run.revision < input.expectedRevision) {
           throw new Error("Stop recovery request is invalid or stale.");
         }
-      } else if (run.revision === input.expectedRevision && applicableStop) {
+      } else if (run.revision === input.expectedRevision && pendingStop) {
         if (input.action !== null) {
           throw new Error("A pending stop accepts only an action-free resume.");
         }
@@ -1362,7 +1478,7 @@ export function createMcpControlPlane(options = {}) {
           getPipeline(run.pipelineId).validateResumeAction(run, input.action);
         }
       } else if (
-        applicableStop ||
+        pendingStop ||
         action.created ||
         run.revision < input.expectedRevision
       ) {
@@ -1401,16 +1517,17 @@ export function createMcpControlPlane(options = {}) {
       )
     ).run;
     const stop = run.stopRequest;
-    if (
-      stop === null ||
-      stop.reconciledRevision !== null ||
-      stop.requestId !== receipt.requestId
-    )
+    if (stop === null || stop.requestId !== receipt.requestId) return;
+    if (existing?.status === "completed") return;
+    if (stop.reconciledRevision !== null && existing === null) {
+      await requireStopSettlement(receipt.runId, stop.checkpoint.revision);
       return;
+    }
     if (
-      await inspectDetached(receipt.runId, existing?.context, () =>
+      stop.reconciledRevision === null &&
+      (await inspectDetached(receipt.runId, existing?.context, () =>
         runStore.runLeaseOwnerIsLive(receipt.runId),
-      )
+      ))
     )
       return;
     const intent = await runStore.beginAction({

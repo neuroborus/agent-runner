@@ -4,11 +4,18 @@ import {
   EFFORT_DIAGNOSTIC_CLASS,
   MODEL_CATALOG_INVALID_DIAGNOSTIC,
   MODEL_UNAVAILABLE_DIAGNOSTIC,
+  SETTINGS_CAPACITY_DIAGNOSTIC_CLASS,
 } from "../agents/index.js";
 import { terminateOwnedProcess } from "../platform/index.js";
 import { MODEL_CATALOG_RETRY_CODE } from "../state/index.js";
+import {
+  describeSnapshotRace,
+  observeSnapshotRace,
+  workspaceChangePause,
+} from "../workspace/index.js";
 
 import { RunnerError } from "./input.js";
+import { persistHeldWritableLoss } from "./observations.js";
 
 export function stopPending(run) {
   return (
@@ -86,6 +93,7 @@ export function createStopMonitor({ runId, lease, runStore, publish }) {
         ...([
           MODEL_CATALOG_INVALID_DIAGNOSTIC,
           EFFORT_DIAGNOSTIC_CLASS,
+          SETTINGS_CAPACITY_DIAGNOSTIC_CLASS,
         ].includes(diagnosticClass)
           ? { diagnosticClass }
           : {}),
@@ -142,6 +150,7 @@ export function createStopMonitor({ runId, lease, runStore, publish }) {
 
   return Object.freeze({
     persist: write,
+    signal: controller.signal,
     async wait(operation) {
       waiting = true;
       try {
@@ -175,17 +184,37 @@ export function createStopMonitor({ runId, lease, runStore, publish }) {
       try {
         await detect();
         controller.signal.throwIfAborted();
+        let processRegistration;
         return await operation({
           ...request,
           signal,
           ...(request.onResource === undefined
             ? {}
             : {
-                onResource: (resource) =>
-                  write(() => request.onResource(resource)),
+                onResource: (...args) =>
+                  write(() => request.onResource(...args)),
               }),
-          onProcess: (pid, proof) =>
-            write(() => runStore.recordExecutionProcess(lease, pid, proof)),
+          onProcess: (pid, proof, admission) =>
+            write(async () => {
+              let recorded;
+              try {
+                recorded = await runStore.recordExecutionProcess(
+                  lease,
+                  pid,
+                  proof,
+                );
+              } catch (cause) {
+                if (pid !== null || processRegistration == null) throw cause;
+                recorded = await runStore
+                  .confirmStorageProcessClear?.(lease, processRegistration)
+                  .catch(() => null);
+                if (recorded == null) throw cause;
+              }
+              processRegistration = recorded?.executionProcess;
+              if (pid !== null && admission?.canRelease() === false)
+                return false;
+              return recorded;
+            }),
         });
       } catch (cause) {
         if (committing) rejectBeforeCommit(request.authorizationId, cause);
@@ -207,6 +236,29 @@ export function createStopMonitor({ runId, lease, runStore, publish }) {
   });
 }
 
+export function hasSubmittedClarificationDrift(run, pause = run.pause) {
+  return (
+    run.pipelineId === "init" &&
+    pause?.reason === "workspace_changed" &&
+    pause.code === "ERR_CLARIFICATIONS_CHANGED" &&
+    pause.inputResponse !== undefined
+  );
+}
+
+// A settled native writable loss is terminal, even beneath an operator pause.
+// Later configuration drift cannot replace that checkpoint.
+export function retainsWritableLoss(pipeline, run) {
+  const checkpoint =
+    run.pause?.reason === "operator_paused"
+      ? run.pause.operatorResume
+      : { workflowState: run.pipelineState.workflowState, pause: run.pause };
+  return (
+    pipeline?.writableTurnLoss === true &&
+    checkpoint?.workflowState === "FAILED" &&
+    checkpoint.pause?.code === "ERR_NATIVE_WRITABLE_TURN_LOST"
+  );
+}
+
 // Wrap a pipeline-owned checkpoint without losing its underlying blocker.
 export function stopSettlement(
   current,
@@ -214,8 +266,13 @@ export function stopSettlement(
   activity,
   configurationFailure = null,
   continuesDeferredBoundary = false,
+  configurationSnapshotRace = patch.pause?.snapshotRace,
 ) {
-  if (configurationFailure !== null) {
+  if (
+    configurationFailure !== null &&
+    patch.pause?.ownershipDiagnostic === undefined &&
+    !hasSubmittedClarificationDrift(current, patch.pause)
+  ) {
     patch = {
       ...patch,
       pipelineState: {
@@ -225,6 +282,9 @@ export function stopSettlement(
       pause: {
         reason: "project_configuration_changed",
         code: "ERR_PROJECT_CONFIGURATION_CHANGED",
+        ...(configurationSnapshotRace === undefined
+          ? {}
+          : { snapshotRace: configurationSnapshotRace }),
       },
       activeTurn: null,
     };
@@ -261,6 +321,49 @@ export function stopSettlement(
         : "Operator pause reconciled.",
     },
   };
+}
+
+export function hasPendingCertificate(pipeline, run) {
+  return pipeline?.hasPendingCertificate?.(run) === true;
+}
+
+// A durable pipeline certificate settles state-only, ahead of configuration,
+// workspace and workflow reconciliation; a pending stop wraps it once.
+export async function settleCertifiedCheckpoint({
+  pipeline,
+  lease,
+  runStore,
+  publish,
+  dispatch = null,
+}) {
+  await runStore.completeCertifiedInventoryChangeRecovery(lease);
+  let outcomeActivity;
+  const completed = await runStore.settleCheckpoint(
+    lease,
+    (latest) => {
+      const checkpoint = pipeline.certifiedSettlement(latest);
+      if (checkpoint === null)
+        throw new RunnerError("Certified checkpoint cannot settle.", {
+          code: "ERR_INVALID_RUN_TRANSITION",
+        });
+      const settlement = stopSettlement(
+        latest,
+        {
+          counters: latest.counters,
+          hashes: latest.hashes,
+          pipelineState: checkpoint.pipelineState,
+          pause: checkpoint.pause,
+          activeTurn: null,
+        },
+        checkpoint.activity,
+      );
+      outcomeActivity = settlement.activity;
+      return settlement;
+    },
+    { validate: pipeline.workflow.validateRun, dispatch },
+  );
+  await publish(outcomeActivity, completed);
+  return completed;
 }
 
 function reconciliationRuntime(runtime, initialRun) {
@@ -328,6 +431,8 @@ function reconciliationRuntime(runtime, initialRun) {
         }),
       finishAgentTurn: async () => update({ activeTurn: null }),
       recordChildSession: async () => current,
+      recordInventoryChangeCertificate: rejectEffect,
+      settleCertifiedInventoryChange: rejectEffect,
       writePlan: rejectEffect,
       writeRunArtifact: rejectEffect,
     }),
@@ -345,8 +450,13 @@ export async function reconcileOperatorStop({
   publish,
   preEffectRejection = null,
   writableNoEffectTurn = null,
+  heldWritableTurnLoss,
   configurationFailure = null,
+  boundaryFailure = null,
+  compatibleWorkspaceState = null,
+  migrateAfterRetirement = null,
   cleanupResources = async (run) => run,
+  onRetiredProcess = () => {},
   inspectSessionProcesses,
   onRecoveryStage = () => {},
 }) {
@@ -366,28 +476,48 @@ export async function reconcileOperatorStop({
       () => runStore.inspectExecutionProcess(current.runId),
       { inspectSessionProcesses },
     );
+    onRetiredProcess(current);
     current = await runStore.recordExecutionProcess(lease, null);
   }
   onRecoveryStage("resource-recovery");
   current = await cleanupResources(current);
   onRecoveryStage("state-recovery");
-  if (current.observations?.attempts.at(-1).status === "active")
-    current = await runStore.recoverRun(lease);
-  const activity = {
-    actor: "runner",
-    phase: "stop",
-    kind: "reconciling",
-    message: "Operator stop is reconciling repository and effect state.",
-  };
-  current = await runStore.recordStopActivity(lease, activity);
-  await publish(activity, current);
+  if (migrateAfterRetirement !== null)
+    current = await migrateAfterRetirement(current);
+  if (pipeline.writableTurnLoss === true) {
+    // The classified loss preceded stop-driven cleanup. Publish it before
+    // generic recovery can retire the open attempt without that evidence.
+    current = await persistHeldWritableLoss(
+      runStore,
+      lease,
+      current,
+      heldWritableTurnLoss,
+    );
+  }
+  // A known boundary failure settles with the stop in one journal event once
+  // ownership is quiescent. Ordinary attempts do not retire separately.
+  if (boundaryFailure === null && current.pause?.snapshotRace === undefined) {
+    if (current.observations?.attempts.at(-1).status === "active")
+      current = await runStore.recoverRun(lease);
+    const activity = {
+      actor: "runner",
+      phase: "stop",
+      kind: "reconciling",
+      message: "Operator stop is reconciling repository and effect state.",
+    };
+    current = await runStore.recordStopActivity(lease, activity);
+    await publish(activity, current);
+  }
 
   onRecoveryStage("checkpoint-continuation");
   const history =
     current.workspacePreparation == null &&
     pipeline.prepareRecovery !== undefined &&
     runStore.loadRunHistory
-      ? await runStore.loadRunHistory(current.runId, { stream: true })
+      ? await runStore.loadRunHistory(current.runId, {
+          stream: true,
+          includeMigrationProof: true,
+        })
       : null;
   // A cancellation can supersede the pause while activity is published.
   // Give recovery the same quiescent checkpoint as its certified history.
@@ -406,16 +536,32 @@ export async function reconcileOperatorStop({
     current.stopRequest.kind === "pause_requested"
       ? (history?.readOnlyCatalogRejection ?? null)
       : null;
-  if (history !== null) await pipeline.prepareRecovery(current, history);
+  if (history !== null)
+    await pipeline.prepareRecovery(
+      compatibleWorkspaceState ?? current,
+      history,
+    );
   const simulated =
     current.workspacePreparation == null
       ? reconciliationRuntime(runtime, current)
       : null;
-  let workspaceFailure = null;
+  let workspaceFailure = boundaryFailure;
+  let driftVerified = false;
   let inspectionFailure = null;
-  if (simulated !== null && runtime.workspace?.kind === "directory") {
+  const custom = current.pipelineState.planKind === "custom";
+  const submittedDrift = hasSubmittedClarificationDrift(current);
+  if (
+    !submittedDrift &&
+    simulated !== null &&
+    runtime.workspace?.kind === "directory"
+  ) {
     try {
-      await runtime.workspace.snapshot();
+      if (custom)
+        await observeSnapshotRace(
+          { guard: "stop-reconciliation", checkpoint: "stop-boundary" },
+          () => runtime.workspace.snapshot(),
+        );
+      else await runtime.workspace.snapshot();
     } catch (cause) {
       inspectionFailure = pipeline.inspectionFailure?.(current, cause) ?? null;
       if (
@@ -423,14 +569,42 @@ export async function reconcileOperatorStop({
         !cause?.code?.startsWith("ERR_WORKSPACE_")
       )
         throw cause;
-      workspaceFailure = cause;
+      workspaceFailure ??= cause;
+      driftVerified = cause?.code === "ERR_WORKSPACE_DRIFT";
     }
   }
-  // Directory turns have no Git effects to reconcile. Retain their checkpoint
-  // and the drift blocker after retirement, without accepting changed inputs.
+  // Directory turns have no Git effects to reconcile. A saved workspace
+  // blocker remains authoritative even if another inspection fails.
+  const retainedBlocker =
+    pipeline.retainsWorkspaceBlocker?.(current.pause) === true;
+  const workspaceBlocked =
+    submittedDrift ||
+    retainedBlocker ||
+    (custom &&
+      [
+        "workspace_changed",
+        "project_configuration_changed",
+        "validation_policy_blocked",
+      ].includes(current.pause?.reason));
+  const pipelineState =
+    compatibleWorkspaceState?.pipelineState ?? current.pipelineState;
+  // Configuration drift blocks even loss reconciliation. Keep the saved
+  // baseline, reservation and accounting for stopSettlement to wrap.
+  const configurationBlocksLoss =
+    configurationFailure !== null &&
+    history?.writableTurnLoss != null &&
+    workspaceFailure === null &&
+    isDeepStrictEqual(current.activeTurn, history.run.activeTurn);
   let reconciled =
-    current.workspacePreparation != null
-      ? current
+    current.workspacePreparation != null ||
+    current.pause?.ownershipDiagnostic !== undefined ||
+    workspaceBlocked ||
+    configurationBlocksLoss
+      ? {
+          ...current,
+          pipelineState,
+          ...(history?.writableTurnLoss != null ? { activeTurn: null } : {}),
+        }
       : workspaceFailure === null
         ? await pipeline.workflow.run({
             action: null,
@@ -447,16 +621,25 @@ export async function reconcileOperatorStop({
           : {
               ...current,
               pipelineState: {
-                ...current.pipelineState,
+                ...pipelineState,
                 workflowState: "WAITING_FOR_USER",
               },
-              pause: {
-                reason: "workspace_changed",
-                code: "ERR_WORKSPACE_DRIFT",
-              },
+              pause: custom
+                ? workspaceChangePause(workspaceFailure)
+                : { reason: "workspace_changed", code: "ERR_WORKSPACE_DRIFT" },
               activeTurn: null,
             };
   reconciled ??= simulated.current();
+  if (
+    driftVerified &&
+    reconciled.pause?.reason === "workspace_changed" &&
+    reconciled.pause.snapshotRace !== undefined
+  ) {
+    reconciled = {
+      ...reconciled,
+      pause: { ...reconciled.pause, workspaceDriftVerified: true },
+    };
+  }
   let outcomeActivity;
   const completed = await runStore.settleCheckpoint(
     lease,
@@ -479,11 +662,22 @@ export async function reconcileOperatorStop({
           activeTurn: canceledRestatement ? null : checkpoint.activeTurn,
         },
         null,
-        configurationFailure,
+        // A retained workspace blocker, a consumed restatement's published
+        // safety stop, including contamination, or a settled native loss
+        // keeps precedence over configuration.
+        retainedBlocker ||
+          pipeline.retainsRestatementStop?.(checkpoint) === true ||
+          retainsWritableLoss(pipeline, checkpoint)
+          ? null
+          : configurationFailure,
+        false,
+        checkpoint.pause?.snapshotRace ??
+          describeSnapshotRace(workspaceFailure)?.snapshotRace,
       );
       outcomeActivity = settlement.activity;
       return {
         ...settlement,
+        pipelineStateVersion: compatibleWorkspaceState?.pipelineStateVersion,
         settlement: simulated?.settlement() ?? {
           kind: "quiescent",
           commit: null,

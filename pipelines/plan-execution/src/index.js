@@ -2,6 +2,7 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
 import {
+  completedStepCount,
   planKindPolicy,
   PLAN_KIND_SETTING,
   resolveExecutionWorkspace,
@@ -13,7 +14,9 @@ import {
   matchesWritableAvailabilityRetirement,
   matchesWritableCatalogReservation,
   prepareWritableResultRecovery,
+  retainedScratchRestatement,
   upgradeLegacyWritableResult,
+  writableLossCheckpoint,
   writableResultDiagnostic,
 } from "./writable-result.js";
 import { assertCustomOutputPreparation } from "./custom-results.js";
@@ -33,8 +36,26 @@ import {
 } from "./validation-schedule.js";
 
 import { prepareImplementationRecovery } from "./implementation-evidence.js";
-import { createEffectivePlanRevisions } from "./effective-plan.js";
+import {
+  createEffectivePlanRevisions,
+  EFFECTIVE_PLAN_REPAIR_EXHAUSTED,
+  effectivePlanRepairGrant,
+  effectivePlanRepairPauseValid,
+  isEffectivePlanRepairPause,
+} from "./effective-plan.js";
 import { projectPlanProgress, renderPlanProgress } from "./plan-progress.js";
+import {
+  bindLegacyFindingOverrides,
+  certifyLegacyFindingOverrides,
+  migrateLegacyFindingReviews,
+} from "./legacy-finding-overrides.js";
+import {
+  findingHistoryScope,
+  findingOverrideApplies,
+  historicalFindingDecisionsMatch,
+  isScopedFindingOverride,
+} from "./replacement-findings.js";
+import { preservesProductDecisionLineage } from "./replacement-inputs.js";
 import {
   clearedCandidateAndTerminalGate,
   finalizationGatePassed,
@@ -72,22 +93,43 @@ import {
   WORKFLOW_STATES,
 } from "./workflow.js";
 import {
+  BOOTSTRAP_FAILURE_CONTRACTS,
+  CLARIFICATION_CHECKS,
   DEFAULT_FINALIZATION_POLICY,
   EMPTY_TRUSTED_VALIDATION,
+  MAX_ITEMS,
   MAX_SEMANTIC_FINALIZATION_RETRIES,
+  INVENTORY_CHANGE_REQUESTED,
+  PLAN_EXECUTION_STATE_VERSION,
   appendCheckpointFingerprint,
+  assertFindingHistory,
   createFinalizationRecovery,
+  commitLaunchConstraint,
   commitModelSelectionConstraint,
   commitReadinessConstraint,
   finalizationFeedbackFindings,
-  findingFingerprint,
+  findingOverrideTarget,
   isFinalizationPolicy,
+  assertInventoryChangeCheckpoint,
+  isInventoryChangeBlocker,
   isOutputDiagnostic,
   matchesRefinementOutputCheckpoint,
+  normalizePersistedCandidateReview,
+  normalizePersistedReview,
   resolveActiveRoles,
   sha256,
   snapshotChangeEvidence,
+  stagnationOutputPauseValid,
+  workflowError,
 } from "./workflow-contract.js";
+import { STAGNATION_TEXT_CONTRACT } from "./prompts.js";
+import {
+  assertInitialInventoryChange,
+  assertInventoryChangeTransition,
+  certifiedProviderEpisodes,
+  certifiedSettlement,
+  inventoryChangeResponseBinding,
+} from "./inventory-change.js";
 
 export {
   BOOTSTRAP_ARBITRATION_INSTRUCTIONS,
@@ -233,6 +275,8 @@ const PUBLIC_PAUSE_EXPLANATIONS = Object.freeze({
   operator_canceled: "The operator canceled this run; it cannot resume.",
   arbiter_cannot_resolve:
     "The Arbiter could not resolve the current blocking dispute.",
+  arbitration_output_invalid:
+    "The bounded automatic stagnation-Arbiter correction remains invalid. Resume retries the same read-only correction; the candidate, findings and budgets are preserved.",
   writable_output_invalid:
     "The writable result remains invalid. Resume this same checkpoint to authorize one additional read-only result restatement; candidate work and existing blockers are preserved.",
   finding_repair_required:
@@ -274,6 +318,8 @@ const PUBLIC_PAUSE_EXPLANATIONS = Object.freeze({
     "The runner could not persist validated finalization evidence.",
   fix_limit_reached: "The current step reached its configured fix limit.",
   internal_failure: "Plan execution failed.",
+  inventory_change_requested:
+    "Terminal review requested a specific change to the frozen validation inventory that existing amendment rules cannot authorize. The inventory and all evidence are unchanged; continue only through a fresh run.",
   local_artifacts_not_ignored:
     "The configured repository-local artifact path is not ignored.",
   lazy_output_invalid:
@@ -290,11 +336,11 @@ const PUBLIC_PAUSE_EXPLANATIONS = Object.freeze({
   project_configuration_changed:
     "The resolved project configuration changed; this run cannot continue.",
   read_only_agent_mutated_repository:
-    "A read-only turn contaminated the repository; abandon this run and restart from an uncontaminated worktree.",
+    "A read-only check detected repository changes since the saved snapshot. A fresh run from an uncontaminated worktree is required.",
   review_output_invalid:
     "The candidate Reviewer result remains invalid and requires an explicit read-only retry.",
   effective_plan_output_invalid:
-    "The rejected replacement plan is unchanged and requires an explicit read-only repair retry.",
+    "A read-only replacement-plan, size-assessment or replacement-discovery result is invalid and requires an explicit read-only retry.",
   task_input_changed: "A task or plan input changed after the run began.",
   unexpected_git_identity_change:
     "The effective Git identity changed during execution.",
@@ -305,8 +351,22 @@ const PUBLIC_PAUSE_EXPLANATIONS = Object.freeze({
   unsafe_git_state:
     "The repository is not at a state that can be reconciled safely.",
 });
+const CLARIFICATION_CHECK_EFFECT =
+  "This failed bootstrap check read no transcript and changed no transcript, index, HEAD or refs.";
+const CLARIFICATION_CHECK_GUIDANCE = Object.freeze({
+  control_listing_race_repeated:
+    "Protected control directory listings changed during both bounded checks; the controls were not shown to be invalid. Stop concurrent Git, IDE or provider-control writers, then start a new run.",
+  control_binding_changed:
+    "Verify that the Git metadata, pointers, artifact parents and provider controls are intact, then start a new run.",
+  protected_overlap:
+    "Remove the conflicting control or alias, or choose another artifact root, then start a new run.",
+  transcript_not_ignored:
+    "Agent Runner never edits ignore rules: restore an ignore rule covering the artifact root and untrack the transcript, then start a new run.",
+  control_inspection: "Restore the protected controls, then start a new run.",
+});
 const PUBLIC_DETAIL_REASONS = new Set([
   "validation_policy_blocked",
+  "inventory_change_requested",
   "environment_blocked",
   "confirmation_output_invalid",
   "bootstrap_inventory_capacity_exhausted",
@@ -322,6 +382,37 @@ const PUBLIC_DETAIL_REASONS = new Set([
 ]);
 const PUBLIC_FINALIZATION_ISSUE_ID_PATTERN = /^F[1-9][0-9]{0,8}$/u;
 const MAX_PUBLIC_EVIDENCE_ITEMS = 32;
+// Static stagnation-output guidance: the saved pause keeps only the generic
+// ledger marker, so status points to the Runner pause activity instead.
+const STAGNATION_OUTPUT_GUIDANCE = Object.freeze([
+  'The latest rejected Arbiter field and constraint are in the latest Runner resolution paused activity beginning "Plan execution paused: arbitration_output_invalid"; read it in progress.md in the state directory printed by CLI status, or through MCP run_activity from a cursor before that pause.',
+  "An operator stop or a later retry adds newer activities; match that Runner pause rather than the newest entry. Pauses recorded before this detail existed may not include the precise historical reason.",
+  `Every stagnation direction requires a rationale. ${STAGNATION_TEXT_CONTRACT}`,
+  'CONTINUE_FIXES or REWORK_IMPLEMENTATION: findingIds, options and evidence are []; reason, question and whyBlocked are "".',
+  'RECONSIDER_FINDINGS: one or more unique current Reviewer findingIds; reason, question and whyBlocked are ""; options and evidence are [].',
+  'PLAN_REVISION_REQUIRED: reason and evidence are required; findingIds and options are []; question and whyBlocked are "".',
+  'PRODUCT_DECISION_REQUIRED: only for an unresolved choice between materially different product requirements or behaviors that makes progress impossible; provide question, whyBlocked and evidence; options may be []; findingIds is [] and reason is "".',
+]);
+const ACTIVE_STAGNATION_OUTPUT_GUIDANCE = Object.freeze([
+  "When status offers a null resume for this pause, it retries only the same read-only correction.",
+]);
+const RETAINED_STAGNATION_OUTPUT_BLOCKER =
+  "The bounded automatic stagnation-Arbiter correction remains invalid; the candidate, findings and budgets are preserved.";
+
+// Public guidance names only the validated step, check ID and disposition;
+// the frozen command and finding prose stay private.
+// Cancellation settles the first operator obligation, so canceled guidance
+// starts from verifying retired ownership.
+function inventoryChangeEvidence(pause, canceled = false) {
+  return [
+    `Step ${pause.step} CONFIRM requested ${pause.disposition} for frozen check ${pause.checkId}; Runner applied no change.`,
+    "The established inventory, frozen inputs, current candidate, recorded evidence, completed commits and consumed allowances are preserved; no retry, finding override or commit authority is available.",
+    canceled
+      ? "Next: this run is canceled; verify that its execution ownership retired, and reconcile the safe work, using polishing where applicable."
+      : "Next: cancel this run, verify that its execution ownership retired, and reconcile the safe work, using polishing where applicable.",
+    "Then start fresh discovery from a clean Git base with a reviewed remaining plan; directory execution uses its existing declared input and output admission.",
+  ];
+}
 
 function publicCode(value) {
   return typeof value === "string" && /^[A-Z0-9_]{1,64}$/u.test(value)
@@ -330,6 +421,11 @@ function publicCode(value) {
 }
 
 function publicResumeState(run) {
+  if (
+    isEffectivePlanRepairPause(run.pause) &&
+    !effectivePlanRepairPauseValid(run)
+  )
+    return null;
   if (run.pause?.reason === "clarification_append_interrupted")
     return (
       run.pipelineState.pendingClarificationAppend?.checkpoint.workflowState ??
@@ -349,16 +445,18 @@ function publicResumeState(run) {
 
 function publicExplanation(pause, fallback) {
   if (isCapabilityPause(pause)) return CAPABILITY_PAUSE_EXPLANATION;
+  if (isEffectivePlanRepairPause(pause)) return EFFECTIVE_PLAN_REPAIR_EXHAUSTED;
   if (pause.reason === "validation_policy_blocked")
     return `${pause.checkpoint}: ${pause.explanation} Preserve the disclosure and safe work. The operator must assess a separately authorized task-compatible disposition or cancel; retry, finding override and a new run cannot waive the cited policy.`;
   const readinessConstraint = commitReadinessConstraint(pause.diagnosticClass);
-  const modelSelectionConstraint = commitModelSelectionConstraint(
-    pause.diagnosticClass,
-  );
+  // Model selection and launch constraints preserve the candidate alike.
+  const preservedCandidateConstraint =
+    commitModelSelectionConstraint(pause.diagnosticClass) ??
+    commitLaunchConstraint(pause.diagnosticClass);
   if (pause.reason === "commit_failed" && isCatalogCommitRejection(pause))
     return "A model catalog miss was recorded during COMMIT. Any retained authorization is verification-only unless a pre-executor proof was journaled.";
-  if (pause.reason === "commit_failed" && modelSelectionConstraint !== null)
-    return `${modelSelectionConstraint} The reviewed candidate is preserved for separately authorized follow-up.`;
+  if (pause.reason === "commit_failed" && preservedCandidateConstraint !== null)
+    return `${preservedCandidateConstraint} The reviewed candidate is preserved for separately authorized follow-up.`;
   if (pause.reason === "commit_failed" && readinessConstraint !== null) {
     return `${readinessConstraint} The reviewed candidate is preserved. COMMIT has no readiness-output correction; separately authorized follow-up is required.`;
   }
@@ -369,6 +467,11 @@ function publicExplanation(pause, fallback) {
   ) {
     return `${fallback} Adapter diagnostic: ${pause.diagnosticClass}.`;
   }
+  if (
+    pause.reason === "internal_failure" &&
+    CLARIFICATION_CHECKS.includes(pause.clarificationCheck)
+  )
+    return `${fallback} Clarification check: ${pause.clarificationCheck}. ${CLARIFICATION_CHECK_EFFECT} ${CLARIFICATION_CHECK_GUIDANCE[pause.clarificationCheck]}`;
   return PUBLIC_DETAIL_REASONS.has(pause.reason) &&
     typeof pause.explanation === "string" &&
     pause.explanation.length > 0 &&
@@ -407,8 +510,20 @@ function publicFinalizationIssueIds(run) {
 function publicEvidence(
   pause,
   finalizationIssueIds,
-  { readOnlySnapshotChanges, capabilityBlockerEvidence },
+  {
+    readOnlySnapshotChanges,
+    capabilityBlockerEvidence,
+    trustedValidationFailureEvidence,
+  },
+  state,
 ) {
+  if (
+    pause.reason === "internal_failure" &&
+    Object.hasOwn(pause, "ownershipDiagnostic")
+  )
+    return Object.freeze(trustedValidationFailureEvidence?.(pause) ?? []);
+  if (isInventoryChangeBlocker(pause))
+    return Object.freeze(inventoryChangeEvidence(pause));
   if (isCapabilityPause(pause))
     return typeof capabilityBlockerEvidence === "function"
       ? capabilityBlockerEvidence(pause)
@@ -425,7 +540,8 @@ function publicEvidence(
   if (
     pause.reason === "commit_failed" &&
     (commitReadinessConstraint(pause.diagnosticClass) !== null ||
-      commitModelSelectionConstraint(pause.diagnosticClass) !== null)
+      commitModelSelectionConstraint(pause.diagnosticClass) !== null ||
+      commitLaunchConstraint(pause.diagnosticClass) !== null)
   ) {
     return Object.freeze([`Adapter diagnostic: ${pause.diagnosticClass}.`]);
   }
@@ -439,6 +555,23 @@ function publicEvidence(
   ) {
     const { field, constraint } = pause.diagnostic;
     return Object.freeze([`finalization: ${field} (${constraint}).`]);
+  }
+  const bootstrapBoundary =
+    pause.reason === "internal_failure" &&
+    pause.code === "ERR_INVALID_PLAN_EXECUTION_OUTPUT" &&
+    isOutputDiagnostic(pause.diagnostic) &&
+    ["worker", "reviewer"].includes(pause.diagnostic.role) &&
+    pause.diagnostic.phase === "bootstrap"
+      ? Object.keys(BOOTSTRAP_FAILURE_CONTRACTS).find(
+          (boundary) =>
+            BOOTSTRAP_FAILURE_CONTRACTS[boundary] === pause.diagnostic.contract,
+        )
+      : undefined;
+  if (bootstrapBoundary !== undefined) {
+    const { role, field, constraint } = pause.diagnostic;
+    return Object.freeze([
+      `bootstrap ${bootstrapBoundary}: ${role} ${field} (${constraint}).`,
+    ]);
   }
   if (pause.reason === "writable_output_invalid") {
     const phase = pause.resumeState;
@@ -455,6 +588,20 @@ function publicEvidence(
       `Suspended role: ${pause.role}.`,
       `Suspended checkpoint: ${pause.checkpoint}.`,
     ]);
+  }
+  if (pause.reason === "arbitration_output_invalid") {
+    return Object.freeze(
+      [
+        ...(state.pendingBootstrapCorrection?.diagnostics ?? [])
+          .filter(isOutputDiagnostic)
+          .map(
+            ({ field, constraint }) =>
+              `Arbiter field ${field} violated ${constraint}.`,
+          ),
+        ...STAGNATION_OUTPUT_GUIDANCE,
+        ...ACTIVE_STAGNATION_OUTPUT_GUIDANCE,
+      ].slice(0, MAX_PUBLIC_EVIDENCE_ITEMS),
+    );
   }
   if (finalizationIssueIds.length > 0) {
     return Object.freeze(
@@ -487,15 +634,16 @@ function resumeActionApplies(run, action) {
 }
 
 function publicFindings(state) {
-  return [
-    ...new Map(
-      [
-        ...(Array.isArray(state.findings) ? state.findings : []),
-        ...(Array.isArray(state.primaryFindings) ? state.primaryFindings : []),
-        ...finalizationFeedbackFindings(state),
-      ].map((finding) => [finding.id, finding]),
-    ).values(),
-  ];
+  const findings = Array.isArray(state.findings) ? state.findings : [];
+  const projected = new Map(
+    [
+      ...findings,
+      ...(Array.isArray(state.primaryFindings) ? state.primaryFindings : []),
+      ...finalizationFeedbackFindings(state),
+    ].map((finding) => [finding.id, finding]),
+  );
+  for (const finding of findings) projected.set(finding.id, finding);
+  return [...projected.values()];
 }
 
 function hasUnboundMigrationArbiterRetry(run) {
@@ -520,11 +668,34 @@ function projectPause(run, capabilities = {}) {
       reason: run.pause.reason,
       code: publicCode(retained?.code),
       explanation,
-      evidence: Object.freeze(
-        Object.hasOwn(PUBLIC_PAUSE_EXPLANATIONS, retained?.reason ?? "")
-          ? [`Retained blocker: ${PUBLIC_PAUSE_EXPLANATIONS[retained.reason]}`]
-          : [],
-      ),
+      evidence: Object.freeze([
+        ...(retained?.reason === "arbitration_output_invalid"
+          ? [
+              `Retained blocker: ${RETAINED_STAGNATION_OUTPUT_BLOCKER}`,
+              ...STAGNATION_OUTPUT_GUIDANCE,
+            ]
+          : Object.hasOwn(PUBLIC_PAUSE_EXPLANATIONS, retained?.reason ?? "")
+            ? [
+                `Retained blocker: ${PUBLIC_PAUSE_EXPLANATIONS[retained.reason]}`,
+              ]
+            : []),
+        ...(retained?.ownershipDiagnostic === undefined
+          ? []
+          : (capabilities.trustedValidationFailureEvidence?.(retained) ?? [])),
+        ...(isInventoryChangeBlocker(retained)
+          ? [
+              ...inventoryChangeEvidence(
+                retained,
+                run.pause.reason === "operator_canceled",
+              ),
+              ...(run.pause.reason === "operator_paused"
+                ? [
+                    "A null resume only restores this inventory change request; it cannot continue execution.",
+                  ]
+                : []),
+            ]
+          : []),
+      ]),
       resumeState: null,
       nextActions: Object.freeze(
         run.pause.reason === "operator_paused"
@@ -652,7 +823,12 @@ function projectPause(run, capabilities = {}) {
     reason,
     code: knownReason ? publicCode(run.pause.code) : null,
     explanation: publicExplanation(run.pause, explanation),
-    evidence: publicEvidence(run.pause, finalizationIssueIds, capabilities),
+    evidence: publicEvidence(
+      run.pause,
+      finalizationIssueIds,
+      capabilities,
+      run.pipelineState,
+    ),
     resumeState: unboundMigrationArbiterRetry ? null : publicResumeState(run),
     nextActions: Object.freeze(nextActions),
   });
@@ -692,12 +868,31 @@ function projectStatus(run) {
 }
 
 function validateResumeAction(run, action) {
+  if (isEffectivePlanRepairPause(run.pause)) {
+    if (effectivePlanRepairGrant(run, action) !== null) return;
+    throw new Error(
+      "Replacement proposal repair requires an applicable positive extra-fix-rounds grant.",
+    );
+  }
   if (run.pause?.reason === "validation_policy_blocked")
     throw new Error(
       "A validation-policy stop has no retry or override under frozen authority.",
     );
+  if (run.pause?.reason === INVENTORY_CHANGE_REQUESTED)
+    throw new Error(
+      "An inventory change request cannot resume; start fresh discovery in a new run.",
+    );
+  if (run.pipelineState.inventoryChangeCertificate != null) {
+    if (action === null) return;
+    throw new Error(
+      "A certified inventory change request settles only with a null resume.",
+    );
+  }
   if (run.pause?.reason === "project_configuration_changed") {
     throw new Error("A run with changed project configuration cannot resume.");
+  }
+  if (run.pause?.reason === "workspace_changed") {
+    throw new Error("A run blocked by workspace verification cannot resume.");
   }
   if (
     run.pause?.reason === "operator_paused" &&
@@ -709,6 +904,10 @@ function validateResumeAction(run, action) {
     throw new Error(
       "The validation migration Arbiter checkpoint is unavailable.",
     );
+  if (run.pause?.reason === "arbitration_output_invalid") {
+    if (action === null && stagnationOutputPauseValid(run)) return;
+    throw new Error("Stagnation arbitration retry is not applicable.");
+  }
   if (action === null && canRecoverLegacyConfirmation(run)) return;
   if (
     action === null &&
@@ -807,8 +1006,10 @@ function validateResumeAction(run, action) {
     return;
   }
   if (action?.type === "override-finding") {
+    const target = findingOverrideTarget(state, run.pause, action.findingId);
     if (
       !executionPolicy(state.settings).independentReview ||
+      state.validationMigrationPending ||
       (combinedReview(state.settings) &&
         run.pause?.resumeState === "CHECK_AND_FIX") ||
       ![
@@ -817,14 +1018,12 @@ function validateResumeAction(run, action) {
         "dispute_limit_reached",
         "finalization_evidence_rejected",
       ].includes(run.pause?.reason) ||
-      findingFingerprint(state) === null ||
-      ![...state.findings, ...finalizationFeedbackFindings(state)].some(
-        ({ id }) => id === action.findingId,
-      ) ||
-      state.findingOverrides.some(
-        ({ findingId, fingerprint }) =>
-          findingId === action.findingId &&
-          fingerprint === findingFingerprint(state),
+      target === null ||
+      findingOverrideApplies(
+        state,
+        target.finding,
+        target.fingerprint,
+        target.finalizationEvidence,
       )
     ) {
       throw new Error("Finding override is not applicable.");
@@ -1732,6 +1931,16 @@ function rebindClarificationAppend(run, migrated) {
   return Object.freeze(migrated);
 }
 
+function bindFindingEvidenceMigration(previous, migrated, version, proof) {
+  const bound = bindLegacyFindingOverrides(previous, migrated, version, proof);
+  return bound === migrated
+    ? migrated
+    : rebindClarificationAppend(
+        { ...previous, pipelineState: migrated },
+        bound,
+      );
+}
+
 function migratePlanExecutionStateV45(run) {
   const current = run.pipelineState;
   if (Object.hasOwn(current, "validationMigrationDisagreement"))
@@ -1744,11 +1953,345 @@ function migratePlanExecutionStateV45(run) {
   });
 }
 
+function migrateRecoveryCheckpoint(
+  run,
+  { version = planExecutionPipeline.stateVersion, proof } = {},
+) {
+  let current = run;
+  while (current.pipelineStateVersion < version) {
+    const from = current.pipelineStateVersion;
+    current = {
+      ...current,
+      pipelineState: planExecutionPipeline.migrations[from](current),
+      pipelineStateVersion: from + 1,
+    };
+  }
+  if (current !== run && proof != null)
+    current = {
+      ...current,
+      pipelineState: bindFindingEvidenceMigration(
+        run,
+        current.pipelineState,
+        current.pipelineStateVersion,
+        proof,
+      ),
+    };
+  if (version === planExecutionPipeline.stateVersion) validateRun(current);
+  return current;
+}
+
+function assertFindingEvidenceVersion(run) {
+  const state = run.pipelineState;
+  if (run.pipelineStateVersion >= 50) {
+    assertFindingHistory(state);
+    const candidate = state.candidateReviewResult;
+    if (
+      candidate?.status === "FINDINGS" ||
+      Object.hasOwn(candidate ?? {}, "findingFingerprints") ||
+      Object.hasOwn(candidate ?? {}, "legacyOverrideFindingIds")
+    )
+      normalizePersistedCandidateReview(candidate);
+    if (
+      state.reviewResult?.status === "FINDINGS" ||
+      state.reviewResult?.validationChange === "REJECTED" ||
+      Object.hasOwn(state.reviewResult ?? {}, "findingReview")
+    )
+      normalizePersistedReview(state.reviewResult);
+    return;
+  }
+  // Operator stops keep the original workflow phase inside their wrapper.
+  const pause = run.pause?.operatorResume?.pause ?? run.pause;
+  const workflowState =
+    run.pause?.operatorResume?.workflowState ?? state.workflowState;
+  if (
+    Object.hasOwn(state, "findingHistory") ||
+    Object.hasOwn(
+      state.candidateReviewResult ?? {},
+      "legacyOverrideFindingIds",
+    ) ||
+    Object.hasOwn(state.candidateReviewResult ?? {}, "findingFingerprints") ||
+    Object.hasOwn(state.reviewResult ?? {}, "findingReview") ||
+    state.previousFindings?.length > MAX_ITEMS ||
+    Object.keys(state.sameFindingRounds ?? {}).length > MAX_ITEMS ||
+    (Array.isArray(state.correctionHistory) &&
+      state.correctionHistory.some(
+        (entry) => entry?.findingIds?.length > MAX_ITEMS,
+      )) ||
+    (Array.isArray(state.findingOverrides) &&
+      state.findingOverrides.some(
+        (entry) => entry != null && isScopedFindingOverride(entry),
+      )) ||
+    state.replacementExecution?.findingAccounting?.some((entry) =>
+      entry.findingOverrides?.some(
+        (override) => override != null && isScopedFindingOverride(override),
+      ),
+    ) ||
+    ((workflowState === "IMPLEMENT" ||
+      (workflowState === "WAITING_FOR_USER" &&
+        (pause?.resumeState === "IMPLEMENT" ||
+          pause?.checkpoint === "IMPLEMENT")) ||
+      state.compatibilityCheckRequired) &&
+      state.primaryFindings?.length > 0)
+  )
+    throw workflowError("Scoped finding evidence requires execution state 50.");
+}
+
+function authorizesFindingDecisionReset(previous, next) {
+  const prior = previous.pipelineState;
+  const state = next.pipelineState;
+  const append = prior.pendingClarificationAppend;
+  const intent =
+    append?.kind === "product-decision"
+      ? append
+      : prior.writableResult?.productDecision;
+  const authorization = state.pendingEdit;
+  const pause = next.pause?.operatorResume?.pause ?? next.pause;
+  return (
+    typeof intent?.resultHash === "string" &&
+    intent.expectedHash === previous.hashes.executionClarifications &&
+    intent.resultHash !== intent.expectedHash &&
+    intent.resultHash === next.hashes.executionClarifications &&
+    intent.number === (previous.counters.productDecisions ?? 0) + 1 &&
+    intent.number === next.counters.productDecisions &&
+    (append == null ||
+      (!append.checkpoint.preserveLineage &&
+        append.checkpoint.fingerprint ===
+          appendCheckpointFingerprint(
+            previous,
+            append.checkpoint.workflowState,
+          ))) &&
+    !preservesProductDecisionLineage(prior) &&
+    state.pendingClarificationAppend === null &&
+    state.writableResult === null &&
+    authorization?.action === "product-decision" &&
+    authorization.preEditorHash === intent.resultHash &&
+    authorization.suspendedState ===
+      (append?.checkpoint.suspendedState ?? "IMPLEMENT") &&
+    pause?.reason === "product_decision_required" &&
+    pause.authorizationId === authorization.id
+  );
+}
+
+function assertFindingEvidenceTransition(
+  previous,
+  next,
+  activity,
+  proof,
+  matchesRunMigration,
+) {
+  if (next.pipelineStateVersion < 50) return;
+  const state = next.pipelineState;
+  const source = previous?.pipelineState;
+  if (state.findingHistory || source?.findingHistory) {
+    const sameFindingScope =
+      previous?.pipelineStateVersion >= 50 &&
+      isDeepStrictEqual(
+        findingHistoryScope(state),
+        findingHistoryScope(source),
+      );
+    const grants = sameFindingScope
+      ? [
+          ...source.findingOverrides,
+          ...(source.findingHistory?.overrides ?? []),
+        ]
+      : [];
+    if (
+      state.findingHistory?.overrides.some(
+        (grant) => !grants.some((entry) => isDeepStrictEqual(grant, entry)),
+      )
+    )
+      throw workflowError(
+        "Retained finding grants require saved dispositions.",
+      );
+    if (
+      !historicalFindingDecisionsMatch(
+        sameFindingScope ? previous : null,
+        next,
+        sameFindingScope &&
+          source.findingHistory?.decisions.length > 0 &&
+          authorizesFindingDecisionReset(previous, next),
+      )
+    )
+      throw workflowError(
+        "Historical finding decisions require matching recorded dispositions.",
+      );
+  }
+  const candidate = state.candidateReviewResult;
+  const findingReview = state.reviewResult?.findingReview;
+  // Only a certified predecessor can carry an unscoped receipt forward.
+  const legacyCandidate =
+    candidate?.status === "FINDINGS" &&
+    candidate.findingFingerprints === undefined;
+  const legacyTerminal =
+    state.reviewResult?.status === "FINDINGS" &&
+    (findingReview === undefined || findingReview.legacy === true);
+  const upgrading = previous?.pipelineStateVersion < next.pipelineStateVersion;
+  const migrating =
+    upgrading &&
+    activity?.actor === "runner" &&
+    activity.phase === "runtime" &&
+    activity.kind === "migrated";
+  const preserveTerminal =
+    legacyTerminal ||
+    (migrating &&
+      (findingReview !== undefined ||
+        previous.pipelineState.reviewResult?.status === "FINDINGS"));
+  if (!legacyCandidate && !preserveTerminal && !upgrading) return;
+  const migrated = upgrading
+    ? migrateRecoveryCheckpoint(previous, {
+        version: next.pipelineStateVersion,
+        proof,
+      })
+    : null;
+  if (
+    migrated !== null &&
+    migrated.pipelineStateVersion < planExecutionPipeline.stateVersion
+  )
+    migrateRecoveryCheckpoint(migrated);
+  const prior = (migrated ?? previous)?.pipelineState;
+  const sameStep =
+    prior !== undefined &&
+    (state.currentStep === prior.currentStep ||
+      (state.currentStep === null &&
+        completedStepCount(state) === prior.currentStep));
+  if (
+    legacyCandidate &&
+    (!sameStep ||
+      (upgrading && !migrating) ||
+      !isDeepStrictEqual(candidate, prior.candidateReviewResult))
+  )
+    throw workflowError(
+      "Legacy candidate approval requires its saved predecessor.",
+    );
+  if (
+    preserveTerminal &&
+    (!sameStep ||
+      (upgrading && !migrating) ||
+      ![
+        "reviewResult",
+        "finalizationResult",
+        "previousFindings",
+        "findingOverrides",
+      ].every((field) => isDeepStrictEqual(state[field], prior[field])))
+  )
+    throw workflowError(
+      "Legacy terminal finding evidence requires its saved predecessor.",
+    );
+  if (!upgrading) return;
+  if (
+    ![
+      "candidateReviewResult",
+      "findingOverrides",
+      "findings",
+      "previousFindings",
+    ].every((field) => isDeepStrictEqual(state[field], prior[field])) ||
+    !isDeepStrictEqual(
+      state.replacementExecution.findingAccounting,
+      prior.replacementExecution.findingAccounting,
+    )
+  )
+    throw workflowError(
+      "Migrated finding authority must match the predecessor and its journaled dispositions.",
+    );
+  if (
+    !isDeepStrictEqual(
+      state.customResults?.pending,
+      prior.customResults?.pending,
+    )
+  )
+    throw workflowError(
+      "Migration changed the pending custom acceptance receipt.",
+    );
+  const matches =
+    matchesRunMigration?.(previous, migrated, next, activity) ??
+    isDeepStrictEqual(next, migrated);
+  if (!migrating || !matches)
+    throw workflowError(
+      "Execution migration must preserve its predecessor checkpoint.",
+    );
+}
+
+const REPAIR_STOP_SAFETY_CODES = new Map([
+  ["project_configuration_changed", "ERR_PROJECT_CONFIGURATION_CHANGED"],
+  ["workspace_changed", "ERR_WORKSPACE_DRIFT"],
+  ["read_only_agent_mutated_repository", "ERR_READ_ONLY_REPOSITORY_CHANGED"],
+  ["unexpected_git_ref_change", "ERR_INTERRUPTED_REPOSITORY_CONTROL_CHANGED"],
+  [
+    "unexpected_remote_configuration_change",
+    "ERR_INTERRUPTED_REPOSITORY_CONTROL_CHANGED",
+  ],
+  [
+    "unexpected_git_identity_change",
+    "ERR_INTERRUPTED_REPOSITORY_CONTROL_CHANGED",
+  ],
+  ["task_input_changed", undefined],
+  ["clarifications_changed", undefined],
+]);
+
+function repairStopSafetySupersedes(next, activity) {
+  const checkpoint = next.pause?.operatorResume;
+  const pause = checkpoint?.pause ?? next.pause;
+  if (
+    !REPAIR_STOP_SAFETY_CODES.has(pause?.reason) ||
+    REPAIR_STOP_SAFETY_CODES.get(pause.reason) !== pause.code ||
+    pause.resumeState !== undefined ||
+    pause.inputRequest !== undefined ||
+    (checkpoint?.workflowState ?? next.pipelineState.workflowState) !==
+      "WAITING_FOR_USER" ||
+    (checkpoint == null ? next.activeTurn : checkpoint.activeTurn) !== null ||
+    !next.pipelineState.preflightComplete
+  )
+    return false;
+  if (activity?.actor !== "runner") return false;
+  if (checkpoint != null)
+    return (
+      activity.phase === "stop" &&
+      activity.kind === "reconciled" &&
+      next.stopRequest?.reconciledRevision === next.revision
+    );
+  // Configuration and workspace guards can supersede an operator pause
+  // before the runner attempts to restore its underlying checkpoint.
+  return (
+    activity.kind === "changed" &&
+    ((pause.reason === "project_configuration_changed" &&
+      activity.phase === "configuration") ||
+      (pause.reason === "workspace_changed" && activity.phase === "workspace"))
+  );
+}
+
+function assertRepairPauseTransition(previous, next, activity) {
+  // Only saved predecessor history can introduce a fingerprint-free pause.
+  if (next.pipelineStateVersion < 49) return;
+  const beforeStop = previous?.pause?.operatorResume;
+  const afterStop = next.pause?.operatorResume;
+  const before = beforeStop?.pause ?? previous?.pause;
+  const after = afterStop?.pause ?? next.pause;
+  const afterIsRepair = isEffectivePlanRepairPause(after);
+  if (isEffectivePlanRepairPause(before)) {
+    if (isDeepStrictEqual(before, after)) return;
+    if (
+      !afterIsRepair &&
+      ((beforeStop == null && afterStop == null) ||
+        repairStopSafetySupersedes(next, activity))
+    )
+      return;
+  } else if (
+    !afterIsRepair ||
+    (after.proposalFingerprint !== undefined &&
+      afterStop == null &&
+      after.resumeState === previous?.pipelineState.workflowState)
+  )
+    return;
+  throw workflowError(
+    "Replacement proposal repair pause changed its suspended checkpoint.",
+  );
+}
+
 // Compare catalog reservations in the same representation during migration.
-function catalogTransitionPredecessor(previous, next) {
+function catalogTransitionPredecessor(previous, next, proof) {
   if (
     previous.pipelineStateVersion < 43 ||
-    next.pipelineStateVersion > 46 ||
+    next.pipelineStateVersion > planExecutionPipeline.stateVersion ||
     (next.pipelineStateVersion < 46 &&
       previous.pipelineState.pendingClarificationAppend == null)
   )
@@ -1762,7 +2305,17 @@ function catalogTransitionPredecessor(previous, next) {
       pipelineStateVersion: version + 1,
     };
   }
-  return current;
+  return current === previous
+    ? previous
+    : {
+        ...current,
+        pipelineState: bindFindingEvidenceMigration(
+          previous,
+          current.pipelineState,
+          current.pipelineStateVersion,
+          proof,
+        ),
+      };
 }
 
 function assertReadOnlyCatalogPause(
@@ -1865,16 +2418,20 @@ export const planExecutionPipeline = Object.freeze({
     commitRejection,
     readOnlyAttempt,
     writableAttempt,
+    _normalizeRunMigration,
+    proof,
   ) {
-    const before = catalogTransitionPredecessor(previous, next);
+    const before = catalogTransitionPredecessor(previous, next, proof);
     assertRestatementScopeContinuity(before, next);
     if (
       before !== previous &&
-      next.pipelineState.validationMigrationDisagreement !==
-        before.pipelineState.validationMigrationDisagreement
+      !isDeepStrictEqual(
+        next.pipelineState.validationMigrationDisagreement,
+        before.pipelineState.validationMigrationDisagreement,
+      )
     )
       throw new Error(
-        "State migration cannot create a validation migration disagreement.",
+        "State migration cannot change a validation migration disagreement.",
       );
     if (before !== previous) {
       const append = before.pipelineState.pendingClarificationAppend;
@@ -1956,6 +2513,7 @@ export const planExecutionPipeline = Object.freeze({
   matchesAvailabilityRetirement: matchesWritableAvailabilityRetirement,
   readRestatementStart: (state) =>
     state.writableResult?.restatementStartedAfter,
+  retainedScratchRestatement,
   matchesCatalogReservation(previous, next, binding) {
     const before = catalogTransitionPredecessor(previous, next);
     return (
@@ -1966,7 +2524,7 @@ export const planExecutionPipeline = Object.freeze({
     );
   },
   resolveStopBoundary,
-  stateVersion: 46,
+  stateVersion: PLAN_EXECUTION_STATE_VERSION,
   migrations: Object.freeze({
     1: migratePlanExecutionStateV1,
     2: migratePlanExecutionStateV2,
@@ -2075,10 +2633,38 @@ export const planExecutionPipeline = Object.freeze({
       });
     },
     45: migratePlanExecutionStateV45,
+    46: ({ pipelineState }) => pipelineState,
+    // Cross the withdrawn version only in memory.
+    47: ({ pipelineState }) => pipelineState,
+    48: ({ pipelineState }) => pipelineState,
+    49: (run) => {
+      assertFindingEvidenceVersion(run);
+      const state = migrateLegacyFindingReviews(run.pipelineState);
+      return state === run.pipelineState
+        ? state
+        : rebindClarificationAppend(run, state);
+    },
+    50: ({ pipelineState }) => pipelineState,
+    // Shape only: no older checkpoint can hold a certified request.
+    51: ({ pipelineState }) => {
+      if (pipelineState.inventoryChangeCertificate != null)
+        throw new PlanExecutionWorkflowError(
+          "Legacy state cannot hold an inventory change certificate.",
+        );
+      return Object.freeze({
+        ...pipelineState,
+        inventoryChangeCertificate: null,
+      });
+    },
   }),
   roles: ROLES,
   roleAccess: planKindPolicy("commit").roleAccess,
   workspace: planKindPolicy("commit").workspace,
+  // Only the Git BOOTSTRAP pre-turn read of the frozen transcript may
+  // reacquire controls once after a timestamp-only listing race.
+  clarificationBootstrapReacquisition: true,
+  writableTurnLoss: true,
+  writableLossCheckpoint,
   resolveWorkspace: resolveExecutionWorkspace,
   initialRoleAccess: ({ workspacePolicy }) =>
     workspacePolicy ? ["read-only"] : undefined,
@@ -2099,25 +2685,64 @@ export const planExecutionPipeline = Object.freeze({
     status: projectStatus,
   }),
   validateResumeAction,
+  assertInitialRun(run) {
+    assertRepairPauseTransition(null, run);
+    assertFindingEvidenceTransition(null, run);
+    assertInitialInventoryChange(run);
+  },
+  bindMigrationState: bindFindingEvidenceMigration,
+  assertProposedTransition(
+    previous,
+    next,
+    activity,
+    proof,
+    _completedReportRetired,
+    matchesRunMigration,
+    activeTurnStart,
+  ) {
+    assertRepairPauseTransition(previous, next, activity);
+    assertInventoryChangeTransition(previous, next, activeTurnStart, activity);
+    assertFindingEvidenceTransition(
+      previous,
+      next,
+      activity,
+      proof,
+      matchesRunMigration,
+    );
+    return certifyLegacyFindingOverrides(previous, next, activity, proof);
+  },
+  validateCheckpoint(run) {
+    assertFindingEvidenceVersion(run);
+    assertInventoryChangeCheckpoint(run);
+    if (
+      isEffectivePlanRepairPause(run.pause?.operatorResume?.pause ?? run.pause)
+    )
+      migrateRecoveryCheckpoint(run);
+  },
+  // A durable certificate or published request settles state-only and keeps
+  // precedence over generic configuration and workspace recovery.
+  responseBinding: inventoryChangeResponseBinding,
+  certifiedProviderEpisodes,
+  certifiedSettlement,
+  hasPendingCertificate: (run) =>
+    run.pipelineState?.inventoryChangeCertificate != null,
+  retainsWorkspaceBlocker: isInventoryChangeBlocker,
+  quiescentCheckpoint: ({ pipelineState: state }) =>
+    state.pendingEdit === null &&
+    state.pendingClarificationAppend === null &&
+    state.pendingCommit === null &&
+    !["correcting", "consumed"].includes(state.writableResult?.stage),
   async prepareRecovery(run, history) {
-    const migrate = (historicalRun) => {
-      let current = historicalRun;
-      while (
-        current.pipelineStateVersion < planExecutionPipeline.stateVersion
-      ) {
-        const migration =
-          planExecutionPipeline.migrations[current.pipelineStateVersion];
-        current = {
-          ...current,
-          pipelineState: migration(current),
-          pipelineStateVersion: current.pipelineStateVersion + 1,
-        };
-      }
-      validateRun(current);
-      return current;
-    };
-    await prepareLegacyConfirmationRecovery(run, history, migrate);
-    await prepareImplementationRecovery(run, history, migrate);
+    await prepareLegacyConfirmationRecovery(
+      run,
+      history,
+      migrateRecoveryCheckpoint,
+    );
+    await prepareImplementationRecovery(
+      run,
+      history,
+      migrateRecoveryCheckpoint,
+    );
     await prepareWritableResultRecovery(run, history);
   },
   workflow: Object.freeze({

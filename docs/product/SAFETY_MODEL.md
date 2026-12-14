@@ -57,7 +57,10 @@ identity during readiness with read-only `git var`; the readiness turn still
 cannot stage, commit, change configuration, rewrite history, mutate refs, or
 write to a remote.
 
-Polishing never commits and keeps `HEAD` unchanged. Its handoff stages the
+Polishing never commits and keeps `HEAD` unchanged. Proved empty accepted
+results preserve the original index, with pre-existing cached differences
+outside the run’s acceptance. Only verified staged completion qualifies
+for a separate operator commit. For nonempty results, handoff stages the
 complete finalized and reviewed change set, verifies that nothing accepted was
 left unstaged, and leaves the result for the operator. Handoff-owned staging and
 direct inspection disable hooks per invocation, so workspace hooks cannot run
@@ -199,6 +202,12 @@ outputs with a native permission profile; Claude uses authenticated command
 mounts and omits native editing tools for directory turns. Both check protected
 content after every retired attempt, including failures before reconstruction. Directory
 access cannot request a Git commit, and unsupported providers fail closed.
+
+A failed audit snapshot around a read-only turn cannot authorize acceptance
+of that response or another invocation. Runner settles the turn and any
+interrupted reservation atomically after ownership checks. Accepted findings
+and verified publication bindings remain durable.
+See the [audit snapshot-race contract](../../pipelines/audit/docs/SPEC.md#workspace-snapshot-races).
 
 Codex's named-profile route refuses existing regular-file output roots before
 new writable preparation or native work. Backend-owned readiness inspects active
@@ -889,7 +898,8 @@ unfiltered view used by Git fingerprints and subsequent trusted validation.
 
 The adapter journals allocation ownership before launch. Neither cancellation
 nor owner loss grants deletion authority: process retirement and canonical
-owner/device/inode proof are required before removing the recorded allocation.
+owner/device/inode proof are required before removing the recorded allocation,
+and contradictory mount evidence refuses before any byte is removed.
 Replacement or cleanup uncertainty retains the reservation. No output or
 fingerprint is accepted until cleanup completes; recovery reconciles the exact
 checkpoint without weakening stronger containment or consumed-effect checks.

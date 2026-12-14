@@ -12,6 +12,7 @@ import {
   applicabilityRequest,
   createBootstrapWork,
   consumeBootstrapCorrection,
+  correctBootstrapCatalog,
   normalizeBootstrapWork,
 } from "../src/bootstrap-units.js";
 import { runBoundedBootstrap } from "../src/bounded-bootstrap.js";
@@ -251,6 +252,49 @@ function finish(scope, work) {
     work = acceptBootstrapBatch(scope, work, batch(work));
   return work;
 }
+
+test("effective-revision catalog correction keeps the inherited command prefix fixed", () => {
+  const state = revised();
+  const { scope, work } = workFor(state, "worker");
+  const inserted = { id: "C9", command: "node revision-check.js" };
+  const reported = acceptBootstrapBatch(scope, work, {
+    ...batch(work),
+    status: "CATALOG_CORRECTION_REQUIRED",
+    assignments: [],
+    missingCommands: [inserted.command],
+  });
+  const charged = consumeBootstrapCorrection(scope, reported);
+  const prefix = scope.previousValidation.requiredChecks.length;
+  const checks = work.discovery.requiredChecks;
+  assert.throws(
+    () =>
+      correctBootstrapCatalog(scope, charged, {
+        ...work.discovery,
+        requiredChecks: [inserted, ...checks],
+      }),
+    {
+      diagnostic: {
+        field: "discovery",
+        constraint: "preserve-prior-revision-requirements",
+      },
+    },
+  );
+  const corrected = correctBootstrapCatalog(scope, charged, {
+    ...work.discovery,
+    requiredChecks: [
+      ...checks.slice(0, prefix),
+      inserted,
+      ...checks.slice(prefix),
+    ],
+  });
+  const accepted = acceptRevisionValidation(
+    state,
+    "worker",
+    scope,
+    finish(scope, corrected),
+  );
+  assert.deepEqual(reload(accepted), accepted);
+});
 
 for (const mode of ["lazy", "independent", "combined"]) {
   test(`${mode} requires complete revision inventories from every active role and retains additive future coverage`, () => {

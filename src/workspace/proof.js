@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { dirname } from "node:path";
 
 import { hashRecords } from "./digest.js";
-import { assertSafe, compactPaths, location, same, within } from "./paths.js";
+import { assertSafe, location, same, within } from "./paths.js";
 
 const hash = (value) =>
   createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -49,6 +49,16 @@ export function snapshotBaseline(snapshot) {
   };
 }
 
+// Caller-supplied output roots require the original lexical comparison.
+function compactOutputPaths(paths) {
+  return [...new Set(paths)]
+    .sort()
+    .filter(
+      (path, index, all) =>
+        !all.some((parent, other) => other !== index && within(parent, path)),
+    );
+}
+
 // Writable baselines partition the same complete capture by declared output
 // root. Absent roots are derived from complete directory coverage only; the
 // projection never changes the captured entries or their fingerprints.
@@ -60,7 +70,7 @@ export function outputBaseline(snapshot) {
       Array.isArray(snapshot.entries) &&
       Array.isArray(snapshot.linkResolutions) &&
       Array.isArray(snapshot.outputPaths) &&
-      same(compactPaths(snapshot.outputPaths), snapshot.outputPaths),
+      same(compactOutputPaths(snapshot.outputPaths), snapshot.outputPaths),
     "An output baseline requires a complete workspace snapshot.",
   );
   const source = new Map(snapshot.entries.map((entry) => [entry.path, entry]));

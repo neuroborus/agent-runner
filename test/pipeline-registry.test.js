@@ -115,6 +115,10 @@ test("registry exposes explicit immutable pipeline descriptors", () => {
       assert.ok(pipeline.runOptions.includes(option));
     }
   }
+  // A terminal authoring failure never probes a provider on resume.
+  assert.deepEqual(getPipeline("plan-authoring").workflow.nonResumableStates, [
+    "FAILED",
+  ]);
 });
 
 function pausedRun(pause, pipelineState = {}) {
@@ -127,6 +131,26 @@ function pausedRun(pause, pipelineState = {}) {
       preflightComplete: true,
       ...pipelineState,
     },
+  };
+}
+
+function reviewerPauseState(...problems) {
+  const { effectivePlanRevisions, replacementExecution } =
+    planExecutionApi.createPlanExecutionState();
+  return {
+    effectivePlanRevisions,
+    replacementExecution,
+    additionalFixRounds: 0,
+    settings: { mode: "independent", maxFixRoundsPerStep: 5 },
+    reviewedFingerprint: "a".repeat(64),
+    findings: problems.map((problem, index) => ({
+      id: `R${index + 1}`,
+      file: "example.js",
+      problem,
+      reason: "The error path is missing.",
+      suggestedAction: "Review the error path.",
+    })),
+    findingOverrides: [],
   };
 }
 
@@ -304,14 +328,7 @@ test("plan-execution preserves valid no-progress recovery and Reviewer actions",
 
   const reviewerRun = pausedRun(
     { reason: "no_progress", resumeState: "RESOLVE_FINDINGS" },
-    {
-      finalizationResult: { status: "PASS" },
-      findings: [{ id: "R1", problem: "Review remains incomplete." }],
-      findingOverrides: [],
-      reviewedFingerprint: "a".repeat(64),
-      settings: { mode: "independent", maxFixRoundsPerStep: 5 },
-      validationMigrationPending: false,
-    },
+    reviewerPauseState("Review remains incomplete."),
   );
   assert.deepEqual(pipeline.projections.pause(reviewerRun), {
     reason: "no_progress",
@@ -396,7 +413,7 @@ test("plan-execution pause projection distinguishes fresh-run requirements", () 
       reason: "read_only_agent_mutated_repository",
       code: "ERR_READ_ONLY_REPOSITORY_CHANGED",
       explanation:
-        "A read-only turn contaminated the repository; abandon this run and restart from an uncontaminated worktree.",
+        "A read-only check detected repository changes since the saved snapshot. A fresh run from an uncontaminated worktree is required.",
       evidence: ["Changed snapshot domains: unavailable."],
       resumeState: null,
       nextActions: [
@@ -410,6 +427,8 @@ test("plan-execution pause projection distinguishes fresh-run requirements", () 
 });
 
 test("contamination pauses publish only Git-normalized snapshot domains", () => {
+  const explanation =
+    "A read-only check detected repository changes since the saved snapshot. A fresh run from an uncontaminated worktree is required.";
   const contamination = (snapshotChanges) =>
     pausedRun({
       reason: "read_only_agent_mutated_repository",
@@ -431,11 +450,11 @@ test("contamination pauses publish only Git-normalized snapshot domains", () => 
     assert.notEqual(composed, descriptor);
     assert.equal(composed.workflow, descriptor.workflow);
 
-    const projected = composed.projections.pause(
-      contamination(["head", "index"]),
-    );
+    const run = contamination(["head", "index", "refs"]);
+    const projected = composed.projections.pause(run);
+    assert.equal(projected.explanation, explanation);
     assert.deepEqual(projected.evidence, [
-      "Changed snapshot domains: head, index.",
+      "Changed snapshot domains: head, refs, index.",
     ]);
     assert.equal(projected.reason, "read_only_agent_mutated_repository");
     assert.equal(projected.code, "ERR_READ_ONLY_REPOSITORY_CHANGED");
@@ -444,8 +463,23 @@ test("contamination pauses publish only Git-normalized snapshot domains", () => 
       { type: "start-new-run", requirement: "uncontaminated-worktree" },
     ]);
 
+    const retained = composed.projections.pause(
+      pausedRun({
+        reason: "operator_paused",
+        operatorResume: {
+          workflowState: "WAITING_FOR_USER",
+          pause: run.pause,
+          activeTurn: null,
+        },
+      }),
+    );
+    assert.deepEqual(retained.evidence, [`Retained blocker: ${explanation}`]);
+
+    const legacy = composed.projections.pause(contamination());
+    assert.equal(legacy.explanation, explanation);
+    assert.deepEqual(legacy.evidence, unavailable);
+
     for (const snapshotChanges of [
-      undefined,
       ["unknown-domain"],
       ["head", "unknown-domain"],
       ["head", "head"],
@@ -457,10 +491,7 @@ test("contamination pauses publish only Git-normalized snapshot domains", () => 
         unavailable,
       );
     }
-    assert.deepEqual(
-      descriptor.projections.pause(contamination(["head", "index"])).evidence,
-      unavailable,
-    );
+    assert.deepEqual(descriptor.projections.pause(run).evidence, unavailable);
   }
 });
 
@@ -482,19 +513,11 @@ test("pipeline pause projections expose only applicable response and resume acti
     [{ type: "respond", requestId: "edit-1" }],
   );
 
-  const findingState = {
-    additionalFixRounds: 0,
-    settings: { maxFixRoundsPerStep: 5 },
-    finalizationResult: { status: "PASS" },
-    reviewedFingerprint: "a".repeat(64),
-    findings: [{ id: "R1" }, { id: "R2" }],
-    findingOverrides: [],
-  };
   assert.deepEqual(
     executionPause(
       pausedRun(
         { reason: "fix_limit_reached", resumeState: "IMPLEMENT" },
-        findingState,
+        reviewerPauseState("Missing timeout.", "Missing cleanup."),
       ),
     ).nextActions,
     [

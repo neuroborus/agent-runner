@@ -83,14 +83,21 @@ Read [Candidate gates for execution and polishing](docs/user/pipelines.md#candid
 ### Plan execution
 
 Read [Plan execution](docs/user/pipelines.md#plan-execution).
+CLI and MCP status report available ownership evidence for terminal precommit
+failures.
+For terminal output failures whose
+[initial-bootstrap boundary](docs/user/cli-recovery.md#bootstrap-recovery) the
+Runner proves, they name that boundary and the violated field and constraint.
 
 ### Polishing
 
 Read [Polishing](docs/user/pipelines.md#polishing).
+Read [Polishing recovery](docs/user/cli-recovery.md#polishing).
 
 ### Audit: discovery and finding verification
 
-Read [Audit: discovery and finding verification](docs/user/pipelines.md#audit-discovery-and-finding-verification).
+Read [Audit: discovery and finding verification](docs/user/pipelines.md#audit-discovery-and-finding-verification)
+and [audit snapshot races](docs/user/pipelines.md#audit-snapshot-races).
 
 ### Init
 
@@ -115,6 +122,7 @@ Read [MCP](docs/user/mcp.md#mcp).
 ## Provider Boundary
 
 Read [Provider Boundary](docs/user/development.md#provider-boundary).
+For pending Claude cleanup in status, read [Claude environment cleanup](docs/user/provider-recovery.md#claude-environment-cleanup).
 
 ## Pipeline Boundary
 

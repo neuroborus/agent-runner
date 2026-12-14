@@ -22,6 +22,7 @@ import {
 import { isRecoveryPreparation } from "../../src/state/dispatch.js";
 import { normalizeRunState } from "../../src/state/validation.js";
 import {
+  activeTurnAttempt,
   assertObservationContinuity,
   beginObservationAttempt,
   normalizeObservationState,
@@ -333,7 +334,15 @@ test("measurement extensions preserve legacy absence and immutable source and te
   assert.throws(() => assertObservationContinuity(completed, rewritten));
 });
 
-async function fixture(t, options = {}) {
+// The bare store binds a native loss only with affirmative authorization.
+const workerLoss = Object.freeze({
+  allowsWritableTurnLoss: (_run, { role }) => role === "worker",
+});
+
+async function fixture(
+  t,
+  { writableLossCheckpoint, pipelineStateVersion = 1, ...options } = {},
+) {
   const root = await mkdtemp(join(tmpdir(), "observations-"));
   let lease;
   t.after(async () => {
@@ -347,17 +356,18 @@ async function fixture(t, options = {}) {
   const store = createRunStore({ stateRoot, ...options });
   const created = await store.createRun({
     pipelineId: "plan-execution",
-    pipelineStateVersion: 1,
+    pipelineStateVersion,
     projectPath,
     taskPath,
     roles: { worker: { backend: "codex" } },
     pipelineState: { workflowState: "IMPLEMENT" },
   });
   lease = created.lease;
-  await store.startAgentTurn(
+  const turnStart = await store.startAgentTurn(
     created.lease,
     { role: "worker", phase: "implement" },
     {
+      writableLossCheckpoint,
       activity: {
         actor: "worker",
         phase: "implement",
@@ -366,8 +376,172 @@ async function fixture(t, options = {}) {
       },
     },
   );
-  return { store, stateRoot, ...created };
+  return { store, stateRoot, turnStart, ...created };
 }
+
+test("writable-loss turn starts require affirmative authorization", async (t) => {
+  for (const options of [{}, { allowsWritableTurnLoss: () => false }]) {
+    await assert.rejects(
+      fixture(t, { writableLossCheckpoint: selected.checkpoint, ...options }),
+      { code: "ERR_INVALID_EVENT_LOG" },
+    );
+  }
+});
+
+test("writable-loss evidence is closed, bound, immutable, and version-gated even during a stop", async (t) => {
+  const f = await fixture(t, {
+    writableLossCheckpoint: selected.checkpoint,
+    ...workerLoss,
+  });
+  const { runId } = f.state;
+  assert.equal((await f.store.loadRunHistory(runId)).writableTurnLoss, null);
+  const opened = await f.store.startObservationAttempt(f.lease, selected);
+  const attempt = identity(opened);
+  const proof = {
+    turnStartRevision: f.turnStart.revision,
+    attemptId: attempt.id,
+    ...selected,
+    access: "workspace-write",
+    failure: {
+      failureClass: "app_server_unexpected_close",
+      checkpoint: "turn",
+      outcome: "ambiguous",
+      effect: "possible",
+      retry: "terminal",
+    },
+  };
+  const record = (
+    writableTurnLoss,
+    { status = "failed", selectedAttempt = attempt } = {},
+  ) =>
+    f.store.recordObservationBatch(f.lease, selectedAttempt, [], {
+      status,
+      writableTurnLoss,
+    });
+  for (const invalid of [
+    { turnStartRevision: proof.turnStartRevision - 1 },
+    { attemptId: attempt.id - 1 },
+    { role: "reviewer" },
+    { checkpoint: "implement:workspace-write:2" },
+    { access: "read-only" },
+    { unknown: true },
+    { failure: { ...proof.failure, effect: "started" } },
+    { failure: { ...proof.failure, failureClass: "operation_remote_write" } },
+    { failure: { ...proof.failure, processOutcome: { exitCode: 23 } } },
+  ]) {
+    await assert.rejects(
+      record({ ...proof, ...invalid }),
+      /observations are invalid/u,
+    );
+  }
+  await assert.rejects(
+    record(proof, { status: "completed" }),
+    /observations are invalid/u,
+  );
+  await assert.rejects(
+    record(proof, { selectedAttempt: { ...attempt, id: attempt.id - 1 } }),
+    /observations are invalid/u,
+  );
+
+  await f.store.requestOperatorStop({
+    runId,
+    expectedRevision: opened.revision,
+    kind: "pause_requested",
+    idempotencyKey: "writable-loss-stop",
+  });
+  const recorded = await record(proof, { status: "interrupted" });
+  const cold = createRunStore({ stateRoot: f.stateRoot, ...workerLoss });
+  await assert.rejects(
+    createRunStore({ stateRoot: f.stateRoot }).loadRunHistory(runId),
+    { code: "ERR_INVALID_EVENT_LOG" },
+  );
+  assert.deepEqual((await cold.loadRunHistory(runId)).writableTurnLoss, proof);
+  assert.deepEqual(
+    recorded.observations.attempts.at(-1).writableTurnLoss,
+    proof,
+  );
+  assert.equal(
+    projectObservations(recorded).attempts.at(-1).writableTurnLoss,
+    undefined,
+  );
+  await assert.rejects(
+    f.store.startObservationAttempt(f.lease, selected),
+    /observations are invalid/u,
+  );
+  await assert.rejects(
+    record({
+      ...proof,
+      failure: { ...proof.failure, failureClass: "app_server_stdout_fault" },
+    }),
+    /observations are invalid/u,
+  );
+  assert.throws(
+    () => normalizeObservationState({ ...recorded, schemaVersion: 29 }),
+    /observations are invalid/u,
+  );
+  const forged = structuredClone(recorded);
+  forged.observations.attempts.at(-1).writableTurnLoss.failure.failureClass =
+    "app_server_stdout_fault";
+  assert.throws(
+    () => assertObservationContinuity(recorded, forged),
+    /observations are invalid/u,
+  );
+
+  const settleStop = (workflowState, pause) =>
+    f.store.settleCheckpoint(f.lease, (current) => ({
+      patch: {
+        activeTurn: null,
+        pipelineState: {
+          ...current.pipelineState,
+          workflowState: "WAITING_FOR_USER",
+        },
+        pause: {
+          reason: "operator_paused",
+          resumeAction: null,
+          operatorResume: {
+            workflowState,
+            pause,
+            activeTurn: null,
+          },
+        },
+      },
+      activity: {
+        actor: "runner",
+        phase: "stop",
+        kind: "reconciled",
+        message: "Test pause reconciled.",
+      },
+    }));
+  const eventsPath = join(f.directoryPath, "events.jsonl");
+  const prefix = await readFile(eventsPath, "utf8");
+  await assert.rejects(settleStop("IMPLEMENT", null), {
+    code: "ERR_INVALID_EVENT_LOG",
+  });
+  assert.equal(await readFile(eventsPath, "utf8"), prefix);
+  const stopped = await settleStop("WAITING_FOR_USER", {
+    reason: "workspace_changed",
+    code: "ERR_WORKSPACE_DRIFT",
+  });
+  assert.equal(stopped.activeTurn, null);
+  assert.equal(stopped.pause.operatorResume.pause.reason, "workspace_changed");
+
+  const original = await readFile(eventsPath, "utf8");
+  const forgedEvent = JSON.parse(original.slice(prefix.length));
+  forgedEvent.state.pause.operatorResume.workflowState = "IMPLEMENT";
+  forgedEvent.state.pause.operatorResume.pause = null;
+  await writeFile(eventsPath, `${prefix}${JSON.stringify(forgedEvent)}\n`);
+  const statePath = join(f.directoryPath, "state.json");
+  await writeFile(statePath, JSON.stringify(forgedEvent.state));
+  try {
+    await assert.rejects(
+      createRunStore({ stateRoot: f.stateRoot, ...workerLoss }).loadRun(runId),
+      { code: "ERR_INVALID_EVENT_LOG" },
+    );
+  } finally {
+    await writeFile(eventsPath, original);
+    await writeFile(statePath, JSON.stringify(stopped));
+  }
+});
 
 test("runner identities reject stale callbacks and retain failed and interrupted evidence across replacement", async (t) => {
   const f = await fixture(t);
@@ -683,6 +857,191 @@ test("recovery defers observation retirement until process and resource ownershi
   assert.deepEqual(recovered.pipelineState, owned.pipelineState);
 });
 
+test("only a guarded settlement retires the cleared turn's own settled attempt", async (t) => {
+  const clear = (f, options) =>
+    f.store.transitionRun(
+      f.lease,
+      { activeTurn: null },
+      {
+        activity: {
+          actor: "runner",
+          phase: "implement",
+          kind: "failed",
+          message: "Settled.",
+        },
+      },
+      options,
+    );
+  const settledEvent = async (f) => {
+    const event = (
+      await createRunStore({ stateRoot: f.stateRoot }).loadRunHistory(
+        f.state.runId,
+      )
+    ).events.at(-1);
+    assert.equal(event.state.activeTurn, null);
+    return event;
+  };
+  const retire = { retireTurnObservation: true };
+
+  const settled = await fixture(t);
+  const open = await settled.store.startObservationAttempt(
+    settled.lease,
+    selected,
+  );
+  await clear(settled, retire);
+  const retired = (await settledEvent(settled)).state;
+  assert.deepEqual(retired.observations.attempts, [
+    {
+      ...open.observations.attempts[0],
+      status: "interrupted",
+      accounting: "incomplete",
+    },
+  ]);
+
+  const replaced = await fixture(t);
+  const earlier = await replaced.store.startObservationAttempt(
+    replaced.lease,
+    selected,
+  );
+  await replaced.store.startAgentTurn(
+    replaced.lease,
+    { role: "worker", phase: "implement" },
+    {
+      activity: {
+        actor: "worker",
+        phase: "implement",
+        kind: "turn-started",
+        message: "Worker restarted.",
+      },
+    },
+  );
+  await clear(replaced, retire);
+  assert.deepEqual(
+    (await settledEvent(replaced)).state.observations,
+    earlier.observations,
+  );
+
+  const retained = await fixture(t);
+  const resourceAttempt = await retained.store.startObservationAttempt(
+    retained.lease,
+    selected,
+  );
+  await retained.store.recordExecutionResource(retained.lease, {
+    id: "22222222-2222-4222-8222-222222222222",
+    hostname: "fixture-host",
+    commandIdentity: "a".repeat(64),
+    phase: "allocating",
+    root: { path: retained.stateRoot, device: "1", inode: "1" },
+    directory: null,
+  });
+  await clear(retained, retire);
+  assert.deepEqual(
+    (await settledEvent(retained)).state.observations,
+    resourceAttempt.observations,
+  );
+  await retained.store.recordExecutionResource(retained.lease, null);
+
+  const unguarded = await fixture(t);
+  const pending = await unguarded.store.startObservationAttempt(
+    unguarded.lease,
+    selected,
+  );
+  await clear(unguarded);
+  assert.deepEqual(
+    (await settledEvent(unguarded)).state.observations,
+    pending.observations,
+  );
+  await assert.rejects(clear(unguarded, retire), {
+    code: "ERR_INVALID_AGENT_TURN",
+  });
+
+  const mismatched = await fixture(t);
+  const workerAttempt = await mismatched.store.startObservationAttempt(
+    mismatched.lease,
+    selected,
+  );
+  await assert.rejects(
+    mismatched.store.transitionRun(
+      mismatched.lease,
+      { pipelineState: { workflowState: "CONFIRM" } },
+      {},
+      retire,
+    ),
+    { code: "ERR_INVALID_AGENT_TURN" },
+  );
+  const reviewing = await mismatched.store.startAgentTurn(
+    mismatched.lease,
+    { role: "reviewer", phase: "review" },
+    {
+      activity: {
+        actor: "reviewer",
+        phase: "review",
+        kind: "turn-started",
+        message: "Reviewer started.",
+      },
+    },
+  );
+  await clear(mismatched, retire);
+  assert.deepEqual(
+    (await settledEvent(mismatched)).state.observations,
+    workerAttempt.observations,
+  );
+  // The public API cannot open an attempt under another role's turn, so the
+  // role binding alone is also checked on a synthetic leased state.
+  const ownStart = { previousRevision: mismatched.state.revision };
+  assert.deepEqual(
+    activeTurnAttempt(
+      { ...reviewing, activeTurn: { role: "worker", phase: "implement" } },
+      ownStart,
+    ),
+    workerAttempt.observations.attempts[0],
+  );
+  assert.equal(activeTurnAttempt(reviewing, ownStart), null);
+});
+
+test("a pre-append validator sees an immutable leased predecessor and appends nothing on rejection", async (t) => {
+  const f = await fixture(t);
+  const leased = await f.store.startObservationAttempt(f.lease, selected);
+  const reader = () => createRunStore({ stateRoot: f.stateRoot });
+  const eventCount = async () =>
+    (await reader().loadRunHistory(f.state.runId)).events.length;
+  const before = await eventCount();
+  const patch = { pipelineState: { workflowState: "CONFIRM" } };
+  let observed;
+  await assert.rejects(
+    f.store.transitionRun(
+      f.lease,
+      patch,
+      {},
+      {
+        validate(next, previous) {
+          observed = previous;
+          previous.activeTurn.role = "reviewer";
+        },
+      },
+    ),
+    TypeError,
+  );
+  assert.ok(Object.isFrozen(observed.observations.attempts[0]));
+  assert.deepEqual(observed, leased);
+  const failure = new Error("Rejected settlement.");
+  await assert.rejects(
+    f.store.transitionRun(
+      f.lease,
+      patch,
+      {},
+      {
+        validate() {
+          throw failure;
+        },
+      },
+    ),
+    (cause) => cause === failure,
+  );
+  assert.equal(await eventCount(), before);
+  assert.deepEqual(await reader().loadRun(f.state.runId), leased);
+});
+
 test("legacy absence migrates without inventing observations or rewriting historical events", async (t) => {
   const f = await fixture(t);
   const eventsPath = join(f.directoryPath, "events.jsonl"),
@@ -973,4 +1332,92 @@ test("terminal ownership diagnostics survive cold journal reconstruction and can
       .ownershipDiagnostic,
     null,
   );
+});
+
+test("only an execution-52 read-only reply keeps a private turn-bound response binding", async (t) => {
+  const digest = "b".repeat(64);
+  const attempt = async (
+    f,
+    { checkpoint = "confirm:read-only:1", shift = 0 } = {},
+  ) => {
+    let binding;
+    const response = await runObservedAttempt({
+      runStore: f.store,
+      lease: f.lease,
+      role: "worker",
+      checkpoint,
+      request: { prompt: "Confirm the synthetic evidence." },
+      operation: async () => ({ structured: { status: "APPROVED" } }),
+      bindResponse: async (_started, reply, attemptId) => {
+        assert.deepEqual(reply.structured, { status: "APPROVED" });
+        binding = {
+          turnStartRevision: f.turnStart.revision + shift,
+          attemptId,
+          digest,
+        };
+        return binding;
+      },
+    }).catch((cause) => cause);
+    return { response, binding };
+  };
+
+  const current = await fixture(t, { pipelineStateVersion: 52 });
+  const { response, binding } = await attempt(current);
+  assert.deepEqual(response.responseBinding, binding);
+  for (const store of [
+    current.store,
+    createRunStore({ stateRoot: current.stateRoot }),
+  ]) {
+    const run = await store.loadRun(current.state.runId);
+    const recorded = run.observations.attempts.at(-1);
+    assert.equal(recorded.status, "completed");
+    assert.deepEqual(recorded.responseBinding, binding);
+    assert.doesNotMatch(JSON.stringify(projectObservations(run)), /b{64}/u);
+  }
+
+  for (const [options, version] of [
+    [{}, 51],
+    [{ shift: 1 }, 52],
+    [{ checkpoint: selected.checkpoint }, 52],
+  ]) {
+    const f = await fixture(t, { pipelineStateVersion: version });
+    const { response: refused } = await attempt(f, options);
+    assert.equal(refused.code, "ERR_EXECUTION_RECEIPT_UNPUBLISHED");
+    const run = await f.store.loadRun(f.state.runId);
+    assert.equal(
+      Object.hasOwn(run.observations.attempts.at(-1), "responseBinding"),
+      false,
+    );
+  }
+});
+
+test("a completion callback cannot recover a bound reply from changed journal bytes", async (t) => {
+  const f = await fixture(t, { pipelineStateVersion: 52 });
+  const path = join(f.directoryPath, "events.jsonl");
+  await assert.rejects(
+    runObservedAttempt({
+      runStore: f.store,
+      lease: f.lease,
+      role: "worker",
+      checkpoint: "confirm:read-only:1",
+      request: { prompt: "Confirm the synthetic evidence." },
+      operation: async () => ({ structured: { status: "APPROVED" } }),
+      bindResponse: (_started, _reply, attemptId) => ({
+        turnStartRevision: f.turnStart.revision,
+        attemptId,
+        digest: "b".repeat(64),
+      }),
+      async publish(activity) {
+        if (activity.kind !== "completed") return;
+        const lines = (await readFile(path, "utf8")).split("\n");
+        lines[0] += " ";
+        await writeFile(path, lines.join("\n"));
+        throw new Error("Observation notification interrupted.");
+      },
+    }),
+    { code: "ERR_EXECUTION_RECEIPT_UNPUBLISHED" },
+  );
+  const run = await f.store.loadRun(f.state.runId);
+  assert.deepEqual(run.activeTurn, f.turnStart.activeTurn);
+  assert.equal(run.observations.attempts.at(-1).status, "completed");
 });

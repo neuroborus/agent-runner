@@ -110,3 +110,38 @@ attempt. The version-10 migration initializes metadata without moving checkpoint
 inferring old rejection output, or replaying pending or completed staging effects.
 The existing polishing malformed-output correction budget and index restrictions
 remain unchanged.
+
+Polishing state version 26 adds a null stagnation correction to version-25
+state. Migration verifies any pending clarification append against the original
+checkpoint fingerprint and recomputes that fingerprint for the new shape.
+The version-23 migration rebinds a pending append the same way after adding the
+clarification root. The append payload, infrastructure fingerprint and both
+transcript hashes stay bound. Cold replay reconstructs the migrated predecessor
+through every skipped migration step, so an older run with a pending append can
+move to version 26 in one transition, and compares the full normalized run,
+allowing only the shared envelope migration and journal metadata, before using
+it for catalog continuity. Live verification and recovery run later under
+leases. Closed runs remain closed, and saved version-25
+catalog continuations keep their checkpoint through eligible dispatch.
+
+Polishing state version 27 adds `polishStarted` and a null completion-report
+restatement record to version-26 state. Migration rejects either field already
+present, sets `polishStarted` so no legacy run qualifies for the restatement
+offer, and rebinds a pending append through the same verification. Append and
+stagnation digests omit both fields, so version-26 digests stay byte-stable.
+Cold replay migrates each event's predecessor only to that event's own
+pipeline state version.
+
+### Polishing version 28
+
+Version 28 gives terminal completion an explicit no-change receipt and retains
+sticky prior-staging provenance. Historical versions cannot populate these
+fields. A migrated run has no initial index bytes or empty completion proof.
+Resolve operator wrappers and paused resume checkpoints before classifying
+legacy handoffs, staged completion, and possible earlier rediscovery. Rebind
+pending clarification appends during migration while retaining historical
+restatement and stagnation digests. Live migration and replay check all three
+completion fields against the descriptor-derived upgrade, including direct
+upgrades from old checkpoints without a pending append. Replay checks each
+event at its own version. The release compatibility descriptor advances with
+the pipeline.

@@ -46,6 +46,12 @@ acceptance. Ordinary or slow results do not establish native acceptance.
 Read the [native output acceptance](testing/native-acceptance.md#operator-owned-codex-file-output-acceptance)
 for its separate operator ownership and evidence limits.
 
+## Codex writable scratch acceptance
+
+Read [Codex writable scratch acceptance](testing/native-acceptance.md#codex-writable-scratch-acceptance)
+for focused development coverage and the separate installed, model-free native
+gate.
+
 ## Ownership diagnostic acceptance
 
 Read [ownership diagnostic acceptance](testing/native-acceptance.md#ownership-diagnostic-acceptance)

@@ -45,10 +45,35 @@ which reconciliation wraps once as `operator_canceled` without provider work.
 
 Writable partial changes advance the baseline only after the unchanged-index
 and Git-control checks pass. They invalidate candidate, finalization, and
-confirmation evidence and charge actual correction work once. A request racing
-`HANDOFF` performs inspection only: a fully staged accepted result is accounted
-as completed, a fully staged result that fails the late staged hygiene check
-takes the terminal `handoff_whitespace_rejected` disposition, an untouched
-handoff remains pending, and an ambiguous index
-retains a safety blocker. Stop reconciliation never stages or commits; resume
-never restages an already verified handoff.
+confirmation evidence, clear a spent or pending finalization correction bound
+to the earlier content, and charge actual correction work once. A stop racing `HANDOFF` inspects saved effects only.
+It settles verified staged completion or a verified staged whitespace
+rejection, retains untouched work pending, and preserves uncertainty or
+contamination as safety blockers. A stop that wins before the serialized
+no-change append retains `CONFIRM`. An appended completion remains durable.
+See [the handoff contract](handoff.md) for proof and recovery rules.
+
+A stop over a restatement offer retains it unconsumed; over a consumed
+[restatement](workflow.md#completion-report-restatement) it keeps existing
+contamination, reconciles and retires an active turn read-only, checks inputs
+and publishes recorded configuration refusal evidence, without dispatching.
+Settlement keeps a safety stop published there, such as changed inputs, ahead
+of a configuration failure observed by the same stop. A cleanup failure keeps
+custody and the pending stop recoverable under the retained lease.
+
+## Clarification Freeze Checks
+
+A failed READY freeze or refreeze precheck is a `FAILED` `internal_failure`
+that may persist one Runner-owned `clarificationCheck` label:
+`control_listing_race_repeated`, `control_binding_changed`,
+`protected_overlap`, `transcript_not_ignored` or `control_inspection`. The
+field is exclusive with output `diagnostic` and adapter `diagnosticClass`;
+legacy and plain failures omit it. Its projection appends
+`Clarification check: <label>.`, states that the failed freeze attempt changed
+no transcript, index or Git state while earlier authorized transcript edits are
+retained, and gives static guidance ending with "then start a new polishing
+run": stop concurrent Git, IDE or provider-control writers; verify that Git
+metadata, pointers, artifact parents and provider controls are intact; remove
+the conflicting control or alias or choose another artifact root; restore an
+ignore rule covering the artifact root and untrack the transcript, because Agent
+Runner never edits ignore rules; or restore the protected controls.

@@ -4,20 +4,54 @@ import { lstat, mkdir, open, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
+import { assertGitSnapshot } from "../git/index.js";
 import {
   atomicWriteFile,
   openRegularFile,
-  readStableText,
+  readStableFile,
   syncDirectory,
 } from "./files.js";
 import { assertRunId, deepFreeze, preservationError } from "./validation.js";
 
 const MAX_MANIFEST_BYTES = 16 * 1024 * 1024;
+const STABLE_FIELDS = [
+  "dev",
+  "ino",
+  "mode",
+  "uid",
+  "gid",
+  "nlink",
+  "size",
+  "mtimeNs",
+  "ctimeNs",
+];
+const DECIMAL = /^(?:0|[1-9][0-9]*)$/u;
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const identity = (stat) => ({
   device: String(stat.dev),
   inode: String(stat.ino),
 });
+const linkOf = ({ fileId, hash, identity: recordIdentity }) => ({
+  fileId,
+  hash,
+  identity: recordIdentity,
+});
+const recordPath = (runDirectory, fileId) =>
+  join(runDirectory, `.preservation-record-${fileId}.json`);
+const isObject = (value) =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+const hasKeys = (value, keys) =>
+  isObject(value) && Object.keys(value).sort().join() === keys;
+const isDecimal = (value) => typeof value === "string" && DECIMAL.test(value);
+const isIdentity = (value) =>
+  hasKeys(value, "device,inode") &&
+  isDecimal(value.device) &&
+  isDecimal(value.inode);
+const isSafeRelativePath = (path) =>
+  path.length > 0 &&
+  !path.includes("\0") &&
+  !path.startsWith("/") &&
+  path.split("/").every((part) => !["", ".", ".."].includes(part));
 function fail() {
   throw preservationError();
 }
@@ -58,29 +92,33 @@ async function withDirectory(path, expected, operation) {
   }
 }
 
+// The pin is the path metadata proven to describe the hashed bytes.
 async function readJson(path, expectedHash = null, expectedIdentity = null) {
   try {
-    const before = await lstat(path, { bigint: true });
+    const { text, metadata } = await readStableFile(path, MAX_MANIFEST_BYTES);
     if (
-      !before.isFile() ||
-      before.nlink !== 1n ||
-      before.uid !== BigInt(process.getuid()) ||
-      (before.mode & 0o777n) !== 0o600n
+      !metadata.isFile() ||
+      metadata.nlink !== 1n ||
+      metadata.uid !== BigInt(process.getuid()) ||
+      (metadata.mode & 0o777n) !== 0o600n ||
+      (expectedIdentity !== null &&
+        !isDeepStrictEqual(identity(metadata), expectedIdentity)) ||
+      (expectedHash !== null && digest(text) !== expectedHash)
     )
       fail();
-    if (
-      expectedIdentity !== null &&
-      !isDeepStrictEqual(identity(before), expectedIdentity)
-    )
-      fail();
-    const source = await readStableText(path, MAX_MANIFEST_BYTES);
-    const after = await lstat(path, { bigint: true });
-    if (
-      !isDeepStrictEqual(identity(before), identity(after)) ||
-      (expectedHash !== null && digest(source) !== expectedHash)
-    )
-      fail();
-    return JSON.parse(source);
+    return { value: JSON.parse(text), pin: { path, metadata } };
+  } catch (cause) {
+    throw preservationError(cause);
+  }
+}
+
+// A fresh stat is never proof; it only confirms that pinned evidence survives.
+async function assertPinned(pins) {
+  try {
+    for (const { path, metadata } of pins) {
+      const current = await lstat(path, { bigint: true });
+      if (STABLE_FIELDS.some((key) => current[key] !== metadata[key])) fail();
+    }
   } catch (cause) {
     throw preservationError(cause);
   }
@@ -91,6 +129,116 @@ async function writeJson(path, value) {
   if (Buffer.byteLength(source) > MAX_MANIFEST_BYTES) fail();
   await atomicWriteFile(path, source);
   return digest(source);
+}
+
+async function writeRecord(runDirectory, record) {
+  const fileId = randomUUID();
+  const path = recordPath(runDirectory, fileId);
+  const hash = await writeJson(path, record);
+  const { pin } = await readJson(path, hash);
+  return { link: { fileId, hash, identity: identity(pin.metadata) }, pin };
+}
+
+function assertRecordLink(link) {
+  if (
+    !hasKeys(link, "fileId,hash,identity") ||
+    typeof link.hash !== "string" ||
+    !/^[a-f0-9]{64}$/u.test(link.hash) ||
+    !isIdentity(link.identity)
+  )
+    fail();
+  try {
+    assertRunId(link.fileId);
+  } catch (cause) {
+    throw preservationError(cause);
+  }
+}
+
+function readLink(runDirectory, link) {
+  assertRecordLink(link);
+  return readJson(
+    recordPath(runDirectory, link.fileId),
+    link.hash,
+    link.identity,
+  );
+}
+
+function assertPreparedEntry(entry) {
+  if (
+    !hasKeys(entry, "ancestors,identity,ready") ||
+    typeof entry.ready !== "boolean" ||
+    (entry.identity === null ? entry.ready : !isIdentity(entry.identity)) ||
+    !isObject(entry.ancestors) ||
+    ![Object.prototype, null].includes(
+      Object.getPrototypeOf(entry.ancestors),
+    ) ||
+    Object.entries(entry.ancestors).some(
+      ([path, binding]) =>
+        !isSafeRelativePath(path) || (binding !== null && !isIdentity(binding)),
+    )
+  )
+    fail();
+}
+
+// Matches the Git writer: identities and readiness are never withdrawn, and
+// only a null parent binding may later become an identity.
+function assertSuccessor(previous, next) {
+  if (
+    (previous.identity !== null &&
+      !isDeepStrictEqual(previous.identity, next.identity)) ||
+    (previous.ready && !next.ready) ||
+    Object.entries(previous.ancestors).some(
+      ([path, binding]) =>
+        !Object.hasOwn(next.ancestors, path) ||
+        (binding !== null && !isDeepStrictEqual(binding, next.ancestors[path])),
+    )
+  )
+    fail();
+}
+
+function writeIndex(key, length) {
+  if (!isDecimal(key) || Number(key) >= length) fail();
+  return Number(key);
+}
+
+// Legacy base, then batches oldest to newest, then the head entry.
+function foldPrepared(layers, length) {
+  const prepared = {};
+  for (const layer of layers) {
+    if (!isObject(layer)) fail();
+    for (const [key, entry] of Object.entries(layer)) {
+      writeIndex(key, length);
+      assertPreparedEntry(entry);
+      if (Object.hasOwn(prepared, key)) assertSuccessor(prepared[key], entry);
+      prepared[key] = entry;
+    }
+  }
+  return prepared;
+}
+
+function assertRestoreIntent(intent, preservationId, request) {
+  if (
+    intent?.schemaVersion !== 1 ||
+    intent.kind !== "restore" ||
+    intent.preservationId !== preservationId ||
+    Object.keys(intent).sort().join() !==
+      "complete,kind,operation,prepared,preservationId,request,result,schemaVersion" ||
+    !isDeepStrictEqual(intent.request, request) ||
+    typeof intent.complete !== "boolean" ||
+    !intent.prepared ||
+    !isDeepStrictEqual(intent.operation?.snapshot, request.expectedSnapshot) ||
+    !Array.isArray(intent.operation.writes)
+  )
+    fail();
+}
+
+function assertRestoredSnapshot(result, projectPath) {
+  try {
+    assertGitSnapshot(result);
+  } catch (cause) {
+    throw preservationError(cause);
+  }
+  if (result.projectPath !== projectPath) fail();
 }
 
 function protectedPaths(state) {
@@ -118,36 +266,28 @@ export function createPreservationStore({
       (entry) => entry.id === id,
     );
     if (!reference) return null;
-    return readJson(
-      join(runDirectory, `.preservation-record-${reference.fileId}.json`),
-      reference.hash,
-      reference.identity,
-    );
+    return {
+      ...(await readJson(
+        recordPath(runDirectory, reference.fileId),
+        reference.hash,
+        reference.identity,
+      )),
+      reference,
+    };
   }
 
-  async function persistRecord(session, id, record) {
-    const fileId = randomUUID();
-    const path = join(
-      session.runDirectory,
-      `.preservation-record-${fileId}.json`,
-    );
-    const hash = await writeJson(path, record);
-    const reference = {
-      id,
-      fileId,
-      hash,
-      identity: identity(await lstat(path, { bigint: true })),
-    };
-    await readJson(path, hash, reference.identity);
+  // Unpublished files grant nothing. `beforePublish` receives the readback pin.
+  async function persistRecord(session, id, record, beforePublish) {
+    const { link, pin } = await writeRecord(session.runDirectory, record);
+    await beforePublish?.(pin);
+    const reference = { id, ...link };
     await session.publish(reference);
-    return reference;
+    return { reference, pin };
   }
 
   async function load(runDirectory, state, id) {
-    const record = await readRecord(runDirectory, state, id);
-    const reference = state.preservationRecords.find(
-      (entry) => entry.id === id,
-    );
+    const { value: record, reference } =
+      (await readRecord(runDirectory, state, id)) ?? {};
     if (
       !record ||
       record.kind !== "capture" ||
@@ -229,7 +369,7 @@ export function createPreservationStore({
     async function assertRecordUnchanged() {
       const { runDirectory, reference } = saved;
       await readJson(
-        join(runDirectory, `.preservation-record-${reference.fileId}.json`),
+        recordPath(runDirectory, reference.fileId),
         reference.hash,
         reference.identity,
       );
@@ -251,8 +391,10 @@ export function createPreservationStore({
     const manifestStat = await lstat(manifestPath, { bigint: true });
     if (!isDeepStrictEqual(identity(manifestStat), ready.manifestIdentity))
       fail();
-    const payload = await withDirectory(path, ready.identity, (root) =>
-      readJson(join(root, "manifest.json"), ready.manifestHash),
+    const { value: payload } = await withDirectory(
+      path,
+      ready.identity,
+      (root) => readJson(join(root, "manifest.json"), ready.manifestHash),
     );
     if (
       !payload ||
@@ -276,17 +418,7 @@ export function createPreservationStore({
       );
       if (
         current === null ||
-        [
-          "dev",
-          "ino",
-          "mode",
-          "uid",
-          "gid",
-          "nlink",
-          "size",
-          "mtimeNs",
-          "ctimeNs",
-        ].some((key) => manifestStat[key] !== current[key])
+        STABLE_FIELDS.some((key) => manifestStat[key] !== current[key])
       )
         fail();
     }
@@ -365,11 +497,11 @@ export function createPreservationStore({
             ready: null,
           },
         };
-        saved.reference = await persistRecord(
+        ({ reference: saved.reference } = await persistRecord(
           session,
           preservationId,
           saved.record,
-        );
+        ));
       }
       if (saved.record.ready === null) {
         await onBoundary({ phase: "capture-intent", preservationId });
@@ -384,7 +516,7 @@ export function createPreservationStore({
             directoryId,
             identity: await directoryIdentity(path),
           };
-          const reference = await persistRecord(
+          const { reference } = await persistRecord(
             session,
             preservationId,
             record,
@@ -433,13 +565,116 @@ export function createPreservationStore({
         await verified({ ...saved, record });
         await directoryIdentity(saved.path, saved.record.identity);
         await syncDirectory(saved.path);
-        saved.reference = await persistRecord(session, preservationId, record);
+        ({ reference: saved.reference } = await persistRecord(
+          session,
+          preservationId,
+          record,
+        ));
         saved.record = record;
         await onBoundary({ phase: "captured", preservationId });
       }
       await verified(saved);
       return deepFreeze(structuredClone(saved.record));
     });
+  }
+
+  // Each head depends on the intent plus logarithmic settled batches. Every
+  // dependency is read once by hash and pinned before application resumes.
+  async function loadRestoration(runDirectory, published, id, request) {
+    const { value: head, pin, reference } = published;
+    if (head?.kind === "restore") {
+      assertRestoreIntent(head, id, request);
+      if (head.complete)
+        return { complete: true, result: head.result, pins: [pin] };
+      return {
+        complete: false,
+        intent: { record: head, link: linkOf(reference), pin },
+        head: null,
+        batches: [],
+        prepared: foldPrepared([head.prepared], head.operation.writes.length),
+      };
+    }
+    const keys = {
+      "restore-checkpoint":
+        "batches,index,intent,kind,prepared,preservationId,schemaVersion",
+      "restore-complete": "intent,kind,preservationId,result,schemaVersion",
+    };
+    if (
+      !isObject(head) ||
+      typeof head.kind !== "string" ||
+      !Object.hasOwn(keys, head.kind) ||
+      !hasKeys(head, keys[head.kind]) ||
+      head.schemaVersion !== 1 ||
+      head.preservationId !== id
+    )
+      fail();
+    const intent = await readLink(runDirectory, head.intent);
+    assertRestoreIntent(intent.value, id, request);
+    if (intent.value.complete) fail();
+    if (head.kind === "restore-complete") {
+      assertRestoredSnapshot(head.result, request.expectedSnapshot.projectPath);
+      return { complete: true, result: head.result, pins: [intent.pin, pin] };
+    }
+    const { length } = intent.value.operation.writes;
+    if (
+      !Number.isSafeInteger(head.index) ||
+      head.index < 0 ||
+      head.index >= length ||
+      !Array.isArray(head.batches)
+    )
+      fail();
+    const batches = [];
+    for (const link of head.batches) {
+      const { value: batch, pin: batchPin } = await readLink(
+        runDirectory,
+        link,
+      );
+      if (
+        !hasKeys(
+          batch,
+          "entries,intent,kind,level,preservationId,schemaVersion",
+        ) ||
+        batch.schemaVersion !== 1 ||
+        batch.kind !== "restore-batch" ||
+        batch.preservationId !== id ||
+        !isDeepStrictEqual(batch.intent, head.intent) ||
+        !Number.isSafeInteger(batch.level) ||
+        batch.level < 0 ||
+        batch.level > Math.ceil(Math.log2(length)) ||
+        !isObject(batch.entries)
+      )
+        fail();
+      const indices = Object.keys(batch.entries).map((key) =>
+        writeIndex(key, length),
+      );
+      if (indices.length !== 2 ** batch.level) fail();
+      const first = indices.reduce((left, right) => Math.min(left, right));
+      const last = indices.reduce((left, right) => Math.max(left, right));
+      const previous = batches.at(-1);
+      // Binary-counter shape: strictly decreasing levels over ordered ranges.
+      if (
+        Object.values(batch.entries).some((entry) => entry?.ready !== true) ||
+        last >= head.index ||
+        (previous !== undefined &&
+          (previous.level <= batch.level || previous.last >= first))
+      )
+        fail();
+      batches.push({ ...batch, first, last, link, pin: batchPin });
+    }
+    return {
+      complete: false,
+      intent: { record: intent.value, link: head.intent, pin: intent.pin },
+      head: { record: head, pin },
+      batches,
+      prepared: foldPrepared(
+        [
+          intent.value.prepared,
+          ...batches.map(({ entries }) => entries),
+          { [head.index]: head.prepared },
+        ],
+        length,
+      ),
+    };
   }
 
   async function restore(
@@ -462,9 +697,12 @@ export function createPreservationStore({
       const saved = await load(runDirectory, state, preservationId);
       const { manifest, storage } = await verified(saved);
       const request = { expectedSnapshot, paths, target };
-      let intent = await readRecord(runDirectory, state, operationId);
-      if (intent === null && reconcileOnly) return null;
-      if (intent === null) {
+      const receipt = (result) =>
+        deepFreeze({ preservationId, operationId, complete: true, result });
+      const published = await readRecord(runDirectory, state, operationId);
+      if (published === null && reconcileOnly) return null;
+      let progress;
+      if (published === null) {
         if (
           expectedSnapshot?.projectPath !== state.projectPath ||
           operationId === preservationId
@@ -477,7 +715,8 @@ export function createPreservationStore({
           target,
           protectedPaths: protectedPaths(state),
         });
-        intent = {
+        // The only record carrying the operation; it is never rewritten.
+        const record = {
           schemaVersion: 1,
           kind: "restore",
           preservationId,
@@ -487,44 +726,121 @@ export function createPreservationStore({
           complete: false,
           result: null,
         };
-        await persistRecord(session, operationId, intent);
-      }
-      if (
-        intent.schemaVersion !== 1 ||
-        intent.kind !== "restore" ||
-        intent.preservationId !== preservationId ||
-        Object.keys(intent).sort().join() !==
-          "complete,kind,operation,prepared,preservationId,request,result,schemaVersion" ||
-        !isDeepStrictEqual(intent.request, request) ||
-        typeof intent.complete !== "boolean" ||
-        !intent.prepared ||
-        !isDeepStrictEqual(intent.operation?.snapshot, expectedSnapshot)
-      )
-        fail();
-      if (intent.complete)
-        return deepFreeze({
-          preservationId,
+        const { reference, pin } = await persistRecord(
+          session,
           operationId,
-          complete: true,
-          result: intent.result,
-        });
+          record,
+          (own) => assertPinned([own]),
+        );
+        await assertPinned([pin]);
+        progress = {
+          intent: { record, link: linkOf(reference), pin },
+          head: null,
+          batches: [],
+          prepared: {},
+        };
+      } else {
+        progress = await loadRestoration(
+          runDirectory,
+          published,
+          preservationId,
+          request,
+        );
+        if (progress.complete) {
+          // The receipt and its intent must survive every read of the replay.
+          await assertPinned(progress.pins);
+          return receipt(progress.result);
+        }
+      }
+      const { length } = progress.intent.record.operation.writes;
+      const assertRestorationUnchanged = (extraPins = []) =>
+        assertPinned([
+          progress.intent.pin,
+          ...(progress.head === null ? [] : [progress.head.pin]),
+          ...progress.batches.map(({ pin }) => pin),
+          ...extraPins,
+        ]);
+      // A dependency, candidate batch or read-back record that changes before
+      // publication keeps the prior head. After journaling, a failed check stops
+      // the live call while recovery starts from the newly published head.
+      async function publishRecord(record, extraPins = []) {
+        await assertRestorationUnchanged(extraPins);
+        const { pin } = await persistRecord(
+          session,
+          operationId,
+          record,
+          (own) => assertRestorationUnchanged([...extraPins, own]),
+        );
+        await assertRestorationUnchanged([...extraPins, pin]);
+        return pin;
+      }
       await onBoundary({
         phase: "restore-intent",
         preservationId,
         operationId,
       });
       const result = await git.applyRestoration({
-        operation: intent.operation,
+        operation: progress.intent.record.operation,
         operationId,
         signal,
-        readBlob: storage.read,
-        readPrepared: (index) => intent.prepared[index] ?? null,
+        async readBlob(entry) {
+          await assertRestorationUnchanged();
+          const bytes = await storage.read(entry);
+          await assertRestorationUnchanged();
+          return bytes;
+        },
+        readPrepared: (index) => progress.prepared[index] ?? null,
         async recordPrepared(index, preparedEntry) {
-          intent = {
-            ...intent,
-            prepared: { ...intent.prepared, [index]: preparedEntry },
+          writeIndex(String(index), length);
+          assertPreparedEntry(preparedEntry);
+          if (Object.hasOwn(progress.prepared, index))
+            assertSuccessor(progress.prepared[index], preparedEntry);
+          const { head } = progress;
+          const batches = [...progress.batches];
+          const extraPins = [];
+          if (head !== null && index < head.record.index) fail();
+          if (head !== null && index > head.record.index) {
+            // Settle the outgoing entry into exactly one candidate batch.
+            const settled = head.record.index;
+            const entry = head.record.prepared;
+            if (!entry.ready || entry.identity === null) fail();
+            let level = 0;
+            let first = settled;
+            let entries = { [settled]: entry };
+            while (batches.at(-1)?.level === level) {
+              const previous = batches.pop();
+              entries = { ...previous.entries, ...entries };
+              first = previous.first;
+              level += 1;
+            }
+            await assertRestorationUnchanged();
+            const written = await writeRecord(runDirectory, {
+              schemaVersion: 1,
+              kind: "restore-batch",
+              preservationId,
+              intent: progress.intent.link,
+              level,
+              entries,
+            });
+            batches.push({ level, entries, first, last: settled, ...written });
+            extraPins.push(written.pin);
+          }
+          const record = {
+            schemaVersion: 1,
+            kind: "restore-checkpoint",
+            preservationId,
+            intent: progress.intent.link,
+            batches: batches.map(({ link }) => link),
+            index,
+            prepared: preparedEntry,
           };
-          await persistRecord(session, operationId, intent);
+          const pin = await publishRecord(record, extraPins);
+          progress = {
+            ...progress,
+            head: { record, pin },
+            batches,
+            prepared: { ...progress.prepared, [index]: preparedEntry },
+          };
           await onBoundary({
             phase: preparedEntry.ready
               ? "path-prepared"
@@ -535,6 +851,9 @@ export function createPreservationStore({
             operationId,
             index,
           });
+          // Git may create a parent next, so the boundary cannot hand it a
+          // changed checkpoint.
+          await assertRestorationUnchanged();
         },
         onApplied: (index) =>
           onBoundary({
@@ -545,15 +864,18 @@ export function createPreservationStore({
           }),
       });
       await verified(saved);
-      intent = { ...intent, complete: true, result };
-      await persistRecord(session, operationId, intent);
-      await onBoundary({ phase: "restored", preservationId, operationId });
-      return deepFreeze({
+      assertRestoredSnapshot(result, expectedSnapshot.projectPath);
+      const pin = await publishRecord({
+        schemaVersion: 1,
+        kind: "restore-complete",
         preservationId,
-        operationId,
-        complete: true,
+        intent: progress.intent.link,
         result,
       });
+      await onBoundary({ phase: "restored", preservationId, operationId });
+      // The receipt supersedes the checkpoint head and its batches.
+      await assertPinned([progress.intent.pin, pin]);
+      return receipt(result);
     };
     return withLease(
       lease,

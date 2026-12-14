@@ -80,7 +80,7 @@ export function createPreparationService({
       throw new RunStoreError("Compact state changed during inspection.", {
         code: "ERR_UNSAFE_STATE_FILE",
       });
-    const { source } = capture;
+    const source = capture.source.toString("utf8");
     const prefix = prefixes.get(reservation.id);
     if (prefix !== undefined && !source.startsWith(prefix)) invalid();
     const end = source.lastIndexOf("\n") + 1;

@@ -10,9 +10,15 @@ import { normalizeReadOnlySnapshotChanges } from "./git/index.js";
 import {
   createRunStore as createStateRunStore,
   MODEL_CATALOG_RETRY_CODE,
+  matchesRunMigration,
+  normalizeRunMigration,
   RUNTIME_COMPATIBILITY,
 } from "./state/index.js";
-import { projectCapabilityBlockerEvidence } from "./trusted-validation/index.js";
+import {
+  projectCapabilityBlockerEvidence,
+  trustedValidationFailureEvidence,
+} from "./trusted-validation/index.js";
+import { projectSnapshotPause } from "./workspace/index.js";
 
 const PIPELINES = new Map();
 // Root-owned capabilities injected into descriptor projections, so pipelines
@@ -20,6 +26,7 @@ const PIPELINES = new Map();
 const PROJECTION_CAPABILITIES = Object.freeze({
   readOnlySnapshotChanges: normalizeReadOnlySnapshotChanges,
   capabilityBlockerEvidence: projectCapabilityBlockerEvidence,
+  trustedValidationFailureEvidence,
 });
 
 function composePipeline(pipeline) {
@@ -27,7 +34,16 @@ function composePipeline(pipeline) {
     ...pipeline,
     projections: Object.freeze({
       ...pipeline.projections,
-      pause: (run) => pipeline.projections.pause(run, PROJECTION_CAPABILITIES),
+      pause(run) {
+        const projected = pipeline.projections.pause(
+          run,
+          PROJECTION_CAPABILITIES,
+        );
+        return run.workspace?.kind === "directory" &&
+          run.pipelineState.planKind === "custom"
+          ? projectSnapshotPause(run.pause, projected)
+          : projected;
+      },
     }),
   });
 }
@@ -73,6 +89,7 @@ function assertCatalogTransition(
   commitRejection,
   readOnlyAttempt,
   writableAttempt,
+  proof,
 ) {
   const pipeline = getPipeline(previous.pipelineId);
   // Descriptors own exact pause mappings and their retained reservations.
@@ -91,6 +108,8 @@ function assertCatalogTransition(
     commitRejection,
     readOnlyAttempt,
     writableAttempt,
+    normalizeRunMigration,
+    proof,
   );
 }
 
@@ -106,6 +125,117 @@ function readRestatementStart(run) {
   return getPipeline(run.pipelineId)?.readRestatementStart?.(run.pipelineState);
 }
 
+function retainedScratchRestatement(previous, next, activity, binding) {
+  return getPipeline(previous.pipelineId)?.retainedScratchRestatement?.(
+    previous,
+    next,
+    activity,
+    binding,
+  );
+}
+
+// Replays descriptor migrations to the event's version, which may precede the
+// current descriptor validator's state shape.
+export function migratePipelineState(run, version, proof) {
+  const migrations = getPipeline(run.pipelineId)?.migrations;
+  let current = run;
+  while (current.pipelineStateVersion < version) {
+    const migrate = migrations?.[current.pipelineStateVersion];
+    if (typeof migrate !== "function")
+      throw new Error("Pipeline state migration is unavailable.");
+    current = {
+      ...current,
+      pipelineState: migrate(current),
+      pipelineStateVersion: current.pipelineStateVersion + 1,
+    };
+  }
+  return bindPipelineMigration(run, current.pipelineState, version, proof);
+}
+
+function bindPipelineMigration(previous, state, version, proof) {
+  return (
+    getPipeline(previous.pipelineId)?.bindMigrationState?.(
+      previous,
+      state,
+      version,
+      proof,
+    ) ?? state
+  );
+}
+
+// Descriptor checks of a proposed write that report their own live error.
+function assertProposedTransition(
+  previous,
+  next,
+  activity,
+  proof,
+  completedReportRetired,
+  activeTurnStart,
+) {
+  return getPipeline(previous.pipelineId)?.assertProposedTransition?.(
+    previous,
+    next,
+    activity,
+    proof,
+    completedReportRetired,
+    matchesRunMigration,
+    activeTurnStart,
+  );
+}
+
+function assertInitialRun(run) {
+  getPipeline(run.pipelineId)?.assertInitialRun?.(run);
+}
+
+function validatePipelineCheckpoint(run) {
+  getPipeline(run.pipelineId)?.validateCheckpoint?.(run);
+}
+
+function allowsVolatileAbsence(run) {
+  const pipeline = getPipeline(run.pipelineId);
+  try {
+    pipeline?.validateCheckpoint?.(run);
+    return pipeline?.quiescentCheckpoint?.(run) === true;
+  } catch {
+    return false;
+  }
+}
+
+function mayRetireConfigurationGuard(run) {
+  return (
+    getPipeline(run.pipelineId)?.mayRetireConfigurationGuard?.(run) === true
+  );
+}
+
+// Only an opted-in pipeline can bind a native loss, and only at the exact
+// writable checkpoint that it derives from the persisted turn-start state.
+function allowsWritableTurnLoss(run, turn, checkpoint) {
+  const pipeline = getPipeline(run.pipelineId);
+  return (
+    pipeline?.writableTurnLoss === true &&
+    pipeline.writableLossCheckpoint?.(run, turn) === checkpoint
+  );
+}
+
+// Provider recovery fields still bound by a durable pipeline certificate.
+function certifiedProviderEpisodes(run) {
+  return getPipeline(run.pipelineId)?.certifiedProviderEpisodes?.(run) ?? [];
+}
+
+function hasPendingCertificate(run) {
+  return getPipeline(run.pipelineId)?.hasPendingCertificate?.(run) === true;
+}
+
+function hasCertifiedBlocker(run) {
+  const pipeline = getPipeline(run.pipelineId);
+  return (
+    pipeline?.certifiedSettlement !== undefined &&
+    pipeline.retainsWorkspaceBlocker?.(
+      run.pause?.operatorResume?.pause ?? run.pause,
+    ) === true
+  );
+}
+
 export function createRunStore(options) {
   return createStateRunStore({
     ...options,
@@ -113,6 +243,18 @@ export function createRunStore(options) {
     assertCatalogTransition,
     matchesAvailabilityRetirement,
     readRestatementStart,
+    retainedScratchRestatement,
+    migratePipelineState,
+    bindPipelineMigration,
+    assertInitialRun,
+    assertProposedTransition,
+    mayRetireConfigurationGuard,
+    validatePipelineCheckpoint,
+    allowsWritableTurnLoss,
+    allowsVolatileAbsence,
+    certifiedProviderEpisodes,
+    hasPendingCertificate,
+    hasCertifiedBlocker,
   });
 }
 
@@ -126,7 +268,7 @@ export function createDetachedRuntimeCompatibilityToken({
       leftId < rightId ? -1 : leftId > rightId ? 1 : 0,
     );
   const canonicalCompatibility = JSON.stringify({
-    detachedProtocol: 1,
+    detachedProtocol: 2,
     runEnvelope: [
       runtimeCompatibility.runnerVersion,
       runtimeCompatibility.runStateVersion,

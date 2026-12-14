@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import packageMetadata from "../package.json" with { type: "json" };
+import { listValidationFiles } from "../scripts/validation-files.js";
 
 const executeFile = promisify(execFile);
 const REPOSITORY_PATH = fileURLToPath(new URL("../", import.meta.url));
@@ -202,25 +203,14 @@ test("canonical project skills have valid instructions", async () => {
 });
 
 test("product documentation map covers every versionable document once", async () => {
-  const [{ stdout }, documentMap] = await Promise.all([
-    executeFile(
-      "git",
-      [
-        "ls-files",
-        "--cached",
-        "--others",
-        "--exclude-standard",
-        "--",
-        "docs/product",
-      ],
-      { cwd: REPOSITORY_PATH },
-    ),
-    readFile(new URL("../docs/README.md", import.meta.url), "utf8"),
-  ]);
-  const productDocuments = stdout
-    .split("\n")
-    .filter((path) => path.endsWith(".md"))
-    .sort();
+  const documentMap = await readFile(
+    new URL("../docs/README.md", import.meta.url),
+    "utf8",
+  );
+  const { files } = await listValidationFiles(REPOSITORY_PATH);
+  const productDocuments = files.filter(
+    (path) => path.startsWith("docs/product/") && path.endsWith(".md"),
+  );
   const mappedDocuments = [
     ...documentMap.matchAll(/\]\((product\/[^)]+\.md)\)/gu),
   ]

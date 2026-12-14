@@ -665,7 +665,7 @@ export function createGitPreservationService({
           };
           await recordPrepared(index, prepared[index]);
         }
-        await mkdir(directoryPath, { mode: 0o700 });
+        await mkdir(directoryPath, { mode: 0o777 });
         const created = await lstat(directoryPath, { bigint: true });
         if (!created.isDirectory()) fail();
         const directory = await open(

@@ -67,20 +67,23 @@ resume; repair or drift requires a new run without consuming fix or review
 rounds. Bootstrap, validation-migration, and finalization inventories
 use the same deterministic staging-independence policy as plan execution;
 applicable tracked content checks use `HEAD` or explicit trees, and established
-checks are input only to `FINALIZE`. Once candidate convergence has completed
-and finalization plus the distinct mode-specific terminal confirmation bind the
-same staging-independent content and validation-infrastructure fingerprints,
-the pipeline persists `HANDOFF`. Before accepting `PASS`, `FINALIZE` also runs
-the Git capability's read-only `inspectContentHygiene`. It checks tracked
+checks are input only to `FINALIZE`. Before accepting `PASS`, `FINALIZE` also
+runs the Git capability's read-only `inspectContentHygiene`. It checks tracked
 content against `HEAD` and each non-ignored untracked regular file, or each
 indexed one in an unborn repository, against `/dev/null` with literal operands.
 Before and after snapshots bind every control, the content and the index. A
 failure becomes a runner-owned finalization issue on the ordinary repair path.
-The root Git boundary then accepts either an unchanged pre-effect state or an
+Completion requires candidate convergence, passing finalization and the
+distinct mode-specific terminal confirmation over the same staging-independent
+content and validation-infrastructure fingerprints at the final gate.
+Runner persists `HANDOFF` for a proved stageable result. The root Git boundary
+then accepts either an unchanged pre-effect state or an
 already-complete recovered effect, repeats that hygiene inspection and runs
 `git add -A` only for the former, and verifies unchanged content and Git
 controls, a nonempty complete staged set, no unstaged or non-ignored untracked
-remnants, and staged whitespace hygiene before the pipeline can enter `DONE`.
+remnants, and staged whitespace hygiene before it records staged `DONE`.
+A proved empty accepted result can complete with its original index and no
+handoff effect. See the [polishing handoff](../../../pipelines/polishing/docs/handoff.md).
 A pre-add or staged whitespace rejection makes the run terminal `FAILED` with
 `handoff_whitespace_rejected`. The pipeline keeps any index effect and never
 resets, restages or reopens a role checkpoint.
@@ -101,7 +104,21 @@ repairs and semantic review. Bootstrap inventory-reporting and finalization
 
 A selected runner-trusted command is the only exception to agent-side check
 execution during finalization. The runner-derived bootstrap inventory must
-contain its exact configured command.
+contain its exact configured command. The Worker returns the check's exact ID
+and command at its inventory position as `NOT_RUN`, with plain evidence that
+execution is reserved for Runner. If frozen guidance requests the reservation's
+identity, the ordered entry and the selected alias in its evidence identify it.
+The frozen selection and Runner receipt supply the authoritative digest.
+
+Terminal confirmation receives the frozen command-to-identity mapping alongside
+persisted finalization evidence. For each applicable check, the confirming role
+matches the exact ID, command and position. Selected commands require
+`executor: "runner"` and a typed `commandIdentity` equal to the frozen identity
+for that command. Missing, mismatched or unavailable receipts fail closed even
+when historical prose names the expected identity. A typo confined to
+reservation prose leaves a matching receipt valid. Historical reports and
+actual policy disclosures are preserved, and all semantic, applicability,
+path and fingerprint checks still apply.
 
 ## Opaque failure recovery
 

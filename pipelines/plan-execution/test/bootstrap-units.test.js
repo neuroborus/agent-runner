@@ -11,13 +11,19 @@ import {
   createBootstrapWork,
   normalizeBootstrapWork,
   normalizeRepositoryDiscovery,
+  SINGLETON_AFFIRMATION,
+  singletonApplicability,
   subdivideBootstrapWork,
 } from "../src/bootstrap-units.js";
 import {
   APPLICABILITY_BATCH_SCHEMA,
   REPOSITORY_DISCOVERY_SCHEMA,
+  SINGLETON_APPLICABILITY_SCHEMA,
 } from "../src/bootstrap-unit-schemas.js";
-import { deriveValidationSchedule } from "../src/validation-schedule.js";
+import {
+  deriveValidationSchedule,
+  validationEvidenceFingerprint,
+} from "../src/validation-schedule.js";
 import { inspectionRequirements } from "../src/capability-requirements.js";
 import { assertStrictSchema, matchesSchemaSubset } from "./support/index.js";
 
@@ -98,6 +104,17 @@ function batch(work, ids = ["C1", "C2"], index = work.accepted.length) {
 }
 const reload = (work, context, attempt = work.correctionAttempt) =>
   normalizeBootstrapWork(JSON.parse(JSON.stringify(work)), context, attempt);
+// Work saved before the singleton contract carries no response contract.
+const legacy = ({ applicability, ...work }) => work;
+const singletonReady = (work) => ({
+  status: "READY",
+  unitId: work.units[0].id,
+  catalogAffirmation: SINGLETON_AFFIRMATION,
+});
+const bootstrapDiagnostic = (field, constraint) => ({
+  code: "ERR_INVALID_PLAN_EXECUTION_OUTPUT",
+  diagnostic: { field, constraint },
+});
 
 function rejectsChanges(value, changes, normalize) {
   for (const [path, replacement] of changes) {
@@ -188,7 +205,8 @@ test("only complete accepted coverage assembles the original inventory and appli
 test("incomplete final applicability remains repairable within the shared role allowance", () => {
   for (const count of [1, 4]) {
     const context = scope(count);
-    let work = createBootstrapWork(context, discovery(), limits, 0);
+    // The one-step case is a legacy assignment record saved before singletons.
+    let work = legacy(createBootstrapWork(context, discovery(), limits, 0));
     while (work.accepted.length < work.units.length - 1)
       work = acceptBootstrapBatch(context, work, batch(work, ["C1"]));
     const prior = work.accepted;
@@ -395,7 +413,9 @@ test("supplied UTF-8 bytes and deterministic subdivision stay bounded through si
 test("catalog correction consumes the shared role allowance before rediscovery and invalidates coverage", () => {
   const context = scope();
   let work = createBootstrapWork(context, discovery(), limits, 0);
-  work = acceptBootstrapBatch(context, work, batch(work));
+  const firstBatch = batch(work);
+  firstBatch.assignments[1].steps = [1];
+  work = acceptBootstrapBatch(context, work, firstBatch);
   const correction = {
     ...batch(work),
     status: "CATALOG_CORRECTION_REQUIRED",
@@ -420,7 +440,7 @@ test("catalog correction consumes the shared role allowance before rediscovery a
   );
   work = acceptBootstrapBatch(context, work, correction);
   const replacement = discovery();
-  replacement.requiredChecks.push({
+  replacement.requiredChecks.splice(1, 0, {
     id: "C3",
     command: correction.missingCommands[0],
   });
@@ -435,17 +455,121 @@ test("catalog correction consumes the shared role allowance before rediscovery a
   const stripped = structuredClone(replacement);
   stripped.capabilityRequirements = [];
   assert.throws(() => correctBootstrapCatalog(context, work, stripped));
-  const originalUnit = work.units[0].id;
+  const [fast, inserted, extended] = replacement.requiredChecks;
+  for (const requiredChecks of [
+    [extended, inserted, fast],
+    [fast, { ...inserted, id: extended.id }, extended],
+    [{ ...fast, command: "node other.js" }, inserted, extended],
+    [{ ...fast, id: "C4" }, inserted, extended],
+    [
+      ...replacement.requiredChecks,
+      { id: "C4", command: "git diff --cached --check" },
+    ],
+  ]) {
+    assert.throws(() =>
+      correctBootstrapCatalog(context, work, {
+        ...replacement,
+        requiredChecks,
+      }),
+    );
+  }
   work = correctBootstrapCatalog(context, work, replacement);
   assert.equal(work.accepted.length, 0);
-  assert.notEqual(work.units[0].id, originalUnit);
+  assert.notEqual(work.units[0].id, firstBatch.unitId);
   assert.equal(work.correctionAttempt, 1);
   assert.equal(work.pendingCorrection, null);
   assert.throws(() => acceptBootstrapBatch(context, work, correction));
+  assert.throws(() => acceptBootstrapBatch(context, work, firstBatch));
+  assert.deepEqual(work.minimumApplicability, firstBatch.assignments);
+  for (const unit of work.units) {
+    const request = applicabilityRequest(
+      context,
+      work.discovery,
+      unit.start,
+      unit.end,
+      work,
+    );
+    const { binding, catalogFingerprint, requestVersion } = work;
+    const { start, end } = unit;
+    const unitId = validationEvidenceFingerprint({
+      binding,
+      catalogFingerprint,
+      requestVersion: 2,
+      applicability: "batch",
+      minimumFingerprint: validationEvidenceFingerprint(firstBatch.assignments),
+      start,
+      end,
+    });
+    const expected = JSON.stringify({
+      unitId,
+      binding,
+      catalogFingerprint,
+      discovery: work.discovery,
+      steps: context.steps.slice(start - 1, end),
+      requestVersion,
+      minimumApplicability: start === 1 ? firstBatch.assignments : [],
+    });
+    assert.equal(unit.id, unitId);
+    assert.equal(unit.suppliedBytes, Buffer.byteLength(expected));
+    assert.equal(JSON.stringify(request), expected);
+  }
+
+  const weakened = [{ checkId: "C1", steps: [1, 2] }];
+  const later = work.units[1];
+  assert.notEqual(
+    applicabilityRequest(context, work.discovery, later.start, later.end, {
+      requestVersion: work.requestVersion,
+      minimumApplicability: weakened,
+    }).unitId,
+    later.id,
+  );
+  rejectsChanges(
+    work,
+    [
+      ["requestVersion", 1],
+      ["minimumApplicability", weakened],
+      ["minimumApplicability", [...work.minimumApplicability].reverse()],
+      ["minimumApplicability.1.checkId", "C1"],
+      ["minimumApplicability.1.checkId", "C99"],
+      ["minimumApplicability.1.steps", []],
+      ["minimumApplicability.1.steps", [2, 1]],
+      ["minimumApplicability.1.steps", [1, 1]],
+      ["minimumApplicability.1.steps", [5]],
+      ["minimumApplicability.1.unexpected", true],
+    ],
+    (invalid) => reload(invalid, context),
+  );
+  const { requestVersion, minimumApplicability, ...downgraded } = work;
+  assert.throws(() => reload({ ...downgraded, requestVersion }, context));
+  assert.throws(() => reload({ ...downgraded, minimumApplicability }, context));
+  assert.throws(() => reload(downgraded, context));
+
+  // Every command and step still appears, but C2 moved off its accepted step.
+  const moved = batch(work, ["C1", "C3", "C2"]);
+  moved.assignments[2].steps = [2];
+  const priorApplicability = bootstrapDiagnostic(
+    "assignments",
+    "preserve-prior-catalog-applicability",
+  );
+  assert.throws(
+    () => acceptBootstrapBatch(context, work, moved),
+    priorApplicability,
+  );
+  const fabricatedCoverage = [moved, batch(work, ["C1", "C3", "C2"], 1)];
+  assert.throws(
+    () => reload({ ...work, accepted: fabricatedCoverage }, context),
+    priorApplicability,
+  );
+
   work = subdivideBootstrapWork(context, reload(work, context, 1));
+  assert.deepEqual(
+    applicabilityRequest(context, work.discovery, 2, 2, work)
+      .minimumApplicability,
+    [{ checkId: "C1", steps: [2] }],
+  );
   assert.throws(() => consumeBootstrapCorrection(context, work));
   while (work.accepted.length < work.units.length)
-    work = acceptBootstrapBatch(context, work, batch(work, ["C1", "C2", "C3"]));
+    work = acceptBootstrapBatch(context, work, batch(work, ["C1", "C3", "C2"]));
   const inventory = assembleBootstrapInventory(context, work);
   assert.equal(inventory.requiredChecks.length, 3);
   assert.deepEqual(
@@ -459,7 +583,7 @@ test("catalog correction consumes the shared role allowance before rediscovery a
 });
 
 test("invalid-unit correction and aggregate capacity cannot be renewed or truncated by batching", () => {
-  const context = scope(1);
+  const context = scope(2);
   let work = createBootstrapWork(context, discovery(), limits, 0);
   work = consumeBootstrapCorrection(context, work);
   work = acceptBootstrapBatch(context, reload(work, context, 1), batch(work));
@@ -528,4 +652,267 @@ test("invalid-unit correction and aggregate capacity cannot be renewed or trunca
     assert.throws(() => correctBootstrapCatalog(context, full, payload));
     assert.throws(() => createBootstrapWork(context, payload, limits, 0));
   }
+});
+
+test("only a validated original one-step commit plan persists the singleton contract", () => {
+  const context = scope(1);
+  const work = createBootstrapWork(context, discovery(), limits, 0);
+  assert.equal(work.applicability, "singleton");
+  assert.equal(work.units.length, 1);
+  assert.equal(singletonApplicability(context), true);
+  for (const binding of [
+    { ...context.binding, planKind: "custom" },
+    { ...context.binding, effectivePlan: {} },
+  ])
+    assert.equal(singletonApplicability({ ...context, binding }), false);
+  const multiple = scope(2);
+  assert.equal(singletonApplicability(multiple), false);
+  assert.equal(
+    Object.hasOwn(
+      createBootstrapWork(multiple, discovery(), limits, 0),
+      "applicability",
+    ),
+    false,
+  );
+  // A legacy record keeps assignments; reload never reclassifies either record.
+  assert.deepEqual(reload(legacy(work), context), legacy(work));
+  assert.throws(() =>
+    reload({ ...work, applicability: "assignments" }, context),
+  );
+  assert.throws(() =>
+    reload(
+      {
+        ...createBootstrapWork(multiple, discovery(), limits, 0),
+        applicability: "singleton",
+      },
+      multiple,
+    ),
+  );
+  assert.throws(
+    () => acceptBootstrapBatch(context, legacy(work), singletonReady(work)),
+    bootstrapDiagnostic("batch", "exact-bound-unit-result"),
+  );
+  assert.throws(
+    () => acceptBootstrapBatch(context, work, batch(work)),
+    bootstrapDiagnostic("batch", "exact-bound-unit-result"),
+  );
+});
+
+test("a strict singleton READY derives canonical step-1 coverage for every catalog entry", () => {
+  const context = scope(1);
+  let work = createBootstrapWork(context, discovery(), limits, 0);
+  assertStrictSchema(SINGLETON_APPLICABILITY_SCHEMA);
+  const ready = singletonReady(work);
+  assert.ok(
+    matchesSchemaSubset(SINGLETON_APPLICABILITY_SCHEMA, { result: ready }),
+  );
+  assert.ok(
+    !matchesSchemaSubset(SINGLETON_APPLICABILITY_SCHEMA, {
+      result: batch(work),
+    }),
+  );
+  rejectsChanges(
+    ready,
+    [
+      ["unitId", hash("0")],
+      ["catalogAffirmation", "complete"],
+      ["catalogAffirmation", undefined],
+      ["assignments", []],
+      ["status", "toString"],
+      ["status", "CATALOG_CORRECTION_REQUIRED"],
+    ],
+    (value) => acceptBootstrapBatch(context, work, value),
+  );
+  const reviewer = scope(1, { role: "reviewer" });
+  assert.throws(() =>
+    acceptBootstrapBatch(
+      context,
+      work,
+      singletonReady(createBootstrapWork(reviewer, discovery(), limits, 0)),
+    ),
+  );
+  work = acceptBootstrapBatch(context, reload(work, context), ready);
+  assert.deepEqual(work.accepted, [
+    {
+      status: "READY",
+      unitId: ready.unitId,
+      assignments: [
+        { checkId: "C1", steps: [1] },
+        { checkId: "C2", steps: [1] },
+      ],
+      missingCommands: [],
+      missingInfrastructure: [],
+      capabilityRequirements: [],
+      environmentBlockers: [],
+    },
+  ]);
+  const saved = reload(work, context);
+  assert.deepEqual(saved, work);
+  rejectsChanges(
+    saved,
+    [
+      ["accepted.0.assignments", [{ checkId: "C1", steps: [1] }]],
+      ["applicability", "assignments"],
+    ],
+    (value) => reload(value, context),
+  );
+  assert.throws(() => acceptBootstrapBatch(context, saved, ready));
+  const inventory = assembleBootstrapInventory(context, saved);
+  assert.deepEqual(
+    inventory.requiredChecks,
+    discovery().requiredChecks.map((check) => ({ ...check, steps: [1] })),
+  );
+  const payload = discovery();
+  payload.requiredChecks = Array.from({ length: 256 }, (_, index) => ({
+    id: `C${index + 1}`,
+    command: `node validation/check-${index}.js`,
+  }));
+  payload.capabilityRequirements = [];
+  payload.environmentBlockers = [];
+  const full = createBootstrapWork(context, payload, limits, 0);
+  assert.deepEqual(
+    assembleBootstrapInventory(
+      context,
+      acceptBootstrapBatch(context, full, singletonReady(full)),
+    ).requiredChecks.map(({ id, command, steps }) => [id, command, steps]),
+    payload.requiredChecks.map(({ id, command }) => [id, command, [1]]),
+  );
+});
+
+test("singleton out-of-scope and malformed reports gain no coverage under the shared allowance", () => {
+  const context = scope(1);
+  let work = createBootstrapWork(context, discovery(), limits, 0);
+  const report = {
+    status: "OUT_OF_SCOPE_CATALOG_ENTRIES",
+    unitId: work.units[0].id,
+    checkIds: ["C2"],
+  };
+  assert.ok(
+    matchesSchemaSubset(SINGLETON_APPLICABILITY_SCHEMA, { result: report }),
+  );
+  const outOfScope = bootstrapDiagnostic(
+    "checkIds",
+    "pipeline-owned-step-1-catalog",
+  );
+  assert.throws(() => acceptBootstrapBatch(context, work, report), outOfScope);
+  for (const checkIds of [[], ["C3"], ["C2", "C1"], ["C1", "C1"], "C1"])
+    assert.throws(
+      () => acceptBootstrapBatch(context, work, { ...report, checkIds }),
+      bootstrapDiagnostic("checkIds", "unique-catalog-order"),
+    );
+  assert.throws(
+    () => acceptBootstrapBatch(context, work, { ...report, unitId: hash("0") }),
+    bootstrapDiagnostic("batch", "exact-bound-unit-result"),
+  );
+  assert.throws(
+    () => acceptBootstrapBatch(context, work, { ...report, extra: [] }),
+    bootstrapDiagnostic("batch", "exact-bound-unit-result"),
+  );
+  for (const malformed of [
+    null,
+    [],
+    "READY",
+    { ...report, status: 1 },
+    // A JSON-valid object status must not reach property-key conversion.
+    { ...report, status: { toString: null } },
+    { ...report, status: ["READY"] },
+  ])
+    assert.throws(
+      () => acceptBootstrapBatch(context, work, malformed),
+      bootstrapDiagnostic("status", "supported-status"),
+    );
+  work = reload(consumeBootstrapCorrection(context, work), context, 1);
+  assert.equal(work.applicability, "singleton");
+  assert.equal(work.pendingCorrection, "unit");
+  assert.deepEqual(work.accepted, []);
+  assert.throws(() => consumeBootstrapCorrection(context, work));
+  assert.throws(() => acceptBootstrapBatch(context, work, report), outOfScope);
+  work = acceptBootstrapBatch(context, work, singletonReady(work));
+  assert.equal(work.correctionAttempt, 1);
+  assert.equal(work.pendingCorrection, null);
+  assert.deepEqual(
+    assembleBootstrapInventory(context, work).requiredChecks.map(
+      ({ id }) => id,
+    ),
+    ["C1", "C2"],
+  );
+});
+
+test("singleton catalog correction consumes the shared allowance and keeps each record's contract", () => {
+  const context = scope(1);
+  const initial = createBootstrapWork(context, discovery(), limits, 0);
+  const correction = {
+    status: "CATALOG_CORRECTION_REQUIRED",
+    unitId: initial.units[0].id,
+    missingCommands: ["node validation/special.js"],
+    missingInfrastructure: [],
+    capabilityRequirements: [],
+    environmentBlockers: [],
+  };
+  assert.ok(
+    matchesSchemaSubset(SINGLETON_APPLICABILITY_SCHEMA, {
+      result: correction,
+    }),
+  );
+  rejectsChanges(
+    correction,
+    [
+      ["missingCommands", []],
+      ["missingCommands", [discovery().requiredChecks[0].command]],
+      ["assignments", []],
+    ],
+    (value) => acceptBootstrapBatch(context, initial, value),
+  );
+  let work = acceptBootstrapBatch(context, initial, correction);
+  assert.deepEqual(work.catalogCorrection, {
+    ...correction,
+    assignments: [],
+  });
+  assert.deepEqual(reload(work, context), work);
+  const replacement = discovery();
+  replacement.requiredChecks.push({
+    id: "C3",
+    command: correction.missingCommands[0],
+  });
+  assert.throws(() => correctBootstrapCatalog(context, work, replacement));
+  work = reload(consumeBootstrapCorrection(context, work), context, 1);
+  assert.equal(work.pendingCorrection, "catalog");
+  assert.throws(() => correctBootstrapCatalog(context, work, discovery()));
+  const corrected = correctBootstrapCatalog(context, work, replacement);
+  assert.equal(corrected.applicability, "singleton");
+  assert.equal(corrected.correctionAttempt, 1);
+  assert.notEqual(corrected.units[0].id, initial.units[0].id);
+  assert.throws(() => reload(legacy(corrected), context));
+  assert.throws(() => consumeBootstrapCorrection(context, corrected));
+  assert.deepEqual(
+    assembleBootstrapInventory(
+      context,
+      acceptBootstrapBatch(context, corrected, singletonReady(corrected)),
+    ).requiredChecks,
+    replacement.requiredChecks.map((check) => ({ ...check, steps: [1] })),
+  );
+  // Correcting a legacy record replays its assignment contract unchanged.
+  let saved = legacy(initial);
+  saved = acceptBootstrapBatch(context, saved, {
+    ...correction,
+    assignments: [],
+  });
+  saved = reload(consumeBootstrapCorrection(context, saved), context, 1);
+  const replayed = correctBootstrapCatalog(context, saved, replacement);
+  assert.equal(Object.hasOwn(replayed, "applicability"), false);
+  assert.equal(replayed.correctionAttempt, 1);
+  assert.throws(() =>
+    acceptBootstrapBatch(context, replayed, singletonReady(replayed)),
+  );
+  assert.deepEqual(
+    assembleBootstrapInventory(
+      context,
+      acceptBootstrapBatch(
+        context,
+        replayed,
+        batch(replayed, ["C1", "C2", "C3"]),
+      ),
+    ).requiredChecks.map(({ steps }) => steps),
+    [[1], [1], [1]],
+  );
 });

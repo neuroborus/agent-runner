@@ -658,7 +658,12 @@ test("legacy availability migration supplies only the default and no pending epi
       },
     );
     assert.equal(migrated.schemaVersion, RUN_STATE_SCHEMA_VERSION);
-    assert.equal(RUNTIME_COMPATIBILITY_TOKEN, "1:28");
+    const { runnerVersion, runStateVersion } = migrated.runtimeCompatibility;
+    assert.equal(runStateVersion, migrated.schemaVersion);
+    assert.equal(
+      RUNTIME_COMPATIBILITY_TOKEN,
+      `${runnerVersion}:${runStateVersion}`,
+    );
     for (const field of [
       "roles",
       "counters",

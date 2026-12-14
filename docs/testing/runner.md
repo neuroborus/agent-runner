@@ -3,12 +3,12 @@
 Read the affected sections before changing this contract. Use the [topic map](README.md)
 for related owners and required reading routes.
 
-Fast `pipelines/plan-execution/test/writable-result.test.js` owns durable
-checkpoint policy with lightweight existing fixtures: read-only restatement,
-exhaustion and explicit authorization, interruption accounting, unchanged content,
-blocker ownership, unstarted registration recovery, legacy baseline reconciliation,
-custom criterion/output bindings and mode routing. It uses no
-provider or dependency installation. `test/runner-effects.slow.test.js` additionally
+Fast `pipelines/plan-execution/test/writable-result.test.js` owns durable checkpoint
+policy with lightweight fixtures and no provider or dependency installation:
+read-only restatement, explicit retry authorization, unchanged content, blocker
+ownership, unstarted registration recovery, legacy baseline reconciliation, custom
+criterion/output bindings and mode routing. Its slow interruption owner is
+[writable-result recovery](../../pipelines/plan-execution/docs/testing.md#writable-result-recovery). `test/runner-effects.slow.test.js` additionally
 owns real journal reconstruction preserving an earlier accepted commit and the
 candidate through exhausted result recovery, without a duplicate charge or
 commit. Changes to this lifecycle require that slow suite and the complete slow
@@ -41,38 +41,45 @@ reusable unstarted reservation from a consumed invocation requiring reconciliati
 retirement and explicit read-only recovery. A newly authorized repair still passes
 primary convergence, independent candidate review, finalization and distinct
 terminal confirmation before one exact second commit. No sleep, polling, model
-or surviving native session supplies correctness. The focused polishing
-`resolution-correction` journal fixture additionally cold-loads its distinct
+or surviving native session supplies correctness. The slow polishing
+`resolution-recovery` journal fixture additionally cold-loads its distinct
 repair-required/authorized checkpoints and retains unfinished history in terminal
 reconstruction. These development regressions do not replace the complete slow
 gate, separate exact-artifact package-install check or operator acceptance.
 
 ## Deferred workspace preparation
 
-Fast `test/runner-preparation.test.js` owns deferred audit activation through
-real state and workspace services: bounded creation/boundary validation,
-CLI identity before held traversal, cancellation without provider work,
-pause/resume and interrupted capture from frozen inputs, substitution rejection,
-detached readiness before capture and lost-receipt recovery after disconnect,
-and canonical/overlapping lease contention. Controlled events propagate early
-outcomes and always release/settle held operations; there are no sleeps or live
-providers. Existing orchestration, CLI/MCP workflow/control, state/operator-stop
-and effect-recovery slow suites retain their cross-capability coverage.
+Fast `test/runner-preparation.test.js` owns bounded creation/boundary and
+project-overlay validation through real state and workspace services. Slow
+`test/runner-preparation.slow.test.js` owns CLI identity before held traversal,
+durable cancellation before capture or Git membership selection can grant provider
+access, and opaque-exclusion audit completion with issue capture and real-adapter
+normalization (`npm run test:slow -- test/runner-preparation.slow.test.js`). Fast
+`test/state/workspace-preparation.test.js` owns journaled selection, publication,
+and canonical or overlapping lease exclusion. Fast
+`test/workspace/inspection.test.js` owns traversal cancellation, handle cleanup,
+and protected-scope traversal.
 
-That preparation suite also covers explicit Git selection through held capture,
-pause and cold resume, complete unchanged/ignored-tracked/dirty/deleted/untracked
-membership, scoped provider requests, unchanged Git state and later membership
-drift rejection. An independent Git-scope case with distinct Auditor and
-Reviewer fixture backends starts through MCP detached acknowledgement, records
-both provider policies, persists a bounded baseline without per-entry evidence
-at the held clarify turn, pauses there and completes from a cold replacement
-runner through the real `runtimeFor` interface without renewed budgets, then
-rejects later membership drift. Ordinary-directory completion proves opaque
+Slow `test/runner-audit-recovery.slow.test.js` owns frozen-input reconstruction,
+refusal to adopt incomplete capture or substituted inputs, pending legacy
+migration, and refusal to replace a legacy report without publication evidence.
+Its independent Git audit starts through MCP detached acknowledgement and
+records both provider policies. It carries the bounded baseline from held
+clarification through cold completion with unchanged configuration and budgets.
+The exact file-only membership includes unchanged, ignored-tracked, dirty,
+deleted and non-ignored untracked paths. Read-only probes and turns receive that
+scope, and prompts preserve the selection fingerprint across resume. Git state
+stays unchanged, and later membership drift blocks another probe or turn.
+The lazy large-control-tree case separately covers the baseline size regression.
+Slow `test/mcp/control-plane.slow.test.js` owns detached readiness before capture
+and cold lost-receipt repair after disconnect without redispatch. Controlled
+events propagate early outcomes and settle held work on teardown.
+
+The fast ordinary-directory completion case proves opaque
 exclusions, frozen public/report context and deliberate directory-origin issue
 capture. Its issue control-discovery fixture declares an ordinary origin
 independently of the temporary parent's controls; the issue-reporting suite
-retains real enclosing-Git discovery and rejection coverage. A version-25,
-audit-version-6 pending fixture resumes without changing settings or budgets.
+retains real enclosing-Git discovery and rejection coverage.
 Audit publication coverage separately preserves completed legacy report bytes,
 acceptance receipts and histories. Existing workspace/provider suites retain
 control/input/link confinement, corruption and read-only effect denial. CLI,
@@ -82,17 +89,20 @@ valid despite a different runner default, while invalid final combinations and
 individual paths still reject before traversal or probing. The directory
 completion case passes Runner's request through both real adapters' normalization
 and filesystem preparation, using a controlled CLI-capability failure before any
-provider invocation; relative exclusions never enter storage protection. Both
-provider suites cross 256 inspection roots through scoped receipt preparation and
-reject a directory substituted for the final file-only root, retaining the 10,000
-inspection-root bound and the 256-path bounds on other declarations.
+provider invocation; relative exclusions never enter storage protection. Over
+the shared workspace service, the Codex suite crosses 256 inspection roots
+through scoped receipt preparation and rejects a directory substituted for the
+final file-only root; the Claude suite retains its own receipt binding and policy
+rejection. Coverage retains the 10,000 inspection-root bound and the 256-path
+bounds on other declarations.
 The final integrated change requires the complete slow gate; these focused cases
 do not attest unrun slow or opt-in live-provider acceptance.
 
-Fast polishing `convergence-and-review` owns the lazy clean-confirmation cold
-null retry through a reopened run store: its bounded candidate-review diagnostic
-and the latest accepted changed and unchanged check/fix summaries in the next
-primary requests and saved state.
+Slow polishing `recovery-effects.slow.test.js` owns the lazy clean-confirmation
+cold null retry through a reopened run store: its bounded candidate-review
+diagnostic and the latest accepted changed and unchanged check/fix summaries in
+the next primary requests and saved state. Fast polishing
+`convergence-and-review` keeps the in-memory lazy null retry.
 
 Fast polishing `finalization-diagnostics.test.js` owns valid controls and bounded
 field/constraint rejection details, ordered check identities, exact commands,
@@ -105,12 +115,58 @@ coverage. These focused model-free development tests do not replace the
 Runner-owned fast, complete slow and distinct package-install FINALIZE checks
 or subsequent operator-owned native and installed acceptance.
 
+Fast polishing `polish-diagnostics.test.js` owns the initial `POLISH` schema
+patterns and synthetic subset conformance, valid outcome controls, fixed
+field/constraint rejections without rejected values, and the pair allowlist
+reducing unknown identities to `result/semantic-contract`. Its real-Git,
+disk-backed case fails a rejected report terminally with safe Worker edits
+retained, the index and `HEAD` unchanged, and no later turn, then reopens the
+store for redacted CLI/MCP evidence. A saved unknown pair stays readable
+through public Runner status with generic evidence, no resume action and
+unchanged journal bytes; legacy diagnostic-free failures still project none.
+The Runner-owned Codex schema preflight case uses a fake transport and is not
+native provider acceptance.
+
+Fast polishing `polish-report-restatement.test.js` covers the completion-report
+restatement policy. Memory fixtures and a focused real-Git offer case cover
+late offer proofs, deferred probe dispositions, fail-closed outcomes, scope
+stops, binding mismatches, contamination, and transition policy. A controlled
+inactivity deadline uses the actual coordinator. A memory case exercises a
+later writable `POLISH` under a settled record after a product decision and
+interruption.
+
+Slow polishing `polish-report-restatement.slow.test.js` covers real Runner
+and durable store composition, including deferred Runner probes and
+adapter-entry and adapter-exit refusal evidence that survives a lost
+retirement acknowledgement and restored configuration. A catalog
+rejection with exit drift skips catalog retry. The queued refusal read
+receives an injected failure during a consumed attempt, and both ordinary
+`POLISH` guards avoid the read and retain their configuration error.
+Detached MCP retry and settlement after refusals at admission and custody
+cleanup preserve the single Worker call. Pending stops retain refusal
+evidence through failed cleanup, and a cold cancellation preserves an
+unknown guard outcome. Input and contamination stops keep precedence
+through configuration drift, operator stop and resume. Lost consumption
+and child-session acknowledgements settle with zero and one total Worker
+calls, respectively. Live-store and cold-replay cases cover valid report
+proof, candidate binding, renewal and settlement rejection, retained
+safety pauses, and direct legacy migration.
+
+Fast
+`test/state/configuration-refusal.test.js` owns the reserved refusal marker,
+its custody preconditions, replay certification of the exact canonical
+activity, `inspectActiveTurnStart` and detached-dispatch retryability. Slow
+`test/mcp/control-plane.slow.test.js` proves that refusal evidence written by
+a detached child during admission or cleanup keeps the same idempotency key
+retryable. `test/runner-stagnation-effects.slow.test.js` keeps legacy
+polishing fixtures on the current descriptor version.
+
 Fast polishing `resolution-correction` owns finding-resolution report recovery
 in independent and combined modes: one fresh read-only restatement after an
 invalid, lost or interrupted report, once-only fix charges, operator-stop
 settlement, blocked, product-decision, drift and exhaustion stops, and the
-explicit null retry. That suite also owns the
-[cold repair continuation](#interrupted-finding-repair-continuation) fixture.
+explicit null retry. Slow `resolution-recovery` owns the blocked cold retry,
+lost-acknowledgement and [cold repair continuation](#interrupted-finding-repair-continuation) fixtures.
 `contracts-and-migrations` owns the version-20 checkpoint validator, migration
 and diagnostic allowlist.
 
@@ -237,34 +293,37 @@ finding decisions or, in plan execution, replace custom criterion evidence.
 The regressions reject a generic failure at the matching checkpoint, a
 completed attempt even if another failure follows, another checkpoint and a
 failure with possible effects. They recover the exact checkpoint after a valid
-miss. Cold resume and stop regressions preserve both pipelines' original baselines,
-reservations, and counters on drift after a recorded no-effect rejection.
-A previous attempt at the same checkpoint cannot guard a later turn.
+miss. A previous attempt at the same checkpoint cannot guard a later turn.
+Slow `test/integration/availability-cold-recovery.slow.test.js` uses disk-backed journal and
+lease recovery with fixture Git: cold resume and stop preserve both pipelines' original
+baselines, reservations, and counters on drift after a recorded no-effect rejection, and a
+cold terminal `CONFIRM` catalog retry pauses on ignored infrastructure drift (run `npm run test:slow -- test/integration/availability-cold-recovery.slow.test.js`). With the
+same recovery, slow `test/integration/availability-stop-restatement.slow.test.js` rejects or retains a catalog restatement during stop: cancel and drift settle at reconciliation, and retry
+resumes from the operator pause and continues the same catalog restatement (run `npm run test:slow -- test/integration/availability-stop-restatement.slow.test.js`).
+Slow `test/runner-catalog-journal.slow.test.js` owns the disk-backed catalog journal matrices: reservation, proof, correction, guidance and scope
+admission and replay, COMMIT stop proofs and validation-migration arbitration (run `npm run test:slow -- test/runner-catalog-journal.slow.test.js`).
 The read-only restatement regressions reject generic, stale or mismatched
 attempts and preserve the candidate, frozen inputs, consumed reservation and
 recovery accounting from the first catalog pause through dispatch.
-Both coding pipelines pause on live validation-infrastructure drift before
-dispatching a saved candidate-review correction, preserving it and its allowance.
 Fast regressions also cover retained audit reservations
 and read-only restatement continuations after authentication,
 output exhaustion, availability backoff and inactivity. They cover lost
 acknowledgements when both coding pipelines resume a catalog retry after an
 environment pause and when polishing publishes or retires a reconciled finding
-resolution, including a no-effect miss with spent reconstruction. Both coding
-pipelines reject validation-infrastructure drift on initial candidate-review
-catalog retry before dispatch, during settlement, and after owner loss, with
-unchanged Git content.
-The same integration suite covers initial candidate clean confirmation with
-ignored infrastructure drift during the pause, before provider invocation, and
-during the retried turn. It also covers the independent candidate review
-inspecting its own scope after the Worker settles a catalog retry.
-Plan execution
-also covers a catalog miss during validation-migration Arbiter correction,
-reloading the same disagreement and correction without repeating reconciliation.
-Polishing covers owner loss after resume acceptance in the saved migration
-phase. Plan-execution cold recovery distinguishes
-the current restatement's journaled expiry from a stale expiry, and tests both
-remaining and spent reconstruction allowances.
+resolution, including a no-effect miss with spent reconstruction.
+Fast `test/integration/availability.test.js` covers a plan-execution catalog miss during
+validation-migration Arbiter correction, reloading the same disagreement and correction
+without repeating reconciliation, and polishing owner loss after resume acceptance in the
+saved migration phase. Slow `test/integration/availability-workflows.slow.test.js` owns the workflow matrices (run `npm run test:slow -- test/integration/availability-workflows.slow.test.js`).
+Both coding pipelines pause on live validation-infrastructure drift before dispatching a saved candidate-review
+correction, preserving it and its allowance, and reject drift on initial candidate-review catalog retry before
+dispatch, during settlement, and after owner loss, with unchanged Git content. Initial `CLEAN_CONFIRM` pauses on
+ignored infrastructure drift during the pause, before provider invocation, and during the retried turn, while the
+independent candidate review inspects its own scope after the Worker settles a catalog retry. Both retry exact
+partial-write checkpoints in every mode without recounting and, in lazy mode, keep a charged correction across
+owner loss during a delay or response reset.
+Plan-execution restatement recovery distinguishes the current journaled expiry
+from a stale expiry, and tests both remaining and spent reconstruction allowances.
 Version-27 coverage also tests recovery of the missing invocation marker across
 the writable-result migration, with stale and mismatched expiries rejected.
 Both coding pipelines also verify those distinctions when a pause is accepted
@@ -273,15 +332,14 @@ The Runner inactivity regression preserves that failed-attempt evidence when
 a distinct availability failure races watchdog expiry.
 Plan-execution stop settlement also verifies an expiry from an intentionally
 retained provider episode.
-Plan execution preserves the allowance across authentication with stale expiry evidence
-and recovers after a lost acknowledgement of reconstruction authorization.
+Fast plan execution preserves the allowance across authentication with stale expiry evidence;
+the slow expiry matrix recovers after a lost acknowledgement of reconstruction authorization.
 The catalog-resume reconstruction regression reloads a retained first expiry,
 requires the current provider observation, and rejects replay against the
 pre-reconciliation fingerprint. A native fresh request consumes the allowance
 once without replacing the read-only reservation.
 Both coding pipelines cover the advertised exhaustion pause and subsequent
-read-only retry after a catalog miss during a continued repair with a spent
-restatement allowance.
+read-only retry after a catalog miss during a continued repair with a spent restatement allowance.
 Polishing covers a first watchdog expiry racing a no-effect catalog miss with
 the ready acknowledgement lost; cold recovery keeps the unspent reconstruction.
 Polishing recovery covers loss before and after atomic backoff publication,
@@ -290,16 +348,14 @@ expiry evidence, including lost acknowledgements of first-expiry retirement
 and reconstruction authorization. A live reconciled-turn retry rejects an expiry
 that predates the restatement marker or observed other content. It also covers
 live inactivity exhaustion and retained availability backoff after output
-exhaustion, with loss of the resume
-acknowledgement before either continuation starts.
+exhaustion, with loss of the resume acknowledgement before either continuation starts.
 Authentication retires backoff and inactivity preserves the consumed attempt.
-Legacy polishing fixtures migrate common version 27 and polishing version 24
-together. Journal replay resumes the existing backoff after its bound
+Slow `resolution-recovery` legacy fixtures migrate common version 27 and
+polishing version 24 together. Journal replay resumes the existing backoff after its bound
 restatement retired and rejects it after a later invocation. Watchdog recovery
 uses the certified provider attempt during cold resume and operator-stop
 settlement, and rejects stale or mismatched expiry.
-Runner orchestration covers
-completion and source-fork eligibility.
+Runner orchestration covers completion and source-fork eligibility.
 Runner effects covers cold restatement and retained provider episodes,
 including backoff progression after narrative reconstruction. It verifies that
 configuration drift after a proven no-effect miss preserves the original
@@ -337,109 +393,179 @@ sanitized CLI/MCP pause evidence without a new storage or provider integration.
 Terminal provider fixtures retain registry-normalized classes, unknown/legacy
 absence and redaction, rejecting unsupported classes and contradictory pauses.
 Fast `pipelines/audit/test/publication.test.js` owns escaped report-size rejection
-before ledger acceptance and resumable retry, exact confirmed/pending
-projection, zero/Critical findings, all-mode completion, lost publication
-acknowledgement with its journaled prepared custody, completion binding, and
-rendering-change and custody pauses that keep a suspended checkpoint, with
-injected effects.
-Fast `test/runner-audit-publication.test.js` owns public Runner/CLI metadata and
-MCP report projection for Git and ordinary directories, plus actual
-confined artifact replacement, prepared-custody and partial-write recovery without
-replaying accepted discovery, the inert equal-hash receipt, and preserved
-refusal of unproven custody, injected entry races, edits and
-temporary/destination/alias substitution, with generic unrelated descriptor
-errors. The final lookup fixtures hold sampled metadata equal, model pending
-entry notifications at the closing directory read, and check drift precedence
-for destination disappearance. One child process proves a quiet readback under
-adverse parent runtime options and preloads.
-Its ordinary-directory terminal case reconstructs a failed audit from the real
-journal and checks matching CLI status, MCP status/wait and safe activity without
-replaying discovery or report publication on terminal continuation. Unexpected
-provider probes and agent turns are rejected after terminal failure.
+before ledger acceptance and resumable retry, exact confirmed/pending projection,
+zero/Critical findings, all-mode completion, lost publication acknowledgement with
+its journaled prepared custody, completion binding, and rendering-change and
+custody pauses that keep a suspended checkpoint, with injected effects. Fast
+`test/runner-audit-publication.test.js` owns actual confined artifact replacement,
+prepared-custody and partial-write recovery without replaying accepted discovery,
+the inert equal-hash receipt, and preserved refusal of unproven custody, injected
+entry races, edits and temporary/destination/alias substitution, with generic
+unrelated descriptor errors. The final lookup fixtures hold sampled metadata
+equal, model pending entry notifications at the closing directory read, and check
+drift precedence for destination disappearance. Injected observer replies accept a
+valid closing sample delivered with exit and refuse contradictory or missing
+samples. One child process proves a quiet readback under adverse parent runtime
+options and preloads. Slow `test/runner-audit-publication.slow.test.js` owns
+public Runner/CLI metadata and MCP report projection for Git and ordinary
+directories. Its ordinary-directory terminal case reconstructs a failed audit from
+the real journal and checks matching CLI status, MCP status/wait and safe activity
+without replaying discovery or report publication on terminal continuation.
+Unexpected provider probes and agent turns are rejected after terminal failure.
 Changed and missing protected configuration preserve the exact terminal run,
-diagnosis and revision without provider or report-publication calls.
-The slow `test/mcp/control-plane.slow.test.js` suite owns actual audit MCP
-start/respond with optional and material clarification and persisted interactive
-CLI editor windows. These real journal/action/lease cases remain outside the fast gate.
-The existing slow CLI/MCP workflow, control-plane, runner and state-stop suites
-retain durable shared-runtime ownership; focused audit tests replace none of them.
+diagnosis and revision without provider or report-publication calls
+(`npm run test:slow -- test/runner-audit-publication.slow.test.js`). The slow
+`test/mcp/control-plane.slow.test.js` suite owns actual audit MCP start/respond
+with optional and material clarification and persisted interactive CLI editor
+windows. These real journal/action/lease cases remain outside the fast gate. The
+existing slow CLI/MCP workflow, control-plane, runner and state-stop suites retain
+durable shared-runtime ownership; focused audit tests replace none of them.
 
 ## Custom authoring composition
 
 Fast `test/runner-authoring.test.js` owns public custom-authoring composition:
 configured selection before Git, read-only provider declarations, frozen criteria
-and source bindings, source-drift recovery, repository-local clarification ignore
-requirements, artifact-only publication and non-Git commit rejection. Its
-configured case asserts that preflight persists the compact baseline with
-exactly the artifact exemptions and no entries or link resolutions.
-It also covers configuration/artifact collisions without byte replacement,
-protected control destinations and canonical repository-root configuration
-lookup when commit authoring starts from a subdirectory, while explicit,
-globally configured and project-selected custom authoring retain their supplied
-directory scope. Supplemental commit-authoring reads tolerate unrelated ignored
-external links while detecting declared source-tree drift.
-Artifact separation also covers effective project overrides of global
-declarations.
-MCP start recovery retains a reserved custom workspace after global plan-kind
-defaults change, while preserving exact-request idempotency.
+and source bindings, source-drift recovery, non-Git commit rejection, artifact
+separation under effective project overrides, configuration/artifact collisions
+without byte replacement, protected controls, implicit root lookup from a commit
+subdirectory, explicit and globally configured custom scope, and both non-widening
+rejections before probes or turns. `test/runner-configuration.test.js` owns the
+relative external selector, lazy mode and exact frozen path and scope.
+Slow `test/runner-authoring.slow.test.js` owns seven disk-backed cases. Explicit
+integrated commit selection resolves the repository root; both project selectors
+keep custom scope, canonical lease and frozen bindings in one repository. Ignored
+links pass while declared source drift publishes no plan; an unignored repository
+clarification fails with no transcript or turns, then publishes the reviewed plan.
+Configured combined authoring publishes only the exact plan, never its declared
+output, with the compact baseline's artifact exemptions and no entries or link
+resolutions. MCP start recovery keeps a reserved custom workspace and exact-request
+idempotency after kind defaults change. A cold Reviewer permission settlement
+survives a failed observation write and lost acknowledgement in one journaled event,
+then stays provider-free through resume, configuration drift and CLI/MCP status
+(`npm run test:slow -- test/runner-authoring.slow.test.js`).
 Pipeline-owned `workflow.test.js` covers all three
 custom authoring gates, missing criteria, declaration correction and legacy
 commit defaults with fake effects. Its regressions cover canonical criterion
-publication, aggregate serialized declaration budgets before freezing, and correctable canonical draft expansion.
+publication, aggregate serialized declaration budgets before freezing, and correctable canonical draft expansion,
+plus rejected custom Reviewer and Arbiter results that pause with finite evidence and resume without spending the Arbiter allowance.
 Directory-baseline cases reject unknown, scope, link-resolution and malformed
 compact fields, resume a legacy full baseline through its unchanged guards with
 and without drift, and keep the identity version-7 migration lossless.
 
-Fast `test/runner-custom-execution.test.js` uses lightweight transitions and
-workspace effects for sequential analysis/output execution in all three modes,
-criterion-bound gates, result-only repairs, output-preparation baseline recovery and drift rejection, bounded malformed-output correction, trusted provenance and interrupted acceptance. Repository-contained coverage also checks canonical exclusion and untouched Git controls.
-Semantic-only finalization failures retain their issues across reconstruction
-and require result repair and fresh combined gates without invented checks.
+Fast `test/runner-custom-execution.test.js` starts policy cases from a validated
+created-run fixture and uses in-memory transitions and lightweight workspace
+effects. It covers sequential analysis and output steps in all three modes,
+chained receipts, criterion-bound gates, bounded output correction,
+workspace-byte and semantic-result fingerprints, and drift rejection.
 Unselected external-guidance labels in custom bootstrap and finalization
 inventories receive bounded field diagnostics before workspace inspection.
-Root creation still proves descriptor selection, configuration and declared permissions.
-Boundary validation and creation cover a project commit-kind override of a
-runner custom default before plan parsing.
+Focused real admission covers a project commit-kind override of a runner
+custom default before plan parsing, exact-file output authority, and canonical
+exclusion with untouched Git controls for a repository-contained workspace.
 Focused reconstruction coverage rejects writable provider-policy drift before
 another turn while preserving startup receipts, accepted results and permissions.
 The same fast owner distinguishes missing slashless rejection (no preparation or
-writable calls), explicit slash-directory preparation and a backend proving
-absent exact-file creation. A mixed-directory witness rejects a missing parent
-before preparing any root. `test/runner-directory.test.js` checks the configured
+writable calls) from a backend proving absent exact-file creation. A
+mixed-directory witness rejects a missing parent before preparing any root, and
+preparation cannot adopt content added before its identity checkpoint.
+`test/runner-directory.test.js` checks the configured
 descriptor readiness route against every root before preparation; adapter owners
 inspect exact Codex permission and Claude mount projections and reject missing
 unprepared roots before native work. The configured readiness route also rejects
 nonliteral output roots for both backends before probes, creation or invocation.
 Existing shape, parent, control and symlink witnesses retain their owners.
 Its lightweight workspace matches real capture: complete unfiltered identity,
-no synthetic missing-root entry and the real output projection. Cases assert the
-compact prepared-root record, reconstruct existing-root preparation after an
-authorized clarification edit without a drift stop, and stop an injected legacy
-full baseline above state capacity with `ERR_CUSTOM_BASELINE_CAPACITY` and no
-further provider turn.
-`test/runner-custom-execution.slow.test.js` owns real leased authoring-to-execution
-composition and accepted-result recovery without Git, plus a durable lazy
-candidate-review diagnostic through its cold null retry; run it when changing public
-custom selection, directory role probing, custom orchestration, settlement, or
-candidate-review correction diagnostics and recovery.
-Its existing combined authoring/execution witness also interrupts after the
-prepared identity and baseline settle, then reconstructs with fresh Runner/store
-instances. It retains prepared identities, startup/writable receipts, accepted
-result chains and consumed budgets across preparation and confirmation recovery.
-This adds no workflow/mode matrix and remains in the full slow gate.
-One shared owned fixture writes 10,050 empty dependency-like `vendor/` files and
-a small `.agents/` control file before creation. Real authoring and execution
-pass preflight above the state array limit with compact baselines. Step 1
-prepares the absent output root and writes the declared output; its accepted
-receipt carries the output fingerprint and its baseline record the prepared
-identity with descendant evidence. An interrupted resume after a `vendor/` edit
-stops with the existing drift pause, no new provider turn and preserved
-receipts. Snapshots of that tree take seconds, so it stays slow; run it when
-changing custom baseline representations.
-Its slow invocation is `npm run test:slow -- test/runner-custom-execution.slow.test.js`.
-Fast recovery cases cover compatible authorized decisions before acceptance and
-after an earlier receipt, fresh gates for the new clarification version, and
-rejection of unauthorized drift or an answer invalidating accepted results.
+no synthetic missing-root entry and the real output projection. It stops an
+injected legacy full baseline above state capacity with
+`ERR_CUSTOM_BASELINE_CAPACITY` and no further provider turn.
+`test/runner-custom-execution-recovery.slow.test.js` owns Combined
+result-only repair and semantic-only finalization failures that keep
+their issues across reconstruction and require result repair and fresh combined
+gates without invented checks. Interruptions prepare missing outputs after
+ledger initialization, retain the compact baseline with the published output
+identity and advance a published result without another implementation or
+confirmation. Its outage case settles step 1, pauses step 2 at the first trusted
+`IMPLEMENT` preflight with the accepted receipt, dispatches no provider turn or
+check inspection and verifies that `ACCEPT` is an invalid pause target. It also
+owns slash-directory preparation, the compact prepared-root record, existing-root
+preparation after an authorized clarification edit without a drift stop,
+compatible decisions and rejection of unauthorized drift or invalidated results.
+Its Independent inventory-change stop covers a provider reset, same-key MCP
+continuation and receipt repair, and direct, restored and wrapped status. Run with
+`npm run test:slow -- test/runner-custom-execution-recovery.slow.test.js`.
+Pipeline-local `custom-results.test.js` reconciliation rejects a structurally
+valid receipt with stale validation evidence, retaining the pending ledger and cursor.
+`test/runner-custom-execution.slow.test.js` keeps a durable lazy candidate-review
+diagnostic through its cold null retry. Run it with the acceptance file as
+`npm run test:slow -- test/runner-custom-execution.slow.test.js test/runner-custom-execution-acceptance.slow.test.js`
+when changing public custom selection, directory role probing, custom
+orchestration, settlement, or candidate-review correction diagnostics and recovery.
+`test/runner-custom-execution-acceptance.slow.test.js` owns real leased
+authoring-to-execution composition and accepted-result recovery without Git.
+Its single trusted-outage case reopens fresh Runner instances and stores on one
+real journal after persisted pending and accepted second-step receipts, then
+completes. Each cold interval preserves the journal prefix; pending publication,
+promotion and cursor advancement occur once in order without replaying provider
+or trusted-validation calls or charging the counters again.
+`test/runner-effects.slow.test.js` owns the consumed and already published
+second Git commit cases, preserving the first SHA and original-step mapping
+through verification-only recovery with zero trusted calls or provider turns.
+The fast pipeline `commit-safety.test.js` owns the one-step authorization gate
+and verification-only recovery policy. The pipeline's slow
+`commit-effects.slow.test.js` owns the corresponding native Git scenarios,
+including interrupted and staged effects and unauthorized commits and control
+changes. See [commit safety and native effects](../../pipelines/plan-execution/docs/testing.md#commit-safety-and-native-effects).
+`test/runner-orchestration.slow.test.js` keeps the prepared-commit capability
+pause control.
+
+Model-free snapshot-race regressions cover transient directory edits with an
+equal compact recapture, failed capture after read-only invocation and two
+existing-root preflight guards before intent. The original custom slow file
+also covers publisher registration and retirement, activity readback after
+detached readiness, stop precedence and failed diagnostic publication.
+
+Cold readback covers an accepted catalog retry, a journaled turn, a suspended
+clarification edit and pending output intent. It checks lost acknowledgement of
+the combined turn retirement and blocker, retention of a validation-policy
+pause, and a full capture race after metadata inspection of a terminal failure.
+CLI and MCP retain the primary configuration blocker and secondary race labels
+after a clean retry of a journaled turn without custody.
+
+Custody cases cover lost cleanup acknowledgement, exact preparation journal
+bindings under current and predecessor envelopes, a race in the leased custody
+recheck after a clean initial inspection, and clean retries with a
+predecessor's process and resource still recorded. The clean retry retires
+custody before migration, retains the blocker and any stop receipt, and
+dispatches no role. Cold replay rejects a blocker event that also changes the
+checkpoint version or an unrelated field, with or without custody, introduces
+custody after a quiescent predecessor or drops pending output intent during the
+identity migration. It accepts a historical
+version-46 migration followed by custody retirement. An
+exclusion-key mismatch keeps custody recorded.
+
+Stop cases cover a race during cancellation reconciliation and while reopening
+a settled pause, a pending pause that retains the race after clean
+reconciliation, verified workspace drift alongside a race, configuration
+blocker precedence, and cancellation of a settled pause with a legacy blocker
+of unknown cause. Lost acknowledgement of a predecessor upgrade retains the
+race, accepted stop receipt and pending output intent through a clean retry.
+
+The acceptance file's combined authoring-to-execution case owns the real flow:
+it interrupts after prepared identity and compact baseline (no `entries`)
+publication; cold readback verifies that identity and journaled promotion
+before implementation with startup policies and counters intact. The next
+interruption retries only terminal confirmation with validation-policy guidance,
+keeping the writable policy, both receipts and consumed budgets without replay.
+No custom lifecycle builds a high-cardinality tree. Pipeline `plan-authoring`
+`workflow.test.js` owns the authoring baseline shape; `plan-execution`
+`custom-results.test.js` owns accepted output paths and fingerprints, and its
+injected `custom-workspace.test.js` boundary owns compact state above the array
+limit with counts and descendant digests. The fast custom execution file owns
+the legacy capacity stop. A minimal durable case in the original custom slow
+file accepts a step-1 output, pauses on the step-2 implementation outage and
+changes a frozen input. Its cold resume pauses with `workspace_changed` and
+`ERR_WORKSPACE_DRIFT`, no provider turn, equal accepted receipts and unchanged
+output bytes.
 The pure result-checkpoint suite rejects stale clarification approvals; execution
 contract tests retain legacy finalization/trusted-check defaults in every mode,
 accept only the legacy full or closed compact custom baseline and keep the
@@ -461,40 +587,9 @@ storage. Commit-plan syntax remains covered by its separate package suites.
 
 ## Directory lifecycle
 
-Fast `test/runner-directory.test.js` owns descriptor-selected Git-independent
-lifecycle composition: access-specific probes, frozen policy/configuration,
-task-input rejection before content reads or provider probes,
-near-limit declaration/storage-exclusion compatibility through the public adapter,
-confined clarification artifacts, interrupted output reconstruction, failed-turn
-mutation guards, canonical worktree contention (including confined Git control
-aliases against legacy root leases without scope records), rejection of outputs
-inside nested ordinary/linked worktrees under a held Git lease, operator pause/resume
-and filesystem-bound trusted checks with exact external read mounts. It also covers
-rejection of sibling state storage inside an enclosing repository before provider
-probes or state creation, and trusted cleanup retaining allocations and Runner
-lease handles after control-pointer overlap or malformed-pointer drift during
-execution or preparation, followed by same-instance recovery without replay.
-Coincident configuration drift exercises both `run()` and `resume()`, including
-saved-blocker cleanup with configuration still changed or restored and release
-of both leases without new provider work.
-Other cases cover parent/child output contention, concurrent admission across
-service instances, exact-key recovery of stale overlapping reservations, and retirement of owned
-process/resources before configuration/input-drift pauses and pending-stop
-settlement, including deleted inputs and actual confined storage cleanup.
-Interrupted Claude recovery retains allocations and same-instance lease handles
-when Git control pointers are malformed or reference owned storage, then permits
-cleanup after restoring the pointers without accepting frozen-input drift.
-Live cleanup failures also retain both Runner leases until same-instance
-recovery removes the allocation and persists the input-drift blocker without
-replaying the turn.
-Clarification submissions and resume also reject newly created optional task
-inputs without changing the transcript or pending authorization, or probing
-providers. Coincident and ancestor task roots retain drift protection for
-undeclared project content while allowing explicitly declared task artifacts.
-Frozen-input identity drift blocks trusted
-execution and capability preparation before service invocation. Injected
-descriptor workflows isolate lifecycle behavior from pipeline execution; selected
-trusted command execution is faked rather than invoking project checks.
+Read the [Runner directory lifecycle coverage](runner-directory.md).
+
+## Effective plan revision
 
 The fast execution `effective-plan.test.js` suite owns flat revision validation,
 completed provenance, versioned finding payloads and inherited ownership,
@@ -507,6 +602,23 @@ migration adds empty authority without inferring approval or touching pending
 effects; the durable legacy-migration and runner-orchestration suites own
 persisted migration composition.
 
+## Writable native loss
+
+Fast Codex adapter tests cover the transport classes, direct child exit
+evidence, supervised target and launcher distinctions, cleanup ordering,
+catalog precedence and propagation through native turn recovery. Fast Runner
+observations test the descriptor opt-in and actual request access. CLI and MCP
+control-plane tests cover redacted public diagnoses.
+
+Slow MCP workflow tests cover a cold read-only authoring failure, both writable
+loss timings, rejected and unacknowledged writes, cold settlement before
+capability preflight, and ordinary interruption when both writes are absent.
+They verify retained content and exact repository control, invalidated
+approvals, failed-check retention for a reservation-backed finding repair, and
+once-only correction accounting. Runner operator-stop tests cover a held
+loss across abort, a rejected observation append, and restoration of the
+underlying `FAILED` checkpoint without a second writable invocation.
+
 ## Refinement progress publication
 
 Its progress cases also cover proposed/accepted/executing/completed refinement,
@@ -516,10 +628,12 @@ and deferred legacy progress until size settings migrate. Fast `runner-plan-prog
 owns confined publication, interrupted replacement, missing/stale regeneration,
 ownership/link/ignore rejection, ancestor substitution during ignore checks
 without redirected writes or leaked temporaries, and inert manual Markdown
-claims. Controlled overlapping publications cover serialization, stale-revision
-suppression, same-revision retry and consumed-commit deferral. CLI and MCP unit
-suites cover the shared projection and current-snapshot
-activity revision.
+claims. Its real-Git cases cover `inspectPathMetadata` index-only and HEAD-only
+tracking, literal ignore checks, ancestor gitlinks and embedded repositories,
+collapsed sparse indexes and the object-free legacy fallback. Controlled
+overlapping publications cover serialization, stale-revision suppression,
+same-revision retry and consumed-commit deferral. CLI and MCP unit
+suites cover the shared projection and current-snapshot activity revision.
 The slow Runner orchestration suite additionally proves interruption after
 durable state publication, deferral of artifact failures throughout consumed
 COMMIT, and regeneration after verified commit settlement without duplicate
@@ -539,39 +653,82 @@ and controlled bootstrap effects keep these cases deterministic. Durable legacy 
 effect recovery and Runner orchestration remain separate slow-tier obligations;
 focused source tests do not establish their acceptance.
 
-The fast execution `replacement-execution.test.js` suite owns new-run activation,
-one cold-owner pending-assessment witness through the actual strict RunStore
-guard with injected measurement and role effects (same reservation, checkpoint,
-attempt and binding, durable matching decision, no preservation or commit),
-all-mode replacement gates, the exact threshold, preserved source reconstruction,
-interrupted acceptance/restoration, consumed-commit verification without replay,
-correction isolation from later unsplit steps,
-bounded references for large cumulative captures, request admission before
-restoration, inaccessible binary sources and absent admission support without
-candidate removal, versioned sibling finding decisions and same-ID active version changes,
-revision-discovery capacity
-and product-decision outcomes, compatible-answer resume before and after a role
-receipt in all modes, refresh after a verified sibling, and renamed owned-finding
-rejection, interrupted clarification-bound plan rejection before any new effects,
-correction-grown splits with interrupted restoration and revision-discovery
-answers in all modes, clarification after an amendment on a later sibling,
-and suspended versioned reconsideration requests across reconstruction, mixed
-fix/dispute refinement in independent and combined modes through interrupted
-restoration and recorded withdrawal,
-read-only refinement contamination stops, exact output-exhaustion checkpoint
-reconstruction, unchanged rejected-plan repair pauses, and disabled legacy
-migration. Input-drift and read-only-contamination cases retain historical
-inventories after revision preparation, including pending restoration.
-They also cover the interval after receipt archival and before rediscovery.
-Controlled effects keep it independent of native sessions. The
-existing state preservation suite also covers verified manifest/blob references for saved
-binary/deleted content and rejects new or changed restoration authority during
-stop reconciliation. The slow runner-orchestration suite owns real leased
-preservation, restart after restoration publication, and immediate pause/cancel
-recovery after a path write; the slow state
-operator-stop suite owns deferred logical-boundary admission, recovery and
-settlement across verified children, including unborn baselines, and legacy
-boundary admission/journal replay before migration.
+Cold recovery of a pending size assessment through the strict RunStore belongs
+to `pipelines/plan-execution/test/replacement-assessment.slow.test.js`. See the
+[execution testing guide](../../pipelines/plan-execution/docs/testing.md#replacement-execution)
+for the witness and targeted invocation.
+
+Strict append and cold replay of historical finding dispositions and the
+full-batch terminal override belong to
+`pipelines/plan-execution/test/replacement-findings.slow.test.js`. It retains
+returning-finding behavior at capacity and rejection of forged dispositions.
+It also verifies that distinct same-ID candidate and terminal grants survive
+cold final commit verification without renewing consumed authority. Genuine
+legacy receipts survive migration while unsupported downgrades fail at append
+and cold replay. The same suite verifies legacy content-grant payload binding,
+replays the recorded disposition for an evicted evidence grant and rejects its
+forged history, and preserves the consumed commit's saved terminal review after
+an exhausted terminal evidence override and missing-evidence refusals. The [execution testing guide](../../pipelines/plan-execution/docs/testing.md#replacement-execution)
+owns the targeted invocation.
+
+`pipelines/plan-execution/test/replacement-answers.slow.test.js` owns answer
+lifecycles: compatible resume on Worker requests in lazy and combined modes and
+on Reviewer requests after a Worker receipt in independent and combined modes,
+interrupted decision appends, archival drift and correction-grown splits.
+Cancellation settlement and cold replay cover both compatibility-receipt sides,
+blocked `IMPLEMENT` and resumed `CHECK_AND_FIX`, retain predecessor envelopes
+and refuse forged implementation pause versions. It also owns sibling-dispute
+resume, lineage repair count and migration, and the amended-sibling answer. The [execution testing guide](../../pipelines/plan-execution/docs/testing.md#replacement-execution)
+owns the targeted invocation.
+
+`pipelines/plan-execution/test/replacement-repair.slow.test.js` owns stop
+settlement and cold replay of the released fingerprint-free `IMPLEMENT` repair
+pause from envelopes 30 and 31. It rejects forged changes to the current
+suspended phase and verifies that a grant retries only the read-only proposal
+with spent allowances intact and no commit effects. The exhausted `REVIEW`
+history preserves exact proposals, stops and migration through cold replay.
+It rejects forged bindings and version pairs 31/49 and 33/47 for direct and
+operator-retained pauses at append and cold stop admission without changing
+state, journal or action files. The restored checkpoint admits only the
+read-only proposal retry under the explicit grant. The
+[execution testing guide](../../pipelines/plan-execution/docs/testing.md#replacement-execution)
+owns the targeted invocation.
+
+The fast execution `replacement-execution.test.js` suite owns new-run
+activation, assessment admission including the exact threshold, all-mode
+replacement gates, preserved source reconstruction, injected confirmation,
+completed-step mapping, consumed-commit verification without replay, correction
+isolation from later unsplit steps, bounded references for large cumulative
+captures, versioned sibling finding decisions, same-ID version switching and
+precedence without relabel or renewal, bounded projections for repeated grants,
+separate correction and dispute decisions for step-local shared IDs,
+revision-discovery capacity and product-decision outcomes, the atomic-lineage
+primary repair count, renamed owned-finding rejection, interrupted
+clarification-bound plan rejection before any new effects, complete revision
+selection with its amendment fingerprint, read-only refinement contamination
+stops, exact output-exhaustion checkpoint reconstruction, unchanged
+rejected-plan repair pauses, exhausted `REVIEW` grant eligibility with unchanged
+content, spent rounds and zero restoration or commit effects, and disabled
+legacy migration. Input-drift and read-only-contamination cases retain
+historical inventories after revision preparation, including pending
+restoration. Controlled effects keep it independent of native sessions. The slow
+`replacement-finding-flows.slow.test.js` suite owns versioned-decision reload,
+full-batch deferred dispute settlement, same-ID and evidence-override acceptance
+and refusal, and interrupted mixed fix/dispute reconstruction. The
+`pipelines/plan-execution/test/replacement-restoration.slow.test.js` suite owns
+ordered restore admission, interruption, ready rebinding and guidance-drift
+lifecycles with injected preservation and commit effects. The fast state
+`preservation.test.js` suite covers verified manifest/blob references for saved
+binary/deleted content, late index drift and new or changed restoration
+authority during stop reconciliation. The state `preservation.slow.test.js`
+suite owns native restoration, cold journal recovery and receipt replay. See
+[unfinished-work preservation coverage](state.md#unfinished-work-preservation)
+for the durable recovery and record volume suites. The slow runner-orchestration
+suite owns real leased preservation, restart after restoration publication, and
+immediate pause/cancel recovery after a path write. The slow state operator-stop
+suite owns deferred logical-boundary admission, recovery and settlement across
+verified children, including unborn baselines, and legacy boundary admission
+and journal replay before migration.
 These additions retain the existing exact slow commands and full
 slow gate; focused checks do not replace their required acceptance.
 The provider suites cover exact-file admission without model turns: Codex keeps
@@ -589,6 +746,43 @@ byte-limit rejection before proposal acceptance, frozen clarification
 selection, one-shot clarification edits, approval invalidation and bounded revisions.
 One focused shared-service case covers append receipts, structured answers and
 unchanged answer windows without consuming additional question rounds.
+A placement conflict after three consumed rounds persists the canonical
+`clarification_limit` blocker, rejects action-free resume for it and for legacy
+records that retained `placement_conflict`, and keeps an unexhausted conflict
+resumable.
+The fast `pipelines/init/test/selectors.test.js` suite covers selector
+attribution, fixed-size summaries, bound slots, selector-shaped question text,
+per-kind outside comparison and count bounds, unknown legacy and pristine
+baselines, explicit conflicts, and non-canonical paths. It also covers saved
+state bounds, receipt-instance binding, correction and shortening transitions,
+stale closes, transient correction recovery, and older answered rounds copied
+outside or moved into a slot. Copied answers and answers exposed by a moved
+closing marker contribute no selector. A whitespace-only active layout change
+withholds evidence. An apparent selector after an unmatched marker requires
+correction. The Runner close also verifies that proven Context survives a later
+malformed marker.
+The fast `test/clarifications/answer-rounds.test.js` suite covers bound slots,
+outside evidence, untouched or ambiguous presentations, removal of the newest
+repeated round, receipt-bound readback, byte-order-mark answers and no-ops,
+isolation constraints, pristine proof and append capacity before journaling or
+on proof of a prior oversized result.
+`test/runner-init-clarification.slow.test.js` covers selector-shaped questions,
+durable large baselines, positive slot and outside-Context selection, corrections
+with stale requests and shortening near capacity. It covers submitted transcript drift,
+including symlink and hard-link rejection at the workspace guard and a snapshot
+that encounters an in-scope alias first. The request, receipt and authorization
+are preserved. CLI status and MCP status/wait retain the blocker after
+owner exit and later configuration drift. Legacy coverage includes reopened
+action and migration proof, immutable acquisition facts, rejection of fresh or
+fabricated handles and changed bytes, and recovery of an MCP legacy no-op after
+the raw-byte receipt is durable, with and without a persisted migration before
+submission. The latter checks digest and request mismatches, byte-order mark and
+file identity preservation, and one submission. Malformed requests and jointly
+redirected task bindings fail before projection, transcript access or receipt
+publication. Cold reloads cover settled and journaled unmarked appends, a legacy
+placement window without an answer marker, and a selector in a changed legacy
+answer followed by a copy of an earlier round. The latter preserves the edited
+bytes and reopens fresh slots before Planner work without charging another round.
 Regressions keep unusable unselected siblings out of placement inspection and
 protect exact task artifacts when their directory also contains setup destinations.
 Injected read-only capabilities cover actual document hashing and configuration
@@ -625,9 +819,9 @@ role projection in both placements, beyond-cap source and selected-input drift,
 explicit destination evidence, additive reinspection, and authentic version-1
 hash/approval migration without renewed accounting. These pure fixtures create
 no source files or provider turns. Proof-version changes require the ordinary
-gate, both init publication slow suites, registered init lifecycle, orchestration,
-state persistence/journal compatibility and release-pack coverage; the focused
-fixtures replace none of those gates.
+gate, both init publication slow suites, the registered Init lifecycle files,
+orchestration, state persistence/journal compatibility and release-pack coverage;
+the focused fixtures replace none of those gates.
 
 `pipelines/init/test/integrated-publication.slow.test.js` owns real-Git ignore
 semantics and durable multi-resource publication through the public workspace
@@ -659,11 +853,11 @@ beyond the former inspection cap before effects. Lost-root-receipt recovery
 covers both compact records and real version-1 bindings through migration,
 preserving identities, accepted approvals and accounting.
 
-`test/runner-init.slow.test.js` owns registered lifecycle composition: both
-placements' terminal provider failures, including early clarification/proposal,
-review/self-confirmation, repairs over prepared baselines and failed terminal
-confirmation retaining publication. Controlled failures cover exact reservation
-retirement, strict state reload, registry normalization/redaction, consumed
+The [registered Init lifecycle files](slow-gates.md#init-lifecycle) own registered
+lifecycle composition: both placements' terminal provider failures, including early
+clarification/proposal, review/self-confirmation, repairs over prepared baselines and
+failed terminal confirmation retaining publication. Controlled failures cover exact
+reservation retirement, strict state reload, registry normalization/redaction, consumed
 fork/revision/reconstruction accounting, disposition precedence, failed retirement,
 callback persistence, outcome writes and activity publication. A foreground CLI
 case holds a real shared MCP wait through provider rejection and owner release;
@@ -673,12 +867,16 @@ matching reservation/terminal shape policy and legacy absence; registry tests ow
 boundary-only safe diagnosis. Fast session-naming coverage preserves Runner
 callback errors through wrapped/swallowed native failures. These focused cases
 do not attest unrun Runner-owned or live-provider checks.
-The registered lifecycle suite also covers both
-placements crossed with all three modes, proven unused source-fork recovery
+These files also cover both
+placements in independent mode with rerun reuse and downstream consumption;
+the fast proposal mode matrix and the retained external lazy and combined
+reconstruction cases own lazy and combined completion, including lazy
+Reviewer-child absence. They also cover proven unused source-fork recovery
 without repeating possible effects, guidance-last publication, distinct
 terminal confirmation, CLI/MCP setup projections, repeatable guidance,
-resumable rejection of unsafe guidance, malformed configuration and invalid
-placement-specific procedures before publication,
+resumable rejection of an unsupported configuration version and invalid
+placement-specific procedures before publication (fast proposal tests own
+lexical guidance and configuration rejection),
 persisted semantic feedback across resume/reconstruction with matching CLI/MCP
 status, fresh/held waits, activity and role requests, callback/persistence code
 collisions, and terminal-feedback fingerprint binding with preserved publication,
@@ -689,7 +887,7 @@ same-run resume and stop settlement, lost prerequisite receipts,
 intervening guidance edits, authorized pre-closure read-scope extension, and
 retired terminal-turn recovery with identity-sensitive provider receipts, frozen
 backend authority, and identical-byte guide substitution after a lost acknowledgement.
-It also owns stop settlement during reserved proposal turns and clarification
+These files also own stop settlement during reserved proposal turns and clarification
 windows, pre-provider inspection rejection with zero provider/publication effects,
 durable CLI/MCP status/wait diagnoses, start and exact-key ownerless resume receipt
 replay, stale/live-owner rejection, transient unchanged-input recovery, post-turn
@@ -709,11 +907,12 @@ Initial task/context read failures retain an unstarted durable pause and verify
 single initial capture on unchanged-input resume. Prepared-configuration read
 rejection retains verified prerequisite receipts and resumes only guidance and
 terminal confirmation.
-Actual guidance-service control inspection and native directory-open failures
-after prerequisite publication also cross normalization into a durable diagnosis, preserving
-accepted receipts, selection and approvals before guidance/terminal recovery.
-Returned directory verification covers trusted `ERR_GUIDANCE_STORAGE` metadata
-through the same registered lifecycle. A selected integrated configuration
+A returned directory-verification failure after prerequisite publication over
+existing guidance crosses normalization into a durable diagnosis with trusted
+`ERR_GUIDANCE_STORAGE` metadata, preserving accepted receipts, selection and
+approvals before guidance/terminal recovery; focused guidance and Init
+inspection-failure tests own control-inspection and native directory-open
+classification. A selected integrated configuration
 disappearing between discovery and loading retains the prior inspection and
 produces a non-resumable diagnosis without provider or publication effects.
 Foreground admission coverage observes the diagnosis while both execution and
@@ -725,31 +924,46 @@ Shared clarification coverage separates initial/replacement reads from write and
 post-write readback failures, preserving bytes and exact answer replay. Blocked
 and exhausted init checkpoints retain their original diagnosis through failed
 recovery, reload and rejected resume; pure validation rejects an inspection
-pause over their state. Publication preparation read rejection retains approvals
+pause over their state. Placement-conflict clarification exhaustion, canonical
+or legacy, projects no resume state or next action through CLI status and MCP
+status/wait and rejects action-free resume before another probe, provider turn,
+authorization or publication, retaining accounting and effects.
+Publication preparation read rejection retains approvals
 without reserving an effect.
 Proposal-policy source-read rejection remains distinct from invalid provider
 content; persistent inspection rejection during stop settlement retains diagnosis.
-It retains interrupted question/decision publication, structured decision answers
+They retain interrupted question/decision publication, structured decision answers
 with frozen selections and renewed gates, and concrete CLI/MCP blocker projections.
-Successful inactivity and provider-requested reconstruction cover both proposal
-and terminal confirmation; interrupted second attempts retain consumption and
-produce a resumable CLI/MCP pause before another provider invocation. Managed
+Successful provider-requested reconstruction during proposal and inactivity
+reconstruction during terminal confirmation settle without reforking; an
+interrupted second inactivity attempt retains consumption and produces a
+resumable CLI/MCP pause before another provider invocation. Managed
 guidance coverage verifies the exact finalization path and preserved local text;
 the fast proposal suite also verifies metadata replacement when that path changes
 on rerun.
-The fast clarification lifecycle suite owns exact append-hash replay and
-intervening-edit rejection for both shared append operations; the pure proposal
-suite covers exceptional decision contracts at every post-closure proposal gate.
-It uses neutral directories,
-fake providers and a controlled directory publisher; the workspace tests retain
-native publication safety ownership. Run it for init lifecycle, setup lease or
-guidance integration changes, in addition to the affected prerequisite suites.
-Provider/native-platform acceptance remains opt-in. Inspection-stop changes also
-affect CLI/MCP workflow and control-plane
-slow coverage, release packing and separate installed-package acceptance; the
+The fast clarification lifecycle suite owns exact append-hash replay and intervening-edit
+rejection for both shared append operations; the pure proposal suite covers exceptional decision
+contracts at every post-closure proposal gate. The Init lifecycle files use neutral directories,
+fake providers and a controlled directory publisher; the workspace tests retain native
+publication safety ownership. Run all four [Init lifecycle files](slow-gates.md#init-lifecycle)
+for Init lifecycle, setup lease or guidance integration changes, in addition to the affected
+prerequisite suites. Provider/native-platform acceptance remains opt-in. Init inspection-stop
+changes select `test/runner-init-recovery.slow.test.js`, and after a submitted answer also
+`test/runner-init-clarification.slow.test.js`; they also affect CLI/MCP workflow and
+control-plane slow coverage, release packing and separate installed-package acceptance; the
 complete slow gate remains required for integrated acceptance.
 
 ## Audit publication
+
+Slow `test/runner-audit-publication.slow.test.js` snapshot races distinguish
+adapter control discovery and capture from the post-turn baseline, preserve report
+bytes and receipts across reload, and match the pause in CLI status and MCP
+status/wait. The adapter races end in terminal failure with matching public
+activity. Only the baseline race pauses; it refuses CLI and MCP resume and reconciles
+operator pause and cancel through later inspection failures and configuration drift.
+Audit policy fixtures exercise input-drift precedence, unreconciled retirement and
+propagation of ownership and settlement failures. Shared journal and public CLI
+changes also require the affected [slow coverage](slow-gates.md).
 
 Read the [current contract](#runner-composition-coverage).
 
@@ -768,7 +982,19 @@ Read the [current contract](finalization.md#finalization-applicability).
 ## MCP recovery diagnostics
 
 Read the [current contract](state.md#state-and-journal-coverage).
+The many-segment journal overflow and preparation-custody cases behind those
+diagnostics run in the [focused state slow check](slow-gates.md#state-journal-replay).
 
 ## CLI recovery diagnostics
 
 Read the [current contract](#runner-composition-coverage).
+
+## Polishing Stagnation Recovery
+
+`test/runner-stagnation-effects.slow.test.js` injects acknowledgement loss at
+turn start, retirement, atomic availability backoff and decision publication.
+It checks exactly which journaled attempts can resume, including legacy catalog
+reservations and unrelated or stale observations. Append recovery tests verify
+v25 rebinding and require the normalized decision and prior transcript hash
+before one editor authorization. CLI and MCP consume the same descriptor pause
+evidence and null retry action.

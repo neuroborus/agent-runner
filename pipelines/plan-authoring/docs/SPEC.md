@@ -225,7 +225,11 @@ For a terminal role failure, the pause may also retain the finite adapter
 diagnostic class normalized by the root agent boundary. It retains no native
 message, provider response, prompt, command, transcript, credential, or process
 cause, and CLI/MCP status derives its explanation from the class
-deterministically.
+deterministically. Since state version 11, a typed terminal Reviewer permission
+denial of an unapproved `REVIEW` draft adds `role: "reviewer"`, valid only with
+settled custody, no active turn or latest observation, and intact `REVIEW`
+invariants. `FAILED` is non-resumable: after ownership cleanup, resume returns it
+without a provider probe, configuration replacement or workflow invocation.
 
 Every transition appends and syncs its complete write-ahead event before
 atomically replacing `state.json`; `progress.md` is a derived public projection.
@@ -273,31 +277,23 @@ longer matches its inspected candidate cannot advance.
 
 The descriptor projects each pause as bounded public data for both CLI and MCP:
 its finite reason, optional validated bounded error code, a deterministic
-explanation, empty evidence except for redacted lazy-correction
-field-and-constraint violations, a validated retry state when present, and only
-the applicable input-response or null-resume action. It
-never projects the stored input request itself, authorization metadata,
-question snapshots, revision counters, prompts, transcripts, native output, or
-raw standard error; the root's separate pending-input projection owns the
-identified questions. It does not expose inactive role configuration or
+explanation, empty evidence except for redacted lazy-correction or finite
+role-scoped Reviewer, Arbiter or Planner `REVISE` field-and-constraint
+violations ([output recovery](output-recovery.md)) or the attributed
+Reviewer failure's fixed role, class and preserved-draft lines, a validated retry
+state when present, and only the applicable input-response or null-resume
+action. It never projects the stored input request itself, authorization
+metadata, question snapshots, revision counters, prompts, transcripts, native
+output, or raw standard error; the root's separate pending-input projection owns
+the identified questions. It does not expose inactive role configuration or
 provider-private data.
 CLI status and MCP status, wait, and activity expose the persisted resolved
 mode, while `pipelines_list` exposes the descriptor-owned values, default, and
 recommendation.
 
-Pipeline state version 2 adds the resolved mode, the fingerprint accepted by a
-lazy clean confirmation, and the one-time lazy source-fork marker. Its ordered
-version-1 migration sets mode to `independent` and initializes both checkpoint
-fields without moving any active or terminal workflow position, replaying a
-role turn, rewriting a draft, or writing `plan.md`. Lock-free status may project
-the migration in memory; only a mutating continuation persists it under the
-per-run lease.
-
-Pipeline state version 3 adds the lazy-correction ledger and nullable pending
-marker. Its ordered version-2 migration initializes both fields empty without
-moving active or terminal workflow positions, reviving a terminal run,
-rewriting the draft, replaying an accepted checkpoint, consuming a revision or
-correction round, or writing `plan.md`.
+Versions 2 and 3 are owned by [Plan-Authoring Migrations](../../../docs/architecture/migrations/plan-authoring.md).
+Lock-free status may project a migration in memory; only a mutating
+continuation persists it under the per-run lease.
 
 Pipeline state version 4 adds `preferredCommitLineLimit` to non-null settings.
 Its ordered version-3 migration supplies 900 without reloading runner or project
@@ -349,6 +345,7 @@ workflow state, a deterministic fingerprint of pipeline state, input hashes,
 counters and source lineage, and the existing or newly consumed Arbiter marker.
 Unknown fields, noncanonical payloads, competing editor windows, stale numbers,
 changed checkpoint bindings and unsupported re-entry states reject.
+Versions 10–12 are owned by [Plan-Authoring Migrations](../../../docs/architecture/migrations/plan-authoring.md).
 
 ## Operator Pause And Cancellation
 
@@ -555,6 +552,7 @@ CLEAN_CONFIRM ── CLEAN ──▶ REVIEW
 REVIEW ── findings ──▶ REVISE → CHECK_AND_FIX
 REVIEW ── approved ──▶ VALIDATE → WRITE_PLAN → DONE
 VALIDATE ── invalid ──▶ CHECK_AND_FIX
+invalid Reviewer/Arbiter/Planner REVISE result ──▶ WAITING_FOR_USER ── null retry ──▶ REVIEW/REVISE
 
 lazy:
 CLARIFY → ANALYZE → DRAFT → CHECK_AND_FIX
@@ -663,6 +661,11 @@ unexposed-tool and unclassified-Bash permission denials whose refusal cause is
 unknown, legacy `permission_forbidden_operation` records, protocol failures,
 and isolation failures remain terminal (see the
 [provider permission classes](../../../docs/product/PROVIDER_MODEL.md#normalized-failures-and-recovery)). Denied input and native provider text are discarded.
+These denials grant no retry, resume or disposition, even after a provider
+retry. A Reviewer denial of an unapproved `REVIEW` draft settles atomically only
+after leased validation of the exact Reviewer turn and settled custody, retiring
+its own active observation and keeping draft, counters and recovery records;
+otherwise nothing is appended and the interrupted `REVIEW` checkpoint remains.
 Explicit native transport, overload, model-busy, and server availability use the
 injected runner coordinator after repository reconciliation. The exact role and
 logical checkpoint survive five-second exponential backoff capped by the frozen
@@ -750,6 +753,10 @@ an explicit null retry. Resume reconstructs the same correction without
 recounting its automatic attempt, replaying accepted progress, or writing
 `plan.md` early.
 
+A completed independent Reviewer, Arbiter or Planner `REVISE` result that fails
+normalization pauses for an explicit retry under
+[independent output recovery](output-recovery.md).
+
 The pipeline owns strict schemas for clarification readiness, Planner drafts or
 blocking product decisions, Reviewer approval or stable-ID findings, and
 stagnation directions. Fields that do not apply to the selected status remain
@@ -776,18 +783,19 @@ validation issues, and the draft fingerprint as bounded diagnostic evidence.
 Finding-ID changes are evidence rather than a reason to reset the counter; do
 not use fuzzy matching or heuristic progress scores.
 
-In independent and combined modes, after `stagnationWindowRounds` consecutive
-blocked correction rounds, invoke the fresh read-only Arbiter once only for
-independent finding resolution (`REVISE` with Reviewer findings). Give it only the
-current draft, compact correction history, current blockers, finalized inputs,
-and repository evidence. Its strict result may continue revision, request a
-plan restructure, require Reviewer reconsideration of the current findings, or
-require a product decision. It can never approve a plan, waive deterministic
-validation, edit a draft, or reset a budget. Reject a finding-reconsideration
-direction unless it names exactly the currently open finding IDs. A second full
-blocked window pauses with `plan_revision_not_converging`; a second stagnation
-arbitration is forbidden. Lazy mode has no Arbiter and pauses at the first full
-blocked window with the same non-convergence reason.
+In independent and combined modes, after `stagnationWindowRounds` consecutive blocked
+correction rounds, invoke the fresh read-only Arbiter for independent finding resolution
+(`REVISE` with Reviewer findings); one valid outcome consumes its single allowance, and
+each offered null resume after a rejected result permits one fresh read-only retry,
+consuming nothing unless valid. Give it only the current draft, compact correction
+history, current blockers, finalized inputs, and repository evidence. Its strict result
+may continue revision, request a plan restructure, require Reviewer reconsideration of
+the current findings, or require a product decision. It can never approve a plan, waive
+deterministic validation, edit a draft, or reset a budget. Reject a
+finding-reconsideration direction unless it names exactly the currently open finding
+IDs. A second full blocked window pauses with `plan_revision_not_converging`; a second
+stagnation arbitration is forbidden. Lazy mode has no Arbiter and pauses at the first
+full blocked window with the same non-convergence reason.
 Structural exhaustion pauses without arbitration in every mode; the Arbiter
 cannot resolve deterministic plan validation failures.
 
@@ -905,9 +913,11 @@ No large turn implementation moves into the policy module.
   and retained activity until reconciliation.
 - Cover finite redacted Claude classification, durable reconstruction of a
   failed read-only request, and terminal authentication, unexposed-tool, and
-  unclassified-Bash permission boundaries without retaining native provider text.
+  unclassified-Bash permission boundaries without retaining native provider text,
+  plus the attributed Reviewer settlement and its provider-free cold resume.
 - Cover redacted terminal adapter diagnostics, including forbidden delegated
   turns, through durable state and the shared CLI/MCP pause projection.
+- Cover rejected Reviewer/Arbiter results, forged pauses and lost acknowledgements.
 
 ## Adapter environment recovery
 

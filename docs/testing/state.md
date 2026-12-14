@@ -27,27 +27,73 @@ The state preparation suite also owns leased pipeline-migration rebinding of
 the admission state fingerprint across cold reload. It preserves all source,
 input, policy, role and accounting declarations and rejects attempted changes,
 including workflow advancement or rebinding without increasing the version.
-The Runner preparation suite's legacy pending-audit case exercises the actual
-audit migrations through version 10, including the nullable recovery defaults,
-before capture. These focused cases retain the complete slow release gate for
-persisted/lifecycle changes.
+The legacy pending-audit case in `test/runner-audit-recovery.slow.test.js`
+exercises a common-envelope version-25, audit version-6 run through the current
+audit migrations, including the nullable recovery defaults, before capture.
+These focused cases retain the complete slow release gate for persisted/lifecycle
+changes.
 
 ## Unfinished-work preservation
 
 The fast state `preservation.test.js` suite owns unfinished-work capture and
 checked restoration through the public state/Git boundaries. Isolated
 repositories cover binary/link/mode/deletion round trips, mixed-index
-preservation, checked file/directory and symlink/directory replacements in both
-directions, empty replacement directories, interrupted capture and restoration,
-cancellation retention, future work after a child commit,
-substitution rejection, destination edits during final blob reads and
-version-22 migration without invented authority. Capture-record substitution
-during prepared-file publication is rejected before replacement. Recovery cases
-include interrupted parent sync after replacement or deletion,
+preservation, and operator-stop reconciliation. A changed target is refused
+with unchanged workspace bytes and saved work. The original authority settles
+the intent and replays its receipt without another workspace write or record
+publication. The late-control case changes the fixture index at
+`path-prepared` and verifies refusal before replacement, with unfinished
+workspace bytes and verified saved work intact. The focused
+`assertPreservationContinuity` case covers runner-only publication of one record
+per journal transition and rejects unrelated state changes in the same
+transition.
+
+`test/state/preservation.slow.test.js` covers real parent permissions and
+checked file/directory and symlink/directory replacements in both directions,
+including empty replacement directories. It covers interrupted capture and
+restoration, cancellation retention, future work after a child commit,
+storage and Git-control substitution, destination edits during final blob
+reads and cold version-22 migration without invented authority. Capture-record
+substitution during prepared-file publication is rejected before replacement.
+Recovery cases include interrupted parent sync after replacement or deletion,
 temporary creation before identity publication and interrupted writes after
 identity publication, with content and inode substitution rejection. Parent
 creation is covered before and after durable identity publication, including a
-failed blob read before temporary preparation. The slow
+failed blob read before temporary preparation. The public-store resume test
+counts eight real journal appends for a fresh, uninterrupted two-file
+`after` restore, excluding setup, interruption and replay.
+
+`test/state/preservation-volume.slow.test.js` owns the volume matrix. It shares
+one 16-source capture and uses real Git restoration and durable record I/O
+with in-memory publication. For N of 2, 4, 8 and 16 it
+proves `3N + 2` publication calls, operation data stored only in the intent,
+logarithmic checkpoint and batch bounds, exact per-record bytes read and
+written, aggregate byte and metadata bounds, earlier-record immutability and
+restored workspace bytes. Run
+`npm run test:slow -- test/state/preservation-volume.slow.test.js` for changes
+to restoration record layout, checkpoint dependencies, or record I/O bounds.
+For changes spanning durable recovery and record volume, select both with
+`npm run test:slow -- test/state/preservation.slow.test.js test/state/preservation-volume.slow.test.js`.
+
+The real RunStore also checks a same-byte rewrite of a newly published
+checkpoint after the journal append and before state replacement. The live
+restore stops before further writes, and a cold reopen recovers by the
+journaled hash. Journaled batch settlement and completion receipt replay also
+use the real RunStore. Receipt replay rejects substitution during the linked
+intent read and returns the original result without reapplying effects.
+
+The injected publication harness keeps real Git and record I/O for rewrites
+of a predecessor, a just-published receipt and a receipt at the `restored`
+boundary, and for intent, head and batch substitutions. It verifies that
+pending effects stop and recovery succeeds. Five prepared-storage substitution
+cases use distinct saved paths from one capture and verify rejection before
+replacement and successful retry after reopening the store. Other restoration
+coverage includes intent-only deletion recovery, refused and changed candidate
+publications, a changed missing-parent checkpoint rejected before parent
+creation, legacy v1 recovery, intent pin checks on both sides of publication,
+retention of a refused batch, and malformed checkpoint rejection.
+
+`repository-safety.test.js` covers the pure `assertGitSnapshot` validator. The slow
 `runner-orchestration.slow.test.js` suite covers public Runner resume with
 unsettled and settled version-22 preparation custody before envelope migration
 and pending-stop settlement, without new agent or check work.
@@ -68,15 +114,15 @@ partial-tail recovery, publication interruption and complete projection coverage
 Journal changes also require the state/operator-stop and legacy-confirmation
 slow coverage, plus the affected MCP workflow and control-plane composition
 in the [slow coverage inventory](slow-gates.md); focused namespace fixtures do not replace those durable gates.
-The same focused suite separates projection decoding from state normalization
-and exercises record-count and byte-tail eviction separately and together,
-checkpoint entry/combined-byte eviction, oversized unretained checkpoints,
-missing evidence before/during/after streaming, and repeated real control claims
-during overflow reads. Early-limit pages prove unread ranges; atomic progress,
-callback failure, historical tampering with snapshot rollback, partial tails,
-and legacy/redaction equivalence retain their original-prefix checks. A controlled
-historical edit during lagging-snapshot matching also proves that canonical
-validation cannot replace the original publication certificate. A one-shot
+The same fast suite drives production projection collection in memory at the
+1,024-record and 1 MiB UTF-8 byte limits, separately and in one mixed activity
+sequence. It checks the cursor immediately before eviction and the exact
+retained activities and last evicted revision after each crossing. Its real
+store cases retain checkpoint entry and combined-byte eviction. Historical
+tampering with snapshot rollback, partial tails, and legacy/redaction
+equivalence retain their original-prefix checks. A controlled historical edit during
+lagging-snapshot matching also proves that canonical validation cannot replace
+the original publication certificate. A one-shot
 file-handle hook awaits a real lease-owner transition after a drain's stream
 opens: retained and overflow pages continue with exact cursors. The real MCP
 wait and Runner status path also exercises two publications in successive drains
@@ -93,11 +139,37 @@ classification of an unproved failure. A negative table proves that
 runtime version skew, malformed state, a hard-linked state file and injected
 `EIO` and `TypeError` failures found by the extension propagate instead of the
 original read error, while the overflow hard-link case stays unavailable proof.
-The state slow suite's bounded-heap journal case also covers overflowed
-projections, complete progress, old cursors and repeated transitions across
-segments.
 
 ## Journal certification and observation
+
+`test/state/operator-stops.slow.test.js` owns the complete three-row
+`bounded public projections preserve overflowed history, gaps, segments, and exact progress`
+case and `checkpoint byte overflow falls back to complete validation`.
+These real-store cases retain warm, cold and evicted replay, exact certified
+pages and cursors, complete progress, segment rollover and partial tails,
+concurrent publication, and complete-prefix decode and normalization counts.
+The same slow suite's bounded-heap case also covers overflowed projections,
+complete progress, old cursors and repeated transitions across segments.
+It also owns the large retained-result case that crosses capacity migration,
+interrupted segment rotation and sealed-history rejection, while fast
+`test/state/persistence.test.js` keeps durable validation, replay, projection
+and migration coverage.
+See the [focused state slow check](slow-gates.md#state-journal-replay) for
+applicability.
+
+`test/state/journal-checkpoints.slow.test.js` owns the many-segment real-store
+cases for monitored oversized registration, missing evidence before/during/after
+streaming, and repeated real control claims during overflow reads. Early-limit
+pages prove unread ranges. Atomic progress and callback failure, and
+interrupted publication that clears callback-populated projections before
+recovery, retain their exact decode and normalization counts and their
+original-prefix checks.
+
+Retirement settlement coverage checks the patch allowlist, stop and custody
+error order, active-turn matching, validation before append, and unchanged
+unpatched retirement. Envelope 28 replay and leased migration preserve saved
+audit pauses. Forward-version audit status, stop requests and cold resume
+refuse before any state or event write.
 
 Full-scan certification cases retain consumed-byte capture evidence when a
 lease-owner publication follows the actual read, and when append or a small
@@ -151,30 +223,54 @@ MCP control-plane suite composes the real launcher, IPC admission, CLI diagnosti
 publication, restart with unknown exit facts, ownership exclusion and identical-key
 receipt recovery. It retains the existing STDIO protocol-cleanliness coverage.
 
+## Writable native loss
+
+Fast state observation and persistence tests cover exact turn/attempt binding,
+status and access restrictions, legacy absence, envelope-29 rejection of the
+new field, immutable private evidence and writes during a pending stop. They
+verify that guarded retirement validates the carried proof before append and
+records it with `FAILED`, and that the 29→30 migration preserves the saved
+audit snapshot-race pause. Forward skew refuses status, stop and resume before
+writing state.
+
+The fast `writable-loss-migration.test.js` fixtures append a registered
+execution migration under lease and replay it over a lagging snapshot with
+either a pending scratch proof or a recorded attempt proof. Pure comparisons
+reject process and resource substitution during an identity migration. An
+altered inventory leaves even an incomplete journal tail untouched. The slow
+`codex-reader-barrier.slow.test.js` suite checks both the envelope-31 reader and
+the base reader that understands the target tuple. At current and lagging
+snapshot positions, both readers refuse load, stop, and resume while preserving
+state, journal, progress, and directory membership.
+
 ## Explicit-model catalog recovery
 
 Fast regressions cover journal recovery between resume acceptance and turn
 start. Admission and replay reject a turn that bypasses resume acceptance or
-supplies a mismatched checkpoint, phase or reservation, including a replaced
-candidate-review step or correction scope, changed candidate-review fix
-accounting, COMMIT step or authorization, authoring draft or revision budget,
-audit pass or budget, or init revision budget.
-The journal rejects a COMMIT catalog pause backed only by a model receipt or
-an unproven authorization and preserves verified retirement through
-operator-stop settlement. It also rejects an initial IMPLEMENT pause without
+supplies a mismatched checkpoint, phase or reservation, including an authoring
+draft or revision budget or an init revision budget.
+Slow `test/runner-catalog-journal.slow.test.js` owns the disk-backed journal
+matrix whose admission and replay reject a replaced candidate-review step,
+correction scope or infrastructure scope, changed candidate-review fix
+accounting, COMMIT step, or audit pass or budget, and whose turn-start admission
+rejects a substituted COMMIT authorization (run
+`npm run test:slow -- test/runner-catalog-journal.slow.test.js`). Its journal
+rejects a COMMIT catalog pause backed only by a model receipt or an unproven
+authorization and preserves verified retirement through operator-stop settlement.
+The fast journal regressions reject an initial IMPLEMENT pause without
 verified retirement of its active invocation or with a changed baseline.
 Admission and replay also reject changes to frozen input hashes, the
 candidate, or spent fix rounds on initial `CHECK_AND_FIX` pause publication.
 The journal rejects replacement of the saved candidate-review infrastructure
-scope. Admission and replay also reject replacing the saved candidate,
+scope in a later review pause. Admission and replay also reject replacing the saved candidate,
 correction or spent fix budget during a `CHECK_AND_FIX` catalog retry in either
 coding pipeline or a polishing `POLISH` catalog retry.
 State persistence covers rejecting receipts without a completed attempt for the
 current invocation at admission and replay. Execution clarification tests
 cover recovery of a pending append from versions 43 and 45 and rejection of
-invalid original proof or a changed append intent. Journal tests reject a
-redirected resume or a changed arbitration checkpoint and preserve a paused
-COMMIT reservation through migration.
+invalid original proof or a changed append intent. The slow catalog journal
+owner also rejects a redirected resume or a changed validation-migration
+arbitration checkpoint and preserves a paused COMMIT reservation through migration.
 State tests cover a deferred stop recorded before a plan-execution restatement
 starts, for both catalog retry admission and atomic availability scheduling.
 In both coding pipelines, atomic backoff admission and replay reject a failed
@@ -199,7 +295,11 @@ endpoint-bound interrupted settlement/removal, and orphan custody after cold
 canonical rollback. Existing journal tamper/rollback/rotation,
 full result and process-custody proofs remain required. Runner orchestration covers both pipelines'
 preparation retirement and canonical settlement before pending-stop completion
-after owner replacement. This lifecycle affects every slow-suite
+after owner replacement. The warm and oversized monitored rows, the overflow
+custody-activity row and the stop-disposition prefix proof beside other live
+reservations run in `test/state/journal-checkpoints.slow.test.js`, with shared
+custody fixtures in `test/state/preparation-custody-support.js`; the remaining
+rows stay fast. This lifecycle affects every slow-suite
 row in the [slow coverage inventory](slow-gates.md), plus the complete slow release gate; focused synthetic regressions do
 not replace the operator's post-install saved-case acceptance.
 

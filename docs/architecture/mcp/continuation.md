@@ -37,6 +37,14 @@ proof accepts these events only when the complete state is unchanged apart
 from revision and timestamp; it is rebuilt for the acknowledged snapshot. The detached compatibility token versions
 this admission protocol independently of the run envelope.
 
+CLI resume consumes the detached compatibility and stop-checkpoint bindings
+once, before it constructs the runner and therefore before dispatch admission,
+recovery, and any Git, provider, or validation child. Their captured values,
+not the inherited environment, drive the runtime-compatibility gate, stop
+settlement, and recovery diagnostics. The launcher contract is unchanged: with
+or without IPC it sets its own compatibility token, forwards a stop checkpoint
+only for stop continuation, and drops any ambient one.
+
 A restarted control plane adopts only matching journal evidence, never arbitrary
 revision movement or transient lease ownership. A live or unverifiable recorded
 child prevents redispatch. A dead/replaced child without a ready event permits
@@ -44,8 +52,31 @@ same-key recovery only at its unchanged revision or while its admission is
 followed exclusively by root reconciliation. Another admission or workflow turn
 makes that request stale. A durable ready event permits receipt repair even after
 later pauses or input changes. Stop receipts additionally require settlement of
-the specific saved stop checkpoint. A different worktree owner remains identified
-in the retryable diagnostic.
+the specific saved stop checkpoint. An action-free resume with no live owner
+binds to that checkpoint even when the pending stop has deferred timing.
+An ordinary stop recovery can retry after publishing a state-only reconciliation
+marker if the admitted stop request remains unchanged. The marker gives no
+settlement credit. The retry still requires the previous owner to be gone
+and reacquires the required leases.
+A different worktree owner remains identified in the retryable diagnostic.
+
+A descriptor-certified checkpoint, such as an execution
+[frozen-check change request](../../../pipelines/plan-execution/docs/recovery.md#certified-inventory-change-requests),
+extends this rule. Response-only resets of that certificate's bound provider
+episodes are the only retryable transitions after admission for that checkpoint.
+After verifying the persisted boundary, leases and quiescent custody, the Runner
+publishes the blocker and its dispatch ID and admitted revision in one journal
+event. A null resume that restores a wrapped blocker also records its readiness
+with the restored checkpoint. A reset-only prefix can be continued after the
+prior owner is proved gone.
+The publication permits receipt repair without another child. Settlement by a
+different owner or another intervening transition cannot acknowledge that dispatch.
+Admission and readiness proofs replay the byte-certified journal prefix.
+Before acknowledging certified publication, the receipt reader verifies and
+synchronizes that prefix and its directory because a readable line may still
+be awaiting the writer's sync. A checkpoint-bound stop receipt looks up its
+settlement in that same verified history. When the stop wraps a certified
+blocker, it requires the same synchronization proof before completing.
 
 ## Correlated recovery diagnostics
 
@@ -91,7 +122,16 @@ including the original checkpoint retained by a superseding cancellation.
 Inspection failure grants neither receipt completion nor replacement authority.
 An unobserved exit has null facts, including after control-plane replacement;
 neither a signal nor an exit code establishes a recovery cause. Version-skew
-exit handling retains its distinct restart instruction. Admission errors also
+exit handling retains its distinct restart instruction. An ordinary
+continuation exit before acknowledgement, without version skew and with a
+correlated `ERR_PROVIDER_POLICY_CHANGED` cause, replaces only its plain
+same-key retry clause: the frozen provider policy cannot be refreshed, so retry
+the same key only after the provider and workspace readiness it recorded is
+restored; otherwise inspect the run with `run_status`, cancel it with
+`run_cancel` at the inspected revision and, after cancellation settles, start a
+replacement run with a new idempotency key. The conflicting worktree-owner
+clause, error code, dispatch facts, cause and incomplete intent are unchanged;
+stop-reconciliation, skew and other-cause exits keep their wording. Admission errors also
 discard arbitrary native error text. Bounded event-driven inspection, runtime
 compatibility, readiness, stop settlement and exact-key retry rules are unchanged.
 Failed dispatches retain incomplete intents and ownership exclusion. Retrying

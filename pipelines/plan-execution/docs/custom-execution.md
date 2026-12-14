@@ -29,6 +29,19 @@ publication. The checkpoint alone advances no workflow cursor and invokes no
 Git operation. Earlier accepted outputs remain immutable; changed frozen
 criteria/inputs or invalidated earlier results require revised planning and a
 new execution run.
+An execution-state migration can annotate preserved review decisions without
+changing the pending receipt. Recovery still checks the current gates and uses
+the [certified predecessor representation](../../../docs/architecture/migrations/plan-execution.md#scoped-finding-evidence)
+to verify its original gate digest.
+
+Custom `ACCEPT` skips Runner's general trusted-capability preflight in both
+interrupted-turn recovery and normal dispatch. Output-root preflight still
+applies. Receipt verification binds current content, outputs, clarifications,
+validation infrastructure and mode-specific gate evidence. Runner journals receipt
+settlement and cursor advancement separately. Acceptance leaves any unchecked
+capability cache unset. If another step follows, normal preflight runs at its
+`IMPLEMENT` checkpoint before provider work or check inspection. An outage
+can pause that next step; `ACCEPT` remains an invalid pause-resume target.
 
 Authorized product-decision answers still require the read-only plan-compatibility
 gate and fresh candidate/finalization/confirmation evidence. Execution clarification
@@ -114,6 +127,23 @@ and a fresh stop check guard allocation and publication after preflight. Owned
 process retirement returns the current run revision before identity publication.
 There is no cleanup
 or rollback of unrelated content.
+
+The custom workflow distinguishes races during read-only ledger verification,
+root preflight, pending preparation and result acceptance, and the settlement
+of prepared identity and baseline. Preflight has separate guards for the
+Runner's bound-directory inspection and the workspace service's own snapshot.
+If a race escapes settlement, Runner attempts an activity-only journal append
+under the execution and workspace leases, expected revision and stop guard.
+This includes ledger and preflight failures before any publication intent
+exists. The activity is available through MCP `run_activity` after detached
+readiness and carries only the original code and closed guard and checkpoint
+labels in static text.
+
+The post-publication snapshot runs after the supervised publisher's process
+callbacks settle. If it races, Runner reloads verified state and confirms
+that the current checkpoint still owns the exact pending intent before using
+its latest revision for the append. The original race is rethrown even if the
+diagnostic append fails. The activity grants no settlement or replay authority.
 
 Pipeline state version 33 persists required `planKind`. New execution states use
 `commit`; the ordered version-32 migration assigns explicit legacy commit

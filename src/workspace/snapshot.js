@@ -5,12 +5,14 @@ import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import {
   assertBindings,
   assertSafe,
+  assertStable,
   compactPaths,
   identity,
   inspectPath,
   metadata,
   observation,
   openDirectory,
+  O_PATH,
   overlaps,
   readDirectory,
   same,
@@ -18,7 +20,6 @@ import {
 } from "./paths.js";
 import { assertInspectionDirectory, isExcluded } from "./scope.js";
 
-const RACE = "ERR_WORKSPACE_SNAPSHOT_RACE";
 const hash = (value) => createHash("sha256").update(value).digest("hex");
 
 async function readRegularFile(
@@ -28,6 +29,7 @@ async function readRegularFile(
   limit,
   retain,
   checkpoint = async () => {},
+  { guard, verifyControlProbe } = {},
 ) {
   await checkpoint("capture");
   const before = await fs.lstat(sourcePath, { bigint: true });
@@ -35,18 +37,39 @@ async function readRegularFile(
     before.isFile() && before.nlink === 1n && before.size <= BigInt(limit),
     "Workspace content must be a singly linked regular file within its read limit.",
   );
-  const handle = await fs.open(
-    sourcePath,
-    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-  );
+  verifyControlProbe?.(before);
+  const pin =
+    verifyControlProbe === undefined
+      ? null
+      : await fs.open(sourcePath, O_PATH | constants.O_NOFOLLOW);
+  let handle;
   try {
-    assertSafe(
+    if (pin !== null) {
+      assertStable(
+        same(
+          observation(before),
+          observation(await pin.stat({ bigint: true })),
+        ),
+        "Workspace file changed before reading.",
+        guard,
+        [path],
+      );
+      // Reopen the verified inode through its procfs descriptor.
+      handle = await fs.open(`/proc/self/fd/${pin.fd}`, constants.O_RDONLY);
+    } else {
+      handle = await fs.open(
+        sourcePath,
+        constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+      );
+    }
+    assertStable(
       same(
         observation(before),
         observation(await handle.stat({ bigint: true })),
       ),
       "Workspace file changed before reading.",
-      RACE,
+      guard,
+      [path],
     );
     const digest = createHash("sha256");
     const chunks = [];
@@ -57,16 +80,17 @@ async function readRegularFile(
       const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
       if (bytesRead === 0) break;
       size += bytesRead;
-      assertSafe(
+      assertStable(
         BigInt(size) <= before.size,
         "Workspace file grew during reading.",
-        RACE,
+        guard,
+        [path],
       );
       assertSafe(size <= limit, "Workspace content exceeded its read limit.");
       digest.update(buffer.subarray(0, bytesRead));
       if (retain) chunks.push(Buffer.from(buffer.subarray(0, bytesRead)));
     }
-    assertSafe(
+    assertStable(
       BigInt(size) === before.size &&
         same(
           observation(before),
@@ -78,7 +102,8 @@ async function readRegularFile(
         ) &&
         (await fs.realpath(path)) === path,
       "Workspace file changed during reading.",
-      RACE,
+      guard,
+      [path],
     );
     return {
       stat: before,
@@ -86,11 +111,20 @@ async function readRegularFile(
       bytes: retain ? Buffer.concat(chunks) : null,
     };
   } finally {
-    await handle.close();
+    try {
+      await handle?.close();
+    } finally {
+      await pin?.close();
+    }
   }
 }
 
-export async function readTextFile(fs, path, limit = Number.MAX_SAFE_INTEGER) {
+export async function readTextFile(
+  fs,
+  path,
+  limit = Number.MAX_SAFE_INTEGER,
+  { guards = {}, verifyControlProbe } = {},
+) {
   const parent = await openDirectory(fs, dirname(path));
   try {
     const result = await readRegularFile(
@@ -99,22 +133,28 @@ export async function readTextFile(fs, path, limit = Number.MAX_SAFE_INTEGER) {
       join(parent.anchor, basename(path)),
       limit,
       true,
+      undefined,
+      { guard: guards.file, verifyControlProbe },
     );
     await assertBindings(fs, [parent.binding]);
-    assertSafe(
+    assertStable(
       (await fs.realpath(parent.anchor)) === dirname(path),
       "File parent changed during reading.",
-      RACE,
+      guards.parent,
+      [dirname(path)],
     );
-    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
-      result.bytes,
-    );
+    return new TextDecoder("utf-8", {
+      fatal: true,
+      ignoreBOM: true,
+    }).decode(result.bytes);
   } finally {
     await parent.handle.close();
   }
 }
 
-export const readControlFile = (fs, path) => readTextFile(fs, path, 8192);
+const CONTROL_READ = { file: "control-file", parent: "control-file-parent" };
+export const readControlFile = (fs, path, verifyControlProbe = () => {}) =>
+  readTextFile(fs, path, 8192, { guards: CONTROL_READ, verifyControlProbe });
 
 export async function capture(
   fs,
@@ -136,10 +176,11 @@ export async function capture(
   const bindings = [];
   function observe(path, stat) {
     const value = stat ? observation(stat) : null;
-    assertSafe(
+    assertStable(
       !observed.has(path) || same(observed.get(path), value),
       "Workspace resolution dependencies changed during snapshot.",
-      RACE,
+      "capture-dependency",
+      [path],
     );
     observed.set(path, value);
   }
@@ -225,10 +266,11 @@ export async function capture(
       excludePaths.every((excluded) => !overlaps(current, excluded)),
       "Workspace link targets overlap excluded trees.",
     );
-    assertSafe(
+    assertStable(
       (await fs.realpath(path)) === current,
       "Workspace link changed during resolution.",
-      RACE,
+      "capture-link",
+      [path],
     );
     return { target: current, paths: [...dependencies].sort() };
   }
@@ -278,11 +320,13 @@ export async function capture(
         Number.MAX_SAFE_INTEGER,
         false,
         checkpoint,
+        { guard: "capture-file" },
       );
-      assertSafe(
+      assertStable(
         same(observation(before), observation(result.stat)),
         "Workspace file changed during snapshot.",
-        RACE,
+        "capture-file",
+        [path],
       );
       contentHash = result.hash;
     } else {
@@ -292,18 +336,19 @@ export async function capture(
       );
       try {
         const anchor = `/proc/self/fd/${handle.fd}`;
-        assertSafe(
+        assertStable(
           same(
             observation(before),
             observation(await handle.stat({ bigint: true })),
           ) && (await fs.realpath(anchor)) === path,
           "Workspace directory changed before snapshot.",
-          RACE,
+          "capture-directory",
+          [path],
         );
         const names = await readDirectory(fs, anchor);
         for (const { name } of names)
           await visit(join(path, name), join(anchor, name), root);
-        assertSafe(
+        assertStable(
           same(names, await readDirectory(fs, anchor)) &&
             same(
               observation(before),
@@ -311,7 +356,8 @@ export async function capture(
             ) &&
             (await fs.realpath(anchor)) === path,
           "Workspace directory changed during snapshot.",
-          RACE,
+          "capture-directory",
+          [path],
         );
       } finally {
         await handle.close();
@@ -357,10 +403,11 @@ export async function capture(
       const parent = await openDirectory(fs, dirname(path));
       try {
         await visit(path, join(parent.anchor, basename(path)), path);
-        assertSafe(
+        assertStable(
           (await fs.realpath(parent.anchor)) === dirname(path),
           "Workspace snapshot parent changed.",
-          RACE,
+          "capture-root-parent",
+          [dirname(path)],
         );
       } finally {
         await parent.handle.close();
@@ -370,22 +417,24 @@ export async function capture(
   await verifyBindings();
   for (const binding of bindings) {
     await checkpoint("verify");
-    assertSafe(
+    assertStable(
       same(
         binding,
         await inspectPath(fs, binding.path, { missing: true, allowLink: true }),
       ),
       "Workspace path bindings changed during snapshot.",
-      RACE,
+      "capture-binding",
+      [binding.path],
     );
   }
   for (const [path, before] of observed) {
     await checkpoint("verify");
     const after = await metadata(fs, path);
-    assertSafe(
+    assertStable(
       same(before, after ? observation(after) : null),
       "Workspace changed before snapshot completed.",
-      RACE,
+      "capture-dependency",
+      [path],
     );
   }
   return [...entries.values()].sort((left, right) =>

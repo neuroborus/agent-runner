@@ -150,9 +150,12 @@ by reviewed version and ownership; sibling-local IDs cannot inherit an unrelated
 finding's arbitration, dispute counts or exact override. Active version changes
 retain the original version's decisions and pending requests separately, without
 relabeling them or renewing lineage budgets. Owned pending disputes, their counts
-and reconsideration requests stay in the ledger during reconstruction and return
-at candidate convergence. Dispositions retain their final history even when
-they remove the last active payload.
+and reconsideration requests stay in the ledger during reconstruction,
+`IMPLEMENT` compatibility and interrupted compatibility pauses. An active
+reconsideration request retires on changed answer consumption. Only the exact
+accepted revision finding ID, payload fingerprint and step mapping allow a
+saved reconsideration request to return at candidate convergence. Dispositions
+retain their final history even when they remove the last active payload.
 Revision discovery
 routes capacity, product-decision and plan-revision outcomes through their owning
 workflow handlers without discarding structured details or suspended authority.
@@ -161,6 +164,9 @@ retains the suspended content checkpoint separately from the `IMPLEMENT`
 compatibility route, preserves historical plan approval and role receipts, and requires fresh mode
 approval and additive discovery before reuse. Assessment bindings follow only
 that authorized chain without replacing history or renewing lineage allowances.
+Consumption publishes the answer hash, clears the edit and pause, and selects
+compatibility in one transition. Read-only Worker compatibility and a transcript
+freeze precede refinement and ordinary work.
 Rediscovery preserves parent amendment correspondence and exact replacement
 targets for amendments accepted within the current revision.
 Review normalization includes owned sibling payloads when enforcing stable IDs.
@@ -176,5 +182,19 @@ intermediate runs disabled; it supplies no revision approval or preserved bytes.
 Output-exhaustion pauses validate the exact pending refinement checkpoint rather
 than treating its read-only phase as the suspended content phase. Reconstruction
 retains assessment reservations and correction accounting.
-An unchanged repair of a rejected plan preserves its report and offers an
-explicit read-only repair retry through the shared CLI/MCP pause projection.
+After the read-only repair turn settles, Runner validates the new draft's
+structure and the size of both the draft and the splice before publishing a
+proposal. An unchanged repair or a changed draft that fails this validation
+preserves the previous rejected proposal and its exact finding bindings,
+assessment reservation, spent allowances and suspended checkpoint. The
+`effective_plan_output_invalid` pause offers an explicit read-only retry through
+the shared CLI/MCP projection. Changed-draft evidence names only the field and
+constraint. State and finding validation and transition publication retain
+their existing failure handling. Proposal publication, approval and workspace
+effects require the ordinary gates.
+An exhausted proposal repair persists the suspended content checkpoint and the
+latest rejected proposal fingerprint. Strict reload checks the rejected proposal
+against the current step and its original-step proposal allowance. The descriptor
+and workflow accept only a positive additional-round grant that fits the fix
+budget and the three-slot proposal offset. Resume retains the assessment and
+proposal history and dispatches the same read-only repair.

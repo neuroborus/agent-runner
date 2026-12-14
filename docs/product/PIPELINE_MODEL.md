@@ -72,9 +72,11 @@ Polishing starts from an existing non-empty local change set rather than a
 plan. It makes that whole change set correct, idiomatic, minimal, finalized, and
 reviewed. Independent Reviewer convergence, lazy Worker convergence, or both
 in combined mode occurs before finalization; a distinct read-only terminal confirmation then accepts
-the finalized content and validation evidence. The runner stages that complete
-accepted result and leaves it uncommitted. Polishing never requests local-commit
-access and never changes `HEAD`.
+the finalized content and validation evidence. Runner stages a proved
+stageable result and leaves it uncommitted. A proved empty result completes as `no_change` with its original
+index preserved and any pre-existing cached differences outside acceptance.
+See the [polishing handoff contract](../../pipelines/polishing/docs/handoff.md).
+Polishing never requests local-commit access and never changes `HEAD`.
 
 Ignored files are outside the polishing change set. Task inputs inside the
 repository must not overlap writable changes.
@@ -109,12 +111,16 @@ Auditor's clean first discovery pass. Each batch converges with its discovering
 Auditor before fresh clean-first finding review; correcting Reviewers finish
 their own series before replacement. Reconstruction creates no fresh opportunity.
 
-Runner publishes an in-progress report after accepted updates. Only exact
-rechecked versions appear confirmed; pending candidates and hypotheses remain
-explicitly unverified. Complete publication requires the selected clean gate,
-no pending verification and unchanged bindings. Zero or Critical findings can
-both accompany success. Findings create no automatic issues or repair authority;
-fixes require a separately authorized workflow. The
+Runner publishes an in-progress report after accepted updates. A legacy
+hypothesis and finding ID overlap blocks new publication and completion until
+discovery corrects it, even after pending finding verification accepts a batch.
+See [legacy report identity recovery](../../pipelines/audit/docs/SPEC.md#legacy-report-identity-overlap)
+for publication custody, correction and the closed combined discovery gate.
+Only exact rechecked versions appear confirmed. Pending candidates and
+hypotheses remain explicitly unverified. Complete publication requires the
+selected clean gate, no pending verification and unchanged bindings. Zero or
+Critical findings can both accompany success. Findings create no automatic
+issues or repair authority. Fixes require a separately authorized workflow. The
 [audit specification](../../pipelines/audit/docs/SPEC.md) owns report shape,
 classification, cycle/session rules and recoverable publication.
 
@@ -222,6 +228,16 @@ only later question path and is reserved for progress that is impossible
 without a genuinely unresolved choice between materially different product
 requirements. Technical preferences, naming, implementation difficulty, and
 ordinary findings do not qualify.
+
+For execution, Runner consumes a changed authorized answer in one transition
+that publishes the answer hash and closes the edit. An initial clarification
+decision returns to `CLARIFY`, where Runner freezes the transcript when the
+normal Worker clarification turn returns `READY`. Answers that resume
+`BOOTSTRAP` or `IMPLEMENT` require a dedicated read-only Worker compatibility
+turn and a transcript freeze before work resumes. Entering compatibility for an
+active step retires unowned Reviewer reconsideration requests. Exact
+replacement-owned requests stay in the ledger through interruption and return
+at the applicable candidate checkpoint.
 
 When a decision would invalidate a validated plan or completed commit, the
 current execution run stops. The operator carries the recorded decision into a

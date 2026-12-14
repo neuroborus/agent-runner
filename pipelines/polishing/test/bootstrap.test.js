@@ -11,6 +11,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { polishingPipeline } from "../src/index.js";
+import { BOOTSTRAP_RECONCILIATION_INSTRUCTIONS } from "../src/prompts.js";
 import {
   BOOTSTRAP_RECONCILIATION_SCHEMA,
   BOOTSTRAP_SCHEMA,
@@ -21,6 +22,7 @@ import {
   MAX_BOOTSTRAP_ITEMS,
   MAX_VALIDATION_ITEMS,
   normalizePipelineState,
+  normalizeReconciliationResult,
   sha256,
 } from "../src/workflow-contract.js";
 import {
@@ -34,6 +36,7 @@ import {
   createRealGitFixture,
   createRealStoreFixture,
   finalizationPassed,
+  matchesSchemaSubset,
   polishingCompleted,
   productDecision,
   reconciliationDisagreement,
@@ -1089,6 +1092,61 @@ test("arbitrates a material bootstrap disagreement in a fresh read-only context"
   assert.equal(fixture.calls.arbiter.length, 1);
   assert.equal(fixture.calls.arbiter[0].access, "read-only");
   assert.equal(fixture.calls.arbiter[0].session, undefined);
+});
+
+test("constrains reconciliation disagreements to single-line plain text", () => {
+  const active = reconciliationDisagreement();
+  assert.equal(
+    matchesSchemaSubset(BOOTSTRAP_RECONCILIATION_SCHEMA, active),
+    true,
+  );
+  assert.deepEqual(normalizeReconciliationResult(active), {
+    status: "DISAGREEMENT",
+    disagreement: {
+      description: active.disagreement,
+      evidence: active.evidence,
+    },
+  });
+
+  const inactive = reconciliationResolved();
+  assert.equal(inactive.disagreement, "");
+  assert.equal(
+    matchesSchemaSubset(BOOTSTRAP_RECONCILIATION_SCHEMA, inactive),
+    true,
+  );
+  assert.deepEqual(normalizeReconciliationResult(inactive), {
+    status: "RESOLVED",
+    summary: inactive.summary,
+  });
+
+  const multiline = { ...active, disagreement: "Line one.\nLine two." };
+  assert.equal(
+    matchesSchemaSubset(BOOTSTRAP_RECONCILIATION_SCHEMA, multiline),
+    false,
+  );
+  assert.throws(
+    () => normalizeReconciliationResult(multiline),
+    (error) => {
+      assert.equal(error.code, "ERR_INVALID_POLISHING_OUTPUT");
+      assert.deepEqual(
+        { ...error.diagnostic },
+        {
+          field: "disagreement",
+          constraint: "nonempty-plain-text-up-to-4000-characters",
+        },
+      );
+      return true;
+    },
+  );
+
+  assert.match(
+    BOOTSTRAP_RECONCILIATION_INSTRUCTIONS,
+    /Plain text is single-line text that is nonblank after trimming/u,
+  );
+  assert.match(
+    BOOTSTRAP_RECONCILIATION_INSTRUCTIONS,
+    /For DISAGREEMENT, provide disagreement as a plain-text description/u,
+  );
 });
 
 test("invalidates dependent work before product-decision bootstrap re-entry", async (t) => {

@@ -98,13 +98,15 @@ Read [State-owned operator stop protocol](architecture/recovery/operator-stops.m
 ### Bounded ownership-failure diagnostics
 
 Read [Bounded ownership-failure diagnostics](architecture/recovery/ownership-diagnostics.md#bounded-ownership-failure-diagnostics).
-Its envelope 27 compatibility statement is historical; the
-[common envelope owner](architecture/migrations/common-envelope.md#catalog-recovery-evidence)
+Its envelope 27 compatibility statement is historical. The
+[common envelope owner](architecture/migrations/common-envelope.md#claude-allocation-provenance)
 records current compatibility metadata.
 
 ### Common envelope and pipeline migrations
 
 Read [Common envelope and pipeline migrations](architecture/migrations/common-envelope.md).
+The [execution compatibility fence](architecture/migrations/common-envelope.md#terminal-precommit-ownership-barrier)
+defines the run-specific compatibility tuple, carried forward into common envelope 35.
 
 ## Agent Context Recovery
 
@@ -114,9 +116,18 @@ Read [Agent Context Recovery](architecture/providers/sessions.md#agent-context-r
 
 Read [Preparation custody](architecture/validation/preparation.md#preparation-custody).
 
+### Codex writable scratch custody
+
+Read the [allocation and cleanup contract](architecture/providers/codex-isolation.md#workspace-writes-and-private-storage)
+and the [journal contract](architecture/recovery/journal.md#codex-writable-scratch).
+
 ## Clarification Lifecycle
 
 Read [Clarification Lifecycle](architecture/clarifications.md#clarification-lifecycle).
+
+[Polishing stagnation arbitration](architecture/pipelines/polishing.md#stagnation-arbitration)
+binds a read-only role attempt to its journaled result or retry proof before
+settling a direction or publishing a product decision.
 
 ## Shared Plan Contracts
 

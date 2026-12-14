@@ -64,6 +64,21 @@ only an eligible explicit fix-budget grant can authorize an uncharged exhausted 
 
 ## Execution and polishing review
 
+Polishing reserves a read-only stagnation arbitration before calling the
+Arbiter. An invalid result permits one automatic correction. A repeated
+rejection or lost invocation pauses with the latest bounded diagnostic and a
+null resume action for one fresh correction. Findings, the candidate, and spent
+allowances remain bound to the checkpoint. A valid result can direct more work
+or record a blocking product decision. Candidate and terminal review remain
+independent prerequisites for handoff.
+
+Execution pauses instead of failing only when both the initial stagnation result
+and its one automatic correction are exact-shape Arbiter output that receives
+the semantic rejection marker. Explicit field diagnostics, malformed envelopes,
+provider failures and other errors keep their existing dispositions. The null
+resume retries the same read-only correction with the candidate, findings and
+budgets preserved.
+
 Combined execution runs Worker check/fix and a separate read-only clean
 confirmation before the complete independent candidate Reviewer gate. Both
 candidate approvals bind the same content fingerprint. Finalization may format
@@ -273,6 +288,15 @@ of a separately authorized task-compatible disposition or cancellation is
 supported; retry, override or a fresh run cannot waive explicit irrecoverability.
 See the owning coding specifications for strict status fields and recovery.
 
+A plan-execution terminal Reviewer that finds a specific frozen check must be
+removed or replaced, and that existing amendment rules cannot authorize, returns
+one typed request naming the linked content finding, exact check ID and
+command, and disposition. The Runner changes nothing: it stops before overrides,
+repair, evidence retry or commit, preserves the inventory, evidence, work and
+consumed allowances, and offers no retry or override. Operators cancel,
+reconcile safe work and start fresh discovery from a clean base. See the
+[execution contract](../../pipelines/plan-execution/docs/finalization.md#frozen-check-change-requests).
+
 This is semantic instruction, not deterministic parsing of task prose.
 Accepted inventories stay additive, so reconciliation and arbitration never
 remove a misclassified command. Deterministic validators check command
@@ -295,15 +319,24 @@ amendment can additionally require one of those checks for the current change.
 Polishing continues to use one workspace inventory.
 
 Execution establishes each role's catalog through broad read-only discovery,
-then accepts bounded applicability batches. Accepted units survive interruption
-when their frozen input, role, repository, infrastructure, and catalog bindings
+then accepts bounded applicability batches. For a validated original one-step
+commit plan, each role instead affirms in its own focused review that its bound
+catalog is the complete, applicable, pipeline-owned procedure for step 1, and
+the runner applies every accepted entry to that step. Out-of-scope reports gain
+no coverage and never remove an accepted entry; unfinished work saved before
+this [singleton contract](../../pipelines/plan-execution/docs/bootstrap.md#singleton-applicability)
+keeps its original assignments contract and consumed allowance. Accepted units
+survive interruption when their frozen input, role, repository, infrastructure, and catalog bindings
 remain valid. Complete future-step coverage and capability preparation precede
 writable work. Output exhaustion subdivides only unfinished applicability work
 within a finite persisted allowance; discovery and indivisible exhaustion
 pause. Catalog correction and unexpected drift invalidate dependent evidence
-without renewing output or semantic correction allowances. Partial coverage
-never becomes an inventory. Compatible complete legacy inventories survive
-migration without fabricated batch proof, and consumed commits settle first.
+without renewing output or semantic correction allowances. Catalog correction
+inserts fresh checks in procedure order and preserves both the relative order
+of accepted checks and the applicability from accepted batches. Partial
+coverage never becomes an inventory. Compatible complete legacy inventories
+survive migration without fabricated batch proof, and consumed commits settle
+first.
 
 Execution finalization and terminal confirmation bind the active step and its
 exact ordered evidence. A confirmed inventory amendment affects only that
@@ -476,7 +509,12 @@ checks or infrastructure entries, and always requires fresh terminal confirmatio
 Ordinary non-rejection evidence reuse remains as specified above.
 
 Malformed structured output has separate fixed protocol bounds. Plan authoring
-allows one automatic correction at each draft-bound primary checkpoint. Plan
+allows one automatic correction at each draft-bound lazy or combined primary
+`CHECK_AND_FIX` and `CLEAN_CONFIRM` checkpoint. A semantically rejected Planner
+`REVISE` response, like an invalid independent Reviewer or Arbiter result, gets
+none: it pauses at once with finite field-and-constraint evidence, its draft,
+findings, budgets and Arbiter allowance intact, until an explicit null resume
+retries that read-only role. Plan
 execution and polishing allow one at each bootstrap, validation-migration,
 candidate-review, terminal-confirmation, or lazy checkpoint scope; polishing
 also allows one for malformed Worker finalization output. Plan execution alone
@@ -485,6 +523,11 @@ only for a wholly new bounded diagnostic batch. Repetition or further invalid
 output pauses for explicit recovery. These limits prevent rejected provider
 output from becoming an unbounded hidden retry loop and do not consume the
 separate code-fix or semantic-evidence budgets.
+When the Runner proves the initial plan-execution bootstrap discovery,
+catalog-correction or applicability boundary of a terminal invalid-output
+failure, status names that boundary and the violated field and constraint,
+without granting a retry; failures without such proof keep their existing
+evidence.
 
 When either coding pipeline resumes candidate review or candidate clean
 confirmation after a model catalog miss, the retry stays bound to the validation
@@ -511,6 +554,15 @@ on terminal failure. Unknown diagnostic-like values reduce to a generic
 semantic-contract diagnostic; this neither renews correction allowance nor
 changes acceptance. The [polishing contract](../../pipelines/polishing/docs/SPEC.md#finalize)
 owns these rules.
+When deterministic validation rejects a returned initial `POLISH` structured
+report, the run fails with one recognized field and constraint as evidence,
+keeps safe Worker content and the index, and gains no retry or resume action
+unless it is an eligible first `COMPLETED` rejection, which offers one explicit
+read-only restatement that can only supply valid completion evidence for the
+already verified candidate; provider structured-output failures keep their
+existing recovery routes. The
+[Polish contract](../../pipelines/polishing/docs/workflow.md#polish) owns
+these field and restatement rules.
 
 Two automatic semantic retries per execution step or polishing run are durable
 and separate from malformed-output and code-fix budgets. Pending retries survive
@@ -582,7 +634,9 @@ failures are resumable environment blockers, never check passes or permission to
 change the declaration; retries acquire fresh files after cleanup. Preflight
 checks storage and isolation without downloading. Capability inspection is not
 check execution or validation evidence. Verification-only recovery of a consumed
-commit or completed handoff remains available without those capabilities.
+commit, custom result at acceptance, or completed handoff remains available
+during a trusted-capability outage. Settlement verifies the saved evidence,
+and later validation-dependent work still requires the frozen capabilities.
 
 Source projection is configuration-frozen boolean authority, never an agent-
 chosen path. After journaling the private allocation, the Git boundary
@@ -704,7 +758,8 @@ Execution and polishing validation infrastructure consists of files that own
 commands, discovery, runners, configuration, or mandatory finalization guidance. Ordinary
 source, individual tests, fixtures, and generated output merely consumed by
 checks are excluded; ownership is semantic rather than inferred from filenames.
-The actual test harness (`scripts/test.js`), structured reporter
+The test launcher (`scripts/test.js`), fast primary batch entry point
+(`scripts/test-batch.js`), structured reporter
 (`scripts/test-reporter.js`) and producer/codec
 (`src/trusted-validation/test-attribution.js`, through its public index) own
 validation execution and reporting and therefore belong to infrastructure.

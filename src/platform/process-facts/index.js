@@ -1,3 +1,6 @@
+// Standard-library-only Linux process facts, shared with pre-import startup.
+// Identity, namespace and children stay unverifiable (`null`) off Linux or
+// when unavailable.
 import { readFile, readlink } from "node:fs/promises";
 
 const UNAVAILABLE_CODES = new Set(["EACCES", "ENOENT", "EPERM", "ESRCH"]);
@@ -43,6 +46,18 @@ export async function readProcessChildren(pid) {
     return value.trim().split(/\s+/u).filter(Boolean).map(Number);
   } catch (cause) {
     if (UNAVAILABLE_CODES.has(cause?.code)) return null;
+    throw cause;
+  }
+}
+
+// Signal 0 probes existence only; EPERM still proves a live process.
+export function processIsAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (cause) {
+    if (cause?.code === "ESRCH") return false;
+    if (cause?.code === "EPERM") return true;
     throw cause;
   }
 }

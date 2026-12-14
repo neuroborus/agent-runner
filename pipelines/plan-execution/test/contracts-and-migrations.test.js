@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import test from "node:test";
+import { isDeepStrictEqual } from "node:util";
 
 import {
   createPlanExecutionState,
@@ -19,6 +20,7 @@ import {
   migratePlanExecutionStateV21,
   migratePlanExecutionStateV22,
   planExecutionPipeline,
+  runPlanExecution,
 } from "../src/index.js";
 
 import {
@@ -35,10 +37,17 @@ import {
   customTurnSchema,
   normalizeCustomResult,
 } from "../src/custom-results.js";
+import { createWritableResult } from "../src/writable-result.js";
+import {
+  assertExecutionRun,
+  normalizeExecutionState,
+} from "../src/bootstrap-progress.js";
 import {
   MAX_BOOTSTRAP_ITEMS,
+  appendCheckpointFingerprint,
   assertRun,
   createPersistedFinalizationEvidence,
+  isStagnationRejection,
   normalizeBootstrapArbitration,
   normalizeBootstrapResult,
   normalizeCheckAndFixResult,
@@ -48,10 +57,15 @@ import {
   normalizeResolutionResult,
   normalizePipelineState,
   normalizeReconciliationResult,
+  normalizeStagnationResult,
+  normalizeTerminalReviewResult,
 } from "../src/workflow-contract.js";
+import { assertInventoryChangeTransition } from "../src/inventory-change.js";
 import {
+  ACTIVE_STAGNATION_OUTPUT_EVIDENCE,
   REQUIRED_CHECKS,
   SETTINGS,
+  STAGNATION_OUTPUT_GUIDANCE,
   VALIDATION_INFRASTRUCTURE,
   arbitrationProductDecision,
   arbitrationResolved,
@@ -84,6 +98,8 @@ import {
   resolution,
   reviewApproved,
   reviewFindings,
+  reviewProductDecision,
+  reviewRejected,
   schemaPatterns,
   stagnation,
   trustedValidationSnapshot,
@@ -92,6 +108,43 @@ import {
   versionThirteenState,
 } from "./support/index.js";
 import { customExecutionFixture } from "../../../test/support/index.js";
+
+test("bounds each normalized product-decision field in UTF-16 code units", () => {
+  const oversized = `${"😀".repeat(2_000)}a`;
+  const decision = implementationProductDecision();
+  for (const [field, replacement] of [
+    ["question", { question: oversized }],
+    ["whyBlocked", { whyBlocked: oversized }],
+    ["options[1]", { options: ["Option A", oversized] }],
+    ["evidence[1]", { evidence: ["Evidence A", oversized] }],
+  ]) {
+    assert.throws(
+      () => normalizeImplementationResult({ ...decision, ...replacement }),
+      {
+        code: "ERR_INVALID_PLAN_EXECUTION_OUTPUT",
+        diagnostic: {
+          field,
+          constraint: "normalized-text-up-to-4000-utf16-code-units",
+        },
+      },
+    );
+  }
+
+  const nonBmp = "😀".repeat(1_999);
+  const padded = ` ${nonBmp}   a `;
+  const exact = `${nonBmp} a`;
+  assert.equal(exact.length, 4_000);
+  assert.deepEqual(
+    normalizeImplementationResult({
+      ...decision,
+      question: padded,
+      whyBlocked: padded,
+      options: [padded],
+      evidence: [padded],
+    }).decision,
+    { question: exact, whyBlocked: exact, options: [exact], evidence: [exact] },
+  );
+});
 
 function writableResultContracts() {
   const { summary: _blockedSummary, ...blocked } = implementationBlocked();
@@ -1309,7 +1362,7 @@ test("migrates version-3 execution state with no consumed bootstrap corrections"
   assert.deepEqual(migrated.bootstrapCorrections, []);
   assert.equal(migrated.pendingBootstrapCorrection, null);
   assert.doesNotThrow(() => normalizePipelineState(migrated));
-  assert.equal(planExecutionPipeline.stateVersion, 46);
+  assert.equal(planExecutionPipeline.stateVersion, 52);
   const legacyAuthenticationState = { ...current };
   delete legacyAuthenticationState.authenticationSourceForkRecovery;
   const authenticationMigration = planExecutionPipeline.migrations[25]({
@@ -1606,20 +1659,27 @@ test("version 13 migration invalidates active gates and preserves terminal proof
         consumed === undefined &&
         run.pipelineState.pendingCommit?.status === "consumed"
       ) {
-        consumed = run.pipelineState;
+        consumed = run;
       }
     },
   });
   await consumedFixture.run();
+  assert.doesNotThrow(() =>
+    planExecutionPipeline.workflow.validateRun(consumed),
+  );
+  assert.equal(planExecutionPipeline.quiescentCheckpoint(consumed), false);
   const verificationOnly = migratePlanExecutionStateV13({
-    pipelineState: versionThirteenState(consumed),
+    pipelineState: versionThirteenState(consumed.pipelineState),
   });
   assert.equal(verificationOnly.workflowState, "COMMIT");
   assert.equal(verificationOnly.pendingCommit.status, "consumed");
-  assert.deepEqual(verificationOnly.pendingCommit, consumed.pendingCommit);
+  assert.deepEqual(
+    verificationOnly.pendingCommit,
+    consumed.pipelineState.pendingCommit,
+  );
   assert.equal(
     verificationOnly.candidateReviewedFingerprint,
-    consumed.reviewedFingerprint,
+    consumed.pipelineState.reviewedFingerprint,
   );
   assert.doesNotThrow(() => normalizePipelineState(verificationOnly));
 });
@@ -2744,19 +2804,34 @@ Implement the second behavior.`;
 });
 
 test("rejects inconsistent persisted workflow state", async (t) => {
+  // One real workflow supplies the validated predecessor for every case.
+  let committed;
+  const fixture = await createFixture(t, {
+    onTransition(run, patch) {
+      if (patch?.pipelineState?.workflowState === "COMMIT")
+        committed = JSON.parse(JSON.stringify(run));
+    },
+  });
+  await fixture.run();
+  assert.notEqual(committed, undefined);
+  assertExecutionRun(structuredClone(committed));
+  // Validation must reject before the workflow reads any runtime authority.
+  const runtime = new Proxy(
+    {},
+    {
+      get() {
+        assert.fail("read runtime authority");
+      },
+    },
+  );
+
   async function rejectsState(name, mutate) {
-    await t.test(name, async (t) => {
-      const fixture = await createFixture(t);
-      await fixture.run();
-      const commitTransition = fixture.transitions.findLast(
-        ({ patch }) => patch?.pipelineState?.workflowState === "COMMIT",
-      );
-      assert.notEqual(commitTransition, undefined);
-      Object.assign(fixture.currentRun, commitTransition.patch);
-      mutate(fixture.currentRun);
+    await t.test(name, async () => {
+      const run = structuredClone(committed);
+      mutate(run);
 
       await assert.rejects(
-        fixture.run(),
+        runPlanExecution({ run, runtime, settings: SETTINGS }),
         (error) => error.code === "ERR_INVALID_PLAN_EXECUTION_STATE",
       );
     });
@@ -3239,14 +3314,34 @@ test("pending clarification append is closed, checkpoint-bound and grants no leg
   const fixture = await createFixture(t, {
     worker: [clarificationQuestions()],
     onTransition(run) {
-      if (run.pipelineState.pendingClarificationAppend !== null) {
+      if (
+        saved === undefined &&
+        run.pipelineState.pendingClarificationAppend !== null
+      ) {
         saved = structuredClone(run);
         throw interruption;
       }
     },
   });
+  assert.doesNotThrow(() =>
+    planExecutionPipeline.workflow.validateRun(fixture.currentRun),
+  );
+  assert.equal(
+    planExecutionPipeline.quiescentCheckpoint(fixture.currentRun),
+    true,
+  );
   await assert.rejects(fixture.run(), (cause) => cause === interruption);
   assert.doesNotThrow(() => planExecutionPipeline.workflow.validateRun(saved));
+  assert.equal(saved.pause, null);
+  assert.equal(saved.pipelineState.pendingCommit, null);
+  assert.equal(saved.pipelineState.pendingEdit, null);
+  assert.equal(saved.pipelineState.writableResult, null);
+  assert.equal(saved.pipelineState.workflowState, "CLARIFY");
+  assert.equal(
+    saved.pipelineState.pendingClarificationAppend.checkpoint.workflowState,
+    saved.pipelineState.workflowState,
+  );
+  assert.equal(planExecutionPipeline.quiescentCheckpoint(saved), false);
 
   for (const mutate of [
     (run) => {
@@ -3322,6 +3417,14 @@ test("pending clarification append is closed, checkpoint-bound and grants no leg
     }),
   );
   assert.throws(() => planExecutionPipeline.migrations[42](saved));
+
+  const waiting = await fixture.run();
+  assert.doesNotThrow(() =>
+    planExecutionPipeline.workflow.validateRun(waiting),
+  );
+  assert.equal(waiting.pipelineState.pendingClarificationAppend, null);
+  assert.notEqual(waiting.pipelineState.pendingEdit, null);
+  assert.equal(planExecutionPipeline.quiescentCheckpoint(waiting), false);
 });
 
 test("legacy clarification ownership is explicit and preflight-paused state never selects current resources", () => {
@@ -3347,5 +3450,557 @@ test("legacy clarification ownership is explicit and preflight-paused state neve
       clarificationRoot: "/infrastructure",
       artifactPath: "/elsewhere/LOCAL_ARTIFACTS",
     }),
+  );
+});
+
+test("clarification-check failures validate their fixed labels and project static guidance", async (t) => {
+  const fixture = await createFixture(t);
+  const failed = (pause) => ({
+    ...fixture.currentRun,
+    pipelineState: {
+      ...fixture.currentRun.pipelineState,
+      workflowState: "FAILED",
+    },
+    pause: { reason: "internal_failure", ...pause },
+  });
+  const effect =
+    "This failed bootstrap check read no transcript and changed no transcript, index, HEAD or refs.";
+  for (const [label, guidance] of [
+    [
+      "control_listing_race_repeated",
+      "Protected control directory listings changed during both bounded checks; the controls were not shown to be invalid. Stop concurrent Git, IDE or provider-control writers",
+    ],
+    [
+      "control_binding_changed",
+      "Verify that the Git metadata, pointers, artifact parents and provider controls are intact",
+    ],
+    [
+      "protected_overlap",
+      "Remove the conflicting control or alias, or choose another artifact root",
+    ],
+    [
+      "transcript_not_ignored",
+      "Agent Runner never edits ignore rules: restore an ignore rule covering the artifact root and untrack the transcript",
+    ],
+    ["control_inspection", "Restore the protected controls"],
+  ]) {
+    const run = failed({
+      code: "ERR_WORKSPACE_SNAPSHOT_RACE",
+      clarificationCheck: label,
+    });
+    assert.doesNotThrow(() => assertRun(run));
+    assert.equal(
+      planExecutionPipeline.projections.pause(run).explanation,
+      `Plan execution failed. Clarification check: ${label}. ${effect} ${guidance}, then start a new run.`,
+    );
+  }
+  for (const [pause, explanation] of [
+    [{ code: "ERR_PLAN_EXECUTION_FAILED" }, "Plan execution failed."],
+    [
+      { code: "ERR_CODEX_TURN_FAILED", diagnosticClass: "turn_bad_request" },
+      "Plan execution failed. Adapter diagnostic: turn_bad_request.",
+    ],
+  ]) {
+    assert.doesNotThrow(() => assertRun(failed(pause)));
+    assert.equal(
+      planExecutionPipeline.projections.pause(failed(pause)).explanation,
+      explanation,
+    );
+  }
+  for (const pause of [
+    { code: "ERR_WORKSPACE_SNAPSHOT_RACE", clarificationCheck: "other" },
+    {
+      code: "ERR_WORKSPACE_SNAPSHOT_RACE",
+      clarificationCheck: "control_inspection",
+      path: "/synthetic/path",
+    },
+    {
+      code: "ERR_CODEX_TURN_FAILED",
+      diagnosticClass: "turn_bad_request",
+      clarificationCheck: "control_inspection",
+    },
+    {
+      code: "ERR_INVALID_PLAN_EXECUTION_OUTPUT",
+      diagnostic: {
+        role: "worker",
+        phase: "bootstrap",
+        contract: "bootstrap",
+        field: "result",
+        constraint: "semantic-contract",
+      },
+      clarificationCheck: "control_inspection",
+    },
+  ])
+    assert.throws(
+      () => assertRun(failed(pause)),
+      /Plan-execution (clarification check|output diagnostic) is invalid/u,
+    );
+  assert.throws(
+    () =>
+      assertRun({
+        ...failed({}),
+        pipelineState: {
+          ...fixture.currentRun.pipelineState,
+          workflowState: "WAITING_FOR_USER",
+        },
+        pause: {
+          reason: "internal_failure",
+          code: "ERR_WORKSPACE_SNAPSHOT_RACE",
+          clarificationCheck: "control_inspection",
+        },
+      }),
+    /Plan-execution clarification check is invalid/u,
+  );
+});
+
+test("labels stagnation rationale text violations", () => {
+  const state = { findings: [] };
+  const valid = stagnation("CONTINUE_FIXES");
+  const accepted = "😀".repeat(4_000);
+  assert.equal(accepted.length, 8_000);
+  assert.equal(
+    normalizeStagnationResult({ ...valid, rationale: accepted }, state)
+      .rationale,
+    accepted,
+  );
+  const revision = {
+    ...stagnation("PLAN_REVISION_REQUIRED"),
+    evidence: ["Synthetic evidence."],
+  };
+  for (const [payload, field, constraint] of [
+    [{ ...valid, rationale: "   " }, "rationale", "nonblank-string"],
+    [{ ...valid, rationale: 7 }, "rationale", "nonblank-string"],
+    [
+      { ...valid, rationale: "😀".repeat(4_001) },
+      "rationale",
+      "up-to-4000-code-points",
+    ],
+    [
+      { ...valid, rationale: "a\u2028b" },
+      "rationale",
+      "single-line-without-control-characters",
+    ],
+    [
+      { ...revision, reason: "a\tb" },
+      "reason",
+      "single-line-without-control-characters",
+    ],
+  ]) {
+    assert.throws(
+      () => normalizeStagnationResult(payload, state),
+      (cause) => {
+        assert.equal(cause.code, "ERR_INVALID_PLAN_EXECUTION_OUTPUT");
+        assert.deepEqual(cause.rejection, { field, constraint });
+        assert.ok(isStagnationRejection(cause.rejection));
+        return true;
+      },
+    );
+  }
+});
+
+test("accepts only an exact retryable stagnation-output pause", async (t) => {
+  const fixture = await createFixture(t, {
+    arbiter: [
+      stagnation("RECONSIDER_FINDINGS", []),
+      stagnation("RECONSIDER_FINDINGS", []),
+    ],
+    workReviewer: [reviewFindings("R1"), reviewFindings("R2")],
+    workWorker: [
+      implementationCompleted(),
+      finalizationPassed(),
+      resolution({ id: "R1", decision: "FIX" }),
+      finalizationPassed(),
+    ],
+  });
+  const paused = await fixture.run({
+    maxSameFindingRounds: 10,
+    stagnationWindowRounds: 1,
+  });
+  const { validateRun } = planExecutionPipeline.workflow;
+  assert.equal(paused.pause.reason, "arbitration_output_invalid");
+  validateRun(paused);
+  planExecutionPipeline.validateResumeAction(paused, null);
+  const projection = planExecutionPipeline.projections.pause(paused);
+  assert.equal(
+    projection.explanation,
+    "The bounded automatic stagnation-Arbiter correction remains invalid. Resume retries the same read-only correction; the candidate, findings and budgets are preserved.",
+  );
+  assert.deepEqual(projection.evidence, ACTIVE_STAGNATION_OUTPUT_EVIDENCE);
+  assert.deepEqual(projection.nextActions, [{ type: "resume", action: null }]);
+  // A retained blocker restores before any retry, so it offers none itself.
+  for (const reason of ["operator_paused", "operator_canceled"]) {
+    const retained = planExecutionPipeline.projections.pause({
+      ...paused,
+      pause: {
+        reason,
+        resumeAction: null,
+        operatorResume: {
+          workflowState: "WAITING_FOR_USER",
+          pause: paused.pause,
+          activeTurn: null,
+        },
+      },
+    });
+    assert.deepEqual(
+      retained.evidence,
+      [
+        "Retained blocker: The bounded automatic stagnation-Arbiter correction remains invalid; the candidate, findings and budgets are preserved.",
+        ...STAGNATION_OUTPUT_GUIDANCE,
+      ],
+      reason,
+    );
+    assert.doesNotMatch(
+      retained.evidence.join("\n"),
+      /null resume|retries (only )?the same read-only correction/iu,
+      reason,
+    );
+  }
+  assert.throws(
+    () =>
+      planExecutionPipeline.validateResumeAction(paused, {
+        type: "extra-fix-rounds",
+        amount: 1,
+      }),
+    /Stagnation arbitration retry is not applicable/u,
+  );
+
+  const turn = fixture.transitions.findLast(
+    ({ kind }) => kind === "turn-started",
+  ).activeTurn;
+  const correction = paused.pipelineState.pendingBootstrapCorrection;
+  const unmarked = {
+    ...correction,
+    diagnostics: [
+      { ...correction.diagnostics[0], constraint: "semantic-contract" },
+    ],
+  };
+  const dispute = { findingId: "R2", reason: "Disputed.", evidence: ["E."] };
+  const upheld = (attempt) => ({
+    findingId: "R2",
+    attempt,
+    direction: "UPHOLD",
+    workerReason: "Disputed.",
+    workerEvidence: ["E."],
+    reviewerReason: "Upheld.",
+    reviewerEvidence: [],
+  });
+  const saved = paused.pipelineState;
+  const writableResult = createWritableResult(
+    { ...saved, workflowState: "RESOLVE_FINDINGS" },
+    paused.counters,
+    {
+      beforeFingerprint: saved.repositoryBaseline.contentFingerprint,
+      blockers: saved.findings.map((finding) => ({
+        ...finding,
+        source: "review",
+      })),
+    },
+  );
+  const pendingClarificationAppend = {
+    kind: "product-decision",
+    questions: [],
+    decision: {
+      question: "Which behavior should the step keep?",
+      options: [],
+      whyBlocked: "Both behaviors satisfy the plan.",
+      evidence: ["The plan selects neither behavior."],
+    },
+    number: (paused.counters.productDecisions ?? 0) + 1,
+    expectedHash: paused.hashes.executionClarifications,
+    resultHash: hash("appended transcript"),
+    checkpoint: {
+      workflowState: "RESOLVE_FINDINGS",
+      suspendedState: "IMPLEMENT",
+      fingerprint: appendCheckpointFingerprint(paused, "RESOLVE_FINDINGS"),
+      infrastructureFingerprint: saved.validationInfrastructureFingerprint,
+      preserveLineage: false,
+      workReport: null,
+    },
+  };
+  // The bound append passes run validation in its own interrupted pause.
+  validateRun({
+    ...paused,
+    pause: {
+      reason: "clarification_append_interrupted",
+      code: "ERR_CLARIFICATION_WRITE",
+    },
+    pipelineState: { ...saved, pendingClarificationAppend },
+  });
+  // Saved step evidence requires a ready separation for the current revision,
+  // so no unfinished separation can pass ordinary validation in this pause;
+  // the guard must still reject one before replacement validation runs.
+  const separation = (phase) => ({
+    replacementExecution: {
+      ...paused.pipelineState.replacementExecution,
+      separations: [
+        {
+          revision: 1,
+          preservationId: "00000000-0000-4000-8000-000000000001",
+          operationId: "00000000-0000-4000-8000-000000000002",
+          captureRevision: phase === "capture" ? null : 1,
+          snapshot: null,
+          phase,
+        },
+      ],
+    },
+  });
+  for (const [name, change] of [
+    ["resume state", { pause: { resumeState: "REVIEW" } }],
+    ["saved explanation", { pause: { explanation: "Saved prose." } }],
+    ["saved evidence", { pause: { evidence: [] } }],
+    ["retained active turn", { activeTurn: turn }],
+    [
+      "unmarked correction",
+      {
+        state: {
+          bootstrapCorrections: paused.pipelineState.bootstrapCorrections.map(
+            (entry) =>
+              isDeepStrictEqual(entry, correction) ? unmarked : entry,
+          ),
+          pendingBootstrapCorrection: unmarked,
+        },
+      },
+    ],
+    ["missing correction", { state: { pendingBootstrapCorrection: null } }],
+    [
+      "recorded stagnation use",
+      {
+        state: {
+          stagnationArbitrationUsed: true,
+          stagnationDirection: {
+            direction: "CONTINUE_FIXES",
+            rationale: "Continue the current fixes.",
+          },
+        },
+      },
+    ],
+    [
+      "dispute needing arbitration",
+      {
+        state: {
+          pendingDisputes: [dispute],
+          disputeCounts: { R2: 2 },
+          disputeHistory: [upheld(1), upheld(2)],
+        },
+      },
+    ],
+    ["pending reconsideration", { state: { pendingDisputes: [dispute] } }],
+    [
+      "exhausted stable finding",
+      {
+        state: {
+          settings: {
+            ...paused.pipelineState.settings,
+            maxSameFindingRounds: 1,
+          },
+        },
+      },
+    ],
+    ["capture separation", { state: separation("capture") }],
+    ["restore separation", { state: separation("restore") }],
+    ["candidate migration", { state: { candidateMigrationPending: true } }],
+    ["validation migration", { state: { validationMigrationPending: true } }],
+    ["writable result", { state: { writableResult } }],
+    ["clarification append", { state: { pendingClarificationAppend } }],
+    ["legacy plan context", { state: { planContextVersion: 0 } }],
+    [
+      "legacy validation scope",
+      {
+        state: {
+          validationScopeLegacy: true,
+          validationSchedule: null,
+          validationAmendment: null,
+        },
+      },
+    ],
+    [
+      "unreported capabilities",
+      {
+        state: {
+          workerValidation: {
+            ...paused.pipelineState.workerValidation,
+            capabilityRequirements: null,
+            environmentBlockers: null,
+          },
+        },
+      },
+    ],
+    ["failed run", { state: { workflowState: "FAILED" } }],
+  ]) {
+    const run = {
+      ...paused,
+      ...(change.activeTurn === undefined
+        ? {}
+        : { activeTurn: change.activeTurn }),
+      pause: { ...paused.pause, ...change.pause },
+      pipelineState: { ...paused.pipelineState, ...change.state },
+    };
+    if (!/separation/u.test(name))
+      assert.doesNotThrow(
+        () => normalizeExecutionState(structuredClone(run.pipelineState)),
+        name,
+      );
+    assert.throws(
+      () => validateRun(run),
+      {
+        code: "ERR_INVALID_PLAN_EXECUTION_STATE",
+        message: "Plan-execution stagnation-output pause is invalid.",
+      },
+      name,
+    );
+    assert.throws(
+      () => planExecutionPipeline.validateResumeAction(run, null),
+      /Stagnation arbitration retry is not applicable/u,
+      name,
+    );
+  }
+});
+
+test("terminal review requests name at most one linked frozen check", () => {
+  const request = {
+    findingId: "R1",
+    checkId: "C1",
+    command: REQUIRED_CHECKS[0].command,
+    disposition: "REMOVE",
+  };
+  const rejectedReview = (changes = {}) => ({
+    ...reviewRejected("R1"),
+    inventoryChangeRequest: [request],
+    ...changes,
+  });
+  assert.deepEqual(
+    normalizeTerminalReviewResult(rejectedReview()).inventoryChangeRequest,
+    [request],
+  );
+  assert.deepEqual(
+    normalizeTerminalReviewResult({
+      ...reviewApproved(),
+      inventoryChangeRequest: [],
+    }).inventoryChangeRequest,
+    [],
+  );
+  assert.doesNotThrow(() =>
+    normalizeTerminalReviewResult({
+      ...reviewProductDecision(),
+      inventoryChangeRequest: [],
+    }),
+  );
+  for (const [payload, field, constraint] of [
+    [reviewRejected("R1"), "result", "exact-field-set"],
+    [
+      rejectedReview({ inventoryChangeRequest: [request, request] }),
+      "inventoryChangeRequest",
+      "zero-or-one-request",
+    ],
+    [
+      { ...reviewProductDecision(), inventoryChangeRequest: [request] },
+      "inventoryChangeRequest",
+      "empty-for-product-decision",
+    ],
+    [
+      rejectedReview({
+        inventoryChangeRequest: [{ ...request, reason: "extra" }],
+      }),
+      "inventoryChangeRequest[0]",
+      "exact-field-set",
+    ],
+    [
+      rejectedReview({
+        inventoryChangeRequest: [{ ...request, disposition: "ADD" }],
+      }),
+      "inventoryChangeRequest[0].disposition",
+      "inventory-change-disposition",
+    ],
+    [
+      rejectedReview({ validationChange: "UNCHANGED", validationEvidence: [] }),
+      "inventoryChangeRequest",
+      "rejected-findings-for-request",
+    ],
+    [
+      rejectedReview({ finalizationFindingIds: ["R1"] }),
+      "inventoryChangeRequest[0].findingId",
+      "linked-content-finding",
+    ],
+    [
+      rejectedReview({
+        inventoryChangeRequest: [{ ...request, findingId: "R7" }],
+      }),
+      "inventoryChangeRequest[0].findingId",
+      "linked-content-finding",
+    ],
+  ])
+    assert.throws(
+      () => normalizeTerminalReviewResult(payload),
+      (cause) => {
+        assert.equal(cause.code, "ERR_INVALID_PLAN_EXECUTION_OUTPUT");
+        assert.deepEqual(cause.diagnostic, { field, constraint });
+        return true;
+      },
+    );
+});
+
+test("state 52 adds only a null inventory change certificate", () => {
+  const current = createPlanExecutionState();
+  const { inventoryChangeCertificate, ...legacy } = current;
+  assert.equal(inventoryChangeCertificate, null);
+  const migrated = planExecutionPipeline.migrations[51]({
+    pipelineState: legacy,
+  });
+  assert.deepEqual(migrated, current);
+  assert.ok(Object.isFrozen(migrated));
+  assert.throws(
+    () =>
+      planExecutionPipeline.migrations[51]({
+        pipelineState: { ...legacy, inventoryChangeCertificate: {} },
+      }),
+    /cannot hold an inventory change certificate/u,
+  );
+  assert.throws(
+    () =>
+      normalizePipelineState({
+        ...current,
+        inventoryChangeCertificate: { request: null },
+      }),
+    { code: "ERR_INVALID_PLAN_EXECUTION_STATE" },
+  );
+});
+
+test("inventory change certification requires its completed response binding", async (t) => {
+  const fixture = await createFixture(t);
+  const run = await fixture.run();
+  const forged = {
+    ...run,
+    pipelineState: {
+      ...run.pipelineState,
+      inventoryChangeCertificate: { forged: true },
+    },
+  };
+  assert.throws(
+    () => assertInventoryChangeTransition(run, forged),
+    /Inventory change certification is inconsistent/u,
+  );
+  assert.throws(
+    () =>
+      assertInventoryChangeTransition(
+        { ...run, pipelineStateVersion: 51 },
+        forged,
+      ),
+    /require plan-execution state 52/u,
+  );
+  const published = {
+    ...run,
+    pause: {
+      reason: "inventory_change_requested",
+      code: "ERR_INVENTORY_CHANGE_REQUESTED",
+      checkpoint: "CONFIRM",
+      step: 1,
+      checkId: "C1",
+      disposition: "REMOVE",
+      binding: "a".repeat(64),
+    },
+  };
+  assert.throws(
+    () => assertInventoryChangeTransition(run, published),
+    /requires its certificate/u,
   );
 });

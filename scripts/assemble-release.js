@@ -290,12 +290,15 @@ export async function assembleRelease({
   const packagePath = join(output, "package");
   await mkdir(packagePath);
   const files = [];
-  async function write(path, bytes, mode) {
+  async function create(path, bytes, mode) {
     safeRelative(path);
     const target = join(packagePath, path);
     await mkdir(dirname(target), { recursive: true });
     await writeFile(target, bytes, { flag: "wx", mode });
     await chmod(target, mode);
+  }
+  async function write(path, bytes, mode) {
+    await create(path, bytes, mode);
     files.push({ path, size: bytes.length, mode, sha256: digest(bytes) });
   }
   async function copy(sourceRoot, prefix, rules, manifestBytes) {
@@ -356,10 +359,10 @@ export async function assembleRelease({
       .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)),
     files,
   };
-  await writeFile(
-    join(packagePath, "release-manifest.json"),
-    JSON.stringify(manifest, null, 2) + "\n",
-    { flag: "wx", mode: 0o644 },
+  await create(
+    "release-manifest.json",
+    Buffer.from(JSON.stringify(manifest, null, 2) + "\n"),
+    0o644,
   );
   return Object.freeze({ outputPath: output, packagePath, manifest });
 }

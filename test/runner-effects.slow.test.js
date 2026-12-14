@@ -22,6 +22,8 @@ import {
 } from "../src/index.js";
 import { ClaudeAdapterError } from "../src/agents/index.js";
 import { resolveStopBoundary } from "../src/pipeline-registry.js";
+import { REPOSITORY_DISCOVERY_SCHEMA } from "../pipelines/plan-execution/src/bootstrap-unit-schemas.js";
+import { effectivePlanAuthority } from "../pipelines/plan-execution/src/plan-position.js";
 import {
   CHECK_AND_FIX_SCHEMA,
   CANDIDATE_CLEAN_CONFIRM_SCHEMA,
@@ -763,6 +765,7 @@ test("combined changed BLOCKED pauses atomically and cold-resumes without replay
     "completedCommits",
     "stepImplementation",
     "correctionHistory",
+    "primaryFindings",
     "sameFindingRounds",
     "disputeHistory",
     "findingArbitrations",
@@ -783,13 +786,16 @@ test("combined changed BLOCKED pauses atomically and cold-resumes without replay
     paused.counters.correctionRounds,
     beforeRepair.counters.correctionRounds,
   );
-  assert.deepEqual(paused.pipelineState.primaryFindings, []);
   const findingReport = paused.pipelineState.workReports.findLast(
     ({ phase }) => phase === "CLEAN_CONFIRM",
   );
   assert.deepEqual(
     findingReport.findings.map(({ id }) => id),
     ["R1", "R2"],
+  );
+  assert.deepEqual(
+    paused.pipelineState.primaryFindings,
+    findingReport.findings,
   );
   for (const field of [
     "candidateConfirmationFingerprint",
@@ -1029,6 +1035,121 @@ test("reconstructed readiness rejection preserves work and agrees across CLI and
   assert.equal(readinessTurns, 1);
   assert.equal(verifications, 2);
   assert.equal((await store.loadRun(runId)).revision, paused.revision);
+});
+
+test("settings-capacity readiness rejection survives interrupted pause publication across CLI and MCP", async (t) => {
+  const fixture = await operatorFixture(t, "plan-execution");
+  const git = createGitService();
+  const before = await git.snapshot({ projectPath: fixture.projectPath });
+  const adapter = createExecutionAdapter();
+  const run = adapter.run.bind(adapter);
+  let readinessTurns = 0;
+  adapter.run = async (request) => {
+    if (request.access !== "local-commit") return run(request);
+    readinessTurns += 1;
+    throw new ClaudeAdapterError("PRIVATE_SETTINGS_VALUE", {
+      code: "ERR_CLAUDE_SETTINGS_CAPACITY",
+      diagnosticClass: "operation_settings_capacity",
+      effectStarted: false,
+    });
+  };
+  let runId;
+  let interrupt = true;
+  // The pause write lands, then its acknowledgement is lost.
+  const store = createRunStore({
+    stateRoot: fixture.stateRoot,
+    onTransitionBoundary: async (point) => {
+      if (
+        interrupt &&
+        runId !== undefined &&
+        point === "event-appended" &&
+        (await store.loadRun(runId)).pause?.diagnosticClass ===
+          "operation_settings_capacity"
+      ) {
+        interrupt = false;
+        throw new Error("pause publication interrupted");
+      }
+    },
+  });
+  const openRunner = () =>
+    runnerFor(
+      fixture,
+      { claude: adapter },
+      {
+        configuration: { schemaVersion: 1, defaultBackend: "claude" },
+        runStore: store,
+      },
+    );
+  const { run: created } = await openRunner().create({
+    pipelineId: "plan-execution",
+    projectPath: fixture.projectPath,
+    taskPath: fixture.taskPath,
+  });
+  runId = created.runId;
+  await assert.rejects(
+    openRunner().resume({ runId }),
+    /pause publication interrupted/u,
+  );
+  const paused = await store.loadRun(runId);
+  assert.equal(paused.pipelineState.workflowState, "WAITING_FOR_USER");
+  assert.equal(paused.pipelineState.pendingCommit, null);
+  assert.deepEqual(paused.pause, {
+    reason: "commit_failed",
+    code: "ERR_CLAUDE_SETTINGS_CAPACITY",
+    resumeState: "COMMIT",
+    diagnosticClass: "operation_settings_capacity",
+  });
+  assert.equal(typeof paused.pipelineState.reviewedFingerprint, "string");
+  const candidate = await git.snapshot({ projectPath: fixture.projectPath });
+  assert.equal(candidate.head, before.head);
+
+  const control = createMcpControlPlane({
+    runner: openRunner(),
+    runStore: store,
+  });
+  const status = await control.runStatus({ runId });
+  const waited = await control.runWait({ runId, cursor: 0, timeoutMs: 0 });
+  assert.deepEqual(waited.pause, status.pause);
+  assert.deepEqual(status.pause.nextActions, []);
+  assert.equal(status.pause.resumeState, null);
+  assert.deepEqual(status.pause.evidence, [
+    "Adapter diagnostic: operation_settings_capacity.",
+  ]);
+  let output = "";
+  assert.equal(
+    await main(["status", "--run", runId], {
+      runner: openRunner(),
+      stdout: {
+        write(chunk) {
+          output += chunk;
+        },
+      },
+      stderr: {
+        write(chunk) {
+          assert.fail(chunk);
+        },
+      },
+    }),
+    0,
+  );
+  assert.ok(output.includes(status.pause.explanation));
+  assert.match(output, /Adapter diagnostic: operation_settings_capacity\./u);
+  assert.doesNotMatch(output, /Retry with:|PRIVATE_SETTINGS/u);
+  const saved = JSON.stringify(await store.loadRunHistory(runId));
+  assert.doesNotMatch(saved, /PRIVATE_SETTINGS/u);
+
+  // Cold recovery refuses the pause without another readiness turn.
+  const turns = adapter.calls.length;
+  await assert.rejects(openRunner().resume({ runId }), {
+    code: "ERR_INAPPLICABLE_RESUME_ACTION",
+  });
+  assert.equal(adapter.calls.length, turns);
+  assert.equal(readinessTurns, 1);
+  assert.equal((await store.loadRun(runId)).revision, paused.revision);
+  assert.deepEqual(
+    await git.snapshot({ projectPath: fixture.projectPath }),
+    candidate,
+  );
 });
 
 test("durable writable-result recovery preserves an accepted commit and candidate without replay", async (t) => {
@@ -1279,6 +1400,30 @@ test("durable finding-resolution recovery restates a lost writable report withou
 const checkpointWorkspaces = [];
 let oneStepCheckpoint;
 let twoStepCheckpoint;
+let trustedSecondStepCheckpoint;
+
+const checkpointCheck = { id: "C1", command: "node verify-result.js" };
+const checkpointTrustedValidation = {
+  async preflight() {},
+  async inspectRequirements() {
+    return { status: "READY", blockers: [] };
+  },
+  async execute({ commandIdentity }) {
+    return {
+      status: "PASS",
+      commandIdentity,
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+      evidence: ["The selected fixture check passed."],
+    };
+  },
+};
+
+async function restoreTrustedSecondStep() {
+  trustedSecondStepCheckpoint ??= createCommitCheckpoint(SECOND_PLAN, 2);
+  return (await trustedSecondStepCheckpoint).restore();
+}
 
 async function removeCopiedLeases(directoryPath) {
   const entries = await readdir(directoryPath, { withFileTypes: true });
@@ -1294,7 +1439,7 @@ async function removeCopiedLeases(directoryPath) {
   );
 }
 
-async function createCommitCheckpoint(plan) {
+async function createCommitCheckpoint(plan, step = 1) {
   const workspace = await mkdtemp(
     join(tmpdir(), "agent-runner-effect-checkpoint-"),
   );
@@ -1334,20 +1479,67 @@ async function createCommitCheckpoint(plan) {
   ]) {
     await executeFile("git", ["-C", fixture.projectPath, ...args]);
   }
-  const initialHead = (
-    await executeFile("git", ["-C", fixture.projectPath, "rev-parse", "HEAD"])
-  ).stdout.trim();
   const git = createGitService();
   const store = createRunStore({
     stateRoot: fixture.stateRoot,
     resolveStopBoundary,
   });
-  let captured = false;
+  const secondStep = step === 2;
+  const candidatePath = join(
+    fixture.projectPath,
+    secondStep ? "refinement.js" : "feature.js",
+  );
+  const candidateContent = `export const value = ${step};\n`;
+  const configuration = secondStep
+    ? {
+        ...RUNNER_CONFIGURATION,
+        trustedCommands: {
+          verify: {
+            command: checkpointCheck.command,
+            executable: "node",
+            arguments: ["verify-result.js"],
+          },
+        },
+        pipelines: { "plan-execution": { trustedChecks: ["verify"] } },
+      }
+    : RUNNER_CONFIGURATION;
+  const delegate = createExecutionAdapter();
+  const adapter = secondStep
+    ? {
+        ...delegate,
+        async run(request) {
+          const response = await delegate.run(request);
+          if (request.schema === REPOSITORY_DISCOVERY_SCHEMA) {
+            response.structured.result.requiredChecks = [checkpointCheck];
+          }
+          if (request.schema === FINALIZATION_SCHEMA) {
+            response.structured.requiredChecks = [checkpointCheck];
+            response.structured.checks = [
+              {
+                checkId: checkpointCheck.id,
+                command: checkpointCheck.command,
+                status: "NOT_RUN",
+                evidence: ["Reserved for the runner-trusted executor."],
+              },
+            ];
+          }
+          if (
+            request.prompt.includes("Implement the changes described") &&
+            requestedStepAssessment(request)?.step === step
+          )
+            await writeFile(candidatePath, candidateContent);
+          return response;
+        },
+      }
+    : delegate;
+  let captured;
   const runner = runnerFor(
     fixture,
-    { codex: createExecutionAdapter() },
+    { codex: adapter },
     {
+      configuration,
       runStore: store,
+      trustedValidation: secondStep ? checkpointTrustedValidation : undefined,
       git: {
         ...git,
         async prepareCommit(options) {
@@ -1355,14 +1547,14 @@ async function createCommitCheckpoint(plan) {
             ...options,
             persistPendingCommit: async (authorization) => {
               await options.persistPendingCommit(authorization);
-              if (!captured) {
-                captured = true;
+              const current = await store.loadRun(runId);
+              if (!captured && current.pipelineState.currentStep === step) {
+                captured = current.pipelineState;
                 // Reuse the real workflow's durable commit boundary without
                 // replaying its clarification, bootstrap, and review turns.
                 await cp(fixture.stateRoot, stateSnapshot, {
                   recursive: true,
                 });
-                const current = await store.loadRun(runId);
                 await store.requestOperatorStop({
                   runId,
                   kind: "pause_requested",
@@ -1389,8 +1581,8 @@ async function createCommitCheckpoint(plan) {
   ).run.runId;
   const completed = (await runner.resume({ runId, action: null })).run;
   assert.equal(completed.pause.reason, "operator_paused");
-  assert.equal(completed.pipelineState.completedCommits.length, 1);
-  assert.equal(captured, true);
+  assert.equal(completed.pipelineState.completedCommits.length, step);
+  assert.ok(captured);
   await removeCopiedLeases(stateSnapshot);
 
   return {
@@ -1400,13 +1592,9 @@ async function createCommitCheckpoint(plan) {
         fixture.projectPath,
         "reset",
         "--hard",
-        initialHead,
+        captured.repositoryBaseline.head,
       ]);
-      await rm(join(fixture.projectPath, "feature.js"), { force: true });
-      await writeFile(
-        join(fixture.projectPath, "feature.js"),
-        "export const value = 1;\n",
-      );
+      await writeFile(candidatePath, candidateContent);
       await rm(fixture.stateRoot, { recursive: true, force: true });
       await cp(stateSnapshot, fixture.stateRoot, { recursive: true });
       const restored = await createRunStore({
@@ -1415,13 +1603,22 @@ async function createCommitCheckpoint(plan) {
       }).loadRun(runId);
       assert.equal(restored.pipelineState.workflowState, "COMMIT");
       assert.equal(restored.pipelineState.pendingCommit.status, "prepared");
-      assert.equal(restored.pipelineState.currentStep, 1);
-      assert.deepEqual(restored.pipelineState.completedCommits, []);
+      assert.equal(restored.pipelineState.currentStep, step);
+      assert.deepEqual(
+        restored.pipelineState.completedCommits,
+        completed.pipelineState.completedCommits.slice(0, step - 1),
+      );
+      if (secondStep) {
+        const { trustedValidation, finalizationResult } =
+          restored.pipelineState;
+        assert.equal(trustedValidation.commands.length, 1);
+        assert.equal(finalizationResult.checks[0].executor, "runner");
+      }
       assert.equal(restored.stopRequest, null);
       assert.equal(restored.activeTurn, null);
       assert.equal(restored.executionProcess, null);
       assert.equal(restored.executionResource, null);
-      return { ...fixture, configPath, runId };
+      return { ...fixture, configPath, runId, configuration };
     },
   };
 }
@@ -1664,8 +1861,93 @@ async function assertVerifiedCommitSettlement(t) {
   }
 }
 
-test("interrupted verified checkpoint publication preserves progress without replaying the commit", async () => {
-  const fixture = await oneStepCheckpoint.restore();
+async function recoverSecondCommit(fixture, saved, { published }) {
+  const store = createRunStore({ stateRoot: fixture.stateRoot });
+  const unexpected = [];
+  const recovered = await runnerFor(
+    fixture,
+    {
+      codex: {
+        ...createExecutionAdapter(),
+        async run() {
+          unexpected.push("provider turn");
+          assert.fail("Recovery must only verify the effect.");
+        },
+      },
+    },
+    {
+      configuration: fixture.configuration,
+      runStore: store,
+      trustedValidation: {
+        async preflight() {
+          unexpected.push("preflight");
+          throw Object.assign(new Error("Fixture capability unavailable"), {
+            code: "ERR_TRUSTED_VALIDATION_CAPABILITY_UNAVAILABLE",
+          });
+        },
+        async inspectRequirements() {
+          unexpected.push("inspect");
+          assert.fail("Recovery must not inspect check requirements.");
+        },
+        async execute() {
+          unexpected.push("execute");
+          assert.fail("Recovery must not execute a trusted check.");
+        },
+      },
+    },
+  ).resume({ runId: fixture.runId, action: null });
+  const { run } = recovered;
+  assert.deepEqual(unexpected, []);
+  const { pipelineState: state } = run;
+  assert.equal(state.workflowState, "DONE");
+  assert.equal(state.currentStep, null);
+  assert.equal(state.pendingCommit, null);
+  assert.deepEqual(run.counters, saved.counters);
+  const git = (...args) =>
+    executeFile("git", ["-C", fixture.projectPath, ...args]);
+  const head = (await git("rev-parse", "HEAD")).stdout.trim();
+  const parent = (await git("rev-parse", "HEAD^")).stdout.trim();
+  assert.deepEqual(state.completedCommits, [
+    saved.pipelineState.completedCommits[0],
+    head,
+  ]);
+  assert.equal(state.completedCommits[0], parent);
+  assert.deepEqual(
+    effectivePlanAuthority(state).mapping.map(
+      ({ originalStep }) => originalStep,
+    ),
+    [1, 2],
+  );
+  const { events } = await store.loadRunHistory(fixture.runId);
+  const completions = events.filter(({ state }, index) => {
+    const previous = events[index - 1]?.state.pipelineState;
+    return (
+      previous?.completedCommits.length === 1 &&
+      state.pipelineState.completedCommits.length === 2
+    );
+  });
+  assert.equal(completions.length, 1);
+  const [completion] = completions;
+  assert.equal(completion.revision > saved.revision, !published);
+  assert.equal(completion.state.pipelineState.workflowState, "DONE");
+  assert.equal(completion.state.pipelineState.currentStep, null);
+  assert.deepEqual(
+    completion.state.pipelineState.completedCommits,
+    state.completedCommits,
+  );
+  assert.equal(
+    events.filter(
+      ({ state }, index) =>
+        events[index - 1]?.state.pipelineState.currentStep === 2 &&
+        state.pipelineState.currentStep === null,
+    ).length,
+    1,
+  );
+  return recovered;
+}
+
+test("interrupted verified checkpoint publication preserves second-step progress during a trusted outage", async () => {
+  const fixture = await restoreTrustedSecondStep();
   let interrupt = true;
   const store = createRunStore({
     stateRoot: fixture.stateRoot,
@@ -1674,7 +1956,7 @@ test("interrupted verified checkpoint publication preserves progress without rep
         interrupt &&
         point === "event-appended" &&
         (await store.loadRun(fixture.runId)).pipelineState.completedCommits
-          .length === 1
+          .length === 2
       ) {
         interrupt = false;
         throw new Error("verified publication interrupted");
@@ -1694,7 +1976,11 @@ test("interrupted verified checkpoint publication preserves progress without rep
         },
       },
     },
-    { runStore: store },
+    {
+      configuration: fixture.configuration,
+      runStore: store,
+      trustedValidation: checkpointTrustedValidation,
+    },
   );
   await assert.rejects(
     runner.resume({ runId: fixture.runId, action: null }),
@@ -1702,29 +1988,33 @@ test("interrupted verified checkpoint publication preserves progress without rep
   );
   const persisted = await store.loadRun(fixture.runId);
   assert.equal(persisted.pipelineState.workflowState, "DONE");
-  assert.equal(persisted.pipelineState.completedCommits.length, 1);
+  assert.equal(persisted.pipelineState.completedCommits.length, 2);
   assert.equal(persisted.pipelineState.pendingCommit, null);
-  assert.equal(
-    (await runner.resume({ runId: fixture.runId, action: null })).run
-      .pipelineState.workflowState,
-    "DONE",
+  const { run: recovered } = await recoverSecondCommit(fixture, persisted, {
+    published: true,
+  });
+  assert.deepEqual(
+    recovered.pipelineState.completedCommits,
+    persisted.pipelineState.completedCommits,
   );
   assert.equal(commits, 1);
 });
 
 test("version-18 consumed-commit recovery retires interrupted observations without another provider turn", async () => {
-  const fixture = await oneStepCheckpoint.restore();
+  const fixture = await restoreTrustedSecondStep();
   const store = createRunStore({ stateRoot: fixture.stateRoot });
   const directoryPath = await store.getRunDirectory(fixture.runId);
   const eventsPath = join(directoryPath, "events.jsonl");
   const delegate = createExecutionAdapter();
   let interruptedEvents;
+  let commits = 0;
   const completed = await runnerFor(
     fixture,
     {
       codex: {
         ...delegate,
         async run(request) {
+          if (request.access === "local-commit") commits += 1;
           const response = await delegate.run(request);
           // Capture a crash after the effect but before observation settlement.
           interruptedEvents = (await readFile(eventsPath, "utf8"))
@@ -1735,12 +2025,23 @@ test("version-18 consumed-commit recovery retires interrupted observations witho
         },
       },
     },
-    { runStore: store },
+    {
+      configuration: fixture.configuration,
+      runStore: store,
+      trustedValidation: checkpointTrustedValidation,
+    },
   ).resume({ runId: fixture.runId, action: null });
   assert.equal(completed.run.pipelineState.workflowState, "DONE");
+  assert.equal(commits, 1);
   for (const event of interruptedEvents) {
     event.schemaVersion = event.state.schemaVersion = 18;
-    event.state.runtimeCompatibility.runStateVersion = 18;
+    event.state.runtimeCompatibility = {
+      runnerVersion: 1,
+      runStateVersion: 18,
+    };
+    // Keep the synthetic execution shape readable under the legacy envelope.
+    event.state.pipelineStateVersion = 49;
+    delete event.writableLossCheckpoint;
     if (event.state.observations !== null) {
       event.state.observations.schemaVersion = 1;
       for (const attempt of event.state.observations.attempts)
@@ -1752,6 +2053,8 @@ test("version-18 consumed-commit recovery retires interrupted observations witho
   }
   const interrupted = interruptedEvents.at(-1).state;
   const attempt = interrupted.observations.attempts.at(-1);
+  assert.equal(interrupted.pipelineState.currentStep, 2);
+  assert.equal(interrupted.pipelineState.completedCommits.length, 1);
   assert.equal(interrupted.pipelineState.pendingCommit.status, "consumed");
   assert.deepEqual(interrupted.activeTurn, { role: "worker", phase: "commit" });
   assert.equal(attempt.status, "active");
@@ -1762,34 +2065,25 @@ test("version-18 consumed-commit recovery retires interrupted observations witho
     JSON.stringify(interrupted),
   );
 
-  const recovered = await runnerFor(
+  const { run: recovered, observations } = await recoverSecondCommit(
     fixture,
-    {
-      codex: {
-        ...delegate,
-        async run() {
-          assert.fail("Consumed-commit recovery must only verify the effect.");
-        },
-      },
-    },
-    { runStore: store },
-  ).resume({ runId: fixture.runId, action: null });
-  assert.equal(recovered.run.pipelineState.workflowState, "DONE");
+    interrupted,
+    { published: false },
+  );
   assert.deepEqual(
-    recovered.run.pipelineState.completedCommits,
+    recovered.pipelineState.completedCommits,
     completed.run.pipelineState.completedCommits,
   );
-  assert.equal(recovered.run.pipelineState.pendingCommit, null);
-  assert.equal(recovered.run.activeTurn, null);
-  assert.deepEqual(recovered.run.observations, {
+  assert.equal(recovered.activeTurn, null);
+  assert.deepEqual(recovered.observations, {
     ...interrupted.observations,
     attempts: [
       ...interrupted.observations.attempts.slice(0, -1),
       { ...attempt, status: "interrupted", accounting: "incomplete" },
     ],
   });
-  assert.equal(recovered.observations.attempts.at(-1).status, "interrupted");
-  assert.equal(recovered.observations.attempts.at(-1).measurements, null);
+  assert.equal(observations.attempts.at(-1).status, "interrupted");
+  assert.equal(observations.attempts.at(-1).measurements, null);
   assert.ok((await readFile(eventsPath, "utf8")).startsWith(source));
 });
 

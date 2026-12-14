@@ -3,7 +3,7 @@ import { constants } from "node:fs";
 import { lstat } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 
-import { openRegularFile } from "./files.js";
+import { openObservationSnapshot, openRegularFile } from "./files.js";
 import { RunStoreError } from "./validation.js";
 
 function identity(stat) {
@@ -52,6 +52,51 @@ export async function journalFileUnchanged(filePath, expected) {
   } catch (cause) {
     if (cause?.code === "ENOENT") return false;
     throw cause;
+  }
+}
+
+export async function withObservedSnapshot(directory, filePath, replay) {
+  const directoryIdentity = await observeJournalDirectory(directory);
+  let opened;
+  try {
+    opened = await openObservationSnapshot(filePath, true);
+  } catch (cause) {
+    if (cause?.code !== "ENOENT") throw cause;
+    return replay(null);
+  }
+  const { handle, metadata } = opened;
+  let source;
+  try {
+    source = await handle.readFile("utf8");
+  } finally {
+    await handle.close();
+  }
+  if (metadata.nlink === 1n) return replay(source);
+
+  const successor = await openObservationSnapshot(filePath, false);
+  try {
+    const before = observation(successor.metadata);
+    const successorSource = await successor.handle.readFile("utf8");
+    const after = observation(await successor.handle.stat({ bigint: true }));
+    const snapshot = await replay(source, successorSource, directoryIdentity);
+    if (
+      !isDeepStrictEqual(before, after) ||
+      !isDeepStrictEqual(
+        before,
+        observation(await successor.handle.stat({ bigint: true })),
+      ) ||
+      !(await journalFileUnchanged(filePath, before)) ||
+      !sameJournalIdentity(
+        directoryIdentity,
+        await observeJournalDirectory(directory),
+      )
+    )
+      throw new RunStoreError("Snapshot successor changed during replay.", {
+        code: "ERR_UNSAFE_STATE_FILE",
+      });
+    return snapshot;
+  } finally {
+    await successor.handle.close();
   }
 }
 
@@ -171,7 +216,7 @@ export async function readJournalSegment(
     )
       return null;
     return {
-      source: source.toString("utf8"),
+      source,
       observation: stable ? after : null,
       // Retain the bytes actually consumed even when append or rotation makes
       // the closing observation unstable. This is capture evidence only; a
@@ -199,7 +244,7 @@ export async function* streamJournalPrefix(
   binding,
   metadata,
   allowAppend,
-  decode = true,
+  { decode = true, sync = false } = {},
 ) {
   const invalid = () => {
     throw new RunStoreError("Run changed during projection streaming.", {
@@ -251,6 +296,7 @@ export async function* streamJournalPrefix(
         pendingBytes += bytesRead - start;
       }
     }
+    if (sync) await handle.sync();
     const after = observation(await handle.stat({ bigint: true }));
     if (
       pendingBytes !== 0 ||

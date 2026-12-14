@@ -5,8 +5,10 @@ import {
   lstat,
   mkdir,
   mkdtemp,
+  open,
   readFile,
   readdir,
+  realpath,
   rename,
   rm,
   truncate,
@@ -17,7 +19,13 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { createOwnershipDiagnostic } from "../../src/platform/index.js";
-import { createRunStore, RunStoreError } from "../../src/state/index.js";
+import { certifiedDispatchActivity } from "../../src/state/dispatch.js";
+import {
+  createRunStore,
+  recoveryFailureDetails,
+  RunStoreError,
+} from "../../src/state/index.js";
+import { publishDuringStreams } from "./journal-checkpoint-support.js";
 
 const BOOT_ID = "11111111-1111-4111-8111-111111111111";
 const owner = {
@@ -377,8 +385,10 @@ test("stores only bounded allowlisted facts and rejects altered diagnostic shape
 
 test("correlated recovery sidecars retain validated ownership evidence, strict versions and legacy absence", async (t) => {
   const f = await fixture(t);
-  const diagnostic = createOwnershipDiagnostic("state-custody");
-  const input = failure();
+  const diagnostic = createOwnershipDiagnostic("adapter-resource-custody");
+  const code = "ERR_EXECUTION_RESOURCE_UNVERIFIABLE";
+  const stage = "resource-recovery";
+  const input = { ...failure(code), stage };
   input.error.ownershipDiagnostic = diagnostic;
   const recorded = await f.child.recordRecoveryFailure(
     f.runId,
@@ -419,10 +429,438 @@ test("correlated recovery sidecars retain validated ownership evidence, strict v
   const { ownershipDiagnostic: _diagnostic, ...legacy } = recorded;
   legacy.schemaVersion = 1;
   await writeFile(f.failurePath(), JSON.stringify(legacy));
-  assert.deepEqual(
-    await reader.readRecoveryFailure(f.runId, { ...f.dispatch, owner }),
-    legacy,
+  const historical = await reader.readRecoveryFailure(f.runId, {
+    ...f.dispatch,
+    owner,
+  });
+  assert.deepEqual(historical, legacy);
+  const generic = "Execution resource ownership could not be verified.";
+  assert.equal(legacy.explanation, generic);
+  assert.equal(recorded.explanation, generic);
+  assert.equal(
+    recoveryFailureDetails(historical.stage, historical).explanation,
+    generic,
   );
-  await f.child.recordRecoveryFailure(f.runId, f.dispatch, failure());
+  await f.child.recordRecoveryFailure(f.runId, f.dispatch, {
+    ...failure(code),
+    stage,
+  });
   assert.deepEqual(JSON.parse(await readFile(f.failurePath(), "utf8")), legacy);
+
+  const cold = createOwnershipDiagnostic("codex-cold-scratch-custody");
+  const specialized =
+    "Codex writable-attempt scratch remains held because live custody is unavailable.";
+  const cases = [
+    { stage, code, ownershipDiagnostic: cold, explanation: specialized },
+    {
+      stage: "process-recovery",
+      code,
+      ownershipDiagnostic: cold,
+      explanation: generic,
+    },
+    {
+      stage,
+      code: "ERR_EXECUTION_PROCESS_ACTIVE",
+      ownershipDiagnostic: cold,
+      explanation: "An execution process remains active.",
+    },
+    { stage, code, ownershipDiagnostic: diagnostic, explanation: generic },
+    {
+      stage,
+      code,
+      ownershipDiagnostic: { ...cold, raw: "private" },
+      explanation: generic,
+    },
+  ];
+  for (const { stage, code, ownershipDiagnostic, explanation } of cases) {
+    const projected = recoveryFailureDetails(stage, {
+      code,
+      ownershipDiagnostic,
+    });
+    assert.equal(projected.explanation, explanation);
+    await writeFile(
+      f.failurePath(),
+      JSON.stringify({
+        ...recorded,
+        ...projected,
+        explanation: explanation === specialized ? generic : specialized,
+      }),
+    );
+    await assert.rejects(
+      reader.readRecoveryFailure(f.runId, { ...f.dispatch, owner }),
+      { code: "ERR_INVALID_RECOVERY_FAILURE" },
+    );
+  }
+});
+
+test("only the admitted dispatch can acknowledge certified settlement", async (t) => {
+  const f = await fixture(t);
+  const hooks = {
+    hasPendingCertificate: (state) => state.pipelineState?.marker === "pending",
+  };
+  const store = createRunStore({ ...f.childOptions, processId: 101, ...hooks });
+  const { state, lease } = await store.createRun({
+    pipelineId: "plan-authoring",
+    pipelineStateVersion: 1,
+    projectPath: f.created.state.projectPath,
+    taskPath: f.created.state.taskPath,
+    roles: { planner: { backend: "codex", model: null } },
+  });
+  t.after(() => lease.release().catch(() => {}));
+  const runId = state.runId;
+  const activity = {
+    actor: "runner",
+    phase: "runtime",
+    kind: "synthetic",
+    message: "Synthetic checkpoint.",
+  };
+  const pending = await store.transitionRun(
+    lease,
+    { pipelineState: { marker: "pending" } },
+    { activity },
+  );
+  const scenario = async (dispatch, steps) => {
+    await store.recordRecoveryDispatch(lease, dispatch);
+    for (const step of steps) await step(dispatch);
+    return store.inspectRecoveryDispatch(runId, dispatch);
+  };
+  const settle = (dispatch = null) =>
+    store.settleCheckpoint(
+      lease,
+      () => ({ patch: { pipelineState: { marker: "settled" } }, activity }),
+      { dispatch },
+    );
+
+  const first = { id: randomUUID(), expectedRevision: pending.revision };
+  assert.deepEqual(await scenario(first, []), {
+    started: true,
+    ready: false,
+    retryable: true,
+  });
+  // Settlement by an unrelated owner never proves this dispatch's readiness.
+  const independentlySettled = await settle();
+  assert.deepEqual(await store.inspectRecoveryDispatch(runId, first), {
+    started: true,
+    ready: false,
+    retryable: false,
+  });
+
+  // Only the admitted owner's publication proves readiness.
+  const restored = await store.transitionRun(
+    lease,
+    { pipelineState: { marker: "pending" } },
+    { activity },
+  );
+  const second = { id: randomUUID(), expectedRevision: restored.revision };
+  const readied = await scenario(second, [
+    async (dispatch) => {
+      await assert.rejects(
+        store.recordRecoveryDispatch(lease, dispatch, true),
+        {
+          code: "ERR_RUN_REVISION_CHANGED",
+        },
+      );
+      await assert.rejects(
+        store.transitionRun(
+          lease,
+          { pipelineState: { marker: "settled" } },
+          { activity: certifiedDispatchActivity(dispatch) },
+        ),
+        { code: "ERR_INVALID_PUBLIC_ACTIVITY" },
+      );
+      await settle(dispatch);
+    },
+  ]);
+  assert.deepEqual(readied, { started: true, ready: true, retryable: false });
+  const before = await store.loadRun(runId);
+  assert.deepEqual(
+    await store.recordRecoveryDispatch(lease, second, true),
+    before,
+  );
+  assert.equal(before.pipelineState.marker, "settled");
+  assert.deepEqual(await store.inspectRecoveryDispatch(runId, second), readied);
+
+  // An unrelated transition is not recovery preparation.
+  const again = await store.transitionRun(
+    lease,
+    { pipelineState: { marker: "pending" } },
+    { activity },
+  );
+  const third = { id: randomUUID(), expectedRevision: again.revision };
+  assert.deepEqual(
+    await scenario(third, [
+      () =>
+        store.transitionRun(
+          lease,
+          { pipelineState: { marker: "pending", extra: true } },
+          { activity },
+        ),
+    ]),
+    { started: true, ready: false, retryable: false },
+  );
+
+  // The replacement credits the first dispatch for a CLI settlement while
+  // preserving every event state captured by the receipt reader.
+  const path = join(await store.getRunDirectory(runId), "events.jsonl");
+  const journal = await readFile(path, "utf8");
+  const lines = journal.split("\n");
+  const index = independentlySettled.revision - 1;
+  const event = JSON.parse(lines[index]);
+  lines[index] = JSON.stringify({
+    ...event,
+    activity: certifiedDispatchActivity(first),
+  });
+  let modified = false;
+  await publishDuringStreams(t, path, [3], async () => {
+    modified = true;
+    await writeFile(path, lines.join("\n"));
+  });
+  try {
+    await assert.rejects(store.inspectRecoveryDispatch(runId, first), {
+      code: "ERR_INVALID_EVENT_LOG",
+    });
+    assert.equal(modified, true);
+  } finally {
+    await writeFile(path, journal);
+  }
+});
+
+test("certified publication readback retains predecessor and published bytes", async (t) => {
+  const f = await fixture(t);
+  for (const changedLine of [null, 0, 2]) {
+    let path;
+    let interrupt = false;
+    const lost = new Error("Publication acknowledgement lost.");
+    const store = createRunStore({
+      ...f.childOptions,
+      processId: 101,
+      hasPendingCertificate: (run) => run.pipelineState?.pending === true,
+      async onTransitionBoundary(boundary) {
+        if (!interrupt || boundary !== "event-appended") return;
+        if (changedLine !== null) {
+          const lines = (await readFile(path, "utf8")).split("\n");
+          lines[changedLine] += " ";
+          await writeFile(path, lines.join("\n"));
+        }
+        throw lost;
+      },
+    });
+    const { directoryPath, lease } = await store.createRun({
+      pipelineId: "plan-authoring",
+      pipelineStateVersion: 1,
+      projectPath: f.created.state.projectPath,
+      taskPath: f.created.state.taskPath,
+      roles: { planner: { backend: "codex", model: null } },
+    });
+    path = join(directoryPath, "events.jsonl");
+    try {
+      await store.transitionRun(lease, { pipelineState: { pending: true } });
+      interrupt = true;
+      const settlement = store.settleCheckpoint(lease, () => ({
+        patch: { pipelineState: { pending: false } },
+        activity: {
+          actor: "runner",
+          phase: "runtime",
+          kind: "settled",
+          message: "Settled.",
+        },
+      }));
+      if (changedLine === null) {
+        assert.equal((await settlement).pipelineState.pending, false);
+      } else {
+        await assert.rejects(settlement, { code: "ERR_INVALID_EVENT_LOG" });
+      }
+    } finally {
+      await lease.release();
+    }
+  }
+});
+
+test("readable certified settlement requires journal file and directory synchronization", async (t) => {
+  const f = await fixture(t);
+  const store = createRunStore({
+    ...f.childOptions,
+    processId: 101,
+    hasPendingCertificate: (run) => run.pipelineState?.pending === true,
+  });
+  for (const failDirectory of [false, true]) {
+    const { state, directoryPath, lease } = await store.createRun({
+      pipelineId: "plan-authoring",
+      pipelineStateVersion: 1,
+      projectPath: f.created.state.projectPath,
+      taskPath: f.created.state.taskPath,
+      roles: { planner: { backend: "codex", model: null } },
+    });
+    const path = join(directoryPath, "events.jsonl");
+    const handle = await open(path, "r");
+    const prototype = Object.getPrototypeOf(handle);
+    const sync = prototype.sync;
+    await handle.close();
+    const failure = Object.assign(new Error("Journal sync failed."), {
+      code: "EIO",
+    });
+    try {
+      const pending = await store.transitionRun(lease, {
+        pipelineState: { pending: true },
+      });
+      const dispatch = { id: randomUUID(), expectedRevision: pending.revision };
+      await store.recordRecoveryDispatch(lease, dispatch);
+      const mocked = t.mock.method(prototype, "sync", async function () {
+        if (
+          (await realpath(`/proc/self/fd/${this.fd}`)) ===
+            (failDirectory ? directoryPath : path) &&
+          (await readFile(path, "utf8")).includes(
+            certifiedDispatchActivity(dispatch).message,
+          )
+        )
+          throw failure;
+        return sync.call(this);
+      });
+      try {
+        await assert.rejects(
+          store.settleCheckpoint(
+            lease,
+            () => ({ patch: { pipelineState: { pending: false } } }),
+            { dispatch },
+          ),
+          (error) => error === failure,
+        );
+        assert.ok(
+          (await readFile(path, "utf8")).includes(
+            certifiedDispatchActivity(dispatch).message,
+          ),
+        );
+        await assert.rejects(
+          store.inspectRecoveryDispatch(state.runId, dispatch),
+          (error) => error === failure,
+        );
+      } finally {
+        mocked.mock.restore();
+      }
+      assert.equal(
+        (await store.inspectRecoveryDispatch(state.runId, dispatch)).ready,
+        true,
+      );
+    } finally {
+      await lease.release();
+    }
+  }
+});
+
+test("cold certified settlement synchronizes its predecessor before journal rollover", async (t) => {
+  const f = await fixture(t);
+  const options = {
+    ...f.childOptions,
+    processId: 101,
+    hasPendingCertificate: (run) => run.pipelineState?.pending === true,
+  };
+  const store = createRunStore(options);
+  const { state, directoryPath, lease } = await store.createRun({
+    pipelineId: "plan-authoring",
+    pipelineStateVersion: 1,
+    projectPath: f.created.state.projectPath,
+    taskPath: f.created.state.taskPath,
+    roles: { planner: { backend: "codex", model: null } },
+  });
+  const previous = join(directoryPath, "events.jsonl");
+  const rotated = join(directoryPath, "events-000001.jsonl");
+  const handle = await open(previous, "r");
+  const prototype = Object.getPrototypeOf(handle);
+  const sync = prototype.sync;
+  await handle.close();
+  const failure = Object.assign(new Error("Predecessor sync failed."), {
+    code: "EIO",
+  });
+  const certification = {
+    actor: "runner",
+    phase: "runtime",
+    kind: "certified",
+    message: "Synthetic certification.",
+  };
+  let allowSync = false;
+  let predecessorSynced = false;
+  const fault = t.mock.method(prototype, "sync", async function () {
+    const path = await realpath(`/proc/self/fd/${this.fd}`);
+    if (
+      path === previous &&
+      (await readFile(previous, "utf8")).includes(certification.message)
+    ) {
+      if (!allowSync) throw failure;
+      await sync.call(this);
+      predecessorSynced = true;
+      return;
+    }
+    if (path.startsWith(join(directoryPath, ".events-000001.jsonl.")))
+      assert.equal(predecessorSynced, true);
+    await sync.call(this);
+  });
+  let coldLease;
+  try {
+    await store.startAgentTurn(
+      lease,
+      { role: "planner", phase: "confirm" },
+      {
+        activity: {
+          actor: "planner",
+          phase: "confirm",
+          kind: "turn-started",
+          message: "Synthetic confirmation started.",
+        },
+      },
+    );
+    await assert.rejects(
+      store.recordInventoryChangeCertificate(
+        lease,
+        () => ({ pipelineState: { pending: true } }),
+        { activity: certification, validate() {} },
+      ),
+      (error) => error === failure,
+    );
+    await lease.release();
+    const cold = createRunStore(options);
+    coldLease = await cold.acquireRunLease(state.runId);
+    const pending = await cold.loadRun(state.runId);
+    assert.equal(pending.pipelineState.pending, true);
+    const byteLength = Buffer.byteLength;
+    // Force the production rollover branch without a 64 MiB history fixture.
+    const rollover = t.mock.method(Buffer, "byteLength", (value, ...args) =>
+      typeof value === "string" &&
+      value.startsWith('{"schemaVersion":') &&
+      value.includes('"message":"Synthetic settlement."')
+        ? 64 * 1024 * 1024 - 1
+        : byteLength(value, ...args),
+    );
+    const settle = () =>
+      cold.settleCheckpoint(coldLease, () => ({
+        patch: { pipelineState: { pending: false } },
+        activity: {
+          ...certification,
+          kind: "settled",
+          message: "Synthetic settlement.",
+        },
+      }));
+    try {
+      await assert.rejects(settle(), (error) => error === failure);
+      await assert.rejects(lstat(rotated), { code: "ENOENT" });
+      assert.deepEqual(await cold.loadRun(state.runId), pending);
+
+      allowSync = true;
+      const settled = await settle();
+      assert.equal(predecessorSynced, true);
+      assert.equal(
+        JSON.parse(await readFile(rotated, "utf8")).revision,
+        settled.revision,
+      );
+      assert.deepEqual(
+        await createRunStore(options).loadRun(state.runId),
+        settled,
+      );
+    } finally {
+      rollover.mock.restore();
+    }
+  } finally {
+    fault.mock.restore();
+    await coldLease?.release();
+    await lease.release();
+  }
 });

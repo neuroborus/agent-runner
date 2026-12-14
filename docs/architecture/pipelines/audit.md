@@ -55,6 +55,14 @@ public publication wrapper. CLI/MCP status, activity and wait retain the diagnos
 after reconstruction; absent legacy classes remain absent. Neither diagnosis nor
 terminal continuation permits another agent turn or report publication; see the
 [audit failure contract](../../../pipelines/audit/docs/SPEC.md#read-only-discovery-lifecycle).
+Audit state version 11 owns the durable snapshot-race failure and baseline-stop
+shapes. Runner labels adapter captures and supplies workspace guard and scope
+evidence. Audit selects the disposition after baseline and input checks, and
+Runner atomically journals retirement with the settlement after custody clears.
+The publication wrapper tracks that event without attempting a new report
+publication. Stop reconciliation retains a labeled baseline blocker even if
+configuration or inspection changes. See the
+[snapshot-race contract](../../../pipelines/audit/docs/SPEC.md#workspace-snapshot-races).
 Report/ledger updates must also fit the escaped Markdown publisher's 32-MiB bound
 before acceptance; overflow preserves the prior ledger and pauses resumably
 without an impossible publication intent or a renewed pass budget.

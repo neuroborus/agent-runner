@@ -38,6 +38,8 @@ import {
   MAX_DIAGNOSTIC_ITEMS,
   LAZY_OUTPUT_RETRY_EXPLANATION,
   PlanAuthoringWorkflowError,
+  RETRYABLE_PAUSE_REASONS,
+  REVIEW_OUTPUT_CONTEXTS,
   WORKFLOW_STATES,
   assertRun,
   assertRuntime,
@@ -46,6 +48,7 @@ import {
   createPlanAuthoringState,
   isOutputDiagnostic,
   isRecord,
+  isReviewOutputDiagnostic,
   normalizeArbiterResult,
   normalizeCheckAndFixResult,
   normalizeCleanConfirmationResult,
@@ -91,6 +94,18 @@ const INPUT_DRIFT_ERROR_CODES = new Set([
 ]);
 const ADAPTER_DIAGNOSTIC_CLASS_PATTERN = /^[a-z][a-z0-9_]{0,63}$/u;
 const STRUCTURED_OUTPUT_FAILURE_CLASS = "structured-output";
+// Rejected completed Reviewer, Arbiter or Planner REVISE results pause for an
+// explicit retry.
+const REVIEW_OUTPUT_PAUSE_REASONS = Object.freeze({
+  reviewer: "review_output_invalid",
+  arbiter: "arbitration_output_invalid",
+  planner: "revision_output_invalid",
+});
+const REVIEW_OUTPUT_RESUME_STATES = Object.freeze({
+  reviewer: "REVIEW",
+  arbiter: "REVISE",
+  planner: "REVISE",
+});
 
 function activity(actor, phase, kind, message) {
   return Object.freeze({ actor, phase, kind, message });
@@ -313,6 +328,8 @@ export async function runPlanAuthoring({
       pause = currentRun.pause,
       publicActivity,
       nextActiveTurn,
+      validate,
+      retireTurnObservation,
     } = {},
   ) {
     currentRun = await runtime.transition(
@@ -323,7 +340,13 @@ export async function runPlanAuthoring({
         pipelineState: nextPipelineState,
         ...(nextActiveTurn === undefined ? {} : { activeTurn: nextActiveTurn }),
       },
-      { activity: publicActivity },
+      {
+        activity: publicActivity,
+        ...(validate === undefined ? {} : { validate }),
+        ...(retireTurnObservation === undefined
+          ? {}
+          : { retireTurnObservation }),
+      },
     );
     assertRun(currentRun);
     return currentRun;
@@ -331,7 +354,11 @@ export async function runPlanAuthoring({
 
   async function pause(reason, details = {}, pipelineStatePatch = {}) {
     dispositionPausePersistence =
-      ["authentication_required", "output_exhausted"].includes(reason) ||
+      [
+        "authentication_required",
+        "output_exhausted",
+        ...Object.values(REVIEW_OUTPUT_PAUSE_REASONS),
+      ].includes(reason) ||
       (details.code !== undefined &&
         details.code === runtime.catalogRetry?.code);
     await transition(
@@ -378,6 +405,69 @@ export async function runPlanAuthoring({
               ? `Plan authoring failed: ${code}.`
               : `Plan authoring failed: ${code} (${diagnosticClass}).`,
           ),
+        },
+      );
+    } catch {}
+    throw cause;
+  }
+
+  // Only a typed terminal permission rejection of the unapproved review
+  // attributes the failure; every other cause keeps the generic record.
+  function reviewerPermissionDiagnostic(role, cause) {
+    const state = pipelineState();
+    if (
+      cause === undefined ||
+      role !== "reviewer" ||
+      state.workflowState !== "REVIEW" ||
+      state.draft === null ||
+      state.reviewApproved ||
+      cause.failure?.outcome !== "rejected" ||
+      cause.failure.checkpoint !== "turn" ||
+      cause.failureClass === STRUCTURED_OUTPUT_FAILURE_CLASS
+    )
+      return null;
+    const diagnostic = runtime.terminalAdapterDiagnostic?.(cause);
+    return diagnostic?.diagnosticClass?.startsWith("permission_") === true
+      ? diagnostic
+      : null;
+  }
+
+  // One leased write retires the exact Reviewer turn and its own observation;
+  // a rejected precondition leaves the interrupted REVIEW checkpoint intact.
+  async function failReviewerPermission({ code, diagnosticClass }, cause) {
+    const turn = activeTurn("reviewer", "REVIEW");
+    dispositionPausePersistence = true;
+    try {
+      await transition(
+        { ...pipelineState(), workflowState: "FAILED" },
+        {
+          nextActiveTurn: null,
+          retireTurnObservation: true,
+          pause: {
+            reason: "internal_failure",
+            code,
+            diagnosticClass,
+            role: "reviewer",
+          },
+          publicActivity: activity(
+            "runner",
+            "plan-authoring",
+            "failed",
+            `Plan authoring failed: ${code} (${diagnosticClass}).`,
+          ),
+          validate(next, previous) {
+            if (
+              !isDeepStrictEqual(previous.activeTurn, turn) ||
+              previous.preparation !== null ||
+              previous.executionProcess !== null ||
+              previous.executionResource !== null ||
+              next.observations?.attempts.at(-1)?.status === "active"
+            )
+              throw workflowError(
+                "Reviewer failure cannot settle the active turn.",
+              );
+            assertRun(next);
+          },
         },
       );
     } catch {}
@@ -708,17 +798,20 @@ ${evidence.inputs.criteria ? `User criteria (${evidence.inputs.criteria.path}):\
         response = await runtime.adapters[role].run(request);
       } catch (cause) {
         agentError = cause;
-        if (isOwnershipFailure(cause)) throw cause;
+        if (isOwnershipFailure(cause)) {
+          // Retained custody cannot settle the denial; keep REVIEW recoverable.
+          if (reviewerPermissionDiagnostic(role, cause) !== null)
+            dispositionPausePersistence = true;
+          throw cause;
+        }
       }
       await safety.assertUnchanged(snapshot);
       await safety.assertUnchanged(pipelineState().repositoryBaseline);
-      if (
-        (custom ||
-          pipelineState().settings.criteriaPath !== null ||
-          pipelineState().settings.sourceReferences.length > 0) &&
-        (await readCurrentInputs()) === null
-      )
-        return null;
+      const inputsRead =
+        custom ||
+        pipelineState().settings.criteriaPath !== null ||
+        pipelineState().settings.sourceReferences.length > 0;
+      if (inputsRead && (await readCurrentInputs()) === null) return null;
       repositoryReconciled = true;
       if (runtime.catalogRetry?.eligible(agentError)) {
         await pause("backend_unavailable", {
@@ -770,6 +863,14 @@ ${evidence.inputs.criteria ? `User criteria (${evidence.inputs.criteria.path}):\
                 : {},
         );
         return null;
+      }
+      const permissionDiagnostic = reviewerPermissionDiagnostic(
+        role,
+        agentError,
+      );
+      if (permissionDiagnostic !== null) {
+        if (!inputsRead && (await readCurrentInputs()) === null) return null;
+        await failReviewerPermission(permissionDiagnostic, agentError);
       }
     } finally {
       if (
@@ -1221,6 +1322,36 @@ ${evidence.inputs.criteria ? `User criteria (${evidence.inputs.criteria.path}):\
     return "pause";
   }
 
+  // The rejected turn is already retired; nothing else in the run changes.
+  // Uncatalogued identities fall back so only an admissible pause persists.
+  async function pauseInvalidReviewOutput(cause, role) {
+    if (cause?.code !== "ERR_INVALID_PLAN_AUTHORING_OUTPUT") {
+      throw cause;
+    }
+    const context = REVIEW_OUTPUT_CONTEXTS[role];
+    const fallback = Object.freeze({
+      ...context,
+      field: "result",
+      constraint: "semantic-contract",
+    });
+    const diagnostics = outputDiagnostics(cause, context).map((candidate) =>
+      isReviewOutputDiagnostic(candidate, role) ? candidate : fallback,
+    );
+    return pause(REVIEW_OUTPUT_PAUSE_REASONS[role], {
+      code: cause.code,
+      resumeState: REVIEW_OUTPUT_RESUME_STATES[role],
+      role,
+      diagnostics: diagnostics
+        .filter(
+          (diagnostic, index) =>
+            diagnostics.findIndex((candidate) =>
+              isDeepStrictEqual(candidate, diagnostic),
+            ) === index,
+        )
+        .slice(0, MAX_DIAGNOSTIC_ITEMS),
+    });
+  }
+
   async function arbitrateStagnation() {
     const output = await runRole(
       "arbiter",
@@ -1250,7 +1381,13 @@ ${JSON.stringify(
     if (output === null) {
       return false;
     }
-    const decision = normalizeArbiterResult(output, pipelineState());
+    let decision;
+    try {
+      decision = normalizeArbiterResult(output, pipelineState());
+    } catch (cause) {
+      await pauseInvalidReviewOutput(cause, "arbiter");
+      return false;
+    }
     if (decision.direction === "PRODUCT_DECISION_REQUIRED") {
       return productDecision(decision.decision, {
         arbitrationUsed: true,
@@ -1479,17 +1616,13 @@ ${JSON.stringify(
         if (!(await resumeEdit())) {
           return currentRun;
         }
-      } else if (
-        [
-          "authentication_required",
-          "output_exhausted",
-          "backend_unavailable",
-          "lazy_output_invalid",
-        ].includes(currentRun.pause.reason)
-      ) {
+      } else if (RETRYABLE_PAUSE_REASONS.includes(currentRun.pause.reason)) {
         dispositionPausePersistence =
-          currentRun.pause.code !== undefined &&
-          currentRun.pause.code === runtime.catalogRetry?.code;
+          Object.values(REVIEW_OUTPUT_PAUSE_REASONS).includes(
+            currentRun.pause.reason,
+          ) ||
+          (currentRun.pause.code !== undefined &&
+            currentRun.pause.code === runtime.catalogRetry?.code);
         await transition(
           {
             ...pipelineState(),
@@ -1909,7 +2042,12 @@ ${pipelineState().draft}${reviewDirectionPrompt(pipelineState())}`,
         if (output === null) {
           return currentRun;
         }
-        const result = normalizeReviewResult(output);
+        let result;
+        try {
+          result = normalizeReviewResult(output);
+        } catch (cause) {
+          return await pauseInvalidReviewOutput(cause, "reviewer");
+        }
         if (result.status === "PRODUCT_DECISION_REQUIRED") {
           if (!(await productDecision(result.decision))) {
             return currentRun;
@@ -1981,7 +2119,12 @@ ${findingPrompt(pipelineState())}`,
         if (output === null) {
           return currentRun;
         }
-        const result = normalizePlannerResult(output);
+        let result;
+        try {
+          result = normalizePlannerResult(output);
+        } catch (cause) {
+          return await pauseInvalidReviewOutput(cause, "planner");
+        }
         if (result.status === "PRODUCT_DECISION_REQUIRED") {
           if (!(await productDecision(result.decision))) {
             return currentRun;
@@ -2107,6 +2250,7 @@ ${findingPrompt(pipelineState())}`,
   } catch (cause) {
     if (
       dispositionPausePersistence ||
+      pipelineState().workflowState === "FAILED" ||
       ["ERR_AVAILABILITY_RECOVERY", "ERR_INACTIVITY_RECOVERY"].includes(
         cause?.code,
       )

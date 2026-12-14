@@ -4,16 +4,23 @@ import { dirname, isAbsolute, parse, relative, resolve, sep } from "node:path";
 
 import {
   createOwnershipDiagnostic,
+  normalizeOwnershipDiagnostic,
   ownershipDiagnosticFrom,
 } from "../platform/index.js";
 import {
+  CLAUDE_STORAGE_IDENTITY,
   clientAttributionFingerprint,
+  CODEX_STORAGE_IDENTITY,
   DEFAULT_CLIENT_ATTRIBUTION,
   isAdapterDiagnosticClass,
   normalizeClientAttribution,
 } from "../agents/index.js";
 import { normalizeReadOnlySnapshotChanges } from "../git/index.js";
 import { normalizeCapabilityMismatchDiagnostic } from "../trusted-validation/index.js";
+import {
+  normalizeSnapshotRace,
+  SNAPSHOT_RACE_CODE,
+} from "../workspace/index.js";
 import { normalizeInactivityState } from "./inactivity.js";
 import { normalizeAvailabilityState } from "./availability.js";
 import { normalizeLaunchRecovery } from "./launch-recovery.js";
@@ -23,18 +30,45 @@ import {
   normalizeModelCompletions,
 } from "./model-completion.js";
 import { normalizeObservationState } from "./observations.js";
+import { normalizeStorageCustody } from "./storage-custody.js";
 import {
   validStopBoundary,
   validStopTiming,
   validStopSettlement,
 } from "./stop-contract.js";
 
-export const RUN_STATE_SCHEMA_VERSION = 28;
+export const RUN_STATE_SCHEMA_VERSION = 35;
 export const RUNTIME_COMPATIBILITY_VERSION = 1;
 export const RUNTIME_COMPATIBILITY = Object.freeze({
   runnerVersion: RUNTIME_COMPATIBILITY_VERSION,
   runStateVersion: RUN_STATE_SCHEMA_VERSION,
 });
+const SCOPED_FINDING_RUNTIME_COMPATIBILITY = Object.freeze({
+  runnerVersion: 2,
+  runStateVersion: RUN_STATE_SCHEMA_VERSION,
+});
+const TERMINAL_OWNERSHIP_RUNTIME_COMPATIBILITY = Object.freeze({
+  runnerVersion: 3,
+  runStateVersion: RUN_STATE_SCHEMA_VERSION,
+});
+const INVENTORY_CHANGE_RUNTIME_COMPATIBILITY = Object.freeze({
+  runnerVersion: 4,
+  runStateVersion: RUN_STATE_SCHEMA_VERSION,
+});
+const usesScopedFindingEvidence = ({ pipelineId, pipelineStateVersion }) =>
+  pipelineId === "plan-execution" && pipelineStateVersion >= 50;
+
+// Execution uses the same-envelope fence checked by predecessor readers.
+export function runRuntimeCompatibility(run) {
+  if (run.pipelineId === "plan-execution" && run.pipelineStateVersion >= 52)
+    return INVENTORY_CHANGE_RUNTIME_COMPATIBILITY;
+  if (run.pipelineId === "plan-execution" && run.pipelineStateVersion >= 51)
+    return TERMINAL_OWNERSHIP_RUNTIME_COMPATIBILITY;
+  return usesScopedFindingEvidence(run)
+    ? SCOPED_FINDING_RUNTIME_COMPATIBILITY
+    : RUNTIME_COMPATIBILITY;
+}
+
 export const RUNTIME_COMPATIBILITY_TOKEN =
   `${RUNTIME_COMPATIBILITY.runnerVersion}:` +
   `${RUNTIME_COMPATIBILITY.runStateVersion}`;
@@ -44,7 +78,7 @@ const LEGACY_RUN_STATE_SCHEMA_VERSION = 1;
 const ACTIVITY_RUN_STATE_SCHEMA_VERSION = 3;
 const PROVIDER_POLICY_SCHEMA_VERSION = 13;
 const CLIENT_ATTRIBUTION_SCHEMA_VERSION = 16;
-const SUPPORTED_RUN_STATE_SCHEMA_VERSIONS = new Set([
+export const SUPPORTED_RUN_STATE_SCHEMA_VERSIONS = new Set([
   LEGACY_RUN_STATE_SCHEMA_VERSION,
   2,
   3,
@@ -72,10 +106,18 @@ const SUPPORTED_RUN_STATE_SCHEMA_VERSIONS = new Set([
   25,
   26,
   27,
+  28,
+  29,
+  30,
+  31,
+  // Version 32 was withdrawn and is not readable.
+  33,
+  34,
   RUN_STATE_SCHEMA_VERSION,
 ]);
 
 const IDENTIFIER_PATTERN = /^[a-z][a-z0-9-]{0,63}$/u;
+const BOOT_ID_PATTERN = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const ACTIVITY_KIND_PATTERN = /^[a-z][a-z0-9.-]{0,63}$/u;
 const UNSAFE_TEXT_PATTERN = /[\p{Cc}\p{Zl}\p{Zp}]/u;
 const RUN_ID_PATTERN =
@@ -199,6 +241,8 @@ const CAPABILITY_DIAGNOSTIC_CODE = "ERR_REQUIRED_CHECK_CAPABILITY_UNAVAILABLE";
 const INVALID_CAPABILITY_DIAGNOSTIC =
   "run.pause.capabilityDiagnostic is invalid.";
 const INVALID_OPERATOR_RESUME = "Operator resume checkpoint is invalid.";
+const INVALID_TERMINAL_OWNERSHIP_DIAGNOSTIC =
+  "Terminal ownership diagnostic is invalid.";
 
 export class RunStoreError extends Error {
   constructor(
@@ -382,7 +426,21 @@ function readDescriptor(record, descriptor) {
     : Reflect.apply(descriptor.get, record, []);
 }
 
-// Skip diagnostic reflection until the ordinary pause fields are cloned. The
+function readTerminalOwnershipDiagnostic(pause, descriptor) {
+  try {
+    if (descriptor?.enumerable) {
+      const diagnostic = normalizeOwnershipDiagnostic(
+        readDescriptor(pause, descriptor),
+      );
+      if (diagnostic !== null) return diagnostic;
+    }
+  } catch {
+    // Accessors and the owning normalizer can throw private details.
+  }
+  fail(INVALID_TERMINAL_OWNERSHIP_DIAGNOSTIC);
+}
+
+// Defer capability diagnostics until the ordinary pause fields are cloned. The
 // reason was already checked and read once inside the operator checkpoint
 // boundary, so its captured visibility and value are reused.
 function preparePauseForCloning(pause, reason) {
@@ -411,7 +469,11 @@ function preparePauseForCloning(pause, reason) {
     } catch {
       fail(INVALID_CAPABILITY_DIAGNOSTIC);
     }
-    if (descriptor?.enumerable)
+    if (key === "ownershipDiagnostic") {
+      // Generic cloning would erase non-enumerable fields from the evidence.
+      if (keys.length !== 3) fail(INVALID_TERMINAL_OWNERSHIP_DIAGNOSTIC);
+      entries.push([key, readTerminalOwnershipDiagnostic(pause, descriptor)]);
+    } else if (descriptor?.enumerable)
       entries.push([key, readDescriptor(pause, descriptor)]);
   }
   return Object.fromEntries(entries);
@@ -537,6 +599,8 @@ function normalizePauseFields(source, pause, hasCheckpoint) {
     isOperatorReason(pause.reason) !== hasCheckpoint
   )
     fail(INVALID_OPERATOR_RESUME);
+  if (hasCheckpoint && Object.hasOwn(pause, "proposalFingerprint"))
+    fail("An operator pause cannot carry a proposal fingerprint.");
 
   if (Object.hasOwn(pause, "launchRecovery")) {
     if (pause.reason !== "backend_unavailable") {
@@ -559,6 +623,30 @@ function normalizePauseFields(source, pause, hasCheckpoint) {
     if (labels === null || !isDeepStrictEqual(labels, pause.snapshotChanges)) {
       fail("run.pause.snapshotChanges is invalid.");
     }
+  }
+  if (Object.hasOwn(pause, "snapshotRace")) {
+    const configurationBlocker =
+      pause.reason === "project_configuration_changed" &&
+      pause.code === "ERR_PROJECT_CONFIGURATION_CHANGED";
+    if (
+      (!configurationBlocker &&
+        (pause.code !== SNAPSHOT_RACE_CODE ||
+          !["internal_failure", "workspace_changed"].includes(pause.reason))) ||
+      normalizeSnapshotRace(pause.snapshotRace) === null
+    )
+      fail("run.pause.snapshotRace is invalid.");
+  }
+  if (Object.hasOwn(pause, "workspaceDriftVerified")) {
+    if (
+      pause.reason !== "workspace_changed" ||
+      (pause.code !== "ERR_WORKSPACE_DRIFT" &&
+        !(
+          pause.code === SNAPSHOT_RACE_CODE &&
+          Object.hasOwn(pause, "snapshotRace")
+        )) ||
+      pause.workspaceDriftVerified !== true
+    )
+      fail("run.pause.workspaceDriftVerified is invalid.");
   }
   const hasRequest = Object.hasOwn(pause, "inputRequest");
   const hasResponse = Object.hasOwn(pause, "inputResponse");
@@ -741,7 +829,8 @@ function normalizeTimestamp(value, path) {
   return value;
 }
 
-function normalizeRuntimeCompatibility(value, schemaVersion) {
+function normalizeRuntimeCompatibility(value, run) {
+  const { schemaVersion } = run;
   if (schemaVersion === LEGACY_RUN_STATE_SCHEMA_VERSION) {
     if (value !== undefined && value !== null) {
       fail(
@@ -768,7 +857,7 @@ function normalizeRuntimeCompatibility(value, schemaVersion) {
     fail("run.runtimeCompatibility is invalid.");
   }
   if (
-    value.runnerVersion !== RUNTIME_COMPATIBILITY.runnerVersion ||
+    value.runnerVersion !== runRuntimeCompatibility(run).runnerVersion ||
     value.runStateVersion !== schemaVersion
   ) {
     fail(
@@ -1232,6 +1321,10 @@ export function normalizeStopRequest(value, state) {
   };
 }
 
+export function isBootId(value) {
+  return typeof value === "string" && BOOT_ID_PATTERN.test(value);
+}
+
 export function validateProcessIdentity(value) {
   if (value === null) return null;
   if (
@@ -1239,8 +1332,7 @@ export function validateProcessIdentity(value) {
     typeof value !== "object" ||
     Array.isArray(value) ||
     Object.keys(value).length !== 2 ||
-    typeof value.bootId !== "string" ||
-    !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(value.bootId) ||
+    !isBootId(value.bootId) ||
     typeof value.startTicks !== "string" ||
     !/^(?:0|[1-9][0-9]{0,31})$/u.test(value.startTicks)
   ) {
@@ -1577,13 +1669,48 @@ function normalizePreparation(value, state) {
   return cloneRecord(value, "run.preparation");
 }
 
+function normalizeExecutionResourceProvenance(value, allocationClaim) {
+  assertRecord(value, "resource.provenance");
+  const keys = Reflect.ownKeys(value);
+  const fields = allocationClaim
+    ? ["bootId", "fileSystem"]
+    : ["bootId", "fileSystem", "attemptId", "turnStartRevision"];
+  if (
+    keys.length !== fields.length ||
+    fields.some((field) => !keys.includes(field))
+  )
+    fail("Resource provenance is invalid.");
+
+  const { bootId, fileSystem } = value;
+  if (!isBootId(bootId) || fileSystem !== "tmpfs")
+    fail("Resource provenance is invalid.");
+  if (allocationClaim) return { bootId, fileSystem };
+
+  const { attemptId, turnStartRevision } = value;
+  if (
+    !Number.isSafeInteger(attemptId) ||
+    attemptId < 1 ||
+    !Number.isSafeInteger(turnStartRevision) ||
+    turnStartRevision < 1
+  )
+    fail("Resource provenance attempt binding is invalid.");
+  return { bootId, fileSystem, attemptId, turnStartRevision };
+}
+
 export function normalizeExecutionResource(
-  value,
+  resource,
   schemaVersion = RUN_STATE_SCHEMA_VERSION,
+  { allocationClaim = false } = {},
 ) {
-  if (value === null || (value === undefined && schemaVersion < 9)) return null;
+  if (resource === null || (resource === undefined && schemaVersion < 9))
+    return null;
   if (schemaVersion < 9) fail("Legacy runs cannot grant storage ownership.");
-  assertRecord(value, "run.executionResource");
+  assertRecord(resource, "run.executionResource");
+  const hasProvenance = Object.hasOwn(resource, "provenance");
+  // Capture the claim reference and its enclosing fields before validation.
+  const value = hasProvenance ? { ...resource } : resource;
+  if (!hasProvenance && value.commandIdentity === CODEX_STORAGE_IDENTITY)
+    return normalizeStorageCustody(value, schemaVersion);
   const fields = [
     "id",
     "hostname",
@@ -1592,9 +1719,15 @@ export function normalizeExecutionResource(
     "root",
     "directory",
     ...(value.phase === "acquiring" ? ["owner"] : []),
+    ...(schemaVersion >= 35 &&
+    value.commandIdentity === CLAUDE_STORAGE_IDENTITY &&
+    hasProvenance
+      ? ["provenance"]
+      : []),
   ];
   if (
-    Object.keys(value).length !== fields.length ||
+    (hasProvenance ? Reflect.ownKeys(resource) : Object.keys(value)).length !==
+      fields.length ||
     fields.some((key) => !Object.hasOwn(value, key)) ||
     typeof value.id !== "string" ||
     !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(
@@ -1609,6 +1742,11 @@ export function normalizeExecutionResource(
     !["allocating", "allocated", "acquiring"].includes(value.phase)
   )
     fail("Run execution resource is invalid.");
+  if (hasProvenance)
+    value.provenance = normalizeExecutionResourceProvenance(
+      value.provenance,
+      allocationClaim,
+    );
   if (value.phase === "acquiring") {
     if (schemaVersion < 10)
       fail("Legacy runs cannot grant acquisition ownership.");
@@ -2000,6 +2138,18 @@ export function normalizeRunState(value, expectedRunId) {
   ) {
     fail("run.pipelineStateVersion must be a positive safe integer.");
   }
+  if (pipelineId === "plan-execution" && value.pipelineStateVersion === 48) {
+    fail(
+      "Plan-execution state version 48 is reserved and cannot be loaded.",
+      "ERR_RUNTIME_VERSION_SKEW",
+    );
+  }
+  if (usesScopedFindingEvidence(value) && value.schemaVersion < 34) {
+    fail(
+      "Execution state 50 or later requires envelope 34 or later.",
+      "ERR_RUNTIME_VERSION_SKEW",
+    );
+  }
   for (const [field, path] of [
     [value.projectPath, "run.projectPath"],
     [value.taskPath, "run.taskPath"],
@@ -2014,6 +2164,53 @@ export function normalizeRunState(value, expectedRunId) {
   }
 
   const pause = value.pause === null ? null : normalizePause(value.pause);
+  const operatorResume = pause?.operatorResume;
+  const checkpointPause = operatorResume?.pause ?? pause;
+  if (
+    Object.hasOwn(pause ?? {}, "ownershipDiagnostic") ||
+    Object.hasOwn(checkpointPause ?? {}, "ownershipDiagnostic")
+  ) {
+    if (
+      (operatorResume !== undefined &&
+        (Object.hasOwn(pause, "ownershipDiagnostic") ||
+          operatorResume.activeTurn !== null ||
+          value.activeTurn !== null ||
+          pause.resumeAction !== null ||
+          value.pipelineState?.workflowState !==
+            (pause.reason === "operator_canceled"
+              ? "CANCELED"
+              : "WAITING_FOR_USER"))) ||
+      pipelineId !== "plan-execution" ||
+      value.pipelineStateVersion < 51 ||
+      value.pipelineState?.planKind !== "commit" ||
+      (operatorResume?.workflowState ?? value.pipelineState.workflowState) !==
+        "FAILED" ||
+      value.pipelineState.pendingCommit !== null ||
+      checkpointPause.reason !== "internal_failure" ||
+      typeof checkpointPause.code !== "string" ||
+      !/^[A-Z0-9_]{1,64}$/u.test(checkpointPause.code) ||
+      Object.keys(checkpointPause).length !== 3
+    )
+      fail(INVALID_TERMINAL_OWNERSHIP_DIAGNOSTIC);
+  }
+  if (
+    checkpointPause?.reason === "audit_report_identity_conflict" &&
+    (pipelineId !== "audit" ||
+      value.schemaVersion < 31 ||
+      value.pipelineStateVersion < 12)
+  )
+    fail(
+      "Audit identity conflict requires envelope 31 and audit state 12 or later.",
+    );
+  if (
+    Object.hasOwn(checkpointPause ?? {}, "proposalFingerprint") &&
+    (pipelineId !== "plan-execution" ||
+      value.schemaVersion < 33 ||
+      value.pipelineStateVersion < 49)
+  )
+    fail(
+      "A fingerprint-bound replacement repair pause requires envelope 33 and execution state 49 or later.",
+    );
   if (
     !CAPABILITY_DIAGNOSTIC_PIPELINES.has(pipelineId) &&
     [pause, pause?.operatorResume?.pause].some((item) =>
@@ -2044,7 +2241,7 @@ export function normalizeRunState(value, expectedRunId) {
     pipelineStateVersion: value.pipelineStateVersion,
     runtimeCompatibility: normalizeRuntimeCompatibility(
       value.runtimeCompatibility,
-      value.schemaVersion,
+      value,
     ),
     projectPath: value.projectPath,
     taskPath: value.taskPath,
@@ -2220,6 +2417,60 @@ export function normalizePublicActivity(value) {
     ),
     message,
   };
+}
+
+// State-owned evidence that configuration changed while an active turn's
+// execution custody was unresolved. Only the store may journal it.
+export const CONFIGURATION_REFUSAL_ACTIVITY = Object.freeze({
+  actor: "runner",
+  phase: "configuration",
+  kind: "refused-during-custody",
+  message:
+    "Project configuration changed while execution custody was unresolved.",
+});
+
+export function isConfigurationRefusalActivity(activity) {
+  return (
+    activity?.phase === CONFIGURATION_REFUSAL_ACTIVITY.phase &&
+    activity.kind === CONFIGURATION_REFUSAL_ACTIVITY.kind
+  );
+}
+
+export const COMPLETED_REPORT_RETIREMENT_ACTIVITY = Object.freeze({
+  actor: "runner",
+  phase: "execution",
+  kind: "completed-report-retired",
+  message: "Agent turn retired after returning COMPLETED.",
+});
+
+export function isCompletedReportRetirementActivity(activity) {
+  return (
+    activity?.phase === COMPLETED_REPORT_RETIREMENT_ACTIVITY.phase &&
+    activity.kind === COMPLETED_REPORT_RETIREMENT_ACTIVITY.kind
+  );
+}
+
+export const CERTIFIED_DISPATCH_READY_KIND = "certified-dispatch-ready";
+
+// State-owned evidence is published only by its dedicated operation.
+export function normalizeCallerActivity(value) {
+  const activity = normalizePublicActivity(value);
+  if (isConfigurationRefusalActivity(activity))
+    fail(
+      "Configuration refusal activity is reserved for the state store.",
+      "ERR_INVALID_PUBLIC_ACTIVITY",
+    );
+  if (isCompletedReportRetirementActivity(activity))
+    fail(
+      "Completed report retirement activity is reserved for the state store.",
+      "ERR_INVALID_PUBLIC_ACTIVITY",
+    );
+  if (activity?.kind === CERTIFIED_DISPATCH_READY_KIND)
+    fail(
+      "Certified dispatch readiness is reserved for checkpoint settlement.",
+      "ERR_INVALID_PUBLIC_ACTIVITY",
+    );
+  return activity;
 }
 
 export function deepFreeze(value) {

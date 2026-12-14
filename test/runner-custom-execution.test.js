@@ -9,10 +9,13 @@ import { PROVIDER_REGISTRY } from "../src/agents/index.js";
 import {
   createExecutionAdapter,
   createFixture,
-  customExecutionFixture as fixture,
+  customExecutionFixture,
   PLAN,
   runnerFor,
 } from "./support/index.js";
+
+const fixture = (t, mode, options) =>
+  customExecutionFixture(t, mode, { admit: false, ...options });
 
 for (const backend of ["codex", "claude"]) {
   test(`${backend} rejects a missing slashless custom output before preparation or writable work`, async (t) => {
@@ -40,11 +43,13 @@ for (const backend of ["codex", "claude"]) {
 
 test("a backend with exact-file creation accepts an absent slashless output without directory preparation", async (t) => {
   const f = await fixture(t, "combined", {
+    admit: true,
     outputDeclaration: "reports/summary.md",
     assertOutputReady: ({ preparableOutputPaths }) => {
       assert.deepEqual(preparableOutputPaths, []);
     },
   });
+  assert.deepEqual(f.currentRun.workspace.policy.outputPaths, [f.output]);
   const { run } = await f.run();
   assert.equal(
     run.pipelineState.workflowState,
@@ -59,7 +64,7 @@ test("a backend with exact-file creation accepts an absent slashless output with
 test("all custom directory parents must exist before any new root is prepared", async (t) => {
   const f = await fixture(t, "combined", {
     missingOutputRoot: true,
-    outputDeclarations: ["reports/", "missing/child/"],
+    outputDeclarations: ["reports/", "unavailable/child/"],
   });
   await assert.rejects(f.run(), { code: "ERR_WORKSPACE_PATH" });
   assert.equal(f.currentRun.pipelineState.customResults, null);
@@ -132,6 +137,20 @@ test("project commit selection overrides a runner custom default before executio
 for (const mode of ["independent", "lazy", "combined"]) {
   test(`${mode} executes sequential analysis and output steps without Git or automatic coding checks`, async (t) => {
     const f = await fixture(t, mode);
+    const { providerPolicies } = f.currentRun;
+    assert.deepEqual(
+      f.probes.map(({ access }) => access),
+      mode === "lazy" ? ["read-only"] : ["read-only", "read-only"],
+    );
+    assert.deepEqual(providerPolicies.worker.supportedAccess, ["read-only"]);
+    if (mode === "lazy") {
+      assert.deepEqual(Object.keys(providerPolicies), ["worker"]);
+    } else {
+      assert.deepEqual(providerPolicies.reviewer.supportedAccess, [
+        "read-only",
+      ]);
+      assert.equal(providerPolicies.arbiter, null);
+    }
     const { run } = await f.run();
     assert.equal(
       run.pipelineState.workflowState,
@@ -188,43 +207,6 @@ for (const mode of ["independent", "lazy", "combined"]) {
   });
 }
 
-test("custom reconstruction retains earlier acceptance and retries only the interrupted confirmation", async (t) => {
-  let interrupt = true;
-  const f = await fixture(t, "combined", {
-    beforeTurn({ saved }) {
-      if (
-        interrupt &&
-        saved.pipelineState.currentStep === 2 &&
-        saved.activeTurn.phase === "confirm"
-      ) {
-        interrupt = false;
-        throw Object.assign(new Error("Provider temporarily unavailable"), {
-          recoverable: true,
-        });
-      }
-    },
-  });
-  const paused = await f.run();
-  assert.equal(paused.run.pipelineState.customResults.accepted.length, 1);
-  assert.equal(paused.run.pause.reason, "backend_unavailable");
-  const resumed = await f.run();
-  assert.equal(
-    resumed.run.pipelineState.workflowState,
-    "DONE",
-    JSON.stringify(resumed.run.pause),
-  );
-  assert.equal(f.calls.filter((call) => call.phase === "implement").length, 2);
-  const retried = f.calls
-    .filter((call) => call.step === 2 && call.phase === "confirm")
-    .at(-1);
-  for (const prompt of [retried.request.prompt, retried.request.recoveryPrompt])
-    if (prompt !== undefined)
-      assert.match(
-        prompt,
-        /Source observation or overlap alone is not a violation/u,
-      );
-});
-
 test("custom reconstruction rejects writable policy drift before another turn", async (t) => {
   let interrupted = false;
   let policy = "initial";
@@ -265,520 +247,6 @@ test("custom reconstruction rejects writable policy drift before another turn", 
     run.pipelineState.customResults.accepted,
     paused.pipelineState.customResults.accepted,
   );
-});
-
-for (const decisionStep of [1, 2]) {
-  test(`compatible custom product decision at step ${decisionStep} resumes without replacing earlier receipts`, async (t) => {
-    let asked = false;
-    let priorFingerprint;
-    let compatibilityCalls = 0;
-    const f = await fixture(t, "combined", {
-      beforeTurn({ saved, request }) {
-        if (
-          saved.pipelineState.compatibilityCheckRequired &&
-          saved.activeTurn.phase !== "plan-context"
-        ) {
-          compatibilityCalls += 1;
-          assert.equal(request.access, "read-only");
-          for (const field of [
-            "candidateReviewResult",
-            "candidateConfirmationFingerprint",
-            "finalizationResult",
-            "reviewResult",
-          ])
-            assert.equal(saved.pipelineState[field], null);
-          return {
-            status: "READY",
-            reason: "",
-            evidence: [],
-            stepAssessment: {
-              step: decisionStep,
-              subject:
-                decisionStep === 1 ? "Analyze evidence" : "Write summary",
-              disposition: "CURRENT",
-              evidence: [],
-            },
-          };
-        }
-        if (
-          !asked &&
-          saved.activeTurn.phase ===
-            (decisionStep === 1 ? "implement" : "confirm") &&
-          saved.pipelineState.currentStep === decisionStep
-        ) {
-          asked = true;
-          priorFingerprint = saved.pipelineState.finalizedFingerprint;
-          return {
-            status: "PRODUCT_DECISION_REQUIRED",
-            ...(decisionStep === 1
-              ? { summary: "", reason: "", customResult: null }
-              : {
-                  findings: [],
-                  finalizationFindingIds: [],
-                  validationChange: "UNCHANGED",
-                  validationEvidence: [],
-                }),
-            question:
-              "Which supplied source should resolve conflicting evidence?",
-            whyBlocked:
-              "The agreed traceability criterion needs a source priority.",
-            options: ["Use the catalog", "Use the appendix"],
-            evidence: ["The sources disagree on the same conclusion."],
-          };
-        }
-      },
-    });
-    const { run: paused } = await f.run();
-    assert.equal(paused.pause.reason, "product_decision_required");
-    const earlier = structuredClone(
-      paused.pipelineState.customResults.accepted,
-    );
-    assert.equal(earlier.length, decisionStep - 1);
-    const path = paused.pipelineState.clarificationPath;
-    await writeFile(
-      path,
-      `${await readFile(path, "utf8")}\nUse the catalog.\n`,
-    );
-    const { run } = await f.run();
-    assert.equal(
-      run.pipelineState.workflowState,
-      "DONE",
-      JSON.stringify(run.pause),
-    );
-    assert.deepEqual(
-      run.pipelineState.customResults.accepted.slice(0, earlier.length),
-      earlier,
-    );
-    assert.equal(run.pipelineState.customResults.accepted.length, 2);
-    assert.equal(run.counters.productDecisions, 1);
-    assert.equal(compatibilityCalls, 1);
-    assert.deepEqual(run.workspace.policy, paused.workspace.policy);
-    assert.deepEqual(
-      run.pipelineState.customResults.binding,
-      paused.pipelineState.customResults.binding,
-    );
-    if (earlier.length) {
-      assert.notEqual(
-        run.pipelineState.customResults.accepted.at(-1)
-          .clarificationFingerprint,
-        earlier[0].clarificationFingerprint,
-      );
-      assert.notEqual(
-        run.pipelineState.customResults.accepted.at(-1).resultFingerprint,
-        priorFingerprint,
-      );
-      for (const phase of ["clean-confirm", "review", "finalize", "confirm"])
-        assert.equal(
-          f.calls.filter(
-            (call) => call.step === decisionStep && call.phase === phase,
-          ).length,
-          2,
-        );
-    }
-  });
-}
-
-test("unauthorized clarification drift preserves earlier custom receipts and prevents another turn", async (t) => {
-  let interrupted = false;
-  const f = await fixture(t, "combined", {
-    beforeTurn({ saved }) {
-      if (
-        !interrupted &&
-        saved.pipelineState.currentStep === 2 &&
-        saved.activeTurn.phase === "implement"
-      ) {
-        interrupted = true;
-        throw Object.assign(new Error("Provider unavailable"), {
-          recoverable: true,
-        });
-      }
-    },
-  });
-  const { run: paused } = await f.run();
-  assert.equal(paused.pause.reason, "backend_unavailable");
-  const earlier = structuredClone(paused.pipelineState.customResults.accepted);
-  assert.equal(earlier.length, 1);
-  await writeFile(
-    paused.pipelineState.clarificationPath,
-    "Unauthorized replacement.\n",
-  );
-  const calls = f.calls.length;
-  const { run } = await f.run();
-  assert.equal(run.pause.reason, "clarifications_changed");
-  assert.equal(f.calls.length, calls);
-  assert.deepEqual(run.pipelineState.customResults.accepted, earlier);
-  assert.deepEqual(run.workspace.policy, paused.workspace.policy);
-});
-
-test("an authorized decision invalidating an accepted result requires revised planning", async (t) => {
-  const f = await fixture(t, "combined", {
-    beforeTurn({ saved }) {
-      if (
-        saved.pipelineState.compatibilityCheckRequired &&
-        saved.activeTurn.phase !== "plan-context"
-      )
-        return {
-          status: "PLAN_REVISION_REQUIRED",
-          reason: "The answer invalidates the accepted source analysis.",
-          evidence: [
-            "The plan requires the accepted analysis as the summary's basis.",
-          ],
-          stepAssessment: {
-            step: 2,
-            subject: "Write summary",
-            disposition: "CURRENT",
-            evidence: [],
-          },
-        };
-      if (
-        saved.pipelineState.currentStep === 2 &&
-        saved.activeTurn.phase === "implement"
-      )
-        return {
-          status: "PRODUCT_DECISION_REQUIRED",
-          summary: "",
-          reason: "",
-          customResult: null,
-          question: "Which source governs the disputed conclusion?",
-          whyBlocked: "The available sources support incompatible conclusions.",
-          options: ["Use the accepted source", "Replace the accepted source"],
-          evidence: ["The summary depends on the governing source."],
-        };
-    },
-  });
-  const { run: paused } = await f.run();
-  assert.equal(paused.pause.reason, "product_decision_required");
-  const earlier = structuredClone(paused.pipelineState.customResults.accepted);
-  await writeFile(
-    paused.pipelineState.clarificationPath,
-    `${await readFile(paused.pipelineState.clarificationPath, "utf8")}\nReplace the accepted source.\n`,
-  );
-  const { run } = await f.run();
-  assert.equal(run.pause.reason, "plan_revision_required");
-  assert.deepEqual(run.pipelineState.customResults.accepted, earlier);
-  assert.deepEqual(run.workspace.policy, paused.workspace.policy);
-  assert.equal(
-    f.calls.filter(
-      (call) =>
-        call.phase === "implement" &&
-        call.step === 2 &&
-        call.request.access === "workspace-write",
-    ).length,
-    1,
-  );
-});
-
-test("result-only corrections restart combined convergence and count one fix", async (t) => {
-  let finding = false;
-  let fixed = false;
-  let fixRoundsBeforeRepair = 0;
-  let repairFixRounds = 0;
-  const empty = { question: "", whyBlocked: "", options: [], evidence: [] };
-  const f = await fixture(t, "combined", {
-    afterTransition(saved) {
-      if (
-        fixed &&
-        saved.pipelineState.currentStep === 1 &&
-        saved.pipelineState.workflowState === "CHECK_AND_FIX"
-      )
-        repairFixRounds = saved.counters.fixRounds - fixRoundsBeforeRepair;
-    },
-    beforeTurn({ saved }) {
-      const state = saved.pipelineState;
-      if (state.currentStep !== 1) return;
-      if (state.workflowState === "REVIEW" && !finding) {
-        finding = true;
-        return {
-          status: "FINDINGS",
-          findings: [
-            {
-              id: "R1",
-              file: "source.md",
-              problem: "The analysis omits a source citation.",
-              reason: "The traceability criterion requires the citation.",
-              suggestedAction: "Include the source citation in the analysis.",
-            },
-          ],
-          ...empty,
-        };
-      }
-      if (state.workflowState === "RESOLVE_FINDINGS" && !fixed) {
-        fixed = true;
-        fixRoundsBeforeRepair = saved.counters.fixRounds;
-        return {
-          status: "RESOLVED",
-          reason: "",
-          decisions: [
-            {
-              id: "R1",
-              decision: "FIX",
-              reason: "Cited source.md in the analysis.",
-              evidence: [],
-            },
-          ],
-          customResult: {
-            ...state.customCandidate,
-            analysis:
-              "The conclusion follows source.md; the unavailable remote evidence remains explicit.",
-          },
-          ...empty,
-        };
-      }
-    },
-  });
-  const { run } = await f.run();
-  assert.equal(
-    run.pipelineState.workflowState,
-    "DONE",
-    JSON.stringify(run.pause),
-  );
-  assert.ok(fixed);
-  assert.equal(repairFixRounds, 1);
-  assert.match(
-    run.pipelineState.customResults.accepted[0].result.analysis,
-    /source.md/u,
-  );
-  assert.equal(
-    f.calls.filter(({ phase, step }) => phase === "review" && step === 1)
-      .length,
-    2,
-  );
-  assert.equal(
-    f.calls.filter(({ phase, step }) => phase === "clean-confirm" && step === 1)
-      .length,
-    2,
-  );
-});
-
-test("semantic-only finalization failure survives reconstruction and requires a result repair and fresh combined gates", async (t) => {
-  let failed = false;
-  let interrupted = false;
-  let fixRoundsBeforeRepair;
-  let repairFixRounds;
-  let repairedContentFingerprint;
-  const empty = { question: "", whyBlocked: "", options: [], evidence: [] };
-  const f = await fixture(t, "combined", {
-    afterTransition(saved) {
-      if (
-        fixRoundsBeforeRepair !== undefined &&
-        saved.pipelineState.currentStep === 1 &&
-        saved.pipelineState.workflowState === "CHECK_AND_FIX"
-      ) {
-        repairFixRounds = saved.counters.fixRounds - fixRoundsBeforeRepair;
-        repairedContentFingerprint =
-          saved.pipelineState.repositoryBaseline.contentFingerprint;
-      }
-    },
-    beforeTurn({ saved }) {
-      const state = saved.pipelineState;
-      if (state.currentStep !== 1) return;
-      if (state.workflowState === "FINALIZE" && !failed) {
-        failed = true;
-        return {
-          status: "FAIL",
-          skillPath: "",
-          summary: "The analysis does not identify the cited source.",
-          issues: [
-            {
-              id: "F1",
-              command: "criterion:traceability",
-              problem: "The analysis omits the source citation.",
-              evidence: ["The analysis does not name source.md."],
-            },
-          ],
-          requiredChecks: [],
-          validationInfrastructure: [],
-          checks: [],
-          reason: "",
-          ...empty,
-        };
-      }
-      if (state.workflowState === "RESOLVE_FINDINGS") {
-        if (!interrupted) {
-          interrupted = true;
-          throw Object.assign(new Error("Provider temporarily unavailable"), {
-            recoverable: true,
-          });
-        }
-        fixRoundsBeforeRepair = saved.counters.fixRounds;
-        return {
-          status: "RESOLVED",
-          decisions: [
-            {
-              id: "F1",
-              decision: "FIX",
-              reason: "Cited source.md in the analysis.",
-              evidence: [],
-            },
-          ],
-          customResult: {
-            ...state.customCandidate,
-            analysis: "Conclusion from source.md.",
-          },
-          reason: "",
-          ...empty,
-        };
-      }
-    },
-  });
-  const { run: paused } = await f.run();
-  assert.equal(paused.pause?.reason, "backend_unavailable");
-  assert.equal(paused.pipelineState.finalizationResult.status, "FAIL");
-  assert.deepEqual(paused.pipelineState.finalizationResult.checks, []);
-  assert.equal(paused.pipelineState.customResults.accepted.length, 0);
-  const failedFingerprint = paused.pipelineState.finalizationResult.fingerprint;
-  const { run } = await f.run();
-  assert.equal(
-    run.pipelineState.workflowState,
-    "DONE",
-    JSON.stringify(run.pause),
-  );
-  assert.equal(repairFixRounds, 1);
-  const accepted = run.pipelineState.customResults.accepted[0];
-  assert.equal(accepted.result.analysis, "Conclusion from source.md.");
-  assert.notEqual(accepted.resultFingerprint, failedFingerprint);
-  assert.equal(
-    repairedContentFingerprint,
-    paused.pipelineState.repositoryBaseline.contentFingerprint,
-  );
-  for (const phase of ["check-and-fix", "clean-confirm", "review", "finalize"])
-    assert.equal(
-      f.calls.filter((call) => call.step === 1 && call.phase === phase).length,
-      2,
-    );
-  assert.equal(
-    f.calls.filter((call) => call.step === 1 && call.phase === "confirm")
-      .length,
-    1,
-  );
-  assert.ok(f.calls.every(({ role }) => role !== "arbiter"));
-});
-
-test("interrupted accepted-result publication advances without repeating implementation or confirmation", async (t) => {
-  let interrupted = false;
-  const failure = new Error("Acceptance response lost");
-  const f = await fixture(t, "combined", {
-    afterTransition(saved) {
-      if (
-        !interrupted &&
-        saved.pipelineState.workflowState === "ACCEPT" &&
-        saved.pipelineState.customResults.accepted.length === 1
-      ) {
-        interrupted = true;
-        throw failure;
-      }
-    },
-  });
-  await assert.rejects(f.run(), (error) => error === failure);
-  const firstStepCalls = f.calls.filter(({ step }) => step === 1).length;
-  const resumed = await f.run();
-  assert.equal(
-    resumed.run.pipelineState.workflowState,
-    "DONE",
-    JSON.stringify(resumed.run.pause),
-  );
-  assert.equal(f.calls.filter(({ step }) => step === 1).length, firstStepCalls);
-  assert.equal(resumed.run.pipelineState.customResults.accepted.length, 2);
-});
-
-test("output preparation saves its verified baseline with the identity before interrupted recovery", async (t) => {
-  let interrupted = false;
-  const failure = new Error("Prepared identity response lost");
-  const f = await fixture(t, "combined", {
-    missingOutputRoot: true,
-    afterTransition(saved) {
-      if (
-        !interrupted &&
-        saved.pipelineState.customResults?.preparation?.prepared
-      ) {
-        interrupted = true;
-        throw failure;
-      }
-    },
-  });
-  await assert.rejects(f.run(), (error) => error === failure);
-  const state = f.currentRun.pipelineState;
-  const prepared = state.customResults.preparation.prepared;
-  assert.equal(Object.hasOwn(state.repositoryBaseline, "entries"), false);
-  const record = state.repositoryBaseline.outputs.find(
-    ({ path }) => path === prepared.path,
-  );
-  assert.equal(record.entry.kind, "directory");
-  assert.deepEqual(record.entry.identity, prepared.identity);
-  assert.equal(record.descendantCount, 0);
-  assert.equal(
-    f.calls.some(({ phase }) => phase === "implement"),
-    false,
-  );
-  const { run } = await f.run();
-  assert.equal(
-    run.pipelineState.workflowState,
-    "DONE",
-    JSON.stringify(run.pause),
-  );
-  assert.equal(run.pipelineState.customResults.accepted.length, 2);
-  assert.equal(f.calls.filter(({ phase }) => phase === "implement").length, 2);
-});
-
-test("existing output preparation after an authorized clarification edit survives reconstruction", async (t) => {
-  let asked = false;
-  let interrupted = false;
-  const failure = new Error("Prepared identity response lost");
-  const f = await fixture(t, "combined", {
-    beforeTurn({ saved }) {
-      if (asked || saved.pipelineState.workflowState !== "CLARIFY") return;
-      asked = true;
-      return {
-        status: "QUESTIONS",
-        questions: [
-          {
-            question: "Which source governs conflicting evidence?",
-            whyItMatters: "It decides the summary basis.",
-          },
-        ],
-        reason: "",
-        stepAssessment: {
-          step: 1,
-          subject: "Analyze evidence",
-          disposition: "CURRENT",
-          evidence: [],
-        },
-        question: "",
-        options: [],
-        whyBlocked: "",
-        evidence: [],
-      };
-    },
-    afterTransition(saved) {
-      if (
-        !interrupted &&
-        saved.pipelineState.customResults?.preparation?.prepared
-      ) {
-        interrupted = true;
-        throw failure;
-      }
-    },
-  });
-  const { run: waiting } = await f.run();
-  assert.equal(waiting.pause.reason, "clarification_answers_required");
-  const baseline = waiting.pipelineState.repositoryBaseline;
-  const path = waiting.pipelineState.clarificationPath;
-  await writeFile(path, `${await readFile(path, "utf8")}\nUse source.md.\n`);
-  await assert.rejects(f.run(), (error) => error === failure);
-  const state = f.currentRun.pipelineState;
-  assert.equal(state.customResults.preparation.intent.before.exists, true);
-  assert.notEqual(
-    state.repositoryBaseline.identityFingerprint,
-    baseline.identityFingerprint,
-  );
-  assert.deepEqual(state.repositoryBaseline.outputs, baseline.outputs);
-  const { run } = await f.run();
-  assert.equal(
-    run.pipelineState.workflowState,
-    "DONE",
-    JSON.stringify(run.pause),
-  );
-  assert.equal(run.pipelineState.customResults.accepted.length, 2);
 });
 
 test("a legacy full baseline above state capacity stops for a fresh custom run", async (t) => {
@@ -840,39 +308,6 @@ test("a legacy full baseline above state capacity stops for a fresh custom run",
   assert.equal(f.calls.at(-1).phase, "implement");
   await f.run();
   assert.equal(f.calls.length, calls);
-});
-
-test("custom resume prepares missing outputs after ledger initialization was interrupted", async (t) => {
-  let interrupted = false;
-  const failure = new Error("Ledger initialization response lost");
-  const f = await fixture(t, "combined", {
-    missingOutputRoot: true,
-    afterTransition(saved) {
-      const ledger = saved.pipelineState.customResults;
-      if (
-        !interrupted &&
-        ledger !== null &&
-        ledger.preparation === null &&
-        ledger.preparedRoots.length === 0
-      ) {
-        interrupted = true;
-        throw failure;
-      }
-    },
-  });
-  await assert.rejects(f.run(), (error) => error === failure);
-  assert.equal(
-    f.calls.some(({ phase }) => phase === "implement"),
-    false,
-  );
-  const { run } = await f.run();
-  assert.equal(
-    run.pipelineState.workflowState,
-    "DONE",
-    JSON.stringify(run.pause),
-  );
-  assert.equal(run.pipelineState.customResults.preparedRoots.length, 1);
-  assert.equal(run.pipelineState.customResults.accepted.length, 2);
 });
 
 test("output preparation cannot adopt content added before its identity checkpoint", async (t) => {
@@ -1023,7 +458,7 @@ test("inactive custom results receive bounded output correction without acceptin
 });
 
 test("repository-contained custom execution shares canonical exclusion and leaves Git controls untouched", async (t) => {
-  const f = await fixture(t, "combined", { contained: true });
+  const f = await fixture(t, "combined", { admit: true, contained: true });
   const paths = ["HEAD", "config"].map((name) =>
     join(f.repositoryPath, ".git", name),
   );

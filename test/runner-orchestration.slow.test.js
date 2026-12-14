@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readlinkSync } from "node:fs";
-import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import test from "node:test";
@@ -14,11 +21,16 @@ import {
   createRunStore,
   DETACHED_RUNTIME_COMPATIBILITY_TOKEN,
   getPipeline,
+  main,
   parseRunnerConfiguration,
   RUN_STATE_SCHEMA_VERSION,
   RunnerError,
+  RunStoreError,
 } from "../src/index.js";
-import { inspectOwnedSessionProcesses } from "../src/platform/index.js";
+import {
+  createOwnershipDiagnostic,
+  inspectOwnedSessionProcesses,
+} from "../src/platform/index.js";
 import { resolveStopBoundary } from "../src/pipeline-registry.js";
 import { createStateJournal } from "../src/state/journal.js";
 import { createTrustedValidationService } from "../src/trusted-validation/index.js";
@@ -51,10 +63,1158 @@ import {
   withModelCompletion,
 } from "./support/model-catalog.js";
 import { outputExhaustion } from "./support/output-exhaustion.js";
+import { authenticationFailure } from "./support/authentication.js";
+import {
+  CANDIDATE_REVIEW_SCHEMA,
+  REVIEW_SCHEMA,
+} from "../pipelines/plan-execution/src/schemas.js";
+import { reviewRejected } from "../pipelines/plan-execution/test/support/index.js";
 import {
   APPLICABILITY_BATCH_SCHEMA,
   REPOSITORY_DISCOVERY_SCHEMA,
 } from "../pipelines/plan-execution/src/bootstrap-unit-schemas.js";
+
+test("a stop immediately before certification follows its admitted timing", async (t) => {
+  for (const timing of ["immediate", "after-current-commit"]) {
+    await t.test(timing, async (t) => {
+      const fixture = await operatorFixture(t, "plan-execution");
+      const store = createRunStore({
+        stateRoot: fixture.stateRoot,
+        resolveStopBoundary,
+      });
+      const delegate = createExecutionAdapter();
+      let runId;
+      const runner = runnerFor(
+        fixture,
+        {
+          codex: {
+            ...delegate,
+            async run(request) {
+              assert.notEqual(request.access, "local-commit");
+              const reply = await delegate.run(request);
+              if (request.schema !== REVIEW_SCHEMA) return reply;
+              const { pipelineState } = await store.loadRun(runId);
+              const [check] = pipelineState.requiredChecks;
+              return {
+                ...reply,
+                structured: {
+                  ...reviewRejected("R1"),
+                  inventoryChangeRequest: [
+                    {
+                      findingId: "R1",
+                      checkId: check.id,
+                      command: check.command,
+                      disposition: "REMOVE",
+                    },
+                  ],
+                },
+              };
+            },
+          },
+        },
+        {
+          runStore: {
+            ...store,
+            async recordInventoryChangeCertificate(...args) {
+              const current = await store.loadRun(runId);
+              assert.ok(current.observations.attempts.at(-1).responseBinding);
+              await store.requestOperatorStop({
+                runId,
+                expectedRevision: current.revision,
+                idempotencyKey: "stop-before-certification",
+                kind: "pause_requested",
+                timing,
+              });
+              return store.recordInventoryChangeCertificate(...args);
+            },
+          },
+        },
+      );
+      ({
+        run: { runId },
+      } = await runner.create({
+        pipelineId: "plan-execution",
+        projectPath: fixture.projectPath,
+        taskPath: fixture.taskPath,
+      }));
+      const { run } = await runner.resume({ runId });
+      assert.equal(run.pause.reason, "operator_paused");
+      assert.equal(run.stopRequest.effectiveTiming, timing);
+      assert.equal(run.pipelineState.completedCommits.length, 0);
+      const history = await store.loadRunHistory(runId);
+      const certified = history.events.find(
+        ({ state }) => state.pipelineState.inventoryChangeCertificate !== null,
+      );
+      if (timing === "immediate") {
+        assert.equal(certified, undefined);
+        assert.equal(run.pause.operatorResume.pause, null);
+      } else {
+        assert.ok(certified.revision > run.stopRequest.acceptedRevision);
+        assert.equal(
+          run.pause.operatorResume.pause.reason,
+          "inventory_change_requested",
+        );
+      }
+    });
+  }
+});
+
+async function interruptGitConfirmation(
+  t,
+  { stopDuringCompletion, ...options } = {},
+) {
+  const fixture = await operatorFixture(t, "plan-execution");
+  const store = createRunStore({
+    stateRoot: fixture.stateRoot,
+    resolveStopBoundary,
+    ...options,
+  });
+  let runId;
+  const delegate = createExecutionAdapter();
+  const adapter = {
+    ...delegate,
+    async run(request) {
+      assert.notEqual(request.access, "local-commit");
+      const reply = await delegate.run(request);
+      if (request.schema !== REVIEW_SCHEMA) return reply;
+      const { pipelineState } = await store.loadRun(runId);
+      const [check] = pipelineState.requiredChecks;
+      return {
+        ...reply,
+        structured: {
+          ...reviewRejected("R1"),
+          inventoryChangeRequest: [
+            {
+              findingId: "R1",
+              checkId: check.id,
+              command: check.command,
+              disposition: "REMOVE",
+            },
+          ],
+        },
+      };
+    },
+  };
+  const runner = runnerFor(
+    fixture,
+    { codex: adapter },
+    {
+      runStore: {
+        ...store,
+        async createRun(input) {
+          runId = input.runId;
+          return store.createRun(input);
+        },
+        async recordObservationBatch(...args) {
+          if (args[3]?.responseBinding === undefined)
+            return store.recordObservationBatch(...args);
+          if (stopDuringCompletion) {
+            const current = await store.loadRun(runId);
+            await store.requestOperatorStop({
+              runId,
+              expectedRevision: current.revision,
+              idempotencyKey: "stop-during-bound-completion",
+              kind: "pause_requested",
+              timing: "after-current-commit",
+            });
+          }
+          throw new Error("Bound completion publication is unavailable.");
+        },
+      },
+    },
+  );
+  await assert.rejects(
+    runner.run({
+      pipelineId: "plan-execution",
+      projectPath: fixture.projectPath,
+      taskPath: fixture.taskPath,
+    }),
+    { code: "ERR_EXECUTION_RECEIPT_UNPUBLISHED" },
+  );
+  const pending = await store.loadRun(runId);
+  assert.deepEqual(pending.activeTurn, { role: "reviewer", phase: "confirm" });
+  assert.equal(pending.pipelineState.inventoryChangeCertificate, null);
+  assert.equal(pending.observations.attempts.at(-1).status, "active");
+  return { fixture, pending, runner, store, runId, adapter };
+}
+
+test("foreground execution preserves a pending stop when Reviewer completion proof is unavailable", async (t) => {
+  const { pending, runner, runId } = await interruptGitConfirmation(t, {
+    stopDuringCompletion: true,
+  });
+  assert.equal(pending.stopRequest.reconciledRevision, null);
+  const { run } = await runner.resume({ runId });
+  assert.equal(run.pause.reason, "operator_paused");
+  assert.deepEqual(run.stopRequest.settlement, {
+    kind: "quiescent",
+    commit: null,
+  });
+});
+
+test("cold Git confirmation certifies only the reconstructed Reviewer's reply", async (t) => {
+  const { fixture, pending, runId, adapter } =
+    await interruptGitConfirmation(t);
+  const coldStore = createRunStore({ stateRoot: fixture.stateRoot });
+  const cold = runnerFor(fixture, { codex: adapter }, { runStore: coldStore });
+  const { run } = await cold.resume({ runId });
+  assert.equal(run.pause.reason, "inventory_change_requested");
+  assert.deepEqual(run.pipelineState.completedCommits, []);
+  const { events } = await createRunStore({
+    stateRoot: fixture.stateRoot,
+  }).loadRunHistory(runId);
+  const certification = events.find(
+    ({ state }) => state.pipelineState.inventoryChangeCertificate !== null,
+  );
+  const certificate =
+    certification.state.pipelineState.inventoryChangeCertificate;
+  const start = events[certificate.turnStartRevision - 1];
+  assert.ok(start.revision > pending.revision);
+  assert.equal(start.activity.kind, "turn-started");
+  assert.deepEqual(
+    events[start.revision - 2].state.activeTurn,
+    pending.activeTurn,
+  );
+  const { worktreeFingerprint } = pending.pipelineState.repositoryBaseline;
+  assert.match(worktreeFingerprint, /^[a-f0-9]{64}$/u);
+  assert.equal(
+    start.state.pipelineState.repositoryBaseline.worktreeFingerprint,
+    worktreeFingerprint,
+  );
+  assert.equal(
+    certification.state.observations.attempts.at(-1).responseBinding.attemptId,
+    certificate.attemptId,
+  );
+});
+
+test("a migrated state-51 terminal Reviewer catalog retry captures its worktree identity and certifies", async (t) => {
+  const fixture = await operatorFixture(t, "plan-execution");
+  const store = createRunStore({
+    stateRoot: fixture.stateRoot,
+    resolveStopBoundary,
+  });
+  const delegate = createExecutionAdapter();
+  let runId;
+  let confirmations = 0;
+  const adapter = {
+    ...delegate,
+    async run(request) {
+      assert.notEqual(request.access, "local-commit");
+      if (request.schema === REVIEW_SCHEMA && ++confirmations === 1)
+        throw modelCatalogMiss(request);
+      const reply = withModelCompletion(await delegate.run(request), request);
+      if (request.schema !== REVIEW_SCHEMA) return reply;
+      const { pipelineState } = await store.loadRun(runId);
+      const [check] = pipelineState.requiredChecks;
+      return {
+        ...reply,
+        structured: {
+          ...reviewRejected("R1"),
+          inventoryChangeRequest: [
+            {
+              findingId: "R1",
+              checkId: check.id,
+              command: check.command,
+              disposition: "REMOVE",
+            },
+          ],
+        },
+      };
+    },
+  };
+  const runner = runnerFor(fixture, { codex: adapter }, { runStore: store });
+  ({
+    run: { runId },
+  } = await runner.create({
+    pipelineId: "plan-execution",
+    projectPath: fixture.projectPath,
+    taskPath: fixture.taskPath,
+    roleOverrides: {
+      worker: { model: "worker-model" },
+      reviewer: { model: "reviewer-model" },
+    },
+  }));
+  const { run: paused } = await runner.resume({ runId });
+  assert.equal(paused.pause.reason, "backend_unavailable");
+  assert.equal(paused.pause.checkpoint, "confirm:read-only:commit:1");
+
+  // Publish the pause as a state-51 writer did: no certificate field and no
+  // captured worktree identity.
+  const directory = await store.getRunDirectory(runId);
+  const { events } = structuredClone(await store.loadRunHistory(runId));
+  for (const { state } of events) {
+    state.pipelineStateVersion = 51;
+    state.runtimeCompatibility = { ...state.runtimeCompatibility };
+    state.runtimeCompatibility.runnerVersion = 3;
+    delete state.pipelineState.inventoryChangeCertificate;
+    if (state.pipelineState.repositoryBaseline != null)
+      delete state.pipelineState.repositoryBaseline.worktreeFingerprint;
+  }
+  await writeFile(
+    join(directory, "events.jsonl"),
+    events.map((event) => JSON.stringify(event)).join("\n") + "\n",
+  );
+  await writeFile(
+    join(directory, "state.json"),
+    JSON.stringify(events.at(-1).state) + "\n",
+  );
+  const legacy = await createRunStore({
+    stateRoot: fixture.stateRoot,
+  }).loadRun(runId);
+  assert.equal(legacy.pipelineStateVersion, 51);
+  assert.equal(
+    legacy.pipelineState.repositoryBaseline.worktreeFingerprint,
+    undefined,
+  );
+
+  const coldStore = createRunStore({
+    stateRoot: fixture.stateRoot,
+    resolveStopBoundary,
+  });
+  const cold = runnerFor(fixture, { codex: adapter }, { runStore: coldStore });
+  const { run } = await cold.resume({ runId });
+  assert.equal(run.pipelineStateVersion, 52);
+  assert.equal(run.pause.reason, "inventory_change_requested");
+  assert.equal(run.pipelineState.inventoryChangeCertificate, null);
+  assert.deepEqual(run.pipelineState.completedCommits, []);
+  assert.equal(confirmations, 2);
+  const history = await coldStore.loadRunHistory(runId);
+  const certification = history.events.find(
+    ({ state }) => state.pipelineState.inventoryChangeCertificate != null,
+  );
+  const certificate =
+    certification.state.pipelineState.inventoryChangeCertificate;
+  assert.equal(certificate.checkpoint, "confirm:read-only:commit:1");
+  const start = history.events[certificate.turnStartRevision - 1];
+  assert.equal(start.activity.kind, "turn-started");
+  assert.match(
+    start.state.pipelineState.repositoryBaseline.worktreeFingerprint,
+    /^[a-f0-9]{64}$/u,
+  );
+  assert.deepEqual(
+    {
+      ...start.state.pipelineState.repositoryBaseline,
+      worktreeFingerprint: undefined,
+    },
+    {
+      ...legacy.pipelineState.repositoryBaseline,
+      worktreeFingerprint: undefined,
+    },
+  );
+  // The reservation admits only the first identity capture, never a
+  // replacement of a recorded one.
+  const { matchesCatalogReservation } = getPipeline("plan-execution");
+  const reserved = history.events[start.revision - 2].state;
+  const binding = reserved.modelCatalogResume;
+  assert.equal(binding.checkpoint, certificate.checkpoint);
+  assert.equal(matchesCatalogReservation(reserved, start.state, binding), true);
+  const recorded = structuredClone(reserved);
+  recorded.pipelineState.repositoryBaseline.worktreeFingerprint =
+    start.state.pipelineState.repositoryBaseline.worktreeFingerprint;
+  const replaced = structuredClone(start.state);
+  replaced.pipelineState.repositoryBaseline.worktreeFingerprint = "b".repeat(
+    64,
+  );
+  assert.equal(matchesCatalogReservation(recorded, replaced, binding), false);
+});
+
+test("same-key MCP recovery settles an uncertified deferred stop after owner loss", async (t) => {
+  const childPid = 42424;
+  const hostName = "test-host";
+  let childAlive = true;
+  const processIdentity = (pid) => ({
+    bootId: "11111111-1111-4111-8111-111111111111",
+    startTicks: String(pid),
+  });
+  const ownerOptions = {
+    hostName,
+    processIdentity,
+    processIsAlive: (pid) => pid !== childPid || childAlive,
+  };
+  const { fixture, pending, store, runId, adapter } =
+    await interruptGitConfirmation(t, ownerOptions);
+  await store.requestOperatorStop({
+    runId,
+    expectedRevision: pending.revision,
+    idempotencyKey: "deferred-stop-before-certification",
+    kind: "pause_requested",
+    timing: "after-current-commit",
+  });
+  const stopping = await store.loadRun(runId);
+  const options = {
+    ...ownerOptions,
+    stateRoot: fixture.stateRoot,
+    resolveStopBoundary,
+  };
+  const childStore = createRunStore({ ...options, processId: childPid });
+  const coldStore = createRunStore(options);
+  const adapters = { codex: { ...adapter, run: assert.fail } };
+  const failure = new RunStoreError(
+    "Interrupted after recording reconciliation.",
+    { code: "ERR_EXECUTION_RECEIPT_UNPUBLISHED" },
+  );
+  const child = runnerFor(fixture, adapters, {
+    runStore: {
+      ...childStore,
+      async recordStopActivity(lease, activity) {
+        const run = await childStore.recordStopActivity(lease, activity);
+        if (activity.kind === "reconciling") throw failure;
+        return run;
+      },
+    },
+  });
+  const cold = runnerFor(fixture, adapters, { runStore: coldStore });
+  const dispatches = [];
+  const control = createMcpControlPlane({
+    runner: cold,
+    runStore: coldStore,
+    async launchRun(id, action, options) {
+      assert.equal(options.stopCheckpointRevision, pending.revision);
+      dispatches.push(options.dispatch);
+      const input = {
+        runId: id,
+        action,
+        dispatch: options.dispatch,
+        expectedRuntimeCompatibility: options.expectedRuntimeCompatibility,
+        stopCheckpointRevision: options.stopCheckpointRevision,
+      };
+      if (dispatches.length === 1) {
+        await options.onSpawn({
+          pid: childPid,
+          hostname: hostName,
+          processIdentity: processIdentity(childPid),
+        });
+        await assert.rejects(child.resume(input), (error) => error === failure);
+        childAlive = false;
+        options.onExit(1, null);
+      } else {
+        await cold.resume(input);
+        options.onExit(0, null);
+      }
+    },
+  });
+  const resume = {
+    runId,
+    expectedRevision: stopping.revision,
+    idempotencyKey: "recover-deferred-stop-before-certification",
+    action: null,
+  };
+  await assert.rejects(control.runResume(resume), {
+    code: "ERR_DETACHED_START_FAILED",
+  });
+  const interrupted = await coldStore.loadRunHistory(runId);
+  assert.equal(interrupted.events.at(-1).activity.kind, "reconciling");
+  assert.deepEqual(interrupted.run.stopRequest, stopping.stopRequest);
+  assert.equal(await coldStore.runLeaseOwnerIsLive(runId), false);
+  for (const [checkpoint, retryable] of [
+    [pending.revision, true],
+    [stopping.revision, false],
+    [null, false],
+  ]) {
+    const proof = await coldStore.inspectRecoveryDispatch(
+      runId,
+      dispatches[0],
+      {
+        stopCheckpointRevision: checkpoint,
+      },
+    );
+    assert.equal(proof.retryable, retryable);
+  }
+  assert.deepEqual(await control.runResume(resume), { runId });
+  assert.deepEqual(await control.runResume(resume), { runId });
+  assert.equal(dispatches.length, 2);
+  const settled = await coldStore.loadRun(runId);
+  assert.equal(settled.pause.reason, "operator_paused");
+  assert.deepEqual(settled.stopRequest.settlement, {
+    kind: "quiescent",
+    commit: null,
+  });
+  assert.equal(settled.pipelineState.inventoryChangeCertificate, null);
+  assert.deepEqual(settled.pipelineState.completedCommits, []);
+});
+
+test("cold Git stop retains a certified Reviewer response through inactivity recovery and drift", async (t) => {
+  const fixture = await operatorFixture(t, "plan-execution");
+  const delegate = createExecutionAdapter();
+  const lost = new Error("Owner stopped after certification.");
+  let loseWriteAcknowledgement = false;
+  let boundAcknowledgementLost = false;
+  let completionActivityLost = false;
+  const storeOptions = {
+    stateRoot: fixture.stateRoot,
+    resolveStopBoundary,
+    onTransitionBoundary(boundary) {
+      if (loseWriteAcknowledgement && boundary === "event-appended") {
+        loseWriteAcknowledgement = false;
+        throw lost;
+      }
+    },
+  };
+  const store = createRunStore(storeOptions);
+  let runId;
+  let confirmationTurns = 0;
+  let correctCandidateReview = true;
+  const child = "04efffb0-abd0-41ec-862b-029ba6d0f568";
+  const adapter = {
+    ...delegate,
+    async run(request) {
+      assert.notEqual(request.access, "local-commit");
+      if (request.schema !== REVIEW_SCHEMA) {
+        const reply = await delegate.run(request);
+        if (
+          request.schema === CANDIDATE_REVIEW_SCHEMA &&
+          correctCandidateReview
+        ) {
+          correctCandidateReview = false;
+          // A separate correction context leaves terminal confirmation with
+          // its own source fork.
+          return {
+            ...reply,
+            structured: { ...reply.structured, status: "FINDINGS" },
+          };
+        }
+        return reply.sessionId === SOURCE_SESSION
+          ? { ...reply, sessionId: randomUUID() }
+          : reply;
+      }
+      if (++confirmationTurns === 1) {
+        assert.equal(request.session?.mode, "fork");
+        throw authenticationFailure({ effect: "possible" });
+      }
+      assert.equal(request.access, "read-only");
+      assert.notEqual(request.session?.mode, "fork");
+      assert.equal(await request.onFreshSession(), true);
+      await request.onSessionCreated(child);
+      const { pipelineState } = await store.loadRun(runId);
+      const [check] = pipelineState.requiredChecks;
+      return {
+        sessionId: child,
+        structured: {
+          ...reviewRejected("R1"),
+          inventoryChangeRequest: [
+            {
+              findingId: "R1",
+              checkId: check.id,
+              command: check.command,
+              disposition: "REPLACE",
+            },
+          ],
+        },
+      };
+    },
+  };
+  const runner = runnerFor(
+    fixture,
+    { codex: adapter },
+    {
+      activities: {
+        push({ actor, phase, kind, message }) {
+          if (
+            actor === "reviewer" &&
+            phase === "observations" &&
+            kind === "completed" &&
+            message.includes("confirm:read-only")
+          ) {
+            completionActivityLost = true;
+            throw lost;
+          }
+        },
+      },
+      runStore: {
+        ...store,
+        async recordObservationBatch(...args) {
+          if (args[3]?.responseBinding === undefined)
+            return store.recordObservationBatch(...args);
+          loseWriteAcknowledgement = true;
+          await store.recordObservationBatch(...args);
+          assert.equal(loseWriteAcknowledgement, false);
+          boundAcknowledgementLost = true;
+          throw lost;
+        },
+        async recordInventoryChangeCertificate(...args) {
+          loseWriteAcknowledgement = true;
+          const certified = await store.recordInventoryChangeCertificate(
+            ...args,
+          );
+          assert.equal(loseWriteAcknowledgement, false);
+          assert.notEqual(
+            certified.pipelineState.inventoryChangeCertificate,
+            null,
+          );
+          throw lost;
+        },
+      },
+    },
+  );
+  ({
+    run: { runId },
+  } = await runner.create({
+    pipelineId: "plan-execution",
+    projectPath: fixture.projectPath,
+    taskPath: fixture.taskPath,
+    sourceSession: { backend: "codex", id: SOURCE_SESSION },
+  }));
+  const { run: authentication } = await runner.resume({ runId });
+  assert.equal(authentication.pause.reason, "authentication_required");
+  const marker = authentication.pipelineState.authenticationSourceForkRecovery;
+  assert.equal(marker.role, "reviewer");
+  await assert.rejects(runner.resume({ runId }), (error) => error === lost);
+  assert.equal(boundAcknowledgementLost, true);
+  assert.equal(completionActivityLost, true);
+
+  const coldStore = createRunStore(storeOptions);
+  const pending = await coldStore.loadRun(runId);
+  const certificate = pending.pipelineState.inventoryChangeCertificate;
+  assert.equal(certificate.sourceForkContextKey, marker.contextKey);
+  assert.equal(pending.inactivityRecovery.role, "reviewer");
+  assert.deepEqual(pending.sessionLineage.children.at(-1), {
+    role: "reviewer",
+    contextKey: marker.contextKey,
+    sessionId: child,
+  });
+
+  let loseSettlementAcknowledgement = true;
+  const substitutedReceipt = { kind: "commit", commit: "a".repeat(40) };
+  const cold = runnerFor(
+    fixture,
+    { codex: adapter },
+    {
+      runStore: {
+        ...coldStore,
+        async completeCertifiedInventoryChangeRecovery(...args) {
+          loseWriteAcknowledgement = true;
+          const reset =
+            await coldStore.completeCertifiedInventoryChangeRecovery(...args);
+          assert.equal(loseWriteAcknowledgement, false);
+          return reset;
+        },
+        async settleCheckpoint(...args) {
+          if (loseSettlementAcknowledgement) {
+            loseSettlementAcknowledgement = false;
+            const [lease, resolve, options] = args;
+            await assert.rejects(
+              coldStore.settleCheckpoint(
+                lease,
+                (current) => ({
+                  ...resolve(current),
+                  settlement: substitutedReceipt,
+                }),
+                options,
+              ),
+              /Certified inventory change settlement is inconsistent/u,
+            );
+            loseWriteAcknowledgement = true;
+          }
+          const settled = await coldStore.settleCheckpoint(...args);
+          assert.equal(loseWriteAcknowledgement, false);
+          return settled;
+        },
+      },
+    },
+  );
+  const movedTask = join(fixture.workspace, "task-moved");
+  await rename(fixture.taskPath, movedTask);
+  try {
+    await assert.rejects(cold.resume({ runId }));
+    assert.deepEqual(await coldStore.loadRun(runId), pending);
+  } finally {
+    await rename(movedTask, fixture.taskPath);
+  }
+  const movedProject = join(fixture.workspace, "project-moved");
+  await rename(fixture.projectPath, movedProject);
+  try {
+    await executeFile("git", ["init", "-q", fixture.projectPath]);
+    await assert.rejects(cold.resume({ runId }), {
+      code: "ERR_RUN_PATH_CHANGED",
+    });
+    assert.deepEqual(await coldStore.loadRun(runId), pending);
+  } finally {
+    await rm(fixture.projectPath, { recursive: true, force: true });
+    await rename(movedProject, fixture.projectPath);
+  }
+  await writeFile(
+    join(fixture.projectPath, "source.js"),
+    "export const value = 2;\n",
+  );
+  await cold.requestOperatorStop({
+    runId,
+    expectedRevision: pending.revision,
+    idempotencyKey: "pause-certified-git",
+    kind: "pause_requested",
+    timing: "after-current-commit",
+  });
+  const stopping = await coldStore.loadRun(runId);
+  let launches = 0;
+  let loseActionReceipt = true;
+  const mcp = createMcpControlPlane({
+    runner: cold,
+    runStore: {
+      ...coldStore,
+      async beginAction(input) {
+        const action = await coldStore.beginAction(input);
+        return {
+          ...action,
+          get record() {
+            return action.record;
+          },
+          complete(result) {
+            if (loseActionReceipt) {
+              loseActionReceipt = false;
+              throw lost;
+            }
+            return action.complete(result);
+          },
+        };
+      },
+    },
+    async launchRun(id, action, options) {
+      launches += 1;
+      assert.equal(options.stopCheckpointRevision, pending.revision);
+      await cold.resume({
+        runId: id,
+        action,
+        dispatch: options.dispatch,
+        expectedRuntimeCompatibility: options.expectedRuntimeCompatibility,
+        stopCheckpointRevision: options.stopCheckpointRevision,
+      });
+      options.onExit(1, null);
+    },
+  });
+  const resume = {
+    runId,
+    expectedRevision: stopping.revision,
+    idempotencyKey: "resume-certified-git-stop",
+    action: null,
+  };
+  await assert.rejects(mcp.runResume(resume), (error) => error === lost);
+  assert.deepEqual(await mcp.runResume(resume), { runId });
+  assert.equal(launches, 1);
+  const wrapped = await coldStore.loadRun(runId);
+  assert.equal(wrapped.pause.reason, "operator_paused");
+  assert.equal(
+    wrapped.pause.operatorResume.pause.reason,
+    "inventory_change_requested",
+  );
+  assert.equal(wrapped.inactivityRecovery, null);
+  assert.equal(wrapped.pipelineState.authenticationSourceForkRecovery, null);
+  assert.deepEqual(wrapped.stopRequest.settlement, {
+    kind: "quiescent",
+    commit: null,
+  });
+  const eventsPath = join(
+    await coldStore.getRunDirectory(runId),
+    "events.jsonl",
+  );
+  const journal = await readFile(eventsPath, "utf8");
+  const lines = journal.trimEnd().split("\n");
+  const settlement = JSON.parse(lines[wrapped.revision - 1]);
+  settlement.state.stopRequest.settlement = substitutedReceipt;
+  lines[wrapped.revision - 1] = JSON.stringify(settlement);
+  try {
+    await writeFile(eventsPath, lines.join("\n") + "\n");
+    const reader = createRunStore(storeOptions);
+    await assert.rejects(reader.loadRun(runId), {
+      code: "ERR_INVALID_EVENT_LOG",
+    });
+  } finally {
+    await writeFile(eventsPath, journal);
+  }
+  const { run: restored } = await cold.resume({ runId });
+  assert.deepEqual(restored, {
+    ...pending,
+    activeTurn: null,
+    inactivityRecovery: null,
+    pause: wrapped.pause.operatorResume.pause,
+    pipelineState: {
+      ...pending.pipelineState,
+      authenticationSourceForkRecovery: null,
+      inventoryChangeCertificate: null,
+      pendingConfirmationCorrection: null,
+      workflowState: "WAITING_FOR_USER",
+    },
+    revision: restored.revision,
+    stopRequest: wrapped.stopRequest,
+    updatedAt: restored.updatedAt,
+  });
+  assert.equal(confirmationTurns, 2);
+  const history = await coldStore.loadRunHistory(runId);
+  const reset = history.events.find(
+    ({ activity }) =>
+      activity?.phase === "inactivity" && activity.kind === "recovered",
+  );
+  assert.ok(
+    reset.revision > pending.revision && reset.revision < wrapped.revision,
+  );
+});
+
+test("terminal commit preparation retains only validated ownership evidence", async (t) => {
+  const diagnostic = createOwnershipDiagnostic("trusted-resource-custody");
+  const code = "ERR_TRUSTED_VALIDATION_RESOURCE_UNVERIFIABLE";
+  const activity = {
+    actor: "runner",
+    phase: "plan-execution",
+    kind: "failed",
+    message: "Recorded terminal failure.",
+  };
+  for (const [label, supplied] of [
+    ["valid", diagnostic],
+    ["deferred stop", diagnostic],
+    [
+      "non-enumerable required field",
+      Object.defineProperty({ ...diagnostic }, "site", { enumerable: false }),
+    ],
+  ]) {
+    await t.test(label, async (t) => {
+      const deferredStop = label === "deferred stop";
+      const fixture = await operatorFixture(t, "plan-execution");
+      const configurationDirectory = join(
+        fixture.projectPath,
+        "LOCAL_ARTIFACTS",
+      );
+      const projectConfigurationPath = join(
+        configurationDirectory,
+        "agent-runner.json",
+      );
+      await mkdir(configurationDirectory, { recursive: true });
+      await writeFile(projectConfigurationPath, '{"schemaVersion":1}\n');
+      const storeOptions = {
+        stateRoot: fixture.stateRoot,
+        resolveStopBoundary,
+      };
+      const store = createRunStore(storeOptions);
+      const adapter = createExecutionAdapter();
+      const delegate = adapter.run;
+      adapter.run = (request) => {
+        assert.notEqual(request.access, "local-commit");
+        return delegate(request);
+      };
+      const git = createGitService();
+      const error = Object.assign(new Error("PRIVATE_PREPARATION_DETAIL"), {
+        code,
+        ownershipDiagnostic: supplied,
+      });
+      let predecessor;
+      let runId;
+      const runner = runnerFor(
+        fixture,
+        { codex: adapter },
+        {
+          runStore: store,
+          git: { ...git, prepareCommit: assert.fail },
+          trustedValidation: {
+            async preflight() {},
+            async inspectRequirements() {
+              const current = await store.loadRun(runId);
+              if (current.pipelineState.workflowState === "COMMIT") {
+                predecessor = current;
+                if (deferredStop) {
+                  await store.requestOperatorStop({
+                    runId,
+                    kind: "pause_requested",
+                    expectedRevision: current.revision,
+                    idempotencyKey: "precommit-requirements-stop",
+                    timing: "after-current-commit",
+                  });
+                }
+                throw error;
+              }
+              return { status: "READY", blockers: [] };
+            },
+            execute: assert.fail,
+          },
+        },
+      );
+      const { run: initial } = await runner.create({
+        pipelineId: "plan-execution",
+        projectPath: fixture.projectPath,
+        projectConfigurationPath,
+        taskPath: fixture.taskPath,
+      });
+      runId = initial.runId;
+      const externalPause = {
+        reason: "internal_failure",
+        code,
+        ownershipDiagnostic: diagnostic,
+      };
+      if (deferredStop) {
+        const { run: stopped } = await runner.resume({ runId });
+        assert.deepEqual(stopped.stopRequest.settlement, {
+          kind: "quiescent",
+          commit: null,
+        });
+        assert.equal(stopped.pipelineState.workflowState, "WAITING_FOR_USER");
+        assert.equal(stopped.pause.reason, "operator_paused");
+        assert.deepEqual(stopped.pause.operatorResume, {
+          workflowState: "FAILED",
+          pause: externalPause,
+          activeTurn: null,
+        });
+        const cold = createRunStore(storeOptions);
+        const history = await cold.loadRunHistory(runId);
+        assert.deepEqual(history.run, stopped);
+        const failed = history.events.find(
+          ({ state }) => state.pipelineState.workflowState === "FAILED",
+        );
+        assert.deepEqual(failed.state.pause, externalPause);
+        assert.equal(failed.state.stopRequest.reconciledRevision, null);
+        const lease = await cold.acquireRunLease(runId);
+        await lease.release();
+        const worktree = await cold.acquireWorktreeLease(
+          fixture.projectPath,
+          runId,
+        );
+        await worktree.release();
+
+        const restarted = runnerFor(
+          fixture,
+          { codex: { run: assert.fail, probe: assert.fail } },
+          {
+            runStore: cold,
+            git: { ...git, prepareCommit: assert.fail },
+            trustedValidation: {
+              preflight: assert.fail,
+              inspectRequirements: assert.fail,
+              execute: assert.fail,
+            },
+          },
+        );
+        const control = createMcpControlPlane({
+          runner: restarted,
+          runStore: cold,
+        });
+        const { pause: publicPause } = await control.runStatus({ runId });
+        assert.equal(publicPause.code, code);
+        assert.deepEqual(publicPause.evidence, [
+          "Retained blocker: Plan execution failed.",
+          `Ownership diagnostic: ${JSON.stringify(diagnostic)}`,
+        ]);
+        await writeFile(
+          projectConfigurationPath,
+          '{"schemaVersion":1,"defaultModel":"changed"}\n',
+        );
+        const { run: restored } = await restarted.resume({ runId });
+        assert.deepEqual(
+          await createRunStore(storeOptions).loadRun(runId),
+          restored,
+        );
+        assert.equal(restored.pipelineState.workflowState, "FAILED");
+        assert.deepEqual(restored.pause, externalPause);
+        assert.equal(restored.pipelineState.pendingCommit, null);
+        assert.deepEqual(restored.pipelineState.completedCommits, []);
+        await git.assertUnchanged(predecessor.pipelineState.repositoryBaseline);
+        return;
+      }
+      if (label === "valid") {
+        const lease = await store.acquireRunLease(runId);
+        try {
+          await assert.rejects(
+            store.transitionRun(
+              lease,
+              {
+                pipelineState: {
+                  ...initial.pipelineState,
+                  workflowState: "FAILED",
+                },
+                pause: externalPause,
+              },
+              { activity },
+            ),
+            {
+              code: "ERR_INVALID_RUN_STATE",
+              message: "Terminal ownership history is inconsistent.",
+            },
+          );
+        } finally {
+          await lease.release();
+        }
+      }
+
+      await assert.rejects(
+        runner.resume({ runId }),
+        (cause) => cause === error,
+      );
+      assert.equal(predecessor.pipelineState.finalizationResult.status, "PASS");
+      assert.equal(predecessor.pipelineState.reviewResult.status, "APPROVED");
+      assert.equal(predecessor.pipelineState.pendingCommit, null);
+      const cold = createRunStore({ stateRoot: fixture.stateRoot });
+      const { run: failed, events } = await cold.loadRunHistory(runId);
+      const pause =
+        label === "valid"
+          ? externalPause
+          : { reason: "internal_failure", code };
+      assert.deepEqual(failed, {
+        ...predecessor,
+        revision: failed.revision,
+        updatedAt: failed.updatedAt,
+        pipelineState: {
+          ...predecessor.pipelineState,
+          workflowState: "FAILED",
+        },
+        pause,
+      });
+      const { repositoryBaseline } = predecessor.pipelineState;
+      await git.assertUnchanged(repositoryBaseline);
+      assert.equal(failed.activeTurn, null);
+      assert.deepEqual(failed.pipelineState.completedCommits, []);
+      assert.ok(
+        events.every(({ state }) => state.pipelineState.pendingCommit === null),
+      );
+
+      const passive = createRunner({
+        adapters: { codex: { run: assert.fail, probe: assert.fail } },
+        runStore: cold,
+        loadConfiguration: assert.fail,
+      });
+      const control = createMcpControlPlane({
+        runner: passive,
+        runStore: cold,
+      });
+      const status = await control.runStatus({ runId });
+      const waited = await control.runWait({
+        runId,
+        cursor: failed.revision,
+        timeoutMs: 0,
+      });
+      const evidence =
+        label === "valid"
+          ? [`Ownership diagnostic: ${JSON.stringify(diagnostic)}`]
+          : [];
+      assert.deepEqual(status.pause.evidence, evidence);
+      assert.deepEqual(status.pause.nextActions, []);
+      assert.equal(status.pause.resumeState, null);
+      assert.deepEqual(waited.pause, status.pause);
+      assert.equal(waited.timedOut, false);
+      let output = "";
+      assert.equal(
+        await main(["status", "--run", runId], {
+          runner: passive,
+          stdout: {
+            write: (chunk) => {
+              output += chunk;
+            },
+          },
+          stderr: { write: assert.fail },
+        }),
+        0,
+      );
+      if (evidence.length === 0)
+        assert.doesNotMatch(output, /Ownership diagnostic/u);
+      else assert.ok(output.includes(evidence[0]));
+      assert.doesNotMatch(
+        output + JSON.stringify({ status, waited, events }),
+        /PRIVATE_PREPARATION_DETAIL/u,
+      );
+      if (label === "valid") {
+        assert.equal(
+          failed.projectConfigurationProtection.path,
+          projectConfigurationPath,
+        );
+        await writeFile(
+          projectConfigurationPath,
+          '{"schemaVersion":1,"defaultModel":"changed"}\n',
+        );
+      }
+      const resumed = await runnerFor(
+        fixture,
+        { codex: { ...adapter, run: assert.fail } },
+        {
+          runStore: createRunStore({ stateRoot: fixture.stateRoot }),
+          git: { ...git, prepareCommit: assert.fail },
+        },
+      ).resume({ runId });
+      assert.deepEqual(resumed.run, failed);
+
+      if (label !== "valid") return;
+      const lease = await cold.acquireRunLease(runId);
+      const substituted = {
+        ...pause,
+        ownershipDiagnostic: createOwnershipDiagnostic("state-custody"),
+      };
+      const changedCode = { ...pause, code: "ERR_TRUSTED_VALIDATION" };
+      const removed = { reason: pause.reason, code: pause.code };
+      try {
+        const hiddenExtra = Object.defineProperty({ ...diagnostic }, "extra", {
+          value: "PRIVATE_PREPARATION_DETAIL",
+        });
+        await assert.rejects(
+          cold.transitionRun(
+            lease,
+            { pause: { ...pause, ownershipDiagnostic: hiddenExtra } },
+            { activity },
+          ),
+          {
+            code: "ERR_INVALID_RUN_STATE",
+            message: "Terminal ownership diagnostic is invalid.",
+          },
+        );
+        assert.deepEqual(await cold.loadRun(runId), failed);
+        for (const forgedPause of [
+          substituted,
+          changedCode,
+          removed,
+          { ...pause, resumeState: "COMMIT" },
+        ]) {
+          await assert.rejects(
+            cold.transitionRun(lease, { pause: forgedPause }, { activity }),
+            {
+              code: "ERR_INVALID_RUN_STATE",
+            },
+          );
+        }
+        await cold.transitionRun(lease, {}, { activity });
+      } finally {
+        await lease.release();
+      }
+      const directory = await cold.getRunDirectory(runId);
+      const path = join(directory, "events.jsonl");
+      const history = (await readFile(path, "utf8"))
+        .trimEnd()
+        .split("\n")
+        .map(JSON.parse);
+      const lagging = join(directory, "state.json");
+      await writeFile(lagging, JSON.stringify(predecessor));
+      const latest = await createRunStore({
+        stateRoot: fixture.stateRoot,
+      }).loadRun(runId);
+      assert.deepEqual(latest.pause, pause);
+      for (const [offset, patch] of [
+        [
+          -3,
+          {
+            pipelineState: {
+              ...predecessor.pipelineState,
+              workflowState: "CONFIRM",
+            },
+          },
+        ],
+        [-1, { pause: substituted }],
+        [-1, { pause: changedCode }],
+        [-1, { pause: removed }],
+        [
+          -2,
+          {
+            pause: {
+              ...pause,
+              ownershipDiagnostic: { ...diagnostic, raw: "invalid" },
+            },
+          },
+        ],
+      ]) {
+        const forged = structuredClone(history);
+        Object.assign(forged.at(offset).state, patch);
+        await writeFile(path, forged.map(JSON.stringify).join("\n") + "\n");
+        await assert.rejects(
+          createRunStore({ stateRoot: fixture.stateRoot }).loadRun(runId),
+          (cause) =>
+            cause.code === "ERR_INVALID_EVENT_LOG" &&
+            (patch.pause?.ownershipDiagnostic?.raw === undefined
+              ? cause.message === "Terminal ownership history is inconsistent."
+              : cause.cause?.message ===
+                "Terminal ownership diagnostic is invalid."),
+        );
+      }
+    });
+  }
+});
 
 test("catalog retries require a completed role and reject a new source fork", async (t) => {
   for (const kind of [
@@ -178,6 +1338,9 @@ for (const change of ["changed", "missing", "unchanged"]) {
             validationChange: "UNCHANGED",
             finalizationFindingIds: [],
             validationEvidence: [],
+            ...(request.schema?.properties?.inventoryChangeRequest
+              ? { inventoryChangeRequest: [] }
+              : {}),
             question: "Which public behavior should the review require?",
             options: ["Behavior A", "Behavior B"],
             whyBlocked: "The two public behaviors are incompatible.",
@@ -609,7 +1772,12 @@ async function writeVersion22Preparation(directory, runId) {
     .map(JSON.parse);
   for (const event of events) {
     event.schemaVersion = event.state.schemaVersion = 22;
-    event.state.runtimeCompatibility.runStateVersion = 22;
+    event.state.runtimeCompatibility = {
+      runnerVersion: 1,
+      runStateVersion: 22,
+    };
+    if (event.state.pipelineId === "plan-execution")
+      event.state.pipelineStateVersion = 49;
     if (event.state.observations !== null) {
       event.state.observations.schemaVersion = 1;
       for (const attempt of event.state.observations.attempts)

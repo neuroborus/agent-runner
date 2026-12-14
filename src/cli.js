@@ -196,6 +196,8 @@ Usage:
   agent-run pipelines
   agent-run mcp
 
+Supply each option once unless it is repeatable for the command.
+
 Pipelines:
 ${PIPELINE_USAGE}
 
@@ -286,7 +288,9 @@ function refinementProgressLines(progress) {
       ...(entry.measurement
         ? [
             `  Measured: ${entry.measurement.changedLines} changed text lines; ${entry.measurement.binaryFiles} binary files; ${entry.measurement.gitlinks} gitlinks; decision: ${entry.decision ?? "pending"}`,
-            `  Reason: ${line(entry.reason ?? "No size decision recorded")}`,
+            entry.reasonWithheld
+              ? "  Reason withheld until its replacement proposal is published."
+              : `  Reason: ${line(entry.reason ?? "No size decision recorded")}`,
           ]
         : []),
       ...entry.replacements.map(
@@ -322,6 +326,9 @@ function pauseActionLine(run, action) {
     if (action.requirement === "resolved-commit-readiness") {
       return "  Preserve the reviewed candidate and resolve readiness through separately authorized follow-up before starting a fresh run. This run cannot retry COMMIT.";
     }
+    if (action.requirement === "separate-task-directory") {
+      return "  Preserve the original report and start a fresh audit in a separate task directory.";
+    }
     return "  Abandon this run and start a fresh run from an uncontaminated worktree.";
   }
   if (action.action === null) {
@@ -343,7 +350,14 @@ function stopTimingLines(stop) {
   ];
 }
 
-function runSummary({ directoryPath, run }) {
+function runSummary({
+  directoryPath,
+  run,
+  storageCustody,
+  canReconcileStorage,
+  environmentCleanup,
+  retainedScratchFailure,
+}) {
   const state = run.pipelineState;
   const pipeline = getPipeline(run.pipelineId);
   const status = pipeline.projections.status(run);
@@ -364,6 +378,28 @@ function runSummary({ directoryPath, run }) {
   }
   if (status.currentStep !== null) {
     lines.push(`Step: ${status.currentStep}`);
+  }
+  if (storageCustody?.status === "active")
+    lines.push("Codex writable-attempt storage is active.");
+  if (storageCustody?.status === "held")
+    lines.push(
+      canReconcileStorage
+        ? "Codex writable-attempt storage custody is held. Resume the same run without an action to reconcile custody."
+        : "Codex writable-attempt storage custody is held.",
+    );
+  if (environmentCleanup?.status === "pending")
+    lines.push(
+      "Agent environment cleanup is pending for the current execution resource.",
+    );
+  if (retainedScratchFailure != null) {
+    const { providerCode, diagnosticClass, nextAction } =
+      retainedScratchFailure;
+    lines.push(
+      `Retained Codex attempt cannot retry (${providerCode}, ${diagnosticClass}).`,
+      nextAction === "cancel"
+        ? "Cancel the open checkpoint."
+        : "Resume the same run without an action to reconcile the pending stop.",
+    );
   }
   const stop = projectOperatorStop(run);
   if (stop !== null) {
@@ -473,6 +509,13 @@ function runSummary({ directoryPath, run }) {
   }
   if (status.stagnationDirection !== null) {
     lines.push(`Stagnation direction: ${status.stagnationDirection}`);
+  }
+  if (status.completionDisposition) {
+    lines.push(`Polishing completion: ${status.completionDisposition}`);
+    if (status.hasPreexistingStagedEntries)
+      lines.push(
+        "Pre-existing cached differences remain outside this run’s acceptance.",
+      );
   }
   const finalized = shortFingerprint(status.finalizedFingerprint);
   const reviewed = shortFingerprint(status.reviewedFingerprint);
@@ -679,33 +722,64 @@ function resumeAction(values) {
     : Object.freeze({ type: "override-finding", findingId });
 }
 
-function detachedStopCheckpoint(environment) {
-  const value = environment[DETACHED_STOP_CHECKPOINT_ENV];
-  if (value === undefined) return undefined;
+function consumeDetachedBinding(environment) {
+  const binding = {
+    runtimeCompatibility: environment[DETACHED_RUNTIME_COMPATIBILITY_ENV],
+    stopCheckpoint: environment[DETACHED_STOP_CHECKPOINT_ENV],
+  };
+  delete environment[DETACHED_RUNTIME_COMPATIBILITY_ENV];
+  delete environment[DETACHED_STOP_CHECKPOINT_ENV];
+  return binding;
+}
+
+function detachedStopCheckpoint({ runtimeCompatibility, stopCheckpoint }) {
   if (
-    environment[DETACHED_RUNTIME_COMPATIBILITY_ENV] === undefined ||
-    !/^[1-9][0-9]*$/u.test(value) ||
-    !Number.isSafeInteger(Number(value))
+    runtimeCompatibility === undefined ||
+    !/^[1-9][0-9]*$/u.test(stopCheckpoint) ||
+    !Number.isSafeInteger(Number(stopCheckpoint))
   ) {
     throw new Error("Detached stop checkpoint is invalid.");
   }
-  return Number(value);
+  return Number(stopCheckpoint);
 }
 
 export async function main(args = process.argv.slice(2), options = {}) {
   let parsed;
   try {
-    parsed = parseCommand(args);
-  } catch {
-    return runCommand(args, options);
+    parsed = parseArgs({
+      args,
+      allowPositionals: true,
+      strict: true,
+      tokens: true,
+      options: OPTIONS,
+    });
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      typeof error.code === "string" &&
+      error.code.startsWith("ERR_PARSE_ARGS")
+    ) {
+      (options.stderr ?? process.stderr).write(`${error.message}\n\n${USAGE}`);
+      return 1;
+    }
+    throw error;
   }
+
+  const repeatedOption = repeatedSingleValuedOption(parsed.tokens);
+  if (repeatedOption !== undefined) {
+    (options.stderr ?? process.stderr).write(
+      `Option '--${repeatedOption}' may be supplied only once.\n`,
+    );
+    return 1;
+  }
+
   const admission =
     options.runtimeAdmission ??
     createRuntimeAdmission({ runStore: createRunStore() });
   try {
     return await admission.withAdmission(
       parsed.positionals[0] === "mcp" ? "mcp" : "cli",
-      () => runCommand(args, options, parsed),
+      () => runCommand(parsed, args.length === 0, options),
       async () =>
         [parsed.values.project, parsed.values.task].filter(
           (path) => typeof path === "string",
@@ -763,18 +837,20 @@ function runtimeDiagnostic(code) {
     : `Runtime verification failed (${code}): ${explanation}`;
 }
 
-function parseCommand(args) {
-  return parseArgs({
-    args,
-    allowPositionals: true,
-    strict: true,
-    tokens: true,
-    options: OPTIONS,
-  });
+// Short aliases are tokenized under their long name, so `-h --help` repeats.
+function repeatedSingleValuedOption(tokens) {
+  const seen = new Set();
+  for (const token of tokens) {
+    if (token.kind !== "option" || OPTIONS[token.name].multiple) continue;
+    if (seen.has(token.name)) return token.name;
+    seen.add(token.name);
+  }
+  return undefined;
 }
 
 async function runCommand(
-  args = process.argv.slice(2),
+  { values, positionals },
+  isEmptyInvocation,
   {
     stdout = process.stdout,
     stderr = process.stderr,
@@ -791,33 +867,14 @@ async function runCommand(
     startMcp = serveMcp,
     environment = process.env,
     idempotencyKeyFactory = randomUUID,
-  } = {},
-  previouslyParsed,
+  },
 ) {
-  let parsed;
-  try {
-    parsed = previouslyParsed ?? parseCommand(args);
-  } catch (error) {
-    if (
-      error instanceof Error &&
-      typeof error.code === "string" &&
-      error.code.startsWith("ERR_PARSE_ARGS")
-    ) {
-      stderr.write(`${error.message}\n\n${USAGE}`);
-      return 1;
-    }
-
-    throw error;
-  }
-
-  const { values, positionals } = parsed;
-
   if (values.version) {
     stdout.write(`${packageMetadata.version}\n`);
     return 0;
   }
 
-  if (values.help || args.length === 0) {
+  if (values.help || isEmptyInvocation) {
     stdout.write(USAGE);
     return 0;
   }
@@ -860,25 +917,13 @@ async function runCommand(
     return 1;
   }
 
-  if (["guidance", "config", "update", "issues"].includes(command)) {
-    if (
-      command === "guidance" &&
-      positionals[1] !== undefined &&
-      positionals[1] !== "edit"
-    ) {
-      stderr.write(`Unknown guidance action: ${positionals[1]}\n\n${USAGE}`);
-      return 1;
-    }
-    const seen = new Set();
-    for (const token of parsed.tokens.filter(
-      (token) => token.kind === "option",
-    )) {
-      if (seen.has(token.name) && !OPTIONS[token.name]?.multiple) {
-        stderr.write(`Option '--${token.name}' may be supplied only once.\n`);
-        return 1;
-      }
-      seen.add(token.name);
-    }
+  if (
+    command === "guidance" &&
+    positionals[1] !== undefined &&
+    positionals[1] !== "edit"
+  ) {
+    stderr.write(`Unknown guidance action: ${positionals[1]}\n\n${USAGE}`);
+    return 1;
   }
 
   if (command === "run") {
@@ -960,6 +1005,7 @@ async function runCommand(
   }
 
   let recoveryDispatch;
+  let detachedBinding;
   let recoveryStarted = false;
   let recoveryStage = "runtime-compatibility";
   try {
@@ -1064,6 +1110,8 @@ async function runCommand(
       return 0;
     }
     let lastRefinementProgress;
+    if (command === "resume")
+      detachedBinding = consumeDetachedBinding(environment);
     const commandRunner =
       runner ??
       createCommandRunner({
@@ -1122,16 +1170,16 @@ async function runCommand(
         action: resumeAction(values),
         ...(dispatch === undefined ? {} : { dispatch }),
         ...(expectedRevision === undefined ? {} : { expectedRevision }),
-        ...(environment[DETACHED_STOP_CHECKPOINT_ENV] === undefined
+        ...(detachedBinding.stopCheckpoint === undefined
           ? {}
           : {
-              stopCheckpointRevision: detachedStopCheckpoint(environment),
+              stopCheckpointRevision: detachedStopCheckpoint(detachedBinding),
             }),
-        ...(environment[DETACHED_RUNTIME_COMPATIBILITY_ENV] === undefined
+        ...(detachedBinding.runtimeCompatibility === undefined
           ? {}
           : {
               expectedRuntimeCompatibility:
-                environment[DETACHED_RUNTIME_COMPATIBILITY_ENV],
+                detachedBinding.runtimeCompatibility,
             }),
       };
       recoveryStarted = true;
@@ -1172,7 +1220,7 @@ async function runCommand(
       );
       return 0;
     }
-    const result = await commandRunner.status(values.run);
+    const result = await commandRunner.status(values.run, { observe: true });
     stdout.write(runSummary(result));
     return 0;
   } catch (error) {
@@ -1185,7 +1233,7 @@ async function runCommand(
       details !== null &&
       (details.code !== null ||
         recoveryDispatch !== undefined ||
-        environment[DETACHED_RUNTIME_COMPATIBILITY_ENV] !== undefined)
+        detachedBinding?.runtimeCompatibility !== undefined)
     ) {
       if (recoveryDispatch !== undefined) {
         try {

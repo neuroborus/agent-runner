@@ -54,13 +54,17 @@ their 256-file bounds, candidates their 32-entry bound, and setup collections
 their 10,000-entry bound; compact records are limited to two MiB. Unsupported
 evidence capacity rejects completely before role work or publication authority.
 
-Init descriptor state version 3 preserves version-1 and version-2 inspections unchanged,
+Init descriptor state version 4 preserves version-1 and version-2 inspections unchanged,
 including their original hashes, approvals, reservations, publication
 records, accepted receipts and consumed accounting. Reinspection follows the
 saved inspection version. Migration creates no missing evidence or allowance;
 legacy limits remain applicable to legacy bindings. The explicit 2-to-3 migration
 initializes only nullable `correctiveFeedback` to null and invents no diagnosis;
-version 1 still passes through its identity migration. No shared collection limit,
+version 1 still passes through its identity migration. The strict 3-to-4 migration
+requires `answerRound`, `selectorBaseline` and `selectorCorrection` to be absent
+and initializes them to null, so legacy rounds stay unbound and legacy windows keep
+unknown selector baselines. Authorization and inspection-proof versions, pending
+effects, approvals and accounting are unchanged. No shared collection limit,
 workspace scope or provider permission changes.
 
 Placement is separate from review mode. The descriptor reserves CLI
@@ -111,6 +115,18 @@ hash. Consumed/stale results and read-only drift cannot advance the gate.
 Every run starts in `CLARIFY`. Planner returns `READY`, material `QUESTIONS`, or
 `BLOCKED`. Competing placements cannot close clarification. There are at most
 three agent question rounds; this is not a configurable workflow budget.
+A placement conflict spends one of those rounds on its Runner-owned selector
+question. Both exhaustion routes, Planner `QUESTIONS` after three consumed rounds
+and a placement conflict after three consumed rounds, persist pipeline and root
+reason `clarification_limit`. Placement-conflict exhaustion persists root resume
+state `CLARIFY`; the Planner-question route settles its waiting pause at
+`WAITING_FOR_USER`. Both retain inspection, questions, findings, approvals,
+accounting and effects, and stop before another answer window or provider turn.
+Action-free resume is rejected for either route, and CLI/MCP status and wait
+project `resumeState: null` with no next actions. Loadable legacy records whose
+pipeline reason remained `placement_conflict` beneath that root reason are the
+same blocker. Unexhausted clarification and product-decision windows remain
+resumable.
 Questions and their rationales use the shared service's 4,000-character plain-text limit.
 An accepted question round first reserves a pending Runner-owned append.
 The shared service journals the exact result hash before replacement through
@@ -132,7 +148,8 @@ the shared `clarification-answers` action. An unchanged answer window leaves the
 same questions pending; the caller authorizes a new window without invoking the
 Planner or appending the questions again. An unchanged optional proactive window
 returns to clarification normally. Only pre-closure
-selection can change. The caller freezes the transcript through the existing
+selection can change; [selector provenance](#selector-provenance) decides which
+selector lines are operator input. The caller freezes the transcript through the existing
 clarification service before `closeInitClarification`. There are no ordinary
 question or editor paths after closure. Every later role schema, including
 terminal confirmation, supports `PRODUCT_DECISION_REQUIRED` with a bounded
@@ -191,6 +208,120 @@ clarification hash. Findings clear dependent approvals and return to Planner;
 combined revisions restart primary convergence. No arbitration is introduced.
 Revision accounting is bounded, persisted and never renewed by reload. Exhaustion
 pauses. Proposal acceptance grants no publication, staging or commit authority.
+
+## Selector provenance
+
+Init owns the exact full-line grammar `placement: integrated|external` and
+`configurationPath: /absolute/path` in `selectors.js`; the last selector of each
+kind wins. A selector changes the pre-closure selection only when it is operator
+text in the authorized window that closes. Question text, earlier rounds and
+older Context never count again.
+
+Each new question presentation gets a unique instance ID before its append intent
+is journaled. The bounded `answerRound` `{ instance, number }` binds that intent,
+its receipt and the answer slots, and survives replay and unanswered closes. The
+shared service renders optional instance delimiters around the unchanged round
+format. `prepareEdit` verifies that the accepted pre-window transcript contains
+exactly that unanswered presentation. The persistence callback binds nullable
+`selectorBaseline` to the non-decision authorization. It stores a fixed-size
+`{ count, valueHash }` summary per kind for leading Context, plus the length and
+hash of the historical span immediately after it. `valueHash` is the shared
+value hash of unanimous selectors and null for absent or mixed values. The
+span extends through the active opening marker for bound windows and through
+the accepted end of the transcript for unbound windows. This proof survives
+restart and leaves transcript bytes and hashes intact.
+
+A structured request for bound slots is exposed only after those slots are verified.
+Each saved request matches the editor authorization's ID, artifact path and kind.
+Init binds its saved inspection to the run's canonical task. The editor uses that
+task's `clarifications.md`, which must be declared in a directory workspace's
+artifact paths. Init checks these bindings before projection, submission or recovery.
+For bound answers, the request also matches the saved questions in slot order.
+Preview and write use those exact slots. At close, `readEditAnswers` verifies the
+canonical paths and the accepted hash and returns slot and outside evidence only
+for the same unique instance and structure. Untouched markers are null slots.
+Missing, replaced or ambiguous bound instances yield no selector evidence and a
+changed close opens a correction. That includes whitespace edits that invalidate
+the layout, deletion that exposes an older identical round, and relocation of a
+rendered round into a slot. Bound operator slots are preferred. Otherwise each
+kind compares leading Context with its baseline when the exact historical span
+still identifies its boundary. Moving an older delimiter invalidates that proof.
+A malformed marker later in the transcript leaves independently verified Context
+usable. An apparent selector outside verified Context and slots can cause a
+correction, including an uncertain selector after a malformed marker. Complete
+copied presentations remain historical. Absent or
+current-valued selectors retain the selection. A known zero prior count permits the
+last selector. Otherwise a unanimous value must exceed its possible prior count,
+which is zero for a proven different shared value and the baseline count
+otherwise. Older baselines without a historical span grant no authority to adopt
+changed Context unless the pre-window hash proves an empty or template transcript.
+A changed legacy answer window examines the unmarked round matching the saved
+number and questions. A material selector in that round's answer text, or a
+missing or ambiguous match, triggers correction. The run preserves the edit
+and reopens the saved questions with fresh slots without charging another round.
+An attributed configuration path must be canonical
+and absolute. Explicit CLI/MCP placement and configuration remain authoritative,
+including against an attributed choice of the other kind that the saved
+inspection proves contradictory.
+
+Accepted changed closes consume the authorization with the root and pipeline
+transcript hashes. A withheld choice or proven explicit conflict instead clears the
+authorization and baseline, retains selection, questions and accounting, and saves
+nullable `selectorCorrection` `{ action, reason }` with reason `unattributed` or
+`explicit_conflict`. A withheld non-canonical path uses `unattributed`. The
+`selector_correction` pause is an unfrozen input checkpoint with fixed guidance
+for its window: answer windows point to the fresh slot, and proactive windows
+state the count rule for input outside a slot. It resumes against the accepted hash before
+Planner work or reinspection: answer corrections are journaled again as a marked
+presentation of the saved questions with fresh slots and a fresh request ID, and
+proactive corrections reopen a proactive window. Rounds are never charged again.
+Transient inspection recovery validates the saved waiting state. Exhaustion takes
+precedence. Unchanged answer closes keep the correction, unchanged proactive closes
+return normally, and accepted changed edits clear it. Product decisions keep their
+frozen selection. Accepted selectors still pass confinement, additive scope
+inspection, proposal gates, Runner-owned publication, guidance-last and terminal
+confirmation.
+
+A submitted response binds its close: the lifecycle passes the receipt's
+`transcriptHash` to `acceptEdit` when `pause.inputResponse.requestId` matches the
+pending authorization, and the close snapshot and selector readback must both
+match it before selection or consumption. A changed, removed, oversized,
+invalidly encoded or positively non-isolated transcript, including a directory,
+link or shared inode, is a confirmed mismatch. A transient read failure retains
+the request, receipt and authorization in the inspection pause. CLI and MCP
+offer an action-free resume, which retries the same close hash without reopening
+structured input. A confirmed mismatch settles under the leased, stop-aware
+checkpoint boundary as non-resumable `workspace_changed` with
+code `ERR_CLARIFICATIONS_CHANGED` and fixed guidance, preserving the request,
+receipt and authorization. If the early workspace guard rejects inspection, a
+confined check can establish isolation drift at the exact submitted path before
+the lifecycle reaches the close. CLI status and MCP status/wait treat the saved
+blocker as settled. Operator pause and cancellation retain it and its receipt
+even after a project-configuration change or a transient early recovery read
+failure. Manual editor closes keep the one-shot path.
+
+The shared service checks a rendered append's exact byte size against the 1 MiB
+limit before journaling a result hash; the replacement guard remains. When fresh
+slots cannot fit, init persists a resumable shortening checkpoint and authorizes a
+one-shot `transcript-shortening` manual edit against the accepted hash, with fixed
+guidance and no structured response. A verified shortening only updates transcript
+hashes, retaining selection, questions, correction and accounting, and the same
+presentation is retried when it fits. Unchanged or insufficient shortening leaves
+an actionable checkpoint without looping or charging a round. A legacy
+over-capacity append intent is retired only after the service verifies the prior
+bytes and proves that the exact journaled result could never pass the size guard.
+
+Legacy records keep their meaning. Authorized editor closes and submitted
+receipts still settle, but unbound legacy slots accept no fresh structured
+response. Journaled ordinary legacy appends settle with their original unmarked
+rendering and prior/result hashes. A settled ordinary round without an
+authorization or binding is journaled again as a marked presentation before a
+window opens. A legacy placement window that needs another response presents its
+question with fresh slots and a positive presentation number even when the round
+counter is zero. Fresh request IDs are issued and consumed rounds are preserved.
+Receipt recovery for an unbound legacy request is limited to the
+[Runner retry](../../../docs/architecture/clarifications.md#clarification-lifecycle)
+of the same journaled `run_respond` action.
 
 ## Semantic result rejection
 
@@ -398,10 +529,11 @@ Constraints are `evidence_capacity`, `destination_unavailable`,
 `inspection_unavailable`. These finite values and fixed explanations exclude
 native messages, rejected values, paths and private data. CLI and MCP status/wait
 share the diagnosis and supported next action, including after reload.
-Clarification/configuration file readers preserve their existing error codes and
-attach only trusted `file_size` or `isolated_regular_file` constraints for their
-size and regular-file/isolation guards. Init maps these to `evidence_capacity`
-or `unsafe_path`. Explicit integrated configuration absence carries `missing_file`
+Clarification/configuration file readers preserve their existing error codes.
+Init maps trusted `file_size` and `isolated_regular_file` constraints to
+`evidence_capacity` and `unsafe_path`. A receipt-bound close also treats the
+transcript reader's `invalid_encoding` constraint as confirmed drift. Explicit
+integrated configuration absence carries `missing_file`
 and maps to non-resumable `workspace_changed`; implicit absence remains valid
 discovery. No message parsing or blanket classification of generic read
 errors is permitted. Unrecognized constraints and corruption remain fail-closed.

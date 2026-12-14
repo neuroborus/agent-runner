@@ -15,11 +15,34 @@ rejected. Coverage also rejects missing bootstrap modules and lost private
 storage permissions on existing payloads. It uses neutral constructed packages and never touches a live
 controller. `test/runtime-pinning.slow.test.js` owns actual pre-import startup,
 delayed resource/dependency reads and the real detached launcher after outer
-replacement, plus launch rejection after payload drift. Its synthetic application
+replacement, plus launch rejection after payload drift. That synthetic application
 uses no providers, run store, native links, package installation or activation.
-Runtime fixture teardown verifies its freshly created root identity, restores
-write/search access only to owned fixture directories through descriptors, and
-never follows links or changes the enclosing temporary-storage permissions.
+The same file proves deferred-activation startup with model-free executables:
+an in-process user defers a verified candidate, then a gated fresh CLI launch
+selects the active payload and stays open across two STDIO MCP initializations
+before admitting. Both MCP children are held after selection until both
+selections complete, so admission never replaces a selection under a startup
+read. All keep the active payload and the original pending operation
+through staggered EOF retirement; the launch after the last retirement runs the
+candidate, and admission promotes it under that operation. The active payload
+predates the shared selection and process-facts modules and verifies against
+its own manifest. A publication that replaces the projection during a startup
+read is retried, and the startup still admits the active payload while the
+operation stays bound. Controlled observations cover dead, reused, prior-boot
+and unverifiable owners; malformed projections, including one operation ID
+binding both payloads, fail before any peer probe. Through the reader's
+boundaries, replacement after open, after the read and between the descriptor
+and path checks retries; an in-place change, including one after a retried
+replacement, a same-length edit with restored mtime before a rename or
+original bytes restored after an observed change before a rename,
+disappearance after a retry, a moved admission directory and exhausted
+publication retries fail closed. Launches against real
+verified active and pending payloads reject a malformed binding or mismatched
+association before importing either application. Children are killed
+at a deadline and settled before fixture removal. Runtime fixture teardown
+verifies its freshly created root identity, restores write/search access only
+to owned fixture directories through descriptors, and never follows links or
+changes the enclosing temporary-storage permissions.
 Read-only fixture files need no permission change for removal.
 
 ## Runtime admission
@@ -53,7 +76,8 @@ supersedes an older pending request.
 
 Fast `test/release-assembly.test.js` owns isolated lock-closure assembly, real
 private workspaces, nested dependencies, executable modes, allowlist exclusions,
-metadata/resource/link rejection and no-overwrite output behavior. Synthetic tar
+metadata/resource/link rejection and no-overwrite output behavior. An owned
+child process proves the 0644 manifest mode under a restrictive umask. Synthetic tar
 fixtures prove archive byte/mode identity, path confinement, extended-header
 validation and link/extra-file rejection without npm or processes. `test/release-pack.slow.test.js` owns actual
 offline npm packing and exact archive inspection of the current application,
@@ -99,7 +123,9 @@ smoke allocations. Recovery coverage rejects token-owned uncertainty and ignores
 unrelated reused sessions even after their new leader exits. This is not
 native-platform acceptance.
 Activation coverage holds a pinned MCP admission through deferred selection,
-then verifies next-start selection, exact detached pinning, retained previous
+where fresh selection still admits the active payload and explicit candidate
+admission defers. After release it verifies next-start selection, promotion
+under the original pending operation, exact detached pinning, retained previous
 payloads and consumed-effect recovery without a second publication. A saved run
 remains byte-identical across activation; explicit later leased migration retains
 its frozen configuration and consumed commit, while an unsupported forward

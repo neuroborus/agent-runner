@@ -123,7 +123,7 @@ rounds charge only actual question batches, and a one-shot edit authorization
 is persisted before waiting and consumed on accepted resume. Unexpected input
 or clarification changes block discovery; ordinary questions end at freeze.
 
-State version 10 retains the workspace baseline, frozen declarations and their
+State version 12 retains the workspace baseline, frozen declarations and their
 hash, clarification hash/rounds/pending edit, logical source-fork consumption
 and unrecorded fork context, structured report/fingerprint, versioned finding
 ledger, versioned pending batch, discovery/recheck histories and accepted-batch
@@ -282,6 +282,11 @@ duplicates create no new pending batch, but their discovery pass remains
 finding-producing. A later rejection likewise cannot retrospectively change
 discovery history. New or revised entries enter a snapshot/report-bound pending
 batch at `VERIFY_FINDINGS`, which blocks all further discovery across resume.
+Discovery hypotheses must use IDs outside the finding ledger and current
+candidates. A new recheck addition must use an ID outside the discovery
+hypotheses. `identity-mismatch` identifies the indexed hypothesis or addition
+ID field and provides fixed correction guidance without the rejected value.
+A finding's hypothesis disposition retains the finding's own ID.
 Only confirmed dispositions in accepted batches may later supply report
 findings. Discovery retains structured report context and a versioned ledger;
 the public lifecycle projects only current accepted versions into confirmed sections.
@@ -291,6 +296,67 @@ completion, finding acceptance or permission to publish. The lifecycle returns
 at that checkpoint without a redundant unchanged-response turn. The separate
 finding gate and public mode-specific completion/publication consume
 these bindings without changing historical outcomes or renewing either budget.
+
+## Workspace snapshot races
+
+Version 11 admits audit-owned `auditSnapshotRace` diagnostics. The identity
+migration from version 10 keeps existing pause dispositions, including code-less
+workspace stops and code-only failures. Common envelope version 29 provides
+the compatibility barrier. Audit uses no common `pause.snapshotRace` field.
+
+- An adapter capture failure uses `FAILED` with exactly
+  `{reason: "internal_failure", code: "ERR_WORKSPACE_SNAPSHOT_RACE", auditSnapshotRace}`.
+  Its guard is `runner-adapter` and its checkpoint is
+  `adapter-before-invocation` or `adapter-after-read-only`.
+- A baseline race around a turn uses `WAITING_FOR_USER` with exactly
+  `{reason: "workspace_changed", resumeState, code: "ERR_WORKSPACE_SNAPSHOT_RACE", auditSnapshotRace}`.
+  Its guard is `audit-workflow` and its checkpoint is
+  `audit-pre-turn-baseline` or `audit-post-turn-baseline`. The saved checkpoint
+  identifies clarification, discovery or finding verification.
+- Each diagnostic has exactly the required `guard` and `checkpoint`, with
+  optional `workspaceGuard`, `scopes` and `turnResult`. Workspace values come
+  from the closed [inspection vocabularies](../../../docs/architecture/workspace-inspection.md#snapshot-race-evidence).
+  When present, scopes are nonempty, sorted and unique. Only a post-invocation
+  adapter capture can record `turnResult` as `completed` or `failed`.
+
+A pre-turn baseline race settles the reservation and stop in one validated
+transition. If model-catalog reconstruction retains an earlier turn, that
+turn and its reservation stay intact. A post-turn baseline race retires the
+turn and settles the reservation and stop in one event without completing
+provider recovery. Discovery and recheck reservations become interrupted.
+Clarification carries no reservation and clears output recovery when present.
+Baseline checks for clarification append, edit and the resume boundary keep
+their existing code-less pauses.
+
+After a clean post-turn baseline check, the existing structured-output,
+inactivity, availability and recoverable dispositions still take precedence
+over terminal race handling. For a terminal race, Runner reads frozen inputs
+without writing. Verified input drift or pending-append interruption keeps
+its input pause in the same unreconciled retirement. An unrelated input-read
+failure does not replace the race. Ownership failures or a rejected settlement
+write propagate. Otherwise one event retires the turn, interrupts its open
+observations, settles the reservation and saves the failure and activity.
+A race without recognized adapter labels keeps only the common error code.
+No discarded response is accepted, retried or used as recovery proof.
+Accepted findings, report bytes, publication receipts and bindings stay intact.
+
+An operator pause or cancellation preserves the exact baseline blocker under
+`operatorResume` with its suspended state `WAITING_FOR_USER`. The outer state
+is `WAITING_FOR_USER` for pause or `CANCELED` for cancellation. The blocker
+survives later configuration drift and inspection failures. A pending stop
+still reconciles. CLI and MCP refuse resume of a direct or operator-retained
+pause before changing state, with
+“A workspace snapshot race prevented a valid snapshot; this audit cannot resume.”
+
+Public status and wait use static checkpoint-specific text, show unavailable
+evidence explicitly and identify a retained blocker beneath the operator stop.
+Pre-invocation failure has no turn result. Post-turn capture failure distinguishes
+a discarded completed response, a failed turn and an unavailable turn result.
+Baseline checkpoints identify whether invocation was blocked or acceptance
+prevented. Receipt retention appears only after verified publication. A code-only
+race has an unknown cause. Activity reports the bounded guard, checkpoint,
+workspace guard and scopes when labeled. No diagnostic exposes inspected paths
+or raw errors or offers continuation.
 
 ## Explicit output-exhaustion reconstruction
 
@@ -663,7 +729,7 @@ version-3 migration, preserving all earlier roles, history and budgets. Each
 publication binding carries source snapshot, projected report fingerprint, rendered
 content hash and completion flag. Persist the exact intent before writing; verify
 readback and unchanged frozen inputs/source before the receipt. Resume settles a
-pending publication before any further discovery. A lost acknowledgement
+recorded publication custody before any further discovery. A lost acknowledgement
 reconciles without a provider turn only from the journaled `prepared` identity
 at `audit.md` with no remaining temporary. Unexpected report edits, unsafe
 paths, substituted ancestors or conflicting temporaries fail closed and remain
@@ -677,9 +743,12 @@ Before saving a new intent, the Runner compares the current binding with the las
 published one. Equal snapshot and report fingerprints and completion with a
 different rendered hash mean the current runtime cannot reproduce the saved
 rendering: the audit pauses as `audit_report_rendering_changed`
-(`ERR_AUDIT_REPORT_RENDERING_CHANGED`) before any artifact call or role turn,
-retaining the last receipt and report. Newly accepted projections and completion
-changes publish normally from the prior destination hash.
+(`ERR_AUDIT_REPORT_RENDERING_CHANGED`) before artifact inspection or provider
+work. This includes cold resume and completed legacy audits. The receipt must
+still bind the exact completed projection and snapshot. Rendering refusal
+retains the saved receipt, report and suspended checkpoint. Newly accepted
+projections and completion changes publish normally from the prior destination
+hash.
 
 The Runner anchors replacement to the bound real parent directory, journals the
 temporary's identity and `writing` phase before writing `.audit.md.tmp`, syncs its
@@ -688,7 +757,9 @@ destination bytes, identity and continued temporary absence while the parent
 directory stays unchanged. A bounded read on the pinned parent serializes with
 entry mutations before the closing native sample of its isolated readback watch
 queue. The sample must find no notification and the Runner then revalidates the
-binding.
+binding. Only a complete, consistent closing sample delivered before the observer
+exits is authoritative; an observer error, exit or malformed sample before it
+refuses the receipt generically.
 Both paths must already be ignored and untracked when repository-local; the
 Runner never edits ignore rules. The publisher accepts only exact declared
 artifacts and bounded report text (32 MiB); agents cannot call it. It writes only
@@ -712,6 +783,17 @@ Unsafe paths, drift and unrelated I/O keep their own outcomes.
 Source snapshots exclude only the declared artifacts; per-turn
 read-only guards still include every artifact.
 
+When a saved intent has no recorded temporary custody, recovery retires only
+the intent. It requires the destination's last verified bytes, or continued
+absence if there is no receipt, and an absent temporary. The pinned parent
+watch starts before the first destination lookup. Destination reads bracket
+temporary absence and verify bytes and identity or continued absence. The
+parent must remain stable through the closing watch sample, followed by
+revalidated bindings. The prior receipt and destination remain untouched.
+An unrecorded temporary or off-baseline intended bytes refuse custody. Any
+other destination change, including disappearance after publication, refuses
+the report. Refusal preserves the pending intent and both artifact paths.
+
 A publication refusal saves the active workflow state as `resumeState`, or keeps
 the existing pause's saved checkpoint when the refusal occurs during resume, so
 durable state retains the suspended checkpoint. The rendering and custody pauses
@@ -730,6 +812,37 @@ Interrupted publication remains a resumable checkpoint. A completed resume verif
 content and report bytes without model work or replaying publication. CLI status
 and MCP `auditReport` expose the path, publication status/hash, counts and consumed
 pass totals without provider-private content.
+
+### Legacy report identity overlap
+
+Audit state 11 migrates by identity to 12 under the leased common-envelope
+migration. Existing overlaps and dispositions retain their historical
+projection. Completed runs only verify their exact published receipt.
+
+Unfinished runs settle or retire pending publication intent before ledger work.
+With no intent, rendering incompatibility takes precedence. Recovery then
+requires the same guarded destination baseline and temporary absence before
+any role turn. When cold resume must settle publication intent or recover an
+overlap, it probes only when another role turn is needed, before reserving a
+pass or starting the turn. An unsupported probe leaves the saved batch and
+remaining budget available for resume. Verification of completed audits
+requires no provider probes. The exact pending finding batch, if any, is
+verified first.
+While a discovery hypothesis shares a ledger ID, no new report publication or
+completion is allowed. Normal read-only discovery corrects the hypothesis and
+superseding publication uses the last verified hash. Lazy and independent runs
+can reopen `DISCOVERY_CLEAN` within the original budget. All consumed passes,
+retry receipts and exhaustion retain their original meaning.
+
+After combined clean-first discovery closes, `audit_report_identity_conflict`
+holds the exact `DISCOVERY_CLEAN` checkpoint, including under an operator stop.
+Saving or loading the pause requires envelope 31, audit state 12, an overlapping
+hypothesis and finding ID, an eligible successor and preceding clean pass
+both bound to the current report, and settled verification, turn and
+publication state. Configuration drift and
+stop reconciliation retain this blocker. CLI and MCP expose only a fresh audit
+in a separate task directory, preserving the original report in either workspace
+kind.
 
 Optional checks run only within their existing authorized isolated read boundary,
 with the same snapshot guards; this workflow invokes no arbitrary check or extra

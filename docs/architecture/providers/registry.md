@@ -40,6 +40,12 @@ backend schemas all derive from that registry. Tests may inject another complete
 descriptor; production has no dynamic discovery, plugin loading, or
 provider-specific pipeline branches.
 
+A descriptor may register a unique storage resource `identity` and its
+`recover` hook. An optional `reconcileAbsence` hook lets the provider check
+a journal-certified volatile absence during ordinary resume. The runner owns
+the certification and guarded clear. The provider supplies the filesystem proof
+and reports presence early so existing recovery can take over.
+
 The public agent boundary owns one strict, frozen client-attribution shape with
 exactly `name` and `title`, plus the generic `agent_runner` / `Agent Runner`
 default. Both strings are non-empty, trimmed, bounded to 256 characters, and

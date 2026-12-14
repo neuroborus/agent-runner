@@ -734,3 +734,188 @@ test("auditor-only version-1 snapshots preserve roles and pause before independe
   ]);
   assert.deepEqual(auditPipeline.resolveActiveRoles(), ["auditor", "reviewer"]);
 });
+
+test("audit snapshot diagnostics reject misplaced or out-of-vocabulary evidence", () => {
+  const { validateRun } = auditPipeline.workflow;
+  const initial = fixture().run();
+  const code = "ERR_WORKSPACE_SNAPSHOT_RACE";
+  const failureRace = {
+    guard: "runner-adapter",
+    checkpoint: "adapter-after-read-only",
+    workspaceGuard: "control-directory",
+    scopes: ["task"],
+    turnResult: "completed",
+  };
+  const failed = {
+    ...initial,
+    pipelineState: { ...initial.pipelineState, workflowState: "FAILED" },
+    pause: { reason: "internal_failure", code, auditSnapshotRace: failureRace },
+  };
+  const stopped = {
+    ...initial,
+    pipelineState: {
+      ...initial.pipelineState,
+      workflowState: "WAITING_FOR_USER",
+    },
+    pause: {
+      reason: "workspace_changed",
+      resumeState: "CLARIFY",
+      code,
+      auditSnapshotRace: {
+        guard: "audit-workflow",
+        checkpoint: "audit-pre-turn-baseline",
+      },
+    },
+  };
+  const retained = {
+    ...stopped,
+    pause: {
+      reason: "operator_paused",
+      operatorResume: {
+        workflowState: "WAITING_FOR_USER",
+        pause: stopped.pause,
+        activeTurn: null,
+      },
+    },
+  };
+  for (const run of [failed, stopped, retained]) validateRun(run);
+  for (const run of [failed, stopped]) {
+    const { code: _code, ...missing } = run.pause;
+    for (const pause of [
+      missing,
+      { ...run.pause, code: "ERR_WORKSPACE_DRIFT" },
+      { ...run.pause, snapshotRace: run.pause.auditSnapshotRace },
+      { ...run.pause, diagnosticClass: "isolation_workspace_policy" },
+    ])
+      assert.throws(() => validateRun({ ...run, pause }), {
+        code: "ERR_INVALID_AUDIT_STATE",
+      });
+  }
+  for (const fields of [
+    { turnResult: "partial" },
+    { checkpoint: "adapter-before-invocation" },
+    { scopes: ["workspace", "task"] },
+    { scopes: ["task", "task"] },
+    { scopes: [undefined] },
+    { scopes: Array(1) },
+    { workspaceGuard: "unknown" },
+    { cause: "private" },
+  ]) {
+    assert.throws(
+      () =>
+        validateRun({
+          ...failed,
+          pause: {
+            ...failed.pause,
+            auditSnapshotRace: { ...failureRace, ...fields },
+          },
+        }),
+      { code: "ERR_INVALID_AUDIT_STATE" },
+    );
+  }
+  for (const operatorResume of [
+    { ...retained.pause.operatorResume, workflowState: "CLARIFY" },
+    { ...retained.pause.operatorResume, pause: failed.pause },
+  ])
+    assert.throws(
+      () =>
+        validateRun({
+          ...retained,
+          pause: { ...retained.pause, operatorResume },
+        }),
+      { code: "ERR_INVALID_AUDIT_STATE" },
+    );
+  assert.throws(
+    () =>
+      validateRun({
+        ...stopped,
+        pipelineState: {
+          ...stopped.pipelineState,
+          auditSnapshotRace: failureRace,
+        },
+      }),
+    { code: "ERR_INVALID_AUDIT_STATE" },
+  );
+});
+
+test("race projection distinguishes pre-invocation, missing turn result and unknown cause", () => {
+  const run = fixture().run();
+  run.pipelineState.workflowState = "FAILED";
+  const code = "ERR_WORKSPACE_SNAPSHOT_RACE";
+  for (const [checkpoint, explanation, evidence] of [
+    ["adapter-before-invocation", /no turn result exists/u, []],
+    [
+      "adapter-after-read-only",
+      /no response was accepted/u,
+      ["Turn result unavailable."],
+    ],
+  ]) {
+    run.pause = {
+      reason: "internal_failure",
+      code,
+      auditSnapshotRace: { guard: "runner-adapter", checkpoint },
+    };
+    auditPipeline.workflow.validateRun(run);
+    const projected = auditPipeline.projections.pause(run);
+    assert.match(projected.explanation, explanation);
+    assert.doesNotMatch(projected.explanation, /receipt/u);
+    assert.deepEqual(projected.evidence, [
+      `Snapshot guard runner-adapter. Checkpoint ${checkpoint}.`,
+      "Workspace guard unavailable. Scope unavailable.",
+      ...evidence,
+    ]);
+    assert.deepEqual(projected.nextActions, []);
+  }
+  delete run.pause.auditSnapshotRace;
+  assert.match(
+    auditPipeline.projections.pause(run).explanation,
+    /cause is unknown/u,
+  );
+});
+
+test("the public audit propagates a rejected retirement without a report or drift settlement", async () => {
+  const race = Object.assign(new Error("Synthetic race"), {
+    code: "ERR_WORKSPACE_SNAPSHOT_RACE",
+  });
+  const denied = Object.assign(new Error("Synthetic settlement rejection"), {
+    code: "ERR_WORKSPACE_DRIFT",
+  });
+  const f = fixture([race]);
+  f.runtime.finishAgentTurn = async (_turn, { patch }) => {
+    assert.equal(patch.pipelineState.workflowState, "FAILED");
+    throw denied;
+  };
+  await assert.rejects(f.executePublic(), (error) => error === denied);
+  assert.deepEqual(f.run().activeTurn, { role: "auditor", phase: "clarify" });
+  assert.equal(f.run().pipelineState.workflowState, "CLARIFY");
+  assert.equal(f.run().pause, null);
+  assert.deepEqual(f.publications, []);
+});
+
+test("a post-turn race settles only the active recheck and preserves the pending batch", async () => {
+  const saved = await pendingRun();
+  const f = fixture(
+    [
+      () => {
+        f.runtime.workspace.assertUnchanged = async () => {
+          throw Object.assign(new Error("Synthetic snapshot race"), {
+            code: "ERR_WORKSPACE_SNAPSHOT_RACE",
+          });
+        };
+        return { status: "COMPLETE" };
+      },
+    ],
+    { saved },
+  );
+  f.runtime.finishAgentTurn = (activeTurn, { repositoryReconciled, patch }) => {
+    assert.equal(repositoryReconciled, false);
+    assert.deepEqual(activeTurn, { role: "reviewer", phase: "recheck" });
+    return f.runtime.transition({ ...patch, activeTurn: null });
+  };
+  const stopped = await f.execute();
+  assert.equal(stopped.activeTurn, null);
+  assert.equal(stopped.pause.resumeState, "VERIFY_FINDINGS");
+  assert.equal(stopped.pipelineState.recheckHistory[0].outcome, "interrupted");
+  for (const field of ["history", "pendingBatch", "ledger", "acceptedBatches"])
+    assert.deepEqual(stopped.pipelineState[field], saved.pipelineState[field]);
+});

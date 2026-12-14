@@ -200,15 +200,32 @@ all of these are true:
 }
 ```
 
+In live decision results, including finding arbitration, the normalized
+`question`, `whyBlocked`, each `options` item, and each `evidence` item may
+contain at most 4,000 UTF-16 code units. An oversized value yields
+`ERR_INVALID_PLAN_EXECUTION_OUTPUT` with the field name or zero-based item index
+before the runner accepts, journals, or appends the decision.
+
 That outcome enters `WAITING_FOR_USER` and appends the question, options, and
 evidence to the execution transcript. The user edits the transcript in the
 authorized editor window. The runner persists the updated artifact hash, and
-the edit invalidates all dependent context, finalization, and review. Before
-re-entry, a read-only Worker compatibility check returns `READY` or
-`PLAN_REVISION_REQUIRED` without asking questions. Resume at `BOOTSTRAP` if the
-question arose there; otherwise resume the current step at `IMPLEMENT`, but only
-when the answer leaves completed commits and the validated plan intact. If it
-affects completed work, plan scope, or commit boundaries, pause with
+the edit invalidates all dependent context, finalization, and review. In the
+same transition, Runner clears the editor authorization and pause and resumes
+`CLARIFY` for an initial clarification decision, `BOOTSTRAP` for a bootstrap
+decision, or `IMPLEMENT` for an active step.
+
+At `CLARIFY`, the Worker resumes the normal read-only clarification turn.
+Runner freezes the transcript when that turn returns `READY`, then enters
+`BOOTSTRAP`. For answers consumed into `BOOTSTRAP` or `IMPLEMENT`, a dedicated
+read-only Worker compatibility turn returns `READY` or
+`PLAN_REVISION_REQUIRED` without asking questions. Runner freezes a compatible
+transcript before refinement or ordinary work resumes.
+
+Entering `IMPLEMENT` retires the active Reviewer reconsideration request.
+[Replacement-owned requests](replacement-execution.md) remain in the versioned
+ledger until candidate convergence.
+
+If the answer affects completed work, plan scope, or commit boundaries, pause with
 `plan_revision_required`; do not reinterpret the plan or rewrite completed
 commits. The current run remains paused: create a revised validated plan and
 start a new execution run, carrying forward the recorded decision as task
@@ -428,6 +445,34 @@ followed or silently rewritten.
 In independent mode, the Reviewer summary additionally states what it intends
 to verify. Lazy mode creates no Reviewer summary.
 
+### Frozen-bootstrap control check
+
+The descriptor sets `clarificationBootstrapReacquisition: true`. Before each
+role turn, the workflow passes the explicit internal routing argument
+`{ controlReacquisition: "bootstrap" }` to `inspectTranscript` only while its
+current checkpoint is `BOOTSTRAP` with `clarificationFrozen: true`; it never
+edits the run to decide this. For a Git workspace the Runner then reacquires
+controls once after a timestamp-only listing race, under the shared
+[clarification transcript contract](../../../docs/architecture/clarifications.md).
+After an answered bootstrap product decision, `BOOTSTRAP` is restored unfrozen
+for the compatibility turn, so that read and the following freeze keep the
+single-pass precheck. Other reads, stop reconciliation and directory runs do too.
+
+A precheck failure that carries a Runner `clarificationCheck` label is terminal
+before both input-drift routes: the transcript catch and the outer failure
+handler send it to `FAILED` rather than `clarifications_changed`, even for
+`ERR_UNSAFE_CLARIFICATION_PATH` or a drift errno. Unlabeled transcript-service
+errors keep both existing drift routes. The `internal_failure` pause persists the
+label only as exactly `reason`, `code` and `clarificationCheck`, never with an
+output `diagnostic` or adapter `diagnosticClass`; legacy and plain failures omit
+it and need no migration. The labels are `control_listing_race_repeated`,
+`control_binding_changed`, `protected_overlap`, `transcript_not_ignored` and
+`control_inspection`. The shared CLI/MCP pause appends the label, a fixed
+statement that the failed check read no transcript and changed no transcript,
+index, `HEAD` or refs, and static guidance ending with starting a new run, without paths,
+commands or raw causes. A successful retry grants no replay, transcript
+rewrite, editor, correction budget, plan-scope change, staging or commit.
+
 ### Durable bounded bootstrap
 
 `bootstrap-unit-schemas.js` and `bootstrap-units.js` define completed
@@ -480,13 +525,55 @@ reporting missing commands, infrastructure paths, capability requirements, or
 environment blockers. Before a correction invocation, the caller must persist
 `consumeBootstrapCorrection` and charge the existing producing-role bootstrap
 ledger. Catalog and invalid-unit repairs share its single attempt. Corrected
-discovery must retain accepted commands and reports and include every new
-requirement; it invalidates all dependent units and coverage. Reload takes the
-saved role attempt as a lower bound. Rebinding a corrected catalog to newly
-fingerprinted infrastructure, subdivision, rediscovery, reconstruction, and
-resume must retain the consumed attempt. Pending correction authorization permits reconstruction of that same
-attempt, never a new allowance. Subdivision replaces only an unaccepted leaf,
-so each catalog admits at most plan-step-count minus one splits. The workflow
+discovery must retain each normalized check ID and command together in relative
+order, plus accepted infrastructure and reports. Insert additions with fresh
+IDs in frozen procedure order and include every reported requirement. An
+effective revision keeps its inherited command prefix fixed and retains its
+separate applicability and receipt rules.
+
+Initial bounded bootstrap alone records a terminal output failure with a
+terminal-only `diagnostic.contract`: `bootstrap-discovery`,
+`bootstrap-catalog-correction` or `bootstrap-applicability`. The boundary is
+bound at the failing operation's call site, and only for pipeline-constructed
+invalid-output errors carrying this run's contextual diagnostic or a Runner
+assertion's field and constraint; Runner assertions gain the role and
+checkpoint. Catalog-correction exhaustion is the one throw-site label: a catalog
+report made after the shared role attempt is spent fails closed before any
+correction turn, and the Runner records
+`catalogCorrection`/`role-correction-exhausted` before rethrowing the unchanged
+error, which carries no diagnostic. Correction ledgers and pending
+corrections keep `bootstrap`. CLI and MCP status add one evidence line,
+`bootstrap <boundary>: <role> <field> (<constraint>).`, with the unchanged
+explanation, code and next actions. Provider errors, missing or malformed
+diagnostics, validation migration, replacement discovery and legacy records stay
+generic, and nothing grants a retry, except the proven spent-allowance
+[replacement-discovery rejection](replacement-execution.md), which pauses for an
+explicit read-only retry.
+
+After canonical infrastructure inspection and fingerprinting, verify the prior
+infrastructure binding again. Drift discards the affected work and restarts
+discovery with the same spent allowances. With unchanged prior infrastructure,
+one transition publishes the replacement, invalidates the old unit receipts,
+and retires the pending correction authorization and diagnostics. The corrected
+role's accepted batches provide the minimum applicability of the replacement.
+Its work record contains `requestVersion: 2` and a mandatory
+`minimumApplicability` array of exact `{checkId, steps}` rows in catalog order.
+The array can be empty. Every row has a unique check ID and nonempty, strictly
+ascending canonical step numbers.
+Each corrected unit ID binds the request version, response contract, and
+fingerprint of the full minimum. The byte-counted request shows only the minimum
+assignments within that unit, and each accepted response must preserve them on
+fresh acceptance and reload. Unversioned singleton and batch work reconstruct
+their original request bytes, unit IDs and response contracts. Accepted coverage
+and pending corrections remain available until replacement publication under
+unchanged bindings. The other role's evidence remains independent.
+
+Reload takes the saved role attempt as a lower bound. Rebinding a corrected
+catalog to newly fingerprinted infrastructure, subdivision, rediscovery,
+reconstruction, and resume must retain the consumed attempt. Pending correction
+authorization permits reconstruction of that same attempt. Subdivision
+replaces only an unaccepted leaf, so each catalog admits at most plan-step-count
+minus one splits. The workflow
 additionally retains at most 16 output-triggered subdivisions per role for the
 entire run, separately from semantic correction accounting. Accepted discovery
 and each accepted unit are journaled before advancement. Output exhaustion can
@@ -532,6 +619,42 @@ older incompatible inventories retain their existing migration barrier. A
 consumed commit settles by verification before discovery or another writable
 effect. No contract truncates an oversized inventory or treats partial coverage
 as ready.
+
+#### Singleton applicability
+
+A validated original one-step commit plan selects the singleton contract from
+the entire canonical plan: `[1]` is the only valid applicability for every
+legitimately catalogued check. Multi-step plans, custom plans and accepted
+effective revisions keep assignment batches. Each mode-required role still
+performs its independent read-only discovery, separate plan-context review and
+focused review of its own catalog. Singleton `READY` echoes the exact unit ID
+and the fixed `catalogAffirmation` that the bound catalog is the complete,
+applicable, pipeline-owned procedure for step 1; it carries no assignment
+fields. After strict acceptance the runner derives `[1]` for every catalog
+entry in order, preserving exact IDs and commands, and journals that canonical
+coverage through the existing accepted-unit record and bindings.
+
+Missing requirements use the existing `CATALOG_CORRECTION_REQUIRED` path,
+without assignment fields, and are recorded in the existing correction shape.
+`OUT_OF_SCOPE_CATALOG_ENTRIES` identifies bound catalog IDs in catalog order;
+it receives the bounded `checkIds`/`pipeline-owned-step-1-catalog` diagnostic
+and no coverage. The runner never removes an accepted entry, and both paths
+share the role's single correction allowance. Malformed, misbound or
+cross-role responses are rejected under that allowance. A single-step unit
+pauses rather than subdivides on output exhaustion.
+
+New work persists `applicability: "singleton"` before any unit is invoked, so
+reconstruction selects the same schema and prompt. Work saved without it is
+legacy: it keeps the assignment contract, and a pending correction replays with
+its original schema, unit, role, checkpoint, diagnostic and consumed allowance.
+Catalog correction retains the replaced work's contract; only rediscovery from
+retired work selects anew. A pending correction diagnostic retires in the same
+transition that publishes its accepted replacement work, or alone for an
+exceptional discovery outcome, so an interrupted corrected turn replays with
+it. Reload accepts either exact record shape and requires singleton accepted
+units to equal the derived coverage, so the strict state needs no version
+change. Descriptor-driven roles, Worker-first reconciliation, infrastructure
+proof, trusted-command preparation and existing pauses are unchanged.
 
 ### Reconciliation
 

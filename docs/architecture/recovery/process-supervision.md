@@ -24,6 +24,16 @@ narrower access contracts. The launcher's private status channel supplies the
 host PID, verified against its parent and namespace before registration. No
 provider work starts without that proof.
 
+The supervisor receives the complete target vector JSON-encoded as one argument.
+One platform encoding helper serves both the launch and
+`ownedArgumentVectorBytes`, so callers measure exactly the launched bytes.
+`ownedArgumentCapacity` reads `/proc/self/auxv` once to derive Linux's per-string
+limit of 32 pages less the string terminator. It requires `AT_PAGESZ` and a
+complete auxiliary vector ending with `AT_NULL`. Malformed, truncated or unreadable
+data yields `null`, and callers then keep the existing spawn path.
+Only the per-string limit is measured: aggregate `ARG_MAX` failures still
+surface from the existing spawn path.
+
 Launcher verification resolves the fixed system executable to a regular,
 single-linked canonical file and checks that file plus every relevant ancestor
 against the effective Linux mount table. A read-only mount is a protected
@@ -77,7 +87,11 @@ identity and namespace validation, live-owner exclusion and journaled retirement
 remain mandatory. Recovery rejects a current-boot
 namespace mismatch; a previous boot independently proves the old work absent.
 Parent loss before payload release retires the inert supervisor directly because
-no provider descendants can yet exist.
+no provider descendants can yet exist. A live parent may prove non-start after
+observing launcher close and draining registration and IPC, even if a stop
+refused registration. The proof requires that no release was sent, no frame
+indicated possible payload activity, and any acknowledged registration cleared.
+Codex uses it to settle scratch while preserving the original failure.
 
 Live and recovery scans share a 65,536-operation and 250-millisecond inspection
 budget covering reads, snapshot entries, retained associations and ancestry

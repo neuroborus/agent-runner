@@ -1,7 +1,9 @@
 import { lstat } from "node:fs/promises";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 import { decodeNullList, GitSafetyError } from "./command.js";
+import { createProofBindings, proofError } from "./proof-bindings.js";
 
 const CONTROL_FIELDS = Object.freeze([
   ["projectPath", "project-path"],
@@ -47,6 +49,9 @@ async function isRegularFile(path) {
 
 export function createGitHandoffService({
   assertSnapshot,
+  bindHandoffInspection,
+  proveWitness,
+  proofGit,
   stagedContentMatches,
   runGit,
   snapshot,
@@ -62,6 +67,7 @@ export function createGitHandoffService({
             "expectedSnapshot",
             "finalizedFingerprint",
             "reviewedFingerprint",
+            "gitModeFingerprint",
           ].includes(field),
       )
     ) {
@@ -74,6 +80,9 @@ export function createGitHandoffService({
       typeof options.finalizedFingerprint !== "string" ||
       !SHA256_PATTERN.test(options.finalizedFingerprint) ||
       options.reviewedFingerprint !== options.finalizedFingerprint ||
+      (options.gitModeFingerprint !== undefined &&
+        (typeof options.gitModeFingerprint !== "string" ||
+          !SHA256_PATTERN.test(options.gitModeFingerprint))) ||
       expectedSnapshot.contentFingerprint !== options.finalizedFingerprint
     ) {
       throw new GitSafetyError("Polishing handoff fingerprints are invalid.", {
@@ -83,18 +92,58 @@ export function createGitHandoffService({
     return Object.freeze({
       expectedSnapshot,
       finalizedFingerprint: options.finalizedFingerprint,
+      gitModeFingerprint: options.gitModeFingerprint,
     });
   }
 
-  async function inspectComplete(expectedSnapshot, expectedContentFingerprint) {
-    const current = await snapshot({
-      allowedPaths: expectedSnapshot.allowedPaths,
-      projectPath: expectedSnapshot.projectPath,
-    });
+  async function inspectComplete({
+    expectedSnapshot,
+    finalizedFingerprint,
+    gitModeFingerprint,
+  }) {
+    async function bindForInspection(bind) {
+      try {
+        return await bind();
+      } catch (cause) {
+        if (cause?.code === "ERR_POLISHING_COMPLETION_PROOF_UNAVAILABLE")
+          throw uncertain();
+        if (
+          ["ERR_POLISHING_COMPLETION_DRIFT", "ERR_GIT_SNAPSHOT_RACE"].includes(
+            cause?.code,
+          )
+        )
+          throw contaminated(
+            "Repository changed while polishing handoff was verified.",
+            ["content-or-controls"],
+          );
+        throw cause;
+      }
+    }
+    const bindings = await bindForInspection(() =>
+      bindHandoffInspection(expectedSnapshot),
+    );
+    const { verify } = bindings;
+    const observePaths = (paths) =>
+      bindForInspection(() => bindings.observePaths(paths));
+    let selection;
+    const current = await snapshot(
+      {
+        allowedPaths: expectedSnapshot.allowedPaths,
+        projectPath: expectedSnapshot.projectPath,
+      },
+      (entries) => {
+        selection = entries;
+      },
+      observePaths,
+    );
     const changes = CONTROL_FIELDS.filter(
       ([field]) => current[field] !== expectedSnapshot[field],
     ).map(([, name]) => name);
-    if (current.contentFingerprint !== expectedContentFingerprint) {
+    if (
+      current.contentFingerprint !== finalizedFingerprint ||
+      (gitModeFingerprint !== undefined &&
+        selection?.gitModeFingerprint !== gitModeFingerprint)
+    ) {
       changes.push("content");
     }
     if (changes.length > 0) {
@@ -145,38 +194,48 @@ export function createGitHandoffService({
         stagedContentMatches(
           current.projectPath,
           current.allowedPaths,
-          expectedContentFingerprint,
+          finalizedFingerprint,
+          gitModeFingerprint,
         ),
       ]);
     const complete =
       staged.exitCode === 1 &&
       unstaged.exitCode === 0 &&
       untracked.stdout.length === 0 &&
+      !selection.hasHiddenGitModeChanges &&
       stagedContentMatchesExpected;
     if (!complete) {
-      return Object.freeze({ complete: false, snapshot: current });
+      await assertInspectionUnchanged(verify);
+      return Object.freeze({
+        complete: false,
+        snapshot: current,
+        selection,
+        verify,
+      });
     }
     const whitespace = await runGit(
       current.projectPath,
       [...HANDOFF_GIT_PREFIX, "diff", "--cached", "--check"],
       { allowedExitCodes: [0, 1, 2] },
     );
-    if (whitespace.exitCode !== 0) {
-      throw new GitSafetyError(
-        "Staged polishing handoff has whitespace errors.",
-        { code: "ERR_POLISHING_HANDOFF_WHITESPACE" },
-      );
-    }
-    const verified = await snapshot({
-      allowedPaths: current.allowedPaths,
-      projectPath: current.projectPath,
-    });
+    let verifiedSelection;
+    const verified = await snapshot(
+      {
+        allowedPaths: current.allowedPaths,
+        projectPath: current.projectPath,
+      },
+      (entries) => {
+        verifiedSelection = entries;
+      },
+      observePaths,
+    );
     const postChanges = CONTROL_FIELDS.filter(
       ([field]) => verified[field] !== expectedSnapshot[field],
     ).map(([, name]) => name);
     if (
-      verified.contentFingerprint !== expectedContentFingerprint ||
-      verified.indexFingerprint !== current.indexFingerprint
+      verified.contentFingerprint !== finalizedFingerprint ||
+      verified.indexFingerprint !== current.indexFingerprint ||
+      !isDeepStrictEqual(selection, verifiedSelection)
     ) {
       postChanges.push("content-or-index");
     }
@@ -189,7 +248,22 @@ export function createGitHandoffService({
         },
       );
     }
-    return Object.freeze({ complete: true, snapshot: verified });
+    await assertInspectionUnchanged(verify);
+    return Object.freeze({
+      complete: true,
+      snapshot: verified,
+      selection: verifiedSelection,
+      whitespace: whitespace.exitCode !== 0,
+      verify,
+    });
+  }
+
+  async function assertInspectionUnchanged(verify) {
+    if (!(await verify()))
+      throw contaminated(
+        "Repository changed while polishing handoff was verified.",
+        ["content-or-controls"],
+      );
   }
 
   // Staging-independent whitespace hygiene of the bound content. It never
@@ -321,22 +395,41 @@ export function createGitHandoffService({
       typeof options !== "object" ||
       Array.isArray(options) ||
       Object.keys(options).some(
-        (field) => !["expectedSnapshot", "contentFingerprint"].includes(field),
+        (field) =>
+          ![
+            "expectedSnapshot",
+            "contentFingerprint",
+            "gitModeFingerprint",
+          ].includes(field),
       ) ||
       typeof options.contentFingerprint !== "string" ||
-      !SHA256_PATTERN.test(options.contentFingerprint)
+      !SHA256_PATTERN.test(options.contentFingerprint) ||
+      (options.gitModeFingerprint !== undefined &&
+        (typeof options.gitModeFingerprint !== "string" ||
+          !SHA256_PATTERN.test(options.gitModeFingerprint)))
     ) {
       throw new GitSafetyError("Content hygiene options are invalid.", {
         code: "ERR_INVALID_POLISHING_HANDOFF",
       });
     }
     const expectedSnapshot = assertSnapshot(options.expectedSnapshot);
-    const before = await snapshot({
+    const snapshotOptions = {
       allowedPaths: expectedSnapshot.allowedPaths,
       projectPath: expectedSnapshot.projectPath,
-    });
+    };
+    let modeFingerprint;
+    const observeMode =
+      options.gitModeFingerprint === undefined
+        ? undefined
+        : (selection) => {
+            modeFingerprint = selection.gitModeFingerprint;
+          };
+    const before = await snapshot(snapshotOptions, observeMode);
     const changes = controlChanges(before, expectedSnapshot);
-    if (before.contentFingerprint !== options.contentFingerprint) {
+    if (
+      before.contentFingerprint !== options.contentFingerprint ||
+      modeFingerprint !== options.gitModeFingerprint
+    ) {
       changes.push("content");
     }
     if (before.indexFingerprint !== expectedSnapshot.indexFingerprint) {
@@ -349,12 +442,13 @@ export function createGitHandoffService({
       );
     }
     const inspected = await checkContentHygiene(before);
-    const after = await snapshot({
-      allowedPaths: before.allowedPaths,
-      projectPath: before.projectPath,
-    });
+    modeFingerprint = undefined;
+    const after = await snapshot(snapshotOptions, observeMode);
     const postChanges = controlChanges(after, before);
-    if (after.contentFingerprint !== before.contentFingerprint) {
+    if (
+      after.contentFingerprint !== before.contentFingerprint ||
+      modeFingerprint !== options.gitModeFingerprint
+    ) {
       postChanges.push("content");
     }
     if (after.indexFingerprint !== before.indexFingerprint) {
@@ -369,66 +463,145 @@ export function createGitHandoffService({
     return inspected;
   }
 
-  async function inspectPolishingHandoff(options) {
-    const { expectedSnapshot, finalizedFingerprint } =
-      assertHandoffOptions(options);
-    const inspected = await inspectComplete(
-      expectedSnapshot,
-      finalizedFingerprint,
+  function uncertain() {
+    return proofError("ERR_POLISHING_HANDOFF_EFFECT_UNCERTAIN");
+  }
+
+  function assertStagedHygiene(inspected) {
+    if (!inspected.whitespace) return;
+    const error = new GitSafetyError(
+      "Verified staged polishing content has whitespace errors.",
+      { code: "ERR_POLISHING_HANDOFF_WHITESPACE" },
     );
-    if (inspected.complete) {
-      return Object.freeze({
-        status: "complete",
-        snapshot: inspected.snapshot,
-      });
-    }
-    if (
-      inspected.snapshot.indexFingerprint !== expectedSnapshot.indexFingerprint
-    ) {
-      throw new GitSafetyError(
+    error.inspection = Object.freeze({
+      snapshot: inspected.snapshot,
+      indexChanged: inspected.indexChanged,
+    });
+    throw error;
+  }
+
+  async function inspectHandoff(
+    options,
+    { requireWitness = false, scopePaths } = {},
+  ) {
+    const binding = assertHandoffOptions(options);
+    const { expectedSnapshot } = binding;
+    const inspected = await inspectComplete(binding);
+    const indexChanged =
+      inspected.snapshot.indexFingerprint !== expectedSnapshot.indexFingerprint;
+    if (!inspected.complete && indexChanged) {
+      throw contaminated(
         "Polishing handoff found an incomplete or contaminated index.",
-        {
-          changes: ["index"],
-          code: "ERR_POLISHING_HANDOFF_CONTAMINATED",
-        },
+        ["index"],
       );
     }
-    return Object.freeze({
-      status: "untouched",
+    let witness = null;
+    if (!indexChanged && (inspected.complete || requireWitness)) {
+      try {
+        witness = await proveWitness(
+          expectedSnapshot,
+          inspected.selection,
+          scopePaths,
+        );
+      } catch (cause) {
+        if (
+          !["ERR_POLISHING_COMPLETION_DRIFT", "ERR_GIT_SNAPSHOT_RACE"].includes(
+            cause?.code,
+          )
+        )
+          throw cause;
+      }
+      if (!witness) throw uncertain();
+    }
+    await assertInspectionUnchanged(inspected.verify);
+    if (inspected.complete) assertStagedHygiene({ ...inspected, indexChanged });
+    return {
+      status: inspected.complete ? "complete" : "untouched",
       snapshot: inspected.snapshot,
+      witness,
+      verify: inspected.verify,
+    };
+  }
+
+  async function inspectPolishingHandoff(options, settings) {
+    const { status, snapshot, witness } = await inspectHandoff(
+      options,
+      settings,
+    );
+    return Object.freeze({
+      status,
+      snapshot,
+      ...(settings?.requireWitness ? { witness } : {}),
     });
   }
 
-  async function stagePolishingHandoff(options) {
-    const inspected = await inspectPolishingHandoff(options);
-    if (inspected.status === "complete") {
-      return inspected.snapshot;
-    }
-    const expectedSnapshot = assertSnapshot(options.expectedSnapshot);
-    const hygiene = await inspectContentHygiene({
-      expectedSnapshot,
-      contentFingerprint: options.finalizedFingerprint,
+  async function stagePolishingHandoff(
+    options,
+    acceptedWitness,
+    { scopePaths, discover, checkConfiguration, beforeAdd, stopSignal } = {},
+  ) {
+    const inspected = await inspectHandoff(options, {
+      requireWitness: true,
+      scopePaths,
     });
+    if (inspected.status === "complete") return inspected.snapshot;
+    await checkConfiguration?.(proofGit.inspectPath);
+    const scope = await discover?.(proofGit, createProofBindings);
+    function rejectScopeDrift(drift) {
+      if (!drift) return;
+      const cause = proofError("ERR_POLISHING_COMPLETION_DRIFT");
+      cause.proofDrift = drift;
+      throw cause;
+    }
+    rejectScopeDrift(scope?.drift);
+    if (scope?.unavailable) throw uncertain();
+    const binding = assertHandoffOptions(options);
+    const { expectedSnapshot, finalizedFingerprint, gitModeFingerprint } =
+      binding;
+    let hygiene;
+    try {
+      hygiene = await inspectContentHygiene({
+        expectedSnapshot,
+        contentFingerprint: finalizedFingerprint,
+        gitModeFingerprint,
+      });
+    } catch (cause) {
+      rejectScopeDrift(await scope?.verify());
+      throw cause;
+    }
+    if (hygiene.status === "clean") await beforeAdd?.();
+    rejectScopeDrift(await scope?.verify());
     if (hygiene.status !== "clean") {
       throw new GitSafetyError(
         "Polishing handoff content has whitespace errors; nothing was staged.",
         { code: "ERR_POLISHING_HANDOFF_UNSTAGED_WHITESPACE" },
       );
     }
+    if (
+      (acceptedWitness && !(await acceptedWitness.verify())) ||
+      !(await inspected.witness.verify()) ||
+      !(await inspected.verify())
+    )
+      throw uncertain();
+    // Honor stops observed during these reads without canceling a started add.
+    stopSignal?.throwIfAborted();
     await runGit(expectedSnapshot.projectPath, [
       ...HANDOFF_GIT_PREFIX,
       "add",
       "-A",
     ]);
-    const completed = await inspectComplete(
-      expectedSnapshot,
-      options.finalizedFingerprint,
-    );
+    const completed = await inspectComplete(binding);
     if (!completed.complete) {
       throw new GitSafetyError("Polishing handoff is incomplete.", {
         code: "ERR_POLISHING_HANDOFF_INCOMPLETE",
       });
     }
+    assertStagedHygiene({
+      ...completed,
+      indexChanged:
+        completed.snapshot.indexFingerprint !==
+        expectedSnapshot.indexFingerprint,
+    });
     return completed.snapshot;
   }
 

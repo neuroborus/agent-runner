@@ -2,7 +2,11 @@
 // keeps its own host guard and fails closed elsewhere.
 
 // Process facts.
-export { readProcessIdentity, readProcessNamespace } from "./linux-process.js";
+export {
+  processIsAlive,
+  readProcessIdentity,
+  readProcessNamespace,
+} from "./process-facts/index.js";
 
 export {
   createOwnershipDiagnostic,
@@ -12,9 +16,13 @@ export {
 
 // Owned processes.
 export {
+  argumentCapacityFromAuxv,
   assertOwnedProcessLauncherProtected,
+  BUBBLEWRAP_CANDIDATES,
   executeOwnedProcess,
   inspectOwnedSessionProcesses,
+  ownedArgumentCapacity,
+  ownedArgumentVectorBytes,
   resolveOwnedProcessLauncher,
   spawnOwnedProcess,
   terminateOwnedProcess,
@@ -27,6 +35,12 @@ export {
   resolveIsolationLauncher,
   verifyIsolationLauncher,
 } from "./linux-isolation.js";
+
+export { withScratchRetirement } from "./linux-directory-move.js";
+export {
+  bindScratchExecutable,
+  verifyScratchExecutable,
+} from "./linux-scratch-executable.js";
 
 // Process-group signalling is unavailable on Windows hosts.
 export const PROCESS_GROUPS_AVAILABLE = process.platform !== "win32";

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { ChildProcess } from "node:child_process";
+import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import nativeFilesystem, {
   constants,
@@ -13,9 +13,9 @@ import nativeFilesystem, {
 import {
   appendFile,
   copyFile,
+  cp,
   link,
   mkdir,
-  mkdtemp,
   open,
   readFile,
   readdir,
@@ -27,9 +27,9 @@ import {
 } from "node:fs/promises";
 import filesystem from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { promisify } from "node:util";
 
 import {
   createPlanAuthoringState,
@@ -43,125 +43,38 @@ import {
 import {
   createOwnershipDiagnostic,
   readProcessIdentity,
-  resolveOwnedProcessLauncher,
-  spawnOwnedProcess,
-  terminateOwnedProcess,
 } from "../../src/platform/index.js";
-import { createStopMonitor } from "../../src/runner/stops.js";
-import { inspectTrustedRequirements } from "../../src/runner/trusted-requirements.js";
-import {
-  createTrustedValidationService,
-  createTrustedValidationSnapshot,
-  runExactCommand,
-} from "../../src/trusted-validation/index.js";
-import { sandboxTrustedCommand } from "../../src/trusted-validation/execution.js";
 
 import {
   createRunStore,
   RunObservationBusyError,
 } from "../../src/state/index.js";
 import { createStateJournal } from "../../src/state/journal.js";
+import {
+  collectProjection,
+  createProjection,
+} from "../../src/state/projections.js";
 import { createRunner } from "../../src/runner/index.js";
 import { createMcpControlPlane } from "../../src/mcp/index.js";
 import { main } from "../../src/index.js";
-
-async function fixture(
-  t,
-  { pipelineId = "plan-execution", runInput = {}, ...options } = {},
-) {
-  const root = await mkdtemp(join(tmpdir(), "agent-runner-checkpoint-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const input = {
-    pipelineId,
-    pipelineStateVersion: 1,
-    projectPath: join(root, "project"),
-    taskPath: join(root, "task"),
-    roles: { worker: { backend: "codex", model: "base" } },
-    pipelineState: { workflowState: "IMPLEMENT" },
-    ...runInput,
-  };
-  await Promise.all([mkdir(input.projectPath), mkdir(input.taskPath)]);
-  const stateRoot = join(root, "state");
-  const store = createRunStore({ stateRoot, ...options });
-  const created = await store.createRun(input);
-  t.after(() => created.lease.release().catch(() => {}));
-  return { store, created, input, stateRoot };
-}
-
-// Count decoding separately from full state validation's project-path access.
-// No elapsed-time assertions or production cache-inspection API are needed.
-function eventDecodes(t, onEvent = () => {}) {
-  const parse = JSON.parse;
-  const revisions = [];
-  const normalized = [];
-  Object.defineProperty(revisions, "normalized", { value: normalized });
-  t.mock.method(JSON, "parse", (...args) => {
-    const value = parse(...args);
-    if (value?.state?.runId && value?.recordedAt) {
-      revisions.push(value.revision);
-      onEvent(value);
-      const projectPath = value.state.projectPath;
-      let inspected = false;
-      Object.defineProperty(value.state, "projectPath", {
-        enumerable: true,
-        get() {
-          if (!inspected) normalized.push(value.revision);
-          inspected = true;
-          return projectPath;
-        },
-      });
-    }
-    return value;
-  });
-  return revisions;
-}
-
-async function seedActivities(f, count, message, base = f.created.state) {
-  const expected = [];
-  const segments = [""];
-  let latest;
-  for (let index = 0; index <= count; index += 1) {
-    const revision = base.revision + index + 1;
-    latest = { ...base, revision, counters: { rounds: index + 1 } };
-    const activity =
-      index === count
-        ? null
-        : {
-            actor: "runner",
-            phase: "run",
-            kind: "recorded",
-            message,
-          };
-    if (activity)
-      expected.push({ revision, recordedAt: latest.updatedAt, ...activity });
-    const segment = Math.floor(index / 100);
-    segments[segment] =
-      (segments[segment] ?? "") +
-      `${JSON.stringify({
-        schemaVersion: latest.schemaVersion,
-        revision,
-        runId: latest.runId,
-        recordedAt: latest.updatedAt,
-        state: latest,
-        activity,
-      })}\n`;
-  }
-  for (const [index, source] of segments.entries())
-    await appendFile(
-      join(
-        f.created.directoryPath,
-        index === 0
-          ? "events.jsonl"
-          : `events-${String(index).padStart(6, "0")}.jsonl`,
-      ),
-      source,
-    );
-  await writeFile(
-    join(f.created.directoryPath, "state.json"),
-    JSON.stringify(latest),
-  );
-  return { expected, latest };
-}
+import {
+  concurrentActivity,
+  eventDecodes,
+  journalFixture as fixture,
+  pageEntries,
+  publishActivity,
+  publishDuringStreams,
+  readCanonicalFiles,
+  seedActivities,
+} from "./journal-checkpoint-support.js";
+import {
+  boundary,
+  monitoredRegistrationCase,
+  preparationFixture,
+  publishDuringCustodyChecks,
+  publishedCustodyActivityCase,
+  settleUnstartedPreparation,
+} from "./preparation-custody-support.js";
 
 test("repeated control claims preserve unchanged journal certification during warm and cold reads", async (t) => {
   let publications = 0;
@@ -649,6 +562,107 @@ test("tail repair rejects changed original proof and unverified post-truncation 
   }
 });
 
+const wideProjectionMessage = "\u{1f642}".repeat(500);
+
+function projectionRecord(revision, message = "Recorded.") {
+  return {
+    revision,
+    recordedAt: "2025-01-01T00:00:00.000Z",
+    actor: "runner",
+    phase: "run",
+    kind: "recorded",
+    message,
+  };
+}
+
+function collectRecords(projection, ...records) {
+  for (const { revision, recordedAt, ...activity } of records) {
+    collectProjection(projection, {
+      revision,
+      recordedAt,
+      state: {
+        pipelineId: "plan-execution",
+        pipelineState: { workflowState: "IMPLEMENT" },
+        pause: null,
+        stopRequest: null,
+      },
+      activity,
+    });
+  }
+}
+
+test("public projection evicts the oldest record after 1,024 activities", () => {
+  const projection = createProjection();
+  const records = Array.from({ length: 1024 }, (_, index) =>
+    projectionRecord(index + 1),
+  );
+  collectRecords(projection, ...records);
+  assert.ok(projection.bytes < 1024 * 1024);
+  assert.equal(projection.afterRevision, 0);
+  assert.deepEqual(projection.activities, records);
+
+  const appended = projectionRecord(1025);
+  collectRecords(projection, appended);
+  assert.equal(projection.afterRevision, 1);
+  assert.deepEqual(projection.activities, [...records.slice(1), appended]);
+});
+
+test("public projection evicts by UTF-8 bytes below the record limit", () => {
+  const projection = createProjection();
+  const records = Array.from({ length: 495 }, (_, index) =>
+    projectionRecord(index + 1, wideProjectionMessage),
+  );
+  // Fill the last 156 message bytes after the serialized record fields.
+  records.push(projectionRecord(496, "\u{1f642}".repeat(39)));
+  collectRecords(projection, ...records);
+  assert.equal(projection.bytes, 1024 * 1024);
+  assert.equal(projection.afterRevision, 0);
+  assert.deepEqual(projection.activities, records);
+
+  const appended = projectionRecord(497, "\u{1f642}");
+  collectRecords(projection, appended);
+  assert.equal(projection.afterRevision, 1);
+  assert.deepEqual(projection.activities, [...records.slice(1), appended]);
+});
+
+test("public projection enforces both caps in one activity sequence", () => {
+  const projection = createProjection();
+  const records = Array.from({ length: 1023 }, (_, index) =>
+    projectionRecord(
+      index + 1,
+      index < 461 ? wideProjectionMessage : "Recorded.",
+    ),
+  );
+  // Reach both limits on revision 1024 with 769 remaining message bytes.
+  records.push(projectionRecord(1024, `${"\u{1f642}".repeat(192)}x`));
+  collectRecords(projection, ...records);
+  assert.equal(projection.bytes, 1024 * 1024);
+  assert.equal(projection.afterRevision, 0);
+  assert.deepEqual(projection.activities, records);
+
+  // The new four-digit revision costs more bytes than either oldest record.
+  const wide = projectionRecord(1025, wideProjectionMessage);
+  collectRecords(projection, wide);
+  assert.equal(projection.afterRevision, 2);
+  assert.deepEqual(projection.activities, [...records.slice(2), wide]);
+
+  const refill = projectionRecord(1026);
+  collectRecords(projection, refill);
+  assert.ok(projection.bytes < 1024 * 1024);
+  assert.equal(projection.afterRevision, 2);
+  assert.deepEqual(projection.activities, [...records.slice(2), wide, refill]);
+
+  const appended = projectionRecord(1027);
+  collectRecords(projection, appended);
+  assert.equal(projection.afterRevision, 3);
+  assert.deepEqual(projection.activities, [
+    ...records.slice(3),
+    wide,
+    refill,
+    appended,
+  ]);
+});
+
 test("bounded checkpoint retention evicts older runs without losing canonical history", async (t) => {
   const { store, created, input } = await fixture(t);
   await store.loadRun(created.state.runId);
@@ -665,79 +679,6 @@ test("bounded checkpoint retention evicts older runs without losing canonical hi
   assert.equal((await store.readPublicActivity(runs[0].runId)).cursor, 1);
   assert.deepEqual(decoded, [1]);
   assert.deepEqual(await store.loadRun(runs[0].runId), runs[0]);
-});
-
-test("checkpoint byte overflow falls back to complete validation", async (t) => {
-  const { store, created } = await fixture(t);
-  await seedActivities({ created }, 1030, "Checkpoint recorded.");
-  const latest = await store.transitionRun(created.lease, {
-    pipelineState: {
-      workflowState: "IMPLEMENT",
-      records: Array(90).fill("x".repeat(100_000)),
-    },
-  });
-  await store.loadRun(latest.runId);
-  const decoded = eventDecodes(t);
-  assert.deepEqual(await store.loadRun(latest.runId), latest);
-  assert.equal(decoded.normalized.length, latest.revision);
-  decoded.normalized.length = 0;
-  assert.equal(
-    (await store.readPublicActivity(latest.runId, { limit: 1 })).activities[0]
-      .revision,
-    1,
-  );
-  assert.equal(
-    decoded.normalized.length,
-    latest.revision,
-    "unretained checkpoints still validate complete history",
-  );
-  await store.recoverRun(created.lease);
-  const progress = await readFile(
-    join(created.directoryPath, "progress.md"),
-    "utf8",
-  );
-  assert.equal(
-    progress.split("\n").filter((line) => line.startsWith("- ")).length,
-    1031,
-  );
-  decoded.normalized.length = 0;
-  const next = await store.transitionRun(created.lease, {
-    counters: { rounds: 2000 },
-  });
-  assert.equal(
-    decoded.normalized.length,
-    next.revision,
-    "unretained operation-local certificates prevent a second historical normalization",
-  );
-  let published;
-  await publishDuringStreams(
-    t,
-    join(created.directoryPath, "events-000010.jsonl"),
-    [1],
-    async () => {
-      // Keep the capture oversized without another large event.
-      published = await store.transitionRun(
-        created.lease,
-        {
-          counters: { rounds: 2001 },
-          pipelineState: { workflowState: "IMPLEMENT" },
-        },
-        { activity: concurrentActivity },
-      );
-    },
-    { afterRead: true },
-  );
-  assert.equal(
-    (await store.readPublicActivity(latest.runId, { limit: 1 })).cursor,
-    1,
-  );
-  const tail = await store.readPublicActivity(latest.runId, {
-    afterRevision: next.revision,
-  });
-  assert.deepEqual(pageEntries(tail), [
-    { revision: published.revision, message: concurrentActivity.message },
-  ]);
-  assert.equal(tail.cursor, published.revision);
 });
 
 test("combined checkpoint bytes evict runs before the entry cap", async (t) => {
@@ -759,59 +700,6 @@ test("combined checkpoint bytes evict runs before the entry cap", async (t) => {
   assert.deepEqual(decoded.normalized, []);
   assert.deepEqual(await store.loadRun(runs[0].runId), runs[0]);
   assert.deepEqual(decoded.normalized, [1]);
-});
-
-test("publication interruption clears projections populated by callback reads at every boundary", async (t) => {
-  const decoded = eventDecodes(t);
-  for (const boundary of [
-    "event-appended",
-    "state-replaced",
-    "progress-replaced",
-  ]) {
-    let interrupt = false;
-    let readDuringPublication;
-    const { store, created } = await fixture(t, {
-      async onTransitionBoundary(point) {
-        if (interrupt && point === boundary) {
-          await readDuringPublication();
-          throw new Error("Interrupted publication.");
-        }
-      },
-    });
-    const { runId } = created.state;
-    await seedActivities({ created }, 1030, "Checkpoint recorded.");
-    readDuringPublication = () => store.readPublicActivity(runId);
-    await readDuringPublication();
-    interrupt = true;
-    await assert.rejects(
-      store.transitionRun(
-        created.lease,
-        { counters: { rounds: 1 } },
-        {
-          activity: {
-            actor: "runner",
-            phase: "run",
-            kind: "recorded",
-            message: "Checkpoint recorded.",
-          },
-        },
-      ),
-      /Interrupted publication/u,
-    );
-    decoded.length = 0;
-    decoded.normalized.length = 0;
-    const page = await readDuringPublication();
-    assert.equal(page.cursor, 50);
-    assert.equal(decoded.normalized.length, 1033);
-    interrupt = false;
-    await rm(join(created.directoryPath, "progress.md"));
-    assert.equal((await store.recoverRun(created.lease)).revision, 1033);
-    assert.match(
-      await readFile(join(created.directoryPath, "progress.md"), "utf8"),
-      /Checkpoint recorded\./u,
-    );
-    assert.deepEqual(await readDuringPublication(), page);
-  }
 });
 
 test("progress and activity revalidate prefix bytes after publication callbacks", async (t) => {
@@ -904,93 +792,573 @@ test("lock-free activity readers see one complete prefix during interrupted stat
   }
 });
 
-const concurrentActivity = {
-  actor: "worker",
-  phase: "implement",
-  kind: "summary",
-  message: "Candidate updated.",
-};
-
-function pageEntries(page) {
-  return page.activities.map(({ revision, message }) => ({
-    revision,
-    message,
-  }));
+function authoringFixture(t, options = {}) {
+  return fixture(t, {
+    ...options,
+    pipelineId: "plan-authoring",
+    runInput: {
+      pipelineStateVersion: planAuthoringPipeline.stateVersion,
+      roles: Object.fromEntries(
+        planAuthoringPipeline.roles.map((role) => [role, { backend: "codex" }]),
+      ),
+      pipelineState: createPlanAuthoringState(),
+    },
+  });
 }
 
-// Publish through the lease owner once each selected stream has taken its
-// opening observation of the active segment, before it reads (or immediately
-// after the selected read captures its bytes when afterRead is set). Loading a
-// snapshot or an extension proof observes that segment twice, and each stream
-// observes it when opening and closing, so the three bounded drains open at
-// observations three, seven and eleven. Writer observations are excluded.
-async function publishDuringStreams(
-  t,
-  path,
-  openings,
-  publish,
-  { afterRead = false, isPublishing = () => false } = {},
-) {
-  const metadata = await stat(path, { bigint: true });
-  const handle = await open(path, "r");
-  const prototype = Object.getPrototypeOf(handle);
-  await handle.close();
-  const nativeStat = prototype.stat;
-  const nativeRead = prototype.read;
-  let observations = 0;
-  let publishing = false;
-  let stream = null;
-  t.mock.method(prototype, "stat", async function (...args) {
-    const observation = await nativeStat.apply(this, args);
-    if (
-      !publishing &&
-      !isPublishing() &&
-      args[0]?.bigint &&
-      observation.ino === metadata.ino &&
-      openings.includes(++observations)
-    )
-      stream = this;
-    return observation;
+test("public lease observations leave an in-flight publication to its owner", async (t) => {
+  const linked = Promise.withResolvers();
+  const settle = Promise.withResolvers();
+  let leasePath;
+  const { store, created, stateRoot } = await authoringFixture(t, {
+    async onLeasePublicationBoundary({ filePath, phase }) {
+      if (filePath === leasePath && phase === "published") {
+        linked.resolve();
+        await settle.promise;
+      }
+    },
   });
-  t.mock.method(prototype, "read", async function (...args) {
-    if (this !== stream) return nativeRead.apply(this, args);
-    // Claim the selected read before awaiting I/O.
-    stream = null;
-    const captured = afterRead ? await nativeRead.apply(this, args) : null;
-    publishing = true;
-    try {
-      await publish();
-    } finally {
-      publishing = false;
+  const { directoryPath } = created;
+  const { runId } = created.state;
+  await created.lease.release();
+  leasePath = join(directoryPath, ".lease");
+  const acquisition = store.acquireRunLease(runId);
+  const observer = createRunStore({ stateRoot });
+  const probe = Promise.withResolvers();
+  let watching = false;
+  const control = createMcpControlPlane({
+    runner: createRunner({ runStore: observer }),
+    runStore: {
+      ...observer,
+      waitForRunChange(...args) {
+        watching = true;
+        return observer.waitForRunChange(...args);
+      },
+    },
+  });
+  const abort = new AbortController();
+  let waiting;
+  try {
+    await Promise.race([linked.promise, acquisition]);
+    const temporaryName = (await readdir(directoryPath)).find((name) =>
+      name.startsWith("..lease.publish."),
+    );
+    assert.ok(temporaryName);
+    const temporaryPath = join(directoryPath, temporaryName);
+    const unexpected = join(directoryPath, "unexpected-lease-link");
+    const lstat = filesystem.lstat;
+    let addLink;
+    const inspection = t.mock.method(
+      filesystem,
+      "lstat",
+      async (path, ...args) => {
+        if (path === temporaryPath && addLink === "before") {
+          addLink = undefined;
+          await link(leasePath, unexpected);
+        }
+        const stats = await lstat(path, ...args);
+        if (path === temporaryPath && addLink === "after") {
+          addLink = undefined;
+          await link(leasePath, unexpected);
+        }
+        if (watching && path === temporaryPath) probe.resolve();
+        return stats;
+      },
+    );
+    syncBuiltinESMExports();
+    t.after(() => {
+      inspection.mock.restore();
+      syncBuiltinESMExports();
+    });
+
+    const before = await stat(leasePath, { bigint: true });
+    assert.equal(before.nlink, 2n);
+    const status = await control.runStatus({ runId });
+    assert.equal(status.execution.leaseOwner, "unverifiable");
+    const timedOut = await control.runWait({ runId, cursor: 1, timeoutMs: 0 });
+    assert.equal(timedOut.timedOut, true);
+    assert.equal(timedOut.execution.leaseOwner, "unverifiable");
+    waiting = control.runWait(
+      { runId, cursor: 1, timeoutMs: 10_000 },
+      { signal: abort.signal },
+    );
+    await Promise.race([probe.promise, waiting]);
+    abort.abort();
+    await assert.rejects(waiting, { name: "AbortError" });
+    for (const path of [leasePath, temporaryPath]) {
+      const after = await stat(path, { bigint: true });
+      assert.equal(after.ino, before.ino);
+      assert.equal(after.nlink, 2n);
     }
-    return captured ?? nativeRead.apply(this, args);
+
+    for (const timing of ["before", "after"]) {
+      addLink = timing;
+      try {
+        await assert.rejects(
+          control.runStatus({ runId }),
+          { code: "ERR_UNSAFE_STATE_FILE" },
+          `Added a third link ${timing} the temporary path observation.`,
+        );
+        for (const path of [leasePath, temporaryPath, unexpected]) {
+          const after = await stat(path, { bigint: true });
+          assert.equal(after.ino, before.ino);
+          assert.equal(after.nlink, 3n);
+        }
+      } finally {
+        addLink = undefined;
+        await rm(unexpected, { force: true });
+      }
+    }
+
+    settle.resolve();
+    await acquisition;
+    await assert.rejects(stat(temporaryPath), { code: "ENOENT" });
+    const settled = await control.runStatus({ runId });
+    assert.equal(settled.execution.leaseOwner, "live");
+    await link(leasePath, unexpected);
+    try {
+      await assert.rejects(control.runStatus({ runId }), {
+        code: "ERR_UNSAFE_STATE_FILE",
+      });
+      assert.equal((await stat(unexpected)).nlink, 2);
+    } finally {
+      await rm(unexpected);
+    }
+  } finally {
+    abort.abort();
+    await waiting?.catch(() => {});
+    settle.resolve();
+    await (await acquisition).release();
+  }
+});
+
+function interceptOpen(t, intercept) {
+  const nativeOpen = filesystem.open;
+  const mocked = t.mock.method(filesystem, "open", (path, flags, mode) =>
+    intercept(path, flags, () => nativeOpen(path, flags, mode)),
+  );
+  syncBuiltinESMExports();
+  t.after(() => {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
   });
-  return prototype;
 }
 
-function publishActivity(store, created, rounds) {
-  return store.transitionRun(
-    created.lease,
-    { counters: { rounds } },
-    { activity: concurrentActivity },
-  );
+function replaceOnSnapshotStat(t, { created }, replace, afterOpen = () => {}) {
+  const path = join(created.directoryPath, "state.json");
+  let pending = 0;
+  let replacing = false;
+  let replacements = 0;
+  interceptOpen(t, async (filePath, _flags, openFile) => {
+    const handle = await openFile();
+    if (replacing) return handle;
+    afterOpen(filePath, handle);
+    if (filePath === path && pending > 0) {
+      const handleStat = handle.stat.bind(handle);
+      const readFile = handle.readFile.bind(handle);
+      let detached = false;
+      t.mock.method(handle, "stat", async (...args) => {
+        if (detached || replacing || pending === 0) return handleStat(...args);
+        pending -= 1;
+        replacing = true;
+        try {
+          await replace(++replacements, handle);
+          const observed = await handleStat(...args);
+          assert.equal(Number(observed.nlink), 0);
+          detached = true;
+          return observed;
+        } finally {
+          replacing = false;
+        }
+      });
+      t.mock.method(handle, "readFile", (...args) => {
+        // A successful predecessor read leaves the real successor in place.
+        if (detached) pending = 0;
+        return readFile(...args);
+      });
+    }
+    return handle;
+  });
+  return {
+    arm: (count = 1) => {
+      pending = count;
+    },
+    get replacements() {
+      return replacements;
+    },
+  };
 }
 
-async function readCanonicalFiles(directory) {
-  const names = (await readdir(directory))
-    .filter(
-      (name) =>
-        ["state.json", "progress.md", ".preparation-custody.jsonl"].includes(
-          name,
-        ) || /^events(?:-[0-9]+)?\.jsonl$/u.test(name),
-    )
-    .sort();
-  return Promise.all(
-    names.map(async (name) => [
-      name,
-      await readFile(join(directory, name), "utf8"),
-    ]),
+test("public snapshot observations retain a publication that exhausts strict admission", async (t) => {
+  const f = await authoringFixture(t);
+  const { store, created, stateRoot } = f;
+  const { runId } = created.state;
+  const path = join(created.directoryPath, "state.json");
+  const observer = createRunStore({ stateRoot });
+  let published;
+  let canonical;
+  const race = replaceOnSnapshotStat(t, f, async (count) => {
+    published = await store.transitionRun(
+      created.lease,
+      {
+        counters: { revisionRounds: count },
+        ...(count === 8
+          ? {
+              pause: {
+                reason: "workspace_changed",
+                code: "ERR_WORKSPACE_DRIFT",
+              },
+              pipelineState: {
+                ...created.state.pipelineState,
+                workflowState: "WAITING_FOR_USER",
+              },
+            }
+          : {}),
+      },
+      { activity: concurrentActivity },
+    );
+    canonical = await readCanonicalFiles(created.directoryPath);
+  });
+  const names = (await readdir(stateRoot, { recursive: true })).sort();
+  race.arm(5);
+  await assert.rejects(observer.acquireRunLease(runId), {
+    code: "ERR_UNSAFE_STATE_FILE",
+    message: `Managed state path is not a regular file: ${path}.`,
+  });
+  assert.equal(race.replacements, 5);
+  assert.equal(published.revision, 6);
+
+  const runner = createRunner({ runStore: observer });
+  const control = createMcpControlPlane({ runner, runStore: observer });
+  const progress = [];
+  race.arm(5);
+  const waited = await control.runWait(
+    { runId, cursor: 5, timeoutMs: 0, progress: true },
+    {
+      progressToken: "test-wait",
+      notify: async ({ params }) => progress.push(params.progress),
+    },
   );
+  assert.equal(race.replacements, 6);
+  assert.equal(waited.revision, published.revision);
+  assert.equal(waited.activityCursor, 7);
+  assert.deepEqual(progress, [6, 7]);
+
+  const activityControl = createMcpControlPlane({
+    runner,
+    runStore: {
+      ...observer,
+      readPublicActivity(...args) {
+        race.arm();
+        return observer.readPublicActivity(...args);
+      },
+    },
+  });
+  const page = await activityControl.runActivity({
+    runId,
+    cursor: 7,
+    limit: 1,
+  });
+  assert.equal(race.replacements, 7);
+  assert.equal(page.cursor, published.revision);
+  assert.deepEqual(pageEntries(page), [
+    { revision: 8, message: concurrentActivity.message },
+  ]);
+
+  race.arm();
+  let output = "";
+  assert.equal(
+    await main(["status", "--run", runId], {
+      runner,
+      stdout: { write: (chunk) => (output += chunk) },
+      stderr: { write: (chunk) => assert.fail(chunk) },
+    }),
+    0,
+  );
+  assert.equal(race.replacements, 8);
+  assert.match(output, /State: WAITING_FOR_USER\n/u);
+  assert.deepEqual(await readCanonicalFiles(created.directoryPath), canonical);
+  assert.deepEqual(
+    (await readdir(stateRoot, { recursive: true })).sort(),
+    names,
+  );
+});
+
+for (const timing of ["wake", "deadline"]) {
+  test(`an observation wait reads a detached snapshot on ${timing}`, async (t) => {
+    const f = await fixture(t);
+    const { store, created, stateRoot } = f;
+    const { runId } = created.state;
+    const observer = createRunStore({ stateRoot });
+    const race = replaceOnSnapshotStat(t, f, () =>
+      publishActivity(store, created, 1),
+    );
+    const inspected = Promise.withResolvers();
+    const watch = nativeFilesystem.watch;
+    const lstat = filesystem.lstat;
+    const custody = join(created.directoryPath, ".preparation-custody.jsonl");
+    let reads = 0;
+    // Let the initial read and the post-registration check see revision one.
+    // Drive the subsequent wake or clock deadline after the latter has replayed.
+    const stats = t.mock.method(filesystem, "lstat", (path, ...args) => {
+      if (path === custody && ++reads === 2) inspected.resolve();
+      return lstat(path, ...args);
+    });
+    let wake;
+    const watches = t.mock.method(
+      nativeFilesystem,
+      "watch",
+      (path, options, onChange) => {
+        wake = onChange;
+        return watch(path, options, () => {});
+      },
+    );
+    syncBuiltinESMExports();
+    t.after(() => {
+      stats.mock.restore();
+      watches.mock.restore();
+      syncBuiltinESMExports();
+    });
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const abort = new AbortController();
+    const waiting = observer.waitForRunChange(runId, {
+      afterRevision: 1,
+      timeoutMs: 1000,
+      signal: abort.signal,
+      observe: true,
+    });
+    t.after(async () => {
+      abort.abort();
+      await waiting.catch(() => {});
+    });
+    await Promise.race([inspected.promise, waiting]);
+    race.arm(5);
+    if (timing === "wake") wake("rename", "state.json");
+    else t.mock.timers.tick(1000);
+    assert.equal((await waiting).revision, 2);
+    assert.equal(race.replacements, 1);
+  });
+}
+
+test("cold public status rejects a different directory with the same snapshot and history", async (t) => {
+  const f = await authoringFixture(t);
+  const { store, created, stateRoot } = f;
+  const directory = created.directoryPath;
+  const observer = createRunStore({ stateRoot });
+  const control = createMcpControlPlane({
+    runner: createRunner({ runStore: observer }),
+    runStore: observer,
+  });
+  const race = replaceOnSnapshotStat(t, f, async () => {
+    await publishActivity(store, created, 1);
+    await cp(directory, directory + ".copy", { recursive: true });
+    await rename(directory, directory + ".original");
+    await rename(directory + ".copy", directory);
+  });
+  race.arm();
+  await assert.rejects(control.runStatus({ runId: created.state.runId }), {
+    code: "ERR_INVALID_EVENT_LOG",
+  });
+  assert.equal(race.replacements, 1);
+});
+
+test("history from a detached snapshot binds migration proof to the original journal", async (t) => {
+  const proof = { checkpoint: "recorded predecessor" };
+  const assertProposedTransition = (_previous, _next, activity) =>
+    activity?.kind === concurrentActivity.kind ? proof : null;
+  const f = await fixture(t, { assertProposedTransition });
+  const { store, created, stateRoot } = f;
+  const { runId } = created.state;
+  const path = join(created.directoryPath, "events.jsonl");
+  await publishActivity(store, created, 1);
+  const race = replaceOnSnapshotStat(t, f, () =>
+    store.migrateRun(
+      created.lease,
+      {
+        pipelineStateVersion: 2,
+        pipelineState: created.state.pipelineState,
+      },
+      {
+        activity: {
+          actor: "runner",
+          phase: "runtime",
+          kind: "migrated",
+          message: "Migrated the saved checkpoint.",
+        },
+      },
+    ),
+  );
+  race.arm();
+  const history = await createRunStore({
+    stateRoot,
+    assertProposedTransition,
+  }).loadRunHistory(runId, {
+    observe: true,
+    stream: true,
+    includeMigrationProof: true,
+  });
+  assert.equal(race.replacements, 1);
+  assert.equal(history.run.revision, 3);
+  const events = await Array.fromAsync(history.events);
+  assert.equal(events.at(-2).migrationProof, undefined);
+  assert.deepEqual(events.at(-1).migrationProof, proof);
+  await copyFile(path, path + ".replacement");
+  await rename(path + ".replacement", path);
+  await assert.rejects(Array.fromAsync(history.events), {
+    code: "ERR_INVALID_EVENT_LOG",
+  });
+});
+
+for (const change of ["rewrite", "replacement", "predecessor", "successor"]) {
+  test(`detached observation rejects snapshot ${change} during certification`, async (t) => {
+    const f = await fixture(t);
+    const { store, created, stateRoot } = f;
+    const path = join(created.directoryPath, "state.json");
+    const { runId } = created.state;
+    const changed = (state) =>
+      `${JSON.stringify({ ...state, counters: { rounds: 9 } }, null, 2)}\n`;
+    let duringReplay;
+    let mutated;
+    if (change === "rewrite") {
+      const lstat = filesystem.lstat;
+      const observed = t.mock.method(
+        filesystem,
+        "lstat",
+        async (filePath, ...args) => {
+          const stats = await lstat(filePath, ...args);
+          if (filePath === path && args[0]?.bigint && mutated)
+            stats.ctimeNs = 2n;
+          return stats;
+        },
+      );
+      syncBuiltinESMExports();
+      t.after(() => {
+        observed.mock.restore();
+        syncBuiltinESMExports();
+      });
+    }
+    const race = replaceOnSnapshotStat(
+      t,
+      f,
+      async () => {
+        const published = await publishActivity(store, created, 1);
+        if (change === "predecessor") {
+          await predecessor.writeFile(changed(created.state));
+        } else if (change === "successor") {
+          await writeFile(path, changed(published));
+        } else {
+          await utimes(path, 10, 10);
+          duringReplay = async () => {
+            if (change === "replacement") {
+              await copyFile(path, path + ".replacement");
+              await rename(path + ".replacement", path);
+              return;
+            }
+            const before = await stat(path, { bigint: true });
+            await writeFile(path, changed(published));
+            await utimes(path, 10, 10);
+            const after = await stat(path, { bigint: true });
+            for (const field of [
+              "dev",
+              "ino",
+              "nlink",
+              "mode",
+              "size",
+              "mtimeNs",
+            ])
+              assert.equal(after[field], before[field]);
+          };
+        }
+      },
+      (filePath, handle) => {
+        if (filePath === path && change === "rewrite" && duringReplay) {
+          // Keep the real rewrite and filesystem identity. Control only the
+          // observed change time so filesystem clock granularity cannot race it.
+          const stat = handle.stat.bind(handle);
+          t.mock.method(handle, "stat", async (...args) => {
+            const stats = await stat(...args);
+            stats.ctimeNs = mutated ? 2n : 1n;
+            return stats;
+          });
+        }
+        if (
+          !duringReplay ||
+          filePath !== join(created.directoryPath, "events.jsonl")
+        )
+          return;
+        const read = handle.read.bind(handle);
+        t.mock.method(handle, "read", async (...args) => {
+          if (duringReplay) {
+            const changeFile = duringReplay;
+            duringReplay = null;
+            await changeFile();
+            mutated = true;
+          }
+          return read(...args);
+        });
+      },
+    );
+    const predecessor =
+      change === "predecessor" ? await open(path, "r+") : null;
+    try {
+      race.arm();
+      await assert.rejects(
+        createRunStore({ stateRoot }).loadRun(runId, { observe: true }),
+        {
+          code: ["predecessor", "successor"].includes(change)
+            ? "ERR_INVALID_RUN_STATE"
+            : "ERR_UNSAFE_STATE_FILE",
+        },
+      );
+      assert.equal(race.replacements, 1);
+      if (["rewrite", "replacement"].includes(change))
+        assert.equal(mutated, true);
+    } finally {
+      await predecessor?.close();
+    }
+  });
+}
+
+for (const substitute of ["fifo", "hard link", "unmatched zero-link file"]) {
+  test(`observation rejects a substituted ${substitute} before reading bytes`, async (t) => {
+    const { created, stateRoot } = await fixture(t);
+    const path = join(created.directoryPath, "state.json");
+    const source = await readFile(path);
+    let opens = 0;
+    interceptOpen(t, async (filePath, flags, openFile) => {
+      if (filePath !== path) return openFile();
+      opens += 1;
+      assert.equal(
+        flags,
+        constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW,
+      );
+      // Substitute after the canonical path's lstat and before the actual open.
+      if (substitute === "fifo") {
+        await rename(path, path + ".original");
+        await promisify(execFile)("mkfifo", [path]);
+      } else {
+        await writeFile(path + ".replacement", source);
+        await rename(path + ".replacement", path);
+        if (substitute === "hard link") await link(path, path + ".link");
+      }
+      const handle = await openFile();
+      const read = () => assert.fail("Unsafe snapshot bytes read.");
+      t.mock.method(handle, "readFile", read);
+      t.mock.method(handle, "read", read);
+      if (substitute === "unmatched zero-link file") {
+        await writeFile(path + ".canonical", source);
+        await rename(path + ".canonical", path);
+      }
+      return handle;
+    });
+    await assert.rejects(
+      createRunStore({ stateRoot }).loadRun(created.state.runId, {
+        observe: true,
+      }),
+      { code: "ERR_UNSAFE_STATE_FILE" },
+    );
+    assert.equal(opens, substitute === "unmatched zero-link file" ? 5 : 1);
+  });
 }
 
 test("an unstable full scan retains its consumed prefix without granting mutation authority", async (t) => {
@@ -1060,7 +1428,7 @@ for (const mode of ["cold", "evicted"]) {
       () => publishActivity(store, created, 1),
       { afterRead: true },
     );
-    const page = await observer.readPublicActivity(runId);
+    const page = await observer.readPublicActivity(runId, { observe: true });
     assert.deepEqual(pageEntries(page), [
       { revision: 1, message: "Run created." },
       { revision: 2, message: concurrentActivity.message },
@@ -1359,19 +1727,7 @@ for (const mode of [
   "recertification",
 ]) {
   test(`MCP waits retain their activity proof through a second concurrent publication: ${mode}`, async (t) => {
-    const { store, created, input, stateRoot } = await fixture(t, {
-      pipelineId: "plan-authoring",
-      runInput: {
-        pipelineStateVersion: planAuthoringPipeline.stateVersion,
-        roles: Object.fromEntries(
-          planAuthoringPipeline.roles.map((role) => [
-            role,
-            { backend: "codex" },
-          ]),
-        ),
-        pipelineState: createPlanAuthoringState(),
-      },
-    });
+    const { store, created, input, stateRoot } = await authoringFixture(t);
     const { runId } = created.state;
     const held = mode === "held-cold";
     const observer = createRunStore({ stateRoot });
@@ -1480,6 +1836,7 @@ for (const mode of [
     });
     if (held) {
       await Promise.race([watching.promise, waiting]);
+      assert.deepEqual(await readdir(stateRoot), ["runs"]);
       try {
         await store.transitionRun(
           created.lease,
@@ -1750,377 +2107,6 @@ for (const failure of [
   });
 }
 
-test("bounded public projections preserve overflowed history, gaps, segments, and exact progress", async (t) => {
-  const decoded = eventDecodes(t);
-  for (const [count, message] of [
-    [1030, "Checkpoint recorded."],
-    [600, "\u{1f642}".repeat(500)],
-    [1030, "\u{1f642}".repeat(500)],
-  ]) {
-    const { store, created, stateRoot, input } = await fixture(t);
-    const { runId } = created.state;
-    await store.loadRun(runId);
-    const expected = [
-      {
-        revision: 1,
-        recordedAt: created.state.updatedAt,
-        actor: "runner",
-        phase: "run",
-        kind: "created",
-        message: "Run created.",
-      },
-    ];
-    const seeded = await seedActivities({ store, created }, count, message);
-    expected.push(...seeded.expected);
-    assert.equal((await store.loadRun(runId)).revision, count + 2);
-    decoded.length = 0;
-    decoded.normalized.length = 0;
-    assert.deepEqual(
-      await store.readPublicActivity(runId, {
-        afterRevision: count - 1,
-        limit: 1,
-      }),
-      { activities: [expected[count - 1]], cursor: count },
-    );
-    assert.deepEqual(
-      await store.readPublicActivity(runId, {
-        afterRevision: count,
-        limit: 1,
-      }),
-      { activities: [expected[count]], cursor: count + 1 },
-    );
-    assert.deepEqual(
-      await store.readPublicActivity(runId, { afterRevision: count }),
-      { activities: [expected[count]], cursor: count + 2 },
-    );
-    assert.deepEqual(
-      await store.readPublicActivity(runId, { afterRevision: count + 1 }),
-      { activities: [], cursor: count + 2 },
-    );
-    assert.deepEqual(decoded, [], "recent pages reuse bounded projections");
-    assert.deepEqual(await store.readPublicActivity(runId, { limit: 2 }), {
-      activities: expected.slice(0, 2),
-      cursor: 2,
-    });
-    assert.equal(
-      decoded.length,
-      count + 2,
-      "even early pages prove the complete prefix",
-    );
-    assert.deepEqual(
-      decoded.normalized,
-      [],
-      "certified history is decoded without full normalization",
-    );
-    const progressPath = join(created.directoryPath, "progress.md");
-    await writeFile(progressPath, "Stale progress.\n");
-    await store.recoverRun(created.lease);
-    assert.equal(
-      await readFile(progressPath, "utf8"),
-      [
-        "# Agent Runner Progress",
-        "",
-        `Run: \`${runId}\``,
-        `Pipeline: \`${created.state.pipelineId}\``,
-        `Revision: ${count + 2}`,
-        "",
-        "## Activity",
-        "",
-        "",
-      ].join("\n") +
-        expected
-          .map(
-            (activity) =>
-              `- ${activity.recordedAt} — ${activity.actor}/${activity.phase}/${activity.kind}: ${activity.message}\n`,
-          )
-          .join(""),
-    );
-    assert.deepEqual(decoded.normalized, []);
-    if (message === "Checkpoint recorded.") {
-      await writeFile(
-        join(created.directoryPath, "state.json"),
-        JSON.stringify(created.state),
-      );
-      await store.recoverRun(created.lease);
-      assert.equal(decoded.normalized.length, count + 2);
-      decoded.normalized.length = 0;
-      assert.deepEqual(await store.readPublicActivity(runId, { limit: 2 }), {
-        activities: expected.slice(0, 2),
-        cursor: 2,
-      });
-      assert.deepEqual(decoded.normalized, []);
-    }
-    const cold = createRunStore({ stateRoot });
-    assert.deepEqual(await cold.readPublicActivity(runId, { limit: 2 }), {
-      activities: expected.slice(0, 2),
-      cursor: 2,
-    });
-    assert.equal(decoded.normalized.length, count + 2);
-    for (let index = 0; index < 8; index += 1) {
-      const other = await store.createRun(input);
-      await other.lease.release();
-    }
-    decoded.normalized.length = 0;
-    assert.deepEqual(await store.readPublicActivity(runId, { limit: 2 }), {
-      activities: expected.slice(0, 2),
-      cursor: 2,
-    });
-    assert.equal(
-      decoded.normalized.length,
-      count + 2,
-      "evicted coverage is revalidated",
-    );
-    for (let round = 1; round <= 2; round += 1) {
-      decoded.normalized.length = 0;
-      const next = await store.transitionRun(created.lease, {
-        counters: { rounds: count + round + 1 },
-      });
-      assert.deepEqual(
-        decoded.normalized,
-        [next.revision],
-        "only appended states require semantic validation",
-      );
-    }
-    if (message === "Checkpoint recorded.") {
-      await appendFile(
-        join(created.directoryPath, "events-000010.jsonl"),
-        '{"partial":',
-      );
-      decoded.normalized.length = 0;
-      assert.deepEqual(await store.readPublicActivity(runId, { limit: 2 }), {
-        activities: expected.slice(0, 2),
-        cursor: 2,
-      });
-      assert.equal(
-        decoded.normalized.length,
-        0,
-        "complete consumed bytes retain operation-local proof",
-      );
-      decoded.normalized.length = 0;
-      await store.readPublicActivity(runId, { limit: 2 });
-      assert.equal(
-        decoded.normalized.length,
-        count + 4,
-        "partial tails are never cached",
-      );
-      await store.recoverRun(created.lease);
-    }
-    const history = await store.loadRunHistory(runId);
-    assert.deepEqual(
-      history.events.map((event) => event.revision),
-      Array.from({ length: count + 4 }, (_, index) => index + 1),
-    );
-  }
-});
-
-test("overflow operations establish missing proof and reject unavailable evidence before publishing", async (t) => {
-  for (const phase of [
-    "transient",
-    "persistent",
-    "stream",
-    "callback",
-    "snapshot",
-    "control",
-  ]) {
-    await t.test(phase, async (t) => {
-      let unavailable = 0;
-      let callback = false;
-      let afterPublication = false;
-      let publishing = false;
-      let publications = 0;
-      const f = await fixture(t, {
-        onLeasePublicationBoundary: async ({ filePath, phase }) => {
-          if (filePath.includes("/.mutation-") && phase === "published")
-            publications += 1;
-        },
-        async onTransitionBoundary(boundary) {
-          if (callback && boundary === "progress-replaced") {
-            afterPublication = true;
-            if (phase === "callback") unavailable = Infinity;
-          }
-        },
-      });
-      await seedActivities(f, 1030, "Checkpoint recorded.");
-      await f.store.recoverRun(f.created.lease);
-      const { runId } = f.created.state;
-      const progressPath = join(f.created.directoryPath, "progress.md");
-      const progress = await readFile(progressPath, "utf8");
-      const nativeLstat = filesystem.lstat;
-      const observation = t.mock.method(
-        filesystem,
-        "lstat",
-        async (path, options) => {
-          const metadata = await nativeLstat(path, options);
-          if (
-            phase === "snapshot" &&
-            afterPublication &&
-            path.endsWith("/state.json")
-          )
-            unavailable = Infinity;
-          if (
-            phase === "control" &&
-            path === f.created.directoryPath &&
-            options?.bigint &&
-            !publishing
-          ) {
-            publishing = true;
-            try {
-              for (let index = 0; index < 4; index += 1)
-                await f.store.writeRunArtifact(
-                  f.created.lease,
-                  "control-note.md",
-                  "Note.\n",
-                );
-            } finally {
-              publishing = false;
-            }
-          }
-          if (
-            unavailable &&
-            options?.bigint &&
-            path.endsWith("/events.jsonl")
-          ) {
-            unavailable -= 1;
-            // Controlled missing binding evidence; no historical bytes change.
-            metadata.ctimeNs += 1n;
-          }
-          return metadata;
-        },
-      );
-      syncBuiltinESMExports();
-      try {
-        let streaming = phase === "stream";
-        const decoded = eventDecodes(t, (event) => {
-          if (streaming && event.revision === 1) {
-            streaming = false;
-            unavailable = Infinity;
-          }
-        });
-        if (["transient", "control"].includes(phase)) {
-          unavailable = phase === "transient" ? 2 : 0;
-          assert.equal(
-            (await f.store.readPublicActivity(runId, { limit: 1 })).cursor,
-            1,
-          );
-          if (phase === "transient")
-            assert.ok(
-              decoded.normalized.includes(1032),
-              "missing evidence requires canonical validation",
-            );
-          else {
-            assert.ok(publications >= 4);
-            assert.deepEqual(
-              decoded.normalized,
-              [],
-              "control claims preserve certified history",
-            );
-          }
-        } else {
-          unavailable = phase === "persistent" ? Infinity : 0;
-          callback = ["callback", "snapshot"].includes(phase);
-          await assert.rejects(
-            callback
-              ? f.store.transitionRun(f.created.lease, {
-                  counters: { rounds: 2000 },
-                })
-              : f.store.readPublicActivity(runId, { limit: 1 }),
-            { code: "ERR_INVALID_EVENT_LOG" },
-          );
-          if (!callback) {
-            await assert.rejects(f.store.recoverRun(f.created.lease), {
-              code: "ERR_INVALID_EVENT_LOG",
-            });
-            assert.equal(await readFile(progressPath, "utf8"), progress);
-          }
-        }
-        unavailable = 0;
-        afterPublication = false;
-        decoded.normalized.length = 0;
-        await f.store.loadRun(runId);
-        if (!["transient", "control"].includes(phase))
-          assert.equal(decoded.normalized.length, callback ? 1033 : 1032);
-      } finally {
-        observation.mock.restore();
-        syncBuiltinESMExports();
-      }
-    });
-  }
-});
-
-test("overflow pages prove unread ranges and identities before returning an early limit", async (t) => {
-  let change;
-  const decoded = eventDecodes(t, (event) => {
-    if (event.revision !== 1 || !change) return;
-    const apply = change;
-    change = null;
-    apply();
-  });
-  for (const race of [
-    "bytes",
-    "consumed",
-    "sealed-growth",
-    "file",
-    "directory",
-  ]) {
-    const { store, created } = await fixture(t);
-    const { runId } = created.state;
-    await seedActivities({ created }, 1030, "\u{1f642}".repeat(500));
-    await store.loadRun(runId);
-    const path = join(
-      created.directoryPath,
-      race === "sealed-growth" ? "events-000009.jsonl" : "events-000010.jsonl",
-    );
-    const source = await readFile(path, "utf8");
-    const metadata = await stat(path);
-    const firstPath = join(created.directoryPath, "events.jsonl");
-    const firstSource = await readFile(firstPath, "utf8");
-    const firstMetadata = await stat(firstPath);
-    change = () => {
-      if (race === "bytes") {
-        writeFileSync(path, source.replace("\u{1f642}", "\u{1f643}"));
-        utimesSync(path, metadata.atime, metadata.mtime);
-      } else if (race === "consumed") {
-        writeFileSync(
-          firstPath,
-          firstSource.replace("Run created.", "Run updated."),
-        );
-        utimesSync(firstPath, firstMetadata.atime, firstMetadata.mtime);
-      } else if (race === "sealed-growth") {
-        writeFileSync(path, source + " ");
-      } else if (race === "file") {
-        copyFileSync(path, `${path}.replacement`);
-        renameSync(`${path}.replacement`, path);
-      } else {
-        const prior = `${created.directoryPath}.prior`;
-        renameSync(created.directoryPath, prior);
-        mkdirSync(created.directoryPath);
-        for (const name of readdirSync(prior))
-          renameSync(join(prior, name), join(created.directoryPath, name));
-      }
-    };
-    await assert.rejects(store.readPublicActivity(runId, { limit: 1 }), {
-      code: "ERR_INVALID_EVENT_LOG",
-    });
-    if (race === "sealed-growth") await writeFile(path, source);
-    decoded.normalized.length = 0;
-    const page = await store.readPublicActivity(runId, {
-      afterRevision: 1001,
-      limit: 1,
-    });
-    assert.equal(
-      decoded.normalized.length,
-      1032,
-      "uncertain evidence receives complete validation",
-    );
-    assert.equal(
-      page.activities[0].message,
-      race === "bytes"
-        ? "\u{1f643}" + "\u{1f642}".repeat(499)
-        : "\u{1f642}".repeat(500),
-    );
-  }
-});
-
 test("overflow streaming rejects a hard link added after its safe-open inspection", async (t) => {
   const { store, created, stateRoot } = await fixture(t);
   await seedActivities({ created }, 1030, "Checkpoint recorded.");
@@ -2149,61 +2135,6 @@ test("overflow streaming rejects a hard link added after its safe-open inspectio
     store.readPublicActivity(created.state.runId, { limit: 1 }),
     { code: "ERR_INVALID_EVENT_LOG" },
   );
-});
-
-test("overflow progress is atomic on projection races and rejects successful callback tampering", async (t) => {
-  let callback;
-  const { store, created } = await fixture(t, {
-    async onTransitionBoundary(boundary) {
-      if (boundary === "progress-replaced" && callback) await callback();
-    },
-  });
-  const { runId } = created.state;
-  await seedActivities({ created }, 1030, "Checkpoint recorded.");
-  await store.recoverRun(created.lease);
-  const progressPath = join(created.directoryPath, "progress.md");
-  const progress = await readFile(progressPath, "utf8");
-  const path = join(created.directoryPath, "events-000010.jsonl");
-  const original = await readFile(path, "utf8");
-  const metadata = await stat(path);
-  let change = true;
-  const decoded = eventDecodes(t, (event) => {
-    if (event.revision !== 1 || !change) return;
-    change = false;
-    writeFileSync(path, original.replace('"model":"base"', '"model":"fake"'));
-    utimesSync(path, metadata.atime, metadata.mtime);
-  });
-  await assert.rejects(store.recoverRun(created.lease), {
-    code: "ERR_INVALID_EVENT_LOG",
-  });
-  assert.equal(await readFile(progressPath, "utf8"), progress);
-  await assert.rejects(store.readPublicActivity(runId), {
-    code: "ERR_INVALID_EVENT_LOG",
-  });
-  await writeFile(path, original);
-  await store.loadRun(runId);
-  let callbackFailure = false;
-  callback = async () => {
-    const source = await readFile(path, "utf8");
-    await writeFile(
-      path,
-      source.replace("Checkpoint recorded.", "Checkpoint adjusted."),
-    );
-    // The callback can populate a different valid checkpoint; it cannot certify
-    // the progress that was just published from the original bytes.
-    await store.readPublicActivity(runId);
-    if (callbackFailure) throw new Error("Interrupted callback.");
-  };
-  for (const rounds of [2000, 2001]) {
-    callbackFailure = rounds === 2001;
-    await assert.rejects(
-      store.transitionRun(created.lease, { counters: { rounds } }),
-      { code: "ERR_INVALID_EVENT_LOG" },
-    );
-    decoded.normalized.length = 0;
-    await store.readPublicActivity(runId);
-    assert.equal(decoded.normalized.length, rounds - 2000 + 1033);
-  }
 });
 
 test("publication cannot replace its original prefix during lagging-state validation", async (t) => {
@@ -2789,230 +2720,88 @@ test("CLI status and MCP status, wait and activity share the bounded capability 
   ]);
 });
 
-const preparationSnapshot = createTrustedValidationSnapshot(
-  {
-    check: {
-      command: "node required-check",
-      executable: process.execPath,
-      arguments: [
-        "--eval",
-        "throw new Error('configured check body must not run')",
-      ],
-    },
-  },
-  ["check"],
-);
-const preparationBindings = {
-  commandIdentity: preparationSnapshot.commands[0].identity,
-  commandFingerprint: preparationSnapshot.commandFingerprint,
-  configurationFingerprint: preparationSnapshot.configurationFingerprint,
-  contentFingerprint: "a".repeat(64),
-};
-const boundary = {
-  capability: "verified-commit-v1",
-  step: 1,
-  completedCommits: 0,
-  baselineHead: "a".repeat(40),
-};
-
-async function preparationFixture(t, options = {}) {
-  const f = await fixture(t, options);
-  f.current = await f.store.transitionRun(f.created.lease, {
-    pipelineState: {
-      ...f.created.state.pipelineState,
-      trustedValidation: preparationSnapshot,
-    },
-  });
-  f.reserve = () =>
-    f.store.reservePreparation(f.created.lease, preparationBindings);
-  f.proof = async () => {
-    const identity = await readProcessIdentity(process.pid);
-    return {
-      processIdentity: identity,
-      launchCutoff: identity,
-      namespaceId: "pid:[1]",
-      ancestryBaseline: null,
-      controlGroup: null,
-    };
-  };
-  f.attach = async (authority, canRelease = () => true) =>
-    f.store.recordPreparationProcess(
-      f.created.lease,
-      authority,
-      process.pid,
-      await f.proof(),
-      { canRelease },
-    );
-  f.retire = (authority) =>
-    f.store.recordPreparationProcess(f.created.lease, authority, null);
-  f.settle = () => f.store.settlePreparation(f.created.lease);
-  f.recover = (retire) => f.store.recoverPreparation(f.created.lease, retire);
-  f.saved = () => f.store.loadRun(f.current.runId);
-  f.history = () => f.store.loadRunHistory(f.current.runId);
-  f.stop = async (
-    kind = "cancel_requested",
-    timing = "immediate",
-    expectedRevision,
-  ) =>
-    f.store.requestOperatorStop({
-      runId: f.current.runId,
-      kind,
-      timing,
-      expectedRevision: expectedRevision ?? (await f.saved()).revision,
-      idempotencyKey: `${kind}-${timing}`,
-    });
-  return f;
-}
-
-// Publish only after the observer captured its snapshot. Exclude the owner's
-// recursive inspections from both this schedule and the stream schedule.
-function publishDuringCustodyChecks(t, directory, checks, publish) {
-  const path = join(directory, ".preparation-custody.jsonl");
-  const nativeStat = filesystem.lstat;
-  let inspections = 0;
-  let publishing = false;
-  async function publishOwned(operation) {
-    const previous = publishing;
-    publishing = true;
-    try {
-      return await operation();
-    } finally {
-      publishing = previous;
-    }
-  }
-  t.mock.method(filesystem, "lstat", async (filePath, ...args) => {
-    const inspect = () => nativeStat(filePath, ...args);
-    if (filePath !== path || publishing) return inspect();
-    if (!checks.includes(++inspections)) return inspect();
-    return publishOwned(() => publish(inspections, inspect));
-  });
-  syncBuiltinESMExports();
-  t.after(() => {
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-  });
-  return {
-    publish: publishOwned,
-    isPublishing: () => publishing,
-    get inspections() {
-      return inspections;
-    },
-  };
-}
-
-async function settleUnstartedPreparation(f, authority) {
-  await f.store.recordPreparationProcess(f.created.lease, authority, undefined);
-  await f.settle();
-}
-
-for (const mode of ["initial", "warm", "cold-settled", "evicted", "overflow"]) {
-  test(`activity reconciles published preparation custody: ${mode}`, async (t) => {
-    const f = await preparationFixture(t);
-    const { runId } = f.current;
-    const directory = f.created.directoryPath;
-    const overflow = mode === "overflow";
-    const seeded = overflow
-      ? await seedActivities(f, 1030, "Checkpoint recorded.", f.current)
-      : null;
-    const base = seeded?.latest ?? f.current;
-    const observer = createRunStore({ stateRoot: f.stateRoot });
-    if (["warm", "evicted", "overflow"].includes(mode))
-      await observer.loadRun(runId);
-    if (mode === "evicted") {
-      for (let index = 0; index < 8; index += 1) {
-        const extra = await observer.createRun(f.input);
-        await extra.lease.release();
-      }
-    }
-    const initial = mode === "initial";
-    const settled = mode === "cold-settled";
-    let authority;
-    let canonical;
-    const custody = publishDuringCustodyChecks(
-      t,
-      directory,
-      [initial ? 1 : 2],
-      async (unused, inspect) => {
-        authority = await f.reserve();
-        // Preserve the presence observation even when the owner settles before
-        // the observer's once-only reload, as a real concurrent lstat may do.
-        const observed = await inspect();
-        if (settled) await settleUnstartedPreparation(f, authority);
-        canonical = await readCanonicalFiles(directory);
-        return observed;
-      },
-    );
-    let publications = 0;
-    if (!initial)
-      await publishDuringStreams(
-        t,
-        join(directory, overflow ? "events-000010.jsonl" : "events.jsonl"),
-        [3],
-        async () => {
-          publications += 1;
-          await custody.publish(() => publishActivity(f.store, f.created, 1));
+test("terminal ownership evidence cannot first appear under preparation or process custody", async (t) => {
+  for (const custody of ["preparation", "executionProcess"]) {
+    await t.test(custody, async (t) => {
+      const f = await preparationFixture(t, {
+        runInput: {
+          pipelineStateVersion: planExecutionPipeline.stateVersion,
+          pipelineState: {
+            planKind: "commit",
+            workflowState: "COMMIT",
+            pendingCommit: null,
+          },
         },
-        { isPublishing: custody.isPublishing },
-      );
-    try {
-      const expected = [
-        { revision: 1, message: "Run created." },
-        ...(seeded?.expected.map(({ revision, message }) => ({
+      });
+      const { lease, directoryPath } = f.created;
+      const authority = custody === "preparation" ? await f.reserve() : null;
+      if (authority === null)
+        await f.store.recordExecutionProcess(lease, process.pid);
+      const before = await f.saved();
+      assert.notEqual(before[custody], null);
+      const patch = {
+        pipelineState: { ...before.pipelineState, workflowState: "FAILED" },
+        pause: {
+          reason: "internal_failure",
+          code: "ERR_TRUSTED_VALIDATION_RESOURCE_UNVERIFIABLE",
+          ownershipDiagnostic: createOwnershipDiagnostic(
+            "trusted-resource-custody",
+          ),
+        },
+      };
+      const activity = {
+        actor: "runner",
+        phase: "plan-execution",
+        kind: "failed",
+        message: "Recorded terminal failure.",
+      };
+      const eventsPath = join(directoryPath, "events.jsonl");
+      const original = await readFile(eventsPath, "utf8");
+      try {
+        await assert.rejects(
+          f.store.transitionRun(lease, patch, { activity }),
+          {
+            code: "ERR_EXECUTION_PROCESS_ACTIVE",
+          },
+        );
+        const revision = before.revision + 1;
+        const forged = {
+          schemaVersion: before.schemaVersion,
+          runId: before.runId,
           revision,
-          message,
-        })) ?? []),
-        ...(!initial
-          ? [
-              {
-                revision: base.revision + 1,
-                message: concurrentActivity.message,
-              },
-            ]
-          : []),
-        {
-          revision: base.revision + (initial ? 1 : 2),
-          message: "Trusted preparation custody reserved.",
-        },
-        ...(settled
-          ? [
-              {
-                revision: base.revision + 3,
-                message: "Trusted preparation custody settled.",
-              },
-              {
-                revision: base.revision + 4,
-                message: "Trusted preparation custody cleared.",
-              },
-            ]
-          : []),
-      ];
-      const page = await observer.readPublicActivity(runId, {
-        limit: overflow ? 2 : 100,
-      });
-      assert.ok(authority, "the controlled custody publication ran");
-      assert.equal(publications, initial ? 0 : 1);
+          recordedAt: before.updatedAt,
+          state: { ...before, ...patch, revision },
+          activity,
+        };
+        await appendFile(eventsPath, JSON.stringify(forged) + "\n");
+        await assert.rejects(
+          createRunStore({ stateRoot: f.stateRoot }).loadRun(before.runId),
+          {
+            code: "ERR_INVALID_EVENT_LOG",
+            message: "Terminal ownership history is inconsistent.",
+          },
+        );
+      } finally {
+        await writeFile(eventsPath, original);
+        if (authority === null) {
+          await f.store.recordExecutionProcess(lease, null);
+        } else {
+          await f.store.recordPreparationProcess(lease, authority, undefined);
+          await f.settle();
+        }
+      }
+      const failed = await f.store.transitionRun(lease, patch, { activity });
       assert.deepEqual(
-        pageEntries(page),
-        overflow ? expected.slice(0, 2) : expected,
+        await createRunStore({ stateRoot: f.stateRoot }).loadRun(before.runId),
+        failed,
       );
-      assert.equal(page.cursor, overflow ? 3 : expected.at(-1).revision);
-      const remaining = await observer.readPublicActivity(runId, {
-        afterRevision: overflow ? base.revision : page.cursor,
-      });
-      assert.deepEqual(
-        pageEntries(remaining),
-        overflow ? expected.slice(-2) : [],
-      );
-      assert.equal(remaining.cursor, expected.at(-1).revision);
-      assert.deepEqual(await readCanonicalFiles(directory), canonical);
-      assert.equal(
-        (await observer.loadRun(runId)).preparation?.id ?? null,
-        settled ? null : authority.id,
-      );
-    } finally {
-      if (authority && !settled) await settleUnstartedPreparation(f, authority);
-    }
-  });
+    });
+  }
+});
+
+for (const mode of ["initial", "warm", "cold-settled", "evicted"]) {
+  test(`activity reconciles published preparation custody: ${mode}`, (t) =>
+    publishedCustodyActivityCase(t, mode));
 }
 
 for (const exhausted of [false, true]) {
@@ -3361,13 +3150,9 @@ test("preparation custody requires owner identity and namespace with optional hi
   }
 });
 
-// Reuse the journal growth/rotation fixture and normalization counter above.
-// Count actual bytes and hashing as well as expensive canonical publications.
 for (const mode of [
   "cold",
-  "warm",
   "evicted",
-  "oversized",
   "polishing",
   "stopped",
   "interrupted-execution",
@@ -3382,393 +3167,8 @@ for (const mode of [
   "lost-admission",
   "queued-publication",
 ]) {
-  test(`preparation custody: monitored ${mode} registration is independent of history publication`, async (t) => {
-    const work = { bytes: 0, compact: 0, hashed: 0, publications: 0 };
-    const registering = Promise.withResolvers(),
-      release = Promise.withResolvers(),
-      closed = Promise.withResolvers();
-    let elapsed = 0;
-    let launchClosed = false;
-    let originalCustody;
-    let base;
-    let holdPublication = false;
-    let attachmentPending = false;
-    const controller = new AbortController();
-    const interrupted = mode.startsWith("interrupted-");
-    const notLaunched = mode.startsWith("not-launched");
-    const blocked = notLaunched || ["stopped", "expired"].includes(mode);
-    const tampering = ["replaced-proof", "lost-admission"].includes(mode);
-    if (notLaunched) {
-      const kill = ChildProcess.prototype.kill;
-      t.mock.method(ChildProcess.prototype, "kill", function (...args) {
-        // A regression must fail before a failed native handle can signal PID 0.
-        assert.ok(Number.isSafeInteger(this.pid), "no process was created");
-        return kill.apply(this, args);
-      });
-    }
-    const f = await preparationFixture(t, {
-      pipelineId: mode.includes("polishing") ? "polishing" : "plan-execution",
-      resolveStopBoundary:
-        mode === "queued-publication" ? () => boundary : null,
-      async processIdentity(pid) {
-        if (
-          mode === "canceled-before-attachment" &&
-          pid !== process.pid &&
-          !attachmentPending
-        ) {
-          attachmentPending = true;
-          registering.resolve();
-          await release.promise;
-        }
-        return readProcessIdentity(pid);
-      },
-      async onTransitionBoundary(point) {
-        work.publications++;
-        if (holdPublication && point === "event-appended") {
-          holdPublication = false;
-          registering.resolve();
-          await release.promise;
-        }
-      },
-      async onPreparationBoundary({ phase, directory }) {
-        if (mode === "canceled-before-attachment" && phase === "admitted")
-          throw new Error("denied attachment interrupted");
-        if (
-          (mode === "replaced-proof" && phase === "attached") ||
-          (mode === "lost-admission" && phase === "admitted")
-        ) {
-          const path = join(directory, ".preparation-custody.jsonl");
-          originalCustody = await readFile(path, "utf8");
-          const records = originalCustody.trimEnd().split("\n").map(JSON.parse);
-          if (mode === "replaced-proof") records.at(-1).value.pid++;
-          else records.pop();
-          await writeFile(
-            path,
-            records.map((record) => JSON.stringify(record)).join("\n") + "\n",
-          );
-        }
-        if (phase === "no-launch") {
-          if (mode !== "not-launched") {
-            assert.equal(launchClosed, true);
-            assert.equal(child.pid, undefined);
-          }
-          samples.push({ ...work, normalizations: decodes.normalized.length });
-        }
-        if (phase !== "attached") return;
-        if (interrupted) throw new Error("attachment interrupted");
-        if (["expired", "canceled"].includes(mode)) {
-          registering.resolve();
-          await release.promise;
-        }
-      },
-    });
-    const seeded = await seedActivities(
-      f,
-      mode === "warm" ? 1030 : 105,
-      "Preparation history.",
-      f.current,
-    );
-    if (mode === "oversized")
-      await f.store.transitionRun(f.created.lease, {
-        pipelineState: {
-          ...seeded.latest.pipelineState,
-          records: Array(90).fill("x".repeat(100_000)),
-        },
-      });
-    if (mode === "cold") {
-      // A new store may not use the old store's live execution capability.
-      await f.created.lease.release();
-      f.store = createRunStore({
-        stateRoot: f.stateRoot,
-        onTransitionBoundary() {
-          work.publications++;
-        },
-      });
-      f.created = {
-        ...f.created,
-        lease: await f.store.acquireRunLease(f.current.runId),
-      };
-      t.after(() => f.created.lease.release().catch(() => {}));
-    }
-    if (mode === "evicted")
-      for (let index = 0; index < 8; index++) {
-        const extra = await f.store.createRun(f.input);
-        await extra.lease.release();
-      }
-    const decodes = eventDecodes(t);
-    const nativeOpen = filesystem.open;
-    t.mock.method(filesystem, "open", async (path, ...args) => {
-      const handle = await nativeOpen(path, ...args);
-      const nativeRead = handle.read.bind(handle);
-      t.mock.method(handle, "read", async (...values) => {
-        const result = await nativeRead(...values);
-        if (/events(?:-[0-9]+)?\.jsonl$/u.test(String(path)))
-          work.bytes += result.bytesRead;
-        else work.compact += result.bytesRead;
-        return result;
-      });
-      return handle;
-    });
-    const nativeHash = crypto.createHash;
-    t.mock.method(crypto, "createHash", (...args) => {
-      const hash = nativeHash(...args),
-        update = hash.update.bind(hash);
-      hash.update = (value, ...rest) => {
-        work.hashed += Buffer.byteLength(value);
-        return update(value, ...rest);
-      };
-      return hash;
-    });
-    syncBuiltinESMExports();
-    t.after(() => {
-      t.mock.restoreAll();
-      syncBuiltinESMExports();
-    });
-    const waiting = Promise.withResolvers();
-    const monitor = createStopMonitor({
-      runId: f.current.runId,
-      lease: f.created.lease,
-      publish: async () => {},
-      runStore: {
-        ...f.store,
-        async waitForRunChange(_id, { signal }) {
-          waiting.resolve();
-          await new Promise((resolve) =>
-            signal.aborted
-              ? resolve()
-              : signal.addEventListener("abort", resolve, { once: true }),
-          );
-          return f.current;
-        },
-      },
-    });
-    await waiting.promise;
-    t.after(() => monitor.close());
-    const samples = [];
-    let proofBytes = 0,
-      capturedProof,
-      child;
-    const service = createTrustedValidationService({
-      git: {
-        snapshot: async () => ({
-          projectPath: f.input.projectPath,
-          contentFingerprint: preparationBindings.contentFingerprint,
-        }),
-        assertUnchanged: async () => {},
-      },
-      sandboxCommand(command, settings) {
-        const sandbox = sandboxTrustedCommand(command, {
-          ...settings,
-          bubblewrapPath: "/usr/bin/bwrap",
-        });
-        assert.deepEqual(sandbox.command.arguments.slice(-3), [
-          process.execPath,
-          "--eval",
-          "",
-        ]);
-        assert.ok(
-          !sandbox.command.arguments.includes(command.arguments.at(-1)),
-        );
-        // Controlled sandbox transport; retain the real inert supervisor and IPC.
-        return {
-          command: { executable: process.execPath, arguments: ["--eval", ""] },
-          environment: process.env,
-          ownershipMode: "native-sandbox-provider",
-        };
-      },
-      async runCommand(command, settings) {
-        if (mode === "stopped") await f.stop(); // Watcher remains deliberately delayed.
-        let publication;
-        if (mode === "queued-publication") {
-          await f.stop("pause_requested", "after-current-commit");
-          holdPublication = true;
-          publication = monitor.persist(() =>
-            f.store.recordStopActivity(f.created.lease, {
-              actor: "runner",
-              phase: "stop",
-              kind: "stopping",
-              message: "Publishing stop activity.",
-            }),
-          );
-          void publication.catch(() => {});
-          await registering.promise;
-        }
-        const before = { ...work, normalizations: decodes.normalized.length };
-        base = process.hrtime.bigint();
-        const result = await runExactCommand(command, {
-          ...settings,
-          monotonicNow: () => base + BigInt(elapsed) * 1_000_000n,
-          spawnProcess(file, args, options) {
-            if (mode === "not-launched") throw new Error("launch unavailable");
-            child = spawnOwnedProcess(file, args, {
-              ...options,
-              resolveLauncher: (cwd, settings) =>
-                notLaunched
-                  ? {
-                      file: join(f.input.projectPath, "missing-supervisor"),
-                      arguments: [],
-                      isolatedNamespace: false,
-                    }
-                  : resolveOwnedProcessLauncher(cwd, {
-                      ...settings,
-                      bubblewrap: process.execPath,
-                      cache: new Map(),
-                      namespaceId: "pid:[4026531836]",
-                      probe: () => ({ status: 1 }),
-                    }),
-              onProcess: async (pid, proof, admission) => {
-                if (pid === null) {
-                  samples.push({
-                    ...work,
-                    normalizations: decodes.normalized.length,
-                  });
-                  if (mode === "queued-publication") release.resolve();
-                } else {
-                  proofBytes = Buffer.byteLength(JSON.stringify(proof));
-                  capturedProof = structuredClone(proof);
-                }
-                return options.onProcess(pid, proof, admission);
-              },
-            });
-            child.once("close", () => {
-              launchClosed = true;
-              closed.resolve();
-            });
-            if (mode === "not-launched-canceled")
-              controller.abort(new Error("preparation canceled during spawn"));
-            return child;
-          },
-        });
-        await publication;
-        assert.equal(result.status, blocked ? "BLOCKED" : "PASS");
-        assert.equal(child?.ownedPayloadRequested ?? false, !blocked);
-        assert.equal(samples[0].normalizations, before.normalizations);
-        assert.equal(samples[0].publications, before.publications);
-        assert.equal(
-          samples[0].bytes,
-          before.bytes,
-          "registration reads no historical journal bytes",
-        );
-        assert.ok(samples[0].compact > before.compact);
-        assert.ok(
-          samples[0].hashed - before.hashed < proofBytes * 16 + 20_000,
-          "compact hashing is bounded by the process proof",
-        );
-        assert.ok(
-          work.publications > before.publications,
-          "settlement publishes complete canonical evidence",
-        );
-        return result;
-      },
-    });
-    const inspecting = inspectTrustedRequirements(
-      {
-        trustedValidation: service,
-        runStore: f.store,
-        lease: f.created.lease,
-        run: f.current,
-        monitor,
-        checkConfiguration: async () => {},
-        validatePersistedBoundary: async () => {},
-        storageForbiddenPaths: () => [],
-      },
-      {
-        inventory: [preparationSnapshot.commands[0].command],
-        signal: controller.signal,
-      },
-    );
-    void inspecting.catch(() => {});
-    t.after(async () => {
-      release.resolve();
-      child?.kill("SIGKILL");
-      await inspecting.catch(() => {});
-    });
-    if (["expired", "canceled", "canceled-before-attachment"].includes(mode)) {
-      await registering.promise;
-      if (mode === "expired") elapsed = 10_000;
-      else controller.abort(new Error("preparation canceled"));
-      if (mode === "canceled-before-attachment") {
-        await closed.promise;
-        assert.equal(await readProcessIdentity(child.ownedPid), null);
-      }
-      release.resolve();
-    }
-    if (
-      interrupted ||
-      mode === "canceled" ||
-      mode === "canceled-before-attachment" ||
-      tampering ||
-      mode === "not-launched-canceled"
-    ) {
-      await assert.rejects(inspecting);
-      if (mode === "canceled-before-attachment") {
-        const records = (
-          await readFile(
-            join(f.created.directoryPath, ".preparation-custody.jsonl"),
-            "utf8",
-          )
-        )
-          .trimEnd()
-          .split("\n")
-          .map(JSON.parse);
-        const attachment = records.find(({ kind }) => kind === "attached");
-        assert.ok(
-          attachment,
-          "the exited supervisor's complete proof is retained",
-        );
-        const attached = attachment.value;
-        assert.equal(attached.pid, child.ownedPid);
-        for (const [name, value] of Object.entries(capturedProof))
-          assert.deepEqual(attached[name], value);
-        assert.equal(records.at(-1).kind, "admitted");
-        assert.equal(records.at(-1).value, false);
-        await assert.rejects(
-          f.recover(async () => {
-            throw new Error("retirement uncertain");
-          }),
-          /retirement uncertain/u,
-        );
-        assert.ok((await f.saved()).preparation);
-        await assert.rejects(f.created.lease.release(), {
-          code: "ERR_EXECUTION_PROCESS_ACTIVE",
-        });
-      }
-      if (originalCustody !== undefined) {
-        await assert.rejects(f.recover(assert.fail));
-        assert.ok((await f.saved()).preparation);
-        await writeFile(
-          join(f.created.directoryPath, ".preparation-custody.jsonl"),
-          originalCustody,
-        );
-      }
-      if (mode === "not-launched-canceled")
-        assert.equal((await f.saved()).preparation, null);
-      else
-        await f.recover((owner, inspect) =>
-          terminateOwnedProcess(owner.pid, inspect),
-        );
-      assert.equal(child.ownedPayloadRequested, false);
-    } else
-      assert.equal((await inspecting).status, blocked ? "BLOCKED" : "READY");
-    const saved = await f.saved();
-    assert.equal(saved.preparation, null);
-    assert.equal(saved.executionProcess, null);
-    assert.deepEqual(saved.counters, seeded.latest.counters);
-    const history = await f.store.loadRunHistory(saved.runId);
-    const settled = history.events.filter(
-      (event) => event.activity?.kind === "settled",
-    );
-    assert.equal(settled.length, 1);
-    assert.deepEqual(
-      settled[0].state.preparation.targetBoundary,
-      mode === "queued-publication" ? boundary : null,
-    );
-    assert.equal(
-      settled[0].state.preparation.settlement.records.at(-1).kind,
-      notLaunched ? "no-launch" : "retired",
-    );
-    assert.ok(decodes.normalized.length > 0);
-  });
+  test(`preparation custody: monitored ${mode} registration is independent of history publication`, (t) =>
+    monitoredRegistrationCase(t, mode));
 }
 
 for (const order of ["stop-first", "attach-first", "interrupted-acceptance"]) {
@@ -3934,57 +3334,6 @@ test("preparation custody: competing interrupted stop acceptance preserves the r
   assert.equal(await f.attach(authority), false);
   await f.retire(authority);
   await f.settle();
-});
-
-test("preparation custody: other live reservations cannot evict a stop disposition's prefix proof", async (t) => {
-  const f = await preparationFixture(t);
-  const authority = await f.reserve();
-  const path = join(f.created.directoryPath, ".preparation-custody.jsonl");
-  const header = await readFile(path, "utf8");
-  await f.stop();
-  const stopped = await readFile(path, "utf8");
-  const pending = [];
-  for (let index = 0; index < 8; index++) {
-    const created = await f.store.createRun({
-      ...f.input,
-      pipelineState: {
-        ...f.input.pipelineState,
-        trustedValidation: preparationSnapshot,
-      },
-    });
-    t.after(() => created.lease.release().catch(() => {}));
-    pending.push({
-      lease: created.lease,
-      authority: await f.store.reservePreparation(
-        created.lease,
-        preparationBindings,
-      ),
-    });
-  }
-  await writeFile(path, header);
-  await assert.rejects(f.attach(authority), {
-    code: "ERR_EXECUTION_PROCESS_UNVERIFIABLE",
-  });
-  await writeFile(path, stopped);
-  const line = stopped.trimEnd().split("\n").at(-1);
-  const duplicate = {
-    ...JSON.parse(line),
-    previous: crypto.createHash("sha256").update(line).digest("hex"),
-  };
-  await appendFile(path, JSON.stringify(duplicate) + "\n");
-  await assert.rejects(f.attach(authority), {
-    code: "ERR_EXECUTION_PROCESS_UNVERIFIABLE",
-  });
-  await writeFile(path, stopped);
-  pending.push({ lease: f.created.lease, authority });
-  for (const entry of pending) {
-    await f.store.recordPreparationProcess(
-      entry.lease,
-      entry.authority,
-      undefined,
-    );
-    await f.store.settlePreparation(entry.lease);
-  }
 });
 
 for (const phase of [
@@ -4367,3 +3716,682 @@ for (const publication of [
     });
   });
 }
+
+async function codexCustodyFixture(
+  t,
+  options = {},
+  { publishIntent = true, writableLossCheckpoint } = {},
+) {
+  const f = await fixture(t, options);
+  const { lease } = f.created;
+  const scope = await f.store.acquireWorktreeLease(
+    f.input.projectPath,
+    f.created.state.runId,
+  );
+  t.after(() => scope.release().catch(() => {}));
+  const turn = { role: "worker", phase: "implement" };
+  const started = await f.store.startAgentTurn(lease, turn, {
+    writableLossCheckpoint,
+    activity: {
+      actor: turn.role,
+      phase: turn.phase,
+      kind: "turn-started",
+      message: "Worker turn started.",
+    },
+  });
+  const observed =
+    writableLossCheckpoint === undefined
+      ? null
+      : await f.store.startObservationAttempt(lease, {
+          role: turn.role,
+          checkpoint: writableLossCheckpoint,
+        });
+  const { CODEX_STORAGE_IDENTITY } = await import("../../src/agents/index.js");
+  const { hostname } = await import("node:os");
+  const id = "11111111-1111-4111-8111-111111111111";
+  const root = {
+    path: "/tmp/agent-runner-codex-1000",
+    device: "1",
+    inode: "2",
+  };
+  const record = (resource, operation) =>
+    f.store.recordStorageCustody(lease, scope, resource, operation, "worker");
+  const request = {
+    id,
+    hostname: hostname(),
+    commandIdentity: CODEX_STORAGE_IDENTITY,
+    phase: "allocating",
+    path: join(root.path, `agent-runner-codex-workspace-${id}`),
+    root,
+    directory: null,
+    children: null,
+  };
+  const intent = publishIntent
+    ? await record(request, { kind: "intent" })
+    : null;
+  return {
+    ...f,
+    record,
+    request,
+    intent,
+    scope,
+    lease,
+    started,
+    observed,
+    runId: f.created.state.runId,
+  };
+}
+
+test("the original leases fence scratch after intent preflight fails", async (t) => {
+  const f = await codexCustodyFixture(t, {}, { publishIntent: false });
+  const statePath = join(f.created.directoryPath, "state.json");
+  const stateBytes = await readFile(statePath);
+  const before = await f.store.loadRun(f.runId);
+  await writeFile(statePath, "{");
+  await assert.rejects(f.record(f.request, { kind: "intent" }), {
+    code: "ERR_INVALID_RUN_STATE",
+  });
+  await writeFile(statePath, stateBytes);
+  assert.deepEqual(await f.store.loadRun(f.runId), before);
+  const clear = { kind: "clear", settle: () => "fenced-non-issuance" };
+  await assert.rejects(
+    f.record(
+      { ...f.request, path: f.request.path + "-foreign" },
+      {
+        ...clear,
+        settle: () => assert.fail("A crossed request cannot settle."),
+      },
+    ),
+    { code: "ERR_EXECUTION_RESOURCE_UNVERIFIABLE" },
+  );
+  await f.record(f.request, clear);
+  assert.deepEqual(await f.store.loadRun(f.runId), before);
+  await f.scope.release();
+  await f.lease.release();
+});
+
+test("a replacement workspace lease cannot fence a failed scratch intent", async (t) => {
+  const f = await codexCustodyFixture(t, {}, { publishIntent: false });
+  const statePath = join(f.created.directoryPath, "state.json");
+  const stateBytes = await readFile(statePath);
+  await writeFile(statePath, "{");
+  await assert.rejects(f.record(f.request, { kind: "intent" }), {
+    code: "ERR_INVALID_RUN_STATE",
+  });
+  await writeFile(statePath, stateBytes);
+  await f.scope.release();
+  const replacement = await f.store.acquireWorktreeLease(
+    f.input.projectPath,
+    f.runId,
+  );
+  try {
+    await assert.rejects(
+      f.store.recordStorageCustody(
+        f.lease,
+        replacement,
+        f.request,
+        { kind: "clear", settle: assert.fail },
+        "worker",
+      ),
+      { code: "ERR_EXECUTION_RESOURCE_UNVERIFIABLE" },
+    );
+    assert.equal((await f.store.loadRun(f.runId)).executionResource, null);
+  } finally {
+    await replacement.release();
+    await f.lease.release();
+  }
+});
+
+test("scratch issuance and settlement reject recertified replacement journal bytes", async (t) => {
+  const f = await codexCustodyFixture(t);
+  const { directoryPath } = f.created;
+  const eventsPath = join(directoryPath, "events.jsonl");
+  const original = await readFile(eventsPath, "utf8");
+  const replacement = original.replace(
+    "Worker turn started.",
+    "Worker turn began.",
+  );
+  assert.notEqual(replacement, original);
+  try {
+    await writeFile(eventsPath, replacement);
+    // Both histories are structurally valid and agree on the latest state.
+    assert.deepEqual(
+      (await f.store.loadRun(f.runId)).executionResource,
+      f.intent,
+    );
+    await assert.rejects(
+      f.record(f.intent, {
+        kind: "mkdir",
+        canIssue: () => true,
+        verify: assert.fail,
+        initiate: assert.fail,
+      }),
+      { code: "ERR_INVALID_EVENT_LOG" },
+    );
+    await assert.rejects(
+      f.record(f.intent, { kind: "clear", settle: assert.fail }),
+      { code: "ERR_INVALID_EVENT_LOG" },
+    );
+  } finally {
+    await writeFile(eventsPath, original);
+  }
+  await f.record(f.intent, {
+    kind: "clear",
+    settle: () => "fenced-non-issuance",
+  });
+  await f.scope.release();
+  await f.lease.release();
+});
+
+test("a cold reader retains an interrupted scratch retirement process and its reservation", async (t) => {
+  const identity = {
+    bootId: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+    startTicks: "123",
+  };
+  const f = await codexCustodyFixture(t, {
+    processIdentity: async () => identity,
+  });
+  await f.record(f.intent, {
+    kind: "mkdir",
+    canIssue: () => true,
+    verify() {},
+    initiate() {},
+  });
+  const interrupted = new Error("Interrupted after retirement admission.");
+  await assert.rejects(
+    f.record(f.intent, {
+      kind: "clear",
+      async settle(onProcess) {
+        await onProcess(321, {
+          processIdentity: identity,
+          namespaceId: "pid:[4026531836]",
+        });
+        throw interrupted;
+      },
+    }),
+    (cause) => cause === interrupted,
+  );
+
+  const cold = createRunStore({ stateRoot: f.stateRoot });
+  const { run, events } = await cold.loadRunHistory(f.runId);
+  assert.equal(events.at(-1).activity.kind, "storage-retirement-started");
+  assert.equal(run.executionProcess.pid, 321);
+  assert.deepEqual(run.executionProcess.processIdentity, identity);
+  assert.deepEqual(run.executionResource, f.intent);
+  for (const handle of [f.scope, f.lease])
+    await assert.rejects(handle.release(), {
+      code: "ERR_EXECUTION_PROCESS_ACTIVE",
+    });
+  await assert.rejects(
+    f.record(f.intent, {
+      kind: "clear",
+      settle: () =>
+        assert.fail("Unretired scratch mover must prevent settlement."),
+    }),
+    { code: "ERR_EXECUTION_RESOURCE_UNVERIFIABLE" },
+  );
+
+  // Model recovery after verified process retirement. No scratch clear exists
+  // until the original owner confirms removal under the original leases.
+  await f.store.recordExecutionProcess(f.lease, null);
+  assert.deepEqual((await cold.loadRun(f.runId)).executionResource, f.intent);
+  await f.record(f.intent, { kind: "clear", settle: () => "synced-removal" });
+  assert.equal((await cold.loadRun(f.runId)).executionResource, null);
+});
+
+for (const rewrite of [false, true]) {
+  test(`scratch removal after the helper loses its stop acknowledgement ${rewrite ? "rejects a rewritten clear" : "finishes once"}`, async (t) => {
+    const identity = {
+      bootId: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+      startTicks: "123",
+    };
+    const lost = new Error("Lost the helper stop acknowledgement.");
+    let loseAcknowledgement = false;
+    let lostAcknowledgements = 0;
+    let eventsPath;
+    const f = await codexCustodyFixture(t, {
+      processIdentity: async () => identity,
+      async onTransitionBoundary(phase) {
+        if (loseAcknowledgement && phase === "event-appended") {
+          loseAcknowledgement = false;
+          lostAcknowledgements++;
+          if (rewrite) {
+            const original = await readFile(eventsPath, "utf8");
+            const replacement = original.replace(
+              "Owned execution process stopped.",
+              "Owned execution process retired.",
+            );
+            assert.notEqual(replacement, original);
+            await writeFile(eventsPath, replacement);
+          }
+          throw lost;
+        }
+      },
+    });
+    eventsPath = join(f.created.directoryPath, "events.jsonl");
+    await f.record(f.intent, {
+      kind: "mkdir",
+      canIssue: () => true,
+      verify() {},
+      initiate() {},
+    });
+    const resource = await f.record(f.intent, {
+      kind: "allocated",
+      directory: { device: "1", inode: "3" },
+      children: {
+        tmp: { device: "1", inode: "4" },
+        cache: { device: "1", inode: "5" },
+        runtime: { device: "1", inode: "6" },
+      },
+      verify() {},
+    });
+    let finished = 0;
+    const settle = f.record(resource, {
+      kind: "clear",
+      prepare() {},
+      discardPreparation() {},
+      async settle(onProcess) {
+        await onProcess(321, {
+          processIdentity: identity,
+          namespaceId: "pid:[4026531836]",
+        });
+        loseAcknowledgement = true;
+        await onProcess(null);
+        finished++;
+        return "synced-removal";
+      },
+    });
+    if (rewrite) {
+      await assert.rejects(settle, { code: "ERR_INVALID_EVENT_LOG" });
+      assert.equal(finished, 0);
+      assert.equal(lostAcknowledgements, 1);
+      const cold = createRunStore({ stateRoot: f.stateRoot });
+      const { run } = await cold.loadRunHistory(f.runId);
+      assert.equal(run.executionProcess, null);
+      assert.deepEqual(run.executionResource, resource);
+      return;
+    }
+    await settle;
+    assert.equal(lostAcknowledgements, 1);
+    assert.equal(finished, 1);
+    const cold = createRunStore({ stateRoot: f.stateRoot });
+    const { run, events } = await cold.loadRunHistory(f.runId);
+    const [registered, stopped, removed] = events.slice(-3);
+    assert.equal(registered.activity.kind, "storage-retirement-started");
+    assert.equal(registered.state.executionProcess.pid, 321);
+    assert.equal(stopped.activity.kind, "stopped");
+    assert.equal(stopped.state.executionProcess, null);
+    assert.deepEqual(stopped.state.executionResource, resource);
+    assert.equal(removed.resourceWitness.kind, "synced-removal");
+    assert.equal(run.executionResource, null);
+    await f.scope.release();
+    await f.lease.release();
+  });
+}
+
+for (const boundary of ["before append", "lost acknowledgement"]) {
+  test(`scratch clear confirms the exact obligation after ${boundary}`, async (t) => {
+    let fail = false;
+    const failure = new Error(boundary);
+    const f = await codexCustodyFixture(t, {
+      onStorageClearBoundary() {
+        if (fail && boundary === "before append") throw failure;
+      },
+      onTransitionBoundary(phase) {
+        if (
+          fail &&
+          boundary === "lost acknowledgement" &&
+          phase === "event-appended"
+        )
+          throw failure;
+      },
+    });
+    let issued = 0;
+    const issue = {
+      kind: "mkdir",
+      canIssue: () => true,
+      verify() {},
+      initiate() {
+        issued += 1;
+      },
+    };
+    await f.record(f.intent, issue);
+    await assert.rejects(f.record(f.intent, issue), {
+      code: "ERR_EXECUTION_RESOURCE_UNVERIFIABLE",
+    });
+    assert.equal(issued, 1);
+    const resource = await f.record(f.intent, {
+      kind: "allocated",
+      directory: { device: "1", inode: "3" },
+      children: {
+        tmp: { device: "1", inode: "4" },
+        cache: { device: "1", inode: "5" },
+        runtime: { device: "1", inode: "6" },
+      },
+      verify() {},
+    });
+    let removals = 0;
+    const remove = {
+      kind: "clear",
+      settle() {
+        removals += 1;
+        return "synced-removal";
+      },
+    };
+    fail = true;
+    await assert.rejects(
+      f.record(resource, remove),
+      (cause) => cause === failure,
+    );
+    const cold = createRunStore({ stateRoot: f.stateRoot });
+    const retained = (await cold.loadRun(f.runId)).executionResource;
+    assert.deepEqual(retained, boundary === "before append" ? resource : null);
+    fail = false;
+    await assert.rejects(
+      f.record(
+        { ...resource, id: "22222222-2222-4222-8222-222222222222" },
+        remove,
+      ),
+      { code: "ERR_EXECUTION_RESOURCE_UNVERIFIABLE" },
+    );
+    if (retained !== null) {
+      // An append-only observation extends the original removal predecessor.
+      await f.store.transitionRun(
+        f.lease,
+        {},
+        {
+          activity: {
+            actor: "runner",
+            phase: "environment",
+            kind: "cleanup-pending",
+            message: "Cleanup remains pending.",
+          },
+        },
+      );
+    }
+    await f.record(resource, remove);
+    assert.equal(removals, 1);
+    const { events, run } = await cold.loadRunHistory(f.runId);
+    assert.equal(run.executionResource, null);
+    const clears = events.filter(
+      (event) => event.resourceWitness !== undefined,
+    );
+    assert.equal(clears.length, 1);
+    assert.deepEqual(clears[0].resourceWitness.resource, resource);
+    assert.equal(
+      clears[0].resourceWitness.previousRevision,
+      clears[0].revision - 1,
+    );
+    const filename = join(f.created.directoryPath, "events.jsonl");
+    const journal = await readFile(filename, "utf8");
+    const crossed = {
+      ...clears[0],
+      resourceWitness: {
+        ...clears[0].resourceWitness,
+        resource: {
+          ...resource,
+          directory: { ...resource.directory, inode: "99" },
+        },
+      },
+    };
+    const invalidClears = [
+      crossed,
+      ...["fenced-non-issuance", ["fenced-non-issuance"]].map((kind) => ({
+        ...clears[0],
+        activity: { ...clears[0].activity, kind: "storage-creation-fenced" },
+        resourceWitness: { ...clears[0].resourceWitness, kind },
+      })),
+    ];
+    for (const invalid of invalidClears) {
+      const lines = journal.trimEnd().split("\n");
+      lines[invalid.revision - 1] = JSON.stringify(invalid);
+      await writeFile(filename, `${lines.join("\n")}\n`);
+      await assert.rejects(
+        createRunStore({ stateRoot: f.stateRoot }).loadRun(f.runId),
+        {
+          code: "ERR_INVALID_EVENT_LOG",
+        },
+      );
+    }
+    await writeFile(filename, journal);
+  });
+}
+
+for (const kind of ["pause_requested", "cancel_requested"]) {
+  test(`scratch intent is fenced when ${kind} precedes mkdir`, async (t) => {
+    const f = await codexCustodyFixture(t);
+    const state = await f.store.loadRun(f.runId);
+    await f.store.requestOperatorStop({
+      runId: f.runId,
+      expectedRevision: state.revision,
+      kind,
+      idempotencyKey: "stop-before-mkdir",
+    });
+    await assert.rejects(
+      f.record(f.intent, {
+        kind: "mkdir",
+        canIssue: () => true,
+        verify() {},
+        initiate() {
+          assert.fail("A stopped allocation must never issue.");
+        },
+      }),
+      { code: "ERR_STOP_RECONCILIATION_REQUIRED" },
+    );
+    await f.record(f.intent, {
+      kind: "clear",
+      settle: () => "fenced-non-issuance",
+    });
+    const { events } = await f.store.loadRunHistory(f.runId);
+    assert.equal(events.at(-1).resourceWitness.kind, "fenced-non-issuance");
+    assert.equal(events.at(-1).state.executionResource, null);
+  });
+}
+
+test(
+  "an operator stop accepted during scratch helper preparation fences removal",
+  { timeout: 5000 },
+  async (t) => {
+    const f = await codexCustodyFixture(t);
+    await f.record(f.intent, {
+      kind: "mkdir",
+      canIssue: () => true,
+      verify() {},
+      initiate() {},
+    });
+    const resource = await f.record(f.intent, {
+      kind: "allocated",
+      verify() {},
+      directory: { device: "1", inode: "3" },
+      children: {
+        tmp: { device: "1", inode: "4" },
+        cache: { device: "1", inode: "5" },
+        runtime: { device: "1", inode: "6" },
+      },
+    });
+    const current = await f.store.loadRun(f.runId);
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const discarding = Promise.withResolvers();
+    const discardDone = Promise.withResolvers();
+    let discarded = false;
+    const clearing = f.record(resource, {
+      kind: "clear",
+      async prepare() {
+        entered.resolve();
+        await release.promise;
+      },
+      async discardPreparation() {
+        discarding.resolve();
+        await discardDone.promise;
+        discarded = true;
+      },
+      settle(_onProcess, { skipPreparation }) {
+        assert.equal(skipPreparation, true);
+        assert.equal(discarded, true);
+        return {
+          kind: "retained-without-removal",
+          reason: "stopped-before-removal",
+        };
+      },
+    });
+    try {
+      await Promise.race([entered.promise, clearing]);
+      assert.equal(discarded, false);
+      await assert.rejects(f.scope.release(), { code: "ERR_RUN_LEASE_BUSY" });
+      await assert.rejects(f.lease.release(), { code: "ERR_RUN_LEASE_BUSY" });
+      const pause = await f.store.requestOperatorStop({
+        runId: f.runId,
+        expectedRevision: current.revision,
+        kind: "pause_requested",
+        idempotencyKey: "pause-during-scratch-preparation",
+      });
+      release.resolve();
+      await Promise.race([discarding.promise, clearing]);
+      const receipt = await f.store.requestOperatorStop({
+        runId: f.runId,
+        expectedRevision: pause.revision,
+        kind: "cancel_requested",
+        idempotencyKey: "cancel-during-scratch-disposal",
+      });
+      const stopped = await f.store.loadRun(f.runId);
+      assert.equal(stopped.revision, receipt.revision);
+      assert.equal(stopped.executionResource.id, resource.id);
+    } finally {
+      release.resolve();
+      discardDone.resolve();
+      await clearing;
+    }
+    const { run, events } = await f.store.loadRunHistory(f.runId);
+    assert.equal(run.executionResource, null);
+    assert.equal(
+      events.at(-1).resourceWitness.reason,
+      "stopped-before-removal",
+    );
+    assert.equal(run.stopRequest.kind, "cancel_requested");
+  },
+);
+
+test("a retained clear validates its exact resource, attempt, and custody-only transition", async (t) => {
+  const firstOwner = 41001;
+  let interrupt = false;
+  const checkpoint = "implement:workspace-write:1";
+  const options = {
+    processIdentity: async (pid) => ({
+      bootId: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+      startTicks: String(pid),
+    }),
+    processIsAlive: () => true,
+    allowsWritableTurnLoss: (_state, turn, value) =>
+      turn.role === "worker" &&
+      turn.phase === "implement" &&
+      value === checkpoint,
+  };
+  const f = await codexCustodyFixture(
+    t,
+    {
+      ...options,
+      processId: firstOwner,
+      onTransitionBoundary(phase) {
+        if (interrupt && phase === "event-appended") {
+          interrupt = false;
+          throw new Error("Owner lost before loss observation flush.");
+        }
+      },
+    },
+    { writableLossCheckpoint: checkpoint },
+  );
+  await f.record(f.intent, {
+    kind: "mkdir",
+    canIssue: () => true,
+    verify() {},
+    initiate() {},
+  });
+  const resource = await f.record(f.intent, {
+    kind: "allocated",
+    verify() {},
+    directory: { device: "1", inode: "3" },
+    children: {
+      tmp: { device: "1", inode: "4" },
+      cache: { device: "1", inode: "5" },
+      runtime: { device: "1", inode: "6" },
+    },
+  });
+  const before = await f.store.loadRun(f.runId);
+  const original = {
+    id: "22222222-2222-4222-8222-222222222222",
+    expectedRevision: before.revision,
+  };
+  await f.store.recordRecoveryDispatch(f.lease, original);
+  const proof = {
+    turnStartRevision: f.started.revision,
+    attemptId: f.observed.observations.attempts.at(-1).id,
+    role: "worker",
+    access: "workspace-write",
+    checkpoint,
+    failure: {
+      failureClass: "app_server_stdin_fault",
+      checkpoint: "turn",
+      outcome: "ambiguous",
+      effect: "possible",
+      retry: "terminal",
+    },
+  };
+  interrupt = true;
+  await assert.rejects(
+    f.record(resource, {
+      kind: "clear",
+      writableLoss: proof,
+      settle: () => ({
+        kind: "retained-without-removal",
+        reason: "helper-unavailable",
+      }),
+    }),
+    /Owner lost before loss observation flush/u,
+  );
+  const predecessor = await f.store.loadRunHistory(f.runId);
+  assert.deepEqual(predecessor.pendingRetainedWritableLoss, proof);
+  assert.equal(predecessor.run.executionResource, null);
+  await assert.rejects(f.store.recoverRun(f.lease), {
+    code: "ERR_EXECUTION_RECEIPT_UNPUBLISHED",
+  });
+  await assert.rejects(f.lease.release(), {
+    code: "ERR_EXECUTION_RECEIPT_UNPUBLISHED",
+  });
+  const journal = join(f.created.directoryPath, "events.jsonl");
+  const savedBytes = await readFile(journal, "utf8");
+  const clear = predecessor.events.at(-1);
+  for (const invalid of [
+    {
+      ...clear,
+      resourceWitness: {
+        ...clear.resourceWitness,
+        writableLoss: { ...proof, attemptId: proof.attemptId + 1 },
+      },
+    },
+    {
+      ...clear,
+      state: {
+        ...clear.state,
+        pipelineState: {
+          ...clear.state.pipelineState,
+          workflowState: "CLARIFY",
+        },
+      },
+    },
+  ]) {
+    const prefix = savedBytes.trimEnd().split("\n").slice(0, -1).join("\n");
+    await writeFile(journal, `${prefix}\n${JSON.stringify(invalid)}\n`);
+    await assert.rejects(
+      createRunStore({ ...options, stateRoot: f.stateRoot }).loadRun(f.runId),
+      { code: "ERR_INVALID_EVENT_LOG" },
+    );
+  }
+  await writeFile(journal, savedBytes);
+
+  assert.deepEqual(await f.store.inspectRecoveryDispatch(f.runId, original), {
+    started: true,
+    ready: false,
+    retryable: true,
+  });
+});

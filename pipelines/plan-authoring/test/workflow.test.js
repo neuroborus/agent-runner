@@ -38,11 +38,24 @@ import {
   runPlanAuthoring,
   migratePlanAuthoringStateV6,
 } from "../src/index.js";
+import { ROLE_RESULT_RULES_INSTRUCTIONS } from "../src/prompts.js";
+import {
+  normalizePlannerResult,
+  normalizeReviewResult,
+} from "../src/workflow-contract.js";
 
+import {
+  ClaudeAdapterError,
+  CodexAdapterError,
+  normalizeAdapterFailure,
+  STRUCTURED_OUTPUT_FAILURE_CLASS,
+  terminalAdapterDiagnostic,
+} from "../../../src/agents/index.js";
 import {
   attachAvailability,
   availabilityFailure,
 } from "../../../test/support/availability.js";
+import { attachInactivity } from "../../../test/support/inactivity.js";
 import {
   attachAuthentication,
   authenticationFailure,
@@ -50,6 +63,20 @@ import {
 } from "../../../test/support/authentication.js";
 
 const executeFile = promisify(execFile);
+
+test("volatile absence requires a quiescent authoring checkpoint", () => {
+  const { quiescentCheckpoint } = planAuthoringPipeline;
+  const state = createPlanAuthoringState();
+  assert.equal(quiescentCheckpoint({ pipelineState: state }), true);
+  for (const field of ["pendingEdit", "pendingClarificationAppend"]) {
+    assert.equal(
+      quiescentCheckpoint({ pipelineState: { ...state, [field]: {} } }),
+      false,
+      field,
+    );
+  }
+});
+
 const SOURCE_SESSION = "11111111-1111-4111-8111-111111111111";
 const ROLE_SESSIONS = Object.freeze({
   planner: "22222222-2222-4222-8222-222222222222",
@@ -411,6 +438,17 @@ function createClarificationService({
   });
 }
 
+function frozenCopy(value) {
+  const freeze = (item) => {
+    if (item !== null && typeof item === "object") {
+      Object.values(item).forEach(freeze);
+      Object.freeze(item);
+    }
+    return item;
+  };
+  return freeze(structuredClone(value));
+}
+
 async function createFixture(
   t,
   {
@@ -418,6 +456,7 @@ async function createFixture(
     clarificationIgnored = true,
     criteriaPath = null,
     emptyClarification = false,
+    externalTask = false,
     interactive = false,
     mode = "independent",
     planKind = "commit",
@@ -435,7 +474,10 @@ async function createFixture(
   } = {},
 ) {
   const projectPath = await mkdtemp(join(tmpdir(), "agent-runner-authoring-"));
-  const taskPath = join(projectPath, "task");
+  const taskRoot = externalTask
+    ? await mkdtemp(join(tmpdir(), "agent-runner-authoring-task-"))
+    : projectPath;
+  const taskPath = join(taskRoot, "task");
   const clarificationPath = join(taskPath, "clarifications.md");
   const planPath = join(taskPath, "plan.md");
   if (planKind === "commit")
@@ -457,7 +499,13 @@ async function createFixture(
   if (emptyClarification) {
     await writeFile(clarificationPath, "");
   }
-  t.after(() => rm(projectPath, { recursive: true, force: true }));
+  t.after(() =>
+    Promise.all(
+      [projectPath, taskRoot].map((path) =>
+        rm(path, { recursive: true, force: true }),
+      ),
+    ),
+  );
 
   const queues = {
     planner: [...planner],
@@ -527,6 +575,10 @@ async function createFixture(
     hashes: {},
     pause: null,
     activeTurn: null,
+    preparation: null,
+    executionProcess: null,
+    executionResource: null,
+    observations: null,
     sessionLineage: { source: sourceSession, children: [] },
     pipelineState: createPlanAuthoringState({
       proactiveClarification,
@@ -627,12 +679,15 @@ async function createFixture(
             }),
       };
     },
+    terminalAdapterDiagnostic,
     async transition(patch, options) {
-      currentRun = {
+      const next = {
         ...currentRun,
         ...patch,
         revision: currentRun.revision + 1,
       };
+      options?.validate?.(frozenCopy(next), frozenCopy(currentRun));
+      currentRun = next;
       transitions.push({ patch, options });
       return currentRun;
     },
@@ -853,7 +908,7 @@ test("writes one validated plan through independent source-session forks", async
 });
 
 test("selects lazy Planner-only mode and migrates legacy runs to independent", async (t) => {
-  assert.equal(planAuthoringPipeline.stateVersion, 9);
+  assert.equal(planAuthoringPipeline.stateVersion, 12);
   const currentState = createPlanAuthoringState();
   const legacyAuthenticationState = { ...currentState };
   delete legacyAuthenticationState.authenticationSourceForkRecovery;
@@ -927,6 +982,62 @@ test("selects lazy Planner-only mode and migrates legacy runs to independent", a
   assert.equal(migratedVersionTwo.planPath, completed.pipelineState.planPath);
   assert.deepEqual(migratedVersionTwo.lazyCorrections, []);
   assert.equal(migratedVersionTwo.pendingLazyCorrection, null);
+
+  const inProgress = await createFixture(t, { planner: [questions()] });
+  await inProgress.run();
+  const failed = await createFixture(t, { reviewer: [null] });
+  await assert.rejects(failed.run(), /no structured result/u);
+  const diagnosed = await createFixture(t, {
+    onRoleRun(role) {
+      if (role === "planner")
+        throw normalizeAdapterFailure(
+          "codex",
+          new CodexAdapterError("Delegated.", {
+            code: "ERR_CODEX_ISOLATION",
+            diagnosticClass: "operation_multi_agent",
+          }),
+        );
+    },
+    reviewer: [],
+  });
+  await assert.rejects(diagnosed.run(), { code: "ERR_CODEX_ISOLATION" });
+  assert.equal(
+    diagnosed.currentRun.pause.diagnosticClass,
+    "operation_multi_agent",
+  );
+  for (const run of [
+    inProgress.currentRun,
+    failed.currentRun,
+    diagnosed.currentRun,
+  ]) {
+    const versionNine = { ...structuredClone(run), pipelineStateVersion: 9 };
+    const migratedNine = planAuthoringPipeline.migrations[9](versionNine);
+    assert.deepEqual(migratedNine, versionNine.pipelineState);
+    assert.ok(Object.isFrozen(migratedNine));
+    const versionTen = {
+      ...versionNine,
+      pipelineStateVersion: 10,
+      pipelineState: migratedNine,
+    };
+    const migratedTen = planAuthoringPipeline.migrations[10](versionTen);
+    assert.deepEqual(migratedTen, versionNine.pipelineState);
+    assert.ok(Object.isFrozen(migratedTen));
+    const versionEleven = {
+      ...versionTen,
+      pipelineStateVersion: 11,
+      pipelineState: migratedTen,
+    };
+    const migratedEleven = planAuthoringPipeline.migrations[11](versionEleven);
+    assert.deepEqual(migratedEleven, versionNine.pipelineState);
+    assert.ok(Object.isFrozen(migratedEleven));
+    planAuthoringPipeline.workflow.validateRun({
+      ...versionEleven,
+      pipelineStateVersion: 12,
+      pipelineState: migratedEleven,
+    });
+  }
+  assert.equal(failed.currentRun.pipelineState.workflowState, "FAILED");
+  assert.equal(failed.currentRun.pause.reason, "internal_failure");
 });
 
 test("migrates legacy line targets without changing progress or null settings", async (t) => {
@@ -2479,9 +2590,402 @@ test("rejects reviewer finding IDs that are not kebab-case", async (t) => {
     reviewer: [findings("scope-")],
   });
 
-  await assert.rejects(fixture.run(), /invalid ID/u);
+  const paused = await fixture.run();
 
-  assert.equal(fixture.currentRun.pipelineState.workflowState, "FAILED");
+  assert.equal(paused.pipelineState.workflowState, "WAITING_FOR_USER");
+  assert.equal(paused.pause.reason, "review_output_invalid");
+  assert.deepEqual(planAuthoringPipeline.projections.pause(paused).evidence, [
+    "Reviewer field findings[0].id violated finding-id.",
+  ]);
+});
+
+test("custom independent review rejection pauses for one explicit read-only retry", async (t) => {
+  const invalid = findings("scope-a");
+  invalid.findings[0].evidence = ["Synthetic rejected line\nSecond line."];
+  const fixture = await createFixture(t, {
+    planKind: "custom",
+    planner: [{ ...ready(), criteria: CUSTOM_CRITERIA }, draft(CUSTOM_PLAN)],
+    reviewer: [invalid, approved()],
+  });
+
+  const paused = await fixture.run();
+
+  assert.equal(paused.pipelineState.workflowState, "WAITING_FOR_USER");
+  assert.deepEqual(paused.pause, {
+    reason: "review_output_invalid",
+    code: "ERR_INVALID_PLAN_AUTHORING_OUTPUT",
+    resumeState: "REVIEW",
+    role: "reviewer",
+    diagnostics: [
+      {
+        role: "reviewer",
+        phase: "review",
+        contract: "review",
+        field: "findings[0].evidence[0]",
+        constraint: "plain-text",
+      },
+    ],
+  });
+  assert.equal(paused.activeTurn, null);
+  assert.equal(paused.pipelineState.draft, CUSTOM_PLAN);
+  assert.equal(paused.counters.revisionRounds ?? 0, 0);
+  assert.equal(paused.counters.correctionRounds ?? 0, 0);
+  await assert.rejects(readFile(fixture.planPath, "utf8"), /ENOENT/u);
+  const projected = planAuthoringPipeline.projections.pause(paused);
+  assert.deepEqual(projected.evidence, [
+    "Reviewer field findings[0].evidence[0] violated plain-text.",
+  ]);
+  assert.deepEqual(projected.nextActions, [{ type: "resume", action: null }]);
+  assert.equal(projected.resumeState, "REVIEW");
+  assert.doesNotMatch(JSON.stringify(paused), /Synthetic rejected/u);
+  assert.ok(
+    fixture.calls.reviewer[0].prompt.includes(ROLE_RESULT_RULES_INSTRUCTIONS),
+  );
+
+  const completed = await fixture.run();
+
+  assert.equal(completed.pipelineState.workflowState, "DONE");
+  assert.equal(fixture.calls.planner.length, 2);
+  assert.equal(fixture.calls.reviewer.length, 2);
+});
+
+test("review output pauses survive lost pause and resume acknowledgements", async (t) => {
+  const fixture = await createFixture(t, {
+    reviewer: [findings("scope-"), approved()],
+  });
+  const transition = fixture.runtime.transition;
+  let lost = (patch) => patch.pause?.reason === "review_output_invalid";
+  fixture.runtime.transition = async (patch, options) => {
+    const saved = await transition(patch, options);
+    if (lost(patch)) throw new Error("Lost publication receipt");
+    return saved;
+  };
+
+  await assert.rejects(fixture.run(), /Lost publication receipt/u);
+
+  const paused = fixture.currentRun;
+  assert.equal(paused.pipelineState.workflowState, "WAITING_FOR_USER");
+  assert.equal(paused.pause.reason, "review_output_invalid");
+  assert.ok(
+    fixture.transitions.every(
+      ({ patch }) => patch?.pipelineState?.workflowState !== "FAILED",
+    ),
+  );
+  assert.deepEqual(
+    planAuthoringPipeline.projections.pause(paused).nextActions,
+    [{ type: "resume", action: null }],
+  );
+
+  lost = (patch) =>
+    patch.pause === null && patch.pipelineState.workflowState === "REVIEW";
+  await assert.rejects(fixture.run(), /Lost publication receipt/u);
+  assert.equal(fixture.currentRun.pipelineState.workflowState, "REVIEW");
+  assert.equal(fixture.currentRun.pause, null);
+  fixture.runtime.transition = transition;
+
+  assert.equal((await fixture.run()).pipelineState.workflowState, "DONE");
+  assert.equal(fixture.calls.reviewer.length, 2);
+});
+
+test("review output pause contracts admit only retired valid checkpoints", async (t) => {
+  const review = await createFixture(t, { reviewer: [findings("scope-")] });
+  await review.run();
+  const arbitration = await createFixture(t, {
+    planner: [ready(), draft(), draft(REVISED_PLAN)],
+    reviewer: [findings("scope-a"), findings("scope-b")],
+    arbiter: [reconsiderFindings("different-finding")],
+  });
+  await arbitration.run({ stagnationWindowRounds: 1 });
+  const combined = await createFixture(t, {
+    mode: "combined",
+    planner: [ready(), draft(), checkUnchanged(), clean()],
+    reviewer: [findings("scope-")],
+  });
+  await combined.run();
+  const forged = (field, constraint) => (run) => {
+    run.pause.diagnostics = [
+      {
+        role: "reviewer",
+        phase: "review",
+        contract: "review",
+        field,
+        constraint,
+      },
+    ];
+  };
+  for (const [saved, mutate] of [
+    [review, (run) => (run.pause.resumeState = "REVISE")],
+    [arbitration, (run) => (run.pause.role = "reviewer")],
+    [arbitration, (run) => (run.pipelineState.arbitrationUsed = true)],
+    [review, (run) => (run.activeTurn = { role: "reviewer", phase: "review" })],
+    [review, (run) => (run.pipelineState.clarificationFrozen = false)],
+    [
+      combined,
+      (run) => (run.pipelineState.cleanConfirmationFingerprint = null),
+    ],
+    [review, forged("findings", "plain-text")],
+    [review, forged("findings[32].id", "finding-id")],
+    [review, forged("findings[01].id", "finding-id")],
+  ]) {
+    const invalid = structuredClone(saved.currentRun);
+    mutate(invalid);
+    assert.throws(() => planAuthoringPipeline.workflow.validateRun(invalid));
+    assert.deepEqual(
+      planAuthoringPipeline.projections.pause(invalid).nextActions,
+      [],
+    );
+  }
+  for (const saved of [review, arbitration, combined])
+    planAuthoringPipeline.workflow.validateRun(saved.currentRun);
+
+  assert.throws(() => normalizeReviewResult({ ...approved(), evidence: "" }), {
+    diagnostic: { field: "evidence", constraint: "empty-for-status" },
+  });
+  for (const result of [
+    approved(),
+    findings("scope-a"),
+    productDecision({ findings: [] }),
+  ])
+    assert.equal(normalizeReviewResult(result).status, result.status);
+
+  const historical = structuredClone(review.currentRun);
+  historical.pipelineState.workflowState = "FAILED";
+  historical.pause = {
+    reason: "internal_failure",
+    code: "ERR_INVALID_PLAN_AUTHORING_OUTPUT",
+  };
+  planAuthoringPipeline.workflow.validateRun(historical);
+  const historicalPause = planAuthoringPipeline.projections.pause(historical);
+  assert.deepEqual(historicalPause.nextActions, []);
+  assert.equal(historicalPause.resumeState, null);
+
+  const unstructured = await createFixture(t, { reviewer: [null] });
+  await assert.rejects(unstructured.run(), /no structured result/u);
+  const terminal = await unstructured.run();
+  assert.equal(terminal.pipelineState.workflowState, "FAILED");
+  assert.equal(terminal.pause.reason, "internal_failure");
+  assert.equal(unstructured.calls.reviewer.length, 1);
+});
+
+const REVISION_SENTINEL = "Synthetic rejected revision";
+
+function invalidRevision() {
+  return { ...draft(`${REVISION_SENTINEL} plan`), status: REVISION_SENTINEL };
+}
+
+function revisionDiagnostic(field, constraint) {
+  return {
+    role: "planner",
+    phase: "revise",
+    contract: "revise",
+    field,
+    constraint,
+  };
+}
+
+test("rejected Planner revisions pause at the observed checkpoint and retry once", async (t) => {
+  let beforeRevision;
+  const fixture = await createFixture(t, {
+    planner: [ready(), draft(), invalidRevision(), draft(REVISED_PLAN)],
+    reviewer: [findings("scope-a"), approved()],
+    onRoleRun(role, _request, count) {
+      if (role === "planner" && count === 3)
+        beforeRevision = structuredClone(fixture.currentRun);
+    },
+  });
+  const settings = { maxRevisionRounds: 1, stagnationWindowRounds: 10 };
+
+  const paused = await fixture.run(settings);
+
+  assert.deepEqual(paused.pause, {
+    reason: "revision_output_invalid",
+    code: "ERR_INVALID_PLAN_AUTHORING_OUTPUT",
+    resumeState: "REVISE",
+    role: "planner",
+    diagnostics: [revisionDiagnostic("status", "allowed-value")],
+  });
+  assert.equal(paused.activeTurn, null);
+  assert.deepEqual(paused.pipelineState, {
+    ...beforeRevision.pipelineState,
+    workflowState: "WAITING_FOR_USER",
+  });
+  assert.equal(paused.pipelineState.draft, PLAN);
+  assert.deepEqual(
+    paused.pipelineState.findings.map(({ id }) => id),
+    ["scope-a"],
+  );
+  assert.deepEqual(paused.counters, beforeRevision.counters);
+  await assert.rejects(readFile(fixture.planPath, "utf8"), /ENOENT/u);
+  planAuthoringPipeline.workflow.validateRun(paused);
+  const projected = planAuthoringPipeline.projections.pause(paused);
+  assert.deepEqual(projected.evidence, [
+    "Planner field status violated allowed-value.",
+  ]);
+  assert.equal(projected.resumeState, "REVISE");
+  assert.deepEqual(projected.nextActions, [{ type: "resume", action: null }]);
+  assert.doesNotMatch(
+    JSON.stringify([paused, fixture.transitions]),
+    new RegExp(REVISION_SENTINEL, "u"),
+  );
+
+  const completed = await fixture.run(settings);
+
+  assert.equal(completed.pipelineState.workflowState, "DONE");
+  assert.equal(completed.counters.revisionRounds, 1);
+  assert.equal(fixture.calls.planner.length, 4);
+  assert.equal(fixture.calls.reviewer.length, 2);
+  assert.equal(await readFile(fixture.planPath, "utf8"), REVISED_PLAN);
+});
+
+test("unmeasurable Planner revisions pause with only the semantic fallback", async (t) => {
+  const fixture = await createFixture(t, {
+    planner: [
+      ready(),
+      draft(),
+      { ...draft(REVISED_PLAN), toJSON: () => undefined },
+    ],
+    reviewer: [findings("scope-a")],
+  });
+
+  const paused = await fixture.run();
+
+  assert.equal(paused.pause.reason, "revision_output_invalid");
+  assert.deepEqual(paused.pause.diagnostics, [
+    revisionDiagnostic("result", "semantic-contract"),
+  ]);
+  assert.deepEqual(planAuthoringPipeline.projections.pause(paused).evidence, [
+    "Planner field result violated semantic-contract.",
+  ]);
+});
+
+test("Planner revision pauses survive lost acknowledgements in every review mode", async (t) => {
+  const fixture = await createFixture(t, {
+    planner: [ready(), draft(), invalidRevision(), draft(REVISED_PLAN)],
+    reviewer: [findings("scope-a"), approved()],
+  });
+  const transition = fixture.runtime.transition;
+  let lost = (patch) => patch.pause?.reason === "revision_output_invalid";
+  fixture.runtime.transition = async (patch, options) => {
+    const saved = await transition(patch, options);
+    if (lost(patch)) throw new Error("Lost publication receipt");
+    return saved;
+  };
+
+  await assert.rejects(fixture.run(), /Lost publication receipt/u);
+  assert.equal(fixture.currentRun.pause.reason, "revision_output_invalid");
+  lost = (patch) =>
+    patch.pause === null && patch.pipelineState.workflowState === "REVISE";
+  await assert.rejects(fixture.run(), /Lost publication receipt/u);
+  assert.equal(fixture.currentRun.pipelineState.workflowState, "REVISE");
+  fixture.runtime.transition = transition;
+  const completed = await fixture.run();
+  assert.equal(completed.pipelineState.workflowState, "DONE");
+  assert.equal(completed.counters.revisionRounds, 1);
+  assert.ok(
+    fixture.transitions.every(
+      ({ patch }) => patch?.pipelineState?.workflowState !== "FAILED",
+    ),
+  );
+
+  const combined = await createFixture(t, {
+    mode: "combined",
+    planner: [ready(), draft(), checkUnchanged(), clean(), invalidRevision()],
+    reviewer: [findings("scope-a")],
+  });
+  const combinedPause = await combined.run();
+  assert.equal(combinedPause.pause.reason, "revision_output_invalid");
+  planAuthoringPipeline.workflow.validateRun(combinedPause);
+
+  const unstructured = await createFixture(t, {
+    planner: [ready(), draft(), []],
+    reviewer: [findings("scope-a")],
+  });
+  await assert.rejects(unstructured.run(), /no structured result/u);
+  assert.equal(unstructured.currentRun.pipelineState.workflowState, "FAILED");
+  assert.equal(unstructured.currentRun.pause.reason, "internal_failure");
+});
+
+test("Planner revision normalization names the observed failing check", () => {
+  const code = "ERR_INVALID_PLAN_AUTHORING_OUTPUT";
+  const rejects = (payload, diagnostic) =>
+    assert.throws(
+      () => normalizePlannerResult(payload),
+      (error) =>
+        error.code === code &&
+        assert.deepEqual(error.diagnostic, diagnostic) === undefined,
+    );
+  for (const [payload, field, constraint] of [
+    [{ ...draft(), plan: 7 }, "plan", "string-type"],
+    [draft(" \n "), "plan", "non-empty"],
+    [draft("x".repeat(100_001)), "plan", "maximum-100000-characters"],
+    [productDecision({ plan: PLAN }), "plan", "empty-for-product-decision"],
+    [
+      productDecision({ plan: "", evidence: ["First line\nSecond line."] }),
+      "evidence[0]",
+      "plain-text",
+    ],
+    [
+      { ...draft(), whyBlocked: "Not applicable.", options: ["A"] },
+      "whyBlocked",
+      "empty-for-status",
+    ],
+    [draft("x".repeat(2 * 1024 * 1024)), "result", "maximum-2-mebibytes"],
+  ])
+    rejects(payload, { field, constraint });
+  for (const payload of [[draft()], { ...draft(), extra: 1n }])
+    rejects(payload, undefined);
+  for (const result of [draft(), productDecision()])
+    assert.equal(normalizePlannerResult(result).status, result.status);
+});
+
+test("Planner revision pause contracts refuse forged checkpoints", async (t) => {
+  const saved = await createFixture(t, {
+    planner: [ready(), draft(), invalidRevision()],
+    reviewer: [findings("scope-a")],
+  });
+  await saved.run({ maxRevisionRounds: 1, stagnationWindowRounds: 10 });
+  planAuthoringPipeline.workflow.validateRun(saved.currentRun);
+  for (const mutate of [
+    (run) => (run.pause.role = "reviewer"),
+    (run) => (run.pause.resumeState = "REVIEW"),
+    (run) => {
+      run.pipelineState.blockerKind = null;
+      run.pipelineState.findings = [];
+    },
+    (run) => (run.counters = { ...run.counters, revisionRounds: 1 }),
+    (run) => (run.activeTurn = { role: "planner", phase: "revision" }),
+    (run) =>
+      (run.pause.diagnostics = [revisionDiagnostic("findings", "item-count")]),
+    (run) =>
+      (run.pause.diagnostics = [
+        {
+          ...revisionDiagnostic("status", "allowed-value"),
+          contract: "review",
+        },
+      ]),
+  ]) {
+    const invalid = structuredClone(saved.currentRun);
+    mutate(invalid);
+    assert.throws(() => planAuthoringPipeline.workflow.validateRun(invalid));
+    assert.deepEqual(
+      planAuthoringPipeline.projections.pause(invalid).nextActions,
+      [],
+    );
+  }
+
+  const initial = await createFixture(t, {
+    planner: [ready(), invalidRevision()],
+    reviewer: [],
+  });
+  await assert.rejects(initial.run(), {
+    code: "ERR_INVALID_PLAN_AUTHORING_OUTPUT",
+  });
+  assert.equal(initial.currentRun.pipelineState.workflowState, "FAILED");
+  const historical = planAuthoringPipeline.projections.pause(
+    initial.currentRun,
+  );
+  assert.deepEqual(historical.nextActions, []);
+  assert.equal(historical.resumeState, null);
 });
 
 test("routes product decisions through the transcript and invalidates inputs", async (t) => {
@@ -2704,19 +3208,86 @@ test("routes applicable finding reconsideration back to the Reviewer", async (t)
 });
 
 test("rejects an inapplicable stagnation direction", async (t) => {
+  const boundaryIds = Array.from({ length: 33 }, (_, index) => `id-${index}`);
+  for (const [findingIds, evidence] of [
+    [
+      ["different-finding"],
+      "Arbiter field findingIds violated current-open-findings.",
+    ],
+    [boundaryIds, "Arbiter field findingIds violated item-count."],
+  ]) {
+    const fixture = await createFixture(t, {
+      planner: [ready(), draft(), draft(REVISED_PLAN)],
+      reviewer: [findings("scope-a"), findings("scope-b")],
+      arbiter: [reconsiderFindings(...findingIds)],
+    });
+
+    const paused = await fixture.run({ stagnationWindowRounds: 1 });
+
+    assert.equal(paused.pause.reason, "arbitration_output_invalid");
+    planAuthoringPipeline.workflow.validateRun(paused);
+    const projected = planAuthoringPipeline.projections.pause(paused);
+    assert.deepEqual(projected.evidence, [evidence]);
+    assert.deepEqual(projected.nextActions, [{ type: "resume", action: null }]);
+    await assert.rejects(readFile(fixture.planPath, "utf8"), /ENOENT/u);
+  }
+});
+
+test("custom independent Arbiter rejection pauses without spending its allowance", async (t) => {
+  const revisedCustomPlan = CUSTOM_PLAN.replace(
+    "Read the supplied material.",
+    "Read and cite the supplied material.",
+  );
+  let beforeArbiter;
   const fixture = await createFixture(t, {
-    planner: [ready(), draft(), draft(REVISED_PLAN)],
-    reviewer: [findings("scope-a"), findings("scope-b")],
-    arbiter: [reconsiderFindings("different-finding")],
+    planKind: "custom",
+    planner: [
+      { ...ready(), criteria: CUSTOM_CRITERIA },
+      draft(CUSTOM_PLAN),
+      draft(revisedCustomPlan),
+      draft(CUSTOM_PLAN),
+    ],
+    reviewer: [findings("scope-a"), findings("scope-b"), approved()],
+    arbiter: [reconsiderFindings("scope-a"), continueRevision()],
+    onRoleRun(role) {
+      if (role === "arbiter")
+        beforeArbiter ??= structuredClone(fixture.currentRun);
+    },
   });
 
-  await assert.rejects(
-    fixture.run({ stagnationWindowRounds: 1 }),
-    /Finding reconsideration is not applicable/u,
-  );
+  const paused = await fixture.run({ stagnationWindowRounds: 1 });
 
-  assert.equal(fixture.currentRun.pipelineState.workflowState, "FAILED");
-  await assert.rejects(readFile(fixture.planPath, "utf8"), /ENOENT/u);
+  assert.equal(paused, fixture.currentRun);
+  assert.equal(fixture.calls.planner.length, 3);
+  assert.equal(fixture.calls.reviewer.length, 2);
+  assert.equal(fixture.calls.arbiter.length, 1);
+  assert.ok(
+    fixture.transitions.every(
+      ({ patch }) => patch?.pipelineState?.workflowState !== "FAILED",
+    ),
+  );
+  assert.equal(paused.pause.reason, "arbitration_output_invalid");
+  assert.equal(paused.pause.resumeState, "REVISE");
+  assert.equal(paused.pipelineState.arbitrationUsed, false);
+  assert.deepEqual(paused.counters, beforeArbiter.counters);
+  assert.deepEqual(paused.pipelineState, {
+    ...beforeArbiter.pipelineState,
+    workflowState: "WAITING_FOR_USER",
+  });
+  assert.deepEqual(planAuthoringPipeline.projections.pause(paused).evidence, [
+    "Arbiter field findingIds violated current-open-findings.",
+  ]);
+
+  const completed = await fixture.run({ stagnationWindowRounds: 1 });
+
+  assert.equal(completed.pipelineState.workflowState, "DONE");
+  assert.equal(completed.pipelineState.arbitrationUsed, true);
+  assert.equal(fixture.calls.arbiter.length, 2);
+  assert.equal(fixture.calls.arbiter[1].session, undefined);
+  const arbiterSessions = completed.sessionLineage.children
+    .filter(({ role }) => role === "arbiter")
+    .map(({ sessionId }) => sessionId);
+  assert.equal(new Set(arbiterSessions).size, 2);
 });
 
 test("pauses when plan corrections stagnate again", async (t) => {
@@ -3145,6 +3716,339 @@ test("acknowledged children override ambiguous or no-turn-effect source-fork rec
         assert.equal((await f.run()).sessionLineage.children.length, 1);
         assert.equal(f.calls.planner.length, 2);
       }
+});
+
+const PERMISSION_CODE = "ERR_CLAUDE_PERMISSION_DENIED";
+const PERMISSION_CLASS = "permission_bash_unclassified";
+const DENIED_MARKER = "DO_NOT_PERSIST_DENIED_COMMAND";
+const REVIEWER_FAILURE = Object.freeze({
+  reason: "internal_failure",
+  code: PERMISSION_CODE,
+  diagnosticClass: PERMISSION_CLASS,
+  role: "reviewer",
+});
+
+function reviewerDenial() {
+  return normalizeAdapterFailure(
+    "claude",
+    new ClaudeAdapterError(`Denied ${DENIED_MARKER}.`, {
+      code: PERMISSION_CODE,
+      diagnosticClass: PERMISSION_CLASS,
+    }),
+  );
+}
+
+test("attributes a terminal Reviewer permission denial without approving the saved draft", async (t) => {
+  const denial = reviewerDenial();
+  let reviewing;
+  const fixture = await createFixture(t, {
+    onRoleRun(role) {
+      if (role !== "reviewer") return;
+      reviewing = structuredClone(fixture.currentRun);
+      throw denial;
+    },
+    reviewer: [],
+  });
+
+  await assert.rejects(fixture.run(), (cause) => cause === denial);
+
+  const failed = fixture.currentRun;
+  assert.deepEqual(failed.pause, REVIEWER_FAILURE);
+  assert.equal(failed.activeTurn, null);
+  const settlement = fixture.transitions.at(-1);
+  assert.deepEqual(settlement.patch.pause, REVIEWER_FAILURE);
+  assert.equal(settlement.patch.activeTurn, null);
+  assert.equal(settlement.options.retireTurnObservation, true);
+  assert.deepEqual(reviewing.activeTurn, { role: "reviewer", phase: "review" });
+  assert.deepEqual(failed.pipelineState, {
+    ...reviewing.pipelineState,
+    workflowState: "FAILED",
+  });
+  assert.notEqual(failed.pipelineState.draft, null);
+  assert.equal(failed.pipelineState.reviewApproved, false);
+  assert.deepEqual(failed.counters, reviewing.counters);
+  await assert.rejects(readFile(fixture.planPath, "utf8"), { code: "ENOENT" });
+  assert.doesNotMatch(
+    JSON.stringify({ failed, transitions: fixture.transitions }),
+    new RegExp(DENIED_MARKER, "u"),
+  );
+  assert.deepEqual(planAuthoringPipeline.projections.pause(failed), {
+    reason: "internal_failure",
+    code: PERMISSION_CODE,
+    explanation: `The read-only Reviewer turn ended with a terminal provider permission diagnostic. The saved draft was preserved without Reviewer approval and no plan was written; this run cannot resume, so start a new run. Adapter diagnostic: ${PERMISSION_CLASS}.`,
+    evidence: [
+      "Failed role: reviewer.",
+      `Adapter diagnostic: ${PERMISSION_CLASS}.`,
+      "Saved draft: preserved without Reviewer approval.",
+    ],
+    resumeState: null,
+    nextActions: [],
+  });
+
+  const turns = { planner: fixture.calls.planner.length, reviewer: 1 };
+  const transitions = fixture.transitions.length;
+  assert.deepEqual(await fixture.run(), failed);
+  assert.equal(fixture.calls.planner.length, turns.planner);
+  assert.equal(fixture.calls.reviewer.length, turns.reviewer);
+  assert.equal(fixture.transitions.length, transitions);
+});
+
+test("attributes a Reviewer permission denial over recorded provider recovery", async (t) => {
+  for (const recovery of ["availabilityRetry", "inactivityRecovery"]) {
+    const denial = reviewerDenial();
+    let started, recorded;
+    const fixture = await createFixture(t, {
+      async onRoleRun(role, request, count) {
+        if (role !== "reviewer") return;
+        if (recovery === "availabilityRetry" && count === 1)
+          throw availabilityFailure();
+        started = structuredClone(fixture.currentRun[recovery]);
+        // Reconstruction is reserved inside the invocation that is denied.
+        if (recovery === "inactivityRecovery")
+          assert.equal(await request.onFreshSession(), true);
+        recorded = structuredClone(fixture.currentRun[recovery]);
+        throw denial;
+      },
+      reviewer: [],
+    });
+    if (recovery === "availabilityRetry") attachAvailability(fixture);
+    else await attachInactivity(fixture);
+
+    await assert.rejects(fixture.run(), (cause) => cause === denial);
+
+    assert.deepEqual(fixture.currentRun.pause, REVIEWER_FAILURE);
+    if (recovery === "inactivityRecovery") {
+      assert.equal(started, null);
+      assert.equal(recorded.status, "reconstructing");
+    } else assert.equal(recorded.attempt, 1);
+    assert.deepEqual(fixture.currentRun[recovery], recorded);
+    assert.equal(
+      fixture.calls.reviewer.length,
+      recovery === "availabilityRetry" ? 2 : 1,
+    );
+  }
+});
+
+test("an unmet leased precondition leaves the interrupted REVIEW checkpoint", async (t) => {
+  for (const [retained, marked] of [
+    ["observations", false],
+    ["executionResource", false],
+    // The Runner marks a failure whose storage cleanup is still pending.
+    ["executionResource", true],
+  ]) {
+    const denial = reviewerDenial();
+    if (marked) denial.executionResourceRetained = true;
+    let reviewing;
+    const fixture = await createFixture(t, {
+      onRoleRun(role, _request, count) {
+        if (role !== "reviewer" || count > 1) return;
+        fixture.currentRun[retained] =
+          retained === "observations"
+            ? {
+                schemaVersion: 2,
+                omittedAttempts: 0,
+                attempts: [{ role: "reviewer", status: "active" }],
+              }
+            : { id: "retained-resource" };
+        reviewing = structuredClone(fixture.currentRun);
+        throw denial;
+      },
+    });
+
+    await assert.rejects(fixture.run(), (cause) => cause === denial);
+
+    assert.ok(
+      fixture.transitions.every(
+        ({ patch }) => patch?.pause?.role === undefined,
+      ),
+    );
+    assert.deepEqual(fixture.currentRun, reviewing);
+    assert.equal(fixture.currentRun.pipelineState.workflowState, "REVIEW");
+    // Leased recovery retires the retained observation or resource.
+    fixture.currentRun[retained] = null;
+    const recovered = await fixture.run();
+    assert.equal(recovered.pipelineState.workflowState, "DONE");
+    assert.equal(fixture.calls.reviewer.length, 2);
+  }
+});
+
+test("default commit input drift before Reviewer attribution invalidates the draft", async (t) => {
+  const fixture = await createFixture(t, {
+    externalTask: true,
+    async onRoleRun(role) {
+      if (role !== "reviewer") return;
+      await writeFile(join(fixture.taskPath, "task.md"), "Changed task.\n");
+      throw reviewerDenial();
+    },
+    reviewer: [],
+  });
+
+  const result = await fixture.run();
+
+  assert.equal(result.pipelineState.workflowState, "WAITING_FOR_USER");
+  assert.equal(result.pause.reason, "input_changed");
+  assert.equal(result.pipelineState.draft, null);
+});
+
+test("other terminal failures keep their generic record", async (t) => {
+  const lookalike = (fields) =>
+    normalizeAdapterFailure(
+      "claude",
+      Object.assign(new Error("denied"), { code: PERMISSION_CODE, ...fields }),
+    );
+  for (const [role, failure, pause] of [
+    [
+      "reviewer",
+      lookalike({ diagnosticClass: PERMISSION_CLASS }),
+      { reason: "internal_failure", code: PERMISSION_CODE },
+    ],
+    [
+      "reviewer",
+      lookalike({
+        failure: {
+          failureClass: PERMISSION_CLASS,
+          checkpoint: "turn",
+          outcome: "rejected",
+          effect: "none",
+          retry: "transient",
+        },
+      }),
+      { reason: "internal_failure", code: PERMISSION_CODE },
+    ],
+    [
+      "planner",
+      reviewerDenial(),
+      {
+        reason: "internal_failure",
+        code: PERMISSION_CODE,
+        diagnosticClass: PERMISSION_CLASS,
+      },
+    ],
+    [
+      "reviewer",
+      normalizeAdapterFailure(
+        "codex",
+        new CodexAdapterError("Delegated.", {
+          code: "ERR_CODEX_ISOLATION",
+          diagnosticClass: "operation_multi_agent",
+        }),
+      ),
+      {
+        reason: "internal_failure",
+        code: "ERR_CODEX_ISOLATION",
+        diagnosticClass: "operation_multi_agent",
+      },
+    ],
+    [
+      "reviewer",
+      normalizeAdapterFailure(
+        "claude",
+        new ClaudeAdapterError("Capacity.", {
+          code: "ERR_CLAUDE_SETTINGS_CAPACITY",
+          diagnosticClass: "operation_settings_capacity",
+        }),
+      ),
+      {
+        reason: "internal_failure",
+        code: "ERR_CLAUDE_SETTINGS_CAPACITY",
+        diagnosticClass: "operation_settings_capacity",
+      },
+    ],
+    [
+      "reviewer",
+      normalizeAdapterFailure(
+        "claude",
+        new ClaudeAdapterError("Claude returned invalid structured output.", {
+          code: "ERR_CLAUDE_STRUCTURED_OUTPUT",
+          failureClass: STRUCTURED_OUTPUT_FAILURE_CLASS,
+        }),
+      ),
+      { reason: "internal_failure", code: "ERR_CLAUDE_STRUCTURED_OUTPUT" },
+    ],
+  ]) {
+    const fixture = await createFixture(t, {
+      onRoleRun(current, _request, count) {
+        if (current === role && (role === "reviewer" || count === 2))
+          throw failure;
+      },
+      reviewer: [],
+    });
+    await assert.rejects(fixture.run());
+    assert.equal(fixture.currentRun.pipelineState.workflowState, "FAILED");
+    assert.deepEqual(fixture.currentRun.pause, pause);
+  }
+});
+
+test("validates the attributed Reviewer failure only at a settled REVIEW checkpoint", async (t) => {
+  const fixture = await createFixture(t, {
+    onRoleRun(role) {
+      if (role === "reviewer") throw reviewerDenial();
+    },
+    reviewer: [],
+  });
+  await assert.rejects(fixture.run());
+  const failed = fixture.currentRun;
+  const { validateRun } = planAuthoringPipeline.workflow;
+  validateRun(failed);
+  // Validation and projection share the bounded 64-character class limit.
+  const longest = `permission_${"a".repeat(53)}`;
+  const bounded = {
+    ...failed,
+    pause: { ...failed.pause, diagnosticClass: longest },
+  };
+  validateRun(bounded);
+  assert.deepEqual(planAuthoringPipeline.projections.pause(bounded).evidence, [
+    "Failed role: reviewer.",
+    `Adapter diagnostic: ${longest}.`,
+    "Saved draft: preserved without Reviewer approval.",
+  ]);
+  assert.throws(() =>
+    validateRun({
+      ...bounded,
+      pause: { ...bounded.pause, diagnosticClass: `${longest}a` },
+    }),
+  );
+  const active = {
+    schemaVersion: 2,
+    omittedAttempts: 0,
+    attempts: [{ role: "reviewer", status: "active" }],
+  };
+  const variant = (change) => {
+    const run = structuredClone(failed);
+    change(run);
+    return run;
+  };
+  for (const change of [
+    (run) => (run.pause.diagnosticClass = "operation_settings_capacity"),
+    (run) => {
+      run.pipelineState.settings.mode = "lazy";
+      run.roles = { planner: run.roles.planner };
+    },
+    (run) => (run.pipelineState.reviewApproved = true),
+    (run) => (run.activeTurn = { role: "reviewer", phase: "review" }),
+    (run) => (run.preparation = { phase: "retained" }),
+    (run) => (run.executionProcess = { pid: 1 }),
+    (run) => (run.executionResource = { id: "retained-resource" }),
+    (run) => (run.observations = active),
+    (run) => (run.pipelineState.settings.mode = "combined"),
+    (run) => (run.pipelineState.clarificationFrozen = false),
+  ])
+    assert.throws(() => validateRun(variant(change)), {
+      message: "Plan-authoring Reviewer failure is invalid.",
+    });
+  for (const pause of [
+    { reason: "internal_failure", code: PERMISSION_CODE },
+    {
+      reason: "internal_failure",
+      code: PERMISSION_CODE,
+      diagnosticClass: PERMISSION_CLASS,
+    },
+  ])
+    for (const change of [
+      (run) => (run.executionResource = { id: "retained-resource" }),
+      (run) => (run.observations = active),
+    ])
+      validateRun(variant((run) => change(Object.assign(run, { pause }))));
 });
 
 test("persists a forbidden-delegation diagnostic without provider data", async (t) => {

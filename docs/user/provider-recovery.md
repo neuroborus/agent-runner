@@ -26,6 +26,85 @@ attempt, and recovery status. Trusted commands, constrained commit execution,
 runner-owned handoff, usage limits, operator stops, and availability backoff
 retain their separate policies. See the provider contract (`docs/product/PROVIDER_MODEL.md#provider-inactivity`).
 
+## Codex App Server loss
+
+CLI status and MCP expose a bounded diagnosis for an unexpected App Server
+close, stream fault, incomplete drain, close timeout, or unsuccessful
+explicit-model settlement. When a native turn may already have started, the
+loss is terminal and offers no provider retry. In plan execution, durable
+evidence for the exact writable attempt lets Runner retain safe edits and
+settle `FAILED` without invoking the lost turn or requesting restatement.
+An operator pause that wraps that failure returns to `FAILED` when resumed.
+An interruption without durable loss evidence follows ordinary recovery.
+
+## Codex writable scratch custody
+
+A scratch retention activity confirms the original tree was kept after a clean
+helper refusal or a stop before removal. The run preserves the original result
+or classified failure.
+Its private witness contains the exact allocation. A storage hold instead
+signals unresolved custody.
+
+If the retained attempt failed after it could have written, Runner keeps its
+bounded provider diagnosis and prevents writable replay. Plan execution can
+still use its existing read-only result restatement for malformed output. When
+terminal publication was interrupted and no continuation is available, CLI
+status and MCP `run_status` expose the diagnosis and offer cancellation at the
+inspected revision. Replaying a detached resume key cannot retry that work.
+
+CLI status and MCP `run_status` report active scratch allocation and
+settlement under a verified live execution owner, even between subprocesses.
+If cleanup is journaled as pending for that reservation, separate observers
+can see the hold while the owner is still live. A held reservation carries
+`ERR_EXECUTION_RESOURCE_UNVERIFIABLE` and retains workspace exclusion.
+An action-free resume can reconcile custody when the run lease has no owner,
+the previous owner is proved gone, or the same Runner retains the lease for
+recovery. The live owner can confirm an exact clear that it still holds. A
+replacement owner keeps ambiguous scratch even after the process has retired
+and the path or inode agrees.
+
+When a cold resume reaches scratch recovery and live custody is unavailable,
+CLI resume and correlated MCP detached failures explain that the writable
+attempt's scratch remains held. The allocation and open checkpoint are
+preserved, and any held infrastructure and workspace leases continue to exclude
+foreign runs. The diagnostic grants no cleanup or replay authority.
+
+Use the run ID and the private state directory shown by CLI status or
+`run_status` to locate the run's `state.json` and `events*.jsonl`. Inspect the
+`executionResource` entry in the latest authoritative event. For certified
+retention, use the `resourceWitness` on the scratch clear. The snapshot can lag
+the journal. Keep private paths and identities out of public status and
+issue reports. An interrupted or refused removal can also retain an entry in
+the sibling retirement directory, named with a leading dot and a
+`.retiring` suffix on the recorded attempt basename. Manual inspection and cleanup
+require separate operator authority and independently established ownership. A manual deletion alone leaves the
+journal hold and workspace exclusion in force. Preserve private state and
+lease records.
+
+## Claude environment cleanup
+
+CLI status prints `Agent environment cleanup is pending for the current
+execution resource.` and MCP `run_status` and `run_wait` report
+`environmentCleanup: { "status": "pending" }` while Runner's journaled cleanup
+marker still refers to the unchanged current Claude allocation. A held
+allocation without that marker, such as one awaiting process retirement or
+stop reconciliation, shows neither. The status is observational: it carries no
+path, identity, code, or action.
+
+An action-free resume can retry identity-verified cleanup when no live owner
+holds the run lease, the previous owner is proved gone, or the same Runner
+retains the lease. A competing resume under a live lease is rejected. Cleanup
+at a terminal checkpoint preserves the terminal outcome.
+
+After a reboot, an ordinary action-free resume can also clear a missing Claude
+root when the journal proves that the retired read-only turn allocated it on
+tmpfs and its checkpoint is quiescent. Runner also requires stable mount and
+control evidence. Manual deletion alone leaves the hold in place, and an
+operator stop takes precedence over this proof.
+In the matching source checkout, open
+`docs/architecture/providers/claude-storage.md` under **Cleanup and Recovery**
+for the storage proof contract.
+
 ## Model catalog misses
 
 A complete Codex catalog miss can pause an exercised explicit model for resume at
@@ -132,7 +211,9 @@ payload, or credential material.
 
 Explicit Codex overload and both providers' normalized availability failures use
 the shared durable backoff without immediate adapter retries. Opaque Codex
-`turn_other` retains its bounded fresh reconstruction and pause path. Policy,
+`turn_other` retains its bounded fresh reconstruction and pause path. After
+scratch retention, a fresh writable attempt requires proof that the preceding
+attempt could not write. Policy,
 protocol, isolation, usage-limit, and ambiguous-effect outcomes retain precedence.
 A failed source fork is reconstructed as the same logical role without forking
 the source again. Commit-readiness availability rejection requires persisted
@@ -152,3 +233,20 @@ resume performs the source fork once. A failure at `session` or `turn_start`
 fails the run instead of offering a resume that could create a second child.
 Resume clears the projection; an operator pause preserves it, and cancellation
 clears it.
+
+## Claude settings capacity
+
+Claude carries its protections in one inline settings argument. The turn stops
+with `ERR_CLAUDE_SETTINGS_CAPACITY` when the settings exceed the adapter's
+argument limit or cause an owned launch vector to exceed the host's per-string
+limit. Status shows `Adapter diagnostic: operation_settings_capacity.` The
+adapter message reports byte counts only. The rejection is terminal. At COMMIT,
+the reviewed candidate is preserved for separately authorized follow-up.
+
+The runner never reduces protections to fit: Git metadata, discovered controls,
+credential denials and every declared protection stay. For Git and directory
+turns, where the authorized scope allows, an operator can declare fewer or shorter
+read-only roots, use a shorter workspace layout, or unset credential-shaped
+environment variables the task does not need. Reducing declarations may not
+apply when the scope requires them. Recovery is an authorized fresh run, never a
+retry of this run.

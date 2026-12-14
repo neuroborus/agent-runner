@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 
 import {
   createAuditState,
+  normalizeAuditReport,
   runAudit,
   runAuditDiscovery,
 } from "../../src/index.js";
+import { fingerprint } from "../../src/discovery-contract.js";
 
 export const HASH = "a".repeat(64);
 export const INPUTS = {
@@ -50,6 +52,46 @@ export const finding = (patch = {}) => ({
   ],
   ...patch,
 });
+export const hypothesis = (id = "negative-count") => ({
+  id,
+  title: "Allocation behavior is uncertain",
+  evidence: [],
+  uncertainty: "The external implementation is unavailable",
+});
+
+// Recreate the saved shape previously accepted when a discovery hypothesis
+// overlapped the ledger. Fixtures use this before any recheck of a pending batch.
+// The overlap predates the last pass and every clean pass immediately before
+// it that bound the same report.
+export function withLegacyOverlap(state) {
+  const report = normalizeAuditReport({
+    ...state.report,
+    hypotheses: [
+      ...state.report.hypotheses,
+      hypothesis(state.ledger[0].finding.id),
+    ],
+  });
+  const reportFingerprint = fingerprint(report);
+  const rebound =
+    state.history.findLastIndex(
+      (pass, index) =>
+        index < state.history.length - 1 &&
+        (pass.outcome !== "clean" ||
+          pass.reportFingerprint !== state.reportFingerprint),
+    ) + 1;
+  return {
+    ...state,
+    report,
+    reportFingerprint,
+    history: state.history.map((pass, index) =>
+      index < rebound ? pass : { ...pass, reportFingerprint },
+    ),
+    pendingBatch:
+      state.pendingBatch === null
+        ? null
+        : { ...state.pendingBatch, reportFingerprint },
+  };
+}
 
 // Lightweight root capabilities: no providers, Git, filesystem or clock effects.
 export function fixture(
@@ -96,7 +138,8 @@ export function fixture(
   const calls = [];
   const events = [];
   const publications = [];
-  let artifactHash = null;
+  let artifactHash =
+    saved?.pipelineState.publication?.published?.contentHash ?? null;
   const runtime = {
     transition: async (patch) => {
       const previousStage = current.pipelineState.workflowState;

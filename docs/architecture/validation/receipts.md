@@ -36,8 +36,10 @@ launch; only its direct reporter children can update the preallocated report.
 Both fast batches share that report, and selected slow files use the same
 structured event stream. Reporting mode discards native output and performs no
 diagnostic reruns; ordinary developer diagnostics retain their existing behavior.
-Discovery, batching, order, concurrency, temporary storage, and original
-exit/signal handling remain unchanged.
+Scratch reporting uses CLI discovery order within each batch and retains the
+first four distinct locations in reporter event order across batches.
+The [harness routing rules](../../testing/harness.md#fast-primary-batch-routing)
+own batch selection and execution.
 
 The complete canonical UTF-8 report is at most 4,096 bytes and retains at most
 four locations independently of event count. Each location contains only a

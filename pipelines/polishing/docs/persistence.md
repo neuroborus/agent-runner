@@ -34,6 +34,10 @@ transcripts, chain-of-thought, credentials, or unhashed remote and identity
 values.
 Terminal failures may retain only the root-normalized finite adapter diagnostic
 class, which the descriptor renders as a deterministic CLI/MCP explanation.
+An `ERR_INVALID_POLISHING_OUTPUT` failure may instead retain one validated
+bounded output diagnostic, which the descriptor renders as CLI/MCP evidence.
+A saved initial `POLISH` field and constraint pair the normalizer cannot emit
+keeps the failed record readable and projects as `result/semantic-contract`.
 
 The descriptor projects each pause through one bounded public contract shared
 by CLI status, MCP status, and MCP wait. It contains the finite reason, optional
@@ -57,6 +61,23 @@ or finalization is blocked and the precise `POLISH`, `REVIEW`, `FINALIZE`, `CHEC
 bounded field-and-constraint evidence, `RESOLVE_FINDINGS`, and only the null
 retry; a blocked finding-resolution restatement offers only the same retry.
 `finding_repair_required` explains and offers one new repair invocation.
+Deterministic rejection of a returned initial `POLISH` report fails the run
+with its bounded [field rules](workflow.md#polish) as evidence; safe Worker
+content stays in place, the index is unchanged, and no resume action is offered
+unless the rejection is eligible for the one
+[completion-report restatement](workflow.md#completion-report-restatement).
+That `polish_report_rejected` offer explains that resume authorizes one
+read-only restatement for the verified candidate and cannot accept or stage
+work, projects the same `polishing: <field> (<constraint>).` evidence and
+offers only the null resume. Under `operator_paused` the retained offer is
+explained as restorable without authorization and keeps that resume; under
+`operator_canceled` it is explained as unused, keeps the evidence and offers no
+action. A resumable pause or an operator pause without a retained pause over a
+consumed restatement adds that resume settles the attempt without another turn.
+Only when a consumed restatement's effective pause is
+`read_only_agent_mutated_repository` does an operator pause or cancellation
+append the same bounded snapshot-change line as the direct contamination
+pause; ordinary retained contamination keeps its existing projection.
 If the [unfinished repair](review.md#unfinished-repair-continuation) needs an
 uncharged round at `fix_limit_reached`, the only action is the eligible explicit
 fix-budget grant.
@@ -292,6 +313,68 @@ resume and operator-stop settlement.
 If Runner journals a reconstruction for that expiry before losing its owner,
 recovery uses the saved authorization only until the bound read-only turn starts.
 
+Version 26 adds the nullable stagnation correction. The `ready`, `invoked`,
+and `exhausted` stages retain bounded diagnostics and distinguish an available
+correction from a charged attempt and a paused result. A direction or
+product-decision intent can be published in `invoked` before retirement.
+The effective infrastructure fingerprint covers the deduplicated bootstrap
+and retained finalization paths, including the selected finalization file's
+identity-bound digest. Run-only migration from version 25 verifies and
+rebinds any pending clarification append before leased recovery. Journal
+replay verifies the same migration delta and exact rebound payload.
+
+Version 27 adds `polishStarted` and the nullable `polishReportRestatement`
+record with `stage` (`offered`, `consumed` or `settled`), one supported
+bounded `diagnostic`, the offered `infrastructureFingerprint` and
+`bindingFingerprint`, and `startedAfter`, the revision the single restatement
+turn start followed. The first ordinary writable `POLISH` start publishes
+`polishStarted` in its turn-start write; the restatement start publishes
+`startedAfter` the same way. Live initialization and first-event replay
+require `polishStarted: false` and a null restatement record at revision 1 of a
+version-27 run. Only the ordinary Worker `polish` turn-start event at the
+unpaused `POLISH` checkpoint may set the flag. Offered records exist only
+while waiting, canceled or failed, and consumed records only at `POLISH`,
+waiting, canceled or failed. Both require no pending repair or summary, and
+every record requires `polishStarted` and no source session. Descriptor
+certification, called on every live write and on each replayed event, requires
+journal evidence of the eligible first ordinary start and its completed-report
+retirement before an offer can bind to the unpaused `POLISH` checkpoint.
+The Runner requests this retirement only after the reconciled response returns
+`COMPLETED`. The state-owned activity requires the same turn's completed
+structured-response observation at the ordinary work checkpoint. Generic
+activity, missing response evidence and failed or interrupted observations
+cannot certify retirement.
+The certified journal prefix retains that proof across later bookkeeping
+writes. Migration, a subsequent start, or interrupted retirement grants no
+offer proof. The certificate also requires consumption of the exact offer,
+the one Worker `polish` start from an unpaused retired `POLISH` checkpoint, and
+settlement after that turn retired into the candidate checkpoint. Settlement
+requires the predecessor's exact offer binding and the state change produced by
+ordinary completion, with inputs and accounting unchanged. The reserved
+retirement event for the exact read-only attempt certifies a fingerprint of
+its validated `COMPLETED` summary. Live settlement and replay require that
+fingerprint to match the accepted summary. Generic retirement grants no
+report authority. Renewal, skipped stages, field drift, a second or paused
+start, other turn starts under a consumed record, and settlement from a
+pause or with an active turn fail with
+`ERR_INVALID_POLISHING_STATE` on every live write, including direct store
+writes, and `ERR_INVALID_EVENT_LOG` on replay. A consumed attempt gains an
+agent turn only through that certified start. A published safety pause cannot
+be cleared or replaced. These checks also apply when the restatement record
+stays unchanged. An offer displaced by another pause cannot be restored, and
+clearing a consumed provider pause cannot return to an unpaused `POLISH`
+checkpoint. Operator stop reconciliation may retire the turn and wrap the
+same checkpoint, which an operator resume may restore. Every migration into
+version 27 must carry `polishStarted: true` and no record.
+Append-checkpoint and stagnation digests omit both fields, so version-26
+digests are byte-stable, and each event replays its predecessor to that event's
+own pipeline state version. Migration from version 26 sets `polishStarted` so
+no legacy run qualifies. `FAILED` is non-resumable: the Runner still retires
+owned work but never re-enters the workflow. State-owned
+[configuration refusal evidence](../../../docs/architecture/state/storage.md#configuration-refusal-evidence)
+journaled during the consumed attempt settles it as
+`project_configuration_changed` when there is no existing safety pause.
+
 MCP uses the common STDIO tools, persists idempotency intents before mutation
 and receipts before returning, and launches detached continuation under the
 same lease rules. A worktree conflict leaves the durable run and incomplete
@@ -317,3 +400,27 @@ resolved mode without inactive role or provider-private values.
 On resume, verify the canonical paths, task hashes, accepted clarification hash,
 repository baseline, `HEAD`, refs, remotes, identity, and current content.
 Unsafe or ambiguous reconciliation pauses rather than discarding user work.
+
+Polishing state version 28 binds `noChangeCompletion` to the preflight index
+byte baseline, the semantic index, literal HEAD, and both accepted content
+fingerprints. `priorStaging` becomes sticky on `HANDOFF` and survives effective
+checkpoints held inside pauses and operator-stop wrappers. Version 27
+migration starts without a byte baseline or a no-change receipt and keeps
+staging possible wherever a previous handoff cannot be ruled out. Existing
+staged completion remains staged. Pending clarification intent is rebound to
+the new state; historical restatement and stagnation fingerprints retain their
+original representation. See [the handoff contract](handoff.md).
+
+Passing finalization records a Git-mode fingerprint alongside the historical
+content fingerprint. Terminal confirmation and saved handoff verification
+reuse that binding. Legacy finalization evidence without it can still settle
+verified staged effects under the original comparison. New staging requires
+fresh finalization and confirmation.
+
+A pending read-only finalization correction retains the producing turn's
+Git-mode fingerprint alongside its content fingerprint. Missing or changed
+mode evidence invalidates the correction and requires complete finalization.
+The allowance uses both fingerprints when both are known. A fresh report
+for a different known mode can reserve one correction after the earlier
+reservation is retired. The journal retains the earlier reservation.
+No-change receipts require passing finalization evidence with that mode binding.

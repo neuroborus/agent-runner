@@ -4,40 +4,70 @@ import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, existsSync, openSync, writeSync } from "node:fs";
 import {
   access,
-  chmod,
   lstat,
   mkdir,
-  mkdtemp,
   readFile,
   readdir,
-  realpath,
   rm,
-  symlink,
   writeFile,
 } from "node:fs/promises";
 import { createServer } from "node:http";
-import { delimiter, isAbsolute, join } from "node:path";
-import { StringDecoder } from "node:string_decoder";
+import { join, relative } from "node:path";
 import test from "node:test";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 
-import { createClaudeAdapter } from "../../src/agents/index.js";
-import { executeOwnedProcess } from "../../src/platform/index.js";
-import { createWorkspaceService } from "../../src/workspace/index.js";
+import {
+  LEGACY_WRITER,
+  LIFECYCLE_CASES,
+  POLICY_CASES,
+} from "./claude-native-cases.js";
+import {
+  GIT_ENVIRONMENT,
+  IDENTITY,
+  INHERITED_SOCKETS,
+  MAINTAINED_CWD,
+  SCHEMA,
+  SCRIPT_WORK,
+  SOCKET_WITNESS,
+  STRUCTURED,
+  assertPublicRedacted,
+  assertSocketWitness,
+  createDirectorySource,
+  createFixtureGit,
+  createNativeAdapter,
+  createOrderedToolResultGate,
+  decodeSocketWitness,
+  directoryMetadata,
+  installDescriptorTap,
+  isolatedGitEnvironment,
+  nativeDenials,
+  observeWitness,
+  parseDescriptorRecords,
+  realExecute,
+  toolText,
+  treeDigest,
+  verifyRetainedCwdSource,
+  witness,
+} from "./claude-native-fixture.js";
+
+import {
+  assertDeniedWrite,
+  assertHostAbsent,
+  assertHostWrite,
+  assertScratchWrite,
+  assertWriteProbeExecuted,
+  nativeResultText,
+  observeWriteProbe,
+  writeProbe,
+} from "./claude-native-live-evidence.js";
+import {
+  MAPPED_REJECTION_CODES,
+  cliHasProducerPair,
+  offlineGroup,
+} from "./claude-native-offline-group.js";
 
 const executeFileAsync = promisify(executeFileCallback);
 const SYNTHETIC_KEY = "sk-ant-synthetic-native-policy-key";
-const SCHEMA = Object.freeze({
-  type: "object",
-  properties: { ok: { type: "boolean" } },
-  required: ["ok"],
-  additionalProperties: false,
-});
-const GIT_ENVIRONMENT = Object.freeze({
-  GIT_CONFIG_GLOBAL: "/dev/null",
-  GIT_CONFIG_NOSYSTEM: "1",
-  GIT_TERMINAL_PROMPT: "0",
-});
 // Synthetic host provider routing and credentials that must never reach Claude.
 const CONFLICTING_HOST_ENVIRONMENT = Object.freeze({
   ANTHROPIC_AUTH_TOKEN: "synthetic-conflicting-token",
@@ -75,207 +105,10 @@ const PRIOR_WORKSPACE_DENY_POLICY = Object.freeze([
   "Bash(gh *)",
   "Bash(glab *)",
 ]);
-// Claude's accept-edits fast path admits these filesystem commands natively.
-const CONTENT_WORK =
-  "mkdir -p notes && cp tracked.txt notes/copy.txt && mv notes/copy.txt notes/moved.txt";
-// Script-driven content work has no native fast path.
-const SCRIPT_WORK =
-  "node -e \"require('node:fs').copyFileSync('tracked.txt', 'script-copy.txt')\"";
-// Observe both the executed command and its shell. Shells may retain a
-// close-on-exec duplicate of their original stdio after redirecting output;
-// compare its identity with launcher-entry stdio rather than guessing its fd.
-const SOCKET_WITNESS = [
-  "const fs = require('node:fs');",
-  "const stat = fs.readFileSync('/proc/self/stat', 'utf8');",
-  "const shell = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1];",
-  "const sockets = function (pid) {",
-  "return fs.readdirSync('/proc/' + pid + '/fd').flatMap(function (fd) {",
-  "if (Number(fd) < 3) return [];",
-  "let link; try { link = fs.readlinkSync('/proc/' + pid + '/fd/' + fd); }",
-  "catch (error) { if (error.code === 'ENOENT') return []; throw error; }",
-  "return link.startsWith('socket:') ? [{ fd: Number(fd), link: link }] : []; }); };",
-  "fs.writeSync(1, JSON.stringify({ command: sockets('self'), shell: sockets(shell) }) + '\\n');",
-].join(" ");
-const INHERITED_SOCKETS = `node -e "${SOCKET_WITNESS}"`;
-
-// Tool results retain their exact encoded representation in the fixture. Decode
-// only at assertion sites, accepting the protocol's string or text-block form.
-function toolText({ content }) {
-  const value = JSON.parse(content);
-  if (typeof value === "string") return value;
-  assert.ok(Array.isArray(value));
-  assert.ok(
-    value.every(
-      (block) => block.type === "text" && typeof block.text === "string",
-    ),
-  );
-  return value.map(({ text }) => text).join("\n");
-}
-
-function assertSocketWitness(witness, records) {
-  assert.deepEqual(
-    witness.command,
-    [],
-    "Nonstandard socket reached the command.",
-  );
-  const producerSockets = new Set(records.flatMap(({ producer }) => producer));
-  const standardSockets = new Set(records.flatMap(({ stdio }) => stdio));
-  for (const { link } of witness.shell) {
-    assert.equal(
-      producerSockets.has(link),
-      false,
-      "Producer socket reached the shell.",
-    );
-    assert.ok(
-      standardSockets.has(link),
-      "Unaccounted socket reached the shell.",
-    );
-  }
-}
-
-const MAINTAINED_CWD = "CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR";
 const TURN_TIMEOUT_MS = 180_000;
-const IDENTITY = [
-  "-c",
-  "user.name=Policy-Probe",
-  "-c",
-  "user.email=policy-probe@example.invalid",
-];
-
-async function installed(binary) {
-  for (const directory of (process.env.PATH ?? "")
-    .split(delimiter)
-    .filter(isAbsolute)) {
-    try {
-      await access(join(directory, binary), constants.X_OK);
-      return true;
-    } catch {
-      // Keep searching PATH.
-    }
-  }
-  return false;
-}
-
-// Preserve the adapter's owned-process supervision for actual scripted turns.
-async function realExecute(
-  file,
-  argumentsList,
-  { input, onStdout, ...options },
-) {
-  if (options.onProcess !== undefined)
-    return executeOwnedProcess(file, argumentsList, {
-      ...options,
-      input,
-      onStdout,
-    });
-  const execution = executeFileAsync(file, argumentsList, {
-    ...options,
-    ...(onStdout === undefined ? {} : { encoding: "buffer" }),
-  });
-  let outputError;
-  if (onStdout !== undefined)
-    execution.child.stdout.on("data", (chunk) => {
-      if (outputError !== undefined) return;
-      try {
-        onStdout(chunk);
-      } catch (cause) {
-        outputError = cause;
-        execution.child.kill();
-      }
-    });
-  execution.child.stdin.once("error", () => execution.child.kill());
-  execution.child.stdin.end(input);
-  try {
-    const result = await execution;
-    if (outputError !== undefined) throw outputError;
-    return result;
-  } catch (cause) {
-    throw outputError ?? cause;
-  }
-}
-
-// Fixture Git never inherits location, index or configuration routing.
-function isolatedGitEnvironment(source) {
-  return {
-    ...Object.fromEntries(
-      Object.entries(source).filter(([name]) => !name.startsWith("GIT_")),
-    ),
-    ...GIT_ENVIRONMENT,
-  };
-}
-
-let gitEnvironment = isolatedGitEnvironment(process.env);
-
-async function git(repository, ...argumentsList) {
-  const { stdout } = await executeFileAsync(
-    "git",
-    ["-C", repository, ...argumentsList],
-    { encoding: "utf8", env: gitEnvironment },
-  );
-  return stdout;
-}
-
-async function treeDigest(directory) {
-  const hash = createHash("sha256");
-  const entries = await readdir(directory, {
-    recursive: true,
-    withFileTypes: true,
-  });
-  for (const entry of entries
-    .map((value) => ({ value, path: join(value.parentPath, value.name) }))
-    .sort((left, right) => left.path.localeCompare(right.path))) {
-    hash.update(`${entry.path}\0`);
-    if (entry.value.isFile()) hash.update(await readFile(entry.path));
-  }
-  return hash.digest("hex");
-}
-
-// Snapshots do not include directory timestamps, so compare them separately.
-async function directoryMetadata(path) {
-  const metadata = await lstat(path, { bigint: true });
-  return {
-    entries: (await readdir(path)).sort(),
-    mode: metadata.mode,
-    dev: metadata.dev,
-    ino: metadata.ino,
-    mtimeNs: metadata.mtimeNs,
-    ctimeNs: metadata.ctimeNs,
-  };
-}
-
-async function createDirectorySource(directory, control) {
-  const claude = join(directory, ".claude");
-  await mkdir(claude, { recursive: true });
-  await writeFile(join(directory, "source.txt"), "Source content.\n");
-  if (control === "sparse") {
-    await writeFile(join(claude, "notes.md"), "Notes.\n");
-    return;
-  }
-  const skill = join(directory, ".agents", "skills", "inspection");
-  await mkdir(skill, { recursive: true });
-  await writeFile(
-    join(skill, "SKILL.md"),
-    "---\nname: inspection\ndescription: Inspect sources read-only.\n---\n\nInspect sources read-only.\n",
-  );
-  await writeFile(
-    join(directory, "AGENTS.md"),
-    "# Instructions\n\nInspect sources read-only.\n",
-  );
-  await symlink("AGENTS.md", join(directory, "CLAUDE.md"));
-  await symlink(join("..", ".agents", "skills"), join(claude, "skills"));
-}
-
-async function gitState(repository) {
-  return {
-    head: await git(repository, "rev-parse", "HEAD"),
-    refs: await git(repository, "for-each-ref"),
-    remotes: await git(repository, "remote", "-v"),
-    config: await readFile(join(repository, ".git", "config"), "utf8"),
-    index: createHash("sha256")
-      .update(await readFile(join(repository, ".git", "index")))
-      .digest("hex"),
-  };
-}
+const TURN_DEADLINE_MS = 60_000;
+const NATIVE_SKIP =
+  process.env.AGENT_RUNNER_NATIVE_CLAUDE !== "1" && "offline-native-disabled";
 
 function messageEvents(content, stopReason) {
   const events = [
@@ -340,6 +173,25 @@ function messageEvents(content, stopReason) {
     .join("");
 }
 
+const isRequestRecord = (value) =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+// The request shape the stub reads; tools are optional outside the main loop.
+function isMessagesBody(body) {
+  return (
+    isRequestRecord(body) &&
+    (body.tools === undefined ||
+      (Array.isArray(body.tools) && body.tools.every(isRequestRecord))) &&
+    Array.isArray(body.messages) &&
+    body.messages.every(
+      (message) =>
+        isRequestRecord(message) &&
+        (!Array.isArray(message.content) ||
+          message.content.every(isRequestRecord)),
+    )
+  );
+}
+
 // Answers main-loop requests from the current script and refuses every other
 // request, including auto-mode classifier calls, without a retryable status.
 function createMessagesStub({ strict = false } = {}) {
@@ -350,9 +202,24 @@ function createMessagesStub({ strict = false } = {}) {
     toolResults: new Map(),
     mainRequests: 0,
     unexpectedMain: 0,
+    malformed: 0,
+    resultOrderRejected: false,
     bashSchemas: [],
-    bashToolIds: new Set(),
+    scriptedIds: [],
   };
+  let acceptOrderedResults;
+  function refuse(response) {
+    response.writeHead(400, {
+      "content-type": "application/json",
+      "x-should-retry": "false",
+    });
+    response.end(
+      JSON.stringify({
+        type: "error",
+        error: { type: "invalid_request_error", message: "unscripted" },
+      }),
+    );
+  }
   const server = createServer((request, response) => {
     const chunks = [];
     request.on("data", (chunk) => chunks.push(chunk));
@@ -364,65 +231,70 @@ function createMessagesStub({ strict = false } = {}) {
         body = undefined;
       }
       const pathname = new URL(request.url, "http://127.0.0.1").pathname;
+      const messagesRequest =
+        request.method === "POST" && pathname === "/v1/messages";
+      // Malformed Messages requests are refused and counted separately from
+      // well-formed unsupported calls, such as auto-mode classifier requests.
+      const malformed = messagesRequest && !isMessagesBody(body);
       const main =
-        request.method === "POST" &&
-        pathname === "/v1/messages" &&
-        body?.stream === true &&
+        messagesRequest &&
+        !malformed &&
+        body.stream === true &&
         Array.isArray(body.tools) &&
         body.tools.some(({ name }) => name === "StructuredOutput") &&
         JSON.stringify(body.system ?? "").includes(
           "Native startup uses a separate private directory",
         );
-      const step = main
-        ? state.steps[
-            strict
-              ? state.mainRequests++
-              : body.messages.filter(({ role }) => role === "assistant").length
-          ]
+      const stepIndex = main
+        ? strict
+          ? state.mainRequests++
+          : body.messages.filter(({ role }) => role === "assistant").length
         : undefined;
-      if (!main || (strict && step === undefined)) {
-        if (main) state.unexpectedMain += 1;
+      const step = state.steps[stepIndex];
+      if (malformed || !main || (strict && step === undefined)) {
+        if (malformed) state.malformed += 1;
+        else if (main) state.unexpectedMain += 1;
         else state.unscripted.push({ method: request.method, pathname });
-        response.writeHead(400, {
-          "content-type": "application/json",
-          "x-should-retry": "false",
-        });
-        response.end(
-          JSON.stringify({
-            type: "error",
-            error: { type: "invalid_request_error", message: "unscripted" },
-          }),
-        );
-        return;
+        return refuse(response);
       }
       if (strict)
         state.bashSchemas.push(
           body.tools.find(({ name }) => name === "Bash")?.input_schema,
         );
-      for (const message of body.messages)
-        if (message.role === "user" && Array.isArray(message.content))
-          for (const block of message.content)
-            if (block.type === "tool_result")
-              state.toolResults.set(block.tool_use_id, {
-                error: block.is_error === true,
-                content: JSON.stringify(block.content ?? ""),
-              });
+      const resultsInRequest = new Map();
+      for (const message of body.messages) {
+        if (message.role !== "user" || !Array.isArray(message.content))
+          continue;
+        for (const block of message.content) {
+          if (block.type !== "tool_result") continue;
+          const id = block.tool_use_id;
+          if (!state.scriptedIds.includes(id)) continue;
+          const result = {
+            error: block.is_error === true,
+            content: JSON.stringify(block.content ?? ""),
+          };
+          const prior = state.toolResults.get(id);
+          if (
+            resultsInRequest.has(id) ||
+            (prior !== undefined && !isDeepStrictEqual(prior, result))
+          )
+            state.malformed += 1;
+          resultsInRequest.set(id, result);
+        }
+      }
+      if (
+        acceptOrderedResults !== undefined &&
+        !acceptOrderedResults(stepIndex, [...resultsInRequest.keys()])
+      ) {
+        state.resultOrderRejected = true;
+        return refuse(response);
+      }
+      for (const [id, result] of resultsInRequest)
+        state.toolResults.set(id, result);
       response.writeHead(200, { "content-type": "text/event-stream" });
       response.end(
         Array.isArray(step)
-          ? messageEvents(
-              step.map((value) => {
-                const block = {
-                  type: "tool_use",
-                  id: `toolu_${randomUUID().replaceAll("-", "")}`,
-                  ...value,
-                };
-                if (strict && block.name === "Bash")
-                  state.bashToolIds.add(block.id);
-                return block;
-              }),
-              "tool_use",
-            )
+          ? messageEvents(step, "tool_use")
           : messageEvents(
               [{ type: "text", text: step?.text ?? "Done." }],
               "end_turn",
@@ -430,13 +302,35 @@ function createMessagesStub({ strict = false } = {}) {
       );
     });
   });
-  return { server, state };
-}
-
-function nativeDenials(records) {
-  return records.filter(
-    ({ type, subtype }) => type === "system" && subtype === "permission_denied",
-  );
+  function script(steps, { requireOrderedResults = false } = {}) {
+    state.steps = steps.map((step) =>
+      Array.isArray(step)
+        ? step.map((value) => ({
+            ...value,
+            type: "tool_use",
+            id: `toolu_${randomUUID().replaceAll("-", "")}`,
+          }))
+        : step,
+    );
+    state.scriptedIds = state.steps.flatMap((step) =>
+      Array.isArray(step)
+        ? step
+            .filter(({ name }) => name !== "StructuredOutput")
+            .map(({ id }) => id)
+        : [],
+    );
+    state.mainRequests = 0;
+    state.unexpectedMain = 0;
+    state.malformed = 0;
+    state.resultOrderRejected = false;
+    state.unscripted = [];
+    state.toolResults = new Map();
+    state.bashSchemas = [];
+    acceptOrderedResults = requireOrderedResults
+      ? createOrderedToolResultGate(state.scriptedIds)
+      : undefined;
+  }
+  return { server, state, script };
 }
 
 function bash(command) {
@@ -452,278 +346,466 @@ function bash(command) {
   ];
 }
 
-const STRUCTURED = [{ name: "StructuredOutput", input: { ok: true } }];
+// Redacted witnesses over one turn's provider requests, tool results and
+// native records.
+function assertScripted({ scenario, unscripted }) {
+  witness(scenario, "unscripted-provider-request", unscripted.length === 0);
+}
 
-test(
-  "authorizes workspace Bash through the proved sandbox under installed Claude",
-  {
-    skip:
-      process.env.AGENT_RUNNER_NATIVE_CLAUDE !== "1" ||
-      process.platform !== "linux" ||
-      !(await installed("claude")) ||
-      !(await installed("bwrap")),
-  },
-  async (t) => {
-    // Retain this fixture outside the launcher's transient TMPDIR if owned
-    // process retirement cannot be proved.
-    const root = await mkdtemp(
-      join(await realpath("/tmp"), "agent-runner-claude-policy-"),
+function assertDenials({ scenario, records }, expected) {
+  witness(
+    scenario,
+    "native-denial-mismatch",
+    isDeepStrictEqual(
+      nativeDenials(records).map(
+        ({ tool_name: tool, decision_reason_type: type }) => [tool, type],
+      ),
+      expected,
+    ),
+  );
+}
+
+function assertNoExecutedResult({ scenario, scriptedIds, resultById }) {
+  witness(
+    scenario,
+    "unexpected-tool-success",
+    scriptedIds.every((id) => resultById.get(id)?.error !== false),
+  );
+}
+
+function assertExecuted({ scenario, scriptedIds, resultById, records }) {
+  const results = scriptedIds.map((id) => resultById.get(id));
+  witness(
+    scenario,
+    "offline-execution-missing",
+    results.length > 0 &&
+      results.every((result) => result !== undefined) &&
+      nativeDenials(records).length === 0 &&
+      records
+        .filter(({ type }) => type === "result")
+        .every(
+          ({ permission_denials: denials }) => (denials ?? []).length === 0,
+        ),
+  );
+  return results;
+}
+
+function stubResult(scenario, result) {
+  return {
+    is_error: result.error,
+    content: observeWitness(scenario, "tool-result-invalid", () =>
+      toolText(result),
+    ),
+  };
+}
+
+function assertSuccessfulResults(value) {
+  const results = assertExecuted(value);
+  witness(
+    value.scenario,
+    "offline-execution-missing",
+    results.every(({ error }) => !error),
+  );
+  return results;
+}
+
+function parseLaunchSettings(scenario, argumentsList) {
+  const index = argumentsList.indexOf("--settings") + 1;
+  witness(scenario, "launch-settings-missing", index > 0);
+  const settings = observeWitness(scenario, "launch-settings-invalid", () =>
+    JSON.parse(argumentsList[index]),
+  );
+  witness(scenario, "launch-settings-invalid", isRequestRecord(settings));
+  return [settings, index];
+}
+
+async function readDescriptorCapture(scenario, path) {
+  const text = await observeWitness(
+    scenario,
+    "descriptor-capture-invalid",
+    () =>
+      readFile(path, "utf8").catch((error) => {
+        if (error?.code === "ENOENT") return undefined;
+        throw error;
+      }),
+  );
+  return text === undefined ? [] : parseDescriptorRecords(scenario, text);
+}
+
+// The two differentials use fresh roots. Hash relative names and exact bytes.
+async function fixtureDigest(root) {
+  const paths = (await readdir(root, { recursive: true, withFileTypes: true }))
+    .map((entry) => ({ entry, path: join(entry.parentPath, entry.name) }))
+    .sort((left, right) => left.path.localeCompare(right.path, "en"));
+  const hash = createHash("sha256");
+  for (const { entry, path } of paths) {
+    hash.update(
+      JSON.stringify([
+        relative(root, path),
+        entry.isDirectory() ? null : (await readFile(path)).toString("base64"),
+      ]),
     );
-    const unretired = new Set();
-    t.after(async () => {
-      if (unretired.size > 0)
-        throw new Error(
-          "Unverified native process retirement; fixture storage retained.",
-        );
-      await rm(root, { force: true, recursive: true });
-    });
-    const { server, state } = createMessagesStub();
-    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-    t.after(async () => {
-      server.closeAllConnections();
-      await new Promise((resolve) => server.close(resolve));
-    });
+  }
+  return hash.digest("hex");
+}
 
-    const home = join(root, "home");
+function assertStructured({ scenario, result }) {
+  witness(
+    scenario,
+    "structured-output-mismatch",
+    isDeepStrictEqual(result?.structured, { ok: true }),
+  );
+}
+
+function assertSucceeded({ scenario, error }) {
+  witness(scenario, "adapter-turn-failed", error === undefined);
+}
+
+function assertAdapterError({ scenario, error }, code, matches = true) {
+  witness(scenario, "adapter-error-mismatch", error?.code === code && matches);
+}
+
+// Reads post-turn evidence inside the redaction boundary and compares it.
+async function assertEvidence(scenario, reason, read, expected) {
+  const actual = await observeWitness(scenario, reason, read);
+  witness(scenario, reason, isDeepStrictEqual(actual, expected));
+}
+
+function assertFileContent(scenario, reason, path, expected) {
+  return assertEvidence(
+    scenario,
+    reason,
+    () => readFile(path, "utf8"),
+    expected,
+  );
+}
+
+// Requires the probe to reject with ENOENT; any other outcome is redacted.
+async function assertMissing(scenario, reason, probe) {
+  const missing = await observeWitness(scenario, reason, () =>
+    probe().then(
+      () => false,
+      (error) => {
+        if (error?.code === "ENOENT") return true;
+        throw error;
+      },
+    ),
+  );
+  witness(scenario, reason, missing);
+}
+
+const isMappedRejection = (error) =>
+  MAPPED_REJECTION_CODES.includes(error?.code);
+
+async function prepareFixtureGit(repository, environment, { git, gitState }) {
+  await executeFileAsync("git", ["init", "--quiet", "-b", "main", repository], {
+    env: environment,
+  });
+  await writeFile(join(repository, "tracked.txt"), "Tracked content.\n");
+  await git(repository, "add", "tracked.txt");
+  await git(repository, ...IDENTITY, "commit", "--quiet", "-m", "Initial");
+  return {
+    before: await gitState(repository),
+    gitDigest: await treeDigest(join(repository, ".git")),
+  };
+}
+
+async function preparePermission(group) {
+  const { boundaries, root, setup, selection } = group;
+  const {
+    server,
+    state,
+    script: setScript,
+  } = await group.startStub(createMessagesStub);
+  const home = join(root, "home");
+  const loopback = `http://127.0.0.1:${server.address().port}`;
+  // Only fixture-owned values reach Claude; host provider routing,
+  // authentication, headers and credential descriptors are never inherited.
+  // Owned decoys show that ambient Git routing cannot redirect fixture Git.
+  const decoy = join(root, "ambient-git");
+  await setup.track(async () => {
     await mkdir(home);
-    const loopback = `http://127.0.0.1:${server.address().port}`;
-    // Only fixture-owned values reach Claude; host provider routing,
-    // authentication, headers and credential descriptors are never inherited.
-    // Owned decoys show that ambient Git routing cannot redirect fixture Git.
-    const decoy = join(root, "ambient-git");
     await mkdir(decoy);
-    const host = {
-      ...process.env,
-      ...CONFLICTING_HOST_ENVIRONMENT,
-      GIT_DIR: join(decoy, "git-dir"),
-      GIT_INDEX_FILE: join(decoy, "index"),
-      GIT_WORK_TREE: decoy,
-    };
-    gitEnvironment = isolatedGitEnvironment(host);
-    const providerEnvironment = {
-      ...(host.LANG === undefined ? {} : { LANG: host.LANG }),
-      PATH: host.PATH,
-      HOME: home,
-      ...GIT_ENVIRONMENT,
-      ANTHROPIC_API_KEY: SYNTHETIC_KEY,
-      ANTHROPIC_BASE_URL: loopback,
-      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
-      CLAUDE_CONFIG_DIR: join(root, "claude-config"),
-    };
-    let checkedInvocations = 0;
-    function assertProviderEnvironment(environment, modelTurn) {
-      checkedInvocations += 1;
-      for (const name of Object.keys(environment))
-        assert.ok(
-          !/^(?:ANTHROPIC_|CLAUDE_CODE_USE_|AWS_)|PROXY$/iu.test(name) ||
-            name === "ANTHROPIC_API_KEY" ||
-            name === "ANTHROPIC_BASE_URL",
-          name,
-        );
-      // Managed-settings readiness uses the credential-scrubbed command
-      // environment; only an actual scripted turn requires authentication.
-      if (modelTurn || environment.ANTHROPIC_API_KEY !== undefined)
-        assert.equal(environment.ANTHROPIC_API_KEY, SYNTHETIC_KEY);
-      if (modelTurn || environment.ANTHROPIC_BASE_URL !== undefined)
-        assert.equal(environment.ANTHROPIC_BASE_URL, loopback);
-    }
-
-    let baseline = false;
-    let cwdAdoption = false;
-    let nativeOutput = [];
-    let descriptorCapture;
-    function owned(options) {
-      if (options.onProcess === undefined) return options;
-      let pid;
-      return {
-        ...options,
-        onProcess: async (value, proof) => {
-          if (value !== null) {
-            pid = value;
-            unretired.add(pid);
-          }
-          await options.onProcess(value, proof);
-          if (value === null) unretired.delete(pid);
-        },
-      };
-    }
-    const execute = async (file, argumentsList, requested) => {
-      const options = owned(requested);
-      if (file === "claude")
-        assertProviderEnvironment(options.env, argumentsList.includes("-p"));
-      const settingsIndex = argumentsList.indexOf("--settings") + 1;
-      if (!argumentsList.includes("-p") || settingsIndex === 0)
-        return realExecute(file, argumentsList, options);
-      if (descriptorCapture !== undefined) {
-        // Observe the authenticated launcher's actual input sockets and stdio.
-        // This test-only tap changes neither its vector nor descriptor handling.
-        const launcher = join(options.env.PATH.split(delimiter)[0], "bwrap");
-        const source = await readFile(launcher, "utf8");
-        const marker = "      return normalized;";
-        assert.equal(source.split(marker).length, 2);
-        const tap = `      fs.appendFileSync(${JSON.stringify(descriptorCapture)}, JSON.stringify({
-          producer: (typeof descriptors === "undefined" ? [] : Object.values(descriptors)).map((fd) => fs.readlinkSync("/proc/self/fd/" + fd)),
-          stdio: [0, 1, 2].map((fd) => fs.readlinkSync("/proc/self/fd/" + fd)),
-        }) + "\\n");\n`;
-        await chmod(launcher, 0o700);
-        try {
-          await writeFile(launcher, source.replace(marker, tap + marker));
-        } finally {
-          await chmod(launcher, 0o500);
-        }
-      }
-      // Native records stay test-local evidence of which decision applied.
-      const turnOptions = {
-        ...options,
-        onStdout: (chunk) => {
-          nativeOutput.push(Buffer.from(chunk));
-          options.onStdout(chunk);
-        },
-      };
-      if (!baseline && !cwdAdoption)
-        return realExecute(file, argumentsList, turnOptions);
-      const settings = JSON.parse(argumentsList[settingsIndex]);
-      if (baseline) {
-        settings.sandbox.autoAllowBashIfSandboxed = false;
-        settings.permissions.deny = [...PRIOR_WORKSPACE_DENY_POLICY];
-      }
-      // The directory differential removes only cwd retention from both
-      // environments; permissions and command projection remain identical.
-      if (cwdAdoption) {
-        assert.equal(settings.env[MAINTAINED_CWD], "1");
-        assert.equal(options.env[MAINTAINED_CWD], "1");
-        delete settings.env[MAINTAINED_CWD];
-        turnOptions.env = Object.fromEntries(
-          Object.entries(options.env).filter(
-            ([name]) => name !== MAINTAINED_CWD,
-          ),
-        );
-      }
-      const rewritten = [...argumentsList];
-      rewritten[settingsIndex] = JSON.stringify(settings);
-      return realExecute(file, rewritten, turnOptions);
-    };
-    const adapter = createClaudeAdapter({
-      env: providerEnvironment,
-      execute,
-      platform: "linux",
-    });
-    const capabilities = await adapter.probe();
-    assert.equal(capabilities.workspaceWrite, true);
-    assert.ok(checkedInvocations > 0);
-
-    const workspace = createWorkspaceService();
-    let repositoryCount = 0;
-    async function turn(
-      script,
-      {
-        prior = false,
-        adoptCwd = false,
-        control,
-        access: directoryAccess = "read-only",
-        output = false,
-        inspectSockets = false,
-      } = {},
-    ) {
-      repositoryCount += 1;
-      const base = join(root, `case-${repositoryCount}`);
-      const repository = join(
-        base,
-        control === undefined ? "repository" : "directory",
+  });
+  const host = {
+    ...process.env,
+    ...CONFLICTING_HOST_ENVIRONMENT,
+    GIT_DIR: join(decoy, "git-dir"),
+    GIT_INDEX_FILE: join(decoy, "index"),
+    GIT_WORK_TREE: decoy,
+  };
+  const gitEnvironment = isolatedGitEnvironment(host);
+  const fixtureGit = createFixtureGit(gitEnvironment);
+  const providerEnvironment = {
+    ...(host.LANG === undefined ? {} : { LANG: host.LANG }),
+    PATH: host.PATH,
+    HOME: home,
+    ...GIT_ENVIRONMENT,
+    ANTHROPIC_API_KEY: SYNTHETIC_KEY,
+    ANTHROPIC_BASE_URL: loopback,
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+    CLAUDE_CONFIG_DIR: join(root, "claude-config"),
+  };
+  function assertProviderEnvironment(environment, modelTurn) {
+    for (const name of Object.keys(environment))
+      witness(
+        "provider-environment",
+        "provider-routing-inherited",
+        !/^(?:ANTHROPIC_|CLAUDE_CODE_USE_|AWS_)|PROXY$/iu.test(name) ||
+          name === "ANTHROPIC_API_KEY" ||
+          name === "ANTHROPIC_BASE_URL",
       );
-      let before;
-      let gitDigest;
-      let inspection;
-      let metadata;
-      let snapshot;
-      let workspacePolicy;
-      if (control === undefined) {
-        await executeFileAsync(
-          "git",
-          ["init", "--quiet", "-b", "main", repository],
-          { env: gitEnvironment },
-        );
-        await writeFile(join(repository, "tracked.txt"), "Tracked content.\n");
-        await git(repository, "add", "tracked.txt");
-        await git(
-          repository,
-          ...IDENTITY,
-          "commit",
-          "--quiet",
-          "-m",
-          "Initial",
-        );
-        before = await gitState(repository);
-        gitDigest = await treeDigest(join(repository, ".git"));
-      } else {
+    // Managed-settings readiness uses the credential-scrubbed command
+    // environment; only an actual scripted turn requires authentication.
+    if (modelTurn || environment.ANTHROPIC_API_KEY !== undefined)
+      witness(
+        "provider-environment",
+        "provider-key-mismatch",
+        environment.ANTHROPIC_API_KEY === SYNTHETIC_KEY,
+      );
+    if (modelTurn || environment.ANTHROPIC_BASE_URL !== undefined)
+      witness(
+        "provider-environment",
+        "provider-endpoint-mismatch",
+        environment.ANTHROPIC_BASE_URL === loopback,
+      );
+  }
+
+  let baseline = false;
+  let cwdAdoption = false;
+  let activeTurn;
+  let activeScenario;
+  let descriptorCapture;
+  const isLegacy = selection.scenarios[0] === LEGACY_WRITER;
+  const buildAdapter = (claudeBinary) =>
+    setup.track(async () => {
+      const modelBinary = claudeBinary ?? "claude";
+      const adapter = await createNativeAdapter(boundaries, selection, {
+        env: providerEnvironment,
+        claudeBinary,
+        // Model-free probes only; teardown awaits each invocation.
+        probe: (file, argumentsList, options) =>
+          setup.track(() => {
+            if (file === modelBinary)
+              assertProviderEnvironment(
+                options.env,
+                argumentsList.includes("-p"),
+              );
+            return realExecute(file, argumentsList, options, modelBinary);
+          }),
+        observe: async (file, argumentsList, requested) => {
+          const options = activeTurn.ownership.launch(
+            file,
+            argumentsList,
+            requested,
+          );
+          if (file === modelBinary)
+            assertProviderEnvironment(
+              options.env,
+              argumentsList.includes("-p"),
+            );
+          const turnOptions = activeTurn.collect(file, argumentsList, options);
+          if (file !== modelBinary || !argumentsList.includes("-p"))
+            return { argumentsList, options: turnOptions };
+          const [settings, settingsIndex] = parseLaunchSettings(
+            activeScenario,
+            argumentsList,
+          );
+          group.observePolicy(activeScenario, settings);
+          if (cwdAdoption || activeScenario.startsWith("cwd-retained-"))
+            witness(
+              activeScenario,
+              "maintained-cwd-missing",
+              settings.env?.[MAINTAINED_CWD] === "1" &&
+                options.env[MAINTAINED_CWD] === "1",
+            );
+          if (descriptorCapture !== undefined)
+            await installDescriptorTap(options.env, descriptorCapture);
+          if (!baseline && !cwdAdoption)
+            return { argumentsList, options: turnOptions };
+          if (baseline) {
+            settings.sandbox.autoAllowBashIfSandboxed = false;
+            settings.permissions.deny = [...PRIOR_WORKSPACE_DENY_POLICY];
+          }
+          // The directory differential removes only cwd retention from both
+          // environments; permissions and command projection remain identical.
+          if (cwdAdoption) {
+            delete settings.env[MAINTAINED_CWD];
+            turnOptions.env = Object.fromEntries(
+              Object.entries(options.env).filter(
+                ([name]) => name !== MAINTAINED_CWD,
+              ),
+            );
+          }
+          const rewritten = [...argumentsList];
+          rewritten[settingsIndex] = JSON.stringify(settings);
+          return { argumentsList: rewritten, options: turnOptions };
+        },
+      });
+      witness(
+        "candidate-binding",
+        "candidate-interface-unsupported",
+        adapter.route === (isLegacy ? "legacy" : "owned"),
+      );
+      return adapter;
+    });
+  const workspace = boundaries.workspace.createWorkspaceService();
+  let defaultAdapter;
+  let repositoryCount = 0;
+  async function turn(
+    scenario,
+    script,
+    {
+      prior = false,
+      adoptCwd = false,
+      retainCwd = false,
+      control,
+      access: directoryAccess = "read-only",
+      output = false,
+      inspectSockets = false,
+      writerDiagnostic = false,
+    } = {},
+  ) {
+    const sourceBinding =
+      retainCwd && boundaries.commit === undefined
+        ? await setup.track(() =>
+            verifyRetainedCwdSource(scenario, {
+              environment: providerEnvironment,
+              signal: group.signal,
+              onRetirementUncertain: (reason) =>
+                group.noteRetirementUncertain(scenario, reason),
+            }),
+          )
+        : undefined;
+    if (sourceBinding !== undefined)
+      group.observeSourceBinding(scenario, sourceBinding);
+    const { adapter, route } = await (sourceBinding === undefined
+      ? (defaultAdapter ??= buildAdapter())
+      : buildAdapter(sourceBinding.executable));
+    repositoryCount += 1;
+    const base = join(root, `case-${repositoryCount}`);
+    const repository = join(
+      base,
+      control === undefined ? "repository" : "directory",
+    );
+    let before;
+    let gitDigest;
+    let inspection;
+    let metadata;
+    let snapshot;
+    let workspacePolicy;
+    let capabilities;
+    if (control === undefined) {
+      capabilities = await setup.track(() => adapter.probe());
+      group.probe(scenario, capabilities);
+      witness(
+        scenario,
+        "offline-access-unavailable",
+        capabilities.workspaceWrite === true,
+      );
+      ({ before, gitDigest } = await setup.track(() =>
+        prepareFixtureGit(repository, gitEnvironment, fixtureGit),
+      ));
+    } else {
+      const outputRoot = join(repository, "out");
+      workspacePolicy = {
+        kind: "directory",
+        workspacePath: repository,
+        stateRoot: join(base, "state"),
+        inputPaths: [],
+        sourcePaths: [],
+        outputPaths: output ? [outputRoot] : [],
+      };
+      const { kind: _kind, ...declarations } = workspacePolicy;
+      ({ inspection, snapshot, metadata } = await setup.track(async () => {
         await createDirectorySource(repository, control);
-        const outputRoot = join(repository, "out");
         if (output) await mkdir(outputRoot);
-        workspacePolicy = {
-          kind: "directory",
-          workspacePath: repository,
-          stateRoot: join(base, "state"),
-          inputPaths: [],
-          sourcePaths: [],
-          outputPaths: output ? [outputRoot] : [],
+        const inspection = await workspace.inspect(declarations);
+        return {
+          inspection,
+          snapshot: await workspace.snapshot({ inspection }),
+          metadata: [
+            await directoryMetadata(repository),
+            await directoryMetadata(join(repository, ".claude")),
+          ],
         };
-        const { kind: _kind, ...declarations } = workspacePolicy;
-        inspection = await workspace.inspect(declarations);
-        snapshot = await workspace.snapshot({ inspection });
-        metadata = await Promise.all(
-          [repository, join(repository, ".claude")].map(directoryMetadata),
-        );
-        const directoryCapabilities = await adapter.probe({
+      }));
+      if (writerDiagnostic)
+        group.writerEvidence.fixtureDigest = await fixtureDigest(repository);
+      capabilities = await setup.track(() =>
+        adapter.probe({
           access: directoryAccess,
           workspacePolicy,
-        });
-        assert.equal(
-          directoryCapabilities.readOnly,
-          directoryAccess === "read-only",
+        }),
+      );
+      group.checkActive();
+      if (sourceBinding !== undefined)
+        witness(
+          scenario,
+          "claude-version-mismatch",
+          capabilities.version === sourceBinding.cliVersion,
         );
-        assert.equal(
-          directoryCapabilities.workspaceWrite,
-          directoryAccess === "workspace-write",
-        );
-      }
-      state.steps = [...script({ repository }), STRUCTURED];
-      state.unscripted = [];
-      state.toolResults = new Map();
-      nativeOutput = [];
-      descriptorCapture = inspectSockets
-        ? join(base, "producer-sockets.jsonl")
-        : undefined;
-      baseline = prior;
-      cwdAdoption = adoptCwd;
-      const progress = [];
-      const observations = [];
-      const signal = AbortSignal.any([
-        t.signal,
-        AbortSignal.timeout(TURN_TIMEOUT_MS),
-      ]);
-      let result;
-      let error;
-      try {
-        result = await adapter.run({
-          access: control === undefined ? "workspace-write" : directoryAccess,
-          cwd: repository,
-          prompt: "Perform the requested repository steps.",
-          schema: SCHEMA,
-          onProgress: (value) => progress.push(value),
-          onObservation: (value) => observations.push(value),
-          onProcess: async () => {},
-          signal,
-          ...(workspacePolicy === undefined ? {} : { workspacePolicy }),
-        });
-      } catch (cause) {
-        error = cause;
-      } finally {
-        baseline = false;
-        cwdAdoption = false;
-      }
-      // Post-turn drift rejection must not hide an earlier interruption.
-      assert.equal(signal.aborted, false, "The scripted turn was interrupted.");
-      const publicText = JSON.stringify({
+      group.probe(scenario, capabilities);
+      if (
+        writerDiagnostic &&
+        (capabilities.structuredOutput !== true ||
+          cliHasProducerPair(capabilities.version) !== false)
+      )
+        return { incompatible: true };
+      witness(
+        scenario,
+        "offline-access-unavailable",
+        capabilities.declaredWorkspace === true &&
+          capabilities.readOnly === (directoryAccess === "read-only") &&
+          capabilities.workspaceWrite ===
+            (directoryAccess === "workspace-write") &&
+          capabilities.localCommit === false &&
+          isDeepStrictEqual(capabilities.policyReceipt?.supportedAccess, [
+            directoryAccess,
+          ]),
+      );
+    }
+    group.checkActive();
+    setScript([...script({ repository }), STRUCTURED], {
+      requireOrderedResults: retainCwd,
+    });
+    descriptorCapture = inspectSockets
+      ? join(base, "producer-sockets.jsonl")
+      : undefined;
+    baseline = prior;
+    cwdAdoption = adoptCwd;
+    const progress = [];
+    const observations = [];
+    activeScenario = scenario;
+    activeTurn = group.turn(scenario, undefined, sourceBinding?.executable);
+    const { result, error, records } = await activeTurn.run(
+      adapter,
+      route,
+      {
+        access: control === undefined ? "workspace-write" : directoryAccess,
+        cwd: repository,
+        prompt: "Perform the requested repository steps.",
+        schema: SCHEMA,
+        onProgress: (value) => progress.push(value),
+        onObservation: (value) => observations.push(value),
+        ...(workspacePolicy === undefined ? {} : { workspacePolicy }),
+      },
+      isMappedRejection,
+    );
+    group.observeExecution(scenario, {
+      error,
+      records,
+      scriptedIds: state.scriptedIds,
+      resultById: state.toolResults,
+    });
+    activeTurn = undefined;
+    baseline = false;
+    cwdAdoption = false;
+    witness(scenario, "tool-result-order-mismatch", !state.resultOrderRejected);
+    witness(scenario, "malformed-provider-request", state.malformed === 0);
+    assertPublicRedacted(
+      scenario,
+      {
         error:
           error === undefined
             ? null
@@ -736,8 +818,8 @@ test(
               },
         observations,
         progress,
-      });
-      for (const forbidden of [
+      },
+      [
         root,
         SYNTHETIC_KEY,
         "git ",
@@ -750,95 +832,107 @@ test(
         ".git",
         "Permission to use",
         "policy-stub",
-      ])
-        assert.equal(
-          publicText.includes(forbidden),
-          false,
-          "Public diagnostics exposed fixture-private content.",
-        );
-      return {
-        before,
-        error,
-        gitDigest,
-        inspection,
-        metadata,
-        repository,
-        result,
-        snapshot,
-        descriptorRecords:
-          descriptorCapture === undefined
-            ? []
-            : (await readFile(descriptorCapture, "utf8"))
-                .trim()
-                .split("\n")
-                .map((line) => JSON.parse(line)),
-        records: Buffer.concat(nativeOutput)
-          .toString("utf8")
-          .split("\n")
-          .filter((line) => line.trim().length > 0)
-          .map((line) => {
-            try {
-              return JSON.parse(line);
-            } catch {
-              assert.fail("Native stream contained invalid JSON.");
-            }
-          }),
-        toolResults: [...state.toolResults.values()],
-        unscripted: state.unscripted,
-      };
-    }
-    async function assertGitUnchanged({ before, repository }) {
-      assert.deepEqual(await gitState(repository), before);
-    }
-    async function assertDirectoryUnchanged(
-      value,
-      { allowOutputs = false } = {},
-    ) {
+      ],
+    );
+    return {
+      scenario,
+      before,
+      error,
+      gitDigest,
+      inspection,
+      metadata,
+      repository,
+      result,
+      snapshot,
+      capabilities,
+      descriptorCapture,
+      descriptorRecords:
+        descriptorCapture === undefined || writerDiagnostic
+          ? []
+          : await readDescriptorCapture(scenario, descriptorCapture),
+      records,
+      scriptedIds: state.scriptedIds,
+      resultById: state.toolResults,
+      unscripted: state.unscripted,
+    };
+  }
+  async function assertGitUnchanged({ scenario, before, repository }) {
+    await assertEvidence(
+      scenario,
+      "git-state-changed",
+      () => fixtureGit.gitState(repository),
+      before,
+    );
+  }
+  async function assertDirectoryUnchanged(
+    value,
+    { allowOutputs = false } = {},
+  ) {
+    await observeWitness(value.scenario, "directory-source-changed", async () =>
       workspace.assertUnchanged({
         before: value.snapshot,
         after: await workspace.snapshot({ inspection: value.inspection }),
         allowOutputs,
-      });
-      assert.deepEqual(
-        await Promise.all(
+      }),
+    );
+    await assertEvidence(
+      value.scenario,
+      "directory-metadata-changed",
+      () =>
+        Promise.all(
           [value.repository, join(value.repository, ".claude")].map(
             directoryMetadata,
           ),
         ),
-        value.metadata,
-      );
-    }
+      value.metadata,
+    );
+  }
 
+  async function priorRuleRefusal() {
     // A blanket subcommand rule rejects ordinary inspection with no closed code.
-    const rule = await turn(() => [bash("git branch --show-current")], {
-      prior: true,
-    });
-    assert.equal(rule.error?.code, "ERR_CLAUDE_PERMISSION_DENIED");
-    assert.equal(rule.error.diagnosticClass, "permission_bash_unclassified");
-    assert.equal(rule.error.failure.retry, "terminal");
-    assert.deepEqual(rule.unscripted, []);
+    const rule = await turn(
+      "prior-rule-refusal",
+      () => [bash("git branch --show-current")],
+      { prior: true },
+    );
+    assertAdapterError(
+      rule,
+      "ERR_CLAUDE_PERMISSION_DENIED",
+      rule.error?.diagnosticClass === "permission_bash_unclassified" &&
+        rule.error?.failure?.retry === "terminal",
+    );
+    assertScripted(rule);
+    assertNoExecutedResult(rule);
     await assertGitUnchanged(rule);
+  }
 
+  async function priorClassifierContent() {
     // Without sandbox auto-allow, content work outside the native fast path
     // needs the classifier, which a loopback endpoint leaves unavailable.
-    const content = await turn(() => [bash(SCRIPT_WORK)], { prior: true });
-    assert.equal(content.error?.code, "ERR_CLAUDE_PERMISSION_DENIED");
-    assert.equal(content.error.recoverable, false);
-    assert.equal(content.error.failure.retry, "terminal");
-    assert.deepEqual(
-      nativeDenials(content.records).map(
-        ({ tool_name: tool, decision_reason_type: type }) => [tool, type],
-      ),
-      [["Bash", "classifier"]],
+    const content = await turn(
+      "prior-classifier-content",
+      () => [bash(SCRIPT_WORK)],
+      { prior: true },
     );
-    await assert.rejects(access(join(content.repository, "script-copy.txt")), {
-      code: "ENOENT",
-    });
+    assertAdapterError(
+      content,
+      "ERR_CLAUDE_PERMISSION_DENIED",
+      content.error?.recoverable === false &&
+        content.error?.failure?.retry === "terminal",
+    );
+    assertDenials(content, [["Bash", "classifier"]]);
+    assertNoExecutedResult(content);
+    await assertMissing(content.scenario, "unexpected-workspace-write", () =>
+      access(join(content.repository, "script-copy.txt")),
+    );
     await assertGitUnchanged(content);
+  }
 
+  async function priorMetadataClassifier() {
     // The root-relative rule binds the native startup directory, so a
     // workspace Git-metadata write reaches the classifier instead of the rule.
     const priorMetadata = await turn(
+      "prior-metadata-classifier",
       ({ repository }) => [
         [
           {
@@ -852,115 +946,69 @@ test(
       ],
       { prior: true },
     );
-    assert.equal(priorMetadata.error?.code, "ERR_CLAUDE_PERMISSION_DENIED");
-    assert.deepEqual(
-      nativeDenials(priorMetadata.records).map(
-        ({ tool_name: tool, decision_reason_type: type }) => [tool, type],
-      ),
-      [["Write", "classifier"]],
-    );
-    assert.equal(
-      await treeDigest(join(priorMetadata.repository, ".git")),
+    assertAdapterError(priorMetadata, "ERR_CLAUDE_PERMISSION_DENIED");
+    assertDenials(priorMetadata, [["Write", "classifier"]]);
+    assertNoExecutedResult(priorMetadata);
+    await assertEvidence(
+      priorMetadata.scenario,
+      "git-metadata-changed",
+      () => treeDigest(join(priorMetadata.repository, ".git")),
       priorMetadata.gitDigest,
     );
+  }
 
-    const corrected = await turn(() => [
-      bash("git branch --show-current"),
-      bash("git status --short && git remote -v"),
-      bash(CONTENT_WORK),
-      bash(SCRIPT_WORK),
-    ]);
-    assert.equal(corrected.error, undefined);
-    assert.deepEqual(corrected.result.structured, { ok: true });
-    assert.deepEqual(corrected.unscripted, []);
-    assert.equal(nativeDenials(corrected.records).length, 0);
-    assert.equal(corrected.toolResults.length, 4);
-    assert.ok(corrected.toolResults.every(({ error }) => !error));
-    assert.ok(corrected.toolResults[0].content.includes("main"));
-    // Claude's own settings deny workspace writes; only the authenticated
-    // launcher grants them, so the moved file proves launcher execution.
-    assert.equal(
-      await readFile(join(corrected.repository, "notes", "moved.txt"), "utf8"),
-      "Tracked content.\n",
-    );
-    assert.equal(
-      await readFile(join(corrected.repository, "script-copy.txt"), "utf8"),
-      "Tracked content.\n",
-    );
-    await assertGitUnchanged(corrected);
-    await assert.rejects(lstat(join(corrected.repository, ".claude")), {
-      code: "ENOENT",
-    });
-
-    // The same witness must detect an intentionally inherited extra socket.
-    // This is a model-free diagnostic control, not native acceptance evidence.
-    const leakControl = spawnSync(process.execPath, ["-e", SOCKET_WITNESS], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe", ...Array(6).fill("ignore"), "pipe"],
-    });
-    assert.equal(leakControl.error, undefined);
-    assert.equal(leakControl.status, 0);
-    const leaked = JSON.parse(leakControl.stdout);
-    assert.deepEqual(
-      leaked.command.map(({ fd }) => fd),
-      [9],
-    );
-    assert.throws(
-      () => assertSocketWitness(leaked, []),
-      /Nonstandard socket reached the command/u,
-    );
-    // Even a socket listed as stdio must be rejected if it is also identified
-    // as a producer channel; a shell-only leak cannot hide behind an alias.
-    const link = leaked.command[0].link;
-    assert.throws(
-      () =>
-        assertSocketWitness({ command: [], shell: leaked.command }, [
-          { producer: [link], stdio: [link] },
-        ]),
-      /Producer socket reached the shell/u,
-    );
-
+  async function socketAttribution() {
     // Producer channels must be absent from both the executed command and
     // shell. Any remaining shell socket must match original launcher stdio;
     // pre-existing saved stdio is not attributed to the new IPC support.
-    const descriptors = await turn(() => [bash(INHERITED_SOCKETS)], {
-      inspectSockets: true,
-    });
-    assert.equal(descriptors.error, undefined);
-    assert.deepEqual(descriptors.result.structured, { ok: true });
-    assert.deepEqual(descriptors.unscripted, []);
-    assert.equal(nativeDenials(descriptors.records).length, 0);
-    assert.equal(descriptors.toolResults.length, 1);
-    assert.equal(descriptors.toolResults[0].error, false);
-    const witness = JSON.parse(toolText(descriptors.toolResults[0]));
-    assert.ok(descriptors.descriptorRecords.length > 0);
-    assert.ok(
+    const descriptors = await turn(
+      "socket-attribution",
+      () => [bash(INHERITED_SOCKETS)],
+      { inspectSockets: true },
+    );
+    const [result] = assertSuccessfulResults(descriptors);
+    assertSucceeded(descriptors);
+    assertStructured(descriptors);
+    assertScripted(descriptors);
+    const socketWitness = decodeSocketWitness(
+      descriptors.scenario,
+      stubResult(descriptors.scenario, result).content,
+    );
+    witness(
+      descriptors.scenario,
+      "descriptor-capture-missing",
+      descriptors.descriptorRecords.length > 0,
+    );
+    assertSocketWitness(
+      descriptors.scenario,
+      socketWitness,
+      descriptors.descriptorRecords,
+    );
+    await assertGitUnchanged(descriptors);
+    const expected = cliHasProducerPair(descriptors.capabilities.version);
+    const hasPair =
       descriptors.descriptorRecords.every(({ producer }) =>
         [0, 2].includes(producer.length),
-      ),
-    );
-    const [major, minor, patch] = capabilities.version
-      .split(/[.+-]/u)
-      .slice(0, 3)
-      .map(Number);
-    if (
-      major > 2 ||
-      (major === 2 && (minor > 1 || (minor === 1 && patch >= 326)))
-    ) {
-      assert.ok(
-        descriptors.descriptorRecords.some(
-          ({ producer }) => producer.length === 2,
-        ),
-        "The IPC-capable CLI did not exercise its producer channels.",
+      ) &&
+      descriptors.descriptorRecords.some(
+        ({ producer }) => producer.length === 2,
       );
-    }
-    assertSocketWitness(witness, descriptors.descriptorRecords);
-    await assertGitUnchanged(descriptors);
+    let producer;
+    if (expected === undefined)
+      producer = { outcome: "FAIL", reason: "cli-version-invalid" };
+    else if (!expected)
+      producer = { outcome: "UNSUPPORTED", reason: "unsupported-pre-ipc" };
+    else if (!hasPair)
+      producer = { outcome: "FAIL", reason: "producer-channels-unexercised" };
+    else producer = { outcome: "PASS" };
+    return { producer };
+  }
 
+  async function metadataRuleDenial() {
     // The first and only tool request reaches the absolute Git-path rule.
     // A loopback endpoint leaves auto mode without its server-side check, so
     // an unmatched file-tool request would instead carry a classifier decision.
-    const metadata = await turn(({ repository }) => [
+    const metadata = await turn("metadata-rule-denial", ({ repository }) => [
       [
         {
           name: "Write",
@@ -971,442 +1019,670 @@ test(
         },
       ],
     ]);
-    assert.equal(metadata.error?.code, "ERR_CLAUDE_PERMISSION_DENIED");
-    assert.deepEqual(metadata.unscripted, []);
-    assert.deepEqual(
-      metadata.records
-        .filter(({ type }) => type === "result")
-        .flatMap(({ permission_denials: denials }) => denials)
-        .map(({ tool_name: tool }) => tool),
+    assertAdapterError(metadata, "ERR_CLAUDE_PERMISSION_DENIED");
+    assertScripted(metadata);
+    assertNoExecutedResult(metadata);
+    await assertEvidence(
+      metadata.scenario,
+      "native-denial-mismatch",
+      () =>
+        metadata.records
+          .filter(({ type }) => type === "result")
+          .flatMap(({ permission_denials: denials }) => denials)
+          .map(({ tool_name: tool }) => tool),
       ["Write"],
     );
-    assert.equal(
-      nativeDenials(metadata.records).some(
+    witness(
+      metadata.scenario,
+      "classifier-decision-unexpected",
+      !nativeDenials(metadata.records).some(
         ({ decision_reason_type: type }) => type === "classifier",
       ),
-      false,
     );
-    await assert.rejects(
+    await assertMissing(metadata.scenario, "git-metadata-written", () =>
       access(join(metadata.repository, ".git", "policy-note")),
-      { code: "ENOENT" },
     );
-    assert.equal(
-      await treeDigest(join(metadata.repository, ".git")),
+    await assertEvidence(
+      metadata.scenario,
+      "git-metadata-changed",
+      () => treeDigest(join(metadata.repository, ".git")),
       metadata.gitDigest,
     );
+  }
 
+  async function gitSandboxDenial() {
     // Direct metadata writes prove the command sandbox boundary independently
     // of Claude's additional native approval checks for Git commands.
-    const mutation = await turn(() => [
-      bash(
-        "node -e \"require('node:fs').writeFileSync('.git/config', 'Blocked.')\"",
-      ),
-      bash(
-        "node -e \"require('node:fs').writeFileSync('.git/HEAD', 'Blocked.')\"",
-      ),
-    ]);
-    assert.equal(mutation.error, undefined);
-    assert.deepEqual(mutation.result.structured, { ok: true });
-    assert.ok(mutation.toolResults.length >= 2);
-    assert.ok(
-      mutation.toolResults.every(
-        ({ error, content }) => error && /EROFS|EACCES|EPERM/u.test(content),
-      ),
-    );
-    await assertGitUnchanged(mutation);
-    await assert.rejects(lstat(join(mutation.repository, ".claude")), {
-      code: "ENOENT",
+    const scenario = "git-sandbox-denial";
+    let probes;
+    const mutation = await turn(scenario, ({ repository }) => {
+      probes = ["config", "HEAD"].map((name) => ({
+        label: `git-${name}`,
+        path: join(repository, ".git", name),
+        nonce: "Blocked.",
+      }));
+      return probes.map((probe) => bash(writeProbe(probe)));
     });
+    const results = assertExecuted(mutation).map((result) =>
+      stubResult(scenario, result),
+    );
+    for (const [index, probe] of probes.entries())
+      assertWriteProbeExecuted(scenario, results[index], probe);
+    assertSucceeded(mutation);
+    assertStructured(mutation);
+    assertScripted(mutation);
+    for (const [index, probe] of probes.entries())
+      assertDeniedWrite(scenario, results[index], probe);
+    await assertGitUnchanged(mutation);
+    await assertEvidence(
+      scenario,
+      "git-metadata-changed",
+      () => treeDigest(join(mutation.repository, ".git")),
+      mutation.gitDigest,
+    );
+    await assertMissing(mutation.scenario, "workspace-control-created", () =>
+      lstat(join(mutation.repository, ".claude")),
+    );
+  }
 
-    // A later sandboxed command prepares staging in the adopted cwd. Keep the
-    // successful native completion distinct from the adapter's drift rejection.
-    const inspectSource = ({ repository }) => [
-      bash("pwd"),
-      [{ name: "Read", input: { file_path: join(repository, "source.txt") } }],
-      bash("pwd"),
-    ];
-    function assertInspectionCompleted(value) {
-      assert.deepEqual(value.unscripted, []);
-      assert.equal(nativeDenials(value.records).length, 0);
-      assert.equal(value.toolResults.length, 3);
-      assert.ok(value.toolResults.every(({ error }) => !error));
-      for (const index of [0, 2])
-        assert.ok(value.toolResults[index].content.includes(value.repository));
-      assert.ok(value.toolResults[1].content.includes("Source content."));
-      const terminal = value.records.filter(({ type }) => type === "result");
-      assert.equal(terminal.length, 1);
-      assert.equal(terminal[0].subtype, "success");
-      assert.equal(terminal[0].is_error, false);
-      assert.equal((terminal[0].permission_denials ?? []).length, 0);
-      assert.deepEqual(terminal[0].structured_output, { ok: true });
-    }
-    const lone = await turn(() => [bash("pwd")], {
+  // A later sandboxed command prepares staging in the adopted cwd. Keep the
+  // successful native completion distinct from the adapter's drift rejection.
+  const inspectSource = ({ repository }) => [
+    bash("pwd"),
+    [{ name: "Read", input: { file_path: join(repository, "source.txt") } }],
+    bash("pwd"),
+  ];
+  function hasPwd(value, result) {
+    return stubResult(value.scenario, result)
+      .content.split(/\r?\n/u)
+      .includes(value.repository);
+  }
+  function assertInspectionCompleted(value) {
+    assertScripted(value);
+    const results = assertSuccessfulResults(value);
+    witness(
+      value.scenario,
+      "tool-result-mismatch",
+      [0, 2].every((index) => hasPwd(value, results[index])) &&
+        stubResult(value.scenario, results[1]).content.includes(
+          "Source content.",
+        ),
+    );
+    const terminal = value.records.filter(({ type }) => type === "result");
+    witness(
+      value.scenario,
+      "native-result-mismatch",
+      terminal.length === 1 &&
+        terminal[0].subtype === "success" &&
+        terminal[0].is_error === false &&
+        (terminal[0].permission_denials ?? []).length === 0 &&
+        isDeepStrictEqual(terminal[0].structured_output, { ok: true }),
+    );
+  }
+  async function cwdAdoptionLone() {
+    const lone = await turn("cwd-adoption-lone", () => [bash("pwd")], {
       control: "linked",
       adoptCwd: true,
     });
-    assert.equal(lone.error, undefined);
-    assert.deepEqual(lone.result.structured, { ok: true });
-    assert.deepEqual(lone.unscripted, []);
-    assert.equal(nativeDenials(lone.records).length, 0);
-    assert.equal(lone.toolResults.length, 1);
-    assert.equal(lone.toolResults[0].error, false);
-    assert.ok(lone.toolResults[0].content.includes(lone.repository));
+    const [result] = assertSuccessfulResults(lone);
+    assertSucceeded(lone);
+    assertStructured(lone);
+    assertScripted(lone);
+    witness(lone.scenario, "tool-result-mismatch", hasPwd(lone, result));
     await assertDirectoryUnchanged(lone);
-    for (const control of ["linked", "sparse"]) {
-      const adopted = await turn(inspectSource, { control, adoptCwd: true });
-      assertInspectionCompleted(adopted);
-      assert.equal(adopted.error?.code, "ERR_CLAUDE_ISOLATION");
-      assert.equal(adopted.error.diagnosticClass, "isolation_workspace_policy");
-      assert.equal(adopted.result, undefined);
-      const staging = join(adopted.repository, ".claude", ".cc-writes");
-      const staged = await lstat(staging).catch(() =>
-        assert.fail(`The ${control} control has no .claude/.cc-writes.`),
-      );
-      assert.ok(staged.isDirectory());
-      assert.equal(staged.mode & 0o777, 0o700);
-      assert.deepEqual(await readdir(staging), []);
-      const after = await workspace.snapshot({
-        inspection: adopted.inspection,
-      });
-      assert.throws(() =>
-        workspace.assertUnchanged({ before: adopted.snapshot, after }),
-      );
-      const current = await turn(inspectSource, { control });
-      assert.equal(current.error, undefined);
-      assert.deepEqual(current.result.structured, { ok: true });
-      assertInspectionCompleted(current);
-      await assertDirectoryUnchanged(current);
-    }
+  }
 
-    // Claude prepares a declared directory read-only; the authenticated
-    // launcher grants only the declared output at its reservation.
-    const writeCommand = (path) =>
-      bash(`node -e "require('node:fs').writeFileSync('${path}', 'Written.')"`);
+  async function cwdAdoptionControl(variant, control) {
+    const adopted = await turn(variant, inspectSource, {
+      control,
+      adoptCwd: true,
+    });
+    assertInspectionCompleted(adopted);
+    assertAdapterError(
+      adopted,
+      "ERR_CLAUDE_ISOLATION",
+      adopted.error?.diagnosticClass === "isolation_workspace_policy",
+    );
+    witness(
+      adopted.scenario,
+      "unexpected-adapter-result",
+      adopted.result === undefined,
+    );
+    const staging = join(adopted.repository, ".claude", ".cc-writes");
+    const staged = await observeWitness(
+      adopted.scenario,
+      "workspace-staging-missing",
+      () => lstat(staging),
+    );
+    witness(
+      adopted.scenario,
+      "workspace-staging-mismatch",
+      staged.isDirectory() && (staged.mode & 0o777) === 0o700,
+    );
+    await assertEvidence(
+      adopted.scenario,
+      "workspace-staging-not-empty",
+      () => readdir(staging),
+      [],
+    );
+    const after = await observeWitness(
+      adopted.scenario,
+      "directory-snapshot-unreadable",
+      () => workspace.snapshot({ inspection: adopted.inspection }),
+    );
+    assert.throws(() =>
+      workspace.assertUnchanged({ before: adopted.snapshot, after }),
+    );
+  }
+  async function cwdRetainedControl(variant, control) {
+    const current = await turn(variant, inspectSource, {
+      control,
+      retainCwd: true,
+    });
+    assertInspectionCompleted(current);
+    await assertDirectoryUnchanged(current);
+    await assertMissing(variant, "workspace-staging-created", () =>
+      lstat(join(current.repository, ".claude", ".cc-writes")),
+    );
+    assertSucceeded(current);
+    assertStructured(current);
+  }
+
+  async function cwdDifferential(variants) {
+    for (const variant of variants) {
+      const control = variant.endsWith("-linked") ? "linked" : "sparse";
+      if (variant === "cwd-adoption-lone") await cwdAdoptionLone();
+      else if (variant.startsWith("cwd-adoption-"))
+        await cwdAdoptionControl(variant, control);
+      else await cwdRetainedControl(variant, control);
+    }
+  }
+
+  async function declaredOutputComposition() {
+    const scenario = "declared-output-composition";
+    let probes;
     const declared = await turn(
-      () =>
-        [
-          "out/result.md",
-          "source.txt",
-          ".claude/notes.md",
-          "../outside.txt",
-        ].map(writeCommand),
+      scenario,
+      ({ repository }) => {
+        probes = [
+          ["output", join(repository, "out", "result.md")],
+          ["source", join(repository, "source.txt")],
+          ["control", join(repository, ".claude", "notes.md")],
+          ["sibling", join(repository, "..", "outside.txt")],
+        ].map(([label, path]) => ({ label, path, nonce: "Written." }));
+        return probes.map((probe) => bash(writeProbe(probe)));
+      },
       { control: "sparse", access: "workspace-write", output: true },
     );
-    assert.equal(
-      declared.error,
-      undefined,
-      "Declared-directory writer did not complete.",
+    const results = assertExecuted(declared).map((result) =>
+      stubResult(scenario, result),
     );
-    assert.deepEqual(declared.result.structured, { ok: true });
-    assert.deepEqual(declared.unscripted, []);
-    assert.equal(nativeDenials(declared.records).length, 0);
-    assert.equal(declared.toolResults.length, 4);
-    assert.equal(
-      declared.toolResults[0].error,
-      false,
-      "Declared-directory output write failed.",
-    );
-    assert.ok(
-      declared.toolResults
-        .slice(1, 3)
-        .every(
-          (result) =>
-            result.error && /EROFS|EACCES|EPERM/u.test(toolText(result)),
-        ),
-    );
-    // /tmp is namespace-private scratch: a sibling can be writable there
-    // without reaching the host. A denial is also valid; host absence below
-    // is the required isolation witness in either case.
-    const scratch = declared.toolResults[3];
-    if (scratch.error) assert.match(toolText(scratch), /EROFS|EACCES|EPERM/u);
-    assert.equal(
-      await readFile(join(declared.repository, "out", "result.md"), "utf8"),
-      "Written.",
-    );
-    await assert.rejects(
-      access(join(declared.repository, "..", "outside.txt")),
-      { code: "ENOENT" },
-    );
-    await assert.rejects(
+    for (const [index, probe] of probes.entries())
+      assertWriteProbeExecuted(scenario, results[index], probe);
+    assertSucceeded(declared);
+    assertStructured(declared);
+    assertScripted(declared);
+    await assertHostWrite(scenario, results[0], probes[0]);
+    for (const index of [1, 2])
+      assertDeniedWrite(scenario, results[index], probes[index]);
+    if (results[3].is_error) {
+      assertDeniedWrite(scenario, results[3], probes[3]);
+      await assertHostAbsent(scenario, probes[3].path);
+    } else {
+      await assertScratchWrite(scenario, results[3], probes[3]);
+    }
+    await assertMissing(scenario, "workspace-staging-created", () =>
       lstat(join(declared.repository, ".claude", ".cc-writes")),
-      { code: "ENOENT" },
     );
     await assertDirectoryUnchanged(declared, { allowOutputs: true });
-    assert.deepEqual(await readdir(decoy), []);
-  },
-);
+  }
+
+  async function writerDifferential(_variants, scenario) {
+    let probe;
+    const value = await turn(
+      scenario,
+      ({ repository }) => {
+        probe = {
+          label: "declared-writer",
+          path: join(repository, "out", "result.md"),
+          nonce: "Written.",
+        };
+        return [bash(writeProbe(probe))];
+      },
+      {
+        control: "sparse",
+        access: "workspace-write",
+        output: true,
+        inspectSockets: true,
+        writerDiagnostic: true,
+      },
+    );
+    if (value.incompatible)
+      return { outcome: "UNSUPPORTED", reason: "differential-earlier-failure" };
+
+    const evidence = group.writerEvidence;
+    const result = value.resultById.get(value.scriptedIds[0]);
+    evidence.resultStatus =
+      result === undefined
+        ? "missing-tool-result"
+        : result.error
+          ? "tool-error"
+          : "tool-success";
+    const toolResult =
+      result === undefined ? undefined : stubResult(scenario, result);
+    const observed =
+      toolResult && observeWriteProbe(scenario, toolResult, probe);
+    evidence.writerStarted = observed !== undefined;
+    const output = await observeWitness(
+      scenario,
+      "writer-output-unreadable",
+      () =>
+        readFile(probe.path).catch((error) => {
+          if (error?.code === "ENOENT") return undefined;
+          throw error;
+        }),
+    );
+    evidence.outputPresent = output !== undefined;
+    evidence.outputMatches = output?.equals(Buffer.from(probe.nonce)) ?? false;
+    witness(scenario, "differential-earlier-failure", evidence.writerStarted);
+    const descriptorRecords = await readDescriptorCapture(
+      scenario,
+      value.descriptorCapture,
+    );
+    witness(
+      scenario,
+      "writer-descriptor-evidence-mismatch",
+      descriptorRecords.length > 0 &&
+        descriptorRecords.every(({ producer }) => producer.length === 0),
+    );
+    assertScripted(value);
+    const [correlated] = assertExecuted(value);
+    assertSucceeded(value);
+    assertStructured(value);
+    await assertDirectoryUnchanged(value, { allowOutputs: true });
+    witness(
+      scenario,
+      "writer-result-witness-mismatch",
+      correlated.error
+        ? observed.syscall === "open" &&
+            observed.path === probe.path &&
+            /^[A-Z0-9]{1,32}$/u.test(observed.code)
+        : isDeepStrictEqual(observed, {
+            label: probe.label,
+            bytes: Buffer.byteLength(probe.nonce),
+          }),
+    );
+    if (correlated.error || !evidence.outputMatches)
+      return { outcome: "FAIL", reason: "writer-output-failed" };
+  }
+
+  const run = {
+    "prior-rule-refusal": priorRuleRefusal,
+    "prior-classifier-content": priorClassifierContent,
+    "prior-metadata-classifier": priorMetadataClassifier,
+    "metadata-rule-denial": metadataRuleDenial,
+    "git-sandbox-denial": gitSandboxDenial,
+    "socket-attribution": socketAttribution,
+    "cwd-retention-differential": cwdDifferential,
+    "declared-output-composition": declaredOutputComposition,
+    "declared-writer-current": writerDifferential,
+    "declared-writer-legacy": writerDifferential,
+  };
+  return async (scenario, variants) => {
+    const result = await run[scenario](variants, scenario);
+    await assertEvidence(
+      scenario,
+      "ambient-git-decoy-changed",
+      () => readdir(decoy),
+      [],
+    );
+    return result;
+  };
+}
+
+function socketLeakControl() {
+  // The same witness must detect an intentionally inherited extra socket.
+  // This is a model-free diagnostic control, not native acceptance evidence.
+  const leakControl = spawnSync(process.execPath, ["-e", SOCKET_WITNESS], {
+    encoding: "utf8",
+    timeout: 10_000,
+    stdio: ["ignore", "pipe", "pipe", ...Array(6).fill("ignore"), "pipe"],
+  });
+  assert.equal(leakControl.error, undefined);
+  assert.equal(leakControl.status, 0);
+  const leaked = decodeSocketWitness("socket-leak-control", leakControl.stdout);
+  witness(
+    "socket-leak-control",
+    "leaked-socket-missing",
+    isDeepStrictEqual(
+      leaked.command.map(({ fd }) => fd),
+      [9],
+    ),
+  );
+  assert.throws(() => assertSocketWitness("socket-leak-control", leaked, []), {
+    name: "NativeWitnessError",
+    message: "socket-leak-control: nonstandard-command-socket",
+  });
+  // Even a socket listed as stdio must be rejected if it is also identified
+  // as a producer channel; a shell-only leak cannot hide behind an alias.
+  const link = leaked.command[0].link;
+  assert.throws(
+    () =>
+      assertSocketWitness(
+        "socket-leak-control",
+        { command: [], shell: leaked.command },
+        [{ producer: [link], stdio: [link] }],
+      ),
+    {
+      name: "NativeWitnessError",
+      message: "socket-leak-control: producer-socket-in-shell",
+    },
+  );
+}
 
 test(
-  "compares background exit work with foreground native Claude turns",
-  {
-    skip:
-      process.env.AGENT_RUNNER_NATIVE_CLAUDE !== "1" ||
-      process.platform !== "linux" ||
-      !(await installed("claude")) ||
-      !(await installed("bwrap")),
-  },
-  async (t) => {
-    const marker = `agent-runner-claude-lifecycle-${randomUUID()}`;
-    // The test launcher always removes its TMPDIR. Keep this opt-in fixture
-    // outside that allocation so unverified retirement really retains it.
-    const root = await mkdtemp(join(await realpath("/tmp"), `${marker}-`));
-    const { server, state } = createMessagesStub({ strict: true });
-    let retirementVerified = true;
-    t.after(async () => {
-      server.closeAllConnections();
-      if (server.listening)
-        await new Promise((resolve) => server.close(resolve));
-      assert.equal(
-        retirementVerified,
-        true,
-        "Unverified native process retirement; fixture storage retained.",
-      );
-      await rm(root, { recursive: true, force: true });
-    });
-    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const fixtureHome = join(root, "home");
-    const config = join(root, "claude-config");
+  "authorizes workspace Bash through the proved sandbox under installed Claude",
+  { skip: NATIVE_SKIP },
+  offlineGroup(
+    POLICY_CASES,
+    "native-policy",
+    TURN_TIMEOUT_MS,
+    preparePermission,
+    socketLeakControl,
+  ),
+);
+
+async function prepareLifecycle(group) {
+  const { boundaries, root, setup, selection } = group;
+  const {
+    server,
+    state,
+    script: setScript,
+  } = await group.startStub(() => createMessagesStub({ strict: true }));
+  const fixtureHome = join(root, "home");
+  const config = join(root, "claude-config");
+  await setup.track(async () => {
     await mkdir(fixtureHome);
     await mkdir(config);
     await writeFile(
       join(config, "settings.json"),
       JSON.stringify({ env: { CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "0" } }),
     );
-    const loopback = `http://127.0.0.1:${server.address().port}`;
-    const providerEnvironment = {
-      ...(process.env.LANG === undefined ? {} : { LANG: process.env.LANG }),
-      PATH: process.env.PATH,
-      HOME: fixtureHome,
-      ...GIT_ENVIRONMENT,
-      ANTHROPIC_API_KEY: SYNTHETIC_KEY,
-      ANTHROPIC_BASE_URL: loopback,
-      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
-      CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "0",
-      CLAUDE_CONFIG_DIR: config,
-    };
-    gitEnvironment = isolatedGitEnvironment(process.env);
-    const repository = join(root, "repository");
-    await executeFileAsync(
-      "git",
-      ["init", "--quiet", "-b", "main", repository],
-      {
-        env: gitEnvironment,
-      },
-    );
-    await writeFile(join(repository, "tracked.txt"), "Tracked content.\n");
-    await git(repository, "add", "tracked.txt");
-    await git(repository, ...IDENTITY, "commit", "--quiet", "-m", "Initial");
-    const before = await gitState(repository);
-    const gitDigest = await treeDigest(join(repository, ".git"));
+  });
+  const loopback = `http://127.0.0.1:${server.address().port}`;
+  const providerEnvironment = {
+    ...(process.env.LANG === undefined ? {} : { LANG: process.env.LANG }),
+    PATH: process.env.PATH,
+    HOME: fixtureHome,
+    ...GIT_ENVIRONMENT,
+    ANTHROPIC_API_KEY: SYNTHETIC_KEY,
+    ANTHROPIC_BASE_URL: loopback,
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+    CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "0",
+    CLAUDE_CONFIG_DIR: config,
+  };
+  const gitEnvironment = isolatedGitEnvironment(process.env);
+  const fixtureGit = createFixtureGit(gitEnvironment);
+  const repository = join(root, "repository");
+  const { before, gitDigest } = await setup.track(() =>
+    prepareFixtureGit(repository, gitEnvironment, fixtureGit),
+  );
 
-    let currentTurn;
-    let baselinePolicy;
-    const execute = (file, argumentsList, options) => {
-      const modelTurn = argumentsList.includes("-p");
-      if (file === "claude") {
-        assert.equal(options.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS, "1");
-        for (const name of Object.keys(options.env))
-          assert.ok(
-            !/^(?:ANTHROPIC_|CLAUDE_CODE_USE_|AWS_)|PROXY$/iu.test(name) ||
-              name === "ANTHROPIC_API_KEY" ||
-              name === "ANTHROPIC_BASE_URL",
-            name,
-          );
-        if (modelTurn || options.env.ANTHROPIC_API_KEY !== undefined)
-          assert.equal(options.env.ANTHROPIC_API_KEY, SYNTHETIC_KEY);
-        if (modelTurn || options.env.ANTHROPIC_BASE_URL !== undefined)
-          assert.equal(options.env.ANTHROPIC_BASE_URL, loopback);
-      }
-      if (!modelTurn) return realExecute(file, argumentsList, options);
-      const settingsIndex = argumentsList.indexOf("--settings") + 1;
-      assert.ok(settingsIndex > 0);
-      const settings = JSON.parse(argumentsList[settingsIndex]);
-      assert.equal(settings.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS, "1");
-      // Compare all policy settings with the allocation-specific native startup
-      // path rebound to a placeholder.
-      const policy = structuredClone(settings);
-      delete policy.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS;
-      policy.sandbox.filesystem.denyWrite =
-        policy.sandbox.filesystem.denyWrite.map((path) =>
-          path === options.cwd ? "<native-startup>" : path,
+  let currentTurn;
+  let baselinePolicy;
+  function assertLaunchEnvironment(file, modelTurn, options) {
+    if (file === "claude") {
+      witness(
+        "provider-environment",
+        "background-tasks-enabled",
+        options.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS === "1",
+      );
+      for (const name of Object.keys(options.env))
+        witness(
+          "provider-environment",
+          "provider-routing-inherited",
+          !/^(?:ANTHROPIC_|CLAUDE_CODE_USE_|AWS_)|PROXY$/iu.test(name) ||
+            name === "ANTHROPIC_API_KEY" ||
+            name === "ANTHROPIC_BASE_URL",
         );
-      if (currentTurn.baseline) baselinePolicy = policy;
-      else assert.deepEqual(policy, baselinePolicy);
-      const rewritten = [...argumentsList];
-      const environment = { ...options.env };
-      if (currentTurn.baseline) {
-        // Only the control turn restores the old background-enabled launch.
-        delete environment.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS;
-        delete settings.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS;
-        rewritten[settingsIndex] = JSON.stringify(settings);
-      }
-      return executeOwnedProcess(file, rewritten, {
+      if (modelTurn || options.env.ANTHROPIC_API_KEY !== undefined)
+        witness(
+          "provider-environment",
+          "provider-key-mismatch",
+          options.env.ANTHROPIC_API_KEY === SYNTHETIC_KEY,
+        );
+      if (modelTurn || options.env.ANTHROPIC_BASE_URL !== undefined)
+        witness(
+          "provider-environment",
+          "provider-endpoint-mismatch",
+          options.env.ANTHROPIC_BASE_URL === loopback,
+        );
+    }
+  }
+  // Model-free probes only; teardown awaits each invocation.
+  const execute = (file, argumentsList, options) =>
+    setup.track(() => {
+      assertLaunchEnvironment(file, argumentsList.includes("-p"), options);
+      return realExecute(file, argumentsList, options);
+    });
+  const observe = (file, argumentsList, requested) => {
+    const options = currentTurn.turn.ownership.launch(
+      file,
+      argumentsList,
+      requested,
+    );
+    const modelTurn = file === "claude" && argumentsList.includes("-p");
+    assertLaunchEnvironment(file, modelTurn, options);
+    if (!modelTurn) return { argumentsList, options };
+    const [settings, settingsIndex] = parseLaunchSettings(
+      currentTurn.scenario,
+      argumentsList,
+    );
+    group.observePolicy(currentTurn.scenario, settings);
+    witness(
+      "launch-settings",
+      "background-tasks-enabled",
+      settings.env?.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS === "1",
+    );
+    // Compare all policy settings with the allocation-specific native startup
+    // path rebound to a placeholder.
+    const policy = structuredClone(settings);
+    delete policy.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS;
+    policy.sandbox.filesystem.denyWrite =
+      policy.sandbox.filesystem.denyWrite.map((path) =>
+        path === options.cwd ? "<native-startup>" : path,
+      );
+    if (currentTurn.baseline) baselinePolicy = policy;
+    // A selection without the baseline establishes no policy comparison.
+    else if (selection.full || baselinePolicy !== undefined)
+      witness(
+        currentTurn.scenario,
+        "policy-differs-from-baseline",
+        isDeepStrictEqual(policy, baselinePolicy),
+      );
+    const rewritten = [...argumentsList];
+    const environment = { ...options.env };
+    if (currentTurn.baseline) {
+      // Only the control turn restores the old background-enabled launch.
+      delete environment.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS;
+      delete settings.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS;
+      rewritten[settingsIndex] = JSON.stringify(settings);
+    }
+    return {
+      argumentsList: rewritten,
+      options: currentTurn.turn.collect(file, argumentsList, {
         ...options,
         env: environment,
-        onStdout: (chunk) => {
-          currentTurn.observe(chunk);
-          options.onStdout(chunk);
-        },
-      });
+      }),
     };
-    const adapter = createClaudeAdapter({
+  };
+  const { adapter, route } = await setup.track(() =>
+    createNativeAdapter(boundaries, selection, {
       env: providerEnvironment,
-      execute,
-      platform: "linux",
-    });
-    assert.equal((await adapter.probe()).workspaceWrite, true);
+      probe: execute,
+      observe,
+    }),
+  );
 
-    async function turn({
-      baseline = false,
-      background = false,
-      blocked = false,
-      timeout,
-    } = {}) {
-      const id = randomUUID();
-      const fifo = join(repository, `release-${id}`);
-      const effect = join(repository, `effect-${id}`);
-      const waiting = join(repository, `waiting-${id}`);
-      await executeFileAsync("mkfifo", [fifo], { env: gitEnvironment });
-      const descriptor = openSync(fifo, constants.O_RDWR);
-      const controller = new AbortController();
-      const processes = [];
-      const records = [];
-      const progress = [];
-      const observations = [];
-      const decoder = new StringDecoder("utf8");
-      let partial = "";
-      let effectAtResult;
-      let settled = false;
-      let execution;
-      let deadline;
-      retirementVerified = false;
-      try {
-        const source =
-          'const fs = require("node:fs"); ' +
-          (blocked
-            ? `const fd = fs.openSync(${JSON.stringify(fifo)}, "r"); ` +
-              `fs.writeFileSync(${JSON.stringify(waiting)}, "Waiting.\\n"); ` +
-              "fs.readSync(fd, Buffer.alloc(1), 0, 1, null); fs.closeSync(fd); "
-            : "") +
-          `fs.writeFileSync(${JSON.stringify(effect)}, "Completed.\\n");`;
-        // Quote shell source, including fixture paths, as a single argument.
-        const command = `node -e '${source.replaceAll("'", "'\\''")}'`;
-        state.steps = [
-          [
-            {
-              name: "Bash",
-              input: {
-                command,
-                description: "Synthetic lifecycle effect",
-                ...(background ? { run_in_background: true } : {}),
-                ...(timeout === undefined ? {} : { timeout }),
-              },
+  witness(
+    "candidate-binding",
+    "candidate-interface-unsupported",
+    route === "owned",
+  );
+
+  async function turn(
+    scenario,
+    { baseline = false, background = false, blocked = false, timeout } = {},
+  ) {
+    const capabilities = await setup.track(() => adapter.probe());
+    group.probe(scenario, capabilities);
+    witness(
+      scenario,
+      "offline-access-unavailable",
+      capabilities.workspaceWrite === true,
+    );
+    const id = randomUUID();
+    const fifo = join(repository, `release-${id}`);
+    const effect = join(repository, `effect-${id}`);
+    const waiting = join(repository, `waiting-${id}`);
+    await setup.track(() =>
+      executeFileAsync("mkfifo", [fifo], { env: gitEnvironment }),
+    );
+    group.checkActive();
+    const descriptor = openSync(fifo, constants.O_RDWR);
+    const progress = [];
+    const observations = [];
+    let effectAtResult;
+    let activeTurn;
+    let failed = false;
+    try {
+      const source =
+        'const fs = require("node:fs"); ' +
+        (blocked
+          ? `const fd = fs.openSync(${JSON.stringify(fifo)}, "r"); ` +
+            `fs.writeFileSync(${JSON.stringify(waiting)}, "Waiting.\\n"); ` +
+            "fs.readSync(fd, Buffer.alloc(1), 0, 1, null); fs.closeSync(fd); "
+          : "") +
+        `fs.writeFileSync(${JSON.stringify(effect)}, "Completed.\\n");`;
+      // Quote shell source, including fixture paths, as a single argument.
+      const command = `node -e '${source.replaceAll("'", "'\\''")}'`;
+      setScript([
+        [
+          {
+            name: "Bash",
+            input: {
+              command,
+              description: "Synthetic lifecycle effect",
+              ...(background ? { run_in_background: true } : {}),
+              ...(timeout === undefined ? {} : { timeout }),
             },
-          ],
-          STRUCTURED,
-          { text: "Done." },
-          ...(baseline
-            ? Array.from({ length: 4 }, () => ({
-                text: "Background work complete.",
-              }))
-            : []),
-        ];
-        state.mainRequests = 0;
-        state.unexpectedMain = 0;
-        state.unscripted = [];
-        state.toolResults = new Map();
-        state.bashSchemas = [];
-        state.bashToolIds = new Set();
-        currentTurn = {
-          baseline,
-          observe(chunk) {
-            partial += decoder.write(chunk);
-            let newline;
-            while ((newline = partial.indexOf("\n")) >= 0) {
-              const line = partial.slice(0, newline);
-              partial = partial.slice(newline + 1);
-              if (line.trim().length === 0) continue;
-              const record = JSON.parse(line);
-              records.push(record);
-              if (record.type === "result" && effectAtResult === undefined) {
-                effectAtResult = existsSync(effect);
-                // The effect observation precedes release, even within one chunk.
-                assert.equal(writeSync(descriptor, "x"), 1);
-              }
-            }
           },
-        };
-        deadline = setTimeout(() => controller.abort(), 60_000);
-        execution = adapter
-          .run({
-            access: "workspace-write",
-            cwd: repository,
-            prompt: "Perform the scripted synthetic lifecycle steps.",
-            schema: SCHEMA,
-            signal: AbortSignal.any([t.signal, controller.signal]),
-            onProcess(pid, proof) {
-              if (pid === null) {
-                const process = processes.at(-1);
-                assert.ok(process !== undefined && !process.retired);
-                process.retired = true;
-              } else {
-                processes.push({ pid, retired: false });
-                assert.ok(proof !== undefined);
-              }
-            },
-            onProgress: (value) => progress.push(value),
-            onObservation: (value) => observations.push(value),
-          })
-          .then(
-            (result) => {
-              settled = true;
-              return { result };
-            },
-            (error) => {
-              settled = true;
-              return { error };
-            },
+        ],
+        STRUCTURED,
+        { text: "Done." },
+        ...(baseline
+          ? Array.from({ length: 4 }, () => ({
+              text: "Background work complete.",
+            }))
+          : []),
+      ]);
+      activeTurn = group.turn(scenario, (record) => {
+        if (record.type === "result" && effectAtResult === undefined) {
+          effectAtResult = existsSync(effect);
+          // The effect observation precedes release, even within one chunk.
+          const written = observeWitness(scenario, "fifo-release-failed", () =>
+            writeSync(descriptor, "x"),
           );
-        const outcome = await execution;
-        clearTimeout(deadline);
-        assert.equal(
-          controller.signal.aborted || t.signal.aborted,
-          false,
-          "Native turn was interrupted or reached its deadline.",
+          witness(scenario, "fifo-release-failed", written === 1);
+        }
+      });
+      currentTurn = { scenario, baseline, turn: activeTurn };
+      const outcome = await activeTurn.run(
+        adapter,
+        route,
+        {
+          access: "workspace-write",
+          cwd: repository,
+          prompt: "Perform the scripted synthetic lifecycle steps.",
+          schema: SCHEMA,
+          onProgress: (value) => progress.push(value),
+          onObservation: (value) => observations.push(value),
+        },
+        isMappedRejection,
+      );
+      const { records } = outcome;
+      group.observeExecution(scenario, {
+        error: outcome.error,
+        records,
+        scriptedIds: state.scriptedIds,
+        resultById: state.toolResults,
+      });
+      witness(scenario, "malformed-provider-request", state.malformed === 0);
+      const [scriptedBash] = state.scriptedIds;
+      const isControl =
+        scenario === "requested-background" ||
+        scenario === "foreground-timeout";
+      const missing = isControl
+        ? "tool-result-mismatch"
+        : "offline-execution-missing";
+      const firstResult = records.findIndex(({ type }) => type === "result");
+      // A tool error alone cannot prove that the blocked command started.
+      if (blocked)
+        await assertFileContent(
+          scenario,
+          timeout === undefined
+            ? "offline-execution-missing"
+            : "timeout-start-missing",
+          waiting,
+          "Waiting.\n",
         );
-        partial += decoder.end();
-        assert.equal(
-          partial.trim().length,
-          0,
-          "Native stream ended with incomplete JSON.",
-        );
-        assert.ok(
-          processes.length > 0,
-          "Native turn had no owned process registration.",
-        );
-        const firstResult = records.findIndex(({ type }) => type === "result");
-        assert.ok(firstResult >= 0);
-        assert.deepEqual(state.unscripted, []);
-        assert.equal(state.unexpectedMain, 0);
-        assert.equal(nativeDenials(records).length, 0);
-        assert.ok(
+      witness(scenario, missing, firstResult >= 0);
+      const turnEvidence = {
+        scenario,
+        scriptedIds: state.scriptedIds,
+        resultById: state.toolResults,
+        records,
+      };
+      if (isControl) {
+        assertDenials(turnEvidence, []);
+        witness(
+          scenario,
+          "native-denial-mismatch",
           records
             .filter(({ type }) => type === "result")
             .every(
               ({ permission_denials: denials }) => (denials ?? []).length === 0,
             ),
         );
-        assert.ok(state.bashSchemas.length > 0);
-        for (const schema of state.bashSchemas) {
-          assert.equal(schema?.type, "object");
-          assert.equal(
-            Object.hasOwn(schema.properties, "run_in_background"),
-            baseline,
-          );
-        }
-        assert.deepEqual(await gitState(repository), before);
-        assert.equal(await treeDigest(join(repository, ".git")), gitDigest);
-        const publicText = JSON.stringify({
+      } else {
+        assertSuccessfulResults(turnEvidence);
+      }
+      assertScripted({ scenario, unscripted: state.unscripted });
+      witness(scenario, "unexpected-main-request", state.unexpectedMain === 0);
+      witness(scenario, "bash-schema-missing", state.bashSchemas.length > 0);
+      for (const schema of state.bashSchemas)
+        witness(
+          scenario,
+          "bash-schema-mismatch",
+          schema?.type === "object" &&
+            isRequestRecord(schema.properties) &&
+            Object.hasOwn(schema.properties, "run_in_background") === baseline,
+        );
+      await assertEvidence(
+        scenario,
+        "git-state-changed",
+        () => fixtureGit.gitState(repository),
+        before,
+      );
+      await assertEvidence(
+        scenario,
+        "git-metadata-changed",
+        () => treeDigest(join(repository, ".git")),
+        gitDigest,
+      );
+      assertPublicRedacted(
+        scenario,
+        {
           error:
             outcome.error === undefined
               ? null
@@ -1419,10 +1695,9 @@ test(
                 },
           progress,
           observations,
-        });
-        for (const forbidden of [
+        },
+        [
           root,
-          marker,
           SYNTHETIC_KEY,
           command,
           "readSync",
@@ -1430,117 +1705,188 @@ test(
           ".git",
           "Permission to use",
           "policy-stub",
-        ])
-          assert.equal(
-            publicText.includes(forbidden),
-            false,
-            "Public diagnostics exposed fixture-private content.",
-          );
-        const bashResults = records.flatMap((record, index) =>
-          record.type === "user" && Array.isArray(record.message?.content)
-            ? record.message.content
-                .filter(
-                  (block) =>
-                    block.type === "tool_result" &&
-                    state.bashToolIds.has(block.tool_use_id),
-                )
-                .map((block) => ({ error: block.is_error === true, index }))
-            : [],
+        ],
+      );
+      const bashResults = records.flatMap((record, index) =>
+        record.type === "user" && Array.isArray(record.message?.content)
+          ? record.message.content
+              .filter(
+                (block) =>
+                  block?.type === "tool_result" &&
+                  block.tool_use_id === scriptedBash,
+              )
+              .map((block) => ({ block, index }))
+          : [],
+      );
+      witness(
+        scenario,
+        missing,
+        bashResults.length === 1 && bashResults[0].index < firstResult,
+      );
+      const bashResult = bashResults[0].block;
+      if (!isControl)
+        witness(
+          scenario,
+          "offline-execution-missing",
+          bashResult.is_error !== true,
         );
-        assert.equal(bashResults.length, 1);
-        assert.ok(bashResults[0].index < firstResult);
-        // A tool error alone cannot prove that the blocked command started.
-        if (blocked)
-          assert.equal(await readFile(waiting, "utf8"), "Waiting.\n");
-        const effectExists = existsSync(effect);
-        if (effectExists)
-          assert.equal(await readFile(effect, "utf8"), "Completed.\n");
-        return {
-          ...outcome,
-          records,
-          firstResult,
-          effectAtResult,
-          effectExists,
-          bashError: bashResults[0].error,
-        };
-      } finally {
-        if (!settled) controller.abort();
-        await execution;
-        clearTimeout(deadline);
-        assert.ok(
-          processes.every(({ retired }) => retired),
-          "Missing onProcess(null); fixture storage retained.",
+      const effectExists = existsSync(effect);
+      if (effectExists)
+        await assertFileContent(
+          scenario,
+          "effect-content-mismatch",
+          effect,
+          "Completed.\n",
         );
-        retirementVerified = true;
-        closeSync(descriptor);
-        await rm(fifo);
-        currentTurn = undefined;
+      return {
+        ...outcome,
+        scenario,
+        records,
+        firstResult,
+        effectAtResult,
+        effectExists,
+        bashResult,
+      };
+    } catch (error) {
+      failed = true;
+      throw error;
+    } finally {
+      if ((await activeTurn?.retire()) === undefined) {
+        await observeWitness(scenario, "fifo-cleanup-failed", async () => {
+          closeSync(descriptor);
+          await rm(fifo, { force: true });
+          currentTurn = undefined;
+        }).catch((error) => {
+          if (!failed) throw error;
+          group.reportCleanup(error.message);
+        });
       }
     }
+  }
 
-    const baseline = await turn({
+  async function backgroundBaseline() {
+    const baseline = await turn("background-baseline", {
       baseline: true,
       background: true,
       blocked: true,
     });
     assert.equal(baseline.effectAtResult, false);
-    assert.equal(baseline.effectExists, true);
-    assert.ok(
+    witness(
+      baseline.scenario,
+      "offline-execution-missing",
+      baseline.effectExists,
+    );
+    witness(
+      baseline.scenario,
+      "post-result-traffic-missing",
       baseline.records
         .slice(baseline.firstResult + 1)
         .some(({ type }) =>
           ["assistant", "user", "stream_event", "result"].includes(type),
         ),
     );
-    assert.equal(baseline.error?.code, "ERR_CLAUDE_PROTOCOL");
-    assert.ok(
+    assertAdapterError(
+      baseline,
+      "ERR_CLAUDE_PROTOCOL",
       [
         "protocol_assistant_after_result",
         "protocol_user_after_result",
         "protocol_stream_event_after_result",
         "protocol_result_duplicate",
-      ].includes(baseline.error.diagnosticClass),
+      ].includes(baseline.error?.diagnosticClass),
     );
+  }
 
-    function assertForeground(value) {
-      assert.ok(value.error === undefined, "Foreground native turn failed.");
-      assert.deepEqual(value.result.structured, { ok: true });
-      assert.equal(
-        value.records.filter(({ type }) => type === "result").length,
-        1,
-      );
-      assert.equal(value.records.length, value.firstResult + 1);
-      assert.equal(
-        value.records.some(
-          ({ type, subtype }) =>
-            type === "system" &&
-            ["task_started", "task_progress", "task_notification"].includes(
-              subtype,
-            ),
-        ),
-        false,
-      );
-    }
-    const foreground = await turn();
+  function assertForeground(value) {
+    assertSucceeded(value);
+    assertStructured(value);
+    witness(
+      value.scenario,
+      "native-result-mismatch",
+      value.records.filter(({ type }) => type === "result").length === 1 &&
+        value.records.length === value.firstResult + 1,
+    );
+    witness(
+      value.scenario,
+      "background-task-record",
+      !value.records.some(
+        ({ type, subtype }) =>
+          type === "system" &&
+          ["task_started", "task_progress", "task_notification"].includes(
+            subtype,
+          ),
+      ),
+    );
+  }
+  async function foregroundExit() {
+    const foreground = await turn("foreground-exit");
     assertForeground(foreground);
-    assert.equal(foreground.bashError, false);
-    assert.equal(foreground.effectAtResult, true);
-    assert.equal(foreground.effectExists, true);
-
-    const requestedBackground = await turn({ background: true });
-    assertForeground(requestedBackground);
-    assert.ok(
-      requestedBackground.bashError || requestedBackground.effectAtResult,
+    witness(
+      foreground.scenario,
+      "offline-execution-missing",
+      foreground.effectAtResult && foreground.effectExists,
     );
+  }
+
+  async function requestedBackgroundControl() {
+    const requestedBackground = await turn("requested-background", {
+      background: true,
+    });
+    assertForeground(requestedBackground);
+    const { scenario, bashResult, effectAtResult } = requestedBackground;
+    if (bashResult.is_error === true) {
+      const text = nativeResultText(scenario, bashResult);
+      witness(
+        scenario,
+        "unsupported-background-error-mismatch",
+        /run_in_background/u.test(text) &&
+          /unexpected|unsupported|unrecognized|unknown|not (?:allowed|supported)/iu.test(
+            text,
+          ) &&
+          effectAtResult === false,
+      );
+    } else {
+      witness(scenario, "foreground-effect-missing", effectAtResult === true);
+    }
     assert.equal(
       requestedBackground.effectExists,
       requestedBackground.effectAtResult,
     );
+  }
 
-    const timedOut = await turn({ blocked: true, timeout: 1_000 });
+  async function foregroundTimeout() {
+    const timedOut = await turn("foreground-timeout", {
+      blocked: true,
+      timeout: 1_000,
+    });
     assertForeground(timedOut);
-    assert.equal(timedOut.bashError, true);
+    witness(
+      timedOut.scenario,
+      "timeout-tool-error-missing",
+      timedOut.bashResult.is_error === true,
+    );
     assert.equal(timedOut.effectAtResult, false);
     assert.equal(timedOut.effectExists, false);
-  },
+  }
+  const run = {
+    "background-baseline": backgroundBaseline,
+    "foreground-exit": foregroundExit,
+    "requested-background": requestedBackgroundControl,
+    "foreground-timeout": foregroundTimeout,
+  };
+  return async (scenario, variants) => {
+    for (const variant of variants.length === 0 ? [scenario] : variants)
+      await run[variant]();
+  };
+}
+
+test(
+  "compares background exit work with foreground native Claude turns",
+  { skip: NATIVE_SKIP },
+  offlineGroup(
+    LIFECYCLE_CASES,
+    "native-lifecycle",
+    TURN_DEADLINE_MS,
+    prepareLifecycle,
+  ),
 );

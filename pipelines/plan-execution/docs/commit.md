@@ -77,6 +77,27 @@ The authorization permits one ordinary local commit only. It does not permit
 `commit --amend`, merge commits, rebases, resets, branch switches, tag creation,
 or any other history/ref mutation.
 
+### Terminal preparation failure
+
+If trusted requirements inspection throws at `COMMIT` before authorization and
+the same error reaches the terminal failure transition, Runner retains its
+platform-validated ownership diagnostic when available. The write-ahead
+`FAILED` pause contains exactly `reason: "internal_failure"`, the existing
+bounded `code` and `ownershipDiagnostic`. Append and cold replay require a
+version-51 commit-plan `COMMIT` predecessor with `pendingCommit` null at first
+appearance, with no recorded preparation or process. A recorded resource alone
+may still be retired through the existing cleanup path. Later events retain the
+complete pause, including its code, through operator stop settlement and pause
+restoration.
+CLI status and MCP `run_status` and `run_wait` render it through the shared
+trusted-validation evidence formatter, including under an operator stop. A cold
+resume preserves the failure even after project configuration changes. Runner
+still retires owned resources.
+Missing or invalid evidence stays unavailable, including for earlier failures.
+The diagnostic grants no resume, commit authorization, invocation or Git effect.
+
+### Commit verification failures
+
 If no commit is created, pause with `commit_failed`. Git-owned read-only
 verification accepts unchanged HEAD as `ERR_COMMIT_NOT_CREATED` only with
 unchanged controls and accepted content, and either the unchanged original index
@@ -167,6 +188,16 @@ verification, including stop settlement. After unchanged Git verification,
 retire the authorization into `commit_failed` without a public retry action.
 Interrupted verification retains the consumed authorization for verification
 only.
+
+The non-retryable launch constraint `operation_settings_capacity` follows the same
+path when the provider settings exceed the adapter's argument limit or cause the
+supervised launch to exceed the host's per-string limit. The pause exposes that
+fixed explanation, candidate preservation, and `Adapter diagnostic: <class>.`
+evidence. Its public resume state is null, it offers no next action, and explicit
+same-run resume is rejected. Publication of this pause and of the model-selection
+pauses is protected: a failed or ambiguously acknowledged pause write rethrows
+with journaled progress intact instead of becoming a generic failure, and cold
+recovery returns the persisted pause without dispatching readiness again.
 
 An authentication disposition follows the same proof boundary without using
 availability scheduling. The consumed record persists only

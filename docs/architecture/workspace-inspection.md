@@ -11,6 +11,9 @@ Private `paths.js`, `scope.js`, `controls.js` and `snapshot.js` own confinement,
 inspection selection, filesystem control discovery and guarded capture;
 `traversal.js` owns cancellation/progress checkpoints and `service.js` composes
 inspection and mutation guards.
+Path compaction preserves literal, sorted ancestor coverage over resolved
+absolute paths in near-linear time, while `outputBaseline` retains its lexical
+compaction-and-equality guard for caller-supplied output roots.
 
 ## Snapshot Proofs and Baselines
 
@@ -129,6 +132,50 @@ Routing directories remain pinned by identity and mode, while links and files
 retain full metadata checks. Unrelated sibling creation outside inspected trees
 does not invalidate alias resolution; inspected trees retain their complete
 listing and metadata race checks.
+An optional `reacquisition` makes that query record route evidence (`null`) or
+bind a fresh attempt to earlier evidence, returning `{controlPaths, evidence}`
+for the same normalized declarations; omission keeps the plain sorted result
+and the short-circuit listing guard. Every routing probe (bare markers, the
+enclosing `.git`, each control name and `commondir`) is normalized by basename
+and stat alone: missing, full metadata for links and pointer files, otherwise
+kind and identity, so directory timestamps never enter evidence. A confined
+pointer read must observe its selecting probe. Discovery verifies the regular
+file through a metadata-only descriptor before opening that pinned inode for
+reading. Each inspected or queued directory carries the binding verified by
+its selecting step: the probe
+identity, the last resolved pointer component, a bare parent captured with its
+markers, or an alias's final resolved hop, whose first hop must match the
+selecting link probe. Later inspection and opening must match it, as must an
+earlier visit of that directory reached first through a listing or route. Scope,
+pointer, metadata, alias and listing entries are keyed by kind and path; a
+listing binds its opened identity, realpath, subdirectory names and routing
+entries, and must agree with that attempt's probes, while ordinary files such
+as lock files are not evidence. Only a controls-only listing guard failure whose
+captured realpath, identity, size and link count are unchanged, with passing
+ancestor bindings, is retry-eligible; it carries the declarations, raced
+listing, entries so far and accumulated protected paths. A bound attempt must
+reproduce every earlier entry. Any other change fails closed, and
+`classifyControlFailure` distinguishes `listing_race` and `binding_changed` by
+class only.
+
+Full `inspect` accepts its own optional `reacquisition`. Set it to `null`
+to record `controlEvidence`, or supply prior evidence to bind a replay. The
+evidence binds the complete normalized declarations, including workspace and
+state paths, inputs, sources, configuration, artifacts, infrastructure,
+outputs, task path, inspection paths, file-only selection and exclusions.
+Replay requires equal declarations and the same control route entries.
+Omitting the option returns the ordinary inspection without route evidence.
+
+`verifyControlRoutesSync({ evidence })` rechecks evidence captured by either
+query. Each recorded listing binds subdirectory names and routing entries, so
+a new directory can invalidate the proof without traversal. The recheck reads
+probe and scope bindings, pointer text and resolved targets, and each bounded
+alias walk with its hop identities and ordered link observations. It pins and
+verifies each pointer as the recorded regular file before opening the pinned
+descriptor path for reading. The recheck uses synchronous reads of the
+recorded routes and can recheck the same evidence repeatedly without consuming
+it.
+
 The state location's existing ancestors are also inspected for control overlap.
 Git and shared metadata targets inside the workspace remain protected; unrelated
 external state-ancestor metadata is traversed for nested Git pointers without
@@ -196,6 +243,34 @@ injection supports deterministic race tests without Git or providers.
 Directory lifecycle protected fingerprints exempt only declared outputs and
 artifacts. A task root coinciding with or containing the workspace never exempts
 other project content; runner-owned task artifacts must be declared explicitly.
+Live capture verifies directory timestamps as well as shape, identity and link
+bindings. Compact baselines digest the persisted entries, which omit directory
+timestamps. A transient create-and-remove can therefore invalidate a live capture
+even when a later compact recapture is equal. The original
+`ERR_WORKSPACE_SNAPSHOT_RACE` establishes a failed capture without attributing
+its cause or establishing lasting drift.
+
+## Snapshot race evidence
+
+Failing checks retain the first workspace guard and its checked paths privately
+on the error. Inspection and snapshot capture discard the paths after deriving
+all containing declaration scopes. The resulting scopes are sorted and unique.
+`external` applies only when a known checked path has no containing declaration.
+An unmarked race has no workspace evidence.
+
+The workspace guards are `control-directory`, `control-alias`, `control-file`,
+`control-file-parent`, `control-set`, `capture-file`, `capture-directory`,
+`capture-link`, `capture-root-parent`, `capture-binding`, `capture-dependency`
+and `directory-open`. Control-set evidence uses the symmetric difference; a
+parent check uses the parent path. The scope vocabulary is `workspace`,
+`inspection`, `input`, `source`, `configuration`, `artifact`,
+`infrastructure`, `output`, `task`, `state` and `external`.
+
+`describeSnapshotRaceDetail` exposes the validated lifecycle labels or null,
+plus available guard, scopes and read-only adapter turn result. Workspace
+evidence remains available without lifecycle labels. No path, name or raw
+cause crosses this boundary. The original guards and the shared two-key
+snapshot-race contract retain their behavior.
 
 ## Confined Text Reads
 

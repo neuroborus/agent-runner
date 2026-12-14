@@ -211,6 +211,25 @@ export function createExecutionAdapter({ bootstrapDisagreement = false } = {}) {
           sessionId: request.session?.id ?? freshSession(),
         };
       }
+      // Only the singleton schema carries an affirmation; others assign steps.
+      const affirmation =
+        request.schema?.properties?.result?.anyOf?.[0]?.properties
+          ?.catalogAffirmation?.enum[0];
+      if (affirmation !== undefined) {
+        const unit = JSON.parse(
+          /Applicability request \(data\):\n([^\n]+)/u.exec(request.prompt)[1],
+        );
+        return {
+          structured: {
+            result: {
+              status: "READY",
+              unitId: unit.unitId,
+              catalogAffirmation: affirmation,
+            },
+          },
+          sessionId: request.session?.id ?? freshSession(),
+        };
+      }
       if (
         request.prompt.startsWith(
           "Assess only the supplied contiguous canonical plan range",
@@ -399,6 +418,9 @@ export function createExecutionAdapter({ bootstrapDisagreement = false } = {}) {
           ...(request.prompt.includes("Confirm the finalized changes") ||
           request.prompt.includes("Confirm the finalized change set")
             ? { finalizationFindingIds: [] }
+            : {}),
+          ...(request.schema?.properties?.inventoryChangeRequest
+            ? { inventoryChangeRequest: [] }
             : {}),
           question: "",
           options: [],
@@ -590,6 +612,7 @@ export function runnerFor(
     configuration = RUNNER_CONFIGURATION,
     git = createGitService(),
     inspectSessionProcesses,
+    providers,
     runStore = createRunStore({ stateRoot: fixture.stateRoot }),
     trustedValidation,
   } = {},
@@ -603,6 +626,7 @@ export function runnerFor(
     onActivity(activity) {
       activities.push(activity);
     },
+    ...(providers === undefined ? {} : { providers }),
     runStore,
     ...(trustedValidation === undefined ? {} : { trustedValidation }),
   });

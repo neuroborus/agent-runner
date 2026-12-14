@@ -4,7 +4,10 @@ import { isDeepStrictEqual } from "node:util";
 
 import { spawnOwnedProcess } from "../platform/index.js";
 import { deepFreeze, MAX_WORKSPACE_PREPARATION_BYTES } from "../state/index.js";
-import { WorkspaceSafetyError } from "../workspace/index.js";
+import {
+  observeSnapshotRace,
+  WorkspaceSafetyError,
+} from "../workspace/index.js";
 import { RunnerError, rejectUnknownFields } from "./input.js";
 
 const PATH_FIELDS = [
@@ -491,17 +494,7 @@ export async function bindWorkspace({
   });
 }
 
-export async function inspectBoundWorkspace(binding, workspace, git) {
-  await assertSourceSelection(binding, git);
-  const { kind: _kind, ...declarations } = binding.policy;
-  const inspection = await workspace.inspect(declarations);
-  const snapshot = await workspace.snapshot({ inspection });
-  await assertSourceSelection(binding, git);
-  await assertAbsentInputs(
-    binding.absentInputPaths,
-    inspection.taskPath,
-    workspace,
-  );
+async function assertWorkspaceBindings(binding, workspace, inspection) {
   const ancestors = new Map(
     ancestorBindings(inspection).map((entry) => [entry.path, entry]),
   );
@@ -510,8 +503,6 @@ export async function inspectBoundWorkspace(binding, workspace, git) {
       (entry) => hash(entry) !== hash(ancestors.get(entry.path) ?? null),
     ) ||
     bindingFingerprint(inspection) !== binding.bindingFingerprint ||
-    protectedFingerprint(inspection, snapshot) !==
-      binding.protectedFingerprint ||
     (await workspace.exclusionPath({
       workspacePath: inspection.workspacePath,
     })) !== binding.leasePath
@@ -520,6 +511,37 @@ export async function inspectBoundWorkspace(binding, workspace, git) {
       code: "ERR_WORKSPACE_DRIFT",
     });
   }
+}
+
+function inspectWorkspaceDeclarations(binding, workspace) {
+  const { kind: _kind, ...declarations } = binding.policy;
+  return workspace.inspect(declarations);
+}
+
+// State-only settlement needs the saved path identities and confinement.
+// It preserves the recorded byte evidence even when content has since changed.
+export async function verifyBoundWorkspacePaths(binding, workspace) {
+  const inspection = await inspectWorkspaceDeclarations(binding, workspace);
+  await assertWorkspaceBindings(binding, workspace, inspection);
+}
+
+export async function inspectBoundWorkspace(binding, workspace, git) {
+  await assertSourceSelection(binding, git);
+  const inspection = await inspectWorkspaceDeclarations(binding, workspace);
+  const snapshot = await workspace.snapshot({ inspection });
+  await assertSourceSelection(binding, git);
+  await assertAbsentInputs(
+    binding.absentInputPaths,
+    inspection.taskPath,
+    workspace,
+  );
+  await assertWorkspaceBindings(binding, workspace, inspection);
+  if (
+    protectedFingerprint(inspection, snapshot) !== binding.protectedFingerprint
+  )
+    throw new RunnerError("Frozen workspace inputs or controls changed.", {
+      code: "ERR_WORKSPACE_DRIFT",
+    });
   return {
     inspection,
     snapshot:
@@ -615,25 +637,27 @@ export function directorySafety(
       );
       return workspace.reportArtifact({ inspection, ...request }, options);
     },
-    async inspectOutputDirectory(path) {
-      const { inspection } = await inspectBoundWorkspace(
-        binding,
-        workspace,
-        git,
-      );
-      return workspace.inspectOutputDirectory({ inspection, path });
-    },
-    async prepareOutputDirectory(intent, options = {}) {
-      const { inspection } = await inspectBoundWorkspace(
-        binding,
-        workspace,
-        git,
-      );
-      return workspace.prepareOutputDirectory({
-        inspection,
-        intent,
-        ...options,
-      });
-    },
+    inspectOutputDirectory: (path) =>
+      observeSnapshotRace({ guard: "directory-safety" }, async () => {
+        const { inspection } = await inspectBoundWorkspace(
+          binding,
+          workspace,
+          git,
+        );
+        return workspace.inspectOutputDirectory({ inspection, path });
+      }),
+    prepareOutputDirectory: (intent, options = {}) =>
+      observeSnapshotRace({ guard: "directory-safety" }, async () => {
+        const { inspection } = await inspectBoundWorkspace(
+          binding,
+          workspace,
+          git,
+        );
+        return workspace.prepareOutputDirectory({
+          inspection,
+          intent,
+          ...options,
+        });
+      }),
   });
 }

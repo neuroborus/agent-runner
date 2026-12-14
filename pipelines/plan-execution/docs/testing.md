@@ -17,13 +17,12 @@ through `test/support/index.js`, and the workflow suite is split by contracts
 and migrations, clarification and bootstrap, convergence and finalization,
 recovery, and commit safety.
 
-Real Git remains mandatory where Git behavior is the subject. Keep those cases
-grouped in the commit-safety suite and the interrupted-staging recovery case;
-`node:test` runs their top-level cases serially within each file. Root state,
-Git, and cross-capability integration suites continue to own
-proof of atomic files, journals, leases, recovery, filesystem durability,
-snapshot semantics, commit verification, and handoff behavior. Normal tests
-must not consume model usage.
+Real Git remains mandatory where Git behavior is the subject. The
+[commit-effects coverage](#commit-safety-and-native-effects) identifies the
+fast and slow owners. Root state, Git, and cross-capability integration suites
+continue to own proof of atomic files, journals, leases, recovery, filesystem
+durability, snapshot semantics, commit verification, and handoff behavior.
+Normal tests must not consume model usage.
 
 At minimum cover:
 
@@ -224,6 +223,30 @@ At minimum cover:
     stale or mismatched attempt, possible effects, a legacy `commit_failed`
     catalog pause and workspace drift grant no retry. Root suite ownership is
     in the [runner testing map](../../../docs/testing/runner.md#explicit-model-catalog-recovery).
+80. the [frozen-bootstrap control check](bootstrap.md#frozen-bootstrap-control-check)
+    routes only frozen `BOOTSTRAP` pre-turn reads, never the unfrozen
+    compatibility read before a refreeze; labeled errno and overlap precheck
+    failures end `FAILED` with their label while the same unlabeled codes keep
+    `clarifications_changed`; and contract tests validate and project every
+    label exactly, keep legacy and adapter-diagnostic failures unchanged and
+    reject unknown labels and diagnostic combinations. Root suite ownership is
+    in the [configuration testing guide](../../../docs/testing/configuration-guidance.md).
+81. a stagnation-Arbiter result whose exact-shape output the normalizer rejects
+    on both the automatic call and its correction pauses
+    `arbitration_output_invalid` without commit effects; the null resume
+    retries the same correction until a valid direction clears it; malformed
+    envelopes, explicit diagnostics, non-output errors and provider failures
+    keep their failure; saved-pause validation and resume admission share
+    one predicate that rejects every single-field disqualifier; each pause and
+    repause activity names its latest labeled rejection rather than the first
+    ledger marker, through the real store and MCP `run_activity`; active
+    and retained operator-pause status carry the static guidance, with retry
+    wording only on the active pause; multiline and control-character
+    rationales get redacted, labeled guidance, and the pause publishes the
+    automatic attempt's latest label; the bounded automatic correction accepts
+    a valid single-line rationale with one spent correction; and the cold null
+    retry accepts one without restarting the run, preserves the candidate,
+    index, refs and remotes and grants no new Arbiter authority.
 
 Real Codex/Claude smoke tests should be opt-in integration tests. The owned
 Codex smoke registers its supervised process and must read and validate the
@@ -236,9 +259,69 @@ verification.
 
 ---
 
+## Commit safety and native effects
+
+The fast `commit-safety.test.js` suite uses in-memory repository effects for
+the one-step gate, exact authorization, drift precedence, pre-effect refusal,
+and consumed-effect recovery. Its forbidden-trailer case keeps the
+authorization consumed, records zero completions, and prevents executor
+replay on resume.
+
+The slow `commit-effects.slow.test.js` suite uses real Git for per-step commits,
+verification after an interrupted adapter result, configuration drift after a
+verified commit, and staged executor failure across resume. It also covers
+unauthorized history and remote changes, including remote drift that takes
+precedence over a provider availability error. The forbidden-trailer commit
+remains at HEAD across pause and resume with consumed authorization and zero
+completions. It also reconstructs an interrupted writable turn with real staged
+partial content through `DONE`; the fast `recovery.test.js` suite keeps the
+injected drift and correction recovery. The cases run serially within the file.
+Run `npm run test:slow -- pipelines/plan-execution/test/commit-effects.slow.test.js`
+when changing these effects or interrupted writable-turn reconstruction with
+staged partial content. The complete slow release gate also discovers it.
+The [Git service suite](../../../test/git/local-commit.test.js) owns direct
+verification of trailers, parents, the index, and Git controls.
+
+## Persisted migration history
+
+The slow `legacy-migrations.slow.test.js` suite owns the real-Git independent
+consumed-legacy-commit transition, which settles the first commit before step-2
+implementation evidence. It also owns the cold 31/47 and pending-clarification
+terminal-override migrations through a real run store and journal. The fast
+`implementation-evidence.test.js` and `finalization-recovery.test.js` suites
+keep the lazy and combined counterparts and the injected policy.
+Run `npm run test:slow -- pipelines/plan-execution/test/legacy-migrations.slow.test.js`
+when changing persisted plan-execution migration, implementation-evidence
+settlement of consumed legacy commits, or terminal finding-override migration
+and its journaled dispositions. The complete slow release gate also discovers it.
+
 ## Writable-result recovery
 
 Read the [current contract](#plan-execution-testing).
+
+The slow `writable-result-recovery.slow.test.js` suite owns publication
+interruption across the writable-result family with the existing injected
+fixture. A product decision survives faults at the IMPLEMENT intent,
+append-reserved and appended boundaries and the RESOLVE_FINDINGS
+before-suspension and suspended boundaries with refused forged intents, an exact
+receipt and transcript and no writable replay. Restatement output exhaustion in
+both phases preserves its consumed read-only checkpoint. Interruption at the
+invoking, ready, correcting and accepted boundaries neither replays a writable
+turn nor renews correction accounting, and lost session publication preserves
+the retired writable checkpoint for restatement. The fast
+`writable-result.test.js` suite keeps the policy: unstarted reservation
+registration and legacy continuation, repeated operator-stop reconciliation,
+read-only correction before the original gates in every mode, availability
+recovery within restatement, the explicit read-only retry charge, candidate
+drift and mutation refusal, independent finding blockers and accounting, exact
+custom authority and receipts, validation-scope, frozen-input and native-policy
+rechecks, and recovery diagnostics and migration. The real disk and Git proofs stay in the slow
+`test/runner-effects.slow.test.js` and `test/runner-operator-stops.slow.test.js`
+suites.
+Run `npm run test:slow -- pipelines/plan-execution/test/writable-result-recovery.slow.test.js`
+when changing writable-result publication, interruption recovery,
+product-decision settlement or restatement output exhaustion. The complete slow
+release gate also discovers it.
 
 ## Trusted timing
 
@@ -258,11 +341,211 @@ Read the [current contract](#plan-execution-testing).
 
 ## Replacement execution
 
-Read the [current contract](#plan-execution-testing).
+The fast `replacement-execution.test.js` suite uses injected coordinator effects
+for threshold and assessment admission policy. The slow
+`replacement-assessment.slow.test.js` suite reloads a pending reservation through
+the strict RunStore and verifies that the same checkpoint, attempt and binding
+settle once with a durable matching decision and no preservation or commit effects.
+An invalid assessment result instead publishes a validated retryable pause with
+the reservation byte-equal and no rejected payload; the explicit resume then
+settles once. A cold reload of a saved split that exceeds the spliced plan
+limit validates and continues unsplit with the receipt unchanged and zero
+role invocations or publications.
+Run `npm run test:slow -- pipelines/plan-execution/test/replacement-assessment.slow.test.js`
+when changing pending assessment reservation, cold continuation or settlement.
+
+The fast replacement suite also covers sibling finding ownership, version
+changes, bounded projections for repeated grants, step-local shared-ID
+decisions and same-ID precedence with injected effects. It retains injected
+confirmation, completed-step mapping and verification-only routing for consumed
+commits. Representative coverage
+retains default eligibility on new commit-plan runs, disabled legacy
+eligibility, and an explicit opt-out after runtime settings change.
+An independent fast case spends the Reviewer bootstrap correction, rejects its
+replacement catalog for a dropped inherited check and verifies the retryable
+pause, unchanged receipts and effects, and one `null` resume at the same
+discovery checkpoint.
+
+The slow `replacement-findings.slow.test.js` suite verifies historical finding
+dispositions through strict append and cold replay, including decisions restored
+when a finding returns at capacity, forged histories, and a separate terminal
+grant after a full candidate override batch. It also reloads the distinct
+same-ID candidate and terminal grants to verify the final commit using the
+consumed authorization without replay or renewal. The same history preserves
+genuine legacy receipts through migration and rejects forged receipt downgrades
+at append and cold replay. Legacy migration cases bind a journaled content
+grant to its original payload, require the recorded disposition for an evicted
+evidence grant, and retain the saved terminal review of a consumed commit.
+The same case owns the exhausted terminal evidence override: its evidence
+rejection, legacy override migration and resume projection, and refusals of a
+consumed terminal result that lacks its override or finding evidence.
+Both tiers share the injected replacement workflow and override-batch setup;
+the evidence-rejection and consumed-commit checkpoint builders are slow-only.
+Run `npm run test:slow -- pipelines/plan-execution/test/replacement-findings.slow.test.js`
+when changing historical finding dispositions, retained override replay,
+legacy finding migration, terminal evidence overrides or consumed-commit
+recovery that depends on retained finding receipts.
+
+The slow `replacement-finding-flows.slow.test.js` suite owns the coordinator
+finding lifecycles on the injected replacement workflow. Versioned finding
+decisions survive replacement execution, an interrupted compatibility check and
+strict reload without activating in a sibling. A full batch preserves spent
+rounds when a deferred dispute returns `UPHOLD` or `WITHDRAW`. After a
+compatible answer, a same-ID finding needs its own override at `REVIEW` and
+`CONFIRM`, including on an atomic lineage; evidence-only and mixed evidence
+rejections and an unchanged repair retain the exact candidate override, and a
+mixed fix and dispute keeps its deferred payload with 32 candidate overrides.
+Independent and combined runs retain a mixed fix/dispute through interrupted
+replacement reconstruction until reconsideration records the withdrawal.
+Run `npm run test:slow -- pipelines/plan-execution/test/replacement-finding-flows.slow.test.js`
+when changing replacement finding decision carry-over, deferred dispute
+settlement, same-ID or evidence overrides, or mixed fix/dispute reconstruction.
+
+The fast replacement suite keeps the interrupted incompatible-answer plan
+rejection, typed capacity and product-decision discovery outcomes, and the
+stable primary repair count on an atomic lineage under injected effects. Its
+complete revision selection retires validation work units while retaining the
+amendment fingerprint. The slow `replacement-answers.slow.test.js`
+suite owns the replacement-answer lifecycles. Compatible revision-discovery
+answers in lazy, independent and both combined decision roles keep the exact
+read-only turn order, rebind compatibility and validation to the answer under
+frozen inputs, and capture one preservation without commit effects. Interrupted
+discovery and review decision appends recover once from the exact hashes
+without a turn, and the review answer completes through a rebound commit gate.
+Frozen-input and read-only drift after receipt archival keeps the safety pause
+and historical inventories, and independent and combined correction-grown
+splits keep spent corrections. The suite verifies exact cancellation
+settlement and cold replay before and after the compatibility receipt, at
+blocked `IMPLEMENT`, and at resumed `CHECK_AND_FIX`. It retains the applicable
+predecessor envelopes and rejects forged versions of the direct and
+operator-retained implementation pauses. The same checkpoints resume a
+sibling-local dispute through combined primary convergence and keep the stable
+replacement-lineage repair count with its predecessor migration. The suite also
+refreshes selected revision evidence after a compatible answer on an amended
+sibling without restoring committed work.
+Run `npm run test:slow -- pipelines/plan-execution/test/replacement-answers.slow.test.js`
+when changing compatible-answer rebinding, decision-append recovery, archival
+drift, correction-grown answers, replacement answer settlement, retained
+implementation pauses, sibling-dispute or repair-count recovery after an answer,
+or migration and replay of these cancellation histories.
+
+The slow `replacement-repair.slow.test.js` suite migrates the released
+fingerprint-free `IMPLEMENT` repair pause from envelopes 30 and 31 through a
+recorded operator stop and cold replay. The same fixture verifies that current
+phase binding rejects forged pauses at append and reload. An explicit grant
+retries only the read-only proposal with spent allowances intact and no commit
+effects.
+
+The same slow suite covers the separate exhausted `REVIEW` repair checkpoint.
+It preserves the proposals, operator stop and migration history through cold
+replay of envelopes 33 and 34 with Execution 49. It refuses forged pause
+bindings and the version pairs 31/49 and 33/47 for direct and operator-retained
+pauses at append and cold stop admission, with state, journal and action files
+unchanged. An explicit grant retries the saved read-only proposal without
+renewing spent rounds or restoring or committing content. The fast suite uses
+the same injected checkpoint to check action eligibility, unchanged content,
+spent rounds, and zero restoration or commit effects.
+Run `npm run test:slow -- pipelines/plan-execution/test/replacement-repair.slow.test.js`
+when changing replacement repair pause binding, version floors, legacy migration
+or recovery.
+
+The slow `bootstrap-capacity.slow.test.js` suite owns two maximum-inventory
+scenarios. The maximum-overlap bootstrap submits the same 256 commands and
+paths from both roles with the maximum Unicode Worker summary, and reaches
+implementation after deduplication and the frozen guidance fit check. The
+disjoint 512-item inventory adds the frozen guidance through one Reviewer
+correction, rejects a finalization amendment at 513 catalog commands, and
+reaches `DONE` with verified finalization bound to the guidance fingerprint.
+The fast suites keep the direct role, catalog and byte bounds, capacity pauses
+and the small deduplication derivation.
+Run `npm run test:slow -- pipelines/plan-execution/test/bootstrap-capacity.slow.test.js`
+when changing bootstrap or catalog capacity, the summary bound, inventory
+deduplication, frozen guidance derivation or finalization amendment limits.
+
+The slow `replacement-restoration.slow.test.js` suite owns the ordered
+workspace restoration and interruption lifecycles on the injected replacement
+workflow. Its preservation coordinator, commit effects, repository and run
+state are injected; real storage and Git preservation remain with the state
+`preservation*.slow.test.js` suites and `commit-effects.slow.test.js`. Restore
+admission keeps one restore intent and the candidate bytes across capacity and
+unavailable-source stops. Ordered assessment, acceptance, restoration and
+commit interruptions replay no effects, and a combined correction-grown split
+reconstructs after interrupted restoration without renewing correction
+accounting. Ready binds the restored baseline and validation before
+reconstruction, and confirmation detects later edits. A failed receipt,
+fingerprint read or snapshot recheck leaves the prior binding at restore.
+Operator-stop reconciliation and `finalization_skill_*` pauses for missing or
+invalid external guidance keep the verified restoration receipt. The fast suite
+keeps the all-mode preserved-replacement gates and a pending-restoration drift
+representative; `replacement-answers.slow.test.js` owns the paired discovery
+and review interruption and receipt-archival drift.
+Run `npm run test:slow -- pipelines/plan-execution/test/replacement-restoration.slow.test.js`
+when changing replacement restore admission, restoration or commit interruption
+recovery, validation rebinding at ready, or finalization guidance checks after
+restoration.
 
 ## Validation scheduling and diagnostics
 
-Read the [current contract](#plan-execution-testing).
+The fast `convergence-and-finalization.test.js` suite owns workflow routing,
+fingerprint invalidation, finding overrides, and exhausted budgets across the
+execution modes. Policy cases start at validated scoped checkpoints and reuse
+fixed repository content evidence only when the bytes stay fixed. A seeded
+finding history crosses the 32-entry retention boundary through real correction
+transitions. Guidance discovery and drift, formatting, and mutation cases use
+file-backed fixtures.
+
+The slow `stagnation-recovery.slow.test.js` suite owns composed stagnation
+recovery and diagnostics: a mixed dispute through stagnation rework, terminal
+reconsideration inside confirmation, rework preserved through a fix-budget wait
+and its extra-round resume, a recurring stagnation pause after the one
+arbitration with its correction prompt and diagnostics, a rejected explicit
+retry that pauses again with its latest rejection, the missing-rationale and
+extra-field malformed envelopes, and the non-output exception, explicit field
+diagnostic and first-call provider failure. The fast suite keeps direct route
+selection, seeded finding churn, complete rework through Worker, finalization
+and review, the complete proven semantic retry with unchanged candidate,
+findings, counters and diagnostic and no premature commit, the lazy
+finalization-correction blockers, and two correction-time refusals: a malformed
+envelope or a classified provider failure on the correction after a semantic
+rejection ends `FAILED` without a retryable pause. The fast
+`contracts-and-migrations.test.js` suite keeps the exact persisted pause
+compatibility and rationale labels, and the slow
+`test/runner-stagnation-effects.slow.test.js` suite keeps the real-store retry.
+Run `npm run test:slow -- pipelines/plan-execution/test/stagnation-recovery.slow.test.js`
+when changing stagnation arbitration routing, rework, budget waits, recurrence,
+retry rejection or stagnation output-failure handling. The complete slow release
+gate also discovers it.
+
+The fast `finalization-diagnostics.test.js` suite owns bounded diagnostic
+batches, persisted correction attempts, and redaction. The fast
+`validation-schedule.test.js` suite owns exact step inventories and ordered,
+typed check evidence. The fast `gate-evidence.test.js` suite owns formatter-bound
+candidate and terminal evidence, rejection of mismatched persisted evidence,
+and verification of a consumed commit without replay.
+
+## Historical validation
+
+The fast `historical-validation.test.js` suite keeps the arbitration,
+product-decision and adjudication disclosure matrices, stagnation history,
+blocked-only retries, all-mode policy-stop precedence, the direct and report
+normalizers, one contained repair without check credit, read-only restatement
+origin, the lazy repair checkpoint, IMPLEMENT and FINALIZE pause-publication
+loss, and a default-mode blocked FINALIZE check retry without check credit.
+
+The slow `historical-recovery.slow.test.js` suite owns the late disclosure
+workflows. Combined primary history survives unchanged containment and
+independent reconstruction. Summary-only, FINALIZE-only and accepted FIX
+disclosures reach later and reconstructed requests in every mode, and content
+repair retains no check credit. Separately, migration 40 initializes missing
+legacy `workReports` as an empty array. Terminal validation
+evidence survives rejection, repair and later steps through exactly two staged
+acknowledgement losses, four FINALIZE runs and two commits. Validation
+migration receives retained terminal history, and trusted placeholder
+disclosures survive a blocked receipt, retry and Runner receipt replacement.
+Run `npm run test:slow -- pipelines/plan-execution/test/historical-recovery.slow.test.js`
+when changing historical work-report retention, disclosure carry-over through
+repair or reconstruction, terminal validation evidence, or trusted placeholder
+replacement.
 
 ## Plan-kind policy
 

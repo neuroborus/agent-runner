@@ -34,6 +34,9 @@ retain the finite ledger. Existing contract/custom fixtures retain strict stored
 evidence and empty-inventory compatibility. These focused fixtures do not replace
 the affected journal, CLI/MCP, orchestration, recovery, release-pack, separate
 package-install and complete slow gates for the integrated repair.
+Request-composition coverage also verifies that initial and semantic-retry
+finalization use writable instructions and that selected and fallback guidance
+reach fresh and reconstructed read-only corrections as reference material.
 The fast execution `step-policy.test.js` covers explicit plan-contract selection,
 criterion context, analysis without an artificial diff, directory-only inspection,
 absence of custom Git effects and explicit execution entry points. Its lightweight
@@ -57,13 +60,16 @@ contract. Persisted checkpoint and
 workspace-effect changes retain the affected runner, state-stop, integration
 and legacy-migration [slow coverage inventory](slow-gates.md); focused tests replace none of it.
 The fast execution `bounded-bootstrap.test.js` uses lightweight effects to cover
-multi-step discovery and batch acceptance, persisted interruption and reload,
-role isolation in all modes, output subdivision, migration exhaustion pauses,
-catalog correction, drift, read-only mutation guards, compatible inventory
-migration, and confirmation provenance after rediscovery. Pure
-`bootstrap-units.test.js` owns partition, binding, and malformed-coverage
-rejection. Durable runner and legacy-migration slow suites own actual journal,
-lease, and consumed-effect composition; changing bootstrap activation or its
+multi-step discovery and batch acceptance, one-step singleton applicability
+with Reviewer-only checks and legacy assignment-correction replay, persisted
+interruption and reload, role isolation in all modes, output subdivision,
+migration exhaustion pauses, catalog correction, the labelled terminal
+catalog-correction exhaustion failure, drift, read-only mutation
+guards, compatible inventory migration, and confirmation provenance after
+rediscovery. Pure `bootstrap-units.test.js` owns partition, binding, singleton
+classification, derived coverage, and malformed-coverage rejection. Durable
+runner and legacy-migration slow suites own actual journal, lease, and
+consumed-effect composition; changing bootstrap activation or its
 persisted migration requires those affected suites.
 The runner orchestration slow suite additionally proves that output-exhausted
 Reviewer observations and the exact unfinished applicability unit survive runner

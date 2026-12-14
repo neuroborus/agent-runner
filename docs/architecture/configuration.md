@@ -113,6 +113,38 @@ implicit absent discovery still returns `null`. Other read, decoding, confinemen
 existing handling without inferred constraints. Metadata grants no retry,
 inspection acceptance or effect authority.
 
+### Runtime configuration checks
+
+Pipelines receive `runtime.checkConfiguration({ report, recordRefusal })`.
+The default reporting form shares the Runner's configuration stop; the
+`report: false` form only throws and serves offer-time proofs. Refusal evidence
+is recorded only for a consumed polishing
+[restatement](../../pipelines/polishing/docs/workflow.md#completion-report-restatement)
+holding its active turn: at the workflow's bound scope check, at the adapter
+entry guard before any adapter call, and at the adapter exit guard of a
+`singleNativeTurn` request. Resume admission, `execute` entry, post-termination
+and pending-stop guards record it for that attempt only. Clarification,
+trusted validation, Git preflight and every ordinary turn keep their direct
+error without an extra read. A single-native-turn request also skips the
+catalog retry observer and its unflagged guard, so its exit guard is the only
+check before retirement; a qualifying read-only catalog rejection is still
+recorded as bounded observation evidence without retry authority. Failure to
+confirm the evidence surfaces `ERR_EXECUTION_RECEIPT_UNPUBLISHED` and keeps the
+turn recoverable; at adapter exit an in-flight ownership failure keeps
+precedence. The Runner serializes these guards with stop-monitor writes and
+opens a durable, turn-bound guard record before inspection. The same guard can
+close it on a clean result. A refusal upgrades it to a publication intent for
+the journal marker. After interruption, a clean read cannot resolve an unknown
+earlier outcome. A certified refusal or a newly observed refusal can resolve
+that custody. A verified safety stop may also retire the turn while retaining
+the unknown outcome as evidence.
+
+A consumed restatement's published safety stop keeps its reason and evidence
+through configuration handling and operator stop settlement. Resume admission
+can restore that blocker from an operator pause even while configuration drift
+persists. Recorded refusal evidence supplies the configuration stop when there
+is no higher-priority safety blocker.
+
 ## Version 1 configuration example
 
 The V1 shape is:
@@ -186,8 +218,12 @@ no project, CLI, MCP, pipeline, prompt, or repository-content override. The
 normalized value and its SHA-256 fingerprint are immutable common run-envelope
 fields. Production adapter sets are constructed through provider descriptors
 from the resolved frozen value during creation and from the saved value on
-resume; current configuration cannot replace it. Prompts, activity, public
-status, and diagnostics omit both fields.
+resume; current configuration cannot replace it. Each set and its native probe
+memos belong to one Runner operation and its run lease: creation, execution and
+release-time stop reconciliation in that operation share it, and it is evicted
+when the lease is released or retained. A later operation in the same
+long-lived Runner therefore observes current native readiness. Prompts,
+activity, public status, and diagnostics omit both fields.
 
 ## Common deadlines
 

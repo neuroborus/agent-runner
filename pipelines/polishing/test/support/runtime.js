@@ -25,7 +25,12 @@ import {
 } from "node:path";
 import { promisify } from "node:util";
 
-import { inspectFinalizationFile } from "../../../../src/config/index.js";
+import {
+  assertProjectConfigurationProtected,
+  CONFIG_SCHEMA_VERSION,
+  inspectFinalizationFile,
+  loadProjectConfiguration,
+} from "../../../../src/config/index.js";
 import { createClarificationService } from "../../../../src/clarifications/index.js";
 import { createGitService } from "../../../../src/git/index.js";
 import { createRunStore } from "../../../../src/state/index.js";
@@ -205,12 +210,19 @@ function versionTwoFailedFinalizationState(
   state,
   { incompleteStatus, workflowState },
 ) {
+  const {
+    indexByteBaseline: _indexByteBaseline,
+    priorStaging: _priorStaging,
+    noChangeCompletion: _noChangeCompletion,
+    finalizationResult: { gitModeFingerprint: _gitModeFingerprint, ...report },
+    ...legacy
+  } = state;
   const requiredChecks = Object.freeze([
     ...REQUIRED_CHECKS,
     Object.freeze({ id: "C2", command: "npm run service:test" }),
   ]);
   const finalizationResult = {
-    ...state.finalizationResult,
+    ...report,
     status: "FAIL",
     summary: "Legacy finalization retained incomplete validation evidence.",
     issues: [
@@ -224,7 +236,7 @@ function versionTwoFailedFinalizationState(
     requiredChecks,
     checks: [
       {
-        ...state.finalizationResult.checks[0],
+        ...report.checks[0],
         status: "FAIL",
         evidence: ["The legacy check failed."],
       },
@@ -243,7 +255,7 @@ function versionTwoFailedFinalizationState(
     validationChanged: false,
   };
   return versionTwoState({
-    ...state,
+    ...legacy,
     workflowState,
     workerValidation: {
       ...state.workerValidation,
@@ -938,12 +950,14 @@ async function createFixture(
     interactive = false,
     mode = "independent",
     modeSettings = {},
+    onCheckConfiguration,
     onContentHygiene,
     onEdit,
     onRoleRun,
     onTrustedValidation,
     onRequirementInspection,
     prepareProject,
+    projectConfigurationPath,
     proactiveClarification = false,
     repository = "memory",
     reviewer = [
@@ -1209,6 +1223,16 @@ async function createFixture(
     settings,
     ...(trustedValidation === undefined ? {} : { trustedValidation }),
   });
+  const projectConfigurationProtection = projectConfigurationPath
+    ? (
+        await loadProjectConfiguration({
+          configurationPath: projectConfigurationPath(projectPath),
+          inspectPath: createGitService().inspectPath,
+          projectPath,
+          runnerConfiguration: { schemaVersion: CONFIG_SCHEMA_VERSION },
+        })
+      ).protection
+    : null;
   let store;
   let lease;
   let directoryPath;
@@ -1220,6 +1244,7 @@ async function createFixture(
       pipelineStateVersion: polishingPipeline.stateVersion,
       projectPath,
       taskPath,
+      projectConfigurationProtection,
       roles,
       sourceSession,
       pipelineState,
@@ -1253,7 +1278,7 @@ async function createFixture(
     };
   }
 
-  async function memorySnapshot({ allowedPaths = [] } = {}) {
+  async function memorySnapshot({ allowedPaths = [] } = {}, observeEntries) {
     const normalizedAllowedPaths = allowedPaths
       .map((path) => (isAbsolute(path) ? relative(projectPath, path) : path))
       .sort();
@@ -1261,6 +1286,7 @@ async function createFixture(
       artifactRoot,
       ...normalizedAllowedPaths,
     ]);
+    observeEntries?.({ gitModeFingerprint: contentFingerprint });
     const dirtyByConstruction =
       dirty ||
       ["dirty-tracked", "untracked", "symlinked-untracked"].includes(
@@ -1301,10 +1327,11 @@ async function createFixture(
     ["identityFingerprint", "identity"],
   ];
   const memoryGit = {
-    async assertUnchanged(previous) {
-      const current = await memorySnapshot({
-        allowedPaths: previous.allowedPaths,
-      });
+    async assertUnchanged(previous, observeEntries) {
+      const current = await memorySnapshot(
+        { allowedPaths: previous.allowedPaths },
+        observeEntries,
+      );
       const changes = snapshotControlFields
         .filter(([field]) => previous[field] !== current[field])
         .map(([, name]) => name);
@@ -1387,6 +1414,15 @@ async function createFixture(
         ignored: relativePath.startsWith("ignored-task/"),
         tracked: taskLocation === "tracked",
       });
+    },
+    async beginPolishingAcceptance({ expected }) {
+      return { expected };
+    },
+    async observePolishingAcceptance({ expected }) {
+      const contentFingerprint = await this.contentFingerprint({
+        allowedPaths: expected.allowedPaths,
+      });
+      return { status: "positive", contentFingerprint };
     },
     async inspectPolishingHandoff(options) {
       const current = await memorySnapshot({
@@ -1524,9 +1560,40 @@ async function createFixture(
     launchEditor: async (_command, transcriptPath) =>
       onEdit?.({ transcriptPath }),
   });
+  const finalizationRoot = (policy) =>
+    policy === "auto"
+      ? projectPath
+      : (projectConfigurationProtection?.infrastructureRoot ?? projectPath);
   const runtime = {
     finalization: {
-      inspectFile: ({ path }) => inspectFinalizationFile({ path, projectPath }),
+      inspectFile: ({ path, policy }) =>
+        inspectFinalizationFile({
+          path,
+          projectPath,
+          infrastructureRoot: finalizationRoot(policy),
+        }),
+    },
+    protectedInputPaths: ({ guidancePath, policy }) => ({
+      guidance:
+        guidancePath === null
+          ? []
+          : [resolve(finalizationRoot(policy), guidancePath)],
+      configuration: projectConfigurationProtection
+        ? [projectConfigurationProtection.path]
+        : [],
+    }),
+    async checkConfiguration({
+      report = true,
+      recordRefusal = false,
+      proofInspection,
+    } = {}) {
+      await onCheckConfiguration?.({ report, recordRefusal });
+      if (projectConfigurationProtection)
+        await assertProjectConfigurationProtected({
+          inspectPath: proofInspection ?? git.inspectPath,
+          projectPath,
+          protection: projectConfigurationProtection,
+        });
     },
     adapters,
     clarifications,
@@ -1569,7 +1636,9 @@ async function createFixture(
     if (stateStore === "disk") {
       runtime.transition = async (patch, options) => {
         transitions.push({ patch, options });
-        currentRun = await store.transitionRun(lease, patch, options);
+        currentRun = await store.transitionRun(lease, patch, options, {
+          beforeAppend: options?.beforeAppend,
+        });
         return currentRun;
       };
       runtime.startAgentTurn = async (activeTurn, options = {}) => {
@@ -1584,8 +1653,10 @@ async function createFixture(
         });
         return currentRun;
       };
-      runtime.finishAgentTurn = async (activeTurn) => {
-        currentRun = await store.finishAgentTurn(lease, activeTurn);
+      runtime.finishAgentTurn = async (activeTurn, { activity } = {}) => {
+        currentRun = await store.finishAgentTurn(lease, activeTurn, {
+          activity,
+        });
         return currentRun;
       };
       runtime.recordChildSession = async (child, options) => {
@@ -1598,6 +1669,7 @@ async function createFixture(
     }
     runtime.transition = async (patch, options) => {
       transitions.push({ patch, options });
+      await options?.beforeAppend?.();
       currentRun = {
         ...currentRun,
         ...patch,
@@ -1673,7 +1745,9 @@ async function createFixture(
       currentRun = await prepare(reopened, lease, currentRun);
     runtime.transition = async (patch, options) => {
       transitions.push({ patch, options });
-      currentRun = await reopened.transitionRun(lease, patch, options);
+      currentRun = await reopened.transitionRun(lease, patch, options, {
+        beforeAppend: options?.beforeAppend,
+      });
       return currentRun;
     };
     runtime.startAgentTurn = async (activeTurn, options = {}) => {
@@ -1688,8 +1762,10 @@ async function createFixture(
       });
       return currentRun;
     };
-    runtime.finishAgentTurn = async (activeTurn) => {
-      currentRun = await reopened.finishAgentTurn(lease, activeTurn);
+    runtime.finishAgentTurn = async (activeTurn, { activity } = {}) => {
+      currentRun = await reopened.finishAgentTurn(lease, activeTurn, {
+        activity,
+      });
       return currentRun;
     };
     runtime.recordChildSession = async (child, options) => {
@@ -1737,6 +1813,7 @@ async function createFixture(
     recover,
     run,
     runtime,
+    stateRoot,
     taskPath,
     transitions,
   };

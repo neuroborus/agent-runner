@@ -16,6 +16,7 @@ import {
   loadProjectConfiguration,
   parseRunnerConfiguration,
 } from "../../src/config/index.js";
+import { createRunner } from "../../src/runner/index.js";
 import {
   bindWorkspace,
   captureWorkspacePreparation,
@@ -704,6 +705,64 @@ test("the canonical workspace lease must match and stay current before publicati
     await writeFile(leasePath, original);
   }
   assert.equal((await f.prepare()).workspacePreparation, null);
+});
+
+test("pending directory preparation uses overlapping and enclosing Git exclusion", async (t) => {
+  const f = await fixture(t);
+  const child = join(f.projectPath, "content");
+  await mkdir(child);
+  const workspace = createWorkspaceService();
+  let scans = 0;
+  let probes = 0;
+  const runner = createRunner({
+    runStore: f.store,
+    loadConfiguration: async () =>
+      parseRunnerConfiguration('{"schemaVersion":1,"defaultBackend":"codex"}'),
+    workspace: {
+      ...workspace,
+      inspect(...args) {
+        scans++;
+        return workspace.inspect(...args);
+      },
+    },
+    adapters: {
+      codex: {
+        probe() {
+          probes++;
+          assert.fail("Conflicting preparation cannot probe a provider.");
+        },
+        run: () =>
+          assert.fail("Conflicting preparation cannot invoke a provider."),
+      },
+    },
+  });
+  for (const isGit of [false, true]) {
+    if (isGit) {
+      const metadata = join(f.projectPath, ".git");
+      await mkdir(join(metadata, "objects"), { recursive: true });
+      await mkdir(join(metadata, "refs"));
+      await writeFile(join(metadata, "HEAD"), "ref: refs/heads/main\n");
+    }
+    const { run } = await runner.create({
+      pipelineId: "audit",
+      projectPath: child,
+      taskPath: f.taskPath,
+      settingOverrides: { mode: "lazy", sourceScope: "directory" },
+    });
+    assert.equal(
+      run.workspacePreparation.leasePath,
+      isGit ? f.projectPath : child,
+    );
+    await assert.rejects(runner.resume({ runId: run.runId }), {
+      code: "ERR_WORKTREE_LEASED",
+    });
+    assert.equal(scans, 0, "Workspace inspection requires the lease.");
+    assert.equal(probes, 0, "Provider probes require the lease.");
+    assert.equal(
+      await f.store.worktreeLeaseOwner(f.projectPath, run.runId),
+      f.created.state.runId,
+    );
+  }
 });
 
 for (const kind of ["pause_requested", "cancel_requested"]) {

@@ -146,6 +146,12 @@ exit facts stay null, including after restart, and a signal or exit does not
 explain why recovery failed. These diagnostics contain no native output or
 transcripts. Failed requests remain incomplete: address the reported blocker
 and retry the identical key and arguments; retry alone promises no repair.
+When an ordinary continuation exits before acknowledgement with a correlated
+`ERR_PROVIDER_POLICY_CHANGED` cause, the message says that the run's frozen
+provider policy cannot be refreshed. Retry the same key only after the provider
+and workspace readiness it recorded is restored. Otherwise inspect the named run
+with `run_status`, cancel it with `run_cancel` at the inspected revision and,
+after cancellation settles, start a replacement run with a new idempotency key.
 The MCP process freezes a detached-compatibility token over the root
 detached protocol version, run-envelope tuple, and every sorted loaded pipeline
 ID/state version. The child

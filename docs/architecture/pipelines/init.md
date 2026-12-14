@@ -13,7 +13,7 @@ Runner-owned setup effects.
 
 ## Inspection Proofs and Compatibility
 
-Init state version 3 uses version-2 inspections with compact complete scope
+Init state version 4 uses version-2 inspections with compact complete scope
 proofs and bounded role-facing setup destinations, documents, ancestors and
 control markers. Proposal paths need explicit coverage; omitted evidence never
 means absent. Publication and same-run repair baselines retain exact relevant
@@ -30,6 +30,9 @@ collection limits and directory/Git permission boundaries remain unchanged.
 
 The explicit init 2-to-3 migration initializes nullable `correctiveFeedback`
 without inventing legacy diagnosis or changing inspection/publication proofs.
+The strict 3-to-4 migration initializes absent `answerRound`, `selectorBaseline`
+and `selectorCorrection` to null; legacy rounds stay unbound and legacy windows
+keep unknown baselines.
 Actual proposal, guidance and project-configuration validators supply finite
 trusted constraints and original codes. Root composition supplies capability-owned
 error recognition without importing pipeline policy. Before acceptance, init
@@ -82,6 +85,11 @@ combined requires both over the same proposal. Revisions invalidate approvals.
 Placement-specific publication policies validate proposed content before it
 becomes durable review input; invalid corrections preserve the prior proposal
 and its resumable checkpoint without reserving filesystem effects.
+Init-owned `selectors.js` holds the exact selector grammar, fixed-size summaries
+and attribution rule; the lifecycle binds unique presentations, baselines and
+corrections, and the descriptor's `structuredInput` hook exposes only verified
+fresh slots. See [selector provenance](../../../pipelines/init/docs/SPEC.md#selector-provenance)
+and the shared [clarification lifecycle](../clarifications.md#clarification-lifecycle).
 Init validates reconciled operator stops against their preserved checkpoints,
 including pending turns and editor windows. Shared clarification appends can
 journal their exact result hash before replacement and recognize those bytes

@@ -1,15 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 
-import { createRunStore } from "../../../src/state/index.js";
+import { main } from "../../../src/cli.js";
+import { createMcpControlPlane } from "../../../src/mcp/index.js";
+import { preparePipelineMigration } from "../../../src/runner/migration.js";
 
-import {
-  attachOutputExhaustion,
-  outputExhaustion,
-} from "../../../test/support/output-exhaustion.js";
+import { attachOutputExhaustion } from "../../../test/support/output-exhaustion.js";
 
 import {
   planExecutionPipeline,
@@ -17,498 +15,72 @@ import {
   runPlanExecution,
 } from "../src/index.js";
 import { normalizeExecutionState } from "../src/bootstrap-progress.js";
+import { REPOSITORY_DISCOVERY_SCHEMA } from "../src/bootstrap-unit-schemas.js";
 import {
   resolveStopBoundary,
   verifiedCommitCheckpoint,
 } from "../src/commit-checkpoint.js";
+import { implementationEvidence } from "../src/implementation-evidence.js";
 import {
   retainReplacementCorrections,
   replacementCorrectionConsumed,
   createReplacementCoordinator,
 } from "../src/replacement-execution.js";
 import {
+  createContentFindingOverride,
+  findingDisputeState,
+  findingOverrideApplies,
+  MAX_FINDING_OVERRIDES,
   retainReplacementFindingAccounting,
   replacementSameFindingRounds,
 } from "../src/replacement-findings.js";
-import { normalizeResolutionResult } from "../src/workflow-contract.js";
-import { COMMIT_SIZE_ASSESSMENT_SCHEMA } from "../src/commit-size-assessment.js";
-import { EFFECTIVE_PLAN_REVIEW_SCHEMA } from "../src/effective-plan.js";
+import {
+  createFinalizationGuidanceDecision,
+  normalizeResolutionResult,
+} from "../src/workflow-contract.js";
+import {
+  COMMIT_SIZE_ASSESSMENT_SCHEMA,
+  recordCommitSizeDecision,
+} from "../src/commit-size-assessment.js";
+import {
+  currentSplitExceedsEffectivePlan,
+  EFFECTIVE_PLAN_REVIEW_SCHEMA,
+} from "../src/effective-plan.js";
 import { effectivePlanAuthority } from "../src/plan-position.js";
+import { commitGatePassed } from "../src/gate-evidence.js";
 import {
-  CANDIDATE_REVIEW_SCHEMA,
-  CHECK_AND_FIX_SCHEMA,
-  FINALIZATION_SCHEMA,
-  FINDING_RESOLUTION_SCHEMA,
-  IMPLEMENTATION_SCHEMA,
-} from "../src/schemas.js";
+  candidateCheckpoint,
+  selectResolutionRoute,
+} from "../src/mode-policy.js";
+import { canonicalExecutionPlan } from "../src/step-policy.js";
 import {
+  deriveValidationSchedule,
+  scheduledChecks,
+} from "../src/validation-schedule.js";
+import { REVIEW_SCHEMA } from "../src/schemas.js";
+import {
+  atRepairVersions,
   bootstrapReady,
   bootstrapCapacityExhausted,
   bootstrapProductDecision,
   checkAndFix,
-  compatibilityReady,
+  createExhaustedReplacementReviewCheckpoint,
+  createFindingOverrideBatch,
   createFixture,
+  createPrimaryFindingAnswerCheckpoints,
+  createReplacementWorkflowFixture as fixture,
   finalizationPassed,
   hash,
   implementationCompleted,
-  reconsideration,
+  overflowingReplacementPlan,
+  reconciliationResolved,
+  replacementPlan,
   resolution,
   reviewFindings,
   reviewProductDecision,
   SETTINGS,
+  sizeAssessmentPlan,
 } from "./support/index.js";
-
-const replacementPlan = `## Commit 1: feat(reader): add the reader
-
-Implement the reader.
-
-## Commit 2: feat(runtime): use the reader
-
-Integrate the reader and retained future work.
-`;
-
-// Workspace effects are controlled here; state/Git preservation suites own real
-// storage, path confinement and interrupted atomic filesystem operations.
-async function fixture(
-  t,
-  {
-    mode = "combined",
-    crash,
-    boundaryLines = 2701,
-    amendment = false,
-    exhaustPhase,
-    mutatePhase,
-    unchangedPlanRepair = false,
-    stopAfterPreparation = false,
-    revisionDiscovery,
-    decisionRole,
-    rejectInputReview = false,
-    lateDecisionStep,
-    renamedSiblingFinding = false,
-    ownedFinding,
-    repairGrowth = false,
-    mixedDispute = false,
-    reconsiderOwnedFinding = false,
-    futureContent = "retained future work\n",
-  } = {},
-) {
-  let failed = false;
-  let amended = false;
-  let rejectedPlan = false;
-  let planRepairs = 0;
-  let boundFinding = false;
-  let commits = 0;
-  let decided = false;
-  let grew = false;
-  let requestedRepair = false;
-  const turns = [];
-  const captured = new Map();
-  const restored = new Map();
-  const worker = Array.from(
-    { length: lateDecisionStep || mixedDispute ? 4 : 3 },
-    () => [implementationCompleted(), checkAndFix(), finalizationPassed()],
-  ).flat();
-  worker.push(
-    revisionDiscovery ??
-      (decisionRole === "worker"
-        ? bootstrapProductDecision()
-        : bootstrapReady("Worker", [1, 2])),
-    compatibilityReady(),
-    bootstrapReady("Worker", [1, 2]),
-  );
-  const f = await createFixture(t, {
-    mode,
-    workWorker: worker,
-    workReviewer: [
-      decisionRole === "reviewer"
-        ? bootstrapProductDecision()
-        : bootstrapReady("Reviewer", [1, 2]),
-      bootstrapReady("Reviewer", [1, 2]),
-      ...(mixedDispute ? [reconsideration("WITHDRAW", "R2")] : []),
-    ],
-    async onRoleRun(role, request) {
-      turns.push([role, f.currentRun.activeTurn.phase, request.access]);
-      if (
-        request.schema === IMPLEMENTATION_SCHEMA &&
-        !f.currentRun.pipelineState.effectivePlanRevisions.revisions.length
-      )
-        await writeFile(join(request.cwd, "future.txt"), futureContent);
-      if (
-        request.schema === IMPLEMENTATION_SCHEMA &&
-        f.currentRun.pipelineState.currentStep === 2
-      ) {
-        assert.match(request.prompt, /Preserved unfinished work/u);
-        assert.equal(
-          await readFile(join(request.cwd, "implementation-1.txt"), "utf8"),
-          "implemented step 1\n",
-        );
-        await writeFile(join(request.cwd, "future.txt"), futureContent);
-      }
-      if (request.access === "local-commit") commits++;
-    },
-    onCommitVerify() {
-      if (crash === "commit" && !failed) {
-        failed = true;
-        throw new Error("Interrupted verification");
-      }
-    },
-    onTransition(run) {
-      if (
-        ownedFinding &&
-        !boundFinding &&
-        run.pipelineState.stepImplementation?.accepted &&
-        run.pipelineState.effectivePlanRevisions.revisions.length === 0
-      ) {
-        boundFinding = true;
-        f.persistPipelineState({
-          ...run.pipelineState,
-          previousFindings: [ownedFinding],
-          ...(reconsiderOwnedFinding
-            ? { reviewReconsideration: [ownedFinding.id] }
-            : {}),
-          disputeCounts: { [ownedFinding.id]: 1 },
-          disputeHistory: [
-            {
-              findingId: ownedFinding.id,
-              attempt: 1,
-              direction: "UPHOLD",
-              workerReason: "The original finding was disputed.",
-              workerEvidence: ["Original inspected source."],
-              reviewerReason: "The finding remains applicable.",
-              reviewerEvidence: ["Original source still exhibits the defect."],
-            },
-          ],
-          findingArbitrations: [
-            {
-              findingId: ownedFinding.id,
-              direction: "REVIEWER_CORRECT",
-              rationale: "The original version must be fixed.",
-            },
-          ],
-        });
-      }
-      if (
-        amendment &&
-        !amended &&
-        run.pipelineState.stepImplementation?.accepted &&
-        (amendment === true
-          ? run.pipelineState.effectivePlanRevisions.revisions.length === 0
-          : run.pipelineState.currentStep === amendment &&
-            run.pipelineState.effectivePlanRevisions.revisions.length > 0)
-      ) {
-        amended = true;
-        f.persistPipelineState({
-          ...run.pipelineState,
-          validationAmendment: {
-            step: run.pipelineState.currentStep,
-            requiredChecks: run.pipelineState.requiredChecks,
-            confirmationFingerprint: hash("accepted amendment"),
-          },
-        });
-      }
-      if (
-        crash === "assessment" &&
-        !failed &&
-        run.pipelineState.commitSizeAssessment.lineages[0]?.attempts[0]?.result
-          ?.decision === "SPLIT" &&
-        run.pipelineState.effectivePlanRevisions.revisions.length === 0
-      ) {
-        failed = true;
-        throw new Error("Interrupted assessment publication");
-      }
-      if (
-        crash === "acceptance" &&
-        !failed &&
-        run.pipelineState.effectivePlanRevisions.revisions.at(-1)?.accepted
-      ) {
-        failed = true;
-        throw new Error("Interrupted acceptance publication");
-      }
-      if (
-        crash === "input-acceptance" &&
-        !failed &&
-        run.pipelineState.replacementExecution.inputChanges.at(-1)
-          ?.validation &&
-        run.pipelineState.replacementExecution.inputChanges.at(-1).reports
-          .length
-      ) {
-        failed = true;
-        throw new Error("Interrupted input acceptance");
-      }
-      if (
-        crash === "input-review" &&
-        !failed &&
-        run.pipelineState.replacementExecution.inputChanges
-          .at(-1)
-          ?.reports.some(({ status }) => status === "FINDINGS")
-      ) {
-        failed = true;
-        throw new Error("Interrupted input-review publication");
-      }
-      if (
-        stopAfterPreparation &&
-        !failed &&
-        run.pipelineState.replacementExecution.separations.at(-1)?.phase ===
-          "ready"
-      ) {
-        failed = true;
-        throw new Error("Interrupted prepared replacement");
-      }
-    },
-  });
-  f.runtime.git.measureChanges = async ({
-    baseHead,
-    expectedContentFingerprint,
-  }) => ({
-    baseHead,
-    contentFingerprint: expectedContentFingerprint,
-    changedLines: captured.size ? 1 : boundaryLines,
-    changedPaths: ["implementation-1.txt", "future.txt"],
-    additions: boundaryLines,
-    deletions: 0,
-    binaryPaths: [],
-    gitlinkPaths: [],
-  });
-  for (const [role, adapter] of Object.entries(f.runtime.adapters)) {
-    const original = adapter.run;
-    adapter.run = async (request) => {
-      if ((repairGrowth || mixedDispute) && !grew) {
-        if (
-          (mode === "independent" || mixedDispute) &&
-          request.schema === CANDIDATE_REVIEW_SCHEMA
-        ) {
-          requestedRepair = true;
-          const {
-            validationChange,
-            validationEvidence,
-            finalizationFindingIds,
-            ...structured
-          } = reviewFindings(...(mixedDispute ? ["R1", "R2"] : ["R1"]));
-          turns.push([role, f.currentRun.activeTurn.phase, request.access]);
-          return { sessionId: `${role}-${turns.length}`, structured };
-        }
-        if (
-          (!mixedDispute && request.schema === CHECK_AND_FIX_SCHEMA) ||
-          (requestedRepair && request.schema === FINDING_RESOLUTION_SCHEMA)
-        ) {
-          grew = true;
-          boundaryLines = 2701;
-          await writeFile(
-            join(request.cwd, "future.txt"),
-            "retained future work after repair\n",
-          );
-          if (mode === "independent" || mixedDispute) {
-            turns.push([role, f.currentRun.activeTurn.phase, request.access]);
-            return {
-              sessionId: `${role}-${turns.length}`,
-              structured: {
-                result: resolution(
-                  { id: "R1", decision: "FIX" },
-                  ...(mixedDispute ? [{ id: "R2", decision: "DISPUTE" }] : []),
-                ),
-              },
-            };
-          }
-          const result = await original(request);
-          return { ...result, structured: checkAndFix("CHANGED") };
-        }
-      }
-      if (
-        !decided &&
-        lateDecisionStep &&
-        request.schema === CANDIDATE_REVIEW_SCHEMA &&
-        f.currentRun.pipelineState.currentStep === lateDecisionStep
-      ) {
-        decided = true;
-        turns.push([role, f.currentRun.activeTurn.phase, request.access]);
-        const {
-          validationChange,
-          validationEvidence,
-          finalizationFindingIds,
-          ...structured
-        } = reviewProductDecision();
-        return { sessionId: `${role}-${turns.length}`, structured };
-      }
-      if (
-        renamedSiblingFinding &&
-        request.schema === CANDIDATE_REVIEW_SCHEMA &&
-        f.currentRun.pipelineState.currentStep === 2
-      ) {
-        turns.push([role, f.currentRun.activeTurn.phase, request.access]);
-        const {
-          validationChange,
-          validationEvidence,
-          finalizationFindingIds,
-          ...structured
-        } = reviewFindings("R2");
-        structured.findings = [{ ...ownedFinding, id: "R2" }];
-        return {
-          sessionId: `${role}-${turns.length}`,
-          structured,
-        };
-      }
-      if (!failed && f.currentRun.activeTurn.phase === exhaustPhase) {
-        failed = true;
-        throw outputExhaustion();
-      }
-      if (!failed && f.currentRun.activeTurn.phase === mutatePhase) {
-        failed = true;
-        await writeFile(join(request.cwd, "source.js"), "Unexpected edit.\n");
-      }
-      if (
-        unchangedPlanRepair &&
-        request.schema?.properties?.replacementPlan &&
-        !request.schema.properties.bindingFingerprint
-      ) {
-        turns.push([role, f.currentRun.activeTurn.phase, request.access]);
-        planRepairs++;
-        return {
-          sessionId: `${role}-${turns.length}`,
-          structured: {
-            replacementPlan:
-              planRepairs === 1
-                ? replacementPlan
-                : replacementPlan.replace(
-                    "Implement the reader.",
-                    "Implement the reader while preserving dependencies.",
-                  ),
-          },
-        };
-      }
-      if (
-        request.schema === COMMIT_SIZE_ASSESSMENT_SCHEMA ||
-        request.schema === EFFECTIVE_PLAN_REVIEW_SCHEMA
-      ) {
-        const phase = f.currentRun.activeTurn.phase;
-        turns.push([role, phase, request.access]);
-        assert.equal(request.access, "read-only");
-        let structured;
-        if (request.schema === COMMIT_SIZE_ASSESSMENT_SCHEMA) {
-          const data = JSON.parse(
-            /Assessment binding \(data\):\n([^\n]+)/u.exec(request.prompt)[1],
-          );
-          structured = {
-            bindingFingerprint: data.bindingFingerprint,
-            decision: "SPLIT",
-            reason: "Separate reader introduction from integration.",
-            replacementPlan,
-          };
-        } else {
-          const data = JSON.parse(
-            /Proposed authority \(data\):\n([^\n]+)/u.exec(request.prompt)[1],
-          );
-          structured = {
-            fingerprint: data.fingerprint,
-            status: "CLEAN",
-            reason: "All requirements and checks survive.",
-            preserves: {
-              requirements: true,
-              dependencies: true,
-              laterSteps: true,
-              checks: true,
-              findings: true,
-            },
-          };
-          if (unchangedPlanRepair && !rejectedPlan) {
-            rejectedPlan = true;
-            structured.status = "FINDINGS";
-            structured.reason = "State the dependency-preservation obligation.";
-            structured.preserves.dependencies = false;
-          }
-          if (
-            rejectInputReview &&
-            f.currentRun.pipelineState.replacementExecution.inputChanges.at(-1)
-              ?.after
-          ) {
-            structured.status = "FINDINGS";
-            structured.reason =
-              "The answer invalidates the replacement boundaries.";
-            structured.preserves.requirements = false;
-          }
-        }
-        return { structured, sessionId: `${role}-${turns.length}` };
-      }
-      return original(request);
-    };
-  }
-  f.runtime.adapters.worker.canReadFiles = async () => true;
-  f.runtime.preservation = {
-    reconcile: (request) => f.runtime.preservation.restore(request),
-    async capture({
-      preservationId,
-      expectedRevision = f.currentRun.revision,
-      expectedSnapshot,
-    }) {
-      assert.equal(f.currentRun.activeTurn, null);
-      assert.equal(f.currentRun.revision, expectedRevision);
-      assert.ok(f.currentRun.pipelineState.effectiveValidation.at(-1).schedule);
-      assert.equal(
-        f.currentRun.pipelineState.effectiveValidation.at(-1).reviewer !== null,
-        mode !== "lazy",
-      );
-      if (!captured.has(preservationId)) {
-        const changes = [];
-        for (const path of ["future.txt", "implementation-1.txt"]) {
-          const content = await readFile(join(f.projectPath, path));
-          changes.push({
-            before: {
-              path,
-              kind: "deleted",
-              hash: null,
-              mode: null,
-              size: 0,
-            },
-            after: {
-              path,
-              kind: "file",
-              hash: hash(content),
-              mode: "100644",
-              size: content.length,
-            },
-          });
-        }
-        captured.set(preservationId, {
-          record: {
-            binding: { revision: expectedRevision, snapshot: expectedSnapshot },
-          },
-          changes,
-        });
-      }
-      return f.runtime.transition({}, {});
-    },
-    async read(id) {
-      const saved = structuredClone(captured.get(id));
-      return {
-        ...saved,
-        source: {
-          manifestPath: join(f.taskPath, `${id}.json`),
-          manifestHash: hash(JSON.stringify(saved.changes)),
-          blobDirectory: f.taskPath,
-        },
-      };
-    },
-    async restore({ preservationId, operationId, paths, target }) {
-      assert.equal(target, "before");
-      assert.deepEqual(
-        paths,
-        captured.get(preservationId).changes.map(({ before }) => before.path),
-      );
-      if (!restored.has(operationId)) {
-        for (const path of paths) await rm(join(f.projectPath, path));
-        restored.set(operationId, {
-          complete: true,
-          result: await f.runtime.git.snapshot({ allowedPaths: [] }),
-        });
-      }
-      if (crash === "restore" && !failed) {
-        failed = true;
-        throw new Error("Interrupted restoration publication");
-      }
-      return { run: f.currentRun, receipt: restored.get(operationId) };
-    },
-  };
-  return { f, turns, captured, restored, commits: () => commits };
-}
 
 test("an earlier refinement does not consume corrections for a later unsplit step", () => {
   const later = "feat(next): add the next feature";
@@ -539,124 +111,6 @@ test("an earlier refinement does not consume corrections for a later unsplit ste
   assert.deepEqual(retained.replacementExecution, state.replacementExecution);
   assert.equal(replacementCorrectionConsumed(retained, "review"), false);
   assert.equal(replacementCorrectionConsumed(retained, "check"), false);
-});
-
-test("cold pending size assessment continues its durable reservation through the strict store", async (t) => {
-  let pending;
-  const f = await createFixture(t, {
-    mode: "combined",
-    onTransition(run) {
-      if (
-        run.pipelineState.commitSizeAssessment.lineages[0]?.attempts[0]
-          ?.result === null
-      ) {
-        pending = structuredClone(run);
-        throw new Error("Interrupted before assessment invocation");
-      }
-    },
-  });
-  const measurement = {
-    changedPaths: ["source.js"],
-    changedLines: 2701,
-    binaryPaths: [],
-    gitlinkPaths: [],
-  };
-  f.runtime.git.measureChanges = async ({
-    baseHead,
-    expectedContentFingerprint,
-  }) => ({
-    ...measurement,
-    baseHead,
-    contentFingerprint: expectedContentFingerprint,
-  });
-  await assert.rejects(f.run(), /Interrupted before assessment invocation/u);
-  const stateRoot = await mkdtemp(join(tmpdir(), "assessment-store-"));
-  let lease;
-  t.after(async () => {
-    await lease?.release();
-    await rm(stateRoot, { recursive: true, force: true });
-  });
-  const initial = createRunStore({ stateRoot });
-  const created = await initial.createRun({
-    pipelineId: "plan-execution",
-    pipelineStateVersion: planExecutionPipeline.stateVersion,
-    projectPath: f.projectPath,
-    taskPath: f.taskPath,
-    roles: pending.roles,
-    hashes: pending.hashes,
-    counters: pending.counters,
-    pipelineState: pending.pipelineState,
-  });
-  lease = created.lease;
-  await lease.release();
-  const store = createRunStore({ stateRoot });
-  let saved = await store.loadRun(created.state.runId);
-  lease = await store.acquireRunLease(saved.runId);
-  const reservation = structuredClone(saved.pipelineState.commitSizeAssessment);
-  const [attempt] = reservation.lineages[0].attempts;
-  assert.equal(attempt.result, null);
-  // This is the actual guard that rejected the original caller before invocation.
-  await assert.rejects(
-    store.transitionRun(lease, { pipelineState: saved.pipelineState }),
-    { code: "ERR_EMPTY_RUN_TRANSITION" },
-  );
-  let invocations = 0;
-  let publications = 0;
-  const coordinator = createReplacementCoordinator({
-    state: () => saved.pipelineState,
-    run: () => saved,
-    async transition(pipelineState) {
-      publications++;
-      saved = await store.transitionRun(lease, { pipelineState });
-    },
-    runtime: { git: { measureChanges: f.runtime.git.measureChanges } },
-    async runRole(role, schema, prompt, options) {
-      invocations++;
-      assert.equal(role, "reviewer");
-      assert.equal(schema, COMMIT_SIZE_ASSESSMENT_SCHEMA);
-      assert.equal(options.checkpoint, "commit-size:1:1");
-      const data = JSON.parse(
-        /Assessment binding \(data\):\n([^\n]+)/u.exec(prompt(""))[1],
-      );
-      assert.deepEqual(data.binding, attempt.binding);
-      assert.deepEqual(saved.pipelineState.commitSizeAssessment, reservation);
-      assert.equal(publications, 0);
-      return {
-        bindingFingerprint: data.bindingFingerprint,
-        decision: "ATOMIC",
-        reason: "The reader and writer share one indivisible format change.",
-        replacementPlan: "",
-      };
-    },
-  });
-  assert.equal(await coordinator.advance(), "again");
-  assert.equal(invocations, 1);
-  assert.equal(publications, 1);
-  const settled = await store.loadRun(saved.runId);
-  const ledger = settled.pipelineState.commitSizeAssessment;
-  assert.equal(ledger.lineages.length, 1);
-  assert.equal(ledger.lineages[0].attempts.length, 1);
-  assert.deepEqual(ledger.lineages[0].attempts[0].binding, attempt.binding);
-  assert.equal(
-    ledger.lineages[0].attempts[0].result.reason,
-    "The reader and writer share one indivisible format change.",
-  );
-  assert.equal(ledger.lineages[0].attempts[0].result.decision, "ATOMIC");
-  assert.equal((await store.loadRunHistory(saved.runId)).events.length, 2);
-  assert.deepEqual(settled, saved);
-  assert.deepEqual(settled.roles, created.state.roles);
-  assert.deepEqual(settled.hashes, created.state.hashes);
-  assert.deepEqual(settled.counters, created.state.counters);
-  assert.deepEqual(settled.pipelineState, {
-    ...created.state.pipelineState,
-    commitSizeAssessment: ledger,
-  });
-  assert.equal(settled.pipelineState.pendingCommit, null);
-  assert.deepEqual(settled.pipelineState.replacementExecution.separations, []);
-  assert.deepEqual(settled.pipelineState.effectivePlanRevisions.revisions, []);
-  assert.equal(await coordinator.advance(), "continue");
-  assert.equal(invocations, 1);
-  assert.equal(publications, 1);
 });
 
 test("large cumulative captures supply bounded verified references instead of file bytes", async () => {
@@ -715,79 +169,6 @@ test("large cumulative captures supply bounded verified references instead of fi
   await assert.rejects(coordinator.preservedContext(), {
     code: "ERR_REPLACEMENT_CONTEXT_CAPACITY_EXHAUSTED",
   });
-});
-
-test("reconstruction capacity is checked before any restoration removes the candidate", async (t) => {
-  const { f, captured, restored, commits } = await fixture(t);
-  const read = f.runtime.preservation.read;
-  f.runtime.preservation.read = async (id) => {
-    const saved = await read(id);
-    return {
-      ...saved,
-      source: { ...saved.source, manifestPath: "x".repeat(64 * 1024) },
-    };
-  };
-  const paused = await f.run();
-  assert.equal(paused.pause.code, "ERR_REPLACEMENT_CONTEXT_CAPACITY_EXHAUSTED");
-  assert.equal(captured.size, 1);
-  assert.equal(restored.size, 0);
-  assert.equal(commits(), 0);
-  assert.equal(
-    await readFile(join(f.projectPath, "future.txt"), "utf8"),
-    "retained future work\n",
-  );
-  assert.equal(
-    paused.pipelineState.replacementExecution.separations[0].phase,
-    "restore",
-  );
-  assert.equal((await f.run()).pause.code, paused.pause.code);
-  assert.equal(restored.size, 0);
-  f.runtime.preservation.read = read;
-  assert.equal((await f.run()).pipelineState.workflowState, "DONE");
-  assert.equal(captured.size, 1);
-});
-
-test("inaccessible preserved binary sources pause before restoration and are rechecked on resume", async (t) => {
-  const binary = Buffer.from([0, 255, 128, 13, 10]);
-  const { f, captured, restored, commits } = await fixture(t, {
-    futureContent: binary,
-  });
-  const requests = [];
-  f.runtime.adapters.worker.canReadFiles = async (request) => {
-    requests.push(request);
-    return false;
-  };
-  const paused = await f.run();
-  assert.equal(paused.pause.reason, "environment_blocked");
-  assert.equal(paused.pause.code, "ERR_REPLACEMENT_SOURCE_UNAVAILABLE");
-  const separation = paused.pipelineState.replacementExecution.separations[0];
-  assert.equal(separation.phase, "restore");
-  const saved = await f.runtime.preservation.read(separation.preservationId);
-  assert.equal(saved.changes[0].after.hash, hash(binary));
-  assert.deepEqual(requests, [
-    {
-      access: "workspace-write",
-      paths: [
-        saved.source.manifestPath,
-        ...saved.changes.map(({ after }) =>
-          join(saved.source.blobDirectory, after.hash),
-        ),
-      ],
-    },
-  ]);
-  assert.deepEqual(await readFile(join(f.projectPath, "future.txt")), binary);
-  assert.equal(captured.size, 1);
-  assert.equal(restored.size, 0);
-  assert.equal(commits(), 0);
-  assert.equal((await f.run()).pause.code, paused.pause.code);
-  assert.equal(requests.length, 2);
-  // An adapter without exact-file admission cannot authorize separation.
-  delete f.runtime.adapters.worker.canReadFiles;
-  assert.equal((await f.run()).pause.code, paused.pause.code);
-  assert.equal(restored.size, 0);
-  f.runtime.adapters.worker.canReadFiles = async () => true;
-  assert.equal((await f.run()).pipelineState.workflowState, "DONE");
-  assert.equal(captured.size, 1);
 });
 
 test("sibling findings reuse IDs without inheriting unrelated versioned decisions", () => {
@@ -886,6 +267,133 @@ test("sibling findings reuse IDs without inheriting unrelated versioned decision
   );
 });
 
+test("restored finding overrides cannot displace a new grant or candidate approval", () => {
+  const [owned, approved, newlyOverridden] = reviewFindings(
+    "R1",
+    "R2",
+    "R3",
+  ).findings;
+  const fingerprint = hash("current candidate");
+  const oldGrant = createContentFindingOverride(owned, fingerprint);
+  const approvedGrant = createContentFindingOverride(approved, fingerprint);
+  const newGrant = createContentFindingOverride(newlyOverridden, fingerprint);
+  const current = {
+    ...createPlanExecutionState({ settings: SETTINGS }),
+    workflowState: "RESOLVE_FINDINGS",
+    currentStep: 1,
+    previousFindings: [owned, approved, newlyOverridden],
+    disputeCounts: { [owned.id]: 1 },
+    candidateReviewResult: {
+      status: "FINDINGS",
+      fingerprint,
+      findingIds: [approved.id],
+      findingFingerprints: [approvedGrant.contentFindingFingerprint],
+    },
+    findingOverrides: [
+      oldGrant,
+      approvedGrant,
+      ...Array.from({ length: MAX_FINDING_OVERRIDES - 2 }, (_, index) => ({
+        findingId: `R${index + 4}`,
+        fingerprint: hash("earlier candidate"),
+      })),
+    ],
+    effectivePlanRevisions: {
+      revisions: [
+        {
+          number: 1,
+          accepted: true,
+          findingOwners: [
+            {
+              id: owned.id,
+              fingerprint: hash(JSON.stringify(owned)),
+              steps: [1],
+            },
+          ],
+        },
+      ],
+    },
+  };
+  const before = retainReplacementFindingAccounting(current, current);
+  const after = retainReplacementFindingAccounting(before, {
+    ...before,
+    findingOverrides: [
+      ...before.findingOverrides.filter((entry) => entry !== oldGrant),
+      newGrant,
+    ],
+  });
+  assert.equal(after.findingOverrides.length, MAX_FINDING_OVERRIDES);
+  assert.ok(!after.findingOverrides.includes(oldGrant));
+  assert.ok(after.findingOverrides.includes(approvedGrant));
+  assert.ok(after.findingOverrides.includes(newGrant));
+  assert.deepEqual(
+    after.replacementExecution.findingAccounting[0].findingOverrides,
+    [oldGrant],
+  );
+  assert.deepEqual(after.disputeCounts, {});
+  assert.deepEqual(
+    after.replacementExecution.findingAccounting[0].disputeCounts,
+    { [owned.id]: 1 },
+  );
+  assert.equal(findingOverrideApplies(after, owned, fingerprint), true);
+});
+
+test("repeated grants for one owned finding keep both override projections bounded", () => {
+  const [finding] = reviewFindings("R1").findings;
+  const activeFingerprint = hash("approved candidate");
+  const approved = createContentFindingOverride(finding, activeFingerprint);
+  let state = {
+    ...createPlanExecutionState({ settings: SETTINGS }),
+    workflowState: "RESOLVE_FINDINGS",
+    currentStep: 1,
+    previousFindings: [finding],
+    candidateReviewedFingerprint: activeFingerprint,
+    candidateReviewResult: {
+      status: "FINDINGS",
+      fingerprint: activeFingerprint,
+      findingIds: [finding.id],
+      findingFingerprints: [approved.contentFindingFingerprint],
+    },
+    findingOverrides: [approved],
+    effectivePlanRevisions: {
+      revisions: [
+        {
+          number: 1,
+          accepted: true,
+          findingOwners: [
+            {
+              id: finding.id,
+              fingerprint: approved.contentFindingFingerprint,
+              steps: [1],
+            },
+          ],
+        },
+      ],
+    },
+  };
+  for (let index = 1; index <= MAX_FINDING_OVERRIDES; index++) {
+    const fingerprint = hash(`content ${index}`);
+    const grant = createContentFindingOverride(finding, fingerprint);
+    state = retainReplacementFindingAccounting(state, {
+      ...state,
+      repositoryBaseline: { contentFingerprint: fingerprint },
+      findingOverrides: [...state.findingOverrides, grant],
+    });
+    const [accounting] = state.replacementExecution.findingAccounting;
+    assert.equal(
+      accounting.findingOverrides.length,
+      Math.min(index + 1, MAX_FINDING_OVERRIDES),
+    );
+    assert.deepEqual(state.findingOverrides, accounting.findingOverrides);
+    assert.ok(accounting.findingOverrides.includes(grant));
+    assert.ok(accounting.findingOverrides.includes(approved));
+  }
+  assert.equal(
+    findingOverrideApplies(state, finding, hash("content 1")),
+    false,
+  );
+  assert.equal(findingOverrideApplies(state, finding, hash("content 2")), true);
+});
+
 test("switching owned versions with the same ID cannot relabel decisions or renew consumption", () => {
   const first = reviewFindings("R1").findings[0];
   const second = {
@@ -896,6 +404,7 @@ test("switching owned versions with the same ID cannot relabel decisions or rene
   for (const pending of [false, true]) {
     const current = {
       ...createPlanExecutionState({ settings: SETTINGS }),
+      workflowState: "REVIEW",
       currentStep: 1,
       findings: [first],
       previousFindings: [first],
@@ -988,6 +497,37 @@ test("switching owned versions with the same ID cannot relabel decisions or rene
     assert.deepEqual(returned.reviewReconsideration, []);
     assert.deepEqual(returned.disputeCounts, current.disputeCounts);
     assert.equal(replacementSameFindingRounds(returned, first), 3);
+
+    if (pending) {
+      const unowned = { ...second, problem: "A new sibling-local defect." };
+      const waiting = {
+        ...bound,
+        workflowState: "WAITING_FOR_USER",
+        findings: [],
+        previousFindings: [unowned],
+        pendingDisputes: [
+          {
+            findingId: unowned.id,
+            reason: "The sibling-local defect is disputed.",
+            evidence: ["Inspected the sibling implementation."],
+          },
+        ],
+      };
+      const compatibility = retainReplacementFindingAccounting(waiting, {
+        ...waiting,
+        workflowState: "IMPLEMENT",
+        compatibilityCheckRequired: true,
+        reviewReconsideration: [],
+      });
+      assert.deepEqual(compatibility.pendingDisputes, waiting.pendingDisputes);
+      assert.deepEqual(compatibility.disputeCounts, waiting.disputeCounts);
+      assert.deepEqual(compatibility.reviewReconsideration, []);
+      assert.deepEqual(
+        compatibility.replacementExecution.findingAccounting,
+        bound.replacementExecution.findingAccounting,
+      );
+    }
+
     const later = { ...bound, currentStep: 3 };
     const ordinary = retainReplacementFindingAccounting(later, {
       ...later,
@@ -995,61 +535,117 @@ test("switching owned versions with the same ID cannot relabel decisions or rene
       previousFindings: [second],
       sameFindingRounds: { R1: 4 },
     });
-    assert.deepEqual(ordinary.findingArbitrations, later.findingArbitrations);
-    assert.equal(replacementSameFindingRounds(ordinary, second), 4);
+    assert.deepEqual(ordinary.findingArbitrations, []);
+    assert.equal(replacementSameFindingRounds(ordinary, second), 1);
   }
 });
 
-test("versioned finding decisions survive replacement execution and strict reload without activating in a sibling", async (t) => {
-  const finding = reviewFindings("R1").findings[0];
-  const { f } = await fixture(t, {
-    ownedFinding: finding,
-    reconsiderOwnedFinding: true,
-    crash: "restore",
+test("step-local findings that share an ID keep separate correction and dispute decisions", () => {
+  const [candidate] = reviewFindings("R1").findings;
+  const terminal = { ...candidate, problem: "A distinct terminal issue." };
+  const original = {
+    ...createPlanExecutionState({
+      settings: { ...SETTINGS, maxSameFindingRounds: 3 },
+    }),
+    workflowState: "CONFIRM",
+    currentStep: 1,
+    previousFindings: [candidate],
+    sameFindingRounds: { R1: 3 },
+    findingArbitrations: [
+      {
+        findingId: candidate.id,
+        direction: "REVIEWER_CORRECT",
+        rationale: "Only the candidate finding was upheld.",
+      },
+    ],
+    disputeCounts: { R1: 1 },
+  };
+  const next = retainReplacementFindingAccounting(original, {
+    ...original,
+    workflowState: "RESOLVE_FINDINGS",
+    findings: [terminal],
+    previousFindings: [terminal],
+    sameFindingRounds: { R1: 4 },
   });
-  await assert.rejects(f.run(), /Interrupted restoration/u);
-  const result = await f.run();
+  assert.equal(replacementSameFindingRounds(next, terminal), 1);
+  assert.deepEqual(selectResolutionRoute(next), { kind: "finding-resolution" });
+  assert.deepEqual(next.findingArbitrations, []);
+  assert.deepEqual(next.disputeCounts, {});
+  const reloaded = JSON.parse(JSON.stringify(next));
+  assert.deepEqual(
+    findingDisputeState(reloaded, candidate).findingArbitrations,
+    original.findingArbitrations,
+  );
+  const returned = retainReplacementFindingAccounting(reloaded, {
+    ...reloaded,
+    findings: [candidate],
+    previousFindings: [candidate],
+    sameFindingRounds: {},
+  });
+  assert.equal(replacementSameFindingRounds(returned, candidate), 3);
+  assert.deepEqual(selectResolutionRoute(returned), {
+    kind: "stable-findings",
+    findingIds: [candidate.id],
+  });
+  assert.deepEqual(returned.findingArbitrations, original.findingArbitrations);
+  assert.deepEqual(returned.disputeCounts, original.disputeCounts);
+});
+
+test("operator grants for distinct same-ID findings survive replacement reconvergence", async (t) => {
+  const { completed, candidate, terminal, fingerprint, commitCount } =
+    await createFindingOverrideBatch(t, { fullBatch: false });
+  const state = completed.pipelineState;
+  assert.equal(state.workflowState, "DONE", JSON.stringify(completed.pause));
+  assert.equal(commitCount, 2);
+  assert.equal(state.findingOverrides.length <= MAX_FINDING_OVERRIDES, true);
+  assert.equal(state.findingHistory.overrides.length > 0, true);
+  assert.ok(
+    [...candidate, terminal].every((finding) =>
+      findingOverrideApplies(state, finding, fingerprint),
+    ),
+  );
+  assert.equal(commitGatePassed(state), true);
+});
+
+test("primary repairs retain the stable count across a compatible answer on an atomic lineage", async (t) => {
+  const { paused, interrupted, local, resume } =
+    await createPrimaryFindingAnswerCheckpoints(t, { atomicAssessment: true });
+  const predecessor = atRepairVersions(structuredClone(paused), 33, 49);
+  delete predecessor.pipelineState.findingHistory;
+  const migrated = preparePipelineMigration(predecessor, planExecutionPipeline);
   assert.equal(
-    result.pipelineState.workflowState,
-    "DONE",
+    migrated.pipelineStateVersion,
+    planExecutionPipeline.stateVersion,
+  );
+  assert.deepEqual(migrated.pipelineState, predecessor.pipelineState);
+  assert.deepEqual(migrated.pause, paused.pause);
+  assert.equal(interrupted.pause?.reason, "output_exhausted");
+  assert.equal(
+    interrupted.pipelineStateVersion,
+    planExecutionPipeline.stateVersion,
+  );
+  assert.equal(interrupted.pipelineState.compatibilityCheckRequired, true);
+  planExecutionPipeline.workflow.validateRun(interrupted);
+  assert.throws(
+    () =>
+      planExecutionPipeline.validateCheckpoint(
+        atRepairVersions(interrupted, 33, 49),
+      ),
+    /Scoped finding evidence requires execution state 50/u,
+  );
+  const { result, repairs, confirmations } = await resume();
+  assert.equal(
+    result.pause?.reason,
+    "no_progress",
     JSON.stringify(result.pause),
   );
-  const saved = result.pipelineState.replacementExecution.findingAccounting[0];
-  assert.equal(saved.fingerprint, hash(JSON.stringify(finding)));
-  assert.equal(saved.disputeCounts.R1, 1);
-  assert.equal(saved.findingArbitrations[0].direction, "REVIEWER_CORRECT");
-  const ready = f.transitions.find(
-    ({ patch }) =>
-      patch?.pipelineState?.replacementExecution.separations[0]?.phase ===
-      "ready",
-  ).patch.pipelineState;
-  assert.deepEqual(ready.reviewReconsideration, []);
-  assert.deepEqual(
-    ready.replacementExecution.findingAccounting[0].reviewReconsideration,
-    [finding.id],
-  );
-  const candidate = f.transitions.find(
-    ({ patch }) =>
-      patch?.pipelineState?.replacementExecution.separations[0]?.phase ===
-        "ready" &&
-      patch.pipelineState.stepImplementation?.accepted &&
-      patch.pipelineState.workflowState === "CHECK_AND_FIX",
-  ).patch.pipelineState;
-  assert.deepEqual(candidate.reviewReconsideration, [finding.id]);
-  assert.deepEqual(result.pipelineState.disputeCounts, {});
-  assert.deepEqual(result.pipelineState.findingArbitrations, []);
-  assert.doesNotThrow(() =>
-    normalizeExecutionState(structuredClone(result.pipelineState)),
-  );
-  for (const change of [
-    { revision: 999 },
-    { fingerprint: hash("unowned version") },
-    { disputeCounts: { R2: 1 } },
-  ]) {
-    const forged = structuredClone(result.pipelineState);
-    Object.assign(forged.replacementExecution.findingAccounting[0], change);
-    assert.throws(() => normalizeExecutionState(forged));
-  }
+  assert.equal(result.pause.resumeState, "CHECK_AND_FIX");
+  assert.deepEqual(result.pause.findingIds, [local.id]);
+  assert.equal(repairs, 3);
+  assert.equal(confirmations, 3);
+  assert.deepEqual(result.pipelineState.primaryFindings, [local]);
+  assert.deepEqual(result.pipelineState.sameFindingRounds, { R1: 3 });
+  assert.deepEqual(result.pipelineState.effectivePlanRevisions.revisions, []);
 });
 
 test("a sibling cannot rename an unchanged owned finding to bypass its prior decisions", async (t) => {
@@ -1069,208 +665,6 @@ test("a sibling cannot rename an unchanged owned finding to bypass its prior dec
     false,
   );
 });
-
-for (const mode of ["independent", "combined"]) {
-  test(`${mode} retains a mixed fix/dispute through interrupted replacement reconstruction until reconsideration`, async (t) => {
-    const { f, commits } = await fixture(t, {
-      mode,
-      boundaryLines: 2700,
-      mixedDispute: true,
-      crash: "restore",
-    });
-    await assert.rejects(f.run(), /Interrupted restoration/u);
-    const dispute = structuredClone(f.currentRun.pipelineState.pendingDisputes);
-    assert.equal(dispute[0].findingId, "R2");
-    const result = await f.run();
-    assert.equal(
-      result.pipelineState.workflowState,
-      "DONE",
-      JSON.stringify(result.pause),
-    );
-    assert.equal(commits(), 2);
-    const ready = f.transitions.find(
-      ({ patch }) =>
-        patch?.pipelineState?.replacementExecution.separations[0]?.phase ===
-        "ready",
-    ).patch.pipelineState;
-    const accounting = (state) =>
-      state.replacementExecution.findingAccounting.find(
-        ({ id }) => id === "R2",
-      );
-    assert.deepEqual(ready.pendingDisputes, []);
-    assert.deepEqual(accounting(ready).pendingDisputes, dispute);
-    const candidate = f.transitions.find(
-      ({ patch }) =>
-        patch?.pipelineState?.stepImplementation?.accepted &&
-        patch.pipelineState.replacementExecution.separations[0]?.phase ===
-          "ready" &&
-        patch.pipelineState.currentStep === 1 &&
-        patch.pipelineState.workflowState ===
-          (mode === "combined" ? "CHECK_AND_FIX" : "REVIEW"),
-    ).patch.pipelineState;
-    assert.deepEqual(candidate.pendingDisputes, dispute);
-    const saved = accounting(result.pipelineState);
-    assert.deepEqual(saved.pendingDisputes, []);
-    assert.equal(saved.disputeCounts.R2, 1);
-    assert.equal(saved.disputeHistory.length, 1);
-    assert.equal(saved.disputeHistory[0].direction, "WITHDRAW");
-    assert.equal(saved.disputeHistory[0].workerReason, dispute[0].reason);
-    assert.doesNotThrow(() =>
-      normalizeExecutionState(structuredClone(result.pipelineState)),
-    );
-  });
-}
-
-for (const [mode, decisionRole] of [
-  ["lazy", "worker"],
-  ["independent", "reviewer"],
-  ["combined", "worker"],
-  ["combined", "reviewer"],
-]) {
-  test(`${mode} resumes a compatible revision-discovery answer after ${decisionRole} requests it`, async (t) => {
-    const { f, commits } = await fixture(t, { mode, decisionRole });
-    const paused = await f.run();
-    assert.equal(paused.pause?.reason, "product_decision_required");
-    const assessment = structuredClone(
-      paused.pipelineState.commitSizeAssessment,
-    );
-    const revision = structuredClone(
-      paused.pipelineState.effectivePlanRevisions,
-    );
-    const workerReceipt =
-      paused.pipelineState.effectiveValidation.at(-1)?.worker;
-    assert.equal(Boolean(workerReceipt), decisionRole === "reviewer");
-    f.writeClarification(`${f.readClarification()}Behavior A.\n`);
-    const result = await f.run();
-    assert.equal(
-      result.pipelineState.workflowState,
-      "DONE",
-      JSON.stringify(result.pause),
-    );
-    assert.equal(commits(), 2);
-    assert.deepEqual(result.pipelineState.commitSizeAssessment, assessment);
-    assert.deepEqual(result.pipelineState.effectivePlanRevisions, revision);
-    const change = result.pipelineState.replacementExecution.inputChanges[0];
-    assert.deepEqual(change.validation?.worker, workerReceipt);
-    assert.equal(
-      change.reports.length,
-      mode === "lazy" ? 2 : mode === "combined" ? 3 : 1,
-    );
-    assert.notEqual(change.before, change.after);
-    assert.equal(
-      result.pipelineState.effectiveValidation[0].worker.binding
-        .inputFingerprint,
-      change.after,
-    );
-    assert.doesNotThrow(() =>
-      normalizeExecutionState(structuredClone(result.pipelineState)),
-    );
-    const stale = structuredClone(result.pipelineState);
-    stale.replacementExecution.inputChanges[0].reports = [];
-    assert.throws(() => normalizeExecutionState(stale));
-  });
-}
-
-for (const checkpoint of ["discovery", "review"]) {
-  test(`interrupted ${checkpoint} decision preserves the producing replacement checkpoint`, async (t) => {
-    const { f, commits } = await fixture(
-      t,
-      checkpoint === "discovery"
-        ? { decisionRole: "worker" }
-        : { lateDecisionStep: 1 },
-    );
-    const service = f.runtime.clarifications;
-    let interrupted = false;
-    f.runtime.clarifications = {
-      ...service,
-      async appendProductDecision(options) {
-        const result = await service.appendProductDecision(options);
-        if (!interrupted) {
-          interrupted = true;
-          throw Object.assign(new Error("Interrupted append readback"), {
-            code: "ERR_CLARIFICATION_READ",
-          });
-        }
-        return result;
-      },
-    };
-    const pending = await f.run();
-    assert.equal(pending.pause.reason, "clarification_append_interrupted");
-    const intent = structuredClone(
-      pending.pipelineState.pendingClarificationAppend,
-    );
-    const turns = pending.sessionLineage.children.length;
-    const paused = await f.run();
-    assert.equal(paused.pause.reason, "product_decision_required");
-    assert.equal(paused.pipelineState.pendingClarificationAppend, null);
-    assert.equal(paused.counters.productDecisions, 1);
-    assert.equal(paused.sessionLineage.children.length, turns);
-    assert.equal(
-      paused.pipelineState.replacementExecution.inputChanges[0].checkpoint,
-      intent.checkpoint.workflowState,
-    );
-    f.writeClarification(`${f.readClarification()}Behavior A.\n`);
-    const result = await f.run();
-    assert.equal(
-      result.pipelineState.workflowState,
-      "DONE",
-      JSON.stringify(result.pause),
-    );
-    assert.equal(commits(), 2);
-    assert.equal(result.counters.productDecisions, 1);
-  });
-}
-
-for (const change of ["frozen input", "read-only content"]) {
-  test(`${change} drift after receipt archival persists the safety pause and historical inventories`, async (t) => {
-    const { f, captured, commits } = await fixture(t, {
-      decisionRole: "reviewer",
-      crash: "input-acceptance",
-    });
-    assert.equal((await f.run()).pause?.reason, "product_decision_required");
-    f.writeClarification(`${f.readClarification()}Behavior A.\n`);
-    await assert.rejects(f.run(), /Interrupted input acceptance/u);
-    const before = structuredClone(f.currentRun.pipelineState);
-    assert.deepEqual(before.effectiveValidation, []);
-    assert.ok(before.replacementExecution.inputChanges.at(-1).validation);
-    if (change === "frozen input")
-      await writeFile(join(f.taskPath, "task.md"), "Changed frozen task.\n");
-    else {
-      const original = f.runtime.adapters.worker.run;
-      f.runtime.adapters.worker.run = async (request) => {
-        assert.equal(request.access, "read-only");
-        await writeFile(join(f.projectPath, "source.js"), "Unexpected edit.\n");
-        return original(request);
-      };
-    }
-    const result = await f.run();
-    assert.equal(
-      result.pause?.reason,
-      change === "frozen input"
-        ? "task_input_changed"
-        : "read_only_agent_mutated_repository",
-    );
-    for (const field of [
-      "workerValidation",
-      "reviewerValidation",
-      "replacementExecution",
-    ])
-      assert.deepEqual(result.pipelineState[field], before[field]);
-    assert.equal(result.pipelineState.workflowState, "WAITING_FOR_USER");
-    assert.equal(result.pipelineState.resolvedSummary, null);
-    assert.equal(result.pipelineState.currentStep, null);
-    assert.equal(result.pipelineState.validationSchedule, null);
-    assert.equal(result.pipelineState.stepImplementation, null);
-    assert.equal(result.pipelineState.candidateReviewedFingerprint, null);
-    assert.equal(result.pipelineState.finalizedFingerprint, null);
-    assert.doesNotThrow(() => normalizeExecutionState(result.pipelineState));
-    assert.throws(() =>
-      planExecutionPipeline.validateResumeAction(result, null),
-    );
-    assert.equal(captured.size, 0);
-    assert.equal(commits(), 0);
-  });
-}
 
 test("an interrupted clarification-bound plan rejection resumes without discovery or workspace effects", async (t) => {
   const { f, turns, captured, restored, commits } = await fixture(t, {
@@ -1305,114 +699,6 @@ test("an interrupted clarification-bound plan rejection resumes without discover
   assert.equal(restored.size, 0);
   assert.equal(commits(), 0);
 });
-
-test("a compatible answer on an amended sibling refreshes selected revision evidence without restoring committed work", async (t) => {
-  const { f, captured, restored, commits } = await fixture(t, {
-    lateDecisionStep: 2,
-    amendment: 2,
-  });
-  const paused = await f.run();
-  assert.equal(paused.pause?.reason, "product_decision_required");
-  assert.equal(commits(), 1);
-  f.writeClarification(`${f.readClarification()}Behavior A.\n`);
-  const result = await f.run();
-  assert.equal(
-    result.pipelineState.workflowState,
-    "DONE",
-    JSON.stringify(result.pause),
-  );
-  assert.equal(commits(), 2);
-  assert.equal(captured.size, 1);
-  assert.equal(restored.size, 1);
-  assert.equal(
-    result.pipelineState.effectiveValidation[0].worker.binding.step,
-    2,
-  );
-  assert.doesNotThrow(() =>
-    normalizeExecutionState(structuredClone(result.pipelineState)),
-  );
-});
-
-for (const mode of ["lazy", "independent", "combined"]) {
-  test(`${mode} reconstructs a correction-grown split after interrupted restoration without renewing accounting`, async (t) => {
-    const { f, restored, commits } = await fixture(t, {
-      mode,
-      boundaryLines: 2700,
-      repairGrowth: true,
-      crash: "restore",
-    });
-    await assert.rejects(f.run(), /Interrupted restoration/u);
-    const before = structuredClone(f.currentRun);
-    assert.equal(before.pipelineState.pendingCorrection, true);
-    assert.equal(before.counters.fixRounds, 1);
-    const result = await f.run();
-    assert.equal(
-      result.pipelineState.workflowState,
-      "DONE",
-      JSON.stringify(result.pause),
-    );
-    assert.equal(commits(), 2);
-    assert.equal(restored.size, 1);
-    const ready = f.transitions.find(
-      ({ patch }) =>
-        patch?.pipelineState?.replacementExecution.separations[0]?.phase ===
-        "ready",
-    );
-    assert.equal(ready.patch.pipelineState.pendingCorrection, false);
-    assert.equal(ready.patch.counters.fixRounds, before.counters.fixRounds);
-    assert.deepEqual(
-      ready.patch.pipelineState.effectivePlanRevisions,
-      before.pipelineState.effectivePlanRevisions,
-    );
-    assert.doesNotThrow(() =>
-      normalizeExecutionState(structuredClone(result.pipelineState)),
-    );
-  });
-
-  test(`${mode} resumes revision-discovery questions after a correction-grown split`, async (t) => {
-    const { f, commits } = await fixture(t, {
-      mode,
-      boundaryLines: 2700,
-      repairGrowth: true,
-      decisionRole: "worker",
-    });
-    const paused = await f.run();
-    assert.equal(paused.pause?.reason, "product_decision_required");
-    assert.equal(paused.pipelineState.pendingEdit.suspendedState, "IMPLEMENT");
-    assert.equal(
-      paused.pipelineState.replacementExecution.inputChanges[0].checkpoint,
-      mode === "independent" ? "REVIEW" : "CHECK_AND_FIX",
-    );
-    assert.equal(paused.counters.fixRounds, 1);
-    const revision = structuredClone(
-      paused.pipelineState.effectivePlanRevisions,
-    );
-    f.writeClarification(`${f.readClarification()}Behavior A.\n`);
-    const result = await f.run();
-    assert.equal(
-      result.pipelineState.workflowState,
-      "DONE",
-      JSON.stringify(result.pause),
-    );
-    assert.equal(commits(), 2);
-    assert.deepEqual(result.pipelineState.effectivePlanRevisions, revision);
-    const compatible = f.transitions.find(
-      ({ patch }) => patch?.pipelineState?.compatibilityCheckRequired,
-    );
-    assert.equal(compatible.patch.pipelineState.pendingCorrection, false);
-    assert.equal(
-      compatible.patch.counters.fixRounds,
-      paused.counters.fixRounds,
-    );
-    assert.deepEqual(
-      compatible.patch.pipelineState.correctionHistory,
-      paused.pipelineState.correctionHistory,
-    );
-    assert.doesNotThrow(() =>
-      normalizeExecutionState(structuredClone(result.pipelineState)),
-    );
-  });
-}
 
 for (const result of [
   bootstrapCapacityExhausted("requiredChecks"),
@@ -1480,6 +766,135 @@ for (const result of [
   });
 }
 
+test("a rejected replacement discovery after a spent correction pauses for an explicit retry", async (t) => {
+  const { f, captured, restored, commits } = await fixture(t, {
+    mode: "independent",
+  });
+  const { git, adapters } = f.runtime;
+  const dispatches = [];
+  let spentInitial = false;
+  let saved = null;
+  let before = null;
+  for (const [role, adapter] of Object.entries(adapters)) {
+    if (role === "arbiter") continue;
+    const run = adapter.run;
+    t.mock.method(adapter, "run", async (request) => {
+      const { phase } = f.currentRun.activeTurn;
+      dispatches.push([role, request.schema, phase]);
+      if (role !== "reviewer" || request.schema !== REPOSITORY_DISCOVERY_SCHEMA)
+        return run(request);
+      if (!spentInitial) {
+        // Spend the Reviewer's only bootstrap correction without the queue.
+        spentInitial = true;
+        return {
+          sessionId: request.session?.id ?? "reviewer-synthetic",
+          structured: { result: { syntheticField: "synthetic" } },
+        };
+      }
+      if (phase !== "revision-validation") return run(request);
+      if (saved !== null) return structuredClone(saved);
+      const state = structuredClone(f.currentRun.pipelineState);
+      before = {
+        run: structuredClone(f.currentRun),
+        state,
+        snapshot: await git.snapshot({ allowedPaths: [] }),
+        dispatches: dispatches.length - 1,
+      };
+      const response = await run(request);
+      saved = structuredClone(response);
+      // Neutral synthetic catalog that drops the single inherited check.
+      response.structured.result.requiredChecks =
+        response.structured.result.requiredChecks.map((check) =>
+          check.command === "npm test"
+            ? { ...check, command: "node synthetic-check.js" }
+            : check,
+        );
+      return response;
+    });
+  }
+
+  const transitionOffset = f.transitions.length;
+  const paused = await f.run();
+  assert.ok(before !== null);
+  const initialCorrections = before.state.bootstrapCorrections.filter(
+    ({ diagnostics }) => diagnostics[0].role === "reviewer",
+  );
+  assert.equal(initialCorrections.length, 1);
+  assert.equal(before.state.pendingBootstrapCorrection, null);
+
+  const projected = planExecutionPipeline.projections.pause(paused);
+  assert.equal(projected.reason, "effective_plan_output_invalid");
+  assert.equal(projected.resumeState, before.state.workflowState);
+  assert.deepEqual(projected.evidence, [
+    "Replacement reviewer discovery field discovery violated preserve-prior-revision-requirements.",
+  ]);
+  assert.deepEqual(projected.nextActions, [{ type: "resume", action: null }]);
+  assert.equal(paused.activeTurn, null);
+  const state = paused.pipelineState;
+  for (const field of [
+    "effectivePlanRevisions",
+    "effectiveValidation",
+    "stepImplementation",
+    "repositoryBaseline",
+    "commitSizeAssessment",
+    "replacementExecution",
+    "bootstrapProgress",
+    "bootstrapCorrections",
+    "pendingBootstrapCorrection",
+  ])
+    assert.deepEqual(state[field], before.state[field], field);
+  assert.deepEqual(paused.counters, before.run.counters);
+  assert.ok(state.effectivePlanRevisions.revisions.at(-1).accepted);
+  assert.ok(state.effectiveValidation.at(-1).worker);
+  assert.deepEqual(dispatches.slice(before.dispatches), [
+    ["reviewer", REPOSITORY_DISCOVERY_SCHEMA, "revision-validation"],
+  ]);
+  await git.assertUnchanged(before.snapshot);
+  assert.equal(captured.size, 0);
+  assert.equal(restored.size, 0);
+  assert.equal(commits(), 0);
+  assert.doesNotMatch(
+    JSON.stringify([
+      paused.pause,
+      planExecutionPipeline.projections.status(paused),
+      f.transitions.slice(transitionOffset),
+    ]),
+    /synthetic-check/u,
+  );
+
+  const resumeOffset = dispatches.length;
+  const resumed = await f.run({}, null);
+  assert.deepEqual(dispatches[resumeOffset], [
+    "reviewer",
+    REPOSITORY_DISCOVERY_SCHEMA,
+    "revision-validation",
+  ]);
+  assert.ok(
+    !dispatches
+      .slice(resumeOffset)
+      .some(
+        ([role, schema]) =>
+          role === "worker" && schema === REPOSITORY_DISCOVERY_SCHEMA,
+      ),
+  );
+  assert.equal(
+    resumed.pipelineState.workflowState,
+    "DONE",
+    JSON.stringify(resumed.pause),
+  );
+  const [validation] = resumed.pipelineState.effectiveValidation;
+  assert.deepEqual(
+    validation.worker,
+    before.state.effectiveValidation.at(-1).worker,
+  );
+  assert.ok(validation.reviewer);
+  assert.deepEqual(
+    resumed.pipelineState.bootstrapCorrections,
+    before.state.bootstrapCorrections,
+  );
+  assert.equal(commits(), 2);
+});
+
 for (const mode of ["lazy", "independent", "combined"]) {
   test(`${mode} executes preserved replacements through separate complete gates and retains frozen inputs`, async (t) => {
     const { f, turns, captured, commits } = await fixture(t, { mode });
@@ -1497,6 +912,7 @@ for (const mode of ["lazy", "independent", "combined"]) {
       originalPlan,
     );
     assert.equal(result.pipelineState.completedCommits.length, 2);
+    assert.equal(result.pipelineState.commitSizeAssessment.eligible, true);
     assert.equal(
       result.pipelineState.commitSizeAssessment.lineages[0].attempts.length,
       1,
@@ -1580,18 +996,18 @@ for (const mode of ["lazy", "independent", "combined"]) {
     assert.doesNotThrow(() =>
       normalizeExecutionState(JSON.parse(JSON.stringify(result.pipelineState))),
     );
-    // Every saved enabled checkpoint migrates with unchanged authority.
-    for (const { patch } of f.transitions) {
-      if (!patch?.pipelineState?.settings) continue;
-      const { automaticCommitSplitting, ...saved } =
-        patch.pipelineState.settings;
-      assert.equal(automaticCommitSplitting, true);
-      const migrated = planExecutionPipeline.migrations[38]({
-        pipelineState: { ...patch.pipelineState, settings: saved },
-      });
-      assert.deepEqual(migrated, patch.pipelineState);
-    }
     if (mode === "combined") {
+      // Every saved enabled checkpoint migrates with unchanged authority.
+      for (const { patch } of f.transitions) {
+        if (!patch?.pipelineState?.settings) continue;
+        const { automaticCommitSplitting, ...saved } =
+          patch.pipelineState.settings;
+        assert.equal(automaticCommitSplitting, true);
+        const migrated = planExecutionPipeline.migrations[38]({
+          pipelineState: { ...patch.pipelineState, settings: saved },
+        });
+        assert.deepEqual(migrated, patch.pipelineState);
+      }
       const unprepared = structuredClone(result.pipelineState);
       unprepared.replacementExecution.separations = [];
       assert.throws(
@@ -1613,34 +1029,6 @@ for (const mode of ["lazy", "independent", "combined"]) {
         assert.throws(() => normalizeExecutionState(forged));
       }
     }
-  });
-}
-
-for (const crash of ["assessment", "acceptance", "restore", "commit"]) {
-  test(`reconstruction after interrupted ${crash} retains saved work and does not replay commits`, async (t) => {
-    const { f, captured, restored, commits } = await fixture(t, { crash });
-    if (crash === "commit") {
-      const stopped = await f.run();
-      assert.equal(stopped.pause.reason, "commit_failed");
-      assert.equal(stopped.pipelineState.pendingCommit.status, "consumed");
-      assert.equal(commits(), 1);
-    } else {
-      await assert.rejects(f.run(), /Interrupted/u);
-    }
-    const result = await f.run();
-    assert.equal(
-      result.pipelineState.workflowState,
-      "DONE",
-      JSON.stringify(result.pause),
-    );
-    assert.equal(commits(), 2);
-    assert.equal(captured.size, 1);
-    assert.equal(restored.size, 1);
-    assert.equal(result.pipelineState.completedCommits.length, 2);
-    assert.equal(
-      result.pipelineState.commitSizeAssessment.lineages[0].attempts.length,
-      1,
-    );
   });
 }
 
@@ -1715,6 +1103,11 @@ for (const [change, checkpoint] of [
         JSON.stringify(stopped.pause),
       );
       assert.equal(stopped.pipelineState.resolvedSummary, null);
+      assert.equal(stopped.pipelineState.validationInfrastructure, null);
+      assert.equal(
+        stopped.pipelineState.validationInfrastructureFingerprint,
+        null,
+      );
       assert.equal(stopped.pipelineState.workflowState, "WAITING_FOR_USER");
       assert.equal(
         stopped.pipelineState.replacementExecution.separations[0].phase,
@@ -1736,15 +1129,29 @@ for (const phase of ["commit-size", "effective-plan", "revision-validation"]) {
       planExecutionPipeline.validateResumeAction(paused, null),
     );
   });
+}
 
-  test(`output exhaustion preserves the ${phase} checkpoint for reconstruction`, async (t) => {
-    const { f, captured, commits } = await fixture(t, {
-      exhaustPhase: phase,
-    });
-    attachOutputExhaustion(f);
+test("output exhaustion preserves each refinement checkpoint for fresh reconstruction", async (t) => {
+  const pauses = [
+    { role: "reviewer", checkpoint: "commit-size:read-only:commit-size:1:1" },
+    {
+      role: "worker",
+      checkpoint: "effective-plan:read-only:effective-plan:1:CHECK_AND_FIX",
+    },
+    { role: "worker", checkpoint: "revision-validation:read-only:bootstrap" },
+  ];
+  const { f, captured, commits } = await fixture(t, {
+    exhaustPhase: ["commit-size", "effective-plan", "revision-validation"],
+  });
+  attachOutputExhaustion(f);
+  // Each pause is reconstructed by a fresh continuation in real workflow order.
+  for (const expected of pauses) {
     const paused = await f.run();
     assert.equal(paused.pause.reason, "output_exhausted");
-    assert.ok(paused.pause.checkpoint.startsWith(`${phase}:read-only:`));
+    assert.deepEqual(
+      { role: paused.pause.role, checkpoint: paused.pause.checkpoint },
+      expected,
+    );
     assert.equal(paused.activeTurn, null);
     assert.equal(commits(), 0);
     assert.equal(captured.size, 0);
@@ -1760,19 +1167,567 @@ for (const phase of ["commit-size", "effective-plan", "revision-validation"]) {
           }),
         /Invalid output-exhaustion pause/u,
       );
+  }
+  const resumed = await f.run();
+  assert.equal(resumed.pipelineState.workflowState, "DONE");
+  assert.equal(commits(), 2);
+  assert.equal(captured.size, 1);
+  assert.equal(
+    resumed.pipelineState.commitSizeAssessment.lineages[0].attempts.length,
+    1,
+  );
+});
+
+// Rejects the first size-assessment turn after its reservation is published and
+// records the durable authority that the rejection must leave untouched.
+function rejectFirstSizeAssessment(f, reject) {
+  const observed = { calls: 0, before: null };
+  for (const adapter of Object.values(f.runtime.adapters)) {
+    const run = adapter.run;
+    adapter.run = async (request) => {
+      if (request.schema !== COMMIT_SIZE_ASSESSMENT_SCHEMA) return run(request);
+      observed.calls++;
+      if (observed.calls > 1) return run(request);
+      observed.before = structuredClone(f.currentRun);
+      return reject(await run(request));
+    };
+  }
+  return observed;
+}
+
+function assertSizeOutputPause(paused, observed, resumeState, evidence) {
+  const before = observed.before.pipelineState;
+  assert.equal(paused.pause.reason, "effective_plan_output_invalid");
+  assert.equal(paused.pause.code, "ERR_INVALID_PLAN_EXECUTION_OUTPUT");
+  assert.equal(paused.pause.resumeState, resumeState);
+  assert.deepEqual(paused.pause.evidence, evidence);
+  assert.equal(paused.pipelineState.workflowState, "WAITING_FOR_USER");
+  assert.equal(paused.activeTurn, null);
+  const [lineage] = paused.pipelineState.commitSizeAssessment.lineages;
+  assert.equal(lineage.attempts.length, 1);
+  assert.equal(lineage.attempts[0].result, null);
+  assert.deepEqual(
+    paused.pipelineState.commitSizeAssessment,
+    before.commitSizeAssessment,
+  );
+  assert.deepEqual(paused.pipelineState.effectivePlanRevisions.revisions, []);
+  assert.deepEqual(
+    paused.pipelineState.replacementExecution,
+    before.replacementExecution,
+  );
+  assert.deepEqual(paused.counters, observed.before.counters);
+  assert.deepEqual(paused.pipelineState.findings, before.findings);
+  assert.deepEqual(
+    paused.pipelineState.repositoryBaseline,
+    before.repositoryBaseline,
+  );
+  assert.doesNotThrow(() =>
+    planExecutionPipeline.validateResumeAction(paused, null),
+  );
+}
+
+for (const [mode, resumeState] of [
+  ["lazy", "CHECK_AND_FIX"],
+  ["independent", "REVIEW"],
+  ["combined", "CHECK_AND_FIX"],
+]) {
+  test(`${mode} pauses a semantically invalid size assessment at its exact reservation`, async (t) => {
+    const { f, captured, commits } = await fixture(t, {
+      mode,
+      atomicAssessment: mode === "lazy",
+    });
+    const observed = rejectFirstSizeAssessment(f, (response) => ({
+      ...response,
+      structured: {
+        ...response.structured,
+        bindingFingerprint: "f".repeat(64),
+      },
+    }));
+    const paused = await f.run();
+    assertSizeOutputPause(paused, observed, resumeState, [
+      "Commit-size assessment field bindingFingerprint violated matches-binding.",
+    ]);
+    assert.equal(commits(), 0);
+    assert.equal(captured.size, 0);
+    if (mode === "combined") return;
     const resumed = await f.run();
-    assert.equal(resumed.pipelineState.workflowState, "DONE");
-    assert.equal(commits(), 2);
-    assert.equal(captured.size, 1);
     assert.equal(
-      resumed.pipelineState.commitSizeAssessment.lineages[0].attempts.length,
-      1,
+      resumed.pipelineState.workflowState,
+      "DONE",
+      JSON.stringify(resumed.pause),
     );
+    assert.equal(observed.calls, 2);
+    const [lineage] = resumed.pipelineState.commitSizeAssessment.lineages;
+    assert.equal(lineage.attempts.length, 1);
+    assert.deepEqual(
+      lineage.attempts[0].binding,
+      paused.pipelineState.commitSizeAssessment.lineages[0].attempts[0].binding,
+    );
+    assert.equal(
+      lineage.attempts[0].result.decision,
+      mode === "lazy" ? "ATOMIC" : "SPLIT",
+    );
+    assert.equal(commits(), mode === "lazy" ? 1 : 2);
+    assert.equal(captured.size, mode === "lazy" ? 0 : 1);
   });
 }
 
-test("an unchanged rejected plan repair pauses without losing findings or accepting authority", async (t) => {
-  const { f, captured, commits } = await fixture(t, {
+test("a classified provider size-assessment failure pauses with redacted public status", async (t) => {
+  const marker = "DO_NOT_PERSIST_SIZE_PROVIDER_OUTPUT";
+  const { f, captured, commits } = await fixture(t, { mode: "independent" });
+  const observed = rejectFirstSizeAssessment(f, () => {
+    throw Object.assign(
+      new Error(`Structured output retries ran out: ${marker}`),
+      {
+        code: "ERR_CLAUDE_STRUCTURED_OUTPUT",
+        failureClass: "structured-output",
+        providerOutput: marker,
+      },
+    );
+  });
+  const paused = await f.run();
+  const evidence = [
+    "Commit-size assessment field result violated provider-structured-output.",
+  ];
+  assertSizeOutputPause(paused, observed, "REVIEW", evidence);
+  assert.equal(commits(), 0);
+  assert.equal(captured.size, 0);
+  for (const value of [paused, f.transitions])
+    assert.doesNotMatch(JSON.stringify(value), new RegExp(marker, "u"));
+  const control = createMcpControlPlane({
+    runner: {
+      status: async () => ({ run: paused, directoryPath: f.taskPath }),
+    },
+    runStore: { inspectRunLeaseOwner: async () => ({ status: "none" }) },
+  });
+  const status = await control.runStatus({ runId: paused.runId });
+  assert.doesNotMatch(JSON.stringify(status), new RegExp(marker, "u"));
+  assert.equal(status.status, "WAITING_FOR_USER");
+  assert.equal(status.pause.reason, "effective_plan_output_invalid");
+  assert.equal(status.pause.explanation, paused.pause.explanation);
+  assert.deepEqual(status.pause.evidence, evidence);
+  assert.deepEqual(status.pause.nextActions, [
+    { type: "resume", action: null },
+  ]);
+  const resumed = await f.run();
+  assert.equal(resumed.pipelineState.workflowState, "DONE");
+  assert.equal(observed.calls, 2);
+  assert.equal(
+    resumed.pipelineState.commitSizeAssessment.lineages[0].attempts.length,
+    1,
+  );
+});
+
+function sizeCoordinator(
+  measureChanges,
+  initial,
+  respond,
+  { canPause = false } = {},
+) {
+  let current = initial;
+  const published = [];
+  const checkpoints = [];
+  const coordinator = createReplacementCoordinator({
+    state: () => current.pipelineState,
+    run: () => current,
+    async transition(pipelineState) {
+      const next = {
+        ...current,
+        pipelineState,
+        revision: current.revision + 1,
+      };
+      planExecutionPipeline.workflow.validateRun(next);
+      published.push(pipelineState);
+      current = next;
+    },
+    async pause(reason, details) {
+      assert.equal(canPause, true, "A settled size assessment paused.");
+      const next = {
+        ...current,
+        pipelineState: {
+          ...current.pipelineState,
+          workflowState: "WAITING_FOR_USER",
+        },
+        revision: current.revision + 1,
+        pause: { ...details, reason },
+      };
+      planExecutionPipeline.workflow.validateRun(next);
+      current = next;
+    },
+    runtime: { git: { measureChanges } },
+    async runRole(_role, schema, prompt, options) {
+      assert.equal(schema, COMMIT_SIZE_ASSESSMENT_SCHEMA);
+      checkpoints.push(options.checkpoint);
+      const [, data] = /Assessment binding \(data\):\n([^\n]+)/u.exec(
+        prompt(""),
+      );
+      return respond(JSON.parse(data));
+    },
+  });
+  return { coordinator, published, checkpoints, current: () => current };
+}
+
+test("an overflowing split retries a pending reservation and keeps a journaled receipt unsplit", async (t) => {
+  const f = await createFixture(t, { plan: sizeAssessmentPlan });
+  f.runtime.git.measureChanges = async () => {
+    throw new Error("Interrupted before size measurement");
+  };
+  await assert.rejects(f.run(), /Interrupted before size measurement/u);
+  const checkpoint = f.currentRun;
+  const measureChanges = async ({ baseHead, expectedContentFingerprint }) => ({
+    baseHead,
+    contentFingerprint: expectedContentFingerprint,
+    changedPaths: ["source.js"],
+    changedLines: 2701,
+    binaryPaths: [],
+    gitlinkPaths: [],
+  });
+  const split = (bindingFingerprint, replacementPlan) => ({
+    bindingFingerprint,
+    decision: "SPLIT",
+    reason: "Introduce the reader before switching its caller.",
+    replacementPlan,
+  });
+  let overflow;
+  const initial = sizeCoordinator(
+    measureChanges,
+    checkpoint,
+    ({ bindingFingerprint }) => {
+      overflow = split(bindingFingerprint, overflowingReplacementPlan);
+      return overflow;
+    },
+    { canPause: true },
+  );
+  assert.equal(await initial.coordinator.advance(), "stop");
+  assert.deepEqual(initial.checkpoints, ["commit-size:1:1"]);
+  const [reservation] = initial.published;
+  assert.equal(initial.published.length, 1);
+  const [attempt] = reservation.commitSizeAssessment.lineages[0].attempts;
+  assert.equal(attempt.result, null);
+  assert.deepEqual(reservation.effectivePlanRevisions.revisions, []);
+  const paused = initial.current();
+  assert.equal(paused.pause.reason, "effective_plan_output_invalid");
+  assert.equal(
+    paused.pause.resumeState,
+    checkpoint.pipelineState.workflowState,
+  );
+  assert.deepEqual(paused.pause.evidence, [
+    "Commit-size assessment field replacementPlan violated fits-effective-plan.",
+  ]);
+  assert.deepEqual(paused.pipelineState, {
+    ...reservation,
+    workflowState: "WAITING_FOR_USER",
+  });
+  planExecutionPipeline.validateResumeAction(paused, null);
+
+  const resumed = { ...paused, pipelineState: reservation, pause: null };
+  const retry = sizeCoordinator(measureChanges, resumed, (data) => {
+    assert.deepEqual(data.binding, attempt.binding);
+    return split(data.bindingFingerprint, replacementPlan);
+  });
+  assert.equal(await retry.coordinator.advance(), "again");
+  assert.deepEqual(retry.checkpoints, initial.checkpoints);
+  const [decision, proposal] = retry.published;
+  assert.equal(retry.published.length, 2);
+  assert.deepEqual(decision.commitSizeAssessment.lineages[0].attempts, [
+    {
+      binding: attempt.binding,
+      result: split(overflow.bindingFingerprint, replacementPlan),
+    },
+  ]);
+  assert.deepEqual(decision.effectivePlanRevisions.revisions, []);
+  assert.equal(
+    proposal.effectivePlanRevisions.revisions[0].replacementPlan,
+    replacementPlan,
+  );
+
+  const journaled = {
+    ...resumed,
+    pipelineState: {
+      ...reservation,
+      commitSizeAssessment: recordCommitSizeDecision(
+        reservation.commitSizeAssessment,
+        attempt.binding,
+        overflow,
+        reservation.settings,
+      ),
+    },
+  };
+  planExecutionPipeline.workflow.validateRun(journaled);
+  const bytes = JSON.stringify(journaled.pipelineState);
+  const fresh = sizeCoordinator(measureChanges, journaled, () =>
+    assert.fail("A journaled receipt invoked a role."),
+  );
+  assert.equal(await fresh.coordinator.advance(), "continue");
+  assert.deepEqual(fresh.checkpoints, []);
+  assert.deepEqual(fresh.published, []);
+  assert.equal(JSON.stringify(fresh.current().pipelineState), bytes);
+  const { refinementProgress } = planExecutionPipeline.projections.status(
+    fresh.current(),
+  );
+  const [entry] = refinementProgress.originalSteps;
+  assert.equal(entry.reasonWithheld, true);
+  assert.equal(entry.reason, null);
+  assert.deepEqual(entry.proposedReplacements, []);
+});
+
+// A reservation journaled before the allowance rule existed: reserve under a
+// temporarily raised allowance, then restore the spent lineage.
+async function pendingUnderSpentAllowance(measureChanges, checkpoint) {
+  const { pipelineState } = checkpoint;
+  const raised = sizeCoordinator(
+    measureChanges,
+    {
+      ...checkpoint,
+      pipelineState: { ...pipelineState, additionalFixRounds: 1 },
+    },
+    () => {
+      throw Object.assign(new Error("Interrupted after reservation"), {
+        code: "TEST_INTERRUPTED",
+      });
+    },
+  );
+  await assert.rejects(raised.coordinator.advance(), {
+    code: "TEST_INTERRUPTED",
+  });
+  assert.deepEqual(raised.checkpoints, ["commit-size:1:2"]);
+  const pending = {
+    ...checkpoint,
+    pipelineState: {
+      ...pipelineState,
+      commitSizeAssessment: raised.current().pipelineState.commitSizeAssessment,
+    },
+  };
+  planExecutionPipeline.workflow.validateRun(pending);
+  const { attempts } = pending.pipelineState.commitSizeAssessment.lineages[0];
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[1].result, null);
+  return pending;
+}
+
+const withheldReason = "WITHHELD_SIZE_REASON separates the hidden parser.";
+
+test("a spent proposal allowance settles unsplit and replays its pending reservation exactly", async (t) => {
+  const { f, turns, captured, commits } = await fixture(t, {
+    mode: "independent",
+    rejectedProposals: 3,
+    postCaptureLines: 2701,
+  });
+  // Captures the exact run that advance() measures for the first accepted
+  // replacement after its lineage spent every proposal (1 + 0 + 3).
+  const measureChanges = f.runtime.git.measureChanges;
+  let checkpoint;
+  f.runtime.git.measureChanges = async (request) => {
+    if (captured.size > 0) checkpoint ??= structuredClone(f.currentRun);
+    return measureChanges(request);
+  };
+  const result = await f.run({ maxFixRoundsPerStep: 1 });
+
+  await t.test(
+    "a spent proposal allowance settles a changed-scope replacement unsplit without another assessment",
+    async () => {
+      const state = result.pipelineState;
+      assert.equal(state.workflowState, "DONE", JSON.stringify(result.pause));
+      assert.equal(state.settings.maxFixRoundsPerStep, 1);
+      // The fourth proposal spends the lineage allowance of 1 + 0 + 3.
+      const acceptance = f.transitions.find(
+        ({ patch }) =>
+          patch?.pipelineState?.effectivePlanRevisions.revisions.at(-1)
+            ?.accepted,
+      ).patch.pipelineState;
+      const { revisions } = state.effectivePlanRevisions;
+      assert.deepEqual(
+        revisions.map(({ accepted }) => accepted),
+        [false, false, false, true],
+      );
+      assert.equal(
+        new Set(revisions.map((entry) => entry.replacementPlan)).size,
+        4,
+      );
+      assert.deepEqual(revisions, acceptance.effectivePlanRevisions.revisions);
+      assert.deepEqual(
+        state.commitSizeAssessment,
+        acceptance.commitSizeAssessment,
+      );
+      assert.equal(state.commitSizeAssessment.lineages[0].attempts.length, 1);
+      assert.ok(
+        f.transitions.every(
+          ({ patch }) =>
+            (patch?.pipelineState?.commitSizeAssessment?.lineages[0]?.attempts
+              .length ?? 0) <= 1,
+        ),
+      );
+      assert.equal(
+        turns.filter(([, phase]) => phase === "commit-size").length,
+        1,
+      );
+      assert.deepEqual(state.findings, []);
+      assert.deepEqual(result.counters, {
+        clarificationRounds: 0,
+        productDecisions: 0,
+        fixRounds: 0,
+        correctionRounds: 0,
+      });
+      assert.equal(captured.size, 1);
+      assert.equal(commits(), 2);
+      assert.equal(state.completedCommits.length, 2);
+      assert.deepEqual(
+        effectivePlanAuthority(state).steps.map(({ subject }) => subject),
+        ["feat(reader): add the reader", "feat(runtime): use the reader"],
+      );
+      const { head, subject } = await f.runtime.git.inspectHead();
+      assert.equal(subject, "feat(runtime): use the reader");
+      assert.equal(state.completedCommits[1], head);
+      assert.equal(turns.filter(([, phase]) => phase === "review").length, 2);
+      assert.equal(turns.filter(([, phase]) => phase === "confirm").length, 2);
+    },
+  );
+
+  assert.equal(checkpoint.pipelineState.workflowState, "REVIEW");
+  assert.equal(checkpoint.pipelineState.currentStep, 1);
+  assert.equal(
+    checkpoint.pipelineState.effectivePlanRevisions.revisions.length,
+    4,
+  );
+  const pending = await pendingUnderSpentAllowance(measureChanges, checkpoint);
+
+  await t.test(
+    "a pending size reservation under a spent allowance records its truthful decision without a proposal",
+    async () => {
+      assert.equal(
+        currentSplitExceedsEffectivePlan(
+          pending.pipelineState,
+          overflowingReplacementPlan,
+        ),
+        true,
+      );
+      const [first, reserved] =
+        pending.pipelineState.commitSizeAssessment.lineages[0].attempts;
+      for (const [decision, reason, replacementPlan, outcome] of [
+        ["SPLIT", withheldReason, overflowingReplacementPlan, "continue"],
+        [
+          "ATOMIC",
+          "The replacement keeps one indivisible behavior.",
+          "",
+          "again",
+        ],
+      ]) {
+        const branch = structuredClone(pending);
+        const settled = sizeCoordinator(measureChanges, branch, (data) => ({
+          bindingFingerprint: data.bindingFingerprint,
+          decision,
+          reason,
+          replacementPlan,
+        }));
+        assert.equal(await settled.coordinator.advance(), outcome);
+        assert.deepEqual(settled.checkpoints, ["commit-size:1:2"]);
+        assert.equal(settled.published.length, 1);
+        const state = settled.current().pipelineState;
+        const { attempts } = state.commitSizeAssessment.lineages[0];
+        assert.deepEqual(attempts, [
+          first,
+          {
+            binding: reserved.binding,
+            result: {
+              bindingFingerprint: attempts[1].result.bindingFingerprint,
+              decision,
+              reason,
+              replacementPlan,
+            },
+          },
+        ]);
+        assert.deepEqual(state, {
+          ...pending.pipelineState,
+          commitSizeAssessment: state.commitSizeAssessment,
+        });
+        assert.equal(await settled.coordinator.advance(), "continue");
+        assert.equal(settled.published.length, 1);
+      }
+    },
+  );
+
+  await t.test(
+    "a journaled split under a spent allowance continues unsplit and stays withheld from status",
+    async () => {
+      const settled = sizeCoordinator(
+        measureChanges,
+        structuredClone(pending),
+        (data) => ({
+          bindingFingerprint: data.bindingFingerprint,
+          decision: "SPLIT",
+          reason: withheldReason,
+          replacementPlan: overflowingReplacementPlan,
+        }),
+      );
+      assert.equal(await settled.coordinator.advance(), "continue");
+      const journaled = structuredClone(settled.current());
+      const bytes = JSON.stringify(journaled.pipelineState);
+      const fresh = sizeCoordinator(
+        measureChanges,
+        structuredClone(journaled),
+        () => assert.fail("A journaled receipt invoked a role."),
+      );
+      assert.equal(await fresh.coordinator.advance(), "continue");
+      assert.deepEqual(fresh.checkpoints, []);
+      assert.deepEqual(fresh.published, []);
+      assert.equal(JSON.stringify(fresh.current().pipelineState), bytes);
+
+      const hidden = [withheldReason, "hidden parser"];
+      const accepted = [
+        "feat(reader): add the reader",
+        "feat(runtime): use the reader",
+      ];
+      const withheldLine =
+        "Reason withheld until its replacement proposal is published.";
+      const control = createMcpControlPlane({
+        runner: {
+          status: async () => ({ run: journaled, directoryPath: "/state/run" }),
+        },
+        runStore: { inspectRunLeaseOwner: async () => ({ status: "none" }) },
+      });
+      const status = await control.runStatus({ runId: journaled.runId });
+      const [entry] = status.refinementProgress.originalSteps;
+      assert.equal(entry.decision, "SPLIT");
+      assert.equal(entry.reasonWithheld, true);
+      assert.equal(entry.reason, null);
+      assert.equal(entry.refinement, "executing");
+      assert.deepEqual(entry.proposedReplacements, []);
+      assert.deepEqual(
+        entry.replacements.map(({ subject }) => subject),
+        accepted,
+      );
+      let output = "";
+      assert.equal(
+        await main(["status", "--run", journaled.runId], {
+          runner: {
+            status: async () => ({
+              run: journaled,
+              directoryPath: "/state/run",
+            }),
+          },
+          runtimeAdmission: {
+            withAdmission: (_kind, operation) => operation(),
+          },
+          stdout: { write: (chunk) => (output += chunk) },
+          stderr: { write: (chunk) => assert.fail(chunk) },
+        }),
+        0,
+      );
+      const { content } =
+        planExecutionPipeline.projections.planProgress(journaled);
+      for (const rendered of [output, content]) {
+        assert.ok(rendered.includes(withheldLine), rendered);
+        for (const subject of accepted) assert.ok(rendered.includes(subject));
+      }
+      for (const text of hidden)
+        for (const rendered of [JSON.stringify(status), output, content])
+          assert.equal(rendered.includes(text), false, text);
+    },
+  );
+});
+
+test("unchanged and invalid repair drafts preserve the rejected proposal until a valid retry", async (t) => {
+  const { f, turns, captured, restored, commits } = await fixture(t, {
     unchangedPlanRepair: true,
   });
   const paused = await f.run();
@@ -1790,7 +1745,72 @@ test("an unchanged rejected plan repair pauses without losing findings or accept
   const proposal = paused.pipelineState.effectivePlanRevisions.revisions[0];
   assert.equal(proposal.accepted, false);
   assert.equal(proposal.reports[0].status, "FINDINGS");
-  const resumed = await f.run();
+
+  const { git, adapters } = f.runtime;
+  const snapshot = await git.snapshot({ allowedPaths: [] });
+  const turnOffset = turns.length;
+  const transitionOffset = f.transitions.length;
+  const runWorker = adapters.worker.run;
+  t.mock.method(
+    adapters.worker,
+    "run",
+    async (request) => {
+      assert.equal(request.access, "read-only");
+      const response = await runWorker(request);
+      return {
+        ...response,
+        structured: {
+          replacementPlan:
+            "## Commit 1: feat(reader): add a redaction witness\n\nKeep this draft private.\n",
+        },
+      };
+    },
+    { times: 1 },
+  );
+
+  const rejected = await f.run({}, null);
+  const projected = planExecutionPipeline.projections.pause(rejected);
+  assert.equal(projected.reason, "effective_plan_output_invalid");
+  assert.equal(projected.resumeState, paused.pause.resumeState);
+  assert.deepEqual(projected.evidence, [
+    "Replacement-plan repair field replacementPlan violated two-to-sixteen-scoped-commits.",
+  ]);
+  assert.deepEqual(projected.nextActions, [{ type: "resume", action: null }]);
+  assert.equal(rejected.activeTurn, null);
+  assert.deepEqual(rejected.pipelineState, paused.pipelineState);
+  assert.deepEqual(rejected.counters, paused.counters);
+  assert.deepEqual(turns.slice(turnOffset), [
+    ["worker", "effective-plan", "read-only"],
+  ]);
+  const rejectionTransitions = f.transitions.slice(transitionOffset);
+  for (const { patch } of rejectionTransitions) {
+    if (patch?.pipelineState)
+      assert.deepEqual(
+        patch.pipelineState.effectivePlanRevisions,
+        paused.pipelineState.effectivePlanRevisions,
+      );
+  }
+  assert.doesNotMatch(
+    JSON.stringify([
+      rejected.pause,
+      planExecutionPipeline.projections.status(rejected),
+      rejectionTransitions,
+    ]),
+    /redaction witness|Keep this draft private|Invalid (?:commit|effective) plan/u,
+  );
+  await git.assertUnchanged(snapshot);
+  assert.equal(captured.size, 0);
+  assert.equal(restored.size, 0);
+  assert.equal(commits(), 0);
+
+  const retryTurnOffset = turns.length;
+  const resumed = await f.run({}, null);
+  assert.deepEqual(turns.slice(retryTurnOffset, retryTurnOffset + 4), [
+    ["worker", "effective-plan", "read-only"],
+    ["worker", "effective-plan", "read-only"],
+    ["worker", "effective-plan", "read-only"],
+    ["reviewer", "effective-plan", "read-only"],
+  ]);
   assert.equal(
     resumed.pipelineState.workflowState,
     "DONE",
@@ -1812,6 +1832,92 @@ test("an unchanged rejected plan repair pauses without losing findings or accept
   );
 });
 
+test("an exhausted REVIEW proposal repair requires an explicit grant and preserves spent rounds", async (t) => {
+  const {
+    f,
+    turns,
+    captured,
+    restored,
+    commits,
+    settings,
+    paused,
+    saved,
+    grant,
+  } = await createExhaustedReplacementReviewCheckpoint(t);
+  const state = saved.pipelineState;
+  const { revisions } = state.effectivePlanRevisions;
+
+  const override = { type: "override-finding", findingId: "R1" };
+  const ordinaryFixPause = {
+    ...saved,
+    pause: {
+      reason: "fix_limit_reached",
+      resumeState: "RESOLVE_FINDINGS",
+      fixRounds: 1,
+    },
+  };
+  planExecutionPipeline.workflow.validateRun(ordinaryFixPause);
+  planExecutionPipeline.validateResumeAction(ordinaryFixPause, override);
+
+  const projected = planExecutionPipeline.projections.pause(saved);
+  assert.equal(projected.resumeState, "REVIEW");
+  assert.deepEqual(projected.nextActions, [{ type: "resume", action: grant }]);
+  planExecutionPipeline.validateResumeAction(saved, grant);
+  const before = turns.length;
+  for (const action of [
+    null,
+    override,
+    { ...grant, amount: 0 },
+    { ...grant, amount: Number.MAX_SAFE_INTEGER },
+    { ...grant, amount: Number.MAX_SAFE_INTEGER - 1 },
+  ]) {
+    assert.throws(
+      () => planExecutionPipeline.validateResumeAction(saved, action),
+      /extra-fix-rounds/u,
+    );
+    await assert.rejects(
+      f.run(settings, action),
+      /extra-fix-rounds|resume action is invalid/u,
+    );
+  }
+  assert.equal(f.currentRun, paused);
+  assert.equal(turns.length, before);
+  for (const invalid of [
+    {
+      ...saved,
+      pause: { ...saved.pause, proposalFingerprint: revisions[0].fingerprint },
+    },
+    { ...saved, pipelineState: { ...state, additionalFixRounds: 1 } },
+  ]) {
+    assert.throws(
+      () => planExecutionPipeline.workflow.validateRun(invalid),
+      /Invalid exhausted replacement proposal pause/u,
+    );
+    assert.deepEqual(
+      planExecutionPipeline.projections.pause(invalid).nextActions,
+      [],
+    );
+  }
+
+  const { git } = f.runtime;
+  const snapshot = await git.snapshot({ allowedPaths: [] });
+  const unchanged = await f.run(settings, grant);
+  assert.equal(unchanged.pause?.reason, "effective_plan_output_invalid");
+  assert.equal(unchanged.pause.resumeState, "REVIEW");
+  assert.deepEqual(unchanged.pipelineState, {
+    ...state,
+    additionalFixRounds: 1,
+  });
+  assert.deepEqual(unchanged.counters, saved.counters);
+  assert.deepEqual(turns.slice(before), [
+    ["worker", "effective-plan", "read-only"],
+  ]);
+  await git.assertUnchanged(snapshot);
+  assert.equal(captured.size, 0);
+  assert.equal(restored.size, 0);
+  assert.equal(commits(), 0);
+});
+
 test("selecting complete revision validation retains amendment proof while retiring its work units", async (t) => {
   const { f } = await fixture(t, { amendment: true });
   const result = await f.run();
@@ -1827,75 +1933,266 @@ test("selecting complete revision validation retains amendment proof while retir
   );
   assert.equal(result.pipelineState.bootstrapProgress.worker.work, null);
   assert.equal(result.pipelineState.bootstrapProgress.reviewer.work, null);
-});
-
-test("the exact threshold does not assess, separate or grant revision authority", async (t) => {
-  const { f, turns, captured, commits } = await fixture(t, {
-    boundaryLines: 2700,
-  });
-  const result = await f.run();
-  assert.equal(result.pipelineState.workflowState, "DONE");
-  assert.equal(commits(), 1);
-  assert.equal(captured.size, 0);
-  assert.equal(
-    turns.some(([, phase]) => phase === "commit-size"),
-    false,
+  // A permitted amendment alone keeps its route; it is never an inventory
+  // change request.
+  assert.ok(
+    f.transitions.every(
+      ({ options }) => options?.kind !== "inventory-change-certified",
+    ),
   );
-  assert.deepEqual(result.pipelineState.effectivePlanRevisions.revisions, []);
+  assert.equal(result.pipelineState.inventoryChangeCertificate, null);
 });
 
-for (const mode of ["lazy", "independent", "combined"]) {
-  test(`${mode} disabled splitting executes the large predefined commit through ordinary gates`, async (t) => {
-    const { f, turns, captured, commits } = await fixture(t, { mode });
-    f.persistPipelineState(
-      createPlanExecutionState({
-        settings: { ...SETTINGS, mode, automaticCommitSplitting: false },
-      }),
-    );
-    f.runtime.git.measureChanges = async () => {
-      throw new Error("Disabled splitting measured changes.");
-    };
-    for (const adapter of Object.values(f.runtime.adapters)) {
-      const original = adapter.run;
-      adapter.run = async (request) => {
-        assert.notEqual(request.schema, COMMIT_SIZE_ASSESSMENT_SCHEMA);
-        assert.notEqual(request.schema, EFFECTIVE_PLAN_REVIEW_SCHEMA);
-        return original(request);
-      };
-    }
-    // A changed runtime setting cannot enable the frozen disabled run.
-    const result = await f.run({ automaticCommitSplitting: true });
-    assert.equal(
-      result.pipelineState.workflowState,
-      "DONE",
-      JSON.stringify(result.pause),
-    );
-    assert.equal(result.pipelineState.settings.automaticCommitSplitting, false);
-    assert.deepEqual(result.pipelineState.commitSizeAssessment, {
-      eligible: false,
-      lineages: [],
-    });
-    assert.deepEqual(result.pipelineState.effectivePlanRevisions.revisions, []);
-    assert.equal(commits(), 1);
-    assert.equal(captured.size, 0);
-    assert.deepEqual(
-      effectivePlanAuthority(result.pipelineState).steps.map(
-        ({ subject }) => subject,
-      ),
-      ["feat(test): add behavior"],
-    );
-    assert.equal(turns.filter(([, phase]) => phase === "finalize").length, 1);
-    assert.equal(turns.filter(([, phase]) => phase === "confirm").length, 1);
-    assert.equal(
-      turns.filter(([, phase]) => phase === "review").length,
-      mode === "lazy" ? 0 : 1,
-    );
+async function createReplacementGuardFixture(t, settings) {
+  const { mode, finalization: policy } = settings;
+  const finalization = finalizationPassed();
+  const f = await createFixture(t, {
+    mode,
+    worker: [],
+    reviewer: [],
+    workWorker: [implementationCompleted(), checkAndFix(), finalization],
   });
+  const { clarificationPath, projectPath, runtime } = f;
+  const transcript = {
+    artifactRoot: projectPath,
+    transcriptPath: clarificationPath,
+  };
+  const initial = await runtime.clarifications.ensureTranscript(transcript);
+  const frozen = await runtime.clarifications.freezeTranscript({
+    ...transcript,
+    expectedHash: initial.hash,
+  });
+  const { task, plan, taskClarifications, context } =
+    await runtime.readInputs();
+  const {
+    summary: workerSummary,
+    requiredChecks,
+    validationInfrastructure,
+    capabilityRequirements,
+    environmentBlockers,
+  } = bootstrapReady("Worker");
+  const workerValidation = {
+    requiredChecks,
+    validationInfrastructure,
+    capabilityRequirements,
+    environmentBlockers,
+  };
+  const reviewerValidation = mode === "lazy" ? null : workerValidation;
+  const validationSchedule = deriveValidationSchedule(
+    [workerValidation, reviewerValidation],
+    1,
+  );
+  const { skillPath } = finalization;
+  const guidance = await runtime.finalization.inspectFile({
+    path: skillPath,
+    policy,
+  });
+  const infrastructure = await runtime.git.validationInfrastructureFingerprint({
+    paths: validationInfrastructure.filter((path) => path !== skillPath),
+  });
+  const backendVersions = {
+    worker: (await runtime.adapters.worker.probe()).version,
+  };
+  if (mode !== "lazy") {
+    backendVersions.reviewer = (
+      await runtime.adapters.reviewer.probe()
+    ).version;
+    backendVersions.arbiter = null;
+  }
+  const repositoryBaseline = await runtime.git.snapshot({
+    allowedPaths: [clarificationPath],
+  });
+  const checkpoint = await runtime.transition(
+    {
+      hashes: {
+        task: task.hash,
+        plan: plan.hash,
+        taskClarifications: taskClarifications?.hash ?? null,
+        context: context?.hash ?? null,
+        executionClarifications: frozen.hash,
+      },
+      pipelineState: {
+        ...createPlanExecutionState({ settings }),
+        workflowState: "IMPLEMENT",
+        currentStep: 1,
+        preflightComplete: true,
+        repositoryBaseline,
+        backendVersions,
+        clarificationRoot: projectPath,
+        clarificationPath,
+        clarificationFrozen: true,
+        canonicalPlan: canonicalExecutionPlan(plan.content),
+        workerSummary,
+        reviewerSummary:
+          mode === "lazy" ? null : bootstrapReady("Reviewer").summary,
+        resolvedSummary:
+          mode === "lazy" ? workerSummary : reconciliationResolved().summary,
+        workerValidation,
+        reviewerValidation,
+        finalizationGuidance: createFinalizationGuidanceDecision({
+          configuredPolicy: policy,
+          skillPath,
+          selectedFileFingerprint: guidance.fingerprint,
+          selection: "file",
+        }),
+        requiredChecks: scheduledChecks({ validationSchedule }, 1),
+        validationSchedule,
+        validationInfrastructure,
+        validationInfrastructureFingerprint: hash(
+          JSON.stringify({
+            infrastructure,
+            finalizationFile: guidance.fingerprint,
+          }),
+        ),
+      },
+    },
+    {},
+  );
+  planExecutionPipeline.workflow.validateRun(checkpoint);
+  runtime.preservation = {
+    async capture() {
+      assert.fail("Unsplit candidate attempted preservation capture.");
+    },
+  };
+  return f;
 }
 
-test("version-31 migration keeps legacy eligibility disabled without resetting effects or accounting", () => {
-  const current = createPlanExecutionState({ settings: SETTINGS });
+async function assertUnsplitCommit(f, result, expectedTurns) {
+  const state = result.pipelineState;
+  assert.equal(state.workflowState, "DONE", JSON.stringify(result.pause));
+  const { head, subject } = await f.runtime.git.inspectHead();
+  assert.equal(subject, "feat(test): add behavior");
+  assert.deepEqual(state.completedCommits, [head]);
+  assert.deepEqual(state.effectivePlanRevisions.revisions, []);
+  assert.deepEqual(
+    effectivePlanAuthority(state).steps.map(({ subject }) => subject),
+    [subject],
+  );
+  assert.deepEqual(state.replacementExecution.separations, []);
+  for (const { schema } of Object.values(f.calls).flat()) {
+    assert.notEqual(schema, COMMIT_SIZE_ASSESSMENT_SCHEMA);
+    assert.notEqual(schema, EFFECTIVE_PLAN_REVIEW_SCHEMA);
+  }
+  assert.deepEqual(
+    f.transitions
+      .filter(({ kind }) => kind === "turn-started")
+      .map(({ activeTurn: { role, phase } }) => [role, phase]),
+    expectedTurns,
+  );
+}
+
+test("the exact threshold does not assess, separate or grant revision authority", async (t) => {
+  const f = await createReplacementGuardFixture(t, {
+    ...SETTINGS,
+    mode: "combined",
+  });
+  const start = f.currentRun.pipelineState;
+  const candidatePath = "implementation-1.txt";
+  await writeFile(join(f.projectPath, candidatePath), "implemented step 1\n");
+  const candidate = await f.runtime.git.snapshot({
+    allowedPaths: start.repositoryBaseline.allowedPaths,
+  });
+  f.persistPipelineState({
+    ...start,
+    workflowState: candidateCheckpoint(start.settings),
+    repositoryBaseline: candidate,
+    stepImplementation: { ...implementationEvidence(start), accepted: true },
+    workReports: [
+      {
+        step: 1,
+        phase: "IMPLEMENT",
+        summary: implementationCompleted().summary,
+      },
+    ],
+  });
+  let measured = false;
+  f.runtime.git.measureChanges = async ({
+    baseHead,
+    expectedContentFingerprint,
+  }) => {
+    assert.equal(baseHead, start.repositoryBaseline.head);
+    assert.equal(expectedContentFingerprint, candidate.contentFingerprint);
+    measured = true;
+    return {
+      baseHead,
+      contentFingerprint: expectedContentFingerprint,
+      changedLines: 2700,
+      changedPaths: [candidatePath],
+      additions: 2700,
+      deletions: 0,
+      binaryPaths: [],
+      gitlinkPaths: [],
+    };
+  };
+  const result = await f.run({ mode: "combined" });
+  await assertUnsplitCommit(f, result, [
+    ["worker", "check-and-fix"],
+    ["worker", "clean-confirm"],
+    ["reviewer", "review"],
+    ["worker", "finalize"],
+    ["reviewer", "confirm"],
+    ["worker", "commit"],
+  ]);
+  assert.equal(measured, true);
+  assert.deepEqual(result.pipelineState.commitSizeAssessment, {
+    eligible: true,
+    lineages: [],
+  });
+  assert.equal(
+    result.pipelineState.finalizedFingerprint,
+    candidate.contentFingerprint,
+  );
+  assert.equal(
+    result.pipelineState.reviewedFingerprint,
+    candidate.contentFingerprint,
+  );
+});
+
+test("lazy frozen-disabled splitting executes the predefined commit through ordinary gates", async (t) => {
+  const f = await createReplacementGuardFixture(t, {
+    ...SETTINGS,
+    mode: "lazy",
+    automaticCommitSplitting: false,
+  });
+  f.runtime.git.measureChanges = async () => {
+    assert.fail("Disabled splitting measured changes.");
+  };
+  // A changed runtime setting cannot enable the frozen disabled run.
+  const result = await f.run({ mode: "lazy", automaticCommitSplitting: true });
+  await assertUnsplitCommit(f, result, [
+    ["worker", "implement"],
+    ["worker", "check-and-fix"],
+    ["worker", "clean-confirm"],
+    ["worker", "finalize"],
+    ["worker", "confirm"],
+    ["worker", "commit"],
+  ]);
+  assert.equal(result.pipelineState.settings.automaticCommitSplitting, false);
+  assert.deepEqual(result.pipelineState.commitSizeAssessment, {
+    eligible: false,
+    lineages: [],
+  });
+});
+
+const defaultExecutionSettings = Object.fromEntries(
+  Object.entries(planExecutionPipeline.settings).map(([name, definition]) => [
+    name,
+    definition.defaultValue,
+  ]),
+);
+
+test("new commit-plan runs are eligible for splitting by default", () => {
+  const current = createPlanExecutionState({
+    settings: { ...defaultExecutionSettings, mode: "combined" },
+  });
+  assert.equal(current.planKind, "commit");
   assert.equal(current.commitSizeAssessment.eligible, true);
+});
+
+test("version-31 migration keeps legacy eligibility disabled without resetting effects or accounting", () => {
+  const current = createPlanExecutionState({
+    settings: { ...SETTINGS, mode: "combined" },
+  });
   const legacy = {
     ...current,
     commitSizeAssessment: { eligible: false, lineages: [] },

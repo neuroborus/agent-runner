@@ -2,6 +2,8 @@ import { isDeepStrictEqual } from "node:util";
 
 import {
   assertRunId,
+  CERTIFIED_DISPATCH_READY_KIND,
+  CONFIGURATION_REFUSAL_ACTIVITY,
   RunStoreError,
   validateProcessIdentity,
 } from "./validation.js";
@@ -19,12 +21,19 @@ const PREPARATION_FIELDS = new Map([
   ],
   ["runtime/provider-policy-recorded", ["providerPolicies"]],
   ["runtime/observations-interrupted", ["observations"]],
+  ["runtime/held-writable-loss-confirmed", ["observations"]],
   ["execution/stopped", ["executionProcess"]],
+  ["execution/storage-retirement-started", ["executionProcess"]],
   ["preparation/settled", ["preparation"]],
   ["preparation/cleared", ["preparation"]],
   ["execution/resource-recorded", ["executionResource"]],
   ["execution/resource-cleaned", ["executionResource"]],
+  ["execution/storage-creation-fenced", ["executionResource"]],
+  ["execution/storage-removal-confirmed", ["executionResource"]],
+  ["execution/storage-retained", ["executionResource"]],
   ["stop/resumed", ["pause", "activeTurn", "pipelineState"]],
+  // Certified refusal evidence preserves the complete state.
+  ["configuration/refused-during-custody", []],
 ]);
 
 // Only pre-continuation reconciliation may inherit an incomplete dispatch.
@@ -45,6 +54,11 @@ export function isRecoveryPreparation(previous, event) {
   )
     return false;
   if (
+    event.activity.kind === CONFIGURATION_REFUSAL_ACTIVITY.kind &&
+    !isDeepStrictEqual(event.activity, CONFIGURATION_REFUSAL_ACTIVITY)
+  )
+    return false;
+  if (
     event.activity.kind === "resource-recorded" &&
     !(
       previous.executionResource?.phase === "acquiring" &&
@@ -52,13 +66,61 @@ export function isRecoveryPreparation(previous, event) {
     )
   )
     return false;
+  if (
+    event.activity.kind === "held-writable-loss-confirmed" &&
+    (previous.observations?.attempts.at(-1)?.status !== "active" ||
+      event.state.observations?.attempts.at(-1)?.writableTurnLoss ===
+        undefined ||
+      event.state.observations.attempts.at(-1).status !== "interrupted")
+  )
+    return false;
+  if (
+    event.activity.kind === "storage-retained" &&
+    (event.resourceWitness?.kind !== "retained-without-removal" ||
+      !isDeepStrictEqual(
+        event.resourceWitness.resource,
+        previous.executionResource,
+      ) ||
+      event.state.executionResource !== null)
+  )
+    return false;
+  return changesOnly(previous, event.state, fields);
+}
+
+// An admitted stop recovery can resume a state-only reconciliation marker
+// for that same pending request. It carries no settlement or workflow credit.
+export function isStopRecoveryPreparation(previous, event, stopRequest) {
+  return (
+    event.activity?.actor === "runner" &&
+    event.activity.phase === "stop" &&
+    event.activity.kind === "reconciling" &&
+    isDeepStrictEqual(previous.stopRequest, stopRequest) &&
+    changesOnly(previous, event.state, [])
+  );
+}
+
+export function changesOnly(previous, next, fields) {
   const omit = (state) =>
     Object.fromEntries(
       Object.entries(state).filter(
         ([field]) => !["revision", "updatedAt", ...fields].includes(field),
       ),
     );
-  return isDeepStrictEqual(omit(previous), omit(event.state));
+  return isDeepStrictEqual(omit(previous), omit(next));
+}
+
+export function restoresCertifiedCheckpoint(previous, next) {
+  const saved = previous.pause.operatorResume;
+  return (
+    previous.stopRequest?.reconciledRevision !== null &&
+    next.activeTurn === null &&
+    changesOnly(previous, next, ["pause", "pipelineState"]) &&
+    isDeepStrictEqual(next.pause, saved.pause) &&
+    isDeepStrictEqual(next.pipelineState, {
+      ...previous.pipelineState,
+      workflowState: saved.workflowState,
+    })
+  );
 }
 
 export function normalizeRecoveryDispatch(value) {
@@ -118,18 +180,34 @@ export function dispatchActivity(dispatch, ready = false) {
   };
 }
 
+export function certifiedDispatchActivity(dispatch) {
+  return {
+    ...dispatchActivity(dispatch, true),
+    kind: CERTIFIED_DISPATCH_READY_KIND,
+    message: `Detached recovery ${dispatch.id} settled revision ${dispatch.expectedRevision}.`,
+  };
+}
+
 export function publicDispatchActivity(activity) {
   if (
     activity?.actor !== "runner" ||
     activity.phase !== "recovery" ||
-    !["dispatch-started", "dispatch-ready"].includes(activity.kind)
+    ![
+      "dispatch-started",
+      "dispatch-ready",
+      CERTIFIED_DISPATCH_READY_KIND,
+    ].includes(activity.kind)
   )
     return activity;
   return {
     ...activity,
+    kind:
+      activity.kind === "dispatch-started"
+        ? "dispatch-started"
+        : "dispatch-ready",
     message:
-      activity.kind === "dispatch-ready"
-        ? "Detached recovery reached checkpoint continuation."
-        : "Detached recovery acquired execution ownership.",
+      activity.kind === "dispatch-started"
+        ? "Detached recovery acquired execution ownership."
+        : "Detached recovery reached checkpoint continuation.",
   };
 }

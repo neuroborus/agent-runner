@@ -13,12 +13,12 @@ refer to the matching checkout, starting at `docs/README.md`.
 
 Choose one pipeline for the intended outcome:
 
-| Pipeline         | Starting point                         | Successful result                                                    |
-| ---------------- | -------------------------------------- | -------------------------------------------------------------------- |
-| `plan-authoring` | A task and optional context            | A reviewed, validated `plan.md`; no implementation or commit         |
-| `plan-execution` | An explicitly selected validated plan  | One verified commit or criterion-bound accepted result per step      |
-| `polishing`      | An existing non-empty local change set | The complete finalized and reviewed changes staged, without a commit |
-| `audit`          | An agreed Git or ordinary workspace    | A reviewed `audit.md`; sources remain read-only                      |
+| Pipeline         | Starting point                         | Successful result                                               |
+| ---------------- | -------------------------------------- | --------------------------------------------------------------- |
+| `plan-authoring` | A task and optional context            | A reviewed, validated `plan.md`; no implementation or commit    |
+| `plan-execution` | An explicitly selected validated plan  | One verified commit or criterion-bound accepted result per step |
+| `polishing`      | An existing non-empty local change set | Finalized, reviewed result staged or empty without a commit     |
+| `audit`          | An agreed Git or ordinary workspace    | A reviewed `audit.md`; sources remain read-only                 |
 
 Execution defaults to commit. Explicit `--plan-kind custom` (MCP
 `planKind: "custom"`) consumes agreed criteria and confined plan declarations,
@@ -110,8 +110,8 @@ integers with a safe product). Set `pipelines.plan-execution.automaticCommitSpli
 to `false` to execute the predefined plan unchanged without size measurement,
 assessment calls or replacement proposals; ordinary validation, review,
 finalization and commit gates still apply. It defaults to `true` and accepts
-only booleans. The value freezes at run creation and never toggles an existing
-run; edit configuration before starting.
+only booleans. The value freezes at run creation; edit configuration before
+starting.
 
 User-global configuration lives outside installations at the
 [platform locations](../README.md#configuration). Before a new workflow, operators
@@ -205,7 +205,7 @@ Check workspace content, `HEAD`, or explicit trees where applicable.
 Staged/index-relative checks and staging completeness belong to the runner's
 commit or handoff boundary. Never build an alternate index or hide staging or
 history-changing dependencies in a script. Git inspection is not universally
-forbidden; what matters is which content and boundary the command checks.
+forbidden; what matters is the content and boundary checked.
 
 Bootstrap supports 256 checks and 256 infrastructure files per role, up to 512
 entries per merged or finalization field. Report complete inventories, putting
@@ -387,7 +387,8 @@ explanations. Missing causes are unavailable; exit/signal never explains owner l
 Restart may retain a correlated cause without exit facts. Fix the blocker, then
 retry identical keys/arguments; retry alone cannot repair it, complete the intent
 or release uncertain ownership. Never collect raw child streams, provider output
-or transcripts to fill gaps.
+or transcripts to fill gaps. Policy-changed exits cannot refresh;
+[recover](user/mcp-supervision.md).
 
 Optional bounded, validated `ownershipDiagnostic` reports raising site,
 applicable supervisor branch, pre-cleanup flags and actual failing inspection
@@ -469,7 +470,7 @@ the storage contract (`docs/architecture/recovery/journal.md#write-ahead-publica
 
 The eight accepted prerequisites supplied 67 passing finalization entries;
 29 have exact normalized runner-monotonic durations. These historical outcomes
-do not approve current content. All entries are **PASS**: numbers are milliseconds,
+approve no current content. All entries are **PASS**: numbers are milliseconds,
 `?` means timing unknown, and `—` means no recorded entry. Absence says nothing
 about applicability; never rerun old commits to manufacture timings. Slow rows
 abbreviate `npm run test:slow -- <path>.slow.test.js`: root rows omit `test/`,
@@ -502,7 +503,7 @@ bootstrap blockers were repaired; preserve assertions and investigate new failur
 
 Five earlier gpt-6.1-sol/xhigh native cases establish old-schema READY compatibility
 and one-step independent discovery, without representative long-plan acceptance.
-The four discovery cases measured the following bytes. In both byte tables,
+The four discovery cases measured these bytes. In both byte tables,
 `Prompt/Recon` is the size of each equal prompt/reconstruction, not their sum;
 schema, output, and structured JSON are separate measurements.
 
@@ -515,12 +516,12 @@ schema, output, and structured JSON are separate measurements.
 
 Thread-cumulative token snapshots, completed commands, and compactions:
 
-| Case     | Role     | Input   | Cached input | Output | Reasoning output | Commands | Compactions |
-| -------- | -------- | ------- | ------------ | ------ | ---------------- | -------- | ----------- |
-| Observed | Worker   | 1012648 | 886400       | 13017  | 5606             | 30       | 0           |
-| Observed | Reviewer | 1628878 | 1486848      | 12248  | 4459             | 61       | 0           |
-| Envelope | Worker   | 1782008 | 1632512      | 16601  | 7597             | 46       | 0           |
-| Envelope | Reviewer | 1850213 | 1686272      | 15285  | 6680             | 45       | 0           |
+| Case     | Role     | Input   | Cached  | Output | Reasoning | Commands | Compactions |
+| -------- | -------- | ------- | ------- | ------ | --------- | -------- | ----------- |
+| Observed | Worker   | 1012648 | 886400  | 13017  | 5606      | 30       | 0           |
+| Observed | Reviewer | 1628878 | 1486848 | 12248  | 4459      | 61       | 0           |
+| Envelope | Worker   | 1782008 | 1632512 | 16601  | 7597      | 46       | 0           |
+| Envelope | Reviewer | 1850213 | 1686272 | 15285  | 6680      | 45       | 0           |
 
 The compatibility case reported 12948 input and 1243 output tokens (43
 reasoning), no commands/compactions, unknown prompt/reconstruction sizes,
@@ -616,26 +617,31 @@ original native-platform proof of concept nor those later implementations.
 ## 5. Recover a pause without taking over the work
 
 Execution implementation/finding-resolution and polishing finding-report failures
-preserve candidates. One read-only restatement precedes `writable_output_invalid`
-or polishing's `resolution_output_invalid`; explicit resume grants one more
-read-only retry. Inspect bounded diagnostics/`nextActions`; use the offered CLI/MCP
-null resume at that revision. `finding_repair_required` instead grants
-one new repair; `fix_limit_reached` needs its explicit budget grant.
-Neither renews attempts or invents dispositions. Never replay effects or
-edit state. Resolve `environment_blocked` prerequisites first. Candidate edits,
-input/configuration drift and read-only contamination retain safety stops and all
-review, correction and effect gates (`docs/product/VALIDATION_AND_REVIEW.md`).
+keep candidates. One read-only restatement precedes `writable_output_invalid` or
+polishing `resolution_output_invalid`. Polishing stagnation Arbiters get one
+read-only correction before `arbitration_output_invalid`; lost ones pause
+directly (latest validated diagnostic, findings, candidate, spent allowances kept;
+not `output_exhausted`). Execution pauses there on repeated proven rejection;
+interrupted retries rebuild read-only. Invalid Reviewer, Arbiter or Planner
+`REVISE` output pauses authoring as `{review,arbitration,revision}_output_invalid`.
+Draft, findings, budgets and Arbiter allowance survive. Each offered null resume
+retries the same read-only checkpoint once (fresh Arbiter). Reviewer permission
+`FAILED` leaves an unapproved draft and requires a new run.
+`finding_repair_required` grants one repair, `fix_limit_reached` needs its budget
+grant. Never renew attempts, invent dispositions, replay effects, edit state.
+Resolve `environment_blocked` prerequisites first. Candidate edits, input/config
+drift and read-only contamination keep safety stops and all gates
+(`docs/product/VALIDATION_AND_REVIEW.md`).
 
-New native sessions use `[<full Runner run UUID>] <bounded description>` on both
-providers. Codex names only a verified, durably acknowledged new child; Claude
-uses `--name` on its original fresh or forked launch after checking flag support.
-Continuation and compaction preserve existing names, including user edits. Do
-not rename historical sessions, edit native session storage or relaunch work to
-repair a title. A metadata pause retains any verified child and the original
-request; resolve provider compatibility and explicitly resume that request.
-Naming grants no turn, source-fork, commit or handoff replay. Model-free fixtures
-and flag/schema inspection prove no live-provider or additional platform acceptance.
-Publication stays disabled pending identity, approval and public-verification gates.
+New native sessions use `[<full Runner run UUID>] <bounded description>`. Codex
+names verified, durably acknowledged children; Claude checks `--name` support
+before using it on a fresh or forked launch. Continuation and compaction preserve
+names, including user edits. For a metadata pause, fix provider compatibility
+and explicitly resume the saved request, retaining any verified child. Keep
+historical names and provider storage intact. Naming grants no turn, fork, commit
+or handoff replay. Avoid relaunching work to repair a title.
+Live-provider and other platform acceptance require separate proof. Publication
+requires identity, approval and public verification.
 
 Model-free CLI, sandbox, commit-executor and containment probes have a 10-second
 deadline. Local-commit probes have a one-second network-denial observation
@@ -643,10 +649,12 @@ deadline; silent sockets fail isolation proof. Codex's pre-effect local-commit
 Git metadata lookup uses a 60-second bound; Claude's pre-effect local-commit
 Git metadata lookup retains the 10-second bound.
 Preparation deadlines do not cap the authorized commit effect.
-Codex MCP configuration discovery allows two attempts with a 30-second subprocess
-deadline each and no retry delay. Non-commit context exhaustion permits at most one
-in-session compaction retry with a usable session. Outside source forks, persistent
-pressure and recoverable work permit one fresh reconstruction before pausing.
+Scratch-free Codex MCP discovery allows at most two attempts with a 30-second
+subprocess deadline each and no retry delay. The monotonic deadline covers
+launcher selection, probes, admission and query. Verify retirement before retry
+or App Server launch. Non-commit context exhaustion permits at most one in-session
+compaction retry with a usable session. Persistent pressure on recoverable work
+outside source forks permits one fresh reconstruction before pausing.
 See the provider contract (`docs/product/PROVIDER_MODEL.md#isolation-and-effects`).
 
 Explicit resume after audit output exhaustion reconstructs the same checkpoint
@@ -661,17 +669,18 @@ proving no classifier defect or mutation; `COMMIT` resume remains. Never edit
 state or collect provider data; see
 commit recovery (`pipelines/plan-execution/docs/SPEC.md#137-commit`).
 
-For Claude on a capability-restricted Linux host, do not grant `CAP_SYS_ADMIN`,
-change user-namespace policy, or disable sandboxing. The adapter prefers full
-native isolation; only a proved nested-user-namespace denial permits its
-authenticated, access-specific Runner launcher. Model-issued commands remain
-isolated from host network, sockets, credentials, Git mutation, and outside
-writes; provider connectivity stays separate. Unsupported architecture, invalid
-arguments/filter, incomplete proof, launch, or cleanup failure leaves that access
-mode unavailable as `ERR_UNSUPPORTED_BACKEND`. Resume must reproduce the saved
-receipt. Repair Claude, bubblewrap, or the environment rather than weakening
-settings or editing state. Exact launcher/filter mechanics belong to
+On restricted Linux, Claude prefers full native isolation. Proved nested
+user-namespace denial alone permits the authenticated access-specific Runner
+launcher. It denies model commands host network, sockets, credentials, Git
+mutation and outside writes while preserving separate provider connectivity.
+Unsupported architecture, invalid arguments or filters, incomplete proof and
+launch or cleanup failure yield `ERR_UNSUPPORTED_BACKEND`. Repair Claude,
+bubblewrap or the environment and reproduce the saved receipt on resume. Leave
+`CAP_SYS_ADMIN`, user-namespace policy, sandbox settings and state intact. See
 provider isolation (`docs/product/SAFETY_MODEL.md#redaction-and-provider-isolation`).
+
+A Codex scratch hold preserves the workspace reservation. See [private record
+lookup and same-run recovery](user/provider-recovery.md#codex-writable-scratch-custody).
 
 Claude's HOME/config projections and temporary scaffolding stay outside project
 and task trees. Missing optional tooling must not appear in project Git status;
@@ -723,20 +732,18 @@ cause and resume that same run. Do not manually finish, validate, rewrite,
 discard, or commit its resumable work, or mutate frozen inputs or configuration
 to change a resumed run; resume uses its durable snapshot.
 
-| Current action  | Operator procedure                                                                             |
-| --------------- | ---------------------------------------------------------------------------------------------- |
-| `respond`       | Answer the exact pending revision/request, or use the authorized CLI edit. Never answer twice. |
-| `resume`        | Apply only the offered retry/action to the same run; preserve counters and decisions.          |
-| `start-new-run` | Meet its stated prerequisite. The stopped workflow and its changes gain no acceptance.         |
+| Current action  | Operator procedure                                                                     |
+| --------------- | -------------------------------------------------------------------------------------- |
+| `respond`       | Answer the exact pending revision/request once, or use the authorized CLI edit.        |
+| `resume`        | Apply only the offered retry/action to the same run; preserve counters and decisions.  |
+| `start-new-run` | Meet its stated prerequisite. The stopped workflow and its changes gain no acceptance. |
 
-Offered resume actions may cover provider reauthentication/availability, extra
-fix budget, or one applicable finding override. An ordinary CLI retry is
-`agent-run resume --run <run-id>`; MCP responses and resumes require the current
-revision and an idempotency key. An override applies only to its named finding
-and exact reviewed content, not to other findings or future repairs. Lazy
-confirmation findings return to fixing and are not arbitrated. New-run
-prerequisites may require a revised plan, reconciled finalization blockers, or
-an uncontaminated worktree.
+Offered resumes may cover reauthentication/availability, fix budget or one
+finding override. CLI: `agent-run resume --run <run-id>`; MCP responses/resumes
+need current revision, idempotency key. Overrides cover only their finding
+and exact reviewed content. Lazy confirmation findings go to fixing
+unarbitrated. New runs may need a revised plan, reconciled finalization blockers
+or uncontaminated worktree.
 
 A legacy execution `FAILED` run after opaque `ERR_CODEX_TURN_FAILED` /
 `turn_other` may offer null `resume` targeting `CONFIRM`. Use only that offered
@@ -747,10 +754,9 @@ markers or edit journals; a matching error or migrated snapshot alone proves
 no eligibility. Explicit availability failures back off at the same checkpoint.
 See confirmation provenance (`docs/product/VALIDATION_AND_REVIEW.md#evidence-and-fingerprints`).
 
-Classify by current actions rather than an error-name shortcut. Provider usage
-exhaustion and environment limitations may be resumable; exhausted budgets,
-unsafe reconciliation, changed inputs, or ambiguous effects have their own
-bounded recovery rules. Never erase locks, patch state files, reset stagnation
+Classify by current actions, not error names. Provider usage exhaustion and
+environment limitations may be resumable; exhausted budgets, unsafe reconciliation,
+changed inputs, or ambiguous effects have their own bounded recovery rules. Never erase locks, patch state files, reset stagnation
 history, or assume every `no_progress` pause has the same recovery path.
 
 A coding run paused as `validation_policy_blocked` has a proven historical
@@ -789,13 +795,13 @@ equivalent two-field `launchRecovery` object. Restore availability and use only
 the offered resume action. An operator pause preserves this diagnosis; resuming
 the underlying pause clears it before retry, while cancellation clears it
 permanently. A lazy source fork failed at `spawn` or `initialize` is still the
-run's unconsumed single fork. Later fork checkpoints are not offered this
-recovery and fail closed because a provider child may already exist.
+run's unconsumed single fork. Later fork checkpoints fail closed without this
+recovery because a provider child may already exist.
 
 Owned execution requires Linux PID namespaces and system-installed bubblewrap.
 The runner-trusted executor may reuse its already-private PID namespace for a
-nested runner test when its sandbox correctly denies another namespace; it does
-not relax that sandbox. Otherwise, unavailable containment fails before provider
+nested runner test when its sandbox correctly denies another namespace, without
+relaxing that sandbox. Otherwise, unavailable containment fails before provider
 work begins. Stops retain exclusion until the recorded supervisor and descendants,
 including detached services, have stopped. Unknown ownership and older
 group-only records remain conservative recovery barriers; an empty process
@@ -811,14 +817,13 @@ policy, protocol, and isolation violations take precedence. Commit readiness
 instead requires pre-effect Git verification. Never collect native error payloads
 or transcripts; see failure classification (`docs/product/PROVIDER_MODEL.md#normalized-failures-and-recovery`).
 
-If a genuinely non-resumable run leaves valid dirty work, first establish that
-execution ownership is gone and reconcile inputs and the stopped run's
-requirements. Then use **polishing** to finalize and review that existing
-change set. Never start plan execution on a dirty tree or discard useful work
-to pass its clean-tree preflight. Polishing stages the accepted result
-and never commits; a later operator commit requires separate authority.
-If further planned implementation remains, prepare a clean base and revised
-remaining plan before execution.
+For an [inventory change request](user/cli-recovery.md#plan-execution), cancel
+the run if it is still paused. If a non-resumable run leaves valid dirty work,
+verify that execution ownership has ended and reconcile inputs and requirements.
+Preserve useful work and use **polishing** to finalize and review it.
+Polishing never commits. Only Runner stages at `HANDOFF`. A later operator
+commit requires separate authority. If planned work remains, start from a
+clean base with a revised remaining plan.
 
 This fallback never legitimizes contamination. A read-only role mutation or
 unsafe mixed change set requires an uncontaminated worktree and explicit
@@ -827,26 +832,24 @@ user work; the runner never rolls it back automatically.
 
 ## 6. Recognize the actual completion boundary
 
-Execution and polishing require candidate convergence before finalization under
-the selected repository skill or complete repository-derived fallback. Writable
-formatting precedes all established non-mutating checks; record direct evidence
-for each. A distinct read-only terminal confirmation (Worker in lazy mode,
-Reviewer otherwise) covers resulting content, formatter output and validation
-evidence.
+Execution and polishing converge the candidate before finalization under the
+selected skill or complete repository-derived fallback. Format first, then
+record direct evidence for each established check. A distinct read-only
+terminal confirmation covers the content, formatter output and evidence.
+Worker confirms in lazy mode, Reviewer otherwise.
 
-In plan execution and polishing, terminal validation-evidence rejection
-invalidates the finalization result. Pure evidence findings return directly to
-complete finalization; mixed findings require content convergence first. After two
-automatic semantic retries per execution step or polishing run,
-`finalization_evidence_rejected` exposes an explicit retry at `FINALIZE` for one
-additional attempt. Pending attempts survive interruption without another charge.
-Follow the projected action; neither
-feedback nor an override can restore rejected evidence or weaken the inventory.
+A valid frozen-check request stops execution before repair or retry even with
+other findings. Ordinary evidence rejection invalidates finalization. Evidence
+findings alone return to finalization. Mixed findings require content
+convergence first. After two automatic retries per step or polishing run,
+`finalization_evidence_rejected` offers one explicit `FINALIZE` retry. Pending
+attempts survive interruption without another charge. Feedback and overrides
+cannot restore rejected evidence or weaken the inventory.
 
 Content-changing repairs invalidate earlier acceptance evidence and require
-the complete gate again. An unchanged successful finalization may be reused
+the complete gate again. An unchanged successful finalization is reusable
 only under the runner's exact content and infrastructure fingerprint rules,
-still followed by a fresh successful terminal confirmation. Manual operator
+followed by a fresh successful terminal confirmation. Manual
 validation never replaces this evidence.
 
 For commit-plan execution, only the runner-authorized Worker commit effect stages,
@@ -855,10 +858,9 @@ a consumed authorization recovers only by verification. No body, footer,
 authorship trailer, identity change, or remote write is allowed.
 Custom execution instead settles the exact confirmed result and its receipt,
 preserving earlier receipts and output fingerprints without staging or committing.
-For polishing, only the runner's `HANDOFF` stages and verifies the complete
-accepted change set; `HEAD` stays unchanged. Wait for `DONE` and its verified
-outcome, not just a successful agent message or passing tests. Never replay
-an ambiguous commit or handoff manually.
+Polishing reports staged or empty [completion](user/pipelines.md#polishing).
+Only Runner stages at `HANDOFF`. `HEAD` stays unchanged. Wait for verified
+`DONE`; agent messages and tests cannot settle it. Never replay ambiguous effects.
 
 ## 7. Report defects and maintain useful local guidance
 
@@ -881,8 +883,8 @@ Keep these outcomes separate:
 
 Reports go to one private per-user global issue store (`docs/product/OPERATOR_MODEL.md#global-issue-store`)
 shared across projects and surviving deletion of its Git or directory origin. No project ignore rule is needed. Each issue keeps its
-Markdown together with one authoritative tracking record that starts `open`.
-Earlier repository-local reports and issue indexes are no longer read or
+Markdown with one authoritative tracking record that starts `open`.
+Earlier repository-local reports and issue indexes are neither read nor
 maintained; leave them in place. Manage the backlog with MCP `issues_list`,
 `issues_read`, and `issues_update`, or the equivalent CLI commands, which
 remain available when deliberate capture is disabled. Mark repaired issues
@@ -938,17 +940,17 @@ agent-run guidance edit --project /path/to/project --project-config LOCAL_ARTIFA
 
 Editing opens a private temporary copy outside the project in `$VISUAL`, with
 `$EDITOR` as fallback only when the preferred editor cannot launch. Configure
-a graphical editor's wait option so it closes only after the edit is complete.
+a graphical editor's wait option so it closes only after editing.
 A failed or signalled editor cannot publish. A successful close still checks
 the original destination, configuration, local hash, content safety, and
 execution ownership before atomic replacement. An unchanged close is a checked
-no-op and leaves a missing local file absent. Temporary copies are cleaned up
-after the command.
+no-op and leaves a missing local file absent. Temporary copies are removed
+afterward.
 
 Through MCP, call `guidance_read` once before first managing a run for each
-project, even when issue reporting is disabled. Supply `projectPath` and, when
+project, even when issue reporting is disabled. Supply `projectPath` and, if
 needed, `projectConfigurationPath`. Read the returned `combinedContent`; retain
-`localContent`, `localHash`, and the resolved paths when preparing an edit.
+`localContent`, `localHash`, and the resolved paths for an edit.
 MCP never opens an editor. After execution releases ownership, send the complete
 replacement to `guidance_update`, for example when the local file was absent:
 

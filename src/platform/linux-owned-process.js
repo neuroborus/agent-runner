@@ -15,12 +15,16 @@ import { dirname, isAbsolute, sep } from "node:path";
 
 import { createOwnershipDiagnostic } from "./ownership-diagnostic.js";
 import {
+  SCRATCH_EXECUTABLE_FD_PATH,
+  scratchExecutableFd,
+} from "./linux-scratch-executable.js";
+import {
   readProcessChildren,
   readProcessIdentity,
   readProcessNamespace,
-} from "./linux-process.js";
+} from "./process-facts/index.js";
 
-// Private to the platform: shared by supervision and isolation launchers.
+// Fixed system paths shared by both Linux launchers and host qualification.
 export const BUBBLEWRAP_CANDIDATES = Object.freeze([
   "/usr/bin/bwrap",
   "/bin/bwrap",
@@ -75,7 +79,53 @@ function publishInspection(callback, sample) {
   } catch {}
 }
 
-const OWNERSHIP_MODES = new Set(["ordinary", "native-sandbox-provider"]);
+const OWNERSHIP_MODES = new Set([
+  "ordinary",
+  "native-sandbox-provider",
+  "standalone-native-sandbox-provider",
+  "codex-mcp-discovery",
+  "standalone-codex-mcp-discovery",
+  "codex-storage-retirement",
+]);
+
+function isCodexDiscoveryMode(mode) {
+  return (
+    mode === "codex-mcp-discovery" || mode === "standalone-codex-mcp-discovery"
+  );
+}
+
+function isCodexMcpQuery(args, cwd) {
+  const options = args.slice(0, -5);
+  const [directoryFlag, directory, group, action, output] = args.slice(-5);
+  if (
+    directoryFlag !== "-C" ||
+    typeof directory !== "string" ||
+    !isAbsolute(directory) ||
+    directory !== cwd ||
+    group !== "mcp" ||
+    action !== "list" ||
+    output !== "--json"
+  )
+    return false;
+  if (options[0] === "--profile") {
+    if (!/^[A-Za-z0-9_][A-Za-z0-9_-]{0,255}$/u.test(options[1])) return false;
+    options.splice(0, 2);
+  }
+  if (
+    options[0] === "-c" &&
+    /^model_context_window=[1-9]\d{0,18}$/u.test(options[1])
+  )
+    options.splice(0, 2);
+  if (
+    options[0] === "-c" &&
+    /^model_reasoning_effort="(?:current|low|medium|high|xhigh|max)"$/u.test(
+      options[1],
+    )
+  )
+    options.splice(0, 2);
+  return options.length === 0;
+}
+
 // Linux reserves this procfs inode for the initial PID namespace.
 const INITIAL_PID_NAMESPACE = "pid:[4026531836]";
 const activeProcesses = new Map();
@@ -319,7 +369,7 @@ process.on("message", (message) => {
     terminate(message.signal);
     return;
   }
-  if (message?.type !== "start" || target !== undefined || releaseClosed) return;
+  if (message?.type !== "start" || target !== undefined || settled || releaseClosed) return;
   if (preparationExpired()) return;
   if (typeof message.ownerToken !== "string" || message.ownerToken.length !== 64) {
     process.exit(126);
@@ -561,7 +611,7 @@ export function assertOwnedProcessLauncherProtected(
   }
 }
 
-function resolveBubblewrap() {
+function resolveBubblewrap({ optional = false } = {}) {
   if (process.platform !== "linux") {
     throw ownedError(
       "Owned process containment requires Linux.",
@@ -571,8 +621,10 @@ function resolveBubblewrap() {
     );
   }
   let failure;
+  let found = false;
   for (const candidate of BUBBLEWRAP_CANDIDATES) {
     if (!existsSync(candidate)) continue;
+    found = true;
     try {
       const canonical = realpathSync(candidate);
       const metadata = lstatSync(canonical);
@@ -585,6 +637,7 @@ function resolveBubblewrap() {
       failure = cause;
     }
   }
+  if (optional && !found) return null;
   throw ownedError(
     "Owned-process launcher is unavailable.",
     "ERR_EXECUTION_PROCESS_UNVERIFIABLE",
@@ -996,19 +1049,26 @@ function supportsNamespaceLaunch(
   bubblewrap,
   namespaceId,
   nativeSandboxProvider,
-  { cache = namespaceLaunchSupport, probe = spawnSync } = {},
+  { cache = namespaceLaunchSupport, probe = spawnSync, remainingMs } = {},
 ) {
   const key = [
     bubblewrap,
     namespaceId,
     nativeSandboxProvider ? "provider" : "ordinary",
   ].join("\0");
+  const timeout = Math.min(10_000, remainingMs?.() ?? 10_000);
+  if (timeout <= 0) throw preparationDeadlineError();
   if (cache.has(key)) return cache.get(key);
   const result = probe(
     bubblewrap,
     namespaceProbeArguments(bubblewrap, nativeSandboxProvider),
-    { stdio: "ignore", timeout: 10_000 },
+    {
+      stdio: "ignore",
+      timeout,
+      ...(remainingMs === undefined ? {} : { killSignal: "SIGKILL" }),
+    },
   );
+  if (remainingMs?.() <= 0) throw preparationDeadlineError();
   if (
     result.error !== undefined ||
     (result.signal !== null && result.signal !== undefined) ||
@@ -1029,11 +1089,12 @@ function supportsNamespaceLaunch(
 export function resolveOwnedProcessLauncher(
   cwd,
   {
-    bubblewrap = resolveBubblewrap(),
+    bubblewrap,
     cache = namespaceLaunchSupport,
     namespaceId = currentPidNamespace(),
     ownershipMode = "ordinary",
     probe = spawnSync,
+    remainingMs,
   } = {},
 ) {
   if (!OWNERSHIP_MODES.has(ownershipMode)) {
@@ -1044,11 +1105,43 @@ export function resolveOwnedProcessLauncher(
       createOwnershipDiagnostic("launcher-setup"),
     );
   }
-  const nativeSandboxProvider = ownershipMode === "native-sandbox-provider";
+  if (ownershipMode === "codex-storage-retirement") {
+    if (process.platform !== "linux" || namespaceId === null)
+      throw ownedError(
+        "Scratch retirement supervision requires Linux process identity.",
+        "ERR_EXECUTION_PROCESS_UNVERIFIABLE",
+        undefined,
+        createOwnershipDiagnostic("launcher-setup"),
+      );
+    return {
+      file: process.execPath,
+      arguments: ["-e", SUPERVISOR_SOURCE, "session"],
+      hostSession: namespaceId === INITIAL_PID_NAMESPACE,
+      isolatedNamespace: false,
+    };
+  }
+  const standaloneProvider =
+    ownershipMode === "standalone-native-sandbox-provider";
+  const nativeSandboxProvider =
+    standaloneProvider || ownershipMode === "native-sandbox-provider";
+  const standaloneDiscovery =
+    ownershipMode === "standalone-codex-mcp-discovery";
+  const optionalBubblewrap = standaloneProvider || standaloneDiscovery;
+  if (bubblewrap === undefined)
+    bubblewrap = resolveBubblewrap({ optional: optionalBubblewrap });
+  if (bubblewrap === null && !optionalBubblewrap)
+    throw ownedError(
+      "Owned-process launcher is unavailable.",
+      "ERR_EXECUTION_PROCESS_UNVERIFIABLE",
+      undefined,
+      createOwnershipDiagnostic("launcher-setup"),
+    );
   if (
+    bubblewrap !== null &&
     supportsNamespaceLaunch(bubblewrap, namespaceId, nativeSandboxProvider, {
       cache,
       probe,
+      remainingMs,
     })
   ) {
     return {
@@ -1083,7 +1176,8 @@ export function resolveOwnedProcessLauncher(
   const enclosingNamespaceCanBeReused =
     namespaceId !== null && namespaceId !== INITIAL_PID_NAMESPACE;
   const providerCanUseHostSession =
-    namespaceId === INITIAL_PID_NAMESPACE && nativeSandboxProvider;
+    namespaceId === INITIAL_PID_NAMESPACE &&
+    (nativeSandboxProvider || isCodexDiscoveryMode(ownershipMode));
   if (!enclosingNamespaceCanBeReused && !providerCanUseHostSession) {
     throw ownedError(
       "Owned process PID isolation is unavailable.",
@@ -1114,6 +1208,69 @@ function normalizedStdio(value) {
   return [...value];
 }
 
+// The supervisor receives the whole target vector as one argument string.
+function encodeOwnedArguments(argumentsList) {
+  return JSON.stringify(argumentsList);
+}
+
+export function ownedArgumentVectorBytes(argumentsList) {
+  return Buffer.byteLength(encodeOwnedArguments(argumentsList));
+}
+
+const AUXV_ENTRY_BYTES = 16;
+const AT_NULL = 0n;
+const AT_PAGESZ = 6n;
+// Linux MAX_ARG_STRLEN counts the terminator in 32 pages per argument string.
+const ARGUMENT_STRING_PAGES = 32;
+
+// Supported hosts are 64-bit little-endian: each entry is a type/value pair.
+export function argumentCapacityFromAuxv(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length % AUXV_ENTRY_BYTES !== 0)
+    return null;
+  let capacity = null;
+  for (let offset = 0; offset < buffer.length; offset += AUXV_ENTRY_BYTES) {
+    const type = buffer.readBigUInt64LE(offset);
+    if (type === AT_NULL)
+      return offset + AUXV_ENTRY_BYTES === buffer.length &&
+        buffer.readBigUInt64LE(offset + 8) === 0n
+        ? capacity
+        : null;
+    if (type === AT_PAGESZ) {
+      if (capacity !== null) return null;
+      const pageSize = buffer.readBigUInt64LE(offset + 8);
+      if (pageSize === 0n || (pageSize & (pageSize - 1n)) !== 0n) return null;
+      capacity = Number(pageSize) * ARGUMENT_STRING_PAGES - 1;
+      if (!Number.isSafeInteger(capacity)) return null;
+    }
+  }
+  return null;
+}
+
+let cachedOwnedArgumentCapacity;
+
+// Covers only the per-string limit; aggregate limits keep the spawn path.
+export function ownedArgumentCapacity() {
+  if (cachedOwnedArgumentCapacity === undefined) {
+    try {
+      cachedOwnedArgumentCapacity = argumentCapacityFromAuxv(
+        readFileSync("/proc/self/auxv"),
+      );
+    } catch {
+      cachedOwnedArgumentCapacity = null;
+    }
+  }
+  return cachedOwnedArgumentCapacity;
+}
+
+function preparationDeadlineError() {
+  return ownedError(
+    "Owned process launch deadline expired.",
+    "ERR_OWNED_PROCESS_DEADLINE",
+    undefined,
+    createOwnershipDiagnostic("launcher-setup"),
+  );
+}
+
 export function spawnOwnedProcess(file, argumentsList = [], options = {}) {
   if (typeof file !== "string" || !Array.isArray(argumentsList)) {
     throw ownedError(
@@ -1131,6 +1288,7 @@ export function spawnOwnedProcess(file, argumentsList = [], options = {}) {
     monotonicNow = process.hrtime.bigint,
     ownershipMode = "ordinary",
     resolveLauncher = resolveOwnedProcessLauncher,
+    scratchExecutable,
     signal,
     stdio: requestedStdio,
     ...spawnOptions
@@ -1158,9 +1316,43 @@ export function spawnOwnedProcess(file, argumentsList = [], options = {}) {
   const stdio = normalizedStdio(requestedStdio);
   const extra = Math.max(0, stdio.length - 3);
   const cwd = spawnOptions.cwd ?? process.cwd();
+  const discovery = isCodexDiscoveryMode(ownershipMode);
+  if (
+    discovery &&
+    (deadlineNs === undefined || !isCodexMcpQuery(argumentsList, cwd))
+  )
+    throw ownedError(
+      "Owned Codex configuration query is invalid.",
+      "ERR_EXECUTION_PROCESS_UNVERIFIABLE",
+      undefined,
+      createOwnershipDiagnostic("launcher-setup"),
+    );
+  if (
+    ownershipMode === "codex-storage-retirement" &&
+    (file !== SCRATCH_EXECUTABLE_FD_PATH ||
+      cwd !== "/" ||
+      extra !== 4 ||
+      stdio[6] !== scratchExecutableFd(scratchExecutable) ||
+      argumentsList.length !== 1 ||
+      !/^agent-runner-codex-workspace-[0-9a-f-]{36}$/u.test(argumentsList[0]))
+  )
+    throw ownedError(
+      "Owned scratch directory move is invalid.",
+      "ERR_EXECUTION_PROCESS_UNVERIFIABLE",
+      undefined,
+      createOwnershipDiagnostic("launcher-setup"),
+    );
+  const remainingMs = () => {
+    if (deadlineNs === undefined) return 10_000;
+    const remaining = BigInt(deadlineNs) - monotonicNow();
+    return remaining <= 0n ? 0 : Number((remaining + 999_999n) / 1_000_000n);
+  };
   const launcher = resolveLauncher(cwd, {
     ownershipMode,
+    ...(discovery ? { remainingMs } : {}),
   });
+  signal?.throwIfAborted();
+  if (discovery && remainingMs() <= 0) throw preparationDeadlineError();
   let ownerToken = randomUUID();
   const child = spawn(
     launcher.file,
@@ -1168,7 +1360,7 @@ export function spawnOwnedProcess(file, argumentsList = [], options = {}) {
       ...launcher.arguments,
       String(descendantGraceMs),
       file,
-      JSON.stringify(argumentsList),
+      encodeOwnedArguments(argumentsList),
       String(extra),
       ownerToken,
       deadlineNs ?? "-",
@@ -1194,6 +1386,10 @@ export function spawnOwnedProcess(file, argumentsList = [], options = {}) {
   const observedProcesses = new Map();
   let ownershipHandedOff = false;
   let startRequested = false;
+  let launcherRetiredBeforeRelease = false;
+  Object.defineProperty(child, "ownedLauncherRetiredBeforeRelease", {
+    get: () => launcherRetiredBeforeRelease,
+  });
   const diagnostic = (site, inspection = null, branch = null) =>
     safeDiagnostic(site, {
       startRequested,
@@ -1301,12 +1497,14 @@ export function spawnOwnedProcess(file, argumentsList = [], options = {}) {
     return true;
   };
   let abort;
+  let deadlineTimer;
   child.ownedCompletion = new Promise((resolve, reject) => {
     let registered = false;
     let registration = null;
     let failure = null;
     let supervision = null;
     let settled = false;
+    let payloadEvidence = false;
     const finish = async () => {
       if (settled || (!closed && terminationFailure === null)) return;
       clearTimeout(terminationTimer);
@@ -1321,6 +1519,7 @@ export function spawnOwnedProcess(file, argumentsList = [], options = {}) {
       settled = true;
       clearTimeout(terminationTimer);
       clearTimeout(terminationFailureTimer);
+      clearTimeout(deadlineTimer);
       signal?.removeEventListener("abort", abort);
       child.removeListener("message", onMessage);
       if (!closed) {
@@ -1369,6 +1568,14 @@ export function spawnOwnedProcess(file, argumentsList = [], options = {}) {
           return;
         }
       }
+      // Close and the parent-owned release fence attest non-start even when
+      // registration failed. Preserve the classified completion error.
+      launcherRetiredBeforeRelease =
+        Number.isSafeInteger(child.pid) &&
+        child.pid > 0 &&
+        !startRequested &&
+        !payloadEvidence &&
+        containmentFailure === null;
       if (failure !== null) {
         reject(failure);
         return;
@@ -1422,6 +1629,7 @@ export function spawnOwnedProcess(file, argumentsList = [], options = {}) {
     const onMessage = async (message) => {
       if (closed || settled) return;
       if (!validSupervisorFrame(message)) {
+        payloadEvidence = true;
         failure ??= ownedError(
           "Owned process supervision frame is invalid.",
           "ERR_EXECUTION_PROCESS_UNVERIFIABLE",
@@ -1431,7 +1639,8 @@ export function spawnOwnedProcess(file, argumentsList = [], options = {}) {
         child.kill("SIGKILL");
         return;
       }
-      if (message?.type === "preparation-expired") {
+      if (message.type !== "ready") payloadEvidence = true;
+      if (message.type === "preparation-expired") {
         child.ownedPreparationExpired = true;
         terminationRequested = true;
         // Start may already be requested: the supervisor checks its deadline
@@ -1524,6 +1733,9 @@ export function spawnOwnedProcess(file, argumentsList = [], options = {}) {
         // Native samples cross the boundary only in validated diagnostics.
         const { inspection: _inspection, ...outcomeFrame } = message;
         supervision = outcomeFrame;
+        // A later termination request cannot reclassify this target status.
+        if (startRequested && !terminationRequested)
+          child.ownedOutcomeBeforeTermination = outcomeFrame.outcome;
         if (message.inspectionComplete !== true) {
           failure ??= ownedError(
             "Owned process descendants are unverifiable.",
@@ -1625,6 +1837,10 @@ export function spawnOwnedProcess(file, argumentsList = [], options = {}) {
     signal?.addEventListener("abort", abort, { once: true });
     if (signal?.aborted) abort();
   });
+  if (discovery) {
+    deadlineTimer = setTimeout(() => child.kill("SIGTERM"), remainingMs());
+    deadlineTimer.unref();
+  }
   return child;
 }
 

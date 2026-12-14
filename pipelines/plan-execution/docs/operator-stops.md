@@ -89,10 +89,24 @@ terminal and inspectable, and every resume path rejects it. A settled pause
 accepts only a fresh cancellation at its current revision; until reconciliation
 validation accepts that pending cancellation over the preserved pause checkpoint,
 which reconciliation wraps once as `operator_canceled` without provider work.
+If a compatible answer returned execution to `IMPLEMENT`, cancellation retains
+the primary finding payloads backed by that step's clean-confirmation history.
+Cancellation during answer recovery also preserves the transcript binding,
+pending compatibility state, deferred disputes, and any spent Arbiter direction
+for inspection.
 
 Writable partial changes advance the baseline only after index, history/ref,
 remote, identity, and input checks pass. They invalidate dependent candidate,
 finalization, and confirmation evidence and charge actual correction work once.
+A stop racing a
+[proven writable native loss](recovery.md#proven-writable-native-loss)
+retains the independent evidence on the interrupted attempt before generic
+attempt retirement, including when the live execution owner first discovers
+the stop during lease release. Certified history settles the underlying `FAILED`
+checkpoint using the same baseline, reservation and accounting rules, before
+restatement or redispatch. Saved snapshot-race and workspace blockers and
+stop-boundary failures keep precedence. An operator pause wraps `FAILED`
+and its action-free resume restores that terminal checkpoint.
 A consumed commit remains verification-only during reconciliation, even when
 its effect races the request. A verified commit SHA and step advancement are
 recorded atomically with the stop outcome; resume never reinvokes that consumed
@@ -161,3 +175,18 @@ prepared effects remain uninvoked during stop reconciliation, and consumed
 effects remain verification-only even when invocation never began.
 Successful verification resolves a provisional commit-verification failure;
 its earlier diagnostic remains in history while unrelated blockers stay intact.
+
+## Frozen-check change requests
+
+An immediate stop recorded before certification of a valid
+[frozen-check change request](finalization.md#frozen-check-change-requests)
+keeps ordinary reconciliation; the uncertified reply grants nothing. A deferred
+stop permits certification. Once certified, stop reconciliation verifies the
+quiescent persisted boundary, clears only the bound provider episodes, and
+settles the certificate state-only ahead of configuration, workspace and workflow
+reconciliation. The exact blocker is wrapped once as `operator_paused` or
+`operator_canceled` with a quiescent settlement. A null resume of that pause
+only restores the blocker. Cancellation of a published blocker wraps it once
+in terminal `CANCELED`.
+Directory inspection keeps the blocker on verified drift, and an unverified
+inspection failure fails closed without replacing it.

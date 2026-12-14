@@ -17,6 +17,7 @@ import {
 import {
   APPLICABILITY_BATCH_SCHEMA,
   REPOSITORY_DISCOVERY_SCHEMA,
+  SINGLETON_APPLICABILITY_SCHEMA,
 } from "../src/bootstrap-unit-schemas.js";
 import {
   bootstrapScopeFor,
@@ -1335,7 +1336,9 @@ const correctionBatch = (request, capabilityRequirements) => ({
   result: {
     status: "CATALOG_CORRECTION_REQUIRED",
     unitId: supplied(request).unitId,
-    assignments: [],
+    ...(request.schema === APPLICABILITY_BATCH_SCHEMA
+      ? { assignments: [] }
+      : {}),
     missingCommands: [],
     missingInfrastructure: [],
     capabilityRequirements,
@@ -1343,11 +1346,13 @@ const correctionBatch = (request, capabilityRequirements) => ({
   },
 });
 // Simulate the saved bytes of a version-39 run: stored reports lack a basis and
-// the unfinished catalog is self-consistent with those exact bytes.
+// the unfinished catalog is self-consistent with those exact bytes. Such work
+// predates the singleton contract and therefore persists no response contract.
 function legacyBootstrap(state, pending) {
   const legacyState = structuredClone(state);
   const progress = legacyState.bootstrapProgress.worker;
   if (pending) {
+    delete progress.work.applicability;
     progress.work.catalogCorrection.capabilityRequirements =
       progress.work.catalogCorrection.capabilityRequirements.map(withoutBasis);
     return legacyState;
@@ -1369,6 +1374,7 @@ function legacyBootstrap(state, pending) {
         },
         limits,
         correctionAttempt,
+        { legacy: true },
       ),
     ),
   );
@@ -1405,7 +1411,16 @@ for (const pending of [false, true]) {
         finalizationPassed(),
       ],
       onRoleRun(role, request) {
-        if (request.schema !== APPLICABILITY_BATCH_SCHEMA || reported) return;
+        if (
+          ![
+            APPLICABILITY_BATCH_SCHEMA,
+            SINGLETON_APPLICABILITY_SCHEMA,
+          ].includes(request.schema) ||
+          reported
+        )
+          return;
+        // Saved version-39 work replays the assignment contract after reload.
+        if (reloaded) assert.equal(request.schema, APPLICABILITY_BATCH_SCHEMA);
         if (!pending && !reloaded) return;
         reported = true;
         if (!pending) {
@@ -1568,10 +1583,10 @@ test("inherited basis-less rows are canonicalized only as exact assigned-executo
   // Catalog continuation keeps the saved discovery bytes.
   const base = scope();
   let work = createBootstrapWork(base, discovery([legacyRow]), limits, 0);
+  // One-step work uses the singleton correction, which carries no assignments.
   const correction = (reports) => ({
     status: "CATALOG_CORRECTION_REQUIRED",
     unitId: work.units[0].id,
-    assignments: [],
     missingCommands: [],
     missingInfrastructure: [],
     capabilityRequirements: reports,

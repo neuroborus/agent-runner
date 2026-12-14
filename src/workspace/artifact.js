@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { once } from "node:events";
 import { constants } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { Worker } from "node:worker_threads";
@@ -8,6 +7,7 @@ import {
   assertBindings,
   assertSafe,
   identity,
+  metadata,
   observation,
   openDirectory,
   same,
@@ -108,24 +108,50 @@ async function observeDirectory(path, destination, temporary) {
     execArgv: [],
     env: {},
   });
-  const stopped = new Promise((_resolve, reject) => {
-    worker.once("error", reject);
-    worker.once("exit", () =>
-      reject(new Error("Report readback observer stopped.")),
-    );
+  // Replies settle directly because Node drains a complete reply before exit.
+  let pending = null;
+  let failure = null;
+  const fail = (cause) => {
+    failure ??= cause;
+    const slot = pending;
+    pending = null;
+    slot?.reject(failure);
+  };
+  const message = (accept) =>
+    failure
+      ? Promise.reject(failure)
+      : new Promise((resolve, reject) => {
+          pending = { accept, resolve, reject };
+        });
+  worker.on("message", (value) => {
+    const slot = pending;
+    if (!slot)
+      return fail(new Error("Unexpected report readback observer reply."));
+    if (!slot.accept(value))
+      return fail(new Error("Invalid report readback observer reply."));
+    pending = null;
+    slot.resolve(value);
   });
-  stopped.catch(() => {});
-  const message = async () =>
-    (await Promise.race([once(worker, "message"), stopped]))[0];
+  worker.on("error", fail);
+  worker.once("exit", () =>
+    fail(new Error("Report readback observer stopped.")),
+  );
   try {
-    await message();
+    await message((value) => value === null);
   } catch (cause) {
     await worker.terminate();
     throw cause;
   }
   return {
     collect: () => {
-      const result = message();
+      const result = message(
+        (value) =>
+          value !== null &&
+          typeof value === "object" &&
+          typeof value.changed === "boolean" &&
+          typeof value.temporaryOnly === "boolean" &&
+          (!value.temporaryOnly || value.changed),
+      );
       Atomics.store(closing, 0, 1);
       Atomics.notify(closing, 0);
       return result;
@@ -205,7 +231,7 @@ export async function reportArtifact(
     assertAuthorized,
   } = {},
 ) {
-  const { path, temporaryPath, content, expectedHash } = request;
+  const { path, temporaryPath, content, expectedHash, intendedHash } = request;
   assertSafe(
     inspection.artifactPaths.includes(path) &&
       inspection.artifactPaths.includes(temporaryPath) &&
@@ -263,19 +289,100 @@ export async function reportArtifact(
       entryRace(() => fs.lstat(temporary, { bigint: true }), "ENOENT"),
     );
   let observer = null;
-  try {
-    await guard();
-    const current = await readDestination();
-    await assertCurrent?.(current);
-    if (inspectOnly) {
+  async function guardedReadback(assertReadback) {
+    // Compare complete entry observations, not only identity and bytes: a
+    // directory-entry change of the accepted inode alters its change time or
+    // links, so equal observations bound one stable readback interval.
+    const destination = async () => {
+      let entry = null;
+      const file = await readDestination(async () => {
+        entry = await targetStat();
+        return entry;
+      });
+      return file && { ...file, entry: observation(entry) };
+    };
+    // Equal stat samples cannot exclude entry changes within one timestamp
+    // tick, so kernel notifications for the parent bind the readback interval.
+    // Any closing notification refuses the receipt; an observer that cannot
+    // start or fails refuses it generically.
+    observer = await observeDirectory(
+      parent.anchor,
+      basename(path),
+      basename(temporaryPath),
+    );
+    // The pinned parent's own observation also brackets every readback lookup.
+    const directory = async () =>
+      observation(await parent.handle.stat({ bigint: true }));
+    const opened = await directory();
+    const published = await destination();
+    await assertReadback(published);
+    // Bracket each temporary absence observation, including the one after the
+    // destination reread, within that stable destination interval.
+    const temporaryAbsent = async () =>
       assertSafe(
-        (await readTemporary()) === null,
+        (await (inspectOnly ? metadata(fs, temporary) : readTemporary())) ===
+          null,
         "Unexpected report temporary exists.",
         TEMPORARY_CONFLICT,
       );
+    const destinationUnchanged = async () =>
+      assertSafe(
+        same(await destination(), published),
+        "Report destination changed during readback.",
+        REPORT_CHANGED,
+      );
+    await temporaryAbsent();
+    await destinationUnchanged();
+    await temporaryAbsent();
+    await destinationUnchanged();
+    const closed = await directory();
+    // Linux directory iteration takes the pinned parent's inode lock, so a
+    // fresh read waits for entry mutations that still have notifications to
+    // queue. One batch suffices because the entries themselves are irrelevant.
+    try {
+      const stream = await fs.opendir(parent.anchor, { bufferSize: 1 });
+      try {
+        await stream.read();
+      } finally {
+        await stream.close();
+      }
+    } catch (cause) {
       await guard();
+      throw cause;
+    }
+    const { changed, temporaryOnly } = await observer.collect();
+    if (changed || !same(closed, opened)) {
+      // Classify a closing change with drift first, then custody, then bytes.
+      // A notification for the temporary alone stays a custody conflict.
+      await guard();
+      await temporaryAbsent();
+      await destinationUnchanged();
+      assertSafe(
+        false,
+        "Report directory changed during readback.",
+        temporaryOnly ? TEMPORARY_CONFLICT : REPORT_CHANGED,
+      );
+    }
+    await guard();
+    return published;
+  }
+  try {
+    await guard();
+    if (inspectOnly) {
+      const current = await guardedReadback((file) => {
+        const actual = file?.contentHash ?? null;
+        if (expectedHash !== undefined)
+          assertSafe(
+            actual === expectedHash,
+            "Report destination does not match the last verified publication.",
+            actual === intendedHash ? TEMPORARY_CONFLICT : REPORT_CHANGED,
+          );
+        return assertCurrent?.(file);
+      });
       return { path, contentHash: current?.contentHash ?? null };
     }
+    const current = await readDestination();
+    await assertCurrent?.(current);
     const desired = hash(content);
     const currentHash = current?.contentHash ?? null;
     let publishedIdentity = current?.identity;
@@ -389,84 +496,13 @@ export async function reportArtifact(
     }
     await parent.handle.sync();
     await guard();
-    // Compare complete entry observations, not only identity and bytes: a
-    // directory-entry change of the accepted inode alters its change time or
-    // links, so equal observations bound one stable readback interval.
-    const destination = async () => {
-      let entry = null;
-      const file = await readDestination(async () => {
-        entry = await targetStat();
-        return entry;
-      });
-      return file && { ...file, entry: observation(entry) };
-    };
-    // Equal stat samples cannot exclude entry changes within one timestamp
-    // tick, so kernel notifications for the parent bind the readback interval.
-    // Any closing notification refuses the receipt; an observer that cannot
-    // start or fails refuses it generically.
-    observer = await observeDirectory(
-      parent.anchor,
-      basename(path),
-      basename(temporaryPath),
-    );
-    // The pinned parent's own observation also brackets every readback lookup.
-    const directory = async () =>
-      observation(await parent.handle.stat({ bigint: true }));
-    const opened = await directory();
-    const published = await destination();
-    assertSafe(
-      published?.contentHash === desired &&
-        same(published.identity, publishedIdentity),
-      "Report publication readback failed.",
-      REPORT_CHANGED,
-    );
-    // Bracket each temporary absence observation, including the one after the
-    // destination reread, within that stable destination interval.
-    const temporaryAbsent = async () =>
+    const published = await guardedReadback((file) => {
       assertSafe(
-        (await readTemporary()) === null,
-        "Report temporary exists after publication.",
-        TEMPORARY_CONFLICT,
-      );
-    const destinationUnchanged = async () =>
-      assertSafe(
-        same(await destination(), published),
-        "Report destination changed during readback.",
+        file?.contentHash === desired && same(file.identity, publishedIdentity),
+        "Report publication readback failed.",
         REPORT_CHANGED,
       );
-    await temporaryAbsent();
-    await destinationUnchanged();
-    await temporaryAbsent();
-    await destinationUnchanged();
-    const closed = await directory();
-    // Linux directory iteration takes the pinned parent's inode lock, so a
-    // fresh read waits for entry mutations that still have notifications to
-    // queue. One batch suffices because the entries themselves are irrelevant.
-    try {
-      const stream = await fs.opendir(parent.anchor, { bufferSize: 1 });
-      try {
-        await stream.read();
-      } finally {
-        await stream.close();
-      }
-    } catch (cause) {
-      await guard();
-      throw cause;
-    }
-    const { changed, temporaryOnly } = await observer.collect();
-    if (changed || !same(closed, opened)) {
-      // Classify a closing change with drift first, then custody, then bytes.
-      // A notification for the temporary alone stays a custody conflict.
-      await guard();
-      await temporaryAbsent();
-      await destinationUnchanged();
-      assertSafe(
-        false,
-        "Report directory changed during readback.",
-        temporaryOnly ? TEMPORARY_CONFLICT : REPORT_CHANGED,
-      );
-    }
-    await guard();
+    });
     return {
       path,
       contentHash: desired,

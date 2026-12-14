@@ -19,6 +19,18 @@ const FILE_KEYS = [
   "uid",
 ];
 export const sameFile = (a, b) => FILE_KEYS.every((key) => a[key] === b[key]);
+// Unlinking by a rename over the path changes only the link count and ctime.
+const UNLINKED_KEYS = ["dev", "ino", "mode", "size", "mtimeNs", "uid"];
+const isUnlinked = (before, actual) =>
+  actual.nlink === 0n &&
+  UNLINKED_KEYS.every((key) => actual[key] === before[key]);
+
+// Keeps the public payload code; only the projection reader retries on it.
+function replaced(message) {
+  const error = new RuntimePayloadError(message);
+  error.inputReplaced = true;
+  return error;
+}
 
 export function assertOwned(metadata, mode) {
   if (
@@ -119,39 +131,111 @@ export async function bindDirectory(
   }
 }
 
-export async function readRegular(path, maximum = 64 * 1024 * 1024) {
+// Read up to `buffer.length` bytes from offset 0, stopping only at end of file.
+async function readAt(handle, buffer) {
+  let offset = 0;
+  while (offset < buffer.length) {
+    const { bytesRead } = await handle.read(
+      buffer,
+      offset,
+      buffer.length - offset,
+      offset,
+    );
+    if (bytesRead === 0) break;
+    offset += bytesRead;
+  }
+  return offset;
+}
+
+// An observed input that disappears has changed; it is not an absent input.
+async function present(operation) {
+  try {
+    return await operation();
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    throw new RuntimePayloadError("Runtime input disappeared while reading.");
+  }
+}
+
+// A rename over the path links another file there and unlinks the opened inode
+// in one step. Prove it from fresh observations: the path names another
+// regular file, and the opened inode has no link, keeps its identity, size and
+// mtime, and still holds exactly the captured bytes. The first descriptor and
+// path observations (`after`, `first`) must each be unchanged or consistent
+// with that rename; one that already proves an in-place change cannot be
+// excused by any later observation.
+async function replacedDuringRead(path, handle, before, bytes, after, first) {
+  if (
+    !(sameFile(before, after) || isUnlinked(before, after)) ||
+    !(
+      sameFile(before, first) ||
+      first.dev !== before.dev ||
+      first.ino !== before.ino
+    )
+  )
+    return false;
+  const current = await lstat(path, { bigint: true }).catch(() => null);
+  const retired = await handle.stat({ bigint: true });
+  if (
+    !current?.isFile() ||
+    (current.dev === before.dev && current.ino === before.ino) ||
+    !isUnlinked(before, retired)
+  )
+    return false;
+  const held = Buffer.alloc(bytes.length + 1);
+  return (
+    (await readAt(handle, held)) === bytes.length &&
+    held.subarray(0, bytes.length).equals(bytes)
+  );
+}
+
+// A failure carries `inputReplaced` only when this read proves that the path
+// was atomically replaced: the opened inode differs from the inspected one, or
+// the read inode was retired unchanged as `replacedDuringRead` requires. Any
+// in-place change or disappearance fails as an ordinary payload error.
+// `onBoundary(stage)` observes the `opened`, `read` and `inspected` stages.
+export async function readRegular(
+  path,
+  maximum = 64 * 1024 * 1024,
+  { onBoundary } = {},
+) {
   const before = await lstat(path, { bigint: true });
   if (!before.isFile() || before.nlink !== 1n || before.size > BigInt(maximum))
     throw new RuntimePayloadError(
       "Runtime input is not a bounded, unlinked regular file.",
     );
-  const handle = await open(path, FILE_FLAGS);
+  const handle = await present(() => open(path, FILE_FLAGS));
   try {
-    if (!sameFile(before, await handle.stat({ bigint: true })))
+    await onBoundary?.("opened");
+    const opened = await handle.stat({ bigint: true });
+    if (opened.dev !== before.dev || opened.ino !== before.ino)
+      throw replaced("Runtime input was replaced before reading.");
+    // An inode retired after open is read and proved like a later replacement.
+    if (!sameFile(before, opened) && !isUnlinked(before, opened))
       throw new RuntimePayloadError("Runtime input changed before reading.");
     const bytes = Buffer.alloc(Number(before.size));
-    let offset = 0;
-    while (offset < bytes.length) {
-      const { bytesRead } = await handle.read(
-        bytes,
-        offset,
-        bytes.length - offset,
-        offset,
+    if ((await readAt(handle, bytes)) < bytes.length)
+      throw new RuntimePayloadError(
+        "Runtime input was truncated while reading.",
       );
-      if (bytesRead === 0)
-        throw new RuntimePayloadError(
-          "Runtime input was truncated while reading.",
-        );
-      offset += bytesRead;
-    }
-    if ((await handle.read(Buffer.alloc(1), 0, 1, offset)).bytesRead !== 0)
+    if ((await handle.read(Buffer.alloc(1), 0, 1, bytes.length)).bytesRead)
       throw new RuntimePayloadError("Runtime input grew while reading.");
-    if (
-      !sameFile(before, await handle.stat({ bigint: true })) ||
-      !sameFile(before, await lstat(path, { bigint: true }))
-    )
-      throw new RuntimePayloadError("Runtime input changed while reading.");
-    return { bytes, metadata: before };
+    await onBoundary?.("read");
+    const after = await handle.stat({ bigint: true });
+    await onBoundary?.("inspected");
+    const current = await present(() => lstat(path, { bigint: true }));
+    if (sameFile(before, after) && sameFile(before, current))
+      return { bytes, metadata: before };
+    throw (await replacedDuringRead(
+      path,
+      handle,
+      before,
+      bytes,
+      after,
+      current,
+    ))
+      ? replaced("Runtime input was replaced while reading.")
+      : new RuntimePayloadError("Runtime input changed while reading.");
   } finally {
     await handle.close();
   }

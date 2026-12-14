@@ -44,6 +44,16 @@ These are requirements for writing and reviewing tests:
   cheaply. Give it explicit slow-tier ownership and invocation rules in
   `docs/TESTING.md`; ordinary finalization must not run it repeatedly. An unrun
   slow check is not a pass. Live provider tests remain opt-in.
+- Pruning is an active duty: review suites periodically and every existing test
+  you touch, prioritizing slow suites and heavy fast tests. Every expensive test
+  MUST name the concrete unique failure or observable contract it protects.
+- Delete low-value repetitions. Collapse equivalent mode, role, envelope,
+  fixture and lexical combinations to representative cases, shrink fixture
+  inputs to the smallest working witness, and rely on focused or injected
+  boundary coverage that already protects the same guarantee. Keep distinct
+  failures and side-effect, custody, restart and isolation guarantees.
+- While safe removal is available, prefer it over new broad repeat runs and
+  over launcher, gate or other infrastructure changes.
 - Run the affected coverage and every required gate; required gates stay
   mandatory. Repeat broad or expensive runs, including during finalization,
   only for a concrete unresolved risk. Report actual outcomes and elapsed times.

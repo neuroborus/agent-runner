@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   link,
@@ -15,6 +16,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
+import { promisify } from "node:util";
 import { gzipSync } from "node:zlib";
 
 import { assembleRelease } from "../scripts/assemble-release.js";
@@ -234,6 +236,28 @@ test("assembly materializes the locked production graph with no checkout links o
     await readFile(join(release.packagePath, "docs/OPERATOR_GUIDE.md"), "utf8"),
     "# Complete synthetic guide\n",
   );
+});
+
+test("assembly emits the canonical manifest mode under a restrictive caller umask", async (t) => {
+  const f = await fixture(t);
+  const assembler = new URL("../scripts/assemble-release.js", import.meta.url)
+    .href;
+  const script = `process.umask(0o077);
+const { assembleRelease } = await import(process.argv[1]);
+await assembleRelease({ projectPath: process.argv[2], outputPath: process.argv[3] });`;
+  await promisify(execFile)(process.execPath, [
+    "--input-type=module",
+    "--eval",
+    script,
+    assembler,
+    f.root,
+    f.outputPath,
+  ]);
+  assert.equal((await lstat(f.outputPath)).mode & 0o777, 0o700);
+  const path = join(f.outputPath, "package/release-manifest.json");
+  assert.equal((await lstat(path)).mode & 0o777, 0o644);
+  const bytes = await readFile(path, "utf8");
+  assert.equal(bytes, JSON.stringify(JSON.parse(bytes), null, 2) + "\n");
 });
 
 test("assembly rejects drift, missing resources, links, unsafe output and publication metadata", async (t) => {

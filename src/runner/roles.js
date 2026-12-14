@@ -45,7 +45,7 @@ const ACCESS_CAPABILITIES = Object.freeze({
 });
 const ACCESS_ORDER = Object.freeze(Object.keys(ACCESS_CAPABILITIES));
 
-function roleAccess(pipeline, role, workspacePolicy) {
+export function roleAccess(pipeline, role, workspacePolicy) {
   const access =
     pipeline.resolveRoleAccess?.({ role, workspacePolicy }) ??
     (pipeline.roleAccess === undefined
@@ -256,6 +256,16 @@ async function runAdapter(adapter, backend, request, providers, naming) {
       .filter((key) => typeof request[key] === "function")
       .map((key) => [key, guard(request[key])]),
   );
+  if (request.onNativeAttemptSettled !== undefined) {
+    const settled = guard(request.onNativeAttemptSettled);
+    callbacks.onNativeAttemptSettled = (attempt, failure) =>
+      settled(
+        attempt,
+        failure === undefined
+          ? undefined
+          : normalizeAdapterFailure(backend, failure, providers),
+      );
+  }
   const namedRequest = sessionNamingRequest(
     naming.run,
     naming.pipeline,

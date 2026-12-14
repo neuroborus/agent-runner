@@ -1,6 +1,7 @@
 import { join } from "node:path";
 
 import {
+  PENDING_PUBLICATION,
   publishExclusiveFile,
   readOptionalPublishedText,
   readStableText,
@@ -101,17 +102,17 @@ async function readLease(
   description,
   invalidLeaseCode,
   includeRunId,
+  observe,
 ) {
-  const source = await readOptionalPublishedText(filePath);
-  return source === null
-    ? null
-    : parseLease(
-        source,
-        expectedRunId,
-        description,
-        invalidLeaseCode,
-        includeRunId,
-      );
+  const source = await readOptionalPublishedText(filePath, { observe });
+  if (source === null || source === PENDING_PUBLICATION) return source;
+  return parseLease(
+    source,
+    expectedRunId,
+    description,
+    invalidLeaseCode,
+    includeRunId,
+  );
 }
 
 export function createLeaseManager({
@@ -149,13 +150,19 @@ export function createLeaseManager({
     return requireMatchingRunId ? runId : null;
   }
 
-  function readManagedLease(filePath, runId, description = leaseDescription) {
+  function readManagedLease(
+    filePath,
+    runId,
+    description = leaseDescription,
+    observe = false,
+  ) {
     return readLease(
       filePath,
       expectedRunId(runId),
       description,
       invalidLeaseCode,
       includeRunId,
+      observe,
     );
   }
 
@@ -478,11 +485,15 @@ export function createLeaseManager({
     });
   }
 
-  async function inspect(runDirectory, runId) {
+  async function inspect(runDirectory, runId, { observe = false } = {}) {
     const record = await readManagedLease(
       join(runDirectory, leaseFilename),
       runId,
+      leaseDescription,
+      observe,
     );
+    if (record === PENDING_PUBLICATION)
+      return Object.freeze({ status: "unverifiable" });
     return record === null
       ? null
       : Object.freeze({ ...record, status: await inspectOwner(record) });
@@ -497,9 +508,10 @@ export function createLeaseManager({
         });
       metadata.busy = true;
       try {
-        await assertLeaseFile(metadata);
-        const result = await operation(metadata);
-        await assertLeaseFile(metadata);
+        const assertCurrent = () => assertLeaseFile(metadata);
+        await assertCurrent();
+        const result = await operation(metadata, assertCurrent);
+        await assertCurrent();
         return result;
       } finally {
         metadata.busy = false;

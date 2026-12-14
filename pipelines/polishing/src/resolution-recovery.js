@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 
 import {
+  isLegacyStagnationTurn,
   originalResolutionCheckpoint,
   RESOLUTION_CORRECTION_CHECKPOINT,
   upgradeLegacyResolutionCorrection,
@@ -8,9 +9,66 @@ import {
 
 const provenBackoffs = new WeakSet();
 const provenExpiries = new WeakMap();
+const legacyStagnationStarts = new WeakMap();
+const configurationRefusals = new WeakSet();
 const RESTATEMENT_BOUNDARY_SCHEMA_VERSION = 28;
+const RESTATEMENT_TURN = Object.freeze({ role: "worker", phase: "polish" });
 
-export async function prepareResolutionRecovery(run, history) {
+export async function preparePolishingRecovery(run, history) {
+  legacyStagnationStarts.delete(run);
+  configurationRefusals.delete(run);
+  const restatement = run.pipelineState.polishReportRestatement;
+  if (restatement?.stage === "consumed" && restatement.startedAfter !== null) {
+    await preparePolishRestatementRecovery(
+      run,
+      history,
+      restatement.startedAfter,
+    );
+    return;
+  }
+  if (!isLegacyStagnationTurn(run.pipelineState, run.activeTurn)) {
+    await prepareResolutionRecovery(run, history);
+    return;
+  }
+  const start = history.activeTurnStart;
+  if (
+    start?.pipelineStateVersion < 26 &&
+    (start.pipelineState === null ||
+      isLegacyStagnationTurn(start.pipelineState, run.activeTurn))
+  )
+    legacyStagnationStarts.set(run, start.previousRevision);
+}
+
+export function legacyStagnationStart(run) {
+  return legacyStagnationStarts.get(run);
+}
+
+// Trusts only state-preserving Runner refusal evidence journaled for the
+// started restatement turn.
+async function preparePolishRestatementRecovery(run, history, startedAfter) {
+  const omit = ({ revision: _revision, updatedAt: _updatedAt, ...state }) =>
+    state;
+  let previous = null;
+  for await (const { state, activity } of history.events) {
+    if (
+      previous !== null &&
+      state.revision > startedAfter + 1 &&
+      activity?.actor === "runner" &&
+      activity.phase === "configuration" &&
+      activity.kind === "refused-during-custody" &&
+      isDeepStrictEqual(state.activeTurn, RESTATEMENT_TURN) &&
+      isDeepStrictEqual(omit(previous), omit(state))
+    )
+      configurationRefusals.add(run);
+    previous = state;
+  }
+}
+
+export function hasRecordedConfigurationRefusal(run) {
+  return configurationRefusals.has(run);
+}
+
+async function prepareResolutionRecovery(run, history) {
   provenBackoffs.delete(run);
   provenExpiries.delete(run);
   const { resolutionCorrection: correction, repositoryBaseline } =

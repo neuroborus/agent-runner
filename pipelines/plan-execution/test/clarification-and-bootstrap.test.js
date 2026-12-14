@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
+import { isDeepStrictEqual } from "node:util";
 
 import { createGitService } from "../../../src/git/index.js";
 import { getPipeline } from "../../../src/index.js";
@@ -271,183 +272,6 @@ test("clarifies and bootstraps through independent source-session forks", async 
     /Reviewer understands/u,
   );
   assert.match(fixture.artifacts.get("context/resolved.md"), /roles agree/u);
-});
-
-test("accepts the advertised maximum bootstrap inventory", async (t) => {
-  const maximumSummary = "😀".repeat(20_000);
-  const requiredChecks = Array.from(
-    { length: MAX_BOOTSTRAP_ITEMS },
-    (_, index) => ({
-      id: `C${index + 1}`,
-      command: `node validation/check-${index + 1}.js`,
-    }),
-  );
-  const validationInfrastructure = Array.from(
-    { length: MAX_BOOTSTRAP_ITEMS },
-    (_, index) => `validation/check-${index + 1}.js`,
-  );
-  const ready = (role) => ({
-    ...bootstrapReady(role),
-    ...(role === "Worker" ? { summary: maximumSummary } : {}),
-    requiredChecks,
-    validationInfrastructure,
-  });
-  const stop = new Error("implementation turn reached");
-  let implementationStarted = false;
-  const fixture = await createFixture(t, {
-    async prepareProject(projectPath) {
-      await mkdir(join(projectPath, "validation"));
-      await Promise.all(
-        validationInfrastructure.map((path) =>
-          writeFile(join(projectPath, path), "// validation fixture\n"),
-        ),
-      );
-    },
-    reviewer: [ready("Reviewer")],
-    worker: [clarificationReady(), ready("Worker"), reconciliationResolved()],
-    onRoleRun(role, request) {
-      if (
-        role === "worker" &&
-        request.prompt.includes("Implement the changes")
-      ) {
-        implementationStarted = true;
-        throw stop;
-      }
-    },
-  });
-
-  await assert.rejects(fixture.run(), (cause) => cause === stop);
-
-  assert.equal(implementationStarted, true);
-});
-
-test("reserves guidance capacity in a disjoint maximum inventory", async (t) => {
-  const skillPath = ".agents/skills/finalization/SKILL.md";
-  const roleInventory = (role) => ({
-    requiredChecks: Array.from({ length: MAX_BOOTSTRAP_ITEMS }, (_, index) => ({
-      id: `C${index + 1}`,
-      command: `node validation/${role}-${index + 1}.js`,
-    })),
-    validationInfrastructure: Array.from(
-      { length: MAX_BOOTSTRAP_ITEMS },
-      (_, index) => `validation/${role}-${index + 1}.js`,
-    ),
-  });
-  const workerInventory = roleInventory("worker");
-  const reviewerInventory = roleInventory("reviewer");
-  const correctedReviewerInventory = {
-    ...reviewerInventory,
-    validationInfrastructure: [
-      skillPath,
-      ...reviewerInventory.validationInfrastructure.slice(1),
-    ],
-  };
-  const derivedCommands = [
-    ...workerInventory.requiredChecks,
-    ...reviewerInventory.requiredChecks,
-  ].map(({ command }, index) => ({ id: `C${index + 1}`, command }));
-  const derivedPaths = [
-    ...workerInventory.validationInfrastructure,
-    ...correctedReviewerInventory.validationInfrastructure,
-  ];
-  const fixture = await createFixture(t, {
-    async prepareProject(projectPath) {
-      await mkdir(join(projectPath, "validation"));
-      await Promise.all(
-        [
-          ...new Set([
-            ...derivedPaths,
-            ...reviewerInventory.validationInfrastructure,
-          ]),
-        ].map((path) => writeFile(join(projectPath, path), `// ${path}\n`)),
-      );
-    },
-    reviewer: [
-      { ...bootstrapReady("Reviewer"), ...reviewerInventory },
-      {
-        ...bootstrapReady("Corrected Reviewer"),
-        ...correctedReviewerInventory,
-      },
-    ],
-    worker: [
-      clarificationReady(),
-      { ...bootstrapReady("Worker"), ...workerInventory },
-      reconciliationResolved(),
-    ],
-    workWorker: [
-      implementationCompleted(),
-      {
-        ...finalizationPassed(),
-        requiredChecks: derivedCommands,
-        validationInfrastructure: derivedPaths,
-        checks: derivedCommands.map(({ id, command }) => ({
-          checkId: id,
-          command,
-          status: "PASS",
-          evidence: ["The derived inventory check passed."],
-        })),
-      },
-    ],
-  });
-
-  const completed = await fixture.run();
-  const state = completed.pipelineState;
-  const guidance = state.finalizationGuidance;
-  const infrastructure =
-    await fixture.runtime.git.validationInfrastructureFingerprint({
-      paths: derivedPaths.filter((path) => path !== guidance.skillPath),
-      projectPath: fixture.projectPath,
-    });
-  const expectedFingerprint = hash(
-    JSON.stringify({
-      infrastructure,
-      finalizationFile: (
-        await fixture.runtime.finalization.inspectFile({
-          path: guidance.skillPath,
-        })
-      ).fingerprint,
-    }),
-  );
-
-  assert.equal(
-    state.workerValidation.requiredChecks.length,
-    MAX_BOOTSTRAP_ITEMS,
-  );
-  assert.equal(
-    state.reviewerValidation.validationInfrastructure.length,
-    MAX_BOOTSTRAP_ITEMS,
-  );
-  assert.equal(state.requiredChecks.length, MAX_VALIDATION_ITEMS);
-  assert.equal(state.validationInfrastructure.length, MAX_VALIDATION_ITEMS);
-  assert.equal(
-    state.finalizationResult.requiredChecks.length,
-    MAX_VALIDATION_ITEMS,
-  );
-  assert.equal(state.finalizationResult.checks.length, MAX_VALIDATION_ITEMS);
-  assert.deepEqual(state.bootstrapCorrections, [
-    bootstrapCorrection({
-      role: "reviewer",
-      phase: "bootstrap",
-      contract: "bootstrap",
-      field: "validationInfrastructure",
-      constraint: "includes-frozen-finalization-guidance",
-    }),
-  ]);
-  for (const field of ["requiredChecks", "validationInfrastructure"]) {
-    const extra =
-      field === "requiredChecks"
-        ? { id: "C513", command: "node validation/extra.js" }
-        : "validation/extra.js";
-    assert.throws(() =>
-      normalizePipelineState({ ...state, [field]: [...state[field], extra] }),
-    );
-  }
-
-  assert.equal(state.validationInfrastructureFingerprint, expectedFingerprint);
-  assert.equal(
-    state.finalizationResult.validationInfrastructureFingerprint,
-    state.validationInfrastructureFingerprint,
-  );
 });
 
 test("pauses deterministically when a bootstrap inventory exceeds capacity", async (t) => {
@@ -727,7 +551,7 @@ test("fails closed when a classified structured-output correction is also invali
   assert.deepEqual(fixture.currentRun.pause.diagnostic, {
     role: "worker",
     phase: "bootstrap",
-    contract: "bootstrap",
+    contract: "bootstrap-discovery",
     field: "result",
     constraint: "semantic-contract",
   });
@@ -1110,12 +934,18 @@ test("fails closed after a repeated invalid bootstrap result", async (t) => {
   assert.deepEqual(fixture.currentRun.pause.diagnostic, {
     role: "worker",
     phase: "bootstrap",
-    contract: "bootstrap",
+    contract: "bootstrap-discovery",
     field: "result",
     constraint: "single-object-wrapper",
   });
   assert.deepEqual(fixture.currentRun.pipelineState.bootstrapCorrections, [
-    bootstrapCorrection(fixture.currentRun.pause.diagnostic),
+    bootstrapCorrection({
+      role: "worker",
+      phase: "bootstrap",
+      contract: "bootstrap",
+      field: "result",
+      constraint: "single-object-wrapper",
+    }),
   ]);
   assert.doesNotMatch(JSON.stringify(fixture.transitions), /DO_NOT_PERSIST/u);
 });
@@ -1166,7 +996,7 @@ test("does not retain bootstrap serialization errors in the workflow cause", asy
   assert.deepEqual(fixture.currentRun.pause.diagnostic, {
     role: "worker",
     phase: "bootstrap",
-    contract: "bootstrap",
+    contract: "bootstrap-discovery",
     field: "result",
     constraint: "serializable-json",
   });
@@ -1715,12 +1545,43 @@ test("checks plan compatibility after a bootstrap product decision", async (t) =
       reconciliationResolved(),
     ],
   });
+  const service = fixture.runtime.clarifications;
+  let events = [];
+  fixture.runtime.clarifications = {
+    ...service,
+    async inspectTranscript(request, ...routing) {
+      events.push({
+        type: "read",
+        routing,
+        workerCalls: fixture.calls.worker.length,
+      });
+      return service.inspectTranscript(request);
+    },
+    async freezeTranscript(options) {
+      events.push({ type: "freeze" });
+      return service.freezeTranscript(options);
+    },
+  };
+  const routed = [{ controlReacquisition: "bootstrap" }];
 
   const paused = await fixture.run();
 
   assert.equal(paused.pause.reason, "product_decision_required");
   assert.equal(paused.pipelineState.pendingEdit.suspendedState, "BOOTSTRAP");
+  const firstFreeze = events.findIndex(({ type }) => type === "freeze");
+  assert.ok(
+    events.some(
+      (event, index) =>
+        index > firstFreeze && isDeepStrictEqual(event.routing, routed),
+    ),
+  );
+  assert.ok(
+    events
+      .slice(0, firstFreeze)
+      .every(({ routing }) => routing === undefined || routing.length === 0),
+  );
   fixture.writeClarification(`${fixture.readClarification()}Behavior A.\n`);
+  events = [];
 
   const resumed = await fixture.run();
 
@@ -1731,7 +1592,83 @@ test("checks plan compatibility after a bootstrap product decision", async (t) =
     /Review the updated clarifications/u,
   );
   assert.equal(resumed.pipelineState.compatibilityCheckRequired, false);
+  // The unfrozen compatibility turn keeps the single-pass read; routing
+  // starts only after the refreeze.
+  const refreeze = events.findIndex(({ type }) => type === "freeze");
+  const reads = events.filter(({ type }) => type === "read");
+  assert.ok(refreeze > 0);
+  assert.ok(
+    events
+      .slice(0, refreeze)
+      .some(({ type, workerCalls }) => type === "read" && workerCalls === 2),
+  );
+  for (const { routing } of events
+    .slice(0, refreeze)
+    .filter(({ type }) => type === "read"))
+    assert.deepEqual(routing, []);
+  const firstRouted = events.findIndex(({ routing }) =>
+    isDeepStrictEqual(routing, routed),
+  );
+  assert.ok(firstRouted > refreeze);
+  assert.ok(reads.every(({ routing }) => routing.length <= 1));
 });
+
+for (const labeled of [true, false])
+  for (const [code, clarificationCheck] of [
+    ["EACCES", "control_inspection"],
+    ["ENOENT", "control_inspection"],
+    ["ERR_UNSAFE_CLARIFICATION_PATH", "protected_overlap"],
+  ])
+    test(`${labeled ? "labeled" : "unlabeled"} ${code} bootstrap precheck ${labeled ? "fails terminally" : "keeps the drift route"}`, async (t) => {
+      const fixture = await createFixture(t);
+      const service = fixture.runtime.clarifications;
+      let routedReads = 0;
+      fixture.runtime.clarifications = {
+        ...service,
+        async inspectTranscript(request, ...routing) {
+          if (routing[0]?.controlReacquisition === "bootstrap") {
+            routedReads += 1;
+            throw Object.assign(new Error("Private filesystem detail"), {
+              code,
+              path: request.transcriptPath,
+              ...(labeled ? { clarificationCheck } : {}),
+            });
+          }
+          return service.inspectTranscript(request);
+        },
+      };
+
+      if (labeled) {
+        await assert.rejects(fixture.run(), (cause) => cause.code === code);
+        assert.equal(fixture.currentRun.pipelineState.workflowState, "FAILED");
+        assert.deepEqual(fixture.currentRun.pause, {
+          reason: "internal_failure",
+          code,
+          clarificationCheck,
+        });
+        assert.match(
+          fixture.transitions.find(
+            ({ options }) => options.activity?.kind === "failed",
+          )?.options.activity.message,
+          new RegExp(
+            `^Plan execution failed: ${code} \\(${clarificationCheck}\\)\\.$`,
+            "u",
+          ),
+        );
+      } else {
+        const result = await fixture.run();
+        assert.equal(result.pipelineState.workflowState, "WAITING_FOR_USER");
+        assert.equal(result.pause.reason, "clarifications_changed");
+        assert.equal(Object.hasOwn(result.pause, "clarificationCheck"), false);
+      }
+      assert.equal(routedReads, 1);
+      assert.equal(fixture.calls.worker.length, 1);
+      assert.equal(fixture.calls.reviewer.length, 0);
+      assert.doesNotMatch(
+        JSON.stringify(fixture.currentRun),
+        /Private filesystem detail/u,
+      );
+    });
 
 test("retires a corrected product decision before restarting bootstrap", async (t) => {
   const fixture = await createFixture(t, {

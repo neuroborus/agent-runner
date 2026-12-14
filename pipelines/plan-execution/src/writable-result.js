@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 
 import { executionContentFingerprint } from "./custom-results.js";
 import { PlanExecutionWorkflowError } from "./errors.js";
+import { candidateCheckCheckpoint } from "./mode-policy.js";
 
 const hash = (value) =>
   createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -18,6 +19,7 @@ const count = (value) => Number.isSafeInteger(value) && value >= 0;
 const IMPLEMENTATION_CATALOG_CHECKPOINT = "implement:workspace-write:commit:";
 const RESTATEMENT_BOUNDARY_SCHEMA_VERSION = 28;
 const legacyRestatementExpiries = new WeakMap();
+const recoveredWritableLosses = new WeakMap();
 export const CATALOG_IMPLEMENTATION_VERIFIED = "catalog-no-effect-verified";
 const FIELDS = [
   "schemaVersion",
@@ -205,6 +207,74 @@ export function beginWritableRestatement(
   };
 }
 
+export function retainedScratchRestatement(previous, next, activity, binding) {
+  const saved = previous.pipelineState.writableResult;
+  if (binding === undefined)
+    return saved?.stage === "invoking" &&
+      previous.activeTurn?.role === "worker" &&
+      previous.activeTurn.phase ===
+        saved.phase.toLowerCase().replaceAll("_", "-")
+      ? saved.factsFingerprint
+      : null;
+  if (saved?.factsFingerprint !== binding) return null;
+  const proposed = next.pipelineState.writableResult;
+  if (activity?.kind === "turn-started")
+    return next.activeTurn?.role === "worker" &&
+      next.activeTurn.phase === "writable-result" &&
+      proposed?.factsFingerprint === binding &&
+      proposed.stage === "correcting" &&
+      proposed.attempts > 0 &&
+      proposed.restatementStartedAfter === previous.revision
+      ? "read-only"
+      : null;
+  const checkpoint = observedRestatementCheckpoint(previous, saved);
+  if (activity?.phase === "availability" || activity?.phase === "inactivity") {
+    const episode =
+      activity.phase === "availability"
+        ? next.availabilityRetry
+        : next.inactivityRecovery;
+    return saved.attempts > 0 &&
+      ["correcting", "retry-ready", "inactivity-ready"].includes(saved.stage) &&
+      saved.restatementStartedAfter !== undefined &&
+      episode?.role === "worker" &&
+      episode.checkpoint === checkpoint
+      ? "read-only"
+      : null;
+  }
+  const report = previous.observations?.attempts.at(-1);
+  const accepted =
+    proposed === null &&
+    next.pipelineState.workReports.some(
+      ({ phase, step }) => phase === saved.phase && step === saved.step,
+    ) &&
+    ((activity?.actor === "worker" &&
+      ((activity.phase === "implementation" &&
+        ["completed", "reworked"].includes(activity.kind)) ||
+        (activity.phase === "resolution" &&
+          ["fixed", "disputed"].includes(activity.kind)))) ||
+      (activity?.actor === "runner" &&
+        activity.phase === "resolution" &&
+        activity.kind === "paused" &&
+        next.pause?.reason === "fix_limit_reached"));
+  if (
+    saved.stage === "correcting" &&
+    previous.activeTurn === null &&
+    report?.status === "completed" &&
+    report.role === "worker" &&
+    [checkpoint, originalWritableCheckpoint(saved)].includes(
+      report.checkpoint,
+    ) &&
+    report.id > saved.restatementStartedAfter + 1 &&
+    (accepted ||
+      (proposed != null &&
+        proposed.factsFingerprint === binding &&
+        (["repair-required", "blocked"].includes(proposed.stage) ||
+          proposed.productDecision !== null)))
+  )
+    return "settled";
+  return null;
+}
+
 export function assertRestatementScopeContinuity(previous, next) {
   const before = previous.pipelineState.writableResult;
   const after = next.pipelineState.writableResult;
@@ -224,6 +294,66 @@ export function originalWritableCheckpoint(reservation) {
   const phase = reservation.phase.toLowerCase().replaceAll("_", "-");
   const access = reservation.budgetExhausted ? "read-only" : "workspace-write";
   return `${phase}:${access}:commit:${reservation.step}`;
+}
+
+function fixRoundsExhausted({ counters, pipelineState }) {
+  return (
+    (counters.fixRounds ?? 0) >=
+    pipelineState.settings.maxFixRoundsPerStep +
+      pipelineState.additionalFixRounds
+  );
+}
+
+// Live dispatch pauses a rework at the fix limit before its writable turn.
+export function implementationBudgetExhausted(run) {
+  return (
+    run.pipelineState.implementationDirection !== null &&
+    fixRoundsExhausted(run)
+  );
+}
+
+// Only a retry or an already charged or lazy correction continues CHECK_AND_FIX
+// at the fix limit; live dispatch otherwise pauses before its writable turn.
+export function checkAndFixBudgetExhausted(run) {
+  return (
+    run.availabilityRetry == null &&
+    run.inactivityRecovery?.expiryRevision == null &&
+    !run.pipelineState.availabilityCorrectionCharged &&
+    run.pipelineState.pendingLazyCorrection === null &&
+    fixRoundsExhausted(run)
+  );
+}
+
+// The only turn checkpoint whose native loss can bind a writable proof, under
+// the same eligibility rules as live dispatch. Restatements, finalization
+// corrections, exhausted budgets, waiting states and confirmations are
+// read-only or dispatch nothing, and bind none.
+export function writableLossCheckpoint(run, { role, phase }) {
+  const state = run.pipelineState;
+  if (role !== "worker") return null;
+  const reservation = state.writableResult ?? null;
+  if (reservation !== null)
+    return reservation.stage === "invoking" &&
+      reservation.phase === state.workflowState &&
+      reservation.step === state.currentStep &&
+      !reservation.budgetExhausted &&
+      !(
+        state.workflowState === "IMPLEMENT" &&
+        implementationBudgetExhausted(run)
+      )
+      ? originalWritableCheckpoint(reservation)
+      : null;
+  if (state.workflowState === "FINALIZE" && phase === "finalize")
+    return state.pendingFinalizationCorrection?.step === state.currentStep
+      ? null
+      : `finalize:workspace-write:commit:${state.currentStep}`;
+  if (
+    state.workflowState === "CHECK_AND_FIX" &&
+    phase === "check-and-fix" &&
+    !checkAndFixBudgetExhausted(run)
+  )
+    return `check-and-fix:workspace-write:${candidateCheckCheckpoint(state)}`;
+  return null;
 }
 
 function observedRestatementCheckpoint(run, reservation) {
@@ -247,6 +377,12 @@ export function upgradeLegacyWritableResult(reservation) {
 
 export async function prepareWritableResultRecovery(run, history) {
   legacyRestatementExpiries.delete(run);
+  recoveredWritableLosses.delete(run);
+  if (
+    history.writableTurnLoss != null &&
+    isDeepStrictEqual(run.activeTurn, history.run.activeTurn)
+  )
+    recoveredWritableLosses.set(run, history.writableTurnLoss);
   const { writableResult, repositoryBaseline } = run.pipelineState;
   const recovery = run.inactivityRecovery;
   if (
@@ -340,6 +476,10 @@ export async function prepareWritableResultRecovery(run, history) {
     previousMatches = matches;
   }
   if (proof !== undefined) legacyRestatementExpiries.set(run, proof);
+}
+
+export function recoveredWritableTurnLoss(run) {
+  return recoveredWritableLosses.get(run);
 }
 
 export function legacyWritableExpiryStart(run, currentRun) {

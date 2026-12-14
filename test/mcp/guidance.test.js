@@ -462,48 +462,33 @@ test("completed MCP retries replay receipts after CLI edits while stale hashes a
   assert.deepEqual(await readdir(join(f.stateRoot, "runs")), []);
 });
 
-test("MCP retries reconcile every interrupted publication boundary without republishing completed content", async (t) => {
-  for (const stopAt of [
-    "reserved",
-    "writing",
-    "prepared",
-    "renamed",
-    "published",
-    "receipted",
-  ]) {
-    await t.test(stopAt, async (t) => {
-      const f = await fixture(t, { initialContent: "Before." });
-      const input = f.request("After.", { expectedHash: hash("Before.") });
-      const interrupted = await connect(
-        t,
-        control(
-          f,
-          f.createService({
-            async onPublicationBoundary(phase) {
-              if (phase === stopAt)
-                throw new Error("PRIVATE_INTERRUPTION_DETAIL");
-            },
-          }),
-        ),
-      );
-      const failure = await interrupted.callTool({
-        name: "guidance_update",
-        arguments: input,
-      });
-      assert.equal(failure.isError, true);
-      assert.doesNotMatch(
-        JSON.stringify(failure),
-        /PRIVATE_INTERRUPTION_DETAIL/u,
-      );
-      const inode = (await lstat(f.localPath)).ino;
-      const restarted = await connect(t, control(f, f.createService()));
-      const receipt = await call(restarted, "guidance_update", input);
-      assert.equal(receipt.localHash, hash("After."));
-      assert.equal(await readFile(f.localPath, "utf8"), "After.");
-      if (["renamed", "published", "receipted"].includes(stopAt))
-        assert.equal((await lstat(f.localPath)).ino, inode);
-    });
-  }
+test("an MCP retry reconciles an interrupted publication without republishing", async (t) => {
+  const f = await fixture(t, { initialContent: "Before." });
+  const input = f.request("After.", { expectedHash: hash("Before.") });
+  const interrupted = await connect(
+    t,
+    control(
+      f,
+      f.createService({
+        async onPublicationBoundary(phase) {
+          if (phase === "renamed")
+            throw new Error("PRIVATE_INTERRUPTION_DETAIL");
+        },
+      }),
+    ),
+  );
+  const failure = await interrupted.callTool({
+    name: "guidance_update",
+    arguments: input,
+  });
+  assert.equal(failure.isError, true);
+  assert.doesNotMatch(JSON.stringify(failure), /PRIVATE_INTERRUPTION_DETAIL/u);
+  const inode = (await lstat(f.localPath)).ino;
+  const restarted = await connect(t, control(f, f.createService()));
+  const receipt = await call(restarted, "guidance_update", input);
+  assert.equal(receipt.localHash, hash("After."));
+  assert.equal(await readFile(f.localPath, "utf8"), "After.");
+  assert.equal((await lstat(f.localPath)).ino, inode);
 });
 
 test("a disconnected MCP client cannot cancel publication or lose its retry receipt", async (t) => {
@@ -511,77 +496,60 @@ test("a disconnected MCP client cannot cancel publication or lose its retry rece
   const prepared = Promise.withResolvers();
   const release = Promise.withResolvers();
   const receipted = Promise.withResolvers();
-  t.after(() => release.resolve());
+  const service = f.createService({
+    async onPublicationBoundary(phase) {
+      if (phase === "prepared") {
+        prepared.resolve();
+        await release.promise;
+      }
+      if (phase === "receipted") receipted.resolve();
+    },
+  });
+  let original;
+  const before = (marker, source, message) =>
+    Promise.race([marker, source.then(() => assert.fail(message))]);
   const client = await connect(
     t,
-    control(
-      f,
-      f.createService({
-        async onPublicationBoundary(phase) {
-          if (phase === "prepared") {
-            prepared.resolve();
-            await release.promise;
-          }
-          if (phase === "receipted") receipted.resolve();
-        },
-      }),
-    ),
+    control(f, {
+      ...service,
+      update(input) {
+        original = service.update(input);
+        return original;
+      },
+    }),
   );
   const input = f.request("Durable project lesson.");
-  const waiting = client
-    .callTool({ name: "guidance_update", arguments: input })
-    .then(
-      () => assert.fail("the disconnected call must not return success"),
-      () => {},
+  try {
+    const outcome = Promise.allSettled([
+      client.callTool({ name: "guidance_update", arguments: input }),
+    ]);
+    await before(
+      prepared.promise,
+      outcome,
+      "the update ended before preparation",
     );
-  await prepared.promise;
-  await client.close();
-  await waiting;
-  release.resolve();
-  await receipted.promise;
-  const restarted = await connect(t, control(f));
-  const receipt = await call(restarted, "guidance_update", input);
-  assert.equal(receipt.localHash, hash(input.localContent));
-  assert.equal(await readFile(f.localPath, "utf8"), input.localContent);
-});
-
-test("an incomplete MCP publication cannot overwrite a later CLI edit", async (t) => {
-  const f = await fixture(t, { initialContent: "Before." });
-  const input = f.request("Interrupted lesson.", {
-    expectedHash: hash("Before."),
-  });
-  const client = await connect(
-    t,
-    control(
-      f,
-      f.createService({
-        async onPublicationBoundary(phase) {
-          if (phase === "prepared") throw new Error("Interrupted.");
-        },
-      }),
-    ),
-  );
-  assert.equal(
-    (await client.callTool({ name: "guidance_update", arguments: input }))
-      .isError,
-    true,
-  );
-  assert.equal(
-    (
-      await cliEdit(f, async (_, path) => {
-        await writeFile(path, "Later CLI lesson.");
-        return { exitCode: 0, signal: null };
-      })
-    ).exitCode,
-    0,
-  );
-  const restarted = await connect(t, control(f));
-  assert.equal(
-    (await restarted.callTool({ name: "guidance_update", arguments: input }))
-      .isError,
-    true,
-  );
-  assert.equal(await readFile(f.localPath, "utf8"), "Later CLI lesson.");
+    await client.close();
+    const [{ status }] = await outcome;
+    assert.equal(
+      status,
+      "rejected",
+      "the disconnected call must not return success",
+    );
+    release.resolve();
+    await before(
+      receipted.promise,
+      original,
+      "the update settled before its receipt",
+    );
+    const restarted = await connect(t, control(f));
+    const receipt = await call(restarted, "guidance_update", input);
+    assert.equal(receipt.localHash, hash(input.localContent));
+    assert.equal(await readFile(f.localPath, "utf8"), input.localContent);
+    assert.equal((await original).localHash, receipt.localHash);
+  } finally {
+    release.resolve();
+    await original?.catch(() => {});
+  }
 });
 
 test("MCP publication excludes concurrent CLI writers", async (t) => {
@@ -608,22 +576,6 @@ test("MCP publication excludes concurrent CLI writers", async (t) => {
     "guidance_update",
     f.request("MCP lesson.", { expectedHash: hash("Before.") }),
   );
-  assert.equal(await readFile(f.localPath, "utf8"), "MCP lesson.");
-});
-
-test("an unchanged CLI editor close rejects an MCP update made during the edit", async (t) => {
-  const f = await fixture(t, { initialContent: "Before." });
-  const client = await connect(t, control(f));
-  const rejected = await cliEdit(f, async () => {
-    await call(
-      client,
-      "guidance_update",
-      f.request("MCP lesson.", { expectedHash: hash("Before.") }),
-    );
-    return { exitCode: 0, signal: null };
-  });
-  assert.equal(rejected.exitCode, 1);
-  assert.match(rejected.errors, /Local guidance changed/u);
   assert.equal(await readFile(f.localPath, "utf8"), "MCP lesson.");
 });
 

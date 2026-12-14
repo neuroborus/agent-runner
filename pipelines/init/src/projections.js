@@ -46,6 +46,38 @@ const EXPLANATIONS = Object.freeze({
   internal_failure:
     "The provider turn failed. Preserve this failed init and any prepared resources; review the supported diagnosis and resolve established prerequisites before a separately authorized new init run. Missing failure classification remains unknown.",
 });
+const UNATTRIBUTED_RULE =
+  "Outside an answer slot, use the Context section before the question rounds. A new value counts only when every eligible selector line of that kind agrees on it and, if the lines before the window were mixed or already used that value, there are more of them than before. A configuration path must be canonical and absolute.";
+const SELECTOR_GUIDANCE = Object.freeze({
+  "clarification-answers": `A placement or configuration selector was not attributable to operator input in its authorized window, or names a non-canonical configuration path, so the selection was retained. Write the exact selector line in the fresh answer slot, then close the window. ${UNATTRIBUTED_RULE}`,
+  "proactive-clarification": `A placement or configuration selector was not attributable to operator input in its authorized window, or names a non-canonical configuration path, so the selection was retained. This window has no answer slot. ${UNATTRIBUTED_RULE} Then close the window.`,
+  explicit_conflict:
+    "A placement or configuration selector conflicts with the explicit CLI/MCP placement or configuration input, so the selection was retained. Remove or match the conflicting selector line, then close the window.",
+});
+
+// Fixed correction guidance for the window that the operator can still use.
+export function initSelectorGuidance(correction) {
+  return correction.reason === "explicit_conflict"
+    ? SELECTOR_GUIDANCE.explicit_conflict
+    : SELECTOR_GUIDANCE[correction.action];
+}
+export const INIT_SHORTENING_GUIDANCE =
+  "The clarification transcript cannot fit the next question presentation. Shorten text outside the latest round in the authorized editor window, keep the file valid, then resume; structured responses are unavailable until it fits.";
+const CLARIFICATION_DRIFT =
+  "The clarification transcript differs from the submitted response; the response and authorization are preserved. Preserve the setup and start a new run.";
+
+// Structured responses require verified fresh slots. Unbound legacy answer
+// windows and shortening windows accept only an authorized editor close.
+export function initStructuredInput(run) {
+  const state = run.pipelineState;
+  const edit = state.pendingEdit;
+  if (edit === null || edit.action === "transcript-shortening") return null;
+  if (edit.action !== "clarification-answers") return { answerRound: null };
+  return state.answerRound === null
+    ? null
+    : { answerRound: { ...state.answerRound, questions: state.questions } };
+}
+
 export function validateResumeAction(run, action) {
   if (
     run.pause?.reason === "init_inspection_failed" &&
@@ -55,14 +87,18 @@ export function validateResumeAction(run, action) {
     throw new Error(
       "Preserve existing work, correct the prerequisite outside this run, then start a fresh init run.",
     );
+  // Legacy placement exhaustion kept its input reason beneath this root blocker.
   if (
-    ["workspace_changed", "project_configuration_changed"].includes(
-      run.pause?.reason,
-    ) ||
+    [
+      "workspace_changed",
+      "project_configuration_changed",
+      "clarification_limit",
+    ].includes(run.pause?.reason) ||
     action !== null ||
     run.pipelineState.workflowState !== "WAITING_FOR_USER" ||
     (!run.pipelineState.pendingEdit &&
       !INPUT_CHECKPOINTS.includes(run.pipelineState.pauseReason) &&
+      (run.pipelineState.selectorCorrection ?? null) === null &&
       !RESUMABLE.includes(run.pause?.reason))
   )
     throw new Error(
@@ -106,7 +142,16 @@ export const initProjections = Object.freeze({
         feedback?.explanation ??
         (run.pause.reason === "init_inspection_failed"
           ? inspectionFailureExplanation(run.pause)
-          : EXPLANATIONS[run.pause.reason]) ??
+          : run.pause.reason === "workspace_changed" &&
+              run.pause.code === "ERR_CLARIFICATIONS_CHANGED"
+            ? CLARIFICATION_DRIFT
+            : state.pendingEdit?.action === "transcript-shortening"
+              ? INIT_SHORTENING_GUIDANCE
+              : run.pause.reason === "selector_correction"
+                ? state.selectorCorrection === null
+                  ? undefined
+                  : initSelectorGuidance(state.selectorCorrection)
+                : EXPLANATIONS[run.pause.reason]) ??
         "Init is paused at its saved setup checkpoint.",
       evidence:
         run.pause.reason === "internal_failure"
@@ -119,11 +164,15 @@ export const initProjections = Object.freeze({
               findings(state).map(({ summary }) => summary)),
       resumeState: resumable ? (run.pause.resumeState ?? null) : null,
       nextActions:
-        run.pause.inputResponse !== undefined || !resumable
+        !resumable ||
+        (run.pause.inputResponse !== undefined &&
+          run.pause.reason !== "init_inspection_failed")
           ? []
           : run.pause.reason === "init_inspection_failed"
             ? [{ type: "resume", action: null }]
-            : state.pendingEdit
+            : state.pendingEdit &&
+                run.pause.inputRequest?.id === state.pendingEdit.id &&
+                initStructuredInput(run) !== null
               ? [{ type: "respond", requestId: state.pendingEdit.id }]
               : [{ type: "resume", action: null }],
     };

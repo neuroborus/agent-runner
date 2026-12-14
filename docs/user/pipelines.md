@@ -1,12 +1,12 @@
 # Pipelines
 
-| Pipeline         | Purpose                                                                                         | Source checkout specification           |
-| ---------------- | ----------------------------------------------------------------------------------------------- | --------------------------------------- |
-| `plan-authoring` | Analyze a task, review a draft, and atomically write `plan.md`                                  | `pipelines/plan-authoring/docs/SPEC.md` |
-| `plan-execution` | Execute reviewed commit steps or criterion-driven custom results                                | `pipelines/plan-execution/docs/SPEC.md` |
-| `audit`          | Inspect an agreed Git or ordinary workspace read-only and publish reviewed `audit.md`           | `pipelines/audit/docs/SPEC.md`          |
-| `polishing`      | Polish, finalize, review, and stage existing dirty-worktree changes for a later commit workflow | `pipelines/polishing/docs/SPEC.md`      |
-| `init`           | Prepare reviewed integrated or external infrastructure without committing                       | `pipelines/init/docs/SPEC.md`           |
+| Pipeline         | Purpose                                                                               | Source checkout specification           |
+| ---------------- | ------------------------------------------------------------------------------------- | --------------------------------------- |
+| `plan-authoring` | Analyze a task, review a draft, and atomically write `plan.md`                        | `pipelines/plan-authoring/docs/SPEC.md` |
+| `plan-execution` | Execute reviewed commit steps or criterion-driven custom results                      | `pipelines/plan-execution/docs/SPEC.md` |
+| `audit`          | Inspect an agreed Git or ordinary workspace read-only and publish reviewed `audit.md` | `pipelines/audit/docs/SPEC.md`          |
+| `polishing`      | Polish, finalize, and review existing changes, then stage or complete with no changes | `pipelines/polishing/docs/SPEC.md`      |
+| `init`           | Prepare reviewed integrated or external infrastructure without committing             | `pipelines/init/docs/SPEC.md`           |
 
 Plan authoring and execution share the deterministic
 `@agent-runner/commit-plan` contract. The authoring pipeline produces that
@@ -186,15 +186,17 @@ flowchart TD
     T -->|"Content findings"| X
     X --> G
     T -->|"Evidence-only rejection"| F
-    T -->|"Accepted content and validation tuple"| H["Runner HANDOFF<br/>Stage and verify the complete result"]
+    T -->|"Proved stageable result"| H["Runner HANDOFF<br/>Stage and verify the complete result"]
+    T -->|"Proved empty result"| N["DONE: no_change with original index retained"]
     H --> Z["DONE: reviewed changes staged and uncommitted"]
 ```
 
 Finalization remains staging-independent. Its resulting fingerprint and evidence
 require terminal confirmation, including formatter output. Unchanged resolutions
 can reuse only current finalization after reconvergence; content repairs renew
-the gates. Runner alone stages at `HANDOFF`; `HEAD` stays unchanged and no commit
-is created.
+the gates. Runner alone stages at `HANDOFF`. `DONE` reports `staged` or
+`no_change`. With `no_change`, any pre-existing cached differences remain outside the
+run’s acceptance. `HEAD` stays unchanged.
 
 ### Audit: discovery and finding verification
 
@@ -283,6 +285,19 @@ gate, no pending verification, unchanged bindings and verified complete publicat
 Zero or Critical findings can accompany success. Findings grant no fixes, Git
 effects or automatic issue creation.
 
+#### Audit snapshot races
+
+A snapshot race means a guarded read could not produce a valid workspace
+snapshot. CLI and MCP status identify the checkpoint and any available
+workspace guard and scope. If capture failed after a completed agent turn,
+its response was discarded. If the race occurred during the pre-turn baseline
+check, it blocked the invocation. Earlier accepted findings and the last
+published report are retained.
+
+A labeled baseline race blocks resume, including after an operator pause.
+Pause and cancel preserve the diagnosis under the operator checkpoint. A
+code-only race in an older failed audit leaves the cause unknown.
+
 ### Init
 
 Init freezes target-bound integrated or external
@@ -357,6 +372,17 @@ transient inspection failures permit unchanged-input resume; other diagnoses
 require preserving work, correcting prerequisites and a fresh run. Start/resume
 receipts acknowledge admission/dispatch, not successful setup. See
 inspection recovery (`pipelines/init/docs/SPEC.md#inspection-failures`).
+To choose placement or configuration during clarification, write an exact line
+`placement: integrated`, `placement: external` or
+`configurationPath: /absolute/path` in an answer slot or in Context while the
+window is authorized. Selector lines in questions, earlier rounds or older
+Context are ignored. If a selector cannot be attributed to that window or
+conflicts with explicit `--placement`/`--project-config` input, the selection is
+kept and a `selector_correction` pause presents the questions again with fresh
+slots. Do not edit the transcript after a structured response: the run then stops
+with `ERR_CLARIFICATIONS_CHANGED` and needs a fresh run. If the transcript cannot
+fit the next question, shorten it in the authorized window and resume. See
+selector provenance (`pipelines/init/docs/SPEC.md#selector-provenance`).
 Semantic result rejection exposes matching finite corrective feedback in status,
 waits and the resumed role request; see
 semantic rejection (`pipelines/init/docs/SPEC.md#semantic-result-rejection`).
@@ -429,6 +455,11 @@ fail closed. A saved rendering the current runtime cannot reproduce, or report
 temporary custody that cannot be verified, pauses with no continuation while the
 durable checkpoint is retained; preserve `audit.md` and any remaining
 `.audit.md.tmp`. Repository-local task artifacts must already be ignored and untracked.
+If a legacy combined audit already closed discovery with a hypothesis ID that
+matches a finding, `audit_report_identity_conflict` preserves that checkpoint.
+CLI and MCP direct you to preserve the original report and start a fresh audit
+in a separate task directory, for Git and ordinary workspaces alike. An
+operator stop retains the same action.
 
 The Git/state boundaries preserve unfinished work outside the repository and
 transient validation storage. Newly eligible execution runs use their verified

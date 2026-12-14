@@ -22,6 +22,9 @@ agent-run pipelines
 agent-run mcp
 ```
 
+Repeating an option the parser declares single-valued, including `-h`/`--help`
+or `-v`/`--version`, exits 1 before help, version, runtime admission or dispatch.
+
 ## Custom plans
 
 Author criterion-driven custom plans explicitly, including in an ordinary directory:
@@ -133,10 +136,13 @@ stale edit. These commands do not create a pipeline run.
 validation, and conflicts. They need no configuration, ignore `issueReporting`,
 construct no run, and never inspect the origin project, so they work after the
 checkout is deleted. Each prints one JSON result. `--origin` matches the
-recorded origin path exactly; repeat `--status` to select several statuses, and
-continue with `--limit` and the returned `nextCursor` as `--cursor`. For
-example, record a repair from the inspected `tracking.revision` and
-`documentHash`:
+recorded origin path exactly. For `issues list`, repeat `--status` to select
+several statuses and continue with `--limit` and the returned `nextCursor` as
+`--cursor`. When `issues update` runs, its update validation rejects more than
+one `--status`. Help and version requests return before that validation.
+
+This example records a repair using the inspected `tracking.revision` and
+`documentHash`.
 
 ```bash
 agent-run issues update --issue <issue-id> \
