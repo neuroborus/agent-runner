@@ -3,6 +3,7 @@ import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { isDeepStrictEqual } from "node:util";
 
 import {
   createClarificationService,
@@ -930,11 +931,17 @@ async function writableLossFixture(
   let observations = 0;
   let rejectedConfirmations = 0;
   let settlements = 0;
+  let lostObservationAcks = 0;
+  let lostFailedAcks = 0;
+  let failedAfterLostAck;
+  const activities = [];
+  let activitiesAtSettlement;
   let before;
   let postTurnReadFails = false;
   let postTurnReadFailures = 0;
   const interruptedRead = fault === "reject-post-observation-history";
   const interrupted = new Error("Synthetic owner interruption.");
+  const losesAcks = fault === "lose-observation-and-failed-acks";
   const adapters = {
     codex: {
       ...delegate,
@@ -1028,19 +1035,27 @@ async function writableLossFixture(
       );
       if (fault === "reject-post-observation-read" || interruptedRead)
         postTurnReadFails = true;
-      if (fault === "lose-observation-ack") throw interrupted;
+      if (losesAcks) {
+        lostObservationAcks++;
+        throw interrupted;
+      }
       return next;
     },
     async transitionRun(lease, patch, options, guard) {
       if (patch.pause?.code !== "ERR_NATIVE_WRITABLE_TURN_LOST")
         return store.transitionRun(lease, patch, options, guard);
       settlements++;
+      activitiesAtSettlement ??= activities.length;
       assert.equal(guard.retireTurnObservation, true);
       assert.ok(Number.isSafeInteger(options.expectedRevision));
       if (fault === "interrupt-before-failed" || fault === "reject-both")
         throw interrupted;
       const state = await store.transitionRun(lease, patch, options, guard);
-      if (fault === "lose-failed-ack") throw interrupted;
+      if (losesAcks) {
+        lostFailedAcks++;
+        failedAfterLostAck = state;
+        throw interrupted;
+      }
       return state;
     },
   };
@@ -1057,6 +1072,7 @@ async function writableLossFixture(
     ? LOSS_TRUSTED_CONFIGURATION
     : RUNNER_CONFIGURATION;
   const warm = runnerFor(paths, adapters, {
+    activities,
     runStore: warmStore,
     configuration,
     ...(safetyBlocker
@@ -1107,8 +1123,11 @@ async function writableLossFixture(
     await assert.rejects(execution, (cause) => cause === interrupted);
   else if (safetyBlocker)
     assert.equal((await execution).run.pause.reason, safetyBlocker);
-  else
-    assert.equal((await execution).run.pipelineState.workflowState, "FAILED");
+  else {
+    const { run } = await execution;
+    assert.equal(run.pipelineState.workflowState, "FAILED");
+    if (losesAcks) assert.deepEqual(run, failedAfterLostAck);
+  }
   assert.equal(observations, safetyBlocker ? 2 : 1);
   assert.equal(
     postTurnReadFailures,
@@ -1118,6 +1137,8 @@ async function writableLossFixture(
     settlements,
     interruptedRead || safetyBlocker ? 0 : ownerInterrupted ? 2 : 1,
   );
+  assert.equal(lostObservationAcks, Number(losesAcks));
+  assert.equal(lostFailedAcks, Number(losesAcks));
   const coldStore = createRunStore({
     stateRoot: paths.stateRoot,
     ...ownerFacts,
@@ -1185,6 +1206,9 @@ async function writableLossFixture(
     index,
     before,
     projectConfigurationPath,
+    activities,
+    activitiesAtSettlement,
+    lostFailedAcks,
     calls: () => calls,
     restatements: () => restatements,
   };
@@ -1369,9 +1393,8 @@ test("MCP native writable loss settles both turn timings without restatement", a
   for (const [phase, fault] of [
     ["implement", "reject-observation"],
     ["implement", "reject-post-observation-read"],
-    ["implement", "lose-failed-ack"],
     ["implement", "interrupt-before-failed"],
-    ["finalize", "lose-observation-ack"],
+    ["finalize", "lose-observation-and-failed-acks"],
     ["finalize", "reject-post-observation-history"],
     ["finalize", "unavailable-trusted-execution"],
   ])
@@ -1428,6 +1451,35 @@ test("MCP native writable loss settles both turn timings without restatement", a
       const failureEvent = events.find(
         ({ state }) => state.pipelineState.workflowState === "FAILED",
       );
+      if (fault === "lose-observation-and-failed-acks") {
+        const proves = (event) =>
+          isDeepStrictEqual(
+            event?.state.observations?.attempts.at(-1)?.writableTurnLoss,
+            last.writableTurnLoss,
+          );
+        const failedIn = (event) =>
+          event?.state.pipelineState.workflowState === "FAILED";
+        const proofEvents = events.filter(
+          (event, i) => proves(event) && !proves(events[i - 1]),
+        );
+        const failureEvents = events.filter(
+          (event, i) => failedIn(event) && !failedIn(events[i - 1]),
+        );
+        assert.equal(proofEvents.length, 1);
+        assert.deepEqual(failureEvents, [failureEvent]);
+        assert.ok(proofEvents[0].revision < failureEvent.revision);
+        const published = scenario.activities.flatMap((activity, i) =>
+          activity.phase === "observations" &&
+          activity.kind === "failed" &&
+          activity.message.startsWith(`Attempt ${last.id} `)
+            ? [{ activity, i }]
+            : [],
+        );
+        assert.equal(published.length, 1);
+        assert.equal(published[0].activity.revision, proofEvents[0].revision);
+        assert.ok(published[0].i < scenario.activitiesAtSettlement);
+        assert.equal(scenario.lostFailedAcks, 1);
+      }
       assert.equal(failureEvent.state.activeTurn, null);
       assert.equal(failureEvent.state.pipelineState.writableResult, null);
       assert.equal(failed.pipelineState.candidateReviewedFingerprint, null);
