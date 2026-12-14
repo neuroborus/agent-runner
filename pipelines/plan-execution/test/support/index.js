@@ -108,3 +108,11 @@ export {
   versionOneState,
   versionThirteenState,
 } from "./runtime.js";
+export {
+  STAGNATION_FALLBACK,
+  STAGNATION_OUTPUT_SETTINGS,
+  STAGNATION_SEMANTIC,
+  rejectedStagnation,
+  stagnationCorrections,
+  stagnationOutputFixture,
+} from "./stagnation-output.js";

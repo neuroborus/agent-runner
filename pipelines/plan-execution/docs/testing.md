@@ -470,6 +470,28 @@ finding history crosses the 32-entry retention boundary through real correction
 transitions. Guidance discovery and drift, formatting, and mutation cases use
 file-backed fixtures.
 
+The slow `stagnation-recovery.slow.test.js` suite owns composed stagnation
+recovery and diagnostics: a mixed dispute through stagnation rework, terminal
+reconsideration inside confirmation, rework preserved through a fix-budget wait
+and its extra-round resume, a recurring stagnation pause after the one
+arbitration with its correction prompt and diagnostics, a rejected explicit
+retry that pauses again with its latest rejection, the missing-rationale and
+extra-field malformed envelopes, and the non-output exception, explicit field
+diagnostic and first-call provider failure. The fast suite keeps direct route
+selection, seeded finding churn, complete rework through Worker, finalization
+and review, the complete proven semantic retry with unchanged candidate,
+findings, counters and diagnostic and no premature commit, the lazy
+finalization-correction blockers, and two correction-time refusals: a malformed
+envelope or a classified provider failure on the correction after a semantic
+rejection ends `FAILED` without a retryable pause. The fast
+`contracts-and-migrations.test.js` suite keeps the exact persisted pause
+compatibility and rationale labels, and the slow
+`test/runner-effects.slow.test.js` suite keeps the real-store retry.
+Run `npm run test:slow -- pipelines/plan-execution/test/stagnation-recovery.slow.test.js`
+when changing stagnation arbitration routing, rework, budget waits, recurrence,
+retry rejection or stagnation output-failure handling. The complete slow release
+gate also discovers it.
+
 The fast `finalization-diagnostics.test.js` suite owns bounded diagnostic
 batches, persisted correction attempts, and redaction. The fast
 `validation-schedule.test.js` suite owns exact step inventories and ordered,
