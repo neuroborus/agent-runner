@@ -290,6 +290,12 @@ export async function createLegacyRecoveryFixture(
               ? reviewApproved()
               : cleanConfirmation();
       } else throw new Error("Unexpected fixture phase.");
+      // Ordinary terminal Reviewer replies request no inventory change.
+      if (
+        schema === schemas.REVIEW_SCHEMA &&
+        !Object.hasOwn(structured, "inventoryChangeRequest")
+      )
+        structured = { ...structured, inventoryChangeRequest: [] };
       if (
         (schema.properties?.result?.anyOf?.[0]?.properties ?? schema.properties)
           ?.stepAssessment

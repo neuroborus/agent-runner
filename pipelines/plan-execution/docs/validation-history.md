@@ -150,3 +150,15 @@ If publication changes report history but its acknowledgement fails, propagate
 the failure without further pipeline transitions from the stale local snapshot.
 Recovery uses the authoritative journal checkpoint, preserving reports,
 bindings, counters and consumed allowances without replaying accepted work.
+
+### Frozen-check change request reports
+
+Retention of a certified
+[frozen-check change request](finalization.md#frozen-check-change-requests)'s
+terminal `CONFIRM` report depends only on the predecessor history and the
+certified report length, including the array separator a new entry adds. An
+identical retained report is `duplicate` and is not appended again. Otherwise
+the whole report is `appended` when the history stays within 256 reports and
+2 MiB; when either bound would be exceeded the certificate keeps only a
+`receipt` of the report digest and length. History is never truncated or
+replaced, and retention grants no validation credit.

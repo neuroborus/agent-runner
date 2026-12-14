@@ -244,7 +244,7 @@ export async function* streamJournalPrefix(
   binding,
   metadata,
   allowAppend,
-  decode = true,
+  { decode = true, sync = false } = {},
 ) {
   const invalid = () => {
     throw new RunStoreError("Run changed during projection streaming.", {
@@ -296,6 +296,7 @@ export async function* streamJournalPrefix(
         pendingBytes += bytesRead - start;
       }
     }
+    if (sync) await handle.sync();
     const after = observation(await handle.stat({ bigint: true }));
     if (
       pendingBytes !== 0 ||

@@ -245,6 +245,47 @@ resolving all recovery feedback authorizes one replacement attempt and still
 requires complete finalization and fresh confirmation. Lazy mode exposes no
 finding overrides. No retry grants commit authority.
 
+## Frozen-check change requests
+
+Only the plan-execution terminal Reviewer schema, used at independent and
+combined `CONFIRM`, carries the required `inventoryChangeRequest` array; lazy
+`CLEAN_CONFIRM` and candidate schemas do not. Ordinary replies and product
+decisions return `[]`. At most one record has exactly `findingId`, `checkId`,
+`command` and `disposition` (`REMOVE` or `REPLACE`). It requires `FINDINGS`
+with `validationChange: REJECTED` and names a reported content finding outside
+`finalizationFindingIds`. The check ID and exact command must match one entry
+of both the established inventory and the finalized evidence. A request never
+changes the inventory, evidence, budgets or authority; existing amendment rules
+alone can authorize inventory changes.
+
+A shape-, link- or inventory-invalid request uses the existing read-only
+confirmation correction. A valid request stops before overrides, finding
+resolution, repair, evidence retry or commit. The Runner derives a private
+binding from the completed read-only attempt's actual reply; the pipeline
+certifies only that bound reply over the unchanged finalized content and
+validation scope, while the Reviewer turn is still active and before any
+provider-recovery reset. Certification records the turn and attempt identity,
+step, request, finding and report digests, fingerprints and bound recovery
+episodes; it appends the whole CONFIRM report under the
+[report retention rule](validation-history.md#frozen-check-change-request-reports).
+The Runner then clears only the bound availability or inactivity episodes and
+publishes `inventory_change_requested`, code `ERR_INVENTORY_CHANGE_REQUESTED`,
+checkpoint `CONFIRM`, step, check ID, disposition and binding digest at
+`WAITING_FOR_USER`, retiring the Reviewer turn in the same event.
+
+The blocker preserves the inventory, frozen inputs, candidate, evidence,
+completed commits and consumed allowances. It has no retry, finding override or
+commit authority; direct resume is inapplicable. CLI and MCP project only the
+step, check ID, disposition and fresh-run guidance, never the command or
+finding prose, with a null resume state. The supported route is cancellation,
+verified ownership retirement and reconciliation of safe work (polishing where
+applicable), then fresh discovery from a clean Git base with a reviewed
+remaining plan; directory execution uses its existing input and output
+admission. Stop, cold-recovery and persistence rules are owned by
+[operator stops](operator-stops.md#frozen-check-change-requests),
+[recovery](recovery.md#certified-inventory-change-requests) and
+[persistence](persistence.md#state-52-inventory-change-certificate).
+
 ## Structured-output correction
 
 If deterministic normalization rejects a Worker finalization result, collect

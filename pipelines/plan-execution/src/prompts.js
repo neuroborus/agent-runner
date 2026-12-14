@@ -166,6 +166,12 @@ For PRODUCT_DECISION_REQUIRED, set findings, finalizationFindingIds, and validat
 ${PRODUCT_DECISION_INSTRUCTIONS}
 Otherwise, return only the approval decision and actionable findings using the provided schema.`;
 
+// Composed only into the plan-execution terminal Reviewer request, including
+// its fresh read-only correction.
+export const INVENTORY_CHANGE_REQUEST_INSTRUCTIONS = `Report every actionable finding. Set inventoryChangeRequest to [] unless the terminal evidence shows that the current execution step requires a specific change to an already frozen check that existing amendment rules cannot authorize: removing it (REMOVE) or replacing its command (REPLACE). Adding a check before the final check or moving an existing check under the current amendment rules needs no request.
+For such a request, return exactly one record with the linked content finding's findingId (never listed in finalizationFindingIds), the exact current checkId and command present in both the established inventory and the finalized evidence, and the disposition, together with status FINDINGS and validationChange REJECTED. Other evidence or content findings may accompany it. Describe the exact requested change and the frozen constraint in validationEvidence, including when the existing check evidence is sufficient.
+A request never changes the inventory: Runner stops this run before finding overrides, repairs or evidence retries and requires fresh discovery in a new run. Correctable evidence, temporary environment or permission limits and ordinary content problems remain findings without a request. APPROVED and PRODUCT_DECISION_REQUIRED always use [].`;
+
 export const CHECK_AND_FIX_INSTRUCTIONS = `Review the changes and verify that they are correct, idiomatic, minimal, and consistent with the project's conventions. If you find any problems, fix them idiomatically and minimally, following the project's conventions.
 
 Self-confirmation findings require fixing and cannot be disputed or arbitrated. In combined mode, primary convergence is followed by the complete independent Reviewer gate.

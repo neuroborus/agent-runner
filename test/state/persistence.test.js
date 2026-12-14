@@ -78,6 +78,7 @@ import {
 } from "../../src/state/index.js";
 import { normalizeExecutionResource } from "../../src/state/validation.js";
 import { availabilityActivity } from "../../src/state/availability.js";
+import { createOwnershipDiagnostic } from "../../src/platform/index.js";
 import { dispatchActivity } from "../../src/state/dispatch.js";
 import { certifyVolatileAbsence } from "../../src/state/volatile-absence.js";
 
@@ -4292,7 +4293,9 @@ async function copyEnvelopeReader(workspace, ceiling, generation = 1) {
       "value.runnerVersion !== runRuntimeCompatibility(run).runnerVersion",
       generation === 1
         ? "value.runnerVersion !== RUNTIME_COMPATIBILITY.runnerVersion"
-        : "value.runnerVersion !== (usesScopedFindingEvidence(run) ? 2 : 1)",
+        : generation === 2
+          ? "value.runnerVersion !== (usesScopedFindingEvidence(run) ? 2 : 1)"
+          : 'value.runnerVersion !== (run.pipelineId === "plan-execution" && run.pipelineStateVersion >= 51 ? 3 : usesScopedFindingEvidence(run) ? 2 : 1)',
     );
   assert.notEqual(predecessor, code);
   await writeFile(path, predecessor);
@@ -4479,6 +4482,82 @@ test("envelope 31 migrates directly with its original journal prefix", async (t)
   assert.deepEqual(recovered, f.paused);
 });
 
+test("state 52 publishes precommit ownership evidence that cold replay accepts and state-51 readers fence", async (t) => {
+  const { projectPath, taskPath, stateRoot, workspace } =
+    await createFixture(t);
+  const store = createRunStore({ stateRoot });
+  const { directoryPath, lease, state } = await store.createRun({
+    ...runInput(projectPath, taskPath),
+    pipelineId: "plan-execution",
+    pipelineStateVersion: planExecutionPipeline.stateVersion,
+    pipelineState: {
+      planKind: "commit",
+      workflowState: "COMMIT",
+      pendingCommit: null,
+    },
+  });
+  t.after(() => lease.release().catch(() => {}));
+  assert.equal(state.pipelineStateVersion, 52);
+  assert.deepEqual(state.runtimeCompatibility, {
+    runnerVersion: 4,
+    runStateVersion: RUN_STATE_SCHEMA_VERSION,
+  });
+  const ownershipDiagnostic = createOwnershipDiagnostic(
+    "trusted-resource-custody",
+  );
+  const failed = await store.transitionRun(
+    lease,
+    {
+      pipelineState: { ...state.pipelineState, workflowState: "FAILED" },
+      pause: {
+        reason: "internal_failure",
+        code: "ERR_TRUSTED_VALIDATION_RESOURCE_UNVERIFIABLE",
+        ownershipDiagnostic,
+      },
+    },
+    {
+      activity: {
+        actor: "runner",
+        phase: "plan-execution",
+        kind: "failed",
+        message: "Recorded terminal failure.",
+      },
+    },
+  );
+  await lease.release();
+  assert.deepEqual(failed.pause.ownershipDiagnostic, ownershipDiagnostic);
+  // Cold replay accepts the state-52 publication from the journal alone.
+  const statePath = join(directoryPath, "state.json");
+  const eventsPath = join(directoryPath, "events.jsonl");
+  const stateBytes = await readFile(statePath, "utf8");
+  const eventBytes = await readFile(eventsPath, "utf8");
+  await writeFile(statePath, JSON.stringify(state));
+  assert.deepEqual(
+    await createRunStore({ stateRoot }).loadRun(state.runId),
+    failed,
+  );
+  await writeFile(statePath, stateBytes);
+  assert.deepEqual(
+    await createRunStore({ stateRoot }).loadRun(state.runId),
+    failed,
+  );
+  const v51Reader = await copyEnvelopeReader(
+    workspace,
+    RUN_STATE_SCHEMA_VERSION,
+    3,
+  );
+  await assertEnvelopeSkewBeforeWrites(
+    { stateRoot, statePath, eventsPath },
+    v51Reader,
+    {
+      stateBytes,
+      eventBytes,
+      runId: state.runId,
+      expectedRevision: failed.revision,
+    },
+  );
+});
+
 test("envelope 34 predecessor readers fence direct migrations from execution 49 before admission", async (t) => {
   const { projectPath, taskPath, stateRoot, workspace } =
     await createFixture(t);
@@ -4496,10 +4575,22 @@ test("envelope 34 predecessor readers fence direct migrations from execution 49 
   const eventsPath = join(directoryPath, "events.jsonl");
   const first = JSON.parse(await readFile(eventsPath, "utf8"));
   assert.deepEqual(state.runtimeCompatibility, {
-    runnerVersion: 3,
+    runnerVersion: 4,
     runStateVersion: RUN_STATE_SCHEMA_VERSION,
   });
-  const predecessor = atEnvelope(state, 34, 49);
+  assert.deepEqual(
+    atEnvelope(state, RUN_STATE_SCHEMA_VERSION, 51).runtimeCompatibility,
+    {
+      runnerVersion: 3,
+      runStateVersion: RUN_STATE_SCHEMA_VERSION,
+    },
+  );
+  // Genuine predecessor shape: the certificate field arrives in state 52.
+  const { inventoryChangeCertificate: _, ...legacyState } = state.pipelineState;
+  const predecessor = {
+    ...atEnvelope(state, 34, 49),
+    pipelineState: legacyState,
+  };
   const predecessorBytes = JSON.stringify(predecessor);
   const prefix = `${JSON.stringify({
     ...first,
@@ -4510,6 +4601,12 @@ test("envelope 34 predecessor readers fence direct migrations from execution 49 
   await writeFile(eventsPath, prefix);
   const reader = await copyEnvelopeReader(workspace, 34);
   const v50Reader = await copyEnvelopeReader(workspace, 34, 2);
+  // A state-51 runtime reads envelope 35 but must refuse the state-52 fence.
+  const v51Reader = await copyEnvelopeReader(
+    workspace,
+    RUN_STATE_SCHEMA_VERSION,
+    3,
+  );
   assert.deepEqual(
     await reader.oldStore({ stateRoot }).loadRun(state.runId),
     predecessor,
@@ -4529,7 +4626,10 @@ test("envelope 34 predecessor readers fence direct migrations from execution 49 
   await writeFile(statePath, predecessorBytes);
 
   const migration = {
-    pipelineState: planExecutionPipeline.migrations[49](predecessor),
+    pipelineState: migratePipelineState(
+      predecessor,
+      planExecutionPipeline.stateVersion,
+    ),
     pipelineStateVersion: planExecutionPipeline.stateVersion,
   };
   const activity = {
@@ -4556,9 +4656,12 @@ test("envelope 34 predecessor readers fence direct migrations from execution 49 
   const migrated = await store.migrateRun(lease, migration, { activity });
   await lease.release();
   assert.equal(migrated.schemaVersion, RUN_STATE_SCHEMA_VERSION);
-  assert.equal(migrated.pipelineStateVersion, 51);
+  assert.equal(migrated.pipelineStateVersion, 52);
   assert.deepEqual(migrated.runtimeCompatibility, state.runtimeCompatibility);
-  assert.deepEqual(migrated.pipelineState, predecessor.pipelineState);
+  assert.deepEqual(migrated.pipelineState, {
+    ...predecessor.pipelineState,
+    inventoryChangeCertificate: null,
+  });
   planExecutionPipeline.workflow.validateRun(migrated);
   const eventBytes = await readFile(eventsPath, "utf8");
   assert.ok(eventBytes.startsWith(prefix));
@@ -4579,7 +4682,7 @@ test("envelope 34 predecessor readers fence direct migrations from execution 49 
   await writeFile(eventsPath, eventBytes);
   await writeFile(statePath, predecessorBytes);
   // The reader can replay the prefix through version 49, but must reject the
-  // version-51 event before reaching the migration callback.
+  // current-version event before reaching the migration callback.
   await assert.rejects(
     v50Reader
       .oldStore({ stateRoot, assertProposedTransition: assert.fail })
@@ -4601,9 +4704,14 @@ test("envelope 34 predecessor readers fence direct migrations from execution 49 
   };
   const version50Events = `${prefix}${JSON.stringify(version50Event)}\n`;
   const version51 = {
-    ...atEnvelope(migrated, 34),
+    ...atEnvelope(migrated, 34, 51),
+    pipelineState: migratePipelineState(predecessor, 51),
     revision: event.revision + 1,
   };
+  assert.equal(
+    Object.hasOwn(version51.pipelineState, "inventoryChangeCertificate"),
+    false,
+  );
   const version51Event = {
     ...event,
     schemaVersion: version51.schemaVersion,
@@ -4614,7 +4722,7 @@ test("envelope 34 predecessor readers fence direct migrations from execution 49 
   for (const [head, prior, journal, predecessorReaders] of [
     [version50, predecessor, version50Events, [reader]],
     [version51, version50, version51Events, [v50Reader]],
-    [migrated, predecessor, eventBytes, [reader, v50Reader]],
+    [migrated, predecessor, eventBytes, [reader, v50Reader, v51Reader]],
   ]) {
     await writeFile(eventsPath, journal);
     for (const stateBytes of [JSON.stringify(head), JSON.stringify(prior)]) {

@@ -478,8 +478,8 @@ Its lightweight workspace matches real capture: complete unfiltered identity,
 no synthetic missing-root entry and the real output projection. It stops an
 injected legacy full baseline above state capacity with
 `ERR_CUSTOM_BASELINE_CAPACITY` and no further provider turn.
-Combined-mode `test/runner-custom-execution-recovery.slow.test.js` owns
-successful result-only repair and semantic-only finalization failures that keep
+`test/runner-custom-execution-recovery.slow.test.js` owns Combined
+result-only repair and semantic-only finalization failures that keep
 their issues across reconstruction and require result repair and fresh combined
 gates without invented checks. Interruptions prepare missing outputs after
 ledger initialization, retain the compact baseline with the published output
@@ -489,9 +489,9 @@ confirmation. Its outage case settles step 1, pauses step 2 at the first trusted
 check inspection and verifies that `ACCEPT` is an invalid pause target. It also
 owns slash-directory preparation, the compact prepared-root record, existing-root
 preparation after an authorized clarification edit without a drift stop,
-compatible decisions before acceptance and after an earlier receipt with fresh
-gates for the new clarification version, and rejection of unauthorized drift or
-an answer invalidating accepted results. Run its owner with
+compatible decisions and rejection of unauthorized drift or invalidated results.
+Its Independent inventory-change stop covers a provider reset, same-key MCP
+continuation and receipt repair, and direct, restored and wrapped status. Run with
 `npm run test:slow -- test/runner-custom-execution-recovery.slow.test.js`.
 Pipeline-local `custom-results.test.js` reconciliation rejects a structurally
 valid receipt with stale validation evidence, retaining the pending ledger and cursor.

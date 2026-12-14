@@ -5,6 +5,26 @@ sections are added immediately below this introduction. Entries describe the
 resulting behavior, rationale, and important consequences; current contracts
 remain in the owning documentation.
 
+## 2026-12-14
+
+- **Terminal review can stop on a frozen check it cannot accept.** A terminal
+  Reviewer that finds one frozen check must be removed or replaced, which
+  existing amendment rules cannot authorize, previously had only evidence
+  rejections that looped on an unusable inventory. The plan-execution terminal
+  Reviewer schema now carries at most one typed request naming the linked
+  content finding, exact check ID and command, and disposition. An invalid
+  request uses the existing read-only correction. A valid one is certified from
+  the completed attempt's private Runner binding while the Reviewer turn is
+  active, then published as `inventory_change_requested` after clearing only
+  that response's provider recovery. Runner changes no inventory, evidence or
+  allowance and grants no retry, override or commit; the certificate and the
+  published blocker outrank configuration and workspace recovery and survive
+  operator wrapping. Operators cancel, reconcile safe work and start fresh
+  discovery. Execution state 52 adds the certificate with a shape-only migration
+  and the `4:35` runtime fence.
+  [Frozen-check change requests](pipelines/plan-execution/docs/finalization.md#frozen-check-change-requests) ·
+  [State 52](pipelines/plan-execution/docs/persistence.md#state-52-inventory-change-certificate)
+
 ## 2026-12-13
 
 - **Polishing finalization correction stays read-only.** The read-only

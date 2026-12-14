@@ -288,6 +288,15 @@ of a separately authorized task-compatible disposition or cancellation is
 supported; retry, override or a fresh run cannot waive explicit irrecoverability.
 See the owning coding specifications for strict status fields and recovery.
 
+A plan-execution terminal Reviewer that finds a specific frozen check must be
+removed or replaced, and that existing amendment rules cannot authorize, returns
+one typed request naming the linked content finding, exact check ID and
+command, and disposition. The Runner changes nothing: it stops before overrides,
+repair, evidence retry or commit, preserves the inventory, evidence, work and
+consumed allowances, and offers no retry or override. Operators cancel,
+reconcile safe work and start fresh discovery from a clean base. See the
+[execution contract](../../pipelines/plan-execution/docs/finalization.md#frozen-check-change-requests).
+
 This is semantic instruction, not deterministic parsing of task prose.
 Accepted inventories stay additive, so reconciliation and arbitration never
 remove a misclassified command. Deterministic validators check command

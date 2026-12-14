@@ -58,7 +58,9 @@ import {
   normalizePipelineState,
   normalizeReconciliationResult,
   normalizeStagnationResult,
+  normalizeTerminalReviewResult,
 } from "../src/workflow-contract.js";
+import { assertInventoryChangeTransition } from "../src/inventory-change.js";
 import {
   ACTIVE_STAGNATION_OUTPUT_EVIDENCE,
   REQUIRED_CHECKS,
@@ -96,6 +98,8 @@ import {
   resolution,
   reviewApproved,
   reviewFindings,
+  reviewProductDecision,
+  reviewRejected,
   schemaPatterns,
   stagnation,
   trustedValidationSnapshot,
@@ -1358,7 +1362,7 @@ test("migrates version-3 execution state with no consumed bootstrap corrections"
   assert.deepEqual(migrated.bootstrapCorrections, []);
   assert.equal(migrated.pendingBootstrapCorrection, null);
   assert.doesNotThrow(() => normalizePipelineState(migrated));
-  assert.equal(planExecutionPipeline.stateVersion, 51);
+  assert.equal(planExecutionPipeline.stateVersion, 52);
   const legacyAuthenticationState = { ...current };
   delete legacyAuthenticationState.authenticationSourceForkRecovery;
   const authenticationMigration = planExecutionPipeline.migrations[25]({
@@ -3850,4 +3854,153 @@ test("accepts only an exact retryable stagnation-output pause", async (t) => {
       name,
     );
   }
+});
+
+test("terminal review requests name at most one linked frozen check", () => {
+  const request = {
+    findingId: "R1",
+    checkId: "C1",
+    command: REQUIRED_CHECKS[0].command,
+    disposition: "REMOVE",
+  };
+  const rejectedReview = (changes = {}) => ({
+    ...reviewRejected("R1"),
+    inventoryChangeRequest: [request],
+    ...changes,
+  });
+  assert.deepEqual(
+    normalizeTerminalReviewResult(rejectedReview()).inventoryChangeRequest,
+    [request],
+  );
+  assert.deepEqual(
+    normalizeTerminalReviewResult({
+      ...reviewApproved(),
+      inventoryChangeRequest: [],
+    }).inventoryChangeRequest,
+    [],
+  );
+  assert.doesNotThrow(() =>
+    normalizeTerminalReviewResult({
+      ...reviewProductDecision(),
+      inventoryChangeRequest: [],
+    }),
+  );
+  for (const [payload, field, constraint] of [
+    [reviewRejected("R1"), "result", "exact-field-set"],
+    [
+      rejectedReview({ inventoryChangeRequest: [request, request] }),
+      "inventoryChangeRequest",
+      "zero-or-one-request",
+    ],
+    [
+      { ...reviewProductDecision(), inventoryChangeRequest: [request] },
+      "inventoryChangeRequest",
+      "empty-for-product-decision",
+    ],
+    [
+      rejectedReview({
+        inventoryChangeRequest: [{ ...request, reason: "extra" }],
+      }),
+      "inventoryChangeRequest[0]",
+      "exact-field-set",
+    ],
+    [
+      rejectedReview({
+        inventoryChangeRequest: [{ ...request, disposition: "ADD" }],
+      }),
+      "inventoryChangeRequest[0].disposition",
+      "inventory-change-disposition",
+    ],
+    [
+      rejectedReview({ validationChange: "UNCHANGED", validationEvidence: [] }),
+      "inventoryChangeRequest",
+      "rejected-findings-for-request",
+    ],
+    [
+      rejectedReview({ finalizationFindingIds: ["R1"] }),
+      "inventoryChangeRequest[0].findingId",
+      "linked-content-finding",
+    ],
+    [
+      rejectedReview({
+        inventoryChangeRequest: [{ ...request, findingId: "R7" }],
+      }),
+      "inventoryChangeRequest[0].findingId",
+      "linked-content-finding",
+    ],
+  ])
+    assert.throws(
+      () => normalizeTerminalReviewResult(payload),
+      (cause) => {
+        assert.equal(cause.code, "ERR_INVALID_PLAN_EXECUTION_OUTPUT");
+        assert.deepEqual(cause.diagnostic, { field, constraint });
+        return true;
+      },
+    );
+});
+
+test("state 52 adds only a null inventory change certificate", () => {
+  const current = createPlanExecutionState();
+  const { inventoryChangeCertificate, ...legacy } = current;
+  assert.equal(inventoryChangeCertificate, null);
+  const migrated = planExecutionPipeline.migrations[51]({
+    pipelineState: legacy,
+  });
+  assert.deepEqual(migrated, current);
+  assert.ok(Object.isFrozen(migrated));
+  assert.throws(
+    () =>
+      planExecutionPipeline.migrations[51]({
+        pipelineState: { ...legacy, inventoryChangeCertificate: {} },
+      }),
+    /cannot hold an inventory change certificate/u,
+  );
+  assert.throws(
+    () =>
+      normalizePipelineState({
+        ...current,
+        inventoryChangeCertificate: { request: null },
+      }),
+    { code: "ERR_INVALID_PLAN_EXECUTION_STATE" },
+  );
+});
+
+test("inventory change certification requires its completed response binding", async (t) => {
+  const fixture = await createFixture(t);
+  const run = await fixture.run();
+  const forged = {
+    ...run,
+    pipelineState: {
+      ...run.pipelineState,
+      inventoryChangeCertificate: { forged: true },
+    },
+  };
+  assert.throws(
+    () => assertInventoryChangeTransition(run, forged),
+    /Inventory change certification is inconsistent/u,
+  );
+  assert.throws(
+    () =>
+      assertInventoryChangeTransition(
+        { ...run, pipelineStateVersion: 51 },
+        forged,
+      ),
+    /require plan-execution state 52/u,
+  );
+  const published = {
+    ...run,
+    pause: {
+      reason: "inventory_change_requested",
+      code: "ERR_INVENTORY_CHANGE_REQUESTED",
+      checkpoint: "CONFIRM",
+      step: 1,
+      checkId: "C1",
+      disposition: "REMOVE",
+      binding: "a".repeat(64),
+    },
+  };
+  assert.throws(
+    () => assertInventoryChangeTransition(run, published),
+    /requires its certificate/u,
+  );
 });

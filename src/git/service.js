@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { lstat } from "node:fs/promises";
-import { isAbsolute, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 
 import {
   createCheckinHasher,
@@ -31,6 +31,11 @@ import { createPolishingProofService } from "./polishing-proof.js";
 import { createSourceMaterializer } from "./materialization.js";
 import { measureChangesAtRoot } from "./measurement.js";
 import { createGitPreservationService } from "./preservation.js";
+import {
+  createProofBindings,
+  localProofRunner,
+  proofGitPaths,
+} from "./proof-bindings.js";
 import { selectSourcesAtRoot } from "./selection.js";
 
 export { GitSafetyError };
@@ -559,6 +564,57 @@ export function createGitService(options = {}) {
     ).contentFingerprint;
   }
 
+  // Capture routing and directory identity without binding mutable Git data
+  // such as HEAD, refs, or the index.
+  async function worktreeFingerprint(projectPath) {
+    const execute = localProofRunner(runGit);
+    const bindings = createProofBindings("ERR_GIT_SNAPSHOT_RACE");
+    const root = await bindings.bind(projectPath);
+    const marker = await bindings.bind(join(projectPath, ".git"), {
+      digest: true,
+    });
+    const invalid = () =>
+      new GitSafetyError("Cannot verify the Git worktree identity.", {
+        code: "ERR_GIT_SNAPSHOT_RACE",
+      });
+    if (
+      !root?.stat?.isDirectory() ||
+      !(marker?.stat?.isDirectory() || marker?.stat?.isFile()) ||
+      (await resolveRepository(execute, projectPath)) !== projectPath
+    )
+      throw invalid();
+    const { gitDir, commonDir } = await proofGitPaths(execute, projectPath);
+    const routing = await bindings.bind(join(gitDir, "commondir"), {
+      digest: true,
+    });
+    const directories = new Map([
+      [projectPath, root],
+      [join(projectPath, ".git"), marker],
+    ]);
+    for (const path of new Set([gitDir, commonDir])) {
+      const directory = await bindings.bind(path);
+      if (!directory?.stat?.isDirectory()) throw invalid();
+      directories.set(path, directory);
+    }
+    const current = await proofGitPaths(execute, projectPath);
+    if (
+      current.gitDir !== gitDir ||
+      current.commonDir !== commonDir ||
+      !(await bindings.verify())
+    )
+      throw invalid();
+    const identities = [...directories].map(([path, { stat, hash }]) => [
+      path,
+      stat.dev.toString(),
+      stat.ino.toString(),
+      stat.birthtimeNs.toString(),
+      hash ?? null,
+    ]);
+    return createHash("sha256")
+      .update(JSON.stringify([identities, routing?.hash ?? null]))
+      .digest("hex");
+  }
+
   async function contentFingerprint(options) {
     assertOptions(options, "Content-fingerprint options");
     const { allowedPaths = [], projectPath } = options;
@@ -937,5 +993,6 @@ export function createGitService(options = {}) {
     selectSources,
     snapshot,
     validationInfrastructureFingerprint,
+    worktreeFingerprint,
   });
 }

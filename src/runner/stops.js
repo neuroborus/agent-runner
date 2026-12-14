@@ -323,6 +323,49 @@ export function stopSettlement(
   };
 }
 
+export function hasPendingCertificate(pipeline, run) {
+  return pipeline?.hasPendingCertificate?.(run) === true;
+}
+
+// A durable pipeline certificate settles state-only, ahead of configuration,
+// workspace and workflow reconciliation; a pending stop wraps it once.
+export async function settleCertifiedCheckpoint({
+  pipeline,
+  lease,
+  runStore,
+  publish,
+  dispatch = null,
+}) {
+  await runStore.completeCertifiedInventoryChangeRecovery(lease);
+  let outcomeActivity;
+  const completed = await runStore.settleCheckpoint(
+    lease,
+    (latest) => {
+      const checkpoint = pipeline.certifiedSettlement(latest);
+      if (checkpoint === null)
+        throw new RunnerError("Certified checkpoint cannot settle.", {
+          code: "ERR_INVALID_RUN_TRANSITION",
+        });
+      const settlement = stopSettlement(
+        latest,
+        {
+          counters: latest.counters,
+          hashes: latest.hashes,
+          pipelineState: checkpoint.pipelineState,
+          pause: checkpoint.pause,
+          activeTurn: null,
+        },
+        checkpoint.activity,
+      );
+      outcomeActivity = settlement.activity;
+      return settlement;
+    },
+    { validate: pipeline.workflow.validateRun, dispatch },
+  );
+  await publish(outcomeActivity, completed);
+  return completed;
+}
+
 function reconciliationRuntime(runtime, initialRun) {
   let current = initialRun;
   let settlement = { kind: "quiescent", commit: null };
@@ -388,6 +431,8 @@ function reconciliationRuntime(runtime, initialRun) {
         }),
       finishAgentTurn: async () => update({ activeTurn: null }),
       recordChildSession: async () => current,
+      recordInventoryChangeCertificate: rejectEffect,
+      settleCertifiedInventoryChange: rejectEffect,
       writePlan: rejectEffect,
       writeRunArtifact: rejectEffect,
     }),

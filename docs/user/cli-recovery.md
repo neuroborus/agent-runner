@@ -277,9 +277,9 @@ writable Worker `CHECK_AND_FIX` turn with a separate read-only candidate
 `CLEAN_CONFIRM`. The stable candidate then runs the dedicated finalization gate
 using the configured guidance policy and one distinct read-only terminal
 confirmation over the resulting content and validation fingerprints. Content
-findings return through candidate convergence. Terminal rejection of validation
-evidence invalidates finalization immediately; pure evidence findings rerun
-complete finalization directly without code fixing. Mixed findings resolve
+findings return through candidate convergence. Ordinary terminal rejection of
+validation evidence invalidates finalization immediately. Pure evidence
+findings rerun complete finalization without code fixing. Mixed findings resolve
 content first, then require replacement finalization. Two automatic semantic
 retries per step are durable across interruption and provider unavailability;
 exhaustion pauses as `finalization_evidence_rejected` at `FINALIZE`, where an
@@ -290,6 +290,17 @@ mode has no review dispute or Arbiter path. Remote state remains read-only.
 If an unexpected runner-owned invariant rejects a finalization transition,
 status retains a resumable `FINALIZE` checkpoint and exposes only a bounded
 diagnostic through both the CLI and MCP.
+
+An `inventory_change_requested` pause means the terminal Reviewer asked to
+remove or replace one frozen check. A valid request stops before repair or
+finalization retry, even with other findings. Status shows the step, check ID
+and disposition. Resume is rejected; a null resume of an operator pause only
+restores the request. Cancel with `agent-run cancel --run <run-id>`. Once canceled,
+verify ownership retirement and reconcile the safe work. Start fresh discovery
+from a clean Git base with a reviewed remaining plan, or use the declared
+input and output admission for directory execution. The checkout's
+`pipelines/plan-execution/docs/finalization.md#frozen-check-change-requests`
+owns the execution contract.
 
 When plan execution is environment-blocked in finding resolution solely by
 opaque runner-trusted check failures, an explicit resume retries complete

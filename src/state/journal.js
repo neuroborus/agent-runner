@@ -9,7 +9,11 @@ import {
   advanceStorageCleanupPending,
   assertStorageContinuity,
 } from "./storage-custody.js";
-import { assertInactivityContinuity } from "./inactivity.js";
+import {
+  assertInactivityContinuity,
+  inactivityActivity,
+} from "./inactivity.js";
+import { changesOnly, restoresCertifiedCheckpoint } from "./dispatch.js";
 import {
   assertObservationContinuity,
   assertWritableLossTurnStart,
@@ -27,6 +31,7 @@ import {
 } from "./model-completion.js";
 import {
   assertAvailabilityContinuity,
+  availabilityActivity,
   isRestatementReplacingActiveTurn,
 } from "./availability.js";
 import {
@@ -47,6 +52,7 @@ import {
   appendDurableLine,
   atomicWriteFile,
   readOptionalText,
+  syncDirectory,
 } from "./files.js";
 import {
   resolveCommitBoundary,
@@ -57,6 +63,7 @@ import {
   stopIsPending,
 } from "./stop-policy.js";
 import {
+  CERTIFIED_DISPATCH_READY_KIND,
   CONFIGURATION_REFUSAL_ACTIVITY,
   COMPLETED_REPORT_RETIREMENT_ACTIVITY,
   isCompletedReportRetirementActivity,
@@ -104,6 +111,7 @@ const EVENT_FIELDS = new Set([
   "commitCatalogRejection",
   "completedReportFingerprint",
   "resourceWitness",
+  "certifiedProviderReset",
 ]);
 const IMMUTABLE_STATE_FIELDS = [
   "runId",
@@ -264,6 +272,9 @@ function normalizeEvent(value, runId, lineNumber) {
       ...(Object.hasOwn(value, "resourceWitness")
         ? { resourceWitness: value.resourceWitness }
         : {}),
+      ...(Object.hasOwn(value, "certifiedProviderReset")
+        ? { certifiedProviderReset: value.certifiedProviderReset }
+        : {}),
       ...(Object.hasOwn(value, "completedReportFingerprint")
         ? { completedReportFingerprint: value.completedReportFingerprint }
         : {}),
@@ -280,6 +291,10 @@ function normalizeEvent(value, runId, lineNumber) {
 }
 
 function assertInitialEvent(event, assertInitialRun) {
+  if (Object.hasOwn(event, "certifiedProviderReset"))
+    throw new RunStoreError("Initial run cannot clear certified recovery.", {
+      code: "ERR_INVALID_EVENT_LOG",
+    });
   if (isConfigurationRefusalActivity(event.activity))
     throw new RunStoreError("Initial run cannot carry refusal evidence.", {
       code: "ERR_INVALID_EVENT_LOG",
@@ -339,7 +354,7 @@ function assertTerminalOwnershipContinuity(
     if (
       after?.ownershipDiagnostic !== undefined &&
       (after !== state.pause ||
-        previous?.pipelineStateVersion !== 51 ||
+        !(previous?.pipelineStateVersion >= 51) ||
         previous.pipelineState.planKind !== "commit" ||
         previous.pipelineState.workflowState !== "COMMIT" ||
         previous.pipelineState.pendingCommit !== null ||
@@ -1221,6 +1236,8 @@ async function* readEvents(
         event.activity?.kind === "turn-started"
       ) {
         const { role, phase } = event.state.activeTurn;
+        const worktreeFingerprint =
+          event.state.pipelineState.repositoryBaseline?.worktreeFingerprint;
         activeTurnStart =
           event.activity.actor === role && event.activity.phase === phase
             ? {
@@ -1230,6 +1247,12 @@ async function* readEvents(
                 ...(event.writableLossCheckpoint === undefined
                   ? {}
                   : { writableLossCheckpoint: event.writableLossCheckpoint }),
+                // A reconstructed terminal review binds its own start too.
+                ...(role === "reviewer" &&
+                phase === "confirm" &&
+                worktreeFingerprint !== undefined
+                  ? { worktreeFingerprint }
+                  : {}),
                 // Only a start after retirement can prove a restatement.
                 pipelineState:
                   previous.state.activeTurn === null
@@ -1328,7 +1351,7 @@ async function* streamCertifiedSnapshot(
   runDirectory,
   snapshot,
   mapEvent = projectCertifiedActivity,
-  exactNamespace = false,
+  { exactNamespace = false, sync = false } = {},
 ) {
   const invalid = () => {
     throw new RunStoreError("Run changed during projection streaming.", {
@@ -1361,7 +1384,7 @@ async function* streamCertifiedSnapshot(
       binding,
       metadata,
       binding === bindings.at(-1),
-      mapEvent !== null,
+      { decode: mapEvent !== null, sync },
     )) {
       if (mapEvent === null) continue;
       const event = parseJson(
@@ -1388,6 +1411,7 @@ async function* streamCertifiedSnapshot(
     observations.push(metadata.observation);
   }
   if (revision !== snapshot.state.revision) invalid();
+  if (sync) await syncDirectory(runDirectory, { required: true });
   for (const [index, binding] of bindings.entries())
     if (
       !(await journalFileUnchanged(
@@ -1403,15 +1427,16 @@ async function* streamCertifiedSnapshot(
     invalid();
 }
 
-// Replays a validated snapshot's exact prefix. Later append-only publications
-// cannot change its meaning; inconsistent or replaced history grants no proof.
+// Only certified replay can prove private event fields from the same
+// validated prefix. A matching final state alone cannot prove those fields.
 async function* replaySnapshot(
   runDirectory,
   snapshot,
   assertContinuity,
   includeMigrationProof,
+  certified,
 ) {
-  if (snapshot.detached || includeMigrationProof) {
+  if (certified) {
     // Both detached observations and recovery proofs must stay bound to the
     // exact semantically validated prefix, even if a writer appends more.
     yield* streamCertifiedSnapshot(
@@ -1533,12 +1558,12 @@ async function replayStoredStates(
   };
 }
 
-async function verifyPrefix(directory, snapshot, exactNamespace = false) {
+async function verifyPrefix(directory, snapshot, options) {
   for await (const unused of streamCertifiedSnapshot(
     directory,
     snapshot,
     null,
-    exactNamespace,
+    options,
   )) {
     void unused;
   }
@@ -1554,7 +1579,7 @@ async function certifyCapturedPrefix(directory, snapshot) {
   };
   // An unvalidated rollover, including a newly sealed partial tail, cannot
   // certify this scan. Verify the full captured namespace and exact prefix.
-  await verifyPrefix(directory, certified, true);
+  await verifyPrefix(directory, certified, { exactNamespace: true });
   return certified;
 }
 
@@ -1654,6 +1679,9 @@ export function createStateJournal({
   mayRetireConfigurationGuard = null,
   validatePipelineCheckpoint = null,
   allowsWritableTurnLoss = null,
+  hasPendingCertificate = null,
+  certifiedProviderEpisodes = null,
+  hasCertifiedBlocker = null,
 }) {
   function assertCheckpoint(state) {
     try {
@@ -1677,6 +1705,52 @@ export function createStateJournal({
     live = false,
   ) {
     assertCheckpoint(event.state);
+    const before = previous?.state;
+    const reset = event.certifiedProviderReset;
+    const boundEpisodes =
+      before === undefined ? [] : (certifiedProviderEpisodes?.(before) ?? []);
+    const clearsBoundEpisode = boundEpisodes.some(
+      (field) => event.state[field] === null,
+    );
+    if (clearsBoundEpisode || reset !== undefined) {
+      const activityFor =
+        reset === "availabilityRetry"
+          ? availabilityActivity
+          : inactivityActivity;
+      if (
+        !["availabilityRetry", "inactivityRecovery"].includes(reset) ||
+        !boundEpisodes.includes(reset) ||
+        event.state[reset] !== null ||
+        !hasPendingCertificate?.(event.state) ||
+        hasExecutionCustody(before) ||
+        before.activeTurn?.role !== before[reset]?.role ||
+        !changesOnly(before, event.state, [reset]) ||
+        !isDeepStrictEqual(
+          event.activity,
+          activityFor(before[reset], "recovered"),
+        )
+      )
+        throw new RunStoreError("Certified provider reset is invalid.", {
+          code: live ? "ERR_INVALID_RUN_TRANSITION" : "ERR_INVALID_EVENT_LOG",
+        });
+    }
+    if (
+      event.activity?.kind === CERTIFIED_DISPATCH_READY_KIND &&
+      (event.activity.actor !== "runner" ||
+        event.activity.phase !== "recovery" ||
+        previous === null ||
+        !(
+          (hasPendingCertificate?.(before) === true &&
+            !hasPendingCertificate(event.state)) ||
+          (before.pause?.reason === "operator_paused" &&
+            hasCertifiedBlocker?.(before) === true &&
+            restoresCertifiedCheckpoint(before, event.state))
+        ))
+    )
+      throw new RunStoreError(
+        "Certified dispatch readiness requires its checkpoint settlement.",
+        { code: "ERR_INVALID_EVENT_LOG" },
+      );
     assertTerminalOwnershipContinuity(previous?.state, event, live);
     const exactWritableLossMigration =
       previous !== null &&
@@ -1755,6 +1829,7 @@ export function createStateJournal({
           event.activity,
           pipelineProof,
           completedReportRetired,
+          activeTurnStart,
         ) ?? null;
     } catch (cause) {
       if (live) throw cause;
@@ -2020,12 +2095,14 @@ export function createStateJournal({
     {
       beforeAppend,
       onCertifiedAppend,
+      confirmAppend = false,
       catalogCheckpoint,
       writableLossCheckpoint,
       writableCatalogRejection,
       commitCatalogRejection,
       completedReportFingerprint,
       resourceWitness,
+      certifiedProviderReset,
     } = {},
   ) {
     assertCheckpoint(state);
@@ -2091,6 +2168,9 @@ export function createStateJournal({
         ? {}
         : { commitCatalogRejection }),
       ...(resourceWitness === undefined ? {} : { resourceWitness }),
+      ...(certifiedProviderReset === undefined
+        ? {}
+        : { certifiedProviderReset }),
       ...(completedReportFingerprint === undefined
         ? {}
         : { completedReportFingerprint }),
@@ -2130,34 +2210,44 @@ export function createStateJournal({
       });
     }
 
-    snapshot = await removePartialEventTail(runDirectory, snapshot);
-    if (beforeAppend !== undefined) await beforeAppend();
-    if (rotate) {
-      // Publish a complete first record atomically before state replacement.
-      // Readers can observe either prefix without a missing or partial segment.
-      await atomicWriteFile(
-        join(runDirectory, eventFilename(segmentCount)),
-        `${serializedEvent}\n`,
-      );
-    } else {
-      await appendDurableLine(
-        join(runDirectory, snapshot.eventFilename ?? EVENTS_FILENAME),
-        serializedEvent,
-      );
-    }
-    if (snapshot.lastEvent != null) await verifyPrefix(runDirectory, snapshot);
-    const published = await certifiedSnapshot(
-      runDirectory,
-      await loadSnapshot(
-        runDirectory,
-        state.runId,
-        assertContinuity,
-        snapshot.lastEvent == null ? null : snapshot,
-      ),
-    );
-    if (!isDeepStrictEqual(published.lastEvent, event))
-      throw changedProjection();
+    let published;
+    let journalSynced = false;
     try {
+      snapshot = await removePartialEventTail(runDirectory, snapshot);
+      // A cold reader can observe a complete predecessor whose writer failed
+      // to sync it. A new segment cannot make older segment bytes durable.
+      if ((confirmAppend || rotate) && snapshot.lastEvent != null)
+        await verifyPrefix(runDirectory, snapshot, { sync: true });
+      if (beforeAppend !== undefined) await beforeAppend();
+      if (rotate) {
+        // Publish a complete first record atomically before state replacement.
+        // Readers can observe either prefix without a missing or partial segment.
+        await atomicWriteFile(
+          join(runDirectory, eventFilename(segmentCount)),
+          `${serializedEvent}\n`,
+          { requireDirectorySync: confirmAppend },
+        );
+      } else {
+        await appendDurableLine(
+          join(runDirectory, snapshot.eventFilename ?? EVENTS_FILENAME),
+          serializedEvent,
+          { requireDirectorySync: confirmAppend },
+        );
+      }
+      journalSynced = true;
+      if (snapshot.lastEvent != null)
+        await verifyPrefix(runDirectory, snapshot);
+      published = await certifiedSnapshot(
+        runDirectory,
+        await loadSnapshot(
+          runDirectory,
+          state.runId,
+          assertContinuity,
+          snapshot.lastEvent == null ? null : snapshot,
+        ),
+      );
+      if (!isDeepStrictEqual(published.lastEvent, event))
+        throw changedProjection();
       onCertifiedAppend?.(published.certificate);
       await publicationBoundary(runDirectory, "event-appended", published);
       await writeState(runDirectory, state);
@@ -2187,7 +2277,21 @@ export function createStateJournal({
         throw changedProjection();
       remember(runDirectory, verified);
     } catch (cause) {
-      await verifyFailure(runDirectory, published, cause);
+      if (confirmAppend && journalSynced && snapshot.certificate) {
+        // Prove the intended event extends the consumed predecessor. If
+        // publication was already certified, its bytes must still match.
+        const verified = await reloadObservation(runDirectory, snapshot, {
+          observe: false,
+        });
+        if (published) await verifyPrefix(runDirectory, published);
+        if (isDeepStrictEqual(verified?.lastEvent, event)) {
+          if (!published) onCertifiedAppend?.(verified.certificate);
+          remember(runDirectory, verified);
+          return;
+        }
+      }
+      if (published) await verifyFailure(runDirectory, published, cause);
+      throw cause;
     }
   }
 
@@ -2208,6 +2312,13 @@ export function createStateJournal({
   }
 
   return Object.freeze({
+    async verifyDurablePrefix(directory, snapshot) {
+      await verifyPrefix(
+        directory,
+        await certifiedSnapshot(directory, snapshot),
+        { sync: true },
+      );
+    },
     verifyCertificate: (directory, certificate) =>
       verifyPrefix(directory, {
         certificate,
@@ -2242,8 +2353,13 @@ export function createStateJournal({
         observe: true,
         requireAdvance: false,
       }),
-    async *replaySnapshot(directory, snapshot, includeMigrationProof = false) {
-      const source = includeMigrationProof
+    async *replaySnapshot(
+      directory,
+      snapshot,
+      { includeMigrationProof = false, certify = false } = {},
+    ) {
+      const certified = certify || includeMigrationProof || snapshot.detached;
+      const source = certified
         ? await certifiedSnapshot(directory, snapshot)
         : snapshot;
       yield* replaySnapshot(
@@ -2251,6 +2367,7 @@ export function createStateJournal({
         source,
         assertContinuity,
         includeMigrationProof,
+        certified,
       );
     },
     publicActivities,

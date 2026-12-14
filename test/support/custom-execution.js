@@ -198,6 +198,7 @@ export async function customExecutionFixture(
     executionOverrides,
     maxFixRoundsPerStep,
     projectConfiguration,
+    availabilityClock,
     syntheticEntries = () => [],
     writablePolicy = () => "fixture",
   } = {},
@@ -473,6 +474,14 @@ export async function customExecutionFixture(
           ...empty,
         };
       else assert.fail(`Unexpected state ${state.workflowState}`);
+      // Ordinary terminal Reviewer replies request no inventory change.
+      if (
+        properties.inventoryChangeRequest &&
+        structured !== null &&
+        typeof structured === "object" &&
+        !Object.hasOwn(structured, "inventoryChangeRequest")
+      )
+        structured = { ...structured, inventoryChangeRequest: [] };
       if (properties.result && !Object.hasOwn(structured, "result")) {
         if (properties.customResult) {
           const { customResult, ...statusResult } = structured;
@@ -518,6 +527,7 @@ export async function customExecutionFixture(
   const runnerOptions = {
     adapters: { codex: adapter },
     runStore: store,
+    availabilityClock,
     ...(trusted ? { trustedValidation } : {}),
     ...(workspace === undefined ? {} : { workspace }),
     git: new Proxy(
@@ -837,12 +847,12 @@ export async function customExecutionFixture(
     set currentRun(value) {
       memoryRun = value;
     },
-    run: async ({ cold = false } = {}) => {
+    run: async ({ cold = false, ...resume } = {}) => {
       if (durable) {
         const selectedRunner = cold
           ? openRunner(createRunStore({ stateRoot }))
           : runner;
-        return selectedRunner.resume({ runId });
+        return selectedRunner.resume({ runId, ...resume });
       }
       memoryRun = await runPlanExecution({ run: memoryRun, runtime });
       return { run: memoryRun };

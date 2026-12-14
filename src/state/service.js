@@ -28,10 +28,14 @@ import { createActionStore } from "./actions.js";
 import { resolveStateLocation } from "./location/index.js";
 import { createRuntimeAdmissionStore } from "./runtime-admission.js";
 import {
+  certifiedDispatchActivity,
+  changesOnly,
   dispatchActivity,
   isRecoveryPreparation,
+  isStopRecoveryPreparation,
   normalizeDispatchOwner,
   normalizeRecoveryDispatch,
+  restoresCertifiedCheckpoint,
 } from "./dispatch.js";
 import {
   availabilityActivity,
@@ -336,6 +340,9 @@ export function createRunStore({
   validatePipelineCheckpoint = null,
   allowsWritableTurnLoss = null,
   allowsVolatileAbsence = null,
+  certifiedProviderEpisodes = null,
+  hasPendingCertificate = null,
+  hasCertifiedBlocker = null,
   ownerProbeIntervalMs = 1000,
 } = {}) {
   if (typeof stateRoot !== "string" || !isAbsolute(stateRoot)) {
@@ -370,6 +377,12 @@ export function createRunStore({
       typeof allowsWritableTurnLoss !== "function") ||
     (allowsVolatileAbsence !== null &&
       typeof allowsVolatileAbsence !== "function") ||
+    (certifiedProviderEpisodes !== null &&
+      typeof certifiedProviderEpisodes !== "function") ||
+    (hasPendingCertificate !== null &&
+      typeof hasPendingCertificate !== "function") ||
+    (hasCertifiedBlocker !== null &&
+      typeof hasCertifiedBlocker !== "function") ||
     typeof onStorageClearBoundary !== "function" ||
     typeof clock !== "function" ||
     typeof runIdFactory !== "function" ||
@@ -441,6 +454,9 @@ export function createRunStore({
     mayRetireConfigurationGuard,
     validatePipelineCheckpoint,
     allowsWritableTurnLoss,
+    hasPendingCertificate,
+    certifiedProviderEpisodes,
+    hasCertifiedBlocker,
   });
   const mutate = createMutationBoundary({
     hostName,
@@ -1016,6 +1032,21 @@ export function createRunStore({
     return deepFreeze((await loadSnapshot(runDirectory, runId, observe)).state);
   }
 
+  // A durable append can outlive its acknowledgement. Accept only the
+  // intended complete event as read back from the certified journal.
+  async function appendCertifiedTransition(
+    runDirectory,
+    state,
+    snapshot,
+    activity,
+    certifiedProviderReset,
+  ) {
+    await journal.appendTransition(runDirectory, state, snapshot, activity, {
+      confirmAppend: true,
+      certifiedProviderReset,
+    });
+  }
+
   // Internal runtime evidence from one validated prefix. Runtime recovery uses
   // replay rather than retaining complete historical state copies in memory.
   async function loadRunHistory(
@@ -1033,7 +1064,7 @@ export function createRunStore({
         for await (const event of journal.replaySnapshot(
           runDirectory,
           snapshot,
-          includeMigrationProof,
+          { includeMigrationProof },
         ))
           yield deepFreeze(event);
       },
@@ -1424,6 +1455,7 @@ export function createRunStore({
     snapshot,
     observations,
     activity = null,
+    boundCompletion,
   ) {
     if (isDeepStrictEqual(snapshot.state.observations, observations))
       return deepFreeze(snapshot.state);
@@ -1436,8 +1468,25 @@ export function createRunStore({
       },
       snapshot.state.runId,
     );
-    await journal.appendTransition(runDirectory, next, snapshot, activity);
-    return deepFreeze(next);
+    const saved = deepFreeze(next);
+    await journal.appendTransition(
+      runDirectory,
+      saved,
+      snapshot,
+      activity,
+      boundCompletion === undefined
+        ? undefined
+        : {
+            confirmAppend: true,
+            onCertifiedAppend(certificate) {
+              boundCompletion.onBoundCompletion?.(async () => {
+                await journal.verifyCertificate(runDirectory, certificate);
+                return saved;
+              });
+            },
+          },
+    );
+    return saved;
   }
 
   async function startObservationAttempt(lease, identity, measurements) {
@@ -1475,6 +1524,8 @@ export function createRunStore({
       readOnlyRejection,
       commitRejection,
       writableTurnLoss,
+      responseBinding,
+      onBoundCompletion,
       confirmHeldLoss = false,
     } = {},
   ) {
@@ -1497,6 +1548,7 @@ export function createRunStore({
           readOnlyRejection,
           commitRejection,
           writableTurnLoss,
+          responseBinding,
           turnStart: snapshot.activeTurnStart,
         },
       );
@@ -1517,61 +1569,191 @@ export function createRunStore({
                   "Held writable-loss proof confirmed after custody settlement.",
               }
             : observationActivity(observations.attempts.at(-1)),
+        responseBinding === undefined ? undefined : { onBoundCompletion },
       );
     });
   }
 
-  async function inspectRecoveryDispatch(runId, value) {
-    const dispatch = normalizeRecoveryDispatch(value);
-    const history = await loadRunHistory(runId, { stream: true });
+  const pendingCertificate = (state) =>
+    state !== null && hasPendingCertificate?.(state) === true;
+  const canRestoreCertified = (state) =>
+    state?.pause?.reason === "operator_paused" &&
+    hasCertifiedBlocker?.(state) === true;
+  const settlesStop = (state) =>
+    state.stopRequest?.reconciledRevision === state.revision;
+
+  function settlesCertifiedCheckpoint(previous, next) {
+    return (
+      (pendingCertificate(previous) && !pendingCertificate(next)) ||
+      (canRestoreCertified(previous) &&
+        restoresCertifiedCheckpoint(previous, next))
+    );
+  }
+
+  // A response-only reset of one certified provider episode is recovery
+  // preparation; nothing else may change.
+  function isCertifiedReset(previous, event) {
+    const field = event.certifiedProviderReset;
+    return (
+      field !== undefined &&
+      pendingCertificate(previous) &&
+      pendingCertificate(event.state) &&
+      (certifiedProviderEpisodes?.(previous) ?? []).includes(field) &&
+      event.state[field] === null &&
+      changesOnly(previous, event.state, [field])
+    );
+  }
+
+  // Retry only across preparation for the admitted checkpoint. An ordinary
+  // dispatch uses its readiness event. A stop uses its own settlement receipt.
+  async function dispatchProof(events, dispatch, stopCheckpointRevision) {
     let started = false;
+    let certified = false;
     let ready = false;
     let retryable = true;
     let previous = null;
-    for await (const event of history.events) {
+    let stopRequest = null;
+    for await (const event of events) {
       if (event.revision === dispatch.expectedRevision + 1) {
-        started = isDeepStrictEqual(event.activity, dispatchActivity(dispatch));
-      }
-      if (event.revision > dispatch.expectedRevision) {
-        ready ||= isDeepStrictEqual(
-          event.activity,
-          dispatchActivity(dispatch, true),
-        );
+        certified =
+          pendingCertificate(previous) || canRestoreCertified(previous);
+        const stop = previous.stopRequest;
+        if (
+          stop?.reconciledRevision === null &&
+          stop.checkpoint.revision === stopCheckpointRevision
+        )
+          stopRequest = stop;
+        started =
+          isDeepStrictEqual(event.activity, dispatchActivity(dispatch)) &&
+          (stopCheckpointRevision === null || stopRequest !== null) &&
+          ((!certified && stopRequest === null) ||
+            changesOnly(previous, event.state, []));
       }
       if (event.revision > dispatch.expectedRevision + 1) {
-        retryable &&= isRecoveryPreparation(previous, event);
+        if (certified) {
+          ready ||=
+            stopRequest === null &&
+            retryable &&
+            settlesCertifiedCheckpoint(previous, event.state) &&
+            isDeepStrictEqual(
+              event.activity,
+              certifiedDispatchActivity(dispatch),
+            );
+          retryable &&= isCertifiedReset(previous, event);
+        } else {
+          ready ||=
+            stopRequest === null &&
+            isDeepStrictEqual(event.activity, dispatchActivity(dispatch, true));
+          retryable &&=
+            isRecoveryPreparation(previous, event) ||
+            (stopRequest !== null &&
+              isStopRecoveryPreparation(previous, event, stopRequest));
+        }
       }
       previous = event.state;
     }
     ready &&= started;
     retryable &&= started && !ready;
+    return { started, ready, retryable, certified };
+  }
+
+  async function inspectRecoveryDispatch(
+    runId,
+    value,
+    { stopCheckpointRevision = null } = {},
+  ) {
+    const dispatch = normalizeRecoveryDispatch(value);
+    const directory = await getRunDirectory(runId);
+    const snapshot = await loadSnapshot(directory, runId);
+    const { started, ready, retryable } = await proveRecoveryDispatch(
+      directory,
+      snapshot,
+      dispatch,
+      stopCheckpointRevision,
+    );
     return { started, ready, retryable };
+  }
+
+  async function inspectStopRecovery(runId, checkpointRevision) {
+    const directory = await getRunDirectory(runId);
+    const snapshot = await loadSnapshot(directory, runId);
+    let settlement;
+    // Drain the captured prefix before using even a historical settlement.
+    for await (const { state } of journal.replaySnapshot(directory, snapshot, {
+      certify: true,
+    })) {
+      if (
+        settlesStop(state) &&
+        state.stopRequest.checkpoint.revision === checkpointRevision
+      )
+        settlement = state;
+    }
+    if (settlement === undefined) return false;
+    if (hasCertifiedBlocker?.(settlement) === true)
+      await journal.verifyDurablePrefix(directory, snapshot);
+    return true;
+  }
+
+  async function proveRecoveryDispatch(
+    directory,
+    snapshot,
+    dispatch,
+    stopCheckpointRevision = null,
+  ) {
+    const proof = await dispatchProof(
+      journal.replaySnapshot(directory, snapshot, { certify: true }),
+      dispatch,
+      stopCheckpointRevision,
+    );
+    // A detached reader can see a complete line before its writer syncs.
+    // The receipt for a certified settlement requires durable bytes as well.
+    if (proof.certified && proof.ready)
+      await journal.verifyDurablePrefix(directory, snapshot);
+    return proof;
+  }
+
+  async function appendSettledCheckpoint(
+    runDirectory,
+    next,
+    snapshot,
+    activity,
+    value,
+  ) {
+    const settlesCheckpoint = settlesCertifiedCheckpoint(snapshot.state, next);
+    if (value !== null) {
+      const dispatch = normalizeRecoveryDispatch(value);
+      const { certified, retryable } = await proveRecoveryDispatch(
+        runDirectory,
+        snapshot,
+        dispatch,
+      );
+      if (!settlesCheckpoint || !certified || !retryable)
+        throw new RunStoreError("Detached recovery revision is stale.", {
+          code: "ERR_RUN_REVISION_CHANGED",
+        });
+      activity = certifiedDispatchActivity(dispatch);
+    }
+    const append =
+      settlesCheckpoint ||
+      (settlesStop(next) && hasCertifiedBlocker?.(next) === true)
+        ? appendCertifiedTransition
+        : journal.appendTransition;
+    await append(runDirectory, next, snapshot, activity);
   }
 
   async function recordRecoveryDispatch(lease, value, ready = false) {
     const dispatch = normalizeRecoveryDispatch(value);
     return runLeases.runExclusive(lease, async ({ record, runDirectory }) => {
       const snapshot = await loadSnapshot(runDirectory, record.runId);
-      let started = false;
-      let alreadyReady = false;
-      for await (const event of journal.replaySnapshot(
-        runDirectory,
-        snapshot,
-      )) {
-        if (event.revision === dispatch.expectedRevision + 1)
-          started = isDeepStrictEqual(
-            event.activity,
-            dispatchActivity(dispatch),
-          );
-        alreadyReady ||= isDeepStrictEqual(
-          event.activity,
-          dispatchActivity(dispatch, true),
-        );
-      }
+      const {
+        started,
+        ready: alreadyReady,
+        certified,
+      } = await proveRecoveryDispatch(runDirectory, snapshot, dispatch);
       if (
         typeof ready !== "boolean" ||
         (ready
-          ? !started
+          ? !started || (certified && !alreadyReady)
           : snapshot.state.revision !== dispatch.expectedRevision)
       ) {
         throw new RunStoreError("Detached recovery revision is stale.", {
@@ -2200,20 +2382,7 @@ export function createRunStore({
       if (Object.keys(normalizedPatch).length > 0) {
         assertRunCanAdvance(state, resolveStopBoundary);
       }
-      if (
-        state.activeTurn?.role !== role ||
-        state[field].role !== role ||
-        state.preparation != null ||
-        state.executionProcess !== null ||
-        state.executionResource !== null
-      ) {
-        throw new RunStoreError(
-          "Provider recovery completion requires a retired provider response.",
-          {
-            code: "ERR_INVALID_AGENT_TURN",
-          },
-        );
-      }
+      assertRetiredProviderResponse(state, field, role);
       // A response-only reset can race a stop. Reconciliation patches still
       // obey normal advancement rules; the supervisor owns stop settlement.
       const next = normalizeRunState(
@@ -2235,6 +2404,124 @@ export function createRunStore({
       );
       return deepFreeze(next);
     });
+  }
+
+  function assertRetiredProviderResponse(state, field, role) {
+    if (
+      state[field] == null ||
+      state.activeTurn?.role !== role ||
+      state[field].role !== role ||
+      state.preparation != null ||
+      state.executionProcess !== null ||
+      state.executionResource !== null
+    )
+      throw new RunStoreError(
+        "Provider recovery completion requires a retired provider response.",
+        { code: "ERR_INVALID_AGENT_TURN" },
+      );
+  }
+
+  // Dedicated certification of a completed provider response. It leaves that
+  // response's recovery pending, so ordinary reconciliation cannot clear it
+  // first; the pipeline derives its patch from the leased state, and its hook
+  // validates the exact binding on append and replay.
+  async function recordInventoryChangeCertificate(
+    lease,
+    resolve,
+    { activity, validate } = {},
+  ) {
+    if (typeof resolve !== "function" || typeof validate !== "function")
+      throw new RunStoreError("Inventory change certification is invalid.", {
+        code: "ERR_INVALID_RUN_TRANSITION",
+      });
+    return runLeases.runExclusive(lease, async ({ record, runDirectory }) => {
+      const snapshot = await loadSnapshot(runDirectory, record.runId);
+      const current = snapshot.state;
+      if (snapshot.pendingRetainedWritableLoss !== null)
+        throw unconfirmedRetainedWritableLoss();
+      // An immediate stop recorded first keeps ordinary reconciliation.
+      assertRunCanAdvance(current, resolveStopBoundary);
+      if (
+        current.activeTurn === null ||
+        current.preparation != null ||
+        current.executionProcess !== null ||
+        current.executionResource !== null
+      )
+        throw new RunStoreError(
+          "Certification requires the retired response of the active turn.",
+          { code: "ERR_INVALID_AGENT_TURN" },
+        );
+      const patch = normalizeTransitionPatch(
+        resolve(deepFreeze(structuredClone(current))),
+      );
+      if (
+        Reflect.ownKeys(patch).length !== 1 ||
+        !Object.hasOwn(patch, "pipelineState")
+      )
+        throw new RunStoreError("Inventory change certification is invalid.", {
+          code: "ERR_INVALID_RUN_TRANSITION",
+        });
+      const next = normalizeRunState(
+        {
+          ...current,
+          ...patch,
+          revision: current.revision + 1,
+          updatedAt: timestamp(current.updatedAt),
+        },
+        record.runId,
+      );
+      assertStopProgress(current, next, resolveStopBoundary);
+      validate(deepFreeze(next), deepFreeze(structuredClone(current)));
+      await appendCertifiedTransition(
+        runDirectory,
+        next,
+        snapshot,
+        normalizeCallerActivity(activity),
+      );
+      return deepFreeze(next);
+    });
+  }
+
+  // Response-only resets of the exact provider episodes bound by a durable
+  // certificate, on live, cold and stop settlement alike. Each reset is one
+  // event; unrelated episodes and spent accounting stay unchanged.
+  async function completeCertifiedInventoryChangeRecovery(lease) {
+    for (;;) {
+      const { state, settled } = await runLeases.runExclusive(
+        lease,
+        async ({ record, runDirectory }) => {
+          const snapshot = await loadSnapshot(runDirectory, record.runId);
+          const state = snapshot.state;
+          const [field] = certifiedProviderEpisodes?.(state) ?? [];
+          if (field === undefined)
+            return { state: deepFreeze(state), settled: true };
+          assertRetiredProviderResponse(state, field, state[field]?.role);
+          const reset = normalizeRunState(
+            {
+              ...state,
+              [field]: null,
+              revision: state.revision + 1,
+              updatedAt: timestamp(state.updatedAt),
+            },
+            record.runId,
+          );
+          assertStopProgress(state, reset, resolveStopBoundary);
+          await appendCertifiedTransition(
+            runDirectory,
+            reset,
+            snapshot,
+            normalizePublicActivity(
+              (field === "availabilityRetry"
+                ? availabilityActivity
+                : inactivityActivity)(state[field], "recovered"),
+            ),
+            field,
+          );
+          return { state: deepFreeze(reset), settled: false };
+        },
+      );
+      if (settled) return state;
+    }
   }
 
   async function recordModelCompletion(lease, role, preferences) {
@@ -2780,6 +3067,7 @@ export function createRunStore({
   });
   const stops = createStopService({
     preparation,
+    appendSettledCheckpoint,
     bindPipelineMigration,
     resolveStopBoundary,
     actions,
@@ -3053,7 +3341,9 @@ export function createRunStore({
     return certifyVolatileAbsence(
       {
         ...snapshot,
-        events: journal.replaySnapshot(runDirectory, snapshot, true),
+        events: journal.replaySnapshot(runDirectory, snapshot, {
+          includeMigrationProof: true,
+        }),
       },
       {
         retired,
@@ -3189,6 +3479,8 @@ export function createRunStore({
     readAction: actions.read,
     holdActionIntent: actions.holdIntent,
     recordChildSession,
+    recordInventoryChangeCertificate,
+    completeCertifiedInventoryChangeRecovery,
     recordModelCompletion,
     recordProviderPolicy,
     recordSessionNaming,
@@ -3204,6 +3496,7 @@ export function createRunStore({
     inspectActiveTurnStart,
     recoverRun,
     inspectRecoveryDispatch,
+    inspectStopRecovery,
     recordRecoveryDispatch,
     recordRecoveryFailure: recoveryFailures.record,
     readRecoveryFailure: recoveryFailures.read,

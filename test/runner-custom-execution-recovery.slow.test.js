@@ -1,10 +1,29 @@
 import assert from "node:assert/strict";
-import { lstat, readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import {
+  lstat,
+  open,
+  readFile,
+  realpath,
+  rename,
+  symlink,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
+import { hostname } from "node:os";
+import { dirname, join } from "node:path";
 import test from "node:test";
 
-import { getPipeline } from "../src/index.js";
+import {
+  createMcpControlPlane,
+  createRunStore,
+  getPipeline,
+  main,
+} from "../src/index.js";
 import { PROVIDER_REGISTRY } from "../src/agents/index.js";
+import { readProcessIdentity } from "../src/platform/index.js";
+import { availabilityActivity } from "../src/state/availability.js";
+import { reviewRejected } from "../pipelines/plan-execution/test/support/index.js";
+import { availabilityFailure } from "./support/availability.js";
 import { customExecutionFixture } from "./support/index.js";
 
 const fixture = (t, mode, options) =>
@@ -691,4 +710,463 @@ test("custom resume prepares missing outputs after ledger initialization was int
   );
   assert.deepEqual(phases, ["prepared", "implement-1", "implement-2"]);
   assert.equal(run.pipelineState.customResults.accepted.length, 2);
+});
+
+async function statusText(runner, runId) {
+  let output = "";
+  assert.equal(
+    await main(["status", "--run", runId], {
+      runner,
+      stdout: { write: (chunk) => (output += chunk) },
+      stderr: { write: (chunk) => assert.fail(chunk) },
+    }),
+    0,
+  );
+  return output;
+}
+
+test("custom terminal correction can request a frozen-check change", async (t) => {
+  const prompts = [];
+  const f = await fixture(t, "independent", {
+    durable: true,
+    trusted: true,
+    beforeTurn({ saved, request }) {
+      if (saved.activeTurn.phase !== "confirm") return;
+      prompts.push(request.prompt);
+      const { requiredChecks, pendingConfirmationCorrection } =
+        saved.pipelineState;
+      const [check] = requiredChecks;
+      return {
+        ...reviewRejected("R1"),
+        inventoryChangeRequest: [
+          {
+            findingId: "R1",
+            checkId: check.id,
+            command:
+              pendingConfirmationCorrection === null
+                ? "node --check obsolete.js"
+                : check.command,
+            disposition: "REMOVE",
+          },
+        ],
+      };
+    },
+  });
+  const { run } = await f.run();
+  assert.equal(run.pause.reason, "inventory_change_requested");
+  assert.equal(prompts.length, 2);
+  for (const prompt of prompts) {
+    assert.match(
+      prompt,
+      /the current execution step requires a specific change/u,
+    );
+    assert.doesNotMatch(
+      prompt,
+      /this planned commit requires a specific change/u,
+    );
+  }
+});
+
+test("a durable inventory change request settles from its bound attempt and keeps its blocker", async (t) => {
+  let privateValues = [];
+  let confirmations = 0;
+  const interrupted = new Error("Interrupted after durable publication.");
+  let interruptReset = true;
+  let interruptSettlement = true;
+  let interruptRestoration = true;
+  const f = await fixture(t, "independent", {
+    durable: true,
+    trusted: true,
+    availabilityClock: () => Date.now() + 60_000,
+    wrapRunStore: (store) => ({
+      ...store,
+      async recordInventoryChangeCertificate(...args) {
+        await store.recordInventoryChangeCertificate(...args);
+        throw interrupted;
+      },
+      async completeCertifiedInventoryChangeRecovery(...args) {
+        const run = await store.completeCertifiedInventoryChangeRecovery(
+          ...args,
+        );
+        if (interruptReset) {
+          interruptReset = false;
+          assert.equal(run.availabilityRetry, null);
+          await assert.rejects(store.acquireRunLease(run.runId), {
+            code: "ERR_RUN_LEASED",
+          });
+          throw interrupted;
+        }
+        return run;
+      },
+      async settleCheckpoint(...args) {
+        const run = await store.settleCheckpoint(...args);
+        if (
+          interruptRestoration &&
+          args[2]?.dispatch &&
+          !interruptSettlement &&
+          run.pause?.reason === "inventory_change_requested"
+        ) {
+          interruptRestoration = false;
+          throw interrupted;
+        }
+        if (
+          interruptSettlement &&
+          run.pause?.reason === "inventory_change_requested"
+        ) {
+          interruptSettlement = false;
+          throw interrupted;
+        }
+        return run;
+      },
+    }),
+    beforeTurn({ saved }) {
+      if (saved.activeTurn.phase !== "confirm") return;
+      if (++confirmations === 1) throw availabilityFailure();
+      const [check] = saved.pipelineState.requiredChecks;
+      privateValues = [check.command, reviewRejected("R1").findings[0].problem];
+      return {
+        ...reviewRejected("R1"),
+        inventoryChangeRequest: [
+          {
+            findingId: "R1",
+            checkId: check.id,
+            command: check.command,
+            disposition: "REMOVE",
+          },
+        ],
+      };
+    },
+  });
+  await assert.rejects(f.run(), (error) => error === interrupted);
+  const pending = await f.store.loadRun(f.runId);
+  assert.notEqual(pending.pipelineState.inventoryChangeCertificate, null);
+  assert.equal(pending.availabilityRetry.role, "reviewer");
+  const counts = [f.calls.length, f.probes.length, f.trustedCalls.length];
+  const lease = await f.store.acquireRunLease(f.runId);
+  try {
+    await assert.rejects(
+      f.store.transitionRun(
+        lease,
+        { availabilityRetry: null },
+        {
+          activity: availabilityActivity(
+            pending.availabilityRetry,
+            "recovered",
+          ),
+        },
+      ),
+      { code: "ERR_INVALID_RUN_TRANSITION" },
+    );
+  } finally {
+    await lease.release();
+  }
+  const outputParent = dirname(f.output);
+  const movedParent = outputParent + "-moved";
+  await rename(outputParent, movedParent);
+  await symlink(movedParent, outputParent);
+  try {
+    await assert.rejects(f.run({ cold: true }));
+    assert.deepEqual(await f.store.loadRun(f.runId), pending);
+  } finally {
+    await unlink(outputParent);
+    await rename(movedParent, outputParent);
+  }
+  // Content drift after certification cannot substitute the saved evidence.
+  await writeFile(
+    join(f.projectPath, "source.md"),
+    "Source changed after review.\n",
+  );
+  const processIdentity = await readProcessIdentity(process.pid);
+  const stopSyncFailure = Object.assign(
+    new Error("Stop settlement sync failed."),
+    { code: "EIO" },
+  );
+  let launches = 0;
+  let failReceipt = true;
+  const dispatches = [];
+  const detached = createMcpControlPlane({
+    runner: f.runner,
+    runStore: {
+      ...f.store,
+      async beginAction(...args) {
+        const action = await f.store.beginAction(...args);
+        return {
+          get record() {
+            return action.record;
+          },
+          created: action.created,
+          updateContext: action.updateContext,
+          release: action.release,
+          async complete(result) {
+            if (failReceipt) {
+              failReceipt = false;
+              throw interrupted;
+            }
+            return action.complete(result);
+          },
+        };
+      },
+    },
+    async launchRun(
+      _runId,
+      action,
+      {
+        dispatch,
+        expectedRuntimeCompatibility,
+        stopCheckpointRevision,
+        onSpawn,
+        onExit,
+      },
+    ) {
+      launches += 1;
+      dispatches.push(dispatch);
+      // The fixture hosts the child in process. Its recorded predecessor
+      // identity proves that no detached process remains after onExit.
+      await onSpawn({
+        pid: process.pid,
+        hostname: hostname(),
+        processIdentity: {
+          ...processIdentity,
+          startTicks: processIdentity.startTicks + "0",
+        },
+      });
+      await assert.rejects(
+        f.run({
+          cold: true,
+          action,
+          dispatch,
+          expectedRuntimeCompatibility,
+          ...(stopCheckpointRevision === null
+            ? {}
+            : { stopCheckpointRevision }),
+        }),
+        (error) =>
+          error ===
+          (stopCheckpointRevision === null ? interrupted : stopSyncFailure),
+      );
+      onExit(1, null);
+    },
+  });
+  const request = {
+    runId: f.runId,
+    expectedRevision: pending.revision,
+    idempotencyKey: "continue-certified-inventory",
+    action: null,
+  };
+  await assert.rejects(detached.runResume(request), {
+    code: "ERR_DETACHED_START_FAILED",
+  });
+  assert.deepEqual(
+    await f.store.inspectRecoveryDispatch(f.runId, dispatches[0]),
+    {
+      started: true,
+      ready: false,
+      retryable: true,
+    },
+  );
+  await assert.rejects(
+    detached.runResume(request),
+    (error) => error === interrupted,
+  );
+  const paused = await f.store.loadRun(f.runId);
+  assert.deepEqual(await detached.runResume(request), { runId: f.runId });
+  assert.deepEqual(await detached.runResume(request), { runId: f.runId });
+  assert.equal(launches, 2);
+  assert.deepEqual(
+    [f.calls.length, f.probes.length, f.trustedCalls.length],
+    counts,
+  );
+  assert.deepEqual(
+    await f.store.inspectRecoveryDispatch(f.runId, dispatches[0]),
+    {
+      started: true,
+      ready: false,
+      retryable: false,
+    },
+  );
+  const blocker = paused.pause;
+  // CLI and MCP show the same bounded guidance and keep command and finding
+  // prose private through wrapping, restoration and cancellation.
+  const control = createMcpControlPlane({
+    runner: f.runner,
+    runStore: f.store,
+  });
+  async function surfaces(reason) {
+    const status = await control.runStatus({ runId: f.runId });
+    const text = await statusText(f.runner, f.runId);
+    assert.equal(status.pause.reason, reason);
+    assert.ok(status.pause.evidence.length <= 6);
+    for (const line of [status.pause.explanation, ...status.pause.evidence]) {
+      assert.ok(Buffer.byteLength(line) <= 512, line);
+      assert.ok(text.includes(line), line);
+    }
+    for (const value of privateValues)
+      assert.ok(!`${JSON.stringify(status)}${text}`.includes(value), value);
+    return status.pause.evidence.join("\n");
+  }
+  assert.equal(privateValues.length, 2);
+  const direct = await surfaces("inventory_change_requested");
+  assert.match(direct, /Step 1 CONFIRM requested REMOVE for frozen check/u);
+  assert.match(direct, /Next: cancel this run/u);
+  assert.equal(blocker.reason, "inventory_change_requested");
+  assert.equal(blocker.disposition, "REMOVE");
+  assert.equal(paused.activeTurn, null);
+  assert.equal(paused.pipelineState.workflowState, "WAITING_FOR_USER");
+  assert.equal(paused.pipelineState.inventoryChangeCertificate, null);
+  assert.deepEqual(paused.runtimeCompatibility.runnerVersion, 4);
+
+  const history = await f.store.loadRunHistory(f.runId);
+  const index = history.events.findIndex(
+    ({ state }) => state.pipelineState.inventoryChangeCertificate != null,
+  );
+  const certified = history.events[index];
+  const attempt = certified.state.observations.attempts.at(-1);
+  assert.equal(certified.activity.kind, "inventory-change-certified");
+  assert.deepEqual(certified.state.activeTurn, {
+    role: "reviewer",
+    phase: "confirm",
+  });
+  assert.equal(attempt.status, "completed");
+  assert.equal(attempt.responseBinding.attemptId, attempt.id);
+  assert.equal(
+    certified.state.pipelineState.inventoryChangeCertificate.attemptId,
+    attempt.id,
+  );
+  assert.deepEqual(
+    history.events.slice(index + 1).map(({ activity }) => activity.kind),
+    [
+      "dispatch-started",
+      "recovered",
+      "dispatch-started",
+      "certified-dispatch-ready",
+    ],
+  );
+  assert.deepEqual(history.events.at(-1).state.pause, blocker);
+  const reset = history.events[index + 2];
+  assert.equal(reset.certifiedProviderReset, "availabilityRetry");
+  const directory = await f.store.getRunDirectory(f.runId);
+  const path = join(directory, "events.jsonl");
+  const journal = await readFile(path, "utf8");
+  const lines = journal.split("\n");
+  const resetEvent = JSON.parse(lines[reset.revision - 1]);
+  delete resetEvent.certifiedProviderReset;
+  lines[reset.revision - 1] = JSON.stringify(resetEvent);
+  await writeFile(path, lines.join("\n"));
+  try {
+    const coldStore = createRunStore({ stateRoot: f.store.rootPath });
+    await assert.rejects(coldStore.loadRun(f.runId), {
+      code: "ERR_INVALID_EVENT_LOG",
+    });
+  } finally {
+    await writeFile(path, journal);
+  }
+  const { activities } = await f.store.readPublicActivity(f.runId, {
+    afterRevision: pending.revision,
+  });
+  assert.equal(activities.at(-1).kind, "dispatch-ready");
+  assert.ok(
+    dispatches.every(({ id }) => !JSON.stringify(activities).includes(id)),
+  );
+
+  await assert.rejects(f.run({ cold: true }), {
+    code: "ERR_INAPPLICABLE_RESUME_ACTION",
+  });
+  await f.runner.requestOperatorStop({
+    runId: f.runId,
+    kind: "pause_requested",
+    expectedRevision: paused.revision,
+    idempotencyKey: "pause-inventory-change",
+  });
+  const stopPending = await f.store.loadRun(f.runId);
+  const stopRecovery = {
+    ...request,
+    expectedRevision: stopPending.revision,
+    idempotencyKey: "recover-stop-inventory-change",
+  };
+  const handle = await open(path, "r");
+  const prototype = Object.getPrototypeOf(handle);
+  const sync = prototype.sync;
+  await handle.close();
+  let wrapped;
+  const failedSync = t.mock.method(prototype, "sync", async function () {
+    if (
+      (await realpath(`/proc/self/fd/${this.fd}`)) === path &&
+      (await readFile(path, "utf8")).includes('"reason":"operator_paused"')
+    )
+      throw stopSyncFailure;
+    await sync.call(this);
+  });
+  try {
+    await assert.rejects(detached.runResume(stopRecovery), {
+      code: "ERR_DETACHED_START_FAILED",
+    });
+    wrapped = await f.store.loadRun(f.runId);
+    assert.equal(wrapped.stopRequest.reconciledRevision, wrapped.revision);
+    const { idempotencyKey, ...args } = stopRecovery;
+    const action = await f.store.readAction({
+      key: idempotencyKey,
+      tool: "run_resume",
+      arguments: args,
+    });
+    assert.equal(action.status, "intent");
+  } finally {
+    failedSync.mock.restore();
+  }
+  assert.deepEqual(await detached.runResume(stopRecovery), { runId: f.runId });
+  assert.equal(launches, 3);
+  assert.equal(wrapped.pause.reason, "operator_paused");
+  assert.deepEqual(wrapped.pause.operatorResume.pause, blocker);
+  assert.match(
+    await surfaces("operator_paused"),
+    /Next: cancel this run[^]*null resume only restores/u,
+  );
+  const restore = {
+    ...request,
+    expectedRevision: wrapped.revision,
+    idempotencyKey: "restore-certified-inventory",
+  };
+  failReceipt = true;
+  await assert.rejects(
+    detached.runResume(restore),
+    (error) => error === interrupted,
+  );
+  const restored = await f.store.loadRun(f.runId);
+  assert.deepEqual(await detached.runResume(restore), { runId: f.runId });
+  assert.equal(launches, 4);
+  await assert.rejects(f.run({ cold: true }), {
+    code: "ERR_INAPPLICABLE_RESUME_ACTION",
+  });
+  assert.deepEqual(restored.pause, blocker);
+  assert.equal(restored.activeTurn, null);
+  assert.equal(await surfaces("inventory_change_requested"), direct);
+
+  await f.runner.requestOperatorStop({
+    runId: f.runId,
+    kind: "cancel_requested",
+    expectedRevision: restored.revision,
+    idempotencyKey: "cancel-inventory-change",
+  });
+  const { run: canceled } = await f.run({ cold: true });
+  assert.equal(canceled.pipelineState.workflowState, "CANCELED");
+  assert.equal(canceled.pause.reason, "operator_canceled");
+  assert.deepEqual(canceled.pause.operatorResume.pause, blocker);
+  const pauseCheckpoint = stopPending.stopRequest.checkpoint.revision;
+  assert.equal(
+    await f.store.inspectStopRecovery(f.runId, pauseCheckpoint),
+    true,
+  );
+  assert.equal(
+    await f.store.inspectStopRecovery(f.runId, pauseCheckpoint + 1),
+    false,
+  );
+  const settled = await surfaces("operator_canceled");
+  assert.doesNotMatch(settled, /Next: cancel this run|null resume/u);
+  assert.match(
+    settled,
+    /this run is canceled; verify that its execution ownership retired[^]*fresh discovery/u,
+  );
+  assert.deepEqual(
+    canceled.pipelineState.requiredChecks,
+    paused.pipelineState.requiredChecks,
+  );
 });

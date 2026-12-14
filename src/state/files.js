@@ -125,13 +125,16 @@ async function openManagedFile(filePath, flags, mode, observation) {
   );
 }
 
-export async function syncDirectory(directoryPath) {
+export async function syncDirectory(directoryPath, { required = false } = {}) {
   let handle;
   try {
     handle = await open(directoryPath, "r");
     await handle.sync();
   } catch (cause) {
-    if (!["EINVAL", "ENOTSUP", "EPERM", "EISDIR"].includes(cause?.code)) {
+    if (
+      required ||
+      !["EINVAL", "ENOTSUP", "EPERM", "EISDIR"].includes(cause?.code)
+    ) {
       throw cause;
     }
   } finally {
@@ -149,7 +152,11 @@ async function unlinkIfPresent(filePath) {
   }
 }
 
-export async function atomicWriteFile(filePath, content) {
+export async function atomicWriteFile(
+  filePath,
+  content,
+  { requireDirectorySync = false } = {},
+) {
   const temporaryPath = join(
     dirname(filePath),
     `.${basename(filePath)}.${process.pid}.${randomUUID()}.tmp`,
@@ -163,7 +170,7 @@ export async function atomicWriteFile(filePath, content) {
     await handle.close();
     handle = undefined;
     await rename(temporaryPath, filePath);
-    await syncDirectory(dirname(filePath));
+    await syncDirectory(dirname(filePath), { required: requireDirectorySync });
   } catch (cause) {
     await handle?.close();
     await unlinkIfPresent(temporaryPath);
@@ -174,7 +181,7 @@ export async function atomicWriteFile(filePath, content) {
 export async function appendDurableLine(
   filePath,
   value,
-  { stable = false } = {},
+  { stable = false, requireDirectorySync = false } = {},
 ) {
   const handle = await openRegularFile(
     filePath,
@@ -187,7 +194,9 @@ export async function appendDurableLine(
     await handle.writeFile(line);
     await handle.sync();
     if (stable) {
-      await syncDirectory(dirname(filePath));
+      await syncDirectory(dirname(filePath), {
+        required: requireDirectorySync,
+      });
       const after = await handle.stat({ bigint: true });
       const path = await lstat(filePath, { bigint: true });
       const identity = ["dev", "ino", "mode", "uid", "gid", "nlink"];
@@ -207,7 +216,8 @@ export async function appendDurableLine(
   } finally {
     await handle.close();
   }
-  if (!stable) await syncDirectory(dirname(filePath));
+  if (!stable)
+    await syncDirectory(dirname(filePath), { required: requireDirectorySync });
 }
 
 function isPublicationTemporaryName(filePath, name) {

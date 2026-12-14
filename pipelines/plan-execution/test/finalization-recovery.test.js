@@ -5,6 +5,12 @@ import test from "node:test";
 
 import { preparePipelineMigration } from "../../../src/runner/migration.js";
 import { candidateGatePassed } from "../src/gate-evidence.js";
+import {
+  assertInventoryChangeTransition,
+  certifiedProviderEpisodes,
+  certifiedSettlement,
+  inventoryChangeCertificateFor,
+} from "../src/inventory-change.js";
 import { FINALIZATION_RECOVERY_INSTRUCTIONS } from "../src/prompts.js";
 import { findingOverrideApplies } from "../src/replacement-findings.js";
 import {
@@ -23,6 +29,7 @@ import {
 } from "../src/schemas.js";
 import {
   assertRun,
+  inventoryChangeBindingDigest,
   normalizeCandidateReviewResult,
   normalizeCleanConfirmationResult,
   normalizeReviewResult,
@@ -46,6 +53,7 @@ import {
   resolution,
   reviewApproved,
   reviewFindings,
+  reviewRejected,
   trustedValidationSnapshot,
 } from "./support/index.js";
 
@@ -1823,5 +1831,731 @@ for (const code of [
     const completed = await fixture.run();
     assert.equal(completed.pipelineState.workflowState, "DONE");
     assert.equal(calls(fixture, FINALIZATION_SCHEMA).length, 2);
+  });
+}
+
+// The Runner-recorded terminal Reviewer attempt of a captured certified run.
+function withCertifiedAttempt(run, binding = false) {
+  const certificate = run.pipelineState.inventoryChangeCertificate;
+  return {
+    ...run,
+    observations: {
+      ...run.observations,
+      attempts: [
+        ...(run.observations?.attempts ?? []),
+        {
+          id: certificate.attemptId,
+          role: "reviewer",
+          checkpoint: certificate.checkpoint,
+          status: "completed",
+          ...(binding
+            ? {
+                responseBinding: {
+                  turnStartRevision: certificate.turnStartRevision,
+                  attemptId: certificate.attemptId,
+                  digest: inventoryChangeBindingDigest(certificate),
+                },
+              }
+            : {}),
+        },
+      ],
+    },
+  };
+}
+
+function inventoryChange(request = {}) {
+  const [check] = finalizationPassed().requiredChecks;
+  return {
+    ...reviewRejected("R1"),
+    inventoryChangeRequest: [
+      {
+        findingId: "R1",
+        checkId: check.id,
+        command: check.command,
+        disposition: "REMOVE",
+        ...request,
+      },
+    ],
+  };
+}
+
+for (const mode of ["independent", "combined"]) {
+  test(`${mode} terminal inventory change request stops before repair with its exact blocker`, async (t) => {
+    const reply = inventoryChange({ disposition: "REPLACE" });
+    let certified;
+    const fixture = await recoveryFixture(t, {
+      mode,
+      initialFinalization: finalized(),
+      replacements: [],
+      rejections: [],
+      acceptance: reply,
+      onTransition(run, _patch, options) {
+        if (options.kind === "inventory-change-certified") certified = run;
+      },
+    });
+    const paused = await fixture.run();
+    const state = paused.pipelineState;
+    const certificate = certified.pipelineState.inventoryChangeCertificate;
+
+    assert.deepEqual(paused.pause, {
+      reason: "inventory_change_requested",
+      code: "ERR_INVENTORY_CHANGE_REQUESTED",
+      checkpoint: "CONFIRM",
+      step: 1,
+      checkId: "C1",
+      disposition: "REPLACE",
+      binding: paused.pause.binding,
+    });
+    assert.deepEqual(certified.activeTurn, {
+      role: "reviewer",
+      phase: "confirm",
+    });
+    assert.equal(certificate.reportRetention, "appended");
+    assert.deepEqual(certificate.request, reply.inventoryChangeRequest[0]);
+    assert.equal(paused.activeTurn, null);
+    assert.equal(state.workflowState, "WAITING_FOR_USER");
+    assert.equal(state.inventoryChangeCertificate, null);
+    assert.deepEqual(state.requiredChecks, finalizationPassed().requiredChecks);
+    assert.deepEqual(
+      state.finalizationResult,
+      certified.pipelineState.finalizationResult,
+    );
+    assert.deepEqual(state.workReports.at(-1), {
+      step: 1,
+      phase: "CONFIRM",
+      findings: reply.findings,
+      validationEvidence: reply.validationEvidence,
+    });
+    assert.equal(state.completedCommits.length, 0);
+    assert.equal(calls(fixture, REVIEW_SCHEMA).length, 1);
+    assert.equal(calls(fixture, FINALIZATION_SCHEMA).length, 1);
+    assert.equal(calls(fixture, FINDING_RESOLUTION_SCHEMA).length, 0);
+    assert.ok(
+      fixture.calls.worker.every(({ access }) => access !== "local-commit"),
+    );
+    assert.doesNotThrow(() => assertRun(paused));
+    assert.throws(
+      () => planExecutionPipeline.validateResumeAction(paused, null),
+      /fresh discovery/u,
+    );
+    await assert.rejects(fixture.run(), /fresh discovery/u);
+
+    const projected = planExecutionPipeline.projections.pause(paused);
+    assert.equal(projected.resumeState, null);
+    assert.deepEqual(projected.nextActions, []);
+    assert.match(
+      projected.evidence[0],
+      /Step 1 CONFIRM requested REPLACE for frozen check C1/u,
+    );
+    const publicText = JSON.stringify(projected);
+    assert.ok(!publicText.includes(reply.inventoryChangeRequest[0].command));
+    assert.ok(!publicText.includes(reply.findings[0].problem));
+    const wrapped = {
+      ...paused,
+      pause: {
+        reason: "operator_paused",
+        resumeAction: null,
+        operatorResume: {
+          workflowState: "WAITING_FOR_USER",
+          pause: paused.pause,
+          activeTurn: null,
+        },
+      },
+    };
+    assert.match(
+      planExecutionPipeline.projections.pause(wrapped).evidence.at(-1),
+      /null resume only restores this inventory change request/u,
+    );
+  });
+}
+
+for (const [name, request] of [
+  ["an unknown check", { checkId: "C9" }],
+  ["a different command", { command: "node scripts/other-check.js" }],
+  ["a finalization finding", {}],
+]) {
+  test(`a terminal inventory change request naming ${name} returns to read-only correction`, async (t) => {
+    const reply = inventoryChange(request);
+    if (name === "a finalization finding")
+      reply.finalizationFindingIds = ["R1"];
+    const fixture = await recoveryFixture(t, {
+      mode: "independent",
+      initialFinalization: finalized(),
+      replacements: [],
+      rejections: [reply],
+      acceptance: reviewApproved(),
+    });
+    const completed = await fixture.run();
+    const corrections = fixture.transitions.filter(
+      ({ options }) =>
+        options.publicActivity?.kind === "confirmation-correction" ||
+        options.activity?.kind === "confirmation-correction",
+    );
+
+    assert.equal(completed.pipelineState.workflowState, "DONE");
+    assert.equal(corrections.length, 1);
+    assert.equal(calls(fixture, REVIEW_SCHEMA).length, 2);
+    assert.ok(
+      fixture.transitions.every(
+        ({ options }) => options.kind !== "inventory-change-certified",
+      ),
+    );
+    assert.deepEqual(
+      completed.pipelineState.requiredChecks,
+      finalizationPassed().requiredChecks,
+    );
+  });
+}
+
+test("inventory change reports append whole, deduplicate, or keep only a receipt", async (t) => {
+  const reply = inventoryChange();
+  let certified;
+  const fixture = await recoveryFixture(t, {
+    mode: "independent",
+    initialFinalization: finalized(),
+    replacements: [],
+    rejections: [],
+    acceptance: reply,
+    onTransition(run, _patch, options) {
+      if (options.kind === "inventory-change-certified")
+        certified = withCertifiedAttempt(run);
+    },
+  });
+  await fixture.run();
+  const state = certified.pipelineState;
+  const report = state.workReports.at(-1);
+  const reports = state.workReports.slice(0, -1);
+  const reportBytes = Buffer.byteLength(JSON.stringify(report));
+  const { turnStartRevision, attemptId } = state.inventoryChangeCertificate;
+  const identity = { turnStartRevision, attemptId };
+  const retention = (workReports) =>
+    inventoryChangeCertificateFor(
+      {
+        ...certified,
+        pipelineState: {
+          ...state,
+          inventoryChangeCertificate: null,
+          workReports,
+        },
+      },
+      reply,
+      identity,
+    ).reportRetention;
+  // Size one filler so the predecessor history plus separator and report fill
+  // the byte limit exactly.
+  const filler = (bytes) => {
+    const base = { step: 1, phase: "IMPLEMENT", padding: "" };
+    return {
+      ...base,
+      padding: "x".repeat(bytes - Buffer.byteLength(JSON.stringify(base))),
+    };
+  };
+  const limit = 2 * 1024 * 1024;
+  const exact = [filler(limit - reportBytes - 1 - 2)];
+  assert.equal(
+    Buffer.byteLength(JSON.stringify(exact)) + 1 + reportBytes,
+    limit,
+  );
+
+  assert.equal(retention(reports), "appended");
+  assert.equal(retention([...reports, report]), "duplicate");
+  assert.equal(retention(exact), "appended");
+  assert.equal(retention([filler(limit - reportBytes - 1 - 1)]), "receipt");
+  assert.equal(
+    retention(Array.from({ length: 256 }, () => filler(64))),
+    "receipt",
+  );
+  assert.equal(
+    retention(Array.from({ length: 255 }, () => filler(64))),
+    "appended",
+  );
+});
+
+test("certified inventory changes clear only bound recovery before exact settlement", async (t) => {
+  const reply = inventoryChange();
+  let certified;
+  const fixture = await recoveryFixture(t, {
+    mode: "independent",
+    initialFinalization: finalized(),
+    replacements: [],
+    rejections: [],
+    acceptance: reply,
+    onTransition(run, _patch, options) {
+      if (options.kind === "inventory-change-certified")
+        certified = withCertifiedAttempt(run);
+    },
+  });
+  await fixture.run();
+  const { turnStartRevision, attemptId, checkpoint } =
+    certified.pipelineState.inventoryChangeCertificate;
+  assert.equal(checkpoint, "confirm:read-only:commit:1");
+  // Both episode types of this checkpoint bind; an earlier checkpoint's
+  // episode and another context's source-fork marker stay untouched.
+  const availability = { role: "reviewer", attempt: 1, checkpoint };
+  const inactivity = { role: "reviewer", attempt: 2, checkpoint };
+  const unrelated = {
+    role: "reviewer",
+    attempt: 1,
+    checkpoint: "review:read-only:commit:1",
+  };
+  const marker = { role: "reviewer", contextKey: "unrelated-context" };
+  const before = {
+    ...certified,
+    availabilityRetry: availability,
+    inactivityRecovery: inactivity,
+    pipelineState: {
+      ...certified.pipelineState,
+      inventoryChangeCertificate: null,
+      authenticationSourceForkRecovery: marker,
+      workReports: certified.pipelineState.workReports.slice(0, -1),
+    },
+  };
+  const certificate = inventoryChangeCertificateFor(before, reply, {
+    turnStartRevision,
+    attemptId,
+    contextKey: "terminal-context",
+  });
+  assert.deepEqual(
+    certificate.providerEpisodes.map(({ field }) => field),
+    ["availabilityRetry", "inactivityRecovery"],
+  );
+  assert.equal(certificate.sourceForkContextKey, null);
+  assert.deepEqual(
+    inventoryChangeCertificateFor(
+      { ...before, availabilityRetry: unrelated },
+      reply,
+      { turnStartRevision, attemptId },
+    ).providerEpisodes.map(({ field }) => field),
+    ["inactivityRecovery"],
+  );
+  const { report: _report, ...durable } = certificate;
+  const pending = {
+    ...before,
+    pipelineState: {
+      ...before.pipelineState,
+      inventoryChangeCertificate: durable,
+      workReports: certified.pipelineState.workReports,
+    },
+  };
+  assert.deepEqual(certifiedProviderEpisodes(pending), [
+    "availabilityRetry",
+    "inactivityRecovery",
+  ]);
+  assert.equal(certifiedSettlement(pending), null);
+
+  const first = { ...pending, availabilityRetry: null };
+  assert.doesNotThrow(() => assertInventoryChangeTransition(pending, first));
+  for (const invalid of [
+    { ...pending, availabilityRetry: null, inactivityRecovery: null },
+    { ...pending, inactivityRecovery: { ...inactivity, attempt: 3 } },
+    {
+      ...first,
+      pipelineState: { ...first.pipelineState, currentStep: 2 },
+    },
+    { ...first, sessionLineage: { ...first.sessionLineage, extra: true } },
+  ])
+    assert.throws(
+      () => assertInventoryChangeTransition(pending, invalid),
+      /Certified recovery/u,
+    );
+  const reset = { ...first, inactivityRecovery: null };
+  assert.doesNotThrow(() => assertInventoryChangeTransition(first, reset));
+
+  const settlement = certifiedSettlement(reset);
+  // The unrelated source-fork marker survives settlement.
+  assert.deepEqual(
+    settlement.pipelineState.authenticationSourceForkRecovery,
+    marker,
+  );
+  const settled = {
+    ...reset,
+    activeTurn: null,
+    pipelineState: settlement.pipelineState,
+    pause: settlement.pause,
+  };
+  assert.doesNotThrow(() => assertInventoryChangeTransition(reset, settled));
+  for (const invalid of [
+    { ...settled, pause: { ...settled.pause, disposition: "REPLACE" } },
+    {
+      ...settled,
+      pipelineState: {
+        ...settled.pipelineState,
+        authenticationSourceForkRecovery: null,
+      },
+    },
+    { ...settled, sessionLineage: { ...settled.sessionLineage, extra: true } },
+  ])
+    assert.throws(
+      () => assertInventoryChangeTransition(reset, invalid),
+      /settlement is inconsistent/u,
+    );
+  assert.throws(
+    () =>
+      assertInventoryChangeTransition(settled, {
+        ...settled,
+        pause: null,
+        pipelineState: { ...settled.pipelineState, workflowState: "CONFIRM" },
+      }),
+    /was altered/u,
+  );
+  assert.throws(
+    () =>
+      assertInventoryChangeTransition(settled, {
+        ...settled,
+        sessionLineage: { ...settled.sessionLineage, extra: true },
+      }),
+    /was altered/u,
+  );
+});
+
+const MULTI_CHECKS = Object.freeze([
+  Object.freeze({ id: "C1", command: "npm test" }),
+  Object.freeze({ id: "C2", command: "node --check source.js" }),
+  Object.freeze({ id: "C3", command: "node --check other.js" }),
+]);
+
+function multiCheckFinalization(order = [0, 1, 2]) {
+  const requiredChecks = order.map((index) => MULTI_CHECKS[index]);
+  return {
+    ...finalized(),
+    requiredChecks,
+    checks: requiredChecks.map(({ id, command }) => ({
+      checkId: id,
+      command,
+      status: "PASS",
+      evidence: ["The fixture check completed."],
+    })),
+  };
+}
+
+function certifiedTransitions(fixture) {
+  return fixture.transitions.filter(
+    ({ options }) => options.kind === "inventory-change-certified",
+  );
+}
+
+test("a multi-check inventory request binds its exact check independently of position", async (t) => {
+  const reordered = multiCheckFinalization([2, 0, 1]);
+  const request = { checkId: "C3", command: MULTI_CHECKS[2].command };
+  for (const [name, acceptance, certifies] of [
+    ["exact moved check", inventoryChange(request), true],
+    [
+      "mismatched pairing",
+      inventoryChange({ ...request, command: MULTI_CHECKS[0].command }),
+      false,
+    ],
+    ["permitted amendment alone", reviewApproved("ACCEPTED"), false],
+  ]) {
+    await t.test(name, async (t) => {
+      const fixture = await recoveryFixture(t, {
+        mode: "independent",
+        requiredChecks: MULTI_CHECKS,
+        initialFinalization: reordered,
+        replacements: [],
+        rejections: name === "mismatched pairing" ? [acceptance] : [],
+        acceptance:
+          name === "mismatched pairing"
+            ? reviewApproved("ACCEPTED")
+            : acceptance,
+      });
+      const result = await fixture.run();
+      assert.equal(certifiedTransitions(fixture).length, certifies ? 1 : 0);
+      if (certifies) {
+        assert.deepEqual(result.pipelineState.requiredChecks, MULTI_CHECKS);
+        assert.equal(result.pause.reason, "inventory_change_requested");
+        assert.equal(result.pause.checkId, request.checkId);
+      } else {
+        assert.equal(result.pipelineState.workflowState, "DONE");
+        assert.deepEqual(
+          result.pipelineState.requiredChecks,
+          reordered.requiredChecks,
+        );
+      }
+    });
+  }
+});
+
+test("a valid inventory change request outranks an existing override and a mixed evidence retry", async (t) => {
+  await t.test("existing override", async (t) => {
+    const reply = inventoryChange();
+    const fixture = await recoveryFixture(t, {
+      mode: "independent",
+      initialFinalization: finalized(),
+      replacements: [],
+      rejections: [],
+      acceptance: reply,
+      onTransition(run) {
+        if (
+          run.pipelineState.workflowState === "CONFIRM" &&
+          run.pipelineState.findingOverrides.length === 0
+        )
+          run.pipelineState = {
+            ...run.pipelineState,
+            findingOverrides: [
+              {
+                findingId: "R1",
+                fingerprint: run.pipelineState.finalizedFingerprint,
+                findingFingerprint: hash(JSON.stringify(reply.findings[0])),
+              },
+            ],
+          };
+      },
+    });
+    const paused = await fixture.run();
+    assert.equal(paused.pause.reason, "inventory_change_requested");
+    assert.equal(certifiedTransitions(fixture).length, 1);
+    assert.equal(calls(fixture, FINALIZATION_SCHEMA).length, 1);
+  });
+  await t.test("mixed evidence retry", async (t) => {
+    const reply = {
+      ...inventoryChange(),
+      findings: reviewRejected("R1", "R2").findings,
+      finalizationFindingIds: ["R2"],
+    };
+    const fixture = await recoveryFixture(t, {
+      mode: "independent",
+      initialFinalization: finalized(),
+      replacements: [],
+      rejections: [],
+      acceptance: reply,
+    });
+    const paused = await fixture.run();
+    assert.equal(paused.pause.reason, "inventory_change_requested");
+    assert.equal(rejectionTransitions(fixture).length, 0);
+    assert.equal(calls(fixture, FINALIZATION_SCHEMA).length, 1);
+    assert.equal(calls(fixture, FINDING_RESOLUTION_SCHEMA).length, 0);
+  });
+});
+
+test("a permission-only reply keeps its ordinary evidence retry", async (t) => {
+  await t.test("permission-only reply", async (t) => {
+    // Prose asking for permission is not a typed request; the evidence
+    // rejection keeps its ordinary FINALIZE retry.
+    const permission = {
+      ...insufficientEvidence(),
+      validationEvidence: [
+        "Check C1 could be removed if the operator permits that change.",
+      ],
+    };
+    const fixture = await recoveryFixture(t, {
+      mode: "independent",
+      initialFinalization: finalized(),
+      replacements: [finalized()],
+      rejections: [permission],
+      acceptance: reviewApproved(),
+    });
+    const completed = await fixture.run();
+    assert.equal(completed.pipelineState.workflowState, "DONE");
+    assert.equal(certifiedTransitions(fixture).length, 0);
+    assert.equal(rejectionTransitions(fixture).length, 1);
+    assert.equal(calls(fixture, FINALIZATION_SCHEMA).length, 2);
+  });
+});
+
+// The live certification event and its predecessor, with the Runner's
+// completed-response binding on the terminal Reviewer attempt.
+async function certificationPair(t, reply = inventoryChange()) {
+  let certified;
+  const fixture = await recoveryFixture(t, {
+    mode: "independent",
+    initialFinalization: finalized(),
+    replacements: [],
+    rejections: [],
+    acceptance: reply,
+    onTransition(run, _patch, options) {
+      if (options.kind === "inventory-change-certified")
+        certified = withCertifiedAttempt(run, true);
+    },
+  });
+  await fixture.run();
+  const certificate = certified.pipelineState.inventoryChangeCertificate;
+  const previous = {
+    ...certified,
+    pipelineState: {
+      ...certified.pipelineState,
+      inventoryChangeCertificate: null,
+      workReports: certified.pipelineState.workReports.slice(0, -1),
+    },
+  };
+  return {
+    previous,
+    next: { ...previous, pipelineState: certified.pipelineState },
+    certificate,
+    turnStart: { previousRevision: certificate.turnStartRevision - 1 },
+  };
+}
+
+test("response bindings belong only to the current terminal Reviewer turn", async (t) => {
+  const { previous, next, certificate, turnStart } = await certificationPair(t);
+  assert.doesNotThrow(() =>
+    assertInventoryChangeTransition(previous, next, turnStart),
+  );
+  const attempt = previous.observations.attempts.at(-1);
+  const { responseBinding, ...open } = attempt;
+  const unbound = (fields) => ({
+    ...previous,
+    observations: {
+      ...previous.observations,
+      attempts: [
+        ...previous.observations.attempts.slice(0, -1),
+        { ...open, ...fields },
+      ],
+    },
+  });
+  const bound = (before) => ({
+    ...before,
+    observations: {
+      ...before.observations,
+      attempts: [
+        ...before.observations.attempts.slice(0, -1),
+        { ...before.observations.attempts.at(-1), responseBinding },
+      ],
+    },
+  });
+  // The completion itself records the binding only for this checkpoint.
+  assert.doesNotThrow(() =>
+    assertInventoryChangeTransition(unbound({}), bound(unbound({})), turnStart),
+  );
+  for (const [name, before, start] of [
+    ["worker completion", unbound({ role: "worker" }), turnStart],
+    [
+      "candidate review checkpoint",
+      unbound({ checkpoint: "review:read-only:commit:1" }),
+      turnStart,
+    ],
+    ["missing turn start", unbound({}), null],
+    [
+      "later turn",
+      unbound({}),
+      { previousRevision: turnStart.previousRevision + 2 },
+    ],
+  ])
+    assert.throws(
+      () => assertInventoryChangeTransition(before, bound(before), start),
+      /requires the active terminal Reviewer/u,
+      name,
+    );
+  // A reply from an earlier turn cannot certify after a new turn starts.
+  for (const start of [
+    null,
+    { previousRevision: certificate.attemptId },
+    { previousRevision: turnStart.previousRevision + 1 },
+  ])
+    assert.throws(
+      () => assertInventoryChangeTransition(previous, next, start),
+      /certification is inconsistent/u,
+    );
+  const workerReply = unbound({ role: "worker", responseBinding });
+  assert.throws(
+    () =>
+      assertInventoryChangeTransition(
+        workerReply,
+        { ...next, observations: workerReply.observations },
+        turnStart,
+      ),
+    /certification is inconsistent/u,
+  );
+});
+
+test("the journal rejects a substituted, resized or silently omitted certified report", async (t) => {
+  const { previous, next, certificate, turnStart } = await certificationPair(t);
+  const state = next.pipelineState;
+  const report = state.workReports.at(-1);
+  const withState = (pipelineState) => ({ ...next, pipelineState });
+  const withReports = (workReports) => withState({ ...state, workReports });
+  const withCertificate = (fields) =>
+    withState({
+      ...state,
+      inventoryChangeCertificate: { ...certificate, ...fields },
+    });
+  for (const [name, invalid] of [
+    [
+      "substituted report",
+      withReports([
+        ...state.workReports.slice(0, -1),
+        {
+          ...report,
+          findings: [{ ...report.findings[0], problem: "Substituted." }],
+        },
+      ]),
+    ],
+    [
+      "reordered history",
+      withReports([report, ...state.workReports.slice(0, -1)]),
+    ],
+    ["silent omission", withReports(state.workReports.slice(0, -1))],
+    [
+      "receipt for a fitting report",
+      withState({
+        ...state,
+        workReports: state.workReports.slice(0, -1),
+        inventoryChangeCertificate: {
+          ...certificate,
+          reportRetention: "receipt",
+        },
+      }),
+    ],
+    [
+      "inflated length",
+      withCertificate({ reportBytes: certificate.reportBytes + 1 }),
+    ],
+    ["substituted digest", withCertificate({ reportDigest: "f".repeat(64) })],
+  ]) {
+    assert.throws(
+      () => assertInventoryChangeTransition(previous, invalid, turnStart),
+      /certification (?:report )?is inconsistent|changed retained reports/u,
+      name,
+    );
+    assert.throws(
+      () =>
+        planExecutionPipeline.assertProposedTransition(
+          previous,
+          invalid,
+          {
+            actor: "runner",
+            phase: "confirmation",
+            kind: "inventory-change-certified",
+          },
+          undefined,
+          undefined,
+          undefined,
+          turnStart,
+        ),
+      /inconsistent|changed retained reports/u,
+      name,
+    );
+  }
+});
+
+for (const kind of ["inventory-change-certified", "inventory-change-settled"]) {
+  test(`unacknowledged ${kind} publication propagates without ordinary retirement`, async (t) => {
+    const lost = new Error("Acknowledgement lost after the journal append.");
+    const fixture = await recoveryFixture(t, {
+      mode: "independent",
+      initialFinalization: finalized(),
+      replacements: [],
+      rejections: [],
+      acceptance: inventoryChange(),
+      onTransition(_run, _patch, options) {
+        if (options.kind === kind) throw lost;
+      },
+    });
+    await assert.rejects(fixture.run(), (error) => error === lost);
+    const durable = fixture.currentRun;
+    // No retirement or failure transition competes with the durable write.
+    assert.equal(
+      fixture.transitions.findIndex(({ options }) => options?.kind === kind),
+      fixture.transitions.length - 1,
+    );
+    if (kind === "inventory-change-certified") {
+      assert.notEqual(durable.pipelineState.inventoryChangeCertificate, null);
+      assert.deepEqual(durable.activeTurn, {
+        role: "reviewer",
+        phase: "confirm",
+      });
+    } else {
+      assert.equal(durable.pause.reason, "inventory_change_requested");
+      assert.equal(durable.activeTurn, null);
+    }
   });
 }

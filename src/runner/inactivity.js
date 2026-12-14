@@ -269,7 +269,7 @@ export function createInactivityCoordinator({
         );
       return recovery?.attempt === 1 && recovery.expiryRevision != null;
     },
-    async invoke(role, operation, request, writableLoss) {
+    async invoke(role, operation, request, writableLoss, bindResponse) {
       const run = await runStore.loadRun(runId);
       if (run.activeTurn?.role !== role || checkpoint === undefined)
         throw new RunnerError("Inactivity attempt has no checkpoint.", {
@@ -399,6 +399,7 @@ export function createInactivityCoordinator({
           },
           request: value,
           writableLoss,
+          bindResponse,
         });
       try {
         response = await observedOperation({

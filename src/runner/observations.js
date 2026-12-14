@@ -9,7 +9,7 @@ import {
   normalizeProviderObservation,
   PROVIDER_REGISTRY,
 } from "../agents/index.js";
-import { observationActivity } from "../state/index.js";
+import { observationActivity, RunStoreError } from "../state/index.js";
 import { RunnerError } from "./input.js";
 
 // The attempt keeps the normalized rejection for its actual access, even
@@ -157,6 +157,7 @@ export async function runObservedAttempt({
   publish = async () => {},
   isInterrupted = () => request.signal?.aborted === true,
   writableLoss,
+  bindResponse,
 }) {
   const bytes = (value) =>
     typeof value === "string" ? Buffer.byteLength(value, "utf8") : null;
@@ -197,6 +198,7 @@ export async function runObservedAttempt({
   let failure;
   let writableTurnLoss;
   let response;
+  let responseBinding = null;
   function onObservation(value) {
     if (closed) return;
     try {
@@ -208,6 +210,30 @@ export async function runObservedAttempt({
     }
   }
   async function flush(status) {
+    const binding = status === "completed" ? responseBinding : null;
+    let readCompletion;
+    function matchesCompletion(run) {
+      const attempt = run?.observations?.attempts.at(-1);
+      return (
+        attempt?.id === id &&
+        attempt.role === role &&
+        attempt.checkpoint === checkpoint &&
+        attempt.status === "completed" &&
+        isDeepStrictEqual(attempt.responseBinding, binding)
+      );
+    }
+    async function confirmCompletion(cause) {
+      try {
+        const run = await readCompletion?.();
+        if (matchesCompletion(run)) return run;
+      } catch {
+        // The issuing operation's byte proof is required for this reply.
+      }
+      throw new RunStoreError(
+        "Bound response publication could not be confirmed. The active turn remains recoverable.",
+        { code: "ERR_EXECUTION_RECEIPT_UNPUBLISHED", cause },
+      );
+    }
     const ownershipDiagnostic = ["failed", "interrupted"].includes(status)
       ? ownershipDiagnosticFrom(failure)
       : null;
@@ -230,22 +256,36 @@ export async function runObservedAttempt({
               ? {
                   resultBytes: bytes(response?.output),
                   structuredResultBytes: jsonBytes(response?.structured),
+                  ...(binding === null
+                    ? {}
+                    : {
+                        responseBinding: binding,
+                        onBoundCompletion(readback) {
+                          readCompletion = readback;
+                        },
+                      }),
                 }
               : {}),
           },
         ),
       );
     } catch (cause) {
-      if (writableTurnLoss === undefined) throw cause;
-      // The journal can lead state.json or the observation acknowledgement.
-      // A rejected append leaves the proof with the original held failure.
-      const history = await runStore
-        .loadRunHistory(started.runId, { stream: true })
-        .catch(() => null);
-      if (!isDeepStrictEqual(history?.writableTurnLoss, writableTurnLoss))
-        throw cause;
-      next = history.run;
+      if (binding !== null) {
+        next = await confirmCompletion(cause);
+      } else {
+        if (writableTurnLoss === undefined) throw cause;
+        // The journal can lead state.json or the observation acknowledgement.
+        // A rejected append leaves the proof with the original held failure.
+        const history = await runStore
+          .loadRunHistory(started.runId, { stream: true })
+          .catch(() => null);
+        if (!isDeepStrictEqual(history?.writableTurnLoss, writableTurnLoss))
+          throw cause;
+        next = history.run;
+      }
     }
+    if (binding !== null && !matchesCompletion(next))
+      next = await confirmCompletion();
     const latest = next?.observations.attempts.at(-1);
     if (
       latest?.id === id &&
@@ -253,7 +293,12 @@ export async function runObservedAttempt({
       !isDeepStrictEqual(latest, publishedAttempt)
     ) {
       publishedAttempt = latest;
-      await publish(observationActivity(latest), next);
+      try {
+        await publish(observationActivity(latest), next);
+      } catch (cause) {
+        if (binding === null) throw cause;
+        await confirmCompletion(cause);
+      }
     }
   }
   try {
@@ -301,6 +346,18 @@ export async function runObservedAttempt({
     }
   } finally {
     closed = true;
+    // Only the actual successful reply can derive its private binding.
+    if (
+      failure === undefined &&
+      !isInterrupted(failure) &&
+      bindResponse !== undefined
+    ) {
+      try {
+        responseBinding = (await bindResponse(started, response, id)) ?? null;
+      } catch {
+        responseBinding = null;
+      }
+    }
     try {
       await flush(
         isInterrupted(failure)
@@ -309,15 +366,27 @@ export async function runObservedAttempt({
             ? "completed"
             : "failed",
       );
-    } catch {
+    } catch (cause) {
       // An established provider, effect, ownership, or safety failure wins.
-      failure ??= request.signal?.aborted
-        ? request.signal.reason
-        : new RunnerError("Attempt observations could not be persisted.", {
-            code: "ERR_OBSERVATION_PERSISTENCE",
-          });
+      failure ??=
+        cause?.code === "ERR_EXECUTION_RECEIPT_UNPUBLISHED"
+          ? cause
+          : request.signal?.aborted
+            ? request.signal.reason
+            : new RunnerError("Attempt observations could not be persisted.", {
+                code: "ERR_OBSERVATION_PERSISTENCE",
+              });
     }
   }
   if (failure !== undefined) throw failure;
-  return response;
+  if (responseBinding === null) return response;
+  // Keep adapter-owned non-enumerable markers on the returned response.
+  return Object.defineProperty(
+    Object.create(
+      Object.getPrototypeOf(response),
+      Object.getOwnPropertyDescriptors(response),
+    ),
+    "responseBinding",
+    { value: responseBinding, enumerable: true },
+  );
 }
