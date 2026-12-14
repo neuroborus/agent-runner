@@ -290,6 +290,32 @@ MCP journals child-correlated admission and readiness, waits through bounded
 state/ownership notifications, and retains retryable intents across disconnect
 or server restart. These acknowledgements confer no workflow or content approval.
 
+### Certified inventory change requests
+
+A durable certificate of a
+[frozen-check change request](finalization.md#frozen-check-change-requests)
+outranks configuration and workspace recovery for live, cold and stop paths.
+The workflow never continues from it. Certification requires a completed
+attempt with retired custody. Cold execution and a null resume verify the
+persisted boundary and quiescent custody under the worktree lease, clear only
+the bound provider episodes with one response-only reset event each, and
+publish the exact blocker. Spent accounting and unrelated episodes stay
+unchanged. A non-null resume action is
+inapplicable. Once published, the blocker, direct or beneath an operator
+wrapper, also outranks verified Git and directory drift and configuration
+changes; an unverifiable boundary keeps the checkpoint and reports its safety
+failure. Git settlement verifies the worktree and control directory identities
+bound at the Reviewer turn start. Directory settlement verifies declared paths
+and saved ancestor identities. Both preserve evidence across byte drift. After
+a lost acknowledgement, readback must extend the verified predecessor and
+preserve any certified publication bytes. A readable event cannot replace a
+failed journal sync. A lost acknowledgement for the bound Reviewer completion can continue
+certification once its synchronized event is verified from the original
+publication proof. If that proof is unavailable, the active turn remains
+recoverable. Detached MCP recovery accepts only state-store
+resets of the certificate's bound episodes as retryable preparation and binds
+dispatch readiness to blocker publication or restoration in the same event.
+
 ## Adapter environment recovery
 
 The root supplies adapter-owned resource journaling and cleanup. Unresolved

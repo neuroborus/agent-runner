@@ -170,6 +170,7 @@ function assertProposedTransition(
   activity,
   proof,
   completedReportRetired,
+  activeTurnStart,
 ) {
   return getPipeline(previous.pipelineId)?.assertProposedTransition?.(
     previous,
@@ -178,6 +179,7 @@ function assertProposedTransition(
     proof,
     completedReportRetired,
     matchesRunMigration,
+    activeTurnStart,
   );
 }
 
@@ -215,6 +217,25 @@ function allowsWritableTurnLoss(run, turn, checkpoint) {
   );
 }
 
+// Provider recovery fields still bound by a durable pipeline certificate.
+function certifiedProviderEpisodes(run) {
+  return getPipeline(run.pipelineId)?.certifiedProviderEpisodes?.(run) ?? [];
+}
+
+function hasPendingCertificate(run) {
+  return getPipeline(run.pipelineId)?.hasPendingCertificate?.(run) === true;
+}
+
+function hasCertifiedBlocker(run) {
+  const pipeline = getPipeline(run.pipelineId);
+  return (
+    pipeline?.certifiedSettlement !== undefined &&
+    pipeline.retainsWorkspaceBlocker?.(
+      run.pause?.operatorResume?.pause ?? run.pause,
+    ) === true
+  );
+}
+
 export function createRunStore(options) {
   return createStateRunStore({
     ...options,
@@ -231,6 +252,9 @@ export function createRunStore(options) {
     validatePipelineCheckpoint,
     allowsWritableTurnLoss,
     allowsVolatileAbsence,
+    certifiedProviderEpisodes,
+    hasPendingCertificate,
+    hasCertifiedBlocker,
   });
 }
 

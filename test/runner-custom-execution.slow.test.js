@@ -2345,11 +2345,12 @@ test("cold custom acceptance settles the original receipt after a legacy gate mi
   const providerCalls = f.calls.length;
   const { run } = await f.run({ cold: true });
   assert.equal(run.pipelineState.workflowState, "DONE");
-  assert.equal(run.pipelineStateVersion, 51);
+  assert.equal(run.pipelineStateVersion, 52);
   assert.deepEqual(run.runtimeCompatibility, {
-    runnerVersion: 3,
+    runnerVersion: 4,
     runStateVersion: RUN_STATE_SCHEMA_VERSION,
   });
+  assert.equal(run.pipelineState.inventoryChangeCertificate, null);
   assert.deepEqual(run.pipelineState.reviewResult.findingReview, {
     legacy: true,
   });

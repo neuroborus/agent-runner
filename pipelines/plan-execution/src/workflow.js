@@ -118,6 +118,10 @@ import {
 } from "./commit-checkpoint.js";
 import { canRecoverLegacyConfirmation } from "./legacy-confirmation-recovery.js";
 import {
+  certifiedPipelineState,
+  inventoryChangeCertificateFor,
+} from "./inventory-change.js";
+import {
   AGENT_GUIDANCE_SCOPE_INSTRUCTIONS,
   BOOTSTRAP_ARBITRATION_INSTRUCTIONS,
   BOOTSTRAP_CORRECTION_INSTRUCTIONS,
@@ -139,6 +143,7 @@ import {
   FINDING_ARBITRATION_INSTRUCTIONS,
   FINDING_RESOLUTION_INSTRUCTIONS,
   IMPLEMENTATION_INSTRUCTIONS,
+  INVENTORY_CHANGE_REQUEST_INSTRUCTIONS,
   WRITABLE_RESULT_RESTATEMENT_INSTRUCTIONS,
   LAZY_CHECKPOINT_CORRECTION_INSTRUCTIONS,
   NO_DELEGATION_INSTRUCTIONS,
@@ -190,6 +195,10 @@ import {
   createPersistedFinalizationEvidence,
   createPlanExecutionState,
   hasExactFields,
+  INVENTORY_CHANGE_REQUESTED,
+  inventoryChangeBindingDigest,
+  inventoryChangeCheckpoints,
+  inventoryChangeRequestApplies,
   isRecord,
   isOutputDiagnostic,
   normalizeAdapterCapabilities,
@@ -208,7 +217,8 @@ import {
   normalizeReconciliationResult,
   normalizeResolutionResult,
   normalizeResumeAction,
-  normalizeReviewResult,
+  normalizeTerminalReviewResult,
+  confirmationValidationChangeDiagnostics,
   normalizeStagnationResult,
   isStagnationRejection,
   normalizedCounters,
@@ -740,7 +750,7 @@ function normalizeConfirmationRoleOutput(
   try {
     result = clean
       ? normalizeCleanConfirmationResult(output, previousFindings)
-      : normalizeReviewResult(output, previousFindings);
+      : normalizeTerminalReviewResult(output, previousFindings);
   } catch (cause) {
     if (cause?.code !== "ERR_INVALID_PLAN_EXECUTION_OUTPUT") {
       throw cause;
@@ -755,35 +765,10 @@ function normalizeConfirmationRoleOutput(
       },
     );
   }
-  if (result.status === "PRODUCT_DECISION_REQUIRED") {
-    return result;
-  }
-  const diagnostics = [
-    ...(validationChanged && result.validationChange === "UNCHANGED"
-      ? [
-          {
-            field: "validationChange",
-            constraint: "matches-finalization-change",
-          },
-        ]
-      : []),
-    ...(!validationChanged && result.validationChange === "ACCEPTED"
-      ? [
-          {
-            field: "validationChange",
-            constraint: "matches-finalization-change",
-          },
-        ]
-      : []),
-    ...(result.validationChange === "REJECTED" && result.status !== "FINDINGS"
-      ? [
-          {
-            field: "status",
-            constraint: "findings-when-validation-rejected",
-          },
-        ]
-      : []),
-  ];
+  const diagnostics = confirmationValidationChangeDiagnostics(
+    result,
+    validationChanged,
+  );
   if (diagnostics.length !== 0) {
     throw invalidRoleOutputBatch(
       "Reviewer returned an inconsistent validation-change decision.",
@@ -839,6 +824,15 @@ export async function runPlanExecution({
     throw workflowError(
       "A validation-policy stop has no retry or override under frozen authority.",
     );
+  if (!operatorStop && run.pause?.reason === INVENTORY_CHANGE_REQUESTED)
+    throw workflowError(
+      "An inventory change request cannot resume; start fresh discovery in a new run.",
+    );
+  // The Runner settles a durable certificate state-only before any workflow.
+  if (run.pipelineState.inventoryChangeCertificate != null)
+    throw workflowError(
+      "A certified inventory change request requires state-only settlement.",
+    );
   if (run.pipelineState.settings === null) {
     assertSettings(settings);
   }
@@ -859,6 +853,9 @@ export async function runPlanExecution({
   let workReportPublicationFailure = null;
   let legacyRecoveryPersistence = false;
   let commitCheckpointSettlement = false;
+  // A certified inventory change owns its turn once certification begins; an
+  // unacknowledged write propagates for Runner recovery from the journal.
+  let inventoryChangePersistence = false;
   let terminalPreparationFailure;
   let terminalBootstrapFailure;
   let customCheckpointSettlement = false;
@@ -2281,7 +2278,41 @@ ${instructions}`;
   }
 
   const availabilityRetry = Symbol("availability-retry");
+  const inventoryChangeStop = Symbol("inventory-change-stop");
   let narrativeRecovery = null;
+
+  // Certification precedes any provider-recovery reset and binds the latest
+  // leased recovery episodes. The Runner then settles the exact blocker
+  // atomically with Reviewer retirement.
+  async function settleInventoryChangeRequest(certify) {
+    const { checkId, disposition } = certify.request;
+    currentRun = await runtime.recordInventoryChangeCertificate(
+      (latest) => {
+        const certificate = certify.at(latest);
+        if (certificate === null)
+          throw workflowError(
+            "The inventory change request no longer matches its checkpoint.",
+          );
+        return {
+          pipelineState: certifiedPipelineState(
+            latest.pipelineState,
+            certificate,
+          ),
+        };
+      },
+      {
+        activity: activity(
+          "reviewer",
+          "confirmation",
+          "inventory-change-certified",
+          `Terminal review requested ${disposition} for frozen check ${checkId}.`,
+        ),
+      },
+    );
+    assertRun(currentRun);
+    currentRun = await runtime.settleCertifiedInventoryChange();
+    assertRun(currentRun);
+  }
   async function runRole(role, schema, buildPrompt, options) {
     for (;;) {
       const result = await runRoleAttempt(role, schema, buildPrompt, options);
@@ -2309,6 +2340,7 @@ ${instructions}`;
       resultRestatement = false,
       continueEpisode = false,
       writableFacts,
+      certifyResponse,
     } = {},
   ) {
     if (!stepPolicy.roleAccess[role]?.includes(access))
@@ -2681,6 +2713,25 @@ ${instructions}`;
         return null;
       }
     }
+    let confirmationBaseline;
+    if (
+      certifyResponse !== undefined &&
+      safety.worktreeFingerprint !== undefined
+    ) {
+      const current = state().repositoryBaseline;
+      const worktreeFingerprint = await safety.worktreeFingerprint(
+        current.projectPath,
+      );
+      if (
+        current.worktreeFingerprint !== undefined &&
+        current.worktreeFingerprint !== worktreeFingerprint
+      ) {
+        await pause("unsafe_git_state", { code: "ERR_RUN_PATH_CHANGED" });
+        return null;
+      }
+      if (current.worktreeFingerprint === undefined)
+        confirmationBaseline = { ...current, worktreeFingerprint };
+    }
     writableCheckpointPersistence = originalWritableTurn || resultRestatement;
     if (catalogResume) dispositionPausePersistence = true;
     // Bind only the checkpoint that the persisted turn-start state authorizes.
@@ -2697,6 +2748,21 @@ ${instructions}`;
             turn,
           )
         : null;
+    const turnState =
+      consumeSourceFork ||
+      invocationResult !== null ||
+      confirmationBaseline !== undefined
+        ? {
+            ...state(),
+            ...(consumeSourceFork ? { lazySourceForkConsumed: true } : {}),
+            ...(invocationResult !== null
+              ? { writableResult: invocationResult }
+              : {}),
+            ...(confirmationBaseline === undefined
+              ? {}
+              : { repositoryBaseline: confirmationBaseline }),
+          }
+        : undefined;
     currentRun = await runtime.startAgentTurn(turn, {
       ...(catalogResume ? { catalogCheckpoint } : {}),
       ...(lossCheckpoint === turnCheckpoint
@@ -2714,17 +2780,7 @@ ${instructions}`;
             }),
           }
         : {}),
-      ...(consumeSourceFork || invocationResult !== null
-        ? {
-            pipelineState: {
-              ...state(),
-              ...(consumeSourceFork ? { lazySourceForkConsumed: true } : {}),
-              ...(invocationResult !== null
-                ? { writableResult: invocationResult }
-                : {}),
-            },
-          }
-        : {}),
+      ...(turnState === undefined ? {} : { pipelineState: turnState }),
     });
     if (catalogResume) dispositionPausePersistence = false;
     writableCheckpointPersistence = false;
@@ -3127,12 +3183,44 @@ ${instructions}`;
         if (!(await publishRestatementInactivity(retry))) return null;
         return retry ? availabilityRetry : null;
       }
+      // A valid typed request settles while its Reviewer turn is active, so
+      // ordinary retirement cannot first reconcile its provider recovery.
+      if (
+        certifyResponse !== undefined &&
+        agentError === undefined &&
+        isRecord(response) &&
+        isRecord(response.structured)
+      ) {
+        const certify = await certifyResponse(
+          response,
+          turnStartRevision,
+          contextKey,
+        );
+        if (certify !== null) {
+          // From here the durable certificate or its blocker owns the turn.
+          // An unacknowledged write propagates without ordinary retirement;
+          // Runner recovery settles whichever outcome the journal holds.
+          inventoryChangePersistence = true;
+          resumedOutputCheckpoint = null;
+          await recordSession(
+            role,
+            response.sessionId,
+            acknowledgedSessions.has(response.sessionId)
+              ? response.sessionId
+              : previousSession,
+            contextKey,
+          );
+          await settleInventoryChangeRequest(certify);
+          return inventoryChangeStop;
+        }
+      }
     } finally {
       if (
         !dispositionPausePersistence &&
         !provenWritableLoss &&
         !writableCheckpointPersistence &&
         !configurationChangedWithoutEffect &&
+        !inventoryChangePersistence &&
         currentRun.activeTurn != null &&
         !isOwnershipFailure(agentError)
       ) {
@@ -8771,6 +8859,8 @@ ${confirmationValidationPrompt(current)}
 
 The Reviewer must return ACCEPTED only when any validation inventory or infrastructure change is authorized by this planned commit and remains complete; return REJECTED with a finding for evasive, omitted, substituted, or weakened validation evidence, even when inventories are unchanged. Return UNCHANGED only when finalizationResult.validationChanged is false and the validation evidence is sufficient.
 
+${INVENTORY_CHANGE_REQUEST_INSTRUCTIONS}
+
 Previous findings for this step:
 ${JSON.stringify(current.previousFindings, null, 2)}${
         current.reviewReconsideration.length === 0
@@ -8786,6 +8876,58 @@ User overrides are runner-owned audit decisions. Do not describe an override as 
           ? ""
           : `\n\n${CONFIRMATION_CORRECTION_INSTRUCTIONS}\n\nPending correction diagnostic batch:\n${JSON.stringify(correction, null, 2)}`
       }`;
+    }
+
+    // Certify only the attempt's own bound reply over the unchanged finalized
+    // scope; anything else returns to the ordinary terminal routes.
+    async function certifiedInventoryChange(
+      response,
+      turnStartRevision,
+      contextKey,
+    ) {
+      const current = state();
+      const binding = response.responseBinding;
+      if (binding?.turnStartRevision !== turnStartRevision) return null;
+      // The binding digest excludes root recovery episodes, which certification
+      // reads from the leased state with the Runner-recorded attempt. Workflow
+      // memory predates that attempt, so the prediction accepts only the
+      // terminal checkpoint that the digest confirms.
+      const at = (run, predictedCheckpoint) => {
+        const certificate = inventoryChangeCertificateFor(
+          run,
+          response.structured,
+          { ...binding, contextKey, predictedCheckpoint },
+        );
+        return certificate !== null &&
+          inventoryChangeBindingDigest(certificate) === binding.digest
+          ? certificate
+          : null;
+      };
+      const certificate =
+        inventoryChangeCheckpoints(current.currentStep)
+          .map((checkpoint) => at(currentRun, checkpoint))
+          .find((candidate) => candidate !== null) ?? null;
+      if (
+        certificate === null ||
+        (current.confirmationCorrection !== null &&
+          !reviewCorrectionMatchesScope(
+            current.confirmationCorrection,
+            confirmationCorrectionScope(current),
+          ))
+      )
+        return null;
+      const checkpoint = "role-candidate-after-invocation";
+      if (
+        (await observeSnapshot(checkpoint, contentFingerprint)) !==
+          current.finalizedFingerprint ||
+        (await observeSnapshot(checkpoint, () =>
+          validationInfrastructureFingerprint(
+            current.finalizationResult.validationInfrastructure,
+          ),
+        )) !== current.finalizationResult.validationInfrastructureFingerprint
+      )
+        return null;
+      return { request: certificate.request, at };
     }
 
     let scope;
@@ -8813,9 +8955,10 @@ User overrides are runner-owned audit decisions. Do not describe an override as 
                 : `confirmation-correction:${current.currentStep}`,
             freshSession: correction !== null,
             recoveryContext: resolvedContext(),
+            certifyResponse: certifiedInventoryChange,
           },
         );
-        if (output === null) {
+        if (output === null || output === inventoryChangeStop) {
           return false;
         }
         result = normalizeConfirmationRoleOutput(
@@ -8823,6 +8966,19 @@ User overrides are runner-owned audit decisions. Do not describe an override as 
           terminalFindingHistory(current),
           current.finalizationResult.validationChanged,
         );
+        const request = result.inventoryChangeRequest?.[0];
+        if (
+          request !== undefined &&
+          !inventoryChangeRequestApplies(current, request)
+        )
+          throw invalidRoleOutput(
+            "Inventory change request names no current frozen check.",
+            context,
+            {
+              field: "inventoryChangeRequest[0]",
+              constraint: "current-inventory-check",
+            },
+          );
         scope = await verifiedReviewScope(true);
         if (scope === null) {
           return false;
@@ -8830,6 +8986,11 @@ User overrides are runner-owned audit decisions. Do not describe an override as 
         if (scope.restartFinalization === true) {
           return true;
         }
+        // A valid request is never accepted without its own completed reply.
+        if (request !== undefined)
+          throw workflowError(
+            "A valid inventory change request lacks its completed-response binding.",
+          );
         break;
       } catch (cause) {
         if (
@@ -11024,6 +11185,7 @@ ${step.subject}`),
       throw workReportPublicationFailure.cause;
     if (
       dispositionPausePersistence ||
+      inventoryChangePersistence ||
       writableLossSettlementPending ||
       [
         "ERR_AVAILABILITY_RECOVERY",

@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 
 import {
   assertRunId,
+  CERTIFIED_DISPATCH_READY_KIND,
   CONFIGURATION_REFUSAL_ACTIVITY,
   RunStoreError,
   validateProcessIdentity,
@@ -86,6 +87,18 @@ export function isRecoveryPreparation(previous, event) {
   return changesOnly(previous, event.state, fields);
 }
 
+// An admitted stop recovery can resume a state-only reconciliation marker
+// for that same pending request. It carries no settlement or workflow credit.
+export function isStopRecoveryPreparation(previous, event, stopRequest) {
+  return (
+    event.activity?.actor === "runner" &&
+    event.activity.phase === "stop" &&
+    event.activity.kind === "reconciling" &&
+    isDeepStrictEqual(previous.stopRequest, stopRequest) &&
+    changesOnly(previous, event.state, [])
+  );
+}
+
 export function changesOnly(previous, next, fields) {
   const omit = (state) =>
     Object.fromEntries(
@@ -94,6 +107,20 @@ export function changesOnly(previous, next, fields) {
       ),
     );
   return isDeepStrictEqual(omit(previous), omit(next));
+}
+
+export function restoresCertifiedCheckpoint(previous, next) {
+  const saved = previous.pause.operatorResume;
+  return (
+    previous.stopRequest?.reconciledRevision !== null &&
+    next.activeTurn === null &&
+    changesOnly(previous, next, ["pause", "pipelineState"]) &&
+    isDeepStrictEqual(next.pause, saved.pause) &&
+    isDeepStrictEqual(next.pipelineState, {
+      ...previous.pipelineState,
+      workflowState: saved.workflowState,
+    })
+  );
 }
 
 export function normalizeRecoveryDispatch(value) {
@@ -153,18 +180,34 @@ export function dispatchActivity(dispatch, ready = false) {
   };
 }
 
+export function certifiedDispatchActivity(dispatch) {
+  return {
+    ...dispatchActivity(dispatch, true),
+    kind: CERTIFIED_DISPATCH_READY_KIND,
+    message: `Detached recovery ${dispatch.id} settled revision ${dispatch.expectedRevision}.`,
+  };
+}
+
 export function publicDispatchActivity(activity) {
   if (
     activity?.actor !== "runner" ||
     activity.phase !== "recovery" ||
-    !["dispatch-started", "dispatch-ready"].includes(activity.kind)
+    ![
+      "dispatch-started",
+      "dispatch-ready",
+      CERTIFIED_DISPATCH_READY_KIND,
+    ].includes(activity.kind)
   )
     return activity;
   return {
     ...activity,
+    kind:
+      activity.kind === "dispatch-started"
+        ? "dispatch-started"
+        : "dispatch-ready",
     message:
-      activity.kind === "dispatch-ready"
-        ? "Detached recovery reached checkpoint continuation."
-        : "Detached recovery acquired execution ownership.",
+      activity.kind === "dispatch-started"
+        ? "Detached recovery acquired execution ownership."
+        : "Detached recovery reached checkpoint continuation.",
   };
 }

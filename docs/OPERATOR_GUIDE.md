@@ -817,14 +817,13 @@ policy, protocol, and isolation violations take precedence. Commit readiness
 instead requires pre-effect Git verification. Never collect native error payloads
 or transcripts; see failure classification (`docs/product/PROVIDER_MODEL.md#normalized-failures-and-recovery`).
 
-If a genuinely non-resumable run leaves valid dirty work, first establish that
-execution ownership is gone and reconcile inputs and the stopped run's
-requirements. Then use **polishing** to finalize and review that existing
-change set. Never start plan execution on a dirty tree or discard useful work
-to pass its clean-tree preflight. Polishing never commits. A later operator
-commit requires separate authority.
-If further planned implementation remains, prepare a clean base and revised
-remaining plan before execution.
+For an [inventory change request](user/cli-recovery.md#plan-execution), cancel
+the run if it is still paused. If a non-resumable run leaves valid dirty work,
+verify that execution ownership has ended and reconcile inputs and requirements.
+Preserve useful work and use **polishing** to finalize and review it.
+Polishing never commits. Only Runner stages at `HANDOFF`. A later operator
+commit requires separate authority. If planned work remains, start from a
+clean base with a revised remaining plan.
 
 This fallback never legitimizes contamination. A read-only role mutation or
 unsafe mixed change set requires an uncontaminated worktree and explicit
@@ -833,26 +832,24 @@ user work; the runner never rolls it back automatically.
 
 ## 6. Recognize the actual completion boundary
 
-Execution and polishing require candidate convergence before finalization under
-the selected repository skill or complete repository-derived fallback. Writable
-formatting precedes all established non-mutating checks; record direct evidence
-for each. A distinct read-only terminal confirmation (Worker in lazy mode,
-Reviewer otherwise) covers resulting content, formatter output and validation
-evidence.
+Execution and polishing converge the candidate before finalization under the
+selected skill or complete repository-derived fallback. Format first, then
+record direct evidence for each established check. A distinct read-only
+terminal confirmation covers the content, formatter output and evidence.
+Worker confirms in lazy mode, Reviewer otherwise.
 
-In plan execution and polishing, terminal validation-evidence rejection
-invalidates the finalization result. Pure evidence findings return directly to
-complete finalization; mixed findings require content convergence first. After two
-automatic semantic retries per execution step or polishing run,
-`finalization_evidence_rejected` exposes an explicit retry at `FINALIZE` for one
-additional attempt. Pending attempts survive interruption without another charge.
-Follow the projected action; neither
-feedback nor an override can restore rejected evidence or weaken the inventory.
+A valid frozen-check request stops execution before repair or retry even with
+other findings. Ordinary evidence rejection invalidates finalization. Evidence
+findings alone return to finalization. Mixed findings require content
+convergence first. After two automatic retries per step or polishing run,
+`finalization_evidence_rejected` offers one explicit `FINALIZE` retry. Pending
+attempts survive interruption without another charge. Feedback and overrides
+cannot restore rejected evidence or weaken the inventory.
 
 Content-changing repairs invalidate earlier acceptance evidence and require
-the complete gate again. An unchanged successful finalization may be reused
+the complete gate again. An unchanged successful finalization is reusable
 only under the runner's exact content and infrastructure fingerprint rules,
-still followed by a fresh successful terminal confirmation. Manual operator
+followed by a fresh successful terminal confirmation. Manual
 validation never replaces this evidence.
 
 For commit-plan execution, only the runner-authorized Worker commit effect stages,

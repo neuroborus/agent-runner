@@ -186,12 +186,17 @@ export async function createFindingOverrideCheckpoint(
               ? [replacement, content, ...(bounded ? [disputed] : [])]
               : [replacement],
             finalizationFindingIds: [owned.id],
+            inventoryChangeRequest: [],
           },
         };
       }
       return {
         ...response,
-        structured: { ...reviewFindings(owned.id), findings: [replacement] },
+        structured: {
+          ...reviewFindings(owned.id),
+          findings: [replacement],
+          inventoryChangeRequest: [],
+        },
       };
     }
     return response;

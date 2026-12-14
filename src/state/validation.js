@@ -51,11 +51,17 @@ const TERMINAL_OWNERSHIP_RUNTIME_COMPATIBILITY = Object.freeze({
   runnerVersion: 3,
   runStateVersion: RUN_STATE_SCHEMA_VERSION,
 });
+const INVENTORY_CHANGE_RUNTIME_COMPATIBILITY = Object.freeze({
+  runnerVersion: 4,
+  runStateVersion: RUN_STATE_SCHEMA_VERSION,
+});
 const usesScopedFindingEvidence = ({ pipelineId, pipelineStateVersion }) =>
   pipelineId === "plan-execution" && pipelineStateVersion >= 50;
 
 // Execution uses the same-envelope fence checked by predecessor readers.
 export function runRuntimeCompatibility(run) {
+  if (run.pipelineId === "plan-execution" && run.pipelineStateVersion >= 52)
+    return INVENTORY_CHANGE_RUNTIME_COMPATIBILITY;
   if (run.pipelineId === "plan-execution" && run.pipelineStateVersion >= 51)
     return TERMINAL_OWNERSHIP_RUNTIME_COMPATIBILITY;
   return usesScopedFindingEvidence(run)
@@ -2444,6 +2450,8 @@ export function isCompletedReportRetirementActivity(activity) {
   );
 }
 
+export const CERTIFIED_DISPATCH_READY_KIND = "certified-dispatch-ready";
+
 // State-owned evidence is published only by its dedicated operation.
 export function normalizeCallerActivity(value) {
   const activity = normalizePublicActivity(value);
@@ -2455,6 +2463,11 @@ export function normalizeCallerActivity(value) {
   if (isCompletedReportRetirementActivity(activity))
     fail(
       "Completed report retirement activity is reserved for the state store.",
+      "ERR_INVALID_PUBLIC_ACTIVITY",
+    );
+  if (activity?.kind === CERTIFIED_DISPATCH_READY_KIND)
+    fail(
+      "Certified dispatch readiness is reserved for checkpoint settlement.",
       "ERR_INVALID_PUBLIC_ACTIVITY",
     );
   return activity;

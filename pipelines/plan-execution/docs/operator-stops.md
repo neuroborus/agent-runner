@@ -175,3 +175,18 @@ prepared effects remain uninvoked during stop reconciliation, and consumed
 effects remain verification-only even when invocation never began.
 Successful verification resolves a provisional commit-verification failure;
 its earlier diagnostic remains in history while unrelated blockers stay intact.
+
+## Frozen-check change requests
+
+An immediate stop recorded before certification of a valid
+[frozen-check change request](finalization.md#frozen-check-change-requests)
+keeps ordinary reconciliation; the uncertified reply grants nothing. A deferred
+stop permits certification. Once certified, stop reconciliation verifies the
+quiescent persisted boundary, clears only the bound provider episodes, and
+settles the certificate state-only ahead of configuration, workspace and workflow
+reconciliation. The exact blocker is wrapped once as `operator_paused` or
+`operator_canceled` with a quiescent settlement. A null resume of that pause
+only restores the blocker. Cancellation of a published blocker wraps it once
+in terminal `CANCELED`.
+Directory inspection keeps the blocker on verified drift, and an unverified
+inspection failure fails closed without replacing it.

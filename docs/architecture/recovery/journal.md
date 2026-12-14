@@ -83,6 +83,11 @@ refusal or exception appends no clear.
 
 ## Write-ahead publication and certified replay
 
+Before publishing a certified transition or rotating into a new segment,
+the writer verifies and synchronizes the predecessor prefix. A readable
+predecessor can outlive a failed sync, and syncing the new segment alone
+cannot make those older bytes durable.
+
 Each state transition is a small write-ahead transaction:
 
 1. append and sync a complete journal record containing the next state;

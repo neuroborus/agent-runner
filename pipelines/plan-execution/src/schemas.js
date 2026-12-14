@@ -4,6 +4,7 @@ import {
   ENVIRONMENT_BLOCKERS,
 } from "./capability-requirements.js";
 import {
+  INVENTORY_CHANGE_DISPOSITIONS,
   MAX_BOOTSTRAP_ITEMS,
   MAX_ITEMS,
   MAX_OPTIONS,
@@ -510,6 +511,14 @@ export const FINALIZATION_SCHEMA = deepFreeze({
   additionalProperties: false,
 });
 
+// A typed request names one exact frozen check; it never changes the inventory.
+const INVENTORY_CHANGE_REQUEST = strictObject({
+  findingId: REVIEW_FINDING_ID,
+  checkId: REQUIRED_CHECK.properties.id,
+  command: EXACT_COMMAND,
+  disposition: { type: "string", enum: [...INVENTORY_CHANGE_DISPOSITIONS] },
+});
+
 export const REVIEW_SCHEMA = deepFreeze({
   type: "object",
   properties: {
@@ -528,6 +537,11 @@ export const REVIEW_SCHEMA = deepFreeze({
       items: REVIEW_FINDING_ID,
       maxItems: MAX_ITEMS,
     },
+    inventoryChangeRequest: {
+      type: "array",
+      items: INVENTORY_CHANGE_REQUEST,
+      maxItems: 1,
+    },
     ...DECISION_PROPERTIES,
   },
   required: [
@@ -536,6 +550,7 @@ export const REVIEW_SCHEMA = deepFreeze({
     "validationChange",
     "validationEvidence",
     "finalizationFindingIds",
+    "inventoryChangeRequest",
     "question",
     "options",
     "whyBlocked",

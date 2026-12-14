@@ -315,7 +315,11 @@ test("separate same-ID grants survive replacement confirmation and cold final co
       assert.equal(findingOverrideApplies(state, terminal, fingerprint), true);
       return {
         ...response,
-        structured: { ...reviewFindings(terminal.id), findings: [terminal] },
+        structured: {
+          ...reviewFindings(terminal.id),
+          findings: [terminal],
+          inventoryChangeRequest: [],
+        },
       };
     }
     return response;

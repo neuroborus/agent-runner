@@ -88,6 +88,25 @@ export function candidateCheckCheckpoint(state) {
   return `${phase}:${state.currentStep}`;
 }
 
+// A Reviewer confirmation reserved before state 52 records its first verified
+// worktree identity at turn start; a recorded identity stays frozen.
+function confirmationReservation(before, after, next, binding) {
+  const baseline = before.repositoryBaseline;
+  const worktreeFingerprint = after.repositoryBaseline?.worktreeFingerprint;
+  if (
+    binding.role !== "reviewer" ||
+    next.activeTurn === null ||
+    baseline == null ||
+    Object.hasOwn(baseline, "worktreeFingerprint") ||
+    worktreeFingerprint === undefined
+  )
+    return before;
+  return {
+    ...before,
+    repositoryBaseline: { ...baseline, worktreeFingerprint },
+  };
+}
+
 export function matchesGateCatalogReservation(previous, next, binding) {
   const before = previous.pipelineState;
   const after = next.pipelineState;
@@ -141,7 +160,7 @@ export function matchesGateCatalogReservation(previous, next, binding) {
         `confirm:read-only:${purpose}:${before.currentStep}` &&
       (next.activeTurn === null || after.workflowState === "CONFIRM") &&
       isDeepStrictEqual(after, {
-        ...before,
+        ...confirmationReservation(before, after, next, binding),
         workflowState: after.workflowState,
       }) &&
       isDeepStrictEqual(previous.counters, next.counters)

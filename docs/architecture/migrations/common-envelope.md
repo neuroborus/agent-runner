@@ -174,6 +174,16 @@ prefix. Stop admission keeps the saved envelope when the active turn has
 pending retained writable loss or an attempt with recorded writable loss.
 The execution lease owns the exact migration of that checkpoint.
 
+## Inventory change barrier
+
+Envelope 35 requires `4:35` for
+[Execution 52](plan-execution.md#inventory-change-certificates) and retains
+`3:35` for Execution 51. A state-51 reader rejects the new tuple with
+`ERR_RUNTIME_VERSION_SKEW` before descriptor replay, stop admission or resume
+writes, including when a published migration's snapshot still points to an
+earlier version. Package metadata records Execution 52; the common token stays
+`1:35`.
+
 ## Catalog recovery evidence
 
 Common envelope version 28 adds the private per-role completion receipts of

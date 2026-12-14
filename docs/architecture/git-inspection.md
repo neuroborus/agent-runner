@@ -149,6 +149,13 @@ retained by operator stops, rejects any value the normalizer would change, and
 pipeline validation accepts it only on that reason and code. Absent labels mean
 the diagnosis is unavailable, so state versions are unchanged.
 
+The Git capability also fingerprints the canonical worktree, its `.git`
+marker, and the resolved Git and common directories for certified plan-execution
+recovery. It checks routing and filesystem identity across the observation
+without binding mutable worktree content, refs, or index bytes. Plan execution
+binds this proof at the terminal Reviewer turn start and verifies it under the
+worktree lease before certification or settlement.
+
 ## Polishing Completion Proof
 
 The Git capability brackets the existing terminal read-only snapshot with

@@ -95,6 +95,7 @@ import {
   inspectBoundWorkspace,
   publishOutputDirectory,
   selectWorkspacePreparation,
+  verifyBoundWorkspacePaths,
   workspaceSelection,
 } from "./workspace.js";
 import { inspectTrustedRequirements } from "./trusted-requirements.js";
@@ -102,10 +103,12 @@ import { createPlanProgressPublisher } from "./plan-progress.js";
 import { createSetupRuntime } from "./setup.js";
 import {
   createStopMonitor,
+  hasPendingCertificate,
   hasSubmittedClarificationDrift,
   reconcileOperatorStop,
   restoreOperatorPause,
   retainsWritableLoss,
+  settleCertifiedCheckpoint,
   stopPending,
   stopSettlement,
 } from "./stops.js";
@@ -294,7 +297,7 @@ function configurationRefusalUnconfirmed(cause) {
   return error;
 }
 
-function isUnconfirmedConfigurationRefusal(cause) {
+function isUnconfirmedExecutionReceipt(cause) {
   return (
     unconfirmedConfigurationRefusals.has(cause) ||
     (cause instanceof RunStoreError &&
@@ -305,7 +308,7 @@ function isUnconfirmedConfigurationRefusal(cause) {
 function isExecutionOwnershipFailure(cause) {
   return (
     unverifiedCustodyBoundaries.has(cause) ||
-    isUnconfirmedConfigurationRefusal(cause) ||
+    isUnconfirmedExecutionReceipt(cause) ||
     isResourceOwnershipFailure(cause) ||
     [
       "ERR_EXECUTION_PROCESS_ACTIVE",
@@ -554,11 +557,98 @@ export function createRunner(options = {}) {
     }
   }
 
+  function inventoryCheckpoint(pipeline, run) {
+    return (
+      hasPendingCertificate(pipeline, run) ||
+      (pipeline?.certifiedSettlement !== undefined &&
+        retainsWorkspaceBlocker(
+          run,
+          run.pause?.operatorResume?.pause ?? run.pause,
+        ))
+    );
+  }
+
+  // Verify identity and confinement before certifying or changing the
+  // checkpoint. Byte drift alone leaves its evidence and recovery route intact.
+  async function verifyInventoryWorkspace(run, lease) {
+    if (
+      run.preparation != null ||
+      run.executionProcess !== null ||
+      run.executionResource !== null ||
+      heldScratch.has(lease)
+    )
+      throw new RunnerError(
+        "Certified settlement requires retired execution custody.",
+        { code: "ERR_EXECUTION_PROCESS_ACTIVE" },
+      );
+    try {
+      if (requiresLease(run))
+        await runStore.assertWorkspaceLease(
+          lease,
+          heldWorktreeLeases.get(run.runId)?.lease,
+          leasePath(run),
+        );
+      await validatePersistedBoundary(run, {
+        frozenContent: false,
+        verifyDeclarations: true,
+      });
+      if (run.workspace?.kind !== "directory") {
+        const expected =
+          run.pipelineState.repositoryBaseline.worktreeFingerprint;
+        if (
+          expected === undefined ||
+          (await git.worktreeFingerprint(run.projectPath)) !== expected
+        )
+          throw new RunnerError("Certified Git worktree identity changed.", {
+            code: "ERR_RUN_PATH_CHANGED",
+          });
+      }
+    } catch (cause) {
+      if (cause instanceof Error) unverifiedCustodyBoundaries.add(cause);
+      throw cause;
+    }
+  }
+
+  async function settleInventoryCheckpoint(run, lease, dispatch = null) {
+    await verifyInventoryWorkspace(run, lease);
+    const pipeline = getPipeline(run.pipelineId);
+    if (hasPendingCertificate(pipeline, run))
+      return settleCertifiedCheckpoint({
+        pipeline,
+        lease,
+        runStore,
+        publish,
+        dispatch,
+      });
+
+    return runStore.settleCheckpoint(
+      lease,
+      (latest) => {
+        const patch =
+          latest.pause.reason === "operator_paused"
+            ? restoreOperatorPause(latest)
+            : {
+                pipelineState: latest.pipelineState,
+                pause: latest.pause,
+                activeTurn: null,
+              };
+        return stopSettlement(latest, patch, {
+          actor: "runner",
+          phase: "stop",
+          kind: "resumed",
+          message: "Operator pause resumed at its preserved checkpoint.",
+        });
+      },
+      { validate: pipeline.workflow.validateRun, dispatch },
+    );
+  }
+
   function retainsRestatementStop(run) {
     return getPipeline(run.pipelineId)?.retainsRestatementStop?.(run) === true;
   }
 
   async function pauseForProjectConfiguration(run, lease) {
+    if (inventoryCheckpoint(getPipeline(run.pipelineId), run)) return run;
     const savedPause = run.pause?.operatorResume?.pause ?? run.pause;
     // The common snapshot-race contract can give configuration precedence.
     if (
@@ -732,7 +822,16 @@ export function createRunner(options = {}) {
   ) {
     const custom = run.pipelineState.planKind === "custom";
     const retained = run.pause?.operatorResume?.pause ?? run.pause;
+    const pipeline = getPipeline(run.pipelineId);
+    if (inventoryCheckpoint(pipeline, run)) {
+      if (retainExecutionCustody || cause?.code !== "ERR_WORKSPACE_DRIFT")
+        throw cause;
+      return hasPendingCertificate(pipeline, run) || stopPending(run)
+        ? settleInventoryCheckpoint(run, lease)
+        : run;
+    }
     if (
+      retainsWorkspaceBlocker(run, retained) ||
       retained?.reason === "workspace_changed" ||
       (custom &&
         ["project_configuration_changed", "validation_policy_blocked"].includes(
@@ -1440,6 +1539,7 @@ export function createRunner(options = {}) {
     let completedReportRole = null;
     let completedRestatementFingerprint;
     let startedTurnPhase;
+    let startedTurnRevision;
     let writableLossTurn;
     const custom =
       run.workspace?.kind === "directory" &&
@@ -1511,6 +1611,18 @@ export function createRunner(options = {}) {
             initialRun: run,
             timers: options.inactivityTimers,
           });
+    // A declaring pipeline derives a private binding from the actual reply of
+    // a read-only turn; the store records it with the completed attempt.
+    const bindResponse = (request) =>
+      pipeline.responseBinding === undefined ||
+      request.access !== "read-only" ||
+      startedTurnRevision === undefined
+        ? undefined
+        : (started, response, attemptId) =>
+            pipeline.responseBinding(started, response?.structured, {
+              turnStartRevision: startedTurnRevision,
+              attemptId,
+            });
     async function reconcileProviderResponse(options) {
       if (providerResponseRole === null) return undefined;
       const recovered = await inactivity.completed(
@@ -1804,6 +1916,7 @@ export function createRunner(options = {}) {
                               writableLossTurn?.role === role
                               ? writableLossTurn
                               : undefined,
+                            bindResponse(request),
                           ),
                         {
                           ...request,
@@ -2387,6 +2500,7 @@ export function createRunner(options = {}) {
             validate: pipeline.workflow.validateRun,
           });
           startedTurnPhase = next.activeTurn?.phase;
+          startedTurnRevision = next.revision;
           monitor?.recordWritableNoEffect(null);
           if (pipeline.writableTurnLoss === true && monitor !== undefined) {
             heldWritableLosses.delete(lease);
@@ -2466,6 +2580,29 @@ export function createRunner(options = {}) {
         });
         await publish(activity, next);
         return next;
+      },
+      async recordInventoryChangeCertificate(resolve, { activity }) {
+        if (run.workspace?.kind !== "directory")
+          await verifyInventoryWorkspace(
+            await runStore.loadRun(run.runId),
+            lease,
+          );
+        const next = await runStore.recordInventoryChangeCertificate(
+          lease,
+          resolve,
+          { activity, validate: pipeline.workflow.validateRun },
+        );
+        await publish(activity, next);
+        return next;
+      },
+      // Clear only the certified response's bound recovery, then publish its
+      // exact blocker atomically with Reviewer retirement, wrapping a stop.
+      async settleCertifiedInventoryChange() {
+        // The certificate owns this response's recovery; ordinary
+        // reconciliation must not clear unrelated episodes.
+        providerResponseRole = null;
+        const current = await runStore.loadRun(run.runId);
+        return settleInventoryCheckpoint(current, lease);
       },
       async recordChildSession(child, { activity } = {}) {
         const next = await runStore.recordChildSession(lease, child, {
@@ -2673,6 +2810,8 @@ export function createRunner(options = {}) {
       );
     }
     pipelineForRun(run, pipeline);
+    if (inventoryCheckpoint(pipeline, run) && stopPending(run))
+      return settleInventoryCheckpoint(run, lease);
     run = await recoverConfigurationRefusal(lease, run);
     if (configurationFailure === null)
       ({ run, failure: configurationFailure } = await checkProjectConfiguration(
@@ -2762,11 +2901,12 @@ export function createRunner(options = {}) {
     )
       return pauseForProjectConfiguration(run, lease);
     if (
-      [
+      ([
         "project_configuration_changed",
         "validation_policy_blocked",
         "workspace_changed",
-      ].includes(run.pause?.reason) &&
+      ].includes(run.pause?.reason) ||
+        retainsWorkspaceBlocker(run, run.pause)) &&
       !stopPending(run)
     ) {
       // Saved safety blockers permit owned cleanup, never checkpoint replay.
@@ -3084,8 +3224,11 @@ export function createRunner(options = {}) {
       executionFailure = cause;
       if (cause?.code === "ERR_PROJECT_CONFIGURATION_CHANGED") {
         configurationFailure = cause;
-      } else if (isUnconfirmedConfigurationRefusal(cause)) {
-        // A stopped attempt cannot retire while its refusal is unconfirmed.
+      } else if (
+        unverifiedCustodyBoundaries.has(cause) ||
+        isUnconfirmedExecutionReceipt(cause)
+      ) {
+        // A stopped attempt needs confirmed ownership and publication proof.
         throw cause;
       } else if (
         cause !== undefined &&
@@ -3139,6 +3282,8 @@ export function createRunner(options = {}) {
     )
       latest = await persistHeldWritableLoss(runStore, lease, latest, heldLoss);
     if (stopPending(latest)) {
+      if (inventoryCheckpoint(pipeline, latest))
+        return settleInventoryCheckpoint(latest, lease);
       // Reconcile any saved observation before stop settlement can retire
       // the turn, even if project configuration has since been restored.
       const current = await recoverConfigurationRefusal(lease, latest);
@@ -3210,6 +3355,8 @@ export function createRunner(options = {}) {
     const { pipeline, run: compatible } = pipelineForRun(current, undefined, {
       allowMigration: isCustomDirectoryRun(current),
     });
+    if (inventoryCheckpoint(pipeline, current))
+      return settleInventoryCheckpoint(current, lease);
     try {
       await verifyCustodyBoundary(current, lease);
     } catch (cause) {
@@ -3567,7 +3714,10 @@ export function createRunner(options = {}) {
     return withHeldWorktreeLease(
       ownership,
       async () => {
-        if (run.workspace?.kind === "directory") {
+        if (
+          run.workspace?.kind === "directory" &&
+          !inventoryCheckpoint(getPipeline(run.pipelineId), run)
+        ) {
           try {
             await validatePersistedBoundary(run, { frozenContent: false });
           } catch (cause) {
@@ -3620,7 +3770,7 @@ export function createRunner(options = {}) {
         await releaseWorktreeLease(ownership, executionLease, {
           reconcileStop:
             !unverifiedCustodyBoundaries.has(operationFailure) &&
-            !isUnconfirmedConfigurationRefusal(operationFailure),
+            !isUnconfirmedExecutionReceipt(operationFailure),
         });
       } catch (cause) {
         if (
@@ -3852,7 +4002,10 @@ export function createRunner(options = {}) {
     });
   }
 
-  async function validatePersistedBoundary(run, { frozenContent = true } = {}) {
+  async function validatePersistedBoundary(
+    run,
+    { frozenContent = true, verifyDeclarations = false } = {},
+  ) {
     const inspectBoundary = (operation) =>
       observeSnapshotRace(
         { guard: "persisted-boundary", checkpoint: "resume-boundary" },
@@ -3864,11 +4017,12 @@ export function createRunner(options = {}) {
     const deferred =
       run.workspacePreparation != null ||
       (run.workspace?.kind === "directory" &&
-        run.activeTurn == null &&
-        run.preparation == null &&
-        run.executionProcess == null &&
-        run.executionResource == null &&
-        getPipeline(run.pipelineId)?.preInspectionPause?.(run) != null);
+        (verifyDeclarations ||
+          (run.activeTurn == null &&
+            run.preparation == null &&
+            run.executionProcess == null &&
+            run.executionResource == null &&
+            getPipeline(run.pipelineId)?.preInspectionPause?.(run) != null)));
     const boundary = await inspectBoundary(() =>
       validateBoundary(
         run,
@@ -3895,6 +4049,10 @@ export function createRunner(options = {}) {
         throw new RunnerError("Workspace state binding changed.", {
           code: "ERR_RUN_PATH_CHANGED",
         });
+      if (verifyDeclarations && run.workspacePreparation == null)
+        return inspectBoundary(() =>
+          verifyBoundWorkspacePaths(binding, workspace),
+        );
       if (
         (await inspectBoundary(() =>
           workspace.exclusionPath({ workspacePath: run.projectPath }),
@@ -4034,12 +4192,15 @@ export function createRunner(options = {}) {
     ) {
       ({ run: storedRun, failure: configurationFailure } =
         await checkProjectConfiguration(lease, storedRun));
-      // A published restatement safety stop or a settled native writable
-      // loss retains its own evidence.
+      // A published restatement safety stop, a settled native writable
+      // loss, or a certified or published pipeline blocker retains its own
+      // evidence.
       if (
         configurationFailure !== null &&
         (retainsRestatementStop(storedRun) ||
-          retainsWritableLoss(getPipeline(storedRun.pipelineId), storedRun))
+          retainsWritableLoss(getPipeline(storedRun.pipelineId), storedRun) ||
+          hasPendingCertificate(getPipeline(storedRun.pipelineId), storedRun) ||
+          retainsWorkspaceBlocker(storedRun, retained ?? storedRun.pause))
       )
         configurationFailure = null;
       if (
@@ -4546,7 +4707,11 @@ export function createRunner(options = {}) {
       throw cause;
     } finally {
       try {
-        await releaseRunLease(created.lease, created.state.runId);
+        await releaseRunLease(created.lease, created.state.runId, {
+          reconcileStop:
+            !unverifiedCustodyBoundaries.has(executionFailure) &&
+            !isUnconfirmedExecutionReceipt(executionFailure),
+        });
       } catch (cause) {
         // Process, preparation or resource ownership can prevent release even
         // when another failure replaced the original ownership diagnosis.
@@ -4583,6 +4748,38 @@ export function createRunner(options = {}) {
     // reinspect, pause for configuration or unwrap an operator checkpoint. A
     // pending stop still reconciles first.
     const stored = await runStore.loadRun(normalized.runId);
+    const descriptor = getPipeline(stored.pipelineId);
+    if (inventoryCheckpoint(descriptor, stored)) {
+      const { pipeline, run } = pipelineForRun(stored, descriptor);
+      if (run.pipelineState.workflowState === "CANCELED")
+        throw new RunnerError("Canceled runs cannot resume.", {
+          code: "ERR_RUN_CANCELED",
+        });
+      if (!stopPending(run)) {
+        try {
+          pipeline.validateResumeAction(run, normalized.action);
+        } catch (cause) {
+          throw new RunnerError(cause.message, {
+            cause,
+            code: "ERR_INAPPLICABLE_RESUME_ACTION",
+          });
+        }
+      }
+      onRecoveryStage("worktree-lease");
+      const settle = () => {
+        onRecoveryStage("checkpoint-continuation");
+        return settleInventoryCheckpoint(
+          run,
+          lease,
+          stopPending(run) ? null : normalized.dispatch,
+        );
+      };
+      return stopPending(run)
+        ? withStopReconciliationLease(run, settle, lease, {
+            requireWorkspaceLease: true,
+          })
+        : withWorktreeLease(run, settle, lease);
+    }
     if (
       !stopPending(stored) &&
       retainsWorkspaceBlocker(
@@ -4867,7 +5064,8 @@ export function createRunner(options = {}) {
       if (
         normalized.dispatch !== null &&
         normalized.stopCheckpointRevision === null &&
-        !stopPending(inspected)
+        !stopPending(inspected) &&
+        !inventoryCheckpoint(getPipeline(inspected.pipelineId), inspected)
       ) {
         await runStore.recordRecoveryDispatch(lease, normalized.dispatch, true);
       }
@@ -4889,7 +5087,7 @@ export function createRunner(options = {}) {
         await releaseRunLease(lease, normalized.runId, {
           reconcileStop:
             !unverifiedCustodyBoundaries.has(executionFailure) &&
-            !isUnconfirmedConfigurationRefusal(executionFailure),
+            !isUnconfirmedExecutionReceipt(executionFailure),
         });
       } catch (cause) {
         // Process or preparation ownership can prevent release before boundary

@@ -339,7 +339,10 @@ const workerLoss = Object.freeze({
   allowsWritableTurnLoss: (_run, { role }) => role === "worker",
 });
 
-async function fixture(t, { writableLossCheckpoint, ...options } = {}) {
+async function fixture(
+  t,
+  { writableLossCheckpoint, pipelineStateVersion = 1, ...options } = {},
+) {
   const root = await mkdtemp(join(tmpdir(), "observations-"));
   let lease;
   t.after(async () => {
@@ -353,7 +356,7 @@ async function fixture(t, { writableLossCheckpoint, ...options } = {}) {
   const store = createRunStore({ stateRoot, ...options });
   const created = await store.createRun({
     pipelineId: "plan-execution",
-    pipelineStateVersion: 1,
+    pipelineStateVersion,
     projectPath,
     taskPath,
     roles: { worker: { backend: "codex" } },
@@ -1329,4 +1332,92 @@ test("terminal ownership diagnostics survive cold journal reconstruction and can
       .ownershipDiagnostic,
     null,
   );
+});
+
+test("only an execution-52 read-only reply keeps a private turn-bound response binding", async (t) => {
+  const digest = "b".repeat(64);
+  const attempt = async (
+    f,
+    { checkpoint = "confirm:read-only:1", shift = 0 } = {},
+  ) => {
+    let binding;
+    const response = await runObservedAttempt({
+      runStore: f.store,
+      lease: f.lease,
+      role: "worker",
+      checkpoint,
+      request: { prompt: "Confirm the synthetic evidence." },
+      operation: async () => ({ structured: { status: "APPROVED" } }),
+      bindResponse: async (_started, reply, attemptId) => {
+        assert.deepEqual(reply.structured, { status: "APPROVED" });
+        binding = {
+          turnStartRevision: f.turnStart.revision + shift,
+          attemptId,
+          digest,
+        };
+        return binding;
+      },
+    }).catch((cause) => cause);
+    return { response, binding };
+  };
+
+  const current = await fixture(t, { pipelineStateVersion: 52 });
+  const { response, binding } = await attempt(current);
+  assert.deepEqual(response.responseBinding, binding);
+  for (const store of [
+    current.store,
+    createRunStore({ stateRoot: current.stateRoot }),
+  ]) {
+    const run = await store.loadRun(current.state.runId);
+    const recorded = run.observations.attempts.at(-1);
+    assert.equal(recorded.status, "completed");
+    assert.deepEqual(recorded.responseBinding, binding);
+    assert.doesNotMatch(JSON.stringify(projectObservations(run)), /b{64}/u);
+  }
+
+  for (const [options, version] of [
+    [{}, 51],
+    [{ shift: 1 }, 52],
+    [{ checkpoint: selected.checkpoint }, 52],
+  ]) {
+    const f = await fixture(t, { pipelineStateVersion: version });
+    const { response: refused } = await attempt(f, options);
+    assert.equal(refused.code, "ERR_EXECUTION_RECEIPT_UNPUBLISHED");
+    const run = await f.store.loadRun(f.state.runId);
+    assert.equal(
+      Object.hasOwn(run.observations.attempts.at(-1), "responseBinding"),
+      false,
+    );
+  }
+});
+
+test("a completion callback cannot recover a bound reply from changed journal bytes", async (t) => {
+  const f = await fixture(t, { pipelineStateVersion: 52 });
+  const path = join(f.directoryPath, "events.jsonl");
+  await assert.rejects(
+    runObservedAttempt({
+      runStore: f.store,
+      lease: f.lease,
+      role: "worker",
+      checkpoint: "confirm:read-only:1",
+      request: { prompt: "Confirm the synthetic evidence." },
+      operation: async () => ({ structured: { status: "APPROVED" } }),
+      bindResponse: (_started, _reply, attemptId) => ({
+        turnStartRevision: f.turnStart.revision,
+        attemptId,
+        digest: "b".repeat(64),
+      }),
+      async publish(activity) {
+        if (activity.kind !== "completed") return;
+        const lines = (await readFile(path, "utf8")).split("\n");
+        lines[0] += " ";
+        await writeFile(path, lines.join("\n"));
+        throw new Error("Observation notification interrupted.");
+      },
+    }),
+    { code: "ERR_EXECUTION_RECEIPT_UNPUBLISHED" },
+  );
+  const run = await f.store.loadRun(f.state.runId);
+  assert.deepEqual(run.activeTurn, f.turnStart.activeTurn);
+  assert.equal(run.observations.attempts.at(-1).status, "completed");
 });

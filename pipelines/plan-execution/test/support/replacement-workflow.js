@@ -657,7 +657,11 @@ export async function createFindingOverrideBatch(t, { fullBatch }) {
     if (request.schema === REVIEW_SCHEMA)
       return {
         ...response,
-        structured: { ...terminalReview, findings: [terminal] },
+        structured: {
+          ...terminalReview,
+          findings: [terminal],
+          inventoryChangeRequest: [],
+        },
       };
     return response;
   };

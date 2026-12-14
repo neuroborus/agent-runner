@@ -1788,6 +1788,14 @@ async function createFixture(
               ({ steps, ...check }) => check,
             );
           }
+          // Ordinary terminal Reviewer replies request no inventory change.
+          if (
+            request.schema === REVIEW_SCHEMA &&
+            structured !== null &&
+            typeof structured === "object" &&
+            !Object.hasOwn(structured, "inventoryChangeRequest")
+          )
+            structured = { ...structured, inventoryChangeRequest: [] };
           const candidateStructured = [
             CANDIDATE_REVIEW_SCHEMA,
             CANDIDATE_CLEAN_CONFIRM_SCHEMA,
@@ -1803,6 +1811,16 @@ async function createFixture(
                 ),
               )
             : structured;
+          // The Runner's completed-attempt binding, derived from the reply
+          // of the terminal Reviewer attempt recorded within this turn.
+          const responseBinding =
+            request.schema === REVIEW_SCHEMA
+              ? planExecutionPipeline.responseBinding(
+                  withTerminalAttempt(currentRun),
+                  structured,
+                  { turnStartRevision, attemptId: turnStartRevision + 1 },
+                )
+              : null;
           return {
             output: "structured",
             structured:
@@ -1818,6 +1836,7 @@ async function createFixture(
               request.session?.mode === "continue"
                 ? request.session.id
                 : nextFreshSessionId(role),
+            ...(responseBinding === null ? {} : { responseBinding }),
           };
         },
       },
@@ -1917,6 +1936,33 @@ async function createFixture(
     };
   }
 
+  let turnStartRevision = null;
+  // The leased view of the terminal Reviewer attempt the Runner records
+  // within the current turn; the fake run itself keeps no observations.
+  const withTerminalAttempt = (run) => {
+    const state = run.pipelineState;
+    if (state.workflowState !== "CONFIRM" || turnStartRevision === null)
+      return run;
+    return {
+      ...run,
+      observations: {
+        ...run.observations,
+        attempts: [
+          ...(run.observations?.attempts ?? []),
+          {
+            id: turnStartRevision + 1,
+            role: "reviewer",
+            checkpoint: `confirm:read-only:${
+              state.pendingConfirmationCorrection == null
+                ? "commit"
+                : "confirmation-correction"
+            }:${state.currentStep}`,
+            status: "completed",
+          },
+        ],
+      },
+    };
+  };
   let currentRun = {
     revision: 1,
     runId,
@@ -1933,6 +1979,8 @@ async function createFixture(
     hashes: {},
     pause: null,
     activeTurn: null,
+    executionProcess: null,
+    executionResource: null,
     sessionLineage: { source: sourceSession, children: [] },
     pipelineState: createPlanExecutionState({
       artifactRoot,
@@ -2382,6 +2430,7 @@ async function createFixture(
         activeTurn,
         revision: currentRun.revision + 1,
       };
+      turnStartRevision = currentRun.revision;
       transitions.push({ activeTurn, kind: "turn-started", options: {} });
       return currentRun;
     },
@@ -2406,6 +2455,25 @@ async function createFixture(
       };
       transitions.push({ child, options });
       return currentRun;
+    },
+    async recordInventoryChangeCertificate(resolve, options) {
+      return this.transition(resolve(withTerminalAttempt(currentRun)), {
+        ...options,
+        kind: "inventory-change-certified",
+      });
+    },
+    // The fake runtime has no provider recovery to reset before settlement.
+    async settleCertifiedInventoryChange() {
+      const settlement = planExecutionPipeline.certifiedSettlement(currentRun);
+      assert.notEqual(settlement, null);
+      return this.transition(
+        {
+          pipelineState: settlement.pipelineState,
+          pause: settlement.pause,
+          activeTurn: null,
+        },
+        { activity: settlement.activity, kind: "inventory-change-settled" },
+      );
     },
     async writeRunArtifact({ path, content }) {
       artifacts.set(path, content);

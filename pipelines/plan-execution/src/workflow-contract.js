@@ -147,6 +147,7 @@ const PIPELINE_STATE_FIELDS = new Set([
   "cleanConfirmationFingerprint",
   "lazySourceForkConsumed",
   "authenticationSourceForkRecovery",
+  "inventoryChangeCertificate",
   "compatibilityCheckRequired",
   "currentStep",
   "reviewerStep",
@@ -242,7 +243,7 @@ export function resolveActiveRoles(settings) {
 const MAX_STRUCTURED_RESULT_BYTES = 2 * 1024 * 1024;
 const INVALID_OUTPUT_CODE = "ERR_INVALID_PLAN_EXECUTION_OUTPUT";
 export const INVALID_EXECUTION_INPUT_CODE = "ERR_INVALID_EXECUTION_INPUT";
-export const PLAN_EXECUTION_STATE_VERSION = 51;
+export const PLAN_EXECUTION_STATE_VERSION = 52;
 const OUTPUT_DIAGNOSTIC_FIELDS = Object.freeze([
   "role",
   "phase",
@@ -321,6 +322,20 @@ const REVIEW_RESULT_FIELDS = Object.freeze([
   "options",
   "whyBlocked",
   "evidence",
+]);
+const TERMINAL_REVIEW_RESULT_FIELDS = Object.freeze([
+  ...REVIEW_RESULT_FIELDS,
+  "inventoryChangeRequest",
+]);
+const INVENTORY_CHANGE_REQUEST_FIELDS = Object.freeze([
+  "findingId",
+  "checkId",
+  "command",
+  "disposition",
+]);
+export const INVENTORY_CHANGE_DISPOSITIONS = Object.freeze([
+  "REMOVE",
+  "REPLACE",
 ]);
 const CANDIDATE_REVIEW_RESULT_FIELDS = Object.freeze([
   "status",
@@ -3271,6 +3286,132 @@ export function normalizeReviewResult(payload, previousFindings = []) {
   });
 }
 
+// Deterministic structure only: whether the requested change is warranted is a
+// semantic Reviewer judgment, never inferred from the command or its evidence.
+function normalizeInventoryChangeRequest(value, result) {
+  if (!Array.isArray(value) || value.length > 1)
+    throw outputError(
+      "Inventory change request must contain at most one record.",
+      outputConstraint("inventoryChangeRequest", "zero-or-one-request"),
+    );
+  if (value.length === 0) return Object.freeze([]);
+  if (result.status === "PRODUCT_DECISION_REQUIRED")
+    throw outputError(
+      "Product decision must not request an inventory change.",
+      outputConstraint("inventoryChangeRequest", "empty-for-product-decision"),
+    );
+  const [request] = value;
+  if (
+    !isRecord(request) ||
+    !hasExactFields(request, INVENTORY_CHANGE_REQUEST_FIELDS)
+  )
+    throw outputError(
+      "Inventory change request has an invalid field set.",
+      outputConstraint("inventoryChangeRequest[0]", "exact-field-set"),
+    );
+  const field = (name) => `inventoryChangeRequest[0].${name}`;
+  let command = null;
+  try {
+    command = normalizeExactCommand(
+      request.command,
+      "Inventory change request command",
+      INVALID_OUTPUT_CODE,
+    );
+  } catch {
+    command = null;
+  }
+  const linked = result.findings?.some(({ id }) => id === request.findingId);
+  const diagnostics = [
+    ...(typeof request.findingId !== "string" ||
+    !REVIEW_FINDING_ID_PATTERN.test(request.findingId)
+      ? [outputConstraint(field("findingId"), "review-finding-id")]
+      : []),
+    ...(typeof request.checkId !== "string" ||
+    !REQUIRED_CHECK_ID_PATTERN.test(request.checkId)
+      ? [outputConstraint(field("checkId"), "required-check-id")]
+      : []),
+    ...(command === null
+      ? [outputConstraint(field("command"), "exact-command")]
+      : []),
+    ...(!INVENTORY_CHANGE_DISPOSITIONS.includes(request.disposition)
+      ? [outputConstraint(field("disposition"), "inventory-change-disposition")]
+      : []),
+    ...(result.status !== "FINDINGS" || result.validationChange !== "REJECTED"
+      ? [
+          outputConstraint(
+            "inventoryChangeRequest",
+            "rejected-findings-for-request",
+          ),
+        ]
+      : []),
+    ...(!linked || result.finalizationFindingIds?.includes(request.findingId)
+      ? [outputConstraint(field("findingId"), "linked-content-finding")]
+      : []),
+  ];
+  if (diagnostics.length !== 0)
+    throw outputErrorBatch(
+      "Inventory change request is inconsistent.",
+      diagnostics,
+    );
+  return Object.freeze([
+    Object.freeze({
+      findingId: request.findingId,
+      checkId: request.checkId,
+      command,
+      disposition: request.disposition,
+    }),
+  ]);
+}
+
+// Only the plan-execution terminal Reviewer schema carries the typed request;
+// lazy confirmation keeps the shared review shape without it.
+export function normalizeTerminalReviewResult(payload, previousFindings = []) {
+  if (!isRecord(payload)) {
+    throw outputError(
+      "Reviewer returned an invalid review result.",
+      outputConstraint("result", "object"),
+    );
+  }
+  assertExactOutputFields(payload, TERMINAL_REVIEW_RESULT_FIELDS);
+  const { inventoryChangeRequest, ...review } = payload;
+  const result = normalizeReviewResult(review, previousFindings);
+  const request = normalizeInventoryChangeRequest(
+    inventoryChangeRequest,
+    result,
+  );
+  return result.status === "PRODUCT_DECISION_REQUIRED"
+    ? result
+    : Object.freeze({ ...result, inventoryChangeRequest: request });
+}
+
+// Shared by terminal routing and the completed-response binding so both
+// accept exactly the same validation-change decisions.
+export function confirmationValidationChangeDiagnostics(
+  result,
+  validationChanged,
+) {
+  if (result.status === "PRODUCT_DECISION_REQUIRED") return [];
+  return [
+    ...((validationChanged && result.validationChange === "UNCHANGED") ||
+    (!validationChanged && result.validationChange === "ACCEPTED")
+      ? [
+          {
+            field: "validationChange",
+            constraint: "matches-finalization-change",
+          },
+        ]
+      : []),
+    ...(result.validationChange === "REJECTED" && result.status !== "FINDINGS"
+      ? [
+          {
+            field: "status",
+            constraint: "findings-when-validation-rejected",
+          },
+        ]
+      : []),
+  ];
+}
+
 export function normalizeCleanConfirmationResult(
   payload,
   previousFindings = [],
@@ -5437,6 +5578,256 @@ function normalizeCompletedCommits(value) {
   return value;
 }
 
+export const INVENTORY_CHANGE_REQUESTED = "inventory_change_requested";
+export const INVENTORY_CHANGE_REQUESTED_CODE = "ERR_INVENTORY_CHANGE_REQUESTED";
+export const INVENTORY_CHANGE_PROVIDER_FIELDS = Object.freeze([
+  "availabilityRetry",
+  "inactivityRecovery",
+]);
+const INVENTORY_CHANGE_BINDING_FIELDS = Object.freeze([
+  "turnStartRevision",
+  "attemptId",
+  "checkpoint",
+  "step",
+  "request",
+  "findingDigest",
+  "reportDigest",
+  "reportBytes",
+  "fingerprint",
+  "validationTupleFingerprint",
+]);
+const INVENTORY_CHANGE_CERTIFICATE_FIELDS = Object.freeze([
+  ...INVENTORY_CHANGE_BINDING_FIELDS,
+  "reportRetention",
+  "providerEpisodes",
+  "sourceForkContextKey",
+]);
+const INVENTORY_CHANGE_BLOCKER_FIELDS = Object.freeze([
+  "reason",
+  "code",
+  "checkpoint",
+  "step",
+  "checkId",
+  "disposition",
+  "binding",
+]);
+
+// The exact check identity must be current in both the established inventory
+// and the finalized evidence, so a permitted amendment that moved it still
+// matches while a stale, invented or substituted identity never does.
+export function inventoryChangeRequestApplies(state, request) {
+  return (
+    Array.isArray(state.requiredChecks) &&
+    state.requiredChecks.some(
+      ({ id, command }) =>
+        id === request.checkId && command === request.command,
+    ) &&
+    Array.isArray(state.finalizationResult?.checks) &&
+    state.finalizationResult.checks.some(
+      ({ checkId, command }) =>
+        checkId === request.checkId && command === request.command,
+    )
+  );
+}
+
+// Canonical digest shared by the completed-response observation and the
+// durable certificate; retention and episode receipts are certification facts.
+export function inventoryChangeBindingDigest(binding) {
+  return sha256(
+    JSON.stringify(
+      INVENTORY_CHANGE_BINDING_FIELDS.map((field) =>
+        field === "request"
+          ? INVENTORY_CHANGE_REQUEST_FIELDS.map((name) => binding.request[name])
+          : binding[field],
+      ),
+    ),
+  );
+}
+
+export function providerEpisodeDigest(episode) {
+  return sha256(JSON.stringify(episode));
+}
+
+// The terminal Reviewer's observed attempt checkpoints, normal or correction.
+export function inventoryChangeCheckpoints(step) {
+  return [
+    `confirm:read-only:commit:${step}`,
+    `confirm:read-only:confirmation-correction:${step}`,
+  ];
+}
+
+// Recovery episodes of the certified response's own Reviewer checkpoint.
+export function boundProviderEpisode(recovery, checkpoint) {
+  return recovery?.role === "reviewer" && recovery.checkpoint === checkpoint;
+}
+
+function normalizeInventoryChangeCertificate(value, state) {
+  if (value === null) return;
+  assertExactFields(
+    value,
+    INVENTORY_CHANGE_CERTIFICATE_FIELDS,
+    "Plan-execution inventory change certificate",
+  );
+  assertExactFields(
+    value.request,
+    INVENTORY_CHANGE_REQUEST_FIELDS,
+    "Plan-execution inventory change request",
+  );
+  const positive = (number) => Number.isSafeInteger(number) && number > 0;
+  const episodes = value.providerEpisodes;
+  if (
+    !positive(value.turnStartRevision) ||
+    !positive(value.attemptId) ||
+    value.attemptId <= value.turnStartRevision ||
+    value.step !== state.currentStep ||
+    !positive(value.step) ||
+    !inventoryChangeCheckpoints(value.step).includes(value.checkpoint) ||
+    (value.sourceForkContextKey !== null &&
+      (state.authenticationSourceForkRecovery?.role !== "reviewer" ||
+        state.authenticationSourceForkRecovery.contextKey !==
+          value.sourceForkContextKey)) ||
+    typeof value.request.findingId !== "string" ||
+    !REVIEW_FINDING_ID_PATTERN.test(value.request.findingId) ||
+    typeof value.request.checkId !== "string" ||
+    !REQUIRED_CHECK_ID_PATTERN.test(value.request.checkId) ||
+    !INVENTORY_CHANGE_DISPOSITIONS.includes(value.request.disposition) ||
+    normalizeExactCommand(
+      value.request.command,
+      "Inventory change request command",
+    ) !== value.request.command ||
+    [
+      "findingDigest",
+      "reportDigest",
+      "fingerprint",
+      "validationTupleFingerprint",
+    ]
+      .map((field) => value[field])
+      .some(
+        (digest) => typeof digest !== "string" || !HASH_PATTERN.test(digest),
+      ) ||
+    !positive(value.reportBytes) ||
+    value.reportBytes > MAX_STRUCTURED_RESULT_BYTES ||
+    !["appended", "duplicate", "receipt"].includes(value.reportRetention) ||
+    !Array.isArray(episodes) ||
+    episodes.length > INVENTORY_CHANGE_PROVIDER_FIELDS.length ||
+    episodes.some(
+      (episode, index) =>
+        !isRecord(episode) ||
+        !hasExactFields(episode, ["field", "digest"]) ||
+        !INVENTORY_CHANGE_PROVIDER_FIELDS.includes(episode.field) ||
+        typeof episode.digest !== "string" ||
+        !HASH_PATTERN.test(episode.digest) ||
+        episodes.findIndex(({ field }) => field === episode.field) !== index,
+    ) ||
+    !state.preflightComplete ||
+    state.workflowState !== "CONFIRM" ||
+    executionPolicy(state.settings).terminalConfirmer !== "reviewer" ||
+    state.finalizationResult?.status !== "PASS" ||
+    state.finalizedFingerprint !== value.fingerprint ||
+    validationEvidenceFingerprint(state.finalizationResult) !==
+      value.validationTupleFingerprint ||
+    !inventoryChangeRequestApplies(state, value.request)
+  )
+    throw workflowError(
+      "Plan-execution inventory change certificate is invalid.",
+    );
+}
+
+export function inventoryChangeBlocker(certificate) {
+  return Object.freeze({
+    reason: INVENTORY_CHANGE_REQUESTED,
+    code: INVENTORY_CHANGE_REQUESTED_CODE,
+    checkpoint: "CONFIRM",
+    step: certificate.step,
+    checkId: certificate.request.checkId,
+    disposition: certificate.request.disposition,
+    binding: inventoryChangeBindingDigest(certificate),
+  });
+}
+
+export function isInventoryChangeBlocker(pause) {
+  return pause?.reason === INVENTORY_CHANGE_REQUESTED;
+}
+
+function assertInventoryChangeBlocker(pause, state, checkpoint) {
+  if (
+    !hasExactFields(pause, INVENTORY_CHANGE_BLOCKER_FIELDS) ||
+    pause.code !== INVENTORY_CHANGE_REQUESTED_CODE ||
+    pause.checkpoint !== "CONFIRM" ||
+    pause.step !== state.currentStep ||
+    typeof pause.checkId !== "string" ||
+    !REQUIRED_CHECK_ID_PATTERN.test(pause.checkId) ||
+    !state.requiredChecks?.some(({ id }) => id === pause.checkId) ||
+    !INVENTORY_CHANGE_DISPOSITIONS.includes(pause.disposition) ||
+    typeof pause.binding !== "string" ||
+    !HASH_PATTERN.test(pause.binding) ||
+    checkpoint.workflowState !== "WAITING_FOR_USER" ||
+    checkpoint.activeTurn !== null ||
+    state.inventoryChangeCertificate !== null ||
+    state.pendingEdit !== null ||
+    state.pendingCommit !== null ||
+    state.pendingConfirmationCorrection !== null
+  )
+    throw workflowError("Invalid inventory change request pause.");
+}
+
+// The descriptor validates a pending certificate against its active Reviewer
+// and a published blocker directly or beneath one operator checkpoint.
+// Unrelated provider recovery is preserved; a bound episode stays exact.
+export function assertInventoryChangeCheckpoint(
+  run,
+  state = run.pipelineState,
+) {
+  if (run.pipelineStateVersion < 52) {
+    if (
+      state.inventoryChangeCertificate != null ||
+      isInventoryChangeBlocker(run.pause) ||
+      isInventoryChangeBlocker(run.pause?.operatorResume?.pause)
+    )
+      throw workflowError(
+        "Inventory change requests require plan-execution state 52.",
+      );
+    return;
+  }
+  const certificate = state.inventoryChangeCertificate;
+  if (certificate !== null) {
+    normalizeInventoryChangeCertificate(certificate, state);
+    if (
+      run.activeTurn?.role !== "reviewer" ||
+      run.activeTurn.phase !== "confirm" ||
+      run.pause !== null ||
+      run.preparation != null ||
+      run.executionProcess !== null ||
+      run.executionResource !== null ||
+      certificate.providerEpisodes.some(({ field, digest }) => {
+        const recovery = run[field] ?? null;
+        return (
+          recovery !== null &&
+          (!boundProviderEpisode(recovery, certificate.checkpoint) ||
+            providerEpisodeDigest(recovery) !== digest)
+        );
+      })
+    )
+      throw workflowError(
+        "Inventory change certificate requires its active Reviewer turn.",
+      );
+  }
+  if (isInventoryChangeBlocker(run.pause))
+    assertInventoryChangeBlocker(run.pause, state, {
+      workflowState: state.workflowState,
+      activeTurn: run.activeTurn ?? null,
+    });
+  if (
+    ["operator_paused", "operator_canceled"].includes(run.pause?.reason) &&
+    isInventoryChangeBlocker(run.pause.operatorResume?.pause)
+  )
+    assertInventoryChangeBlocker(
+      run.pause.operatorResume.pause,
+      state,
+      run.pause.operatorResume,
+    );
+}
+
 export function normalizePipelineState(value) {
   if (!isRecord(value)) {
     throw workflowError("Plan-execution state must be an object.");
@@ -5643,6 +6034,7 @@ export function normalizePipelineState(value) {
   if (typeof value.lazySourceForkConsumed !== "boolean") {
     throw workflowError("Plan-execution source-fork state is invalid.");
   }
+  normalizeInventoryChangeCertificate(value.inventoryChangeCertificate, value);
   if (value.authenticationSourceForkRecovery !== null) {
     assertExactFields(
       value.authenticationSourceForkRecovery,
@@ -5690,7 +6082,11 @@ export function normalizePipelineState(value) {
   }
   if (
     value.repositoryBaseline !== null &&
-    !isRecord(value.repositoryBaseline)
+    (!isRecord(value.repositoryBaseline) ||
+      (Object.hasOwn(value.repositoryBaseline, "worktreeFingerprint") &&
+        (value.planKind !== "commit" ||
+          typeof value.repositoryBaseline.worktreeFingerprint !== "string" ||
+          !HASH_PATTERN.test(value.repositoryBaseline.worktreeFingerprint))))
   ) {
     throw workflowError("Plan-execution repository baseline is invalid.");
   }
@@ -7267,6 +7663,7 @@ export function createPlanExecutionState({
       cleanConfirmationFingerprint: null,
       lazySourceForkConsumed: false,
       authenticationSourceForkRecovery: null,
+      inventoryChangeCertificate: null,
       compatibilityCheckRequired: false,
       currentStep: null,
       reviewerStep: null,
@@ -7907,6 +8304,7 @@ export function assertRun(run) {
   ) {
     throw workflowError("Plan-execution adapter diagnostic is invalid.");
   }
+  assertInventoryChangeCheckpoint(run, state);
   if (run.pause?.reason === "validation_policy_blocked") {
     if (
       !hasExactFields(run.pause, [

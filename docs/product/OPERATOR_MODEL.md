@@ -772,6 +772,14 @@ to the terminal content fingerprint; closing feedback still requires replacement
 finalization and fresh confirmation. Provider availability or interruption
 resumes an already pending attempt without charging another retry.
 
+Plan execution pauses as `inventory_change_requested` when its terminal
+Reviewer requests removal or replacement of one frozen check. CLI and MCP show
+the step, check ID, disposition and fresh-run guidance, with no command,
+finding prose, resume state, retry or override. A null resume of an operator
+pause only restores the request; cancellation preserves work for fresh
+discovery. See the
+[execution contract](../../pipelines/plan-execution/docs/finalization.md#frozen-check-change-requests).
+
 Public activity records the actor, phase, event kind, and concise message. The
 workflow checkpoint, active role and phase combine with lease ownership to
 distinguish running, interrupted, and idle work without polling a provider or

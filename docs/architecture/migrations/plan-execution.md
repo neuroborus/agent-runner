@@ -90,6 +90,20 @@ its event. Legacy confirmation recovery applies the event's saved scope proof
 at that migration boundary before projecting the result to the current
 descriptor version, including for already-published version-50 migrations.
 
+## Inventory change certificates
+
+Execution state 52 adds the nullable
+[`inventoryChangeCertificate`](../../../pipelines/plan-execution/docs/persistence.md#state-52-inventory-change-certificate)
+and the private completed-attempt `responseBinding`. It uses runtime tuple
+`4:35` in the [current envelope](common-envelope.md#inventory-change-barrier).
+The version-51 migration only adds a null certificate; it rejects a non-null
+predecessor value and infers no request, binding or blocker. A migrated
+Reviewer `CONFIRM` model-catalog retry keeps its reservation except for
+recording the first verified worktree fingerprint at turn start; a recorded
+fingerprint is never replaced. Older states
+keep their tuples, and Execution 51 keeps `3:35`. The journal's terminal
+precommit ownership check admits Execution 51 and later predecessors.
+
 ## Commit-effect compatibility
 
 Plan execution persists each prepared or consumed one-shot commit authorization

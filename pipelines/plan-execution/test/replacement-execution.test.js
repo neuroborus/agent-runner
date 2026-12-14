@@ -1933,6 +1933,14 @@ test("selecting complete revision validation retains amendment proof while retir
   );
   assert.equal(result.pipelineState.bootstrapProgress.worker.work, null);
   assert.equal(result.pipelineState.bootstrapProgress.reviewer.work, null);
+  // A permitted amendment alone keeps its route; it is never an inventory
+  // change request.
+  assert.ok(
+    f.transitions.every(
+      ({ options }) => options?.kind !== "inventory-change-certified",
+    ),
+  );
+  assert.equal(result.pipelineState.inventoryChangeCertificate, null);
 });
 
 async function createReplacementGuardFixture(t, settings) {

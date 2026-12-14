@@ -818,6 +818,14 @@ export function createMcpControlPlane(options = {}) {
     return true;
   }
 
+  async function requireStopSettlement(runId, checkpointRevision) {
+    if (!(await runStore.inspectStopRecovery(runId, checkpointRevision)))
+      throw new RunStoreError(
+        "Stop checkpoint settlement could not be verified.",
+        { code: "ERR_RUN_REVISION_CHANGED" },
+      );
+  }
+
   async function launchIfNeeded(
     runIdValue,
     baselineRevision,
@@ -863,15 +871,20 @@ export function createMcpControlPlane(options = {}) {
         (run.stopRequest === null ||
           run.stopRequest.reconciledRevision !== null ||
           run.stopRequest.checkpoint.revision !== stopCheckpointRevision)
-      )
+      ) {
+        await inspect(() =>
+          requireStopSettlement(runIdValue, stopCheckpointRevision),
+        );
         return;
+      }
       let proof = { started: false, ready: false };
       if (dispatch !== undefined)
         proof = await inspect(() =>
-          runStore.inspectRecoveryDispatch(runIdValue, {
-            id: dispatch.id,
-            expectedRevision: dispatch.expectedRevision,
-          }),
+          runStore.inspectRecoveryDispatch(
+            runIdValue,
+            { id: dispatch.id, expectedRevision: dispatch.expectedRevision },
+            { stopCheckpointRevision },
+          ),
         );
       if (proof.ready && stopCheckpointRevision === null) return;
       if (
@@ -1413,12 +1426,14 @@ export function createMcpControlPlane(options = {}) {
           code: "ERR_INVALID_MCP_ACTION",
         });
       }
-      const applicableStop = projectOperatorStop(run)?.state === "applicable";
+      // Even a deferred stop needs checkpoint-bound settlement once its
+      // execution owner is gone.
+      const pendingStop = run.stopRequest?.reconciledRevision === null;
       if (stopCheckpointRevision !== undefined) {
         if (input.action !== null || run.revision < input.expectedRevision) {
           throw new Error("Stop recovery request is invalid or stale.");
         }
-      } else if (run.revision === input.expectedRevision && applicableStop) {
+      } else if (run.revision === input.expectedRevision && pendingStop) {
         if (input.action !== null) {
           throw new Error("A pending stop accepts only an action-free resume.");
         }
@@ -1463,7 +1478,7 @@ export function createMcpControlPlane(options = {}) {
           getPipeline(run.pipelineId).validateResumeAction(run, input.action);
         }
       } else if (
-        applicableStop ||
+        pendingStop ||
         action.created ||
         run.revision < input.expectedRevision
       ) {
@@ -1502,16 +1517,17 @@ export function createMcpControlPlane(options = {}) {
       )
     ).run;
     const stop = run.stopRequest;
-    if (
-      stop === null ||
-      stop.reconciledRevision !== null ||
-      stop.requestId !== receipt.requestId
-    )
+    if (stop === null || stop.requestId !== receipt.requestId) return;
+    if (existing?.status === "completed") return;
+    if (stop.reconciledRevision !== null && existing === null) {
+      await requireStopSettlement(receipt.runId, stop.checkpoint.revision);
       return;
+    }
     if (
-      await inspectDetached(receipt.runId, existing?.context, () =>
+      stop.reconciledRevision === null &&
+      (await inspectDetached(receipt.runId, existing?.context, () =>
         runStore.runLeaseOwnerIsLive(receipt.runId),
-      )
+      ))
     )
       return;
     const intent = await runStore.beginAction({

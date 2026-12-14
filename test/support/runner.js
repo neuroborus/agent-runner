@@ -419,6 +419,9 @@ export function createExecutionAdapter({ bootstrapDisagreement = false } = {}) {
           request.prompt.includes("Confirm the finalized change set")
             ? { finalizationFindingIds: [] }
             : {}),
+          ...(request.schema?.properties?.inventoryChangeRequest
+            ? { inventoryChangeRequest: [] }
+            : {}),
           question: "",
           options: [],
           whyBlocked: "",

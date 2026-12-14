@@ -52,6 +52,47 @@ const MEASUREMENT_FIELDS = [
   "referencedFileBytes",
 ];
 
+const RESPONSE_BINDING_FIELDS = ["turnStartRevision", "attemptId", "digest"];
+const DIGEST_PATTERN = /^[a-f0-9]{64}$/u;
+
+// Execution state 52 and its runtime fence admit a private completed-response
+// binding; every other run keeps the closed historical attempt shape.
+export function admitsResponseBinding(state) {
+  return (
+    state.pipelineId === "plan-execution" && state.pipelineStateVersion >= 52
+  );
+}
+
+function validResponseBinding(
+  state,
+  attempt,
+  binding = attempt.responseBinding,
+) {
+  return (
+    admitsResponseBinding(state) &&
+    state.observations?.schemaVersion !== 1 &&
+    attempt.status === "completed" &&
+    attempt.checkpoint.split(":")[1] === "read-only" &&
+    exact(binding, RESPONSE_BINDING_FIELDS) &&
+    Reflect.ownKeys(binding).length === RESPONSE_BINDING_FIELDS.length &&
+    count(binding.turnStartRevision) &&
+    binding.turnStartRevision > 0 &&
+    binding.turnStartRevision < attempt.id &&
+    binding.attemptId === attempt.id &&
+    typeof binding.digest === "string" &&
+    DIGEST_PATTERN.test(binding.digest)
+  );
+}
+
+// The binding belongs only to the active turn's own open attempt.
+function boundResponse(state, attempt, binding, turnStart) {
+  return (
+    turnStart != null &&
+    activeTurnAttempt(state, turnStart)?.id === attempt.id &&
+    binding.turnStartRevision === turnStart.previousRevision + 1
+  );
+}
+
 function exact(value, fields) {
   return (
     value !== null &&
@@ -251,6 +292,9 @@ export function normalizeObservationState(state) {
         ...(attempt != null && Object.hasOwn(attempt, "writableTurnLoss")
           ? ["writableTurnLoss"]
           : []),
+        ...(attempt != null && Object.hasOwn(attempt, "responseBinding")
+          ? ["responseBinding"]
+          : []),
       ]) ||
       !count(attempt.id) ||
       attempt.id <= previousId ||
@@ -288,7 +332,9 @@ export function normalizeObservationState(state) {
             attempt.commitRejection,
             attempt.status,
             attempt.checkpoint,
-          )))
+          ))) ||
+      (Object.hasOwn(attempt, "responseBinding") &&
+        !validResponseBinding({ ...state, observations: value }, attempt))
     )
       invalid();
     previousId = attempt.id;
@@ -332,6 +378,9 @@ export function normalizeObservationState(state) {
         : {}),
       ...(Object.hasOwn(attempt, "writableTurnLoss")
         ? { writableTurnLoss: normalizeWritableTurnLoss(state, attempt) }
+        : {}),
+      ...(Object.hasOwn(attempt, "responseBinding")
+        ? { responseBinding: { ...attempt.responseBinding } }
         : {}),
     };
   });
@@ -434,6 +483,7 @@ export function recordObservations(
     readOnlyRejection,
     commitRejection,
     writableTurnLoss,
+    responseBinding,
     turnStart,
   } = {},
 ) {
@@ -488,7 +538,8 @@ export function recordObservations(
       (field) => current[field] !== identity[field],
     )
   ) {
-    if (writableTurnLoss !== undefined) invalid();
+    if (writableTurnLoss !== undefined || responseBinding !== undefined)
+      invalid();
     return value;
   }
   const observations = [...current.observations];
@@ -527,6 +578,14 @@ export function recordObservations(
       !boundWritableTurnLoss(next, state.activeTurn, turnStart)
     )
       invalid();
+  }
+  if (responseBinding !== undefined) {
+    if (
+      !validResponseBinding(state, next, responseBinding) ||
+      !boundResponse(state, current, responseBinding, turnStart)
+    )
+      invalid();
+    next.responseBinding = { ...responseBinding };
   }
   if (current.measurements !== undefined)
     next.measurements = {
@@ -589,6 +648,13 @@ export function assertObservationContinuity(previous, current, turnStart) {
               previous.pipelineState,
               current.pipelineState,
             )))) ||
+    (next.responseBinding !== undefined &&
+      (prior.responseBinding !== undefined ||
+        !boundResponse(previous, prior, next.responseBinding, turnStart) ||
+        !isDeepStrictEqual(
+          { ...current, observations: null, revision: 0, updatedAt: null },
+          { ...previous, observations: null, revision: 0, updatedAt: null },
+        ))) ||
     (prior.ownershipDiagnostic !== undefined &&
       !isDeepStrictEqual(
         prior.ownershipDiagnostic,

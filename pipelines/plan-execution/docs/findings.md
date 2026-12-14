@@ -211,6 +211,9 @@ agent-run resume \
 Both resume actions are valid only for an applicable paused run. The override
 removes only the named finding, does not approve any other finding, and becomes
 stale as soon as the reviewed content fingerprint changes.
+An `inventory_change_requested` blocker exposes no override: its linked finding
+asks for a change only a
+[fresh run](finalization.md#frozen-check-change-requests) can authorize.
 
 Every fresh override binds the finding ID, exact payload and reviewed content
 fingerprint. A later report that reuses the ID for a different payload requires

@@ -99,6 +99,7 @@ import {
   EMPTY_TRUSTED_VALIDATION,
   MAX_ITEMS,
   MAX_SEMANTIC_FINALIZATION_RETRIES,
+  INVENTORY_CHANGE_REQUESTED,
   PLAN_EXECUTION_STATE_VERSION,
   appendCheckpointFingerprint,
   assertFindingHistory,
@@ -109,6 +110,8 @@ import {
   finalizationFeedbackFindings,
   findingOverrideTarget,
   isFinalizationPolicy,
+  assertInventoryChangeCheckpoint,
+  isInventoryChangeBlocker,
   isOutputDiagnostic,
   matchesRefinementOutputCheckpoint,
   normalizePersistedCandidateReview,
@@ -120,6 +123,13 @@ import {
   workflowError,
 } from "./workflow-contract.js";
 import { STAGNATION_TEXT_CONTRACT } from "./prompts.js";
+import {
+  assertInitialInventoryChange,
+  assertInventoryChangeTransition,
+  certifiedProviderEpisodes,
+  certifiedSettlement,
+  inventoryChangeResponseBinding,
+} from "./inventory-change.js";
 
 export {
   BOOTSTRAP_ARBITRATION_INSTRUCTIONS,
@@ -308,6 +318,8 @@ const PUBLIC_PAUSE_EXPLANATIONS = Object.freeze({
     "The runner could not persist validated finalization evidence.",
   fix_limit_reached: "The current step reached its configured fix limit.",
   internal_failure: "Plan execution failed.",
+  inventory_change_requested:
+    "Terminal review requested a specific change to the frozen validation inventory that existing amendment rules cannot authorize. The inventory and all evidence are unchanged; continue only through a fresh run.",
   local_artifacts_not_ignored:
     "The configured repository-local artifact path is not ignored.",
   lazy_output_invalid:
@@ -354,6 +366,7 @@ const CLARIFICATION_CHECK_GUIDANCE = Object.freeze({
 });
 const PUBLIC_DETAIL_REASONS = new Set([
   "validation_policy_blocked",
+  "inventory_change_requested",
   "environment_blocked",
   "confirmation_output_invalid",
   "bootstrap_inventory_capacity_exhausted",
@@ -385,6 +398,21 @@ const ACTIVE_STAGNATION_OUTPUT_GUIDANCE = Object.freeze([
 ]);
 const RETAINED_STAGNATION_OUTPUT_BLOCKER =
   "The bounded automatic stagnation-Arbiter correction remains invalid; the candidate, findings and budgets are preserved.";
+
+// Public guidance names only the validated step, check ID and disposition;
+// the frozen command and finding prose stay private.
+// Cancellation settles the first operator obligation, so canceled guidance
+// starts from verifying retired ownership.
+function inventoryChangeEvidence(pause, canceled = false) {
+  return [
+    `Step ${pause.step} CONFIRM requested ${pause.disposition} for frozen check ${pause.checkId}; Runner applied no change.`,
+    "The established inventory, frozen inputs, current candidate, recorded evidence, completed commits and consumed allowances are preserved; no retry, finding override or commit authority is available.",
+    canceled
+      ? "Next: this run is canceled; verify that its execution ownership retired, and reconcile the safe work, using polishing where applicable."
+      : "Next: cancel this run, verify that its execution ownership retired, and reconcile the safe work, using polishing where applicable.",
+    "Then start fresh discovery from a clean Git base with a reviewed remaining plan; directory execution uses its existing declared input and output admission.",
+  ];
+}
 
 function publicCode(value) {
   return typeof value === "string" && /^[A-Z0-9_]{1,64}$/u.test(value)
@@ -494,6 +522,8 @@ function publicEvidence(
     Object.hasOwn(pause, "ownershipDiagnostic")
   )
     return Object.freeze(trustedValidationFailureEvidence?.(pause) ?? []);
+  if (isInventoryChangeBlocker(pause))
+    return Object.freeze(inventoryChangeEvidence(pause));
   if (isCapabilityPause(pause))
     return typeof capabilityBlockerEvidence === "function"
       ? capabilityBlockerEvidence(pause)
@@ -652,6 +682,19 @@ function projectPause(run, capabilities = {}) {
         ...(retained?.ownershipDiagnostic === undefined
           ? []
           : (capabilities.trustedValidationFailureEvidence?.(retained) ?? [])),
+        ...(isInventoryChangeBlocker(retained)
+          ? [
+              ...inventoryChangeEvidence(
+                retained,
+                run.pause.reason === "operator_canceled",
+              ),
+              ...(run.pause.reason === "operator_paused"
+                ? [
+                    "A null resume only restores this inventory change request; it cannot continue execution.",
+                  ]
+                : []),
+            ]
+          : []),
       ]),
       resumeState: null,
       nextActions: Object.freeze(
@@ -835,6 +878,16 @@ function validateResumeAction(run, action) {
     throw new Error(
       "A validation-policy stop has no retry or override under frozen authority.",
     );
+  if (run.pause?.reason === INVENTORY_CHANGE_REQUESTED)
+    throw new Error(
+      "An inventory change request cannot resume; start fresh discovery in a new run.",
+    );
+  if (run.pipelineState.inventoryChangeCertificate != null) {
+    if (action === null) return;
+    throw new Error(
+      "A certified inventory change request settles only with a null resume.",
+    );
+  }
   if (run.pause?.reason === "project_configuration_changed") {
     throw new Error("A run with changed project configuration cannot resume.");
   }
@@ -2592,6 +2645,17 @@ export const planExecutionPipeline = Object.freeze({
         : rebindClarificationAppend(run, state);
     },
     50: ({ pipelineState }) => pipelineState,
+    // Shape only: no older checkpoint can hold a certified request.
+    51: ({ pipelineState }) => {
+      if (pipelineState.inventoryChangeCertificate != null)
+        throw new PlanExecutionWorkflowError(
+          "Legacy state cannot hold an inventory change certificate.",
+        );
+      return Object.freeze({
+        ...pipelineState,
+        inventoryChangeCertificate: null,
+      });
+    },
   }),
   roles: ROLES,
   roleAccess: planKindPolicy("commit").roleAccess,
@@ -2624,6 +2688,7 @@ export const planExecutionPipeline = Object.freeze({
   assertInitialRun(run) {
     assertRepairPauseTransition(null, run);
     assertFindingEvidenceTransition(null, run);
+    assertInitialInventoryChange(run);
   },
   bindMigrationState: bindFindingEvidenceMigration,
   assertProposedTransition(
@@ -2633,8 +2698,10 @@ export const planExecutionPipeline = Object.freeze({
     proof,
     _completedReportRetired,
     matchesRunMigration,
+    activeTurnStart,
   ) {
     assertRepairPauseTransition(previous, next, activity);
+    assertInventoryChangeTransition(previous, next, activeTurnStart, activity);
     assertFindingEvidenceTransition(
       previous,
       next,
@@ -2646,11 +2713,20 @@ export const planExecutionPipeline = Object.freeze({
   },
   validateCheckpoint(run) {
     assertFindingEvidenceVersion(run);
+    assertInventoryChangeCheckpoint(run);
     if (
       isEffectivePlanRepairPause(run.pause?.operatorResume?.pause ?? run.pause)
     )
       migrateRecoveryCheckpoint(run);
   },
+  // A durable certificate or published request settles state-only and keeps
+  // precedence over generic configuration and workspace recovery.
+  responseBinding: inventoryChangeResponseBinding,
+  certifiedProviderEpisodes,
+  certifiedSettlement,
+  hasPendingCertificate: (run) =>
+    run.pipelineState?.inventoryChangeCertificate != null,
+  retainsWorkspaceBlocker: isInventoryChangeBlocker,
   quiescentCheckpoint: ({ pipelineState: state }) =>
     state.pendingEdit === null &&
     state.pendingClarificationAppend === null &&

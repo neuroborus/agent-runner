@@ -149,6 +149,7 @@ export function createStopService({
   resolveStopBoundary,
   preparation,
   bindPipelineMigration,
+  appendSettledCheckpoint,
 }) {
   async function request(input) {
     if (
@@ -387,7 +388,11 @@ export function createStopService({
   async function settleCheckpoint(
     lease,
     resolve,
-    { validate = () => {}, retainExecutionCustody = false } = {},
+    {
+      validate = () => {},
+      retainExecutionCustody = false,
+      dispatch = null,
+    } = {},
   ) {
     if (typeof resolve !== "function" || typeof validate !== "function") {
       reject("Checkpoint resolver is invalid.", "ERR_INVALID_RUN_TRANSITION");
@@ -428,6 +433,7 @@ export function createStopService({
         settlement,
         pipelineStateVersion,
         retainExecutionCustody,
+        dispatch,
       );
     });
   }
@@ -441,6 +447,7 @@ export function createStopService({
     settlement = { kind: "quiescent", commit: null },
     pipelineStateVersion,
     retainExecutionCustody = false,
+    dispatch = null,
   ) {
     const current = snapshot.state;
     const nextVersion =
@@ -543,11 +550,12 @@ export function createStopService({
     if (retainExecutionCustody && !retainsCustodyWithRaceBlocker(current, next))
       reject("Custody blocker is invalid.", "ERR_INVALID_RUN_TRANSITION");
     validate(deepFreeze(next));
-    await journal.appendTransition(
+    await appendSettledCheckpoint(
       runDirectory,
       next,
       snapshot,
       normalizeCallerActivity(activity),
+      dispatch,
     );
     return deepFreeze(next);
   }
