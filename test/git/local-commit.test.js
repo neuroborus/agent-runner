@@ -345,32 +345,7 @@ test("rejects an owner-execute mismatch in staging when HEAD is unchanged", asyn
   );
 });
 
-test("rejects commit bodies and co-author trailers case-insensitively", async (t) => {
-  const fixture = await createFixture(t);
-  const expectedSnapshot = await reviewedSnapshot(fixture);
-  const { authorization, service } = await prepareAndConsume(
-    fixture,
-    expectedSnapshot,
-  );
-  await commitAll(
-    fixture,
-    SUBJECT,
-    "-m",
-    "Unexpected body.",
-    "-m",
-    "Co-AuThOrEd-By: Agent <agent@example.test>",
-  );
-
-  await assert.rejects(
-    service.verifyCommit(authorization),
-    (error) =>
-      isGitError("ERR_COMMIT_CONTRACT_VIOLATED")(error) &&
-      error.changes.includes("message") &&
-      error.changes.includes("co-author"),
-  );
-});
-
-test("rejects remote, identity, commit-identity, and unrelated ref changes", async (t) => {
+test("rejects combined message, content, remote, identity and ref drift", async (t) => {
   const fixture = await createFixture(t);
   const expectedSnapshot = await reviewedSnapshot(fixture);
   const { authorization, service } = await prepareAndConsume(
@@ -399,17 +374,30 @@ test("rejects remote, identity, commit-identity, and unrelated ref changes", asy
     "user.email",
     "changed@example.test",
   );
-  await commitAll(fixture);
+  await writeFile(join(fixture.repositoryPath, "tracked.txt"), "different\n");
+  await commitAll(
+    fixture,
+    SUBJECT,
+    "-m",
+    "Unexpected body.",
+    "-m",
+    "Co-AuThOrEd-By: Agent <agent@example.test>",
+  );
   await runGit(fixture.repositoryPath, fixture.env, "tag", "unexpected-tag");
 
-  await assert.rejects(
-    service.verifyCommit(authorization),
-    (error) =>
-      isGitError("ERR_COMMIT_CONTRACT_VIOLATED")(error) &&
-      ["refs", "remote-configuration", "identity", "commit-identity"].every(
-        (change) => error.changes.includes(change),
-      ),
-  );
+  await assert.rejects(service.verifyCommit(authorization), (error) => {
+    assert.ok(isGitError("ERR_COMMIT_CONTRACT_VIOLATED")(error));
+    assert.deepEqual([...error.changes].sort(), [
+      "co-author",
+      "commit-identity",
+      "content",
+      "identity",
+      "message",
+      "refs",
+      "remote-configuration",
+    ]);
+    return true;
+  });
 });
 
 test("rejects commit identity overrides without a configuration change", async (t) => {
@@ -586,24 +574,6 @@ test("rejects merge commits even when their tree and message match", async (t) =
       isGitError("ERR_COMMIT_CONTRACT_VIOLATED")(error) &&
       error.changes.includes("merge") &&
       error.changes.includes("parent"),
-  );
-});
-
-test("rejects content that differs from the reviewed fingerprint", async (t) => {
-  const fixture = await createFixture(t);
-  const expectedSnapshot = await reviewedSnapshot(fixture);
-  const { authorization, service } = await prepareAndConsume(
-    fixture,
-    expectedSnapshot,
-  );
-  await writeFile(join(fixture.repositoryPath, "tracked.txt"), "different\n");
-  await commitAll(fixture);
-
-  await assert.rejects(
-    service.verifyCommit(authorization),
-    (error) =>
-      isGitError("ERR_COMMIT_CONTRACT_VIOLATED")(error) &&
-      error.changes.includes("content"),
   );
 });
 
