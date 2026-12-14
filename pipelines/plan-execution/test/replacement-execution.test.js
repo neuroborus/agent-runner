@@ -1318,86 +1318,6 @@ test("a classified provider size-assessment failure pauses with redacted public 
   );
 });
 
-test("a spent proposal allowance settles a changed-scope replacement unsplit without another assessment", async (t) => {
-  const { f, turns, captured, commits } = await fixture(t, {
-    mode: "independent",
-    rejectedProposals: 3,
-    postCaptureLines: 2701,
-  });
-  const result = await f.run({ maxFixRoundsPerStep: 1 });
-  const state = result.pipelineState;
-  assert.equal(state.workflowState, "DONE", JSON.stringify(result.pause));
-  assert.equal(state.settings.maxFixRoundsPerStep, 1);
-  // The fourth proposal spends the lineage allowance of 1 + 0 + 3.
-  const acceptance = f.transitions.find(
-    ({ patch }) =>
-      patch?.pipelineState?.effectivePlanRevisions.revisions.at(-1)?.accepted,
-  ).patch.pipelineState;
-  const { revisions } = state.effectivePlanRevisions;
-  assert.deepEqual(
-    revisions.map(({ accepted }) => accepted),
-    [false, false, false, true],
-  );
-  assert.equal(
-    new Set(revisions.map((entry) => entry.replacementPlan)).size,
-    4,
-  );
-  assert.deepEqual(revisions, acceptance.effectivePlanRevisions.revisions);
-  assert.deepEqual(state.commitSizeAssessment, acceptance.commitSizeAssessment);
-  assert.equal(state.commitSizeAssessment.lineages[0].attempts.length, 1);
-  assert.ok(
-    f.transitions.every(
-      ({ patch }) =>
-        (patch?.pipelineState?.commitSizeAssessment?.lineages[0]?.attempts
-          .length ?? 0) <= 1,
-    ),
-  );
-  assert.equal(turns.filter(([, phase]) => phase === "commit-size").length, 1);
-  assert.deepEqual(state.findings, []);
-  assert.deepEqual(result.counters, {
-    clarificationRounds: 0,
-    productDecisions: 0,
-    fixRounds: 0,
-    correctionRounds: 0,
-  });
-  assert.equal(captured.size, 1);
-  assert.equal(commits(), 2);
-  assert.equal(state.completedCommits.length, 2);
-  assert.deepEqual(
-    effectivePlanAuthority(state).steps.map(({ subject }) => subject),
-    ["feat(reader): add the reader", "feat(runtime): use the reader"],
-  );
-  const { head, subject } = await f.runtime.git.inspectHead();
-  assert.equal(subject, "feat(runtime): use the reader");
-  assert.equal(state.completedCommits[1], head);
-  assert.equal(turns.filter(([, phase]) => phase === "review").length, 2);
-  assert.equal(turns.filter(([, phase]) => phase === "confirm").length, 2);
-});
-
-// Captures the exact run that advance() measures for the first accepted
-// replacement after its lineage spent every proposal (1 + 0 + 3).
-async function spentAllowanceCheckpoint(t) {
-  const { f, captured } = await fixture(t, {
-    mode: "independent",
-    rejectedProposals: 3,
-    postCaptureLines: 2701,
-  });
-  const measure = f.runtime.git.measureChanges;
-  let checkpoint;
-  f.runtime.git.measureChanges = async (request) => {
-    if (captured.size > 0) checkpoint ??= structuredClone(f.currentRun);
-    return measure(request);
-  };
-  await f.run({ maxFixRoundsPerStep: 1 });
-  assert.equal(checkpoint.pipelineState.workflowState, "REVIEW");
-  assert.equal(checkpoint.pipelineState.currentStep, 1);
-  assert.equal(
-    checkpoint.pipelineState.effectivePlanRevisions.revisions.length,
-    4,
-  );
-  return { measureChanges: measure, checkpoint };
-}
-
 function sizeCoordinator(
   measureChanges,
   initial,
@@ -1587,118 +1507,223 @@ async function pendingUnderSpentAllowance(measureChanges, checkpoint) {
 
 const withheldReason = "WITHHELD_SIZE_REASON separates the hidden parser.";
 
-test("a pending size reservation under a spent allowance records its truthful decision without a proposal", async (t) => {
-  const { measureChanges, checkpoint } = await spentAllowanceCheckpoint(t);
-  const pending = await pendingUnderSpentAllowance(measureChanges, checkpoint);
-  assert.equal(
-    currentSplitExceedsEffectivePlan(
-      pending.pipelineState,
-      overflowingReplacementPlan,
-    ),
-    true,
+test("a spent proposal allowance settles unsplit and replays its pending reservation exactly", async (t) => {
+  const { f, turns, captured, commits } = await fixture(t, {
+    mode: "independent",
+    rejectedProposals: 3,
+    postCaptureLines: 2701,
+  });
+  // Captures the exact run that advance() measures for the first accepted
+  // replacement after its lineage spent every proposal (1 + 0 + 3).
+  const measureChanges = f.runtime.git.measureChanges;
+  let checkpoint;
+  f.runtime.git.measureChanges = async (request) => {
+    if (captured.size > 0) checkpoint ??= structuredClone(f.currentRun);
+    return measureChanges(request);
+  };
+  const result = await f.run({ maxFixRoundsPerStep: 1 });
+
+  await t.test(
+    "a spent proposal allowance settles a changed-scope replacement unsplit without another assessment",
+    async () => {
+      const state = result.pipelineState;
+      assert.equal(state.workflowState, "DONE", JSON.stringify(result.pause));
+      assert.equal(state.settings.maxFixRoundsPerStep, 1);
+      // The fourth proposal spends the lineage allowance of 1 + 0 + 3.
+      const acceptance = f.transitions.find(
+        ({ patch }) =>
+          patch?.pipelineState?.effectivePlanRevisions.revisions.at(-1)
+            ?.accepted,
+      ).patch.pipelineState;
+      const { revisions } = state.effectivePlanRevisions;
+      assert.deepEqual(
+        revisions.map(({ accepted }) => accepted),
+        [false, false, false, true],
+      );
+      assert.equal(
+        new Set(revisions.map((entry) => entry.replacementPlan)).size,
+        4,
+      );
+      assert.deepEqual(revisions, acceptance.effectivePlanRevisions.revisions);
+      assert.deepEqual(
+        state.commitSizeAssessment,
+        acceptance.commitSizeAssessment,
+      );
+      assert.equal(state.commitSizeAssessment.lineages[0].attempts.length, 1);
+      assert.ok(
+        f.transitions.every(
+          ({ patch }) =>
+            (patch?.pipelineState?.commitSizeAssessment?.lineages[0]?.attempts
+              .length ?? 0) <= 1,
+        ),
+      );
+      assert.equal(
+        turns.filter(([, phase]) => phase === "commit-size").length,
+        1,
+      );
+      assert.deepEqual(state.findings, []);
+      assert.deepEqual(result.counters, {
+        clarificationRounds: 0,
+        productDecisions: 0,
+        fixRounds: 0,
+        correctionRounds: 0,
+      });
+      assert.equal(captured.size, 1);
+      assert.equal(commits(), 2);
+      assert.equal(state.completedCommits.length, 2);
+      assert.deepEqual(
+        effectivePlanAuthority(state).steps.map(({ subject }) => subject),
+        ["feat(reader): add the reader", "feat(runtime): use the reader"],
+      );
+      const { head, subject } = await f.runtime.git.inspectHead();
+      assert.equal(subject, "feat(runtime): use the reader");
+      assert.equal(state.completedCommits[1], head);
+      assert.equal(turns.filter(([, phase]) => phase === "review").length, 2);
+      assert.equal(turns.filter(([, phase]) => phase === "confirm").length, 2);
+    },
   );
-  const [first, reserved] =
-    pending.pipelineState.commitSizeAssessment.lineages[0].attempts;
-  for (const [decision, reason, replacementPlan, outcome] of [
-    ["SPLIT", withheldReason, overflowingReplacementPlan, "continue"],
-    ["ATOMIC", "The replacement keeps one indivisible behavior.", "", "again"],
-  ]) {
-    const settled = sizeCoordinator(measureChanges, pending, (data) => ({
-      bindingFingerprint: data.bindingFingerprint,
-      decision,
-      reason,
-      replacementPlan,
-    }));
-    assert.equal(await settled.coordinator.advance(), outcome);
-    assert.deepEqual(settled.checkpoints, ["commit-size:1:2"]);
-    assert.equal(settled.published.length, 1);
-    const state = settled.current().pipelineState;
-    const { attempts } = state.commitSizeAssessment.lineages[0];
-    assert.deepEqual(attempts, [
-      first,
-      {
-        binding: reserved.binding,
-        result: {
-          bindingFingerprint: attempts[1].result.bindingFingerprint,
+
+  assert.equal(checkpoint.pipelineState.workflowState, "REVIEW");
+  assert.equal(checkpoint.pipelineState.currentStep, 1);
+  assert.equal(
+    checkpoint.pipelineState.effectivePlanRevisions.revisions.length,
+    4,
+  );
+  const pending = await pendingUnderSpentAllowance(measureChanges, checkpoint);
+
+  await t.test(
+    "a pending size reservation under a spent allowance records its truthful decision without a proposal",
+    async () => {
+      assert.equal(
+        currentSplitExceedsEffectivePlan(
+          pending.pipelineState,
+          overflowingReplacementPlan,
+        ),
+        true,
+      );
+      const [first, reserved] =
+        pending.pipelineState.commitSizeAssessment.lineages[0].attempts;
+      for (const [decision, reason, replacementPlan, outcome] of [
+        ["SPLIT", withheldReason, overflowingReplacementPlan, "continue"],
+        [
+          "ATOMIC",
+          "The replacement keeps one indivisible behavior.",
+          "",
+          "again",
+        ],
+      ]) {
+        const branch = structuredClone(pending);
+        const settled = sizeCoordinator(measureChanges, branch, (data) => ({
+          bindingFingerprint: data.bindingFingerprint,
           decision,
           reason,
           replacementPlan,
-        },
-      },
-    ]);
-    assert.deepEqual(state, {
-      ...pending.pipelineState,
-      commitSizeAssessment: state.commitSizeAssessment,
-    });
-    assert.equal(await settled.coordinator.advance(), "continue");
-    assert.equal(settled.published.length, 1);
-  }
-});
-
-test("a journaled split under a spent allowance continues unsplit and stays withheld from status", async (t) => {
-  const { measureChanges, checkpoint } = await spentAllowanceCheckpoint(t);
-  const pending = await pendingUnderSpentAllowance(measureChanges, checkpoint);
-  const settled = sizeCoordinator(measureChanges, pending, (data) => ({
-    bindingFingerprint: data.bindingFingerprint,
-    decision: "SPLIT",
-    reason: withheldReason,
-    replacementPlan: overflowingReplacementPlan,
-  }));
-  assert.equal(await settled.coordinator.advance(), "continue");
-  const journaled = settled.current();
-  const bytes = JSON.stringify(journaled.pipelineState);
-  const fresh = sizeCoordinator(measureChanges, journaled, () =>
-    assert.fail("A journaled receipt invoked a role."),
-  );
-  assert.equal(await fresh.coordinator.advance(), "continue");
-  assert.deepEqual(fresh.checkpoints, []);
-  assert.deepEqual(fresh.published, []);
-  assert.equal(JSON.stringify(fresh.current().pipelineState), bytes);
-
-  const hidden = [withheldReason, "hidden parser"];
-  const accepted = [
-    "feat(reader): add the reader",
-    "feat(runtime): use the reader",
-  ];
-  const withheldLine =
-    "Reason withheld until its replacement proposal is published.";
-  const control = createMcpControlPlane({
-    runner: {
-      status: async () => ({ run: journaled, directoryPath: "/state/run" }),
+        }));
+        assert.equal(await settled.coordinator.advance(), outcome);
+        assert.deepEqual(settled.checkpoints, ["commit-size:1:2"]);
+        assert.equal(settled.published.length, 1);
+        const state = settled.current().pipelineState;
+        const { attempts } = state.commitSizeAssessment.lineages[0];
+        assert.deepEqual(attempts, [
+          first,
+          {
+            binding: reserved.binding,
+            result: {
+              bindingFingerprint: attempts[1].result.bindingFingerprint,
+              decision,
+              reason,
+              replacementPlan,
+            },
+          },
+        ]);
+        assert.deepEqual(state, {
+          ...pending.pipelineState,
+          commitSizeAssessment: state.commitSizeAssessment,
+        });
+        assert.equal(await settled.coordinator.advance(), "continue");
+        assert.equal(settled.published.length, 1);
+      }
     },
-    runStore: { inspectRunLeaseOwner: async () => ({ status: "none" }) },
-  });
-  const status = await control.runStatus({ runId: journaled.runId });
-  const [entry] = status.refinementProgress.originalSteps;
-  assert.equal(entry.decision, "SPLIT");
-  assert.equal(entry.reasonWithheld, true);
-  assert.equal(entry.reason, null);
-  assert.equal(entry.refinement, "executing");
-  assert.deepEqual(entry.proposedReplacements, []);
-  assert.deepEqual(
-    entry.replacements.map(({ subject }) => subject),
-    accepted,
   );
-  let output = "";
-  assert.equal(
-    await main(["status", "--run", journaled.runId], {
-      runner: {
-        status: async () => ({ run: journaled, directoryPath: "/state/run" }),
-      },
-      runtimeAdmission: { withAdmission: (_kind, operation) => operation() },
-      stdout: { write: (chunk) => (output += chunk) },
-      stderr: { write: (chunk) => assert.fail(chunk) },
-    }),
-    0,
+
+  await t.test(
+    "a journaled split under a spent allowance continues unsplit and stays withheld from status",
+    async () => {
+      const settled = sizeCoordinator(
+        measureChanges,
+        structuredClone(pending),
+        (data) => ({
+          bindingFingerprint: data.bindingFingerprint,
+          decision: "SPLIT",
+          reason: withheldReason,
+          replacementPlan: overflowingReplacementPlan,
+        }),
+      );
+      assert.equal(await settled.coordinator.advance(), "continue");
+      const journaled = structuredClone(settled.current());
+      const bytes = JSON.stringify(journaled.pipelineState);
+      const fresh = sizeCoordinator(
+        measureChanges,
+        structuredClone(journaled),
+        () => assert.fail("A journaled receipt invoked a role."),
+      );
+      assert.equal(await fresh.coordinator.advance(), "continue");
+      assert.deepEqual(fresh.checkpoints, []);
+      assert.deepEqual(fresh.published, []);
+      assert.equal(JSON.stringify(fresh.current().pipelineState), bytes);
+
+      const hidden = [withheldReason, "hidden parser"];
+      const accepted = [
+        "feat(reader): add the reader",
+        "feat(runtime): use the reader",
+      ];
+      const withheldLine =
+        "Reason withheld until its replacement proposal is published.";
+      const control = createMcpControlPlane({
+        runner: {
+          status: async () => ({ run: journaled, directoryPath: "/state/run" }),
+        },
+        runStore: { inspectRunLeaseOwner: async () => ({ status: "none" }) },
+      });
+      const status = await control.runStatus({ runId: journaled.runId });
+      const [entry] = status.refinementProgress.originalSteps;
+      assert.equal(entry.decision, "SPLIT");
+      assert.equal(entry.reasonWithheld, true);
+      assert.equal(entry.reason, null);
+      assert.equal(entry.refinement, "executing");
+      assert.deepEqual(entry.proposedReplacements, []);
+      assert.deepEqual(
+        entry.replacements.map(({ subject }) => subject),
+        accepted,
+      );
+      let output = "";
+      assert.equal(
+        await main(["status", "--run", journaled.runId], {
+          runner: {
+            status: async () => ({
+              run: journaled,
+              directoryPath: "/state/run",
+            }),
+          },
+          runtimeAdmission: {
+            withAdmission: (_kind, operation) => operation(),
+          },
+          stdout: { write: (chunk) => (output += chunk) },
+          stderr: { write: (chunk) => assert.fail(chunk) },
+        }),
+        0,
+      );
+      const { content } =
+        planExecutionPipeline.projections.planProgress(journaled);
+      for (const rendered of [output, content]) {
+        assert.ok(rendered.includes(withheldLine), rendered);
+        for (const subject of accepted) assert.ok(rendered.includes(subject));
+      }
+      for (const text of hidden)
+        for (const rendered of [JSON.stringify(status), output, content])
+          assert.equal(rendered.includes(text), false, text);
+    },
   );
-  const { content } = planExecutionPipeline.projections.planProgress(journaled);
-  for (const rendered of [output, content]) {
-    assert.ok(rendered.includes(withheldLine), rendered);
-    for (const subject of accepted) assert.ok(rendered.includes(subject));
-  }
-  for (const text of hidden)
-    for (const rendered of [JSON.stringify(status), output, content])
-      assert.equal(rendered.includes(text), false, text);
 });
 
 test("unchanged and invalid repair drafts preserve the rejected proposal until a valid retry", async (t) => {

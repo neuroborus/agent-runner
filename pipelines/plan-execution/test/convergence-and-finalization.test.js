@@ -16,7 +16,7 @@ import {
   HISTORICAL_VALIDATION_INSTRUCTIONS,
 } from "../src/prompts.js";
 import { REPOSITORY_DISCOVERY_SCHEMA } from "../src/bootstrap-unit-schemas.js";
-import { planExecutionPipeline } from "../src/index.js";
+import { planExecutionPipeline, runPlanExecution } from "../src/index.js";
 import {
   CANDIDATE_CLEAN_CONFIRM_SCHEMA,
   CANDIDATE_REVIEW_SCHEMA,
@@ -4551,50 +4551,7 @@ test("requires replacement finalization before resolving a rejected validation c
   );
 });
 
-test("does not store or offer an applicable override twice", async (t) => {
-  const fixture = await createFixture(t, {
-    workReviewer: [reviewFindings("R1"), reviewFindings("R1")],
-    workWorker: [
-      implementationCompleted(),
-      finalizationPassed(),
-      resolution({ id: "R1", decision: "FIX" }),
-      finalizationPassed(),
-      resolution({ id: "R1", decision: "FIX" }),
-    ],
-  });
-  const paused = await fixture.run({
-    maxFixRoundsPerStep: 1,
-    maxSameFindingRounds: 10,
-    stagnationWindowRounds: 10,
-  });
-  const override = createContentFindingOverride(
-    paused.pipelineState.findings[0],
-    paused.pipelineState.candidateReviewedFingerprint,
-  );
-  fixture.persistPipelineState({
-    ...paused.pipelineState,
-    findingOverrides: [override],
-  });
-
-  const projection = planExecutionPipeline.projections.pause(
-    fixture.currentRun,
-  );
-  assert.equal(
-    projection.nextActions.some(
-      ({ action }) => action?.type === "override-finding",
-    ),
-    false,
-  );
-  await assert.rejects(
-    fixture.run({}, { type: "override-finding", findingId: "R1" }),
-    /stale or inapplicable/u,
-  );
-  assert.deepEqual(fixture.currentRun.pipelineState.findingOverrides, [
-    override,
-  ]);
-});
-
-test("suppresses a regenerated exact finding without recording approval", async (t) => {
+test("a stored exact override is not offered again and suppresses its regenerated finding", async (t) => {
   const fixture = await createFixture(t, {
     workReviewer: [
       reviewFindings("R1"),
@@ -4618,45 +4575,120 @@ test("suppresses a regenerated exact finding without recording approval", async 
     paused.pipelineState.findings[0],
     paused.pipelineState.candidateReviewedFingerprint,
   );
-  fixture.persistPipelineState(
-    {
-      ...paused.pipelineState,
-      workflowState: "REVIEW",
-      findings: [],
-      pendingDisputes: [],
-      findingOverrides: [override],
+
+  await t.test(
+    "does not store or offer an applicable override twice",
+    async () => {
+      fixture.persistPipelineState({
+        ...paused.pipelineState,
+        findingOverrides: [override],
+      });
+
+      const projection = planExecutionPipeline.projections.pause(
+        fixture.currentRun,
+      );
+      assert.equal(
+        projection.nextActions.some(
+          ({ action }) => action?.type === "override-finding",
+        ),
+        false,
+      );
+      const action = { type: "override-finding", findingId: "R1" };
+      const reviewerCalls = fixture.calls.reviewer.length;
+      const workerCalls = fixture.calls.worker.length;
+      const transitions = fixture.transitions.length;
+      assert.throws(
+        () =>
+          planExecutionPipeline.validateResumeAction(
+            fixture.currentRun,
+            action,
+          ),
+        /Finding override is not applicable/u,
+      );
+      // The workflow refusal records its failure on an isolated copy of the
+      // same pause, so the shared run and its history stay unchanged.
+      let isolated = structuredClone(fixture.currentRun);
+      await assert.rejects(
+        runPlanExecution({
+          action,
+          run: isolated,
+          runtime: {
+            ...fixture.runtime,
+            async transition(patch) {
+              isolated = {
+                ...isolated,
+                ...patch,
+                revision: isolated.revision + 1,
+              };
+              return isolated;
+            },
+            startAgentTurn: () =>
+              assert.fail("A stale override started a turn."),
+            recordChildSession: () =>
+              assert.fail("A stale override recorded a session."),
+          },
+          settings: SETTINGS,
+        }),
+        /stale or inapplicable/u,
+      );
+      assert.deepEqual(isolated.pipelineState.findingOverrides, [override]);
+      assert.equal(fixture.calls.reviewer.length, reviewerCalls);
+      assert.equal(fixture.calls.worker.length, workerCalls);
+      assert.equal(fixture.transitions.length, transitions);
+      assert.deepEqual(fixture.currentRun.pipelineState.findingOverrides, [
+        override,
+      ]);
     },
-    { pause: null },
   );
 
-  const completed = await fixture.run();
+  await t.test(
+    "suppresses a regenerated exact finding without recording approval",
+    async () => {
+      fixture.persistPipelineState(
+        {
+          ...paused.pipelineState,
+          workflowState: "REVIEW",
+          findings: [],
+          pendingDisputes: [],
+          findingOverrides: [override],
+        },
+        { pause: null },
+      );
+      const start = fixture.transitions.length;
 
-  assert.equal(completed.pipelineState.workflowState, "DONE");
-  assert.equal(
-    completed.pipelineState.candidateReviewResult.status,
-    "FINDINGS",
-  );
-  assert.deepEqual(completed.pipelineState.candidateReviewResult.findingIds, [
-    "R1",
-  ]);
-  assert.deepEqual(completed.pipelineState.findings, []);
-  assert.throws(
-    () =>
-      normalizePipelineState({
-        ...completed.pipelineState,
-        findingOverrides: [],
-      }),
-    /completion state is inconsistent/u,
-  );
-  const lastReviewPrompt = fixture.calls.reviewer.findLast(({ prompt }) =>
-    prompt.includes("Review the changes"),
-  ).prompt;
-  assert.match(lastReviewPrompt, /"overrides"/u);
-  assert.match(lastReviewPrompt, /User overrides are runner-owned/u);
-  assert.ok(
-    fixture.transitions.some(
-      ({ options }) => options.activity?.kind === "overrides-applied",
-    ),
+      const completed = await fixture.run();
+
+      assert.equal(completed.pipelineState.workflowState, "DONE");
+      assert.equal(
+        completed.pipelineState.candidateReviewResult.status,
+        "FINDINGS",
+      );
+      assert.deepEqual(
+        completed.pipelineState.candidateReviewResult.findingIds,
+        ["R1"],
+      );
+      assert.deepEqual(completed.pipelineState.findings, []);
+      assert.throws(
+        () =>
+          normalizePipelineState({
+            ...completed.pipelineState,
+            findingOverrides: [],
+          }),
+        /completion state is inconsistent/u,
+      );
+      const lastReviewPrompt = fixture.calls.reviewer.findLast(({ prompt }) =>
+        prompt.includes("Review the changes"),
+      ).prompt;
+      assert.match(lastReviewPrompt, /"overrides"/u);
+      assert.match(lastReviewPrompt, /User overrides are runner-owned/u);
+      assert.ok(
+        fixture.transitions
+          .slice(start)
+          .some(
+            ({ options }) => options.activity?.kind === "overrides-applied",
+          ),
+      );
+    },
   );
 });
 
