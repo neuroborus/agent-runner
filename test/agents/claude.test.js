@@ -933,62 +933,67 @@ test("missing exact output mounts fail before native work and existing files kee
   assert.equal(await readFile(directory.output, "utf8"), "Exact file\n");
 });
 
+async function assertDirectoryReceipts(fixture, directory) {
+  const artifactPath = join(directory.root, "artifacts");
+  const workspacePolicy = {
+    ...directory.workspacePolicy,
+    artifactPaths: [artifactPath],
+  };
+  const receipts = [];
+  for (const access of ["read-only", "workspace-write"]) {
+    await rm(artifactPath, { recursive: true, force: true });
+    const options = { access, workspacePolicy };
+    const capabilities = await fixture.adapter.probe(options);
+    assert.equal(capabilities.declaredWorkspace, true);
+    assert.equal(capabilities.localCommit, false);
+    assert.equal(capabilities.readOnly, access === "read-only");
+    assert.equal(capabilities.workspaceWrite, access === "workspace-write");
+    assert.deepEqual(capabilities.policyReceipt.supportedAccess, [access]);
+    assert.ok(Object.isFrozen(capabilities.policyReceipt));
+    receipts.push(capabilities.policyReceipt.fingerprint);
+    await writeFile(join(directory.output, "result.md"), "Output.\n");
+    await mkdir(artifactPath);
+    await writeFile(
+      join(artifactPath, "clarifications.md"),
+      "Frozen clarifications\n",
+    );
+    assert.deepEqual(
+      (await fixture.adapter.probe(options)).policyReceipt,
+      capabilities.policyReceipt,
+    );
+    assert.equal(
+      await fixture.adapter.canReadFiles({
+        ...options,
+        paths: [directory.input, directory.source],
+      }),
+      true,
+    );
+  }
+  assert.notEqual(receipts[0], receipts[1]);
+  assert.equal(
+    fixture.calls.some(({ file }) => file === "git"),
+    false,
+  );
+  assert.equal(localCommitSandboxCalls(fixture).length, 0);
+  assert.equal(turnCalls(fixture).length, 0);
+}
+
 test("proves directory access without Git or commit preparation and binds each receipt", async (t) => {
   const directory = await directoryWorkspace(t);
-  const artifactPath = join(directory.root, "artifacts");
-  directory.workspacePolicy.artifactPaths = [artifactPath];
-  for (const nativeSandbox of [true, "nested-denied"]) {
-    const fake = await createFakeBubblewrap(t);
-    const fixture = createFixture({
-      nativeSandbox,
-      executeFallbackLauncher: true,
-      env: {
-        ...process.env,
-        AGENT_RUNNER_FAKE_BWRAP_LOG: fake.logPath,
-        PATH: `${fake.directory}${delimiter}${process.env.PATH ?? ""}`,
-      },
-    });
-    const receipts = [];
-    for (const access of ["read-only", "workspace-write"]) {
-      await rm(artifactPath, { recursive: true, force: true });
-      const options = { access, workspacePolicy: directory.workspacePolicy };
-      const capabilities = await fixture.adapter.probe(options);
-      assert.equal(capabilities.declaredWorkspace, true);
-      assert.equal(capabilities.localCommit, false);
-      assert.equal(capabilities.readOnly, access === "read-only");
-      assert.equal(capabilities.workspaceWrite, access === "workspace-write");
-      assert.deepEqual(capabilities.policyReceipt.supportedAccess, [access]);
-      assert.ok(Object.isFrozen(capabilities.policyReceipt));
-      receipts.push(capabilities.policyReceipt.fingerprint);
-      await writeFile(join(directory.output, "result.md"), "Output.\n");
-      await mkdir(artifactPath);
-      await writeFile(
-        join(artifactPath, "clarifications.md"),
-        "Frozen clarifications\n",
-      );
-      assert.deepEqual(
-        (await fixture.adapter.probe(options)).policyReceipt,
-        capabilities.policyReceipt,
-      );
-      assert.equal(
-        await fixture.adapter.canReadFiles({
-          ...options,
-          paths: [directory.input, directory.source],
-        }),
-        true,
-      );
-    }
-    assert.notEqual(receipts[0], receipts[1]);
-    assert.equal(
-      fixture.calls.some(({ file }) => file === "git"),
-      false,
-    );
-    assert.equal(localCommitSandboxCalls(fixture).length, 0);
-    assert.equal(turnCalls(fixture).length, 0);
-    // A later repository probe must still perform its independent Git proof.
-    assert.equal((await fixture.adapter.probe()).localCommit, true);
-    assert.ok(fixture.calls.some(isProbeRepositorySetup));
-  }
+  const fake = await createFakeBubblewrap(t);
+  const fixture = createFixture({
+    nativeSandbox: true,
+    executeFallbackLauncher: true,
+    env: {
+      ...process.env,
+      AGENT_RUNNER_FAKE_BWRAP_LOG: fake.logPath,
+      PATH: `${fake.directory}${delimiter}${process.env.PATH ?? ""}`,
+    },
+  });
+  await assertDirectoryReceipts(fixture, directory);
+  // A later repository probe must still perform its independent Git proof.
+  assert.equal((await fixture.adapter.probe()).localCommit, true);
+  assert.ok(fixture.calls.some(isProbeRepositorySetup));
 });
 
 test("binds Claude directory receipts to the declared workspace policy", async (t) => {
@@ -1053,6 +1058,7 @@ test("executes the fallback directory probe with a file reference inside private
       true,
     );
   }
+  await assertDirectoryReceipts(fixture, directory);
   const invocations = (await readFile(fake.logPath, "utf8"))
     .trim()
     .split("\n")
@@ -1181,6 +1187,9 @@ test("executes the fallback directory probe with a file reference inside private
       }
     }
   }
+  // A later repository probe must still perform its independent Git proof.
+  assert.equal((await fixture.adapter.probe()).localCommit, true);
+  assert.ok(fixture.calls.some(isProbeRepositorySetup));
 });
 
 test("rejects unsafe directory outputs during storage allocation and launcher admission", async (t) => {
