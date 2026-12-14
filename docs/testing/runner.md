@@ -671,12 +671,14 @@ forged history, and preserves the consumed commit's saved terminal review after
 an exhausted terminal evidence override and missing-evidence refusals. The [execution testing guide](../../pipelines/plan-execution/docs/testing.md#replacement-execution)
 owns the targeted invocation.
 
-Exact cancellation settlement and cold replay during replacement answer recovery
-belong to `pipelines/plan-execution/test/replacement-answers.slow.test.js`. It
-covers both sides of the compatibility receipt, blocked `IMPLEMENT`, and
-resumed `CHECK_AND_FIX`, retaining predecessor envelopes and refusing forged
-implementation pause versions. It also owns sibling-dispute resume, the
-replacement-lineage repair count and migration, and the amended-sibling answer. The [execution testing guide](../../pipelines/plan-execution/docs/testing.md#replacement-execution)
+`pipelines/plan-execution/test/replacement-answers.slow.test.js` owns answer
+lifecycles: compatible resume on Worker requests in lazy and combined modes and
+on Reviewer requests after a Worker receipt in independent and combined modes,
+interrupted decision appends, archival drift and correction-grown splits.
+Cancellation settlement and cold replay cover both compatibility-receipt sides,
+blocked `IMPLEMENT` and resumed `CHECK_AND_FIX`, retain predecessor envelopes
+and refuse forged implementation pause versions. It also owns sibling-dispute
+resume, lineage repair count and migration, and the amended-sibling answer. The [execution testing guide](../../pipelines/plan-execution/docs/testing.md#replacement-execution)
 owns the targeted invocation.
 
 `pipelines/plan-execution/test/replacement-repair.slow.test.js` owns stop
@@ -700,18 +702,16 @@ isolation from later unsplit steps, bounded references for large cumulative
 captures, versioned sibling finding decisions, same-ID version switching and
 precedence without relabel or renewal, bounded projections for repeated grants,
 separate correction and dispute decisions for step-local shared IDs,
-revision-discovery capacity and product-decision outcomes, compatible-answer
-resume before and after a role receipt in all modes, its atomic-lineage primary
-repair count, and renamed owned-finding rejection, interrupted
-clarification-bound plan rejection before any new effects, correction-grown
-splits with revision-discovery answers in independent and combined modes,
-read-only refinement contamination stops, exact output-exhaustion checkpoint
-reconstruction, unchanged rejected-plan repair pauses, exhausted `REVIEW` grant
-eligibility with unchanged content, spent rounds and zero restoration or commit
-effects, and disabled legacy migration. Input-drift and read-only-contamination
-cases retain historical inventories after revision preparation, including
-pending restoration, and the interval after receipt archival and before
-rediscovery. Controlled effects keep it independent of native sessions. The slow
+revision-discovery capacity and product-decision outcomes, the atomic-lineage
+primary repair count, renamed owned-finding rejection, interrupted
+clarification-bound plan rejection before any new effects, complete revision
+selection with its amendment fingerprint, read-only refinement contamination
+stops, exact output-exhaustion checkpoint reconstruction, unchanged
+rejected-plan repair pauses, exhausted `REVIEW` grant eligibility with unchanged
+content, spent rounds and zero restoration or commit effects, and disabled
+legacy migration. Input-drift and read-only-contamination cases retain
+historical inventories after revision preparation, including pending
+restoration. Controlled effects keep it independent of native sessions. The slow
 `replacement-finding-flows.slow.test.js` suite owns versioned-decision reload,
 full-batch deferred dispute settlement, same-ID and evidence-override acceptance
 and refusal, and interrupted mixed fix/dispute reconstruction. The

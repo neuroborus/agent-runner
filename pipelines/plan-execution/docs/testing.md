@@ -377,10 +377,20 @@ Run `npm run test:slow -- pipelines/plan-execution/test/replacement-finding-flow
 when changing replacement finding decision carry-over, deferred dispute
 settlement, same-ID or evidence overrides, or mixed fix/dispute reconstruction.
 
-The fast replacement suite keeps compatible-answer routing, interruption
-policy, and the stable primary repair count on an atomic lineage under injected
-effects. The slow `replacement-answers.slow.test.js`
-suite owns the replacement-lineage checkpoints. It verifies exact cancellation
+The fast replacement suite keeps the interrupted incompatible-answer plan
+rejection, typed capacity and product-decision discovery outcomes, and the
+stable primary repair count on an atomic lineage under injected effects. Its
+complete revision selection retires validation work units while retaining the
+amendment fingerprint. The slow `replacement-answers.slow.test.js`
+suite owns the replacement-answer lifecycles. Compatible revision-discovery
+answers in lazy, independent and both combined decision roles keep the exact
+read-only turn order, rebind compatibility and validation to the answer under
+frozen inputs, and capture one preservation without commit effects. Interrupted
+discovery and review decision appends recover once from the exact hashes
+without a turn, and the review answer completes through a rebound commit gate.
+Frozen-input and read-only drift after receipt archival keeps the safety pause
+and historical inventories, and independent and combined correction-grown
+splits keep spent corrections. The suite verifies exact cancellation
 settlement and cold replay before and after the compatibility receipt, at
 blocked `IMPLEMENT`, and at resumed `CHECK_AND_FIX`. It retains the applicable
 predecessor envelopes and rejects forged versions of the direct and
@@ -390,9 +400,10 @@ replacement-lineage repair count with its predecessor migration. The suite also
 refreshes selected revision evidence after a compatible answer on an amended
 sibling without restoring committed work.
 Run `npm run test:slow -- pipelines/plan-execution/test/replacement-answers.slow.test.js`
-when changing replacement answer settlement, retained implementation pauses,
-sibling-dispute or repair-count recovery after an answer, or migration and
-replay of these cancellation histories.
+when changing compatible-answer rebinding, decision-append recovery, archival
+drift, correction-grown answers, replacement answer settlement, retained
+implementation pauses, sibling-dispute or repair-count recovery after an answer,
+or migration and replay of these cancellation histories.
 
 The slow `replacement-repair.slow.test.js` suite migrates the released
 fingerprint-free `IMPLEMENT` repair pause from envelopes 30 and 31 through a
@@ -441,9 +452,9 @@ reconstruction, and confirmation detects later edits. A failed receipt,
 fingerprint read or snapshot recheck leaves the prior binding at restore.
 Operator-stop reconciliation and `finalization_skill_*` pauses for missing or
 invalid external guidance keep the verified restoration receipt. The fast suite
-keeps the paired discovery and review interruption, receipt-archival drift,
-all-mode preserved-replacement gates and a pending-restoration drift
-representative.
+keeps the all-mode preserved-replacement gates and a pending-restoration drift
+representative; `replacement-answers.slow.test.js` owns the paired discovery
+and review interruption and receipt-archival drift.
 Run `npm run test:slow -- pipelines/plan-execution/test/replacement-restoration.slow.test.js`
 when changing replacement restore admission, restoration or commit interruption
 recovery, validation rebinding at ready, or finalization guidance checks after
