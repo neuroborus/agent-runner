@@ -711,71 +711,116 @@ test("content fingerprints guard index-hidden tracked paths", async (t) => {
   );
 });
 
-test("content fingerprints support tracked files replaced by directories", async (t) => {
-  const { env, repositoryPath, service } = await createFixture(t);
-  const trackedPath = join(repositoryPath, "tracked.txt");
-  await rm(trackedPath);
-  await mkdir(trackedPath);
-  await writeFile(join(trackedPath, "nested.txt"), "nested\n");
-  const beforeStaging = await service.contentFingerprint({
-    projectPath: repositoryPath,
-  });
-
-  await runGit(repositoryPath, env, "add", "-A");
-  assert.equal(
-    await service.contentFingerprint({ projectPath: repositoryPath }),
-    beforeStaging,
-  );
-});
-
-test("content fingerprints support tracked directories replaced by files", async (t) => {
-  const { env, repositoryPath, service } = await createFixture(t);
-  const trackedPath = join(repositoryPath, "tracked-directory");
-  await mkdir(trackedPath);
-  await writeFile(join(trackedPath, "nested.txt"), "nested\n");
-  await runGit(repositoryPath, env, "add", "tracked-directory");
-  await runGit(repositoryPath, env, "commit", "-qm", "add directory");
-
-  await rm(trackedPath, { recursive: true });
-  await writeFile(trackedPath, "replacement\n");
-  const beforeStaging = await service.contentFingerprint({
-    projectPath: repositoryPath,
-  });
-
-  await runGit(repositoryPath, env, "add", "-A");
-  assert.equal(
-    await service.contentFingerprint({ projectPath: repositoryPath }),
-    beforeStaging,
-  );
-});
-
-test("content fingerprints do not follow replacement directory symlinks", async (t) => {
+test("content fingerprints support staged file, directory and symlink replacements", async (t) => {
   const { env, repositoryPath, service, workspace } = await createFixture(t);
-  const trackedPath = join(repositoryPath, "tracked-directory");
-  await mkdir(trackedPath);
-  await writeFile(join(trackedPath, "nested.txt"), "nested\n");
-  await runGit(repositoryPath, env, "add", "tracked-directory");
-  await runGit(repositoryPath, env, "commit", "-qm", "add directory");
+  const trackedPath = join(repositoryPath, "tracked.txt");
+  const replacedPath = join(repositoryPath, "replaced-directory");
+  const linkedPath = join(repositoryPath, "linked-directory");
+  for (const path of [replacedPath, linkedPath]) {
+    await mkdir(path);
+    await writeFile(join(path, "nested.txt"), "nested\n");
+  }
+  await runGit(
+    repositoryPath,
+    env,
+    "add",
+    "replaced-directory",
+    "linked-directory",
+  );
+  await runGit(repositoryPath, env, "commit", "-qm", "add directories");
+  const { stdout: seedHead } = await runGit(
+    repositoryPath,
+    env,
+    "rev-parse",
+    "HEAD",
+  );
 
-  const outsidePath = join(workspace, "outside");
-  await mkdir(outsidePath);
-  await writeFile(join(outsidePath, "nested.txt"), "outside one\n");
-  await rm(trackedPath, { recursive: true });
-  await symlink(outsidePath, trackedPath);
-  const beforeOutsideChange = await service.contentFingerprint({
-    projectPath: repositoryPath,
+  await t.test("file replaced by directory", async () => {
+    const previous = await service.contentFingerprint({
+      projectPath: repositoryPath,
+    });
+    await rm(trackedPath);
+    await mkdir(trackedPath);
+    await writeFile(join(trackedPath, "nested.txt"), "nested\n");
+    const beforeStaging = await service.contentFingerprint({
+      projectPath: repositoryPath,
+    });
+    assert.notEqual(beforeStaging, previous);
+
+    await runGit(repositoryPath, env, "add", "-A");
+    assert.equal(
+      await service.contentFingerprint({ projectPath: repositoryPath }),
+      beforeStaging,
+    );
   });
 
-  await writeFile(join(outsidePath, "nested.txt"), "outside two\n");
-  assert.equal(
-    await service.contentFingerprint({ projectPath: repositoryPath }),
-    beforeOutsideChange,
+  await t.test("directory replaced by file", async () => {
+    const previous = await service.contentFingerprint({
+      projectPath: repositoryPath,
+    });
+    await rm(replacedPath, { recursive: true });
+    await writeFile(replacedPath, "replacement\n");
+    const beforeStaging = await service.contentFingerprint({
+      projectPath: repositoryPath,
+    });
+    assert.notEqual(beforeStaging, previous);
+
+    await runGit(repositoryPath, env, "add", "-A");
+    assert.equal(
+      await service.contentFingerprint({ projectPath: repositoryPath }),
+      beforeStaging,
+    );
+  });
+
+  await t.test("directory replaced by outside symlink", async () => {
+    const previous = await service.contentFingerprint({
+      projectPath: repositoryPath,
+    });
+    const outsidePath = join(workspace, "outside");
+    await mkdir(outsidePath);
+    await writeFile(join(outsidePath, "nested.txt"), "outside one\n");
+    await rm(linkedPath, { recursive: true });
+    await symlink(outsidePath, linkedPath);
+    const beforeStaging = await service.contentFingerprint({
+      projectPath: repositoryPath,
+    });
+    assert.notEqual(beforeStaging, previous);
+
+    await writeFile(join(outsidePath, "nested.txt"), "outside two\n");
+    assert.equal(
+      await service.contentFingerprint({ projectPath: repositoryPath }),
+      beforeStaging,
+    );
+    await runGit(repositoryPath, env, "add", "-A");
+    assert.equal(
+      await service.contentFingerprint({ projectPath: repositoryPath }),
+      beforeStaging,
+    );
+  });
+
+  const { stdout: head } = await runGit(
+    repositoryPath,
+    env,
+    "rev-parse",
+    "HEAD",
   );
-  await runGit(repositoryPath, env, "add", "-A");
-  assert.equal(
-    await service.contentFingerprint({ projectPath: repositoryPath }),
-    beforeOutsideChange,
+  assert.equal(head, seedHead);
+  const { stdout: staged } = await runGit(
+    repositoryPath,
+    env,
+    "diff",
+    "--cached",
+    "--no-renames",
+    "--name-only",
   );
+  assert.deepEqual(staged.trim().split("\n").sort(), [
+    "linked-directory",
+    "linked-directory/nested.txt",
+    "replaced-directory",
+    "replaced-directory/nested.txt",
+    "tracked.txt",
+    "tracked.txt/nested.txt",
+  ]);
 });
 
 test("content fingerprints reject a gitlink without its own worktree", async (t) => {
