@@ -71,20 +71,26 @@ MCP guidance coverage compares CLI/MCP bootstrap reads with complete unchanged s
 snapshots and no local or state creation. The content-and-safety suite also owns
 integrated guidance beside an internal provider-control directory alias in Git
 and ordinary directories, protected rejection after retargeting that alias to the
-destination, and the controls diagnostic for an escaping alias. Publication tests also cover legacy
+destination, and the controls diagnostic for an escaping alias. Slow publication tests also cover legacy
 worktree-relative receipt recovery from Git subdirectories, including incomplete
 published intents. Current external actions reject changed selector identities
 rather than adopting legacy resolution. MCP guidance tests cover the same
 selection through its thin transport.
 
 Slow `test/guidance/publication.slow.test.js` owns the independent two-process
-publication refusal and interruption at every durable publication phase. Run
+publication refusal and interruption at every durable publication phase. It also
+owns cold recovery: legacy integrated destinations, one legacy Git-subdirectory
+published intent completed and replayed from a reopened store without
+configuration reload, prepared intents refusing another writer's identical
+content, post-rename same-content replacement, published-intent receipts after
+later edits and configuration drift, reservations resisting redirect, and saved
+expected-hash tamper. Run
 `npm run test:slow -- test/guidance/publication.slow.test.js` when changing
 guidance publication leases, phases, intents or receipts. Fast
-`test/guidance/publication.test.js` keeps atomic replacement, stale and hash
-preconditions, ownership, configuration, path, control and metadata policy, and
-completed receipt replay, legacy integrated intent, legacy Git-subdirectory
-receipt and published intent recovery.
+`test/guidance/publication.test.js` keeps atomic replacement with null-hash
+absence and empty content, ownership exclusion and retry, completed receipt
+replay and key conflict, and pre-publication configuration and content drift for
+writes and unchanged requests.
 
 Slow `test/guidance/external-infrastructure.slow.test.js` owns external
 publication recovery from partial writes, prepared files and unacknowledged
