@@ -82,6 +82,7 @@ for (const pipelineId of ["plan-authoring", "plan-execution"]) {
     const { run } = await runner.create(f.input);
     assert.equal(run.projectPath, f.projectPath);
     assert.equal(run.workspace.kind, "git");
+    assert.equal(run.pipelineState.settings.mode, "lazy");
     assert.equal(run.pipelineState.settings.planKind, "commit");
     assert.equal(run.projectConfigurationProtection.path, f.configurationPath);
     assert.equal(run.projectConfigurationProtection.projectPath, f.projectPath);

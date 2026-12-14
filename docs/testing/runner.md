@@ -425,24 +425,24 @@ durable shared-runtime ownership; focused audit tests replace none of them.
 
 Fast `test/runner-authoring.test.js` owns public custom-authoring composition:
 configured selection before Git, read-only provider declarations, frozen criteria
-and source bindings, source-drift recovery, repository-local clarification ignore
-requirements, artifact-only publication and non-Git commit rejection.
-It also covers configuration/artifact collisions without byte replacement,
-protected control destinations and canonical repository-root configuration
-lookup when commit authoring starts from a subdirectory, while explicit,
-globally configured and project-selected custom authoring retain their supplied
-directory scope. Supplemental commit-authoring reads tolerate unrelated ignored
-external links while detecting declared source-tree drift.
-Artifact separation also covers effective project overrides of global declarations.
-Slow `test/runner-authoring.slow.test.js` owns three disk-backed cases. Its configured
-combined case publishes only the plan and asserts that preflight persists the compact
-baseline with exactly the artifact exemptions and no entries or link resolutions.
-MCP start recovery retains a reserved custom workspace after global plan-kind
-defaults change, while preserving exact-request idempotency.
-A cold attributed Reviewer permission settlement survives a failed terminal
-observation write and a lost acknowledgement in one journaled event, then stays
-provider-free through resume and protected-configuration drift, with matching CLI
-and MCP status projections (`npm run test:slow -- test/runner-authoring.slow.test.js`).
+and source bindings, source-drift recovery, non-Git commit rejection, artifact
+separation under effective project overrides, configuration/artifact collisions
+without byte replacement, protected controls, implicit root lookup from a commit
+subdirectory, explicit and globally configured custom scope, and both non-widening
+rejections before probes or turns. `test/runner-configuration.test.js` owns the
+relative external selector, lazy mode and exact frozen path and scope.
+Slow `test/runner-authoring.slow.test.js` owns seven disk-backed cases. Explicit
+integrated commit selection resolves the repository root; both project selectors
+keep custom scope, canonical lease and frozen bindings in one repository. Ignored
+links pass while declared source drift publishes no plan; an unignored repository
+clarification fails with no transcript or turns, then publishes the reviewed plan.
+Configured combined authoring publishes only the exact plan, never its declared
+output, with the compact baseline's artifact exemptions and no entries or link
+resolutions. MCP start recovery keeps a reserved custom workspace and exact-request
+idempotency after kind defaults change. A cold Reviewer permission settlement
+survives a failed observation write and lost acknowledgement in one journaled event,
+then stays provider-free through resume, configuration drift and CLI/MCP status
+(`npm run test:slow -- test/runner-authoring.slow.test.js`).
 Pipeline-owned `workflow.test.js` covers all three
 custom authoring gates, missing criteria, declaration correction and legacy
 commit defaults with fake effects. Its regressions cover canonical criterion

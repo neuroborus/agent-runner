@@ -1,19 +1,13 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
-import { join, relative } from "node:path";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 
-import { serializeCustomPlan } from "@agent-runner/custom-plan";
-
 import { CodexAdapterError } from "../src/agents/index.js";
 import { createGitService } from "../src/git/index.js";
-import {
-  authoringFixture as fixture,
-  criteria,
-  emptyDecision,
-} from "./support/runner-authoring.js";
+import { authoringFixture as fixture } from "./support/runner-authoring.js";
 
 test("Runner acknowledges a child before a bounded naming rejection without consuming a retry", async (t) => {
   const f = await fixture(t, {
@@ -331,44 +325,18 @@ test("commit authoring from a subdirectory resolves repository-root configuratio
       pipelines: { "plan-authoring": { mode: "lazy" } },
     }),
   );
-  const rootPath = join(f.root, "infrastructure");
-  const externalPath = join(rootPath, "agent-runner.json");
-  await mkdir(rootPath);
-  await writeFile(
-    externalPath,
-    JSON.stringify({
-      schemaVersion: 1,
-      infrastructure: {
-        schemaVersion: 1,
-        placement: "external",
-        projectPath: f.projectPath,
-        rootPath,
-      },
-      pipelines: { "plan-authoring": { mode: "lazy" } },
-    }),
+  const input = { ...f.input, projectPath: nestedPath };
+  assert.equal(
+    (await f.runner.validateBoundary(input)).projectPath,
+    f.projectPath,
   );
-  for (const [projectConfigurationPath, selectedPath] of [
-    [undefined, configurationPath],
-    [configurationPath, configurationPath],
-    [relative(nestedPath, externalPath), externalPath],
-  ]) {
-    const input = {
-      ...f.input,
-      projectPath: nestedPath,
-      projectConfigurationPath,
-    };
-    assert.equal(
-      (await f.runner.validateBoundary(input)).projectPath,
-      f.projectPath,
-    );
-    const { run } = await f.runner.create(input);
-    assert.equal(run.projectPath, f.projectPath);
-    assert.equal(run.workspace.kind, "git");
-    assert.equal(run.pipelineState.settings.mode, "lazy");
-    assert.equal(run.pipelineState.settings.planKind, "commit");
-    assert.equal(run.projectConfigurationProtection.path, selectedPath);
-    assert.equal(run.projectConfigurationProtection.projectPath, f.projectPath);
-  }
+  const { run } = await f.runner.create(input);
+  assert.equal(run.projectPath, f.projectPath);
+  assert.equal(run.workspace.kind, "git");
+  assert.equal(run.pipelineState.settings.mode, "lazy");
+  assert.equal(run.pipelineState.settings.planKind, "commit");
+  assert.equal(run.projectConfigurationProtection.path, configurationPath);
+  assert.equal(run.projectConfigurationProtection.projectPath, f.projectPath);
   assert.deepEqual(f.calls, []);
 });
 
@@ -403,63 +371,6 @@ test("custom authoring retains its selected subdirectory configuration scope", a
         assert.deepEqual(f.calls, []);
       },
     );
-  }
-});
-
-test("project-selected custom authoring keeps the requested repository subdirectory", async (t) => {
-  for (const selector of ["implicit", "relative"]) {
-    await t.test(selector, async (t) => {
-      const f = await fixture(t);
-      await promisify(execFile)("git", ["init", "-q", f.projectPath]);
-      const projectPath = join(f.projectPath, "nested");
-      const relativeConfigurationPath = "LOCAL_ARTIFACTS/agent-runner.json";
-      const configurationPath = join(projectPath, relativeConfigurationPath);
-      await mkdir(join(projectPath, "LOCAL_ARTIFACTS"), { recursive: true });
-      await writeFile(
-        join(projectPath, "criteria.md"),
-        "Use supplied evidence.\n",
-      );
-      await writeFile(join(projectPath, "evidence.md"), "Local evidence.\n");
-      await writeFile(
-        configurationPath,
-        JSON.stringify({
-          schemaVersion: 1,
-          pipelines: {
-            "plan-authoring": {
-              planKind: "custom",
-              criteriaPath: "criteria.md",
-              sourceReferences: ["evidence.md"],
-            },
-          },
-        }),
-      );
-      const input = {
-        ...f.input,
-        projectPath,
-        ...(selector === "implicit"
-          ? {}
-          : { projectConfigurationPath: relativeConfigurationPath }),
-      };
-      assert.equal(
-        (await f.runner.validateBoundary(input)).projectPath,
-        projectPath,
-      );
-      const { run } = await f.runner.create(input);
-      assert.equal(run.projectPath, projectPath);
-      assert.equal(run.workspace.kind, "directory");
-      assert.equal(run.workspace.leasePath, f.projectPath);
-      assert.ok(
-        run.workspace.policy.inputPaths.includes(
-          join(projectPath, "criteria.md"),
-        ),
-      );
-      assert.deepEqual(run.workspace.policy.sourcePaths, [
-        join(projectPath, "evidence.md"),
-      ]);
-      assert.equal(run.projectConfigurationProtection.projectPath, projectPath);
-      assert.equal(run.projectConfigurationProtection.path, configurationPath);
-      assert.deepEqual(f.calls, []);
-    });
   }
 });
 
@@ -521,82 +432,4 @@ test("external custom configuration cannot widen the requested directory to its 
   });
   assert.deepEqual(f.probes, []);
   assert.deepEqual(f.calls, []);
-});
-
-test("commit supplemental reads tolerate unrelated ignored links and reject declared source drift", async (t) => {
-  const f = await fixture(t, {}, { git: createGitService() });
-  await promisify(execFile)("git", ["init", "-q", f.projectPath]);
-  await mkdir(join(f.projectPath, "node_modules"));
-  const sourcePath = join(f.root, "evidence");
-  await mkdir(sourcePath);
-  const sourceFile = join(sourcePath, "source.md");
-  await writeFile(sourceFile, "Original evidence.\n");
-  await symlink(sourcePath, join(f.projectPath, "node_modules", "linked"));
-  await writeFile(
-    join(f.projectPath, ".gitignore"),
-    "/node_modules/\n/task/clarifications.md\n",
-  );
-  f.queue.push(async () => {
-    await writeFile(sourceFile, "Changed evidence.\n");
-    return { status: "READY", questions: [] };
-  });
-  const { run } = await f.runner.run({
-    ...f.input,
-    settingOverrides: {
-      criteriaPath: "criteria.md",
-      sourceReferences: [sourcePath],
-    },
-  });
-  assert.equal(run.pipelineState.workflowState, "WAITING_FOR_USER");
-  assert.equal(run.pause.reason, "input_changed");
-  assert.equal(run.workspace.kind, "git");
-  assert.equal(f.calls.length, 1);
-  await assert.rejects(readFile(join(f.taskPath, "plan.md")), {
-    code: "ENOENT",
-  });
-});
-
-test("repository-contained custom authoring requires an ignored clarification artifact", async (t) => {
-  const f = await fixture(
-    t,
-    { planKind: "custom" },
-    { git: createGitService() },
-  );
-  await promisify(execFile)("git", ["init", "-q", f.projectPath]);
-  await assert.rejects(f.runner.run(f.input), {
-    code: "ERR_REPOSITORY_ARTIFACT_NOT_IGNORED",
-  });
-  await assert.rejects(readFile(join(f.taskPath, "clarifications.md")), {
-    code: "ENOENT",
-  });
-  assert.deepEqual(f.calls, []);
-
-  await writeFile(
-    join(f.projectPath, ".gitignore"),
-    "/task/clarifications.md\n",
-  );
-  const plan = serializeCustomPlan({
-    kind: "custom",
-    criteria,
-    inputs: [],
-    outputs: [],
-    steps: [
-      {
-        number: 1,
-        title: "Analyze the evidence",
-        work: "Identify the supplied evidence.",
-        expectedResults: "A traceable analysis with explicit evidence gaps.",
-        criterionRefs: ["traceability"],
-      },
-    ],
-  });
-  f.queue.push(
-    { status: "READY", questions: [], criteria },
-    { status: "DRAFT", plan, ...emptyDecision },
-    { status: "APPROVED", findings: [], ...emptyDecision },
-  );
-  const { run } = await f.runner.run(f.input);
-  assert.equal(run.pipelineState.workflowState, "DONE");
-  assert.equal(run.workspace.kind, "directory");
-  assert.equal(await readFile(join(f.taskPath, "plan.md"), "utf8"), plan);
 });
