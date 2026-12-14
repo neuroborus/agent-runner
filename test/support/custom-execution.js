@@ -29,6 +29,7 @@ import {
 import { createRunner } from "../../src/runner/index.js";
 import { probeRequiredRoles } from "../../src/runner/roles.js";
 import { createRunStore } from "../../src/pipeline-registry.js";
+import { main } from "../../src/index.js";
 import {
   providerInactivityFingerprint,
   RUN_STATE_SCHEMA_VERSION,
@@ -858,4 +859,21 @@ export async function customExecutionFixture(
       return { run: memoryRun };
     },
   };
+}
+
+export async function statusText(runner, runId) {
+  let output = "";
+  assert.equal(
+    await main(["status", "--run", runId], {
+      runner,
+      stdout: {
+        write(chunk) {
+          output += chunk;
+        },
+      },
+      stderr: { write: (chunk) => assert.fail(chunk) },
+    }),
+    0,
+  );
+  return output;
 }

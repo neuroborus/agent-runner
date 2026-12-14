@@ -199,6 +199,13 @@ Read the [current contract](runner.md#runner-composition-coverage).
 
 ## Custom execution
 
+A step that changes public custom selection, directory role probing, custom
+orchestration, settlement, or candidate-review correction diagnostics and
+recovery selects both slow files as the single vector
+`npm run test:slow -- test/runner-custom-execution.slow.test.js test/runner-custom-execution-acceptance.slow.test.js`.
+Other custom execution changes keep their existing selection. The complete slow
+tier discovers both files, and neither replaces another separately selected check.
+
 Read the [current contract](runner.md#runner-composition-coverage).
 
 ## Runner effects and operator stops

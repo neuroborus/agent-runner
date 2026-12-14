@@ -27,7 +27,7 @@ export {
   STRUCTURED_RESULT_BYTES,
 } from "./structured-results.js";
 
-export { customExecutionFixture } from "./custom-execution.js";
+export { customExecutionFixture, statusText } from "./custom-execution.js";
 export {
   restoreRuntimeFixture,
   runtimeFixture,

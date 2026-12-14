@@ -495,11 +495,13 @@ continuation and receipt repair, and direct, restored and wrapped status. Run wi
 `npm run test:slow -- test/runner-custom-execution-recovery.slow.test.js`.
 Pipeline-local `custom-results.test.js` reconciliation rejects a structurally
 valid receipt with stale validation evidence, retaining the pending ledger and cursor.
-`test/runner-custom-execution.slow.test.js` owns real leased authoring-to-execution
-composition and accepted-result recovery without Git, plus a durable lazy
-candidate-review diagnostic through its cold null retry; run it when changing public
-custom selection, directory role probing, custom orchestration, settlement, or
-candidate-review correction diagnostics and recovery.
+`test/runner-custom-execution.slow.test.js` keeps a durable lazy candidate-review
+diagnostic through its cold null retry. Run it with the acceptance file as
+`npm run test:slow -- test/runner-custom-execution.slow.test.js test/runner-custom-execution-acceptance.slow.test.js`
+when changing public custom selection, directory role probing, custom
+orchestration, settlement, or candidate-review correction diagnostics and recovery.
+`test/runner-custom-execution-acceptance.slow.test.js` owns real leased
+authoring-to-execution composition and accepted-result recovery without Git.
 Its single trusted-outage case reopens fresh Runner instances and stores on one
 real journal after persisted pending and accepted second-step receipts, then
 completes. Each cold interval preserves the journal prefix; pending publication,
@@ -518,7 +520,7 @@ pause control.
 
 Model-free snapshot-race regressions cover transient directory edits with an
 equal compact recapture, failed capture after read-only invocation and two
-existing-root preflight guards before intent. The custom execution slow suite
+existing-root preflight guards before intent. The original custom slow file
 also covers publisher registration and retirement, activity readback after
 detached readiness, stop precedence and failed diagnostic publication.
 
@@ -548,24 +550,22 @@ blocker precedence, and cancellation of a settled pause with a legacy blocker
 of unknown cause. Lost acknowledgement of a predecessor upgrade retains the
 race, accepted stop receipt and pending output intent through a clean retry.
 
-The combined authoring-to-execution case interrupts after prepared identity
-and compact baseline publication. Cold readback verifies the filesystem
-identity and journaled promotion before implementation, with startup
-policies and counters intact. Recovery from the next interruption retries
-only terminal confirmation, carrying its validation-policy guidance and
-preserving the writable policy, earlier accepted receipt and consumed budgets.
-This combined case owns the real flow, prepared identity, compact baseline
-without `entries`, interruption, both receipts and no replay.
+The acceptance file's combined authoring-to-execution case owns the real flow:
+it interrupts after prepared identity and compact baseline (no `entries`)
+publication; cold readback verifies that identity and journaled promotion
+before implementation with startup policies and counters intact. The next
+interruption retries only terminal confirmation with validation-policy guidance,
+keeping the writable policy, both receipts and consumed budgets without replay.
 No custom lifecycle builds a high-cardinality tree. Pipeline `plan-authoring`
 `workflow.test.js` owns the authoring baseline shape; `plan-execution`
 `custom-results.test.js` owns accepted output paths and fingerprints, and its
 injected `custom-workspace.test.js` boundary owns compact state above the array
 limit with counts and descendant digests. The fast custom execution file owns
-the legacy capacity stop. A minimal durable case here accepts a step-1 output,
-pauses on the step-2 implementation outage and changes a frozen input. Its cold
-resume pauses with `workspace_changed` and `ERR_WORKSPACE_DRIFT`, no provider
-turn, equal accepted receipts and unchanged output bytes.
-Its slow invocation is `npm run test:slow -- test/runner-custom-execution.slow.test.js`.
+the legacy capacity stop. A minimal durable case in the original custom slow
+file accepts a step-1 output, pauses on the step-2 implementation outage and
+changes a frozen input. Its cold resume pauses with `workspace_changed` and
+`ERR_WORKSPACE_DRIFT`, no provider turn, equal accepted receipts and unchanged
+output bytes.
 The pure result-checkpoint suite rejects stale clarification approvals; execution
 contract tests retain legacy finalization/trusted-check defaults in every mode,
 accept only the legacy full or closed compact custom baseline and keep the
