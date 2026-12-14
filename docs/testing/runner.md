@@ -500,11 +500,11 @@ composition and accepted-result recovery without Git, plus a durable lazy
 candidate-review diagnostic through its cold null retry; run it when changing public
 custom selection, directory role probing, custom orchestration, settlement, or
 candidate-review correction diagnostics and recovery.
-Its trusted-outage cases use fresh Runner instances and a real journal to
-recover pending and already accepted second-step receipts. They preserve the
-journal prefix and verify pending publication, promotion and cursor advancement
-in order without replaying provider or trusted-validation calls or charging
-the counters again.
+Its single trusted-outage case reopens fresh Runner instances and stores on one
+real journal after persisted pending and accepted second-step receipts, then
+completes. Each cold interval preserves the journal prefix; pending publication,
+promotion and cursor advancement occur once in order without replaying provider
+or trusted-validation calls or charging the counters again.
 `test/runner-effects.slow.test.js` owns the consumed and already published
 second Git commit cases, preserving the first SHA and original-step mapping
 through verification-only recovery with zero trusted calls or provider turns.
