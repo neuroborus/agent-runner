@@ -4,6 +4,11 @@ import { join } from "node:path";
 import test from "node:test";
 
 import {
+  createProviderRegistry,
+  PROVIDER_REGISTRY,
+} from "../src/agents/index.js";
+import {
+  digest,
   directoryFixture as fixture,
   turn,
 } from "./support/runner-directory.js";
@@ -194,4 +199,236 @@ test("directory stop reconciliation preserves the checkpoint and resumes or canc
       "frozen input\n",
     );
   }
+});
+
+test("directory recovery freezes project content when the task root equals or contains the workspace", async (t) => {
+  for (const placement of ["coincident", "ancestor"]) {
+    await t.test(placement, async (t) => {
+      const f = await fixture(t);
+      const projectPath =
+        placement === "coincident" ? f.taskPath : join(f.taskPath, "project");
+      await mkdir(projectPath, { recursive: true });
+      const sourcePath = join(projectPath, "source.js");
+      await writeFile(sourcePath, "export const value = 1;\n");
+      const transcriptPath = join(f.taskPath, "clarifications.md");
+      const runner = f.runner(
+        async ({ run, runtime }) => {
+          await runtime.clarifications.ensureTranscript({
+            artifactRoot: f.taskPath,
+            transcriptPath,
+          });
+          await runtime.workspace.snapshot();
+          return run;
+        },
+        {
+          selection: () => ({
+            kind: "directory",
+            lease: "exclusive",
+            artifactPaths: [transcriptPath],
+          }),
+        },
+      );
+      const { run } = await runner.run({ ...f.input, projectPath });
+      assert.equal(run.pause, null);
+      const resumed = await runner.resume({ runId: run.runId });
+      assert.equal(resumed.run.pause, null);
+
+      await writeFile(sourcePath, "export const value = 2;\n");
+      const probes = f.probes.length;
+      const paused = await runner.resume({ runId: run.runId });
+      assert.equal(paused.run.pause?.reason, "workspace_changed");
+      assert.equal(f.probes.length, probes);
+      assert.equal(f.calls.length, 0);
+    });
+  }
+});
+
+test("directory input submission rejects frozen-input drift without consuming its edit authorization", async (t) => {
+  const f = await fixture(t);
+  const runner = f.runner(async ({ run, runtime }) => {
+    const transcriptPath = join(f.taskPath, "clarifications.md");
+    const initial = await runtime.clarifications.ensureTranscript({
+      artifactRoot: f.taskPath,
+      transcriptPath,
+    });
+    const question = "Which report format is required?";
+    const rationale = "The format determines the report output.";
+    const transcript = await runtime.clarifications.appendQuestionRound({
+      artifactRoot: f.taskPath,
+      transcriptPath,
+      expectedHash: initial.hash,
+      round: 1,
+      questions: [{ question, whyItMatters: rationale }],
+    });
+    let paused;
+    await runtime.clarifications.prepareEdit({
+      artifactRoot: f.taskPath,
+      transcriptPath,
+      expectedHash: transcript.hash,
+      suspendedState: "CLARIFY",
+      action: "clarification-answers",
+      async persistPendingEdit(pendingEdit) {
+        paused = await runtime.transition({
+          pipelineState: {
+            ...run.pipelineState,
+            workflowState: "WAITING_FOR_USER",
+            pendingEdit,
+          },
+          pause: {
+            reason: "clarification_required",
+            inputRequest: {
+              id: pendingEdit.id,
+              kind: "clarification",
+              artifactPath: transcriptPath,
+              rationale,
+              questions: [{ id: "q1", question, options: [] }],
+            },
+          },
+        });
+      },
+    });
+    return paused;
+  });
+  const unchanged = (await runner.run(f.input)).run;
+  const response = {
+    runId: unchanged.runId,
+    requestId: unchanged.pause.inputRequest.id,
+    expectedRevision: unchanged.revision,
+    answers: [{ questionId: "q1", answer: "Markdown." }],
+  };
+  const acceptedPreview = await runner.previewInput(response);
+  const submitted = await runner.submitInput({
+    ...response,
+    responseHash: acceptedPreview.responseHash,
+  });
+  assert.equal(
+    submitted.run.pause.inputResponse.transcriptHash,
+    acceptedPreview.responseHash,
+  );
+
+  for (const drift of ["changed-input", "new-context"]) {
+    await t.test(drift, async () => {
+      const { run } = await runner.run(f.input);
+      const input = {
+        runId: run.runId,
+        requestId: run.pause.inputRequest.id,
+        expectedRevision: run.revision,
+        answers: [{ questionId: "q1", answer: "Markdown." }],
+      };
+      const preview = await runner.previewInput(input);
+      const transcriptPath = run.pipelineState.pendingEdit.transcriptPath;
+      const before = await readFile(transcriptPath, "utf8");
+      const probes = f.probes.length;
+      await writeFile(
+        drift === "new-context"
+          ? join(f.taskPath, "context.md")
+          : join(f.projectPath, "input.txt"),
+        "changed input\n",
+      );
+
+      await assert.rejects(
+        runner.submitInput({ ...input, responseHash: preview.responseHash }),
+        { code: "ERR_WORKSPACE_DRIFT" },
+      );
+      assert.equal(await readFile(transcriptPath, "utf8"), before);
+      assert.deepEqual(await f.store.loadRun(run.runId), run);
+      const resumed = (await runner.resume({ runId: run.runId })).run;
+      assert.equal(resumed.pause.reason, "workspace_changed");
+      assert.equal(f.probes.length, probes);
+      assert.equal(await readFile(transcriptPath, "utf8"), before);
+      assert.deepEqual(
+        resumed.pipelineState.pendingEdit,
+        run.pipelineState.pendingEdit,
+      );
+    });
+  }
+  assert.equal(f.calls.length, 0);
+});
+
+test("a reused Runner binds each foreground directory run to current provider policy", async (t) => {
+  const f = await fixture(t);
+  const native = { version: "fixture-1" };
+  const adapters = [];
+  const providers = createProviderRegistry(
+    PROVIDER_REGISTRY.list().map((descriptor) =>
+      descriptor.id !== "codex"
+        ? descriptor
+        : {
+            ...descriptor,
+            createAdapter() {
+              // Each adapter memoizes one native inspection per access.
+              const probes = new Map();
+              const adapter = {
+                inspections: [],
+                probe(options) {
+                  if (!probes.has(options.access)) {
+                    adapter.inspections.push(options.access);
+                    probes.set(
+                      options.access,
+                      f.adapter.probe(options).then((capabilities) => ({
+                        ...capabilities,
+                        version: native.version,
+                        policyReceipt: {
+                          ...capabilities.policyReceipt,
+                          fingerprint: digest([options, native.version]),
+                        },
+                      })),
+                    );
+                  }
+                  return probes.get(options.access);
+                },
+                run: (request) => f.adapter.run(request),
+              };
+              adapters.push(adapter);
+              return adapter;
+            },
+          },
+    ),
+  );
+  const turns = [];
+  const runner = f.runner(
+    async ({ run, runtime }) => {
+      turns.push(run.runId);
+      await turn(runtime, run, "read-only", "clarify");
+      return runtime.transition({
+        pipelineState: {
+          ...run.pipelineState,
+          workflowState: "WAITING_FOR_USER",
+        },
+        pause: {
+          reason: "backend_unavailable",
+          code: "ERR_BACKEND_UNAVAILABLE",
+        },
+      });
+    },
+    { adapters: undefined, providers },
+  );
+  const { run: first } = await runner.run(f.input);
+  assert.equal(first.pipelineState.workflowState, "WAITING_FOR_USER");
+
+  native.version = "fixture-2";
+  const sets = adapters.length;
+  const { run: second } = await runner.run(f.input);
+  assert.equal(second.pipelineState.workflowState, "WAITING_FOR_USER");
+  assert.notDeepEqual(second.providerPolicies, first.providerPolicies);
+  // One operation probes each declared access once and reuses it for its turn.
+  assert.equal(adapters.length, sets + 1);
+  assert.deepEqual(adapters.at(-1).inspections, [
+    "read-only",
+    "workspace-write",
+  ]);
+  assert.deepEqual(turns, [first.runId, second.runId]);
+
+  await assert.rejects(runner.resume({ runId: first.runId }), {
+    code: "ERR_PROVIDER_POLICY_CHANGED",
+  });
+  assert.deepEqual(turns, [first.runId, second.runId]);
+  assert.deepEqual(
+    (await f.store.loadRun(first.runId)).providerPolicies,
+    first.providerPolicies,
+  );
+  assert.deepEqual(
+    f.calls.map(({ access }) => access),
+    ["read-only", "read-only"],
+  );
 });

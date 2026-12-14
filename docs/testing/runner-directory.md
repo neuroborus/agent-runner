@@ -18,10 +18,6 @@ and refusal of substituted or arriving roots.
 The fast Runner suite also covers
 rejection of sibling state storage inside an enclosing repository before provider
 probes or state creation.
-Clarification submissions and resume also reject newly created optional task
-inputs without changing the transcript or pending authorization, or probing
-providers. Coincident and ancestor task roots retain drift protection for
-undeclared project content while allowing explicitly declared task artifacts.
 Frozen-input identity drift blocks trusted
 execution and capability preparation before service invocation. Injected
 descriptor workflows isolate lifecycle behavior from pipeline execution; selected
@@ -33,6 +29,14 @@ durable store with frozen selection and configuration, and canonical lease
 contention where creation inside a repository records the enclosing worktree,
 resume is refused while a competing lease is held and completes after its release.
 Operator pause preserves the checkpoint, then resumes or cancels without Git.
+Clarification submission rejects a changed declared workspace input or a newly
+created optional task input without changing the transcript, stored run or
+pending authorization, or probing providers; the following resume records the
+`workspace_changed` pause and keeps the transcript and pending authorization.
+Coincident and ancestor task roots allow explicitly declared task artifacts while
+keeping undeclared project content frozen against drift. A reused Runner binds
+each foreground directory run to the current provider policy and refuses the
+older run.
 Run `npm run test:slow -- test/runner-directory-lifecycle.slow.test.js` when
 changing these boundaries.
 
