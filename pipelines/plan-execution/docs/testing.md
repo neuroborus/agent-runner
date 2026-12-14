@@ -510,7 +510,7 @@ envelope or a classified provider failure on the correction after a semantic
 rejection ends `FAILED` without a retryable pause. The fast
 `contracts-and-migrations.test.js` suite keeps the exact persisted pause
 compatibility and rationale labels, and the slow
-`test/runner-effects.slow.test.js` suite keeps the real-store retry.
+`test/runner-stagnation-effects.slow.test.js` suite keeps the real-store retry.
 Run `npm run test:slow -- pipelines/plan-execution/test/stagnation-recovery.slow.test.js`
 when changing stagnation arbitration routing, rework, budget waits, recurrence,
 retry rejection or stagnation output-failure handling. The complete slow release

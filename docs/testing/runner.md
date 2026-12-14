@@ -158,8 +158,8 @@ its custody preconditions, replay certification of the exact canonical
 activity, `inspectActiveTurnStart` and detached-dispatch retryability. Slow
 `test/mcp/control-plane.slow.test.js` proves that refusal evidence written by
 a detached child during admission or cleanup keeps the same idempotency key
-retryable. Runner effects keeps legacy polishing fixtures
-on the current descriptor version.
+retryable. `test/runner-stagnation-effects.slow.test.js` keeps legacy
+polishing fixtures on the current descriptor version.
 
 Fast polishing `resolution-correction` owns finding-resolution report recovery
 in independent and combined modes: one fresh read-only restatement after an
@@ -991,10 +991,10 @@ Read the [current contract](#runner-composition-coverage).
 
 ## Polishing Stagnation Recovery
 
-Runner effects tests inject acknowledgement loss at turn start, retirement,
-atomic availability backoff and decision publication. They check exactly which
-journaled attempts can resume, including legacy catalog reservations and
-unrelated or stale observations. Append recovery tests verify v25 rebinding
-and require the normalized decision and prior transcript hash before one
-editor authorization. CLI and MCP consume the same descriptor pause evidence
-and null retry action.
+`test/runner-stagnation-effects.slow.test.js` injects acknowledgement loss at
+turn start, retirement, atomic availability backoff and decision publication.
+It checks exactly which journaled attempts can resume, including legacy catalog
+reservations and unrelated or stale observations. Append recovery tests verify
+v25 rebinding and require the normalized decision and prior transcript hash
+before one editor authorization. CLI and MCP consume the same descriptor pause
+evidence and null retry action.

@@ -277,5 +277,5 @@ index restriction and version-10 migrated handoff settlement.
 Stagnation tests cover route precedence, independent and combined correction,
 bounded diagnostic replacement, output exhaustion, drift in finalization-only
 infrastructure, and recovery through durable attempt and decision publication.
-The [Runner effects coverage](../../../docs/testing/runner.md#polishing-stagnation-recovery)
+The [Runner stagnation effects coverage](../../../docs/testing/runner.md#polishing-stagnation-recovery)
 owns cold catalog, availability, migration, and editor authorization cases.
