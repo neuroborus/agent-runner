@@ -3,12 +3,17 @@
 Read the affected sections before changing this contract. Use the [topic map](README.md)
 for related owners and required reading routes.
 
-The root runner first resolves the explicit pipeline workspace selection, then
-resolves the canonical Git root or ordinary directory, safely loads runner and
-project configuration, applies run-wide, role-specific, and accepted
-pipeline-setting overrides, asks the descriptor for the active roles, and
-persists those resolved roles, the resolved settings, artifact root, and
-optional source-session reference and profile before pipeline work begins.
+Runner `run` and `create` check native owned-launch availability before
+admission and preparation. The [native platform contract](runtime-ownership.md#native-platform)
+owns the assertion.
+
+During preparation, the root runner first resolves the explicit pipeline
+workspace selection, then resolves the canonical Git root or ordinary
+directory, safely loads runner and project configuration, applies run-wide,
+role-specific, and accepted pipeline-setting overrides, asks the descriptor
+for the active roles, and persists those roles, the resolved settings,
+artifact root, and optional source-session reference and profile before
+pipeline work begins.
 Common run-envelope version 8 persists effort for every active role and retains
 the optional project-configuration protection record. Older runs normalize the
 absent protection record to `null`; migration

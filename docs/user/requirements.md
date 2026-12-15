@@ -21,3 +21,16 @@ bounded unsupported-backend diagnosis through both CLI and MCP.
 
 The project uses native ES modules. External runtime dependencies comprise the
 official Node MCP server SDK and its schema library.
+
+## Windows development checkout
+
+A development-managed checkout on Windows x64 with Node 24 supports help,
+version, `pipelines`, STDIO MCP discovery and read-only `status`. New CLI and
+MCP runs fail closed with `ERR_OWNED_LAUNCH_UNAVAILABLE`. This scope covers
+development checkouts only. Installed and pinned runtimes retain their Unix
+ownership requirements.
+
+Resume, stop and other recovery paths retain their existing proof requirements.
+Windows process identity and namespace are unavailable, so owner-dependent
+recovery and MCP detached dispatch fail closed with their existing diagnostics.
+Owned execution and trusted validation require Linux.

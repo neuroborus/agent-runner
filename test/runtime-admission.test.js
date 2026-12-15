@@ -6,6 +6,7 @@ import test from "node:test";
 
 import packageMetadata from "../package.json" with { type: "json" };
 import { main } from "../src/index.js";
+import { assertOwnedLaunchAvailable } from "../src/platform/windows/index.js";
 import { createRunner } from "../src/runner/index.js";
 import { serveMcp } from "../src/mcp/index.js";
 import { createRunStore } from "../src/state/index.js";
@@ -210,6 +211,33 @@ test("CLI and Runner admission precede new-run and resume effects", async () => 
   assert.equal(output, "");
   assert.equal(error, RESTART_LINE);
   assert.deepEqual(calls, ["run", "run", "resume", "cli"]);
+});
+
+test("Runner refuses new runs before admission when native owned launch is unavailable", async () => {
+  const calls = [];
+  const runtimeAdmission = {
+    async withAdmission(kind) {
+      calls.push(kind);
+    },
+  };
+  const runner = createRunner({
+    runtimeAdmission,
+    launchCapabilityCheck: assertOwnedLaunchAvailable,
+  });
+  for (const method of ["create", "run"]) {
+    await assert.rejects(
+      runner[method]({}),
+      (error) =>
+        error.code === "ERR_OWNED_LAUNCH_UNAVAILABLE" &&
+        error.ownershipDiagnostic?.site === "launcher-setup",
+    );
+  }
+  assert.deepEqual(calls, []);
+  await runner.resume({});
+  assert.deepEqual(calls, ["resume"]);
+  assert.throws(() => createRunner({ launchCapabilityCheck: null }), {
+    code: "ERR_INVALID_RUNNER_OPTIONS",
+  });
 });
 
 test("CLI runtime failures project only fixed text for exact recognized codes", async () => {

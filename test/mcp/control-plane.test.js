@@ -8,6 +8,7 @@ import test from "node:test";
 
 import { CLAUDE_STORAGE_IDENTITY } from "../../src/agents/claude/index.js";
 import { createOwnershipDiagnostic } from "../../src/platform/index.js";
+import { assertOwnedLaunchAvailable } from "../../src/platform/windows/index.js";
 import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 
 import {
@@ -1233,6 +1234,155 @@ test("MCP advertises and strictly accepts audit source fields", async (t) => {
       true,
     );
   assert.equal(calls.length, 1);
+});
+
+test("MCP refuses starts that need native launch and preserves receipt recovery", async (t) => {
+  const refusal = {
+    code: "ERR_OWNED_LAUNCH_UNAVAILABLE",
+    message:
+      "Native owned process launch is unavailable on this host; this request was refused before creating or dispatching a run.",
+    ownershipDiagnostic: createOwnershipDiagnostic("launcher-setup"),
+  };
+  const receipt = { runId: RUN_ID };
+  const dispatch = {
+    id: "22222222-2222-4222-8222-222222222222",
+    expectedRevision: 1,
+    owner: {
+      pid: 42,
+      hostname: "fixture-host",
+      processIdentity: {
+        bootId: "33333333-3333-4333-8333-333333333333",
+        startTicks: "101",
+      },
+    },
+  };
+  const pending = { status: "intent", context: { ...receipt, dispatch } };
+  const completed = { status: "completed", result: receipt };
+  const recoveryDiagnostic = createOwnershipDiagnostic("state-custody");
+  const ownershipFailure = new RunStoreError("discarded private error", {
+    code: "ERR_EXECUTION_PROCESS_UNVERIFIABLE",
+    ownershipDiagnostic: recoveryDiagnostic,
+  });
+  assert.throws(
+    () => createMcpControlPlane({ launchCapabilityCheck: null }),
+    TypeError,
+  );
+
+  async function rejectAfterAwait() {
+    await Promise.resolve();
+    assertOwnedLaunchAvailable();
+  }
+
+  for (const [name, launchCapabilityCheck] of [
+    ["synchronous refusal", assertOwnedLaunchAvailable],
+    ["asynchronous refusal", rejectAfterAwait],
+  ]) {
+    await t.test(name, async (t) => {
+      let existing = null;
+      let acquiredRecord = pending;
+      let ready = false;
+      const released = [];
+      const receipts = [];
+      const originalContext = structuredClone(pending.context);
+      const control = createMcpControlPlane({
+        launchCapabilityCheck,
+        runner: {
+          validateBoundary: () => assert.fail("Unexpected preflight."),
+          status: () => assert.fail("Unexpected run inspection."),
+          create: () => assert.fail("Unexpected run creation."),
+        },
+        runStore: {
+          async readAction({ key }) {
+            if (key === "ownership-failure") throw ownershipFailure;
+            return existing;
+          },
+          async beginAction() {
+            assert.equal(existing, pending, "Only a retry can acquire intent.");
+            return {
+              record: acquiredRecord,
+              async complete(value) {
+                receipts.push(value);
+              },
+              async release() {
+                released.push(acquiredRecord);
+              },
+            };
+          },
+          async inspectRecoveryDispatch(runId, binding) {
+            assert.equal(runId, RUN_ID);
+            assert.deepEqual(binding, {
+              id: dispatch.id,
+              expectedRevision: dispatch.expectedRevision,
+            });
+            return { started: true, ready };
+          },
+        },
+        launchRun: () => assert.fail("Unexpected detached launch."),
+      });
+      const [clientTransport, serverTransport] =
+        InMemoryTransport.createLinkedPair();
+      const server = createMcpServer({ control, issueReportingEnabled: false });
+      const client = new Client({ name: "launch-test", version: "1.0.0" });
+      t.after(async () => {
+        await client.close();
+        await server.close();
+      });
+      await server.connect(serverTransport);
+      await client.connect(clientTransport);
+
+      const start = (idempotencyKey) =>
+        client.callTool({
+          name: "run_start",
+          arguments: {
+            idempotencyKey,
+            pipelineId: "plan-authoring",
+            projectPath: "/workspace",
+            taskPath: "/task",
+          },
+        });
+      for (const key of ["fresh", "retry"]) {
+        if (key === "retry") existing = pending;
+        const response = await start(key);
+        assert.equal(response.isError, true);
+        assert.deepEqual(response.structuredContent, refusal);
+        assert.deepEqual(JSON.parse(response.content[0].text), refusal);
+      }
+      assert.deepEqual(released, [pending]);
+      assert.deepEqual(receipts, []);
+      assert.deepEqual(pending.context, originalContext);
+
+      if (launchCapabilityCheck === rejectAfterAwait) {
+        ready = true;
+        const repaired = await start("retry");
+        assert.notEqual(repaired.isError, true);
+        assert.deepEqual(repaired.structuredContent, receipt);
+        assert.deepEqual(receipts, [receipt]);
+
+        existing = completed;
+        const replayed = await start("retry");
+        assert.notEqual(replayed.isError, true);
+        assert.deepEqual(replayed.structuredContent, receipt);
+        assert.deepEqual(released, [pending, pending]);
+
+        existing = pending;
+        acquiredRecord = completed;
+        const acquired = await start("retry");
+        assert.notEqual(acquired.isError, true);
+        assert.deepEqual(acquired.structuredContent, receipt);
+        assert.deepEqual(receipts, [receipt]);
+        assert.deepEqual(released, [pending, pending, completed]);
+
+        const response = await start("ownership-failure");
+        assert.equal(response.isError, true);
+        assert.deepEqual(response.structuredContent, {
+          code: ownershipFailure.code,
+          message:
+            "Execution ownership could not be verified. Use status and supported recovery before retrying.",
+          ownershipDiagnostic: recoveryDiagnostic,
+        });
+      }
+    });
+  }
 });
 
 test("MCP direct ownership failures keep status/wait text and structured evidence identical and redacted", async (t) => {

@@ -80,9 +80,15 @@ Linux.
 The Windows adapter owns every unsupported Windows outcome and never imports
 Linux modules. Its `assertOwnedLaunchAvailable` throws the distinct
 `ERR_OWNED_LAUNCH_UNAVAILABLE` code with a `launcher-setup` diagnostic, so
-projections can recognize a start refusal without reading its message. Owned
-launch, execution, launcher checks and scratch retirement refuse with
-`ERR_EXECUTION_PROCESS_UNVERIFIABLE` and `launcher-setup` without touching any
+projections can recognize a start refusal without reading its message.
+Runner `create`, Runner `run`, and MCP `run_start` use the selected assertion
+in their start gates. Each gate calls the native assertion first and awaits its
+optional `launchCapabilityCheck` afterward. The hook can only add a refusal.
+See the [Runner lifecycle](run-lifecycle.md#run-lifecycle) and
+[MCP dispatch ordering](mcp/dispatch.md#durable-actions-and-start-recovery).
+
+Windows owned launch, execution, launcher checks and scratch retirement refuse
+with `ERR_EXECUTION_PROCESS_UNVERIFIABLE` and `launcher-setup` without touching any
 caller-supplied launcher, spawner, process callback, probe or operation.
 Capacity and session inspection are unavailable (`null`), scratch binding
 resolves `null` before preparation, isolation launcher checks fail with the

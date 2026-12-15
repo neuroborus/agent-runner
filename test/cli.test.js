@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createOwnershipDiagnostic } from "../src/platform/index.js";
+import { assertOwnedLaunchAvailable } from "../src/platform/windows/index.js";
 import { createAuditState } from "@agent-runner/audit";
 import { createPlanExecutionState } from "@agent-runner/plan-execution";
 import packageMetadata from "../package.json" with { type: "json" };
@@ -2234,6 +2235,29 @@ test("authoring maps explicit kind and repeated declarations to descriptor setti
   assert.deepEqual(input.settingOverrides, { planKind: "custom" });
 });
 
+test("CLI prints fixed guidance when native owned launch refuses a new run", async () => {
+  const stderr = createSink();
+  const diagnostic = createOwnershipDiagnostic("launcher-setup");
+  assert.equal(
+    await main(
+      ["run", "plan-authoring", "--project", "/workspace", "--task", "/task"],
+      {
+        stdout: createSink().stream,
+        stderr: stderr.stream,
+        runner: createRunner({
+          launchCapabilityCheck: assertOwnedLaunchAvailable,
+        }),
+      },
+    ),
+    1,
+  );
+  assert.equal(
+    stderr.read(),
+    "Native owned process launch is unavailable on this host (ERR_OWNED_LAUNCH_UNAVAILABLE); this request was refused before creating a run.\n" +
+      `Ownership diagnostic: ${JSON.stringify(diagnostic)}\n`,
+  );
+});
+
 test("CLI direct and recovery failures print the same validated ownership diagnostic", async () => {
   const diagnostic = createOwnershipDiagnostic("recovery-namespace");
   const failure = Object.assign(new Error("discarded private error"), {
@@ -2268,6 +2292,12 @@ test("CLI direct and recovery failures print the same validated ownership diagno
       assert.match(
         stderr.read(),
         /Recovery failed at process-recovery \(ERR_EXECUTION_PROCESS_UNVERIFIABLE\)/u,
+      );
+    else
+      assert.equal(
+        stderr.read(),
+        "Execution ownership could not be verified (ERR_EXECUTION_PROCESS_UNVERIFIABLE). Use status and supported recovery before retrying.\n" +
+          `Ownership diagnostic: ${JSON.stringify(diagnostic)}\n`,
       );
   }
 });

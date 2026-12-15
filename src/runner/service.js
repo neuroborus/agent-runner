@@ -34,6 +34,7 @@ import {
   resolveStopBoundary,
 } from "../pipeline-registry.js";
 import {
+  assertOwnedLaunchAvailable,
   createOwnershipDiagnostic,
   inspectOwnedSessionProcesses,
   ownershipDiagnosticFrom,
@@ -133,6 +134,7 @@ const RUNNER_OPTION_FIELDS = new Set([
   "workspace",
   "getPipeline",
   "inspectSessionProcesses",
+  "launchCapabilityCheck",
   "loadConfiguration",
   "onActivity",
   "providers",
@@ -368,6 +370,7 @@ export function createRunner(options = {}) {
   const publishPlanProgress = createPlanProgressPublisher({ git });
   const inspectSessionProcesses =
     options.inspectSessionProcesses ?? inspectOwnedSessionProcesses;
+  const { launchCapabilityCheck } = options;
   const loadConfiguration =
     options.loadConfiguration ?? (() => loadRunnerConfiguration(providers));
   const onActivity = options.onActivity ?? (async () => {});
@@ -398,6 +401,8 @@ export function createRunner(options = {}) {
     !isRecord(workspace) ||
     typeof getPipeline !== "function" ||
     typeof inspectSessionProcesses !== "function" ||
+    (launchCapabilityCheck !== undefined &&
+      typeof launchCapabilityCheck !== "function") ||
     typeof loadConfiguration !== "function" ||
     typeof onActivity !== "function" ||
     (options.inactivityTimers !== undefined &&
@@ -418,6 +423,11 @@ export function createRunner(options = {}) {
     throw new RunnerError("Runner services are invalid.", {
       code: "ERR_INVALID_RUNNER_OPTIONS",
     });
+  }
+
+  async function assertLaunchCapability() {
+    assertOwnedLaunchAvailable();
+    await launchCapabilityCheck?.();
   }
 
   function validateClientAttribution(run) {
@@ -5620,15 +5630,17 @@ export function createRunner(options = {}) {
 
   return Object.freeze({
     requestOperatorStop: (input) => runStore.requestOperatorStop(input),
-    create: (input, ...args) =>
-      runtimeAdmission.withAdmission(
+    async create(input, ...args) {
+      await assertLaunchCapability();
+      return runtimeAdmission.withAdmission(
         "run",
         () => create(input, ...args),
         async () =>
           [input?.projectPath, input?.taskPath].filter(
             (path) => typeof path === "string",
           ),
-      ),
+      );
+    },
     previewInput,
     matchesLegacyNoopReceipt,
     resume: (input, ...args) =>
@@ -5640,15 +5652,17 @@ export function createRunner(options = {}) {
           return [state.projectPath, state.taskPath];
         },
       ),
-    run: (input) =>
-      runtimeAdmission.withAdmission(
+    async run(input) {
+      await assertLaunchCapability();
+      return runtimeAdmission.withAdmission(
         "run",
         () => run(input),
         async () =>
           [input?.projectPath, input?.taskPath].filter(
             (path) => typeof path === "string",
           ),
-      ),
+      );
+    },
     status,
     submitInput,
     validateBoundary,

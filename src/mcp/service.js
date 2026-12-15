@@ -1,7 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 
-import { ownershipDiagnosticFrom } from "../platform/index.js";
+import {
+  assertOwnedLaunchAvailable,
+  ownershipDiagnosticFrom,
+} from "../platform/index.js";
 import { McpServer } from "@modelcontextprotocol/server";
 import {
   serveStdio,
@@ -55,7 +58,7 @@ const MAX_WAIT_MS = 24 * 60 * 60 * 1_000;
 const DEFAULT_WAIT_MS = 30_000;
 const DISPATCH_TIMEOUT_MS = 30_000;
 const MAX_DISPATCH_INSPECTIONS = 64;
-const RUN_INSTRUCTIONS = `Use run_start to start a durable pipeline. Audit start acknowledges exclusively owned pending workspace preparation before recursive capture; inspect workspacePreparation in status and use the ordinary pause/cancel controls. Frozen inputs and configuration survive preparation recovery. Then use one run_wait call for the desired waiting interval. Use run_activity only for explicit or historical reads; do not poll status, activity, or wait at a fixed cadence. Stop timing defaults to immediate; use after-current-commit only for a selected plan-execution step. A blocked or interrupted step stops at its reconciled checkpoint without extra work. Use run_pause or run_cancel with the exact inspected revision and a unique idempotency key; retry the same logical request with the same values and never refresh a stale revision silently. Cancellation is terminal. For an ownerless applicable stop, use run_resume with action: null, its exact inspected revision, and a new idempotency key; the original stop key is unnecessary. Recovery follows its correlated child until durable stop settlement or child exit. Action-free process-proof failures retain their checkpoint. Bounded ownership results preserve the intent: retry the identical key. Cancellation and disconnect end only the wait; reconciliation and receipt publication continue. independent is the default and recommended mode because it provides genuinely independent semantic review, but it uses more provider context and tokens. lazy is opt-in, reduces consumption, and does not provide independent review; never select it automatically to save tokens. combined is available for all registered pipelines; coding pipelines add primary convergence and clean confirmation before independent review, while audit uses separate read-only discovery and finding recheck cycles. Init prepares reviewed infrastructure in either placement, publishes guidance last and requires distinct read-only terminal confirmation; it never commits or starts another pipeline. Leave sourceSession unset unless the user deliberately chooses to fork a compatible current native session after being offered a fresh start. Offer its known trusted profile with the fork choice; when the profile is unknown, offer only current profile inheritance and never guess an alias. In independent and combined modes the primary and review roles fork the complete source context independently; in lazy mode the primary role forks it once. Recommend a fresh start for a long, multi-topic, or uncertain source session. Keep native session IDs opaque; never inspect provider-private storage or infer or fabricate an ID. Answer pending input from explicit user context when sufficient; otherwise ask the user. Never invent a material product decision.`;
+const RUN_INSTRUCTIONS = `Use run_start to start a durable pipeline. Audit start acknowledges exclusively owned pending workspace preparation before recursive capture; inspect workspacePreparation in status and use the ordinary pause/cancel controls. Frozen inputs and configuration survive preparation recovery. Then use one run_wait call for the desired waiting interval. Use run_activity only for explicit or historical reads; do not poll status, activity, or wait at a fixed cadence. Stop timing defaults to immediate; use after-current-commit only for a selected plan-execution step. A blocked or interrupted step stops at its reconciled checkpoint without extra work. Use run_pause or run_cancel with the exact inspected revision and a unique idempotency key; retry the same logical request with the same values and never refresh a stale revision silently. Cancellation is terminal. For an ownerless applicable stop, use run_resume with action: null, its exact inspected revision, and a new idempotency key; the original stop key is unnecessary. Recovery follows its correlated child until durable stop settlement or child exit. Action-free process-proof failures retain their checkpoint. Retry recoverable ownership failures with the identical key so MCP can reconcile the intent. ERR_OWNED_LAUNCH_UNAVAILABLE reports a host capability refusal for the current start. Cancellation and disconnect end only the wait; reconciliation and receipt publication continue. independent is the default and recommended mode because it provides genuinely independent semantic review, but it uses more provider context and tokens. lazy is opt-in, reduces consumption, and does not provide independent review; never select it automatically to save tokens. combined is available for all registered pipelines; coding pipelines add primary convergence and clean confirmation before independent review, while audit uses separate read-only discovery and finding recheck cycles. Init prepares reviewed infrastructure in either placement, publishes guidance last and requires distinct read-only terminal confirmation; it never commits or starts another pipeline. Leave sourceSession unset unless the user deliberately chooses to fork a compatible current native session after being offered a fresh start. Offer its known trusted profile with the fork choice; when the profile is unknown, offer only current profile inheritance and never guess an alias. In independent and combined modes the primary and review roles fork the complete source context independently; in lazy mode the primary role forks it once. Recommend a fresh start for a long, multi-topic, or uncertain source session. Keep native session IDs opaque; never inspect provider-private storage or infer or fabricate an ID. Answer pending input from explicit user context when sufficient; otherwise ask the user. Never invent a material product decision.`;
 const ISSUE_REPORTING_INSTRUCTIONS = `Use unexpected_issue_report only when you, as the supervising client agent, explicitly conclude that Agent Runner behaved genuinely unexpectedly or contrary to its documented contract. Expected completion, exhausted configured budgets, usage limits, expected user pauses, documented environment blockers, and invalid user or configuration input are not reportable issues. Supply concise English Markdown deliberately; the server never collects or attaches logs, transcripts, prompts, environment values, credentials, secrets, or other diagnostics automatically.`;
 const GUIDANCE_INSTRUCTIONS =
   "Call guidance_read once before first managing a run for each project and follow the combined operator guide.";
@@ -390,16 +393,23 @@ function result(value) {
   };
 }
 
+const OWNERSHIP_FAILURE_MESSAGES = Object.freeze({
+  ERR_OWNED_LAUNCH_UNAVAILABLE:
+    "Native owned process launch is unavailable on this host; this request was refused before creating or dispatching a run.",
+});
+
 function ownershipFailureResult(error) {
   const ownershipDiagnostic = ownershipDiagnosticFrom(error);
   if (ownershipDiagnostic === null) return null;
+  const code =
+    typeof error.code === "string" && /^[A-Z0-9_]{1,64}$/u.test(error.code)
+      ? error.code
+      : "ERR_EXECUTION_PROCESS_UNVERIFIABLE";
   return {
     ...result({
-      code:
-        typeof error.code === "string" && /^[A-Z0-9_]{1,64}$/u.test(error.code)
-          ? error.code
-          : "ERR_EXECUTION_PROCESS_UNVERIFIABLE",
+      code,
       message:
+        OWNERSHIP_FAILURE_MESSAGES[code] ??
         "Execution ownership could not be verified. Use status and supported recovery before retrying.",
       ownershipDiagnostic,
     }),
@@ -677,6 +687,19 @@ function waitForClient(operation, signal) {
 }
 
 export function createMcpControlPlane(options = {}) {
+  const { launchCapabilityCheck } = options;
+  if (
+    launchCapabilityCheck !== undefined &&
+    typeof launchCapabilityCheck !== "function"
+  ) {
+    throw new TypeError("launchCapabilityCheck must be a function.");
+  }
+
+  async function assertLaunchCapability() {
+    assertOwnedLaunchAvailable();
+    await launchCapabilityCheck?.();
+  }
+
   const providers = options.providers ?? PROVIDER_REGISTRY;
   const detachedCompatibilityToken =
     options.detachedCompatibilityToken ?? DETACHED_RUNTIME_COMPATIBILITY_TOKEN;
@@ -1084,9 +1107,13 @@ export function createMcpControlPlane(options = {}) {
     if (existing?.status === "completed") {
       return existing.result;
     }
-    let boundary = existing
-      ? null
-      : await runner.validateBoundary(runnerStartInput(input));
+    let launchChecked = false;
+    let boundary = null;
+    if (!existing) {
+      await assertLaunchCapability();
+      launchChecked = true;
+      boundary = await runner.validateBoundary(runnerStartInput(input));
+    }
     const context = { runId: runIdFactory() };
     const action = await runStore.beginAction({
       ...identity,
@@ -1100,6 +1127,7 @@ export function createMcpControlPlane(options = {}) {
       const completedReceipt = { runId: reservedRunId };
       if (await completeReadyDispatch(action, completedReceipt))
         return completedReceipt;
+      if (!launchChecked) await assertLaunchCapability();
       let run;
       try {
         ({ run } = await inspectDetached(

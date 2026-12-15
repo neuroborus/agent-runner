@@ -16,6 +16,16 @@ remain in the owning documentation.
   callers recognize the refusal without parsing its message.
   [Native Platform](docs/architecture/runtime-ownership.md#native-platform)
 
+- **Ordinary starts require native owned launch.** Building on the host selector
+  and Windows adapter, Runner and MCP await a mandatory start gate and return
+  fixed guidance about the refused request. Completed receipts still replay,
+  and durable readiness still repairs a missing receipt. Windows support
+  remains development-only, with Job Objects, persistence and reparse support
+  outside this milestone.
+  [Runner lifecycle](docs/architecture/run-lifecycle.md) ·
+  [MCP dispatch](docs/architecture/mcp/dispatch.md#durable-actions-and-start-recovery) ·
+  [Ownership diagnostics](docs/architecture/recovery/ownership-diagnostics.md#bounded-ownership-failure-diagnostics)
+
 ## 2026-12-14
 
 - **Terminal review can stop on a frozen check it cannot accept.** A terminal

@@ -1259,7 +1259,9 @@ async function runCommand(
           ? error.code
           : "ERR_EXECUTION_PROCESS_UNVERIFIABLE";
       stderr.write(
-        `Execution ownership could not be verified (${code}). Use status and supported recovery before retrying.\n`,
+        code === "ERR_OWNED_LAUNCH_UNAVAILABLE"
+          ? "Native owned process launch is unavailable on this host (ERR_OWNED_LAUNCH_UNAVAILABLE); this request was refused before creating a run.\n"
+          : `Execution ownership could not be verified (${code}). Use status and supported recovery before retrying.\n`,
       );
     } else {
       stderr.write(

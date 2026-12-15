@@ -85,10 +85,17 @@ protocol version changes so mixed runtimes cannot exchange the new diagnostic.
 Runner results, CLI status/direct failures/recovery output and MCP status/wait
 or detached errors expose the same validated evidence. MCP tool errors preserve
 text JSON/structured-content parity; recovery stage/code/explanation and
-separate exit/signal observations keep their meanings. All five pipelines,
-including init, consume the common attempt publication without their own
-diagnostic vocabulary or workflow policy. Diagnostics grant no readiness,
-acceptance, replay, ownership release or foreign-run recovery authority.
+separate exit/signal observations keep their meanings. For direct ownership
+failures, the exact code `ERR_OWNED_LAUNCH_UNAVAILABLE` selects fixed CLI and MCP
+guidance about the current request. The CLI reports refusal before creating a
+run, and MCP reports refusal before creating or dispatching a run. Other
+codes retain the existing status and supported recovery guidance. See the
+[native launch assertion](../runtime-ownership.md#native-platform).
+
+All five pipelines, including init, consume the common attempt publication
+without their own diagnostic vocabulary or workflow policy. Diagnostics grant
+no readiness, acceptance, replay, ownership release or foreign-run recovery
+authority.
 Historical cause, raising site and Source-contract violation remain UNKNOWN;
 this deployment improves future discrimination only, without proving a
 historical fix or reproduction. Operator native acceptance is separate from

@@ -13,10 +13,21 @@ reconciled against the reserved run ID, current revision, submitted transcript
 hash, and execution lease before work is launched again.
 
 `run_start` persists the run before spawning `agent-run resume` as a detached
-child with no inherited standard streams. An incomplete start first loads its
-reserved run and validates the request paths against that run's frozen workspace
-selection. Current configuration is resolved only when creating a new run;
-changed defaults cannot change a reserved run's workspace or plan kind.
+child with no inherited standard streams. A fresh request awaits the
+[native owned-launch gate](../runtime-ownership.md#native-platform) before
+boundary preflight or action intent creation. Completed receipts replay whether
+found during the initial read or after acquiring the action. An incomplete
+intent with durable dispatch readiness completes the receipt without launching
+again. Any other request that has yet to pass the gate awaits it before
+inspecting the reserved run or creating or dispatching a run. Errors from the
+action read, action acquisition or readiness inspection keep their existing
+codes when raised before the gate. If the gate refuses a retry, the action is
+released without completing the receipt or changing its dispatch context.
+
+After the gate, an incomplete start loads its reserved run and validates the
+request paths against that run's frozen workspace selection. A reserved run
+keeps its workspace and plan kind despite changes to defaults. Current
+configuration is resolved only when creating a new run.
 `run_respond` atomically writes the
 identified answers, records their transcript hash in run state, then launches
 the same detached continuation. `run_resume` normally accepts only an action
