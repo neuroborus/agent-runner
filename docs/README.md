@@ -47,6 +47,7 @@ contract changes.
 | [`instruction-authoring` skill](../.agents/skills/instruction-authoring/SKILL.md)     | Concise role prompts, agent-governing instructions, and skills: necessary rules, narrowest owner with composed reuse, discoverable routes, preserved meaning, and honest limits                                        |
 | [`skill-authoring` skill](../.agents/skills/skill-authoring/SKILL.md)                 | Skill maintenance with bounded instruction files, preserved permissions, local validation, and independent author/reviewer iterations                                                                                  |
 | [`delegation` skill](../.agents/skills/delegation/SKILL.md)                           | Runner implementation authorship, repair/skill-task roles, safe supervision, isolated audits and authorized delivery                                                                                                   |
+| [`windows-network` skill](../.agents/skills/windows-network/SKILL.md)                 | Operating an authorized remote Windows host over pinned noninteractive SSH/SFTP from the local ignored `.env`                                                                                                          |
 
 ## Change gate
 

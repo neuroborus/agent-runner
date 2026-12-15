@@ -17,6 +17,7 @@ npm-debug.log*
 .env
 .env.*
 !.env.example
+/.agents/skills/windows-network/.env
 /.agent-runner.json
 /prepush.sh
 .claude/settings.local.json
