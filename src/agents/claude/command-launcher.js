@@ -32,6 +32,7 @@ import {
   createToolHome,
   nativeLauncherSource,
   projectionSource,
+  refusalSource,
   toolHomeArguments,
 } from "./projection.js";
 
@@ -297,9 +298,9 @@ const {
   resolve,
   sep,
 } = require("node:path");
-
+${refusalSource}
 const tokenName = ${JSON.stringify(CLAUDE_COMMAND_LAUNCHER_TOKEN)};
-if (process.env[tokenName] !== ${JSON.stringify(token)}) process.exit(125);
+if (process.env[tokenName] !== ${JSON.stringify(token)}) refuse(process.env[tokenName] === undefined ? "token_absent" : "token_mismatch");
 const access = ${JSON.stringify(access)};
 const directoryPolicy = ${JSON.stringify(directoryPolicy ?? null)};
 const cwd = ${JSON.stringify(cwd)};
@@ -323,7 +324,7 @@ const protectedEnvironmentNames = new Set(${JSON.stringify([
 ${projectionSource({ access, cwd, providerCwd, home, proof, injectHome: false, directoryPolicy, claudeWritablePaths, gitDirectories, privateDirectory: join(hiddenDirectory, "tmp"), socketStatisticsBinary, producerIdentity })}
 const producerDescriptors = {};
 let sourceArguments;
-try { sourceArguments = projectArguments(process.argv.slice(2), producerDescriptors); } catch { process.exit(125); }
+try { sourceArguments = projectArguments(process.argv.slice(2), producerDescriptors); } catch { refuse("projection"); }
 const validatedArguments = [];
 const presentUnsetEnvironmentNames = [];
 const environmentOperations = new Set();
@@ -331,9 +332,11 @@ const privateWorkspaceMasks = new Map();
 const readOnlyWorkspacePaths = new Set();
 const temporaryBindDescriptors = [];
 let index = 0;
+// Grammar refusals name the section being validated.
+let section = "grammar_prefix";
 
 function fail() {
-  process.exit(125);
+  refuse(section);
 }
 function take(expected) {
   if (sourceArguments[index] !== expected) fail();
@@ -621,6 +624,7 @@ for (
     !privateDestination(destination)
   ) fail();
 }
+section = "grammar_mounts";
 take("--ro-bind");
 take("/");
 take("/");
@@ -776,6 +780,7 @@ while (["--bind", "--ro-bind", "--tmpfs"].includes(sourceArguments[index])) {
     validatedArguments.push(operation, source, destination);
   }
 }
+section = "grammar_namespaces";
 take("--dev");
 take("/dev");
 take("--unshare-pid");
@@ -792,6 +797,7 @@ if (
 ) fail();
 index += 3;
 takeEnvironmentOperations();
+section = "grammar_command";
 if (sourceArguments[index] !== "--") fail();
 index += 1;
 const shell = takeValue();
@@ -811,7 +817,7 @@ const missingUnsetArguments = [...protectedEnvironmentNames]
   .filter((name) => !presentUnsetEnvironmentNames.includes(name))
   .flatMap((name) => ["--unsetenv", name]);
 const filterDescriptor = createSeccompDescriptor();
-if (filterDescriptor === undefined) fail();
+if (filterDescriptor === undefined) refuse("seccomp_filter");
 // Claude's info descriptor follows the filter and bind descriptors; its end
 // descriptor stays here, open until bubblewrap has exited.
 const infoDescriptors =
@@ -860,13 +866,13 @@ if (
   ]
     .map(closeDescriptor)
     .every(Boolean)
-) process.exit(125);
-if (
-  result === undefined ||
-  result.error !== undefined ||
-  result.signal !== null
-) process.exit(125);
-process.exit(result.status ?? 125);
+) refuse("cleanup");
+if (result === undefined || result.error !== undefined) refuse("bubblewrap_spawn");
+if (result.signal !== null) refuse("bubblewrap_signal");
+if (result.status === null) refuse("bubblewrap_status_missing");
+// Bubblewrap, the shell guard or the command may have returned 125.
+if (result.status === 125) refuse("child_status_125");
+process.exit(result.status);
 `;
 }
 

@@ -85,6 +85,29 @@ other allocation content stay hidden, and the tool HOME remains the read-only
 projection with private namespace-local scratch directories. The adapter
 retains directory authority for teardown.
 
+Each exit-125 path in both launchers and in the shell guard first writes one
+fixed line, `agent-runner-claude-command: refused stage=<stage>`, to its
+inherited standard error. The stage comes from the frozen
+`COMMAND_REFUSAL_STAGES` vocabulary in `src/agents/observations.js`:
+`token_absent` or `token_mismatch` for a missing or different launcher token;
+`projection` when the shared projection rejects ownership, live mount identity
+or argument parsing; `grammar_prefix`, `grammar_mounts`, `grammar_namespaces`
+or `grammar_command` for the Runner-boundary grammar section that refused,
+whether on argument shape or on filesystem and ownership state;
+`seccomp_filter`, `bubblewrap_spawn`, `bubblewrap_signal` or
+`bubblewrap_status_missing` for that launcher step; `cleanup` when a descriptor
+close failed after the spawn attempt, which leaves the spawn outcome unknown;
+`child_status_125` when bubblewrap returned 125, which bubblewrap, the guard or
+the command may have produced; and `shell_proof_absent` or
+`shell_proof_mismatch` when a shell guard found no proof or another value. Any
+other child status passes through unmarked, and successful commands produce
+identical output. The line carries no path, token, proof, environment value,
+argument, payload or errno text. The write is best effort and pipe-safe:
+launchers ignore its failure and the guard writes from a subshell that ignores
+`SIGPIPE`, so it never changes the exit status. It grants nothing, a missing
+line proves nothing, and command output can imitate it, so it names a reported
+predicate rather than the subprocess that wrote it.
+
 ## Authenticated Launcher Grammar
 
 The authenticated launcher accepts one closed Claude bubblewrap grammar: the

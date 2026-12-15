@@ -45,8 +45,27 @@ export async function createToolHome(directory) {
 export const CLAUDE_COMMAND_SHELL_PROOF =
   "AGENT_RUNNER_CLAUDE_COMMAND_SHELL_PROOF";
 
+// Every refusal names its fixed stage on the inherited stderr. The write is
+// best effort and can never change the exit, so a missing line proves nothing.
+const COMMAND_REFUSAL_PREFIX = "agent-runner-claude-command: refused stage=";
+
+// Generated launchers bind writeSync from node:fs before this source.
+export const refusalSource = `
+function refuse(stage) {
+  try {
+    writeSync(2, ${JSON.stringify(COMMAND_REFUSAL_PREFIX)} + stage + "\\n");
+  } catch {}
+  process.exit(125);
+}
+`;
+
 function shellWord(value) {
   return `'${value.replaceAll("'", `'\\''`)}'`;
+}
+
+// The subshell ignores SIGPIPE, so a vanished reader cannot change the exit.
+function shellRefusal(stage) {
+  return `( trap '' PIPE; printf '%s\\n' ${shellWord(COMMAND_REFUSAL_PREFIX + stage)} >&2 ) || :`;
 }
 
 export async function createCommandShell(home, shell, proof) {
@@ -54,10 +73,18 @@ export async function createCommandShell(home, shell, proof) {
   await mkdir(directory, { mode: 0o700 });
   // Claude derives the shell kind from the selected path.
   const path = join(directory, basename(shell));
+  const proofName = CLAUDE_COMMAND_SHELL_PROOF;
   await writeFile(
     path,
     "#!/bin/sh\n" +
-      `[ "\${${CLAUDE_COMMAND_SHELL_PROOF}-}" = ${shellWord(proof)} ] || exit 125\n` +
+      `if [ "\${${proofName}-}" != ${shellWord(proof)} ]; then\n` +
+      `  if [ -z "\${${proofName}+set}" ]; then\n` +
+      `    ${shellRefusal("shell_proof_absent")}\n` +
+      "  else\n" +
+      `    ${shellRefusal("shell_proof_mismatch")}\n` +
+      "  fi\n" +
+      "  exit 125\n" +
+      "fi\n" +
       `exec ${shellWord(shell)} "$@"\n`,
     { mode: 0o500, flag: "wx" },
   );
@@ -543,9 +570,12 @@ export function nativeLauncherSource({
 }) {
   return `#!${process.execPath}
 const { spawnSync } = require("node:child_process");
-const { closeSync } = require("node:fs");
-if (process.env[${JSON.stringify(tokenName)}] !== ${JSON.stringify(token)}) process.exit(125);
+const { closeSync, writeSync } = require("node:fs");
+${refusalSource}
+const tokenName = ${JSON.stringify(tokenName)};
+if (process.env[tokenName] !== ${JSON.stringify(token)}) refuse(process.env[tokenName] === undefined ? "token_absent" : "token_mismatch");
 ${projectionSource({ access, cwd, providerCwd, home, proof, directoryPolicy, claudeWritablePaths, gitDirectories, privateDirectory, socketStatisticsBinary, producerIdentity })}
+let stage = "projection";
 try {
   const descriptors = {};
   const args = projectArguments(process.argv.slice(2), descriptors);
@@ -554,13 +584,20 @@ try {
   // Child descriptor 3 carries only the info descriptor. The end descriptor
   // stays here, open until bubblewrap has exited.
   const info = descriptors.info === undefined ? [] : [descriptors.info];
+  stage = "bubblewrap_spawn";
   const result = spawnSync(
     ${JSON.stringify(bubblewrapBinary)},
     [...(info.length === 0 ? [] : ["--info-fd", "3"]), ...args],
     { env, stdio: ["inherit", "inherit", "inherit", ...info] },
   );
+  stage = "cleanup";
   for (const descriptor of Object.values(descriptors)) closeSync(descriptor);
-  process.exit(result.error || result.signal ? 125 : result.status ?? 125);
-} catch { process.exit(125); }
+  if (result.error) refuse("bubblewrap_spawn");
+  if (result.signal) refuse("bubblewrap_signal");
+  if (result.status === null) refuse("bubblewrap_status_missing");
+  // Bubblewrap, the shell guard or the command may have returned 125.
+  if (result.status === 125) refuse("child_status_125");
+  process.exit(result.status);
+} catch { refuse(stage); }
 `;
 }

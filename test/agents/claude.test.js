@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
 import {
   access,
   chmod,
@@ -58,6 +59,7 @@ import {
   STRUCTURED_OUTPUT_FAILURE_CLASS,
   normalizeAdapterFailure,
 } from "../../src/agents/index.js";
+import { COMMAND_REFUSAL_STAGES } from "../../src/agents/observations.js";
 import { planExecutionPipeline } from "../../pipelines/plan-execution/src/index.js";
 import { createFixture as createExecutionFixture } from "../../pipelines/plan-execution/test/support/index.js";
 
@@ -1261,6 +1263,185 @@ test("rejects unsafe directory outputs during storage allocation and launcher ad
     await assert.rejects(readFile(fake.logPath), { code: "ENOENT" });
     assert.equal(await readFile(external, "utf8"), "External.\n");
   }
+});
+
+function refusal(stage) {
+  return `agent-runner-claude-command: refused stage=${stage}\n`;
+}
+
+async function processOutcome(file, argumentsList, env) {
+  try {
+    const { stdout, stderr } = await executeFile(file, argumentsList, {
+      env,
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+    return { code: 0, stdout, stderr };
+  } catch ({ code, stdout, stderr }) {
+    return { code, stdout, stderr };
+  }
+}
+
+// A gate shell holds the target until the reader of its standard error has
+// closed, so the target's refusal write always meets a broken pipe.
+async function closedReaderStatus(file, argumentsList, env) {
+  const child = spawn(
+    "/bin/sh",
+    ["-c", 'read -r _ && exec "$@"', "sh", file, ...argumentsList],
+    { env, stdio: ["pipe", "ignore", "pipe"] },
+  );
+  child.stderr.destroy();
+  await once(child.stderr, "close");
+  child.stdin.end("\n");
+  const [code] = await once(child, "exit");
+  return code;
+}
+
+const REFUSE_CALL = /\brefuse\((.*)$/gmu;
+const QUOTED = /"([^"\n]*)"/gu;
+const STAGE_ASSIGNMENT = /\b(?:section|stage) = "([^"\n]*)"/gu;
+const SHELL_STAGE = /stage=([^'"\n]*)'/gu;
+
+// Every complete literal a generated source passes to refuse, assigns as the
+// current stage or section, or prints after the fixed shell prefix.
+function refusalStageLiterals(source) {
+  const stages = [];
+  for (const [, call] of source.matchAll(REFUSE_CALL))
+    for (const [, stage] of call.matchAll(QUOTED)) stages.push(stage);
+  for (const pattern of [STAGE_ASSIGNMENT, SHELL_STAGE])
+    for (const [, stage] of source.matchAll(pattern)) stages.push(stage);
+  return stages;
+}
+
+test("names fixed command refusal stages without changing exits or output", async (t) => {
+  const proof = "AGENT_RUNNER_CLAUDE_COMMAND_SHELL_PROOF";
+  const stages = new Set();
+  for (const nativeSandbox of [true, "nested-denied"]) {
+    const native = nativeSandbox === true;
+    const directory = await directoryWorkspace(t);
+    const fake = await createFakeBubblewrap(t);
+    let checked = false;
+    const fixture = createFixture({
+      nativeSandbox,
+      env: {
+        HOME: directory.root,
+        CLAUDE_CODE_SHELL: "/bin/bash",
+        AGENT_RUNNER_FAKE_BWRAP_NATIVE: native ? "1" : "0",
+        AGENT_RUNNER_FAKE_BWRAP_LOG: fake.logPath,
+        PATH: `${fake.directory}${delimiter}${process.env.PATH ?? ""}`,
+      },
+      async handle({ call }) {
+        if (call.file !== "claude" || !call.argumentsList.includes("-p"))
+          return;
+        const env = call.options.env;
+        const launcher = call.commandLauncherPath;
+        const launch = (argumentsList, environment) =>
+          processOutcome(launcher, argumentsList, environment);
+        const args = directoryCommandArguments(directory, native);
+        const unauthenticated = { ...env };
+        delete unauthenticated[COMMAND_LAUNCHER_TOKEN];
+        // Exact lines name no launcher path, cwd, token, proof or argument.
+        assert.deepEqual(await launch(args, unauthenticated), {
+          code: 125,
+          stdout: "",
+          stderr: refusal("token_absent"),
+        });
+        if (native) {
+          await assert.rejects(access(fake.logPath), { code: "ENOENT" });
+          for (const status of [125, 0]) {
+            const reported = {
+              ...env,
+              AGENT_RUNNER_FAKE_BWRAP_STATUS: String(status),
+            };
+            assert.deepEqual(await launch(args, reported), {
+              code: status,
+              stdout: "agent-runner-claude-isolation-ok",
+              stderr: status === 125 ? refusal("child_status_125") : "",
+            });
+          }
+        } else {
+          const wrongToken = {
+            ...env,
+            [COMMAND_LAUNCHER_TOKEN]: "wrong-token",
+          };
+          assert.deepEqual(await launch(args, wrongToken), {
+            code: 125,
+            stdout: "",
+            stderr: refusal("token_mismatch"),
+          });
+          assert.deepEqual(await launch(args.with(-2, "-x"), env), {
+            code: 125,
+            stdout: "",
+            stderr: refusal("grammar_command"),
+          });
+          assert.equal(
+            await closedReaderStatus(launcher, args, unauthenticated),
+            125,
+          );
+          await assert.rejects(access(fake.logPath), { code: "ENOENT" });
+          const executing = {
+            ...env,
+            AGENT_RUNNER_FAKE_BWRAP_EXECUTE_PAYLOAD: "1",
+          };
+          const failing = args.with(-1, "exit 125");
+          assert.deepEqual(await launch(failing, executing), {
+            code: 125,
+            stdout: "",
+            stderr: refusal("child_status_125"),
+          });
+          assert.deepEqual(await launch(args.with(-1, "exit 0"), executing), {
+            code: 0,
+            stdout: "",
+            stderr: "",
+          });
+        }
+        const shell = env.CLAUDE_CODE_SHELL;
+        const command = ["-c", "printf ran"];
+        const runShell = (environment) =>
+          processOutcome(shell, command, environment);
+        const unproved = { ...env };
+        delete unproved[proof];
+        assert.deepEqual(await runShell(unproved), {
+          code: 125,
+          stdout: "",
+          stderr: refusal("shell_proof_absent"),
+        });
+        const wrongProof = {
+          ...unproved,
+          [proof]: "wrong-proof",
+        };
+        assert.deepEqual(await runShell(wrongProof), {
+          code: 125,
+          stdout: "",
+          stderr: refusal("shell_proof_mismatch"),
+        });
+        assert.equal(await closedReaderStatus(shell, command, unproved), 125);
+        assert.deepEqual(await runShell(env), {
+          code: 0,
+          stdout: "ran",
+          stderr: "",
+        });
+        for (const path of [launcher, shell]) {
+          const source = await readFile(path, "utf8");
+          for (const stage of refusalStageLiterals(source)) {
+            assert.ok(COMMAND_REFUSAL_STAGES.includes(stage), stage);
+            stages.add(stage);
+          }
+        }
+        checked = true;
+      },
+    });
+    await fixture.adapter.run(
+      request({
+        cwd: directory.cwd,
+        workspacePolicy: directory.workspacePolicy,
+      }),
+    );
+    assert.equal(checked, true);
+  }
+  // Both generated launchers and the shell guard use only the shared stages,
+  // and together they reach every one.
+  assert.deepEqual([...stages].sort(), [...COMMAND_REFUSAL_STAGES].sort());
 });
 
 test("accepts missing nested directory artifact and state exclusions without creating them", async (t) => {

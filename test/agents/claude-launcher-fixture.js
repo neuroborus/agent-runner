@@ -231,7 +231,8 @@ export async function createFakeBubblewrap(t, beforeRemove = () => {}) {
         `}\n` +
         `if (process.env.AGENT_RUNNER_FAKE_BWRAP_NATIVE === "1") {\n` +
         `  appendFileSync(process.env.AGENT_RUNNER_FAKE_BWRAP_LOG, JSON.stringify(args) + "\\n");\n` +
-        `  writeSync(1, "agent-runner-claude-isolation-ok"); process.exit(0);\n` +
+        `  writeSync(1, "agent-runner-claude-isolation-ok");\n` +
+        `  process.exit(Number(process.env.AGENT_RUNNER_FAKE_BWRAP_STATUS ?? 0));\n` +
         `}\n` +
         `const seccompIndex = args.indexOf("--seccomp");\n` +
         `if (seccompIndex === -1 || args[seccompIndex + 1] !== "3" || ` +

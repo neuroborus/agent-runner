@@ -24,6 +24,26 @@ const FIELDS = Object.freeze([
   "compactions",
   "factsIncomplete",
 ]);
+// Fixed predicates a provider command launcher or shell guard names when it
+// refuses a command. A reported stage grants nothing and a missing one proves
+// nothing; command output can imitate either.
+export const COMMAND_REFUSAL_STAGES = Object.freeze([
+  "token_absent",
+  "token_mismatch",
+  "projection",
+  "grammar_prefix",
+  "grammar_mounts",
+  "grammar_namespaces",
+  "grammar_command",
+  "seccomp_filter",
+  "bubblewrap_spawn",
+  "bubblewrap_signal",
+  "bubblewrap_status_missing",
+  "cleanup",
+  "child_status_125",
+  "shell_proof_absent",
+  "shell_proof_mismatch",
+]);
 export const isObservationCount = (value) =>
   Number.isSafeInteger(value) && value >= 0;
 

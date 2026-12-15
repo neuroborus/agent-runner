@@ -132,6 +132,10 @@ The slow launcher suite models a non-file override by removing the shell proof
 as Claude's credential denial would. The generated shell refuses the command
 without writing its payload marker, permits Claude's unsandboxed use, and runs
 the payload through the authenticated launcher.
+A fast refusal-stage case runs both launchers and the generated shell for a
+directory turn. It requires each refusal's exact fixed stderr line, exit 125
+behind a closed stderr reader, a passed-through status 0 with empty stderr, and
+only shared vocabulary stages in the generated sources.
 Directory-probe simulations execute the generated probe script against the
 same mount view. A read-only fallback turn proves that Claude's existing
 owner-only temporary self-bind follows the private `/tmp` and `/run` mounts

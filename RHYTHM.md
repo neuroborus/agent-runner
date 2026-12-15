@@ -7,6 +7,15 @@ remain in the owning documentation.
 
 ## 2026-12-15
 
+- **Claude command refusals name their fixed stage.** A real Claude Worker turn
+  saw both `true` and a Git status command exit 125 without output, and many
+  launcher and shell-guard predicates return that status. Each refusal now
+  writes one redacted best-effort line naming its stage from a frozen shared
+  vocabulary, so a later observation can narrow the predicate. Exits, child
+  status pass-through, successful output and every sandbox and authorization
+  check are unchanged; a marker grants nothing and its absence proves nothing.
+  [Claude isolation](docs/architecture/providers/claude-isolation.md#linux-policy-selection)
+
 - **Both platform facades use one explicit host selector.** Windows selects its
   own adapter, and every other host keeps the Linux adapter and its launch
   guards. The early bootstrap loads only standard-library process facts. On
