@@ -7,6 +7,19 @@ remain in the owning documentation.
 
 ## 2026-12-15
 
+- **Windows gains a private Job Object launcher primitive.** Node can create a
+  process only from a pathname, so instead of staging a helper the launcher
+  runs a fixed in-memory kernel32 host on inbox Windows PowerShell. It binds
+  the host to the kernel-resolved Windows directory. The host creates nothing
+  until the parent confirms that it received the host's `ready` frame. It
+  creates the target suspended inside a kill-on-close job without breakaway or
+  inherited handles, and it
+  proves retirement only from retained handles and job accounting. The
+  JavaScript seam validates every frame against its command history and never
+  infers cleanup from PID absence. Production starts, owner registration and
+  recovery stay unchanged, and native acceptance is operator-owned on Windows.
+  [Native Platform](docs/architecture/runtime-ownership.md#native-platform)
+
 - **Both platform facades use one explicit host selector.** Windows selects its
   own adapter, and every other host keeps the Linux adapter and its launch
   guards. The early bootstrap loads only standard-library process facts. On

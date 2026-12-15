@@ -130,6 +130,38 @@ Source-contract violation remain UNKNOWN. Live-model smoke remains opt-in.
 Activation and default concurrent MCP acceptance remain separate operator
 delivery work after these gates.
 
+## Windows Job Object launcher acceptance
+
+`test/platform/windows-job.test.js` owns the
+[private launcher primitive](../architecture/runtime-ownership.md#windows-job-object-launcher).
+On Linux, `npm run check` runs only its portable cases: the refusal before any
+spawn off Windows x64 and the command-line quoting rules. The native case is
+skipped there, and Linux results carry no native credit.
+
+After the verified commit, the supervising operator runs the native case on the
+Windows 11 x64 checkout at that commit with Node 24.13.0, from the repository
+root. It needs no credentials, provider account or installation. Its only
+network use is loopback ping. Do not use `scripts/test.js` on Windows, because
+its executable-storage probe is POSIX-only.
+
+```bash
+node --test --test-reporter=spec test/platform/windows-job.test.js
+```
+
+One fixture runs three launches of an inbox Windows PowerShell payload. The
+payload starts a long loopback ping and only then writes a nonce effect. A
+`before-create` launch must refuse at stage `create` with no retirement. An
+`after-create` launch must report a retired, never-resumed primary that the
+launcher terminated. Neither may leave the effect. The released launch must
+reject a second release, produce the exact nonce within 10 s and report exactly
+one ping member. Stopping it must settle with the original primary and that
+ping both terminated by the launcher, and with no truncated or capped
+membership. The fixture is removed only after verified retirement.
+
+The native case must pass. On Windows, each of these is a FAIL: a skipped native
+case, a `host` refusal, a `host-start` outcome or invalid output before `ready`.
+An unrun case stays NOT_RUN.
+
 ## Live providers
 
 Live provider tests remain opt-in as described in the repository README. Normal

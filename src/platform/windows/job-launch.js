@@ -1,0 +1,775 @@
+// Private Windows Job Object launcher primitive. It starts the in-memory
+// native host on inbox Windows PowerShell from the kernel-resolved Windows
+// directory and validates every host frame. It never infers cleanup from PID
+// absence, a snapshot or an unsuccessful probe, and it adds no durable
+// identity or recovery proof.
+import { spawn as spawnChild } from "node:child_process";
+import { lstatSync, realpathSync } from "node:fs";
+import { win32 } from "node:path";
+
+import { createOwnershipDiagnostic } from "../ownership-diagnostic.js";
+import {
+  BOOTSTRAP_SCRIPT,
+  HOST_SCRIPT,
+  JOB_LIMIT_FLAGS,
+  MAX_JOB_MEMBERS,
+  TERMINATION_CODE,
+} from "./job-host.js";
+
+const FRAME_LIMIT = 256 * 1024;
+const LAUNCH_BOUND_MS = 15_000;
+const COMMAND_BOUND_MS = 10_000;
+const RETIRE_BOUND_MS = 10_000;
+const KILL_BOUND_MS = 5_000;
+const COMMAND_LINE_LIMIT = 32_766;
+const MAX_UNVERIFIED = 2 ** 31 - 1;
+// `\SystemRoot` is the kernel object-manager link to the installed Windows directory.
+const SYSTEM_ROOT_LINK = "\\\\?\\GLOBALROOT\\SystemRoot";
+const DRIVE_PATH = /^[A-Za-z]:\\/u;
+// Drive-rooted or fully qualified UNC (`\\server\share`); device paths such
+// as `\\?\` and `\\.\` and drive-relative paths are refused.
+const ABSOLUTE_PATH = /^(?:[A-Za-z]:\\|\\\\[^\\?.][^\\]*\\[^\\]+)/u;
+const TEST_FAILURES = new Set([undefined, "before-create", "after-create"]);
+const SETUP_STAGES = new Set(["job", "limits", "create"]);
+const INVALID = "parent-invalid-frame";
+const UNPROVEN = "parent-missing-descendant-proof";
+const MEMBER_FIELDS = ["id", "pid", "image", "imageOmitted"];
+const RETIRED_MEMBER_FIELDS = [
+  ...MEMBER_FIELDS,
+  "exitCode",
+  "exitedBeforeStop",
+];
+const RETIREMENT_FIELDS = [
+  "resume",
+  "terminationCode",
+  "activeProcesses",
+  "totalProcesses",
+  "truncated",
+  "capped",
+  "unverified",
+  "members",
+];
+
+function ownedError(message, code, site, details = {}) {
+  return Object.assign(new Error(message), {
+    code,
+    ownershipDiagnostic: createOwnershipDiagnostic(site),
+    ...details,
+  });
+}
+
+function unverifiable(message, site, details) {
+  return ownedError(
+    message,
+    "ERR_EXECUTION_PROCESS_UNVERIFIABLE",
+    site,
+    details,
+  );
+}
+
+function setupError(message, details) {
+  return ownedError(message, "ERR_WINDOWS_JOB_SETUP", "launcher-setup", {
+    retirement: null,
+    ...details,
+  });
+}
+
+function stateError(reason) {
+  return Object.assign(
+    new Error(`Windows Job Object command refused: ${reason}.`),
+    { code: "ERR_WINDOWS_JOB_STATE", reason },
+  );
+}
+
+function text(value, name) {
+  if (
+    typeof value !== "string" ||
+    value.includes("\0") ||
+    !value.isWellFormed()
+  )
+    throw new TypeError(`${name} must be a well-formed string without NUL.`);
+  return value;
+}
+
+function absolutePath(value, name) {
+  if (!ABSOLUTE_PATH.test(text(value, name)))
+    throw new TypeError(`${name} must be an absolute drive or UNC path.`);
+  return value;
+}
+
+const isUint32 = (value) =>
+  Number.isInteger(value) && value >= 0 && value <= 0xffff_ffff;
+
+function exact(value, fields) {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    Object.keys(value).length === fields.length &&
+    fields.every((field) => Object.hasOwn(value, field))
+  );
+}
+
+function parseFrame(source) {
+  const frame = JSON.parse(source);
+  // JSON.parse has checked the grammar. Scan complete string tokens and
+  // object boundaries to catch keys it would otherwise silently overwrite.
+  const keys = [];
+  for (const [token, colon] of source.matchAll(
+    /"(?:[^"\\]|\\.)*"(\s*:)?|[{}]/gu,
+  )) {
+    if (token === "{") keys.push(new Set());
+    else if (token === "}") keys.pop();
+    else if (colon !== undefined) {
+      const key = JSON.parse(token.slice(0, -colon.length));
+      const current = keys.at(-1);
+      if (current.has(key)) throw new SyntaxError("Duplicate frame key.");
+      current.add(key);
+    }
+  }
+  return frame;
+}
+
+function quoteArgument(argument) {
+  if (argument !== "" && !/[ \t\n\v"]/u.test(argument)) return argument;
+  let quoted = '"';
+  let backslashes = 0;
+  for (const character of argument) {
+    if (character === "\\") {
+      backslashes += 1;
+      continue;
+    }
+    quoted +=
+      character === '"'
+        ? `${"\\".repeat(backslashes * 2 + 1)}"`
+        : `${"\\".repeat(backslashes)}${character}`;
+    backslashes = 0;
+  }
+  return `${quoted}${"\\".repeat(backslashes * 2)}"`;
+}
+
+// Follows the CommandLineToArgvW and Microsoft C runtime parsing rules.
+// Windows paths cannot contain quotes, so the program is only wrapped.
+export function quoteWindowsCommandLine(file, args) {
+  if (text(file, "file") === "" || file.includes('"'))
+    throw new TypeError("file must be a nonempty path without quotes.");
+  if (!Array.isArray(args)) throw new TypeError("args must be an array.");
+  const program = /\s/u.test(file) ? `"${file}"` : file;
+  return [
+    program,
+    ...args.map((argument) => quoteArgument(text(argument, "argument"))),
+  ].join(" ");
+}
+
+// Windows names are case-insensitive, and CreateProcessW expects the block
+// sorted by name.
+function environmentEntries(env) {
+  if (env === null || typeof env !== "object" || Array.isArray(env))
+    throw new TypeError("env must be an object.");
+  const names = new Set();
+  return Object.entries(env)
+    .map(([name, value]) => {
+      if (text(name, "environment name") === "" || name.includes("="))
+        throw new TypeError("environment names must be nonempty without '='.");
+      text(value, "environment value");
+      const folded = name.toUpperCase();
+      if (names.has(folded))
+        throw new TypeError("environment names must differ ignoring case.");
+      names.add(folded);
+      return [folded, `${name}=${value}`];
+    })
+    .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+    .map(([, entry]) => entry);
+}
+
+function jobRequest(file, args, { cwd, env, testFailure }) {
+  const commandLine = quoteWindowsCommandLine(absolutePath(file, "file"), args);
+  if (commandLine.length > COMMAND_LINE_LIMIT)
+    throw new TypeError("The command line exceeds the Windows limit.");
+  absolutePath(cwd, "cwd");
+  if (!TEST_FAILURES.has(testFailure))
+    throw new TypeError("testFailure is invalid.");
+  return {
+    file,
+    commandLine,
+    cwd,
+    env: environmentEntries(env),
+    ...(testFailure === undefined ? {} : { testFailure }),
+  };
+}
+
+// Ignores SystemRoot, WINDIR and every other environment value.
+export function resolveWindowsDirectory() {
+  const directory = realpathSync.native(SYSTEM_ROOT_LINK);
+  if (!DRIVE_PATH.test(directory) || !lstatSync(directory).isDirectory())
+    throw new Error("The Windows directory link is not a drive directory.");
+  return directory;
+}
+
+function resolveHost() {
+  const windowsDirectory = resolveWindowsDirectory();
+  const path = win32.join(
+    windowsDirectory,
+    "System32",
+    "WindowsPowerShell",
+    "v1.0",
+    "powershell.exe",
+  );
+  // A reparse point anywhere on the path changes the final path; letter case
+  // alone does not on Windows.
+  if (
+    realpathSync.native(path).toUpperCase() !== path.toUpperCase() ||
+    !lstatSync(path).isFile()
+  )
+    throw new Error("The Windows PowerShell host path is redirected.");
+  return { path, windowsDirectory };
+}
+
+function within(promise, milliseconds) {
+  let timer;
+  return Promise.race([
+    promise.then(() => true),
+    new Promise((resolve) => {
+      timer = setTimeout(resolve, milliseconds, false);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+function frozenMembers(members) {
+  return Object.freeze(members.map((member) => Object.freeze({ ...member })));
+}
+
+function frozenRetirement(retirement) {
+  return Object.freeze({
+    ...retirement,
+    members: frozenMembers(retirement.members),
+  });
+}
+
+export async function launchJobProcess(
+  file,
+  args,
+  { cwd, env, spawn = spawnChild, testFailure } = {},
+) {
+  if (process.platform !== "win32" || process.arch !== "x64")
+    throw unverifiable(
+      "Windows Job Object launch requires a Windows x64 host.",
+      "launcher-setup",
+    );
+  const request = jobRequest(file, args, { cwd, env, testFailure });
+  if (typeof spawn !== "function")
+    throw new TypeError("spawn must be a function.");
+  let host;
+  try {
+    host = resolveHost();
+  } catch (cause) {
+    throw unverifiable(
+      "The Windows PowerShell host could not be bound.",
+      "launcher-setup",
+      { cause },
+    );
+  }
+  let child;
+  try {
+    child = spawn(
+      host.path,
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-EncodedCommand",
+        Buffer.from(BOOTSTRAP_SCRIPT, "utf16le").toString("base64"),
+      ],
+      {
+        env: { SystemRoot: host.windowsDirectory },
+        shell: false,
+        stdio: ["pipe", "pipe", "ignore"],
+        windowsHide: true,
+      },
+    );
+  } catch (cause) {
+    throw unverifiable(
+      "The Windows PowerShell host did not start.",
+      "launcher-setup",
+      { cause },
+    );
+  }
+  return superviseHost(child, request);
+}
+
+function superviseHost(child, request) {
+  // Preserve a BOM so the JSON parser rejects it as invalid frame syntax.
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  const known = new Map();
+  let membership = { truncated: false, capped: false, unverified: 0 };
+  let spawned = false;
+  let spawnFailure = null;
+  let exited = false;
+  let exit = null;
+  let buffered = Buffer.alloc(0);
+  let receivedBytes = 0;
+  let stdoutEnded = false;
+  let streamFailed = false;
+  let killed = false;
+  let invalidSite = null;
+  let ready = false;
+  let custodyPid = null;
+  let terminal = null;
+  let releaseSent = false;
+  let released = false;
+  let stopSent = false;
+  let awaiting = null;
+  let pending = null;
+  let retiring = false;
+  let retirement = null;
+  let notifyClose;
+  const closed = new Promise((resolve) => {
+    notifyClose = resolve;
+  });
+
+  function waiter(resolve, reject, bound) {
+    const entry = { resolve, reject };
+    entry.timer = setTimeout(() => {
+      if (pending === entry) abandon();
+    }, bound);
+    return entry;
+  }
+
+  function settlePending(value) {
+    const entry = pending;
+    pending = null;
+    if (entry === null) return;
+    clearTimeout(entry.timer);
+    entry.resolve(value);
+  }
+
+  // The exchange cannot complete: retire first, then reject with the
+  // classified outcome.
+  function abandon() {
+    const entry = pending;
+    pending = null;
+    if (entry === null) {
+      retire();
+      return;
+    }
+    clearTimeout(entry.timer);
+    retire().then(
+      () =>
+        entry.reject(
+          unverifiable(
+            "The Windows Job Object host did not complete the exchange.",
+            INVALID,
+          ),
+        ),
+      entry.reject,
+    );
+  }
+
+  function invalid(site) {
+    invalidSite ??= site;
+    abandon();
+  }
+
+  function retire() {
+    if (retirement === null) {
+      retiring = true;
+      const entry = pending;
+      pending = null;
+      if (entry !== null) {
+        clearTimeout(entry.timer);
+        entry.reject(stateError("retiring"));
+      }
+      retirement = drain();
+      retirement.catch(() => {});
+    }
+    return retirement;
+  }
+
+  async function drain() {
+    if (spawnFailure !== null)
+      throw unverifiable(
+        "The Windows PowerShell host did not start.",
+        "launcher-setup",
+        { cause: spawnFailure },
+      );
+    if (terminal === null && exit === null) {
+      stopSent = true;
+      // A failed write does not justify a kill; the drain continues.
+      try {
+        child.stdin.end("stop\n");
+      } catch {}
+    }
+    if (!(await within(closed, RETIRE_BOUND_MS))) {
+      if (!exited) {
+        killed = true;
+        try {
+          child.kill();
+        } catch {}
+      }
+      if (!(await within(closed, KILL_BOUND_MS)))
+        throw unverifiable(
+          "The Windows Job Object host did not close.",
+          "parent-termination-deadline",
+        );
+    }
+    return classify();
+  }
+
+  function classify() {
+    const rejectAt = (site) =>
+      Promise.reject(
+        unverifiable("The Windows Job Object host outcome is invalid.", site),
+      );
+    if (streamFailed || !stdoutEnded) return rejectAt(INVALID);
+    // The host creates nothing before the parent confirms a received ready
+    // frame, so a complete empty drain proves that no target was created. The
+    // cause is not attributed.
+    if (receivedBytes === 0)
+      return Promise.reject(
+        setupError("The Windows Job Object host produced no output.", {
+          stage: "host-start",
+          cause: "unidentified",
+        }),
+      );
+    if (killed) return rejectAt(INVALID);
+    if (invalidSite !== null) return rejectAt(invalidSite);
+    if (terminal === null || exit.signal !== null) return rejectAt(INVALID);
+    const { frame, retirement: receipt } = terminal;
+    if (frame.type === "refused" && exit.code === 0)
+      return Promise.reject(
+        setupError("The Windows Job Object host refused setup.", {
+          stage: frame.stage,
+          error: frame.error,
+          ...(Object.hasOwn(frame, "reason") ? { reason: frame.reason } : {}),
+        }),
+      );
+    if (frame.type === "failed" && exit.code === 0)
+      return Promise.reject(
+        setupError("The Windows Job Object setup failed and was retired.", {
+          stage: frame.stage,
+          error: frame.error,
+          retirement: receipt,
+        }),
+      );
+    if (frame.type === "settled" && exit.code === 0) return receipt;
+    if (frame.type === "unsettled" && exit.code === 1)
+      return Promise.reject(
+        unverifiable(
+          "The Windows Job Object retirement is unproven.",
+          frame.reason === "deadline"
+            ? "parent-termination-deadline"
+            : UNPROVEN,
+          { stage: frame.stage, reason: frame.reason, resume: frame.resume },
+        ),
+      );
+    return rejectAt(INVALID);
+  }
+
+  function expectedResume(releaseFailed) {
+    if (!releaseSent) return "not-attempted";
+    if (released) return "resumed";
+    return releaseFailed ? "uncertain" : null;
+  }
+
+  // Returns a failure site, or null after recording the cumulative members.
+  function checkMembers({ members, capped }, retired) {
+    if (
+      !Array.isArray(members) ||
+      members.length === 0 ||
+      members.length > MAX_JOB_MEMBERS ||
+      (capped && members.length !== MAX_JOB_MEMBERS)
+    )
+      return UNPROVEN;
+    const ids = new Map();
+    for (const member of members) {
+      if (
+        !exact(member, retired ? RETIRED_MEMBER_FIELDS : MEMBER_FIELDS) ||
+        !Number.isInteger(member.id) ||
+        member.id < 0 ||
+        member.id >= MAX_JOB_MEMBERS ||
+        ids.has(member.id) ||
+        !isUint32(member.pid) ||
+        member.pid === 0 ||
+        member.imageOmitted !== (member.image === null) ||
+        (member.image !== null && typeof member.image !== "string") ||
+        (retired &&
+          (!isUint32(member.exitCode) ||
+            typeof member.exitedBeforeStop !== "boolean"))
+      )
+        return UNPROVEN;
+      ids.set(member.id, member.pid);
+    }
+    if (
+      !ids.has(0) ||
+      (custodyPid !== null && ids.get(0) !== custodyPid) ||
+      [...known].some(([id, pid]) => ids.get(id) !== pid)
+    )
+      return UNPROVEN;
+    for (const [id, pid] of ids) known.set(id, pid);
+    return null;
+  }
+
+  function checkMembership(value) {
+    return (
+      typeof value.truncated === "boolean" &&
+      typeof value.capped === "boolean" &&
+      Number.isInteger(value.unverified) &&
+      value.unverified >= membership.unverified &&
+      value.unverified <= MAX_UNVERIFIED &&
+      (!membership.truncated || value.truncated) &&
+      (!membership.capped || value.capped)
+    );
+  }
+
+  function checkRetirement(value, releaseFailed) {
+    if (!exact(value, RETIREMENT_FIELDS)) return UNPROVEN;
+    if (value.resume !== expectedResume(releaseFailed)) return INVALID;
+    if (
+      value.terminationCode !== TERMINATION_CODE ||
+      value.activeProcesses !== 0 ||
+      !isUint32(value.totalProcesses) ||
+      !checkMembership(value)
+    )
+      return UNPROVEN;
+    const site = checkMembers(value, true);
+    if (site !== null) return site;
+    // Before custody, only the primary may have been retained outside the job.
+    const minimumTotal = value.members.length - (custodyPid === null ? 1 : 0);
+    return value.totalProcesses < minimumTotal ? UNPROVEN : null;
+  }
+
+  function finish(frame, receipt = null) {
+    terminal = { frame, retirement: receipt };
+    abandon();
+  }
+
+  function acceptRetirement(frame, value, releaseFailed) {
+    const site = checkRetirement(value, releaseFailed);
+    if (site !== null) return invalid(site);
+    finish(frame, frozenRetirement(value));
+  }
+
+  function acceptUnsettled(frame, stage) {
+    if (
+      !exact(frame, ["type", "stage", "reason", "resume"]) ||
+      frame.stage !== stage ||
+      !["deadline", "unsignaled-member"].includes(frame.reason) ||
+      frame.resume !== expectedResume(stage === "release")
+    )
+      return invalid(INVALID);
+    finish(frame);
+  }
+
+  function handleSetupFrame(frame) {
+    if (frame.type === "refused") {
+      // The host acknowledges a stop before any process exists only after
+      // the parent actually sent it.
+      const stopped =
+        stopSent &&
+        exact(frame, ["type", "stage", "error", "reason"]) &&
+        frame.reason === "stop";
+      if (
+        !(stopped || exact(frame, ["type", "stage", "error"])) ||
+        !SETUP_STAGES.has(frame.stage) ||
+        !isUint32(frame.error)
+      )
+        return invalid(INVALID);
+      return finish(frame);
+    }
+    if (frame.type === "custody") {
+      if (
+        !exact(frame, ["type", "pid", "limits", "jobHandleInheritable"]) ||
+        !isUint32(frame.pid) ||
+        frame.pid === 0 ||
+        frame.limits !== JOB_LIMIT_FLAGS ||
+        frame.jobHandleInheritable !== false
+      )
+        return invalid(INVALID);
+      custodyPid = frame.pid;
+      known.set(0, custodyPid);
+      return settlePending(
+        Object.freeze({
+          pid: custodyPid,
+          release: () => command("release"),
+          inspect: () => command("inspect"),
+          stop: retire,
+          close: retire,
+        }),
+      );
+    }
+    if (frame.type === "failed") {
+      if (
+        !exact(frame, ["type", "stage", "error", "retirement"]) ||
+        frame.stage !== "custody" ||
+        !isUint32(frame.error)
+      )
+        return invalid(INVALID);
+      return acceptRetirement(frame, frame.retirement, false);
+    }
+    if (frame.type === "unsettled") return acceptUnsettled(frame, "custody");
+    invalid(INVALID);
+  }
+
+  function handleCommandFrame(frame) {
+    if (frame.type === "released") {
+      if (!exact(frame, ["type"]) || awaiting !== "release")
+        return invalid(INVALID);
+      awaiting = null;
+      released = true;
+      return settlePending(undefined);
+    }
+    if (frame.type === "members") {
+      if (
+        !exact(frame, ["type", "truncated", "capped", "unverified", "members"])
+      )
+        return invalid(INVALID);
+      if (awaiting !== "inspect") return invalid(INVALID);
+      if (!checkMembership(frame)) return invalid(UNPROVEN);
+      const site = checkMembers(frame, false);
+      if (site !== null) return invalid(site);
+      membership = frame;
+      awaiting = null;
+      return settlePending(
+        Object.freeze({
+          truncated: frame.truncated,
+          capped: frame.capped,
+          unverified: frame.unverified,
+          members: frozenMembers(frame.members),
+        }),
+      );
+    }
+    if (frame.type === "failed") {
+      if (
+        !exact(frame, ["type", "stage", "error", "retirement"]) ||
+        frame.stage !== "release" ||
+        !isUint32(frame.error) ||
+        awaiting !== "release"
+      )
+        return invalid(INVALID);
+      return acceptRetirement(frame, frame.retirement, true);
+    }
+    if (frame.type === "settled") {
+      if (!stopSent || awaiting !== null) return invalid(INVALID);
+      const { type: _type, ...value } = frame;
+      return acceptRetirement(frame, value, false);
+    }
+    if (frame.type === "unsettled") {
+      if (awaiting === "release") return acceptUnsettled(frame, "release");
+      if (!stopSent || awaiting !== null) return invalid(INVALID);
+      return acceptUnsettled(frame, "stop");
+    }
+    invalid(INVALID);
+  }
+
+  function handleFrame(frame) {
+    if (
+      terminal !== null ||
+      frame === null ||
+      typeof frame !== "object" ||
+      Array.isArray(frame)
+    )
+      return invalid(INVALID);
+    if (!ready) {
+      if (exact(frame, ["type"]) && frame.type === "ready") {
+        ready = true;
+        // The host creates nothing until this confirmation of a received
+        // ready frame; after stop it is never sent.
+        if (!stopSent) child.stdin.write("ready\n", () => {});
+        return;
+      }
+      // The bootstrap refusal must be the sole frame.
+      if (
+        exact(frame, ["type", "stage", "error", "reason"]) &&
+        frame.type === "refused" &&
+        frame.stage === "host" &&
+        frame.error === 0 &&
+        frame.reason === "language-mode"
+      )
+        return finish(frame);
+      return invalid(INVALID);
+    }
+    if (custodyPid === null) return handleSetupFrame(frame);
+    handleCommandFrame(frame);
+  }
+
+  function acceptLine(bytes) {
+    const line = bytes.at(-1) === 0x0d ? bytes.subarray(0, -1) : bytes;
+    if (line.length > FRAME_LIMIT) return invalid(INVALID);
+    let frame;
+    try {
+      frame = parseFrame(decoder.decode(line));
+    } catch {
+      return invalid(INVALID);
+    }
+    handleFrame(frame);
+  }
+
+  function command(name) {
+    if (retiring) return Promise.reject(stateError("retiring"));
+    if (name === "release" && releaseSent)
+      return Promise.reject(stateError("already-released"));
+    if (pending !== null) return Promise.reject(stateError("busy"));
+    return new Promise((resolve, reject) => {
+      pending = waiter(resolve, reject, COMMAND_BOUND_MS);
+      awaiting = name;
+      if (name === "release") releaseSent = true;
+      // A failed write surfaces through the host's close classification.
+      child.stdin.write(`${name}\n`, () => {});
+    });
+  }
+
+  child.on("error", (error) => {
+    if (spawned || spawnFailure !== null) return;
+    spawnFailure = error;
+    abandon();
+  });
+  if (child.stdin === null || child.stdout === null)
+    throw unverifiable(
+      "The Windows PowerShell host has no protocol pipes.",
+      "launcher-setup",
+    );
+  const launched = new Promise((resolve, reject) => {
+    pending = waiter(resolve, reject, LAUNCH_BOUND_MS);
+  });
+  child.once("spawn", () => {
+    spawned = true;
+  });
+  child.once("exit", () => {
+    exited = true;
+  });
+  child.once("close", (code, signal) => {
+    exit = { code, signal };
+    notifyClose();
+    abandon();
+  });
+  child.stdin.on("error", () => {});
+  // A lost receipt channel retires the host at once.
+  child.stdout.on("error", () => {
+    streamFailed = true;
+    invalid(INVALID);
+  });
+  child.stdout.on("data", (chunk) => {
+    receivedBytes += chunk.length;
+    if (invalidSite !== null) return;
+    buffered = Buffer.concat([buffered, chunk]);
+    let index;
+    while (invalidSite === null && (index = buffered.indexOf(0x0a)) !== -1) {
+      const line = buffered.subarray(0, index);
+      buffered = buffered.subarray(index + 1);
+      acceptLine(line);
+    }
+    if (invalidSite === null && buffered.length > FRAME_LIMIT + 1)
+      invalid(INVALID);
+  });
+  child.stdout.once("end", () => {
+    stdoutEnded = true;
+    // A partial final line is invalid output. A clean end without a terminal
+    // frame still retires the host; classification waits for close.
+    if (invalidSite === null && buffered.length > 0) invalid(INVALID);
+    else if (terminal === null) abandon();
+  });
+  child.stdin.write(
+    `${Buffer.from(HOST_SCRIPT, "utf8").toString("base64")}\n${JSON.stringify(request)}\n`,
+    () => {},
+  );
+  return launched;
+}

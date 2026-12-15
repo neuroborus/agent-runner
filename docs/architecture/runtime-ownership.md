@@ -116,3 +116,88 @@ process facts through `platform/host.js`) and
 `state/runtime-selection/index.js`; the latter owns runtime projection
 validation and namespaced owner classification for both state admission and
 bootstrap, with caller-supplied observations and error vocabulary.
+
+### Windows Job Object launcher
+
+`src/platform/windows/job-launch.js` is a private launcher primitive. The
+adapter index does not export it, so the adapter surface is unchanged and
+production starts still refuse with `ERR_OWNED_LAUNCH_UNAVAILABLE`. The release
+payload ships it and `job-host.js` through the existing `src/**/*.js` allowlist.
+Off Windows x64 it refuses with `ERR_EXECUTION_PROCESS_UNVERIFIABLE` and
+`launcher-setup` before any filesystem access or spawn. It adds no durable
+identity, owner registration or recovery proof.
+
+Node can create a process only from a pathname, so Windows cannot bind a staged
+checked-in executable the way Linux executes verified bytes. Nothing is staged.
+The launcher resolves the Windows directory through the kernel
+`\\?\GLOBALROOT\SystemRoot` link and ignores the environment. It requires the
+inbox `System32\WindowsPowerShell\v1.0\powershell.exe` to be a regular file
+whose real path is unchanged, then starts it without a shell and with only
+`SystemRoot` set. The fixed bootstrap arrives through `-EncodedCommand`. The
+host script arrives over stdin and never touches disk. Its kernel32 stubs are
+`PinvokeImpl` methods of a run-only dynamic assembly with `DllImport`
+attributes (`SetLastError`, Unicode, exact spelling, preserved signatures). One
+wrapper reads the last Win32 error right after each call, and the script asserts
+the documented x64 structure sizes.
+
+The bootstrap's first statement refuses any language mode other than
+`FullLanguage` with a sole `refused` frame at stage `host` with reason
+`language-mode`. Every later error
+exits with status 2. The host writes and flushes `ready`, but the .NET
+Framework console stream can hide broken-pipe errors, so a returned write is
+not proof of delivery. The host creates no job or process until the parent
+confirms a received `ready` frame with a `ready` line on stdin. A `stop` or EOF
+instead refuses before job creation. The host then creates an anonymous,
+non-inheritable job with a private completion port, and sets and reads back exactly kill-on-close and
+die-on-unhandled-exception without breakaway. It creates the target suspended
+through a one-entry `PROC_THREAD_ATTRIBUTE_JOB_LIST`, with no inherited or
+standard handles. Custody requires job membership, an ID list of exactly the
+primary PID, one total and one active process, and a non-inheritable job
+handle. A failure before any process exists is a `refused` frame at `job`,
+`limits` or `create`. Setup keeps one stdin read outstanding. A `stop` or EOF
+seen before job or target creation refuses with reason `stop`, which the
+parent accepts only after sending `stop`. One seen after creation retires the
+target as a `failed` custody frame. Only the host holds the job handle, so its
+death terminates every member, but that path earns no cleanup credit.
+
+Retained process handles are the only membership evidence. The table holds at
+most 64 members per launch, deduplicated by creation time within the launch.
+It retains a listed PID only when `IsProcessInJob` confirms its opened handle,
+and counts a failed open or check, or a handle outside the job, as unverified.
+Sticky `truncated` and `capped` flags and a saturating `unverified` count report
+incomplete evidence, which never blocks job termination. Unreadable images and
+images over 2,048 encoded bytes are omitted, which keeps a full frame under
+160 KiB of the 256 KiB line limit. Settlement marks members that exited before
+any termination request and aborts a never-resumed primary through its original
+handle. It asks the job to terminate at most once, then polls accounting and
+every retained handle until a 5 s deadline, using the completion port only to
+wake early. That deadline is checked before each termination request and before
+any retirement evidence is accepted. Retirement is proven only when no process
+is active and every retained handle, including the primary, is signaled.
+`resume` reports
+`not-attempted`, `resumed` (a previous suspend count of 1) or `uncertain`.
+
+The terminal frames are `refused`, `failed` with a proven retirement, `settled`
+and `unsettled` (exit status 1). The launcher allows one pending `release` or
+`inspect` and at most one `release`. It bounds launch at 15 s and each command
+at 10 s. `stop()` and `close()` share one memoized retirement. It sends `stop`
+unless a terminal frame arrived, starts at once on a stdout error or on a
+stdout end without a terminal frame, keeps draining after a failed write, and
+kills the host only when 10 s pass without `close`. Classification happens only
+on `close`, after complete stdout. Two refusal sequences are valid: the sole
+bootstrap frame, or `ready` followed by a setup refusal before `custody`. Each
+rejects with `ERR_WINDOWS_JOB_SETUP`. An empty, error-free drain is
+`host-start` with an unattributed cause; it proves that no target was created.
+Invalid output before `ready` rejects at `parent-invalid-frame` without that
+claim. Every frame rejects a UTF-8 BOM and duplicate object keys before the
+parent acts on it. Receipts need unique IDs, member 0 at the custody PID,
+stable earlier IDs, no active process and uint32 exit codes. Membership
+reports and receipts preserve sticky uncertainty flags and a nondecreasing
+unverified count. A capped frame must include all 64 retained members.
+Retirement accounting covers all proven members, with
+member 0 exempt before custody because it may have been outside the job.
+`resume` must match the command history. A mismatch rejects at
+`parent-invalid-frame`, and a membership or accounting violation rejects
+at `parent-missing-descendant-proof`. PID absence, snapshots and unsuccessful
+probes never establish cleanup. Operator acceptance is the
+[Windows Job Object launcher acceptance](../testing/native-acceptance.md#windows-job-object-launcher-acceptance).
