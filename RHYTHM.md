@@ -5,6 +5,20 @@ sections are added immediately below this introduction. Entries describe the
 resulting behavior, rationale, and important consequences; current contracts
 remain in the owning documentation.
 
+## 2026-12-16
+
+- **Terminal observation activity can summarize a true-command receipt.** The
+  refusal-stage markers need a correlated operator surface. A receipt-aware
+  adapter can now pass a transient, closed receipt sidecar, which the Runner
+  binds first-record-wins to the accepted native record. The terminal batch
+  activity, which is already journaled and published live, then gains a bounded
+  `true command` suffix. Native records, the envelope, status and wait
+  projections are unchanged. The live line is the certified journaled activity
+  published at most once after the lease's exclusive write section ends. After
+  a later write failure, live publication requires an existing recovery path
+  that returns the certified revision and timestamp.
+  [State observations](docs/architecture/state/observations.md#true-command-summary)
+
 ## 2026-12-15
 
 - **Claude command refusals name their fixed stage.** A real Claude Worker turn

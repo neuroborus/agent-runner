@@ -6,6 +6,7 @@ import { createOwnershipDiagnostic } from "../src/platform/index.js";
 import { runObservedAttempt } from "../src/runner/observations.js";
 import { createInactivityCoordinator } from "../src/runner/inactivity.js";
 import { createStopMonitor } from "../src/runner/stops.js";
+import { observationActivity } from "../src/state/index.js";
 
 const missing = {
   attempt: 1,
@@ -341,6 +342,276 @@ test("terminal evidence flushes on failure and interruption while persistence er
         message: "Attempt observations could not be persisted.",
       },
     );
+  }
+});
+
+const exit125 = Object.freeze({
+  result: "exit_125",
+  stages: ["token_absent"],
+  otherOutput: true,
+});
+
+// A store that certifies each batch append, as the journal does, before an
+// optional later failure.
+function observe(operation, { store = {}, ...options } = {}) {
+  const f = fixture();
+  const { fail, readback, retired = false } = store;
+  const appended = [];
+  f.runStore.recordObservationBatch = async (...args) => {
+    const [, identity, records, opts] = args;
+    f.writes.push({ identity, records, options: opts });
+    const revision = 3 + f.writes.length;
+    const run = {
+      revision: retired ? 3 : revision,
+      updatedAt: new Date(revision * 1000).toISOString(),
+      observations: {
+        attempts: [
+          {
+            id: 3,
+            role: f.role,
+            checkpoint: f.checkpoint,
+            status: retired ? "interrupted" : opts.status,
+            accounting: "incomplete",
+            incomplete: false,
+            observations: [],
+            ...(opts.responseBinding === undefined
+              ? {}
+              : { responseBinding: opts.responseBinding }),
+          },
+        ],
+      },
+    };
+    if (retired) return run;
+    if (opts.trueCommand !== undefined) {
+      const value = {
+        activity: observationActivity(
+          run.observations.attempts[0],
+          opts.trueCommand,
+        ),
+        revision: run.revision,
+        recordedAt: run.updatedAt,
+      };
+      appended.push(value);
+      opts.onActivityAppended(value);
+    }
+    opts.onBoundCompletion?.(async () => readback?.(run) ?? run);
+    if (fail !== undefined) throw fail;
+    return run;
+  };
+  const published = [];
+  const events = [];
+  const result = runObservedAttempt({
+    ...f,
+    request: {},
+    async persist(write) {
+      const value = await write();
+      events.push("persisted");
+      return value;
+    },
+    async publish(activity, run) {
+      events.push("published");
+      published.push({ activity, run });
+    },
+    operation,
+    ...options,
+  });
+  const summaries = () =>
+    published.filter(({ activity }) =>
+      activity.message.includes("true command"),
+    );
+  return { f, appended, published, events, summaries, result };
+}
+
+test("true-command receipts bind first-record-wins and summarize only terminal flushes", async () => {
+  const succeeded = { result: "succeeded", stages: [], otherOutput: false };
+  for (const [label, report, expected] of [
+    ["no sidecar", (on) => on(missing), undefined],
+    ["null receipt", (on) => on(missing, { trueCommandReceipt: null }), "none"],
+    [
+      "duplicate supplies a receipt",
+      (on) => {
+        on(missing);
+        on(missing, { trueCommandReceipt: exit125 });
+      },
+      undefined,
+    ],
+    [
+      "rejected record",
+      (on) =>
+        on({ ...missing, raw: "private" }, { trueCommandReceipt: exit125 }),
+      undefined,
+    ],
+    [
+      "invalid sidecar",
+      (on) => on(missing, { trueCommandReceipt: exit125, extra: true }),
+      "inconclusive",
+    ],
+    [
+      "sparse stages",
+      (on) =>
+        on(missing, {
+          trueCommandReceipt: { ...exit125, stages: new Array(1) },
+        }),
+      "inconclusive",
+    ],
+    [
+      "one receipt",
+      (on) => {
+        on(missing, { trueCommandReceipt: exit125 });
+        on({ ...missing, turn: 2 }, { trueCommandReceipt: null });
+      },
+      "exit_125 stages token_absent other output",
+    ],
+    [
+      "two receipts",
+      (on) => {
+        on(missing, { trueCommandReceipt: exit125 });
+        on(
+          { ...missing, attempt: 2, kind: "recovery" },
+          { trueCommandReceipt: succeeded },
+        );
+      },
+      "inconclusive",
+    ],
+  ]) {
+    const { f, published, result } = observe(
+      async ({ onObservation, onFreshSession }) => {
+        report(onObservation);
+        await onFreshSession();
+        return "response";
+      },
+    );
+    assert.equal(await result, "response", label);
+    const [active, terminal] = f.writes;
+    assert.equal("trueCommand" in active.options, false, label);
+    assert.equal(
+      "trueCommand" in terminal.options,
+      expected !== undefined,
+      label,
+    );
+    assert.equal(terminal.options.trueCommand, expected, label);
+    assert.doesNotMatch(
+      JSON.stringify(f.writes.map(({ records }) => records)),
+      /trueCommandReceipt|exit_125|private/u,
+      label,
+    );
+    assert.deepEqual(
+      published.map(({ activity }) =>
+        activity.message.includes("true command"),
+      ),
+      [false, false, expected !== undefined],
+      label,
+    );
+  }
+});
+
+test("the certified summary publishes once after persistence and a consumer failure cannot rewrite it", async () => {
+  const observed = observe(async ({ onObservation }) => {
+    onObservation(missing, { trueCommandReceipt: exit125 });
+    return "response";
+  });
+  assert.equal(await observed.result, "response");
+  assert.deepEqual(observed.events, [
+    "persisted",
+    "published",
+    "persisted",
+    "published",
+  ]);
+  const [summary] = observed.summaries();
+  assert.equal(observed.summaries().length, 1);
+  assert.equal(summary.activity, observed.appended[0].activity);
+  assert.equal(summary.activity.kind, "completed");
+  assert.equal(summary.run.revision, observed.appended[0].revision);
+  assert.equal(summary.run.updatedAt, observed.appended[0].recordedAt);
+
+  const failing = observe(
+    async ({ onObservation }) => {
+      onObservation(missing, { trueCommandReceipt: null });
+      return "response";
+    },
+    {
+      async publish(activity) {
+        if (activity.kind === "completed")
+          throw new Error("private consumer failure");
+      },
+    },
+  );
+  await assert.rejects(failing.result, {
+    code: "ERR_OBSERVATION_PERSISTENCE",
+  });
+  assert.equal(failing.f.writes.length, 1);
+  assert.equal(failing.appended.length, 1);
+});
+
+test("an attempt already retired elsewhere appends and publishes no summary", async () => {
+  const { f, appended, summaries, result } = observe(
+    async ({ onObservation }) => {
+      onObservation(missing, { trueCommandReceipt: exit125 });
+      return "response";
+    },
+    { store: { retired: true } },
+  );
+  assert.equal(await result, "response");
+  assert.equal(f.writes.length, 1);
+  assert.deepEqual(appended, []);
+  assert.deepEqual(summaries(), []);
+});
+
+test("a failure after the summary append keeps failure precedence and publishes no summary", async () => {
+  const established = new Error("established provider failure");
+  for (const [outcome, expected] of [
+    [async () => "response", { code: "ERR_OBSERVATION_PERSISTENCE" }],
+    [
+      async () => {
+        throw established;
+      },
+      (cause) => cause === established,
+    ],
+  ]) {
+    const { appended, summaries, result } = observe(
+      async ({ onObservation }) => {
+        onObservation(missing, { trueCommandReceipt: exit125 });
+        return outcome();
+      },
+      { store: { fail: new Error("private storage failure") } },
+    );
+    await assert.rejects(result, expected);
+    assert.equal(appended.length, 1);
+    assert.deepEqual(summaries(), []);
+  }
+});
+
+test("a bound-response recovery publishes the captured summary only for its certified snapshot", async () => {
+  const binding = {
+    turnStartRevision: 2,
+    attemptId: 3,
+    digest: "a".repeat(64),
+  };
+  for (const shift of [0, 1]) {
+    const { appended, summaries, result } = observe(
+      async ({ onObservation }) => {
+        onObservation(missing, { trueCommandReceipt: null });
+        return { output: "done" };
+      },
+      {
+        store: {
+          fail: new Error("private storage failure"),
+          readback: (run) => ({ ...run, revision: run.revision + shift }),
+        },
+        bindResponse: async () => binding,
+      },
+    );
+    assert.deepEqual((await result).responseBinding, binding);
+    assert.equal(appended.length, 1);
+    const published = summaries();
+    if (shift === 0) {
+      assert.equal(published.length, 1);
+      assert.equal(published[0].activity, appended[0].activity);
+      assert.equal(published[0].run.revision, appended[0].revision);
+      assert.equal(published[0].run.updatedAt, appended[0].recordedAt);
+    } else {
+      assert.deepEqual(published, []);
+    }
   }
 });
 

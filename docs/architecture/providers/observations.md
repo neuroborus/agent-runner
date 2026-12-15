@@ -13,6 +13,26 @@ request-local `attempt` and `turn` ordinals (each bounded to three),
 not workflow state, progress, retry decisions, or proof of an effect. Without a
 consumer, response shapes and execution selections are unchanged.
 
+## True-Command Receipt Sidecar
+
+A receipt-aware producer may call `onObservation(record, sidecar)` with a
+transient `{ trueCommandReceipt }` beside the unchanged native record; Codex
+and legacy producers pass none. `normalizeTrueCommandReceipt` accepts `null` or
+exactly `{ result, stages, otherOutput }`: `result` is `succeeded`, `exit_125`,
+`failed_other`, `missing` or `inconclusive`; `stages` holds at most four ordered
+`COMMAND_REFUSAL_STAGES` entries and is nonempty only for `exit_125`; and
+`otherOutput` may be true only for `exit_125` or `failed_other`. It returns a
+frozen copy. The receipt never becomes a native record field, so
+`normalizeProviderObservation` still rejects a record that carries it.
+
+The Runner binds a sidecar first-record-wins to the native record it accepts
+for that `attempt:turn` key, in the same step. A duplicate callback for an
+accepted key leaves both unchanged, even when only the duplicate supplies a
+receipt. A rejected record drops its sidecar, and an invalid sidecar on an
+accepted record counts as `inconclusive`. The receipt reports only what the
+provider returned; it proves neither a refusal predicate nor its writer.
+[Terminal activity summary](../state/observations.md#true-command-summary)
+
 ## Observation Contract and Native Mapping
 
 `last` and `cumulative` are separate nullable snapshots; `cumulativeScope` is

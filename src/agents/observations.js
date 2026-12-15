@@ -44,6 +44,14 @@ export const COMMAND_REFUSAL_STAGES = Object.freeze([
   "shell_proof_absent",
   "shell_proof_mismatch",
 ]);
+const RECEIPT_FIELDS = Object.freeze(["result", "stages", "otherOutput"]);
+const RECEIPT_RESULTS = Object.freeze([
+  "succeeded",
+  "exit_125",
+  "failed_other",
+  "missing",
+  "inconclusive",
+]);
 export const isObservationCount = (value) =>
   Number.isSafeInteger(value) && value >= 0;
 
@@ -53,6 +61,44 @@ function exact(value, fields) {
     Object.keys(value).length === fields.length &&
     fields.every((field) => Object.hasOwn(value, field))
   );
+}
+
+// A transient receipt for the turn's literal `true` command. It reports only
+// what the provider returned and never enters a native observation record.
+export function normalizeTrueCommandReceipt(value) {
+  if (value === null) return null;
+  const invalid = () => {
+    throw new TypeError("True-command receipt is invalid.");
+  };
+  // Reject extra own fields and sparse stages. Read each stage once into a
+  // bounded dense copy before validation.
+  if (
+    !exact(value, RECEIPT_FIELDS) ||
+    Reflect.ownKeys(value).length !== RECEIPT_FIELDS.length
+  )
+    invalid();
+  const { result, stages: source, otherOutput } = value;
+  if (!Array.isArray(source)) invalid();
+  const length = source.length;
+  if (!Number.isSafeInteger(length) || length < 0 || length > 4) invalid();
+  const stages = [];
+  for (let index = 0; index < length; index++) {
+    if (!Object.hasOwn(source, index)) invalid();
+    stages.push(source[index]);
+  }
+  if (
+    !RECEIPT_RESULTS.includes(result) ||
+    !stages.every((stage) => COMMAND_REFUSAL_STAGES.includes(stage)) ||
+    (stages.length > 0 && result !== "exit_125") ||
+    typeof otherOutput !== "boolean" ||
+    (otherOutput && !["exit_125", "failed_other"].includes(result))
+  )
+    invalid();
+  return Object.freeze({
+    result,
+    stages: Object.freeze(stages),
+    otherOutput,
+  });
 }
 
 // Unknown counters remain null; native snapshots are never added together.

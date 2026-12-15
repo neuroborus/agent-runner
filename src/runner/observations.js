@@ -7,6 +7,7 @@ import {
   normalizeFailureRecord,
   normalizeNativeTurnLoss,
   normalizeProviderObservation,
+  normalizeTrueCommandReceipt,
   PROVIDER_REGISTRY,
 } from "../agents/index.js";
 import { observationActivity, RunStoreError } from "../state/index.js";
@@ -78,6 +79,42 @@ function writableTurnLossFrom(cause, request, identity, started, options) {
     checkpoint: identity.checkpoint,
     failure,
   };
+}
+
+const INCONCLUSIVE_RECEIPT = Object.freeze({
+  result: "inconclusive",
+  stages: Object.freeze([]),
+  otherOutput: false,
+});
+
+function trueCommandReceiptFrom(sidecar) {
+  try {
+    if (
+      sidecar === null ||
+      typeof sidecar !== "object" ||
+      Reflect.ownKeys(sidecar).length !== 1 ||
+      !Object.hasOwn(sidecar, "trueCommandReceipt")
+    )
+      return INCONCLUSIVE_RECEIPT;
+    return normalizeTrueCommandReceipt(sidecar.trueCommandReceipt);
+  } catch {
+    return INCONCLUSIVE_RECEIPT;
+  }
+}
+
+// Several reported receipts, as after a fresh-session fallback, cannot name
+// one correlated command result.
+function trueCommandSummary(receipts) {
+  if (receipts.size === 0) return undefined;
+  const reported = [...receipts.values()].filter((value) => value !== null);
+  if (reported.length === 0) return "none";
+  if (reported.length > 1) return "inconclusive";
+  const [{ result, stages, otherOutput }] = reported;
+  return [
+    result,
+    ...(stages.length === 0 ? [] : [`stages ${stages.join(",")}`]),
+    ...(otherOutput ? ["other output"] : []),
+  ].join(" ");
 }
 
 // A safety blocker or stop can retire the active turn without publishing a
@@ -193,18 +230,23 @@ export async function runObservedAttempt({
   const { id } = started.observations.attempts.at(-1);
   const identity = { id, role, checkpoint };
   const records = new Map();
+  // Transient receipts bind first-record-wins to their accepted native record.
+  const receipts = new Map();
   let incomplete = false;
   let closed = false;
   let failure;
   let writableTurnLoss;
   let response;
   let responseBinding = null;
-  function onObservation(value) {
+  function onObservation(value, sidecar) {
     if (closed) return;
     try {
       const normalized = normalizeProviderObservation(value);
       const key = `${normalized.attempt}:${normalized.turn}`;
-      if (!records.has(key)) records.set(key, normalized);
+      if (records.has(key)) return;
+      records.set(key, normalized);
+      if (sidecar !== undefined)
+        receipts.set(key, trueCommandReceiptFrom(sidecar));
     } catch {
       incomplete = true;
     }
@@ -239,6 +281,11 @@ export async function runObservedAttempt({
       : null;
     const catalogRejection =
       status === "failed" ? catalogRejectionFrom(failure, request) : undefined;
+    const trueCommand =
+      status === "active" ? undefined : trueCommandSummary(receipts);
+    // Only the certified summary-bearing event is published; it is never
+    // recomputed from a later or recovered snapshot.
+    let appended;
     let next;
     try {
       next = await persist(() =>
@@ -252,6 +299,14 @@ export async function runObservedAttempt({
             ...(ownershipDiagnostic === null ? {} : { ownershipDiagnostic }),
             ...catalogRejection,
             ...(writableTurnLoss === undefined ? {} : { writableTurnLoss }),
+            ...(trueCommand === undefined
+              ? {}
+              : {
+                  trueCommand,
+                  onActivityAppended(value) {
+                    appended = value;
+                  },
+                }),
             ...(status === "completed"
               ? {
                   resultBytes: bytes(response?.output),
@@ -290,11 +345,14 @@ export async function runObservedAttempt({
     if (
       latest?.id === id &&
       latest.status === status &&
-      !isDeepStrictEqual(latest, publishedAttempt)
+      !isDeepStrictEqual(latest, publishedAttempt) &&
+      (appended === undefined ||
+        (next.revision === appended.revision &&
+          next.updatedAt === appended.recordedAt))
     ) {
       publishedAttempt = latest;
       try {
-        await publish(observationActivity(latest), next);
+        await publish(appended?.activity ?? observationActivity(latest), next);
       } catch (cause) {
         if (binding === null) throw cause;
         await confirmCompletion(cause);
