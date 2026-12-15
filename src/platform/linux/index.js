@@ -1,7 +1,8 @@
-// Private Linux adapter selected statically by the platform index.
+// Private Linux adapter selected by the platform index on every non-Windows host.
 
 export {
   argumentCapacityFromAuxv,
+  assertOwnedLaunchAvailable,
   assertOwnedProcessLauncherProtected,
   BUBBLEWRAP_CANDIDATES,
   executeOwnedProcess,
@@ -25,3 +26,5 @@ export {
   bindScratchExecutable,
   verifyScratchExecutable,
 } from "./scratch-executable.js";
+
+export const PROCESS_GROUPS_AVAILABLE = true;

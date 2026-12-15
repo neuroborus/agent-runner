@@ -5,6 +5,17 @@ sections are added immediately below this introduction. Entries describe the
 resulting behavior, rationale, and important consequences; current contracts
 remain in the owning documentation.
 
+## 2026-12-15
+
+- **Both platform facades use one explicit host selector.** Windows selects its
+  own adapter, and every other host keeps the Linux adapter and its launch
+  guards. The early bootstrap loads only standard-library process facts. On
+  Windows, only `ESRCH` establishes process absence, and identity remains
+  unverifiable. Owned launches are unavailable, and recovery reconciles only
+  absent or previous-boot owners. The distinct start refusal code lets later
+  callers recognize the refusal without parsing its message.
+  [Native Platform](docs/architecture/runtime-ownership.md#native-platform)
+
 ## 2026-12-14
 
 - **Terminal review can stop on a frozen check it cannot accept.** A terminal

@@ -37,11 +37,15 @@ assert.equal(
 assert.equal(await git("status", "--porcelain"), "", "Source must be clean.");
 for (const name of [
   "index.js",
+  "host.js",
   "process-facts/index.js",
   "linux/index.js",
   "linux/process-facts/index.js",
   "linux/owned-process.js",
   "linux/isolation.js",
+  "windows/index.js",
+  "windows/process-facts/index.js",
+  "windows/unsupported.js",
   "ownership-diagnostic.js",
 ]) {
   assert.deepEqual(

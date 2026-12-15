@@ -204,6 +204,8 @@ const BOOTSTRAP_MODULES = [
   "src/state/runtime-selection/index.js",
   "src/platform/process-facts/index.js",
   "src/platform/linux/process-facts/index.js",
+  "src/platform/host.js",
+  "src/platform/windows/process-facts/index.js",
 ];
 const identity = (context) =>
   Object.fromEntries(

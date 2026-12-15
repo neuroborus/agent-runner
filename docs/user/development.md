@@ -88,6 +88,12 @@ provider-neutral. Production registration is static and frozen.
 │   │   │   └── owned-process.js
 │   │   ├── process-facts/
 │   │   │   └── index.js
+│   │   ├── windows/
+│   │   │   ├── process-facts/
+│   │   │   │   └── index.js
+│   │   │   ├── index.js
+│   │   │   └── unsupported.js
+│   │   ├── host.js
 │   │   └── index.js
 │   ├── runner/
 │   │   ├── index.js

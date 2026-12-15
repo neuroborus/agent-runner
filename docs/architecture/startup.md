@@ -14,9 +14,10 @@ state-root mapping with bootstrap. `runtime/selection.js` reads the bounded,
 private state-owned selection without creating storage. The
 standard-library-only `src/state/runtime-selection/index.js` shares projection
 validation and namespaced owner classification between state admission and
-bootstrap, and the `src/platform/process-facts/index.js` facade, implemented by
-`src/platform/linux/process-facts/index.js`, supplies the Linux identity,
-namespace and liveness probes. Normal startup verifies that selected
+bootstrap, and the `src/platform/process-facts/index.js` facade selects the
+standard-library Linux or Windows process facts under `src/platform/linux/` or
+`src/platform/windows/` through the `src/platform/host.js` selector to supply
+identity, namespace and liveness probes. Normal startup verifies that selected
 payload and Node identity before imports, retaining the original installation
 path for configuration fallback. Detached launches bypass this
 selection and verify their exact frozen context. Unknown selection versions fail

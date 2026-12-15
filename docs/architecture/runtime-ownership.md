@@ -65,23 +65,48 @@ out of pipeline descriptors.
 
 ## Native Platform
 
-The root `src/platform/index.js` is the one native-platform boundary. It
-statically selects the only implementation, Linux, through the private
-`src/platform/linux/index.js` and exposes three groups:
-process facts (`readProcessIdentity`, `readProcessNamespace`, `processIsAlive`),
-owned processes (launch, execution, retirement, session inspection and the
-protected launcher) and trusted-command isolation (system paths, launcher
-resolution and verification, and the fixed bubblewrap profile), plus the
-process-group availability fact. Each capability keeps its own host guard,
-so other hosts fail closed: process facts are unverifiable, owned launches
-fail with `ERR_EXECUTION_PROCESS_UNVERIFIABLE` and isolated commands are
-rejected before launch. No other operating system is claimed.
+The root `src/platform/index.js` is the one native-platform boundary. The
+standard-library-only `src/platform/host.js` selector is the only place that
+chooses an adapter: `win32` selects the private `src/platform/windows/index.js`
+and every other host selects the private `src/platform/linux/index.js`. Both
+adapters expose the same names, and the index statically imports both and
+re-exports the selected one. It exposes three groups:
+process facts, owned processes and trusted-command isolation. Each adapter owns
+its process-groups flag, which is false on Windows and true on every other host.
+The Linux adapter's start assertion is a no-op. Its existing per-launch guards
+still apply, and its identity, namespace and child readers return `null` off
+Linux.
+
+The Windows adapter owns every unsupported Windows outcome and never imports
+Linux modules. Its `assertOwnedLaunchAvailable` throws the distinct
+`ERR_OWNED_LAUNCH_UNAVAILABLE` code with a `launcher-setup` diagnostic, so
+projections can recognize a start refusal without reading its message. Owned
+launch, execution, launcher checks and scratch retirement refuse with
+`ERR_EXECUTION_PROCESS_UNVERIFIABLE` and `launcher-setup` without touching any
+caller-supplied launcher, spawner, process callback, probe or operation.
+Capacity and session inspection are unavailable (`null`), scratch binding
+resolves `null` before preparation, isolation launcher checks fail with the
+closed `unavailable` reason, and process groups are unavailable. Windows never
+registers or signals an owned process: termination reconciles only an absent or
+previous-boot owner, and refuses a dead owner at `recovery-inspection` and any
+other owner at `recovery-identity`.
+
+Windows liveness validates the positive signed 32-bit PID before calling
+`process.kill(pid, 0)`. `true` means only that the observation did not
+establish absence. Success observed an active process, and `EACCES` or `EPERM`
+means the PID refused access. Neither proves identity. Only `ESRCH` establishes
+absence, including on a later recheck. Windows identity, namespace and children
+are unverifiable (`null`). The state owner check classifies a non-absent process
+as `unverifiable`. If the record has a prior identity, the check probes again
+after the unavailable identity read and classifies the owner as `dead` if that
+probe observes `ESRCH`.
+
 Importing the index has no side effects, and every consumer shares its single
 active-process registry. `runtime/bootstrap.js` and `runtime/admission.js`
 stay standard-library-only and keep their own checks outside it. Outside
 `src/runtime/`, startup selection imports only the standard-library-only
-`platform/process-facts/index.js` facade (backed by
-`platform/linux/process-facts/index.js`) and
+`platform/process-facts/index.js` facade (which selects the Linux or Windows
+process facts through `platform/host.js`) and
 `state/runtime-selection/index.js`; the latter owns runtime projection
 validation and namespaced owner classification for both state admission and
 bootstrap, with caller-supplied observations and error vocabulary.

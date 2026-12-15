@@ -370,6 +370,27 @@ test("platform source imports only Node built-ins and platform modules", async (
   assert.deepEqual(failures, []);
 });
 
+test("platform adapters share one surface and Windows never imports Linux", async () => {
+  const linux = await import("../src/platform/linux/index.js");
+  const windows = await import("../src/platform/windows/index.js");
+  assert.deepEqual(Object.keys(windows).sort(), Object.keys(linux).sort());
+  const { imports } = await sourceImports();
+  const failures = imports
+    .filter(
+      ({ importer, specifier }) =>
+        isWithin(join(ROOT, "src/platform/windows"), importer) &&
+        isWithin(
+          join(ROOT, "src/platform/linux"),
+          resolve(dirname(importer), specifier),
+        ),
+    )
+    .map(
+      ({ importer, specifier }) =>
+        `${relative(ROOT, importer)} imports ${specifier}`,
+    );
+  assert.deepEqual(failures, []);
+});
+
 test("the agent index does not re-export platform capabilities", async () => {
   const agents = await import("../src/agents/index.js");
   const platform = await import("../src/platform/index.js");

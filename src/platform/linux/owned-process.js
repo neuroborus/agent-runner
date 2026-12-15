@@ -1271,6 +1271,9 @@ function preparationDeadlineError() {
   );
 }
 
+// Linux needs no start-time refusal; the per-launch guards decide launches.
+export function assertOwnedLaunchAvailable() {}
+
 export function spawnOwnedProcess(file, argumentsList = [], options = {}) {
   if (typeof file !== "string" || !Array.isArray(argumentsList)) {
     throw ownedError(

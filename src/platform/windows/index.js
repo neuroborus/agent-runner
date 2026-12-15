@@ -1,0 +1,24 @@
+// Private Windows adapter index selected by the platform index. It exposes
+// exactly the Linux adapter's export names.
+
+export {
+  argumentCapacityFromAuxv,
+  assertOwnedLaunchAvailable,
+  assertOwnedProcessLauncherProtected,
+  BUBBLEWRAP_CANDIDATES,
+  executeOwnedProcess,
+  inspectOwnedSessionProcesses,
+  ownedArgumentCapacity,
+  ownedArgumentVectorBytes,
+  PROCESS_GROUPS_AVAILABLE,
+  resolveOwnedProcessLauncher,
+  spawnOwnedProcess,
+  terminateOwnedProcess,
+  createIsolatedCommand,
+  ISOLATION_SYSTEM_PATHS,
+  resolveIsolationLauncher,
+  verifyIsolationLauncher,
+  withScratchRetirement,
+  bindScratchExecutable,
+  verifyScratchExecutable,
+} from "./unsupported.js";

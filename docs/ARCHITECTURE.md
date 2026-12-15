@@ -14,6 +14,10 @@ Read [Dependency Direction](architecture/runtime-ownership.md#dependency-directi
 
 Read [Root Runner Ownership](architecture/runtime-ownership.md#root-runner-ownership).
 
+## Native Platform
+
+Read [Native Platform](architecture/runtime-ownership.md#native-platform).
+
 ## Pipeline Ownership
 
 Read [pipeline composition](architecture/pipelines/README.md) and
