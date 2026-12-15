@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { lstat, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -43,4 +44,41 @@ test("the actual npm archive contains the complete standalone application", asyn
     (await lstat(join(release.packagePath, "bin/agent-run.js"))).mode & 0o111,
     0o111,
   );
+  // Relocated Linux helpers keep their pinned bytes and executable modes.
+  const entries = new Map(
+    release.manifest.files.map((entry) => [entry.path, entry]),
+  );
+  const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
+  for (const [path, sha256] of [
+    [
+      "src/platform/linux/native/scratch-rename-x64",
+      "64f9fe32e5f87e9ba6929c0fcfff1f69d55247665fbbd219dd3e2aacb4d44b3d",
+    ],
+    [
+      "src/platform/linux/native/scratch-rename-arm64",
+      "e4a9f18dfd2f25b17dccf3dc95b8680d32b22f28c39137dfb3b9168a02fb145d",
+    ],
+  ]) {
+    assert.equal(entries.get(path)?.mode, 0o755);
+    assert.equal(entries.get(path).sha256, sha256);
+    assert.equal(
+      (await lstat(join(release.packagePath, path))).mode & 0o111,
+      0o111,
+    );
+    assert.equal(digest(await readFile(join(runtime.rootPath, path))), sha256);
+    assert.equal(
+      (await lstat(join(runtime.rootPath, path))).mode & 0o777,
+      0o500,
+    );
+  }
+  for (const name of ["GO-LICENSE", "GO-PATENTS"]) {
+    const path = `src/platform/linux/native/${name}`;
+    assert.ok(entries.has(path));
+    assert.deepEqual(
+      await readFile(join(release.packagePath, path)),
+      await readFile(new URL(`../${path}`, import.meta.url)),
+    );
+  }
+  for (const path of entries.keys())
+    assert.ok(!path.startsWith("src/platform/native/"), path);
 });

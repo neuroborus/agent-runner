@@ -1,10 +1,10 @@
 import { createInterface } from "node:readline";
 
-import { spawnOwnedProcess } from "./linux-owned-process.js";
+import { spawnOwnedProcess } from "./owned-process.js";
 import {
   SCRATCH_EXECUTABLE_FD_PATH,
   verifyScratchExecutable,
-} from "./linux-scratch-executable.js";
+} from "./scratch-executable.js";
 
 // One owned Linux worker handles all no-replace renames for the allocation.
 // Closing or losing the owner's input ends the worker's authority to read moves.

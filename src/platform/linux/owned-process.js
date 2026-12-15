@@ -13,11 +13,11 @@ import {
 import { constants as osConstants } from "node:os";
 import { dirname, isAbsolute, sep } from "node:path";
 
-import { createOwnershipDiagnostic } from "./ownership-diagnostic.js";
+import { createOwnershipDiagnostic } from "../ownership-diagnostic.js";
 import {
   SCRATCH_EXECUTABLE_FD_PATH,
   scratchExecutableFd,
-} from "./linux-scratch-executable.js";
+} from "./scratch-executable.js";
 import {
   readProcessChildren,
   readProcessIdentity,

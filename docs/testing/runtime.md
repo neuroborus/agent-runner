@@ -82,7 +82,9 @@ fixtures prove archive byte/mode identity, path confinement, extended-header
 validation and link/extra-file rejection without npm or processes. `test/release-pack.slow.test.js` owns actual
 offline npm packing and exact archive inspection of the current application,
 complete immutable preparation, pinned standalone imports and operator-guide
-completeness. Packing and installation coverage verify the shipped user
+completeness. It also proves the relocated Linux scratch helpers' pinned
+digests and executable modes and the presence of their Go notices. Packing and
+installation coverage verify the shipped user
 references and their navigation. Packing performs no installation, provider
 call, global link change or controller activation.
 

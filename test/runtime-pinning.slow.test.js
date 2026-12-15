@@ -203,6 +203,7 @@ export async function main() {
 const BOOTSTRAP_MODULES = [
   "src/state/runtime-selection/index.js",
   "src/platform/process-facts/index.js",
+  "src/platform/linux/process-facts/index.js",
 ];
 const identity = (context) =>
   Object.fromEntries(

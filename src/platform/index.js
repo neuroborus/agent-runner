@@ -14,8 +14,8 @@ export {
   ownershipDiagnosticFrom,
 } from "./ownership-diagnostic.js";
 
-// Owned processes.
 export {
+  // Owned processes.
   argumentCapacityFromAuxv,
   assertOwnedProcessLauncherProtected,
   BUBBLEWRAP_CANDIDATES,
@@ -26,21 +26,15 @@ export {
   resolveOwnedProcessLauncher,
   spawnOwnedProcess,
   terminateOwnedProcess,
-} from "./linux-owned-process.js";
-
-// Trusted-command isolation.
-export {
+  // Trusted-command isolation.
   createIsolatedCommand,
   ISOLATION_SYSTEM_PATHS,
   resolveIsolationLauncher,
   verifyIsolationLauncher,
-} from "./linux-isolation.js";
-
-export { withScratchRetirement } from "./linux-directory-move.js";
-export {
+  withScratchRetirement,
   bindScratchExecutable,
   verifyScratchExecutable,
-} from "./linux-scratch-executable.js";
+} from "./linux/index.js";
 
 // Process-group signalling is unavailable on Windows hosts.
 export const PROCESS_GROUPS_AVAILABLE = process.platform !== "win32";

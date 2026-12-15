@@ -23,18 +23,19 @@ are outside the allowlists. The source workspace topology and links are untouche
 
 The checked-in Linux scratch rename helpers and their Go notices are explicit
 payload files. Release assembly copies and verifies their bytes and executable
-modes without compiling them. When the [helper source](../../../src/platform/native/scratch-rename.go)
+modes without compiling them. When the [helper source](../../../src/platform/linux/native/scratch-rename.go)
 changes, regenerate both Linux assets with Go 1.23.12 from the repository root:
 
 ```bash
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1 go build -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o src/platform/native/scratch-rename-x64 src/platform/native/scratch-rename.go
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 GOARM64=v8.0 go build -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o src/platform/native/scratch-rename-arm64 src/platform/native/scratch-rename.go
-sha256sum src/platform/native/scratch-rename-x64 src/platform/native/scratch-rename-arm64
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1 go build -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o src/platform/linux/native/scratch-rename-x64 src/platform/linux/native/scratch-rename.go
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 GOARM64=v8.0 go build -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o src/platform/linux/native/scratch-rename-arm64 src/platform/linux/native/scratch-rename.go
+sha256sum src/platform/linux/native/scratch-rename-x64 src/platform/linux/native/scratch-rename-arm64
 ```
 
-Update the trusted digests in [the executable binding](../../../src/platform/linux-scratch-executable.js)
-with the regenerated assets. The adapter verifies the digests when preparing
-optional scratch retirement.
+If either helper's SHA-256 changes, update its digest in both
+[the executable binding](../../../src/platform/linux/scratch-executable.js) and
+[the release-pack test](../../../test/release-pack.slow.test.js). The adapter
+verifies the digests when preparing optional scratch retirement.
 
 The generated release manifest records source-lock SHA-256, dependency identities,
 and every payload file's path, size, executable mode and SHA-256. It is created

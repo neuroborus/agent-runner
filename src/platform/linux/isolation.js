@@ -8,7 +8,7 @@ import {
 } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 
-import { BUBBLEWRAP_CANDIDATES } from "./linux-owned-process.js";
+import { BUBBLEWRAP_CANDIDATES } from "./owned-process.js";
 
 export const ISOLATION_SYSTEM_PATHS = Object.freeze([
   "/usr",

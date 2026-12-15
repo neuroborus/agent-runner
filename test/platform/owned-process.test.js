@@ -1217,7 +1217,7 @@ test("watchdog cleanup requires the supervisor's retained ownership before clear
       // Exercise the actual parent with injected effects, alongside the actual
       // embedded supervisor. No processes, signals or timers reach the host.
       const source = readFileSync(
-        new URL("../../src/platform/linux-owned-process.js", import.meta.url),
+        new URL("../../src/platform/linux/owned-process.js", import.meta.url),
         "utf8",
       )
         .replace(/^import[\s\S]*?;\n/gmu, "")
@@ -2420,7 +2420,7 @@ function diagnosticParent({
     },
   };
   const source = readFileSync(
-    new URL("../../src/platform/linux-owned-process.js", import.meta.url),
+    new URL("../../src/platform/linux/owned-process.js", import.meta.url),
     "utf8",
   )
     .replace(/^import[\s\S]*?;\n/gmu, "")
@@ -2951,7 +2951,7 @@ test("scratch moves use the executable bound before the writable checkout change
   const runtimeHelper = join(checkout, "scratch-rename");
   await copyFile(
     new URL(
-      `../../src/platform/native/scratch-rename-${process.arch}`,
+      `../../src/platform/linux/native/scratch-rename-${process.arch}`,
       import.meta.url,
     ),
     runtimeHelper,

@@ -350,7 +350,7 @@ test("provider-private source stays inside the agent capability", async () => {
   assert.deepEqual(failures, []);
 });
 
-test("platform source imports only Node built-ins and its own siblings", async () => {
+test("platform source imports only Node built-ins and platform modules", async () => {
   const platform = join(ROOT, "src/platform");
   const { imports } = await sourceImports();
   const failures = imports
@@ -359,7 +359,7 @@ test("platform source imports only Node built-ins and its own siblings", async (
         isWithin(platform, importer) &&
         !specifier.startsWith("node:") &&
         !(
-          specifier.startsWith("./") &&
+          (specifier.startsWith("./") || specifier.startsWith("../")) &&
           isWithin(platform, resolve(dirname(importer), specifier))
         ),
     )

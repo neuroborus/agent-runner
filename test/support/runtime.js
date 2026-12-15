@@ -72,6 +72,7 @@ const BOOTSTRAP_DEPENDENCIES = [
   "src/state/location/index.js",
   "src/state/runtime-selection/index.js",
   "src/platform/process-facts/index.js",
+  "src/platform/linux/process-facts/index.js",
 ];
 const LEGACY_SELECTION =
   "// Predates the shared runtime selection and process facts.\nexport async function readRuntimeSelection() { return null; }\n";
