@@ -1988,10 +1988,13 @@ test("restart recovery bounds noisy observations and preserves recorded child id
     dispatchClock: () => clock,
     async launchRun(id, _action, options) {
       launches++;
+      // The replacement reuses the PID with the generation that the fixture
+      // classifies as live once the first child is replaced.
       await options.onSpawn({
         pid: 42424,
         hostname: "test-host",
-        processIdentity: identity,
+        processIdentity:
+          launches === 1 ? identity : { ...identity, startTicks: "42" },
       });
       if (launches === 1) {
         const lease = await store.acquireRunLease(id);

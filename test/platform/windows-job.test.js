@@ -12,8 +12,8 @@ import { ownershipDiagnosticFrom } from "../../src/platform/ownership-diagnostic
 import {
   launchJobProcess,
   quoteWindowsCommandLine,
-  resolveWindowsDirectory,
 } from "../../src/platform/windows/job-launch.js";
+import { resolveWindowsDirectory } from "../../src/platform/windows/process-facts/powershell.js";
 
 const windowsX64 = process.platform === "win32" && process.arch === "x64";
 

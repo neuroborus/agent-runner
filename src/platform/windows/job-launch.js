@@ -4,8 +4,6 @@
 // absence, a snapshot or an unsuccessful probe, and it adds no durable
 // identity or recovery proof.
 import { spawn as spawnChild } from "node:child_process";
-import { lstatSync, realpathSync } from "node:fs";
-import { win32 } from "node:path";
 
 import { createOwnershipDiagnostic } from "../ownership-diagnostic.js";
 import {
@@ -15,6 +13,7 @@ import {
   MAX_JOB_MEMBERS,
   TERMINATION_CODE,
 } from "./job-host.js";
+import { parseFrame, resolveWindowsPowerShell } from "./process-facts/index.js";
 
 const FRAME_LIMIT = 256 * 1024;
 const LAUNCH_BOUND_MS = 15_000;
@@ -23,9 +22,6 @@ const RETIRE_BOUND_MS = 10_000;
 const KILL_BOUND_MS = 5_000;
 const COMMAND_LINE_LIMIT = 32_766;
 const MAX_UNVERIFIED = 2 ** 31 - 1;
-// `\SystemRoot` is the kernel object-manager link to the installed Windows directory.
-const SYSTEM_ROOT_LINK = "\\\\?\\GLOBALROOT\\SystemRoot";
-const DRIVE_PATH = /^[A-Za-z]:\\/u;
 // Drive-rooted or fully qualified UNC (`\\server\share`); device paths such
 // as `\\?\` and `\\.\` and drive-relative paths are refused.
 const ABSOLUTE_PATH = /^(?:[A-Za-z]:\\|\\\\[^\\?.][^\\]*\\[^\\]+)/u;
@@ -110,26 +106,6 @@ function exact(value, fields) {
   );
 }
 
-function parseFrame(source) {
-  const frame = JSON.parse(source);
-  // JSON.parse has checked the grammar. Scan complete string tokens and
-  // object boundaries to catch keys it would otherwise silently overwrite.
-  const keys = [];
-  for (const [token, colon] of source.matchAll(
-    /"(?:[^"\\]|\\.)*"(\s*:)?|[{}]/gu,
-  )) {
-    if (token === "{") keys.push(new Set());
-    else if (token === "}") keys.pop();
-    else if (colon !== undefined) {
-      const key = JSON.parse(token.slice(0, -colon.length));
-      const current = keys.at(-1);
-      if (current.has(key)) throw new SyntaxError("Duplicate frame key.");
-      current.add(key);
-    }
-  }
-  return frame;
-}
-
 function quoteArgument(argument) {
   if (argument !== "" && !/[ \t\n\v"]/u.test(argument)) return argument;
   let quoted = '"';
@@ -198,33 +174,6 @@ function jobRequest(file, args, { cwd, env, testFailure }) {
   };
 }
 
-// Ignores SystemRoot, WINDIR and every other environment value.
-export function resolveWindowsDirectory() {
-  const directory = realpathSync.native(SYSTEM_ROOT_LINK);
-  if (!DRIVE_PATH.test(directory) || !lstatSync(directory).isDirectory())
-    throw new Error("The Windows directory link is not a drive directory.");
-  return directory;
-}
-
-function resolveHost() {
-  const windowsDirectory = resolveWindowsDirectory();
-  const path = win32.join(
-    windowsDirectory,
-    "System32",
-    "WindowsPowerShell",
-    "v1.0",
-    "powershell.exe",
-  );
-  // A reparse point anywhere on the path changes the final path; letter case
-  // alone does not on Windows.
-  if (
-    realpathSync.native(path).toUpperCase() !== path.toUpperCase() ||
-    !lstatSync(path).isFile()
-  )
-    throw new Error("The Windows PowerShell host path is redirected.");
-  return { path, windowsDirectory };
-}
-
 function within(promise, milliseconds) {
   let timer;
   return Promise.race([
@@ -261,7 +210,7 @@ export async function launchJobProcess(
     throw new TypeError("spawn must be a function.");
   let host;
   try {
-    host = resolveHost();
+    host = resolveWindowsPowerShell();
   } catch (cause) {
     throw unverifiable(
       "The Windows PowerShell host could not be bound.",
@@ -280,7 +229,7 @@ export async function launchJobProcess(
         Buffer.from(BOOTSTRAP_SCRIPT, "utf16le").toString("base64"),
       ],
       {
-        env: { SystemRoot: host.windowsDirectory },
+        env: host.env,
         shell: false,
         stdio: ["pipe", "pipe", "ignore"],
         windowsHide: true,

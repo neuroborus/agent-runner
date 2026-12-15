@@ -1024,7 +1024,18 @@ export function createMcpControlPlane(options = {}) {
               expectedRevision: dispatch.expectedRevision,
             },
             async onSpawn(owner) {
-              await runStore.inspectDispatchOwner(owner);
+              // Only a live dispatcher may advance admission; the launcher
+              // kills a child that is refused here. A failed inspection
+              // establishes no live ownership either.
+              let live = false;
+              try {
+                live = (await runStore.inspectDispatchOwner(owner)) === "live";
+              } catch {}
+              if (!live)
+                throw new RunStoreError(
+                  "Detached dispatcher ownership is not live.",
+                  { code: "ERR_DETACHED_OWNERSHIP_PENDING" },
+                );
               dispatch = { ...dispatch, owner };
               await intent.updateContext({
                 ...intent.record.context,

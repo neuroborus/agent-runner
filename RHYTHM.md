@@ -7,6 +7,23 @@ remain in the owning documentation.
 
 ## 2026-12-15
 
+- **Windows reads exact process identity from allowlisted boot evidence.** A
+  bounded inbox PowerShell reader, sharing the launcher's binding, frame parser
+  and kernel32 prelude, returns the same-handle creation FILETIME and the
+  `KUSER_SHARED_DATA` boot sequence as a format-1 `bootId`. The scope is
+  Windows x64, OS major version 10 and OS build 26300, as confirmed on the
+  operator host. Native acceptance of the reviewed reader remains pending and
+  covers process identity within one boot. The previous-boot rule relies on
+  WDK sequence semantics.
+  Unavailable evidence proves nothing, and errors carry closed reasons, never
+  host output. Because a real identity would otherwise open them, previous-boot
+  reconciliation now requires same-host, allowlisted format-1 evidence on both
+  sides that differs, and detached MCP dispatch refuses before spawning on a host
+  without owned launch and admits only a `live` dispatcher. Namespace evidence
+  stays unavailable, so namespaced admission remains fail-closed.
+  [Windows process identity](docs/architecture/runtime-ownership.md#windows-process-identity) ·
+  [MCP dispatch](docs/architecture/mcp/dispatch.md#ownership-and-stop-reconciliation)
+
 - **Windows gains a private Job Object launcher primitive.** Node can create a
   process only from a pathname, so instead of staging a helper the launcher
   runs a fixed in-memory kernel32 host on inbox Windows PowerShell. It binds

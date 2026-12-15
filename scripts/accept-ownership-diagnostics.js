@@ -45,6 +45,7 @@ for (const name of [
   "linux/isolation.js",
   "windows/index.js",
   "windows/process-facts/index.js",
+  "windows/process-facts/powershell.js",
   "windows/unsupported.js",
   "ownership-diagnostic.js",
 ]) {

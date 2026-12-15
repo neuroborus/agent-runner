@@ -576,6 +576,95 @@ test("admits a detached child only after its identity is durable", async () => {
   assert.equal(killed, false);
 });
 
+test("refuses a dispatched continuation before spawning without owned launch", async (t) => {
+  const spawnProcess = t.mock.fn(() => assert.fail("Unexpected spawn."));
+  const launch = createDetachedLauncher({
+    spawnProcess,
+    assertOwnedLaunchAvailable,
+  });
+  await assert.rejects(
+    launch(RUN_ID, null, {
+      dispatch: { id: RUN_ID, expectedRevision: 7 },
+      onSpawn: () => assert.fail("Unexpected registration."),
+    }),
+    { code: "ERR_DETACHED_OWNERSHIP_PENDING" },
+  );
+  assert.equal(spawnProcess.mock.callCount(), 0);
+});
+
+test("detached admission requires a live dispatcher", async () => {
+  for (const status of ["dead", "replaced", "unverifiable", "rejected"]) {
+    const intent = {
+      created: true,
+      record: { status: "intent", context: {} },
+      async updateContext(context) {
+        this.record.context = context;
+      },
+      async complete() {
+        assert.fail("A refused dispatcher cannot complete the request.");
+      },
+      async release() {},
+    };
+    let registration;
+    const control = createMcpControlPlane({
+      runner: {
+        async status() {
+          return {
+            run: {
+              runId: RUN_ID,
+              revision: 1,
+              pause: null,
+              pipelineId: "plan-authoring",
+              pipelineState: { workflowState: "CLARIFY" },
+            },
+          };
+        },
+      },
+      runStore: {
+        async readAction() {
+          return null;
+        },
+        async beginAction() {
+          return intent;
+        },
+        async runLeaseOwnerIsLive() {
+          return false;
+        },
+        async inspectDispatchOwner() {
+          if (status === "rejected")
+            throw new RunStoreError("Owner inspection failed.", {
+              code: "ERR_INVALID_EVENT_LOG",
+            });
+          return status;
+        },
+        async inspectRecoveryDispatch() {
+          return { ready: false, started: false };
+        },
+        async readRecoveryFailure() {
+          return null;
+        },
+      },
+      async launchRun(_id, _action, options) {
+        registration = options.onSpawn({ pid: 42 });
+        await registration;
+      },
+    });
+    await assert.rejects(
+      control.runResume({
+        runId: RUN_ID,
+        expectedRevision: 1,
+        action: null,
+        idempotencyKey: `dispatcher-${status}`,
+      }),
+      { code: "ERR_DETACHED_OWNERSHIP_PENDING" },
+    );
+    await assert.rejects(registration, {
+      code: "ERR_DETACHED_OWNERSHIP_PENDING",
+    });
+    assert.equal(intent.record.context.dispatch.owner, null);
+  }
+});
+
 test("projects descriptor-owned pipeline mode guidance", async () => {
   assert.match(
     MCP_INSTRUCTIONS,

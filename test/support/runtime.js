@@ -75,6 +75,7 @@ const BOOTSTRAP_DEPENDENCIES = [
   "src/platform/linux/process-facts/index.js",
   "src/platform/host.js",
   "src/platform/windows/process-facts/index.js",
+  "src/platform/windows/process-facts/powershell.js",
 ];
 const LEGACY_SELECTION =
   "// Predates the shared runtime selection and process facts.\nexport async function readRuntimeSelection() { return null; }\n";

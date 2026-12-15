@@ -1,7 +1,10 @@
 import { spawn } from "node:child_process";
 import { hostname } from "node:os";
 import { fileURLToPath } from "node:url";
-import { readProcessIdentity } from "../platform/index.js";
+import {
+  assertOwnedLaunchAvailable,
+  readProcessIdentity,
+} from "../platform/index.js";
 import { DETACHED_RUNTIME_COMPATIBILITY_TOKEN } from "../pipeline-registry.js";
 import { prepareRuntimeLaunch, RUNTIME_PAYLOAD_ENV } from "../runtime/index.js";
 import { normalizeRecoveryDispatch, RunStoreError } from "../state/index.js";
@@ -79,6 +82,7 @@ export function createDetachedLauncher({
   spawnProcess = spawn,
   executablePath = EXECUTABLE_PATH,
   environment = process.env,
+  assertOwnedLaunchAvailable: assertLaunch = assertOwnedLaunchAvailable,
 } = {}) {
   return async (
     runIdValue,
@@ -108,7 +112,19 @@ export function createDetachedLauncher({
         code: "ERR_INVALID_RUNNER_INPUT",
       });
     }
-    if (dispatch !== null) normalizeRecoveryDispatch(dispatch);
+    if (dispatch !== null) {
+      normalizeRecoveryDispatch(dispatch);
+      // A dispatched child would execute the workflow, so a host that cannot
+      // own that execution refuses before any child starts.
+      try {
+        assertLaunch();
+      } catch (cause) {
+        throw new RunStoreError(
+          "Detached continuation cannot own its execution on this host.",
+          { code: "ERR_DETACHED_OWNERSHIP_PENDING", cause },
+        );
+      }
+    }
     const runtime = await prepareRuntimeLaunch(executablePath);
     return new Promise((resolvePromise, rejectPromise) => {
       const {

@@ -883,11 +883,16 @@ test("a durable inventory change request settles from its bound attempt and keep
   );
   let launches = 0;
   let failReceipt = true;
+  let hosted = false;
   const dispatches = [];
   const detached = createMcpControlPlane({
     runner: f.runner,
     runStore: {
       ...f.store,
+      // The in-process child is a live dispatcher until onExit.
+      async inspectDispatchOwner(owner) {
+        return hosted ? "live" : f.store.inspectDispatchOwner(owner);
+      },
       async beginAction(...args) {
         const action = await f.store.beginAction(...args);
         return {
@@ -922,6 +927,7 @@ test("a durable inventory change request settles from its bound attempt and keep
       dispatches.push(dispatch);
       // The fixture hosts the child in process. Its recorded predecessor
       // identity proves that no detached process remains after onExit.
+      hosted = true;
       await onSpawn({
         pid: process.pid,
         hostname: hostname(),
@@ -944,6 +950,7 @@ test("a durable inventory change request settles from its bound attempt and keep
           error ===
           (stopCheckpointRevision === null ? interrupted : stopSyncFailure),
       );
+      hosted = false;
       onExit(1, null);
     },
   });

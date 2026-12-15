@@ -94,18 +94,23 @@ Capacity and session inspection are unavailable (`null`), scratch binding
 resolves `null` before preparation, isolation launcher checks fail with the
 closed `unavailable` reason, and process groups are unavailable. Windows never
 registers or signals an owned process: termination reconciles only an absent or
-previous-boot owner, and refuses a dead owner at `recovery-inspection` and any
-other owner at `recovery-identity`.
+proven previous-boot owner, and refuses a dead owner at `recovery-inspection`
+and any other owner at `recovery-identity`. The portable `previousBoot` flag
+alone never retires a Windows owner. The owner's `hostname` must equal this
+host, and `parseWindowsBootId` must accept both the recorded boot ID and that
+of the memoized `readProcessIdentity(process.pid)` observation, which must be
+available. The two observations must differ in build or boot sequence. A
+foreign host, an unrecognized or out-of-scope identity, unavailable current
+evidence or equal evidence refuses at `recovery-identity`. Every Runner cold
+disposition calls this function before clearing a record.
 
 Windows liveness validates the positive signed 32-bit PID before calling
 `process.kill(pid, 0)`. `true` means only that the observation did not
 establish absence. Success observed an active process, and `EACCES` or `EPERM`
 means the PID refused access. Neither proves identity. Only `ESRCH` establishes
-absence, including on a later recheck. Windows identity, namespace and children
-are unverifiable (`null`). The state owner check classifies a non-absent process
-as `unverifiable`. If the record has a prior identity, the check probes again
-after the unavailable identity read and classifies the owner as `dead` if that
-probe observes `ESRCH`.
+absence, including on a later recheck. Windows namespace and children are
+unverifiable (`null`); Windows has no supported PID-namespace evidence, so no
+`pid:[…]` value is invented and namespaced admission stays fail-closed.
 
 Importing the index has no side effects, and every consumer shares its single
 active-process registry. `runtime/bootstrap.js` and `runtime/admission.js`
@@ -116,6 +121,74 @@ process facts through `platform/host.js`) and
 `state/runtime-selection/index.js`; the latter owns runtime projection
 validation and namespaced owner classification for both state admission and
 bootstrap, with caller-supplied observations and error vocabulary.
+
+### Windows process identity
+
+`readProcessIdentity(pid)` returns `null` without spawning unless Node reports
+Windows and an x64 executable and liveness accepts the PID. It starts the inbox
+PowerShell host, bound as described for the [Job Object launcher](#windows-job-object-launcher),
+with a fixed script through `-EncodedCommand`, ignores stderr and sends the PID
+as one stdin line. The script refuses any language mode other than
+`FullLanguage`, opens the PID with `PROCESS_QUERY_LIMITED_INFORMATION`, reads
+`GetProcessTimes` on that same handle, closes it, reads the boot evidence and
+writes exactly one frame: `identity` with `build`, `bootSequence` and a decimal
+`creationTime`, or `unavailable` with stage `host`, `open`, `times` or `boot`
+and the Win32 error. `unavailable` returns `null`, so neither an access denial
+nor a missing PID proves identity.
+
+Boot evidence has format 1. The shared `Get-BootSequence` fragment reads
+`KUSER_SHARED_DATA` at the fixed user-mode address `0x7FFE0000`. It reads the
+low 16 bits of `NtBuildNumber` at `0x260` and `NtMajorVersion` at `0x26C`
+before reading `BootId` at `0x2C4`. Before accessing the shared page, the
+64-bit PowerShell host requires a successful `IsWow64Process2` call on itself
+with native machine AMD64 and process machine UNKNOWN, the API's
+non-emulated result. A failed query or another machine pair makes boot
+evidence unavailable. The reader also requires OS major version 10, an
+allowlisted OS build and a nonzero `BootId`. The allowlist contains only build
+26300 and expands only with new native evidence. The field mapping follows the
+[WDK `KUSER_SHARED_DATA` layout](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-kuser_shared_data).
+
+On the operator's Windows x64 host, `Win32_OperatingSystem.BuildNumber` and
+`Environment.OSVersion.Version.Build` both reported 26300. Inbox PowerShell
+reported product version 5.1.26100.10248. The shared page exposed build 26300,
+major version 10 and a nonzero word at the WDK `BootId` offset. The registry
+BootId differed and supplies no corroboration. Native acceptance of the
+reviewed reader is operator-owned and pending. A passing native identity case
+establishes repeatable readings for a live child and distinct creation values
+for two processes within one boot. Host behavior across a restart remains
+unverified.
+
+The WDK defines `BootId` as a sequence incremented on boot. Within the
+supported scope, different builds or sequences in two accepted same-host
+observations establish different kernel lifetimes. Equal boot evidence still
+requires matching creation time to identify the process generation. The reader
+uses only the shared data fields and the process creation FILETIME for identity.
+
+`windowsProcessIdentity` maps the evidence to the shared shape. `bootId` is
+`00000001-`, the build as 4 lowercase hex digits, `-0000-0000-` and the
+sequence as 12 lowercase hex digits. It satisfies the state and Claude storage
+UUID checks, its first group marks format 1, and its zero version nibble never
+matches a random v4 Linux `boot_id`. `startTicks` is the nonzero unsigned
+64-bit creation FILETIME as a decimal string. `parseWindowsBootId` accepts only
+format-1 values whose build is allowlisted.
+
+The reader captures at most 1 KiB of stdout, checked on raw bytes before any
+decoding. Overflow, a spawn failure, a missing or extra frame, a BOM, duplicate
+or unknown keys, a nonzero exit or the 4 s bound kill the reader host when it is
+still running and throw `ERR_WINDOWS_PROCESS_FACTS` with a fixed message and a
+closed `reason` (`spawn`, `overflow`, `timeout`, `exit` or `frame`), never host
+output. One monotonic deadline covers host binding, startup, and frame
+collection. Synchronous binding or spawn may delay returning a timeout, but
+late observations are rejected and a started reader is sent a kill before the
+timeout is returned. The 4 s budget leaves time for two identity reads in the
+10 s MCP handshake. Only a successful read of `process.pid` is memoized, as a
+promise, for the life of the process: a process never spans kernel lifetimes, so it is
+the current boot evidence wherever the Runner's own identity is needed.
+
+With exact identity, state registration rereads and `inspectProcessOwner` work
+on Windows: a non-absent owner with a matching generation is `live`, a
+different one `replaced`, and an unavailable read is `unverifiable` unless the
+liveness recheck observes `ESRCH`.
 
 ### Windows Job Object launcher
 
@@ -138,7 +211,9 @@ host script arrives over stdin and never touches disk. Its kernel32 stubs are
 `PinvokeImpl` methods of a run-only dynamic assembly with `DllImport`
 attributes (`SetLastError`, Unicode, exact spelling, preserved signatures). One
 wrapper reads the last Win32 error right after each call, and the script asserts
-the documented x64 structure sizes.
+the documented x64 structure sizes. The host binding, the strict duplicate-key
+frame parser and the stub prelude live in the standard-library
+`process-facts/powershell.js`, shared with the identity reader.
 
 The bootstrap's first statement refuses any language mode other than
 `FullLanguage` with a sole `refused` frame at stage `host` with reason
@@ -200,4 +275,4 @@ member 0 exempt before custody because it may have been outside the job.
 `parent-invalid-frame`, and a membership or accounting violation rejects
 at `parent-missing-descendant-proof`. PID absence, snapshots and unsuccessful
 probes never establish cleanup. Operator acceptance is the
-[Windows Job Object launcher acceptance](../testing/native-acceptance.md#windows-job-object-launcher-acceptance).
+[Windows process identity and Job Object launcher acceptance](../testing/native-acceptance.md#windows-process-identity-and-job-object-launcher-acceptance).

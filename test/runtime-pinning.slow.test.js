@@ -76,7 +76,7 @@ test("running and detached processes stay pinned after outer replacement; drift 
             new URL("../src/mcp/detached.js", import.meta.url),
           ),
           "src/platform/index.js":
-            'export async function readProcessIdentity() { throw new Error("No dispatch expected"); }\n',
+            'export function assertOwnedLaunchAvailable() { throw new Error("No dispatch expected"); }\nexport async function readProcessIdentity() { throw new Error("No dispatch expected"); }\n',
           "src/state/index.js":
             "export const normalizeRecoveryDispatch = value => value; export class RunStoreError extends Error { constructor(message, options) { super(message); this.code = options.code; } }\n",
           "src/pipeline-registry.js":
@@ -206,6 +206,7 @@ const BOOTSTRAP_MODULES = [
   "src/platform/linux/process-facts/index.js",
   "src/platform/host.js",
   "src/platform/windows/process-facts/index.js",
+  "src/platform/windows/process-facts/powershell.js",
 ];
 const identity = (context) =>
   Object.fromEntries(

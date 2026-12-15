@@ -130,24 +130,40 @@ Source-contract violation remain UNKNOWN. Live-model smoke remains opt-in.
 Activation and default concurrent MCP acceptance remain separate operator
 delivery work after these gates.
 
-## Windows Job Object launcher acceptance
+## Windows process identity and Job Object launcher acceptance
 
-`test/platform/windows-job.test.js` owns the
-[private launcher primitive](../architecture/runtime-ownership.md#windows-job-object-launcher).
-On Linux, `npm run check` runs only its portable cases: the refusal before any
-spawn off Windows x64 and the command-line quoting rules. The native case is
-skipped there, and Linux results carry no native credit.
+After reviewed handoff, the supervising operator runs the process identity and
+Job Object launcher cases once each against the exact reviewed source on native
+Windows x64 with OS major version 10 and build 26300. Record the source binding,
+native architecture and OS build. Confirm the build with
+`Win32_OperatingSystem.BuildNumber` and `Environment.OSVersion.Version.Build`,
+and record the inbox PowerShell product version separately. In inbox Windows
+PowerShell, verify that every returned processor architecture is `9` (x64):
 
-After the verified commit, the supervising operator runs the native case on the
-Windows 11 x64 checkout at that commit with Node 24.13.0, from the repository
-root. It needs no credentials, provider account or installation. Its only
-network use is loopback ping. Do not use `scripts/test.js` on Windows, because
-its executable-storage probe is POSIX-only.
-
-```bash
-node --test --test-reporter=spec test/platform/windows-job.test.js
+```powershell
+(Get-CimInstance Win32_Processor).Architecture
+(Get-CimInstance Win32_OperatingSystem).BuildNumber
+[Environment]::OSVersion.Version
+$PSVersionTable.PSVersion
 ```
 
+Run from the checkout root with Node 24. The cases require no credentials,
+provider account or installation. The launcher case uses loopback ping.
+`scripts/test.js` requires a POSIX executable-storage probe, so invoke
+`node` directly on Windows:
+
+```bash
+node --test --test-reporter=spec --test-name-pattern='returns repeatable process identities within one boot|withholds, releases and retires its payload' test/platform/windows-adapter.test.js test/platform/windows-job.test.js
+```
+
+The [process identity case](../architecture/runtime-ownership.md#windows-process-identity)
+requires two matching format-1 readings of a live child, build 26300, the
+same boot ID as the Runner, and different creation FILETIMEs. Record each
+observation from the test diagnostics as evidence within one boot. Behavior
+across a restart remains unverified.
+
+The [Job Object launcher case](../architecture/runtime-ownership.md#windows-job-object-launcher)
+proves containment and retirement for the reviewed source.
 One fixture runs three launches of an inbox Windows PowerShell payload. The
 payload starts a long loopback ping and only then writes a nonce effect. A
 `before-create` launch must refuse at stage `create` with no retirement. An
@@ -158,9 +174,10 @@ one ping member. Stopping it must settle with the original primary and that
 ping both terminated by the launcher, and with no truncated or capped
 membership. The fixture is removed only after verified retirement.
 
-The native case must pass. On Windows, each of these is a FAIL: a skipped native
-case, a `host` refusal, a `host-start` outcome or invalid output before `ready`.
-An unrun case stays NOT_RUN.
+Both native cases must pass on the verified host. A skip, unavailable identity,
+`host` refusal, `host-start` outcome or invalid output before `ready` earns no
+acceptance. Linux skips and the earlier launcher result earn no credit for
+this reviewed source. An unrun case stays NOT_RUN.
 
 ## Live providers
 

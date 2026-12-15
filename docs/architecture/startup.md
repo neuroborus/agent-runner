@@ -17,7 +17,10 @@ validation and namespaced owner classification between state admission and
 bootstrap, and the `src/platform/process-facts/index.js` facade selects the
 standard-library Linux or Windows process facts under `src/platform/linux/` or
 `src/platform/windows/` through the `src/platform/host.js` selector to supply
-identity, namespace and liveness probes. Normal startup verifies that selected
+identity, namespace and liveness probes. The Windows facts and their shared
+`process-facts/powershell.js` binding stay standard-library-only and
+side-effect-free at import and ship no asset; they start a bounded inbox
+PowerShell reader only when an identity is requested. Normal startup verifies that selected
 payload and Node identity before imports, retaining the original installation
 path for configuration fallback. Detached launches bypass this
 selection and verify their exact frozen context. Unknown selection versions fail

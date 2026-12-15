@@ -31,6 +31,17 @@ development checkouts only. Installed and pinned runtimes retain their Unix
 ownership requirements.
 
 Resume, stop and other recovery paths retain their existing proof requirements.
-Windows process identity and namespace are unavailable, so owner-dependent
-recovery and MCP detached dispatch fail closed with their existing diagnostics.
+On native Windows x64 with OS major version 10 and build 26300, process identity
+reads the creation time of a live process and requires nonzero boot evidence.
+Namespace evidence remains unavailable.
+
+- State leases, mutation claims and owner inspection gain exact identity.
+- Runtime admission, namespaced claims and preparation custody stay fail-closed
+  on the missing namespace.
+- Linux-only storage paths keep their platform gates.
+- MCP detached dispatch keeps `ERR_DETACHED_OWNERSHIP_PENDING`, refused before
+  any child starts.
+- Previous-boot reconciliation requires same-host, format-1, allowlisted boot
+  evidence on both sides that differs between the recorded and current boot.
+
 Owned execution and trusted validation require Linux.

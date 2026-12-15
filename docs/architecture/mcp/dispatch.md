@@ -66,6 +66,17 @@ concurrent ownership race leaves the intent incomplete and exactly retryable.
 Child-exit and ownership notifications wake bounded inspection; unrelated
 revision changes and transient lease ownership cannot acknowledge a launch.
 
+A dispatched continuation would execute the workflow, so before spawning any
+child with a dispatch the launcher calls the selected
+[`assertOwnedLaunchAvailable`](../runtime-ownership.md#native-platform) and
+maps a refusal to `ERR_DETACHED_OWNERSHIP_PENDING`. Windows therefore refuses
+detached workflow continuation without starting an inert child; launches
+without a dispatch are unchanged. After spawning, the child's identity is
+registered only when `inspectDispatchOwner` classifies it as `live`. A dead,
+replaced or unverifiable dispatcher fails registration with
+`ERR_DETACHED_OWNERSHIP_PENDING`, cannot advance admission and is killed before
+receiving its dispatch.
+
 Detached stop reconciliation has the stronger completion condition. MCP binds
 the launched child to the exact stop checkpoint and follows it until that stop
 is durably settled or that child exits; transient acquisition of the run lease

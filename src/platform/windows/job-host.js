@@ -1,9 +1,34 @@
 // Fixed Windows PowerShell 5.1 sources for the private Job Object launcher.
 // `job-launch.js` is their only consumer: it passes the bootstrap through
 // -EncodedCommand and the host script over stdin, so neither is written to
-// disk. The host emits its kernel32 P/Invoke stubs in memory, compiles no C#
-// and loads no file. It reads no System-process time or boot identity and
-// offers no recovery entry point.
+// disk. The host emits its kernel32 P/Invoke stubs in memory through the
+// shared prelude, compiles no C# and loads no file. It reads no
+// System-process time or boot identity and offers no recovery entry point.
+import { kernel32Prelude } from "./process-facts/index.js";
+
+// Return type first, then parameters, in the prelude's type letters.
+const HOST_SIGNATURES = {
+  CreateJobObjectW: ["H", "H", "H"],
+  SetInformationJobObject: ["B", "H", "D", "H", "D"],
+  QueryInformationJobObject: ["B", "H", "D", "H", "D", "H"],
+  TerminateJobObject: ["B", "H", "D"],
+  IsProcessInJob: ["B", "H", "H", "H"],
+  CreateIoCompletionPort: ["H", "H", "H", "H", "D"],
+  GetQueuedCompletionStatus: ["B", "H", "H", "H", "H", "D"],
+  InitializeProcThreadAttributeList: ["B", "H", "D", "D", "H"],
+  UpdateProcThreadAttribute: ["B", "H", "D", "H", "H", "H", "H", "H"],
+  DeleteProcThreadAttributeList: ["V", "H"],
+  CreateProcessW: ["B", "H", "H", "H", "H", "B", "D", "H", "H", "H", "H"],
+  ResumeThread: ["D", "H"],
+  TerminateProcess: ["B", "H", "D"],
+  OpenProcess: ["H", "D", "B", "D"],
+  GetProcessTimes: ["B", "H", "H", "H", "H", "H"],
+  QueryFullProcessImageNameW: ["B", "H", "D", "H", "H"],
+  GetExitCodeProcess: ["B", "H", "H"],
+  GetHandleInformation: ["B", "H", "H"],
+  WaitForSingleObject: ["D", "H", "D"],
+  CloseHandle: ["B", "H"],
+};
 
 // Fixed nonzero exit code for every termination request the host makes.
 export const TERMINATION_CODE = 0x4a4f4221;
@@ -71,72 +96,7 @@ if (-not [Environment]::Is64BitProcess -or $P -ne 8 -or
   throw 'Unexpected x64 structure layout.'
 }
 
-$Builder = [AppDomain]::CurrentDomain.DefineDynamicAssembly(
-  [Reflection.AssemblyName]::new('AgentRunnerJobHost'),
-  [Reflection.Emit.AssemblyBuilderAccess]::Run)
-$TypeBuilder = $Builder.DefineDynamicModule('AgentRunnerJobHost').DefineType(
-  'AgentRunnerJobHost.Kernel32', 'Public, Abstract, Sealed')
-$Import = [Runtime.InteropServices.DllImportAttribute]
-$ImportConstructor = $Import.GetConstructor([Type[]]@([string]))
-$ImportFields = [Reflection.FieldInfo[]]@(
-  $Import.GetField('EntryPoint'), $Import.GetField('SetLastError'),
-  $Import.GetField('CharSet'), $Import.GetField('ExactSpelling'),
-  $Import.GetField('PreserveSig'))
-$H = [IntPtr]
-$D = [uint32]
-$B = [int]
-$V = [Type]::GetType('System.Void')
-# Return type first, then parameters. BOOL is Int32 and DWORD is UInt32.
-$Signatures = [ordered]@{
-  CreateJobObjectW = @($H, $H, $H)
-  SetInformationJobObject = @($B, $H, $D, $H, $D)
-  QueryInformationJobObject = @($B, $H, $D, $H, $D, $H)
-  TerminateJobObject = @($B, $H, $D)
-  IsProcessInJob = @($B, $H, $H, $H)
-  CreateIoCompletionPort = @($H, $H, $H, $H, $D)
-  GetQueuedCompletionStatus = @($B, $H, $H, $H, $H, $D)
-  InitializeProcThreadAttributeList = @($B, $H, $D, $D, $H)
-  UpdateProcThreadAttribute = @($B, $H, $D, $H, $H, $H, $H, $H)
-  DeleteProcThreadAttributeList = @($V, $H)
-  CreateProcessW = @($B, $H, $H, $H, $H, $B, $D, $H, $H, $H, $H)
-  ResumeThread = @($D, $H)
-  TerminateProcess = @($B, $H, $D)
-  OpenProcess = @($H, $D, $B, $D)
-  GetProcessTimes = @($B, $H, $H, $H, $H, $H)
-  QueryFullProcessImageNameW = @($B, $H, $D, $H, $H)
-  GetExitCodeProcess = @($B, $H, $H)
-  GetHandleInformation = @($B, $H, $H)
-  WaitForSingleObject = @($D, $H, $D)
-  CloseHandle = @($B, $H)
-}
-foreach ($Name in $Signatures.Keys) {
-  $Types = $Signatures[$Name]
-  $Stub = $TypeBuilder.DefineMethod($Name, 'Public, Static, PinvokeImpl',
-    $Types[0], [Type[]]@($Types[1..($Types.Count - 1)]))
-  $Stub.SetCustomAttribute([Reflection.Emit.CustomAttributeBuilder]::new(
-    $ImportConstructor, [object[]]@('kernel32.dll'), $ImportFields,
-    [object[]]@($Name, $true, [Runtime.InteropServices.CharSet]::Unicode, $true, $true)))
-}
-$Kernel32 = $TypeBuilder.CreateType()
-$Methods = @{}
-foreach ($Name in $Signatures.Keys) { $Methods[$Name] = $Kernel32.GetMethod($Name) }
-
-# Every native call goes through here; the last error is read immediately.
-function Invoke-Native([string]$Name) {
-  $method = $Methods[$Name]
-  $parameters = $method.GetParameters()
-  if ($args.Count -ne $parameters.Count) { throw 'Native argument count mismatch.' }
-  $values = [object[]]::new($parameters.Count)
-  for ($i = 0; $i -lt $parameters.Count; $i++) {
-    $values[$i] = [Management.Automation.LanguagePrimitives]::ConvertTo(
-      $args[$i], $parameters[$i].ParameterType)
-  }
-  $value = $method.Invoke($null, $values)
-  $lastError = $Marshal::GetLastWin32Error()
-  return ,@($value, [uint32]([long]$lastError -band 0xFFFFFFFFL))
-}
-
-function Close-Native($Handle) { $null = Invoke-Native CloseHandle $Handle }
+${kernel32Prelude(HOST_SIGNATURES)}
 
 function Read-UInt32([IntPtr]$Pointer, [int]$Offset) {
   return [uint32]([long]$Marshal::ReadInt32($Pointer, $Offset) -band 0xFFFFFFFFL)
