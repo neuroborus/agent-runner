@@ -194,3 +194,59 @@ The configuration example keeps `repository-check` on the read-only checkout
 where its installed dependencies remain available, and uses the separate
 `projected-build` declaration to demonstrate source-projection authority.
 Execution can use only capabilities frozen at run creation.
+
+## Codex child STDIO fallback
+
+Recorded model-free fixtures used the same script on a Linux host and under
+the built-in Codex `:workspace` profile with stock Codex CLI 0.177.4 and Node
+24.14.0. All host markers arrived. Under `:workspace`, the asynchronous piped
+stdout marker and the piped stdin probe's marker disappeared despite zero
+child exits. The synchronous piped stdout and redirected-file output markers
+still arrived. This observation applies to the recorded Linux environment.
+
+During read-only capability discovery, report an environment blocker with
+`basis: "assigned-executor"` and `source: "agent-sandbox"` only when evidence
+ties an exact required command's pipe dependency to a confirmed failure in its
+assigned workspace-write Worker at `FINALIZE`. Provider readiness covers role
+and profile support. Readiness, the command name, or a restriction observed
+only under read-only permissions is insufficient. The saved package-install
+failure on unchanged source in the Linux Codex workspace-write Worker provides
+that link when this check is assigned to the affected Worker. Without a frozen
+trusted selection for the exact command, the gate pauses before writable work
+with `not-selected`.
+
+The same offline check passed in the recorded run with explicit Runner-trusted
+selection. The underlying sandbox defect and its remedy belong upstream. When
+authorized to delegate this check, use this example to configure a fresh plan
+execution run in the runner or safe project configuration:
+
+```json
+{
+  "schemaVersion": 1,
+  "trustedCommands": {
+    "package-install": {
+      "command": "npm run test:slow -- test/package-install.slow.test.js",
+      "executable": "npm",
+      "arguments": [
+        "run",
+        "test:slow",
+        "--",
+        "test/package-install.slow.test.js"
+      ],
+      "capabilities": { "scratch": true, "cache": true }
+    }
+  },
+  "pipelines": {
+    "plan-execution": { "trustedChecks": ["package-install"] }
+  }
+}
+```
+
+For a fresh run, reuse an existing authorized selection for the exact command,
+regardless of its alias. If the command is absent from the pipeline's effective
+`trustedChecks` selection, append `package-install` to the full effective list.
+A project `trustedChecks` override replaces the runner list, so include all
+existing selections in that override. Selection is explicit and leaves native
+permissions in effect. Runner executes the admitted frozen vector in `FINALIZE`
+and records its receipt in the complete required-check inventory. The recorded
+Worker failure does not establish a blocker in that assigned Runner executor.

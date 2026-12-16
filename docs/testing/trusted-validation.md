@@ -34,12 +34,26 @@ accounting. Run
 when changing delegated-command prompts or trusted delegation across blocked
 or interrupted writable recovery.
 
-Fast `convergence-and-finalization.test.js` keeps the four selected and
-unselected repair paths, the focused omission correction and BLOCKED-to-PASS
-path, exact failure provenance, and drift and unsafe routing. Fast
+Fast `convergence-and-finalization.test.js` covers selected-command repair in
+independent and lazy modes. Both verify exact commands and private metadata
+redaction in normal and recovery prompts, with two frozen Runner invocations
+outside agent turns during `FINALIZE` (FAIL, then PASS). Independent mode
+checks continued finding resolution, and lazy mode checks a fresh check/fix
+correction that writes content with only the Worker active. The suite also
+covers the explicit empty selection on a fresh lazy check/fix correction,
+the focused omission correction and BLOCKED-to-PASS path, exact failure
+provenance, drift, and unsafe routing.
+
+Fast `mode-routing.test.js` covers repair after agent-owned finalization
+failure with no trusted checks selected. It verifies the explicit empty
+selection in normal and recovery prompts, zero trusted invocations, and
+evidence invalidation followed by renewed candidate acceptance, a replacement
+PASS, and a single read-only terminal confirmation before commit.
+`gate-evidence.test.js` binds confirmation to the formatter's resulting
+fingerprint and verifies a consumed commit without renewing the gates.
 `recovery.test.js` keeps the ordinary safe partial repair before blocked
-validation. Permission refusal, provider interruption and outcome ordering stay
-with their existing fast owners.
+validation. Permission refusal, provider interruption and outcome ordering
+stay with their existing fast owners.
 
 ## Scratch reporter and harness
 

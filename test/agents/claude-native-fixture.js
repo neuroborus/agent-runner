@@ -363,6 +363,7 @@ export async function verifyRetainedCwdSource(
   scenario,
   {
     expectedCommit = process.env.AGENT_RUNNER_NATIVE_CLAUDE_SOURCE_COMMIT,
+    expectedVersion = process.env.AGENT_RUNNER_NATIVE_CLAUDE_SOURCE_VERSION,
     checkout = CHECKOUT,
     environment,
     signal,
@@ -370,12 +371,17 @@ export async function verifyRetainedCwdSource(
     onRetirementUncertain,
   },
 ) {
-  const cliVersion = "2.1.346";
   witness(
     scenario,
     "source-commit-required",
     typeof expectedCommit === "string" &&
       /^[0-9a-f]{40}$/u.test(expectedCommit),
+  );
+  witness(
+    scenario,
+    "claude-source-version-required",
+    typeof expectedVersion === "string" &&
+      /^(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}$/u.test(expectedVersion),
   );
   const gitSignal = preflightSignal(signal);
   const runPreflight = ownedPreflight(execute, onRetirementUncertain);
@@ -440,9 +446,11 @@ export async function verifyRetainedCwdSource(
   witness(
     scenario,
     "claude-version-mismatch",
-    [cliVersion, `${cliVersion} (Claude Code)`].includes(stdout.trim()),
+    [expectedVersion, `${expectedVersion} (Claude Code)`].includes(
+      stdout.trim(),
+    ),
   );
-  return { executable, sourceCommit, cliVersion };
+  return { executable, sourceCommit, cliVersion: expectedVersion };
 }
 
 // Each retained-CWD step follows the ordered results for the tools already

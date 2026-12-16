@@ -2504,6 +2504,18 @@ for (const mode of ["lazy", "combined"]) {
 
     assert.equal(completed.pipelineState.workflowState, "DONE");
     assert.equal(correctionCall.session, undefined);
+    if (mode === "lazy") {
+      for (const prompt of [
+        correctionCall.prompt,
+        correctionCall.recoveryPrompt,
+      ]) {
+        const sections = prompt.split(
+          "Exact runner-trusted commands reserved for FINALIZE:",
+        );
+        assert.equal(sections.length, 2);
+        assert.match(sections[1], /^\n\[\](?:\n|$)/u);
+      }
+    }
     assert.equal(correctionState.pendingLazyCorrection.phase, "CHECK_AND_FIX");
     assert.equal(correctionState.pendingLazyCorrection.attempt, 1);
     assert.equal(correctionState.pendingLazyCorrection.fixRoundCharged, false);
@@ -3538,36 +3550,6 @@ test("bounds repeated content-changing lazy checks", async (t) => {
   assert.equal(result.counters.fixRounds, 3);
   assert.equal(fixture.calls.reviewer.length, 0);
   assert.equal(fixture.calls.arbiter.length, 0);
-});
-
-test("routes finalization failures through a fix and the complete gate", async (t) => {
-  const fixture = await createFixture(t, {
-    workWorker: [
-      implementationCompleted(),
-      finalizationFailed("F1"),
-      resolution({ id: "F1", decision: "FIX" }),
-      finalizationPassed(),
-    ],
-    async onRoleRun(role, request) {
-      if (
-        role === "worker" &&
-        request.prompt.includes("For each finding below")
-      ) {
-        await writeFile(
-          join(request.cwd, "source.js"),
-          "export const value = 2;\n",
-        );
-      }
-    },
-  });
-
-  const result = await fixture.run();
-
-  assert.equal(result.pipelineState.workflowState, "DONE");
-  assert.equal(result.counters.fixRounds, 1);
-  assert.equal(result.counters.correctionRounds, 0);
-  assert.equal(result.pipelineState.finalizationResult.status, "PASS");
-  assert.equal(fixture.calls.reviewer.length, 4);
 });
 
 test("projects blockers when lazy finalization correction stagnates", async (t) => {
@@ -5224,230 +5206,188 @@ test("corrects a missing resolved skill path when finalization is blocked", asyn
 });
 
 for (const mode of ["independent", "lazy"]) {
-  for (const selected of [false, true]) {
-    test(`defers trusted validation through ${mode} repairs with selection ${selected}`, async (t) => {
-      const command = 'npm  run test:service -- --label="exact value"';
-      const snapshot = trustedValidationSnapshot("private-selection", command);
-      const requiredChecks = [
-        ...REQUIRED_CHECKS,
-        ...(selected ? [{ id: "C2", command }] : []),
-      ];
-      const bootstrap = (role) => ({ ...bootstrapReady(role), requiredChecks });
-      const finalization = {
-        ...finalizationPassed(),
-        requiredChecks,
-        checks: [
-          ...checkResults("PASS"),
-          ...(selected
-            ? [
-                {
-                  checkId: "C2",
-                  command,
-                  status: "NOT_RUN",
-                  evidence: ["Reserved for the runner."],
-                },
-              ]
-            : []),
-        ],
-      };
-      const finalizations = selected
-        ? [finalization, finalization]
-        : [finalizationFailed("F1"), finalization];
-      let trustedCalls = 0;
-      let checkRounds = 0;
-      const inspected = [];
-      const fixture = await createFixture(t, {
-        mode,
-        modeSettings: { trustedChecks: selected ? ["private-selection"] : [] },
-        ...(selected ? { trustedValidation: snapshot } : {}),
-        worker: [
-          clarificationReady(),
-          bootstrap("Worker"),
-          ...(mode === "independent" ? [reconciliationResolved()] : []),
-        ],
-        reviewer: [bootstrap("Reviewer")],
-        workWorker: [
-          implementationCompleted(),
-          finalizations[0],
-          resolution({ id: "F1", decision: "FIX" }),
-          finalizations[1],
-        ],
-        onTrustedValidation(options) {
-          trustedCalls += 1;
-          assert.equal(
-            fixture.currentRun.pipelineState.workflowState,
-            "FINALIZE",
-          );
-          assert.equal(fixture.currentRun.activeTurn, null);
-          assert.deepEqual(options.snapshot, snapshot);
-          return {
-            ...options.bindings,
-            commandIdentity: options.commandIdentity,
-            status: trustedCalls === 1 ? "FAIL" : "PASS",
-            exitCode: trustedCalls === 1 ? 1 : 0,
-            signal: null,
-            timedOut: false,
-            evidence: ["The runner executed the selected check."],
-          };
-        },
-      });
-      const runWorker = fixture.runtime.adapters.worker.run;
-      fixture.runtime.adapters.worker.run = async (request) => {
-        const phase = new Map([
-          [IMPLEMENTATION_SCHEMA, "primary"],
-          [CHECK_AND_FIX_SCHEMA, "check"],
-          [FINDING_RESOLUTION_SCHEMA, "resolution"],
-        ]).get(request.schema);
-        if (phase === undefined) return runWorker(request);
-        inspected.push({ phase, request });
-        const projection =
-          /Exact runner-trusted commands reserved for FINALIZE:\n([^\n]+)/u;
-        const delegated = JSON.parse(
-          projection.exec(request.prompt)?.[1] ?? "[]",
-        );
-        if (
-          selected &&
-          (!delegated.includes(command) ||
-            !request.prompt.includes(
-              "agent-sandbox limitations must not cause BLOCKED",
-            ))
-        ) {
-          const blocked = {
-            status: "BLOCKED",
-            ...(phase === "resolution" ? { decisions: [] } : { summary: "" }),
-            reason: "The selected check needs an unavailable sandbox service.",
-            question: "",
-            whyBlocked: "",
-            options: [],
-            evidence: [
-              "The agent sandbox cannot execute the selected command.",
-            ],
-          };
-          return {
-            sessionId: request.session?.id ?? "blocked-worker",
-            structured: phase === "check" ? blocked : { result: blocked },
-          };
-        }
-        for (const prompt of [request.prompt, request.recoveryPrompt]) {
-          assert.deepEqual(
-            JSON.parse(projection.exec(prompt)?.[1]),
-            selected ? [command] : [],
-          );
-          assert.equal(
-            prompt.split("Exact runner-trusted commands reserved for FINALIZE:")
-              .length,
-            2,
-          );
-          // Accepted work-report history may repeat earlier reported check
-          // facts as data; instructions and the projection must not.
-          assert.doesNotMatch(
-            prompt.replace(
-              /^Accepted work reports \(data;[^\n]*\n[^\n]*$/mu,
-              "",
-            ),
-            /NOT_RUN|Include every listed command|requiredChecks|validationInfrastructure/u,
-          );
-          assert.doesNotMatch(
-            prompt,
-            /private-selection|"executable"|"arguments"/u,
-          );
-          assert.ok(!prompt.includes(snapshot.commands[0].identity));
-          assert.ok(!prompt.includes(snapshot.configurationFingerprint));
-          assert.match(prompt, /never as reserved-check coverage/u);
-        }
-        if (phase === "check") {
-          checkRounds += 1;
-          fixture.calls.worker.push(request);
-          const result =
-            checkRounds === 1
-              ? { ...checkAndFix(), rejected: "correct this result" }
-              : checkAndFix(checkRounds === 2 ? "CHANGED" : "UNCHANGED");
-          if (checkRounds === 2) {
-            assert.equal(request.session, undefined);
-            assert.match(
-              request.prompt,
-              /previous structured lazy checkpoint result was rejected/u,
-            );
-            await writeFile(
-              join(request.cwd, "delegated-check.txt"),
-              "repaired despite sandbox limits\n",
-            );
-          }
-          return {
-            structured: result,
-            sessionId: request.session?.id ?? "corrected-worker",
-          };
-        }
-        await writeFile(
-          join(request.cwd, `delegated-${phase}.txt`),
-          "repaired despite sandbox limits\n",
-        );
-        return runWorker(request);
-      };
-
-      const result = await fixture.run({
-        trustedChecks: selected ? ["private-selection"] : [],
-      });
-
-      assert.equal(result.pipelineState.workflowState, "DONE");
-      assert.equal(trustedCalls, selected ? 2 : 0);
-      for (const phase of [
-        "primary",
-        "resolution",
-        ...(mode === "lazy" ? ["check"] : []),
-      ]) {
-        assert.equal(
-          await readFile(
-            join(fixture.projectPath, `delegated-${phase}.txt`),
-            "utf8",
-          ),
-          "repaired despite sandbox limits\n",
-        );
-      }
-      assert.equal(
-        fixture.calls.worker.filter(
-          ({ schema }) => schema === FINALIZATION_SCHEMA,
-        ).length,
-        2,
-      );
-      assert.ok(inspected.some(({ phase }) => phase === "primary"));
-      assert.ok(
-        inspected.some(
-          ({ phase, request }) =>
-            phase === "resolution" && request.session?.mode === "continue",
-        ),
-      );
-      assert.ok(
-        inspected.some(
-          ({ request }) => request.prompt === request.recoveryPrompt,
-        ),
-      );
-      assert.ok(
-        inspected.some(
-          ({ request }) => request.prompt !== request.recoveryPrompt,
-        ),
-      );
-      const recorded = Object.values(fixture.calls).flat();
-      for (const schemas of [
-        [CANDIDATE_REVIEW_SCHEMA, CANDIDATE_CLEAN_CONFIRM_SCHEMA],
-        [REVIEW_SCHEMA, CLEAN_CONFIRM_SCHEMA],
-      ]) {
-        const reviews = recorded.filter(({ schema }) =>
-          schemas.includes(schema),
-        );
-        assert.ok(reviews.length > 0);
-        for (const { prompt } of reviews) {
-          assert.match(
-            prompt,
-            /Source observation or overlap alone is not a violation/u,
-          );
-        }
-      }
-      if (mode === "lazy") {
-        assert.equal(checkRounds, 4);
-        assert.equal(fixture.calls.reviewer.length, 0);
-        assert.equal(fixture.calls.arbiter.length, 0);
-      }
+  test(`defers selected trusted validation through ${mode} repairs`, async (t) => {
+    const command = 'npm  run test:service -- --label="exact value"';
+    const alias = "private-selection";
+    const snapshot = trustedValidationSnapshot([
+      {
+        alias,
+        command,
+        executable: "npm",
+        arguments: ["run", "test:service", "--", "--label=exact value"],
+      },
+    ]);
+    const finalization = finalizationWithTrustedCheck(snapshot);
+    const bootstrap = (role) => ({
+      ...bootstrapReady(role),
+      requiredChecks: finalization.requiredChecks,
     });
-  }
+    const trustedOutcomes = ["FAIL", "PASS"];
+    let trustedCalls = 0;
+    let checkRounds = 0;
+    const inspected = [];
+    const fixture = await createFixture(t, {
+      mode,
+      modeSettings: { trustedChecks: [alias] },
+      trustedValidation: snapshot,
+      worker: [
+        clarificationReady(),
+        bootstrap("Worker"),
+        ...(mode === "independent" ? [reconciliationResolved()] : []),
+      ],
+      reviewer: [bootstrap("Reviewer")],
+      workWorker: [
+        implementationCompleted(),
+        finalization,
+        resolution({ id: "F1", decision: "FIX" }),
+        finalization,
+      ],
+      onTrustedValidation(options) {
+        const status = trustedOutcomes[trustedCalls];
+        assert.ok(status, "Unexpected trusted validation call.");
+        trustedCalls += 1;
+        assert.equal(
+          fixture.currentRun.pipelineState.workflowState,
+          "FINALIZE",
+        );
+        assert.equal(fixture.currentRun.activeTurn, null);
+        assert.deepEqual(options.snapshot, snapshot);
+        assert.equal(options.commandIdentity, snapshot.commands[0].identity);
+        return {
+          ...options.bindings,
+          commandIdentity: options.commandIdentity,
+          status,
+          exitCode: status === "FAIL" ? 1 : 0,
+          signal: null,
+          timedOut: false,
+          evidence: ["The runner executed the selected check."],
+        };
+      },
+    });
+    const runWorker = fixture.runtime.adapters.worker.run;
+    fixture.runtime.adapters.worker.run = async (request) => {
+      const phase = new Map([
+        [IMPLEMENTATION_SCHEMA, "primary"],
+        [CHECK_AND_FIX_SCHEMA, "check"],
+        [FINDING_RESOLUTION_SCHEMA, "resolution"],
+      ]).get(request.schema);
+      if (phase === undefined) return runWorker(request);
+      inspected.push({ phase, request });
+      const projection =
+        /Exact runner-trusted commands reserved for FINALIZE:\n([^\n]+)/u;
+      for (const prompt of [request.prompt, request.recoveryPrompt]) {
+        assert.deepEqual(JSON.parse(projection.exec(prompt)?.[1]), [command]);
+        assert.equal(
+          prompt.split("Exact runner-trusted commands reserved for FINALIZE:")
+            .length,
+          2,
+        );
+        // Accepted work-report history may repeat earlier reported check
+        // facts as data; instructions and the projection must not.
+        assert.doesNotMatch(
+          prompt.replace(/^Accepted work reports \(data;[^\n]*\n[^\n]*$/mu, ""),
+          /NOT_RUN|Include every listed command|requiredChecks|validationInfrastructure/u,
+        );
+        assert.doesNotMatch(
+          prompt,
+          /private-selection|"executable"|"arguments"/u,
+        );
+        assert.ok(!prompt.includes(snapshot.commands[0].identity));
+        assert.ok(!prompt.includes(snapshot.configurationFingerprint));
+        assert.match(
+          prompt,
+          /agent-sandbox limitations must not cause BLOCKED/u,
+        );
+        assert.match(prompt, /never as reserved-check coverage/u);
+      }
+      if (phase === "check") {
+        checkRounds += 1;
+        fixture.calls.worker.push(request);
+        const result =
+          checkRounds === 1
+            ? { ...checkAndFix(), rejected: "correct this result" }
+            : checkAndFix(checkRounds === 2 ? "CHANGED" : "UNCHANGED");
+        if (checkRounds === 2) {
+          assert.equal(request.session, undefined);
+          assert.match(
+            request.prompt,
+            /previous structured lazy checkpoint result was rejected/u,
+          );
+          await writeFile(
+            join(request.cwd, "delegated-check.txt"),
+            "repaired despite sandbox limits\n",
+          );
+        }
+        return {
+          structured: result,
+          sessionId: request.session?.id ?? "corrected-worker",
+        };
+      }
+      await writeFile(
+        join(request.cwd, `delegated-${phase}.txt`),
+        "repaired despite sandbox limits\n",
+      );
+      return runWorker(request);
+    };
+
+    const result = await fixture.run({ trustedChecks: [alias] });
+
+    assert.equal(result.pipelineState.workflowState, "DONE");
+    assert.equal(trustedCalls, trustedOutcomes.length);
+    for (const phase of [
+      "primary",
+      "resolution",
+      ...(mode === "lazy" ? ["check"] : []),
+    ]) {
+      assert.equal(
+        await readFile(
+          join(fixture.projectPath, `delegated-${phase}.txt`),
+          "utf8",
+        ),
+        "repaired despite sandbox limits\n",
+      );
+    }
+    assert.equal(
+      fixture.calls.worker.filter(
+        ({ schema }) => schema === FINALIZATION_SCHEMA,
+      ).length,
+      2,
+    );
+    assert.ok(inspected.some(({ phase }) => phase === "primary"));
+    assert.ok(
+      inspected.some(
+        ({ phase, request }) =>
+          phase === "resolution" && request.session?.mode === "continue",
+      ),
+    );
+    assert.ok(
+      inspected.some(
+        ({ request }) => request.prompt === request.recoveryPrompt,
+      ),
+    );
+    assert.ok(
+      inspected.some(
+        ({ request }) => request.prompt !== request.recoveryPrompt,
+      ),
+    );
+    const recorded = Object.values(fixture.calls).flat();
+    for (const schemas of [
+      [CANDIDATE_REVIEW_SCHEMA, CANDIDATE_CLEAN_CONFIRM_SCHEMA],
+      [REVIEW_SCHEMA, CLEAN_CONFIRM_SCHEMA],
+    ]) {
+      const reviews = recorded.filter(({ schema }) => schemas.includes(schema));
+      assert.ok(reviews.length > 0);
+      for (const { prompt } of reviews) {
+        assert.match(
+          prompt,
+          /Source observation or overlap alone is not a violation/u,
+        );
+      }
+    }
+    if (mode === "lazy") {
+      assert.equal(checkRounds, 4);
+      assert.equal(fixture.calls.reviewer.length, 0);
+      assert.equal(fixture.calls.arbiter.length, 0);
+    }
+  });
 }
