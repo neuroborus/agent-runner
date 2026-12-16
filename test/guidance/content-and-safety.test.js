@@ -17,7 +17,11 @@ import test from "node:test";
 
 import { ConfigurationError } from "../../src/config/index.js";
 import { createGitService } from "../../src/git/index.js";
-import { GuidanceError, MAX_GUIDANCE_BYTES } from "../../src/guidance/index.js";
+import {
+  GuidanceError,
+  MAX_GUIDANCE_BYTES,
+  validateGuidanceContent,
+} from "../../src/guidance/index.js";
 import { RunStoreError } from "../../src/state/index.js";
 import {
   createWorkspaceService,
@@ -314,40 +318,80 @@ test("guidance cannot overlap the selected configuration file", async (t) => {
 });
 
 test("reads and replacements enforce the same byte, encoding, control, and sensitive-content limits", async (t) => {
-  const f = await fixture(t, { initialContent: "" });
+  const sizeMessage = "Guidance must be a Markdown document of at most 64 KiB.";
+  const encodingMessage =
+    "Guidance must contain valid UTF-8 without unsafe control characters.";
+  const contentMessage =
+    "Guidance must contain non-sensitive operator-authored Markdown, without credentials, provider output, transcripts, or chain-of-thought.";
+  const invalid = (content, message, constraint) => (error) => {
+    assert.ok(error instanceof GuidanceError);
+    assert.equal(error.code, "ERR_INVALID_GUIDANCE");
+    assert.ok(!error.message.includes(content));
+    assert.equal(error.message, message);
+    assert.equal(error.constraint, constraint);
+    return true;
+  };
+
+  for (const content of ["bad\u001b[31m", "bad\u202e"]) {
+    assert.throws(
+      () => validateGuidanceContent(content),
+      invalid(content, encodingMessage, "guidance_encoding"),
+    );
+  }
   for (const content of [
-    "x".repeat(MAX_GUIDANCE_BYTES + 1),
-    "\0",
-    "bad\u001b[31m",
-    "bad\u202e",
-    "password=private-example-value",
     "-----BEGIN PRIVATE KEY-----",
     "<analysis>provider reasoning</analysis>",
     '{"role":"assistant"}',
   ]) {
+    assert.throws(
+      () => validateGuidanceContent(content),
+      invalid(content, contentMessage, "guidance_content"),
+    );
+  }
+
+  const oversized = "x".repeat(MAX_GUIDANCE_BYTES + 1);
+  const sharedCases = [
+    ["\0", encodingMessage, "guidance_encoding"],
+    ["password=private-example-value", contentMessage, "guidance_content"],
+  ];
+  const f = await fixture(t, { initialContent: "" });
+  const expectedHash = hash("");
+  for (const [content, message, constraint] of [
+    [oversized, sizeMessage, "guidance_size"],
+    ...sharedCases,
+    ["\ud800", encodingMessage, "guidance_encoding"],
+  ]) {
+    await assert.rejects(
+      f.service.update(f.request(content, { expectedHash })),
+      invalid(content, message, constraint),
+    );
+  }
+  await assert.rejects(lstat(f.stateRoot), { code: "ENOENT" });
+
+  for (const [content, message, constraint] of [
+    [oversized, sizeMessage],
+    ...sharedCases,
+  ]) {
     await writeFile(f.localPath, content);
     await assert.rejects(
       f.service.read({ projectPath: f.projectPath }),
-      (error) =>
-        error instanceof GuidanceError && !error.message.includes(content),
-    );
-    await assert.rejects(
-      f.service.update(f.request(content)),
-      (error) =>
-        error instanceof GuidanceError && !error.message.includes(content),
+      invalid(content, message, constraint),
     );
   }
-  await writeFile(f.localPath, Buffer.from([0xc3, 0x28]));
-  await assert.rejects(f.service.read({ projectPath: f.projectPath }), {
-    code: "ERR_INVALID_GUIDANCE",
-  });
-  await assert.rejects(f.service.update(f.request("\ud800")), {
-    code: "ERR_INVALID_GUIDANCE",
-  });
-  await writeFile(f.localPath, "é".repeat(MAX_GUIDANCE_BYTES / 2));
+  const malformedUtf8 = Buffer.from([0xc3, 0x28]);
+  await writeFile(f.localPath, malformedUtf8);
+  await assert.rejects(
+    f.service.read({ projectPath: f.projectPath }),
+    invalid(
+      malformedUtf8.toString("utf8"),
+      "Guidance must contain valid UTF-8.",
+    ),
+  );
+  const atLimit = "é".repeat(MAX_GUIDANCE_BYTES / 2);
+  await writeFile(f.localPath, atLimit);
   assert.equal(
     (await f.service.read({ projectPath: f.projectPath })).localHash,
-    hash("é".repeat(MAX_GUIDANCE_BYTES / 2)),
+    hash(atLimit),
   );
 });
 
