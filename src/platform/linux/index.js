@@ -32,4 +32,6 @@ export {
   verifyScratchExecutable,
 } from "./scratch-executable.js";
 
+export { gitPathProbe } from "./git-path-probe.js";
+
 export const PROCESS_GROUPS_AVAILABLE = true;

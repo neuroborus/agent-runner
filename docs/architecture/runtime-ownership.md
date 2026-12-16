@@ -70,13 +70,20 @@ standard-library-only `src/platform/host.js` selector is the only place that
 chooses an adapter: `win32` selects the private `src/platform/windows/index.js`
 and every other host selects the private `src/platform/linux/index.js`. Both
 adapters expose the same names, and the index statically imports both and
-re-exports the selected one. It exposes four groups: process facts, owned
-processes, trusted-command isolation and
-[detached controllers](#detached-controller-transport). Each adapter owns
-its process-groups flag, which is false on Windows and true on every other host.
+re-exports the selected one. It exposes process facts, owned processes,
+trusted-command isolation, [detached controllers](#detached-controller-transport)
+and Git observation probes. Each adapter owns its process-groups flag, which
+is false on Windows and true on every other host.
 The Linux adapter's start assertion is a no-op. Its existing per-launch guards
 still apply, and its identity, namespace and child readers return `null` off
 Linux.
+
+The Linux Git probes supply native path resolution and metadata, canonical-name
+checks, no-follow directory handles and descriptor-relative probe paths. They
+also identify the native null device and supply the object-denial location for
+legacy sparse-index queries. The [Git capability](git-inspection.md) owns the
+queries and observation policy. Windows refuses these probes pending native Git
+observation support.
 
 The Windows adapter owns every unsupported Windows outcome and never imports
 Linux modules. Its `assertOwnedLaunchAvailable` throws the distinct

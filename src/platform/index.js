@@ -45,4 +45,6 @@ export const {
   // Detached controllers.
   launchDetachedProcess,
   receiveDetachedDispatch,
+  // Git observation probes.
+  gitPathProbe,
 } = adapter;

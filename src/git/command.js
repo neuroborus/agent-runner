@@ -12,6 +12,8 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
+import { gitPathProbe } from "../platform/index.js";
+
 const MAX_GIT_OUTPUT_BYTES = 64 * 1024 * 1024;
 const REPOSITORY_ENV_OVERRIDES = Object.freeze([
   "GIT_ALTERNATE_OBJECT_DIRECTORIES",
@@ -32,6 +34,14 @@ export class GitSafetyError extends Error {
     this.code = code;
     this.changes = Object.freeze([...changes]);
   }
+}
+
+export function normalizeGitPathProbeError(cause) {
+  if (cause?.code !== "ERR_NATIVE_GIT_PATH_PROBE_UNAVAILABLE") return cause;
+  return new GitSafetyError("Git path observation is unavailable.", {
+    cause,
+    code: "ERR_GIT_UNAVAILABLE",
+  });
 }
 
 export function isEnvironment(value) {
@@ -387,8 +397,8 @@ export async function resolveRepository(runGit, projectPath) {
     });
   }
   try {
-    const requestedPath = await realpath(resolve(projectPath));
-    if (!(await lstat(requestedPath)).isDirectory()) {
+    const requestedPath = await gitPathProbe.realpath(resolve(projectPath));
+    if (!(await gitPathProbe.lstat(requestedPath)).isDirectory()) {
       throw new GitSafetyError("Project path must be a directory.", {
         code: "ERR_NOT_GIT_REPOSITORY",
       });
@@ -397,11 +407,11 @@ export async function resolveRepository(runGit, projectPath) {
       "rev-parse",
       "--show-toplevel",
     ]);
-    const repositoryPath = await realpath(
+    const repositoryPath = await gitPathProbe.realpath(
       decodeLine(result.stdout, "Git repository path"),
     );
     if (
-      !(await lstat(repositoryPath)).isDirectory() ||
+      !(await gitPathProbe.lstat(repositoryPath)).isDirectory() ||
       !isWithin(repositoryPath, requestedPath)
     ) {
       throw new GitSafetyError("Git repository root must be a directory.", {
@@ -409,7 +419,8 @@ export async function resolveRepository(runGit, projectPath) {
       });
     }
     return repositoryPath;
-  } catch (cause) {
+  } catch (error) {
+    const cause = normalizeGitPathProbeError(error);
     if (
       cause instanceof GitSafetyError &&
       cause.code !== "ERR_GIT_COMMAND_FAILED"

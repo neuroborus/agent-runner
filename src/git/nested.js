@@ -1,7 +1,6 @@
-import { constants } from "node:fs";
-import { lstat, open, realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
+import { gitPathProbe } from "../platform/index.js";
 import { decodeNullList, GitSafetyError } from "./command.js";
 
 export function unsupportedNestedRepository() {
@@ -62,7 +61,7 @@ export async function supportedTrackedPaths({ runGit }, repositoryPath, head) {
 
 async function metadata(path) {
   try {
-    return await lstat(path, { bigint: true });
+    return await gitPathProbe.lstat(path, { bigint: true });
   } catch (cause) {
     if (cause.code === "ENOENT" || cause.code === "ENOTDIR") return null;
     throw race(cause);
@@ -80,18 +79,15 @@ function same(left, right) {
 async function inspectDirectory(path, before, repositoryPath) {
   let handle;
   try {
-    handle = await open(
-      path,
-      constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
-    );
+    handle = await gitPathProbe.openDirectory(path);
     if (
       !same(before, await handle.stat({ bigint: true })) ||
-      (await realpath(path)) !== path
+      !(await gitPathProbe.hasCanonicalName(path))
     )
       throw race();
     // Descriptor anchoring prevents a replacement link from redirecting these
     // metadata-only reads. Never open or interpret nested Git configuration.
-    const anchor = `/proc/self/fd/${handle.fd}`;
+    const anchor = gitPathProbe.directoryPath(handle);
     if (path !== repositoryPath) {
       if (await metadata(join(anchor, ".git")))
         throw unsupportedNestedRepository();
@@ -108,7 +104,7 @@ async function inspectDirectory(path, before, repositoryPath) {
     if (
       !same(before, await handle.stat({ bigint: true })) ||
       !same(before, await metadata(path)) ||
-      (await realpath(path)) !== path
+      !(await gitPathProbe.hasCanonicalName(path))
     )
       throw race();
   } catch (cause) {

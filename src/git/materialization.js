@@ -9,7 +9,7 @@ import {
   readdir,
   symlink,
 } from "node:fs/promises";
-import { isAbsolute, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 
 import {
   decodeNullList,
@@ -18,6 +18,7 @@ import {
   isWithin,
 } from "./command.js";
 import { sourceChangesAtRoot } from "./content.js";
+import { safeRelativePath } from "./paths.js";
 
 const NO_FOLLOW = constants.O_NOFOLLOW ?? 0;
 const OBJECT_ID_PATTERN = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/u;
@@ -81,20 +82,6 @@ async function assertDestinationUnchanged(rootPath, before) {
     if (cause?.code === "ERR_GIT_SOURCE_DESTINATION_CHANGED") throw cause;
     throw destinationChangedError(cause);
   }
-}
-
-export function safeRelativePath(path) {
-  return (
-    typeof path === "string" &&
-    path.length > 0 &&
-    !isAbsolute(path) &&
-    !path.includes("\0") &&
-    path !== ".git" &&
-    !path.startsWith(".git/") &&
-    path
-      .split("/")
-      .every((part) => part.length > 0 && ![".", ".."].includes(part))
-  );
 }
 
 export async function withDestination(

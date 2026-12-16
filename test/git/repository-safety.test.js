@@ -119,6 +119,24 @@ async function createFixture(t, { identity = true } = {}) {
   };
 }
 
+test("Git resolution and worktree identity report unavailable Windows path probes", async () => {
+  const gitModule = new URL("../../src/git/index.js", import.meta.url);
+  await executeFile(process.execPath, [
+    "--input-type=module",
+    "--eval",
+    `import assert from "node:assert/strict";
+    Object.defineProperty(process, "platform", { value: "win32" });
+    const { createGitService, GitSafetyError } = await import(process.argv[1]);
+    const service = createGitService();
+    for (const method of ["resolveProject", "worktreeFingerprint"]) {
+      await assert.rejects(service[method](process.cwd()), (error) =>
+        error instanceof GitSafetyError && error.code === "ERR_GIT_UNAVAILABLE"
+      );
+    }`,
+    gitModule.href,
+  ]);
+});
+
 test("inspects immutable HEAD subjects without changing repository state", async (t) => {
   const { env, repositoryPath, service, workspace } = await createFixture(t);
   const before = await service.snapshot({ projectPath: repositoryPath });

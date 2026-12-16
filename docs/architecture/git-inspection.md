@@ -21,6 +21,13 @@ hashing keeps its existing dedicated isolation unchanged. Legacy evidence
 captured under ambient identity or configuration-source overrides fails closed
 through the existing identity guards.
 
+Git observation uses the platform facade for native path resolution, metadata,
+canonical-name checks and no-follow directory probes. Git owns the probe order,
+path acceptance, error mapping and durable fingerprints. The Linux adapter
+identifies the native null device. Git decides where that device is admissible
+in a proof. Repository resolution and worktree identity report
+`ERR_GIT_UNAVAILABLE` when the platform refuses path observation.
+
 Git-content observation never invokes Git inside a content-selected nested
 directory. The command boundary disables submodule recursion, and observational
 status/diff commands ignore submodule worktrees. Independently, literal HEAD
@@ -55,9 +62,10 @@ gitlinks. The index lookup keeps sparse directories collapsed and uses literal
 tree queries when an ancestor's sparse entry contains the target. Older Git
 versions without sparse listing support use the same path scopes on ordinary
 indexes. The fallback selects the real index and runs its listing without
-object access or transport, so Git cannot read unrelated trees for a sparse
-expansion. It accepts only a clean Git result, including empty stderr, because
-Git can report a missing tree even when the listing exits successfully.
+object access or transport, using an object-denial location supplied by the
+platform adapter. Git cannot read unrelated trees for a sparse expansion. It
+accepts only a clean Git result, including empty stderr, because Git can report
+a missing tree even when the listing exits successfully.
 Callers that need change classification continue to use `git.inspectPath`.
 
 ## Complete Source Selection

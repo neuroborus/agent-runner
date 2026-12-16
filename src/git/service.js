@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { lstat } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 
+import { gitPathProbe } from "../platform/index.js";
 import {
   createCheckinHasher,
   createGitCommandRunner,
@@ -918,7 +918,7 @@ export function createGitService(options = {}) {
       );
       let file;
       try {
-        file = await lstat(location.path);
+        file = await gitPathProbe.lstat(location.path);
       } catch (cause) {
         if (!["ENOENT", "ENOTDIR"].includes(cause?.code)) throw cause;
       }

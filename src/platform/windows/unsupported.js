@@ -29,6 +29,29 @@ export const BUBBLEWRAP_CANDIDATES = Object.freeze([]);
 export const ISOLATION_SYSTEM_PATHS = Object.freeze([]);
 export const PROCESS_GROUPS_AVAILABLE = false;
 
+function gitPathProbeUnavailable() {
+  throw Object.assign(
+    new Error("Git path probes are unavailable on Windows."),
+    {
+      code: "ERR_NATIVE_GIT_PATH_PROBE_UNAVAILABLE",
+    },
+  );
+}
+
+async function asyncGitPathProbeUnavailable() {
+  gitPathProbeUnavailable();
+}
+
+export const gitPathProbe = Object.freeze({
+  realpath: asyncGitPathProbeUnavailable,
+  lstat: asyncGitPathProbeUnavailable,
+  hasCanonicalName: asyncGitPathProbeUnavailable,
+  openDirectory: asyncGitPathProbeUnavailable,
+  directoryPath: gitPathProbeUnavailable,
+  isNullDevice: gitPathProbeUnavailable,
+  legacyObjectDenialPath: gitPathProbeUnavailable,
+});
+
 // The distinct code lets callers recognize a start refusal without parsing
 // the message.
 export function assertOwnedLaunchAvailable() {

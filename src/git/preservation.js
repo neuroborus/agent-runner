@@ -21,7 +21,8 @@ import {
   headContentEntry,
   sourceChangesAtRoot,
 } from "./content.js";
-import { safeRelativePath, withDestination } from "./materialization.js";
+import { withDestination } from "./materialization.js";
+import { safeRelativePath } from "./paths.js";
 
 const NO_FOLLOW = constants.O_NOFOLLOW ?? 0;
 const absent = (path) => ({

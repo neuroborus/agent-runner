@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, open, readdir, readlink, realpath } from "node:fs/promises";
+import { open, readdir, readlink } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 
+import { gitPathProbe } from "../platform/index.js";
 import {
   decodeLine,
   decodeNullList,
@@ -10,6 +11,7 @@ import {
   GitSafetyError,
   hashBuffer,
   isWithin,
+  normalizeGitPathProbeError,
 } from "./command.js";
 
 export function proofError(
@@ -66,10 +68,10 @@ export function localProofRunner(
 
 async function metadata(path) {
   try {
-    return await lstat(path, { bigint: true });
+    return await gitPathProbe.lstat(path, { bigint: true });
   } catch (cause) {
     if (["ENOENT", "ENOTDIR"].includes(cause?.code)) return null;
-    throw cause;
+    throw normalizeGitPathProbeError(cause);
   }
 }
 
@@ -82,15 +84,15 @@ function stamp(stat, directoryIdentityOnly = false) {
 }
 
 async function assertCanonicalPath(path, driftCode) {
-  let canonical;
+  let hasCanonicalName;
   try {
-    canonical = await realpath(path);
+    hasCanonicalName = await gitPathProbe.hasCanonicalName(path);
   } catch (cause) {
     if (["ENOENT", "ENOTDIR", "ELOOP"].includes(cause?.code))
       throw proofError(driftCode);
     throw cause;
   }
-  if (canonical !== path) throw proofError(driftCode);
+  if (!hasCanonicalName) throw proofError(driftCode);
 }
 
 async function readObservedPath(path, stat, identityOnly, driftCode, read) {
@@ -204,7 +206,7 @@ export function createProofBindings(driftCode, worktreeRoot) {
       !before.isDirectory() &&
       !before.isFile() &&
       !before.isSymbolicLink() &&
-      !(path === "/dev/null" && before.isCharacterDevice())
+      !gitPathProbe.isNullDevice(path, before)
     )
       throw proofError();
     const options = { sharedIndex, digest };
@@ -331,16 +333,13 @@ async function configPath(runGit, root, key) {
 
 async function readBoundDirectory(path, stat, options, driftCode) {
   const handle = await readObservedPath(path, stat, true, driftCode, () =>
-    open(
-      path,
-      constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
-    ),
+    gitPathProbe.openDirectory(path),
   );
   try {
     if (stamp(await handle.stat({ bigint: true }), true) !== stamp(stat, true))
       throw proofError(driftCode);
     await assertCanonicalPath(path, driftCode);
-    return await readdir(`/proc/self/fd/${handle.fd}`, options);
+    return await readdir(gitPathProbe.directoryPath(handle), options);
   } finally {
     await handle.close();
   }

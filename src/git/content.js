@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, open, readlink, realpath } from "node:fs/promises";
+import { open, readlink } from "node:fs/promises";
 import { dirname, relative, resolve, sep } from "node:path";
 
+import { gitPathProbe } from "../platform/index.js";
 import {
   decodeLine,
   decodeNullList,
@@ -95,7 +96,7 @@ async function canonicalPotentialPath(requestedPath) {
   let currentPath = resolve(requestedPath);
   while (true) {
     try {
-      const canonicalParent = await realpath(currentPath);
+      const canonicalParent = await gitPathProbe.realpath(currentPath);
       return resolve(canonicalParent, ...missing.reverse());
     } catch (cause) {
       if (cause?.code !== "ENOENT") {
@@ -116,7 +117,7 @@ async function canonicalPotentialPath(requestedPath) {
 
 async function pathExists(path) {
   try {
-    await lstat(path);
+    await gitPathProbe.lstat(path);
     return true;
   } catch (cause) {
     if (cause?.code === "ENOENT") {
@@ -170,7 +171,7 @@ async function hashRegularFile(filePath, { includeContent, includeGitMode }) {
         if (includeContent) chunks.push(chunk);
       }
       const after = await handle.stat({ bigint: true });
-      const pathAfter = await lstat(filePath, { bigint: true });
+      const pathAfter = await gitPathProbe.lstat(filePath, { bigint: true });
       if (
         !pathAfter.isFile() ||
         metadataChanged(before, after) ||
@@ -207,7 +208,7 @@ async function contentParentIsSafe(
 ) {
   const parentPath = dirname(absolutePath);
   try {
-    const canonicalParent = await realpath(parentPath);
+    const canonicalParent = await gitPathProbe.realpath(parentPath);
     if (
       canonicalParent === parentPath &&
       isWithin(repositoryPath, canonicalParent)
@@ -328,7 +329,7 @@ export async function inspectPathAtRoot(
   );
   const prefix = `${location.relativePath}/`;
   const exists = await pathExists(location.path);
-  const metadata = exists ? await lstat(location.path) : null;
+  const metadata = exists ? await gitPathProbe.lstat(location.path) : null;
   return Object.freeze({
     ...location,
     changed:
@@ -400,8 +401,7 @@ export async function inspectPathMetadataAtRoot(
       supportsSparseListing = false;
     }
     // A plain listing can expand sparse directories. Keep the real index
-    // selected but make all object stores and transports unavailable. Linux
-    // fdinfo contains only descriptor metadata, with no Git object fanout.
+    // selected but make all object stores and transports unavailable.
     const result = await runGit(
       repositoryPath,
       ["-c", "core.sparseCheckout=false", "ls-files", ...args],
@@ -411,7 +411,7 @@ export async function inspectPathMetadataAtRoot(
           GIT_ALTERNATE_OBJECT_DIRECTORIES: "",
           GIT_ALLOW_PROTOCOL: "",
           GIT_NO_LAZY_FETCH: "1",
-          GIT_OBJECT_DIRECTORY: "/proc/self/fdinfo",
+          GIT_OBJECT_DIRECTORY: gitPathProbe.legacyObjectDenialPath(),
         },
       },
     );
@@ -513,7 +513,7 @@ export async function fileContentEntry(
   if (metadata.isSymbolicLink()) {
     try {
       const target = await readlink(absolutePath, { encoding: "buffer" });
-      const after = await lstat(absolutePath, { bigint: true });
+      const after = await gitPathProbe.lstat(absolutePath, { bigint: true });
       if (!after.isSymbolicLink() || metadataChanged(metadata, after)) {
         throw snapshotRace();
       }
@@ -551,7 +551,7 @@ export async function contentEntry(
   }
   let metadata;
   try {
-    metadata = await lstat(absolutePath, { bigint: true });
+    metadata = await gitPathProbe.lstat(absolutePath, { bigint: true });
   } catch (cause) {
     if (
       missingAllowed &&

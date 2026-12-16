@@ -16,8 +16,8 @@ import {
   hashEntries,
   withGitMode,
 } from "./content.js";
-import { safeRelativePath } from "./materialization.js";
 import { inspectContentDirectories } from "./nested.js";
+import { safeRelativePath } from "./paths.js";
 import {
   bindGitProofControls,
   bindGitStorage,

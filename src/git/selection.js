@@ -1,9 +1,9 @@
-import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 
+import { gitPathProbe } from "../platform/index.js";
 import { decodeNullList, GitSafetyError, hashBuffer } from "./command.js";
-import { safeRelativePath } from "./materialization.js";
 import { inspectContentDirectories } from "./nested.js";
+import { safeRelativePath } from "./paths.js";
 
 const OBJECT_ID = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/u;
 
@@ -120,7 +120,7 @@ async function sourceKinds(projectPath, paths, tracked, signal) {
       parent = join(parent, part);
       if (!ancestors.has(parent)) {
         try {
-          const stat = await lstat(parent);
+          const stat = await gitPathProbe.lstat(parent);
           if (!stat.isDirectory()) throw unsupported();
           ancestors.set(parent, true);
         } catch (cause) {
@@ -136,7 +136,7 @@ async function sourceKinds(projectPath, paths, tracked, signal) {
     let kind = "missing";
     if (!missing) {
       try {
-        const stat = await lstat(join(projectPath, path));
+        const stat = await gitPathProbe.lstat(join(projectPath, path));
         if (!stat.isFile() && !stat.isSymbolicLink()) throw unsupported();
         kind = stat.isFile() ? "file" : "symlink";
       } catch (cause) {
