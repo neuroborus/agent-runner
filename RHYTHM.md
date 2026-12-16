@@ -7,6 +7,12 @@ remain in the owning documentation.
 
 ## 2026-12-16
 
+- **Windows Git binds worktree routing and loose HEAD through held NTFS handles.**
+  Child-free observation rechecks routing and absence, including a branch
+  appearing during observation, and verifies exact retained bytes independently
+  of the routing fingerprint. The Git service closes every command-dependent
+  path while native observation and subsequent query confinement earn separate
+  acceptance. [Git inspection](docs/architecture/git-inspection.md#windows-repository-routing)
 - **Windows Workspace verifies snapshots through held NTFS handles.**
   Workspace retains selection and control policy, binds saved identities and
   rebinds authorized output leaves per capture. Declared-input capture proves

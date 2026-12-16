@@ -27,8 +27,58 @@ descriptor-relative directory probes and listings. Git owns the probe order,
 path acceptance, error mapping and durable fingerprints. Git also owns which
 paths and absences a proof retains, byte limits and when to reread. The Linux
 adapter identifies the native null device. Git decides where that device is
-admissible in a proof. Repository resolution and worktree identity report
-`ERR_GIT_UNAVAILABLE` when the platform refuses path observation.
+admissible in a proof. Unsupported platform observations report
+`ERR_GIT_UNAVAILABLE`.
+
+### Windows repository routing
+
+The Windows service admits `resolveProject`, `worktreeFingerprint`,
+`inspectHead`, and the pure `readOnlyChanges` diagnostic. It refuses the
+other operations before starting an observation, allocating scratch, or
+requesting authorization. CLI, Runner, and MCP product admission remain
+closed.
+
+Git walks the requested directory's held ancestors through the Platform
+inspection session. It binds the exact `.git` marker, any Git directory
+pointer relative to its marker's parent, and any `commondir` and linked
+`gitdir` backlink relative to the per-worktree directory. A backlink must
+identify the same held marker. Alias spellings, DOS aliases, reparse hops and
+bare layouts fail closed. Pointer components are verified before applying
+later dot segments. The effective worktree must be the held marker parent.
+Its routing fingerprint contains directory and marker identities and the
+pointer byte digests. Mutable HEAD, refs and index bytes do not enter that
+fingerprint.
+
+Child-free config reads bind system, global and common config in precedence
+order, expanding bounded unconditional includes at their point of use.
+System config must be explicitly disabled or explicitly located. Global
+config uses an explicit file or the Git home and XDG sources. Both explicit
+environment overrides require literal drive-rooted paths.
+Direct local and expanded settings must both establish a non-bare SHA-1
+files layout with the default or format version 0. Git resolves
+`core.worktree` literally, using the Git directory for a relative value.
+Unproved redirects, conditional includes, extensions, per-worktree config
+and config injections fail closed. HEAD inspection also requires disabled
+system attributes and binds the effective global attributes and excludes,
+worktree root attributes, and common info attributes and excludes. An
+alternate object route fails closed.
+
+HEAD observation reads the held HEAD, relevant loose ref and packed refs.
+A packed-ref file marked `sorted` must list ref names in strict byte order.
+A symbolic HEAD is unborn only when both stores prove the branch absent.
+For a resolved ID the service reads only the corresponding loose object.
+Bounded inflation, the object header, declared size, and SHA-1 must verify
+before the service extracts the UTF-8 subject. A malformed HEAD, ambiguous ref,
+or packed-only commit fails closed. The exact index bytes or their proved
+absence are retained independently of routing identity. Semantic index
+evidence awaits confined Git queries.
+
+Git repeats the name queries that established routes and absence, including
+the branch ref probe. The queried parent observations must remain stable
+through the Platform session's retained-byte reread and held-name
+verification. Drift rejects the result and the session retires before settlement.
+See the [Windows Git native receipt](../testing/windows-git-acceptance.md)
+for the exact milestone cases.
 
 Git-content observation never invokes Git inside a content-selected nested
 directory. The command boundary disables submodule recursion, and observational

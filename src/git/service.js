@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { isAbsolute, join, resolve } from "node:path";
 
-import { gitPathProbe } from "../platform/index.js";
+import { gitPathProbe, workspaceInspection } from "../platform/index.js";
 import {
   createCheckinHasher,
   createGitCommandRunner,
@@ -37,6 +37,7 @@ import {
   proofGitPaths,
 } from "./proof-bindings.js";
 import { selectSourcesAtRoot } from "./selection.js";
+import { createWindowsGitObservation } from "./windows-observation.js";
 
 export { GitSafetyError };
 
@@ -967,7 +968,7 @@ export function createGitService(options = {}) {
     snapshot,
   });
 
-  return Object.freeze({
+  const service = {
     assertUnchanged,
     ...createGitPreservationService({
       contentContext,
@@ -994,5 +995,26 @@ export function createGitService(options = {}) {
     snapshot,
     validationInfrastructureFingerprint,
     worktreeFingerprint,
-  });
+  };
+  if (workspaceInspection.openSession !== undefined) {
+    const observation = createWindowsGitObservation(env);
+    const admitted = { ...observation, readOnlyChanges };
+    async function unavailable() {
+      throw new GitSafetyError(
+        "This Git operation is unavailable on Windows.",
+        {
+          code: "ERR_GIT_UNAVAILABLE",
+        },
+      );
+    }
+    return Object.freeze(
+      Object.fromEntries(
+        Object.keys(service).map((name) => [
+          name,
+          Object.hasOwn(admitted, name) ? admitted[name] : unavailable,
+        ]),
+      ),
+    );
+  }
+  return Object.freeze(service);
 }

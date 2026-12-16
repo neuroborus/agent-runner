@@ -1,7 +1,7 @@
 # Native and Live-Provider Acceptance
 
-Read the affected sections before changing this contract. Use the [topic map](README.md)
-for related owners and required reading routes.
+Read the affected sections and use the [topic map](README.md) for related
+owners. For Windows Git observation, see [Windows Git acceptance](windows-git-acceptance.md).
 
 ## Operator-owned Codex file-output acceptance
 

@@ -388,6 +388,12 @@ operator proves the Windows transport through
 
 ## Windows filesystem anchors
 
+Git and Workspace open the same held session through the Platform facade.
+Git owns the repository routing, configuration, and HEAD interpretation.
+Platform owns literal name observations, bounded reads, byte rereads, and
+verified retirement. See [Windows repository routing](git-inspection.md#windows-repository-routing)
+and the [native Git receipt](../testing/windows-git-acceptance.md).
+
 `src/platform/windows/filesystem-host.js` is a private host for Windows
 filesystem anchors. The adapter index does not export it, and its only consumer
 is the private anchor client described below. Off Windows x64 it refuses with

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { writeFileSync } from "node:fs";
 import filesystem, {
   mkdir,
   mkdtemp,
@@ -24,6 +25,11 @@ import {
   normalizeReadOnlySnapshotChanges,
 } from "../../src/git/index.js";
 import { createFixtureGitBinary } from "../support/git.js";
+import {
+  createWindowsGitFixture,
+  initWindowsUnborn,
+  windowsX64,
+} from "./windows-fixture.js";
 
 const executeFile = promisify(execFile);
 
@@ -119,7 +125,7 @@ async function createFixture(t, { identity = true } = {}) {
   };
 }
 
-test("Git resolution and worktree identity report unavailable Windows path probes", async () => {
+test("Windows Git refuses unadmitted operations before dispatch", async () => {
   const gitModule = new URL("../../src/git/index.js", import.meta.url);
   await executeFile(process.execPath, [
     "--input-type=module",
@@ -127,9 +133,15 @@ test("Git resolution and worktree identity report unavailable Windows path probe
     `import assert from "node:assert/strict";
     Object.defineProperty(process, "platform", { value: "win32" });
     const { createGitService, GitSafetyError } = await import(process.argv[1]);
-    const service = createGitService();
-    for (const method of ["resolveProject", "worktreeFingerprint"]) {
-      await assert.rejects(service[method](process.cwd()), (error) =>
+    const service = createGitService({
+      authorizationIdFactory() { assert.fail("Unexpected authorization"); },
+    });
+    const admitted = new Set(["resolveProject", "worktreeFingerprint", "inspectHead", "readOnlyChanges"]);
+    const poison = new Proxy({}, {
+      get() { assert.fail("Unexpected access to operation inputs"); }
+    });
+    for (const method of Object.keys(service).filter((name) => !admitted.has(name))) {
+      await assert.rejects(service[method](poison), (error) =>
         error instanceof GitSafetyError && error.code === "ERR_GIT_UNAVAILABLE"
       );
     }`,
@@ -137,7 +149,166 @@ test("Git resolution and worktree identity report unavailable Windows path probe
   ]);
 });
 
+test(
+  "Windows Git binds linked worktree routing before discovery",
+  { skip: !windowsX64 },
+  async (t) => {
+    const { env, root, repositoryPath, git, observe, service } =
+      await createWindowsGitFixture(t);
+    const linked = join(root, "linked");
+    await git("-C", repositoryPath, "worktree", "add", "-qb", "linked", linked);
+    const expected = await git("-C", linked, "rev-parse", "HEAD");
+    const child = join(linked, "child");
+    await mkdir(child);
+    const gitDir = join(repositoryPath, ".git", "worktrees", "linked");
+    await writeFile(join(gitDir, "commondir"), "../..\n");
+    await writeFile(join(gitDir, "gitdir"), "../../../../linked/.git\n");
+    await writeFile(
+      join(linked, ".git"),
+      "gitdir: ../repository/.git/worktrees/linked\n",
+    );
+    assert.equal(await observe(() => service.resolveProject(child)), linked);
+    for (const override of [
+      { GIT_CONFIG_GLOBAL: "~/global.gitconfig" },
+      { GIT_CONFIG_NOSYSTEM: "0", GIT_CONFIG_SYSTEM: "~/global.gitconfig" },
+    ]) {
+      const overridden = createGitService({ env: { ...env, ...override } });
+      await assert.rejects(
+        observe(() => overridden.resolveProject(child)),
+        {
+          code: "ERR_UNSUPPORTED_GIT_CONFIGURATION",
+          message: "A Git configuration route requires a drive-rooted path.",
+        },
+      );
+    }
+    const fingerprint = await observe(() =>
+      service.worktreeFingerprint(linked),
+    );
+    assert.match(fingerprint, /^[a-f0-9]{64}$/u);
+    assert.deepEqual(
+      await observe(() => service.inspectHead({ projectPath: linked })),
+      {
+        head: expected,
+        subject: "Initial subject",
+      },
+    );
+    const common = join(repositoryPath, ".git");
+    const include = join(common, "worktree-routing.conf");
+    await writeFile(include, "[core]\n\tworktree = ../../../../linked\n");
+    await git(
+      "-C",
+      repositoryPath,
+      "config",
+      "--local",
+      "include.path",
+      "worktree-routing.conf",
+    );
+    assert.equal(
+      await observe(() => service.worktreeFingerprint(linked)),
+      fingerprint,
+    );
+    await writeFile(include, "[core]\n\tworktree = ../../../../repository\n");
+    await assert.rejects(
+      observe(() => service.resolveProject(child)),
+      /effective Git worktree could not be proved/u,
+    );
+    await mkdir(join(gitDir, "~", "linked"), { recursive: true });
+    await writeFile(include, "[core]\n\tworktree = ~/linked\n");
+    await assert.rejects(
+      observe(() => service.resolveProject(child)),
+      /effective Git worktree could not be proved/u,
+    );
+  },
+);
+
+async function inspectWindowsHeadFixture(t) {
+  const fixture = await createWindowsGitFixture(t);
+  const { repositoryPath, observe, service } = fixture;
+  const paths = ["HEAD", "refs/heads/main", "index"].map((name) =>
+    join(repositoryPath, ".git", name),
+  );
+  const before = await Promise.all(paths.map((path) => readFile(path)));
+  const head = before[1].toString().trim();
+  assert.deepEqual(
+    await observe(() => service.inspectHead({ projectPath: repositoryPath })),
+    {
+      head,
+      subject: "Initial subject",
+    },
+  );
+  assert.deepEqual(
+    await Promise.all(paths.map((path) => readFile(path))),
+    before,
+  );
+
+  // Keep the commit loose and resolve the branch only through packed refs.
+  await rm(paths[1]);
+  const packedRefs = join(repositoryPath, ".git", "packed-refs");
+  const writePackedRefs = (names) =>
+    writeFile(
+      packedRefs,
+      "# pack-refs with: sorted \n" +
+        names.map((name) => `${head} refs/heads/${name}\n`).join(""),
+    );
+  const inspectHead = () =>
+    observe(() => service.inspectHead({ projectPath: repositoryPath }));
+  await writePackedRefs(["a", "main", "z"]);
+  assert.deepEqual(await inspectHead(), { head, subject: "Initial subject" });
+  await writePackedRefs(["main", "a", "z"]);
+  await assert.rejects(inspectHead, { code: "ERR_UNSUPPORTED_GIT_HEAD" });
+
+  const projectPath = await initWindowsUnborn(fixture);
+  const headFile = join(projectPath, ".git", "HEAD");
+  const unbornFiles = [
+    headFile,
+    join(projectPath, ".git", "refs", "heads", "main"),
+    join(projectPath, ".git", "index"),
+  ];
+  const readUnborn = () =>
+    Promise.all(
+      unbornFiles.map((path) =>
+        readFile(path).catch((cause) => {
+          if (cause.code === "ENOENT") return null;
+          throw cause;
+        }),
+      ),
+    );
+  const unborn = await readUnborn();
+  assert.deepEqual(unborn.slice(1), [null, null]);
+  assert.deepEqual(await observe(() => service.inspectHead({ projectPath })), {
+    head: null,
+    subject: null,
+  });
+  assert.deepEqual(await readUnborn(), unborn);
+  let branchQueries = 0;
+  await assert.rejects(
+    observe(
+      () => service.inspectHead({ projectPath }),
+      ({ type, name }) => {
+        if (type === "query-routing-name" && name === "main") branchQueries++;
+        if (type !== "verify") return;
+        assert.equal(branchQueries, 2);
+        writeFileSync(unbornFiles[1], `${head}\n`, { flag: "wx" });
+      },
+    ),
+    { code: "ERR_GIT_SNAPSHOT_RACE" },
+  );
+  assert.equal(await readFile(unbornFiles[1], "utf8"), `${head}\n`);
+
+  await writeFile(headFile, "not a HEAD\n");
+  const malformed = await readUnborn();
+  await assert.rejects(
+    observe(() => service.inspectHead({ projectPath })),
+    {
+      code: "ERR_UNSUPPORTED_GIT_HEAD",
+    },
+  );
+  assert.deepEqual(await readUnborn(), malformed);
+}
+
 test("inspects immutable HEAD subjects without changing repository state", async (t) => {
+  if (windowsX64) return inspectWindowsHeadFixture(t);
+  if (process.platform === "win32") return t.skip("Requires Windows x64.");
   const { env, repositoryPath, service, workspace } = await createFixture(t);
   const before = await service.snapshot({ projectPath: repositoryPath });
   assert.deepEqual(await service.inspectHead({ projectPath: repositoryPath }), {
