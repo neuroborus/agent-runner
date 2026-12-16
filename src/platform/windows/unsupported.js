@@ -46,8 +46,11 @@ export const gitPathProbe = Object.freeze({
   realpath: asyncGitPathProbeUnavailable,
   lstat: asyncGitPathProbeUnavailable,
   hasCanonicalName: asyncGitPathProbeUnavailable,
+  openFile: asyncGitPathProbeUnavailable,
+  readLink: asyncGitPathProbeUnavailable,
   openDirectory: asyncGitPathProbeUnavailable,
   directoryPath: gitPathProbeUnavailable,
+  readDirectory: asyncGitPathProbeUnavailable,
   isNullDevice: gitPathProbeUnavailable,
   legacyObjectDenialPath: gitPathProbeUnavailable,
 });

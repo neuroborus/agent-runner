@@ -22,10 +22,12 @@ captured under ambient identity or configuration-source overrides fails closed
 through the existing identity guards.
 
 Git observation uses the platform facade for native path resolution, metadata,
-canonical-name checks and no-follow directory probes. Git owns the probe order,
-path acceptance, error mapping and durable fingerprints. The Linux adapter
-identifies the native null device. Git decides where that device is admissible
-in a proof. Repository resolution and worktree identity report
+canonical-name checks, no-follow regular-file reads, raw link-byte reads and
+descriptor-relative directory probes and listings. Git owns the probe order,
+path acceptance, error mapping and durable fingerprints. Git also owns which
+paths and absences a proof retains, byte limits and when to reread. The Linux
+adapter identifies the native null device. Git decides where that device is
+admissible in a proof. Repository resolution and worktree identity report
 `ERR_GIT_UNAVAILABLE` when the platform refuses path observation.
 
 Git-content observation never invokes Git inside a content-selected nested

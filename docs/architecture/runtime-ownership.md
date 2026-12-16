@@ -79,11 +79,13 @@ still apply, and its identity, namespace and child readers return `null` off
 Linux.
 
 The Linux Git probes supply native path resolution and metadata, canonical-name
-checks, no-follow directory handles and descriptor-relative probe paths. They
-also identify the native null device and supply the object-denial location for
-legacy sparse-index queries. The [Git capability](git-inspection.md) owns the
-queries and observation policy. Windows refuses these probes pending native Git
-observation support.
+checks, no-follow regular-file and directory handles, buffered reads and
+streaming digests, raw link bytes, and descriptor-relative probe paths and
+listings. They also identify the native null device and supply the object-denial
+location for legacy sparse-index queries. The [Git capability](git-inspection.md)
+owns the queries, proof limits, retained observations, rechecks and fingerprint
+serialization. Windows refuses these probes pending native Git observation
+support.
 
 The Windows adapter owns every unsupported Windows outcome and never imports
 Linux modules. Its `assertOwnedLaunchAvailable` throws the distinct

@@ -1,6 +1,3 @@
-import { createHash } from "node:crypto";
-import { constants } from "node:fs";
-import { open, readdir, readlink } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 
 import { gitPathProbe } from "../platform/index.js";
@@ -117,28 +114,21 @@ async function readFileBound(path, stat, { sharedIndex, digest }, driftCode) {
     stat,
     sharedIndex,
     driftCode,
-    () =>
-      open(
-        path,
-        constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-      ),
+    () => gitPathProbe.openFile(path, { nonblocking: true }),
   );
   try {
-    if (signature !== stamp(await handle.stat({ bigint: true }), sharedIndex))
+    if (signature !== stamp(await handle.stat(), sharedIndex))
       throw proofError(driftCode);
     await assertCanonicalPath(path, driftCode);
     let result;
     if (digest) {
-      const hash = createHash("sha256");
-      for await (const chunk of handle.createReadStream({ autoClose: false }))
-        hash.update(chunk);
-      result = { hash: hash.digest("hex") };
+      result = await handle.readDigest();
     } else {
-      const content = await handle.readFile();
+      const content = await handle.readBytes();
       result = { content, hash: hashBuffer(content) };
     }
     if (
-      signature !== stamp(await handle.stat({ bigint: true }), sharedIndex) ||
+      signature !== stamp(await handle.stat(), sharedIndex) ||
       signature !== stamp(await metadata(path), sharedIndex)
     )
       throw proofError(driftCode);
@@ -160,7 +150,7 @@ export function createProofBindings(driftCode, worktreeRoot) {
     const parent = dirname(path);
     await assertCanonicalPath(parent, driftCode);
     const target = await readObservedPath(path, stat, false, driftCode, () =>
-      readlink(path, { encoding: "buffer" }),
+      gitPathProbe.readLink(path),
     );
     if (stamp(await metadata(path)) !== stamp(stat))
       throw proofError(driftCode);
@@ -339,7 +329,7 @@ async function readBoundDirectory(path, stat, options, driftCode) {
     if (stamp(await handle.stat({ bigint: true }), true) !== stamp(stat, true))
       throw proofError(driftCode);
     await assertCanonicalPath(path, driftCode);
-    return await readdir(gitPathProbe.directoryPath(handle), options);
+    return await gitPathProbe.readDirectory(handle, options);
   } finally {
     await handle.close();
   }

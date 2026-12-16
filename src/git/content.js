@@ -1,6 +1,4 @@
 import { createHash } from "node:crypto";
-import { constants } from "node:fs";
-import { open, readlink } from "node:fs/promises";
 import { dirname, relative, resolve, sep } from "node:path";
 
 import { gitPathProbe } from "../platform/index.js";
@@ -17,8 +15,6 @@ import {
   supportedTrackedPaths,
   unsupportedNestedRepository,
 } from "./nested.js";
-
-const NO_FOLLOW = constants.O_NOFOLLOW ?? 0;
 
 export function hashEntries(entries) {
   const hash = createHash("sha256");
@@ -159,18 +155,13 @@ async function hashRegularFile(filePath, { includeContent, includeGitMode }) {
   try {
     let handle;
     try {
-      handle = await open(filePath, constants.O_RDONLY | NO_FOLLOW);
-      const before = await handle.stat({ bigint: true });
+      handle = await gitPathProbe.openFile(filePath);
+      const before = await handle.stat();
       if (!before.isFile()) {
         throw snapshotRace();
       }
-      const hash = createHash("sha256");
-      const chunks = [];
-      for await (const chunk of handle.createReadStream({ autoClose: false })) {
-        hash.update(chunk);
-        if (includeContent) chunks.push(chunk);
-      }
-      const after = await handle.stat({ bigint: true });
+      const { hash, content } = await handle.readDigest({ includeContent });
+      const after = await handle.stat();
       const pathAfter = await gitPathProbe.lstat(filePath, { bigint: true });
       if (
         !pathAfter.isFile() ||
@@ -182,13 +173,13 @@ async function hashRegularFile(filePath, { includeContent, includeGitMode }) {
       const mode = (before.mode & 0o111n) === 0n ? "100644" : "100755";
       const gitMode = (before.mode & 0o100n) === 0n ? "100644" : "100755";
       return {
-        hash: hash.digest("hex"),
+        hash,
         mode,
         // Keep the historical mode in fingerprints. Git's owner-execute mode
         // is transient evidence for literal and staged entry comparisons.
         ...(includeGitMode && gitMode !== mode ? { gitMode } : {}),
         size: Number(before.size),
-        ...(includeContent ? { content: Buffer.concat(chunks) } : {}),
+        ...(includeContent ? { content } : {}),
       };
     } finally {
       await handle?.close();
@@ -512,7 +503,7 @@ export async function fileContentEntry(
   }
   if (metadata.isSymbolicLink()) {
     try {
-      const target = await readlink(absolutePath, { encoding: "buffer" });
+      const target = await gitPathProbe.readLink(absolutePath);
       const after = await gitPathProbe.lstat(absolutePath, { bigint: true });
       if (!after.isSymbolicLink() || metadataChanged(metadata, after)) {
         throw snapshotRace();
