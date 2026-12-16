@@ -246,6 +246,7 @@ Add-Operation 'stat' @('anchor')
 Add-Operation 'list' @('anchor')
 Add-Operation 'list-next' @('cursor')
 Add-Operation 'read' @('anchor', 'maxBytes', 'links')
+Add-Operation 'read' @('anchor', 'maxBytes', 'links', 'expected')
 Add-Operation 'read-next' @('cursor')
 Add-Operation 'release' @('anchor')
 Add-Operation 'verify' @()
@@ -300,8 +301,9 @@ function Send-Refused([string]$Reason) {
 }
 
 # A refused request leaves the host running and its exit code unchanged.
-function Send-Refusal($Id, [string]$Reason) {
-  Send-Line ('{"id":' + [string]$Id + ',"type":"refused","reason":"' + $Reason + '"}')
+function Send-Refusal($Id, [string]$Reason, $Anchor = $null) {
+  $binding = if ($null -eq $Anchor) { '' } else { ',"anchor":' + [string]$Anchor }
+  Send-Line ('{"id":' + [string]$Id + ',"type":"refused","reason":"' + $Reason + '"' + $binding + '}')
 }
 
 function Close-Held {
@@ -522,6 +524,12 @@ function Assert-Request($Request) {
     if ($maxBytes -isnot [long] -or $maxBytes -gt 9007199254740991L) { throw 'Invalid read limit.' }
     $links = $Request['links']
     if (-not (Test-Same $links 'single') -and -not (Test-Same $links 'any')) { throw 'Invalid link policy.' }
+    if ($Request.Contains('expected')) {
+      $expected = $Request['expected']
+      if ($expected -isnot [string] -or $expected -cnotmatch '^[0-9a-f]{64}\z') {
+        throw 'Invalid selecting observation digest.'
+      }
+    }
   }
   elseif ($Request.Contains('anchor')) { $null = Get-Anchor $Request['anchor'] $null }
   if (Test-Same $operation 'list-next') { $null = Get-Listing $Request['cursor'] }
@@ -1079,6 +1087,13 @@ function Start-Read($Request) {
   $links = $Request['links']
   $initial = Get-ReadGuard $entry $links $entry.name
   if ($initial -is [string]) { Send-Refusal $id $initial; return }
+  if ($Request.Contains('expected')) {
+    $hasher = [Security.Cryptography.SHA256CryptoServiceProvider]::new()
+    try {
+      $digest = [BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($initial.json))).Replace('-', '').ToLowerInvariant()
+    } finally { $hasher.Dispose() }
+    if (-not (Test-Same $digest $Request['expected'])) { Send-Refusal $id 'changed'; return }
+  }
   $maxBytes = $Request['maxBytes']
   if ($initial.size -gt $maxBytes) { Send-Refusal $id 'limit'; return }
   $Reads.Add($id, @{
@@ -1229,14 +1244,15 @@ function Start-Verification($Request) {
 function Send-Verification($Id, [long]$Cursor) {
   $verification = Get-Verification $Cursor
   if (Find-VerificationUnit $verification) {
-    $entry = Get-Leaf $Anchors[$verification.ids[$verification.index]]
+    $anchorId = $verification.ids[$verification.index]
+    $entry = Get-Leaf $Anchors[$anchorId]
     $record = $entry.readRecord
     if ($verification.recheck) { $valid = Test-RecordedObservation $entry $record }
     else { $valid = Test-VerificationContent $verification $entry $record }
     if (-not $valid) {
       Reset-VerificationRead $verification
       $null = $Verifications.Remove($Cursor)
-      Send-Refusal $Id 'changed'
+      Send-Refusal $Id 'changed' $anchorId
       return
     }
     if ($verification.recheck -or $verification.consumed -eq $record.byteCount) {
@@ -1515,6 +1531,7 @@ function superviseHost(child, signal, bounds) {
       reply,
       fields: replyFields = [],
       refusals = [],
+      decodeRefusal,
       decode,
     } = expectation;
     if (
@@ -1527,6 +1544,7 @@ function superviseHost(child, signal, bounds) {
       typeof reply !== "string" ||
       !Array.isArray(replyFields) ||
       !Array.isArray(refusals) ||
+      (decodeRefusal !== undefined && typeof decodeRefusal !== "function") ||
       (decode !== undefined && typeof decode !== "function")
     )
       throw new TypeError("The filesystem host request is invalid.");
@@ -1539,6 +1557,7 @@ function superviseHost(child, signal, bounds) {
           reply,
           fields: ["id", "type", ...replyFields],
           refusals,
+          decodeRefusal,
           decode,
           resolve,
           reject,
@@ -1559,13 +1578,22 @@ function superviseHost(child, signal, bounds) {
       return end(anchorError("protocol"));
     if (frame.type === "failed") return end(anchorError("protocol"));
     if (frame.type === "refused") {
-      if (
-        exact(frame, ["id", "type", "reason"]) &&
-        typeof frame.reason === "string" &&
-        head.refusals.includes(frame.reason)
-      )
-        return shift().reject(anchorError(frame.reason));
-      return end(anchorError("protocol"));
+      if (!head.refusals.includes(frame.reason))
+        return end(anchorError("protocol"));
+      const cause = anchorError(frame.reason);
+      if (!exact(frame, ["id", "type", "reason"])) {
+        if (
+          !head.decodeRefusal ||
+          !exact(frame, ["id", "type", "reason", "anchor"])
+        )
+          return end(anchorError("protocol"));
+        try {
+          head.decodeRefusal(frame.anchor, cause);
+        } catch {
+          return end(anchorError("protocol"));
+        }
+      }
+      return shift().reject(cause);
     }
     if (frame.type === head.reply && exact(frame, head.fields)) {
       // Keep close pending under its original bound and failure handlers

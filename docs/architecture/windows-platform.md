@@ -453,8 +453,8 @@ rejects locally with `path`. It then consumes no id, writes no frame and
 leaves the session usable; only path components and names vary in length.
 Otherwise requests receive increasing ids and are written at once. Replies
 settle them in FIFO order. Each pending request carries its expected reply
-type, exact reply keys, allowed refusal reasons and an optional synchronous
-`decode` function. A reply must carry the head's id and either its expected
+type, exact reply keys, allowed refusal reasons and optional synchronous
+decoders for replies and file-specific refusals. A reply must carry the head's id and either its expected
 type or `refused` with one of its reasons. Anything else, including a `failed`
 frame, is `protocol`. An allowed refusal rejects only that request with the
 refusal as its reason. A matching reply resolves with `decode(frame)`, or with
@@ -563,7 +563,8 @@ reply expectation to the session:
 - `{id,type:"read",anchor,maxBytes,links}` starts a read on a live file anchor.
   `{id,type:"read-next",cursor}` continues a live read. Both reply
   `{id,type:"chunk",cursor,data,observation,digest}` or refuse with `changed`,
-  `limit`, `streams` or `links`. Data uses base64. Nonterminal chunks carry
+  `limit`, `streams` or `links`. A digest read adds `expected`, the lowercase
+  SHA-256 of the canonical selecting observation JSON. Data uses base64. Nonterminal chunks carry
   exactly 65,536 decoded bytes with null observation and digest fields.
   Terminal chunks carry 0–65,536 decoded bytes, a file observation and a
   lowercase hex SHA-256 digest.
@@ -571,7 +572,9 @@ reply expectation to the session:
 - `{id,type:"verify"}` starts verification and
   `{id,type:"verify-next",cursor}` advances a live verification. Both reply
   `{id,type:"verified",cursor}` or refuse with `changed`. A null cursor
-  completes verification.
+  completes verification. A refusal from a continuation's file reread or
+  metadata recheck includes that file's private `anchor` ID. Session-wide
+  sweep refusals have no anchor field.
 
 The host checks every value before any native call and compares strings
 ordinally, so ignorable code units such as U+0000 never match: `kind` is the
@@ -584,8 +587,9 @@ live operation of the requested type. Those three values are integers.
 exactly `single` or `any`.
 `testFault` must be a supported fault and requires `kind` `file`. A violation
 is the fatal `protocol` failure above.
-A refusal is a `{id,type:"refused",reason}` reply that leaves the host running
-and its exit code unchanged. Dispatch runs in its own `try`, and each
+A refusal leaves the host running and its exit code unchanged. The ordinary
+shape is `{id,type:"refused",reason}`. File-specific verification refusals add
+the `anchor` field described above. Dispatch runs in its own `try`, and each
 operation releases its temporary handles in a `finally`. Any exception during
 dispatch, including invalid native observation data or an unexpected native
 failure, releases every held handle, writes
@@ -727,7 +731,9 @@ result also refuses with `changed`.
 
 The client also corroborates a match against a complete held-directory listing
 with the same final parent observation, exact long spelling, kind and full
-128-bit FileId.
+128-bit FileId. A caller can supply a prior listing from the same directory
+anchor. The client checks its parent observation for matches and absences
+and looks up matches by long name without enumerating again.
 Uncorroborated results refuse with `changed`. The frozen result is
 `{ stats, entry }`, with directory stats and either a null entry or the
 matched listing entry plus its nullable `shortName`.
@@ -755,6 +761,10 @@ and name, and leave room for the next header. Malformed records and
 unexpected native failures are fatal `protocol`. Only one stream named
 exactly `::$DATA` is accepted. Other sets and `ERROR_MORE_DATA` refuse
 `streams`.
+
+For a digest read, the host compares the initial guard's full observation
+digest with `expected` before allocating a read cursor or reading bytes.
+A mismatch refuses `changed`. Buffered text reads keep their existing guard.
 
 Each read cursor keeps its byte offset and incremental
 `SHA256CryptoServiceProvider` hash. `ReadFile` uses that offset in an explicit
@@ -787,7 +797,10 @@ must describe a file of the returned size and satisfy the requested link
 policy. The digest must equal the client's SHA-256 over the returned bytes.
 An invalid frame is fatal `protocol`. A successful read returns frozen
 `{ bytes, stats }`, with `bytes` as a Buffer and `stats` from the matched
-observation.
+observation. Digest-only reads use the same chunk decoder and native read
+record, discard each chunk after hashing, and return frozen `{ digest, stats }`.
+Digest reads and verification await cancellation and progress checkpoints
+between bounded requests.
 
 `verify()` first runs two sweeps over every held component. The held-object
 sweep re-queries each handle and checks FileId, volume, non-reparse state and
@@ -832,7 +845,13 @@ the same phase and release accounting using acknowledgements already
 decoded. It requires a stable nonnegative safe-integer cursor, present
 exactly while units remain. Invalid values, missing cursors and extra
 continuations fail with `protocol` before the client issues another
-continuation. The client checks session acceptance before every request.
+continuation. An attributed refusal must name the current live file record
+at FIFO decode time. An ID on the initial sweep or an ID for a different or
+released file is a fatal protocol error. The client exposes the matched file
+anchor internally to Workspace for attribution and keeps the ID private.
+The final sweep stays unattributed even if it runs in the last file's
+metadata recheck continuation. The client checks session acceptance before
+every request.
 
 A failed guard, observation, EOF, count, digest or sweep check refuses
 `changed`, drops the verification cursor and leaves the session usable.
@@ -854,7 +873,9 @@ Workspace owns declaration confinement and control names, keeps discovery
 handles live through closing verification and awaits session retirement.
 Startup failure also waits for retirement proof. The
 [Workspace inspection contract](workspace-inspection.md) lists the available
-operations. Windows snapshot capture, Git integration, product admission and
-detached dispatch remain deferred.
+operations, including held-handle snapshots and declared-input captures.
+Git integration, durable state, runtime, trusted-operation and live provider
+acceptance, and native CI remain separate milestones. Product, provider and
+detached admission stay closed.
 Operator acceptance is the
 [Windows filesystem anchor acceptance](../testing/native-acceptance.md#windows-filesystem-anchor-acceptance).

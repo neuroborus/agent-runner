@@ -668,6 +668,8 @@ test(
       kind: "file",
       fileId: "1234567890abcdef0000000000000001",
     };
+    let listedId = "00000000000000000000000000000001";
+    let queryObservation = observation;
     const fake = readyHost(({ id, type }, host) => {
       const reply = (fields) => host.reply(line({ id, ...fields }));
       if (type === "open")
@@ -677,13 +679,13 @@ test(
           type: "name-query",
           status: "no-more-files",
           match: { ...entry, shortName: "NOTES~7.TXT" },
-          observation,
+          observation: queryObservation,
         });
       if (type === "list")
         return reply({
           type: "page",
           cursor: id,
-          entries: [{ ...entry, fileId: "00000000000000000000000000000001" }],
+          entries: [{ ...entry, fileId: listedId }],
           observation,
         });
       assert.equal(type, "close");
@@ -696,6 +698,21 @@ test(
       await assert.rejects(
         parent.queryName("NOTES~7.TXT"),
         anchorFailure("changed"),
+      );
+
+      listedId = entry.fileId;
+      const listing = await parent.list();
+      const start = fake.requests.length;
+      const match = await parent.queryName("NOTES~7.TXT", listing);
+      assert.equal(match.entry.ino, listing.entries[0].ino);
+      queryObservation = { ...observation, changeTime: "116444736000000001" };
+      await assert.rejects(
+        parent.queryName("NOTES~7.TXT", listing),
+        anchorFailure("changed"),
+      );
+      assert.deepEqual(
+        fake.requests.slice(start).map(({ type }) => type),
+        ["query-name", "query-name"],
       );
     } finally {
       await filesystem.close();
@@ -1219,8 +1236,14 @@ test(
               anchor: request.id,
               observation: file,
             });
+          case "stat":
+            return reply({ type: "stat", observation: file });
           case "read":
             if (deferRead) return onRequest(request, reply);
+            assert.equal(
+              request.expected,
+              createHash("sha256").update(JSON.stringify(file)).digest("hex"),
+            );
             return reply(terminal);
           case "release":
             return reply({ type: "released" });
@@ -1242,7 +1265,10 @@ test(
 
     async function record(filesystem, name = "file") {
       const anchor = await filesystem.openFile(`C:\\${name}`);
-      await anchor.read(options);
+      const result = await anchor.readDigest(options, await anchor.stat());
+      assert.equal(result.digest, terminal.digest);
+      assert.equal(result.stats.size, 1n);
+      assert.deepEqual(Object.keys(result).sort(), ["digest", "stats"]);
       return anchor;
     }
 
@@ -1311,6 +1337,60 @@ test(
       );
     }
 
+    const refusal = (anchor) => ({
+      type: "refused",
+      reason: "changed",
+      anchor,
+    });
+    for (const phase of [
+      "initial sweep",
+      "other live file",
+      "released file",
+      "current file",
+    ]) {
+      const firstStep = Promise.withResolvers();
+      let firstId;
+      let secondId;
+      let continuations = 0;
+      await withVerifyHost(
+        ({ type }, reply) => {
+          if (type === "verify") {
+            reply(phase === "initial sweep" ? refusal(firstId) : verified(7));
+          } else if (phase === "released file" && ++continuations === 1) {
+            firstStep.resolve(() => reply(verified(7)));
+          } else {
+            reply(refusal(phase === "other live file" ? secondId : firstId));
+          }
+        },
+        async (filesystem, fake) => {
+          const first = await record(filesystem, "first");
+          await record(filesystem, "second");
+          [firstId, secondId] = fake.requests
+            .filter(({ type }) => type === "open")
+            .map(({ id }) => id);
+          const pending = filesystem.verify();
+          const expected = phase === "current file" ? "changed" : "protocol";
+          const rejected = assert.rejects(pending, (error) => {
+            assert.ok(anchorFailure(expected)(error), phase);
+            assert.equal(
+              filesystem.verificationFile(error),
+              phase === "current file" ? first : undefined,
+              phase,
+            );
+            return true;
+          });
+          if (phase === "released file") {
+            const send = await firstStep.promise;
+            const released = first.close();
+            send();
+            await released;
+          }
+          await rejected;
+          assert.equal(fake.killed, expected === "protocol", phase);
+        },
+      );
+    }
+
     let sendRead;
     let continuations = 0;
     await withVerifyHost(
@@ -1341,6 +1421,7 @@ test(
       async (filesystem, fake) => {
         const first = await record(filesystem, "first");
         const second = await record(filesystem, "second");
+        const start = fake.requests.length;
         const pending = filesystem.verify();
         await Promise.all([
           pending,
@@ -1352,7 +1433,7 @@ test(
           })(),
         ]);
         assert.deepEqual(
-          fake.requests.slice(4).map(({ type }) => type),
+          fake.requests.slice(start).map(({ type }) => type),
           ["verify", "verify-next", "release", "release", "verify-next"],
         );
       },

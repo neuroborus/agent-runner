@@ -390,6 +390,35 @@ The combined inspection vector expects 41 tests, 40 passes and the same one
 intentional platform skip. Apply the same preflight, exact-SHA receipt,
 retirement and cleanup requirements to the combined vector.
 
+At the snapshot commit, repeat the complete combined vector in a clean
+checkout at the runner-verified commit SHA on Windows x64 NTFS build 26300
+with Node 24. The expected summary is 43 tests, 42 passes and the same
+intentional platform skip. Retain all inspection witnesses and require:
+
+- `fake filesystem verification follows the FIFO step machine` to reject
+  file IDs on the initial sweep and IDs for a different live or released file
+  before Workspace can attribute them.
+- `Windows Workspace captures scoped snapshots through held handles` to
+  verify the multi-chunk digest, sorted entries, explicit-scope fingerprints
+  and creation and replacement of an authorized output outside the selection.
+  Listed siblings under an excluded parent reuse the held-parent listing.
+  The fixture also checks the file reread guard, the unattributed final sweep, saved
+  protected-binding drift, and a late exclusion alias that remains unopened.
+  It also checks refusal of a same-size rewrite before reading, including
+  between the client's stat reply and the first native read, a rewrite
+  between chunks, and directory metadata drift after restoring the listing.
+- `Windows Workspace captures only declared inputs and refuses aliased state overlap`
+  to keep unrelated unsafe controls untouched and refuse direct, case-aliased
+  and DOS-aliased state overlap before reading content.
+- The extended bare-layout witness to refuse a layout that appears after
+  inspection while leaving the excluded marker unopened, and the existing
+  pre-I/O refusals for synchronous replay and publication.
+
+Keep the inspection receipt and record a separate full-SHA ACCEPT receipt
+for the snapshot commit only after the documented preflight, exit status 0,
+all required witnesses, verified retirement and fixture cleanup. This native
+acceptance remains operator-owned and needs no live providers.
+
 For a plan-execution run, bind an
 [after-current-commit pause](../../pipelines/plan-execution/docs/operator-stops.md)
 to the relevant step. Read MCP `run_status` while that step is current and

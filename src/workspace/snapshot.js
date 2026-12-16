@@ -152,6 +152,29 @@ const CONTROL_READ = { file: "control-file", parent: "control-file-parent" };
 export const readControlFile = (fs, path, verifyControlProbe = () => {}) =>
   readTextFile(fs, path, 8192, { guards: CONTROL_READ, verifyControlProbe });
 
+export function snapshotEntry(path, stat, contentHash = null) {
+  if (stat === null)
+    return { path, kind: "missing", mode: null, size: 0, hash: null };
+  return {
+    path,
+    kind: stat.isSymbolicLink?.()
+      ? "symlink"
+      : stat.isFile()
+        ? "file"
+        : "directory",
+    mode: Number(stat.mode & 0o777n),
+    size: stat.isDirectory() ? 0 : Number(stat.size),
+    hash: contentHash,
+    identity: identity(stat),
+    ...(!stat.isDirectory()
+      ? {
+          modifiedNs: String(stat.mtimeNs),
+          changedNs: String(stat.ctimeNs),
+        }
+      : {}),
+  };
+}
+
 export async function capture(
   fs,
   roots,
@@ -278,13 +301,7 @@ export async function capture(
     if (before?.isDirectory()) assertInspectionDirectory(path, selection);
     observe(path, before);
     if (before === null) {
-      entries.set(path, {
-        path,
-        kind: "missing",
-        mode: null,
-        size: 0,
-        hash: null,
-      });
+      entries.set(path, snapshotEntry(path, null));
       return;
     }
     assertSafe(
@@ -357,24 +374,7 @@ export async function capture(
         await handle.close();
       }
     }
-    entries.set(path, {
-      path,
-      kind: before.isSymbolicLink()
-        ? "symlink"
-        : before.isFile()
-          ? "file"
-          : "directory",
-      mode: Number(before.mode & 0o777n),
-      size: before.isDirectory() ? 0 : Number(before.size),
-      hash: contentHash,
-      identity: identity(before),
-      ...(!before.isDirectory()
-        ? {
-            modifiedNs: String(before.mtimeNs),
-            changedNs: String(before.ctimeNs),
-          }
-        : {}),
-    });
+    entries.set(path, snapshotEntry(path, before, contentHash));
   }
   for (const path of compactPaths(roots)) {
     if (isExcluded(path, excludePaths)) continue;
@@ -385,13 +385,7 @@ export async function capture(
     });
     bindings.push(binding);
     if (!binding.exists) {
-      entries.set(path, {
-        path,
-        kind: "missing",
-        mode: null,
-        size: 0,
-        hash: null,
-      });
+      entries.set(path, snapshotEntry(path, null));
       observe(path, null);
     } else {
       const parent = await openDirectory(fs, dirname(path));

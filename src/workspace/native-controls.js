@@ -200,7 +200,10 @@ export async function assertNativeControlDisjoint(
           !(await matchingControl(native, parent, name, match, control)),
           "Exclusions and outputs cannot hide reserved control paths.",
         );
-      if (index < names.length - 1) {
+      const terminal = index === names.length - 1;
+      if (opaque && parent && (terminal || match === null))
+        native.exclude(parent, name, match, terminal);
+      if (!terminal) {
         parent =
           match === null
             ? null
@@ -209,7 +212,7 @@ export async function assertNativeControlDisjoint(
                 directoryOnly: true,
                 fileOnly: fileOnly(join(parent.path, name)),
               });
-      } else if (opaque && parent) native.exclude(parent, name, match);
+      }
     }
   }
 }

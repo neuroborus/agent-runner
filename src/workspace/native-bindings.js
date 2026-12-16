@@ -31,6 +31,14 @@ async function nativeObservation(path, guard, action, changes = ["changed"]) {
   }
 }
 
+function fullObservation(stat) {
+  return {
+    ...observation(stat),
+    kind: kind(stat),
+    createdNs: String(stat.birthtimeNs),
+  };
+}
+
 function kind(stat) {
   return stat.isDirectory() ? "directory" : stat.isFile() ? "file" : "reparse";
 }
@@ -44,6 +52,8 @@ export async function withNativeBindings(openSession, signal, action) {
   const missing = new Map();
   const queries = new Map();
   const listings = new Map();
+  const listedEntries = new WeakMap();
+  const captureGuards = new Map();
   const opaque = new Map();
 
   async function drive(path) {
@@ -70,26 +80,47 @@ export async function withNativeBindings(openSession, signal, action) {
     const path = join(parent.path, name);
     const excluded = opaque.get(parent.path);
     if (excluded) {
-      const match = await query(parent, name, guard);
+      const proof = listedEntries.get(entry);
+      if (
+        proof?.parent === parent &&
+        proof.exclusionCount === excluded.length
+      ) {
+        const current = await nativeObservation(parent.path, guard, () =>
+          parent.anchor.stat(),
+        );
+        assertStable(
+          same(proof.observation, fullObservation(current)),
+          "Workspace directory changed after listing.",
+          guard,
+          [parent.path],
+        );
+        bindingChecks?.name(path, entry, guard);
+      } else {
+        const match = await query(parent, name, guard);
+        await assertExclusions(parent, guard);
+        assertStable(
+          entry === undefined ||
+            (entry?.ino === match?.ino && entry?.name === match?.name),
+          "A native workspace entry changed after selection.",
+          guard,
+          [path],
+        );
+        entry = match;
+      }
       assertSafe(
         !excluded.some(
           (leaf) =>
-            name === leaf.name ||
-            (match !== null &&
-              (leaf.name === match.name || leaf.ino === match.ino)),
+            leaf.terminal &&
+            (name === leaf.name ||
+              (entry !== null &&
+                (leaf.name === entry.name || leaf.entry?.ino === entry.ino))),
         ),
         "Workspace declarations cannot access excluded trees through aliases.",
       );
-      assertStable(
-        entry === undefined ||
-          (entry?.ino === match?.ino && entry?.name === match?.name),
-        "A native workspace entry changed after selection.",
-        guard,
-        [path],
-      );
-      entry = match;
     } else if (entry !== undefined) {
       bindingChecks?.name(path, entry, guard);
+    } else if (bindingChecks?.selectName?.(path)) {
+      entry = await query(parent, name, guard);
     }
     assertSafe(
       entry === undefined || entry === null || entry.name === name,
@@ -148,7 +179,8 @@ export async function withNativeBindings(openSession, signal, action) {
     assertStable(
       same(identity(stat), identity(selected)) &&
         stat.nlink === selected.nlink &&
-        (!stat.isFile() || same(observation(stat), observation(selected))),
+        ((!stat.isFile() && guard !== "capture-directory") ||
+          same(fullObservation(stat), fullObservation(selected))),
       "A native workspace entry changed while being opened.",
       guard,
       [path],
@@ -165,6 +197,7 @@ export async function withNativeBindings(openSession, signal, action) {
       missing: allowMissing = false,
       fileOnly = () => false,
       beforeChild,
+      resolveNames = false,
       guard,
     } = {},
   ) {
@@ -178,9 +211,12 @@ export async function withNativeBindings(openSession, signal, action) {
     );
     for (const [index, name] of components.entries()) {
       ancestors.push({ path: node.path, ...identity(node.stat) });
-      const next = join(node.path, name);
-      const entry = await beforeChild?.(node, name);
-      node = await child(node, name, {
+      const entry = resolveNames
+        ? await query(node, name)
+        : await beforeChild?.(node, name);
+      const selectedName = resolveNames ? (entry?.name ?? name) : name;
+      const next = join(node.path, selectedName);
+      node = await child(node, selectedName, {
         entry,
         directoryOnly: index !== components.length - 1,
         fileOnly: fileOnly(next),
@@ -206,12 +242,8 @@ export async function withNativeBindings(openSession, signal, action) {
   async function query(parent, name, bindingGuard) {
     const path = join(parent.path, name);
     if (!queries.has(path)) {
-      const { entry } = await nativeObservation(
-        parent.path,
-        "control-directory",
-        () => parent.anchor.queryName(name),
-      );
-      bindingChecks?.probe(path, entry, parent.path);
+      const { entry } = await queryName(parent, name, "control-directory");
+      bindingChecks?.probe?.(path, entry, parent.path);
       queries.set(path, { parent, name, entry });
     }
     const { entry } = queries.get(path);
@@ -220,35 +252,77 @@ export async function withNativeBindings(openSession, signal, action) {
     return entry;
   }
 
-  function exclude(parent, name, entry) {
+  function queryName(parent, name, guard, listing) {
+    return nativeObservation(parent.path, guard, () =>
+      parent.anchor.queryName(name, listing),
+    );
+  }
+
+  function exclude(parent, name, entry, terminal) {
     const leaves = opaque.get(parent.path) ?? [];
-    leaves.push({ name, ino: entry?.ino });
+    leaves.push({ name, entry, terminal });
     opaque.set(parent.path, leaves);
+  }
+
+  async function assertExclusions(parent, guard, listing) {
+    // A cached no-match cannot classify a later long-name listing.
+    for (const { name, entry: before } of opaque.get(parent.path) ?? []) {
+      const { entry } = await queryName(parent, name, guard, listing);
+      assertStable(
+        same(before, entry),
+        "Workspace exclusion bindings changed before descent.",
+        guard,
+        [parent.path],
+      );
+    }
   }
 
   async function compareControlName(name, control) {
     return (await host()).compareControlName(name, control);
   }
 
-  async function list(node, project) {
-    const { entries } = await nativeObservation(
-      node.path,
-      "control-directory",
-      () => node.anchor.list(),
+  async function observeListing(node, guard) {
+    const listing = await nativeObservation(node.path, guard, () =>
+      node.anchor.list(),
     );
+    const { entries, stats } = listing;
+    const excluded = opaque.get(node.path);
+    await assertExclusions(node, guard, listing);
+    if (guard === "capture-directory")
+      assertStable(
+        same(fullObservation(stats), fullObservation(node.stat)),
+        "Workspace directory metadata changed during snapshot.",
+        guard,
+        [node.path],
+      );
+    if (excluded) {
+      const proof = {
+        parent: node,
+        exclusionCount: excluded.length,
+        observation: fullObservation(stats),
+      };
+      for (const entry of entries) listedEntries.set(entry, proof);
+    }
+    return entries;
+  }
+
+  async function list(node, project, guard = "control-directory") {
+    const entries = await observeListing(node, guard);
     const value = project(entries);
-    const previous = listings.get(node.path);
+    const key = `${guard}:${node.path}`;
+    const previous = listings.get(key);
     assertStable(
       previous === undefined || same(previous.value, value),
-      "Workspace directories changed during control discovery.",
-      "control-directory",
+      "Workspace directories changed during listing.",
+      guard,
       [node.path],
     );
-    listings.set(node.path, { node, value, project });
+    listings.set(key, { node, value, project, guard });
+    if (guard === "capture-directory") captureGuards.set(node.anchor, guard);
     return { entries, value };
   }
 
-  async function readText(node, maxBytes, guard) {
+  function assertReadLimit(node, maxBytes) {
     assertSafe(
       node.stat.isFile() && node.stat.nlink === 1n,
       "Input must be a single-link regular file.",
@@ -257,6 +331,43 @@ export async function withNativeBindings(openSession, signal, action) {
       node.stat.size <= BigInt(maxBytes),
       "Workspace file exceeds its read limit.",
     );
+  }
+
+  async function readDigest(
+    node,
+    checkpoint,
+    maxBytes = Number.MAX_SAFE_INTEGER,
+  ) {
+    const guard = "capture-file";
+    assertReadLimit(node, maxBytes);
+    function check(stats) {
+      assertStable(
+        same(fullObservation(node.stat), fullObservation(stats)),
+        "Workspace file changed during snapshot.",
+        guard,
+        [node.path],
+      );
+    }
+    await checkpoint("capture");
+    check(await nativeObservation(node.path, guard, () => node.anchor.stat()));
+    const { digest, stats } = await nativeObservation(
+      node.path,
+      guard,
+      () =>
+        node.anchor.readDigest(
+          { maxBytes: Number(node.stat.size), links: "single" },
+          node.stat,
+          () => checkpoint("capture"),
+        ),
+      ["changed", "limit", "links"],
+    );
+    check(stats);
+    captureGuards.set(node.anchor, guard);
+    return digest;
+  }
+
+  async function readText(node, maxBytes, guard) {
+    assertReadLimit(node, maxBytes);
     const { bytes, stats } = await nativeObservation(
       node.path,
       guard,
@@ -275,7 +386,9 @@ export async function withNativeBindings(openSession, signal, action) {
     );
   }
 
-  async function verify(checkpoint = async () => {}) {
+  async function verify(checkpoint = async () => {}, { capture = false } = {}) {
+    // Recheck the namespace after the potentially long file rereads.
+    if (capture) await verifySession(checkpoint);
     for (const [path, { parent, name, guard }] of missing) {
       await checkpoint("verify");
       const stat = await nativeObservation(path, guard, () =>
@@ -288,17 +401,13 @@ export async function withNativeBindings(openSession, signal, action) {
         [path],
       );
     }
-    for (const { node, value, project } of listings.values()) {
+    for (const { node, value, project, guard } of listings.values()) {
       await checkpoint("verify");
-      const { entries } = await nativeObservation(
-        node.path,
-        "control-directory",
-        () => node.anchor.list(),
-      );
+      const entries = await observeListing(node, guard);
       assertStable(
         same(project(entries), value),
-        "Workspace directories changed during control discovery.",
-        "control-directory",
+        "Workspace directories changed during verification.",
+        guard,
         [node.path],
       );
     }
@@ -318,17 +427,44 @@ export async function withNativeBindings(openSession, signal, action) {
     }
     for (const { path, anchor, stat } of held.values()) {
       await checkpoint("verify");
-      const guard = stat.isDirectory() ? "directory-open" : "capture-binding";
+      const captureGuard = captureGuards.get(anchor);
+      const guard =
+        captureGuard ??
+        (stat.isDirectory() ? "directory-open" : "capture-binding");
       const current = await nativeObservation(path, guard, () => anchor.stat());
       assertStable(
-        same(identity(current), identity(stat)) && current.nlink === stat.nlink,
-        "Workspace held bindings changed during inspection.",
+        captureGuard
+          ? same(fullObservation(current), fullObservation(stat))
+          : same(identity(current), identity(stat)) &&
+              current.nlink === stat.nlink,
+        "Workspace held bindings changed during verification.",
         guard,
         [path],
       );
     }
-    await checkpoint("verify");
-    await nativeObservation(undefined, undefined, () => session?.verify());
+    if (!capture) await verifySession(checkpoint);
+  }
+
+  async function verifySession(checkpoint) {
+    try {
+      await session?.verify(() => checkpoint("verify"));
+    } catch (cause) {
+      if (
+        cause?.code !== "ERR_WINDOWS_FILESYSTEM_ANCHOR" ||
+        cause.reason !== "changed"
+      )
+        throw cause;
+      const error = new WorkspaceSafetyError(
+        "Native workspace bindings changed during verification.",
+        { code: SNAPSHOT_RACE_CODE },
+      );
+      const file = session.verificationFile(cause);
+      if (file !== undefined)
+        for (const node of held.values())
+          if (node.anchor === file)
+            throw markSnapshotRace(error, "capture-file", [node.path]);
+      throw error;
+    }
   }
 
   function setBindingChecks(checks) {
@@ -345,9 +481,11 @@ export async function withNativeBindings(openSession, signal, action) {
       query,
       list,
       readText,
+      readDigest,
       verify,
     });
   } finally {
+    // Platform close settles only after verified retirement.
     await session?.close();
   }
 }

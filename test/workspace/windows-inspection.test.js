@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn as spawnChild } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   linkSync,
   mkdirSync,
@@ -9,12 +10,14 @@ import {
   rmdirSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { win32 } from "node:path";
 import test from "node:test";
 
+import { READ_CHUNK } from "../../src/platform/windows/filesystem-host.js";
 import { workspaceInspection } from "../../src/platform/index.js";
 import {
   createWorkspaceService,
@@ -61,8 +64,6 @@ test(
       evidence: { entries: [] },
     };
     for (const method of [
-      "snapshot",
-      "snapshotInputs",
       "inspectInfrastructure",
       "inspectInfrastructureDirectory",
       "publishInfrastructureDirectory",
@@ -143,6 +144,21 @@ test(
       service.inspect({ ...request, inputPaths: ["leaf:stream/../safe"] }),
       unsafe,
     );
+    await assert.rejects(service.snapshot({}), unsafe);
+    await assert.rejects(
+      service.snapshotInputs({
+        paths: ["C:\\work"],
+        stateRoot: "C:\\work\\state",
+      }),
+      unsafe,
+    );
+    assert.deepEqual(
+      await service.snapshotInputs({ paths: [], stateRoot: request.stateRoot }),
+      {
+        bindings: [],
+        entries: [],
+      },
+    );
   },
 );
 
@@ -158,10 +174,22 @@ async function withFixture(t, action) {
     owners.push(owner);
     return owner;
   };
-  const start = async (options) => {
+  const start = async ({ beforeRequest, ...options } = {}) => {
     const session = await workspaceInspection.openSession({
       ...options,
-      spawn: (...args) => observe(spawnChild(...args)).child,
+      spawn: (...args) => {
+        const { child } = observe(spawnChild(...args));
+        if (beforeRequest) {
+          const write = child.stdin.write.bind(child.stdin);
+          let bootstrap = true;
+          child.stdin.write = (chunk, ...args) => {
+            if (bootstrap) bootstrap = false;
+            else beforeRequest(JSON.parse(chunk).type);
+            return write(chunk, ...args);
+          };
+        }
+        return child;
+      },
     });
     sessions.push(session);
     return session;
@@ -177,8 +205,9 @@ async function withFixture(t, action) {
           return instrument(await anchor.openDirectory(name), child);
         },
         async openFile(name) {
-          hooks.open?.(win32.join(path, name));
-          return anchor.openFile(name);
+          const child = win32.join(path, name);
+          hooks.open?.(child);
+          return anchor.openFile(name, hooks.fileOptions?.(child));
         },
         async metadata(name) {
           const child = win32.join(path, name);
@@ -187,9 +216,11 @@ async function withFixture(t, action) {
           hooks.afterMetadata?.(child, stat);
           return stat;
         },
-        async queryName(name) {
+        async queryName(name, listing) {
           hooks.query?.(win32.join(path, name));
-          return anchor.queryName(name);
+          const result = await anchor.queryName(name, listing);
+          hooks.afterQuery?.(win32.join(path, name), result.entry);
+          return result;
         },
         async list() {
           const listing = await anchor.list();
@@ -200,7 +231,11 @@ async function withFixture(t, action) {
     }
     return createWorkspaceService({
       openInspectionSession: async (options) => {
-        const session = await start(options);
+        const session = await start({
+          ...options,
+          beforeRequest: hooks.beforeRequest,
+        });
+        await hooks.start?.(session);
         return {
           ...session,
           async openDirectory(path) {
@@ -621,6 +656,383 @@ test(
           excludePaths: ["bare/HEAD"],
         }),
         /overlap a protected control boundary/u,
+      );
+
+      rmdirSync(path("work", "bare", "refs"));
+      const inspection = await service.inspect({
+        workspacePath,
+        stateRoot,
+        excludePaths: ["bare/HEAD"],
+      });
+      mkdirSync(path("work", "bare", "refs"));
+      await assert.rejects(
+        service.snapshot({ inspection }),
+        /overlap a protected control boundary/u,
+      );
+    }),
+);
+
+test(
+  "Windows Workspace captures scoped snapshots through held handles",
+  native,
+  (t) =>
+    withFixture(t, async ({ path, workspace }) => {
+      const workspacePath = path("work");
+      const selected = path("work", "selected");
+      const large = path("work", "selected", "large");
+      const excluded = path("work", "selected", "excluded");
+      const output = path("work", "output");
+      const protectedFile = path("work", "a-protected");
+      mkdirSync(selected, { recursive: true });
+      mkdirSync(excluded);
+      writeFileSync(large, Buffer.alloc(READ_CHUNK + 1, 7));
+      writeFileSync(protectedFile, "protected");
+      writeFileSync(path("work", "unselected"), "outside");
+      const noExcludedAccess = (candidate) =>
+        assert.ok(
+          candidate !== excluded && !candidate.startsWith(`${excluded}\\`),
+        );
+      const request = {
+        workspacePath,
+        stateRoot: path("state"),
+        inspectionPaths: ["selected"],
+        inputPaths: [protectedFile],
+        outputPaths: [output],
+        excludePaths: ["selected/excluded"],
+      };
+
+      let reads = 0;
+      let continuations = 0;
+      let rereads = 0;
+      const service = workspace({
+        probe: noExcludedAccess,
+        open: noExcludedAccess,
+        beforeRequest(type) {
+          if (type === "read") reads++;
+          if (type === "read-next") continuations++;
+          if (type === "verify-next") rereads++;
+        },
+      });
+      const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
+      const inspection = await service.inspect(request);
+      assert.equal(
+        inspection.bindings.find(({ path }) => path === output).exists,
+        false,
+      );
+      writeFileSync(output, "output");
+      const snapshot = await service.snapshot({ inspection });
+      assert.deepEqual(
+        snapshot.entries
+          .filter(({ kind }) => kind !== "missing")
+          .map(({ path }) => path),
+        [protectedFile, output, selected, large],
+      );
+      const byPath = (snapshot, path) =>
+        snapshot.entries.find((entry) => entry.path === path);
+      assert.equal(
+        byPath(snapshot, large).hash,
+        sha(Buffer.alloc(READ_CHUNK + 1, 7)),
+      );
+      assert.equal(byPath(snapshot, output).hash, sha("output"));
+      assert.deepEqual(
+        snapshot.entries.map(({ path }) => path),
+        snapshot.entries.map(({ path }) => path).sort(),
+      );
+      assert.equal(reads, 3);
+      assert.equal(continuations, 1);
+      const finalContinuation = rereads;
+
+      function fingerprints({ contentFingerprint, identityFingerprint }) {
+        return [contentFingerprint, identityFingerprint];
+      }
+      const unchanged = await service.snapshot({ inspection });
+      assert.deepEqual(fingerprints(unchanged), fingerprints(snapshot));
+      const narrower = await service.inspect({
+        ...request,
+        excludePaths: [...request.excludePaths, "selected/absent"],
+      });
+      const narrowed = await service.snapshot({ inspection: narrower });
+      assert.deepEqual(narrowed.entries, snapshot.entries);
+      for (const [index, digest] of fingerprints(narrowed).entries())
+        assert.notEqual(digest, fingerprints(snapshot)[index]);
+
+      const rebound = await service.inspect(request);
+      const originalOutput = rebound.bindings.find(
+        ({ path }) => path === output,
+      );
+      assert.deepEqual(
+        originalOutput.identity,
+        byPath(snapshot, output).identity,
+      );
+      renameSync(output, path("old-output"));
+      writeFileSync(output, "output");
+      const replacement = await service.snapshot({ inspection: rebound });
+      assert.equal(byPath(replacement, output).hash, sha("output"));
+      assert.notDeepEqual(
+        byPath(replacement, output).identity,
+        originalOutput.identity,
+      );
+      assert.equal(replacement.contentFingerprint, snapshot.contentFingerprint);
+      assert.notEqual(
+        replacement.identityFingerprint,
+        snapshot.identityFingerprint,
+      );
+
+      const faulted = workspace({
+        fileOptions: (candidate) =>
+          candidate === large ? { testFault: "verify-bytes" } : undefined,
+      });
+      function guard(expected) {
+        return (error) => {
+          assert.equal(error.code, race.code);
+          assert.deepEqual(describeSnapshotRaceDetail(error), {
+            snapshotRace: null,
+            ...expected,
+          });
+          return true;
+        };
+      }
+      await assert.rejects(
+        faulted.snapshot({ inspection: rebound }),
+        guard({
+          workspaceGuard: "capture-file",
+          scopes: ["inspection", "workspace"],
+        }),
+      );
+
+      const sweepFile = path("sweep-witness");
+      writeFileSync(sweepFile, "held but unread");
+      let steps = 0;
+      let renamed = false;
+      const sweep = workspace({
+        start: (session) =>
+          session.openFile(sweepFile, { testFault: "share-delete" }),
+        beforeRequest(type) {
+          if (type !== "verify-next" || ++steps !== finalContinuation) return;
+          renameSync(sweepFile, path("sweep-renamed"));
+          renamed = true;
+        },
+      });
+      await assert.rejects(sweep.snapshot({ inspection: rebound }), guard({}));
+      assert.ok(renamed);
+      assert.equal(steps, finalContinuation);
+
+      reads = 0;
+      let rewritten = false;
+      await assert.rejects(
+        service.snapshot({
+          inspection: rebound,
+          onProgress({ phase }) {
+            if (phase !== "capture" || rewritten) return;
+            writeFileSync(protectedFile, "rewritten");
+            utimesSync(protectedFile, 1_000_000_000, 1_000_000_000);
+            rewritten = true;
+          },
+        }),
+        guard({
+          workspaceGuard: "capture-file",
+          scopes: ["input", "workspace"],
+        }),
+      );
+      assert.ok(rewritten);
+      assert.equal(reads, 0);
+
+      let initialReads = 0;
+      let nextReads = 0;
+      const rewriteAtNativeRead = workspace({
+        beforeRequest(type) {
+          if (type === "read-next") nextReads++;
+          // The two small roots have finished when the large file starts.
+          if (type !== "read" || ++initialReads !== 3) return;
+          writeFileSync(large, Buffer.alloc(READ_CHUNK + 1, 8));
+          utimesSync(large, 1_000_000_001, 1_000_000_001);
+        },
+      });
+      await assert.rejects(
+        rewriteAtNativeRead.snapshot({ inspection: rebound }),
+        guard({
+          workspaceGuard: "capture-file",
+          scopes: ["inspection", "workspace"],
+        }),
+      );
+      assert.equal(initialReads, 3);
+      assert.equal(
+        nextReads,
+        0,
+        "The native guard must refuse before returning the first full chunk.",
+      );
+
+      let rewrittenDuringRead = false;
+      const rewriteDuringRead = workspace({
+        beforeRequest(type) {
+          if (type !== "read-next" || rewrittenDuringRead) return;
+          writeFileSync(large, Buffer.alloc(READ_CHUNK + 1, 9));
+          utimesSync(large, 1_000_000_002, 1_000_000_002);
+          rewrittenDuringRead = true;
+        },
+      });
+      await assert.rejects(
+        rewriteDuringRead.snapshot({ inspection: rebound }),
+        guard({
+          workspaceGuard: "capture-file",
+          scopes: ["inspection", "workspace"],
+        }),
+      );
+      assert.ok(rewrittenDuringRead);
+
+      utimesSync(selected, 1_000_000_000, 1_000_000_000);
+      let restored = false;
+      await assert.rejects(
+        service.snapshot({
+          inspection: rebound,
+          onProgress({ phase }) {
+            if (phase !== "verify" || restored) return;
+            const transient = path("work", "selected", "transient");
+            writeFileSync(transient, "");
+            rmSync(transient);
+            restored = true;
+          },
+        }),
+        guard({
+          workspaceGuard: "capture-directory",
+          scopes: ["inspection", "workspace"],
+        }),
+      );
+      assert.ok(restored);
+
+      const latePath = path("work", "selected", "LaTe");
+      const lateRequest = {
+        ...request,
+        excludePaths: [...request.excludePaths, "selected/late"],
+      };
+      const beforeLateAlias = await service.inspect(lateRequest);
+      let appeared = false;
+      function noLateAccess(candidate) {
+        assert.ok(
+          candidate !== latePath && !candidate.startsWith(`${latePath}\\`),
+        );
+      }
+      const lateAlias = workspace({
+        open: noLateAccess,
+        probe: noLateAccess,
+        afterQuery(candidate, entry) {
+          if (candidate !== path("work", "selected", "late") || appeared)
+            return;
+          assert.equal(entry, null);
+          mkdirSync(latePath);
+          appeared = true;
+        },
+      });
+      await assert.rejects(
+        lateAlias.snapshot({ inspection: beforeLateAlias }),
+        race,
+      );
+      assert.ok(appeared);
+      rmdirSync(latePath);
+
+      const siblings = Array.from({ length: 8 }, (_, index) =>
+        path("work", "selected", `empty-${index}`),
+      );
+      for (const sibling of siblings) writeFileSync(sibling, "");
+      const enumerated = workspace({
+        query(candidate) {
+          assert.ok(
+            !siblings.includes(candidate),
+            "Listed siblings must reuse the parent listing.",
+          );
+        },
+        probe: noExcludedAccess,
+        open: noExcludedAccess,
+      });
+      const expanded = await enumerated.snapshot({ inspection: rebound });
+      assert.deepEqual(
+        expanded.entries
+          .filter(({ path }) => siblings.includes(path))
+          .map(({ path, size }) => [path, size]),
+        siblings.map((path) => [path, 0]),
+      );
+
+      renameSync(protectedFile, path("old-protected"));
+      writeFileSync(protectedFile, "protected");
+      await assert.rejects(service.snapshot({ inspection: rebound }), {
+        code: "ERR_WORKSPACE_DRIFT",
+      });
+    }),
+);
+
+test(
+  "Windows Workspace captures only declared inputs and refuses aliased state overlap",
+  native,
+  (t) =>
+    withFixture(t, async ({ path, workspace, assignShortName }) => {
+      const input = path("Long Input");
+      const state = path("Long State");
+      mkdirSync(input);
+      mkdirSync(state);
+      const file = path("Long Input", "declared.txt");
+      writeFileSync(file, "declared");
+      writeFileSync(path("Long State", "secret.txt"), "state");
+      const unsafe = path(".git");
+      symlinkSync(state, unsafe, "junction");
+      await assignShortName(input, "INPUT~7");
+      await assignShortName(state, "STATE~7");
+      function outsideControl(candidate) {
+        assert.notEqual(candidate, unsafe);
+      }
+      let reads = 0;
+      let beforeRead;
+      const service = workspace({
+        open: outsideControl,
+        probe: outsideControl,
+        query: outsideControl,
+        beforeRequest(type) {
+          if (type === "read") {
+            reads++;
+            beforeRead?.();
+          }
+        },
+      });
+      const snapshot = await service.snapshotInputs({
+        paths: [input],
+        stateRoot: path("STATE~7", "missing", "deeper"),
+      });
+      assert.deepEqual(
+        snapshot.bindings.map(({ path }) => path),
+        [input],
+      );
+      assert.deepEqual(
+        snapshot.entries.map(({ path }) => path),
+        [input, file],
+      );
+      assert.equal(
+        snapshot.entries[1].hash,
+        createHash("sha256").update("declared").digest("hex"),
+      );
+      assert.equal(reads, 1);
+
+      for (const [root, stateRoot] of [
+        [input, path("Long Input", "missing")],
+        [input, path("INPUT~7", "missing", "deeper")],
+        [input, path("long input", "missing")],
+        [file, input],
+        [file, path("INPUT~7")],
+      ])
+        await assert.rejects(
+          service.snapshotInputs({ paths: [root], stateRoot }),
+          {
+            code: "ERR_WORKSPACE_PATH",
+            message: "Declared read trees must be disjoint from state storage.",
+          },
+        );
+      assert.equal(reads, 1);
+
+      beforeRead = () => mkdirSync(path("Long State", "missing"));
+      await assert.rejects(
+        service.snapshotInputs({
+          paths: [input],
+          stateRoot: path("STATE~7", "missing", "deeper"),
+        }),
+        race,
       );
     }),
 );

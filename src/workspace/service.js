@@ -30,7 +30,17 @@ import {
   discoverNativeControls,
   nativeExclusionPath,
 } from "./native-controls.js";
-import { bindInspectionScope, exclusions, inspectionScope } from "./scope.js";
+import {
+  bindNativeInputs,
+  captureNative,
+  pinSnapshotBindings,
+} from "./native-snapshot.js";
+import {
+  bindInspectionScope,
+  exclusions,
+  inspectionScope,
+  isExcluded,
+} from "./scope.js";
 import { traversalCheckpoints } from "./traversal.js";
 import { capture, fingerprints, readTextFile } from "./snapshot.js";
 import {
@@ -163,7 +173,7 @@ export function createWorkspaceService({
     }, traversal.signal);
   }
 
-  async function inspectDeclarations(options, checkpoint, native) {
+  async function inspectDeclarations(options, checkpoint, native, matchSaved) {
     await checkpoint("controls");
     assertSafe(
       options && typeof options === "object",
@@ -224,6 +234,7 @@ export function createWorkspaceService({
           workspace,
           checkpoint,
           native,
+          matchSaved,
         );
       } catch (cause) {
         if (native && options.reacquisition) markControlReplayChange(cause);
@@ -238,6 +249,7 @@ export function createWorkspaceService({
     workspace,
     checkpoint,
     native,
+    matchSaved,
   ) {
     const {
       workspacePath,
@@ -320,6 +332,7 @@ export function createWorkspaceService({
         checkpoint,
         { fileOnly },
       );
+      await matchSaved?.(checkpoint);
     }
     const scopeBindings = await bindInspectionScope(scope, bind, checkpoint);
     const discovery = native
@@ -383,8 +396,9 @@ export function createWorkspaceService({
       stateRoot,
     ])
       bindings.push(await bind(path, { missing: true }));
-    if (native) await native.verify(checkpoint);
-    else {
+    if (native) {
+      if (!matchSaved) await native.verify(checkpoint);
+    } else {
       await checkpoint("verify");
       await assertBindings(fs, bindings);
     }
@@ -662,66 +676,98 @@ export function createWorkspaceService({
   }
 
   async function snapshot({ inspection, signal, onProgress }) {
-    return linuxBoundary(async () => {
+    return boundary(async () => {
       const checkpoint = traversalCheckpoints({ signal, onProgress });
       await checkpoint("controls");
       assertSafe(
         inspection?.schemaVersion === 1,
         "A workspace inspection is required.",
       );
-      await assertInspectionBindings(inspection);
-      const current = await inspectDeclarations(
-        Object.fromEntries(
-          DECLARATIONS.filter(
-            (name) =>
-              inspection[name] !== null && inspection[name] !== undefined,
-          ).map((name) => [name, inspection[name]]),
-        ),
-        checkpoint,
+      const options = Object.fromEntries(
+        DECLARATIONS.filter(
+          (name) => inspection[name] !== null && inspection[name] !== undefined,
+        ).map((name) => [name, inspection[name]]),
       );
-      assertSafe(
-        same(current.controlPaths, inspection.controlPaths),
-        "Workspace control bindings changed.",
-        "ERR_WORKSPACE_DRIFT",
-      );
-      const roots = compactPaths([
-        ...(current.inspectionPaths ?? [current.workspacePath]),
-        ...current.outputPaths,
-        ...current.protectedPaths,
-      ]);
       const linkResolutions = [];
-      const entries = await scopedRace(current, () =>
-        capture(
-          fs,
-          roots,
-          current.outputPaths,
-          current.protectedPaths,
-          async () => {
-            await assertInspectionBindings(inspection);
-            const controls = await discoverControls(fs, inspection, {
-              checkpoint,
-            });
-            if (!same(controls, inspection.controlPaths))
-              throw markSnapshotRace(
-                new WorkspaceSafetyError(
-                  "Workspace controls changed during snapshot.",
-                  { code: SNAPSHOT_RACE_CODE },
-                ),
-                "control-set",
-                new Set(controls).symmetricDifference(
-                  new Set(inspection.controlPaths),
-                ),
+      async function captureInspection(native) {
+        if (!native) await assertInspectionBindings(inspection);
+        const current = await inspectDeclarations(
+          options,
+          checkpoint,
+          native,
+          native && pinSnapshotBindings(native, inspection),
+        );
+        assertSafe(
+          same(current.controlPaths, inspection.controlPaths),
+          "Workspace control bindings changed.",
+          "ERR_WORKSPACE_DRIFT",
+        );
+        const roots = compactPaths([
+          ...(current.inspectionPaths ?? [current.workspacePath]),
+          ...current.outputPaths,
+          ...current.protectedPaths,
+        ]);
+        const excludePaths = exclusions(current);
+        const entries = await scopedRace(current, async () => {
+          if (native) {
+            const selected = [];
+            for (const path of roots) {
+              if (isExcluded(path, excludePaths)) continue;
+              await checkpoint("capture");
+              selected.push(
+                await native.bind(path, {
+                  missing: true,
+                  guard: "capture-binding",
+                }),
               );
-          },
-          linkResolutions,
-          {
-            excludePaths: exclusions(current),
-            checkpoint,
-            linkPaths: current.inspectionPaths,
-            inspectionFilesOnly: current.inspectionFilesOnly,
-          },
-        ),
-      );
+            }
+            return captureNative(native, selected, {
+              excludePaths,
+              checkpoint,
+              inspectionPaths: current.inspectionPaths,
+              inspectionFilesOnly: current.inspectionFilesOnly,
+            });
+          }
+          return capture(
+            fs,
+            roots,
+            current.outputPaths,
+            current.protectedPaths,
+            async () => {
+              await assertInspectionBindings(inspection);
+              const controls = await discoverControls(fs, inspection, {
+                checkpoint,
+              });
+              if (!same(controls, inspection.controlPaths))
+                throw markSnapshotRace(
+                  new WorkspaceSafetyError(
+                    "Workspace controls changed during snapshot.",
+                    { code: SNAPSHOT_RACE_CODE },
+                  ),
+                  "control-set",
+                  new Set(controls).symmetricDifference(
+                    new Set(inspection.controlPaths),
+                  ),
+                );
+            },
+            linkResolutions,
+            {
+              excludePaths,
+              checkpoint,
+              linkPaths: current.inspectionPaths,
+              inspectionFilesOnly: current.inspectionFilesOnly,
+            },
+          );
+        });
+        return { current, entries };
+      }
+      const { current, entries } = heldInspection
+        ? await withNativeBindings(
+            openInspectionSession,
+            signal,
+            captureInspection,
+          )
+        : await captureInspection();
       const scope =
         current.inspectionPaths === undefined
           ? {}
@@ -752,31 +798,70 @@ export function createWorkspaceService({
 
   // Supplemental reads must not impose directory-workspace rules on unrelated
   // Git content, including ignored dependencies and their external links.
-  async function snapshotInputs({ paths, stateRoot }) {
-    return linuxBoundary(async () => {
+  async function snapshotInputs({ paths, stateRoot, signal, onProgress }) {
+    return boundary(async () => {
+      const checkpoint = traversalCheckpoints({ signal, onProgress });
+      signal?.throwIfAborted();
       assertSafe(Array.isArray(paths), "Input paths must be an array.");
       const roots = compactPaths(
         paths.map((path) => location(process.cwd(), path)),
       );
       const statePath = location(process.cwd(), stateRoot);
+      if (roots.length === 0) return freeze({ bindings: [], entries: [] });
       assertSafe(
         roots.every((path) => !overlaps(path, statePath)),
         "Declared read trees must be disjoint from state storage.",
       );
+      if (heldInspection) {
+        const captured = await scopedRace(
+          { inputPaths: roots, stateRoot: statePath },
+          () =>
+            withNativeBindings(
+              openInspectionSession,
+              signal,
+              async (native) => {
+                const selected = await bindNativeInputs(
+                  native,
+                  roots,
+                  statePath,
+                  checkpoint,
+                );
+                const entries = await captureNative(native, selected, {
+                  checkpoint,
+                });
+                return freeze({
+                  bindings: selected.map(({ binding }) => binding),
+                  entries,
+                });
+              },
+            ),
+        );
+        signal?.throwIfAborted();
+        return captured;
+      }
       const bindings = await Promise.all(
         roots.map((path) => inspectPath(fs, path)),
       );
-      const entries = await capture(fs, roots, [], roots, async () => {
-        await assertBindings(fs, bindings);
-        for (const binding of bindings)
-          assertSafe(
-            same(binding, await inspectPath(fs, binding.path)),
-            "Declared input bindings changed during snapshot.",
-            "ERR_WORKSPACE_SNAPSHOT_RACE",
-          );
-      });
+      const entries = await capture(
+        fs,
+        roots,
+        [],
+        roots,
+        async () => {
+          await assertBindings(fs, bindings);
+          for (const binding of bindings)
+            assertSafe(
+              same(binding, await inspectPath(fs, binding.path)),
+              "Declared input bindings changed during snapshot.",
+              "ERR_WORKSPACE_SNAPSHOT_RACE",
+            );
+        },
+        [],
+        { checkpoint },
+      );
+      signal?.throwIfAborted();
       return freeze({ bindings, entries });
-    });
+    }, signal);
   }
 
   function assertUnchanged({ before, after, allowOutputs = false }) {

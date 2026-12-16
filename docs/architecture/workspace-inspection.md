@@ -25,7 +25,7 @@ compaction-and-equality guard for caller-supplied output roots.
 ## Windows Held-Handle Observation
 
 On Windows, `inspect`, `inspectPath`, `inspectControls`, `exclusionPath`,
-`hasFileIsolationDrift` and bounded `readFile` use the
+`hasFileIsolationDrift`, bounded `readFile`, `snapshot` and `snapshotInputs` use the
 [Windows filesystem anchors](windows-platform.md#windows-filesystem-anchors).
 The adapter validates raw components before normalization. Selections and
 exclusions refuse raw dot-dot with either separator. Exclusions must be
@@ -37,9 +37,13 @@ and FileId. File-only selections cannot authorize directory descent.
 File-isolation diagnosis uses a name query and metadata-only leaf probes.
 
 Control queries keep the canonical control kind and the native long spelling.
-Exclusions use long-name and FileId evidence before any leaf open, and absent
-fixed controls use the adapter's ASCII ordinal comparison to prove
-disjointness. Bare markers can establish a boundary with an opaque excluded
+Exclusions use long-name and FileId evidence before any leaf open. Fresh
+held-parent queries must agree with saved exclusion matches and the listing
+that authorizes descent. This catches a case or DOS alias that appears after
+an earlier no-match. Listed children reuse that evidence while the held parent
+still matches the listing observation. Unlisted declarations retain literal
+name checks. Absent fixed controls use the adapter's ASCII ordinal
+comparison to prove disjointness. Bare markers can establish a boundary with an opaque excluded
 marker when the other markers match. Git directory and common-directory
 pointers are single-link reads bounded to 8 KiB. Absolute pointers start at
 their explicit drive root. Relative pointers start at the held base.
@@ -60,7 +64,35 @@ protected-control overlap refusal without opening either leaf. A proven change i
 supplies no `listing_race` retry proof. Every owned session retires before
 the operation settles.
 
-On Windows, `snapshot`, `snapshotInputs`, `verifyControlRoutesSync`,
+Windows snapshots rebind the saved pinned ancestors and previously present
+leaves before capture. A mismatch fails with `ERR_WORKSPACE_DRIFT`. Exact
+authorized output leaves and the state-root leaf can bind to their current
+objects or absences. Their saved ancestors remain pinned. Capture walks the
+selected and protected trees and authorized outputs through held handles.
+It prunes exclusions before probing or descending into a child and checks the
+listed kind and FileId against the child's volume and identity. Captured
+directories retain full metadata, including timestamps, and are relisted and
+checked alongside control routes and absences after the native file rereads. Snapshot records use the native
+attributes for mode projection, decimal volume and FileId for identity, and
+Unix-epoch nanoseconds for file timestamps.
+
+The digest read uses the checked selecting size and any caller limit. The
+native guard must match the full selecting observation before the first byte
+read, and the terminal metadata must still match it. Verification
+rereads the recorded bytes and checks EOF and metadata before the host retires.
+A file-specific verification refusal identifies the bound file's `capture-file`
+guard. Initial and final session sweep failures return an unattributed
+`ERR_WORKSPACE_SNAPSHOT_RACE`.
+
+On Windows, `snapshotInputs` proves that each declared root and state storage
+are disjoint in both directions before any content read. Held-parent literal
+queries resolve case and DOS aliases, and the proof compares volumes and
+FileIds along both ancestor chains. A missing state suffix binds its first
+missing component and verifies that absence. Overlap or inconclusive evidence
+fails closed. Only required binding paths and declared input trees participate,
+with no workspace-wide control discovery.
+
+On Windows, `verifyControlRoutesSync`,
 `inspectInfrastructure`, `inspectInfrastructureDirectory`,
 `publishInfrastructureDirectory`, `publishInfrastructureFile`,
 `reportArtifact`, `inspectOutputDirectory` and `prepareOutputDirectory` refuse

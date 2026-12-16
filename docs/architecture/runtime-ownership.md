@@ -109,8 +109,12 @@ confinement, control policy, snapshot evidence and publication. The Windows
 adapter exposes drive-rooted path validation and an owned NTFS anchor session
 through the same Platform index. Workspace uses the session for asynchronous
 inspection, control replay, exclusion keys, file-isolation metadata and
-bounded text reads. Snapshot capture, synchronous route replay and publication
-remain unavailable on Windows before I/O.
+bounded text reads, scope-bound snapshots and declared-input captures.
+Platform owns digest streaming, file reread attribution and verified
+retirement. Synchronous route replay and publication remain unavailable on
+Windows before I/O. Product, provider and detached admission stay closed
+pending separate Git, durable state, runtime, trusted-operation, live Codex
+and Claude, and CI acceptance.
 
 Windows liveness validates the positive signed 32-bit PID before calling
 `process.kill(pid, 0)`. `true` means only that the observation did not
