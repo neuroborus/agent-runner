@@ -94,7 +94,8 @@ session inspection return `null`, scratch binding resolves `null` before
 preparation, and isolation launcher checks fail with the closed `unavailable`
 reason. The product admission gate and detached dispatch refusal stay in place
 pending workspace and Git confinement, trusted validation and provider
-isolation.
+isolation. The private [filesystem anchor host](#windows-filesystem-anchors)
+has no product consumer and opens neither gate.
 
 Windows liveness validates the positive signed 32-bit PID before calling
 `process.kill(pid, 0)`. `true` means only that the observation did not
@@ -507,3 +508,87 @@ rules. The adapter never signals a Windows PID directly.
 
 The operator verifies this lifecycle after the reviewed commit using the
 [Windows owned-process acceptance](../testing/native-acceptance.md#windows-owned-process-acceptance).
+
+### Windows filesystem anchors
+
+`src/platform/windows/filesystem-host.js` is a private host for Windows
+filesystem anchors. The adapter index does not export it, and it has no product
+consumer. Off Windows x64 it refuses with `ERR_WINDOWS_FILESYSTEM_ANCHOR` and
+reason `unavailable` before binding or spawn. Otherwise it binds inbox Windows
+PowerShell like the [Job Object launcher](#windows-job-object-launcher), passes
+the shared bootstrap through `-EncodedCommand` and sends the host script over
+stdin. The script's prelude holds only the `IsWow64Process2` and `CloseHandle`
+stubs.
+
+The host's first frame is `{"type":"ready","build":…}` or a refusal in the
+bootstrap's exact four-field shape
+`{"type":"refused","stage":"host","error":0,"reason":…}`. The reason is
+`language-mode` from the bootstrap, `architecture` when the process is not
+native x64, or `build` when the shared boot evidence is unavailable or
+unsupported. The boot evidence requires OS major version 10 and a build in
+`SUPPORTED_BOOT_BUILDS`. The session accepts `ready` only with a supported
+build. That exact refusal, or a `ready` with an unsupported integer build,
+rejects with reason `host`. Any other first frame is `protocol`, and no request
+is written before a validated `ready`. If the bootstrap write fails, the first
+frame can still classify the exchange within the ready bound. A failed
+bootstrap write without a classifiable frame rejects with `host`.
+
+The host reads each request one character at a time from the bootstrap's
+strict UTF-8 reader and counts its UTF-8 bytes. It stops at the first LF, or as
+soon as the line would exceed 262,144 bytes. A single-pass recursive-descent
+parser, not `ConvertFrom-Json`, accepts exactly one flat object: optional
+spaces or tabs around tokens, comma-separated `"key":value` members without a
+trailing comma, and nothing after the closing brace. Values are strings with
+JSON escapes and no raw U+0000–U+001F, arrays of strings, nonnegative integers
+without a leading zero, fraction or exponent, and `null`. Keys repeated under
+ordinal-ignore-case comparison are refused while parsing. The key set must
+equal the operation's exact ordinal set with typed values, and `id` must be
+the next integer, starting at 1. Oversize, invalid UTF-8, a CR, EOF inside a
+line, any grammar, key, type or sequence violation, or an unknown `type`
+makes the host release every handle, write exactly
+`{"type":"failed","reason":"protocol"}` and exit with status 2 before any
+native dispatch. EOF at a line boundary closes silently. `{id,type:"close"}`
+is the only operation so far. It releases every held handle, writes
+`{id,type:"closed"}` and exits with status 0. Replies carry closed reasons only.
+
+The session bounds each stdout line at 256 KiB on raw bytes before decoding,
+removes one trailing CR and parses it with the strict duplicate-key frame
+parser. A BOM, a duplicate or unknown key, or an oversize line is `protocol`.
+Requests receive increasing ids and are written at once. Replies settle them in
+FIFO order. Each pending request carries its expected reply type, exact reply
+keys and allowed refusal reasons. A reply must carry the head's id and either
+its expected type or `refused` with one of its reasons. Anything else,
+including a `failed` frame, is `protocol`. An allowed refusal rejects only that
+request with the refusal as its reason. Ready and each request are bounded,
+by default at 10 s; a request's bound starts when it reaches the head of the
+queue. `timeouts` can only shorten bounds, for tests. An abort, a timeout, a
+protocol violation, a transport error or an unexpected exit initiates host
+retirement before rejecting the failing call and every pending call. An abort
+rejects with the signal's reason, and the others reject with
+`ERR_WINDOWS_FILESYSTEM_ANCHOR` and reason `host`, `protocol` or `timeout`.
+The session is then unusable, and later calls reject locally with `closed`
+without writing a frame.
+
+`close()` is memoized, so concurrent calls share one promise. Its first call
+stops new requests, which reject locally with `closed`. Requests already
+queued keep their order and bounds, and `close` is queued after them. Once
+`close` reaches the head, the session allows up to 2 s for `closed`, process
+exit and stdout drain. At the deadline it terminates any still running host
+and allows up to 5 s more for exit and drain. Verified exit without `closed`
+can satisfy a close already at the head after stdout drains. If earlier
+requests remain pending at exit, they and the queued close reject with
+`host`. After `closed`, a protocol or transport failure or abort can still
+reject the pending close. Process exit releases every native handle, even
+from a blocked host. If the exit stays unverified, `close()` rejects with
+`retirement`. If exit is verified but the stream does not close within the
+bound, it rejects with `host`. A `close()` after a failure follows that
+failure's retirement.
+`retired` is one memoized promise that always resolves. It returns
+`{ verified: true }` once the host has exited, or `{ verified: false }` once
+the retirement deadline elapses. Callers keep an earlier failure, including
+an abort reason, as their primary result. Fixture cleanup and later consumers
+read `retired` to tell verified retirement from a possibly live host.
+
+Anchor operations, enumeration, content reads, ADS coverage and workspace or
+Git wiring are not part of this host yet. Operator acceptance is the
+[Windows filesystem anchor acceptance](../testing/native-acceptance.md#windows-filesystem-anchor-acceptance).

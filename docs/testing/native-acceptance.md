@@ -280,6 +280,59 @@ controller kept a lease and the fixture was removed. A skip, `NOT_RUN`, inconclu
 retained fixture earns no acceptance. Report a retained fixture with its
 missing proof and leave it in place.
 
+## Windows filesystem anchor acceptance
+
+The supervising operator verifies the private
+[filesystem anchor host](../architecture/runtime-ownership.md#windows-filesystem-anchors)
+after the reviewed local commit. For a polishing run, wait for the completed
+staged handoff, verify the staged content against that handoff, create the
+authorized local commit and record its full SHA. Use the existing native
+Windows x64 checkout at that exact SHA. Follow the
+[owned-process preflight](#windows-owned-process-acceptance) to confirm the
+recorded HEAD, clean porcelain output, Node `v24` on `win32` `x64`, processor
+architecture `9` for every processor and OS build 26300. If any requirement
+fails, withhold acceptance and skip the suite. From the repository root, run:
+
+```bash
+node --test --test-reporter=spec test/platform/windows-filesystem.test.js
+```
+
+Every case is a required pass:
+
+- `fake filesystem host refusals reject as host refusals`,
+  `fake filesystem host frames are validated against the pending close`,
+  `fake filesystem host bounds ready, requests and aborts` and
+  `fake filesystem host close is shared and bounded`.
+- `the Windows filesystem host reports ready for build 26300 and retires on close`
+  and `aborting the Windows filesystem host before ready verifies its exit`.
+- `the Windows filesystem host refuses malformed and oversized requests before acting`.
+
+ACCEPT requires a successful preflight, zero failures and only the intentional
+skip of `the Windows filesystem host refuses off Windows x64 before spawn`. Any
+other skip or failure is REJECT. Report a retained fixture as unproven
+retirement and leave it in place. An unrun suite is NOT_RUN. Record a receipt
+with the full verified SHA as `revision`, the Node version, the platform proof,
+the OS build, the required-pass result, the summary counts, the expected skip,
+the exit status, cleanup and the outcome.
+
+For a plan-execution run, bind an
+[after-current-commit pause](../../pipelines/plan-execution/docs/operator-stops.md)
+to the relevant step. Read MCP `run_status` while that step is current and
+pass the reported revision as `expectedRevision` with a fresh idempotency key.
+After a stale rejection, reread status and retry the deferred pause only while
+the step remains current. Confirm that `stop.targetStep` matches the step.
+Use the settled commit SHA after it matches the completed step's verified
+`head` in `refinementProgress.originalSteps` or `plan.progress.md`. A
+quiescent settlement before commit verification has no revision to test.
+If the intended step has already advanced, request an immediate pause at
+the fresh revision unless the run is already complete. Test completed steps
+that still need receipts at their recorded heads in step order.
+
+Resume a paused execution only after recording ACCEPT for each completed
+step that requires native acceptance at its exact SHA. Keep follow-on work
+pending while acceptance is REJECT or NOT_RUN. Any subsequent fix needs its
+own reviewed revision and receipt.
+
 ## Live providers
 
 Live provider tests remain opt-in as described in the repository README. Normal

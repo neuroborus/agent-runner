@@ -303,7 +303,7 @@ All pipelines additionally require:
 | `src/platform/linux/`                         | Private Linux supervision, isolation, scratch and detached transport  |
 | `src/platform/windows/index.js`               | Private Windows adapter index                                         |
 | `src/platform/windows/process-facts/index.js` | Standard-library Windows process facts behind the facade              |
-| `src/platform/windows/`                       | Private Windows Job Object lifecycle, detached launch and refusals    |
+| `src/platform/windows/`                       | Private Windows jobs, filesystem anchors, detached launch, refusals   |
 | `src/platform/`                               | Private shared platform modules such as ownership diagnostics         |
 | `src/agents/index.js`                         | Public agent-adapter directory boundary                               |
 | `src/agents/registry.js`                      | Frozen source-controlled provider descriptor registry                 |
@@ -327,7 +327,7 @@ All pipelines additionally require:
 | `test/guidance/`                              | Operator guidance, local-file safety, and update recovery tests       |
 | `test/integration/`                           | Cross-capability workflow integration tests                           |
 | `test/mcp/`                                   | MCP control-plane and issue-reporting behavior tests                  |
-| `test/platform/`                              | Platform process facts and owned-process containment tests            |
+| `test/platform/`                              | Platform process facts, owned-process and filesystem anchor tests     |
 | `test/state/`                                 | State persistence and safety behavior tests                           |
 | `test/source-boundaries.test.js`              | Source indexes and workspace dependency-direction regression          |
 | `test/`                                       | Root CLI, registry, adapter, and repository-boundary tests            |
