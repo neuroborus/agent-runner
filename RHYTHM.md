@@ -7,6 +7,13 @@ remain in the owning documentation.
 
 ## 2026-12-16
 
+- **Windows Git confines pack-only HEAD decoding.** The adapter seals held
+  object storage and verified stock Git images for one restricted child.
+  Git corroborates the result with the SHA-1 selected from held HEAD and
+  refs, and rechecks live bindings after verified retirement. Native
+  acceptance remains operator-owned and Windows product admission stays closed.
+  [Git inspection](docs/architecture/git-inspection.md#windows-repository-routing)
+
 - **Windows Git tolerates incidental timestamps on routing ancestors.**
   Held directory identity and required names bind traversal while exact
   misses and control listings retain full stability checks. Name replay

@@ -997,7 +997,7 @@ export function createGitService(options = {}) {
     worktreeFingerprint,
   };
   if (workspaceInspection.openSession !== undefined) {
-    const observation = createWindowsGitObservation(env);
+    const observation = createWindowsGitObservation(env, gitBinary);
     const admitted = { ...observation, readOnlyChanges };
     async function unavailable() {
       throw new GitSafetyError(

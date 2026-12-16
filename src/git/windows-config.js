@@ -78,28 +78,20 @@ function gitBoolean(value) {
   throw invalidConfig();
 }
 
-function absoluteChild(base, suffix) {
-  if (!/^[a-z]:[\\/]/iu.test(base)) throw invalidConfig();
-  return `${base.replace(/[\\/]$/u, "")}/${suffix}`;
-}
-
 export function windowsGitConfigEnvironment(env) {
   const config = new Map();
   for (const [key, value] of Object.entries(env)) {
     const name = key.toUpperCase();
-    if (
-      !/^(?:GIT_CONFIG(?:_|$)|GIT_ATTR_NOSYSTEM$|HOME$|XDG_CONFIG_HOME$)/u.test(
-        name,
-      ) ||
-      value === undefined
-    )
-      continue;
+    if (value === undefined) continue;
     if (config.has(name) || typeof value !== "string") throw invalidConfig();
     config.set(name, value);
   }
   if (
-    config.get("GIT_CONFIG") ||
-    config.get("GIT_CONFIG_PARAMETERS") ||
+    config.has("GIT_CONFIG") ||
+    config.has("GIT_CONFIG_PARAMETERS") ||
+    [...config.keys()].some((name) =>
+      /^GIT_CONFIG_(?:KEY|VALUE)_/u.test(name),
+    ) ||
     (config.has("GIT_CONFIG_COUNT") && config.get("GIT_CONFIG_COUNT") !== "0")
   )
     throw invalidConfig();
@@ -113,13 +105,19 @@ export async function observeWindowsGitConfig(
   gitDir,
   commonDir,
 ) {
-  const { child, parent, read, route } = bindings;
+  const { child, parent, read, route, paths } = bindings;
   const settings = new Map();
   const localSettings = new Map();
   const home = env.get("HOME");
   const xdg =
     env.get("XDG_CONFIG_HOME") || (home && absoluteChild(home, ".config"));
   let configCount = 0;
+
+  function absoluteChild(base, suffix) {
+    const path = paths.absoluteChild(base, suffix);
+    if (path === null) throw invalidConfig();
+    return path;
+  }
 
   async function readConfig(node, depth = 0, directLocal = false) {
     if (node === null) return;
@@ -139,7 +137,7 @@ export async function observeWindowsGitConfig(
     if (
       !value ||
       value.startsWith("%(") ||
-      (value.startsWith("~") && (!home || !/^~[\\/]/u.test(value)))
+      (value.startsWith("~") && (!home || !paths.hasHomePrefix(value)))
     )
       throw invalidConfig();
     return value.startsWith("~") ? absoluteChild(home, value.slice(2)) : value;

@@ -36,3 +36,4 @@ export { workspaceInspection } from "./workspace-inspection.js";
 export { gitPathProbe } from "./git-path-probe.js";
 
 export const PROCESS_GROUPS_AVAILABLE = true;
+export const runSealedWindowsQuery = undefined;

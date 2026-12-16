@@ -212,8 +212,22 @@ function readOptions(options) {
 // Every operation except `close()` checks its anchor's closure, then the
 // session's acceptance, then its arguments, before writing a request. The
 // session and anchor `close()` promises are memoized.
-export async function openWindowsFilesystem({ signal, spawn, timeouts } = {}) {
-  const host = await startWindowsFilesystemHost({ signal, spawn, timeouts });
+export function openWindowsFilesystem(options) {
+  return openFilesystem(options, false);
+}
+
+// Write operations are private to the sealed-query adapter.
+export function openWindowsQueryFilesystem() {
+  return openFilesystem({}, true);
+}
+
+async function openFilesystem({ signal, spawn, timeouts } = {}, queryScratch) {
+  const host = await startWindowsFilesystemHost({
+    signal,
+    spawn,
+    timeouts,
+    queryScratch,
+  });
   // Only FIFO reply decoders update these records. Local close intent and
   // promise continuations can run at different points from native dispatch.
   const readRecords = new Map();
@@ -223,14 +237,14 @@ export async function openWindowsFilesystem({ signal, spawn, timeouts } = {}) {
     if (closed || !host.accepting()) throw anchorError("closed");
   }
 
-  function open(kind, fields) {
+  function open(kind, fields, create = false) {
     return host.request(
-      "open",
+      create ? "create-scratch" : "open",
       { kind, ...fields },
       {
         reply: "anchor",
         fields: ["anchor", "observation"],
-        refusals: OPEN_REFUSALS,
+        refusals: create ? [...OPEN_REFUSALS, "changed"] : OPEN_REFUSALS,
         decode: ({ anchor, observation }) => {
           const stats = decodeObservation(observation);
           if (
@@ -239,13 +253,14 @@ export async function openWindowsFilesystem({ signal, spawn, timeouts } = {}) {
             (kind === "directory" ? !stats.isDirectory() : !stats.isFile())
           )
             throw anchorError("protocol");
-          return createAnchor(anchor, kind);
+          const opened = createAnchor(anchor, kind, create);
+          return create ? { anchor: opened, stat: stats } : opened;
         },
       },
     );
   }
 
-  function createAnchor(id, kind) {
+  function createAnchor(id, kind, create) {
     const state = { closing: null };
     const fileObservations = kind === "file" ? new WeakMap() : null;
     const stat = async () => {
@@ -286,7 +301,27 @@ export async function openWindowsFilesystem({ signal, spawn, timeouts } = {}) {
         readDigest: (options, selected, checkpoint) =>
           read(options, null, selected, checkpoint),
         close,
+        ...(create && { write }),
       });
+
+      async function write(bytes, checkpoint) {
+        for (let offset = 0; offset < bytes.length; offset += READ_CHUNK) {
+          checkpoint();
+          assertOpen(state.closing !== null);
+          const data = bytes
+            .subarray(offset, offset + READ_CHUNK)
+            .toString("base64");
+          await host.request(
+            "write-scratch",
+            { anchor: id, length: data.length },
+            {
+              reply: "written",
+              refusals: ["changed", "denied"],
+              body: data,
+            },
+          );
+        }
+      }
 
       async function read(options, chunks, selected, checkpoint) {
         assertOpen(state.closing !== null);
@@ -473,6 +508,13 @@ export async function openWindowsFilesystem({ signal, spawn, timeouts } = {}) {
         const { stats, match } = await requestName("query-routing-name", name);
         return Object.freeze({ stats, entry: Object.freeze(match) });
       },
+      ...(queryScratch && {
+        createScratch(name, kind) {
+          assertOpen(state.closing !== null);
+          assertComponent(name);
+          return open(kind, { parent: id, name }, true);
+        },
+      }),
       async openDirectory(name) {
         assertOpen(state.closing !== null);
         assertComponent(name);

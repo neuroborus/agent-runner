@@ -1,5 +1,3 @@
-import { win32 } from "node:path";
-
 import { decodeLine, GitSafetyError, hashBuffer } from "./command.js";
 import {
   unsupportedWindowsRepository,
@@ -25,8 +23,8 @@ function notWorktree() {
 }
 
 async function repositoryRouting(bindings, projectPath, env) {
-  const { child, parent, read, route } = bindings;
-  const base = win32.isAbsolute(projectPath)
+  const { child, parent, read, route, paths } = bindings;
+  const base = paths.isAbsolute(projectPath)
     ? undefined
     : await route(process.cwd(), undefined, "directory");
   const requested = await route(projectPath, base, "directory");
@@ -87,7 +85,7 @@ async function repositoryRouting(bindings, projectPath, env) {
   }
   if (
     [gitDir, commonDir].some((directory) =>
-      workspaceContains(directory.path, root.path),
+      paths.withinIgnoringCase(directory.path, root.path),
     )
   )
     throw notWorktree();
@@ -116,16 +114,6 @@ async function repositoryRouting(bindings, projectPath, env) {
   };
 }
 
-function workspaceContains(parent, path) {
-  const relative = win32.relative(parent, path);
-  return (
-    relative === "" ||
-    (!win32.isAbsolute(relative) &&
-      relative !== ".." &&
-      !relative.startsWith("..\\"))
-  );
-}
-
 async function bindHeadInputs(
   bindings,
   { root, gitDir, commonDir, objects, bindGlobalRules },
@@ -135,8 +123,9 @@ async function bindHeadInputs(
     const node = await child(parent, name, "file");
     if (node !== null) await read(node, limit, true);
   }
-  await bind(gitDir, "index", INDEX_LIMIT);
-  await child(objects, "pack", "directory");
+  const index = await child(gitDir, "index", "file");
+  if (index !== null) await read(index, INDEX_LIMIT, true);
+  const packDirectory = await child(objects, "pack", "directory");
   const objectInfo = await child(objects, "info", "directory");
   if (objectInfo !== null) {
     for (const name of ["alternates", "http-alternates"])
@@ -152,9 +141,13 @@ async function bindHeadInputs(
   }
   await bind(root, ".gitattributes", RULE_LIMIT);
   await bindGlobalRules();
+  return {
+    packDirectory,
+    readIndex: () => (index === null ? null : read(index, INDEX_LIMIT)),
+  };
 }
 
-export function createWindowsGitObservation(env) {
+export function createWindowsGitObservation(env, binary) {
   function observe(projectPath, project, signal) {
     if (typeof projectPath !== "string" || projectPath.trim() === "")
       throw new GitSafetyError("Project path must be a non-empty path.", {
@@ -168,16 +161,23 @@ export function createWindowsGitObservation(env) {
   }
   return {
     async resolveProject(projectPath) {
-      return observe(projectPath, ({ root }) => root.path);
+      return observe(projectPath, async ({ root }, bindings) => {
+        await bindings.verify();
+        return root.path;
+      });
     },
     async worktreeFingerprint(projectPath) {
       return observe(
         projectPath,
-        ({ requested, root, marker, gitDir, commonDir, pointerHashes }) => {
+        async (
+          { requested, root, marker, gitDir, commonDir, pointerHashes },
+          bindings,
+        ) => {
           if (requested !== root) throw notWorktree();
           const identities = [root, marker, gitDir, commonDir].map(
             ({ path, identity }) => [path, identity],
           );
+          await bindings.verify();
           return hashBuffer(
             Buffer.from(JSON.stringify([identities, pointerHashes])),
           );
@@ -200,8 +200,12 @@ export function createWindowsGitObservation(env) {
       return observe(
         projectPath,
         async (routing, bindings) => {
-          await bindHeadInputs(bindings, routing);
-          return inspectWindowsHead(bindings, routing);
+          const inputs = await bindHeadInputs(bindings, routing);
+          return inspectWindowsHead(bindings, routing, {
+            ...inputs,
+            binary,
+            signal,
+          });
         },
         signal,
       );

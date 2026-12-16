@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { utimesSync, writeFileSync } from "node:fs";
 import filesystem, {
+  copyFile,
   mkdir,
   mkdtemp,
   readFile,
+  readdir,
   rename,
   rm,
   stat,
@@ -14,7 +16,7 @@ import filesystem, {
 } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { promisify } from "node:util";
 import test from "node:test";
 
@@ -219,6 +221,172 @@ test(
       observe(() => service.resolveProject(child)),
       /effective Git worktree could not be proved/u,
     );
+  },
+);
+
+async function packWindowsHead(fixture) {
+  const { git, repositoryPath } = fixture;
+  const head = await git("-C", repositoryPath, "rev-parse", "HEAD");
+  await git("-C", repositoryPath, "repack", "-ad");
+  await git("-C", repositoryPath, "prune-packed");
+  const controls = join(repositoryPath, ".git");
+  const pack = join(controls, "objects", "pack");
+  await assert.rejects(
+    stat(join(controls, "objects", head.slice(0, 2), head.slice(2))),
+    { code: "ENOENT" },
+  );
+  const names = await readdir(pack);
+  assert.equal(names.filter((name) => name.endsWith(".pack")).length, 1);
+  assert.equal(names.filter((name) => name.endsWith(".idx")).length, 1);
+  return { head, controls, pack, names };
+}
+
+async function assertPackedWindowsHead(fixture, service, projectPath, packed) {
+  const { head, controls, pack, names } = packed;
+  const { observe, repositoryPath } = fixture;
+  const paths = [
+    join(controls, "index"),
+    join(controls, "HEAD"),
+    join(controls, "refs", "heads", "main"),
+    join(controls, "config"),
+    ...names.map((name) => join(pack, name)),
+  ];
+  const readInputs = () => Promise.all(paths.map((path) => readFile(path)));
+  const before = await readInputs();
+  const launches = [];
+  assert.deepEqual(
+    await observe(
+      () => service.inspectHead({ projectPath }),
+      (request) => {
+        if (request.file) launches.push(request);
+      },
+    ),
+    { head, subject: "Initial subject" },
+  );
+  assert.equal(launches.length, 1);
+  const [request] = launches;
+  assert.match(request.file, /\\distribution\\mingw64\\bin\\git\.exe$/iu);
+  assert.ok(request.restriction.sid.startsWith("S-1-5-21-"));
+  assert.ok(relative(repositoryPath, request.cwd).startsWith(".."));
+  assert.ok(request.env.includes("GIT_CONFIG_NOSYSTEM=1"));
+  assert.ok(request.env.includes("GIT_OPTIONAL_LOCKS=0"));
+  assert.ok(request.env.includes("GIT_NO_LAZY_FETCH=1"));
+  assert.ok(request.env.includes("GIT_ALLOW_PROTOCOL="));
+  assert.ok(request.env.includes(`GIT_DIR=${join(request.cwd, "git")}`));
+  assert.equal(
+    request.env.some((value) =>
+      /^(?:GIT_INDEX_FILE|GIT_ALTERNATE_OBJECT_DIRECTORIES|GIT_SSH|EMAIL)=/iu.test(
+        value,
+      ),
+    ),
+    false,
+  );
+  await assert.rejects(stat(request.cwd), { code: "ENOENT" });
+  assert.deepEqual(await readInputs(), before);
+  assert.deepEqual(await readdir(pack), names);
+}
+
+test(
+  "Windows Git reads a packed HEAD from sealed inputs",
+  { skip: !windowsX64, timeout: 120_000 },
+  async (t) => {
+    const fixture = await createWindowsGitFixture(t);
+    const packed = await packWindowsHead(fixture);
+    await assertPackedWindowsHead(
+      fixture,
+      createGitService({ env: fixture.env, gitBinary: fixture.gitBinary }),
+      fixture.repositoryPath,
+      packed,
+    );
+  },
+);
+
+test(
+  "Windows Git refuses unconfined pathname reopens",
+  { skip: !windowsX64, timeout: 120_000 },
+  async (t) => {
+    const fixture = await createWindowsGitFixture(t);
+    const { env, git, gitBinary, observe, repositoryPath } = fixture;
+    const service = createGitService({ env, gitBinary });
+    const { controls, pack, names } = await packWindowsHead(fixture);
+    for (const [parent, reason] of [
+      [
+        repositoryPath,
+        "Windows Git image source overlaps live repository paths.",
+      ],
+      [
+        fixture.root,
+        "Windows Git image source does not match the machine installation.",
+      ],
+    ]) {
+      const lookalike = join(parent, "mingw64", "bin", "git.exe");
+      await mkdir(join(parent, "mingw64", "bin"), { recursive: true });
+      await copyFile(gitBinary, lookalike);
+      const untrusted = createGitService({ env, gitBinary: lookalike });
+      await assert.rejects(
+        observe(
+          () => untrusted.inspectHead({ projectPath: repositoryPath }),
+          (request) => {
+            assert.equal(
+              request.file,
+              undefined,
+              "Untrusted images must be refused before query launch.",
+            );
+          },
+        ),
+        (cause) =>
+          cause.code === "ERR_GIT_UNAVAILABLE" &&
+          cause.cause?.message === reason,
+      );
+    }
+    const decoy = await fixture.createRepository("decoy", "Decoy subject");
+    const decoyObjects = join(decoy, ".git", "objects");
+    const alternate = join(controls, "objects", "info", "alternates");
+    const decoyHead = await git("-C", decoy, "rev-parse", "HEAD");
+    await writeFile(alternate, `${decoyObjects}\n`, { flag: "wx" });
+    const inspect = () =>
+      observe(
+        () => service.inspectHead({ projectPath: repositoryPath }),
+        (request) => {
+          assert.equal(
+            request.file,
+            undefined,
+            "Refusal must precede query launch.",
+          );
+        },
+      );
+    await assert.rejects(inspect, {
+      code: "ERR_UNSUPPORTED_GIT_CONFIGURATION",
+      message: "Git alternate object routes are unavailable.",
+    });
+    assert.equal(await readFile(alternate, "utf8"), `${decoyObjects}\n`);
+    await rm(alternate);
+    const index = join(controls, "index");
+    const packIndex = join(
+      pack,
+      names.find((name) => name.endsWith(".idx")),
+    );
+    const temporary = join(pack, "substituted.idx");
+    const aliased = join(
+      pack,
+      names.find((name) => name.endsWith(".idx")).toUpperCase(),
+    );
+    await rename(packIndex, temporary);
+    await rename(temporary, aliased);
+    await assert.rejects(inspect, {
+      code: "ERR_UNSUPPORTED_GIT_CONFIGURATION",
+    });
+    await rename(aliased, temporary);
+    await rename(temporary, packIndex);
+
+    await git("-C", repositoryPath, "update-index", "--split-index");
+    const before = await readFile(index);
+    await assert.rejects(inspect, {
+      code: "ERR_UNSUPPORTED_GIT_CONFIGURATION",
+      message: "Windows Git index uses split storage.",
+    });
+    assert.deepEqual(await readFile(index), before);
+    assert.equal(await git("-C", decoy, "rev-parse", "HEAD"), decoyHead);
   },
 );
 
@@ -461,6 +629,51 @@ test("preflights clean repositories and records branch or detached state", async
 });
 
 test("ignores ambient repository redirection", async (t) => {
+  if (windowsX64) {
+    const fixture = await createWindowsGitFixture(t);
+    const { env, git, gitBinary, observe, repositoryPath } = fixture;
+    const packed = await packWindowsHead(fixture);
+    const decoy = await fixture.createRepository("decoy", "Decoy subject");
+    const decoyHead = await git("-C", decoy, "rev-parse", "HEAD");
+    assert.notEqual(decoyHead, packed.head);
+    const projectPath = join(repositoryPath, "nested");
+    await mkdir(projectPath);
+    const redirected = {
+      ...env,
+      gIt_CeIlInG_dIrEcToRiEs: repositoryPath,
+      GiT_DiR: join(decoy, ".git"),
+      Git_Work_Tree: decoy,
+      Git_Common_Dir: join(decoy, ".git"),
+      Git_Index_File: join(decoy, ".git", "index"),
+      Git_Object_Directory: join(decoy, ".git", "objects"),
+      Git_Alternate_Object_Directories: join(decoy, ".git", "objects"),
+      Git_Ssh: join(decoy, "helper.exe"),
+      Email: "decoy@example.invalid",
+    };
+    const service = createGitService({ env: redirected, gitBinary });
+    assert.equal(
+      await observe(() => service.resolveProject(projectPath)),
+      repositoryPath,
+    );
+    await assertPackedWindowsHead(fixture, service, projectPath, packed);
+
+    const duplicate = createGitService({
+      env: { ...redirected, GIT_DIR: join(repositoryPath, ".git") },
+      gitBinary,
+    });
+    let launches = 0;
+    await assert.rejects(
+      observe(
+        () => duplicate.inspectHead({ projectPath }),
+        undefined,
+        () => launches++,
+      ),
+      { code: "ERR_UNSUPPORTED_GIT_CONFIGURATION" },
+    );
+    assert.equal(launches, 0);
+    return;
+  }
+  if (process.platform === "win32") return t.skip("Requires Windows x64.");
   const target = await createFixture(t);
   const redirected = await createFixture(t);
   const projectPath = join(target.repositoryPath, "nested");

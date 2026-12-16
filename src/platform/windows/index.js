@@ -27,3 +27,4 @@ export {
   receiveDetachedDispatch,
 } from "./detached-process.js";
 export { workspaceInspection } from "./workspace-inspection.js";
+export { runSealedWindowsQuery } from "./sealed-query.js";

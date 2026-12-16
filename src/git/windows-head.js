@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { inflateSync } from "node:zlib";
 
 import { decodeLine, decodeUtf8, GitSafetyError } from "./command.js";
+import { readWindowsPackedCommit } from "./windows-pack-query.js";
 
 const REF_LIMIT = 8192;
 const PACKED_REFS_LIMIT = 8 * 1024 * 1024;
@@ -78,7 +79,7 @@ function parsePackedRefs(bytes, target) {
   return selected;
 }
 
-function readCommitSubject(compressed, head) {
+function inflateCommit(compressed, head) {
   let inflated;
   try {
     inflated = inflateSync(compressed, {
@@ -99,7 +100,11 @@ function readCommitSubject(compressed, head) {
     createHash("sha1").update(object).digest("hex") !== head
   )
     throw invalidHead();
-  const text = decodeUtf8(object.subarray(boundary + 1), "Git commit");
+  return object.subarray(boundary + 1);
+}
+
+function readCommitSubject(payload) {
+  const text = decodeUtf8(payload, "Git commit");
   const separator = text.indexOf("\n\n");
   if (separator < 0 || text.includes("\0")) throw invalidHead();
   const headers = text.slice(0, separator).split("\n");
@@ -135,8 +140,10 @@ function readCommitSubject(compressed, head) {
 
 export async function inspectWindowsHead(
   bindings,
-  { commonDir, gitDir, objects },
+  routing,
+  { binary, packDirectory, readIndex, signal },
 ) {
+  const { commonDir, gitDir, objects } = routing;
   const { child, read, route } = bindings;
   const headFile = await child(gitDir, "HEAD", "file");
   if (headFile === null) throw invalidHead();
@@ -150,8 +157,10 @@ export async function inspectWindowsHead(
       throw invalidHead();
     const loose = await route(target, commonDir, "file", true);
     const packedHead = parsePackedRefs(packedBytes, target);
-    if (loose === null && packedHead === null)
+    if (loose === null && packedHead === null) {
+      await bindings.verify();
       return Object.freeze({ head: null, subject: null });
+    }
     head = loose
       ? decodeLine(await read(loose, REF_LIMIT), "Git branch ref")
       : packedHead;
@@ -159,13 +168,20 @@ export async function inspectWindowsHead(
   if (!isObjectId(head)) throw invalidHead();
   const fanout = await child(objects, head.slice(0, 2), "directory");
   const file = fanout && (await child(fanout, head.slice(2), "file"));
-  if (file === null)
-    throw new GitSafetyError(
-      "Windows Git HEAD requires an unavailable loose commit.",
-      {
-        code: "ERR_GIT_UNAVAILABLE",
-      },
-    );
-  const subject = readCommitSubject(await read(file, COMMIT_LIMIT), head);
-  return Object.freeze({ head, subject });
+  let payload;
+  if (file === null) {
+    payload = await readWindowsPackedCommit(bindings, {
+      binary,
+      routing,
+      packDirectory,
+      index: await readIndex(),
+      head,
+      limit: COMMIT_LIMIT,
+      signal,
+    });
+  } else {
+    payload = inflateCommit(await read(file, COMMIT_LIMIT), head);
+    await bindings.verify();
+  }
+  return Object.freeze({ head, subject: readCommitSubject(payload) });
 }

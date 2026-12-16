@@ -7,10 +7,12 @@
 // entry point.
 // Its stdin and stdout carry only control frames; a stream launch's payload
 // bytes use separate host-created named pipes.
+import { BOOT_SEQUENCE_SCRIPT, nativePrelude } from "./process-facts/index.js";
+
 import {
-  BOOT_SEQUENCE_SCRIPT,
-  kernel32Prelude,
-} from "./process-facts/index.js";
+  PROJECTION_BINDING_SCRIPT,
+  PROJECTION_SIGNATURES,
+} from "./query-file-binding.js";
 
 // Return type first, then parameters, in the prelude's type letters.
 const HOST_SIGNATURES = {
@@ -35,16 +37,21 @@ const HOST_SIGNATURES = {
   GetHandleInformation: ["B", "H", "H"],
   WaitForSingleObject: ["D", "H", "D"],
   CloseHandle: ["B", "H"],
+  LocalFree: ["H", "H"],
   CreateNamedPipeW: ["H", "H", "D", "D", "D", "D", "D", "D", "H"],
   GetNamedPipeInfo: ["B", "H", "H", "H", "H", "H"],
   GetNamedPipeClientProcessId: ["B", "H", "H"],
   GetFileType: ["D", "H"],
+  ...PROJECTION_SIGNATURES,
 };
 
 // Fixed nonzero exit code for every termination request the host makes.
 export const TERMINATION_CODE = 0x4a4f4221;
 // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION
 export const JOB_LIMIT_FLAGS = 0x2400;
+// Add ACTIVE_PROCESS and JOB_MEMORY bounds only to sealed query jobs.
+export const QUERY_JOB_LIMIT_FLAGS = JOB_LIMIT_FLAGS | 0x208;
+const QUERY_JOB_MEMORY = 384 * 1024 * 1024;
 export const MAX_JOB_MEMBERS = 64;
 
 // The host creates no job or process until the parent confirms the ready
@@ -88,8 +95,117 @@ if (-not [Environment]::Is64BitProcess -or $P -ne 8 -or
   throw 'Unexpected x64 structure layout.'
 }
 
-${kernel32Prelude(HOST_SIGNATURES)}
+${nativePrelude({
+  kernel32: HOST_SIGNATURES,
+  advapi32: {
+    OpenProcessToken: ["B", "H", "D", "H"],
+    GetSecurityDescriptorDacl: ["B", "H", "H", "H", "H"],
+    SetSecurityInfo: ["D", "H", "D", "D", "H", "H", "H", "H"],
+    GetTokenInformation: ["B", "H", "D", "H", "D", "H"],
+    ConvertSidToStringSidW: ["B", "H", "H"],
+    CreateRestrictedToken: ["B", "H", "D", "D", "H", "D", "H", "D", "H", "H"],
+    CreateProcessAsUserW: [
+      "B",
+      "H",
+      "H",
+      "H",
+      "H",
+      "H",
+      "B",
+      "D",
+      "H",
+      "H",
+      "H",
+      "H",
+    ],
+  },
+})}
 ${BOOT_SEQUENCE_SCRIPT}
+${PROJECTION_BINDING_SCRIPT}
+
+# Restriction has no write grants, and OWNER RIGHTS suppresses the implicit
+# WRITE_DAC grant if the restricted process has the same user as the owner.
+function Protect-Projection($Restriction) {
+  $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+  try { $user = $identity.User } finally { $identity.Dispose() }
+  $sid = [Security.Principal.SecurityIdentifier]::new($Restriction.sid)
+  $owner = [Security.Principal.SecurityIdentifier]::new('S-1-3-4')
+  foreach ($leaf in $Restriction.entries) {
+    $directory = $leaf.kind -ceq 'directory'
+    $access = [Security.AccessControl.FileSystemRights]::Read
+    if ($directory -or $leaf.kind -ceq 'image') {
+      $access = [Security.AccessControl.FileSystemRights]::ReadAndExecute
+    }
+    $security = if ($directory) { [Security.AccessControl.DirectorySecurity]::new() }
+      else { [Security.AccessControl.FileSecurity]::new() }
+    $security.SetAccessRuleProtection($true, $false)
+    $security.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($user, 'FullControl', 'Allow'))
+    $security.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($owner, $access, 'Allow'))
+    $security.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, $access, 'Allow'))
+    $bytes = $security.GetSecurityDescriptorBinaryForm()
+    # WRITE_DAC | FILE_READ_ATTRIBUTES. Apply only to the verified handle.
+    $handle = Open-BoundProjectionEntry $leaf 0x40080
+    $descriptor = $Zero
+    try {
+      $descriptor = $Marshal::AllocHGlobal($bytes.Length)
+      $Marshal::Copy($bytes, 0, $descriptor, $bytes.Length)
+      $daclOut = [IntPtr]::Add($ScratchBuffer, 8)
+      $defaulted = [IntPtr]::Add($ScratchBuffer, 16)
+      $call = Invoke-Native GetSecurityDescriptorDacl $descriptor $ScratchBuffer $daclOut $defaulted
+      $dacl = $Marshal::ReadIntPtr($daclOut)
+      if ($call[0] -eq 0 -or $Marshal::ReadInt32($ScratchBuffer) -eq 0 -or $dacl -eq $Zero) {
+        throw 'Projection DACL is unavailable.'
+      }
+      # SE_FILE_OBJECT, PROTECTED_DACL_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION.
+      $call = Invoke-Native SetSecurityInfo $handle 1 ([uint32]2147483652L) $Zero $Zero $dacl $Zero
+      if ($call[0] -ne 0) { throw 'Projection ACL failed.' }
+    } finally {
+      if ($descriptor -ne $Zero) { $Marshal::FreeHGlobal($descriptor) }
+      Close-Native $handle
+    }
+  }
+}
+
+function New-QueryToken($Restriction) {
+  $call = Invoke-Native OpenProcessToken ([IntPtr](-1)) 11 $ScratchBuffer
+  if ($call[0] -eq 0) { return ,@($Zero, $call[1]) }
+  $original = $Marshal::ReadIntPtr($ScratchBuffer, 0)
+  try {
+    $sid = [Security.Principal.SecurityIdentifier]::new($Restriction.sid)
+    $bytes = [byte[]]::new($sid.BinaryLength)
+    $sid.GetBinaryForm($bytes, 0)
+    $sidBuffer = New-Buffer $bytes.Length
+    $Marshal::Copy($bytes, 0, $sidBuffer, $bytes.Length)
+    # x64 SID_AND_ATTRIBUTES, one dedicated restricting SID. The second
+    # access check applies to reads as well as writes.
+    $restricting = New-Buffer 16
+    $Marshal::WriteIntPtr($restricting, 0, $sidBuffer)
+    $call = Invoke-Native CreateRestrictedToken $original 1 0 $Zero 0 $Zero 1 $restricting $ScratchBuffer
+    if ($call[0] -eq 0) { return ,@($Zero, $call[1]) }
+    return ,@($Marshal::ReadIntPtr($ScratchBuffer, 0), [uint32]0)
+  } finally { Close-Native $original }
+}
+
+function Test-QueryIdentity($Restriction) {
+  $image = $Members[0].image
+  if ($null -eq $image -or -not [string]::Equals($image, $Request.file, [StringComparison]::OrdinalIgnoreCase)) { return $false }
+  $call = Invoke-Native OpenProcessToken $Process 8 $ScratchBuffer
+  if ($call[0] -eq 0) { return $false }
+  $token = $Marshal::ReadIntPtr($ScratchBuffer, 0)
+  try {
+    # TokenRestrictedSids (11), with precisely one SID_AND_ATTRIBUTES.
+    $capacity = 256
+    $data = New-Buffer $capacity
+    $call = Invoke-Native GetTokenInformation $token 11 $data $capacity $ScratchBuffer
+    if ($call[0] -eq 0 -or (Read-UInt32 $data 0) -ne 1) { return $false }
+    $sid = $Marshal::ReadIntPtr($data, 8)
+    $call = Invoke-Native ConvertSidToStringSidW $sid $ScratchBuffer
+    if ($call[0] -eq 0) { return $false }
+    $text = $Marshal::ReadIntPtr($ScratchBuffer, 0)
+    try { return ($Marshal::PtrToStringUni($text) -ceq $Restriction.sid) }
+    finally { $null = Invoke-Native LocalFree $text }
+  } finally { Close-Native $token }
+}
 
 function Read-UInt32([IntPtr]$Pointer, [int]$Offset) {
   return [uint32]([long]$Marshal::ReadInt32($Pointer, $Offset) -band 0xFFFFFFFFL)
@@ -393,7 +509,7 @@ try {
   $Request = ConvertFrom-Json -InputObject $line
   $fields = @($Request.PSObject.Properties | ForEach-Object { $_.Name })
   foreach ($field in $fields) {
-    if ($field -cnotin @('file', 'commandLine', 'cwd', 'env', 'streams', 'testFailure')) { throw 'Unexpected request field.' }
+    if ($field -cnotin @('file', 'commandLine', 'cwd', 'env', 'streams', 'testFailure', 'restriction')) { throw 'Unexpected request field.' }
   }
   $PipeRequest = $null
   if ($fields -ccontains 'streams') {
@@ -429,6 +545,20 @@ try {
   $AbsolutePath = '^(?:[A-Za-z]:\\|\\\\[^\\?.][^\\]*\\[^\\]+)'
   if ($Request.file -cnotmatch $AbsolutePath -or $Request.cwd -cnotmatch $AbsolutePath) {
     throw 'Request paths must be absolute.'
+  }
+  $Restriction = $null
+  if ($fields -ccontains 'restriction') {
+    $Restriction = $Request.restriction
+    if ($null -eq $PipeRequest -or $Restriction.sid -cnotmatch '^S-1-5-21-(?:[1-9][0-9]{0,9}-){3}1000\z' -or
+      @($Restriction.entries).Count -notin (1..256)) { throw 'Invalid restriction.' }
+    foreach ($leaf in $Restriction.entries) {
+      Assert-Text $leaf.path
+      if ($leaf.path -cnotmatch '^[A-Za-z]:\\' -or $leaf.kind -cnotin @('directory', 'data', 'image') -or
+        $leaf.volume -cnotmatch '^[0-9a-f]{16}\z' -or $leaf.fileId -cnotmatch '^[0-9a-f]{32}\z' -or
+        $leaf.creationTime -cnotmatch '^[0-9]{1,19}\z' -or $leaf.links -cnotmatch '^[0-9]{1,10}\z') {
+        throw 'Invalid projection entry.'
+      }
+    }
   }
   $Environment = @($Request.env)
   foreach ($entry in $Environment) {
@@ -504,13 +634,22 @@ try {
   $call = Invoke-Native SetInformationJobObject $Job 7 $PortBuffer $Sizes.CompletionPort
   if ($call[0] -eq 0) { Send-Refused 'job' $call[1]; return }
 
+  if ($null -ne $Restriction) {
+    $Limits = [uint32]${QUERY_JOB_LIMIT_FLAGS}
+    $Marshal::WriteInt32($LimitBuffer, 40, 1)
+    $Marshal::WriteInt64($LimitBuffer, 120, ${QUERY_JOB_MEMORY})
+  }
   $Marshal::WriteInt32($LimitBuffer, 16, [int]$Limits)
   $call = Invoke-Native SetInformationJobObject $Job 9 $LimitBuffer $Sizes.ExtendedLimit
   if ($call[0] -eq 0) { Send-Refused 'limits' $call[1]; return }
   Clear-Buffer $LimitBuffer $Sizes.ExtendedLimit
   $call = Invoke-Native QueryInformationJobObject $Job 9 $LimitBuffer $Sizes.ExtendedLimit $Zero
   if ($call[0] -eq 0) { Send-Refused 'limits' $call[1]; return }
-  if ((Read-UInt32 $LimitBuffer 16) -ne $Limits) { Send-Refused 'limits' 0; return }
+  if ((Read-UInt32 $LimitBuffer 16) -ne $Limits -or ($null -ne $Restriction -and
+    ((Read-UInt32 $LimitBuffer 40) -ne 1 -or $Marshal::ReadInt64($LimitBuffer, 120) -ne ${QUERY_JOB_MEMORY}))) {
+    Send-Refused 'limits' 0
+    return
+  }
 
   if ($TestFailure -ceq 'before-create') { Send-Refused 'create' 0; return }
 
@@ -566,7 +705,16 @@ try {
     $strings.Add($Marshal::StringToHGlobalUni($Request.commandLine))
     $strings.Add($Marshal::StringToHGlobalUni($block))
     $strings.Add($Marshal::StringToHGlobalUni($Request.cwd))
-    $call = Invoke-Native CreateProcessW $strings[0] $strings[1] $Zero $Zero $Inherit $flags $strings[2] $strings[3] $StartupBuffer $ProcessBuffer
+    if ($null -eq $Restriction) {
+      $call = Invoke-Native CreateProcessW $strings[0] $strings[1] $Zero $Zero $Inherit $flags $strings[2] $strings[3] $StartupBuffer $ProcessBuffer
+    } else {
+      try { Protect-Projection $Restriction } catch { Send-Refused 'create' 5; return }
+      $token = New-QueryToken $Restriction
+      if ($token[0] -eq $Zero) { Send-Refused 'create' $token[1]; return }
+      try {
+        $call = Invoke-Native CreateProcessAsUserW $token[0] $strings[0] $strings[1] $Zero $Zero $Inherit $flags $strings[2] $strings[3] $StartupBuffer $ProcessBuffer
+      } finally { Close-Native $token[0] }
+    }
   } finally {
     $null = Invoke-Native DeleteProcThreadAttributeList $AttributeList
     $AttributesReady = $false
@@ -581,6 +729,10 @@ try {
   Add-JobMember $PrimaryId $Process (Get-CreationTime $Process)
 
   if ($TestFailure -ceq 'after-create') { Complete-Retirement 'custody' 0; return }
+  if ($null -ne $Restriction -and -not (Test-QueryIdentity $Restriction)) {
+    Complete-Retirement 'custody' 0
+    return
+  }
   $failure = Test-Custody
   if ($null -ne $failure) { Complete-Retirement 'custody' $failure; return }
   # A stop that arrives once the target exists retires it before custody.

@@ -1,5 +1,3 @@
-import { win32 } from "node:path";
-
 import { workspaceInspection } from "../platform/index.js";
 import { GitSafetyError } from "./command.js";
 
@@ -19,22 +17,7 @@ function changed(cause) {
   );
 }
 
-function identity(stat) {
-  return [stat.dev, stat.ino, stat.birthtimeNs].map(String);
-}
-
-function sameObservation(before, after) {
-  return [
-    "dev",
-    "ino",
-    "birthtimeNs",
-    "mtimeNs",
-    "ctimeNs",
-    "mode",
-    "size",
-    "nlink",
-  ].every((field) => before[field] === after[field]);
-}
+const { paths, identity, sameObservation } = workspaceInspection;
 
 function kind(stat) {
   return stat.isDirectory() ? "directory" : stat.isFile() ? "file" : "reparse";
@@ -45,6 +28,7 @@ export async function withWindowsGitBindings(action, signal) {
   let session;
   const held = new Map();
   const names = new Map();
+  const listings = new Map();
 
   async function drive(path) {
     if (!held.has(path)) {
@@ -67,7 +51,7 @@ export async function withWindowsGitBindings(action, signal) {
       throw unsupportedWindowsRepository(
         "A Git route traverses a non-directory.",
       );
-    const path = win32.join(parent.path, name);
+    const path = paths.join(parent.path, name);
     if (!names.has(path)) {
       const { entry, stats } = await parent.anchor.queryRoutingName(name);
       if (!workspaceInspection.isSameDirectory(parent.stat, stats))
@@ -115,13 +99,13 @@ export async function withWindowsGitBindings(action, signal) {
     if (
       typeof value !== "string" ||
       /[\p{Cc}]/u.test(value) ||
-      /[\\/]{2}/u.test(value) ||
-      (/[\\/]$/u.test(value) && !/^[a-z]:[\\/]$/iu.test(value))
+      paths.hasRepeatedSeparator(value) ||
+      paths.hasNonRootTrailingSeparator(value)
     )
       throw unsupportedWindowsRepository(
         "A Git route is not a literal drive path.",
       );
-    const { root, components } = workspaceInspection.paths.rawPath(value);
+    const { root, components } = paths.rawPath(value);
     let node = root === null ? base : await drive(root);
     if (!node)
       throw unsupportedWindowsRepository(
@@ -133,7 +117,7 @@ export async function withWindowsGitBindings(action, signal) {
           "A Git route traverses a non-directory.",
         );
       if (name === "..") {
-        const parent = held.get(win32.dirname(node.path));
+        const parent = held.get(paths.parent(node.path));
         if (parent === node)
           throw unsupportedWindowsRepository(
             "A Git route escapes the drive root.",
@@ -178,14 +162,28 @@ export async function withWindowsGitBindings(action, signal) {
     return digest ? result.digest : result.bytes;
   }
 
-  try {
-    session = await workspaceInspection.openSession({ signal });
-    const result = await action({
-      route,
-      child,
-      read,
-      parent: (node) => held.get(win32.dirname(node.path)),
-    });
+  async function list(node) {
+    const { entries, stats } = await node.anchor.list();
+    if (!sameObservation(node.stat, stats)) throw changed();
+    listings.set(node, entries);
+    return entries;
+  }
+
+  async function verify() {
+    for (const [node, entries] of listings) {
+      signal?.throwIfAborted();
+      const current = await node.anchor.list();
+      if (
+        !sameObservation(node.stat, current.stats) ||
+        current.entries.length !== entries.length ||
+        current.entries.some((entry, index) =>
+          ["name", "shortName", "kind", "ino"].some(
+            (key) => entry[key] !== entries[index][key],
+          ),
+        )
+      )
+        throw changed();
+    }
     // Exact misses need stable parents across replay and the byte rereads.
     const absenceParents = new Map();
     for (const { parent, entry } of names.values()) {
@@ -212,7 +210,7 @@ export async function withWindowsGitBindings(action, signal) {
     for (const node of held.values()) {
       signal?.throwIfAborted();
       if (node.kind !== "directory") continue;
-      const before = absenceParents.get(node);
+      const before = listings.has(node) ? node.stat : absenceParents.get(node);
       const stats = await node.anchor.stat();
       if (
         !workspaceInspection.isSameDirectory(node.stat, stats) ||
@@ -221,7 +219,19 @@ export async function withWindowsGitBindings(action, signal) {
         throw changed();
     }
     signal?.throwIfAborted();
-    return result;
+  }
+
+  try {
+    session = await workspaceInspection.openSession({ signal });
+    return await action({
+      route,
+      child,
+      list,
+      read,
+      verify,
+      paths,
+      parent: (node) => held.get(paths.parent(node.path)),
+    });
   } catch (cause) {
     signal?.throwIfAborted();
     if (cause?.code !== "ERR_WINDOWS_FILESYSTEM_ANCHOR") throw cause;

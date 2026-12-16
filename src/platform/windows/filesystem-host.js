@@ -17,6 +17,8 @@ import {
   SUPPORTED_BOOT_BUILDS,
 } from "./process-facts/index.js";
 
+import { QUERY_CREATION_SCRIPT } from "./query-creation.js";
+
 const FRAME_LIMIT = 256 * 1024;
 export const LISTING_LIMIT = 100_000;
 export const READ_CHUNK = 65_536;
@@ -197,7 +199,8 @@ function Send-NameQuery($Request, [bool]$Routing = $false) {
 // dispatch, releases every held handle and exits with status 2. So does any
 // exception during dispatch, while an ordinary refusal is a reply frame.
 // Replies carry closed reasons only, never paths or native messages.
-export const FILESYSTEM_HOST_SCRIPT = String.raw`
+function filesystemHostScript(queryScratch) {
+  return String.raw`
 param($Reader, $Writer, $Encoding, $State)
 Set-StrictMode -Version 2.0
 $Marshal = [Runtime.InteropServices.Marshal]
@@ -220,7 +223,12 @@ $Sizes = @{
 }
 $OverlappedZeros = [byte[]]::new($Sizes.Overlapped)
 
-${nativePrelude({ kernel32: KERNEL32_SIGNATURES, ntdll: NTDLL_SIGNATURES })}
+${nativePrelude({
+  kernel32: queryScratch
+    ? { ...KERNEL32_SIGNATURES, WriteFile: ["B", "H", "H", "D", "H", "H"] }
+    : KERNEL32_SIGNATURES,
+  ntdll: NTDLL_SIGNATURES,
+})}
 ${BOOT_SEQUENCE_SCRIPT}
 
 # FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE
@@ -272,6 +280,10 @@ Add-Operation 'release' @('anchor')
 Add-Operation 'verify' @()
 Add-Operation 'verify-next' @('cursor')
 Add-Operation 'close' @()
+if (${queryScratch ? "$true" : "$false"}) {
+  Add-Operation 'create-scratch' @('kind', 'parent', 'name')
+  Add-Operation 'write-scratch' @('anchor', 'length')
+}
 $Escapes = @{ 34 = [char]34; 92 = [char]92; 47 = [char]47; 98 = [char]8; 102 = [char]12; 110 = [char]10; 114 = [char]13; 116 = [char]9 }
 # Each anchor id maps to its kind and its chain of handle entries from the
 # drive root. An entry is reference-counted by the anchors whose chains hold
@@ -570,7 +582,8 @@ function Read-UInt32([IntPtr]$Pointer, [int]$Offset) {
 # Opens one name relative to the parent entry's handle, or the drive root's
 # absolute NT name without a parent, case-insensitively and without following
 # a reparse point. Returns the handle, or null with the NTSTATUS.
-function Open-Native($Parent, [string]$Name, [uint32]$Access, [uint32]$Share, [uint32]$Options) {
+function Open-Native($Parent, [string]$Name, [uint32]$Access, [uint32]$Share, [uint32]$Options,
+    [uint32]$Disposition = 1, [IntPtr]$Security = [IntPtr]::Zero) {
   $size = $Sizes.ObjectAttributes + $Sizes.UnicodeString + $Sizes.IoStatusBlock + $P
   $buffer = $Marshal::AllocHGlobal($size)
   $text = $Marshal::StringToHGlobalUni($Name)
@@ -587,11 +600,20 @@ function Open-Native($Parent, [string]$Name, [uint32]$Access, [uint32]$Share, [u
     $Marshal::WriteIntPtr($buffer, 16, $unicode)
     # OBJ_CASE_INSENSITIVE
     $Marshal::WriteInt32($buffer, 24, 0x40)
-    # FILE_OPEN
-    $call = Invoke-Native NtCreateFile $handle $Access $buffer $status $Zero 0 $Share 1 $Options $Zero 0
+    $Marshal::WriteIntPtr($buffer, 32, $Security)
+    # FILE_OPEN normally, FILE_CREATE for a new projection entry.
+    $call = Invoke-Native NtCreateFile $handle $Access $buffer $status $Zero 0 $Share $Disposition $Options $Zero 0
     $code = [long]$call[0]
     # NT_SUCCESS
-    if ($code -lt 0x80000000L) { return @{ handle = $Marshal::ReadIntPtr($handle); status = $code } }
+    if ($code -lt 0x80000000L) {
+      $opened = $Marshal::ReadIntPtr($handle)
+      # FILE_CREATED is the only success accepted for an exclusive create.
+      if ($Disposition -eq 2 -and $Marshal::ReadInt64($status, 8) -ne 2) {
+        Close-Native $opened
+        throw 'Projection creation receipt mismatch.'
+      }
+      return @{ handle = $opened; status = $code }
+    }
     return @{ handle = $null; status = $code }
   } finally {
     $Marshal::FreeHGlobal($text)
@@ -711,15 +733,22 @@ function Test-Identity($Entry, $Observation) {
 
 # Opens one held component and adds it to the acquired list at once. Returns
 # the entry, or a refusal reason.
-function Open-Entry($Parent, [string]$Name, [string]$Path, [bool]$Directory, [bool]$ShareDelete, $Acquired) {
+function Open-Entry($Parent, [string]$Name, [string]$Path, [bool]$Directory, [bool]$ShareDelete, $Acquired,
+    [bool]$Create = $false, [IntPtr]$Security = [IntPtr]::Zero) {
   if ($Directory) { $access = $DirectoryAccess; $options = $OpenOptions -bor 0x1 }
   else { $access = $FileAccess; $options = $OpenOptions -bor 0x40 }
   if ($ShareDelete) { $share = $ShareAll } else { $share = $ShareHeld }
-  $opened = Open-Native $Parent $Name $access $share $options
+  $disposition = 1
+  if ($Create) {
+    $disposition = 2
+    if (-not $Directory) { $access = $access -bor 2 } # FILE_WRITE_DATA
+  }
+  $opened = Open-Native $Parent $Name $access $share $options $disposition $Security
   if ($null -eq $opened.handle) { return (Get-OpenRefusal $opened.status) }
   $entry = @{
     handle = $opened.handle; refs = 0; parent = $Parent; name = $Name; path = $Path
     volume = $null; fileId = $null; links = $null; observation = $null; fault = $null; readRecord = $null
+    scratch = $Create
   }
   $Acquired.Add($entry)
   if ($null -eq $Parent -and -not [string]::Equals((Get-FileSystem $entry.handle), 'NTFS', [StringComparison]::Ordinal)) { return 'file-system' }
@@ -741,7 +770,7 @@ function Join-Component([string]$Path, [string]$Name) {
 
 # Walks from the drive root, or from a held directory anchor, one component at
 # a time. A refused walk closes every handle it acquired before replying.
-function Open-Anchor($Request) {
+function Open-Anchor($Request, [bool]$Create = $false) {
   $directory = Test-Same $Request['kind'] 'directory'
   $fault = $Request['testFault']
   $shareDelete = Test-Same $fault 'share-delete'
@@ -765,7 +794,25 @@ function Open-Anchor($Request) {
       foreach ($held in $parent.chain) { $chain.Add($held) }
       $base = Get-Leaf $parent
       $name = $Request['name']
-      $result = Open-Entry $base $name (Join-Component $base.path $name) $directory $shareDelete $acquired
+      $security = $Zero
+      if ($Create) {
+        if ($null -eq (Get-HeldObservation $base) -or -not (Test-NameBinding $base $base.name)) {
+          Send-Refusal $Request['id'] 'changed'
+          return
+        }
+        if (-not $base.scratch) {
+          if (-not $directory -or $name -cnotmatch '^agent-runner-query-[0-9a-f]{32}\z') {
+            Send-Refusal $Request['id'] 'denied'
+            return
+          }
+          $security = New-ScratchSecurity
+        }
+      }
+      try {
+        $result = Open-Entry $base $name (Join-Component $base.path $name) $directory $shareDelete $acquired $Create $security
+      } finally {
+        if ($security -ne $Zero) { $Marshal::FreeHGlobal($security) }
+      }
     }
     if ($result -isnot [string]) {
       if (-not $shareDelete) { $result.fault = $fault }
@@ -1291,9 +1338,13 @@ function Send-Verification($Id, [long]$Cursor) {
   else { Send-Refusal $Id 'changed' }
 }
 
+${queryScratch ? QUERY_CREATION_SCRIPT : ""}
+
 function Invoke-Operation($Request) {
   $operation = $Request['type']
   if (Test-Same $operation 'open') { Open-Anchor $Request }
+  elseif (Test-Same $operation 'create-scratch') { Open-Anchor $Request $true }
+  elseif (Test-Same $operation 'write-scratch') { Write-Scratch $Request }
   elseif (Test-Same $operation 'metadata') { Send-Metadata $Request }
   elseif (Test-Same $operation 'query-name') { Send-NameQuery $Request }
   elseif (Test-Same $operation 'query-routing-name') { Send-NameQuery $Request $true }
@@ -1346,6 +1397,9 @@ try {
   Close-Held
 }
 `.trim();
+}
+
+export const FILESYSTEM_HOST_SCRIPT = filesystemHostScript(false);
 
 export function anchorError(reason, cause) {
   return Object.assign(
@@ -1395,7 +1449,10 @@ function hostBounds(timeouts) {
 }
 
 // Starts the host and writes its script line. The caller owns the child.
-export function spawnFilesystemHost({ spawn = spawnChild } = {}) {
+export function spawnFilesystemHost({
+  spawn = spawnChild,
+  queryScratch = false,
+} = {}) {
   assertAvailable();
   if (typeof spawn !== "function")
     throw new TypeError("spawn must be a function.");
@@ -1425,9 +1482,10 @@ export function spawnFilesystemHost({ spawn = spawnChild } = {}) {
     // Raw callers can still read a refusal if the bootstrap write fails.
     // Sessions also classify stdin errors alongside their reply stream.
     child.stdin.on("error", () => {});
-    child.stdin.write(
-      `${Buffer.from(FILESYSTEM_HOST_SCRIPT, "utf8").toString("base64")}\n`,
-    );
+    const script = queryScratch
+      ? filesystemHostScript(true)
+      : FILESYSTEM_HOST_SCRIPT;
+    child.stdin.write(`${Buffer.from(script, "utf8").toString("base64")}\n`);
   } catch (cause) {
     // A failed spawn may have missing pipes and emit its error later.
     child.once("error", () => {});
@@ -1447,6 +1505,7 @@ export async function startWindowsFilesystemHost({
   signal,
   spawn = spawnChild,
   timeouts = {},
+  queryScratch = false,
 } = {}) {
   assertAvailable();
   if (signal !== undefined && !(signal instanceof AbortSignal))
@@ -1455,7 +1514,7 @@ export async function startWindowsFilesystemHost({
   signal?.throwIfAborted();
   let child;
   try {
-    child = spawnFilesystemHost({ spawn });
+    child = spawnFilesystemHost({ spawn, queryScratch });
   } catch (error) {
     signal?.throwIfAborted();
     throw error;
@@ -1549,8 +1608,8 @@ function superviseHost(child, signal, bounds) {
     }
   }
 
-  // Only path components and names vary in length, so an oversized payload
-  // is a `path` refusal. It consumes no id and writes no frame.
+  // Bound the control frame separately from a private projection data chunk.
+  // An oversized control frame consumes no id and writes nothing.
   function request(type, fields = {}, expectation = {}) {
     if (!accepting) return Promise.reject(anchorError("closed"));
     const {
@@ -1559,6 +1618,7 @@ function superviseHost(child, signal, bounds) {
       refusals = [],
       decodeRefusal,
       decode,
+      body,
     } = expectation;
     if (
       typeof type !== "string" ||
@@ -1571,7 +1631,14 @@ function superviseHost(child, signal, bounds) {
       !Array.isArray(replyFields) ||
       !Array.isArray(refusals) ||
       (decodeRefusal !== undefined && typeof decodeRefusal !== "function") ||
-      (decode !== undefined && typeof decode !== "function")
+      (decode !== undefined && typeof decode !== "function") ||
+      (type === "write-scratch") !== (body !== undefined) ||
+      (body !== undefined &&
+        (typeof body !== "string" ||
+          body.length !== fields.length ||
+          body.length % 4 !== 0 ||
+          body.length > 4 * Math.ceil(READ_CHUNK / 3) ||
+          !/^[A-Za-z0-9+/]+={0,2}$/u.test(body)))
     )
       throw new TypeError("The filesystem host request is invalid.");
     const payload = JSON.stringify({ id: nextId, type, ...fields });
@@ -1590,7 +1657,7 @@ function superviseHost(child, signal, bounds) {
           bound: bounds.request,
           expire: () => end(anchorError("timeout")),
         },
-        payload,
+        body === undefined ? payload : `${payload}\n${body}`,
       );
     });
   }

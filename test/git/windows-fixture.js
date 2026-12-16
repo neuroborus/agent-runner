@@ -67,69 +67,95 @@ export async function createWindowsGitFixture(t) {
       })
     ).stdout.trim();
   assert.equal(await git("--version"), "git version 2.56.1.windows.2");
-  const repositoryPath = win32.join(root, "repository");
-  await git(
-    "init",
-    "-q",
-    "--template=",
-    "-b",
-    "main",
-    "--object-format=sha1",
-    "--ref-format=files",
-    repositoryPath,
-  );
-  await git("-C", repositoryPath, "config", "--local", "core.autocrlf", "true");
-  await git(
-    "-C",
-    repositoryPath,
-    "config",
-    "--local",
-    "core.filemode",
-    "false",
-  );
-  await git(
-    "-C",
-    repositoryPath,
-    "config",
-    "--local",
-    "core.ignorecase",
-    "true",
-  );
-  await git(
-    "-C",
-    repositoryPath,
-    "config",
-    "--local",
-    "core.symlinks",
-    "false",
-  );
-  await writeFile(win32.join(repositoryPath, "tracked.txt"), "initial\r\n");
-  await git("-C", repositoryPath, "add", "tracked.txt");
-  await git(
-    "-C",
-    repositoryPath,
-    "-c",
-    "user.name=Fixture User",
-    "-c",
-    "user.email=fixture@example.com",
-    "commit",
-    "-qm",
+  async function createRepository(name, subject) {
+    const repositoryPath = win32.join(root, name);
+    await git(
+      "init",
+      "-q",
+      "--template=",
+      "-b",
+      "main",
+      "--object-format=sha1",
+      "--ref-format=files",
+      repositoryPath,
+    );
+    await git(
+      "-C",
+      repositoryPath,
+      "config",
+      "--local",
+      "core.autocrlf",
+      "true",
+    );
+    await git(
+      "-C",
+      repositoryPath,
+      "config",
+      "--local",
+      "core.filemode",
+      "false",
+    );
+    await git(
+      "-C",
+      repositoryPath,
+      "config",
+      "--local",
+      "core.ignorecase",
+      "true",
+    );
+    await git(
+      "-C",
+      repositoryPath,
+      "config",
+      "--local",
+      "core.symlinks",
+      "false",
+    );
+    await writeFile(win32.join(repositoryPath, "tracked.txt"), "initial\r\n");
+    await git("-C", repositoryPath, "add", "tracked.txt");
+    await git(
+      "-C",
+      repositoryPath,
+      "-c",
+      "user.name=Fixture User",
+      "-c",
+      "user.email=fixture@example.com",
+      "commit",
+      "-qm",
+      subject,
+    );
+    return repositoryPath;
+  }
+  const repositoryPath = await createRepository(
+    "repository",
     "Initial subject",
   );
 
-  // A selected observation can launch the Platform filesystem host only.
-  async function observe(action, beforeRequest = () => {}) {
+  // Filesystem anchors and restricted jobs both use the bound Platform host.
+  async function observe(
+    action,
+    beforeRequest = () => {},
+    beforeSpawn = () => {},
+  ) {
     const first = hosts.length;
     const spawn = childProcess.spawn;
     const mock = t.mock.method(childProcess, "spawn", (file, ...args) => {
+      beforeSpawn();
       assert.match(win32.basename(file), /^powershell\.exe$/iu);
       const child = spawn(file, ...args);
       hosts.push(observeNativeHost(child));
       const write = child.stdin.write.bind(child.stdin);
       let bootstrap = true;
       child.stdin.write = (frame, ...rest) => {
-        if (bootstrap) bootstrap = false;
-        else beforeRequest(JSON.parse(frame));
+        if (bootstrap) {
+          bootstrap = false;
+          // The Job launch's bootstrap write also contains its initial
+          // request. The filesystem host writes its requests separately.
+          const request = frame.split("\n")[1];
+          if (request?.startsWith("{")) beforeRequest(JSON.parse(request));
+        } else if (frame.startsWith("{")) {
+          beforeRequest(JSON.parse(frame.split("\n", 1)[0]));
+        }
         return write(frame, ...rest);
       };
       return child;
@@ -143,9 +169,9 @@ export async function createWindowsGitFixture(t) {
       for (const host of hosts.slice(first)) {
         assert.ok(
           host.child.exitCode !== null || host.child.signalCode !== null,
-          "The anchor host must retire before the observation settles.",
+          "The native host must retire before the observation settles.",
         );
-        await within(host.closed, 5000, "The anchor host pipes did not close.");
+        await within(host.closed, 5000, "The native host pipes did not close.");
       }
     }
   }
@@ -155,6 +181,8 @@ export async function createWindowsGitFixture(t) {
     root,
     repositoryPath,
     git,
+    gitBinary,
+    createRepository,
     observe,
     service: createGitService({
       env,

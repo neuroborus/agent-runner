@@ -86,9 +86,11 @@ streaming digests, raw link bytes, and descriptor-relative probe paths and
 listings. They also identify the native null device and supply the object-denial
 location for legacy sparse-index queries. The [Git capability](git-inspection.md)
 owns the queries, proof limits, retained observations, rechecks and fingerprint
-serialization. Windows refuses the Linux-style probe surface. Child-free
+serialization. Windows refuses the Linux-style probe surface.
 [Windows Git observation](git-inspection.md#windows-repository-routing) uses
-the held `workspaceInspection` session.
+the held `workspaceInspection` session and the adapter's
+[sealed query capability](windows-platform.md#windows-sealed-queries) for
+pack-only HEAD.
 
 The Windows adapter owns every unsupported Windows outcome and never imports
 Linux modules. Its `assertOwnedLaunchAvailable` throws the distinct

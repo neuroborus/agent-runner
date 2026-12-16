@@ -66,12 +66,33 @@ alternate object route fails closed.
 HEAD observation reads the held HEAD, relevant loose ref and packed refs.
 A packed-ref file marked `sorted` must list ref names in strict byte order.
 A symbolic HEAD is unborn only when both stores prove the branch absent.
-For a resolved ID the service reads only the corresponding loose object.
+For a resolved ID the service first probes the corresponding loose object.
 Bounded inflation, the object header, declared size, and SHA-1 must verify
-before the service extracts the UTF-8 subject. A malformed HEAD, ambiguous ref,
-or packed-only commit fails closed. The exact index bytes or their proved
-absence are retained independently of routing identity. Semantic index
-evidence awaits confined Git queries.
+before Git extracts the UTF-8 subject. For a pack-only commit, Git checks the
+held literal index for standalone storage, verifies the pack directory
+listing, and selects a SHA-1 pack index containing the ID. The held pack
+and its index must agree with their contents and names. The directory
+membership, selected files, loose-object absence, and original routing and
+configuration stay bound through verification after child closure.
+
+Git asks the adapter to seal the selected pair and a minimal detached layout
+derived from the held object ID. The object-only query needs no worktree files,
+literal index projection, or live config and ref files. It supplies explicit
+projected Git, worktree, and object paths with isolated home and config,
+disables prompts, optional locks, replacement objects, lazy fetch, and all
+protocols, and admits no helper process. Environment names are folded before
+Git applies config-source precedence or suppression. Case-insensitive
+duplicates and config injections fail before launch. The child corroborates
+the held ID by returning one bounded commit record of the declared size.
+Git hashes the canonical commit header and decoded payload and compares
+the SHA-1 with the selected ID before extracting a subject. Malformed HEAD,
+ambiguous refs, split or sparse index storage for a query, unproved object
+routes, and unsupported or oversized packs fail closed.
+
+The exact index bytes or their proved absence remain evidence independent of
+routing identity. Semantic index evidence awaits the scoped source-selection
+milestone. The [Windows adapter](windows-platform.md#windows-sealed-queries)
+owns native path operations and sealed query custody.
 
 Git repeats every required name query and exact miss, including the branch
 ref probe, before the Platform session verifies held names and rereads

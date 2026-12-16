@@ -1,0 +1,61 @@
+export const PROJECTION_SIGNATURES = {
+  CreateFileW: ["H", "H", "D", "D", "H", "D", "D", "H"],
+  GetFileInformationByHandleEx: ["B", "H", "D", "H", "D"],
+  GetFinalPathNameByHandleW: ["D", "H", "H", "D", "D"],
+};
+
+export function queryEntryBinding({ path, kind, stat }) {
+  return {
+    path,
+    kind,
+    volume: stat.dev.toString(16).padStart(16, "0"),
+    fileId: stat.ino.toString(16).padStart(32, "0"),
+    creationTime: (stat.birthtimeNs / 100n + 116444736000000000n).toString(),
+    links: stat.nlink.toString(),
+  };
+}
+
+// The returned handle is the only handle that may be used for the effect.
+export const PROJECTION_BINDING_SCRIPT = String.raw`
+function Open-BoundProjectionEntry($entry, [uint32]$access) {
+  $expected = '\\?\' + $entry.path
+  $path = $Marshal::StringToHGlobalUni($expected)
+  try {
+    # READ/WRITE sharing, OPEN_EXISTING, OPEN_REPARSE_POINT, BACKUP_SEMANTICS.
+    $handle = (Invoke-Native CreateFileW $path $access 3 $Zero 3 0x2200000 $Zero)[0]
+  } finally { $Marshal::FreeHGlobal($path) }
+  if ($handle -eq [IntPtr]::new(-1)) { throw 'Projection open failed.' }
+  $buffer = $Zero
+  try {
+    $buffer = $Marshal::AllocHGlobal(65536)
+    $length = (Invoke-Native GetFinalPathNameByHandleW $handle $buffer 32768 0)[0]
+    if ($length -ne $expected.Length) { throw 'Projection identity mismatch.' }
+    $final = $Marshal::PtrToStringUni($buffer, [int]$length)
+    if (-not [string]::Equals($final.Substring(0, 5), $expected.Substring(0, 5), [StringComparison]::OrdinalIgnoreCase) -or
+        -not [string]::Equals($final.Substring(5), $expected.Substring(5), [StringComparison]::Ordinal)) { throw 'Projection identity mismatch.' }
+    if ((Invoke-Native GetFileInformationByHandleEx $handle 18 $buffer 24)[0] -eq 0) { throw 'Projection identity mismatch.' }
+    $identity = [byte[]]::new(24)
+    $Marshal::Copy($buffer, $identity, 0, 24)
+    $volume = [BitConverter]::ToUInt64($identity, 0).ToString('x16')
+    $id = [byte[]]::new(16)
+    [Array]::Copy($identity, 8, $id, 0, 16)
+    [Array]::Reverse($id)
+    if ($volume -cne $entry.volume -or
+        [BitConverter]::ToString($id).Replace('-', '').ToLowerInvariant() -cne $entry.fileId) { throw 'Projection identity mismatch.' }
+
+    if ((Invoke-Native GetFileInformationByHandleEx $handle 0 $buffer 40)[0] -eq 0) { throw 'Projection identity mismatch.' }
+    $attributes = $Marshal::ReadInt32($buffer, 32)
+    if (($attributes -band 0x400) -ne 0 -or
+        (($attributes -band 0x10) -ne 0) -ne ($entry.kind -ceq 'directory') -or
+        $Marshal::ReadInt64($buffer, 0).ToString([Globalization.CultureInfo]::InvariantCulture) -cne $entry.creationTime) { throw 'Projection identity mismatch.' }
+    if ((Invoke-Native GetFileInformationByHandleEx $handle 1 $buffer 24)[0] -eq 0 -or
+        $Marshal::ReadInt32($buffer, 16).ToString([Globalization.CultureInfo]::InvariantCulture) -cne $entry.links) { throw 'Projection identity mismatch.' }
+    return $handle
+  } catch {
+    Close-Native $handle
+    throw
+  } finally {
+    if ($buffer -ne $Zero) { $Marshal::FreeHGlobal($buffer) }
+  }
+}
+`.trim();

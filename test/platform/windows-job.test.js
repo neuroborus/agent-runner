@@ -1,15 +1,27 @@
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { watch } from "node:fs";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { realpathSync, watch } from "node:fs";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import test from "node:test";
 
 import { ownershipDiagnosticFrom } from "../../src/platform/ownership-diagnostic.js";
+import { openWindowsQueryFilesystem } from "../../src/platform/windows/filesystem.js";
 import {
   launchJobProcess,
+  provedNoJobPayload,
   quoteWindowsCommandLine,
 } from "../../src/platform/windows/job-launch.js";
 import {
@@ -17,6 +29,8 @@ import {
   SUPPORTED_BOOT_BUILDS,
 } from "../../src/platform/windows/process-facts/index.js";
 import { resolveWindowsDirectory } from "../../src/platform/windows/process-facts/powershell.js";
+import { removeQueryScratch } from "../../src/platform/windows/query-scratch.js";
+import { workspaceInspection } from "../../src/platform/windows/index.js";
 import { validateProcessIdentity } from "../../src/state/validation.js";
 import {
   createFakeConnector,
@@ -993,5 +1007,186 @@ test(
     const primary = receipt.members.find((member) => member.id === 0);
     assert.equal(primary?.exitedBeforeStop, true);
     assert.equal(primary.exitCode, 0);
+  },
+);
+
+test(
+  "a restricted Windows Git query reads sealed inputs and denies outside access",
+  { skip: !windowsX64, timeout: 120_000 },
+  async (t) => {
+    const { probeSealedWindowsQuery } =
+      await import("../../src/platform/windows/sealed-query.js");
+
+    // A real ready frame followed by host closure must preserve the launch
+    // error and prove noncreation while stream connections are still pending.
+    const connector = createFakeConnector(ALL_MANUAL);
+    const interrupted = launchStreams((command, _reply, finish) => {
+      if (command === null) finish(line({ type: "ready" }), { code: 2 });
+    }, connector);
+    await assert.rejects(
+      interrupted.launched,
+      (error) =>
+        rejectAt("parent-invalid-frame")(error) && provedNoJobPayload(error),
+    );
+    assert.equal(connector.calls.length, 3);
+    assert.equal(allDestroyed(connector.sockets), true);
+    assert.equal(interrupted.commands.includes("ready"), false);
+
+    const afterConfirmation = launchStreams((command, reply, finish) => {
+      if (command === null) reply(line({ type: "ready" }));
+      if (command === "ready") finish(undefined, { code: 2 });
+    }, createFakeConnector());
+    await assert.rejects(
+      afterConfirmation.launched,
+      (error) =>
+        rejectAt("parent-invalid-frame")(error) && !provedNoJobPayload(error),
+    );
+    assert.ok(afterConfirmation.commands.includes("ready"));
+
+    const fixture = await mkdtemp(
+      join(realpathSync.native(tmpdir()), "agent-runner-query-probe-"),
+    );
+    t.after(() => rm(fixture, { recursive: true, force: true }));
+    const live = join(fixture, "live.txt");
+    await writeFile(live, "live decoy", { flag: "wx" });
+    const bytes = Buffer.from([0, 1, 0x7f, 0x80, 0xff]);
+    let scratch;
+    let sealed;
+    let verified = false;
+    const result = await probeSealedWindowsQuery({
+      excluded: [{ path: fixture }],
+      files: [{ path: "input", bytes }],
+      directories: [],
+      command(path) {
+        scratch = path("");
+        sealed = path("input");
+        return {
+          args: [
+            "--input-type=commonjs",
+            "--eval",
+            `const fs = require("node:fs");
+             const [input, live] = process.argv.slice(1);
+             const read = fs.readFileSync(input);
+             function denied(action) {
+               try { action(); return "succeeded"; }
+               catch (error) { return error.code; }
+             }
+             process.stdout.write(JSON.stringify({
+               read: [...read],
+               write: denied(() => fs.writeFileSync(input, "changed")),
+               reopen: denied(() => fs.readFileSync(live)),
+             }));`,
+            "--",
+            sealed,
+            live,
+          ],
+          input: "",
+          maxOutput: 512,
+        };
+      },
+      verifyInputs: async () => {
+        assert.equal(await readFile(live, "utf8"), "live decoy");
+        assert.deepEqual(await readFile(sealed), bytes);
+        verified = true;
+      },
+    });
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.stderr.length, 0);
+    const observed = JSON.parse(result.stdout);
+    assert.deepEqual(observed.read, [...bytes]);
+    for (const blocked of [observed.write, observed.reopen])
+      assert.match(blocked, /^(?:EACCES|EPERM)$/u);
+    assert.equal(result.retirement.activeProcesses, 0);
+    assert.equal(result.retirement.totalProcesses, 1);
+    assert.equal(result.retirement.members[0].exitedBeforeStop, true);
+    assert.equal(verified, true);
+    await assert.rejects(stat(scratch), { code: "ENOENT" });
+
+    const creation = await openWindowsQueryFilesystem();
+    const entries = [];
+    try {
+      const parent = await creation.openDirectory(fixture);
+      const rootName = `agent-runner-query-${randomBytes(16).toString("hex")}`;
+      const rootPath = join(fixture, rootName);
+      const occupied = `agent-runner-query-${randomBytes(16).toString("hex")}`;
+      await mkdir(join(fixture, occupied));
+      await writeFile(join(fixture, occupied, "marker"), "foreign");
+      await assert.rejects(parent.createScratch(occupied, "directory"), {
+        reason: "denied",
+      });
+      const root = await parent.createScratch(rootName, "directory");
+      entries.push({ path: rootPath, kind: "directory", stat: root.stat });
+      const sub = await root.anchor.createScratch("child", "directory");
+      const subPath = join(rootPath, "child");
+      entries.push({ path: subPath, kind: "directory", stat: sub.stat });
+      assert.equal((await sub.anchor.stat()).ino, sub.stat.ino);
+      await assert.rejects(root.anchor.createScratch("child", "directory"), {
+        reason: "denied",
+      });
+      // The create handle keeps the child bound immediately after creation.
+      await assert.rejects(rename(subPath, join(fixture, "moved")));
+      assert.equal(
+        await readFile(join(fixture, occupied, "marker"), "utf8"),
+        "foreign",
+      );
+      await creation.verify();
+    } finally {
+      await creation.close();
+      await removeQueryScratch(entries);
+    }
+
+    // Replacing a recorded name must preserve both the replacement and the
+    // displaced owned file. The native deletion binds the opened handle.
+    const session = await workspaceInspection.openSession();
+    let liveStat;
+    try {
+      liveStat = await (await session.openFile(live)).stat();
+    } finally {
+      await session.close();
+    }
+    const displaced = join(fixture, "displaced.txt");
+    await rename(live, displaced);
+    await writeFile(live, "replacement", { flag: "wx" });
+    await assert.rejects(
+      removeQueryScratch([{ path: live, kind: "data", stat: liveStat }]),
+    );
+    assert.equal(await readFile(live, "utf8"), "replacement");
+    assert.equal(await readFile(displaced, "utf8"), "live decoy");
+
+    // Inject only at the next Job host spawn, after the projection exists.
+    // The setup and cleanup hosts run normally.
+    const spawn = childProcess.spawn;
+    let failedAtLaunch = false;
+    let failedScratch;
+    let mock;
+    try {
+      await assert.rejects(
+        probeSealedWindowsQuery({
+          excluded: [{ path: fixture }],
+          files: [{ path: "input", bytes }],
+          directories: [],
+          command(path) {
+            failedScratch = path("");
+            mock = t.mock.method(childProcess, "spawn", (...args) => {
+              if (failedAtLaunch) return spawn(...args);
+              failedAtLaunch = true;
+              throw new Error("Synthetic synchronous spawn failure.");
+            });
+            syncBuiltinESMExports();
+            return { args: [], input: "", maxOutput: 512 };
+          },
+          verifyInputs: async () => {},
+        }),
+        {
+          code: "ERR_EXECUTION_PROCESS_UNVERIFIABLE",
+          message: "The Windows PowerShell host did not start.",
+        },
+      );
+    } finally {
+      mock?.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.equal(failedAtLaunch, true);
+    await assert.rejects(stat(failedScratch), { code: "ENOENT" });
   },
 );

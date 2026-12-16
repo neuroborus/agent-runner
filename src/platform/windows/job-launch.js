@@ -15,6 +15,7 @@ import {
   HOST_SCRIPT,
   JOB_LIMIT_FLAGS,
   MAX_JOB_MEMBERS,
+  QUERY_JOB_LIMIT_FLAGS,
   TERMINATION_CODE,
 } from "./job-host.js";
 import {
@@ -87,6 +88,19 @@ function setupError(message, details) {
     retirement: null,
     ...details,
   });
+}
+
+// Kept separate from error codes: a launcher failure may arrive after
+// confirmation, when only verified retirement permits releasing inputs.
+const beforePayload = new WeakSet();
+
+function noPayload(cause) {
+  beforePayload.add(cause);
+  return cause;
+}
+
+export function provedNoJobPayload(cause) {
+  return beforePayload.has(cause);
 }
 
 function stateError(reason) {
@@ -188,7 +202,11 @@ function streamNames() {
   );
 }
 
-function jobRequest(file, args, { cwd, env, streams, testFailure }) {
+function jobRequest(
+  file,
+  args,
+  { cwd, env, streams, testFailure, restriction },
+) {
   const commandLine = quoteWindowsCommandLine(absolutePath(file, "file"), args);
   if (commandLine.length > COMMAND_LINE_LIMIT)
     throw new TypeError("The command line exceeds the Windows limit.");
@@ -204,6 +222,7 @@ function jobRequest(file, args, { cwd, env, streams, testFailure }) {
       ? { streams: { ...streamNames(), clientPid: process.pid } }
       : {}),
     ...(testFailure === undefined ? {} : { testFailure }),
+    ...(restriction === undefined ? {} : { restriction }),
   };
 }
 
@@ -238,29 +257,41 @@ export async function launchJobProcess(
     spawn = spawnChild,
     connect = connectPipe,
     testFailure,
+    restriction,
   } = {},
 ) {
-  if (typeof streams !== "boolean")
-    throw new TypeError("streams must be a boolean.");
-  if (process.platform !== "win32" || process.arch !== "x64")
-    throw unverifiable(
-      "Windows Job Object launch requires a Windows x64 host.",
-      "launcher-setup",
-    );
-  const request = jobRequest(file, args, { cwd, env, streams, testFailure });
-  if (typeof spawn !== "function")
-    throw new TypeError("spawn must be a function.");
-  if (typeof connect !== "function")
-    throw new TypeError("connect must be a function.");
+  let request;
   let host;
   try {
-    host = resolveWindowsPowerShell();
+    if (typeof streams !== "boolean")
+      throw new TypeError("streams must be a boolean.");
+    if (process.platform !== "win32" || process.arch !== "x64")
+      throw unverifiable(
+        "Windows Job Object launch requires a Windows x64 host.",
+        "launcher-setup",
+      );
+    request = jobRequest(file, args, {
+      cwd,
+      env,
+      streams,
+      testFailure,
+      restriction,
+    });
+    if (typeof spawn !== "function")
+      throw new TypeError("spawn must be a function.");
+    if (typeof connect !== "function")
+      throw new TypeError("connect must be a function.");
+    try {
+      host = resolveWindowsPowerShell();
+    } catch (cause) {
+      throw unverifiable(
+        "The Windows PowerShell host could not be bound.",
+        "launcher-setup",
+        { cause },
+      );
+    }
   } catch (cause) {
-    throw unverifiable(
-      "The Windows PowerShell host could not be bound.",
-      "launcher-setup",
-      { cause },
-    );
+    throw noPayload(cause);
   }
   let child;
   try {
@@ -280,10 +311,12 @@ export async function launchJobProcess(
       },
     );
   } catch (cause) {
-    throw unverifiable(
-      "The Windows PowerShell host did not start.",
-      "launcher-setup",
-      { cause },
+    throw noPayload(
+      unverifiable(
+        "The Windows PowerShell host did not start.",
+        "launcher-setup",
+        { cause },
+      ),
     );
   }
   return superviseHost(child, request, connect);
@@ -481,12 +514,15 @@ function superviseHost(child, request, connect) {
   }
 
   async function drain() {
-    if (spawnFailure !== null)
-      throw unverifiable(
+    if (spawnFailure !== null) {
+      const cause = unverifiable(
         "The Windows PowerShell host did not start.",
         "launcher-setup",
         { cause: spawnFailure },
       );
+      if (!confirmed) throw noPayload(cause);
+      throw cause;
+    }
     if (terminal === null && exit === null) {
       stopSent = true;
       // A failed write does not justify a kill; the drain continues.
@@ -507,7 +543,14 @@ function superviseHost(child, request, connect) {
           "parent-termination-deadline",
         );
     }
-    return classify();
+    try {
+      return await classify();
+    } catch (cause) {
+      // Closure settles the host. A malformed or incomplete exchange still
+      // proves noncreation if the parent never sent its confirmation.
+      if (!confirmed) throw noPayload(cause);
+      throw cause;
+    }
   }
 
   function classify() {
@@ -680,7 +723,10 @@ function superviseHost(child, request, connect) {
         !exact(frame, CUSTODY_FIELDS) ||
         !isUint32(frame.pid) ||
         frame.pid === 0 ||
-        frame.limits !== JOB_LIMIT_FLAGS ||
+        frame.limits !==
+          (request.restriction === undefined
+            ? JOB_LIMIT_FLAGS
+            : QUERY_JOB_LIMIT_FLAGS) ||
         frame.jobHandleInheritable !== false
       )
         return invalid(INVALID);
