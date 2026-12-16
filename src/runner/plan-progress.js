@@ -17,10 +17,12 @@ const within = (parent, child) => {
     (!isAbsolute(path) && path !== ".." && !path.startsWith(`..${sep}`))
   );
 };
+export const PLAN_PROGRESS_PUBLICATION_CODE = "ERR_PLAN_PROGRESS_PUBLICATION";
+
 const publicationError = (cause) =>
   new RunnerError(
     "Derived plan progress could not be published; resume to regenerate it after resolving the artifact path or ownership conflict.",
-    { cause, code: "ERR_PLAN_PROGRESS_PUBLICATION" },
+    { cause, code: PLAN_PROGRESS_PUBLICATION_CODE },
   );
 
 export function createPlanProgressPublisher({ git }) {

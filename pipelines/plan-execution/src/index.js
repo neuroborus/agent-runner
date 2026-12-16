@@ -100,6 +100,7 @@ import {
   MAX_ITEMS,
   MAX_SEMANTIC_FINALIZATION_RETRIES,
   INVENTORY_CHANGE_REQUESTED,
+  PAUSE_RESUME_STATES,
   PLAN_EXECUTION_STATE_VERSION,
   appendCheckpointFingerprint,
   assertFindingHistory,
@@ -114,6 +115,7 @@ import {
   isInventoryChangeBlocker,
   isOutputDiagnostic,
   matchesRefinementOutputCheckpoint,
+  needsCapabilityRediscovery,
   normalizePersistedCandidateReview,
   normalizePersistedReview,
   resolveActiveRoles,
@@ -2405,6 +2407,44 @@ function assertReadOnlyCatalogPause(
   return true;
 }
 
+const PROGRESS_PUBLICATION_PAUSE = Object.freeze({
+  reason: "environment_blocked",
+  code: "ERR_PLAN_PROGRESS_PUBLICATION",
+  explanation:
+    "Runner could not publish this run's derived plan.progress.md. The saved checkpoint, frozen plan and completed work are preserved. Resolve the publication blocker before resuming: the progress path must be absent or a regular file carrying this run's ownership marker. When the task directory is inside the project repository, that destination and its publication temporaries must also be ignored and untracked. If an untracked artifact of another run or tool occupies the path, preserve that file outside the task directory. Never move or edit tracked content to clear the path.",
+  evidence: Object.freeze([
+    "Derived progress publication failed after the saved checkpoint was published.",
+    "Runner never replaces a progress file that lacks this run's ownership marker.",
+    "A null resume retries publication and fails again while the blocker remains.",
+  ]),
+});
+
+// A refused derived publication pauses only checkpoints whose null resume
+// reaches the generic saved-state restore. Pending effects, migration or
+// rediscovery and trusted-failure retries keep their existing recovery.
+function progressPublicationPause(run) {
+  const state = run.pipelineState;
+  if (
+    !state.preflightComplete ||
+    !PAUSE_RESUME_STATES.environment_blocked.includes(state.workflowState) ||
+    state.pendingCommit !== null ||
+    state.pendingEdit !== null ||
+    state.pendingClarificationAppend !== null ||
+    state.writableResult !== null ||
+    state.validationScopeLegacy ||
+    state.validationMigrationPending ||
+    state.candidateMigrationPending ||
+    needsCapabilityRediscovery(state) ||
+    (state.workflowState === "RESOLVE_FINDINGS" &&
+      state.finalizationResult?.status === "FAIL")
+  )
+    return null;
+  return Object.freeze({
+    pipelineState: { ...state, workflowState: "WAITING_FOR_USER" },
+    pause: { ...PROGRESS_PUBLICATION_PAUSE, resumeState: state.workflowState },
+  });
+}
+
 export const planExecutionPipeline = Object.freeze({
   id: PLAN_EXECUTION_PIPELINE_ID,
   assertOutputPreparation: assertCustomOutputPreparation,
@@ -2727,6 +2767,7 @@ export const planExecutionPipeline = Object.freeze({
   hasPendingCertificate: (run) =>
     run.pipelineState?.inventoryChangeCertificate != null,
   retainsWorkspaceBlocker: isInventoryChangeBlocker,
+  progressPublicationPause,
   quiescentCheckpoint: ({ pipelineState: state }) =>
     state.pendingEdit === null &&
     state.pendingClarificationAppend === null &&

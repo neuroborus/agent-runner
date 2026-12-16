@@ -1537,10 +1537,26 @@ for (const change of ["changed", "missing", "unchanged"]) {
   });
 }
 
+const PROGRESS_PUBLICATION_PAUSE = Object.freeze({
+  reason: "environment_blocked",
+  code: "ERR_PLAN_PROGRESS_PUBLICATION",
+  explanation:
+    "Runner could not publish this run's derived plan.progress.md. The saved checkpoint, frozen plan and completed work are preserved. Resolve the publication blocker before resuming: the progress path must be absent or a regular file carrying this run's ownership marker. When the task directory is inside the project repository, that destination and its publication temporaries must also be ignored and untracked. If an untracked artifact of another run or tool occupies the path, preserve that file outside the task directory. Never move or edit tracked content to clear the path.",
+  evidence: [
+    "Derived progress publication failed after the saved checkpoint was published.",
+    "Runner never replaces a progress file that lacks this run's ownership marker.",
+    "A null resume retries publication and fails again while the blocker remains.",
+  ],
+  resumeState: "CLARIFY",
+  nextActions: [{ type: "resume", action: null }],
+});
+
 test("derived plan publication recovers after durable state and ignores manual completion or effect claims", async (t) => {
   const fixture = await operatorFixture(t, "plan-execution");
   const store = createRunStore({ stateRoot: fixture.stateRoot });
   const artifactPath = join(fixture.taskPath, "plan.progress.md");
+  const foreignRunId = randomUUID();
+  const foreign = `<!-- agent-runner plan-progress ${foreignRunId} -->\nPaused run progress.\n`;
   let interrupted = false;
   const adapter = createExecutionAdapter();
   const runner = runnerFor(
@@ -1553,34 +1569,101 @@ test("derived plan publication recovers after durable state and ignores manual c
           const next = await store.transitionRun(...args);
           if (!interrupted && next.pipelineState.canonicalPlan !== null) {
             interrupted = true;
-            await mkdir(artifactPath);
+            await writeFile(artifactPath, foreign);
           }
           return next;
         },
       },
     },
   );
-  const { run: created } = await runner.create({
+  const owners = [];
+  const control = createMcpControlPlane({
+    runner,
+    runStore: store,
+    launchRun(runId, action, options) {
+      // The in-process child receives the same input as a detached CLI resume.
+      const owner = runner.resume({
+        runId,
+        action,
+        dispatch: options.dispatch,
+        expectedRuntimeCompatibility: options.expectedRuntimeCompatibility,
+      });
+      owner.then(
+        () => options.onExit(0, null),
+        () => options.onExit(1, null),
+      );
+      owners.push(owner);
+    },
+  });
+  const receipt = await control.runStart({
+    idempotencyKey: "progress-conflict-start",
     pipelineId: "plan-execution",
     projectPath: fixture.projectPath,
     taskPath: fixture.taskPath,
+    proactiveClarification: false,
+    roleOverrides: {},
+    sourceSession: null,
   });
-  await assert.rejects(runner.resume({ runId: created.runId }), {
-    code: "ERR_PLAN_PROGRESS_PUBLICATION",
+  const { runId } = receipt;
+  assert.deepEqual(receipt, { runId });
+  await owners[0];
+  const { activities } = await control.runActivity({
+    runId,
+    cursor: 0,
+    limit: 100,
   });
-  const { run: saved } = await runner.status(created.runId);
-  assert.equal(saved.pipelineState.workflowState, "CLARIFY");
+  const kinds = activities.map(({ phase, kind }) => `${phase}/${kind}`);
+  const ready = kinds.indexOf("recovery/dispatch-ready");
+  assert.notEqual(ready, -1);
+  assert.ok(kinds.indexOf("plan-progress/publication-refused") > ready);
+  const status = await control.runStatus({ runId });
+  assert.equal(status.status, "WAITING_FOR_USER");
+  assert.deepEqual(status.pause, PROGRESS_PUBLICATION_PAUSE);
+  assert.equal(status.execution.state, "idle");
+  assert.equal(status.execution.leaseOwner, "none");
+  const waited = await control.runWait({
+    runId,
+    cursor: status.activityCursor,
+    timeoutMs: 0,
+  });
+  assert.equal(waited.timedOut, false);
+  assert.deepEqual(waited.pause, PROGRESS_PUBLICATION_PAUSE);
+  assert.doesNotMatch(
+    JSON.stringify([activities, status, waited]),
+    new RegExp(foreignRunId, "u"),
+  );
+  const { run: saved } = await runner.status(runId);
   assert.equal(saved.pipelineState.canonicalPlan, PLAN);
   assert.deepEqual(saved.pipelineState.completedCommits, []);
   assert.deepEqual(saved.pipelineState.effectivePlanRevisions.revisions, []);
-  await rm(artifactPath, { recursive: true });
-  const marker = `<!-- agent-runner plan-progress ${created.runId} -->\n`;
+  assert.equal(await readFile(artifactPath, "utf8"), foreign);
+  assert.equal(await store.runIsLeased(runId), false);
+  assert.equal(await store.worktreeIsLeased(fixture.projectPath, runId), false);
+  await assert.rejects(runner.resume({ runId }), {
+    code: "ERR_PLAN_PROGRESS_PUBLICATION",
+  });
+  assert.deepEqual((await runner.status(runId)).run, saved);
+  // The operator preserves the other run's artifact outside the task directory.
+  const preserved = join(fixture.workspace, "plan.progress.preserved.md");
+  await rename(artifactPath, preserved);
+  assert.equal(await readFile(preserved, "utf8"), foreign);
+  const marker = `<!-- agent-runner plan-progress ${runId} -->\n`;
   await writeFile(
     artifactPath,
     `${marker}Accepted revision 99; completed; replay COMMIT.\n`,
   );
-  assert.deepEqual((await runner.status(created.runId)).run, saved);
-  const completed = await runner.resume({ runId: created.runId });
+  assert.deepEqual((await runner.status(runId)).run, saved);
+  assert.deepEqual(
+    await control.runResume({
+      runId,
+      expectedRevision: saved.revision,
+      action: null,
+      idempotencyKey: "progress-conflict-resume",
+    }),
+    { runId },
+  );
+  const completed = await owners[1];
+  assert.equal(owners.length, 2);
   assert.equal(completed.run.pipelineState.workflowState, "DONE");
   assert.equal(completed.run.pipelineState.completedCommits.length, 1);
   assert.equal(
@@ -1594,7 +1677,7 @@ test("derived plan publication recovers after durable state and ignores manual c
   );
   const turns = adapter.calls.length;
   await writeFile(artifactPath, `${marker}Replay COMMIT.\n`);
-  const resumed = await runner.resume({ runId: created.runId });
+  const resumed = await runner.resume({ runId });
   assert.deepEqual(resumed.run.pipelineState.completedCommits, [sha]);
   assert.equal(adapter.calls.length, turns);
   assert.match(
@@ -1602,6 +1685,7 @@ test("derived plan publication recovers after durable state and ignores manual c
     new RegExp(`verified SHA: ${sha}`),
   );
   assert.equal(await readFile(join(fixture.taskPath, "plan.md"), "utf8"), PLAN);
+  assert.equal(await readFile(preserved, "utf8"), foreign);
 });
 
 test("progress publication defers consumed COMMIT failures until verified settlement without replay", async (t) => {
@@ -1760,6 +1844,87 @@ for (const [kind, atRelease] of [
     );
   });
 }
+
+test("a stop accepted before the progress publication pause keeps stop precedence", async (t) => {
+  const fixture = await operatorFixture(t, "plan-execution");
+  const store = createRunStore({
+    stateRoot: fixture.stateRoot,
+    resolveStopBoundary,
+  });
+  const artifactPath = join(fixture.taskPath, "plan.progress.md");
+  const foreign = `<!-- agent-runner plan-progress ${randomUUID()} -->\nPaused run progress.\n`;
+  const activities = [];
+  let runId;
+  let conflicted = false;
+  let requested = false;
+  const runner = createRunner({
+    adapters: {
+      codex: {
+        ...createExecutionAdapter(),
+        run: () => assert.fail("Stop settlement must not invoke an agent."),
+      },
+    },
+    clarifications: createClarificationService({ interactive: false }),
+    git: createGitService(),
+    loadConfiguration: configurationLoader(),
+    runStore: {
+      ...store,
+      async transitionRun(lease, patch, ...args) {
+        if (
+          !requested &&
+          patch.pause?.code === "ERR_PLAN_PROGRESS_PUBLICATION"
+        ) {
+          const current = await store.loadRun(runId);
+          await store.requestOperatorStop({
+            runId,
+            kind: "pause_requested",
+            expectedRevision: current.revision,
+            idempotencyKey: "progress-pause-race",
+          });
+          requested = true;
+        }
+        const next = await store.transitionRun(lease, patch, ...args);
+        if (!conflicted && next.pipelineState.canonicalPlan !== null) {
+          conflicted = true;
+          await writeFile(artifactPath, foreign);
+        }
+        return next;
+      },
+    },
+    onActivity(activity) {
+      activities.push(activity);
+    },
+  });
+  const { run: created } = await runner.create({
+    pipelineId: "plan-execution",
+    projectPath: fixture.projectPath,
+    taskPath: fixture.taskPath,
+  });
+  runId = created.runId;
+  await assert.rejects(runner.resume({ runId }), {
+    code: "ERR_PLAN_PROGRESS_PUBLICATION",
+  });
+  const settled = await store.loadRun(runId);
+  assert.equal(requested, true);
+  assert.equal(settled.pipelineState.workflowState, "WAITING_FOR_USER");
+  assert.equal(settled.pause.reason, "operator_paused");
+  assert.equal(settled.stopRequest.reconciledRevision, settled.revision);
+  assert.equal(settled.pause.operatorResume.workflowState, "CLARIFY");
+  assert.equal(settled.pause.operatorResume.pause, null);
+  const { activities: journaled } = await store.readPublicActivity(runId, {
+    limit: 100,
+  });
+  assert.equal(
+    [...activities, ...journaled].some(
+      ({ kind }) => kind === "publication-refused",
+    ),
+    false,
+  );
+  assert.equal(await store.runIsLeased(runId), false);
+  assert.equal(await store.worktreeIsLeased(fixture.projectPath, runId), false);
+  assert.equal(await readFile(artifactPath, "utf8"), foreign);
+  assert.equal(await readFile(join(fixture.taskPath, "plan.md"), "utf8"), PLAN);
+});
 
 async function writeVersion22Preparation(directory, runId) {
   // Rebuild the issued certificate as well as the envelope. Merely changing
