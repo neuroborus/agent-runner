@@ -7,6 +7,14 @@ remain in the owning documentation.
 
 ## 2026-12-16
 
+- **Claude tmpfs refusals name the host target kind.** The tmpfs type refusal
+  now reports whether the host target is missing or an existing non-directory,
+  taken from the single existing path-kind lookup, so a live operator run can
+  aim the later fix. Every sandbox decision is unchanged, the line still
+  reports no path or other value, and the old `mount_tmpfs_type` stage remains
+  accepted for historical receipts.
+  [Claude isolation](docs/architecture/providers/claude-isolation.md#linux-policy-selection)
+
 - **Claude produces the true-command receipt from its Bash result.** The
   operator surface needs a producer. Claude now reports what it returned for
   the correlated, unique foreground Bash `true` use, conclusive only after the

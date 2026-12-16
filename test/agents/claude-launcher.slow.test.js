@@ -12,7 +12,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join, parse } from "node:path";
+import { basename, delimiter, dirname, join, parse } from "node:path";
 import test from "node:test";
 
 import { createClaudeAdapter } from "../../src/agents/claude/index.js";
@@ -117,6 +117,11 @@ test("rejects unauthenticated and invalid fallback arguments before execution", 
   );
   const outsideDirectory = await mkdtemp(
     join(tmpdir(), "agent-runner-claude-outside-"),
+  );
+  // A uniquely named root child that is never created.
+  const missingTmpfsTarget = join(
+    "/",
+    `agent-runner-missing-tmpfs-${basename(outsideDirectory)}`,
   );
   t.after(() => rm(ambientMaskPath, { force: true, recursive: true }));
   t.after(() => rm(markerDirectory, { force: true, recursive: true }));
@@ -401,13 +406,26 @@ test("rejects unauthenticated and invalid fallback arguments before execution", 
     {
       access: "workspace-write",
       name: "tmpfs-on-file",
-      stage: "mount_tmpfs_type",
+      stage: "mount_tmpfs_not_directory",
       transform({ argumentsList }) {
         argumentsList.splice(
           argumentsList.indexOf("--dev"),
           0,
           "--tmpfs",
           maskFile,
+        );
+      },
+    },
+    {
+      access: "workspace-write",
+      name: "tmpfs-on-missing",
+      stage: "mount_tmpfs_missing",
+      transform({ argumentsList }) {
+        argumentsList.splice(
+          argumentsList.indexOf("--dev"),
+          0,
+          "--tmpfs",
+          missingTmpfsTarget,
         );
       },
     },

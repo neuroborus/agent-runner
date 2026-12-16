@@ -117,8 +117,10 @@ the writable Linux route.
 - Path validation reports `mount_path_parent` for a non-directory ancestor,
   `mount_path_resolve` for canonical lookup failure, and `mount_path_stat`
   for an unexpected path-kind lookup failure.
-- Tmpfs validation reports `mount_tmpfs_type` for a non-directory target and
-  `mount_tmpfs_overlap` for protected-root overlap.
+- Tmpfs validation reports `mount_tmpfs_missing` for a missing target,
+  `mount_tmpfs_not_directory` for an existing non-directory target, and
+  `mount_tmpfs_overlap` for protected-root overlap. `mount_tmpfs_type` is no
+  longer emitted, but historical receipts with that label remain valid.
 - Retained temporary bind parent checks report `mount_tmp_parent_stat` for
   metadata lookup failure, `mount_tmp_parent_type` for type,
   `mount_tmp_parent_owner` for ownership, `mount_tmp_parent_mode` for

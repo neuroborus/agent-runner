@@ -38,6 +38,8 @@ export const COMMAND_REFUSAL_STAGES = Object.freeze([
   "mount_path_resolve",
   "mount_path_stat",
   "mount_tmpfs_type",
+  "mount_tmpfs_missing",
+  "mount_tmpfs_not_directory",
   "mount_tmpfs_overlap",
   "mount_tmp_parent_stat",
   "mount_tmp_parent_type",

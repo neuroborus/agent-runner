@@ -649,7 +649,11 @@ while (["--bind", "--ro-bind", "--tmpfs"].includes(sourceArguments[index])) {
     if (["/tmp", "/run"].includes(path) || privateDestination(path)) continue;
     // Claude hides denied outside directories behind empty tmpfs mounts.
     const canonical = canonicalPath(path);
-    if (pathKind(path) !== "directory") fail("mount_tmpfs_type");
+    // The launcher no longer emits mount_tmpfs_type, which stays accepted for
+    // historical observations.
+    const kind = pathKind(path);
+    if (kind === "missing") fail("mount_tmpfs_missing");
+    if (kind !== "directory") fail("mount_tmpfs_not_directory");
     if (
       [
         canonicalCwd,

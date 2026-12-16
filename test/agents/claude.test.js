@@ -1315,6 +1315,8 @@ function refusalStageLiterals(source) {
 
 test("names fixed command refusal stages without changing exits or output", async (t) => {
   const proof = "AGENT_RUNNER_CLAUDE_COMMAND_SHELL_PROOF";
+  // Accepted for historical observations but no longer emitted.
+  const historicalStages = ["mount_tmpfs_type"];
   const stages = new Set();
   for (const nativeSandbox of [true, "nested-denied"]) {
     const native = nativeSandbox === true;
@@ -1425,6 +1427,7 @@ test("names fixed command refusal stages without changing exits or output", asyn
           const source = await readFile(path, "utf8");
           for (const stage of refusalStageLiterals(source)) {
             assert.ok(COMMAND_REFUSAL_STAGES.includes(stage), stage);
+            assert.ok(!historicalStages.includes(stage), stage);
             stages.add(stage);
           }
         }
@@ -1440,8 +1443,11 @@ test("names fixed command refusal stages without changing exits or output", asyn
     assert.equal(checked, true);
   }
   // Both generated launchers and the shell guard use only the shared stages,
-  // and together they reach every one.
-  assert.deepEqual([...stages].sort(), [...COMMAND_REFUSAL_STAGES].sort());
+  // and together they reach every current one.
+  assert.deepEqual(
+    [...stages, ...historicalStages].sort(),
+    [...COMMAND_REFUSAL_STAGES].sort(),
+  );
 });
 
 test("accepts missing nested directory artifact and state exclusions without creating them", async (t) => {
@@ -2424,6 +2430,30 @@ test("Claude binds the true-command receipt to the correlated foreground Bash re
         ),
       ],
       receipt("exit_125", ["grammar_mounts"]),
+    ],
+    [
+      "tmpfs host-kind refusals",
+      [
+        use,
+        toolResult(
+          "command",
+          failed(
+            `Exit code 125\n${refusal("mount_tmpfs_missing")}${refusal("mount_tmpfs_not_directory")}`,
+          ),
+        ),
+      ],
+      receipt("exit_125", ["mount_tmpfs_missing", "mount_tmpfs_not_directory"]),
+    ],
+    [
+      "historical tmpfs type refusal",
+      [
+        use,
+        toolResult(
+          "command",
+          failed(`Exit code 125\n${refusal("mount_tmpfs_type")}`),
+        ),
+      ],
+      receipt("exit_125", ["mount_tmpfs_type"]),
     ],
     [
       "block exit 125",
