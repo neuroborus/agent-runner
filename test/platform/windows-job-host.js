@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import { join } from "node:path";
-import { PassThrough } from "node:stream";
+import { Duplex, PassThrough } from "node:stream";
 
 import { launchJobProcess } from "../../src/platform/windows/job-launch.js";
 import { SUPPORTED_BOOT_BUILDS } from "../../src/platform/windows/process-facts/index.js";
@@ -9,9 +9,12 @@ import { resolveWindowsDirectory } from "../../src/platform/windows/process-fact
 export function createFakeJobHost(onCommand) {
   const commands = [];
   let host;
-  function spawn() {
+  let request;
+  let stdio;
+  function spawn(_file, _args, options) {
     const child = new EventEmitter();
     host = child;
+    stdio = options.stdio;
     child.stdin = new PassThrough();
     child.stdout = new PassThrough();
     let exitCode = null;
@@ -30,6 +33,7 @@ export function createFakeJobHost(onCommand) {
     child.stdin.on("data", (chunk) => {
       // The script and request arrive together before any protocol command.
       for (const command of chunk.toString().trimEnd().split("\n")) {
+        if (command.startsWith("{")) request ??= JSON.parse(command);
         if (!["ready", "release", "inspect", "stop"].includes(command))
           continue;
         commands.push(command);
@@ -47,19 +51,76 @@ export function createFakeJobHost(onCommand) {
     get host() {
       return host;
     },
+    // The parsed launch request and the host's spawn stdio.
+    get request() {
+      return request;
+    },
+    get stdio() {
+      return stdio;
+    },
     spawn,
   };
 }
 
-export function launchWithHost(onCommand) {
+export function launchWithHost(onCommand, options = {}) {
   const windowsDirectory = resolveWindowsDirectory();
   const fake = createFakeJobHost(onCommand);
   const launched = launchJobProcess(join(windowsDirectory, "tool.exe"), [], {
     cwd: windowsDirectory,
     env: {},
     spawn: fake.spawn,
+    ...options,
   });
-  return { launched, commands: fake.commands, host: fake.host };
+  return { launched, commands: fake.commands, host: fake.host, fake };
+}
+
+const STREAM_ROLES = ["stdin", "stdout", "stderr"];
+
+// A payload pipe stand-in. Like a socket, it completes its connection only
+// while it is not destroyed.
+class PipeStandIn extends Duplex {
+  connecting = true;
+  _read() {}
+  _write(_chunk, _encoding, callback) {
+    callback();
+  }
+  complete() {
+    if (this.destroyed) return;
+    this.connecting = false;
+    this.emit("connect");
+  }
+}
+
+// Records one stand-in per role. A role's mode is "connect" (asynchronous,
+// the default), "manual" (the test calls `complete()`), "fail" (an
+// asynchronous error with its close) or "throw" (a synchronous connector
+// throw). A test closes a connected stand-in with `destroy()`.
+export function createFakeConnector(modes = {}) {
+  const calls = [];
+  const sockets = {};
+  let notifyCreated;
+  // Resolves with the stand-ins once all three exist.
+  const created = new Promise((resolve) => {
+    notifyCreated = resolve;
+  });
+  function connect(options) {
+    calls.push(options);
+    const role = STREAM_ROLES.find((name) => options.path.endsWith(`-${name}`));
+    const mode = modes[role] ?? "connect";
+    if (mode === "throw") throw new Error("Synthetic connect failure.");
+    const socket = new PipeStandIn({
+      readable: options.readable,
+      writable: options.writable,
+    });
+    sockets[role] = socket;
+    if (mode === "connect") setImmediate(() => socket.complete());
+    if (mode === "fail")
+      setImmediate(() => socket.destroy(new Error("Synthetic pipe failure.")));
+    if (Object.keys(sockets).length === STREAM_ROLES.length)
+      notifyCreated(sockets);
+    return socket;
+  }
+  return { calls, sockets, created, connect };
 }
 
 export const line = (frame) => `${JSON.stringify(frame)}\r\n`;

@@ -213,16 +213,60 @@ not proof of delivery. The host creates no job or process until the parent
 confirms a received `ready` frame with a `ready` line on stdin. A `stop` or EOF
 instead refuses before job creation. The host then creates an anonymous,
 non-inheritable job with a private completion port, and sets and reads back exactly kill-on-close and
-die-on-unhandled-exception without breakaway. It creates the target suspended
-through a one-entry `PROC_THREAD_ATTRIBUTE_JOB_LIST`, with no inherited or
-standard handles. Custody requires job membership, an ID list of exactly the
-primary PID, one total and one active process, and a non-inheritable job
-handle. A failure before any process exists is a `refused` frame at `job`,
-`limits` or `create`. Setup keeps one stdin read outstanding. A `stop` or EOF
-seen before job or target creation refuses with reason `stop`, which the
-parent accepts only after sending `stop`. One seen after creation retires the
+die-on-unhandled-exception without breakaway. An ignored launch creates the
+target suspended through a one-entry `PROC_THREAD_ATTRIBUTE_JOB_LIST`, with no
+inherited or standard handles. Custody requires job membership, an ID list of
+exactly the primary PID, one total and one active process, and a
+non-inheritable job handle. A failure before any process exists is a
+`refused` frame at `job`, `limits` or `create`, or at `streams` for a stream
+launch. Setup keeps one stdin read outstanding. A `stop` or EOF seen before
+job or target creation refuses with reason `stop`, which the parent accepts
+only after sending `stop`. One seen after creation retires the
 target as a `failed` custody frame. Only the host holds the job handle, so its
 death terminates every member, but that path earns no cleanup credit.
+
+A stream launch (`streams: true`) carries payload bytes over three named
+pipes that are separate from the host's stdio. The host is still spawned with
+`["pipe", "pipe", "ignore"]`, so its stdin and stdout remain the control
+channel only. Payload pipes never count toward host `close` and never enter
+retirement classification, which still needs host close, complete control
+stdout and a valid receipt. The request adds `{ stdin, stdout, stderr,
+clientPid }`, with names `\\.\pipe\agent-runner-<nonce>-<role>` that share one
+128-bit nonce. Before `ready`, the host creates one first instance per name
+with a fixed direction: stdin's server end only reads, and the stdout and
+stderr server ends only write. Each is byte-type, waiting, rejects remote
+clients and requests advisory 64 KiB buffers. The host does not compare the
+actual buffer sizes. Before writing any frame, the host uses `GetNamedPipeInfo`
+only on the inbound stdin server end, which has `GENERIC_READ`. It must report
+a byte-type server end with one maximum instance. The outbound ends have only
+`GENERIC_WRITE`, which lacks the `FILE_READ_ATTRIBUTES` access that
+`GetNamedPipeInfo` needs on write-only handles. Successful creation with the
+fixed byte-type and `PIPE_ACCESS_OUTBOUND` arguments establishes their type and
+direction, and `GetFileType` must report each as a pipe. No handle gains access,
+and no instance is duplex. A failure exits without output, which the parent
+reports as `host-start`. The parent connects a write-only stdin client and
+read-only output clients, and writes its confirmation only when retirement
+has not started and all three sockets are live. Until then it accepts only the
+`stop` refusal at stage `job`; any other frame, including `custody`, rejects at
+`parent-invalid-frame`. After the confirmation, and before any job exists, the
+host requires `GetNamedPipeClientProcessId` of each single-instance pipe to
+equal `clientPid`. A failure or mismatch refuses at stage `streams` with no
+target. Creation adds a `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` with exactly the
+three server ends, sets them as standard handles and inherits only them, so
+the job handle and control pipes are never inherited. The host closes its
+copies as soon as `CreateProcessW` returns, so payload EOF depends only on job
+members. Custody hands the three sockets to the caller as the handle's frozen
+`streams`, which is `null` for an ignored launch. It requires all three to be
+live. The launcher never reads or writes them. Before that handoff, a
+connection failure, an error, a close or a socket that is not live at custody
+rejects the launch through one path. It destroys every socket and starts
+retirement. A fulfilled drain then rejects with `ERR_WINDOWS_JOB_SETUP` at
+stage `streams` and carries the receipt as `retirement`. A rejected drain
+keeps its classified outcome with the host's stage, error and any receipt. That
+includes a setup refusal at `job`, `limits`, `create` or `streams`, a
+stage-`custody` failure with its verified receipt, and unproven retirement. A
+custody frame that arrives after the loss only validates that receipt. Every
+other rejection before the handoff also destroys the sockets first.
 
 Custody also proves the target's identity while it is still suspended. The
 host composes the shared boot-evidence fragment and reads the primary's

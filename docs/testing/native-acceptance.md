@@ -217,6 +217,9 @@ Required passes include all of the following:
 - `owned Windows termination retires a released tree with descendants` and
   `a Windows Job Object withholds, releases and retires its payload`, including
   its custody identity checks.
+- `a Windows Job Object stream launch carries directional payload bytes`, with
+  exact stdin-to-stdout bytes, the exact stderr nonce, stdin `finish` before
+  the primary's exit, and a settled receipt whose primary exited with code 0.
 - Adapter and launcher fake-host cases for uncertain retirement.
 - `Windows x64 build 26300 returns repeatable process identities within one boot`.
 

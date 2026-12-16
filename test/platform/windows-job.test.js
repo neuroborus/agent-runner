@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { once } from "node:events";
 import { watch } from "node:fs";
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -18,6 +19,7 @@ import {
 import { resolveWindowsDirectory } from "../../src/platform/windows/process-facts/powershell.js";
 import { validateProcessIdentity } from "../../src/state/validation.js";
 import {
+  createFakeConnector,
   custodyFrame,
   launchInCustody,
   launchWithHost,
@@ -53,6 +55,20 @@ test(
     assert.equal(spawn.mock.callCount(), 0);
   },
 );
+
+test("the Job Object launcher refuses a non-boolean streams option before any spawn", async (t) => {
+  const spawn = t.mock.fn(() => assert.fail("Unexpected spawn."));
+  await assert.rejects(
+    launchJobProcess("C:\\Windows\\System32\\PING.EXE", [], {
+      cwd: "C:\\",
+      env: {},
+      streams: "pipe",
+      spawn,
+    }),
+    TypeError,
+  );
+  assert.equal(spawn.mock.callCount(), 0);
+});
 
 test("Windows command lines follow the C runtime quoting rules", () => {
   const program = "C:\\tool.exe";
@@ -469,6 +485,245 @@ test(
   },
 );
 
+const STREAM_NAME =
+  /^\\\\\.\\pipe\\agent-runner-([0-9a-f]{32})-(stdin|stdout|stderr)$/u;
+const ALL_MANUAL = { stdin: "manual", stdout: "manual", stderr: "manual" };
+const stopRefusal = line({
+  type: "refused",
+  stage: "job",
+  error: 0,
+  reason: "stop",
+});
+// A retirement receipt of the never-released primary.
+const unreleasedReceipt = {
+  ...primaryReceipt({ exitCode: 0x4a4f4221, exitedBeforeStop: false }),
+  resume: "not-attempted",
+};
+const launchStreams = (onCommand, connector) =>
+  launchWithHost(onCommand, { streams: true, connect: connector.connect });
+const allDestroyed = (sockets) =>
+  Object.values(sockets).every((socket) => socket.destroyed);
+const withReceipt = (stage) => (error) => {
+  assert.ok(setupFailure(stage)(error), error);
+  assert.deepEqual(error.retirement, unreleasedReceipt);
+  return true;
+};
+
+test(
+  "a stream launch confirms after three connections and hands them off at custody",
+  { skip: !windowsX64 },
+  async () => {
+    const settle = (command, finish) =>
+      command === "stop" &&
+      finish(line({ type: "settled", ...unreleasedReceipt }));
+    const ignored = launchInCustody((command, _reply, finish) =>
+      settle(command, finish),
+    );
+    const plain = await ignored.launched;
+    assert.equal(Object.hasOwn(ignored.fake.request, "streams"), false);
+    assert.equal(plain.streams, null);
+    assert.deepEqual(await plain.stop(), unreleasedReceipt);
+
+    const connector = createFakeConnector(ALL_MANUAL);
+    let connectingAtReady;
+    const { launched, commands, fake } = launchStreams(
+      (command, reply, finish) => {
+        if (command === null) reply(line({ type: "ready" }));
+        if (command === "ready") {
+          connectingAtReady = Object.values(connector.sockets).filter(
+            (socket) => socket.connecting,
+          ).length;
+          reply(line(custodyFrame()));
+        }
+        settle(command, finish);
+      },
+      connector,
+    );
+    const sockets = await connector.created;
+    sockets.stdin.complete();
+    sockets.stdout.complete();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(commands.includes("ready"), false);
+    sockets.stderr.complete();
+    const job = await launched;
+    try {
+      assert.equal(connectingAtReady, 0);
+      assert.deepEqual(fake.stdio, ["pipe", "pipe", "ignore"]);
+      const { clientPid, ...names } = fake.request.streams;
+      assert.equal(clientPid, process.pid);
+      const nonces = Object.entries(names).map(([role, name]) => {
+        const match = STREAM_NAME.exec(name);
+        assert.equal(match?.[2], role);
+        return match[1];
+      });
+      assert.deepEqual(Object.keys(names), ["stdin", "stdout", "stderr"]);
+      assert.equal(new Set(nonces).size, 1);
+      assert.deepEqual(connector.calls, [
+        { path: names.stdin, readable: false },
+        { path: names.stdout, writable: false },
+        { path: names.stderr, writable: false },
+      ]);
+      assert.ok(Object.isFrozen(job.streams));
+      for (const role of ["stdin", "stdout", "stderr"])
+        assert.equal(job.streams[role], sockets[role]);
+      // The caller owns the sockets, so closing one no longer retires.
+      sockets.stdout.destroy();
+      await once(sockets.stdout, "close");
+      assert.equal(job.retiring, false);
+      assert.deepEqual(await job.stop(), unreleasedReceipt);
+    } finally {
+      for (const socket of Object.values(sockets)) socket.destroy();
+      await job.close().catch(() => {});
+    }
+  },
+);
+
+test(
+  "stream frames before confirmation are fenced and late connections never confirm",
+  { skip: !windowsX64 },
+  async () => {
+    const connector = createFakeConnector(ALL_MANUAL);
+    let destroyedOnConnect;
+    const { launched, commands } = launchStreams((command, reply, finish) => {
+      if (command === null)
+        reply(line({ type: "ready" }) + line(custodyFrame()));
+      if (command === "stop") {
+        // Retirement has started; only now do the connections complete.
+        for (const socket of Object.values(connector.sockets))
+          socket.complete();
+        destroyedOnConnect = allDestroyed(connector.sockets);
+        finish();
+      }
+    }, connector);
+    await assert.rejects(launched, rejectAt("parent-invalid-frame"));
+    assert.equal(destroyedOnConnect, true);
+    assert.equal(allDestroyed(connector.sockets), true);
+    assert.deepEqual(commands, ["stop"]);
+  },
+);
+
+test(
+  "stream failures before confirmation send stop and never confirm",
+  { skip: !windowsX64 },
+  async () => {
+    for (const [modes, fail] of [
+      [{ stderr: "throw" }],
+      [{ stdout: "fail" }],
+      [
+        ALL_MANUAL,
+        async (sockets, commands) => {
+          // An error alone, with no close, sends stop at once rather than at
+          // the launch deadline.
+          assert.deepEqual(commands, []);
+          sockets.stdout.emit("error", new Error("Synthetic pipe failure."));
+          await new Promise((resolve) => setImmediate(resolve));
+          assert.deepEqual(commands, ["stop"]);
+        },
+      ],
+      [
+        ALL_MANUAL,
+        (sockets) => {
+          // stdin closes after connecting while stderr is still connecting.
+          sockets.stdin.complete();
+          sockets.stdout.complete();
+          sockets.stdin.destroy();
+          sockets.stderr.complete();
+        },
+      ],
+    ]) {
+      const connector = createFakeConnector(modes);
+      const { launched, commands, host } = launchStreams(
+        (command, reply, finish) => {
+          if (command === null) reply(line({ type: "ready" }));
+          if (command === "stop") finish(stopRefusal);
+        },
+        connector,
+      );
+      let hostClosed = false;
+      host.once("close", () => {
+        hostClosed = true;
+      });
+      // Observed before any failure, so an early rejection is never unhandled.
+      const rejected = assert.rejects(
+        launched,
+        (error) =>
+          setupFailure("job")(error) &&
+          error.reason === "stop" &&
+          error.retirement === null &&
+          hostClosed,
+      );
+      if (fail !== undefined) await fail(await connector.created, commands);
+      await rejected;
+      assert.deepEqual(commands, ["stop"]);
+      assert.ok(Object.keys(connector.sockets).length >= 2);
+      assert.equal(allDestroyed(connector.sockets), true);
+    }
+  },
+);
+
+test(
+  "stream losses and refusals after confirmation keep their classified outcomes",
+  { skip: !windowsX64 },
+  async () => {
+    for (const [frames, code, outcome] of [
+      [
+        line(custodyFrame()) + line({ type: "settled", ...unreleasedReceipt }),
+        0,
+        withReceipt("streams"),
+      ],
+      [
+        line({
+          type: "failed",
+          stage: "custody",
+          error: 0,
+          retirement: unreleasedReceipt,
+        }),
+        0,
+        withReceipt("custody"),
+      ],
+      [
+        line({ type: "refused", stage: "limits", error: 5 }),
+        0,
+        (error) => setupFailure("limits")(error) && error.error === 5,
+      ],
+      [
+        line({
+          type: "unsettled",
+          stage: "custody",
+          reason: "unsignaled-member",
+          resume: "not-attempted",
+        }),
+        1,
+        (error) =>
+          rejectAt("parent-missing-descendant-proof")(error) &&
+          error.retirement === undefined,
+      ],
+    ]) {
+      const connector = createFakeConnector();
+      const { launched } = launchStreams((command, reply, finish) => {
+        if (command === null) reply(line({ type: "ready" }));
+        // A payload pipe closes before the host's frame is read.
+        if (command === "ready") connector.sockets.stdout.destroy();
+        if (command === "stop") finish(frames, { code });
+      }, connector);
+      await assert.rejects(launched, outcome);
+      assert.equal(allDestroyed(connector.sockets), true);
+    }
+
+    const connector = createFakeConnector();
+    const { launched } = launchStreams((command, reply, finish) => {
+      if (command === null) reply(line({ type: "ready" }));
+      if (command === "ready")
+        finish(line({ type: "refused", stage: "streams", error: 0 }));
+    }, connector);
+    await assert.rejects(
+      launched,
+      (error) => setupFailure("streams")(error) && error.retirement === null,
+    );
+    assert.equal(allDestroyed(connector.sockets), true);
+  },
+);
+
 // Resolves once the file holds exactly the expected text; never polls.
 function awaitEffect(path, expected, milliseconds) {
   return new Promise((resolve, reject) => {
@@ -627,5 +882,116 @@ test(
       assert.equal(member?.exitedBeforeStop, false);
       assert.equal(member.exitCode, receipt.terminationCode);
     }
+  },
+);
+
+test(
+  "a Windows Job Object stream launch carries directional payload bytes",
+  { skip: process.platform !== "win32", timeout: 120_000 },
+  async (t) => {
+    const windowsDirectory = resolveWindowsDirectory();
+    const fixture = await mkdtemp(join(tmpdir(), "agent-runner-windows-job-"));
+    let job = null;
+    let uncertain = null;
+    // Registered before any I/O. The caller-owned sockets are destroyed
+    // first; the fixture is removed only after verified retirement.
+    t.after(async () => {
+      if (job !== null) {
+        for (const socket of Object.values(job.streams)) socket.destroy();
+        await job.stop().catch((error) => {
+          if (
+            error?.code !== "ERR_WINDOWS_JOB_SETUP" ||
+            error.retirement?.activeProcesses !== 0
+          )
+            uncertain ??= error;
+        });
+      }
+      if (uncertain !== null)
+        throw new Error(
+          `Windows Job Object fixture ${basename(fixture)} retained because retirement is unproven.`,
+          { cause: uncertain },
+        );
+      await rm(fixture, { recursive: true, force: true });
+    });
+    const nonce = randomBytes(16).toString("hex");
+    const payload = [
+      "$ErrorActionPreference = 'Stop'",
+      "$ProgressPreference = 'SilentlyContinue'",
+      `$marker = [Text.Encoding]::ASCII.GetBytes('${nonce}')`,
+      "$diagnostics = [Console]::OpenStandardError()",
+      "$diagnostics.Write($marker, 0, $marker.Length)",
+      "$diagnostics.Flush()",
+      "$output = [Console]::OpenStandardOutput()",
+      "[Console]::OpenStandardInput().CopyTo($output)",
+      "$output.Flush()",
+      "exit 0",
+    ].join("\n");
+    const file = join(
+      windowsDirectory,
+      "System32",
+      "WindowsPowerShell",
+      "v1.0",
+      "powershell.exe",
+    );
+    const args = [
+      "-NoProfile",
+      "-NonInteractive",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-EncodedCommand",
+      Buffer.from(payload, "utf16le").toString("base64"),
+    ];
+    const env = {
+      SystemRoot: windowsDirectory,
+      WINDIR: windowsDirectory,
+      TEMP: fixture,
+      TMP: fixture,
+    };
+    try {
+      job = await launchJobProcess(file, args, {
+        cwd: fixture,
+        env,
+        streams: true,
+      });
+    } catch (error) {
+      if (ownershipDiagnosticFrom(error)?.site !== "launcher-setup")
+        uncertain = error;
+      throw error;
+    }
+
+    const { stdin, stdout, stderr } = job.streams;
+    const input = randomBytes(64 * 1024);
+    const order = [];
+    // The suspended payload cannot read yet, so nothing here is awaited.
+    const written = new Promise((resolve, reject) => {
+      stdin.write(input, (error) => (error ? reject(error) : resolve()));
+    });
+    stdin.end();
+    const collect = (stream) => {
+      const chunks = [];
+      stream.on("data", (chunk) => chunks.push(chunk));
+      return once(stream, "end").then(() => Buffer.concat(chunks));
+    };
+    const completion = Promise.all([
+      written,
+      once(stdin, "finish").then(() => order.push("finish")),
+      collect(stdout),
+      collect(stderr),
+      job.exited.then(() => order.push("exited")),
+    ]);
+    const [, [, , output, diagnostics]] = await Promise.all([
+      job.release(),
+      completion,
+    ]);
+    assert.ok(output.equals(input));
+    assert.equal(diagnostics.toString("latin1"), nonce);
+    assert.deepEqual(order, ["finish", "exited"]);
+
+    const receipt = await job.stop();
+    assert.equal(receipt.resume, "resumed");
+    assert.equal(receipt.activeProcesses, 0);
+    const primary = receipt.members.find((member) => member.id === 0);
+    assert.equal(primary?.exitedBeforeStop, true);
+    assert.equal(primary.exitCode, 0);
   },
 );

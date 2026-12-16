@@ -4,6 +4,8 @@
 // disk. The host emits its kernel32 P/Invoke stubs in memory through the
 // shared prelude, compiles no C# and loads no file. It reads the shared boot
 // evidence but no System-process time, and offers no recovery entry point.
+// Its stdin and stdout carry only control frames; a stream launch's payload
+// bytes use separate host-created named pipes.
 import {
   BOOT_SEQUENCE_SCRIPT,
   kernel32Prelude,
@@ -32,6 +34,10 @@ const HOST_SIGNATURES = {
   GetHandleInformation: ["B", "H", "H"],
   WaitForSingleObject: ["D", "H", "D"],
   CloseHandle: ["B", "H"],
+  CreateNamedPipeW: ["H", "H", "D", "D", "D", "D", "D", "D", "H"],
+  GetNamedPipeInfo: ["B", "H", "H", "H", "H", "H"],
+  GetNamedPipeClientProcessId: ["B", "H", "H"],
+  GetFileType: ["D", "H"],
 };
 
 // Fixed nonzero exit code for every termination request the host makes.
@@ -70,7 +76,12 @@ exit $code
 
 // The host creates no job or process until the parent confirms the ready
 // frame it received. The .NET console stream can hide broken-pipe write
-// errors, so a returned write alone never opens that gate. Custody reports the
+// errors, so a returned write alone never opens that gate. A stream request
+// first creates three single-instance named pipes, each with one fixed
+// direction, and checks them before ready. After the confirmation it requires
+// the parent as each pipe's client, and the target inherits exactly those
+// three server ends as its standard handles. Payload bytes never cross the
+// host's stdin or stdout. Custody reports the
 // suspended primary's identity from its retained handle. After custody it
 // accepts release (once), inspect and stop; stdin EOF counts as stop. After
 // release it reports the primary's exit once with a non-terminal `exited`
@@ -83,6 +94,7 @@ $Marshal = [Runtime.InteropServices.Marshal]
 $Zero = [IntPtr]::Zero
 $FrameLimit = 262144
 $ImageLimit = 2048
+$PipeBufferSize = 65536
 $MaxMembers = ${MAX_JOB_MEMBERS}
 $Limits = [uint32]${JOB_LIMIT_FLAGS}
 $TerminationCode = [uint32]${TERMINATION_CODE}
@@ -218,6 +230,14 @@ function Get-JobProcessIds {
     $ids[$i] = [uint32]($Marshal::ReadInt64($IdListBuffer, 8 + 8 * $i) -band 0xFFFFFFFFL)
   }
   return ,$ids
+}
+
+# Closes every payload server end the host still holds.
+function Close-Pipes {
+  if ($null -eq $Pipes) { return }
+  foreach ($role in @($Pipes.Keys)) {
+    if ($Pipes[$role] -ne $Zero) { Close-Native $Pipes[$role]; $Pipes[$role] = $Zero }
+  }
 }
 
 function Add-Unverified { if ($S.unverified -lt 2147483647) { $S.unverified += 1 } }
@@ -381,6 +401,7 @@ $Thread = $Zero
 $PrimaryId = [uint32]0
 $AttributeList = $Zero
 $AttributesReady = $false
+$Pipes = $null
 try {
   $AccountingBuffer = New-Buffer $Sizes.Accounting
   $IdListBuffer = New-Buffer $Sizes.ProcessIdList
@@ -399,7 +420,31 @@ try {
   $Request = ConvertFrom-Json -InputObject $line
   $fields = @($Request.PSObject.Properties | ForEach-Object { $_.Name })
   foreach ($field in $fields) {
-    if ($field -cnotin @('file', 'commandLine', 'cwd', 'env', 'testFailure')) { throw 'Unexpected request field.' }
+    if ($field -cnotin @('file', 'commandLine', 'cwd', 'env', 'streams', 'testFailure')) { throw 'Unexpected request field.' }
+  }
+  $PipeRequest = $null
+  if ($fields -ccontains 'streams') {
+    $PipeRequest = $Request.streams
+    if ($PipeRequest -isnot [Management.Automation.PSCustomObject]) { throw 'Invalid streams.' }
+    $streamFields = @($PipeRequest.PSObject.Properties | ForEach-Object { $_.Name })
+    if ($streamFields.Count -ne 4) { throw 'Invalid streams.' }
+    foreach ($field in $streamFields) {
+      if ($field -cnotin @('stdin', 'stdout', 'stderr', 'clientPid')) { throw 'Invalid streams.' }
+    }
+    # Every name carries its own role and one shared nonce.
+    $nonce = $null
+    foreach ($role in @('stdin', 'stdout', 'stderr')) {
+      $name = $PipeRequest.$role
+      Assert-Text $name
+      if (-not ($name -cmatch ('^\\\\\.\\pipe\\agent-runner-([0-9a-f]{32})-' + $role + '\z'))) { throw 'Invalid stream name.' }
+      if ($null -ne $nonce -and $Matches[1] -cne $nonce) { throw 'Invalid stream name.' }
+      $nonce = $Matches[1]
+    }
+    $ClientPid = $PipeRequest.clientPid
+    if (($ClientPid -isnot [int] -and $ClientPid -isnot [long]) -or $ClientPid -lt 1 -or $ClientPid -gt 4294967295) {
+      throw 'Invalid client PID.'
+    }
+    $ClientPid = [uint32]$ClientPid
   }
   $TestFailure = $null
   if ($fields -ccontains 'testFailure') { $TestFailure = $Request.testFailure }
@@ -418,12 +463,60 @@ try {
     if ($entry.IndexOf('=') -lt 1) { throw 'Invalid environment entry.' }
   }
 
+  # A pipe failure throws before any frame, so the parent sees no target.
+  if ($null -ne $PipeRequest) {
+    $Pipes = [ordered]@{ stdin = $Zero; stdout = $Zero; stderr = $Zero }
+    # An inheritable SECURITY_ATTRIBUTES with a null security descriptor.
+    $SecurityBuffer = New-Buffer 24
+    $Marshal::WriteInt32($SecurityBuffer, 0, 24)
+    $Marshal::WriteInt32($SecurityBuffer, 16, 1)
+    foreach ($role in @($Pipes.Keys)) {
+      # FILE_FLAG_FIRST_PIPE_INSTANCE with PIPE_ACCESS_INBOUND for stdin and
+      # PIPE_ACCESS_OUTBOUND for stdout and stderr. The server end of stdin
+      # only reads; the others only write.
+      $access = [uint32]0x80002
+      if ($role -ceq 'stdin') { $access = [uint32]0x80001 }
+      $name = $Marshal::StringToHGlobalUni($PipeRequest.$role)
+      try {
+        # Byte type, byte read mode, waiting mode and PIPE_REJECT_REMOTE_CLIENTS.
+        $call = Invoke-Native CreateNamedPipeW $name $access 8 1 $PipeBufferSize $PipeBufferSize 0 $SecurityBuffer
+      } finally {
+        $Marshal::FreeHGlobal($name)
+      }
+      if ($call[0] -eq $Zero -or $call[0] -eq [IntPtr]::new(-1)) { throw 'Payload pipe creation failed.' }
+      $Pipes[$role] = $call[0]
+      # GetNamedPipeInfo needs GENERIC_READ, or GENERIC_WRITE with
+      # FILE_READ_ATTRIBUTES, and CreateNamedPipeW grants an outbound server
+      # end only GENERIC_WRITE. Check only the inbound stdin end with
+      # GetNamedPipeInfo. Buffer sizes are advisory requests and are never
+      # compared. Check outbound ends only with GetFileType, which needs no
+      # access right.
+      if ($role -ceq 'stdin') {
+        $call = Invoke-Native GetNamedPipeInfo $Pipes[$role] $ScratchBuffer $Zero $Zero ([IntPtr]::Add($ScratchBuffer, 4))
+        if ($call[0] -eq 0 -or (Read-UInt32 $ScratchBuffer 0) -ne 1 -or
+          (Read-UInt32 $ScratchBuffer 4) -ne 1) {
+          throw 'Unexpected payload pipe.'
+        }
+      } elseif ((Invoke-Native GetFileType $Pipes[$role])[0] -ne 3) {
+        throw 'Unexpected payload pipe.'
+      }
+    }
+  }
+
   Send-Frame ([ordered]@{ type = 'ready' })
 
   # Only the parent's confirmation proves that ready was delivered.
   $confirmation = Read-Command
   if ($null -eq $confirmation -or $confirmation -ceq 'stop') { Send-Stopped 'job'; return }
   if ($confirmation -cne 'ready') { throw 'Invalid command.' }
+  if ($null -ne $Pipes) {
+    # One instance per name, so a matching client is the only peer.
+    foreach ($role in @($Pipes.Keys)) {
+      $call = Invoke-Native GetNamedPipeClientProcessId $Pipes[$role] $ScratchBuffer
+      if ($call[0] -eq 0) { Send-Refused 'streams' $call[1]; return }
+      if ((Read-UInt32 $ScratchBuffer 0) -ne $ClientPid) { Send-Refused 'streams' 0; return }
+    }
+  }
   $call = Invoke-Native CreateJobObjectW $Zero $Zero
   if ($call[0] -eq $Zero) { Send-Refused 'job' $call[1]; return }
   $Job = $call[0]
@@ -445,15 +538,17 @@ try {
 
   if ($TestFailure -ceq 'before-create') { Send-Refused 'create' 0; return }
 
+  $AttributeCount = 1
+  if ($null -ne $Pipes) { $AttributeCount = 2 }
   $SizeOut = [IntPtr]::Add($ScratchBuffer, 8)
-  $call = Invoke-Native InitializeProcThreadAttributeList $Zero 1 0 $SizeOut
+  $call = Invoke-Native InitializeProcThreadAttributeList $Zero $AttributeCount 0 $SizeOut
   $attributeSize = $Marshal::ReadInt64($SizeOut)
   if ($call[0] -ne 0 -or $call[1] -ne 122 -or $attributeSize -le 0 -or $attributeSize -gt 4096) {
     Send-Refused 'create' $call[1]
     return
   }
   $AttributeList = New-Buffer ([int]$attributeSize)
-  $call = Invoke-Native InitializeProcThreadAttributeList $AttributeList 1 0 $SizeOut
+  $call = Invoke-Native InitializeProcThreadAttributeList $AttributeList $AttributeCount 0 $SizeOut
   if ($call[0] -eq 0) { Send-Refused 'create' $call[1]; return }
   $AttributesReady = $true
   $Marshal::WriteIntPtr($JobListBuffer, 0, $Job)
@@ -462,6 +557,24 @@ try {
   if ($call[0] -eq 0) { Send-Refused 'create' $call[1]; return }
   $Marshal::WriteInt32($StartupBuffer, 0, $Sizes.StartupInfoEx)
   $Marshal::WriteIntPtr($StartupBuffer, 104, $AttributeList)
+  # Only listed handles are inherited, so the job handle and the control
+  # pipes never are.
+  $Inherit = 0
+  if ($null -ne $Pipes) {
+    $HandleListBuffer = New-Buffer 24
+    $Marshal::WriteIntPtr($HandleListBuffer, 0, $Pipes.stdin)
+    $Marshal::WriteIntPtr($HandleListBuffer, 8, $Pipes.stdout)
+    $Marshal::WriteIntPtr($HandleListBuffer, 16, $Pipes.stderr)
+    # PROC_THREAD_ATTRIBUTE_HANDLE_LIST with exactly the three server ends.
+    $call = Invoke-Native UpdateProcThreadAttribute $AttributeList 0 ([IntPtr]0x20002) $HandleListBuffer ([IntPtr]24) $Zero $Zero
+    if ($call[0] -eq 0) { Send-Refused 'create' $call[1]; return }
+    # STARTF_USESTDHANDLES, then hStdInput, hStdOutput and hStdError.
+    $Marshal::WriteInt32($StartupBuffer, 60, 0x100)
+    $Marshal::WriteIntPtr($StartupBuffer, 80, $Pipes.stdin)
+    $Marshal::WriteIntPtr($StartupBuffer, 88, $Pipes.stdout)
+    $Marshal::WriteIntPtr($StartupBuffer, 96, $Pipes.stderr)
+    $Inherit = 1
+  }
 
   $block = [string][char]0
   if ($Environment.Count -gt 0) {
@@ -477,11 +590,13 @@ try {
     $strings.Add($Marshal::StringToHGlobalUni($Request.commandLine))
     $strings.Add($Marshal::StringToHGlobalUni($block))
     $strings.Add($Marshal::StringToHGlobalUni($Request.cwd))
-    $call = Invoke-Native CreateProcessW $strings[0] $strings[1] $Zero $Zero 0 $flags $strings[2] $strings[3] $StartupBuffer $ProcessBuffer
+    $call = Invoke-Native CreateProcessW $strings[0] $strings[1] $Zero $Zero $Inherit $flags $strings[2] $strings[3] $StartupBuffer $ProcessBuffer
   } finally {
     $null = Invoke-Native DeleteProcThreadAttributeList $AttributeList
     $AttributesReady = $false
     foreach ($pointer in $strings) { $Marshal::FreeHGlobal($pointer) }
+    # Payload EOF then depends only on job members.
+    Close-Pipes
   }
   if ($call[0] -eq 0) { Send-Refused 'create' $call[1]; return }
   $Process = $Marshal::ReadIntPtr($ProcessBuffer, 0)
@@ -531,6 +646,7 @@ try {
   foreach ($member in $Members) { Close-Native $member.handle }
   if ($Port -ne $Zero) { Close-Native $Port }
   if ($Job -ne $Zero) { Close-Native $Job }
+  Close-Pipes
   foreach ($pointer in $Buffers) { $Marshal::FreeHGlobal($pointer) }
 }
 `.trim();

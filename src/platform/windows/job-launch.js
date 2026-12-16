@@ -2,8 +2,13 @@
 // native host on inbox Windows PowerShell from the kernel-resolved Windows
 // directory and validates every host frame. It never infers cleanup from PID
 // absence, a snapshot or an unsuccessful probe. It reports the custody
-// identity but adds no owner registration or recovery proof.
+// identity but adds no owner registration or recovery proof. A stream launch
+// connects to three host-created named pipes, separate from the host's
+// control stdio and from retirement classification, and hands the sockets to
+// the caller at custody without ever reading or writing them.
 import { spawn as spawnChild } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { connect as connectPipe } from "node:net";
 
 import { createOwnershipDiagnostic } from "../ownership-diagnostic.js";
 import {
@@ -31,6 +36,7 @@ const MAX_UNVERIFIED = 2 ** 31 - 1;
 const ABSOLUTE_PATH = /^(?:[A-Za-z]:\\|\\\\[^\\?.][^\\]*\\[^\\]+)/u;
 const TEST_FAILURES = new Set([undefined, "before-create", "after-create"]);
 const SETUP_STAGES = new Set(["job", "limits", "create"]);
+const STREAM_ROLES = ["stdin", "stdout", "stderr"];
 const INVALID = "parent-invalid-frame";
 const UNPROVEN = "parent-missing-descendant-proof";
 const CUSTODY_FIELDS = [
@@ -171,7 +177,18 @@ function environmentEntries(env) {
     .map(([, entry]) => entry);
 }
 
-function jobRequest(file, args, { cwd, env, testFailure }) {
+// One nonce names all three pipes; each name ends with its role.
+function streamNames() {
+  const nonce = randomBytes(16).toString("hex");
+  return Object.fromEntries(
+    STREAM_ROLES.map((role) => [
+      role,
+      `\\\\.\\pipe\\agent-runner-${nonce}-${role}`,
+    ]),
+  );
+}
+
+function jobRequest(file, args, { cwd, env, streams, testFailure }) {
   const commandLine = quoteWindowsCommandLine(absolutePath(file, "file"), args);
   if (commandLine.length > COMMAND_LINE_LIMIT)
     throw new TypeError("The command line exceeds the Windows limit.");
@@ -183,6 +200,9 @@ function jobRequest(file, args, { cwd, env, testFailure }) {
     commandLine,
     cwd,
     env: environmentEntries(env),
+    ...(streams
+      ? { streams: { ...streamNames(), clientPid: process.pid } }
+      : {}),
     ...(testFailure === undefined ? {} : { testFailure }),
   };
 }
@@ -211,16 +231,27 @@ function frozenRetirement(retirement) {
 export async function launchJobProcess(
   file,
   args,
-  { cwd, env, spawn = spawnChild, testFailure } = {},
+  {
+    cwd,
+    env,
+    streams = false,
+    spawn = spawnChild,
+    connect = connectPipe,
+    testFailure,
+  } = {},
 ) {
+  if (typeof streams !== "boolean")
+    throw new TypeError("streams must be a boolean.");
   if (process.platform !== "win32" || process.arch !== "x64")
     throw unverifiable(
       "Windows Job Object launch requires a Windows x64 host.",
       "launcher-setup",
     );
-  const request = jobRequest(file, args, { cwd, env, testFailure });
+  const request = jobRequest(file, args, { cwd, env, streams, testFailure });
   if (typeof spawn !== "function")
     throw new TypeError("spawn must be a function.");
+  if (typeof connect !== "function")
+    throw new TypeError("connect must be a function.");
   let host;
   try {
     host = resolveWindowsPowerShell();
@@ -255,10 +286,10 @@ export async function launchJobProcess(
       { cause },
     );
   }
-  return superviseHost(child, request);
+  return superviseHost(child, request, connect);
 }
 
-function superviseHost(child, request) {
+function superviseHost(child, request, connect) {
   // Preserve a BOM so the JSON parser rejects it as invalid frame syntax.
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   const known = new Map();
@@ -273,7 +304,13 @@ function superviseHost(child, request) {
   let streamFailed = false;
   let killed = false;
   let invalidSite = null;
-  let ready = false;
+  // The host's ready frame was accepted; the parent then confirms it.
+  let readyReceived = false;
+  let confirmed = false;
+  // Launcher-owned payload sockets by role until custody hands them off.
+  const sockets = request.streams === undefined ? null : new Map();
+  let streamLoss = null;
+  let handedOff = false;
   let custodyPid = null;
   let terminal = null;
   let releaseSent = false;
@@ -315,6 +352,11 @@ function superviseHost(child, request) {
     entry.resolve(value);
   }
 
+  function destroySockets() {
+    if (sockets === null || handedOff) return;
+    for (const { socket } of sockets.values()) socket.destroy();
+  }
+
   // The exchange cannot complete: retire first, then reject with the
   // classified outcome.
   function abandon() {
@@ -325,16 +367,96 @@ function superviseHost(child, request) {
       return;
     }
     clearTimeout(entry.timer);
+    const reject = (error) => {
+      destroySockets();
+      entry.reject(error);
+    };
     retire().then(
       () =>
-        entry.reject(
+        reject(
           unverifiable(
             "The Windows Job Object host did not complete the exchange.",
             INVALID,
           ),
         ),
+      reject,
+    );
+  }
+
+  // The single rejection path for a payload stream lost before the handoff.
+  // A late custody frame then only validates the receipt; the launch rejects
+  // once retirement settles.
+  function loseStreams(cause) {
+    if (handedOff || streamLoss !== null) return;
+    streamLoss = cause;
+    destroySockets();
+    const entry = pending;
+    pending = null;
+    if (entry !== null) clearTimeout(entry.timer);
+    const retired = retire();
+    if (entry === null) return;
+    retired.then(
+      (receipt) =>
+        entry.reject(
+          setupError("A Windows payload stream was lost before custody.", {
+            stage: "streams",
+            retirement: receipt,
+            cause,
+          }),
+        ),
       entry.reject,
     );
+  }
+
+  const live = ({ socket, connected }) =>
+    connected && !socket.connecting && !socket.destroyed;
+
+  // Writes the confirmation the host waits for before creating anything.
+  function confirm() {
+    if (confirmed || stopSent || retiring) return;
+    if (
+      sockets !== null &&
+      (streamLoss !== null ||
+        sockets.size !== STREAM_ROLES.length ||
+        ![...sockets.values()].every(live))
+    )
+      return;
+    confirmed = true;
+    child.stdin.write("ready\n", () => {});
+  }
+
+  // Stdin only writes and the outputs only read, matching the server ends.
+  function connectStreams() {
+    for (const role of STREAM_ROLES) {
+      if (streamLoss !== null) return;
+      let socket;
+      try {
+        socket = connect({
+          path: request.streams[role],
+          ...(role === "stdin" ? { readable: false } : { writable: false }),
+        });
+      } catch (cause) {
+        return loseStreams(cause);
+      }
+      const entry = {
+        socket,
+        connected: false,
+        onError: (error) => loseStreams(error),
+        onClose: () =>
+          loseStreams(new Error(`The Windows payload ${role} stream closed.`)),
+      };
+      sockets.set(role, entry);
+      // The passive observer outlives the handoff.
+      socket.on("error", () => {});
+      socket.on("error", entry.onError);
+      socket.on("close", entry.onClose);
+      socket.once("connect", () => {
+        entry.connected = true;
+        // A connection that completes after retirement starts never confirms.
+        if (retiring || streamLoss !== null) socket.destroy();
+        else confirm();
+      });
+    }
   }
 
   function invalid(site) {
@@ -544,7 +666,10 @@ function superviseHost(child, request) {
         frame.reason === "stop";
       if (
         !(stopped || exact(frame, ["type", "stage", "error"])) ||
-        !SETUP_STAGES.has(frame.stage) ||
+        !(
+          SETUP_STAGES.has(frame.stage) ||
+          (frame.stage === "streams" && sockets !== null)
+        ) ||
         !isUint32(frame.error)
       )
         return invalid(INVALID);
@@ -567,10 +692,33 @@ function superviseHost(child, request) {
       }
       custodyPid = frame.pid;
       known.set(0, custodyPid);
+      // After a stream loss or once retirement has started, custody only
+      // validates the later receipt.
+      if (streamLoss !== null || retiring) return;
+      if (sockets !== null) {
+        if (![...sockets.values()].every(live))
+          return loseStreams(
+            new Error("A Windows payload stream was not live at custody."),
+          );
+        handedOff = true;
+        for (const { socket, onError, onClose } of sockets.values()) {
+          socket.off("error", onError);
+          socket.off("close", onClose);
+        }
+      }
+      const streams =
+        sockets === null
+          ? null
+          : Object.freeze(
+              Object.fromEntries(
+                STREAM_ROLES.map((role) => [role, sockets.get(role).socket]),
+              ),
+            );
       return settlePending(
         Object.freeze({
           pid: custodyPid,
           identity,
+          streams,
           exited: exitReported,
           settled,
           get retiring() {
@@ -678,12 +826,14 @@ function superviseHost(child, request) {
       Array.isArray(frame)
     )
       return invalid(INVALID);
-    if (!ready) {
+    if (!readyReceived) {
       if (exact(frame, ["type"]) && frame.type === "ready") {
-        ready = true;
+        readyReceived = true;
         // The host creates nothing until this confirmation of a received
-        // ready frame; after stop it is never sent.
-        if (!stopSent) child.stdin.write("ready\n", () => {});
+        // ready frame; after stop it is never sent. A stream launch first
+        // needs all three connections.
+        if (sockets === null) confirm();
+        else if (!stopSent && !retiring) connectStreams();
         return;
       }
       // The bootstrap refusal must be the sole frame.
@@ -697,6 +847,16 @@ function superviseHost(child, request) {
         return finish(frame);
       return invalid(INVALID);
     }
+    // Before the confirmation the host can only acknowledge a stop.
+    if (
+      !confirmed &&
+      !(
+        frame.type === "refused" &&
+        frame.stage === "job" &&
+        frame.reason === "stop"
+      )
+    )
+      return invalid(INVALID);
     if (custodyPid === null) return handleSetupFrame(frame);
     handleCommandFrame(frame);
   }

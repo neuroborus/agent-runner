@@ -7,6 +7,16 @@ remain in the owning documentation.
 
 ## 2026-12-16
 
+- **The private Windows Job Object launcher separates payload and control I/O.**
+  Three named pipes enforce the direction of each payload stream in the kernel.
+  Keeping payload I/O off the host's control channel lets retirement depend on
+  host close, complete control output and a valid receipt. An explicit handle
+  list limits inheritance to the three payload handles. The public adapter
+  still admits only ignored streams. Native acceptance remains pending for the
+  operator on the exact committed revision.
+  [Windows Job Object launcher](docs/architecture/runtime-ownership.md#windows-job-object-launcher) ·
+  [Operator native acceptance](docs/testing/native-acceptance.md#windows-owned-process-acceptance)
+
 - **Windows registers and retires owned jobs with generation-bound evidence.**
   The adapter gates release on durable registration of the suspended target.
   It keeps verified retirement receipts for unconfirmed clears and can
