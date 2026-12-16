@@ -396,12 +396,13 @@ spawn. Otherwise it binds inbox Windows PowerShell like the
 [Job Object launcher](#windows-job-object-launcher), passes the shared
 bootstrap through `-EncodedCommand` and sends the host script over stdin. The
 script's prelude holds the kernel32 `IsWow64Process2`, `CloseHandle`,
-`GetFileInformationByHandleEx`, `GetFinalPathNameByHandleW` and
-`GetVolumeInformationByHandleW` stubs and the ntdll `NtCreateFile` stub. After
+`GetFileInformationByHandleEx`, `GetFinalPathNameByHandleW`,
+`GetVolumeInformationByHandleW` and `ReadFile` stubs and the ntdll `NtCreateFile` stub. After
 the architecture check, the host asserts the documented x64 sizes of
 `OBJECT_ATTRIBUTES`, `UNICODE_STRING`, `IO_STATUS_BLOCK`, `FILE_BASIC_INFO`,
-`FILE_STANDARD_INFO` and `FILE_ID_INFO`, and the 88-byte `FileName` offset
-of `FILE_ID_EXTD_DIR_INFO`.
+`FILE_STANDARD_INFO`, `FILE_ID_INFO` and the 32-byte `OVERLAPPED`. It also
+asserts the 88-byte `FileName` offset of `FILE_ID_EXTD_DIR_INFO` and the
+24-byte `StreamName` offset of `FILE_STREAM_INFO`.
 
 The host's first frame is `{"type":"ready","build":…}` or a refusal in the
 bootstrap's exact four-field shape
@@ -493,11 +494,12 @@ the adapter index or any product path imports it.
 returns `openDirectory(path)`, `openFile(path, options)`, `verify()`, `close()`
 and `retired`; `close()` and `retired` are the session's own. A directory
 anchor offers `stat()`, `list()`, `openDirectory(name)`, `openFile(name, options)`,
-`metadata(name)` and `close()`. A file anchor offers `stat()` and `close()`.
-`options` accepts only the test-only `testFault: "share-delete"`, a closed set
-like the Job launcher's `testFailure`. It adds `FILE_SHARE_DELETE` to that one
-file anchor, so native tests can rebind its name deterministically. It opens no
-gate, and no production caller uses it.
+`metadata(name)` and `close()`. A file anchor offers `stat()`,
+`read({ maxBytes, links })` and `close()`. File-open options accept the
+test-only `testFault` values `share-delete` and `rebound-name`. Only
+`share-delete` adds `FILE_SHARE_DELETE` to the file anchor. `rebound-name`
+redirects only the terminal read name probe to `<name>.rebound`, with the
+held path, handle and observation unchanged.
 
 A path is a drive-rooted `X:\…` path with `\` separators, and its drive letter
 is sent uppercase. A relative `name` is exactly one component. Every component
@@ -548,6 +550,13 @@ reply expectation to the session:
   `{id,type:"page",cursor,entries,observation}` or refuse with `changed` or
   `limit`. Nonterminal pages contain entries and a null observation. The
   terminal page carries a directory observation and can be empty.
+- `{id,type:"read",anchor,maxBytes,links}` starts a read on a live file anchor.
+  `{id,type:"read-next",cursor}` continues a live read. Both reply
+  `{id,type:"chunk",cursor,data,observation,digest}` or refuse with `changed`,
+  `limit`, `streams` or `links`. Data uses base64. Nonterminal chunks carry
+  exactly 65,536 decoded bytes with null observation and digest fields.
+  Terminal chunks carry 0–65,536 decoded bytes, a file observation and a
+  lowercase hex SHA-256 digest.
 - `{id,type:"release",anchor}` replies only `{id,type:"released"}`.
 - `{id,type:"verify"}` replies `{id,type:"verified"}` or refuses with
   `changed`.
@@ -557,9 +566,11 @@ ordinally, so ignorable code units such as U+0000 never match: `kind` is the
 string `directory` or `file`; `drive` is one letter `A`–`Z`; `components` is an
 actual array of strings, never a scalar, each passing the grammar; `name`
 passes the grammar; `parent` names a live directory anchor; `anchor` names a
-live anchor of the required kind; `cursor` names a live listing. The last
-three values are integers. The `testFault` value is exactly `share-delete`
-and requires `kind` `file`. A violation is the fatal `protocol` failure above.
+live anchor of the required kind; `cursor` names a live operation of the
+requested type. Those three values are integers. `maxBytes` is an integer from
+0 to 9,007,199,254,740,991, and `links` is exactly `single` or `any`.
+`testFault` must be a supported fault and requires `kind` `file`. A violation
+is the fatal `protocol` failure above.
 A refusal is a `{id,type:"refused",reason}` reply that leaves the host running
 and its exit code unchanged. Dispatch runs in its own `try`, and each
 operation releases its temporary handles in a `finally`. Any exception during
@@ -581,7 +592,7 @@ skips share checks for attribute-only handles: directories use
 `FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE`, and
 files use `FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE`. The share mode
 is `FILE_SHARE_READ | FILE_SHARE_WRITE`, with delete sharing only under the
-test fault. Each traversed component and the anchor must have no reparse
+`share-delete` fault. Each traversed component and the anchor must have no reparse
 attribute (`reparse-point`), must have its parent's
 `FileIdInfo.VolumeSerialNumber` (`volume`), and must have a normalized DOS
 final path exactly equal to the requested path, comparing only the drive
@@ -671,6 +682,51 @@ volume and final-path checks, and compare the opened anchor's `stat().ino`
 with the listed `ino` to bind the entry. `metadata(name)` remains the
 no-follow observation of a single admissible name.
 
+`read()` checks the name binding with a no-follow, attribute-only probe
+relative to the held parent. The probe must find the same non-reparse volume
+and FileId. The guard then checks the held identity and final path as in
+`stat()`. Either failure refuses `changed`. Next it checks the stream set and
+link policy, in that order. `single` requires exactly one link and refuses
+`links` otherwise. `any` allows hard links and reports the count in
+`stats.nlink`. The initial `EndOfFile` must fit in `maxBytes` before the host
+consumes data.
+
+The stream probe queries `FileStreamInfo` (7) in a zeroed 4 KiB buffer.
+Each 24-byte record header and its nonempty, even-length UTF-16 name must fit
+in the buffer. A nonzero next offset must be 8-byte aligned, span the header
+and name, and leave room for the next header. Malformed records and
+unexpected native failures are fatal `protocol`. Only one stream named
+exactly `::$DATA` is accepted. Other sets and `ERROR_MORE_DATA` refuse
+`streams`.
+
+Each read cursor keeps its byte offset and incremental
+`SHA256CryptoServiceProvider` hash. `ReadFile` uses that offset in an explicit
+`OVERLAPPED` on the original held handle. Short successful reads continue
+until the chunk fills or EOF is observed through zero-byte success or
+`ERROR_HANDLE_EOF` (38). Each call requests at most the space left in the
+65,536-byte chunk and the remaining allowance through `maxBytes + 1`. The
+first excess byte refuses `limit`, which also bounds consumption if the
+file grows. An exact chunk multiple ends with an empty terminal chunk after
+the EOF probe.
+
+At EOF the host repeats the guard with the same link policy and requires the
+consumed byte count and terminal observation JSON to match the initial size
+and observation. A mismatch refuses `changed`. On success, the terminal
+frame carries the matched observation and digest of the bytes read. The host
+disposes of the hash and drops the cursor on completion, refusal, anchor
+release, host close, EOF or failure.
+
+The client checks closure and session acceptance before every request. It
+validates the exact options once before the first frame and throws
+`TypeError` on invalid options. It verifies the exact reply keys, a stable
+nonnegative safe-integer cursor, canonical base64, chunk lengths, the
+running byte limit and paired terminal evidence. The terminal observation
+must describe a file of the returned size and satisfy the requested link
+policy. The digest must equal the client's SHA-256 over the returned bytes.
+An invalid frame is fatal `protocol`. A successful read returns frozen
+`{ bytes, stats }`, with `bytes` as a Buffer and `stats` from the matched
+observation.
+
 `verify()` runs two separate steps over every held component. The held-object
 step re-queries each handle and requires the recorded FileId, volume,
 non-reparse state and link count; the final path is deliberately not part of
@@ -680,7 +736,7 @@ parent, the drive root through `\??\X:\`, with the same probe as
 the same volume and FileId. Any difference, or a missing name, refuses with
 `changed`. That refusal is not fatal, and the session stays usable.
 
-Content reads, ADS coverage, and Workspace or Git integration remain deferred,
+Read verification and Workspace or Git integration remain deferred,
 and product admission stays closed.
 Operator acceptance is the
 [Windows filesystem anchor acceptance](../testing/native-acceptance.md#windows-filesystem-anchor-acceptance).

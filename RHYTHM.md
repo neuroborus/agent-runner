@@ -7,6 +7,16 @@ remain in the owning documentation.
 
 ## 2026-12-16
 
+- **Windows file anchors read within a caller-supplied byte limit.** Each
+  cursor reads through the original held handle at explicit offsets and
+  hashes the returned bytes. The initial and terminal guards bind the name
+  to the held identity, require the unnamed data stream and enforce the
+  requested link policy. The client verifies the byte count, terminal
+  observation and digest before returning the bytes. Read verification and
+  Workspace or Git integration remain deferred. Native acceptance is pending
+  for the resulting commit SHA.
+  [Windows filesystem anchors](docs/architecture/windows-platform.md#windows-filesystem-anchors)
+
 - **Windows directory anchors list through separate held handles.** Each
   listing has its own enumeration position, bounded pages and a terminal
   observation matched to the one taken before enumeration. It preserves

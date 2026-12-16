@@ -3,9 +3,12 @@
 // name cannot be deleted or renamed away, and it reports identities that
 // `verify()` can rebind to their names. The adapter index does not export it,
 // and it has no product consumer.
+import { createHash } from "node:crypto";
+
 import {
   anchorError,
   LISTING_LIMIT,
+  READ_CHUNK,
   startWindowsFilesystemHost,
 } from "./filesystem-host.js";
 
@@ -39,8 +42,8 @@ const OPEN_REFUSALS = Object.freeze([
   "file-system",
   "denied",
 ]);
-// Test-only faults. `share-delete` adds FILE_SHARE_DELETE to one file anchor.
-const TEST_FAULTS = new Set(["share-delete"]);
+// Test-only faults scoped to one file anchor.
+const TEST_FAULTS = new Set(["share-delete", "rebound-name"]);
 
 // One path component, under the grammar the host's Assert-Component shares.
 function isComponent(value) {
@@ -157,6 +160,26 @@ function faultFields(options = {}) {
     : { testFault: options.testFault };
 }
 
+function readOptions(options) {
+  if (
+    options === null ||
+    typeof options !== "object" ||
+    Array.isArray(options) ||
+    Reflect.ownKeys(options).length !== 2 ||
+    !Object.hasOwn(options, "maxBytes") ||
+    !Object.hasOwn(options, "links")
+  )
+    throw new TypeError("Read options are invalid.");
+  const { maxBytes, links } = options;
+  if (
+    !Number.isSafeInteger(maxBytes) ||
+    maxBytes < 0 ||
+    (links !== "single" && links !== "any")
+  )
+    throw new TypeError("Read options are invalid.");
+  return { maxBytes, links };
+}
+
 // Every operation except `close()` checks its anchor's closure, then the
 // session's acceptance, then its arguments, before writing a request. The
 // session and anchor `close()` promises are memoized.
@@ -213,7 +236,72 @@ export async function openWindowsFilesystem({ signal, spawn, timeouts } = {}) {
       );
       return state.closing;
     };
-    if (kind === "file") return Object.freeze({ stat, close });
+    if (kind === "file") {
+      return Object.freeze({
+        stat,
+        async read(options) {
+          assertOpen(state.closing !== null);
+          const { maxBytes, links } = readOptions(options);
+          const chunks = [];
+          const hash = createHash("sha256");
+          let cursor = null;
+          let total = 0;
+          const expectation = {
+            reply: "chunk",
+            fields: ["cursor", "data", "observation", "digest"],
+            refusals: ["changed", "limit", "streams", "links"],
+            decode: ({ cursor: next, data, observation, digest }) => {
+              if (
+                !Number.isSafeInteger(next) ||
+                next < 0 ||
+                (cursor !== null && next !== cursor) ||
+                typeof data !== "string" ||
+                (observation === null) !== (digest === null)
+              )
+                throw anchorError("protocol");
+              const chunk = Buffer.from(data, "base64");
+              if (
+                chunk.toString("base64") !== data ||
+                chunk.length > READ_CHUNK ||
+                (observation === null && chunk.length !== READ_CHUNK) ||
+                chunk.length > maxBytes - total
+              )
+                throw anchorError("protocol");
+              cursor = next;
+              total += chunk.length;
+              chunks.push(chunk);
+              hash.update(chunk);
+              if (observation === null) return null;
+
+              const stats = decodeObservation(observation);
+              if (
+                !stats.isFile() ||
+                stats.size !== BigInt(total) ||
+                (links === "single" && stats.nlink !== 1n) ||
+                !hex(digest, 64) ||
+                digest !== hash.digest("hex")
+              )
+                throw anchorError("protocol");
+              return stats;
+            },
+          };
+          let stats;
+          do {
+            assertOpen(state.closing !== null);
+            stats =
+              cursor === null
+                ? await host.request(
+                    "read",
+                    { anchor: id, maxBytes, links },
+                    expectation,
+                  )
+                : await host.request("read-next", { cursor }, expectation);
+          } while (stats === null);
+          return Object.freeze({ bytes: Buffer.concat(chunks, total), stats });
+        },
+        close,
+      });
+    }
     return Object.freeze({
       stat,
       async list() {

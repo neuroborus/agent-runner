@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn as spawnChild } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   appendFileSync,
   linkSync,
@@ -24,6 +25,7 @@ import {
 } from "../../src/platform/windows/filesystem.js";
 import {
   LISTING_LIMIT,
+  READ_CHUNK,
   spawnFilesystemHost,
   startWindowsFilesystemHost,
 } from "../../src/platform/windows/filesystem-host.js";
@@ -998,6 +1000,160 @@ test(
   },
 );
 
+test(
+  "fake filesystem reads bound chunks and digests",
+  { skip: !windowsX64 },
+  async () => {
+    const options = { maxBytes: READ_CHUNK + 1, links: "single" };
+    const head = Buffer.alloc(READ_CHUNK, 7);
+    const tail = Buffer.from([8]);
+    const bytes = Buffer.concat([head, tail]);
+    const file = { ...OBSERVATION, links: "1", size: String(bytes.length) };
+    const digest = createHash("sha256").update(bytes).digest("hex");
+    const chunk = (fields) => ({
+      type: "chunk",
+      cursor: 9,
+      data: tail.toString("base64"),
+      observation: file,
+      digest,
+      ...fields,
+    });
+    const first = chunk({
+      data: head.toString("base64"),
+      observation: null,
+      digest: null,
+    });
+
+    async function withReadHost(onRead, run) {
+      const fake = readyHost((request, host) => {
+        const reply = (fields) =>
+          host.reply(line({ id: request.id, ...fields }));
+        switch (request.type) {
+          case "open":
+            return reply({
+              type: "anchor",
+              anchor: request.id,
+              observation: file,
+            });
+          case "stat":
+            return reply({ type: "stat", observation: file });
+          case "release":
+            return reply({ type: "released" });
+          case "close":
+            reply({ type: "closed" });
+            return host.exit(0);
+          default:
+            return onRead(request, reply);
+        }
+      });
+      const filesystem = await openWindowsFilesystem({ spawn: fake.spawn });
+      try {
+        await run(await filesystem.openFile("C:\\file"), fake, filesystem);
+      } finally {
+        await filesystem.close();
+        assert.deepEqual(await filesystem.retired, { verified: true });
+      }
+    }
+
+    const replies = [first, chunk()];
+    await withReadHost(
+      (_, reply) => reply(replies.shift()),
+      async (anchor, fake) => {
+        for (const invalid of [
+          undefined,
+          null,
+          [],
+          {},
+          { maxBytes: 1 },
+          { ...options, extra: true },
+          { ...options, maxBytes: -1 },
+          { ...options, maxBytes: 1.5 },
+          { ...options, maxBytes: Number.MAX_SAFE_INTEGER + 1 },
+          { ...options, maxBytes: "1" },
+          { ...options, links: "single\u0000" },
+        ]) {
+          await assert.rejects(anchor.read(invalid), TypeError);
+        }
+        assert.equal(fake.requests.length, 1);
+        const result = await anchor.read(options);
+        assert.deepEqual(result.bytes, bytes);
+        assert.equal(result.stats.size, BigInt(bytes.length));
+        assert.equal(result.stats.nlink, 1n);
+        assert.ok(Object.isFrozen(result));
+        assert.deepEqual(fake.requests.slice(1), [
+          { id: 2, type: "read", anchor: 1, ...options },
+          { id: 3, type: "read-next", cursor: 9 },
+        ]);
+        await anchor.close();
+        await assert.rejects(anchor.read(null), anchorFailure("closed"));
+        assert.equal(fake.requests.length, 4);
+      },
+    );
+
+    for (const [label, replies, maxBytes = options.maxBytes] of [
+      ["over limit", [first, chunk()], READ_CHUNK],
+      ["short nonterminal chunk", [{ ...first, data: "CA==" }]],
+      ["digest without observation", [chunk({ observation: null })]],
+      ["observation without digest", [first, chunk({ digest: null })]],
+      ["digest mismatch", [first, chunk({ digest: "0".repeat(64) })]],
+      ["noncanonical base64", [first, chunk({ data: "CB==" })]],
+      ["noninteger cursor", [{ ...first, cursor: 1.5 }]],
+      ["changed cursor", [first, chunk({ cursor: 10 })]],
+      ["wrong size", [first, chunk({ observation: { ...file, size: "1" } })]],
+      [
+        "wrong kind",
+        [first, chunk({ observation: { ...file, kind: "directory" } })],
+      ],
+    ]) {
+      const requestCount = 1 + replies.length;
+      await withReadHost(
+        (_, reply) => reply(replies.shift()),
+        async (anchor, fake) => {
+          await assert.rejects(
+            anchor.read({ ...options, maxBytes }),
+            anchorFailure("protocol"),
+            label,
+          );
+          assert.equal(fake.requests.length, requestCount, label);
+          assert.equal(fake.killed, true, label);
+        },
+      );
+    }
+
+    for (const reason of ["changed", "limit", "streams", "links"]) {
+      await withReadHost(
+        (request, reply) =>
+          reply(request.type === "read" ? first : { type: "refused", reason }),
+        async (anchor) => {
+          await assert.rejects(anchor.read(options), anchorFailure(reason));
+          assert.equal((await anchor.stat()).isFile(), true);
+        },
+      );
+    }
+
+    const firstChunk = Promise.withResolvers();
+    await withReadHost(
+      (_, reply) => firstChunk.resolve(() => reply(first)),
+      async (anchor, fake, filesystem) => {
+        const sibling = await filesystem.openFile("C:\\sibling");
+        const pending = assert.rejects(
+          anchor.read(options),
+          anchorFailure("closed"),
+        );
+        const sendChunk = await firstChunk.promise;
+        const closing = anchor.close();
+        sendChunk();
+        await Promise.all([pending, closing]);
+        assert.equal((await sibling.stat()).isFile(), true);
+        assert.deepEqual(
+          fake.requests.slice(2).map(({ type }) => type),
+          ["read", "release", "stat"],
+        );
+      },
+    );
+  },
+);
+
 const renameRefused = (error) =>
   ["EACCES", "EBUSY", "EPERM"].includes(error?.code);
 
@@ -1389,6 +1545,130 @@ test(
 );
 
 test(
+  "Windows anchors read regular files through held handles",
+  { skip: !windowsX64 },
+  (t) =>
+    withAnchorFixture(t, async ({ root, path, start }) => {
+      const filesystem = await start();
+      const base = await filesystem.openDirectory(root);
+      for (const size of [0, 1, READ_CHUNK, 100_000]) {
+        const name = `size-${size}`;
+        const bytes = Buffer.from(
+          Array.from({ length: size }, (_, index) => index % 251),
+        );
+        writeFileSync(path(name), bytes);
+        const file = await base.openFile(name);
+        const options = { maxBytes: size, links: "single" };
+        const reading = file.read(options);
+        const results =
+          size > READ_CHUNK
+            ? await Promise.all([reading, file.read(options)])
+            : [await reading];
+        for (const result of results) {
+          assert.deepEqual(result.bytes, bytes);
+          assert.equal(result.stats.size, BigInt(size));
+          assert.equal(result.stats.nlink, 1n);
+        }
+      }
+
+      writeFileSync(path("original"), "original");
+      linkSync(path("original"), path("link"));
+      const linked = await base.openFile("link");
+      const result = await linked.read({ maxBytes: 8, links: "any" });
+      assert.deepEqual(result.bytes, Buffer.from("original"));
+      assert.equal(result.stats.nlink, 2n);
+      await assert.rejects(
+        linked.read({ maxBytes: 8, links: "single" }),
+        anchorFailure("links"),
+      );
+      await assert.rejects(
+        linked.read({ maxBytes: 7, links: "any" }),
+        anchorFailure("limit"),
+      );
+
+      writeFileSync(path("streams"), "unnamed");
+      writeFileSync(path("streams:extra"), "named");
+      const streamed = await base.openFile("streams");
+      await assert.rejects(
+        streamed.read({ maxBytes: 7, links: "single" }),
+        anchorFailure("streams"),
+      );
+
+      writeFileSync(path("replace"), "held");
+      const replaced = await base.openFile("replace", {
+        testFault: "share-delete",
+      });
+      renameSync(path("replace"), path("moved"));
+      writeFileSync(path("replace"), "replacement");
+      await assert.rejects(
+        replaced.read({ maxBytes: 0, links: "single" }),
+        anchorFailure("changed"),
+      );
+
+      writeFileSync(path("protected"), "held");
+      await base.openFile("protected", { testFault: "rebound-name" });
+      assert.throws(
+        () => renameSync(path("protected"), path("renamed")),
+        renameRefused,
+      );
+    }),
+);
+
+test("Windows reads bound concurrent change", { skip: !windowsX64 }, (t) =>
+  withAnchorFixture(t, async ({ root, path, start }) => {
+    const original = Buffer.alloc(READ_CHUNK, 3);
+    for (const name of ["limited", "grown", "stable"])
+      writeFileSync(path(name), original);
+
+    let mutate;
+    const filesystem = await start({
+      beforeRequest(type) {
+        if (type !== "read-next" || mutate === undefined) return;
+        const action = mutate;
+        mutate = undefined;
+        action();
+      },
+    });
+    const base = await filesystem.openDirectory(root);
+    const single = (maxBytes) => ({ maxBytes, links: "single" });
+    const appended = Buffer.from([4, 5]);
+    const grown = Buffer.concat([original, appended]);
+    for (const [name, maxBytes, reason] of [
+      ["limited", original.length, "limit"],
+      ["grown", grown.length, "changed"],
+    ]) {
+      const file = await base.openFile(name);
+      mutate = () => appendFileSync(path(name), appended);
+      await assert.rejects(file.read(single(maxBytes)), anchorFailure(reason));
+      assert.equal(mutate, undefined);
+      assert.deepEqual((await file.read(single(grown.length))).bytes, grown);
+    }
+
+    const rebound = await base.openFile("stable", {
+      testFault: "rebound-name",
+    });
+    const heldEvidence = async () => {
+      const { dev, ino, nlink, size, birthtimeNs, mtimeNs, ctimeNs } =
+        await rebound.stat();
+      return { dev, ino, nlink, size, birthtimeNs, mtimeNs, ctimeNs };
+    };
+    const before = await heldEvidence();
+    mutate = () => writeFileSync(path("stable.rebound"), original);
+    await assert.rejects(
+      rebound.read(single(original.length)),
+      anchorFailure("changed"),
+    );
+    assert.equal(mutate, undefined);
+    assert.deepEqual(await heldEvidence(), before);
+    const stable = await base.openFile("stable");
+    assert.deepEqual(
+      (await stable.read(single(original.length))).bytes,
+      original,
+    );
+  }),
+);
+
+test(
   "the Windows filesystem host refuses malformed anchor fields before acting",
   { skip: !windowsX64 },
   async (t) => {
@@ -1411,6 +1691,7 @@ test(
       open({ kind: "directory", parent: "1", name: "x" }),
       open({ kind: "directory", parent: 1, name: "x" }),
       open({ ...drive, testFault: "share-delete" }),
+      open({ ...drive, testFault: "rebound-name" }),
       line({ id: 1, type: "list-next", cursor: 9 }),
     ];
     for (let offset = 0; offset < inputs.length; offset += 4) {
@@ -1437,23 +1718,44 @@ test(
       writeFileSync(path("notes.txt"), "notes");
       const components = root.slice(3).split("\\");
       const drive = root[0].toUpperCase();
-      for (const [kind, names, extra] of [
-        ["file", [...components, "notes.txt"], {}],
-        ["directory", components, { extra: null }],
+      const read = { type: "read", anchor: 1, maxBytes: 5, links: "single" };
+      for (const [kind, requests] of [
+        ["file", [{ type: "list", anchor: 1 }]],
+        ["directory", [{ type: "list", anchor: 1, extra: null }]],
+        ["directory", [read]],
+        ["file", [{ ...read, maxBytes: "5" }]],
+        ["file", [{ ...read, maxBytes: Number.MAX_SAFE_INTEGER + 1 }]],
+        ["file", [{ ...read, links: "single\u0000" }]],
+        [
+          "directory",
+          [
+            { type: "list", anchor: 1 },
+            { type: "read-next", cursor: 2 },
+          ],
+        ],
       ]) {
+        const names =
+          kind === "file" ? [...components, "notes.txt"] : components;
         const { output, code } = await raw(
           open({ kind, drive, components: names }) +
-            line({ id: 2, type: "list", anchor: 1, ...extra }),
+            requests
+              .map((fields, index) => line({ id: index + 2, ...fields }))
+              .join(""),
         );
         const frames = output.trimEnd().split("\n").map(JSON.parse);
-        assert.equal(frames.length, 3);
-        const [ready, anchor, failed] = frames;
+        assert.equal(frames.length, requests.length + 2);
+        const [ready, anchor] = frames;
         assert.equal(code, 2);
         assert.deepEqual(ready, READY);
         assert.equal(anchor.type, "anchor");
         assert.equal(anchor.anchor, 1);
         assert.equal(anchor.observation.kind, kind);
-        assert.deepEqual(failed, { type: "failed", reason: "protocol" });
+        if (requests.length === 2) {
+          assert.equal(frames[2].type, "page");
+          assert.equal(frames[2].cursor, 2);
+          assert.equal(frames[2].observation, null);
+        }
+        assert.deepEqual(frames.at(-1), { type: "failed", reason: "protocol" });
       }
     });
   },

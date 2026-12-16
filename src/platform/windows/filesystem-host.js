@@ -19,6 +19,7 @@ import {
 
 const FRAME_LIMIT = 256 * 1024;
 export const LISTING_LIMIT = 100_000;
+export const READ_CHUNK = 65_536;
 // UTF-8 bytes of one request before its LF, shared with the host script.
 const REQUEST_LIMIT = 262_144;
 // Default bounds in milliseconds; `timeouts` may only shorten them.
@@ -36,6 +37,7 @@ const KERNEL32_SIGNATURES = {
   GetFileInformationByHandleEx: ["B", "H", "D", "H", "D"],
   GetFinalPathNameByHandleW: ["D", "H", "H", "D", "D"],
   GetVolumeInformationByHandleW: ["B", "H", "H", "D", "H", "H", "H", "H", "D"],
+  ReadFile: ["B", "H", "H", "D", "H", "H"],
 };
 const NTDLL_SIGNATURES = {
   NtCreateFile: ["D", "H", "D", "H", "H", "H", "D", "D", "D", "D", "H", "D"],
@@ -58,13 +60,16 @@ $Invariant = [Globalization.CultureInfo]::InvariantCulture
 $RequestLimit = ${REQUEST_LIMIT}
 $FrameLimit = ${FRAME_LIMIT}
 $ListingLimit = ${LISTING_LIMIT}
+$ReadChunk = ${READ_CHUNK}
 $DirectoryBufferSize = 32 * 1024
+$StreamBufferSize = 4 * 1024
 
 # Documented x64 sizes, derived from their field layouts.
 $P = [IntPtr]::Size
 $Sizes = @{
   ObjectAttributes = 48; UnicodeString = 16; IoStatusBlock = 16
   BasicInfo = 40; StandardInfo = 24; IdInfo = 24; DirectoryNameOffset = 88
+  Overlapped = 32; StreamNameOffset = 24
 }
 
 ${nativePrelude({ kernel32: KERNEL32_SIGNATURES, ntdll: NTDLL_SIGNATURES })}
@@ -109,6 +114,8 @@ Add-Operation 'metadata' @('parent', 'name')
 Add-Operation 'stat' @('anchor')
 Add-Operation 'list' @('anchor')
 Add-Operation 'list-next' @('cursor')
+Add-Operation 'read' @('anchor', 'maxBytes', 'links')
+Add-Operation 'read-next' @('cursor')
 Add-Operation 'release' @('anchor')
 Add-Operation 'verify' @()
 Add-Operation 'close' @()
@@ -120,6 +127,7 @@ $Escapes = @{ 34 = [char]34; 92 = [char]92; 47 = [char]47; 98 = [char]8; 102 = [
 $Anchors = [Collections.Generic.Dictionary[long, object]]::new()
 $Entries = [Collections.Generic.List[object]]::new()
 $Listings = [Collections.Generic.Dictionary[long, object]]::new()
+$Reads = [Collections.Generic.Dictionary[long, object]]::new()
 $Parse = @{ text = ''; length = 0; index = 0 }
 $Sequence = @{ next = [long]1; anchor = [long]1 }
 
@@ -133,7 +141,9 @@ function Assert-Layout {
     (4 * 8 + 8) -ne $Sizes.BasicInfo -or
     (2 * 8 + 8) -ne $Sizes.StandardInfo -or
     (8 + 16) -ne $Sizes.IdInfo -or
-    $directoryNameOffset -ne $Sizes.DirectoryNameOffset) {
+    $directoryNameOffset -ne $Sizes.DirectoryNameOffset -or
+    (3 * $P + 2 * 4) -ne $Sizes.Overlapped -or
+    (2 * 4 + 2 * 8) -ne $Sizes.StreamNameOffset) {
     throw 'Unexpected x64 structure layout.'
   }
 }
@@ -159,6 +169,8 @@ function Send-Refusal($Id, [string]$Reason) {
 }
 
 function Close-Held {
+  foreach ($read in $Reads.Values) { $read.hash.Dispose() }
+  $Reads.Clear()
   foreach ($listing in $Listings.Values) { Close-Native $listing.handle }
   $Listings.Clear()
   foreach ($entry in $Entries) { Close-Native $entry.handle }
@@ -318,6 +330,11 @@ function Get-Listing($Cursor) {
   return $Listings[$Cursor]
 }
 
+function Get-Read($Cursor) {
+  if ($Cursor -isnot [long] -or -not $Reads.ContainsKey($Cursor)) { throw 'Unknown read cursor.' }
+  return $Reads[$Cursor]
+}
+
 # The keys must equal one of the operation's exact ordinal sets, the id must
 # be the next one in sequence, and every value must have its type and range.
 function Assert-Request($Request) {
@@ -355,11 +372,20 @@ function Assert-Request($Request) {
   if ($Request.Contains('name')) { Assert-Component $Request['name'] }
   if ($Request.Contains('parent')) { $null = Get-Anchor $Request['parent'] 'directory' }
   if (Test-Same $operation 'list') { $null = Get-Anchor $Request['anchor'] 'directory' }
+  elseif (Test-Same $operation 'read') {
+    $null = Get-Anchor $Request['anchor'] 'file'
+    $maxBytes = $Request['maxBytes']
+    if ($maxBytes -isnot [long] -or $maxBytes -gt 9007199254740991L) { throw 'Invalid read limit.' }
+    $links = $Request['links']
+    if (-not (Test-Same $links 'single') -and -not (Test-Same $links 'any')) { throw 'Invalid link policy.' }
+  }
   elseif ($Request.Contains('anchor')) { $null = Get-Anchor $Request['anchor'] $null }
   if (Test-Same $operation 'list-next') { $null = Get-Listing $Request['cursor'] }
+  if (Test-Same $operation 'read-next') { $null = Get-Read $Request['cursor'] }
   if ($Request.Contains('testFault')) {
     $fault = $Request['testFault']
-    if (-not (Test-Same $Request['kind'] 'file') -or -not (Test-Same $fault 'share-delete')) { throw 'Invalid test fault.' }
+    if (-not (Test-Same $Request['kind'] 'file') -or
+      (-not (Test-Same $fault 'share-delete') -and -not (Test-Same $fault 'rebound-name'))) { throw 'Invalid test fault.' }
   }
 }
 
@@ -447,13 +473,14 @@ function Get-Observation([IntPtr]$Handle) {
     $volume = [BitConverter]::ToUInt64([BitConverter]::GetBytes($Marshal::ReadInt64($identity, 0)), 0).ToString('x16', $Invariant)
     $fileId = Format-FileId $identity 8
     $links = (Read-UInt32 $standard 16).ToString($Invariant)
+    $size = $Marshal::ReadInt64($standard, 8)
     $json = '{"kind":"' + $kind + '","volume":"' + $volume + '","fileId":"' + $fileId +
-      '","links":"' + $links + '","size":"' + (Format-Count ($Marshal::ReadInt64($standard, 8))) +
+      '","links":"' + $links + '","size":"' + (Format-Count $size) +
       '","creationTime":"' + (Format-Count ($Marshal::ReadInt64($basic, 0))) +
       '","lastWriteTime":"' + (Format-Count ($Marshal::ReadInt64($basic, 16))) +
       '","changeTime":"' + (Format-Count ($Marshal::ReadInt64($basic, 24))) +
       '","attributes":' + $attributes.ToString($Invariant) + '}'
-    return @{ kind = $kind; volume = $volume; fileId = $fileId; links = $links; json = $json }
+    return @{ kind = $kind; volume = $volume; fileId = $fileId; links = $links; size = $size; json = $json }
   } finally {
     $Marshal::FreeHGlobal($buffer)
   }
@@ -514,7 +541,7 @@ function Open-Entry($Parent, [string]$Name, [string]$Path, [bool]$Directory, [bo
   if ($null -eq $opened.handle) { return (Get-OpenRefusal $opened.status) }
   $entry = @{
     handle = $opened.handle; refs = 0; parent = $Parent; name = $Name; path = $Path
-    volume = $null; fileId = $null; links = $null; observation = $null
+    volume = $null; fileId = $null; links = $null; observation = $null; fault = $null
   }
   $Acquired.Add($entry)
   if ($null -eq $Parent -and -not [string]::Equals((Get-FileSystem $entry.handle), 'NTFS', [StringComparison]::Ordinal)) { return 'file-system' }
@@ -538,7 +565,8 @@ function Join-Component([string]$Path, [string]$Name) {
 # a time. A refused walk closes every handle it acquired before replying.
 function Open-Anchor($Request) {
   $directory = Test-Same $Request['kind'] 'directory'
-  $shareDelete = $Request.Contains('testFault')
+  $fault = $Request['testFault']
+  $shareDelete = Test-Same $fault 'share-delete'
   $acquired = [Collections.Generic.List[object]]::new()
   $chain = [Collections.Generic.List[object]]::new()
   $result = $null
@@ -562,6 +590,7 @@ function Open-Anchor($Request) {
       $result = Open-Entry $base $name (Join-Component $base.path $name) $directory $shareDelete $acquired
     }
     if ($result -isnot [string]) {
+      if (-not $shareDelete) { $result.fault = $fault }
       $chain.Add($result)
       foreach ($held in $chain) { $held.refs += 1 }
       foreach ($entry in $acquired) { $Entries.Add($entry) }
@@ -711,12 +740,162 @@ function Start-Listing($Request) {
   Send-Listing $id $id
 }
 
+function Test-NameBinding($Entry, [string]$Name) {
+  $opened = Open-Native $Entry.parent $Name $ProbeAccess $ShareAll $ProbeOptions
+  if ($null -eq $opened.handle) { return $false }
+  try { return (Test-Identity $Entry (Get-Observation $opened.handle)) }
+  finally { Close-Native $opened.handle }
+}
+
+function Test-DefaultStream([IntPtr]$Handle) {
+  $buffer = $Marshal::AllocHGlobal($StreamBufferSize)
+  try {
+    $Marshal::Copy([byte[]]::new($StreamBufferSize), 0, $buffer, $StreamBufferSize)
+    # FileStreamInfo
+    $call = Invoke-Native GetFileInformationByHandleEx $Handle 7 $buffer $StreamBufferSize
+    if ($call[0] -eq 0) {
+      # ERROR_MORE_DATA: the complete stream set cannot fit.
+      if ($call[1] -eq 234) { return $false }
+      throw 'Stream information is unavailable.'
+    }
+
+    $header = $Sizes.StreamNameOffset
+    $offset = 0
+    $defaultOnly = $false
+    do {
+      $remaining = $StreamBufferSize - $offset
+      if ($remaining -lt $header) { throw 'Truncated stream record.' }
+      $record = [IntPtr]::Add($buffer, $offset)
+      $next = Read-UInt32 $record 0
+      $nameLength = Read-UInt32 $record 4
+      if ($nameLength -eq 0 -or ($nameLength % 2) -ne 0 -or
+        $nameLength -gt ($remaining - $header) -or
+        ($next -ne 0 -and (($next % 8) -ne 0 -or $next -lt ($header + $nameLength) -or $next -gt ($remaining - $header)))) {
+        throw 'Invalid stream record.'
+      }
+      if ($offset -eq 0 -and $next -eq 0) {
+        $name = $Marshal::PtrToStringUni([IntPtr]::Add($record, $header), [int]($nameLength / 2))
+        $defaultOnly = Test-Same $name '::$DATA'
+      }
+      $offset += [int]$next
+    } while ($next -ne 0)
+    return $defaultOnly
+  } finally {
+    $Marshal::FreeHGlobal($buffer)
+  }
+}
+
+function Get-ReadGuard($Entry, [string]$Links, [string]$Name) {
+  if (-not (Test-NameBinding $Entry $Name)) { return 'changed' }
+  $observation = Get-HeldObservation $Entry
+  if ($null -eq $observation) { return 'changed' }
+  if (-not (Test-DefaultStream $Entry.handle)) { return 'streams' }
+  if ((Test-Same $Links 'single') -and -not (Test-Same $observation.links '1')) { return 'links' }
+  return $observation
+}
+
+function Remove-Read([long]$Cursor) {
+  $read = Get-Read $Cursor
+  $null = $Reads.Remove($Cursor)
+  $read.hash.Dispose()
+}
+
+function Send-ReadChunk($Id, [long]$Cursor, [byte[]]$Bytes, [string]$Observation, [string]$Digest) {
+  Send-Line ('{"id":' + [string]$Id + ',"type":"chunk","cursor":' + [string]$Cursor +
+    ',"data":"' + [Convert]::ToBase64String($Bytes) + '","observation":' + $Observation + ',"digest":' + $Digest + '}')
+}
+
+function Send-Read($Id, [long]$Cursor) {
+  $read = Get-Read $Cursor
+  # One request owns its buffer, OVERLAPPED and DWORD byte count. The held
+  # handle is synchronous, and the explicit offset belongs to this cursor.
+  $buffer = $Marshal::AllocHGlobal($ReadChunk + $Sizes.Overlapped + 4)
+  try {
+    $overlapped = [IntPtr]::Add($buffer, $ReadChunk)
+    $byteCount = [IntPtr]::Add($overlapped, $Sizes.Overlapped)
+    $zeros = [byte[]]::new($Sizes.Overlapped)
+    $chunkBytes = 0
+    $eof = $false
+    while ($chunkBytes -lt $ReadChunk) {
+      $wanted = [Math]::Min([long]($ReadChunk - $chunkBytes), $read.maxBytes + 1 - $read.consumed)
+      $Marshal::Copy($zeros, 0, $overlapped, $Sizes.Overlapped)
+      # The two offset DWORDs start at byte 16 and form a little-endian Int64.
+      $Marshal::WriteInt64($overlapped, 16, $read.consumed)
+      $Marshal::WriteInt32($byteCount, 0)
+      $call = Invoke-Native ReadFile $read.entry.handle ([IntPtr]::Add($buffer, $chunkBytes)) $wanted $byteCount $overlapped
+      if ($call[0] -eq 0) {
+        # ERROR_HANDLE_EOF
+        if ($call[1] -ne 38) { throw 'File read failed.' }
+        $eof = $true
+        break
+      }
+      $count = $Marshal::ReadInt32($byteCount)
+      if ($count -lt 0 -or $count -gt $wanted) { throw 'Invalid read byte count.' }
+      if ($count -eq 0) { $eof = $true; break }
+      $chunkBytes += $count
+      $read.consumed += $count
+      if ($read.consumed -gt $read.maxBytes) {
+        Remove-Read $Cursor
+        Send-Refusal $Id 'limit'
+        return
+      }
+    }
+
+    $bytes = [byte[]]::new($chunkBytes)
+    if ($chunkBytes -gt 0) {
+      $Marshal::Copy($buffer, $bytes, 0, $chunkBytes)
+      $null = $read.hash.TransformBlock($bytes, 0, $chunkBytes, $bytes, 0)
+    }
+    if (-not $eof) { Send-ReadChunk $Id $Cursor $bytes 'null' 'null'; return }
+
+    $name = $read.entry.name
+    if (Test-Same $read.entry.fault 'rebound-name') { $name += '.rebound' }
+    $terminal = Get-ReadGuard $read.entry $read.links $name
+    if ($terminal -is [string]) {
+      Remove-Read $Cursor
+      Send-Refusal $Id $terminal
+      return
+    }
+    if ($read.consumed -ne $read.initial.size -or -not (Test-Same $terminal.json $read.initial.json)) {
+      Remove-Read $Cursor
+      Send-Refusal $Id 'changed'
+      return
+    }
+    $null = $read.hash.TransformFinalBlock($bytes, 0, 0)
+    $digest = [BitConverter]::ToString($read.hash.Hash).Replace('-', '').ToLowerInvariant()
+    Remove-Read $Cursor
+    Send-ReadChunk $Id $Cursor $bytes $terminal.json ('"' + $digest + '"')
+  } finally {
+    $Marshal::FreeHGlobal($buffer)
+  }
+}
+
+function Start-Read($Request) {
+  $id = $Request['id']
+  $anchorId = $Request['anchor']
+  $entry = Get-Leaf (Get-Anchor $anchorId 'file')
+  $links = $Request['links']
+  $initial = Get-ReadGuard $entry $links $entry.name
+  if ($initial -is [string]) { Send-Refusal $id $initial; return }
+  $maxBytes = $Request['maxBytes']
+  if ($initial.size -gt $maxBytes) { Send-Refusal $id 'limit'; return }
+  $Reads.Add($id, @{
+    anchor = $anchorId; entry = $entry; initial = $initial; maxBytes = $maxBytes
+    links = $links; consumed = [long]0
+    hash = [Security.Cryptography.SHA256CryptoServiceProvider]::new()
+  })
+  Send-Read $id $id
+}
+
 # Closes only the entries that no other anchor's chain references.
 function Remove-Anchor($Request) {
   $id = $Request['anchor']
   $anchor = Get-Anchor $id $null
   foreach ($cursor in @($Listings.Keys)) {
     if ($Listings[$cursor].anchor -eq $id) { Remove-Listing $cursor }
+  }
+  foreach ($cursor in @($Reads.Keys)) {
+    if ($Reads[$cursor].anchor -eq $id) { Remove-Read $cursor }
   }
   $null = $Anchors.Remove($id)
   foreach ($entry in $anchor.chain) {
@@ -738,11 +917,7 @@ function Test-Held {
     if (-not (Test-Identity $entry $observation) -or -not (Test-Same $observation.links $entry.links)) { return $false }
   }
   foreach ($entry in $Entries) {
-    $opened = Open-Native $entry.parent $entry.name $ProbeAccess $ShareAll $ProbeOptions
-    if ($null -eq $opened.handle) { return $false }
-    try { $named = Get-Observation $opened.handle }
-    finally { Close-Native $opened.handle }
-    if (-not (Test-Identity $entry $named)) { return $false }
+    if (-not (Test-NameBinding $entry $entry.name)) { return $false }
   }
   return $true
 }
@@ -759,6 +934,8 @@ function Invoke-Operation($Request) {
   elseif (Test-Same $operation 'stat') { Send-Stat $Request }
   elseif (Test-Same $operation 'list') { Start-Listing $Request }
   elseif (Test-Same $operation 'list-next') { Send-Listing $Request['id'] $Request['cursor'] }
+  elseif (Test-Same $operation 'read') { Start-Read $Request }
+  elseif (Test-Same $operation 'read-next') { Send-Read $Request['id'] $Request['cursor'] }
   elseif (Test-Same $operation 'release') { Remove-Anchor $Request }
   else { Send-Verify $Request }
 }
