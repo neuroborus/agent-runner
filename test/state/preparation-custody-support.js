@@ -158,14 +158,7 @@ export async function publishedCustodyActivityCase(t, mode) {
     : null;
   const base = seeded?.latest ?? f.current;
   const observer = createRunStore({ stateRoot: f.stateRoot });
-  if (["warm", "evicted", "overflow"].includes(mode))
-    await observer.loadRun(runId);
-  if (mode === "evicted") {
-    for (let index = 0; index < 8; index += 1) {
-      const extra = await observer.createRun(f.input);
-      await extra.lease.release();
-    }
-  }
+  if (mode === "warm" || overflow) await observer.loadRun(runId);
   const initial = mode === "initial";
   const settled = mode === "cold-settled";
   let authority;
@@ -337,16 +330,20 @@ export async function monitoredRegistrationCase(t, mode) {
       }
     },
   });
-  const seeded = await seedActivities(
-    f,
-    mode === "warm" ? 1030 : 105,
-    "Preparation history.",
-    f.current,
-  );
+  let historyBase = f.current;
+  if (mode === "warm" || mode === "oversized") {
+    const { latest } = await seedActivities(
+      f,
+      mode === "warm" ? 1030 : 105,
+      "Preparation history.",
+      f.current,
+    );
+    historyBase = latest;
+  }
   if (mode === "oversized")
     await f.store.transitionRun(f.created.lease, {
       pipelineState: {
-        ...seeded.latest.pipelineState,
+        ...historyBase.pipelineState,
         records: Array(90).fill("x".repeat(100_000)),
       },
     });
@@ -365,11 +362,6 @@ export async function monitoredRegistrationCase(t, mode) {
     };
     t.after(() => f.created.lease.release().catch(() => {}));
   }
-  if (mode === "evicted")
-    for (let index = 0; index < 8; index++) {
-      const extra = await f.store.createRun(f.input);
-      await extra.lease.release();
-    }
   const decodes = eventDecodes(t);
   const nativeOpen = filesystem.open;
   t.mock.method(filesystem, "open", async (path, ...args) => {
@@ -625,7 +617,7 @@ export async function monitoredRegistrationCase(t, mode) {
   const saved = await f.saved();
   assert.equal(saved.preparation, null);
   assert.equal(saved.executionProcess, null);
-  assert.deepEqual(saved.counters, seeded.latest.counters);
+  assert.deepEqual(saved.counters, historyBase.counters);
   const history = await f.store.loadRunHistory(saved.runId);
   const settled = history.events.filter(
     (event) => event.activity?.kind === "settled",

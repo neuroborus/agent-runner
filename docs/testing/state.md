@@ -120,15 +120,20 @@ sequence. It checks the cursor immediately before eviction and the exact
 retained activities and last evicted revision after each crossing. Its real
 store cases retain checkpoint entry and combined-byte eviction. Historical
 tampering with snapshot rollback, partial tails, and legacy/redaction
-equivalence retain their original-prefix checks. A controlled historical edit during
-lagging-snapshot matching also proves that canonical validation cannot replace
-the original publication certificate. A one-shot
-file-handle hook awaits a real lease-owner transition after a drain's stream
-opens: retained and overflow pages continue with exact cursors. The real MCP
-wait and Runner status path also exercises two publications in successive drains
-for a new warm wait, a held wait with cold activity proof, and an evicted
-checkpoint. These controlled interleavings reproduce the formerly generic
-second-drain failure; they do not establish the historical interleaving.
+equivalence retain their original-prefix checks. The dedicated entry-retention
+case checks zero decodes for the most recent run and a canonical decode for the
+evicted run. A controlled historical edit during lagging-snapshot matching
+also proves that canonical validation cannot replace the original publication
+certificate. A one-shot file-handle hook awaits a real lease-owner transition
+after a drain's stream opens. The fast retained-page case returns the exact two
+records and cursor.
+The slow overflow counterpart also verifies the exact tail. The real MCP wait
+and Runner status path exercises two publications in successive drains
+for a new warm wait and a held wait with cold activity proof, preserving the
+watcher wake in the held case. Separate cold full-scan and recertification waits
+prove exact revision progress and reach `WAITING_FOR_USER` without timing out.
+The recertification case also verifies exact MCP activity revisions and cursor
+and cold CLI status.
 Three raced drains require one more certified extension before returning typed
 retryable exhaustion. A same-length restored-mtime prefix edit beside a real
 publication still rejects, including during the third drain after a nested
@@ -138,7 +143,9 @@ error for both observation tools, without automatic retries or code-based
 classification of an unproved failure. A negative table proves that
 runtime version skew, malformed state, a hard-linked state file and injected
 `EIO` and `TypeError` failures found by the extension propagate instead of the
-original read error, while the overflow hard-link case stays unavailable proof.
+original read error. The two injected faults share one leased writer and each
+asserts the original error object's identity. The fast post-open overflow
+hard-link case proves unavailable evidence.
 
 ## Journal certification and observation
 
@@ -159,8 +166,12 @@ applicability.
 
 `test/state/journal-checkpoints.slow.test.js` owns the many-segment real-store
 cases for monitored oversized registration, missing evidence before/during/after
-streaming, and repeated real control claims during overflow reads. Early-limit
-pages prove unread ranges. Atomic progress and callback failure, and
+streaming, and repeated real control claims during overflow reads. Its one-shot
+retry and raced capture, recertification and extension share a seeded overflow
+history with a fresh observer per schedule. Each asserts its publication count,
+the exact early page and cursor, the schedule-local tail and cursor, and
+unchanged canonical bytes after the last owner publication. Separate early-limit
+cases prove unread ranges. Atomic progress and callback failure, and
 interrupted publication that clears callback-populated projections before
 recovery, retain their exact decode and normalization counts and their
 original-prefix checks.
@@ -173,24 +184,27 @@ refuse before any state or event write.
 
 Full-scan certification cases retain consumed-byte capture evidence when a
 lease-owner publication follows the actual read, and when append or a small
-legal rotation follows decoding during semantic validation. Cold, evicted and
-oversized unretained checkpoints exercise public page/cursor pairing; a cold
-full-scan MCP wait reaches the real Runner status and activity consumers.
+legal rotation follows decoding during semantic validation. The fast cold
+single-append case checks the two-record page and its exact cursor, while
+dedicated retention and slow oversized replay cases exercise unretained
+checkpoints.
 Both certified and full-scan starts retain the three-drain exhaustion bound.
 Additional controlled owner publications during capture, canonical recertification
-and extension exercise warm, cold, evicted and overflow pages. A separate stable
-consumed-prefix proof binds the raced extension's activities and cursor, even
-when canonical state is already later. Repeated raced extensions exhaust the
-existing bound only after that proof; observations leave all canonical journal,
-state and progress bytes unchanged. Original-prefix and newly consumed extension
-edits, file controls, hard links, namespace gaps and a newly sealed incomplete
-tail remain strict rejections. The real MCP activity/wait, Runner and cold CLI
-status consumers share these fixtures without sleeps, polling or providers.
+and extension exercise the fast warm and cold consumed-prefix cases and the
+slow overflow schedule. Exact activities and cursors bind the raced extension
+to its certified endpoint even when canonical state is already later. Repeated
+raced extensions exhaust the existing bound only after that proof. Observations
+leave all canonical journal, state and progress bytes unchanged. Original-prefix
+and newly consumed extension edits, file controls, hard links, namespace gaps
+and a newly sealed incomplete tail remain strict rejections. The real MCP
+activity/wait, Runner and cold CLI status consumers share these fixtures without
+sleeps, polling or providers.
 Custody-inspection hooks publish a complete reservation after a proved extension
-capture, comparing initial capture, warm reuse, cold settlement, eviction and an
-overflow page that must still drain its unread prefix. Exact pages and cursors
-remain paired; canonical journal, state, progress and custody bytes stay unchanged
-after owner publication. Repeated reservation/settlement preserves the three-drain
+capture. Fast cases cover initial capture, warm reuse, cold settlement and a
+fresh cold observer that reloads to a live reservation. The slow overflow page
+must still drain its unread prefix. Exact pages and cursors remain paired, and
+canonical journal, state, progress and custody bytes stay unchanged after owner
+publication. Repeated reservation/settlement preserves the three-drain
 bound, and another reservation at the once-only reload is refused. Distinct
 orphan and rolled-back custody survive unrelated advancement; edits to original
 or newly consumed bytes, changed controls and an unsafe hard link cannot obtain
@@ -287,24 +301,29 @@ pipeline and slow-suite regressions.
 
 ## Preparation custody
 
-Preparation custody regressions extend `test/state/journal-checkpoints.test.js`'s
-real growing/rotating journal fixtures and normalization counters with byte,
-hashing and publication work. The monitored service/executor/supervisor path
-covers cold, warm, evicted and oversized checkpoints, nullable execution and
-polishing targets, delayed stop observation, deadline/cancellation (including
-supervisor exit before attachment's first identity check), both admission race
-orders, owner replacement, partial-tail replacement/completion during repair and
-endpoint-bound interrupted settlement/removal, and orphan custody after cold
-canonical rollback. Existing journal tamper/rollback/rotation,
-full result and process-custody proofs remain required. Runner orchestration covers both pipelines'
-preparation retirement and canonical settlement before pending-stop completion
-after owner replacement. The warm and oversized monitored rows, the overflow
-custody-activity row and the stop-disposition prefix proof beside other live
-reservations run in `test/state/journal-checkpoints.slow.test.js`, with shared
-custody fixtures in `test/state/preparation-custody-support.js`; the remaining
-rows stay fast. This lifecycle affects every slow-suite
-row in the [slow coverage inventory](slow-gates.md), plus the complete slow release gate; focused synthetic regressions do
-not replace the operator's post-install saved-case acceptance.
+Fast preparation custody regressions in `test/state/journal-checkpoints.test.js`
+use minimal durable history for the monitored service/executor/supervisor path.
+Cold registration reacquires the lease and checks zero historical reads,
+normalizations and publications during registration. The fast cases retain
+nullable execution and polishing targets, delayed stop observation, queued
+publication, deadlines and cancellation, including supervisor exit before
+attachment's first identity check. Both compact admission race orders remain.
+Competing interrupted stop acceptance preserves the log, denies attachment and
+lease release, and settles successfully. Failed retirement preserves the exact
+partial bytes and custody before the replacement race. Replacement and tail
+completion each refuse the raced repair and settle the exact endpoint on retry.
+Distinct cold interruption endpoints and orphan custody after canonical rollback
+remain covered. Existing journal tamper/rollback/rotation, full result and
+process-custody proofs remain required. Runner orchestration covers preparation
+retirement and canonical settlement in both pipelines before pending-stop
+completion after owner replacement. The warm and oversized monitored rows
+retain journal volume and hashing proofs in `test/state/journal-checkpoints.slow.test.js`,
+alongside the overflow custody-activity row and the stop-disposition prefix proof
+beside other live reservations. These cases share
+`test/state/preparation-custody-support.js` with the fast suite. This lifecycle
+affects every slow-suite row in the [slow coverage inventory](slow-gates.md),
+plus the complete slow release gate. The operator's post-install saved-case
+acceptance remains separate.
 
 ## Observation publication
 

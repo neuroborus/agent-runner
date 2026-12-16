@@ -1409,97 +1409,62 @@ test("an unstable full scan retains its consumed prefix without granting mutatio
   );
 });
 
-for (const mode of ["cold", "evicted"]) {
-  test(`full-scan activity certification proves concurrent append with ${mode} checkpoints`, async (t) => {
-    const { store, created, input, stateRoot } = await fixture(t);
-    const { runId } = created.state;
-    const observer = createRunStore({ stateRoot });
-    if (mode === "evicted") {
-      await observer.loadRun(runId);
-      for (let index = 0; index < 8; index += 1) {
-        const extra = await observer.createRun(input);
-        await extra.lease.release();
-      }
-    }
-    await publishDuringStreams(
-      t,
-      join(created.directoryPath, "events.jsonl"),
-      [1],
-      () => publishActivity(store, created, 1),
-      { afterRead: true },
-    );
-    const page = await observer.readPublicActivity(runId, { observe: true });
-    assert.deepEqual(pageEntries(page), [
-      { revision: 1, message: "Run created." },
-      { revision: 2, message: concurrentActivity.message },
-    ]);
-    assert.equal(page.cursor, 2);
-  });
-}
+test("full-scan activity certification proves concurrent append with cold checkpoints", async (t) => {
+  const { store, created, stateRoot } = await fixture(t);
+  const { runId } = created.state;
+  const observer = createRunStore({ stateRoot });
+  await publishDuringStreams(
+    t,
+    join(created.directoryPath, "events.jsonl"),
+    [1],
+    () => publishActivity(store, created, 1),
+    { afterRead: true },
+  );
+  const page = await observer.readPublicActivity(runId, { observe: true });
+  assert.deepEqual(pageEntries(page), [
+    { revision: 1, message: "Run created." },
+    { revision: 2, message: concurrentActivity.message },
+  ]);
+  assert.equal(page.cursor, 2);
+});
 
-for (const mode of ["warm", "cold", "evicted", "overflow"]) {
+for (const mode of ["warm", "cold"]) {
   test(`activity certifies its consumed prefix through capture, recertification and extension publication: ${mode}`, async (t) => {
-    const { store, created, input, stateRoot } = await fixture(t);
-    const { runId } = created.state;
-    const overflow = mode === "overflow";
-    const base = overflow
-      ? (await seedActivities({ created }, 1030, "Checkpoint recorded.")).latest
-      : created.state;
+    const { store, created, stateRoot } = await fixture(t);
+    const { runId, revision } = created.state;
+    const warm = mode === "warm";
     const observer = createRunStore({ stateRoot });
-    if (["warm", "evicted"].includes(mode)) await observer.loadRun(runId);
-    if (mode === "evicted") {
-      for (let index = 0; index < 8; index += 1) {
-        const extra = await observer.createRun(input);
-        await extra.lease.release();
-      }
-    }
+    if (warm) await observer.loadRun(runId);
     const readCanonical = () => readCanonicalFiles(created.directoryPath);
     let publications = 0;
     let canonical;
     await publishDuringStreams(
       t,
-      join(
-        created.directoryPath,
-        overflow ? "events-000010.jsonl" : "events.jsonl",
-      ),
-      mode === "warm" ? [3, 5] : [1, 3, 5],
+      join(created.directoryPath, "events.jsonl"),
+      warm ? [3, 5] : [1, 3, 5],
       async () => {
-        await publishActivity(
-          store,
-          created,
-          (base.counters.rounds ?? 0) + ++publications,
-        );
+        await publishActivity(store, created, ++publications);
         canonical = await readCanonical();
       },
       { afterRead: true },
     );
-    const page = await observer.readPublicActivity(runId, {
-      limit: overflow ? 2 : 100,
-    });
-    assert.equal(publications, mode === "warm" ? 2 : 3);
+    const page = await observer.readPublicActivity(runId, { limit: 100 });
+    assert.equal(publications, warm ? 2 : 3);
     assert.deepEqual(
       pageEntries(page),
-      overflow
-        ? [
-            { revision: 1, message: "Run created." },
-            { revision: 2, message: "Checkpoint recorded." },
-          ]
-        : [
-            { revision: 1, message: "Run created." },
-            { revision: 2, message: concurrentActivity.message },
-            { revision: 3, message: concurrentActivity.message },
-          ].slice(0, mode === "warm" ? 2 : 3),
+      [
+        { revision: 1, message: "Run created." },
+        { revision: 2, message: concurrentActivity.message },
+        { revision: 3, message: concurrentActivity.message },
+      ].slice(0, publications),
     );
     // The certified endpoint precedes the last publication. Its cursor must
     // match that prefix, rather than the newer canonical state or a lost page.
-    assert.equal(page.cursor, overflow || mode === "warm" ? 2 : 3);
+    assert.equal(page.cursor, publications);
     assert.equal(
-      (
-        await observer.readPublicActivity(runId, {
-          afterRevision: base.revision,
-        })
-      ).cursor,
-      base.revision + publications,
+      (await observer.readPublicActivity(runId, { afterRevision: revision }))
+        .cursor,
+      revision + publications,
     );
     assert.deepEqual(
       await readCanonical(),
@@ -1719,15 +1684,9 @@ for (const change of [
   });
 }
 
-for (const mode of [
-  "new-warm",
-  "held-cold",
-  "new-evicted",
-  "full-scan",
-  "recertification",
-]) {
+for (const mode of ["new-warm", "held-cold", "full-scan", "recertification"]) {
   test(`MCP waits retain their activity proof through a second concurrent publication: ${mode}`, async (t) => {
-    const { store, created, input, stateRoot } = await authoringFixture(t);
+    const { store, created, stateRoot } = await authoringFixture(t);
     const { runId } = created.state;
     const held = mode === "held-cold";
     const observer = createRunStore({ stateRoot });
@@ -1747,12 +1706,6 @@ for (const mode of [
         if (held) await wakeCompleted.promise;
         if (["held-cold", "full-scan", "recertification"].includes(mode))
           pageStore = createRunStore({ stateRoot });
-        if (mode === "new-evicted") {
-          for (let index = 0; index < 8; index += 1) {
-            const extra = await observer.createRun(input);
-            await extra.lease.release();
-          }
-        }
         const recertification = mode === "recertification";
         const firstPage = publications === 0;
         if (firstPage)
@@ -1913,45 +1866,6 @@ test("a retained activity page rereads once after a proven concurrent publicatio
   assert.equal(page.cursor, 2);
 });
 
-test("an overflow activity stream rereads once after a proven concurrent publication", async (t) => {
-  const { store, created, stateRoot } = await fixture(t);
-  const { runId } = created.state;
-  const { latest } = await seedActivities(
-    { created },
-    1030,
-    "Checkpoint recorded.",
-  );
-  await store.loadRun(runId);
-  const peer = createRunStore({ stateRoot });
-  let published;
-  await publishDuringStreams(
-    t,
-    join(created.directoryPath, "events-000010.jsonl"),
-    [3],
-    async () => {
-      published = await publishActivity(
-        store,
-        created,
-        latest.counters.rounds + 1,
-      );
-    },
-  );
-  const page = await peer.readPublicActivity(runId, { limit: 2 });
-  assert.equal(published.revision, latest.revision + 1);
-  assert.deepEqual(pageEntries(page), [
-    { revision: 1, message: "Run created." },
-    { revision: 2, message: "Checkpoint recorded." },
-  ]);
-  assert.equal(page.cursor, 2);
-  const next = await peer.readPublicActivity(runId, {
-    afterRevision: latest.revision,
-  });
-  assert.deepEqual(pageEntries(next), [
-    { revision: published.revision, message: concurrentActivity.message },
-  ]);
-  assert.equal(next.cursor, published.revision);
-});
-
 for (const cold of [false, true]) {
   test(`proved publication exhaustion returns a retryable observation outcome after ${cold ? "full-scan" : "retained"} capture`, async (t) => {
     const { store, created, stateRoot } = await fixture(t);
@@ -2075,37 +1989,36 @@ for (const [name, interfere, expected] of [
   });
 }
 
-for (const failure of [
-  Object.assign(new Error("Injected read failure."), { code: "EIO" }),
-  new TypeError("Injected programming failure."),
-]) {
-  test(`an extension ${failure.code ?? failure.name} failure is not hidden by the original read error`, async (t) => {
-    const { store, created } = await fixture(t);
-    const { runId } = created.state;
-    await store.loadRun(runId);
-    let armed = false;
-    const prototype = await publishDuringStreams(
-      t,
-      join(created.directoryPath, "events.jsonl"),
-      [3],
-      async () => {
-        await publishActivity(store, created, 1);
+test("extension failures from the filesystem or program propagate unchanged", async (t) => {
+  const { store, created } = await fixture(t);
+  const { runId } = created.state;
+  const path = join(created.directoryPath, "events.jsonl");
+  let rounds = 0;
+  for (const failure of [
+    Object.assign(new Error("Injected read failure."), { code: "EIO" }),
+    new TypeError("Injected programming failure."),
+  ]) {
+    await t.test(failure.code ?? failure.name, async (t) => {
+      await store.loadRun(runId);
+      let armed = false;
+      const prototype = await publishDuringStreams(t, path, [3], async () => {
+        await publishActivity(store, created, ++rounds);
         armed = true;
-      },
-    );
-    const nativeReadFile = prototype.readFile;
-    t.mock.method(prototype, "readFile", async function (...args) {
-      if (!armed) return nativeReadFile.apply(this, args);
-      armed = false;
-      throw failure;
+      });
+      const nativeReadFile = prototype.readFile;
+      t.mock.method(prototype, "readFile", async function (...args) {
+        if (!armed) return nativeReadFile.apply(this, args);
+        armed = false;
+        throw failure;
+      });
+      await assert.rejects(
+        store.readPublicActivity(runId),
+        (error) => error === failure,
+      );
+      assert.equal(armed, false, "the extension consumed the injected failure");
     });
-    await assert.rejects(
-      store.readPublicActivity(runId),
-      (error) => error === failure,
-    );
-    assert.equal(armed, false, "the extension consumed the injected failure");
-  });
-}
+  }
+});
 
 test("overflow streaming rejects a hard link added after its safe-open inspection", async (t) => {
   const { store, created, stateRoot } = await fixture(t);
@@ -2799,7 +2712,7 @@ test("terminal ownership evidence cannot first appear under preparation or proce
   }
 });
 
-for (const mode of ["initial", "warm", "cold-settled", "evicted"]) {
+for (const mode of ["initial", "warm", "cold-settled", "cold-live"]) {
   test(`activity reconciles published preparation custody: ${mode}`, (t) =>
     publishedCustodyActivityCase(t, mode));
 }
@@ -3152,7 +3065,6 @@ test("preparation custody requires owner identity and namespace with optional hi
 
 for (const mode of [
   "cold",
-  "evicted",
   "polishing",
   "stopped",
   "interrupted-execution",
@@ -3171,7 +3083,7 @@ for (const mode of [
     monitoredRegistrationCase(t, mode));
 }
 
-for (const order of ["stop-first", "attach-first", "interrupted-acceptance"]) {
+for (const order of ["stop-first", "attach-first"]) {
   test(
     `preparation custody: ${order} uses the same compact admission gate`,
     { timeout: 5000 },
@@ -3184,7 +3096,6 @@ for (const order of ["stop-first", "attach-first", "interrupted-acceptance"]) {
         release.resolve();
         await Promise.allSettled(operations);
       });
-      let interrupt = order === "interrupted-acceptance";
       const f = await preparationFixture(t, {
         onLeasePublicationBoundary({ filePath, phase }) {
           if (
@@ -3195,51 +3106,35 @@ for (const order of ["stop-first", "attach-first", "interrupted-acceptance"]) {
             release.resolve();
         },
         async onPreparationBoundary({ phase }) {
-          if (
-            order !== "interrupted-acceptance" &&
-            phase === (order === "stop-first" ? "stop" : "attached")
-          ) {
+          if (phase === (order === "stop-first" ? "stop" : "attached")) {
             entered.resolve();
             await release.promise;
-          }
-          if (phase === "stop" && interrupt) {
-            interrupt = false;
-            throw new Error("acceptance interrupted");
           }
         },
       });
       const authority = await f.reserve();
-      if (interrupt) {
-        await assert.rejects(f.stop(), /acceptance interrupted/u);
-        assert.equal(await f.attach(authority), false);
-      } else {
-        const first = order === "attach-first" ? f.attach(authority) : f.stop();
-        operations.push(first);
-        await entered.promise;
-        const second =
-          order === "attach-first" ? f.stop() : f.attach(authority);
-        operations.push(second);
-        const results = await Promise.all(operations);
-        assert.equal(
-          claims,
-          3,
-          "the second caller contended at the held custody gate",
-        );
-        assert.equal(
-          results[order === "attach-first" ? 0 : 1],
-          order === "attach-first",
-        );
-      }
+      const first = order === "attach-first" ? f.attach(authority) : f.stop();
+      operations.push(first);
+      await entered.promise;
+      const second = order === "attach-first" ? f.stop() : f.attach(authority);
+      operations.push(second);
+      const results = await Promise.all(operations);
+      assert.equal(
+        claims,
+        3,
+        "the second caller contended at the held custody gate",
+      );
+      assert.equal(
+        results[order === "attach-first" ? 0 : 1],
+        order === "attach-first",
+      );
       const log = await readFile(
         join(f.created.directoryPath, ".preparation-custody.jsonl"),
         "utf8",
       );
       assert.ok(log.includes('"kind":"stop"'));
       await assert.rejects(f.created.lease.release(), {
-        code:
-          order === "interrupted-acceptance"
-            ? "ERR_EXECUTION_PROCESS_ACTIVE"
-            : "ERR_STOP_RECONCILIATION_REQUIRED",
+        code: "ERR_STOP_RECONCILIATION_REQUIRED",
       });
       await f.retire(authority);
       await f.settle();
@@ -3326,14 +3221,19 @@ test("preparation custody: competing interrupted stop acceptance preserves the r
   await assert.rejects(f.stop("pause_requested"), /acceptance interrupted/u);
   const path = join(f.created.directoryPath, ".preparation-custody.jsonl");
   const source = await readFile(path, "utf8");
+  assert.ok(source.includes('"kind":"stop"'));
   await assert.rejects(f.stop(), {
     code: "ERR_EXECUTION_PROCESS_UNVERIFIABLE",
   });
   assert.equal(await readFile(path, "utf8"), source);
   assert.equal((await f.saved()).stopRequest, null);
   assert.equal(await f.attach(authority), false);
+  await assert.rejects(f.created.lease.release(), {
+    code: "ERR_EXECUTION_PROCESS_ACTIVE",
+  });
   await f.retire(authority);
   await f.settle();
+  assert.equal((await f.saved()).preparation, null);
 });
 
 for (const phase of [
@@ -3434,23 +3334,6 @@ for (const phase of [
   });
 }
 
-test("preparation custody: partial final records require the issued prefix and verified retirement", async (t) => {
-  const f = await preparationFixture(t);
-  const authority = await f.reserve();
-  await f.attach(authority);
-  const path = join(f.created.directoryPath, ".preparation-custody.jsonl");
-  await appendFile(path, '{"kind":"ret');
-  await assert.rejects(
-    f.recover(async () => {
-      throw new Error("retirement uncertain");
-    }),
-    /retirement uncertain/u,
-  );
-  assert.ok((await f.saved()).preparation);
-  await f.recover(async () => {});
-  assert.equal((await f.saved()).preparation, null);
-});
-
 for (const change of ["replacement", "tail-completion"]) {
   test(`preparation custody: tail repair rejects ${change} after inspection`, async (t) => {
     const f = await preparationFixture(t);
@@ -3463,7 +3346,20 @@ for (const change of ["replacement", "tail-completion"]) {
       .update(prefix.trimEnd().split("\n").at(-1))
       .digest("hex");
     const line = JSON.stringify({ kind: "revoked", value: null, previous });
-    await appendFile(path, line.slice(0, -1));
+    const partial = line.slice(0, -1);
+    await appendFile(path, partial);
+    if (change === "replacement") {
+      const { preparation } = await f.saved();
+      assert.ok(preparation);
+      await assert.rejects(
+        f.recover(async () => {
+          throw new Error("retirement uncertain");
+        }),
+        /retirement uncertain/u,
+      );
+      assert.equal(await readFile(path, "utf8"), prefix + partial);
+      assert.deepEqual((await f.saved()).preparation, preparation);
+    }
     let changed;
     const nativeOpen = filesystem.open;
     const opened = t.mock.method(

@@ -14,9 +14,15 @@ import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import test from "node:test";
 
+import { createRunStore } from "../../src/state/index.js";
 import {
+  concurrentActivity,
   eventDecodes,
   journalFixture as fixture,
+  pageEntries,
+  publishActivity,
+  publishDuringStreams,
+  readCanonicalFiles,
   seedActivities,
 } from "./journal-checkpoint-support.js";
 import {
@@ -236,6 +242,61 @@ test("overflow operations establish missing proof and reject unavailable evidenc
         observation.mock.restore();
         syncBuiltinESMExports();
       }
+    });
+  }
+});
+
+test("overflow activity pages preserve their consumed prefix across concurrent publications", async (t) => {
+  const { store, created, stateRoot } = await fixture(t);
+  const { runId } = created.state;
+  const directory = created.directoryPath;
+  const message = "Checkpoint recorded.";
+  let { latest } = await seedActivities({ created }, 1030, message);
+  await store.loadRun(runId);
+
+  for (const [name, openings, afterRead] of [
+    ["one-shot retry", [3], false],
+    ["capture, recertification and extension", [1, 3, 5], true],
+  ]) {
+    await t.test(name, async (t) => {
+      const start = latest;
+      const observer = createRunStore({ stateRoot });
+      let publications = 0;
+      let canonical;
+      await publishDuringStreams(
+        t,
+        join(directory, "events-000010.jsonl"),
+        openings,
+        async () => {
+          latest = await publishActivity(
+            store,
+            created,
+            start.counters.rounds + ++publications,
+          );
+          canonical = await readCanonicalFiles(directory);
+        },
+        { afterRead },
+      );
+      const page = await observer.readPublicActivity(runId, { limit: 2 });
+      assert.equal(publications, openings.length);
+      assert.deepEqual(pageEntries(page), [
+        { revision: 1, message: "Run created." },
+        { revision: 2, message },
+      ]);
+      assert.equal(page.cursor, 2);
+
+      const tail = await observer.readPublicActivity(runId, {
+        afterRevision: start.revision,
+      });
+      assert.deepEqual(
+        pageEntries(tail),
+        openings.map((_, index) => ({
+          revision: start.revision + index + 1,
+          message: concurrentActivity.message,
+        })),
+      );
+      assert.equal(tail.cursor, start.revision + openings.length);
+      assert.deepEqual(await readCanonicalFiles(directory), canonical);
     });
   }
 });
