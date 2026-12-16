@@ -112,3 +112,35 @@ batches, and terminal settlement, and the runner publishes the same concise
 events live. No native payload or arbitrary failure text enters either surface.
 Byte measurements and token snapshots are separate diagnostics, never capacity
 controls, consumption totals, progress, or permission to replay an effect.
+
+## True-Command Summary
+
+The Runner builds a summary from its first-record-wins
+[receipt sidecars](../providers/observations.md#true-command-receipt-sidecar)
+only at a terminal flush (`completed`, `failed` or `interrupted`) and only when
+an accepted record carries a sidecar. All-`null` receipts give `none`; exactly
+one non-null receipt gives `<result>[ stages a,b,…][ other output]`; several,
+as after a fresh-session fallback, give `inconclusive`. Codex and legacy
+attempts, start events and `active` flushes carry none.
+
+`recordObservationBatch` accepts the summary as a closed `trueCommand` option,
+validates it against the same grammar and stage vocabulary, and appends
+`; true command <summary>` only to the attempt's own terminal batch activity.
+The activity `kind` stays the attempt status, and the worst case stays within
+the 500-code-point message limit. The start event and the held-writable-loss
+activity are unchanged. The envelope, attempt record, native records and
+status, `run_status` and `run_wait` result projections never contain it; it
+appears only where that activity message already appears.
+
+At the journal's certified append, the store passes the event's activity with
+its revision and timestamp to the capture-only `onActivityAppended` callback,
+which cannot fail the write. An unchanged or already retired attempt, or a
+stale batch identity, appends nothing and captures nothing. After `persist`
+returns and the lease's exclusive write section ends, the Runner publishes the
+captured activity exactly once with the returned snapshot. A failure after
+append preserves the existing error precedence. The receipt remains visible
+through public activity reads and replay. Live publication after such a failure
+requires bound-response or writable-loss recovery with the same revision and
+`updatedAt` as the certified event. The Runner uses the captured activity in
+both cases, so a live receipt is published at most once and always equals the
+journaled one.

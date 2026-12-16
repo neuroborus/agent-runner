@@ -24,6 +24,75 @@ const FIELDS = Object.freeze([
   "compactions",
   "factsIncomplete",
 ]);
+// Fixed predicates a provider command launcher or shell guard names when it
+// refuses a command. A reported stage grants nothing and a missing one proves
+// nothing; command output can imitate either.
+export const COMMAND_REFUSAL_STAGES = Object.freeze([
+  "token_absent",
+  "token_mismatch",
+  "projection",
+  "grammar_prefix",
+  "grammar_mounts",
+  "mount_root",
+  "mount_path_parent",
+  "mount_path_resolve",
+  "mount_path_stat",
+  "mount_tmpfs_type",
+  "mount_tmpfs_missing",
+  "mount_tmpfs_in_tmpfs",
+  "mount_tmpfs_prot_prot",
+  "mount_tmpfs_prot_priv",
+  "mount_tmpfs_prot_out",
+  "mount_tmpfs_priv_prot",
+  "mount_tmpfs_priv_priv",
+  "mount_tmpfs_priv_out",
+  "mount_tmpfs_out_prot",
+  "mount_tmpfs_out_priv",
+  "mount_tmpfs_out_out",
+  "mount_tmpfs_not_directory",
+  "mount_tmpfs_overlap",
+  "mount_tmp_parent_stat",
+  "mount_tmp_parent_type",
+  "mount_tmp_parent_owner",
+  "mount_tmp_parent_mode",
+  "mount_tmp_parent_path",
+  "mount_tmp_open",
+  "mount_tmp_fd_stat",
+  "mount_tmp_fd_owner",
+  "mount_tmp_fd_target",
+  "mount_self_missing",
+  "mount_write_relocated",
+  "mount_write_outside",
+  "mount_write_git",
+  "mount_write_ro_overlap",
+  "mount_mask_source",
+  "mount_ro_root",
+  "mount_dir_mask_on_file",
+  "mount_file_mask_on_dir",
+  "mount_mask_overlap",
+  "mount_ro_relocated",
+  "mount_ro_null_nonfile",
+  "mount_ro_ancestor",
+  "mount_ro_reserved",
+  "grammar_namespaces",
+  "grammar_command",
+  "seccomp_filter",
+  "bubblewrap_spawn",
+  "bubblewrap_signal",
+  "bubblewrap_status_missing",
+  "cleanup",
+  "child_status_125",
+  "shell_proof_absent",
+  "shell_proof_mismatch",
+]);
+const RECEIPT_FIELDS = Object.freeze(["result", "stages", "otherOutput"]);
+const RECEIPT_RESULTS = Object.freeze([
+  "succeeded",
+  "exit_125",
+  "failed_other",
+  "missing",
+  "inconclusive",
+]);
 export const isObservationCount = (value) =>
   Number.isSafeInteger(value) && value >= 0;
 
@@ -33,6 +102,44 @@ function exact(value, fields) {
     Object.keys(value).length === fields.length &&
     fields.every((field) => Object.hasOwn(value, field))
   );
+}
+
+// A transient receipt for the turn's literal `true` command. It reports only
+// what the provider returned and never enters a native observation record.
+export function normalizeTrueCommandReceipt(value) {
+  if (value === null) return null;
+  const invalid = () => {
+    throw new TypeError("True-command receipt is invalid.");
+  };
+  // Reject extra own fields and sparse stages. Read each stage once into a
+  // bounded dense copy before validation.
+  if (
+    !exact(value, RECEIPT_FIELDS) ||
+    Reflect.ownKeys(value).length !== RECEIPT_FIELDS.length
+  )
+    invalid();
+  const { result, stages: source, otherOutput } = value;
+  if (!Array.isArray(source)) invalid();
+  const length = source.length;
+  if (!Number.isSafeInteger(length) || length < 0 || length > 4) invalid();
+  const stages = [];
+  for (let index = 0; index < length; index++) {
+    if (!Object.hasOwn(source, index)) invalid();
+    stages.push(source[index]);
+  }
+  if (
+    !RECEIPT_RESULTS.includes(result) ||
+    !stages.every((stage) => COMMAND_REFUSAL_STAGES.includes(stage)) ||
+    (stages.length > 0 && result !== "exit_125") ||
+    typeof otherOutput !== "boolean" ||
+    (otherOutput && !["exit_125", "failed_other"].includes(result))
+  )
+    invalid();
+  return Object.freeze({
+    result,
+    stages: Object.freeze(stages),
+    otherOutput,
+  });
 }
 
 // Unknown counters remain null; native snapshots are never added together.

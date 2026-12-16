@@ -221,8 +221,11 @@ completed foreground effects before the sole result with the repaired policy.
 It supplements the cwd differential's evidence about launch behavior.
 Missing optional paths never authorize cwd-relative placeholders. Existing project restrictions remain effective;
 provider authentication, profiles, and native sessions retain their own access.
+The restricted-host launcher accepts the Claude Code 2.1.348 read-only remount
+suffix for already proved anonymous tmpfs mounts. The same-profile authenticated
+literal `true` acceptance remains operator-owned.
 Both native and fallback policy receipts bind this complete lifecycle under
-`claude-isolation-v6` and `claude-command-boundary-v13`. Existing runs retain
+`claude-isolation-v6` and `claude-command-boundary-v15`. Existing runs retain
 their immutable evidence and budgets. A receipt from an older policy is
 incompatible; adopting this policy requires a fresh run.
 

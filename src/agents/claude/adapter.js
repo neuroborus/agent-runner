@@ -1582,7 +1582,7 @@ export function createClaudeAdapter(options = {}) {
             contract: Object.values(resolvedPolicies).includes(
               "runner-boundary",
             )
-              ? "claude-command-boundary-v13"
+              ? "claude-command-boundary-v15"
               : "claude-isolation-v6",
             policies: resolvedPolicies,
             version: version.text,
@@ -1908,6 +1908,8 @@ export function createClaudeAdapter(options = {}) {
     }
     let processRetired = true;
     let primaryError;
+    // Set only after a normally exited process yields a validated terminal.
+    let acceptedSessionId;
     try {
       let commandLauncher;
       try {
@@ -2049,6 +2051,16 @@ export function createClaudeAdapter(options = {}) {
           });
         }
         stream.assertValid();
+        // Truncated or otherwise abnormal exits may have lost later records.
+        if (
+          sessionId !== undefined &&
+          stream.sessionId === sessionId &&
+          Number.isSafeInteger(cause?.code) &&
+          cause.code >= 1 &&
+          cause.code <= 255 &&
+          cause.signal == null
+        )
+          acceptedSessionId = sessionId;
         await acknowledgeChild(sessionId, "unavailable");
         throw outputError(payload, request, selectedSession);
       }
@@ -2073,8 +2085,11 @@ export function createClaudeAdapter(options = {}) {
         payload.permission_denials.length === 0
       )
         stream.assertValid();
-      if (isClaudeErrorResult(payload) && !payload.permission_denials?.length)
+      if (isClaudeErrorResult(payload) && !payload.permission_denials?.length) {
+        if (stream.sessionId === payload.session_id)
+          acceptedSessionId = payload.session_id;
         await acknowledgeChild(payloadSessionId(payload), "unavailable");
+      }
       const result = normalizeResult(payload, request, selectedSession, stream);
       if (
         selectedSession?.mode === "fork" &&
@@ -2097,6 +2112,7 @@ export function createClaudeAdapter(options = {}) {
           },
         );
       }
+      acceptedSessionId = result.sessionId;
       await acknowledgeChild(result.sessionId, "named");
       return result;
     } catch (cause) {
@@ -2137,7 +2153,14 @@ export function createClaudeAdapter(options = {}) {
         throw cause;
       } finally {
         try {
-          observations?.seal(primaryError === undefined);
+          observations?.seal(
+            primaryError === undefined,
+            acceptedSessionId !== undefined
+              ? stream.trueCommandReceipt(acceptedSessionId)
+              : stream.trueCommandObserved
+                ? { result: "inconclusive", stages: [], otherOutput: false }
+                : null,
+          );
         } catch {
           if (primaryError === undefined)
             throw new ClaudeAdapterError(

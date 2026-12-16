@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 
 import {
+  COMMAND_REFUSAL_STAGES,
   MODEL_UNAVAILABLE_DIAGNOSTIC,
   normalizeNativeTurnLoss,
   normalizeProviderObservation,
@@ -52,6 +53,13 @@ const MEASUREMENT_FIELDS = [
   "referencedFileBytes",
 ];
 
+const REFUSAL_STAGE = `(?:${COMMAND_REFUSAL_STAGES.join("|")})`;
+// The closed true-command summary grammar of a terminal attempt activity.
+const TRUE_COMMAND_SUMMARY = new RegExp(
+  "^(?:none|succeeded|missing|inconclusive|failed_other(?: other output)?|" +
+    `exit_125(?: stages ${REFUSAL_STAGE}(?:,${REFUSAL_STAGE}){0,3})?(?: other output)?)$`,
+  "u",
+);
 const RESPONSE_BINDING_FIELDS = ["turnStartRevision", "attemptId", "digest"];
 const DIGEST_PATTERN = /^[a-f0-9]{64}$/u;
 
@@ -704,13 +712,27 @@ export function projectObservations(run) {
   };
 }
 
-export function observationActivity(attempt) {
+// Only a terminal attempt may carry the transient true-command summary.
+export function assertTrueCommandSummary(status, trueCommand) {
+  if (
+    trueCommand !== undefined &&
+    (!["completed", "failed", "interrupted"].includes(status) ||
+      typeof trueCommand !== "string" ||
+      !TRUE_COMMAND_SUMMARY.test(trueCommand))
+  )
+    invalid();
+}
+
+export function observationActivity(attempt, trueCommand) {
+  assertTrueCommandSummary(attempt.status, trueCommand);
   const measured = attempt.measurements;
   const known = (value) => value ?? "unknown";
+  const receipt =
+    trueCommand === undefined ? "" : `; true command ${trueCommand}`;
   return {
     actor: attempt.role,
     phase: "observations",
     kind: attempt.status,
-    message: `Attempt ${attempt.id} ${attempt.checkpoint}: ${attempt.status}; accounting ${attempt.accounting}; native turns ${attempt.observations.length}; prompt/schema/output/structured bytes ${known(measured?.promptBytes)}/${known(measured?.schemaBytes)}/${known(measured?.resultBytes)}/${known(measured?.structuredResultBytes)}.`,
+    message: `Attempt ${attempt.id} ${attempt.checkpoint}: ${attempt.status}; accounting ${attempt.accounting}; native turns ${attempt.observations.length}; prompt/schema/output/structured bytes ${known(measured?.promptBytes)}/${known(measured?.schemaBytes)}/${known(measured?.resultBytes)}/${known(measured?.structuredResultBytes)}${receipt}.`,
   };
 }

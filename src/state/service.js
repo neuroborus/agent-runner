@@ -80,6 +80,7 @@ import {
 } from "./preparation.js";
 import {
   activeTurnAttempt,
+  assertTrueCommandSummary,
   beginObservationAttempt,
   interruptObservations,
   recordObservations,
@@ -1460,6 +1461,7 @@ export function createRunStore({
     observations,
     activity = null,
     boundCompletion,
+    onActivityAppended,
   ) {
     if (isDeepStrictEqual(snapshot.state.observations, observations))
       return deepFreeze(snapshot.state);
@@ -1473,16 +1475,34 @@ export function createRunStore({
       snapshot.state.runId,
     );
     const saved = deepFreeze(next);
+    // The certified event alone supplies a summary-bearing activity for later
+    // live publication; capturing it cannot fail the write.
+    function captureActivity() {
+      try {
+        onActivityAppended?.(
+          deepFreeze({
+            activity: { ...activity },
+            revision: saved.revision,
+            recordedAt: saved.updatedAt,
+          }),
+        );
+      } catch {
+        // The journal remains the receipt's durable surface.
+      }
+    }
     await journal.appendTransition(
       runDirectory,
       saved,
       snapshot,
       activity,
       boundCompletion === undefined
-        ? undefined
+        ? onActivityAppended === undefined
+          ? undefined
+          : { onCertifiedAppend: captureActivity }
         : {
             confirmAppend: true,
             onCertifiedAppend(certificate) {
+              captureActivity();
               boundCompletion.onBoundCompletion?.(async () => {
                 await journal.verifyCertificate(runDirectory, certificate);
                 return saved;
@@ -1531,8 +1551,11 @@ export function createRunStore({
       responseBinding,
       onBoundCompletion,
       confirmHeldLoss = false,
+      trueCommand,
+      onActivityAppended,
     } = {},
   ) {
+    assertTrueCommandSummary(status, trueCommand);
     return runLeases.runExclusive(lease, async ({ record, runDirectory }) => {
       const snapshot = await loadSnapshot(runDirectory, record.runId);
       // Terminal diagnostics may flush during a stop or process cleanup. This
@@ -1556,15 +1579,27 @@ export function createRunStore({
           turnStart: snapshot.activeTurnStart,
         },
       );
+      const heldLoss =
+        confirmHeldLoss &&
+        writableTurnLoss !== undefined &&
+        status === "interrupted";
+      // Only the batch that settled this exact attempt carries the summary; a
+      // stale identity leaves the attempt unchanged and renders none.
+      const latest = observations?.attempts.at(-1);
+      const settled =
+        latest !== undefined &&
+        latest.status === status &&
+        ["id", "role", "checkpoint"].every(
+          (field) => latest[field] === identity[field],
+        );
+      const summary = heldLoss || !settled ? undefined : trueCommand;
       return persistObservations(
         runDirectory,
         snapshot,
         observations,
         observations === null
           ? null
-          : confirmHeldLoss &&
-              writableTurnLoss !== undefined &&
-              status === "interrupted"
+          : heldLoss
             ? {
                 actor: "runner",
                 phase: "runtime",
@@ -1572,8 +1607,9 @@ export function createRunStore({
                 message:
                   "Held writable-loss proof confirmed after custody settlement.",
               }
-            : observationActivity(observations.attempts.at(-1)),
+            : observationActivity(latest, summary),
         responseBinding === undefined ? undefined : { onBoundCompletion },
+        summary === undefined ? undefined : onActivityAppended,
       );
     });
   }

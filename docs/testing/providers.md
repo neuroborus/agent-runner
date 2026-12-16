@@ -94,8 +94,26 @@ Run `npm run test:slow -- test/agents/claude-launcher.slow.test.js` for changes 
 shell authentication, fallback argument validation, filter serialization or
 admission, and direct seccomp execution. Its argument matrix rejects malformed
 and unauthenticated invocations without a payload marker or any bubblewrap
-invocation beyond the three initial probes. The suite compares every x64 and
-arm64 BPF instruction, rejects tampering before bubblewrap starts, and refuses
+invocation beyond the three initial probes. A missing tmpfs target nested in an
+accepted `/etc` tmpfs must run with a bubblewrap vector equal to the cover
+alone, leave the target absent on the host and keep the host's `/tmp/claude`
+state. The same fixture checks that two admitted outside tmpfs remounts
+reach bubblewrap in the producer's order immediately before the device and
+namespace operations. The refusal matrix covers malformed, repeated, aliased,
+unmatched, discarded, displaced, unproved and misplaced remounts. Each
+nested-refusal vector without its target reaches bubblewrap: an aliased
+workspace file mask before the cover, that mask after it, a later `/etc`
+rebind, and a cover on the checkout root. A
+capability-gated Linux case runs real bubblewrap to show the nested path
+absent, the cover's host entries hidden, and the path creatable and writable
+inside the namespace only. Five matrix rows refuse with
+`mount_tmpfs_in_tmpfs`: a nested target whose spellings differ through the
+checkout's tracked `.claude/skills` link beneath a checkout-root cover, a cover
+preceded by the unlanded aliased mask or followed by a host rebind, and a
+rebind or aliased mask after the discarded target. A checkout inside a
+Runner-private tree omits the alias row and its precondition with a
+diagnostic. The suite compares every x64 and arm64 BPF instruction, rejects
+tampering before bubblewrap starts, and refuses
 access when setup fails. Its "projects native and fallback directory commands
 onto declared outputs only" case runs the generated launcher against fake
 bubblewrap and selects this suite for directory command projection changes.
@@ -132,6 +150,10 @@ The slow launcher suite models a non-file override by removing the shell proof
 as Claude's credential denial would. The generated shell refuses the command
 without writing its payload marker, permits Claude's unsandboxed use, and runs
 the payload through the authenticated launcher.
+A fast refusal-stage case runs both launchers and the generated shell for a
+directory turn. It requires each refusal's exact fixed stderr line, exit 125
+behind a closed stderr reader, a passed-through status 0 with empty stderr, and
+only shared vocabulary stages in the generated sources.
 Directory-probe simulations execute the generated probe script against the
 same mount view. A read-only fallback turn proves that Claude's existing
 owner-only temporary self-bind follows the private `/tmp` and `/run` mounts

@@ -85,6 +85,112 @@ other allocation content stay hidden, and the tool HOME remains the read-only
 projection with private namespace-local scratch directories. The adapter
 retains directory authority for teardown.
 
+Each exit-125 path in both launchers and in the shell guard first writes one
+fixed line, `agent-runner-claude-command: refused stage=<stage>`, to its
+inherited standard error. The stage comes from the frozen
+`COMMAND_REFUSAL_STAGES` vocabulary in `src/agents/observations.js`:
+`token_absent` or `token_mismatch` for a missing or different launcher token;
+`projection` when the shared projection rejects ownership, live mount identity
+or argument parsing; `grammar_prefix`, `grammar_mounts`, `grammar_namespaces`
+or `grammar_command` for a general Runner-boundary grammar refusal; the mount
+labels below for a specific predicate refused by that parser;
+`seccomp_filter`, `bubblewrap_spawn`, `bubblewrap_signal` or
+`bubblewrap_status_missing` for that launcher step; `cleanup` when a descriptor
+close failed after the spawn attempt, which leaves the spawn outcome unknown;
+`child_status_125` when bubblewrap returned 125, which bubblewrap, the guard or
+the command may have produced; and `shell_proof_absent` or
+`shell_proof_mismatch` when a shell guard found no proof or another value. Any
+other child status passes through unmarked, and successful commands produce
+identical output. The line carries no path, token, proof, environment value,
+argument, payload or errno text. The write is best effort and pipe-safe:
+launchers ignore its failure and the guard writes from a subshell that ignores
+`SIGPIPE`, so it never changes the exit status. It grants nothing, a missing
+line proves nothing, and command output can imitate it, so it names a reported
+predicate rather than the subprocess that wrote it.
+[True-command receipt](observations.md#claude-true-command-receipt)
+
+After projection, the restricted-host launcher reports the first failing
+predicate in its mount section. These labels describe guards reachable on
+the writable Linux route.
+
+- The required read-only root bind fails with `mount_root`.
+- Path validation reports `mount_path_parent` for a non-directory ancestor,
+  `mount_path_resolve` for canonical lookup failure, and `mount_path_stat`
+  for an unexpected path-kind lookup failure.
+- Tmpfs validation reports `mount_tmpfs_not_directory` for an existing
+  non-directory target and `mount_tmpfs_overlap` for protected-root overlap.
+  A missing target that an earlier accepted existing-directory Claude tmpfs
+  strictly encloses in either spelling is discarded, and the command proceeds,
+  only when all of these hold. Its latest containing placement is such a tmpfs
+  that strictly encloses identical lexical and canonical spellings. Every
+  Runner and Claude placement lands at its spelling under its latest containing
+  placement's backing: a namespace tree holds only bubblewrap-created entries,
+  and below a host self-bind each component must exist as a non-symlink, with
+  every component but the last a directory. Descendants of file masks,
+  descriptor binds, `/dev` and `/proc` stay unproved. The target overlaps no
+  Runner destination, otherwise `mount_tmpfs_overlap`, and no placement after
+  the enclosing tmpfs overlaps it in either its lexical or its canonical
+  spelling. These checks add host lookups for each placement's components at
+  validation time, the existing basis for every pathname mount. The forwarded
+  vector then matches an already accepted one, so the omitted child mask
+  changes no confinement. `mount_tmpfs_in_tmpfs` reports any unproved nested
+  relation; earlier receipts with that label proved only lexical or canonical
+  ancestry. Any other missing target is still refused, and its label names the
+  relation observed from values the launcher already holds, without another
+  filesystem lookup. The label is `mount_tmpfs_<lexical>_<canonical>`, which
+  classifies each spelling on its own as `prot` within the canonical workspace
+  or Git metadata, then `priv` within a Runner-owned scope (`/dev`, `/proc`,
+  `/run`, `/tmp` or the launcher allocation), and otherwise `out`. Protected
+  scope takes precedence because a protected root may lie in a Runner-owned
+  scope. A missing target cannot equal an existing root, so "within" includes
+  equality. Claude tmpfs targets strictly inside `/tmp`, `/run` or the
+  allocation are discarded earlier only when both spellings are private and the
+  canonical target avoids the workspace and Git metadata, so private spellings
+  still reach this label for protected targets and through the device and
+  process trees. The labels report the observed relation only; they imply no
+  coverage or permission.
+  `mount_tmpfs_missing` and `mount_tmpfs_type` are no longer emitted, but
+  historical receipts with those labels remain valid.
+- At the end of the mount section, consecutive `--remount-ro` operations
+  immediately precede `--dev`. Each operand must be the exact normalized
+  lexical and canonical spelling of a distinct, already admitted Claude
+  anonymous tmpfs. The ordered placement proof must succeed, including the
+  Runner suffix, and the latest containing placement must be that exact
+  tmpfs. Aliases, discarded targets, and mounts hidden by a later placement
+  cannot satisfy that proof. The launcher forwards the remounts in their
+  original order, then applies the existing device, namespace and capability
+  restrictions. Invalid remount operands fail with `grammar_mounts` after
+  projection. Before discarding or reordering operations, projection verifies
+  that each remount is followed by another remount or `--dev`.
+- Retained temporary bind parent checks report `mount_tmp_parent_stat` for
+  metadata lookup failure, `mount_tmp_parent_type` for type,
+  `mount_tmp_parent_owner` for ownership, `mount_tmp_parent_mode` for
+  permissions, and `mount_tmp_parent_path` for canonical identity.
+- Retained temporary bind open and descriptor checks report `mount_tmp_open`
+  for open failure, `mount_tmp_fd_stat` for descriptor metadata lookup failure,
+  `mount_tmp_fd_owner` for ownership, and `mount_tmp_fd_target` for target
+  verification.
+- A missing required self-bind path reports `mount_self_missing`.
+- Writable binds report `mount_write_relocated` for source relocation,
+  `mount_write_outside` for a destination outside the workspace,
+  `mount_write_git` for Git metadata, and `mount_write_ro_overlap` for
+  read-only overlap.
+- Read-only binds targeting Git or the workspace report `mount_mask_source`
+  for an unsafe mask source. Within the workspace, the parser reports
+  `mount_ro_root` for replacing the workspace root, `mount_dir_mask_on_file`
+  for a directory mask over a file, `mount_file_mask_on_dir` for a file mask
+  over a directory, and `mount_mask_overlap` for a conflict with an earlier
+  mask.
+- Read-only binds outside the workspace report `mount_ro_relocated` for
+  relocation other than `/dev/null`, `mount_ro_null_nonfile` for `/dev/null`
+  on a non-file, `mount_ro_ancestor` for a workspace ancestor, and
+  `mount_ro_reserved` for reserved-root overlap.
+
+`grammar_mounts` remains the stage for defensive mount operands, access-mode
+checks, Linux open-flag and post-open descriptor-type checks, and
+projection-enforced declaration checks. Historical receipts with that label
+remain valid. Mount refusals exit 125 before bubblewrap starts.
+
 ## Authenticated Launcher Grammar
 
 The authenticated launcher accepts one closed Claude bubblewrap grammar: the
@@ -92,8 +198,10 @@ session and parent-lifetime flags; unique environment removals or non-protected
 assignments; network unsharing, optionally followed by same-path proxy-bridge
 binds strictly inside the private runtime trees and environment operations; a
 read-only root followed by supported bind, read-only-bind, or tmpfs operations;
-the synthetic device mount; PID and required user unsharing; an optional empty
-capability set; Claude's weaker host `/proc` bind; trailing environment
+optional consecutive `--remount-ro` operations for tmpfs targets that satisfy
+the placement proof above, immediately before the synthetic `--dev` mount;
+PID and required user unsharing; an optional empty capability set; Claude's
+weaker host `/proc` bind; trailing environment
 operations; and exactly one absolute shell, `-c`, and opaque command payload
 after `--`. Assignments after network unsharing point at Claude's discarded
 proxy bridge, so each becomes a removal; a variable Claude already removed stays
@@ -125,14 +233,18 @@ canonical path, and binds the pinned descriptor with `--bind-fd`, so later path
 substitution cannot redirect the mount. Claude's other mounts
 strictly inside `/tmp`, `/run`, or the hidden allocation, without overlapping
 the workspace or Git metadata, are discarded because the launcher's private
-mounts replace those trees. Other same-path read-only workspace descendants and masks
+mounts replace those trees. A missing tmpfs target is likewise discarded only
+under the nested rule above, where its still-effective enclosing Claude tmpfs
+already supplies the empty tree. Other same-path read-only workspace
+descendants and masks
 preserve Claude's command-protection policy for every access; outside the
 workspace, Claude may also mask an existing file with `/dev/null`. Every
 remaining read-only bind must not overlap the writable workspace or any part of
 the Runner-private device, process, runtime, or launcher trees. A tmpfs
 destination is either `/tmp` or `/run`, replaced by the launcher's private
-mounts, or an existing directory mask that overlaps none of the workspace, Git
-metadata, or those private trees. A later writable bind may not overlap an established
+mounts, an existing directory mask that overlaps none of the workspace, Git
+metadata, or those private trees, or a missing target discarded under the
+nested rule. A later writable bind may not overlap an established
 read-only workspace restriction, and no later mount may re-expose a path hidden
 by a private workspace mask.
 Duplicate environment operations, assignments to `ARGV0`, credentials, or the
@@ -144,10 +256,11 @@ Current Claude versions also pass `--sync-fd` and `--info-fd`: a descriptor
 whose end Claude awaits before it removes its write-denied placeholders, and
 one from which it reads bubblewrap's first `child-pid` record to wait for or
 kill the sandbox. The shared projection used by both launchers accepts each
-option at most once, anywhere before `--`, only with a canonical descriptor
-number naming Claude's producer-assigned slot (`5` for end, `6` for info) and
-an inherited unnamed, connected, non-listening Unix stream socket that is
-neither standard I/O nor the other role's socket.
+option at most once before `--` and outside the restricted-host remount suffix.
+Each requires a canonical descriptor number naming Claude's producer-assigned
+slot (`5` for end, `6` for info) and an inherited unnamed, connected,
+non-listening Unix stream socket distinct from standard I/O and the other
+role's socket.
 Socket shape alone cannot prove that Claude owns a descriptor. The launcher
 token authenticates the invocation, and both roles must arrive together and
 account for every inherited socket beyond standard I/O, with no Node control

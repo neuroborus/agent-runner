@@ -29,6 +29,13 @@ import {
   recordObservations,
 } from "../../src/state/observations.js";
 import { runObservedAttempt } from "../../src/runner/observations.js";
+import { createRunner } from "../../src/runner/index.js";
+import { createMcpControlPlane } from "../../src/mcp/index.js";
+import { main } from "../../src/index.js";
+import {
+  createPlanExecutionState,
+  planExecutionPipeline,
+} from "@agent-runner/plan-execution";
 import { normalizeFinalizationResult } from "../../pipelines/plan-execution/src/workflow-contract.js";
 import {
   largeFinalizationResult,
@@ -270,6 +277,274 @@ test("measured attempts survive durable failure and expose only allowlisted evid
   );
 });
 
+test("a true-command summary reaches only the terminal activity and its single live publication", async (t) => {
+  const f = await fixture(t, {
+    pipelineStateVersion: planExecutionPipeline.stateVersion,
+    roles: Object.fromEntries(
+      planExecutionPipeline.roles.map((role) => [role, { backend: "codex" }]),
+    ),
+    pipelineState: createPlanExecutionState(),
+  });
+  const published = [];
+  await runObservedAttempt({
+    runStore: f.store,
+    lease: f.lease,
+    ...selected,
+    request: { prompt: "Run the synthetic check." },
+    publish: async (activity, run) => published.push({ activity, run }),
+    operation: async ({ onObservation }) => {
+      onObservation(observation, {
+        trueCommandReceipt: {
+          result: "exit_125",
+          stages: ["grammar_mounts"],
+          otherOutput: false,
+        },
+      });
+      return { output: "done" };
+    },
+  });
+  const reader = createRunStore({ stateRoot: f.stateRoot });
+  const run = await reader.loadRun(f.state.runId);
+  const page = await reader.readPublicActivity(run.runId, {
+    afterRevision: 0,
+    limit: 100,
+  });
+  const activities = page.activities.filter(
+    ({ phase }) => phase === "observations",
+  );
+  const suffix = "; true command exit_125 stages grammar_mounts.";
+  assert.deepEqual(
+    activities.map(({ kind, message }) => [kind, message.endsWith(suffix)]),
+    [
+      ["active", false],
+      ["completed", true],
+    ],
+  );
+  assert.doesNotMatch(activities[0].message, /true command/u);
+  const terminal = activities.at(-1);
+  const live = published.filter(({ activity }) =>
+    activity.message.includes("true command"),
+  );
+  assert.equal(live.length, 1);
+  assert.deepEqual(live[0].activity, {
+    actor: terminal.actor,
+    phase: terminal.phase,
+    kind: terminal.kind,
+    message: terminal.message,
+  });
+  assert.equal(live[0].run.revision, terminal.revision);
+  assert.equal(live[0].run.updatedAt, terminal.recordedAt);
+  // Activity surfaces keep the identical message; status surfaces omit it.
+  const runner = createRunner({ runStore: reader });
+  const control = createMcpControlPlane({ runner, runStore: reader });
+  const notifications = [];
+  const status = await control.runStatus({ runId: run.runId });
+  const waited = await control.runWait(
+    { runId: run.runId, cursor: 0, timeoutMs: 0, progress: true },
+    {
+      progressToken: "receipt",
+      notify: async (notification) => notifications.push(notification),
+    },
+  );
+  const activityPage = await control.runActivity({
+    runId: run.runId,
+    cursor: 0,
+    limit: 100,
+  });
+  let output = "";
+  assert.equal(
+    await main(["status", "--run", run.runId], {
+      runner,
+      stdout: { write: (chunk) => (output += chunk) },
+      stderr: { write: (chunk) => assert.fail(chunk) },
+    }),
+    0,
+  );
+  assert.deepEqual(
+    activityPage.activities
+      .filter(({ message }) => message.includes("true command"))
+      .map(({ kind, message }) => [kind, message]),
+    [["completed", terminal.message]],
+  );
+  assert.deepEqual(
+    notifications
+      .map(({ params }) => params.message)
+      .filter((message) => message.includes("true command")),
+    [`[${terminal.actor}/${terminal.phase}] ${terminal.message}`],
+  );
+  const history = await reader.loadRunHistory(run.runId);
+  assert.doesNotMatch(
+    JSON.stringify([
+      run,
+      projectObservations(run),
+      history.events.map(({ state }) => state),
+      status,
+      waited,
+      output,
+    ]),
+    /true command|trueCommand|exit_125/u,
+  );
+});
+
+test("true-command summaries are closed, terminal-only and bounded, and native records reject the receipt", async (t) => {
+  const f = await fixture(t);
+  const checkpoint = `finalize:workspace-write:${"w".repeat(103)}`;
+  assert.equal([...checkpoint].length, 128);
+  const max = Number.MAX_SAFE_INTEGER;
+  const started = await f.store.startObservationAttempt(
+    f.lease,
+    { role: "worker", checkpoint },
+    {
+      promptBytes: max,
+      recoveryPromptBytes: max,
+      schemaBytes: max,
+      resultBytes: null,
+      structuredResultBytes: null,
+      referencedFileCount: null,
+      referencedFileBytes: null,
+    },
+  );
+  const withReceipt = {
+    ...observation,
+    trueCommandReceipt: { result: "succeeded", stages: [], otherOutput: false },
+  };
+  await assert.rejects(
+    f.store.recordObservationBatch(f.lease, identity(started), [withReceipt], {
+      status: "completed",
+    }),
+    TypeError,
+  );
+  for (const [status, trueCommand] of [
+    ["active", "none"],
+    ["completed", "succeeded other output"],
+    ["completed", "exit_125 stages unknown_stage"],
+    ["completed", `exit_125 stages ${Array(5).fill("cleanup").join(",")}`],
+    ["completed", "none "],
+    ["completed", 125],
+  ])
+    await assert.rejects(
+      f.store.recordObservationBatch(f.lease, identity(started), [], {
+        status,
+        trueCommand,
+      }),
+      TypeError,
+    );
+  // A stale identity for the open attempt leaves it unchanged and captures
+  // nothing, even when its batch carries a summary.
+  const stale = [];
+  assert.deepEqual(
+    await f.store.recordObservationBatch(
+      f.lease,
+      { ...identity(started), checkpoint: selected.checkpoint },
+      [],
+      {
+        status: "completed",
+        trueCommand: "none",
+        onActivityAppended: (value) => stale.push(value),
+      },
+    ),
+    started,
+  );
+  assert.deepEqual(stale, []);
+  const records = [1, 2, 3].flatMap((attempt) =>
+    [1, 2, 3].map((turn) => ({ ...observation, attempt, turn })),
+  );
+  const summary = `exit_125 stages ${Array(4).fill("bubblewrap_status_missing").join(",")} other output`;
+  const appended = [];
+  const completed = await f.store.recordObservationBatch(
+    f.lease,
+    identity(started),
+    records,
+    {
+      status: "completed",
+      resultBytes: max,
+      structuredResultBytes: max,
+      trueCommand: summary,
+      onActivityAppended: (value) => appended.push(value),
+    },
+  );
+  const page = await f.store.readPublicActivity(started.runId, {
+    afterRevision: started.revision,
+    limit: 100,
+  });
+  const [terminal] = page.activities;
+  assert.ok(terminal.message.endsWith(`; true command ${summary}.`));
+  assert.ok([...terminal.message].length <= 500);
+  assert.deepEqual(appended, [
+    {
+      activity: {
+        actor: terminal.actor,
+        phase: terminal.phase,
+        kind: "completed",
+        message: terminal.message,
+      },
+      revision: completed.revision,
+      recordedAt: completed.updatedAt,
+    },
+  ]);
+  // Journal replay applies the same closed native-record contract. Only the
+  // final event changes, so the valid snapshot reaches event decoding.
+  const eventsPath = join(f.directoryPath, "events.jsonl");
+  const events = await readFile(eventsPath, "utf8");
+  const lines = events.trimEnd().split("\n");
+  const forged = JSON.parse(lines.at(-1));
+  forged.state.observations.attempts.at(-1).observations[0] = withReceipt;
+  try {
+    await writeFile(
+      eventsPath,
+      `${[...lines.slice(0, -1), JSON.stringify(forged)].join("\n")}\n`,
+    );
+    await assert.rejects(
+      createRunStore({ stateRoot: f.stateRoot }).loadRunHistory(started.runId),
+      { code: "ERR_INVALID_EVENT_LOG" },
+    );
+  } finally {
+    await writeFile(eventsPath, events);
+  }
+  const reloaded = await createRunStore({ stateRoot: f.stateRoot }).loadRun(
+    started.runId,
+  );
+  assert.deepEqual(reloaded.observations, completed.observations);
+  assert.equal(
+    projectObservations(reloaded).attempts.at(-1).observations.length,
+    9,
+  );
+});
+
+test("a summary appended before a later publication failure stays journaled exactly once", async (t) => {
+  let armed = false;
+  const f = await fixture(t, {
+    onTransitionBoundary: async (point) => {
+      if (armed && point === "state-replaced") {
+        armed = false;
+        throw new Error("injected publication failure");
+      }
+    },
+  });
+  const started = await f.store.startObservationAttempt(f.lease, selected);
+  const appended = [];
+  armed = true;
+  await assert.rejects(
+    f.store.recordObservationBatch(f.lease, identity(started), [], {
+      status: "failed",
+      trueCommand: "none",
+      onActivityAppended: (value) => appended.push(value),
+    }),
+    /injected publication failure/u,
+  );
+  assert.equal(appended.length, 1);
+  const page = await createRunStore({
+    stateRoot: f.stateRoot,
+  }).readPublicActivity(started.runId, { afterRevision: 0, limit: 100 });
+  const summaries = page.activities.filter(({ message }) =>
+    message.includes("; true command none."),
+  );
+  assert.equal(summaries.length, 1);
+  assert.equal(summaries[0].kind, "failed");
+  assert.equal(summaries[0].revision, appended[0].revision);
+  assert.equal(summaries[0].message, appended[0].activity.message);
+});
+
 test("measurement extensions preserve legacy absence and immutable source and terminal measurements", () => {
   const state = {
     schemaVersion: RUN_STATE_SCHEMA_VERSION,
@@ -341,7 +616,13 @@ const workerLoss = Object.freeze({
 
 async function fixture(
   t,
-  { writableLossCheckpoint, pipelineStateVersion = 1, ...options } = {},
+  {
+    writableLossCheckpoint,
+    pipelineStateVersion = 1,
+    roles = { worker: { backend: "codex" } },
+    pipelineState = { workflowState: "IMPLEMENT" },
+    ...options
+  } = {},
 ) {
   const root = await mkdtemp(join(tmpdir(), "observations-"));
   let lease;
@@ -359,8 +640,8 @@ async function fixture(
     pipelineStateVersion,
     projectPath,
     taskPath,
-    roles: { worker: { backend: "codex" } },
-    pipelineState: { workflowState: "IMPLEMENT" },
+    roles,
+    pipelineState,
   });
   lease = created.lease;
   const turnStart = await store.startAgentTurn(

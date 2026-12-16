@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
   access,
   chmod,
+  lstat,
   mkdir,
   mkdtemp,
   readFile,
+  realpath,
   rename,
   rm,
   stat,
@@ -12,9 +16,11 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join, parse } from "node:path";
+import { basename, delimiter, dirname, join, parse } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
+import { createClaudeCommandLauncher } from "../../src/agents/claude/command-launcher.js";
 import { createClaudeAdapter } from "../../src/agents/claude/index.js";
 import {
   COMMAND_LAUNCHER_TOKEN,
@@ -41,7 +47,51 @@ import {
   expectedSeccompFilter,
   includesSequence,
   policyFingerprint,
+  shellArgument,
 } from "./claude-launcher-fixture.js";
+
+async function present(path) {
+  try {
+    await lstat(path);
+    return true;
+  } catch (cause) {
+    if (cause?.code === "ENOENT") return false;
+    throw cause;
+  }
+}
+
+// The checkout's tracked .claude/skills link to .agents/skills gives a
+// deterministic cover alias without fixture writes. The ordinary nearest
+// parent passes the canonical nearest-parent check before the nested guard.
+async function checkoutCoverAlias(t, name) {
+  const root = await realpath(fileURLToPath(new URL("../..", import.meta.url)));
+  // A cover inside a Runner-private tree is discarded or refused first.
+  if (
+    ["/tmp", "/run", "/dev", "/proc"].some(
+      (tree) => root === tree || root.startsWith(`${tree}/`),
+    )
+  ) {
+    t.diagnostic(
+      "Checkout lies in a Runner-private tree; cover alias omitted.",
+    );
+    return undefined;
+  }
+  assert.equal(
+    (await lstat(join(root, ".claude/skills"))).isSymbolicLink(),
+    true,
+  );
+  const parent = join(root, ".claude/skills/test-authoring");
+  const metadata = await lstat(parent);
+  assert.equal(metadata.isDirectory() && !metadata.isSymbolicLink(), true);
+  const target = join(parent, name);
+  await assert.rejects(lstat(target), { code: "ENOENT" });
+  const canonical = join(await realpath(parent), name);
+  assert.equal(canonical, join(root, ".agents/skills/test-authoring", name));
+  assert.notEqual(target, canonical);
+  for (const spelling of [target, canonical])
+    assert.equal(spelling.startsWith(`${root}/`), true);
+  return { root, target };
+}
 
 test("refuses commands that another selected bubblewrap starts", async (t) => {
   const projectPath = await createFallbackProject(t);
@@ -105,6 +155,9 @@ test("rejects unauthenticated and invalid fallback arguments before execution", 
   const projectRoot = await mkdtemp(join(tmpdir(), "claude-fallback-root-"));
   t.after(() => rm(projectRoot, { force: true, recursive: true }));
   const projectPath = await createFallbackProject(t, projectRoot);
+  const maskFile = join(projectPath, "README.md");
+  const maskAlias = join(projectPath, "readme-alias");
+  await symlink(maskFile, maskAlias);
   const fakeBubblewrap = await createFakeBubblewrap(t);
   // Owner-only and empty, but outside every turn's private TMPDIR.
   const ambientMaskPath = await mkdtemp(join(tmpdir(), "claude-empty-"));
@@ -115,6 +168,13 @@ test("rejects unauthenticated and invalid fallback arguments before execution", 
   const outsideDirectory = await mkdtemp(
     join(tmpdir(), "agent-runner-claude-outside-"),
   );
+  // A uniquely named root child that is never created.
+  const missingTmpfsTarget = join(
+    "/",
+    `agent-runner-missing-tmpfs-${basename(outsideDirectory)}`,
+  );
+  const nestedTmpfsTarget = join("/etc", basename(missingTmpfsTarget));
+  const coverAlias = await checkoutCoverAlias(t, basename(missingTmpfsTarget));
   t.after(() => rm(ambientMaskPath, { force: true, recursive: true }));
   t.after(() => rm(markerDirectory, { force: true, recursive: true }));
   t.after(() => rm(outsideDirectory, { force: true, recursive: true }));
@@ -137,6 +197,7 @@ test("rejects unauthenticated and invalid fallback arguments before execution", 
     {
       access: "workspace-write",
       name: "relative-optional-mask",
+      stage: "projection",
       transform({ argumentsList }) {
         argumentsList.splice(
           argumentsList.indexOf("--dev"),
@@ -164,6 +225,19 @@ test("rejects unauthenticated and invalid fallback arguments before execution", 
       name: "writable-root",
       transform({ argumentsList }) {
         argumentsList[argumentsList.indexOf("--ro-bind")] = "--bind";
+      },
+    },
+    {
+      access: "workspace-write",
+      name: "missing-read-only-root",
+      stage: "mount_root",
+      transform({ argumentsList }) {
+        argumentsList.splice(
+          argumentsList.indexOf("--ro-bind") + 1,
+          2,
+          "/etc",
+          "/etc",
+        );
       },
     },
     {
@@ -214,6 +288,7 @@ test("rejects unauthenticated and invalid fallback arguments before execution", 
     {
       access: "workspace-write",
       name: "conflicting-workspace-access",
+      stage: "projection",
       transform({ argumentsList }) {
         const workspaceParent = parse(projectPath).dir;
         argumentsList.splice(
@@ -228,6 +303,7 @@ test("rejects unauthenticated and invalid fallback arguments before execution", 
     {
       access: "workspace-write",
       name: "unexpected-outside-write",
+      stage: "projection",
       transform({ argumentsList }) {
         const workspaceParent = parse(projectPath).dir;
         argumentsList.splice(
@@ -240,8 +316,22 @@ test("rejects unauthenticated and invalid fallback arguments before execution", 
       },
     },
     {
+      name: "write-in-read-only-turn",
+      stage: "grammar_mounts",
+      transform({ argumentsList }) {
+        argumentsList.splice(
+          argumentsList.indexOf("--dev"),
+          0,
+          "--bind",
+          maskFile,
+          maskFile,
+        );
+      },
+    },
+    {
       access: "workspace-write",
       name: "weakened-workspace-mask",
+      stage: "projection",
       transform({ argumentsList }) {
         const maskedPath = `${projectPath}/package.json`;
         argumentsList.splice(
@@ -256,6 +346,7 @@ test("rejects unauthenticated and invalid fallback arguments before execution", 
     {
       access: "workspace-write",
       name: "reexposed-private-mask",
+      stage: "projection",
       transform({ argumentsList }) {
         const maskedPath = `${projectPath}/.claude`;
         argumentsList.splice(
@@ -270,31 +361,60 @@ test("rejects unauthenticated and invalid fallback arguments before execution", 
     {
       access: "workspace-write",
       name: "reexposed-file-mask",
+      stage: "projection",
       transform({ argumentsList }) {
-        const maskedPath = `${projectPath}/README.md`;
         argumentsList.splice(
           argumentsList.indexOf("--dev"),
           0,
           "--ro-bind",
           "/dev/null",
-          maskedPath,
+          maskFile,
           "--ro-bind",
-          maskedPath,
-          maskedPath,
+          maskFile,
+          maskFile,
         );
       },
     },
     {
       access: "workspace-write",
       name: "directory-mask-on-file",
+      stage: "mount_dir_mask_on_file",
       transform({ argumentsList, emptyMaskPath }) {
         const sourceIndex = argumentsList.indexOf(emptyMaskPath);
-        argumentsList[sourceIndex + 1] = `${projectPath}/package.json`;
+        argumentsList[sourceIndex + 1] = maskFile;
+      },
+    },
+    {
+      access: "workspace-write",
+      name: "file-mask-on-directory",
+      stage: "mount_file_mask_on_dir",
+      transform({ argumentsList, emptyMaskPath }) {
+        argumentsList[argumentsList.indexOf(emptyMaskPath)] = "/dev/null";
+      },
+    },
+    {
+      access: "workspace-write",
+      name: "overlapping-file-masks",
+      stage: "mount_mask_overlap",
+      transform({ argumentsList }) {
+        // Projection compares the sources and canonical target. The parser
+        // also checks the destination spelling of each otherwise valid mask.
+        argumentsList.splice(
+          argumentsList.indexOf("--dev"),
+          0,
+          "--ro-bind",
+          "/dev/null",
+          maskFile,
+          "--ro-bind",
+          "/dev/null",
+          maskAlias,
+        );
       },
     },
     {
       access: "workspace-write",
       name: "ambient-empty-mask",
+      stage: "mount_mask_source",
       transform({ argumentsList, emptyMaskPath }) {
         argumentsList[argumentsList.indexOf(emptyMaskPath)] = ambientMaskPath;
       },
@@ -336,10 +456,285 @@ test("rejects unauthenticated and invalid fallback arguments before execution", 
       },
     },
     {
-      name: "workspace-enclosing-tmpfs",
+      access: "workspace-write",
+      name: "tmpfs-on-file",
+      stage: "mount_tmpfs_not_directory",
       transform({ argumentsList }) {
         argumentsList.splice(
           argumentsList.indexOf("--dev"),
+          0,
+          "--tmpfs",
+          maskFile,
+        );
+      },
+    },
+    {
+      access: "workspace-write",
+      name: "tmpfs-on-missing",
+      stage: "mount_tmpfs_out_out",
+      transform({ argumentsList }) {
+        argumentsList.splice(
+          argumentsList.indexOf("--dev"),
+          0,
+          "--tmpfs",
+          missingTmpfsTarget,
+        );
+      },
+    },
+    ...(coverAlias === undefined
+      ? []
+      : [
+          {
+            access: "workspace-write",
+            name: "tmpfs-in-tmpfs-through-cover-alias",
+            stage: "mount_tmpfs_in_tmpfs",
+            transform({ argumentsList }) {
+              argumentsList.splice(
+                argumentsList.indexOf("--dev"),
+                0,
+                "--tmpfs",
+                coverAlias.root,
+                "--tmpfs",
+                coverAlias.target,
+              );
+            },
+          },
+        ]),
+    {
+      access: "workspace-write",
+      name: "tmpfs-in-tmpfs-after-aliased-mask",
+      stage: "mount_tmpfs_in_tmpfs",
+      transform({ argumentsList }) {
+        // The mask lies in the host-backed workspace, so it does not land.
+        argumentsList.splice(
+          argumentsList.indexOf("--dev"),
+          0,
+          "--ro-bind",
+          "/dev/null",
+          maskAlias,
+          "--tmpfs",
+          "/etc",
+          "--tmpfs",
+          nestedTmpfsTarget,
+        );
+      },
+    },
+    {
+      access: "workspace-write",
+      name: "tmpfs-in-tmpfs-after-rebind",
+      stage: "mount_tmpfs_in_tmpfs",
+      transform({ argumentsList }) {
+        // The intervening host bind is the effective cover.
+        argumentsList.splice(
+          argumentsList.indexOf("--dev"),
+          0,
+          "--tmpfs",
+          "/etc",
+          "--ro-bind",
+          "/etc",
+          "/etc",
+          "--tmpfs",
+          nestedTmpfsTarget,
+        );
+      },
+    },
+    {
+      access: "workspace-write",
+      name: "rebind-over-nested-tmpfs",
+      stage: "mount_tmpfs_in_tmpfs",
+      transform({ argumentsList }) {
+        argumentsList.splice(
+          argumentsList.indexOf("--dev"),
+          0,
+          "--tmpfs",
+          "/etc",
+          "--tmpfs",
+          nestedTmpfsTarget,
+          "--ro-bind",
+          "/etc",
+          "/etc",
+        );
+      },
+    },
+    {
+      name: "aliased-mask-after-nested-tmpfs",
+      stage: "mount_tmpfs_in_tmpfs",
+      transform({ argumentsList }) {
+        // Only the later-placement guard refuses this unlanded mask.
+        argumentsList.splice(
+          argumentsList.indexOf("--dev"),
+          0,
+          "--tmpfs",
+          "/etc",
+          "--tmpfs",
+          nestedTmpfsTarget,
+          "--ro-bind",
+          "/dev/null",
+          maskAlias,
+        );
+      },
+    },
+    ...[
+      ["missing-operand", ["--tmpfs", "/etc", "--remount-ro"], "projection"],
+      ["non-normalized", ["--tmpfs", "/etc", "--remount-ro", "/etc/"]],
+      ["unmatched", ["--remount-ro", "/etc"]],
+      ...(coverAlias === undefined
+        ? []
+        : [
+            [
+              "aliased",
+              [
+                "--tmpfs",
+                coverAlias.root,
+                "--tmpfs",
+                dirname(coverAlias.target),
+                "--remount-ro",
+                dirname(coverAlias.target),
+              ],
+            ],
+          ]),
+      [
+        "discarded",
+        [
+          "--tmpfs",
+          "/etc",
+          "--tmpfs",
+          nestedTmpfsTarget,
+          "--remount-ro",
+          nestedTmpfsTarget,
+        ],
+      ],
+      [
+        "rebound",
+        [
+          "--tmpfs",
+          "/etc",
+          "--ro-bind",
+          "/etc",
+          "/etc",
+          "--remount-ro",
+          "/etc",
+        ],
+      ],
+      [
+        "unproved-placement",
+        [
+          "--ro-bind",
+          "/dev/null",
+          maskAlias,
+          "--tmpfs",
+          "/etc",
+          "--remount-ro",
+          "/etc",
+        ],
+      ],
+      [
+        "repeated",
+        ["--tmpfs", "/etc", "--remount-ro", "/etc", "--remount-ro", "/etc"],
+      ],
+    ].map(([kind, suffix, stage = "grammar_mounts"]) => ({
+      name: `remount-${kind}`,
+      stage,
+      transform({ argumentsList }) {
+        argumentsList.splice(argumentsList.indexOf("--dev"), 0, ...suffix);
+      },
+    })),
+    {
+      access: "workspace-write",
+      name: "remount-before-workspace-mount",
+      stage: "projection",
+      transform({ argumentsList }) {
+        const path = join(projectPath, "package.json");
+        argumentsList.splice(
+          argumentsList.indexOf("--dev"),
+          0,
+          "--tmpfs",
+          "/etc",
+          "--remount-ro",
+          "/etc",
+          "--ro-bind",
+          path,
+          path,
+        );
+      },
+    },
+    {
+      access: "workspace-write",
+      name: "remount-before-discarded-preparation-bind",
+      stage: "projection",
+      transform({ argumentsList }) {
+        const preparation = argumentsList.findIndex(
+          (argument, index) =>
+            argument === "--ro-bind" &&
+            argumentsList[index + 1] === projectPath &&
+            argumentsList[index + 2] === projectPath,
+        );
+        assert.ok(preparation >= 0);
+        const bind = argumentsList.splice(preparation, 3);
+        argumentsList.splice(
+          argumentsList.indexOf("--dev"),
+          0,
+          "--tmpfs",
+          "/etc",
+          "--remount-ro",
+          "/etc",
+          ...bind,
+        );
+      },
+    },
+    {
+      access: "workspace-write",
+      name: "tmpfs-in-device-tree",
+      stage: "mount_tmpfs_priv_priv",
+      transform({ argumentsList }) {
+        argumentsList.splice(
+          argumentsList.indexOf("--dev"),
+          0,
+          "--tmpfs",
+          join("/dev", basename(missingTmpfsTarget)),
+        );
+      },
+    },
+    {
+      access: "workspace-write",
+      name: "tmpfs-through-private-alias",
+      stage: "mount_tmpfs_priv_out",
+      async transform({ argumentsList, environment }) {
+        // The missing leaf lies beneath the real /etc reached through the alias.
+        const alias = join(environment.TMPDIR, "claude-alias");
+        await symlink("/", alias);
+        argumentsList.splice(
+          argumentsList.indexOf("--dev"),
+          0,
+          "--tmpfs",
+          join(alias, "etc", basename(missingTmpfsTarget)),
+        );
+      },
+    },
+    {
+      access: "workspace-write",
+      name: "tmpfs-through-protected-alias",
+      stage: "mount_tmpfs_priv_prot",
+      async transform({ argumentsList, environment }) {
+        // The canonical target lies in the workspace, so it is not discarded.
+        const alias = join(environment.TMPDIR, "claude-project");
+        await symlink(projectRoot, alias);
+        argumentsList.splice(
+          argumentsList.indexOf("--dev"),
+          0,
+          "--tmpfs",
+          join(alias, basename(projectPath), basename(missingTmpfsTarget)),
+        );
+      },
+    },
+    {
+      access: "workspace-write",
+      name: "workspace-enclosing-tmpfs",
+      stage: "mount_tmpfs_overlap",
+      transform({ argumentsList }) {
+        // An enclosing mount before the workspace grant survives projection.
+        argumentsList.splice(
+          argumentsList.indexOf("--ro-bind") + 3,
           0,
           "--tmpfs",
           parse(projectPath).dir,
@@ -361,7 +756,9 @@ test("rejects unauthenticated and invalid fallback arguments before execution", 
       },
     },
     {
+      access: "workspace-write",
       name: "non-directory-temporary-bind",
+      stage: "mount_tmp_open",
       async transform({ argumentsList, environment }) {
         const path = join(environment.TMPDIR, "claude-file");
         await writeFile(path, "", { mode: 0o600 });
@@ -370,7 +767,7 @@ test("rejects unauthenticated and invalid fallback arguments before execution", 
     },
   ];
   let caseIndex = 0;
-  let launcherExitCode;
+  let launcherError;
   const fixture = createFixture({
     env: {
       ...process.env,
@@ -407,7 +804,7 @@ test("rejects unauthenticated and invalid fallback arguments before execution", 
         env: environment,
         timeout: 10_000,
       }).catch((error) => {
-        launcherExitCode = error.code;
+        launcherError = error;
         throw error;
       });
     },
@@ -418,20 +815,227 @@ test("rejects unauthenticated and invalid fallback arguments before execution", 
   const initialProbes = await readFile(fakeBubblewrap.logPath, "utf8");
   assert.equal(initialProbes.trim().split("\n").length, 3);
   for (const current of cases) {
-    launcherExitCode = undefined;
+    launcherError = undefined;
     await assert.rejects(
       fixture.adapter.run(
         request({ cwd: projectPath, access: current.access ?? "read-only" }),
       ),
       hasCode("ERR_CLAUDE_PROCESS_INTERRUPTED"),
     );
-    assert.equal(launcherExitCode, 125, current.name);
+    assert.equal(launcherError?.code, 125, current.name);
+    if (current.stage !== undefined) {
+      assert.equal(
+        launcherError.stderr,
+        `agent-runner-claude-command: refused stage=${current.stage}\n`,
+        current.name,
+      );
+    }
     await assert.rejects(readFile(join(markerDirectory, current.name)), {
       code: "ENOENT",
     });
   }
   assert.equal(await readFile(fakeBubblewrap.logPath, "utf8"), initialProbes);
 });
+
+test("discards a missing tmpfs nested in its still-effective accepted tmpfs", async (t) => {
+  const projectPath = await createFallbackProject(t, await realpath(tmpdir()));
+  const maskAlias = join(projectPath, "readme-alias");
+  await symlink(join(projectPath, "README.md"), maskAlias);
+  const fakeBubblewrap = await createFakeBubblewrap(t);
+  const markerDirectory = await mkdtemp(
+    join(tmpdir(), "agent-runner-claude-nested-command-"),
+  );
+  t.after(() => rm(markerDirectory, { force: true, recursive: true }));
+  const markerPath = join(markerDirectory, "marker");
+  const nestedTarget = join("/etc", `agent-runner-nested-${randomUUID()}`);
+  const coverAlias = await checkoutCoverAlias(t, basename(nestedTarget));
+  const claudeDirectoryPresent = await present("/tmp/claude");
+  // Each refusal row's vector without its nested target reaches bubblewrap,
+  // so only the nested guard refuses that row.
+  const runs = {
+    "workspace-write": {
+      nested: ["--tmpfs", "/etc", "--tmpfs", nestedTarget],
+      plain: ["--tmpfs", "/etc"],
+      remounted: [
+        "--tmpfs",
+        "/etc",
+        "--tmpfs",
+        "/usr/share",
+        "--remount-ro",
+        "/usr/share",
+        "--remount-ro",
+        "/etc",
+      ],
+      aliasedMask: ["--ro-bind", "/dev/null", maskAlias, "--tmpfs", "/etc"],
+      rebind: ["--tmpfs", "/etc", "--ro-bind", "/etc", "/etc"],
+      ...(coverAlias === undefined
+        ? {}
+        : { cover: ["--tmpfs", coverAlias.root] }),
+    },
+    "read-only": {
+      maskAfter: ["--tmpfs", "/etc", "--ro-bind", "/dev/null", maskAlias],
+    },
+  };
+  const vectors = {};
+  let currentAccess;
+  const fixture = createFixture({
+    env: {
+      ...process.env,
+      AGENT_RUNNER_FAKE_BWRAP_LOG: fakeBubblewrap.logPath,
+      ANTHROPIC_API_KEY: "provider-token",
+      PATH: `${fakeBubblewrap.directory}${delimiter}${process.env.PATH ?? ""}`,
+    },
+    async handle({ call }) {
+      if (call.file !== "claude" || !call.argumentsList.includes("-p")) return;
+      const emptyMaskPath = await mkdtemp(
+        join(call.options.env.TMPDIR, "claude-empty-"),
+      );
+      await chmod(emptyMaskPath, 0o700);
+      for (const [name, mounts] of Object.entries(runs[currentAccess])) {
+        const argumentsList = claudeBubblewrapArguments({
+          access: currentAccess,
+          emptyMaskPath,
+          payload: `printf executed > '${markerPath}'`,
+          projectPath,
+        });
+        argumentsList.splice(argumentsList.indexOf("--dev"), 0, ...mounts);
+        await executeFile(call.commandLauncherPath, argumentsList, {
+          env: {
+            ...call.options.env,
+            AGENT_RUNNER_FAKE_BWRAP_EXECUTE_PAYLOAD: "1",
+          },
+        });
+        assert.equal(await readFile(markerPath, "utf8"), "executed", name);
+        await rm(markerPath);
+        vectors[name] = JSON.parse(
+          (await readFile(fakeBubblewrap.logPath, "utf8"))
+            .trim()
+            .split("\n")
+            .at(-1),
+        );
+      }
+    },
+    nativeSandbox: "nested-denied",
+  });
+
+  for (currentAccess of Object.keys(runs)) {
+    await fixture.adapter.run(
+      request({ cwd: projectPath, access: currentAccess }),
+    );
+  }
+  assert.deepEqual(
+    Object.keys(vectors),
+    Object.values(runs).flatMap((mounts) => Object.keys(mounts)),
+  );
+  assert.deepEqual(vectors.nested, vectors.plain);
+  assert.ok(
+    includesSequence(vectors.remounted, [
+      ...runs["workspace-write"].remounted,
+      "--dev",
+      "/dev",
+      "--unshare-pid",
+      "--unshare-user",
+      "--as-pid-1",
+      "--cap-drop",
+      "ALL",
+      "--proc",
+      "/proc",
+    ]),
+  );
+  await assert.rejects(lstat(nestedTarget), { code: "ENOENT" });
+  assert.equal(await present("/tmp/claude"), claudeDirectoryPresent);
+});
+
+test(
+  "keeps a discarded nested tmpfs empty and writable through direct bubblewrap",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const bubblewrapBinary = await directSeccompBubblewrap();
+    if (bubblewrapBinary === undefined) {
+      t.skip("Bubblewrap with direct seccomp support is required.");
+      return;
+    }
+    const projectPath = await realpath(
+      await mkdtemp(join(tmpdir(), "agent-runner-claude-nested-project-")),
+    );
+    t.after(() => rm(projectPath, { force: true, recursive: true }));
+    const gitDirectory = join(projectPath, ".git");
+    await mkdir(gitDirectory);
+    const directory = await realpath(
+      await mkdtemp(join(tmpdir(), "agent-runner-claude-nested-")),
+    );
+    t.after(() => rm(directory, { force: true, recursive: true }));
+    const hostEntry = "/etc/passwd";
+    assert.ok((await stat(hostEntry)).isFile());
+    const nestedTarget = join("/etc", `agent-runner-nested-${randomUUID()}`);
+    const nestedFile = join(nestedTarget, "file");
+    const claudeDirectoryPresent = await present("/tmp/claude");
+    const launcher = await createClaudeCommandLauncher({
+      access: "read-only",
+      bubblewrapBinary,
+      cwd: projectPath,
+      directory,
+      environment: process.env,
+      gitDirectories: [gitDirectory],
+      unsetEnvironmentNames: [],
+    });
+    const payload = [
+      `test ! -e ${shellArgument(hostEntry)} || exit 21`,
+      `test ! -e ${shellArgument(nestedTarget)} || exit 22`,
+      `mkdir ${shellArgument(nestedTarget)} || exit 23`,
+      `printf 'written\\n' > ${shellArgument(nestedFile)} || exit 24`,
+      `IFS= read -r value < ${shellArgument(nestedFile)} || exit 25`,
+      `test "$value" = written || exit 26`,
+    ].join("; ");
+    let outcome;
+    try {
+      outcome = spawnSync(
+        launcher.path,
+        [
+          "--new-session",
+          "--die-with-parent",
+          "--unshare-net",
+          "--ro-bind",
+          "/",
+          "/",
+          "--ro-bind",
+          projectPath,
+          projectPath,
+          "--ro-bind",
+          gitDirectory,
+          gitDirectory,
+          "--tmpfs",
+          "/etc",
+          "--tmpfs",
+          nestedTarget,
+          "--dev",
+          "/dev",
+          "--unshare-pid",
+          "--unshare-user",
+          "--bind",
+          "/proc",
+          "/proc",
+          "--",
+          launcher.shell,
+          "-c",
+          payload,
+        ],
+        {
+          encoding: "utf8",
+          env: launcher.environment(process.env),
+          timeout: 10_000,
+        },
+      );
+    } finally {
+      await launcher.remove();
+    }
+    assert.equal(outcome.error, undefined);
+    assert.equal(outcome.status, 0, outcome.stderr);
+    for (const path of [nestedTarget, nestedFile])
+      await assert.rejects(lstat(path), { code: "ENOENT" });
+    assert.equal(await present("/tmp/claude"), claudeDirectoryPresent);
+  },
+);
 
 test("serializes every supported fallback seccomp instruction", async (t) => {
   const fakeBubblewrap = await createFakeBubblewrap(t);
@@ -450,7 +1054,7 @@ test("serializes every supported fallback seccomp instruction", async (t) => {
     assert.equal(
       capabilities.policyReceipt.fingerprint,
       policyFingerprint(
-        "claude-command-boundary-v13",
+        "claude-command-boundary-v15",
         {
           "read-only": "runner-boundary",
           "workspace-write": "runner-boundary",

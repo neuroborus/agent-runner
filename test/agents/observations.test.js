@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { normalizeProviderObservation } from "../../src/agents/index.js";
+import {
+  normalizeProviderObservation,
+  normalizeTrueCommandReceipt,
+} from "../../src/agents/index.js";
 import { createCodexObservations } from "../../src/agents/codex/observations.js";
 import { createClaudeObservations } from "../../src/agents/claude/observations.js";
 
@@ -80,6 +83,52 @@ test("observation contract rejects unknown fields, contradictory scopes and unsa
       contextCapacity: Number.MAX_SAFE_INTEGER,
     }).contextCapacity,
     Number.MAX_SAFE_INTEGER,
+  );
+});
+
+test("true-command receipts are closed, frozen and never native observation fields", () => {
+  assert.equal(normalizeTrueCommandReceipt(null), null);
+  const receipt = {
+    result: "exit_125",
+    stages: ["token_absent", "child_status_125"],
+    otherOutput: true,
+  };
+  const normalized = normalizeTrueCommandReceipt(receipt);
+  assert.deepEqual(normalized, receipt);
+  assert.ok(Object.isFrozen(normalized));
+  assert.ok(Object.isFrozen(normalized.stages));
+  assert.notEqual(normalized.stages, receipt.stages);
+  for (const change of [
+    { result: "exit_126" },
+    { stages: ["unknown_stage"] },
+    { stages: Array(5).fill("cleanup") },
+    { stages: new Proxy([], { get: () => -1 }) },
+    { stages: "token_absent" },
+    { result: "failed_other" },
+    { result: "succeeded", stages: [], otherOutput: true },
+    { otherOutput: "yes" },
+    { text: "private output" },
+  ])
+    assert.throws(
+      () => normalizeTrueCommandReceipt({ ...receipt, ...change }),
+      TypeError,
+    );
+  // Sparse slots and hidden own fields are rejected rather than skipped.
+  for (const value of [
+    { ...receipt, stages: new Array(1) },
+    { ...receipt, stages: Object.assign(new Array(2), { 1: "cleanup" }) },
+    { ...receipt, [Symbol("hidden")]: true },
+    Object.defineProperty({ ...receipt }, "hidden", { value: true }),
+    undefined,
+  ])
+    assert.throws(() => normalizeTrueCommandReceipt(value), TypeError);
+  assert.throws(
+    () =>
+      normalizeProviderObservation({
+        ...observation,
+        trueCommandReceipt: null,
+      }),
+    TypeError,
   );
 });
 
@@ -256,4 +305,25 @@ test("Claude observations reject malformed usage and retain incomplete failed ac
   assert.equal(values[1].accounting, "incomplete");
   assert.equal(values[1].outcome, "failed");
   assert.equal(values[1].cumulative.inputTokens, 0);
+});
+
+test("Claude observations pass the true-command receipt beside the native record", () => {
+  const calls = [];
+  const observer = createClaudeObservations(
+    (...values) => calls.push(values),
+    1,
+    false,
+  );
+  const receipt = {
+    result: "exit_125",
+    stages: ["cleanup"],
+    otherOutput: true,
+  };
+  observer.seal(true, receipt);
+  observer.seal(true, null);
+  assert.equal(calls.length, 1);
+  const [record, sidecar] = calls[0];
+  assert.deepEqual(sidecar, { trueCommandReceipt: receipt });
+  assert.equal(Object.hasOwn(record, "trueCommandReceipt"), false);
+  assert.deepEqual(record, normalizeProviderObservation(record));
 });

@@ -7,6 +7,17 @@ remain in the owning documentation.
 
 ## 2026-12-16
 
+- **Claude retains read-only remounts of proved tmpfs mounts.** A private
+  authenticated Claude Code 2.1.348 capture showed two remounts immediately
+  before the device and namespace section. Controlled bubblewrap evidence
+  showed that both preserved hidden host entries, denied writes and left the
+  host unchanged. The restricted-host launcher now accepts that suffix only
+  for distinct, canonical anonymous tmpfs targets proved effective by its
+  ordered placement checks. It forwards those remounts in order and binds the
+  revised grammar as `claude-command-boundary-v15`. The operator still owns
+  same-profile authenticated literal `true` acceptance of the repaired launcher.
+  [Claude isolation](docs/architecture/providers/claude-isolation.md#linux-policy-selection)
+
 - **Platform adapters own the detached controller transport.** The spawn,
   private IPC framing and process-handle cleanup moved behind the selected
   adapter, so a Windows transport can replace the Linux one without touching
@@ -29,6 +40,30 @@ remain in the owning documentation.
   [Windows owned-process lifecycle](docs/architecture/runtime-ownership.md#windows-owned-process-lifecycle) ·
   [Operator native acceptance](docs/testing/native-acceptance.md#windows-owned-process-acceptance)
 
+- **Claude accepts a missing tmpfs nested in a still-effective accepted
+  tmpfs.** The authenticated `mount_tmpfs_in_tmpfs` receipt proved only lexical
+  or canonical ancestry: an earlier accepted Claude tmpfs strictly enclosed one
+  spelling of the missing target. A controlled bubblewrap run with the parent
+  tmpfs first and the missing descendant second exited 0 without host mutation.
+  The restricted-host launcher now discards such a target instead of forwarding
+  it, as it already discards Claude mounts inside the private trees. The child
+  mask is omitted because the enclosing tmpfs already supplies the same empty,
+  writable tree, and the forwarded vector equals one the grammar already
+  accepts. An ordered placement record proves the cover: each placement's
+  effective backing comes from its latest containing placement, so an anonymous
+  tmpfs no longer proves namespace-only content once a later host bind covers
+  the path. Descendants of file masks, descriptor binds, `/dev` and `/proc` stay
+  unproved. The target needs identical spellings under its latest container,
+  that tmpfs, and must overlap no Runner destination. Every placement must land
+  at its spelling, and no placement after the cover may overlap the target in
+  either recorded spelling. Aliases, intervening or later binds and unlanded
+  masks refuse conservatively with the existing labels. The contract moves to
+  `claude-command-boundary-v14`, so adoption requires a fresh run. Success on
+  the same CLI and profile stays unproved: from the reviewed local commit and
+  before any installation, the operator still owns the exact same-profile
+  authenticated literal `true` acceptance.
+  [Claude isolation](docs/architecture/providers/claude-isolation.md#linux-policy-selection)
+
 - **The private Windows Job Object launcher separates payload and control I/O.**
   Three named pipes enforce the direction of each payload stream in the kernel.
   Keeping payload I/O off the host's control channel lets retirement depend on
@@ -39,6 +74,27 @@ remain in the owning documentation.
   [Windows Job Object launcher](docs/architecture/runtime-ownership.md#windows-job-object-launcher) ·
   [Operator native acceptance](docs/testing/native-acceptance.md#windows-owned-process-acceptance)
 
+- **Claude missing tmpfs refusals name the observed mount relation.** The
+  operator's repeated literal `true` receipt still reported a missing tmpfs
+  target, which alone cannot choose between a small functional fix and an
+  exact upstream blocker. The same refusal now names whether an earlier
+  accepted tmpfs encloses the target or, otherwise, the protected, private or
+  outside scope of its lexical and canonical spellings, derived in memory from
+  values the launcher already holds. Every sandbox decision, forwarded argument
+  and the durable stop are unchanged. The fixed labels enter the existing
+  journaled activity message without path data or new fields and keep its
+  worst-case length, and `mount_tmpfs_missing` remains accepted for historical
+  receipts.
+  [Claude isolation](docs/architecture/providers/claude-isolation.md#linux-policy-selection)
+
+- **Claude tmpfs refusals name the host target kind.** The tmpfs type refusal
+  now reports whether the host target is missing or an existing non-directory,
+  taken from the single existing path-kind lookup, so a live operator run can
+  aim the later fix. Every sandbox decision is unchanged, the line still
+  reports no path or other value, and the old `mount_tmpfs_type` stage remains
+  accepted for historical receipts.
+  [Claude isolation](docs/architecture/providers/claude-isolation.md#linux-policy-selection)
+
 - **Windows registers and retires owned jobs with generation-bound evidence.**
   The adapter gates release on durable registration of the suspended target.
   It keeps verified retirement receipts for unconfirmed clears and can
@@ -47,6 +103,27 @@ remain in the owning documentation.
   native streams, workspace confinement and provider isolation.
   [Windows owned-process lifecycle](docs/architecture/runtime-ownership.md#windows-owned-process-lifecycle) ·
   [Operator native acceptance](docs/testing/native-acceptance.md#windows-owned-process-acceptance)
+
+- **Claude produces the true-command receipt from its Bash result.** The
+  operator surface needs a producer. Claude now reports what it returned for
+  the correlated, unique foreground Bash `true` use, conclusive only after the
+  adapter validates a normally exited, lineage-checked terminal; conflicts,
+  background lifetime and malformed framing stay inconclusive. It retains no
+  result text and records no Bash repair. A recognized marker names only a
+  reported predicate, which remains unconfirmed.
+  [Provider observations](docs/architecture/providers/observations.md#claude-true-command-receipt)
+
+- **Terminal observation activity can summarize a true-command receipt.** The
+  refusal-stage markers need a correlated operator surface. A receipt-aware
+  adapter can now pass a transient, closed receipt sidecar, which the Runner
+  binds first-record-wins to the accepted native record. The terminal batch
+  activity, which is already journaled and published live, then gains a bounded
+  `true command` suffix. Native records, the envelope, status and wait
+  projections are unchanged. The live line is the certified journaled activity
+  published at most once after the lease's exclusive write section ends. After
+  a later write failure, live publication requires an existing recovery path
+  that returns the certified revision and timestamp.
+  [State observations](docs/architecture/state/observations.md#true-command-summary)
 
 ## 2026-12-15
 
@@ -66,6 +143,15 @@ remain in the owning documentation.
   stays unavailable, so namespaced admission remains fail-closed.
   [Windows process identity](docs/architecture/runtime-ownership.md#windows-process-identity) ·
   [MCP dispatch](docs/architecture/mcp/dispatch.md#ownership-and-stop-reconciliation)
+
+- **Claude command refusals name their fixed stage.** A real Claude Worker turn
+  saw both `true` and a Git status command exit 125 without output, and many
+  launcher and shell-guard predicates return that status. Each refusal now
+  writes one redacted best-effort line naming its stage from a frozen shared
+  vocabulary, so a later observation can narrow the predicate. Exits, child
+  status pass-through, successful output and every sandbox and authorization
+  check are unchanged; a marker grants nothing and its absence proves nothing.
+  [Claude isolation](docs/architecture/providers/claude-isolation.md#linux-policy-selection)
 
 - **Windows gains a private Job Object launcher primitive.** Node can create a
   process only from a pathname, so instead of staging a helper the launcher

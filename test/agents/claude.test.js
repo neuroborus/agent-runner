@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
 import {
   access,
   chmod,
@@ -58,6 +59,7 @@ import {
   STRUCTURED_OUTPUT_FAILURE_CLASS,
   normalizeAdapterFailure,
 } from "../../src/agents/index.js";
+import { COMMAND_REFUSAL_STAGES } from "../../src/agents/observations.js";
 import { planExecutionPipeline } from "../../pipelines/plan-execution/src/index.js";
 import { createFixture as createExecutionFixture } from "../../pipelines/plan-execution/test/support/index.js";
 
@@ -1263,6 +1265,192 @@ test("rejects unsafe directory outputs during storage allocation and launcher ad
   }
 });
 
+function refusal(stage) {
+  return `agent-runner-claude-command: refused stage=${stage}\n`;
+}
+
+async function processOutcome(file, argumentsList, env) {
+  try {
+    const { stdout, stderr } = await executeFile(file, argumentsList, {
+      env,
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+    return { code: 0, stdout, stderr };
+  } catch ({ code, stdout, stderr }) {
+    return { code, stdout, stderr };
+  }
+}
+
+// A gate shell holds the target until the reader of its standard error has
+// closed, so the target's refusal write always meets a broken pipe.
+async function closedReaderStatus(file, argumentsList, env) {
+  const child = spawn(
+    "/bin/sh",
+    ["-c", 'read -r _ && exec "$@"', "sh", file, ...argumentsList],
+    { env, stdio: ["pipe", "ignore", "pipe"] },
+  );
+  child.stderr.destroy();
+  await once(child.stderr, "close");
+  child.stdin.end("\n");
+  const [code] = await once(child, "exit");
+  return code;
+}
+
+const REFUSE_CALL = /\brefuse\((.*)$/gmu;
+const QUOTED = /"([^"\n]*)"/gu;
+const MOUNT_STAGE_CALL =
+  /\b(?:fail\((?:failureStage \?\? )?|take\("[^"\n]*", )"([^"\n]*)"/gu;
+const STAGE_ASSIGNMENT = /\b(?:section|stage) = "([^"\n]*)"/gu;
+const SHELL_STAGE = /stage=([^'"\n]*)'/gu;
+
+// Collect literal stages from calls, stage assignments and shell markers.
+function refusalStageLiterals(source) {
+  const stages = [];
+  for (const [, call] of source.matchAll(REFUSE_CALL))
+    for (const [, stage] of call.matchAll(QUOTED)) stages.push(stage);
+  for (const pattern of [MOUNT_STAGE_CALL, STAGE_ASSIGNMENT, SHELL_STAGE])
+    for (const [, stage] of source.matchAll(pattern)) stages.push(stage);
+  return stages;
+}
+
+test("names fixed command refusal stages without changing exits or output", async (t) => {
+  const proof = "AGENT_RUNNER_CLAUDE_COMMAND_SHELL_PROOF";
+  // Accepted for historical observations but no longer emitted.
+  const historicalStages = ["mount_tmpfs_type", "mount_tmpfs_missing"];
+  const stages = new Set();
+  for (const nativeSandbox of [true, "nested-denied"]) {
+    const native = nativeSandbox === true;
+    const directory = await directoryWorkspace(t);
+    const fake = await createFakeBubblewrap(t);
+    let checked = false;
+    const fixture = createFixture({
+      nativeSandbox,
+      env: {
+        HOME: directory.root,
+        CLAUDE_CODE_SHELL: "/bin/bash",
+        AGENT_RUNNER_FAKE_BWRAP_NATIVE: native ? "1" : "0",
+        AGENT_RUNNER_FAKE_BWRAP_LOG: fake.logPath,
+        PATH: `${fake.directory}${delimiter}${process.env.PATH ?? ""}`,
+      },
+      async handle({ call }) {
+        if (call.file !== "claude" || !call.argumentsList.includes("-p"))
+          return;
+        const env = call.options.env;
+        const launcher = call.commandLauncherPath;
+        const launch = (argumentsList, environment) =>
+          processOutcome(launcher, argumentsList, environment);
+        const args = directoryCommandArguments(directory, native);
+        const unauthenticated = { ...env };
+        delete unauthenticated[COMMAND_LAUNCHER_TOKEN];
+        // Exact lines name no launcher path, cwd, token, proof or argument.
+        assert.deepEqual(await launch(args, unauthenticated), {
+          code: 125,
+          stdout: "",
+          stderr: refusal("token_absent"),
+        });
+        if (native) {
+          await assert.rejects(access(fake.logPath), { code: "ENOENT" });
+          for (const status of [125, 0]) {
+            const reported = {
+              ...env,
+              AGENT_RUNNER_FAKE_BWRAP_STATUS: String(status),
+            };
+            assert.deepEqual(await launch(args, reported), {
+              code: status,
+              stdout: "agent-runner-claude-isolation-ok",
+              stderr: status === 125 ? refusal("child_status_125") : "",
+            });
+          }
+        } else {
+          const wrongToken = {
+            ...env,
+            [COMMAND_LAUNCHER_TOKEN]: "wrong-token",
+          };
+          assert.deepEqual(await launch(args, wrongToken), {
+            code: 125,
+            stdout: "",
+            stderr: refusal("token_mismatch"),
+          });
+          assert.deepEqual(await launch(args.with(-2, "-x"), env), {
+            code: 125,
+            stdout: "",
+            stderr: refusal("grammar_command"),
+          });
+          assert.equal(
+            await closedReaderStatus(launcher, args, unauthenticated),
+            125,
+          );
+          await assert.rejects(access(fake.logPath), { code: "ENOENT" });
+          const executing = {
+            ...env,
+            AGENT_RUNNER_FAKE_BWRAP_EXECUTE_PAYLOAD: "1",
+          };
+          const failing = args.with(-1, "exit 125");
+          assert.deepEqual(await launch(failing, executing), {
+            code: 125,
+            stdout: "",
+            stderr: refusal("child_status_125"),
+          });
+          assert.deepEqual(await launch(args.with(-1, "exit 0"), executing), {
+            code: 0,
+            stdout: "",
+            stderr: "",
+          });
+        }
+        const shell = env.CLAUDE_CODE_SHELL;
+        const command = ["-c", "printf ran"];
+        const runShell = (environment) =>
+          processOutcome(shell, command, environment);
+        const unproved = { ...env };
+        delete unproved[proof];
+        assert.deepEqual(await runShell(unproved), {
+          code: 125,
+          stdout: "",
+          stderr: refusal("shell_proof_absent"),
+        });
+        const wrongProof = {
+          ...unproved,
+          [proof]: "wrong-proof",
+        };
+        assert.deepEqual(await runShell(wrongProof), {
+          code: 125,
+          stdout: "",
+          stderr: refusal("shell_proof_mismatch"),
+        });
+        assert.equal(await closedReaderStatus(shell, command, unproved), 125);
+        assert.deepEqual(await runShell(env), {
+          code: 0,
+          stdout: "ran",
+          stderr: "",
+        });
+        for (const path of [launcher, shell]) {
+          const source = await readFile(path, "utf8");
+          for (const stage of refusalStageLiterals(source)) {
+            assert.ok(COMMAND_REFUSAL_STAGES.includes(stage), stage);
+            assert.ok(!historicalStages.includes(stage), stage);
+            stages.add(stage);
+          }
+        }
+        checked = true;
+      },
+    });
+    await fixture.adapter.run(
+      request({
+        cwd: directory.cwd,
+        workspacePolicy: directory.workspacePolicy,
+      }),
+    );
+    assert.equal(checked, true);
+  }
+  // Both generated launchers and the shell guard use only the shared stages,
+  // and together they reach every current one.
+  assert.deepEqual(
+    [...stages, ...historicalStages].sort(),
+    [...COMMAND_REFUSAL_STAGES].sort(),
+  );
+});
+
 test("accepts missing nested directory artifact and state exclusions without creating them", async (t) => {
   const directory = await directoryWorkspace(t);
   const artifact = join(directory.cwd, "generated", "artifacts");
@@ -2141,6 +2329,419 @@ test("Claude post-result families cannot supply progress or command evidence", (
   }
 });
 
+const INIT = Object.freeze({ type: "system", subtype: "init" });
+const INCONCLUSIVE_RECEIPT = receipt("inconclusive");
+
+function receipt(outcome, stages = [], otherOutput = false) {
+  return { result: outcome, stages, otherOutput };
+}
+
+function bashUse(id, input = { command: "true" }, message = {}) {
+  return {
+    type: "assistant",
+    message: {
+      id: `message-${id}`,
+      role: "assistant",
+      content: [{ type: "tool_use", id, name: "Bash", input }],
+      ...message,
+    },
+  };
+}
+
+function toolResult(id, fields = {}, message = {}) {
+  return {
+    type: "user",
+    message: {
+      role: "user",
+      content: [
+        { type: "tool_result", tool_use_id: id, content: "", ...fields },
+      ],
+      ...message,
+    },
+  };
+}
+
+function backgroundTask(sessionId = FRESH_SESSION) {
+  return {
+    type: "system",
+    subtype: "task_started",
+    session_id: sessionId,
+    task_type: "local_bash",
+    task_id: "background",
+    tool_use_id: "command",
+  };
+}
+
+// String records are written as complete raw lines.
+function receiptLines(records, sessionId = FRESH_SESSION) {
+  return records
+    .map((record) =>
+      typeof record === "string"
+        ? `${record}\n`
+        : `${JSON.stringify({ session_id: sessionId, ...record })}\n`,
+    )
+    .join("");
+}
+
+function streamReceipt(records) {
+  const progress = [];
+  const stream = createClaudeStream(
+    (event) => progress.push(event),
+    (diagnosticClass) =>
+      new ClaudeAdapterError("Invalid stream.", {
+        code: "ERR_CLAUDE_PROTOCOL",
+        diagnosticClass,
+      }),
+  );
+  stream.write(receiptLines(records));
+  const payload = stream.finish();
+  return {
+    stream,
+    progress,
+    payload,
+    receipt: stream.trueCommandReceipt(FRESH_SESSION),
+  };
+}
+
+test("Claude binds the true-command receipt to the correlated foreground Bash result", () => {
+  const marked = `Exit code 125\n${refusal("token_absent")}${refusal("cleanup")}`;
+  const failed = (content) => ({ is_error: true, content });
+  const text = (...values) =>
+    values.map((value) => ({ type: "text", text: value }));
+  const use = bashUse("command");
+  const other = bashUse("other", { command: "private-command" });
+  const changed = { command: "true", timeout: 1000 };
+  const misplacedResult = { ...toolResult("command"), type: "assistant" };
+  const misplacedUse = { ...use, type: "user" };
+  const replay = (block) => ({
+    type: "assistant",
+    message: {
+      id: "replay",
+      role: "assistant",
+      content: [{ type: "tool_use", id: "command", ...block }],
+    },
+  });
+  for (const [name, records, expected] of [
+    ["success", [use, toolResult("command")], receipt("succeeded")],
+    [
+      "historical mount refusal",
+      [
+        use,
+        toolResult(
+          "command",
+          failed(`Exit code 125\n${refusal("grammar_mounts")}`),
+        ),
+      ],
+      receipt("exit_125", ["grammar_mounts"]),
+    ],
+    [
+      "tmpfs host-kind refusals",
+      [
+        use,
+        toolResult(
+          "command",
+          failed(
+            `Exit code 125\n${refusal("mount_tmpfs_missing")}${refusal("mount_tmpfs_not_directory")}`,
+          ),
+        ),
+      ],
+      receipt("exit_125", ["mount_tmpfs_missing", "mount_tmpfs_not_directory"]),
+    ],
+    [
+      "historical tmpfs type refusal",
+      [
+        use,
+        toolResult(
+          "command",
+          failed(`Exit code 125\n${refusal("mount_tmpfs_type")}`),
+        ),
+      ],
+      receipt("exit_125", ["mount_tmpfs_type"]),
+    ],
+    [
+      "block exit 125",
+      [
+        use,
+        toolResult(
+          "command",
+          failed(
+            text(
+              "",
+              "Exit code 125",
+              refusal("token_absent"),
+              "",
+              refusal("cleanup"),
+            ),
+          ),
+        ),
+      ],
+      receipt("exit_125", ["token_absent", "cleanup"]),
+    ],
+    [
+      "bare exit 125",
+      [use, toolResult("command", failed("Exit code 125"))],
+      receipt("exit_125"),
+    ],
+    [
+      "other exit",
+      [use, toolResult("command", failed("Exit code 1\n"))],
+      receipt("failed_other"),
+    ],
+    [
+      "other exit with marker",
+      [
+        use,
+        toolResult("command", failed(`Exit code 1\n${refusal("cleanup")}`)),
+      ],
+      receipt("failed_other", [], true),
+    ],
+    [
+      "exit 125 with a known mount stage and an unknown marker",
+      [
+        use,
+        toolResult(
+          "command",
+          failed(
+            `Exit code 125\n${refusal("unknown_stage")}${refusal("mount_tmp_open")}`,
+          ),
+        ),
+      ],
+      receipt("exit_125", ["mount_tmp_open"], true),
+    ],
+    [
+      "marker in another command result",
+      [other, use, toolResult("other", failed(marked)), toolResult("command")],
+      receipt("succeeded"),
+    ],
+    [
+      "marker in a success result",
+      [use, toolResult("command", { content: marked })],
+      receipt("succeeded"),
+    ],
+    [
+      "identical replay after the result",
+      [use, toolResult("command", failed(marked)), use],
+      receipt("exit_125", ["token_absent", "cleanup"]),
+    ],
+    ["missing result", [use], receipt("missing")],
+    ["no true command", [other, toolResult("other")], null],
+    [
+      "duplicate result",
+      [use, toolResult("command"), toolResult("command")],
+      INCONCLUSIVE_RECEIPT,
+    ],
+    [
+      "result in an assistant record",
+      [use, misplacedResult],
+      INCONCLUSIVE_RECEIPT,
+    ],
+    [
+      "result in an assistant record after a valid result",
+      [use, toolResult("command"), misplacedResult],
+      INCONCLUSIVE_RECEIPT,
+    ],
+    [
+      "true use in a user record",
+      [misplacedUse, toolResult("command")],
+      INCONCLUSIVE_RECEIPT,
+    ],
+    [
+      "misplaced replay after a valid result",
+      [use, toolResult("command"), misplacedUse],
+      INCONCLUSIVE_RECEIPT,
+    ],
+    [
+      "misplaced use reserves the ID before a valid use",
+      [
+        { ...bashUse("command", { command: "other" }), type: "user" },
+        use,
+        toolResult("command"),
+      ],
+      INCONCLUSIVE_RECEIPT,
+    ],
+    [
+      "second true use",
+      [use, bashUse("second"), toolResult("command"), toolResult("second")],
+      INCONCLUSIVE_RECEIPT,
+    ],
+    [
+      "another tool use with the same ID",
+      [
+        replay({ name: "Read", input: { file_path: "private-path" } }),
+        use,
+        toolResult("command"),
+      ],
+      INCONCLUSIVE_RECEIPT,
+    ],
+    [
+      "result before the use",
+      [toolResult("command"), use, toolResult("command")],
+      INCONCLUSIVE_RECEIPT,
+    ],
+    [
+      "replay with changed input",
+      [
+        bashUse("command", changed),
+        toolResult("command"),
+        bashUse("command", { ...changed, timeout: 2000 }),
+      ],
+      INCONCLUSIVE_RECEIPT,
+    ],
+    [
+      "replay with non-record input",
+      [use, toolResult("command"), replay({ name: "Bash", input: "true" })],
+      INCONCLUSIVE_RECEIPT,
+    ],
+    [
+      "replay with non-string name",
+      [
+        use,
+        toolResult("command"),
+        replay({ name: 7, input: { command: "true" } }),
+      ],
+      INCONCLUSIVE_RECEIPT,
+    ],
+    [
+      "wrong-role assistant message",
+      [bashUse("command", undefined, { role: "user" }), toolResult("command")],
+      INCONCLUSIVE_RECEIPT,
+    ],
+    [
+      "assistant message without ID",
+      [bashUse("command", undefined, { id: undefined }), toolResult("command")],
+      INCONCLUSIVE_RECEIPT,
+    ],
+    [
+      "wrong-role result message",
+      [use, toolResult("command", {}, { role: "assistant" })],
+      INCONCLUSIVE_RECEIPT,
+    ],
+    [
+      "non-text error block",
+      [
+        use,
+        toolResult(
+          "command",
+          failed([...text("Exit code 125"), { type: "image" }]),
+        ),
+      ],
+      INCONCLUSIVE_RECEIPT,
+    ],
+    [
+      "oversize error text",
+      [
+        use,
+        toolResult("command", failed(`Exit code 125\n${"x".repeat(4096)}`)),
+      ],
+      INCONCLUSIVE_RECEIPT,
+    ],
+    [
+      "too many refusal markers",
+      [
+        use,
+        toolResult(
+          "command",
+          failed(`Exit code 125\n${refusal("cleanup").repeat(5)}`),
+        ),
+      ],
+      INCONCLUSIVE_RECEIPT,
+    ],
+    [
+      "background command",
+      [
+        bashUse("command", { command: "true", run_in_background: true }),
+        toolResult("command"),
+      ],
+      INCONCLUSIVE_RECEIPT,
+    ],
+  ]) {
+    const {
+      stream,
+      payload,
+      receipt: actual,
+    } = streamReceipt([INIT, ...records, result()]);
+    assert.doesNotThrow(stream.assertValid, name);
+    assert.deepEqual(payload, result(), name);
+    assert.deepEqual(actual, expected, name);
+    assert.equal(stream.trueCommandObserved, expected !== null, name);
+  }
+});
+
+test("Claude true-command receipts treat same-session background lifetime as inconclusive", () => {
+  const use = bashUse("command");
+  const acknowledged = streamReceipt([
+    INIT,
+    use,
+    backgroundTask(),
+    toolResult("command", { content: "private-acknowledgement" }),
+    result(),
+  ]);
+  assert.equal(
+    acknowledged.progress
+      .filter(({ kind }) => kind.startsWith("local-command-"))
+      .at(-1).activeCommands,
+    1,
+  );
+  assert.deepEqual(acknowledged.receipt, INCONCLUSIVE_RECEIPT);
+  for (const records of [
+    [INIT, backgroundTask(), use, toolResult("command"), result()],
+    [INIT, use, toolResult("command"), result(), backgroundTask()],
+  ]) {
+    const { stream, receipt: actual } = streamReceipt(records);
+    assert.doesNotThrow(stream.assertValid);
+    assert.deepEqual(actual, INCONCLUSIVE_RECEIPT);
+  }
+  // Foreign and pre-init records are never receipt evidence.
+  const foreign = streamReceipt([
+    backgroundTask(CHILD_SESSION),
+    INIT,
+    use,
+    toolResult("command"),
+    result(),
+  ]);
+  assert.deepEqual(foreign.receipt, receipt("succeeded"));
+});
+
+test("Claude true-command fingerprints stay bounded without changing stream handling", () => {
+  const deep = `{"command":"true","nested":${"[".repeat(100_000)}${"]".repeat(100_000)}}`;
+  assert.throws(() => JSON.stringify(JSON.parse(deep)), RangeError);
+  const deepUse = JSON.stringify({
+    session_id: FRESH_SESSION,
+    ...bashUse("command", "DEEP_INPUT"),
+  }).replace('"DEEP_INPUT"', deep);
+  const plain = streamReceipt([
+    INIT,
+    bashUse("command"),
+    toolResult("command"),
+    result(),
+  ]);
+  assert.deepEqual(plain.receipt, receipt("succeeded"));
+  for (const use of [
+    deepUse,
+    bashUse("command", { command: "true", description: "x".repeat(4097) }),
+  ]) {
+    const bounded = streamReceipt([INIT, use, toolResult("command"), result()]);
+    assert.doesNotThrow(bounded.stream.assertValid);
+    assert.deepEqual(bounded.payload, result());
+    assert.deepEqual(bounded.receipt, INCONCLUSIVE_RECEIPT);
+    assert.deepEqual(bounded.progress, plain.progress);
+  }
+});
+
+test("Claude true-command receipts stay inconclusive without a terminal payload", () => {
+  const {
+    stream,
+    payload,
+    receipt: actual,
+  } = streamReceipt([INIT, bashUse("command"), toolResult("command")]);
+  assert.equal(payload, null);
+  assert.throws(
+    stream.assertValid,
+    hasDiagnostic("ERR_CLAUDE_PROTOCOL", "protocol_result_missing"),
+  );
+  assert.deepEqual(actual, INCONCLUSIVE_RECEIPT);
+});
+
 test("classifies Claude results that contradict a failed process exit", async (t) => {
   const fixture = createSerialTurnFixture();
   for (const [name, payload, diagnosticClass] of [
@@ -2257,6 +2858,164 @@ test("Claude treats a replayed initialization of its completed session as idempo
     assert.equal(observations[0].commandCompletions, leadingInit ? 1 : 0);
     assert.equal(turnCalls(fixture).length, 1);
   }
+});
+
+async function receiptTurn(
+  fixture,
+  records,
+  { session, sessionId = FRESH_SESSION, failure } = {},
+) {
+  const observed = [];
+  const created = [];
+  let error;
+  try {
+    await fixture.run(
+      request({
+        ...(session === undefined ? {} : { session }),
+        onSessionCreated: async (id) => created.push(id),
+        onObservation: (...values) => observed.push(values),
+      }),
+      (call) => {
+        const stdout = receiptLines(records, sessionId);
+        if (failure !== undefined)
+          throw Object.assign(new Error("process failed"), {
+            stdout,
+            stderr: "",
+            ...failure,
+          });
+        call.options.onStdout(stdout);
+        return { stdout: "", stderr: "" };
+      },
+    );
+  } catch (cause) {
+    error = cause;
+  }
+  if (observed.length === 0 && error !== undefined) throw error;
+  assert.equal(observed.length, 1);
+  const [record, sidecar] = observed[0];
+  assert.equal(Object.hasOwn(record, "trueCommandReceipt"), false);
+  assert.deepEqual(Object.keys(sidecar), ["trueCommandReceipt"]);
+  return {
+    failure: error && {
+      code: error.code,
+      diagnosticClass: error.diagnosticClass,
+    },
+    created,
+    receipt: sidecar.trueCommandReceipt,
+    observation: JSON.stringify(observed),
+  };
+}
+
+test("Claude accepts a true-command receipt only from a validated normal-exit terminal", async (t) => {
+  const fixture = createSerialTurnFixture();
+  const refused = receipt("exit_125", ["grammar_mounts"]);
+  const candidate = [
+    bashUse("command"),
+    toolResult("command", {
+      is_error: true,
+      content: `Exit code 125\n${refusal("grammar_mounts")}`,
+    }),
+  ];
+  const errorResult = result({ error: true });
+  const source = { id: SOURCE_SESSION };
+  for (const [name, terminal, options, expected] of [
+    [
+      "malformed terminal",
+      { type: "result", subtype: "success", is_error: false },
+      {},
+      INCONCLUSIVE_RECEIPT,
+    ],
+    [
+      "continuation mismatch",
+      result(),
+      { session: { ...source, mode: "continue" } },
+      INCONCLUSIVE_RECEIPT,
+    ],
+    [
+      "fork reusing its source",
+      result({ sessionId: SOURCE_SESSION }),
+      { session: { ...source, mode: "fork" }, sessionId: SOURCE_SESSION },
+      INCONCLUSIVE_RECEIPT,
+    ],
+    [
+      "permission denial",
+      result({ error: true, permission_denials: [{ tool_name: "Read" }] }),
+      {},
+      INCONCLUSIVE_RECEIPT,
+    ],
+    [
+      "truncated output",
+      errorResult,
+      {
+        failure: {
+          code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
+          signal: null,
+          killed: false,
+        },
+      },
+      INCONCLUSIVE_RECEIPT,
+    ],
+    [
+      "normal nonzero exit",
+      errorResult,
+      { failure: { code: 1, signal: null, killed: false } },
+      refused,
+    ],
+    ["error result after process success", errorResult, {}, refused],
+    ["missing terminal", undefined, {}, INCONCLUSIVE_RECEIPT],
+  ])
+    await t.test(name, async () => {
+      const tail = terminal === undefined ? [] : [terminal];
+      const baseline = await receiptTurn(fixture, [INIT, ...tail], options);
+      const actual = await receiptTurn(
+        fixture,
+        [INIT, ...candidate, ...tail],
+        options,
+      );
+      assert.notEqual(actual.failure, undefined);
+      if (terminal === undefined)
+        assert.deepEqual(actual.failure, {
+          code: "ERR_CLAUDE_PROTOCOL",
+          diagnosticClass: "protocol_result_missing",
+        });
+      assert.deepEqual(actual.failure, baseline.failure);
+      assert.deepEqual(actual.created, baseline.created);
+      assert.equal(baseline.receipt, null);
+      assert.deepEqual(actual.receipt, expected);
+    });
+});
+
+test("Claude reports true-command provenance only beside the native observation", async () => {
+  const fixture = createSerialTurnFixture();
+  const background = [
+    INIT,
+    bashUse("command", { command: "true", run_in_background: true }),
+    toolResult("command"),
+  ];
+  const accepted = await receiptTurn(fixture, [...background, result()]);
+  assert.equal(accepted.failure, undefined);
+  assert.deepEqual(accepted.receipt, INCONCLUSIVE_RECEIPT);
+  const fallback = await receiptTurn(fixture, [
+    ...background,
+    { type: "result", subtype: "success", is_error: false },
+  ]);
+  assert.notEqual(fallback.failure, undefined);
+  assert.deepEqual(fallback.receipt, INCONCLUSIVE_RECEIPT);
+  const reported = await receiptTurn(fixture, [
+    INIT,
+    bashUse("command"),
+    toolResult("command", {
+      is_error: true,
+      content: `Exit code 125\nprivate-output\n${refusal("cleanup")}`,
+    }),
+    result(),
+  ]);
+  assert.equal(reported.failure, undefined);
+  assert.deepEqual(reported.receipt, receipt("exit_125", ["cleanup"], true));
+  assert.doesNotMatch(
+    reported.observation,
+    /private-output|Exit code|agent-runner-claude-command/u,
+  );
 });
 
 test("Claude streaming preserves permission precedence and retires unfinished command activity", async () => {
@@ -3095,7 +3854,7 @@ test("isolates fallback commands without blocking Claude transport", async (t) =
   assert.equal(
     capabilities.policyReceipt.fingerprint,
     policyFingerprint(
-      "claude-command-boundary-v13",
+      "claude-command-boundary-v15",
       {
         "read-only": "runner-boundary",
         "workspace-write": "runner-boundary",
