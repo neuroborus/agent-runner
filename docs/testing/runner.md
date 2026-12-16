@@ -652,10 +652,10 @@ and controlled bootstrap effects keep these cases deterministic. Durable legacy 
 effect recovery and Runner orchestration remain separate slow-tier obligations;
 focused source tests do not establish their acceptance.
 
-Cold recovery of a pending size assessment through the strict RunStore belongs
-to `pipelines/plan-execution/test/replacement-assessment.slow.test.js`. See the
-[execution testing guide](../../pipelines/plan-execution/docs/testing.md#replacement-execution)
-for the witness and targeted invocation.
+Slow `pipelines/plan-execution/test/replacement-assessment.slow.test.js` covers
+strict-store recovery of pending assessments and saved overflow receipts, with
+reason withholding and empty proposals in progress. See the
+[execution testing guide](../../pipelines/plan-execution/docs/testing.md#replacement-execution).
 
 Strict append and cold replay of historical finding dispositions and the
 full-batch terminal override belong to
@@ -694,23 +694,24 @@ read-only proposal retry under the explicit grant. The
 owns the targeted invocation.
 
 The fast execution `replacement-execution.test.js` suite owns new-run
-activation, assessment admission including the exact threshold, all-mode
-replacement gates, preserved source reconstruction, injected confirmation,
-completed-step mapping, consumed-commit verification without replay, correction
-isolation from later unsplit steps, bounded references for large cumulative
-captures, versioned sibling finding decisions, same-ID version switching and
-precedence without relabel or renewal, bounded projections for repeated grants,
-separate correction and dispute decisions for step-local shared IDs,
-revision-discovery capacity and product-decision outcomes, the atomic-lineage
-primary repair count, renamed owned-finding rejection, interrupted
-clarification-bound plan rejection before any new effects, complete revision
-selection with its amendment fingerprint, read-only refinement contamination
-stops, exact output-exhaustion checkpoint reconstruction, unchanged
-rejected-plan repair pauses, exhausted `REVIEW` grant eligibility with unchanged
-content, spent rounds and zero restoration or commit effects, and disabled
-legacy migration. Input-drift and read-only-contamination cases retain
-historical inventories after revision preparation, including pending
-restoration. Controlled effects keep it independent of native sessions. The slow
+activation, assessment admission including the exact threshold and overflow fit
+refusal with exact-reservation retry, all-mode replacement gates, preserved
+source reconstruction, injected confirmation, completed-step mapping, consumed
+commit verification without replay, correction isolation from later unsplit
+steps, bounded references for large cumulative captures, versioned sibling
+decisions, same-ID switching without relabel or renewal, bounded projections for
+repeated grants, step-local shared-ID correction and dispute decisions, and two
+explicit grants on distinct same-ID payloads. It covers revision-discovery
+capacity and product decisions, atomic-lineage primary repair counts, owned-finding
+rename refusal, and interrupted clarification-bound plan rejection before new
+effects. Combined revision selection retains exact amendment proof and retires
+both roles' work units without certifying or publishing an inventory change.
+Other cases cover read-only contamination, ordered output-exhaustion
+reconstruction, and unchanged and malformed repair drafts with a valid retry.
+It retains spent-allowance precedence and redaction, exhausted `REVIEW` grant
+eligibility with unchanged content, spent rounds and zero restoration or commit
+effects, and disabled legacy migration. Drift cases retain historical inventories
+after revision preparation, including pending restoration. The slow
 `replacement-finding-flows.slow.test.js` suite owns versioned-decision reload,
 full-batch deferred dispute settlement, same-ID and evidence-override acceptance
 and refusal, and interrupted mixed fix/dispute reconstruction. The

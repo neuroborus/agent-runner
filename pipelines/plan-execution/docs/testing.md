@@ -342,7 +342,8 @@ Read the [current contract](#plan-execution-testing).
 ## Replacement execution
 
 The fast `replacement-execution.test.js` suite uses injected coordinator effects
-for threshold and assessment admission policy. The slow
+for threshold and assessment admission policy, including fit refusal and retry
+at the exact pending reservation. The slow
 `replacement-assessment.slow.test.js` suite reloads a pending reservation through
 the strict RunStore and verifies that the same checkpoint, attempt and binding
 settle once with a durable matching decision and no preservation or commit effects.
@@ -350,7 +351,8 @@ An invalid assessment result instead publishes a validated retryable pause with
 the reservation byte-equal and no rejected payload; the explicit resume then
 settles once. A cold reload of a saved split that exceeds the spliced plan
 limit validates and continues unsplit with the receipt unchanged and zero
-role invocations or publications.
+role invocations or publications. Its progress projection withholds the reason
+and lists no proposed replacements.
 Run `npm run test:slow -- pipelines/plan-execution/test/replacement-assessment.slow.test.js`
 when changing pending assessment reservation, cold continuation or settlement.
 
@@ -358,8 +360,9 @@ The fast replacement suite also covers sibling finding ownership, version
 changes, bounded projections for repeated grants, step-local shared-ID
 decisions and same-ID precedence with injected effects. It retains injected
 confirmation, completed-step mapping and verification-only routing for consumed
-commits. Representative coverage
-retains default eligibility on new commit-plan runs, disabled legacy
+commits. The same-ID reconvergence case exercises two explicit operator actions
+on distinct candidate and terminal payloads that share an ID. The suite retains
+default eligibility on new commit-plan runs, disabled legacy
 eligibility, and an explicit opt-out after runtime settings change.
 An independent fast case spends the Reviewer bootstrap correction, rejects its
 replacement catalog for a dropped inherited check and verifies the retryable
@@ -404,8 +407,9 @@ settlement, same-ID or evidence overrides, or mixed fix/dispute reconstruction.
 The fast replacement suite keeps the interrupted incompatible-answer plan
 rejection, typed capacity and product-decision discovery outcomes, and the
 stable primary repair count on an atomic lineage under injected effects. Its
-complete revision selection retires validation work units while retaining the
-amendment fingerprint. The slow `replacement-answers.slow.test.js`
+combined complete-gates case retires both roles' validation work units, retains
+the exact amendment fingerprint, and verifies that no inventory-change
+certificate is created or published. The slow `replacement-answers.slow.test.js`
 suite owns the replacement-answer lifecycles. Compatible revision-discovery
 answers in lazy, independent and both combined decision roles keep the exact
 read-only turn order, rebind compatibility and validation to the answer under

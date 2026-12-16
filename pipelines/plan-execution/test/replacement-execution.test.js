@@ -38,10 +38,7 @@ import {
   createFinalizationGuidanceDecision,
   normalizeResolutionResult,
 } from "../src/workflow-contract.js";
-import {
-  COMMIT_SIZE_ASSESSMENT_SCHEMA,
-  recordCommitSizeDecision,
-} from "../src/commit-size-assessment.js";
+import { COMMIT_SIZE_ASSESSMENT_SCHEMA } from "../src/commit-size-assessment.js";
 import {
   currentSplitExceedsEffectivePlan,
   EFFECTIVE_PLAN_REVIEW_SCHEMA,
@@ -897,7 +894,10 @@ test("a rejected replacement discovery after a spent correction pauses for an ex
 
 for (const mode of ["lazy", "independent", "combined"]) {
   test(`${mode} executes preserved replacements through separate complete gates and retains frozen inputs`, async (t) => {
-    const { f, turns, captured, commits } = await fixture(t, { mode });
+    const { f, turns, captured, commits } = await fixture(t, {
+      mode,
+      amendment: mode === "combined",
+    });
     const originalPlan = await readFile(join(f.taskPath, "plan.md"), "utf8");
     const result = await f.run();
     assert.equal(
@@ -997,6 +997,20 @@ for (const mode of ["lazy", "independent", "combined"]) {
       normalizeExecutionState(JSON.parse(JSON.stringify(result.pipelineState))),
     );
     if (mode === "combined") {
+      const state = result.pipelineState;
+      assert.equal(
+        state.effectiveValidation[0].amendment.confirmationFingerprint,
+        hash("accepted amendment"),
+      );
+      assert.equal(state.bootstrapProgress.worker.work, null);
+      assert.equal(state.bootstrapProgress.reviewer.work, null);
+      assert.equal(state.inventoryChangeCertificate, null);
+      assert.ok(
+        f.transitions.every(
+          ({ options }) => options?.kind !== "inventory-change-certified",
+        ),
+      );
+
       // Every saved enabled checkpoint migrates with unchanged authority.
       for (const { patch } of f.transitions) {
         if (!patch?.pipelineState?.settings) continue;
@@ -1367,7 +1381,7 @@ function sizeCoordinator(
   return { coordinator, published, checkpoints, current: () => current };
 }
 
-test("an overflowing split retries a pending reservation and keeps a journaled receipt unsplit", async (t) => {
+test("an overflowing split retries at the same pending reservation", async (t) => {
   const f = await createFixture(t, { plan: sizeAssessmentPlan });
   f.runtime.git.measureChanges = async () => {
     throw new Error("Interrupted before size measurement");
@@ -1388,13 +1402,13 @@ test("an overflowing split retries a pending reservation and keeps a journaled r
     reason: "Introduce the reader before switching its caller.",
     replacementPlan,
   });
-  let overflow;
+  let originalBindingFingerprint;
   const initial = sizeCoordinator(
     measureChanges,
     checkpoint,
     ({ bindingFingerprint }) => {
-      overflow = split(bindingFingerprint, overflowingReplacementPlan);
-      return overflow;
+      originalBindingFingerprint = bindingFingerprint;
+      return split(bindingFingerprint, overflowingReplacementPlan);
     },
     { canPause: true },
   );
@@ -1432,7 +1446,7 @@ test("an overflowing split retries a pending reservation and keeps a journaled r
   assert.deepEqual(decision.commitSizeAssessment.lineages[0].attempts, [
     {
       binding: attempt.binding,
-      result: split(overflow.bindingFingerprint, replacementPlan),
+      result: split(originalBindingFingerprint, replacementPlan),
     },
   ]);
   assert.deepEqual(decision.effectivePlanRevisions.revisions, []);
@@ -1440,35 +1454,6 @@ test("an overflowing split retries a pending reservation and keeps a journaled r
     proposal.effectivePlanRevisions.revisions[0].replacementPlan,
     replacementPlan,
   );
-
-  const journaled = {
-    ...resumed,
-    pipelineState: {
-      ...reservation,
-      commitSizeAssessment: recordCommitSizeDecision(
-        reservation.commitSizeAssessment,
-        attempt.binding,
-        overflow,
-        reservation.settings,
-      ),
-    },
-  };
-  planExecutionPipeline.workflow.validateRun(journaled);
-  const bytes = JSON.stringify(journaled.pipelineState);
-  const fresh = sizeCoordinator(measureChanges, journaled, () =>
-    assert.fail("A journaled receipt invoked a role."),
-  );
-  assert.equal(await fresh.coordinator.advance(), "continue");
-  assert.deepEqual(fresh.checkpoints, []);
-  assert.deepEqual(fresh.published, []);
-  assert.equal(JSON.stringify(fresh.current().pipelineState), bytes);
-  const { refinementProgress } = planExecutionPipeline.projections.status(
-    fresh.current(),
-  );
-  const [entry] = refinementProgress.originalSteps;
-  assert.equal(entry.reasonWithheld, true);
-  assert.equal(entry.reason, null);
-  assert.deepEqual(entry.proposedReplacements, []);
 });
 
 // A reservation journaled before the allowance rule existed: reserve under a
@@ -1916,31 +1901,6 @@ test("an exhausted REVIEW proposal repair requires an explicit grant and preserv
   assert.equal(captured.size, 0);
   assert.equal(restored.size, 0);
   assert.equal(commits(), 0);
-});
-
-test("selecting complete revision validation retains amendment proof while retiring its work units", async (t) => {
-  const { f } = await fixture(t, { amendment: true });
-  const result = await f.run();
-  assert.equal(
-    result.pipelineState.workflowState,
-    "DONE",
-    JSON.stringify(result.pause),
-  );
-  assert.equal(
-    result.pipelineState.effectiveValidation[0].amendment
-      .confirmationFingerprint,
-    hash("accepted amendment"),
-  );
-  assert.equal(result.pipelineState.bootstrapProgress.worker.work, null);
-  assert.equal(result.pipelineState.bootstrapProgress.reviewer.work, null);
-  // A permitted amendment alone keeps its route; it is never an inventory
-  // change request.
-  assert.ok(
-    f.transitions.every(
-      ({ options }) => options?.kind !== "inventory-change-certified",
-    ),
-  );
-  assert.equal(result.pipelineState.inventoryChangeCertificate, null);
 });
 
 async function createReplacementGuardFixture(t, settings) {

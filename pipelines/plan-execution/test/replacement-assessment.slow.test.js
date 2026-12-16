@@ -323,4 +323,10 @@ test("cold replay keeps an overflowing split receipt and continues unsplit", asy
     JSON.stringify(receipt),
   );
   assert.equal((await coldStore.loadRunHistory(loaded.runId)).events.length, 2);
+  const { refinementProgress } =
+    planExecutionPipeline.projections.status(settled);
+  const [entry] = refinementProgress.originalSteps;
+  assert.equal(entry.reasonWithheld, true);
+  assert.equal(entry.reason, null);
+  assert.deepEqual(entry.proposedReplacements, []);
 });
