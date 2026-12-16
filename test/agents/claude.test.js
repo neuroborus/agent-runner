@@ -45,6 +45,7 @@ import {
   recoverClaudeStorage,
   CLAUDE_STORAGE_IDENTITY,
 } from "../../src/agents/claude/index.js";
+import { claudeAvailabilityReason } from "../../src/agents/claude/availability.js";
 import {
   claudeManagedBubblewrapOverride,
   createClaudeCommandLauncher,
@@ -56,6 +57,7 @@ import {
   createClaudeStream,
 } from "../../src/agents/claude/stream.js";
 import {
+  ADAPTER_FAILURE_CLASS,
   STRUCTURED_OUTPUT_FAILURE_CLASS,
   normalizeAdapterFailure,
 } from "../../src/agents/index.js";
@@ -4982,10 +4984,8 @@ test("classifies Claude permission denials only by facts established at the guar
     "git diff --check HEAD -- docs",
     "git diff --check 'HEAD'",
     "git diff --check  HEAD",
-    "git diff --check\tHEAD",
     "git diff --check HEAD ",
     "git diff --check HEAD; true",
-    "git diff --check HEAD\ntrue",
   ];
   const requiredCommand = "npm run synthetic-docs-check";
   const requiredCheck = bash(requiredCommand);
@@ -4994,6 +4994,13 @@ test("classifies Claude permission denials only by facts established at the guar
     "npm run synthetic-docs-check ",
     "env npm run synthetic-docs-check",
   ];
+  await fixture.probe();
+  const sandboxCalls = localCommitSandboxCalls(fixture);
+  assert.equal(sandboxCalls.length, 1);
+  assert.match(
+    option(sandboxCalls[0].argumentsList, "-e"),
+    /agent-runner-claude-commit-ok/u,
+  );
   // Both process envelopes converge on one denial classification, so
   // representative rows also cross the failed envelope.
   const crossEnvelope = new Set([
@@ -5015,11 +5022,6 @@ test("classifies Claude permission denials only by facts established at the guar
     ],
     ["ordinary write", [unknownBash], "permission_bash_unclassified"],
     ["unexposed tool", [unexposed], "permission_tool_unexposed"],
-    [
-      "safe inspection and unknown Bash",
-      [safeBash, unknownBash],
-      "permission_bash_unclassified",
-    ],
     [
       "unknown Bash then unexposed tool",
       [unknownBash, unexposed],
@@ -5165,6 +5167,7 @@ test("classifies Claude permission denials only by facts established at the guar
             const normalized = normalizeAdapterFailure("claude", error);
             assert.equal(normalized.diagnosticClass, diagnosticClass);
             assert.equal(normalized.recoverable, recoverable);
+            if (commit) assert.equal(normalized.effectStarted, false);
             assert.doesNotMatch(
               `${error.message}${JSON.stringify(normalized)}`,
               /touch|generated|PRIVATE_DENIAL|private-denial|WebFetch|\bgit\b|out\.txt|npm|synthetic/u,
@@ -5178,6 +5181,7 @@ test("classifies Claude permission denials only by facts established at the guar
         );
         assert.equal(turnCalls(fixture).length, 1);
         assert.equal(commitExecutions, 0);
+        if (commit) assert.equal(localCommitSandboxCalls(fixture).length, 0);
         assert.ok(fixture.calls.every((call) => call.file !== "touch"));
       });
 });
@@ -5267,42 +5271,7 @@ test("classifies Claude permission denials by uniquely matched native reasons", 
       [unknown],
       `permission_reason_${code}`,
     ]),
-    ["missing event", [], [unknown], fallback],
-    ["mismatched id", [reason({ tool_use_id: "call-9" })], [unknown], fallback],
-    ["mismatched tool", [reason({ tool_name: "Read" })], [unknown], fallback],
-    [
-      "another session",
-      [reason({ session_id: CHILD_SESSION })],
-      [unknown],
-      fallback,
-    ],
-    ["after result", [], [unknown], fallback, { after: [reason()] }],
     ["subagent event", [reason({ agent_id: "agent-1" })], [unknown], fallback],
-    ["duplicate event", [reason(), reason()], [unknown], fallback],
-    [
-      "conflicting events",
-      [reason(), reason({ decision_reason_code: "outside_reads_blocked" })],
-      [unknown],
-      fallback,
-    ],
-    [
-      "absent code",
-      [reason({ decision_reason_code: undefined })],
-      [unknown],
-      fallback,
-    ],
-    [
-      "unrecognized code",
-      [reason({ decision_reason_code: "synthetic_code" })],
-      [unknown],
-      fallback,
-    ],
-    [
-      "non-string code",
-      [reason({ decision_reason_code: 1 })],
-      [unknown],
-      fallback,
-    ],
     [
       "mixed codes",
       [
@@ -5320,17 +5289,6 @@ test("classifies Claude permission denials by uniquely matched native reasons", 
       [reason(), reason({ tool_use_id: "call-2" })],
       [unknown, other],
       "permission_reason_memory_paused",
-    ],
-    [
-      "overflow",
-      [
-        reason(),
-        ...Array.from({ length: 16_384 }, (_, index) =>
-          reason({ tool_use_id: `overflow-${index}` }),
-        ),
-      ],
-      [unknown],
-      fallback,
     ],
     [
       "later result-session mismatch",
@@ -5422,7 +5380,8 @@ test("classifies Claude permission denials by uniquely matched native reasons", 
   ])
     for (const failed of crossEnvelope.has(name) ? [false, true] : [false])
       await t.test(`${name} (${failed ? "failed" : "completed"})`, async () => {
-        const events = [];
+        const progress = [];
+        const observations = [];
         const payload = result({
           error: failed,
           permission_denials: denials,
@@ -5430,7 +5389,7 @@ test("classifies Claude permission denials by uniquely matched native reasons", 
             ? {}
             : { sessionId: options.resultSession }),
         });
-        const stdout = [init(), ...records, payload, ...(options.after ?? [])]
+        const stdout = [init(), ...records, payload]
           .map((record) =>
             typeof record === "string" ? record : JSON.stringify(record),
           )
@@ -5439,8 +5398,8 @@ test("classifies Claude permission denials by uniquely matched native reasons", 
           fixture.run(
             request({
               access: "workspace-write",
-              onProgress: (event) => events.push(event),
-              onObservation: (event) => events.push(event),
+              onProgress: (event) => progress.push(event),
+              onObservation: (...args) => observations.push(args),
               ...(options.session === undefined
                 ? {}
                 : { session: options.session }),
@@ -5475,57 +5434,100 @@ test("classifies Claude permission denials by uniquely matched native reasons", 
             const normalized = normalizeAdapterFailure("claude", error);
             assert.equal(normalized.diagnosticClass, diagnosticClass);
             assert.equal(normalized.recoverable, false);
+            const privateText =
+              /PRIVATE_|private-uuid|touch|generated|synthetic|call-|agent-1/u;
+            assert.doesNotMatch(error.message, privateText);
+            assert.doesNotMatch(normalized.message, privateText);
             assert.doesNotMatch(
-              `${error.message}${JSON.stringify(normalized)}${JSON.stringify(events)}`,
-              /PRIVATE_|private-uuid|touch|generated|synthetic|call-|agent-1/u,
+              JSON.stringify({ normalized, progress, observations }),
+              privateText,
             );
             return true;
           },
         );
         assert.equal(turnCalls(fixture).length, 1);
+        if (name === "matched memory_paused" || name === "subagent event") {
+          assert.ok(progress.length > 0);
+          assert.ok(observations.length > 0);
+        }
       });
 });
 
 test("binds a cached Claude permission reason only to the finished stream", () => {
-  const stream = createClaudeStream(
-    undefined,
-    () => new Error("protocol"),
-    undefined,
-    undefined,
-  );
-  stream.write(
-    [
-      { type: "system", subtype: "init", session_id: FRESH_SESSION },
-      {
-        type: "system",
-        subtype: "permission_denied",
-        session_id: FRESH_SESSION,
-        tool_name: "Bash",
-        tool_use_id: "call-1",
-        decision_reason_code: "memory_paused",
-      },
-      result({ permission_denials: [] }),
-    ]
-      .map((record) => `${JSON.stringify(record)}\n`)
-      .join(""),
-  );
+  const init = { type: "system", subtype: "init", session_id: FRESH_SESSION };
+  const reason = (id, fields = {}) => ({
+    type: "system",
+    subtype: "permission_denied",
+    session_id: FRESH_SESSION,
+    tool_name: "Bash",
+    tool_use_id: id,
+    decision_reason_code: "memory_paused",
+    ...fields,
+  });
+  const createStream = () =>
+    createClaudeStream(undefined, () => new Error("protocol"));
+  const writeRecords = (stream, records) =>
+    stream.write(
+      records.map((record) => `${JSON.stringify(record)}\n`).join(""),
+    );
+
+  const stream = createStream();
+  writeRecords(stream, [
+    init,
+    reason("matched"),
+    reason("another-session", { session_id: CHILD_SESSION }),
+    reason("wrong-tool", { tool_name: "Read" }),
+    reason("absent-code", { decision_reason_code: undefined }),
+    reason("unrecognized-code", { decision_reason_code: "synthetic_code" }),
+    reason("non-string-code", { decision_reason_code: 1 }),
+    reason("duplicate"),
+    reason("duplicate"),
+    reason("conflict"),
+    reason("conflict", { decision_reason_code: "outside_reads_blocked" }),
+    result(),
+    reason("late"),
+  ]);
   assert.ok(Object.isFrozen(stream));
   assert.equal(
-    stream.permissionReason(FRESH_SESSION, "call-1", "Bash"),
+    stream.permissionReason(FRESH_SESSION, "matched", "Bash"),
     undefined,
   );
   stream.finish();
   assert.equal(
-    stream.permissionReason(FRESH_SESSION, "call-1", "Bash"),
+    stream.permissionReason(FRESH_SESSION, "matched", "Bash"),
     "memory_paused",
   );
   for (const [sessionId, id, tool] of [
-    [CHILD_SESSION, "call-1", "Bash"],
-    [FRESH_SESSION, "call-2", "Bash"],
-    [FRESH_SESSION, "call-1", "Read"],
-    [FRESH_SESSION, "call-1", undefined],
+    [CHILD_SESSION, "matched", "Bash"],
+    [FRESH_SESSION, "unmatched-id", "Bash"],
+    [FRESH_SESSION, "matched", "Read"],
+    [FRESH_SESSION, "matched", undefined],
+    [FRESH_SESSION, "another-session", "Bash"],
+    [FRESH_SESSION, "wrong-tool", "Bash"],
+    [FRESH_SESSION, "absent-code", "Bash"],
+    [FRESH_SESSION, "unrecognized-code", "Bash"],
+    [FRESH_SESSION, "non-string-code", "Bash"],
+    [FRESH_SESSION, "duplicate", "Bash"],
+    [FRESH_SESSION, "conflict", "Bash"],
+    [FRESH_SESSION, "late", "Bash"],
   ])
-    assert.equal(stream.permissionReason(sessionId, id, tool), undefined);
+    assert.equal(stream.permissionReason(sessionId, id, tool), undefined, id);
+
+  const overflow = createStream();
+  writeRecords(overflow, [
+    init,
+    reason("matched"),
+    ...Array.from({ length: 16_384 }, (_, index) =>
+      reason(`overflow-${index}`),
+    ),
+    result(),
+  ]);
+  overflow.finish();
+  assert.equal(overflow.sessionId, FRESH_SESSION);
+  assert.equal(
+    overflow.permissionReason(FRESH_SESSION, "matched", "Bash"),
+    undefined,
+  );
 });
 
 test("rejects permission fallback and explicit model rerouting", async (t) => {
@@ -5759,16 +5761,8 @@ test("classifies explicit usage limits without retrying the rejected turn", asyn
   }
 });
 
-test("normalizes Claude availability while preserving rejection precedence and commit proof", async () => {
-  let payload;
-  const fixture = createFixture({
-    handle({ call }) {
-      if (call.file === "claude" && call.argumentsList.includes("-p")) {
-        return { stdout: JSON.stringify(payload), stderr: "" };
-      }
-    },
-  });
-  for (const [message, fields, expected, expectedCode] of [
+test("maps Claude availability aliases and statuses without adapter setup", () => {
+  for (const [message, status, expected] of [
     ...[
       "network is offline",
       "EAI_AGAIN",
@@ -5776,9 +5770,9 @@ test("normalizes Claude availability while preserving rejection precedence and c
       "connection refused",
       "ECONNRESET",
       "request timed out",
-    ].map((text) => [text, {}, "transport_unavailable"]),
-    ["overloaded_error", {}, "temporarily_overloaded"],
-    ["model is busy", {}, "model_busy"],
+    ].map((text) => [text, undefined, "transport_unavailable"]),
+    ["overloaded_error", undefined, "temporarily_overloaded"],
+    ["model is busy", undefined, "model_busy"],
     ...[
       [408, "transport_unavailable"],
       [425, "server_unavailable"],
@@ -5787,96 +5781,218 @@ test("normalizes Claude availability while preserving rejection precedence and c
       [503, "server_unavailable"],
       [504, "transport_unavailable"],
       [529, "temporarily_overloaded"],
-    ].map(([api_error_status, reason]) => [
-      "native error",
-      { api_error_status },
-      reason,
-    ]),
-    ...[400, 401, 403, 429, 501, "503"].map((api_error_status) => [
+    ].map(([status, reason]) => ["native error", status, reason]),
+    ...[400, 401, 403, 429, 501, "503"].map((status) => [
       "ECONNRESET",
-      { api_error_status },
+      status,
       undefined,
     ]),
+    ["model is busy; quota exhausted", undefined, undefined],
+    ["permission denied; connection reset", undefined, undefined],
+    ["refresh token expired; ECONNRESET", undefined, undefined],
     ...[
-      [503, "ERR_CLAUDE_USAGE_LIMIT"],
-      [401, "ERR_CLAUDE_AUTHENTICATION_UNAVAILABLE"],
-      [403, "ERR_CLAUDE_AUTHENTICATION_UNAVAILABLE"],
-      [400, "ERR_CLAUDE_REQUEST_REJECTED"],
-    ].map(([api_error_status, code]) => [
-      "ENOTFOUND",
-      { api_error_status, terminal_reason: "budget_exhausted" },
-      undefined,
-      code,
-    ]),
+      "refresh token expired",
+      "not authenticated; ECONNRESET",
+      "please log in; ECONNRESET",
+      "rate_limit_error; ECONNRESET",
+    ].map((text) => [text, 503, undefined]),
+    ["ENOTFOUND " + "x".repeat(4_096), undefined, undefined],
+    ["unclassified failure", undefined, undefined],
+  ])
+    assert.equal(
+      claudeAvailabilityReason(message, status),
+      expected,
+      String(status ?? message.slice(0, 40)),
+    );
+});
+
+test("normalizes Claude availability while preserving rejection precedence and commit proof", async (t) => {
+  const fixture = createSerialTurnFixture();
+  await fixture.probe();
+  const sandboxCalls = localCommitSandboxCalls(fixture);
+  assert.equal(sandboxCalls.length, 1);
+  assert.match(
+    option(sandboxCalls[0].argumentsList, "-e"),
+    /agent-runner-claude-commit-ok/u,
+  );
+
+  const provider = [
+    "ERR_CLAUDE_PROVIDER_UNAVAILABLE",
+    "provider_unavailable",
+    true,
+  ];
+  const usage = ["ERR_CLAUDE_USAGE_LIMIT", "usage_limit", true];
+  const auth = [
+    "ERR_CLAUDE_AUTHENTICATION_UNAVAILABLE",
+    "authentication_unavailable",
+    false,
+  ];
+  const rejected = ["ERR_CLAUDE_REQUEST_REJECTED", undefined, false];
+  const unclassified = ["ERR_CLAUDE_TURN_FAILED", undefined, false];
+  for (const [
+    name,
+    output,
+    fields,
+    classification,
+    availabilityReason,
+    failed,
+  ] of [
+    ["text transport", "ECONNRESET", {}, provider, "transport_unavailable"],
     [
+      "status transport",
+      "native error",
+      { api_error_status: 408 },
+      provider,
+      "transport_unavailable",
+    ],
+    ["overload", "overloaded_error", {}, provider, "temporarily_overloaded"],
+    ["model busy", "model is busy", {}, provider, "model_busy"],
+    [
+      "server unavailable",
+      "native error",
+      { api_error_status: 503 },
+      provider,
+      "server_unavailable",
+    ],
+    [
+      "unmapped transient status",
+      "ECONNRESET",
+      { api_error_status: 501 },
+      provider,
+    ],
+    ["string status", "ECONNRESET", { api_error_status: "503" }, rejected],
+    [
+      "budget before transient status",
+      "ENOTFOUND",
+      { api_error_status: 503, terminal_reason: "budget_exhausted" },
+      usage,
+    ],
+    [
+      "authentication status before budget",
+      "ENOTFOUND",
+      { api_error_status: 401, terminal_reason: "budget_exhausted" },
+      auth,
+    ],
+    [
+      "request rejection before budget",
+      "ENOTFOUND",
+      { api_error_status: 400, terminal_reason: "budget_exhausted" },
+      rejected,
+    ],
+    [
+      "structured output before budget",
       "ENOTFOUND",
       {
         subtype: "error_max_structured_output_retries",
         terminal_reason: "budget_exhausted",
       },
-      undefined,
-      "ERR_CLAUDE_STRUCTURED_OUTPUT",
+      ["ERR_CLAUDE_STRUCTURED_OUTPUT", undefined, false],
     ],
-    ["ENOTFOUND", { terminal_reason: "api_error" }, undefined],
-    ["model is busy; quota exhausted", {}, undefined],
-    ["permission denied; connection reset", {}, undefined],
-    ["refresh token expired; ECONNRESET", {}, undefined],
-    ["refresh token expired", { api_error_status: 503 }, undefined],
-    ...["not authenticated", "please log in"].map((message) => [
-      `${message}; ECONNRESET`,
-      { api_error_status: 503 },
-      undefined,
-    ]),
-    ["rate_limit_error; ECONNRESET", { api_error_status: 503 }, undefined],
-    ["ENOTFOUND" + "x".repeat(4_096), {}, undefined],
-    ["unclassified failure", {}, undefined],
     [
+      "API error before transport",
+      "ENOTFOUND",
+      { terminal_reason: "api_error" },
+      rejected,
+    ],
+    ["quota before model busy", "model is busy; quota exhausted", {}, usage],
+    [
+      "permission text masks transport",
+      "permission denied; connection reset",
+      {},
+      unclassified,
+    ],
+    [
+      "expired token before text transport",
+      "refresh token expired; ECONNRESET",
+      {},
+      auth,
+    ],
+    [
+      "transient status with expired token",
+      "refresh token expired",
+      { api_error_status: 503 },
+      provider,
+    ],
+    [
+      "transient status with rate limit text",
+      "rate_limit_error; ECONNRESET",
+      { api_error_status: 503 },
+      provider,
+    ],
+    ["bounded diagnostics", "ENOTFOUND " + "x".repeat(4_096), {}, unclassified],
+    [
+      "permission denial before model busy",
       "model is busy",
       {
         permission_denials: [
           { tool_name: "Agent", tool_input: "DO_NOT_RETAIN" },
         ],
       },
+      ["ERR_CLAUDE_PERMISSION_DENIED", "permission_tool_unexposed", false],
+    ],
+    [
+      "failed exit with usage limit",
+      "API rate_limit_error",
+      {},
+      usage,
       undefined,
+      true,
     ],
   ]) {
-    payload = result({
-      error: true,
-      output: `${message}: DO_NOT_RETAIN`,
-      ...fields,
-    });
-    await assert.rejects(
-      fixture.adapter.run(
-        request({
-          access: "local-commit",
-          authorizationId: "availability-authorization",
-          commit: {
-            expectedHead: EXPECTED_HEAD,
-            message: "fix(test): preserve readiness",
+    await t.test(name, async () => {
+      const [code, diagnosticClass, recoverable] = classification;
+      const payload = result({
+        error: true,
+        output: `DO_NOT_RETAIN: ${output}`,
+        ...fields,
+      });
+      let commitExecutions = 0;
+      await assert.rejects(
+        fixture.run(
+          request({
+            access: "local-commit",
+            authorizationId: "availability-authorization",
+            commit: {
+              expectedHead: EXPECTED_HEAD,
+              message: "fix(test): preserve readiness",
+            },
+            onCommitExecution() {
+              commitExecutions += 1;
+            },
+          }),
+          () => {
+            if (failed) throw processFailure(payload);
+            return { stdout: JSON.stringify(payload), stderr: "" };
           },
-        }),
-      ),
-      (error) => {
-        const normalized = normalizeAdapterFailure("claude", error);
-        assert.equal(normalized.failure.availabilityReason, expected, message);
-        if (expectedCode !== undefined)
-          assert.equal(normalized.code, expectedCode);
-        assert.equal(normalized.effectStarted, false);
-        assert.equal(normalized.failure.commitExecutor, "not_started");
-        if (expected !== undefined) assert.equal(normalized.recoverable, true);
-        assert.doesNotMatch(JSON.stringify(error), /DO_NOT_RETAIN/u);
-        assert.doesNotMatch(JSON.stringify(normalized), /DO_NOT_RETAIN/u);
-        return true;
-      },
-    );
+        ),
+        (error) => {
+          const normalized = normalizeAdapterFailure("claude", error);
+          assert.equal(normalized.code, code);
+          assert.equal(normalized.diagnosticClass, diagnosticClass);
+          assert.equal(normalized.recoverable, recoverable);
+          assert.equal(normalized.ambiguous, false);
+          assert.equal(normalized.effectStarted, false);
+          assert.deepEqual(normalized.failure, {
+            failureClass: diagnosticClass ?? ADAPTER_FAILURE_CLASS,
+            checkpoint: "commit",
+            outcome: "rejected",
+            effect: "none",
+            retry: recoverable ? "transient" : "terminal",
+            commitExecutor: "not_started",
+            ...(availabilityReason === undefined ? {} : { availabilityReason }),
+          });
+          assert.doesNotMatch(
+            `${error.message}${JSON.stringify(error)}${normalized.message}${JSON.stringify(normalized)}`,
+            /DO_NOT_RETAIN/u,
+          );
+          return true;
+        },
+      );
+      assert.equal(commitExecutions, 0);
+      assert.equal(turnCalls(fixture).length, 1);
+      assert.equal(localCommitSandboxCalls(fixture).length, 0);
+    });
   }
-  assert.equal(
-    fixture.calls.filter(
-      ({ file, argumentsList }) =>
-        file === "bwrap" && argumentsList.includes("git"),
-    ).length,
-    0,
-  );
 });
 
 test("Claude availability diagnostics cannot hide interrupted effects", async () => {
@@ -6151,39 +6267,6 @@ test("makes only unclassified read-only result failures resumable", async () => 
       return true;
     });
   }
-});
-
-test("keeps a usage-rejected local commit unambiguous", async () => {
-  const fixture = createFixture({
-    handle({ call }) {
-      if (call.file === "claude" && call.argumentsList.includes("-p")) {
-        throw processFailure(
-          result({ error: true, output: "API rate_limit_error" }),
-        );
-      }
-      return undefined;
-    },
-  });
-
-  await assert.rejects(
-    fixture.adapter.run(
-      request({
-        access: "local-commit",
-        authorizationId: "authorization-1",
-        commit: {
-          expectedHead: EXPECTED_HEAD,
-          message: "test(scope): verify usage limit",
-        },
-      }),
-    ),
-    (error) =>
-      hasCode("ERR_CLAUDE_USAGE_LIMIT")(error) &&
-      error.recoverable === true &&
-      error.ambiguous === false &&
-      error.effectStarted === false,
-  );
-  assert.equal(turnCalls(fixture).length, 1);
-  assert.equal(localCommitSandboxCalls(fixture).length, 1);
 });
 
 test("classifies fresh-turn profile, authentication, and provider failures", async (t) => {

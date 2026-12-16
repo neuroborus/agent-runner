@@ -60,12 +60,33 @@ fresh-session recovery.
 
 ## Permission failure classification
 
-The Claude test also owns factual permission classes and native-reason
-binding, with representative failed-process cases where the envelopes converge,
-order-independent mixed batches and local-commit
-`not_started` proof; the registry, persistence, polishing recovery and CLI
-tests own their terminal registration, legacy loading, redaction, cold pause
-and printed line.
+Fast `test/agents/claude.test.js` owns the guard's exact safe Git inspections
+and required-check matches, distinct lexical and malformed refusals, mixed
+denial precedence in both orders, and local-commit `not_started` proof.
+Its finished-stream case owns cache lookup, including wrong session, tool or
+ID, late delivery, invalid codes, duplicates, conflicts and overflow. Adapter
+turns retain every public native-reason class, conflicting initialization and
+protocol corruption, continuation and fork lineage, denial ID ownership, and
+mixed versus uniform reasons. Matched `memory_paused` and later result-session
+mismatch cover completed and failed exits. Matched and subagent events check
+redaction across progress, observations and normalized failures. The registry,
+persistence, polishing recovery and CLI tests own terminal registration,
+legacy loading, cold pause and the printed line.
+
+## Availability failure classification
+
+The same file exercises transport aliases and status-to-reason mapping through
+`claudeAvailabilityReason`. Local-commit adapter turns retain text and
+structured transport, overload, model busy and server unavailability,
+structured rejection precedence, permission denial, bounded diagnostics and
+a failed-exit usage limit. Numeric 501 stays recoverable without a specific
+reason, while string 503 rejects the request. Expired-token text with a
+transport error stays terminal without a structured status, while numeric 503
+keeps it recoverable without a specific reason. Each readiness refusal checks
+the public classification and COMMIT `not_started` record with
+`effectStarted: false`, zero effect admissions and only the executor
+capability probe. The interrupted workspace-write cases retain ambiguous
+effects with and without a parseable result.
 
 ## Explicit-model catalog misses
 
