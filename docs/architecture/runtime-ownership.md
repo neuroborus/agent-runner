@@ -360,7 +360,10 @@ comes from the primary only if it exited before the stop. Other closes have an
 unattributed outcome with null exit code and signal. `descendantsStopped` is
 false only with complete membership, equal total and listed member counts,
 and evidence that every non-primary member exited before the stop. Complete
-membership requires no truncation, cap or unverified members.
+membership requires no truncation, cap or unverified members. The total is
+lifetime Job accounting, which also counts failed association attempts, so a
+total above the listed members is incomplete membership evidence, not an
+identified surviving child.
 
 Termination first inspects the durable owner. Absence reconciles and a
 different PID refuses at `recovery-identity`. The process-local registry binds

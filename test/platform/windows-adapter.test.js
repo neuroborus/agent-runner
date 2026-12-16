@@ -1141,6 +1141,7 @@ fakeWindowsTest(
       [true, { truncated: true, unverified: 1 }, true],
       [true, { totalProcesses: 3 }, true],
       [true, {}, false],
+      [null, {}, true],
     ]) {
       const launch = adapter.start();
       const { reply } = await launch.command("release");
@@ -1152,13 +1153,14 @@ fakeWindowsTest(
         totalProcesses: 2,
         ...evidence,
       });
-      receipt.members.push({
-        ...receipt.members[0],
-        pid: launch.owner.pid + 1,
-        id: 1,
-        exitedBeforeStop: memberExited,
-        exitCode: memberExited ? 0 : receipt.terminationCode,
-      });
+      if (memberExited !== null)
+        receipt.members.push({
+          ...receipt.members[0],
+          pid: launch.owner.pid + 1,
+          id: 1,
+          exitedBeforeStop: memberExited,
+          exitCode: memberExited ? 0 : receipt.terminationCode,
+        });
       finish(line({ type: "settled", ...receipt }));
       assert.deepEqual(await launch.child.ownedCompletion, {
         outcome: { type: "close", exitCode: 0, signal: null },
@@ -1326,7 +1328,6 @@ nativeWindowsTest(
     const { outcome, retirement, descendantsStopped } =
       await child.ownedCompletion;
     assert.deepEqual(outcome, { type: "close", exitCode: 0, signal: null });
-    assert.equal(descendantsStopped, false);
     assert.equal(retirement.activeProcesses, 0);
     assert.equal(retirement.resume, "resumed");
     const primary = retirement.members.find(({ id }) => id === 0);
@@ -1338,6 +1339,24 @@ nativeWindowsTest(
       { pid: null, retirement },
     ]);
     assert.equal(await readFile(effect, "utf8"), nonce);
+
+    // TotalProcesses is lifetime Job accounting that includes failed
+    // association attempts. A total above the retained members is incomplete
+    // membership evidence, reported conservatively, not an identified child.
+    const { members, truncated, capped, unverified, totalProcesses } =
+      retirement;
+    const membershipComplete =
+      !truncated &&
+      !capped &&
+      unverified === 0 &&
+      totalProcesses === members.length;
+    const descendantsExited = members.every(
+      ({ id, exitedBeforeStop }) => id === 0 || exitedBeforeStop,
+    );
+    assert.equal(
+      descendantsStopped,
+      !(membershipComplete && descendantsExited),
+    );
   },
 );
 
