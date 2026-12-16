@@ -1,9 +1,10 @@
-import { spawn } from "node:child_process";
 import { hostname } from "node:os";
 import { fileURLToPath } from "node:url";
 import {
   assertOwnedLaunchAvailable,
+  launchDetachedProcess,
   readProcessIdentity,
+  receiveDetachedDispatch,
 } from "../platform/index.js";
 import { DETACHED_RUNTIME_COMPATIBILITY_TOKEN } from "../pipeline-registry.js";
 import { prepareRuntimeLaunch, RUNTIME_PAYLOAD_ENV } from "../runtime/index.js";
@@ -21,44 +22,24 @@ const HANDSHAKE_MS = 10_000;
 
 export async function awaitDetachedDispatch(environment) {
   if (environment[DISPATCH_ENV] === undefined) return undefined;
-  if (environment[DISPATCH_ENV] !== "1" || !process.connected)
+  const received =
+    environment[DISPATCH_ENV] === "1"
+      ? receiveDetachedDispatch(HANDSHAKE_MS)
+      : null;
+  if (received === null)
     throw new RunStoreError("Detached dispatch channel is unavailable.", {
       code: "ERR_DETACHED_START_FAILED",
     });
   // This one-use channel must not leak into provider or validation children.
   delete environment[DISPATCH_ENV];
-  return new Promise((resolve, reject) => {
-    const finish = (error, value) => {
-      clearTimeout(timer);
-      process.removeListener("message", receive);
-      process.removeListener("disconnect", disconnected);
-      if (process.connected) process.disconnect();
-      if (error) reject(error);
-      else resolve(value);
-    };
-    const disconnected = () =>
-      finish(
-        new RunStoreError(
-          "Detached dispatcher disconnected before admission.",
-          { code: "ERR_DETACHED_START_FAILED" },
-        ),
-      );
-    const receive = (message) => {
-      try {
-        if (message?.type !== "dispatch")
-          throw new Error("Invalid dispatch message");
-        finish(null, normalizeRecoveryDispatch(message.dispatch));
-      } catch {
-        disconnected();
-      }
-    };
-    const timer = setTimeout(disconnected, HANDSHAKE_MS);
-    process.on("message", receive);
-    process.once("disconnect", disconnected);
-    process.send({ type: "dispatch-listening" }, (error) => {
-      if (error) disconnected();
-    });
-  });
+  try {
+    return normalizeRecoveryDispatch(await received);
+  } catch {
+    throw new RunStoreError(
+      "Detached dispatcher disconnected before admission.",
+      { code: "ERR_DETACHED_START_FAILED" },
+    );
+  }
 }
 
 export function launchDetachedRun(runIdValue, action = null, options = {}) {
@@ -79,7 +60,7 @@ function detachedArguments(executablePath, runIdValue, action) {
 
 export function createDetachedLauncher({
   detachedCompatibilityToken = DETACHED_RUNTIME_COMPATIBILITY_TOKEN,
-  spawnProcess = spawn,
+  spawnProcess,
   executablePath = EXECUTABLE_PATH,
   environment = process.env,
   assertOwnedLaunchAvailable: assertLaunch = assertOwnedLaunchAvailable,
@@ -127,19 +108,40 @@ export function createDetachedLauncher({
     }
     const runtime = await prepareRuntimeLaunch(executablePath);
     return new Promise((resolvePromise, rejectPromise) => {
-      const {
-        [DISPATCH_ENV]: _ignoredDispatch,
-        [DETACHED_STOP_CHECKPOINT_ENV]: _ignoredStopCheckpoint,
-        [RUNTIME_PAYLOAD_ENV]: _ignoredPayload,
-        ...childEnvironment
-      } = environment;
-      const child = spawnProcess(
+      let settled = false;
+      let registered = false;
+      let listening = false;
+      let sent = false;
+      let timer = null;
+      const finish = (error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        // An admitted child survives the control-plane lifetime. An inert child
+        // gets no permission to run if registration or IPC admission failed.
+        child.release(Boolean(error) && !sent);
+        if (error) rejectPromise(error);
+        else resolvePromise(child.pid);
+      };
+      const send = () => {
+        if (settled || !registered || !listening || sent) return;
+        sent = true;
+        child.deliver(dispatch, (error) => finish(error));
+      };
+      // The selected platform adapter owns the spawn, IPC framing and handle
+      // cleanup; bindings, ordering and registration stay here.
+      const child = launchDetachedProcess(
         runtime.nodePath,
         detachedArguments(runtime.executablePath, runIdValue, action),
         {
-          detached: true,
-          env: {
-            ...childEnvironment,
+          environment,
+          removed: [
+            DISPATCH_ENV,
+            DETACHED_RUNTIME_COMPATIBILITY_ENV,
+            DETACHED_STOP_CHECKPOINT_ENV,
+            RUNTIME_PAYLOAD_ENV,
+          ],
+          bindings: {
             ...runtime.environment,
             ...(dispatch === null ? {} : { [DISPATCH_ENV]: "1" }),
             [DETACHED_RUNTIME_COMPATIBILITY_ENV]: expectedRuntimeCompatibility,
@@ -151,82 +153,55 @@ export function createDetachedLauncher({
                   ),
                 }),
           },
-          stdio:
-            dispatch === null
-              ? "ignore"
-              : ["ignore", "ignore", "ignore", "ipc"],
+          ipc: dispatch !== null,
+          spawnProcess,
+          onListening() {
+            listening = true;
+            send();
+          },
+          onError: finish,
+          onExit(code, signal) {
+            onExit?.(code, signal);
+            if (dispatch !== null && !sent)
+              finish(
+                new RunStoreError("Detached child exited before admission.", {
+                  code: "ERR_DETACHED_START_FAILED",
+                }),
+              );
+          },
+          async onStart() {
+            if (dispatch === null) return finish();
+            try {
+              const processIdentity = await readProcessIdentity(child.pid);
+              if (processIdentity === null || typeof onSpawn !== "function")
+                throw new RunStoreError(
+                  "Detached child identity is unavailable.",
+                  { code: "ERR_DETACHED_OWNERSHIP_PENDING" },
+                );
+              await onSpawn({
+                pid: child.pid,
+                hostname: hostname(),
+                processIdentity,
+              });
+              registered = true;
+              send();
+            } catch (error) {
+              finish(error);
+            }
+          },
         },
       );
-      let settled = false;
-      let registered = false;
-      let listening = false;
-      let sent = false;
-      const finish = (error) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        if (dispatch !== null) child.removeListener("message", onMessage);
-        // An admitted child survives the control-plane lifetime. An inert child
-        // gets no permission to run if registration or IPC admission failed.
-        if (error && !sent) child.kill();
-        child.unref();
-        if (error) rejectPromise(error);
-        else resolvePromise(child.pid);
-      };
-      const timer =
-        dispatch === null
-          ? null
-          : setTimeout(
-              () =>
-                finish(
-                  new RunStoreError(
-                    "Detached admission timed out; retry the same key.",
-                    { code: "ERR_DETACHED_OWNERSHIP_PENDING" },
-                  ),
-                ),
-              HANDSHAKE_MS,
-            );
-      const send = () => {
-        if (settled || !registered || !listening || sent) return;
-        sent = true;
-        child.send({ type: "dispatch", dispatch }, (error) => finish(error));
-      };
-      const onMessage = (message) => {
-        if (message?.type === "dispatch-listening") {
-          listening = true;
-          send();
-        }
-      };
-      if (dispatch !== null) child.on("message", onMessage);
-      child.once("error", finish);
-      child.once("exit", (code, signal) => {
-        onExit?.(code, signal);
-        if (dispatch !== null && !sent)
-          finish(
-            new RunStoreError("Detached child exited before admission.", {
-              code: "ERR_DETACHED_START_FAILED",
-            }),
-          );
-      });
-      child.once("spawn", async () => {
-        if (dispatch === null) return finish();
-        try {
-          const processIdentity = await readProcessIdentity(child.pid);
-          if (processIdentity === null || typeof onSpawn !== "function")
-            throw new RunStoreError("Detached child identity is unavailable.", {
-              code: "ERR_DETACHED_OWNERSHIP_PENDING",
-            });
-          await onSpawn({
-            pid: child.pid,
-            hostname: hostname(),
-            processIdentity,
-          });
-          registered = true;
-          send();
-        } catch (error) {
-          finish(error);
-        }
-      });
+      if (dispatch !== null)
+        timer = setTimeout(
+          () =>
+            finish(
+              new RunStoreError(
+                "Detached admission timed out; retry the same key.",
+                { code: "ERR_DETACHED_OWNERSHIP_PENDING" },
+              ),
+            ),
+          HANDSHAKE_MS,
+        );
     });
   };
 }

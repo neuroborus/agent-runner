@@ -366,6 +366,21 @@ test("the Windows start assertion fails closed with its distinct code", () => {
   );
 });
 
+test("Windows detached launches refuse the admission channel before spawning", (t) => {
+  const spawnProcess = t.mock.fn(() => assert.fail("Unexpected spawn."));
+  assert.throws(
+    () =>
+      windows.launchDetachedProcess(process.execPath, [], {
+        environment: {},
+        ipc: true,
+        spawnProcess,
+      }),
+    owned("ERR_OWNED_LAUNCH_UNAVAILABLE", "launcher-setup"),
+  );
+  assert.equal(spawnProcess.mock.callCount(), 0);
+  assert.equal(windows.receiveDetachedDispatch(10_000), null);
+});
+
 test("Windows owned launches refuse without touching injected effects", async (t) => {
   const unverifiable = owned(
     "ERR_EXECUTION_PROCESS_UNVERIFIABLE",

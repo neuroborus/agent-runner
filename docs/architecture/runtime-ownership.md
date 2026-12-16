@@ -70,8 +70,9 @@ standard-library-only `src/platform/host.js` selector is the only place that
 chooses an adapter: `win32` selects the private `src/platform/windows/index.js`
 and every other host selects the private `src/platform/linux/index.js`. Both
 adapters expose the same names, and the index statically imports both and
-re-exports the selected one. It exposes three groups:
-process facts, owned processes and trusted-command isolation. Each adapter owns
+re-exports the selected one. It exposes four groups: process facts, owned
+processes, trusted-command isolation and
+[detached controllers](#detached-controller-transport). Each adapter owns
 its process-groups flag, which is false on Windows and true on every other host.
 The Linux adapter's start assertion is a no-op. Its existing per-launch guards
 still apply, and its identity, namespace and child readers return `null` off
@@ -112,6 +113,31 @@ process facts through `platform/host.js`) and
 `state/runtime-selection/index.js`; the latter owns runtime projection
 validation and namespaced owner classification for both state admission and
 bootstrap, with caller-supplied observations and error vocabulary.
+
+### Detached controller transport
+
+Each adapter owns the process transport of a
+[detached continuation](mcp/dispatch.md#ownership-and-stop-reconciliation):
+the spawn, the private IPC framing and process-handle cleanup.
+`launchDetachedProcess(command, args, options)` starts a detached Node child
+with ignored standard streams. It drops the caller's `removed` names from the
+inherited environment before applying the caller's `bindings`. A successful
+launch returns `pid` and `release(terminate)`, which removes any IPC message
+listener, kills the child only when asked and unreferences it. On Linux, `ipc`
+adds the private admission channel and the caller uses `deliver(dispatch,
+callback)` to send the one dispatch. In the child,
+`receiveDetachedDispatch(timeoutMs)` returns `null` without a connected
+channel. Otherwise it announces listening, resolves with the first dispatch
+message and rejects on disconnect, an unexpected message or timeout. It closes
+the channel before settling.
+
+MCP orchestration keeps runtime pinning, the compatibility, stop-checkpoint and
+dispatch-marker bindings, dispatch validation, the owned-launch refusal, the
+ten-second bound, admission ordering and durable owner registration. The Linux
+adapter carries the Node IPC transport. The Windows adapter keeps the plain
+detached spawn for launches without a dispatch. It refuses an `ipc` launch
+with `ERR_OWNED_LAUNCH_UNAVAILABLE` before spawning, and its receiver always
+returns `null`.
 
 ### Windows process identity
 

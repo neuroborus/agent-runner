@@ -75,8 +75,15 @@ test("running and detached processes stay pinned after outer replacement; drift 
           "src/mcp/detached.js": await readFile(
             new URL("../src/mcp/detached.js", import.meta.url),
           ),
+          // The real Linux transport performs the undispatched launch.
           "src/platform/index.js":
-            'export function assertOwnedLaunchAvailable() { throw new Error("No dispatch expected"); }\nexport async function readProcessIdentity() { throw new Error("No dispatch expected"); }\n',
+            'export { launchDetachedProcess, receiveDetachedDispatch } from "./linux/detached-process.js";\nexport function assertOwnedLaunchAvailable() { throw new Error("No dispatch expected"); }\nexport async function readProcessIdentity() { throw new Error("No dispatch expected"); }\n',
+          "src/platform/linux/detached-process.js": await readFile(
+            new URL(
+              "../src/platform/linux/detached-process.js",
+              import.meta.url,
+            ),
+          ),
           "src/state/index.js":
             "export const normalizeRecoveryDispatch = value => value; export class RunStoreError extends Error { constructor(message, options) { super(message); this.code = options.code; } }\n",
           "src/pipeline-registry.js":

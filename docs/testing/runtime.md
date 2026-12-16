@@ -17,6 +17,8 @@ controller. `test/runtime-pinning.slow.test.js` owns actual pre-import startup,
 delayed resource/dependency reads and the real detached launcher after outer
 replacement, plus launch rejection after payload drift. That synthetic application
 uses no providers, run store, native links, package installation or activation.
+Its synthetic platform index re-exports the real Linux detached controller
+transport, so the undispatched launch uses the actual spawn and handle cleanup.
 The same file proves deferred-activation startup with model-free executables:
 an in-process user defers a verified candidate, then a gated fresh CLI launch
 selects the active payload and stays open across two STDIO MCP initializations

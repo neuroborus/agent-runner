@@ -77,6 +77,17 @@ replaced or unverifiable dispatcher fails registration with
 `ERR_DETACHED_OWNERSHIP_PENDING`, cannot advance admission and is killed before
 receiving its dispatch.
 
+The launcher keeps these bindings, the owned-launch refusal, dispatch
+validation, registration and the one-shot ten-second handoff in shared
+orchestration. The selected adapter's
+[detached controller transport](../runtime-ownership.md#detached-controller-transport)
+performs the spawn, IPC framing and handle cleanup. The dispatch is sent only
+after the child is listening and its live PID, hostname, boot and start
+identity are durable. The child consumes its private marker before waiting,
+refuses execution after channel loss before admission and closes IPC once it
+accepts. Only an unsent child is killed, so uncertain delivery keeps ownership
+exclusion.
+
 Detached stop reconciliation has the stronger completion condition. MCP binds
 the launched child to the exact stop checkpoint and follows it until that stop
 is durably settled or that child exits; transient acquisition of the run lease

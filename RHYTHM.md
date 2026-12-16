@@ -7,6 +7,16 @@ remain in the owning documentation.
 
 ## 2026-12-16
 
+- **Platform adapters own the detached controller transport.** The spawn,
+  private IPC framing and process-handle cleanup moved behind the selected
+  adapter, so a Windows transport can replace the Linux one without touching
+  MCP orchestration. Runtime pinning, the compatibility and stop-checkpoint
+  bindings, dispatch validation, admission ordering and durable owner
+  registration stay shared. Linux behavior is unchanged. Windows keeps
+  launches without a dispatch and still refuses dispatched continuation.
+  [Detached controller transport](docs/architecture/runtime-ownership.md#detached-controller-transport) ·
+  [MCP dispatch ownership](docs/architecture/mcp/dispatch.md#ownership-and-stop-reconciliation)
+
 - **The Windows owned-process adapter exposes piped standard streams.** The
   launcher keeps payload I/O on host-created, fixed-direction named pipes
   with an explicit handle list, separate from the control channel. Custody

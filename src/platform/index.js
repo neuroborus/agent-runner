@@ -42,4 +42,7 @@ export const {
   withScratchRetirement,
   bindScratchExecutable,
   verifyScratchExecutable,
+  // Detached controllers.
+  launchDetachedProcess,
+  receiveDetachedDispatch,
 } = adapter;

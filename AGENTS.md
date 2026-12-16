@@ -300,10 +300,10 @@ All pipelines additionally require:
 | `src/platform/process-facts/index.js`         | Standard-library process-facts facade shared with bootstrap           |
 | `src/platform/linux/index.js`                 | Private Linux adapter index                                           |
 | `src/platform/linux/process-facts/index.js`   | Standard-library Linux process facts behind the facade                |
-| `src/platform/linux/`                         | Private Linux supervision, isolation, and scratch helpers             |
+| `src/platform/linux/`                         | Private Linux supervision, isolation, scratch and detached transport  |
 | `src/platform/windows/index.js`               | Private Windows adapter index                                         |
 | `src/platform/windows/process-facts/index.js` | Standard-library Windows process facts behind the facade              |
-| `src/platform/windows/`                       | Private Windows owned Job Object lifecycle and admission refusals     |
+| `src/platform/windows/`                       | Private Windows Job Object lifecycle, detached launch and refusals    |
 | `src/platform/`                               | Private shared platform modules such as ownership diagnostics         |
 | `src/agents/index.js`                         | Public agent-adapter directory boundary                               |
 | `src/agents/registry.js`                      | Frozen source-controlled provider descriptor registry                 |

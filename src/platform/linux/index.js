@@ -21,6 +21,11 @@ export {
   verifyIsolationLauncher,
 } from "./isolation.js";
 
+export {
+  launchDetachedProcess,
+  receiveDetachedDispatch,
+} from "./detached-process.js";
+
 export { withScratchRetirement } from "./directory-move.js";
 export {
   bindScratchExecutable,
