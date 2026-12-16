@@ -156,13 +156,13 @@ provider account or installation. The launcher case uses loopback ping.
 node --test --test-reporter=spec --test-name-pattern='returns repeatable process identities within one boot|withholds, releases and retires its payload' test/platform/windows-adapter.test.js test/platform/windows-job.test.js
 ```
 
-The [process identity case](../architecture/runtime-ownership.md#windows-process-identity)
+The [process identity case](../architecture/windows-platform.md#windows-process-identity)
 requires two matching format-1 readings of a live child, build 26300, the
 same boot ID as the Runner, and different creation FILETIMEs. Record each
 observation from the test diagnostics as evidence within one boot. Behavior
 across a restart remains unverified.
 
-The [Job Object launcher case](../architecture/runtime-ownership.md#windows-job-object-launcher)
+The [Job Object launcher case](../architecture/windows-platform.md#windows-job-object-launcher)
 proves containment and retirement for the reviewed source.
 One fixture runs three launches of an inbox Windows PowerShell payload. The
 payload starts a long loopback ping and only then writes a nonce effect. A
@@ -283,7 +283,7 @@ missing proof and leave it in place.
 ## Windows filesystem anchor acceptance
 
 The supervising operator verifies the private
-[filesystem anchor host](../architecture/runtime-ownership.md#windows-filesystem-anchors)
+[filesystem anchor host](../architecture/windows-platform.md#windows-filesystem-anchors)
 after the reviewed local commit. For a polishing run, wait for the completed
 staged handoff, verify the staged content against that handoff, create the
 authorized local commit and record its full SHA. Use the existing native

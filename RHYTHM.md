@@ -21,7 +21,7 @@ remain in the owning documentation.
   cases cover the primitive. Product admission is still closed, and native
   acceptance is pending until the operator records the receipt for the
   resulting commit SHA.
-  [Windows filesystem anchors](docs/architecture/runtime-ownership.md#windows-filesystem-anchors)
+  [Windows filesystem anchors](docs/architecture/windows-platform.md#windows-filesystem-anchors)
 
 - **Windows x64 carries the detached controller transport.** The Windows
   adapter now matches the Linux IPC contract with a plain detached spawn that
@@ -34,7 +34,7 @@ remain in the owning documentation.
   proves peer loss before and after admission, live-owner exclusion, Job
   retirement and receipt repair. Native acceptance is pending for the operator
   on the exact reviewed commit.
-  [Detached controller transport](docs/architecture/runtime-ownership.md#detached-controller-transport) ·
+  [Windows detached controller transport](docs/architecture/windows-platform.md#windows-detached-controller-transport) ·
   [MCP dispatch ownership](docs/architecture/mcp/dispatch.md#ownership-and-stop-reconciliation)
 
 - **Claude retains read-only remounts of proved tmpfs mounts.** A private
@@ -67,7 +67,7 @@ remain in the owning documentation.
   recovery proceed independently of reader progress. The product admission
   gate remains in place. Native acceptance is pending for the operator on
   the exact reviewed commit.
-  [Windows owned-process lifecycle](docs/architecture/runtime-ownership.md#windows-owned-process-lifecycle) ·
+  [Windows owned-process lifecycle](docs/architecture/windows-platform.md#windows-owned-process-lifecycle) ·
   [Operator native acceptance](docs/testing/native-acceptance.md#windows-owned-process-acceptance)
 
 - **Claude accepts a missing tmpfs nested in a still-effective accepted
@@ -101,7 +101,7 @@ remain in the owning documentation.
   list limits inheritance to the three payload handles. The public adapter
   still admits only ignored streams. Native acceptance remains pending for the
   operator on the exact committed revision.
-  [Windows Job Object launcher](docs/architecture/runtime-ownership.md#windows-job-object-launcher) ·
+  [Windows Job Object launcher](docs/architecture/windows-platform.md#windows-job-object-launcher) ·
   [Operator native acceptance](docs/testing/native-acceptance.md#windows-owned-process-acceptance)
 
 - **Claude missing tmpfs refusals name the observed mount relation.** The
@@ -131,7 +131,7 @@ remain in the owning documentation.
   reconcile only the exact host, PID, boot and creation generation. The Windows
   product admission and detached-dispatch gates stay in place pending safe
   native streams, workspace confinement and provider isolation.
-  [Windows owned-process lifecycle](docs/architecture/runtime-ownership.md#windows-owned-process-lifecycle) ·
+  [Windows owned-process lifecycle](docs/architecture/windows-platform.md#windows-owned-process-lifecycle) ·
   [Operator native acceptance](docs/testing/native-acceptance.md#windows-owned-process-acceptance)
 
 - **Claude produces the true-command receipt from its Bash result.** The
@@ -171,7 +171,7 @@ remain in the owning documentation.
   sides that differs, and detached MCP dispatch refuses before spawning on a host
   without owned launch and admits only a `live` dispatcher. Namespace evidence
   stays unavailable, so namespaced admission remains fail-closed.
-  [Windows process identity](docs/architecture/runtime-ownership.md#windows-process-identity) ·
+  [Windows process identity](docs/architecture/windows-platform.md#windows-process-identity) ·
   [MCP dispatch](docs/architecture/mcp/dispatch.md#ownership-and-stop-reconciliation)
 
 - **Claude command refusals name their fixed stage.** A real Claude Worker turn
@@ -194,7 +194,7 @@ remain in the owning documentation.
   JavaScript seam validates every frame against its command history and never
   infers cleanup from PID absence. Production starts, owner registration and
   recovery stay unchanged, and native acceptance is operator-owned on Windows.
-  [Native Platform](docs/architecture/runtime-ownership.md#native-platform)
+  [Windows Job Object launcher](docs/architecture/windows-platform.md#windows-job-object-launcher)
 
 - **Both platform facades use one explicit host selector.** Windows selects its
   own adapter, and every other host keeps the Linux adapter and its launch
