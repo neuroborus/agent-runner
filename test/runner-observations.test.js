@@ -347,7 +347,7 @@ test("terminal evidence flushes on failure and interruption while persistence er
 
 const exit125 = Object.freeze({
   result: "exit_125",
-  stages: ["token_absent"],
+  stages: ["mount_tmp_open"],
   otherOutput: true,
 });
 
@@ -460,7 +460,7 @@ test("true-command receipts bind first-record-wins and summarize only terminal f
         on(missing, { trueCommandReceipt: exit125 });
         on({ ...missing, turn: 2 }, { trueCommandReceipt: null });
       },
-      "exit_125 stages token_absent other output",
+      "exit_125 stages mount_tmp_open other output",
     ],
     [
       "two receipts",

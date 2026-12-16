@@ -1299,16 +1299,16 @@ async function closedReaderStatus(file, argumentsList, env) {
 
 const REFUSE_CALL = /\brefuse\((.*)$/gmu;
 const QUOTED = /"([^"\n]*)"/gu;
+const MOUNT_STAGE_CALL = /\b(?:fail\(|take\("[^"\n]*", )"([^"\n]*)"/gu;
 const STAGE_ASSIGNMENT = /\b(?:section|stage) = "([^"\n]*)"/gu;
 const SHELL_STAGE = /stage=([^'"\n]*)'/gu;
 
-// Every complete literal a generated source passes to refuse, assigns as the
-// current stage or section, or prints after the fixed shell prefix.
+// Collect literal stages from calls, stage assignments and shell markers.
 function refusalStageLiterals(source) {
   const stages = [];
   for (const [, call] of source.matchAll(REFUSE_CALL))
     for (const [, stage] of call.matchAll(QUOTED)) stages.push(stage);
-  for (const pattern of [STAGE_ASSIGNMENT, SHELL_STAGE])
+  for (const pattern of [MOUNT_STAGE_CALL, STAGE_ASSIGNMENT, SHELL_STAGE])
     for (const [, stage] of source.matchAll(pattern)) stages.push(stage);
   return stages;
 }
@@ -2415,9 +2415,15 @@ test("Claude binds the true-command receipt to the correlated foreground Bash re
   for (const [name, records, expected] of [
     ["success", [use, toolResult("command")], receipt("succeeded")],
     [
-      "string exit 125",
-      [use, toolResult("command", failed(marked))],
-      receipt("exit_125", ["token_absent", "cleanup"]),
+      "historical mount refusal",
+      [
+        use,
+        toolResult(
+          "command",
+          failed(`Exit code 125\n${refusal("grammar_mounts")}`),
+        ),
+      ],
+      receipt("exit_125", ["grammar_mounts"]),
     ],
     [
       "block exit 125",
@@ -2457,15 +2463,17 @@ test("Claude binds the true-command receipt to the correlated foreground Bash re
       receipt("failed_other", [], true),
     ],
     [
-      "exit 125 with other output",
+      "exit 125 with a known mount stage and an unknown marker",
       [
         use,
         toolResult(
           "command",
-          failed(`Exit code 125\nprivate-output\n${refusal("cleanup")}`),
+          failed(
+            `Exit code 125\n${refusal("unknown_stage")}${refusal("mount_tmp_open")}`,
+          ),
         ),
       ],
-      receipt("exit_125", ["cleanup"], true),
+      receipt("exit_125", ["mount_tmp_open"], true),
     ],
     [
       "marker in another command result",
@@ -2838,12 +2846,12 @@ async function receiptTurn(
 
 test("Claude accepts a true-command receipt only from a validated normal-exit terminal", async (t) => {
   const fixture = createSerialTurnFixture();
-  const refused = receipt("exit_125", ["token_absent"]);
+  const refused = receipt("exit_125", ["grammar_mounts"]);
   const candidate = [
     bashUse("command"),
     toolResult("command", {
       is_error: true,
-      content: `Exit code 125\n${refusal("token_absent")}`,
+      content: `Exit code 125\n${refusal("grammar_mounts")}`,
     }),
   ];
   const errorResult = result({ error: true });

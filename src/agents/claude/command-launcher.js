@@ -332,14 +332,14 @@ const privateWorkspaceMasks = new Map();
 const readOnlyWorkspacePaths = new Set();
 const temporaryBindDescriptors = [];
 let index = 0;
-// Grammar refusals name the section being validated.
 let section = "grammar_prefix";
 
-function fail() {
-  refuse(section);
+function fail(mountStage = section) {
+  // Canonical lookup can also fail while validating the prefix's proxy binds.
+  refuse(section === "grammar_mounts" ? mountStage : section);
 }
-function take(expected) {
-  if (sourceArguments[index] !== expected) fail();
+function take(expected, mountStage) {
+  if (sourceArguments[index] !== expected) fail(mountStage);
   validatedArguments.push(sourceArguments[index]);
   index += 1;
 }
@@ -367,12 +367,12 @@ function canonicalPath(path) {
   while (true) {
     try {
       const metadata = lstatSync(candidate);
-      if (missing.length > 0 && !metadata.isDirectory()) fail();
+      if (missing.length > 0 && !metadata.isDirectory()) fail("mount_path_parent");
       return resolve(realpathSync(candidate), ...missing);
     } catch (cause) {
-      if (!["ENOENT", "ENOTDIR"].includes(cause?.code)) fail();
+      if (!["ENOENT", "ENOTDIR"].includes(cause?.code)) fail("mount_path_resolve");
       const parent = dirname(candidate);
-      if (parent === candidate) fail();
+      if (parent === candidate) fail("mount_path_resolve");
       missing.unshift(basename(candidate));
       candidate = parent;
     }
@@ -401,7 +401,7 @@ function pathKind(path) {
     return lstatSync(path).isDirectory() ? "directory" : "file";
   } catch (cause) {
     if (["ENOENT", "ENOTDIR"].includes(cause?.code)) return "missing";
-    fail();
+    fail("mount_path_stat");
   }
 }
 function closeDescriptor(descriptor) {
@@ -570,31 +570,42 @@ function retainedTemporaryBind(operation, source, destination) {
     !privateDestination(destination) ||
     pathKind(destination) === "missing"
   ) return false;
+  // Keep the predicate when a metadata lookup or open throws.
+  let stage = "mount_tmp_parent_stat";
   try {
     const parent = lstatSync(privateTemporaryDirectory);
     const owned = (value) =>
       process.getuid === undefined || value.uid === process.getuid();
+    stage = "mount_tmp_parent_type";
+    if (!parent.isDirectory()) fail(stage);
+    stage = "mount_tmp_parent_owner";
+    if (!owned(parent)) fail(stage);
+    stage = "mount_tmp_parent_mode";
+    if ((parent.mode & 0o077) !== 0) fail(stage);
+    stage = "mount_tmp_parent_path";
+    if (realpathSync(privateTemporaryDirectory) !== privateTemporaryDirectory) fail(stage);
+    stage = section;
     if (
-      !parent.isDirectory() ||
-      !owned(parent) ||
-      (parent.mode & 0o077) !== 0 ||
-      realpathSync(privateTemporaryDirectory) !== privateTemporaryDirectory ||
       !Number.isInteger(constants.O_DIRECTORY) ||
       !Number.isInteger(constants.O_NOFOLLOW)
     ) fail();
+    stage = "mount_tmp_open";
     const descriptor = openSync(
       destination,
       constants.O_DIRECTORY | constants.O_NOFOLLOW | constants.O_RDONLY,
     );
+    stage = section;
     temporaryBindDescriptors.push(descriptor);
+    stage = "mount_tmp_fd_stat";
     const metadata = fstatSync(descriptor);
-    if (
-      !metadata.isDirectory() ||
-      !owned(metadata) ||
-      readlinkSync("/proc/self/fd/" + descriptor) !== destination
-    ) fail();
+    stage = section;
+    if (!metadata.isDirectory()) fail();
+    stage = "mount_tmp_fd_owner";
+    if (!owned(metadata)) fail(stage);
+    stage = "mount_tmp_fd_target";
+    if (readlinkSync("/proc/self/fd/" + descriptor) !== destination) fail(stage);
   } catch {
-    fail();
+    fail(stage);
   }
   // Child descriptor 3 carries the seccomp filter.
   validatedArguments.push(
@@ -625,9 +636,9 @@ for (
   ) fail();
 }
 section = "grammar_mounts";
-take("--ro-bind");
-take("/");
-take("/");
+take("--ro-bind", "mount_root");
+take("/", "mount_root");
+take("/", "mount_root");
 validatedArguments.push(...${JSON.stringify(filesystemArguments)});
 while (["--bind", "--ro-bind", "--tmpfs"].includes(sourceArguments[index])) {
   const operation = sourceArguments[index];
@@ -638,8 +649,8 @@ while (["--bind", "--ro-bind", "--tmpfs"].includes(sourceArguments[index])) {
     if (["/tmp", "/run"].includes(path) || privateDestination(path)) continue;
     // Claude hides denied outside directories behind empty tmpfs mounts.
     const canonical = canonicalPath(path);
+    if (pathKind(path) !== "directory") fail("mount_tmpfs_type");
     if (
-      pathKind(path) !== "directory" ||
       [
         canonicalCwd,
         ...canonicalGitDirectories,
@@ -655,7 +666,7 @@ while (["--bind", "--ro-bind", "--tmpfs"].includes(sourceArguments[index])) {
           containsPath(path, root) ||
           containsPath(canonical, root),
       )
-    ) fail();
+    ) fail("mount_tmpfs_overlap");
     validatedArguments.push(operation, path);
     continue;
   }
@@ -679,22 +690,28 @@ while (["--bind", "--ro-bind", "--tmpfs"].includes(sourceArguments[index])) {
     !discardedClaudeWriteMount &&
     !privateDestination(destination)
   ) {
-    if (source === destination && pathKind(source) === "missing") fail();
+    if (source === destination && pathKind(source) === "missing") fail("mount_self_missing");
     const canonicalDestination = canonicalPath(destination);
     if (operation === "--bind") {
-      if (access !== "workspace-write" || source !== destination) fail();
+      if (access !== "workspace-write") fail();
+      if (source !== destination) fail("mount_write_relocated");
+      if (!containsPath(canonicalCwd, canonicalDestination)) fail("mount_write_outside");
       if (
-        !containsPath(canonicalCwd, canonicalDestination) ||
-        (directoryPolicy !== null && !directoryPolicy.writablePaths.some((path) => containsPath(path, canonicalDestination))) ||
+        directoryPolicy !== null &&
+        !directoryPolicy.writablePaths.some((path) => containsPath(path, canonicalDestination))
+      ) fail();
+      if (
         canonicalGitDirectories.some((path) =>
           containsPath(path, canonicalDestination),
-        ) ||
+        )
+      ) fail("mount_write_git");
+      if (
         [...readOnlyWorkspacePaths].some(
           (path) =>
             containsPath(path, canonicalDestination) ||
             containsPath(canonicalDestination, path),
         )
-      ) fail();
+      ) fail("mount_write_ro_overlap");
     } else {
       const withinWorkspace = containsPath(
         canonicalCwd,
@@ -718,7 +735,7 @@ while (["--bind", "--ro-bind", "--tmpfs"].includes(sourceArguments[index])) {
           ? undefined
           : JSON.stringify([maskKind, destination]);
       if (withinGit) {
-        if (source !== destination && !safeMask) fail();
+        if (source !== destination && !safeMask) fail("mount_mask_source");
         if (directoryPolicy === null || source === destination) continue;
       }
       if (withinWorkspace) {
@@ -730,15 +747,11 @@ while (["--bind", "--ro-bind", "--tmpfs"].includes(sourceArguments[index])) {
         const existingMaskIdentity = privateWorkspaceMasks.get(
           canonicalDestination,
         );
-        if (
-          canonicalDestination === canonicalCwd ||
-          (source !== destination && !safeMask) ||
-          (emptyMask && pathKind(destination) === "file") ||
-          (source === "/dev/null" &&
-            pathKind(destination) === "directory") ||
-          (overlapsPrivateMask &&
-            !(safeMask && existingMaskIdentity === maskIdentity))
-        ) fail();
+        if (canonicalDestination === canonicalCwd) fail("mount_ro_root");
+        if (source !== destination && !safeMask) fail("mount_mask_source");
+        if (emptyMask && pathKind(destination) === "file") fail("mount_dir_mask_on_file");
+        if (source === "/dev/null" && pathKind(destination) === "directory") fail("mount_file_mask_on_dir");
+        if (overlapsPrivateMask && !(safeMask && existingMaskIdentity === maskIdentity)) fail("mount_mask_overlap");
         readOnlyWorkspacePaths.add(canonicalDestination);
         if (emptyMask) {
           if (existingMaskIdentity === undefined) {
@@ -756,16 +769,14 @@ while (["--bind", "--ro-bind", "--tmpfs"].includes(sourceArguments[index])) {
           if (existingMaskIdentity !== undefined) continue;
           privateWorkspaceMasks.set(canonicalDestination, maskIdentity);
         }
-      } else if (
-        source !== destination &&
-        !(source === "/dev/null" && pathKind(destination) === "file")
-      ) {
-        fail();
+      } else if (source !== destination) {
+        if (source !== "/dev/null") fail("mount_ro_relocated");
+        if (pathKind(destination) !== "file") fail("mount_ro_null_nonfile");
       }
       if (
         access === "workspace-write" &&
         containsPath(canonicalDestination, canonicalCwd)
-      ) fail();
+      ) fail("mount_ro_ancestor");
       if (
         !withinWorkspace &&
         ["/dev", "/proc", "/run", "/tmp", hiddenDirectory].some(
@@ -775,7 +786,7 @@ while (["--bind", "--ro-bind", "--tmpfs"].includes(sourceArguments[index])) {
             containsPath(destination, path) ||
             containsPath(canonicalDestination, path),
         )
-      ) fail();
+      ) fail("mount_ro_reserved");
     }
     validatedArguments.push(operation, source, destination);
   }

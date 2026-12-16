@@ -296,8 +296,8 @@ test("a true-command summary reaches only the terminal activity and its single l
       onObservation(observation, {
         trueCommandReceipt: {
           result: "exit_125",
-          stages: ["token_absent", "child_status_125"],
-          otherOutput: true,
+          stages: ["grammar_mounts"],
+          otherOutput: false,
         },
       });
       return { output: "done" };
@@ -312,8 +312,7 @@ test("a true-command summary reaches only the terminal activity and its single l
   const activities = page.activities.filter(
     ({ phase }) => phase === "observations",
   );
-  const suffix =
-    "; true command exit_125 stages token_absent,child_status_125 other output.";
+  const suffix = "; true command exit_125 stages grammar_mounts.";
   assert.deepEqual(
     activities.map(({ kind, message }) => [kind, message.endsWith(suffix)]),
     [

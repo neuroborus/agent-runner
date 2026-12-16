@@ -92,8 +92,8 @@ inherited standard error. The stage comes from the frozen
 `token_absent` or `token_mismatch` for a missing or different launcher token;
 `projection` when the shared projection rejects ownership, live mount identity
 or argument parsing; `grammar_prefix`, `grammar_mounts`, `grammar_namespaces`
-or `grammar_command` for the Runner-boundary grammar section that refused,
-whether on argument shape or on filesystem and ownership state;
+or `grammar_command` for a general Runner-boundary grammar refusal; the mount
+labels below for a specific predicate refused by that parser;
 `seccomp_filter`, `bubblewrap_spawn`, `bubblewrap_signal` or
 `bubblewrap_status_missing` for that launcher step; `cleanup` when a descriptor
 close failed after the spawn attempt, which leaves the spawn outcome unknown;
@@ -108,6 +108,45 @@ launchers ignore its failure and the guard writes from a subshell that ignores
 line proves nothing, and command output can imitate it, so it names a reported
 predicate rather than the subprocess that wrote it.
 [True-command receipt](observations.md#claude-true-command-receipt)
+
+After projection, the restricted-host launcher reports the first failing
+predicate in its mount section. These labels describe guards reachable on
+the writable Linux route.
+
+- The required read-only root bind fails with `mount_root`.
+- Path validation reports `mount_path_parent` for a non-directory ancestor,
+  `mount_path_resolve` for canonical lookup failure, and `mount_path_stat`
+  for an unexpected path-kind lookup failure.
+- Tmpfs validation reports `mount_tmpfs_type` for a non-directory target and
+  `mount_tmpfs_overlap` for protected-root overlap.
+- Retained temporary bind parent checks report `mount_tmp_parent_stat` for
+  metadata lookup failure, `mount_tmp_parent_type` for type,
+  `mount_tmp_parent_owner` for ownership, `mount_tmp_parent_mode` for
+  permissions, and `mount_tmp_parent_path` for canonical identity.
+- Retained temporary bind open and descriptor checks report `mount_tmp_open`
+  for open failure, `mount_tmp_fd_stat` for descriptor metadata lookup failure,
+  `mount_tmp_fd_owner` for ownership, and `mount_tmp_fd_target` for target
+  verification.
+- A missing required self-bind path reports `mount_self_missing`.
+- Writable binds report `mount_write_relocated` for source relocation,
+  `mount_write_outside` for a destination outside the workspace,
+  `mount_write_git` for Git metadata, and `mount_write_ro_overlap` for
+  read-only overlap.
+- Read-only binds targeting Git or the workspace report `mount_mask_source`
+  for an unsafe mask source. Within the workspace, the parser reports
+  `mount_ro_root` for replacing the workspace root, `mount_dir_mask_on_file`
+  for a directory mask over a file, `mount_file_mask_on_dir` for a file mask
+  over a directory, and `mount_mask_overlap` for a conflict with an earlier
+  mask.
+- Read-only binds outside the workspace report `mount_ro_relocated` for
+  relocation other than `/dev/null`, `mount_ro_null_nonfile` for `/dev/null`
+  on a non-file, `mount_ro_ancestor` for a workspace ancestor, and
+  `mount_ro_reserved` for reserved-root overlap.
+
+`grammar_mounts` remains the stage for defensive mount operands, access-mode
+checks, Linux open-flag and post-open descriptor-type checks, and
+projection-enforced declaration checks. Historical receipts with that label
+remain valid. Mount refusals exit 125 before bubblewrap starts.
 
 ## Authenticated Launcher Grammar
 

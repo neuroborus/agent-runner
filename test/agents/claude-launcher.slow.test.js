@@ -105,6 +105,9 @@ test("rejects unauthenticated and invalid fallback arguments before execution", 
   const projectRoot = await mkdtemp(join(tmpdir(), "claude-fallback-root-"));
   t.after(() => rm(projectRoot, { force: true, recursive: true }));
   const projectPath = await createFallbackProject(t, projectRoot);
+  const maskFile = join(projectPath, "README.md");
+  const maskAlias = join(projectPath, "readme-alias");
+  await symlink(maskFile, maskAlias);
   const fakeBubblewrap = await createFakeBubblewrap(t);
   // Owner-only and empty, but outside every turn's private TMPDIR.
   const ambientMaskPath = await mkdtemp(join(tmpdir(), "claude-empty-"));
@@ -137,6 +140,7 @@ test("rejects unauthenticated and invalid fallback arguments before execution", 
     {
       access: "workspace-write",
       name: "relative-optional-mask",
+      stage: "projection",
       transform({ argumentsList }) {
         argumentsList.splice(
           argumentsList.indexOf("--dev"),
@@ -164,6 +168,19 @@ test("rejects unauthenticated and invalid fallback arguments before execution", 
       name: "writable-root",
       transform({ argumentsList }) {
         argumentsList[argumentsList.indexOf("--ro-bind")] = "--bind";
+      },
+    },
+    {
+      access: "workspace-write",
+      name: "missing-read-only-root",
+      stage: "mount_root",
+      transform({ argumentsList }) {
+        argumentsList.splice(
+          argumentsList.indexOf("--ro-bind") + 1,
+          2,
+          "/etc",
+          "/etc",
+        );
       },
     },
     {
@@ -214,6 +231,7 @@ test("rejects unauthenticated and invalid fallback arguments before execution", 
     {
       access: "workspace-write",
       name: "conflicting-workspace-access",
+      stage: "projection",
       transform({ argumentsList }) {
         const workspaceParent = parse(projectPath).dir;
         argumentsList.splice(
@@ -228,6 +246,7 @@ test("rejects unauthenticated and invalid fallback arguments before execution", 
     {
       access: "workspace-write",
       name: "unexpected-outside-write",
+      stage: "projection",
       transform({ argumentsList }) {
         const workspaceParent = parse(projectPath).dir;
         argumentsList.splice(
@@ -240,8 +259,22 @@ test("rejects unauthenticated and invalid fallback arguments before execution", 
       },
     },
     {
+      name: "write-in-read-only-turn",
+      stage: "grammar_mounts",
+      transform({ argumentsList }) {
+        argumentsList.splice(
+          argumentsList.indexOf("--dev"),
+          0,
+          "--bind",
+          maskFile,
+          maskFile,
+        );
+      },
+    },
+    {
       access: "workspace-write",
       name: "weakened-workspace-mask",
+      stage: "projection",
       transform({ argumentsList }) {
         const maskedPath = `${projectPath}/package.json`;
         argumentsList.splice(
@@ -256,6 +289,7 @@ test("rejects unauthenticated and invalid fallback arguments before execution", 
     {
       access: "workspace-write",
       name: "reexposed-private-mask",
+      stage: "projection",
       transform({ argumentsList }) {
         const maskedPath = `${projectPath}/.claude`;
         argumentsList.splice(
@@ -270,31 +304,60 @@ test("rejects unauthenticated and invalid fallback arguments before execution", 
     {
       access: "workspace-write",
       name: "reexposed-file-mask",
+      stage: "projection",
       transform({ argumentsList }) {
-        const maskedPath = `${projectPath}/README.md`;
         argumentsList.splice(
           argumentsList.indexOf("--dev"),
           0,
           "--ro-bind",
           "/dev/null",
-          maskedPath,
+          maskFile,
           "--ro-bind",
-          maskedPath,
-          maskedPath,
+          maskFile,
+          maskFile,
         );
       },
     },
     {
       access: "workspace-write",
       name: "directory-mask-on-file",
+      stage: "mount_dir_mask_on_file",
       transform({ argumentsList, emptyMaskPath }) {
         const sourceIndex = argumentsList.indexOf(emptyMaskPath);
-        argumentsList[sourceIndex + 1] = `${projectPath}/package.json`;
+        argumentsList[sourceIndex + 1] = maskFile;
+      },
+    },
+    {
+      access: "workspace-write",
+      name: "file-mask-on-directory",
+      stage: "mount_file_mask_on_dir",
+      transform({ argumentsList, emptyMaskPath }) {
+        argumentsList[argumentsList.indexOf(emptyMaskPath)] = "/dev/null";
+      },
+    },
+    {
+      access: "workspace-write",
+      name: "overlapping-file-masks",
+      stage: "mount_mask_overlap",
+      transform({ argumentsList }) {
+        // Projection compares the sources and canonical target. The parser
+        // also checks the destination spelling of each otherwise valid mask.
+        argumentsList.splice(
+          argumentsList.indexOf("--dev"),
+          0,
+          "--ro-bind",
+          "/dev/null",
+          maskFile,
+          "--ro-bind",
+          "/dev/null",
+          maskAlias,
+        );
       },
     },
     {
       access: "workspace-write",
       name: "ambient-empty-mask",
+      stage: "mount_mask_source",
       transform({ argumentsList, emptyMaskPath }) {
         argumentsList[argumentsList.indexOf(emptyMaskPath)] = ambientMaskPath;
       },
@@ -336,10 +399,26 @@ test("rejects unauthenticated and invalid fallback arguments before execution", 
       },
     },
     {
-      name: "workspace-enclosing-tmpfs",
+      access: "workspace-write",
+      name: "tmpfs-on-file",
+      stage: "mount_tmpfs_type",
       transform({ argumentsList }) {
         argumentsList.splice(
           argumentsList.indexOf("--dev"),
+          0,
+          "--tmpfs",
+          maskFile,
+        );
+      },
+    },
+    {
+      access: "workspace-write",
+      name: "workspace-enclosing-tmpfs",
+      stage: "mount_tmpfs_overlap",
+      transform({ argumentsList }) {
+        // An enclosing mount before the workspace grant survives projection.
+        argumentsList.splice(
+          argumentsList.indexOf("--ro-bind") + 3,
           0,
           "--tmpfs",
           parse(projectPath).dir,
@@ -361,7 +440,9 @@ test("rejects unauthenticated and invalid fallback arguments before execution", 
       },
     },
     {
+      access: "workspace-write",
       name: "non-directory-temporary-bind",
+      stage: "mount_tmp_open",
       async transform({ argumentsList, environment }) {
         const path = join(environment.TMPDIR, "claude-file");
         await writeFile(path, "", { mode: 0o600 });
@@ -370,7 +451,7 @@ test("rejects unauthenticated and invalid fallback arguments before execution", 
     },
   ];
   let caseIndex = 0;
-  let launcherExitCode;
+  let launcherError;
   const fixture = createFixture({
     env: {
       ...process.env,
@@ -407,7 +488,7 @@ test("rejects unauthenticated and invalid fallback arguments before execution", 
         env: environment,
         timeout: 10_000,
       }).catch((error) => {
-        launcherExitCode = error.code;
+        launcherError = error;
         throw error;
       });
     },
@@ -418,14 +499,21 @@ test("rejects unauthenticated and invalid fallback arguments before execution", 
   const initialProbes = await readFile(fakeBubblewrap.logPath, "utf8");
   assert.equal(initialProbes.trim().split("\n").length, 3);
   for (const current of cases) {
-    launcherExitCode = undefined;
+    launcherError = undefined;
     await assert.rejects(
       fixture.adapter.run(
         request({ cwd: projectPath, access: current.access ?? "read-only" }),
       ),
       hasCode("ERR_CLAUDE_PROCESS_INTERRUPTED"),
     );
-    assert.equal(launcherExitCode, 125, current.name);
+    assert.equal(launcherError?.code, 125, current.name);
+    if (current.stage !== undefined) {
+      assert.equal(
+        launcherError.stderr,
+        `agent-runner-claude-command: refused stage=${current.stage}\n`,
+        current.name,
+      );
+    }
     await assert.rejects(readFile(join(markerDirectory, current.name)), {
       code: "ENOENT",
     });
