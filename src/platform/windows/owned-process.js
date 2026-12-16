@@ -6,6 +6,7 @@ import {
   ownershipDiagnosticFrom,
 } from "../ownership-diagnostic.js";
 import { launchJobProcess } from "./job-launch.js";
+import { createPayloadStreams, payloadStreamError } from "./payload-streams.js";
 import {
   parseWindowsBootId,
   readProcessIdentity,
@@ -20,12 +21,38 @@ const LAUNCH_OPTIONS = new Set([
   "ownershipMode",
 ]);
 const MAX_RETAINED_RECEIPTS = 64;
+const STREAM_MODES = new Set(["ignore", "pipe"]);
+const IGNORED_STREAMS = Object.freeze({
+  stdin: null,
+  stdout: null,
+  stderr: null,
+  attach() {},
+  transportIntact: () => true,
+  breakStdin() {},
+  delivered: () => Promise.resolve(),
+  abandon() {},
+});
 
 function unverifiable(message, site) {
   return Object.assign(new Error(message), {
     code: "ERR_EXECUTION_PROCESS_UNVERIFIABLE",
     ownershipDiagnostic: createOwnershipDiagnostic(site),
   });
+}
+
+// Returns the stream mode: "ignore" or "pipe" for all three streams.
+function streamMode(stdio) {
+  if (STREAM_MODES.has(stdio)) return stdio;
+  if (!Array.isArray(stdio) || stdio.length !== 3) return null;
+  const mode = stdio[0];
+  if (
+    STREAM_MODES.has(mode) &&
+    [0, 1, 2].every(
+      (index) => Object.hasOwn(stdio, index) && stdio[index] === mode,
+    )
+  )
+    return mode;
+  return null;
 }
 
 function validateOptions(options) {
@@ -35,23 +62,18 @@ function validateOptions(options) {
       "launcher-setup",
     );
   const { onProcess, stdio, ownershipMode } = options;
-  const ignored =
-    stdio === "ignore" ||
-    (Array.isArray(stdio) &&
-      stdio.length === 3 &&
-      stdio[0] === "ignore" &&
-      stdio[1] === "ignore" &&
-      stdio[2] === "ignore");
+  const mode = streamMode(stdio);
   if (
     typeof onProcess !== "function" ||
-    !ignored ||
+    mode === null ||
     ("ownershipMode" in options && ownershipMode !== "ordinary") ||
     Reflect.ownKeys(options).some((key) => !LAUNCH_OPTIONS.has(key))
   )
     throw unverifiable(
-      "Windows owned-process options require ignored streams and ordinary ownership.",
+      "Windows owned-process options require ignored or piped streams and ordinary ownership.",
       "launcher-setup",
     );
+  return mode;
 }
 
 function generationKey(host, pid, identity) {
@@ -135,7 +157,7 @@ export function createWindowsOwnedProcesses({
   }
 
   function spawnOwnedProcess(file, args, options = {}) {
-    validateOptions(options);
+    const mode = validateOptions(options);
     const { onProcess, signal } = options;
     signal?.throwIfAborted();
     if (process.platform !== "win32" || process.arch !== "x64")
@@ -149,9 +171,12 @@ export function createWindowsOwnedProcesses({
     let key;
     let entry;
     let cancellation;
+    let streamFailure = null;
     let payloadRequested = false;
     let containmentRetained = false;
     let retirement = null;
+    const { promise: retired, resolve: notifyRetired } =
+      Promise.withResolvers();
 
     function cancel(reason) {
       if (cancellation !== undefined) return;
@@ -159,10 +184,28 @@ export function createWindowsOwnedProcesses({
       if (job !== undefined) requestStop(job);
     }
 
+    // Only an unexpected transport failure while release is still eligible
+    // closes the gate. Later failures stay with the streams.
+    function onTransportFailure(cause) {
+      if (streamFailure !== null || job.releaseSent || job.retiring) return;
+      streamFailure = cause;
+      requestStop(job);
+    }
+
+    const streams =
+      mode === "pipe"
+        ? createPayloadStreams({ onTransportFailure })
+        : IGNORED_STREAMS;
     const abort =
       signal && addAbortListener(signal, () => cancel(signal.reason));
+    // The launcher stops watching the payload sockets at custody, so the
+    // adapter checks them synchronously in the same turn as the release.
     const canRelease = () =>
-      cancellation === undefined && !signal?.aborted && !job.retiring;
+      cancellation === undefined &&
+      streamFailure === null &&
+      !signal?.aborted &&
+      !job.retiring &&
+      streams.transportIntact();
 
     async function register({ pid, identity }) {
       let allowed;
@@ -193,7 +236,11 @@ export function createWindowsOwnedProcesses({
 
     async function supervise() {
       try {
-        job = await launch(file, args, { cwd, env });
+        job = await launch(
+          file,
+          args,
+          mode === "pipe" ? { cwd, env, streams: true } : { cwd, env },
+        );
       } catch (error) {
         retirement = failureReceipt(error);
         containmentRetained =
@@ -204,7 +251,12 @@ export function createWindowsOwnedProcesses({
       }
 
       const { pid, identity } = job;
-      void job.exited.then(() => requestStop(job));
+      streams.attach(job.streams);
+      void job.exited.then(() => {
+        streams.breakStdin();
+        requestStop(job);
+      });
+      void job.settled.then(streams.breakStdin, streams.breakStdin);
 
       const cancelledBeforeCustody = cancellation !== undefined;
       let registration;
@@ -212,12 +264,7 @@ export function createWindowsOwnedProcesses({
         requestStop(job);
       } else {
         key = generationKey(hostname(), pid, identity);
-        entry = {
-          job,
-          completionSettled,
-          receipt: null,
-          settlementError: null,
-        };
+        entry = { job, retired, receipt: null, settlementError: null };
         active.set(key, entry);
         registration = register(job);
       }
@@ -254,14 +301,38 @@ export function createWindowsOwnedProcesses({
       return completedOutcome(retirement);
     }
 
-    function finish() {
-      abort?.[Symbol.dispose]();
-      if (entry !== undefined && active.get(key) === entry) active.delete(key);
+    // The retirement and durable-clear boundary. The registry entry and abort
+    // listener leave on every path, independently of payload delivery.
+    async function retire() {
+      try {
+        return await supervise();
+      } finally {
+        abort?.[Symbol.dispose]();
+        if (entry !== undefined && active.get(key) === entry)
+          active.delete(key);
+        notifyRetired();
+      }
     }
 
-    const ownedCompletion = supervise();
-    const completionSettled = ownedCompletion.then(finish, finish);
+    async function complete() {
+      try {
+        const completed = await retire();
+        if (streamFailure !== null) throw payloadStreamError(streamFailure);
+        await streams.delivered();
+        return completed;
+      } catch (error) {
+        streams.abandon();
+        throw error;
+      }
+    }
+
+    const ownedCompletion = complete();
+    void ownedCompletion.catch(() => {});
     return {
+      stdin: streams.stdin,
+      stdout: streams.stdout,
+      stderr: streams.stderr,
+      stdio: [streams.stdin, streams.stdout, streams.stderr],
       get pid() {
         return job?.pid;
       },
@@ -306,7 +377,7 @@ export function createWindowsOwnedProcesses({
       const entry = active.get(key);
       if (entry !== undefined) {
         requestStop(entry.job);
-        await entry.completionSettled;
+        await entry.retired;
         if (entry.receipt !== null) return;
         throw entry.settlementError;
       }

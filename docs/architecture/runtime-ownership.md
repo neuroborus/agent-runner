@@ -92,7 +92,8 @@ with `ERR_EXECUTION_PROCESS_UNVERIFIABLE` at `launcher-setup`. Capacity and
 session inspection return `null`, scratch binding resolves `null` before
 preparation, and isolation launcher checks fail with the closed `unavailable`
 reason. The product admission gate and detached dispatch refusal stay in place
-pending safe native streams, workspace confinement and provider isolation.
+pending detached IPC, workspace and Git confinement, trusted validation and
+provider isolation.
 
 Windows liveness validates the positive signed 32-bit PID before calling
 `process.kill(pid, 0)`. `true` means only that the observation did not
@@ -361,13 +362,39 @@ command is never reported as a non-start. Operator acceptance is the
 
 ### Windows owned-process lifecycle
 
-`spawnOwnedProcess` requires a callable `onProcess`, ignored standard streams
-(`"ignore"` or three `"ignore"` entries), and ordinary ownership if a mode is
-supplied. Only those options, `cwd`, `env` and `signal` are accepted. Invalid
-options and hosts outside Windows x64 refuse synchronously with
-`ERR_EXECUTION_PROCESS_UNVERIFIABLE` at `launcher-setup`. After option validation
-and before the host check, a pre-aborted signal throws its original reason.
+`spawnOwnedProcess` requires a callable `onProcess` and ordinary ownership if
+a mode is supplied. Standard streams accept `"ignore"`, `"pipe"` or an array
+of exactly three identical entries of either value. Only those options, `cwd`,
+`env` and `signal` are accepted. Invalid options and hosts outside Windows x64
+refuse synchronously with `ERR_EXECUTION_PROCESS_UNVERIFIABLE` at
+`launcher-setup`. After option validation and before the host check, a
+pre-aborted signal throws its original reason.
 The launcher receives `cwd` and `env`, defaulting to the current process values.
+Piped launches add `streams: true`. Ignored launches omit the field and expose
+null `stdin`, `stdout` and `stderr` entries.
+
+Piped launches expose a writable `stdin` and readable `stdout` and `stderr`
+immediately, also available in `stdio`. The child exposes `kill()`, the
+`ownedCompletion` promise and read-only evidence getters. At custody the
+wrappers attach to the confirmed payload sockets before registration. Stdin
+buffers writes and retains a pending `end()` until attach. Destruction before
+attach gives the payload EOF when custody arrives. Stdin breaks on a write or
+finish callback failure, a transport error or premature close, or a socket
+already failed at attach. That path settles any held callbacks once and
+destroys the wrapper without emitting a transport error on it. Stdin is
+intentionally closed after a successful
+socket finish or caller destruction. A pending `end()` still admits failure.
+The adapter also breaks stdin on the primary's reported exit and on launcher
+settlement.
+
+Each output pauses its socket when the wrapper applies backpressure and
+resumes it when the caller reads. Transport EOF and delivery are separate.
+Socket EOF takes precedence over a later error or close, including at attach.
+Delivery finishes at the wrapper's `end` or when the caller destroys it,
+including destruction after EOF with unread bytes. A socket error or close
+before EOF and before relinquishment makes delivery incomplete. The wrapper
+closes without `end` and records the cause immediately. Adapter abandonment
+destroys the remaining wrappers and sockets without counting as relinquishment.
 
 Before custody, launch rejection preserves the original error and creates no
 registration. A validated failed-setup receipt sets `ownedRetirement`. A request
@@ -379,12 +406,17 @@ immediately. If custody arrives, the adapter stops the job without registering i
 The adapter registers the suspended PID with its frozen identity as both
 process identity and launch cutoff. Namespace, ancestry and control-group
 evidence are null. State rereads the identity before publishing the owner.
-The callback's synchronous `canRelease()` stays sensitive to cancellation,
-closure and the launcher's retiring state, including stream failure during
-registration. A callback that resolves has acknowledged registration, including
-a result of `false`. A refused or rejected registration, an abort, a kill
-request or a reported natural exit initiates job retirement. Cancellation
-during registration stops the job immediately and still awaits the callback.
+The callback's synchronous `canRelease()` checks cancellation, the
+launcher's retiring state, and the payload sockets' current state. The adapter
+repeats this check immediately before writing release, so a failed socket closes
+the gate even if its event has yet to fire. An unexpected transport failure
+while release remains eligible records its cause and starts retirement.
+A callback that resolves has acknowledged registration, including a result of
+`false`. A refused or rejected registration, an abort, a kill request or a
+reported natural exit initiates job retirement. Cancellation during registration
+stops the job immediately and still awaits the callback. Stdin failures after
+retirement starts or release is sent stay local to the wrapper. An incomplete
+output can still fail delivery.
 
 Release requires acknowledgement, a result other than `false`, and an open
 release gate. `ownedPayloadRequested` records the launcher's sticky submission
@@ -400,9 +432,13 @@ For pre-custody cancellation with proven retirement it next rejects with the
 original abort reason, or with `ERR_EXECUTION_PROCESS_UNVERIFIABLE` at
 `parent-missing-supervision` for `kill()`. Any remaining launcher settlement
 error is preserved, including a failed wait with a receipt and exit code 0.
-Otherwise completion returns the receipt and a close outcome. The exit code
-comes from the primary only if it exited before the stop. Other closes have an
-unattributed outcome with null exit code and signal. `descendantsStopped` is
+Those failures abandon the wrappers. A transport failure that closed the
+release gate or an incomplete output rejects `ownedCompletion` with
+`ERR_WINDOWS_PAYLOAD_STREAM` and the underlying cause after the durable clear.
+Otherwise completion waits for both output deliveries before returning the
+receipt and a close outcome. The exit code comes from the primary only if it
+exited before the stop. Other closes have an unattributed outcome with null
+exit code and signal. `descendantsStopped` is
 false only with complete membership, equal total and listed member counts,
 and evidence that every non-primary member exited before the stop. Complete
 membership requires no truncation, cap or unverified members. The total is
@@ -413,13 +449,14 @@ identified surviving child.
 Termination first inspects the durable owner. Absence reconciles and a
 different PID refuses at `recovery-identity`. The process-local registry binds
 active entries to host, PID, boot ID and creation time. An exact match retires
-the handle and awaits settlement of the adapter completion. The handle's
-private receipt or classified settlement error decides recovery independently
-of the launching caller's completion error. Active entries leave after
-completion settles. Proven receipts survive an unconfirmed clear, including
-registration rejection that might have published the owner. The adapter keeps
-the newest 64 such receipts for repeatable reconciliation during the Runner's
-lifetime. Successful clears and unproven retirements add no retained receipts.
+the handle and awaits the retirement and durable-clear boundary. The handle's
+private receipt or classified settlement error decides recovery. The registry
+entry and abort listener leave at that boundary, so output delivery can stay
+pending without delaying retirement, the clear or recovery. Proven receipts
+survive an unconfirmed clear, including registration rejection that might have
+published the owner. The adapter keeps the newest 64 such receipts for
+repeatable reconciliation during the Runner's lifetime. Successful clears and
+unproven retirements add no retained receipts.
 
 A registry miss causes exactly one reread. Absence can reconcile a concurrent
 clear. A different PID refuses at `recovery-identity`. A previous-boot claim

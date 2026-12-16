@@ -7,6 +7,7 @@ import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { PassThrough } from "node:stream";
+import { finished } from "node:stream/promises";
 import test from "node:test";
 
 import { selectPlatformHost } from "../../src/platform/host.js";
@@ -28,6 +29,7 @@ import {
 import { validateProcessIdentity } from "../../src/state/validation.js";
 
 import {
+  createFakeConnector,
   createFakeJobHost,
   custodyFrame,
   line,
@@ -525,9 +527,13 @@ test("Windows owned launches reject unsupported options before abort or launch",
   const onProcess = t.mock.fn();
   const { spawnOwnedProcess } = createWindowsOwnedProcesses({ launch });
   const signal = AbortSignal.abort(new Error("Already aborted."));
+  const sparse = ["pipe"];
+  sparse.length = 3;
   for (const invalid of [
     { stdio: undefined },
-    { stdio: "pipe" },
+    { stdio: sparse },
+    { stdio: ["pipe", "pipe", "pipe", "pipe"] },
+    { stdio: ["pipe", "ignore", "pipe"] },
     { stdio: ["ignore", "pipe", "ignore"] },
     { ownershipMode: "namespaced" },
     { onProcess: undefined },
@@ -571,11 +577,11 @@ test(
     const launch = t.mock.fn();
     const onProcess = t.mock.fn();
     const { spawnOwnedProcess } = createWindowsOwnedProcesses({ launch });
-    assert.throws(
-      () =>
-        spawnOwnedProcess(process.execPath, [], { stdio: "ignore", onProcess }),
-      owned("ERR_EXECUTION_PROCESS_UNVERIFIABLE", "launcher-setup"),
-    );
+    for (const stdio of ["ignore", "pipe"])
+      assert.throws(
+        () => spawnOwnedProcess(process.execPath, [], { stdio, onProcess }),
+        owned("ERR_EXECUTION_PROCESS_UNVERIFIABLE", "launcher-setup"),
+      );
     assert.equal(launch.mock.callCount(), 0);
     assert.equal(onProcess.mock.callCount(), 0);
   },
@@ -589,6 +595,13 @@ function fakeWindowsTest(name, run) {
 
 const releasedFrame = line({ type: "released" });
 const exitedFrame = line({ type: "exited" });
+const retirementFrame = (receipt) => line({ type: "settled", ...receipt });
+const streamFailure = (cause) => (error) =>
+  error.code === "ERR_WINDOWS_PAYLOAD_STREAM" && error.cause === cause;
+
+function destroyStreams(child) {
+  for (const stream of child.stdio) stream?.destroy();
+}
 
 function fakeWindowsAdapter(t) {
   const cwd = resolveWindowsDirectory();
@@ -607,6 +620,8 @@ function fakeWindowsAdapter(t) {
     onProcess,
     signal,
     observeRelease = false,
+    stdio = ["ignore", "ignore", "ignore"],
+    connect,
   } = {}) {
     const commands = new Map(
       ["ready", "release", "stop"].map((command) => [
@@ -629,6 +644,7 @@ function fakeWindowsAdapter(t) {
       launched = launchJobProcess(file, args, {
         ...options,
         spawn: fake.spawn,
+        connect,
       });
       if (!observeRelease) return launched;
       return launched.then((job) => {
@@ -642,7 +658,7 @@ function fakeWindowsAdapter(t) {
       cwd,
       env: {},
       signal,
-      stdio: ["ignore", "ignore", "ignore"],
+      stdio,
       onProcess(pid, proof, gate) {
         calls.push([pid, child.ownedRetirement]);
         if (pid !== null)
@@ -658,6 +674,7 @@ function fakeWindowsAdapter(t) {
     const close = async () => {
       child.kill();
       finishHost?.();
+      destroyStreams(child);
       await child.ownedCompletion.catch(() => {});
     };
     pending.add(close);
@@ -703,6 +720,224 @@ function fakeWindowsAdapter(t) {
     adapter.terminateOwnedProcess(owner.pid, inspect);
   return { terminate, start };
 }
+
+fakeWindowsTest(
+  "Windows stdio arrays select the ignored or piped launch",
+  async (t) => {
+    const adapter = fakeWindowsAdapter(t);
+    for (const mode of ["ignore", "pipe"]) {
+      const { connect, sockets } = createFakeConnector();
+      const { child, fake, command, receipt } = adapter.start({
+        stdio: [mode, mode, mode],
+        connect,
+      });
+      const { reply } = await command("release");
+      assert.deepEqual(child.stdio, [child.stdin, child.stdout, child.stderr]);
+      if (mode === "ignore") {
+        assert.equal(Object.hasOwn(fake.request, "streams"), false);
+        assert.deepEqual(child.stdio, [null, null, null]);
+      } else {
+        assert.ok(fake.request.streams);
+        for (const [role, socket] of Object.entries(sockets)) {
+          assert.ok(child[role]);
+          assert.notEqual(child[role], socket);
+        }
+        destroyStreams(child);
+      }
+      reply(releasedFrame);
+      reply(exitedFrame);
+      const { finish } = await command("stop");
+      const retired = receipt({ exitCode: 0, exitedBeforeStop: true });
+      finish(retirementFrame(retired));
+      assert.deepEqual((await child.ownedCompletion).retirement, retired);
+    }
+  },
+);
+
+fakeWindowsTest(
+  "Windows payload stream failure during registration closes the release gate",
+  async (t) => {
+    const adapter = fakeWindowsAdapter(t);
+    for (const loseTransport of [false, true]) {
+      const registering = Promise.withResolvers();
+      const acknowledged = Promise.withResolvers();
+      const { connect, sockets } = createFakeConnector();
+      const launch = adapter.start({
+        stdio: "pipe",
+        connect,
+        onProcess(pid, _proof, gate) {
+          if (pid === null) return;
+          registering.resolve(gate);
+          return acknowledged.promise;
+        },
+      });
+      const { child, fake, command, receipt } = launch;
+      const cause = new Error("Synthetic output transport failure.");
+      const retired = receipt({
+        resume: loseTransport ? "not-attempted" : "resumed",
+        exitCode: loseTransport ? 0x4a4f4221 : 0,
+        exitedBeforeStop: !loseTransport,
+      });
+      try {
+        const { canRelease } = await registering.promise;
+        if (loseTransport) {
+          const socketErrored = t.mock.fn();
+          sockets.stdout.once("error", socketErrored);
+          sockets.stdout.destroy(cause);
+          acknowledged.resolve();
+          // The registration continuation runs before the socket error event.
+          await Promise.resolve();
+          assert.equal(socketErrored.mock.callCount(), 0);
+          assert.equal(child.stdout.destroyed, true);
+        } else {
+          const stdinFinished = finished(child.stdin, {
+            cleanup: true,
+            signal: t.signal,
+          });
+          child.stdin.end();
+          await stdinFinished;
+          assert.equal(child.stdin.writableFinished, true);
+          child.stdout.destroy();
+          child.stderr.destroy();
+          assert.equal(canRelease(), true);
+          acknowledged.resolve();
+          const { reply } = await command("release");
+          reply(releasedFrame);
+          reply(exitedFrame);
+        }
+        const { finish } = await command("stop");
+        finish(retirementFrame(retired));
+      } finally {
+        acknowledged.resolve(false);
+      }
+
+      if (loseTransport) {
+        await assert.rejects(child.ownedCompletion, streamFailure(cause));
+        const inspect = t.mock.fn(async () => null);
+        inspect.mock.mockImplementationOnce(async () => launch.owner);
+        await adapter.terminate(launch.owner, inspect);
+        assert.equal(inspect.mock.callCount(), 2);
+      } else {
+        assert.deepEqual((await child.ownedCompletion).retirement, retired);
+      }
+      assert.equal(fake.commands.includes("release"), !loseTransport);
+      assert.equal(child.ownedPayloadRequested, !loseTransport);
+      assert.deepEqual(child.ownedRetirement, retired);
+      assert.deepEqual(launch.calls, [
+        [launch.owner.pid, null],
+        [null, retired],
+      ]);
+    }
+
+    const registering = Promise.withResolvers();
+    const acknowledged = Promise.withResolvers();
+    const { connect, sockets } = createFakeConnector();
+    let finishWrite;
+    const launch = adapter.start({
+      stdio: "pipe",
+      connect(options) {
+        const socket = connect(options);
+        if (socket === sockets.stdin)
+          socket._write = (_chunk, _encoding, callback) => {
+            finishWrite = callback;
+          };
+        return socket;
+      },
+      onProcess(pid) {
+        if (pid === null) return;
+        registering.resolve();
+        return acknowledged.promise;
+      },
+    });
+    const { child, fake, command, receipt } = launch;
+    const retired = receipt({ resume: "not-attempted" });
+    const cause = new Error("Synthetic broken stdin pipe.");
+    const write = Promise.withResolvers();
+    const written = t.mock.fn(write.resolve);
+    const stdinError = t.mock.fn();
+    child.stdin.on("error", stdinError);
+    try {
+      await registering.promise;
+      child.stdin.write("pending", written);
+      assert.equal(typeof finishWrite, "function");
+      acknowledged.resolve(false);
+      const { finish } = await command("stop");
+      const callback = finishWrite;
+      finishWrite = undefined;
+      callback(cause);
+      finish(retirementFrame(retired));
+      child.stdout.destroy();
+      child.stderr.destroy();
+    } finally {
+      acknowledged.resolve(false);
+      finishWrite?.(new Error("Released held test write."));
+    }
+    assert.equal(await write.promise, cause);
+    const completed = await child.ownedCompletion;
+    assert.equal(completed.outcome.exitCode, null);
+    assert.deepEqual(completed.retirement, retired);
+    assert.equal(written.mock.callCount(), 1);
+    assert.equal(stdinError.mock.callCount(), 0);
+    assert.deepEqual(launch.calls, [
+      [launch.owner.pid, null],
+      [null, retired],
+    ]);
+    assert.equal(fake.commands.includes("release"), false);
+  },
+);
+
+fakeWindowsTest(
+  "Windows output failure during the clear rejects completion after recovery evidence",
+  async (t) => {
+    const adapter = fakeWindowsAdapter(t);
+    const clearing = Promise.withResolvers();
+    const cleared = Promise.withResolvers();
+    const { connect, sockets } = createFakeConnector();
+    const launch = adapter.start({
+      stdio: "pipe",
+      connect,
+      onProcess(pid) {
+        if (pid !== null) return;
+        clearing.resolve();
+        return cleared.promise;
+      },
+    });
+    const { child, command, receipt } = launch;
+    const cause = new Error("Synthetic output loss during clear.");
+    const retired = receipt({ exitCode: 0, exitedBeforeStop: true });
+    let terminating;
+    try {
+      const { reply } = await command("release");
+      reply(releasedFrame);
+      reply(exitedFrame);
+      const { finish } = await command("stop");
+      finish(retirementFrame(retired));
+      await clearing.promise;
+
+      const closed = once(child.stdout, "close");
+      sockets.stdout.destroy(cause);
+      terminating = adapter.terminate(launch.owner);
+      void terminating.catch(() => {});
+      await closed;
+      // Give a premature rejection a turn to surface before adding a waiter.
+      await new Promise((resolve) => setImmediate(resolve));
+      const finished = t.mock.fn();
+      void child.ownedCompletion.then(finished, finished);
+      void terminating.then(finished, finished);
+      await Promise.resolve();
+      assert.equal(finished.mock.callCount(), 0);
+    } finally {
+      cleared.resolve();
+    }
+    await terminating;
+    await assert.rejects(child.ownedCompletion, streamFailure(cause));
+    assert.deepEqual(child.ownedRetirement, retired);
+    assert.deepEqual(launch.calls, [
+      [launch.owner.pid, null],
+      [null, retired],
+    ]);
+  },
+);
 
 fakeWindowsTest(
   "Windows host close after release retains containment and leaves the owner",
@@ -1237,7 +1472,10 @@ async function nativeFixture(t) {
   const effect = join(fixture, "effect.txt");
   const launches = [];
   t.after(async () => {
-    for (const child of launches) child.kill();
+    for (const child of launches) {
+      child.kill();
+      destroyStreams(child);
+    }
     const settled = await Promise.allSettled(
       launches.map((child) => child.ownedCompletion),
     );
@@ -1256,7 +1494,7 @@ async function nativeFixture(t) {
     effect,
     nonce,
     fixture,
-    start(payload, onProcess) {
+    start(payload, onProcess, { stdio = "ignore", signal } = {}) {
       const args = [
         "-NoProfile",
         "-NonInteractive",
@@ -1273,7 +1511,8 @@ async function nativeFixture(t) {
           TEMP: fixture,
           TMP: fixture,
         },
-        stdio: "ignore",
+        stdio,
+        signal,
         onProcess,
       });
       launches.push(child);
@@ -1295,6 +1534,204 @@ async function nativeOwner(pid, proof) {
   assert.equal(status, "live");
   return { ...record, status };
 }
+
+function collectOutput(stream) {
+  const chunks = [];
+  stream.on("data", (chunk) => chunks.push(chunk));
+  return once(stream, "end").then(() => Buffer.concat(chunks));
+}
+
+nativeWindowsTest(
+  "owned Windows streams carry payload bytes in both directions",
+  async (t) => {
+    const { start, nonce } = await nativeFixture(t);
+    const calls = [];
+    const child = start(
+      [
+        "$ErrorActionPreference = 'Stop'",
+        `$marker = [Text.Encoding]::ASCII.GetBytes('${nonce}')`,
+        "[Console]::OpenStandardError().Write($marker, 0, $marker.Length)",
+        "[Console]::OpenStandardInput().CopyTo([Console]::OpenStandardOutput())",
+        "exit 0",
+      ],
+      async (pid, proof) => {
+        if (pid !== null) await nativeOwner(pid, proof);
+        calls.push([pid, child.ownedRetirement]);
+      },
+      { stdio: "pipe" },
+    );
+    const input = randomBytes(256 * 1024);
+    const written = Promise.withResolvers();
+    child.stdin.write(input, written.resolve);
+    child.stdin.end();
+    const [stdout, stderr, completed, writeError] = await Promise.all([
+      collectOutput(child.stdout),
+      collectOutput(child.stderr),
+      child.ownedCompletion.then((result) => {
+        assert.equal(child.stdout.readableEnded, true);
+        assert.equal(child.stderr.readableEnded, true);
+        return result;
+      }),
+      written.promise,
+    ]);
+    assert.deepEqual(stdout, input);
+    assert.equal(stderr.toString("ascii"), nonce);
+    assert.equal(writeError, null);
+    assert.deepEqual(completed.outcome, {
+      type: "close",
+      exitCode: 0,
+      signal: null,
+    });
+    assert.equal(completed.retirement.resume, "resumed");
+    assert.deepEqual(calls, [
+      [child.pid, null],
+      [null, completed.retirement],
+    ]);
+  },
+);
+
+nativeWindowsTest(
+  "owned Windows termination does not wait for a paused reader",
+  async (t) => {
+    const { start, nonce } = await nativeFixture(t);
+    const clearing = Promise.withResolvers();
+    const cleared = Promise.withResolvers();
+    const marker = "ready";
+    const repetitions = (32 * 1024) / nonce.length;
+    let owner;
+    const child = start(
+      [
+        "$ErrorActionPreference = 'Stop'",
+        `$bytes = [Text.Encoding]::ASCII.GetBytes(('${nonce}' * ${repetitions}))`,
+        "[Console]::OpenStandardOutput().Write($bytes, 0, $bytes.Length)",
+        `$marker = [Text.Encoding]::ASCII.GetBytes('${marker}')`,
+        "[Console]::OpenStandardError().Write($marker, 0, $marker.Length)",
+        "exit 0",
+      ],
+      async (pid, proof) => {
+        if (pid !== null) {
+          owner = await nativeOwner(pid, proof);
+          return;
+        }
+        clearing.resolve();
+        await cleared.promise;
+      },
+      { stdio: "pipe" },
+    );
+    const stderr = collectOutput(child.stderr);
+    const completed = t.mock.fn();
+    void child.ownedCompletion.then(completed, completed);
+    let terminating;
+    try {
+      await Promise.race([
+        clearing.promise,
+        child.ownedCompletion.then(() =>
+          assert.fail("Completion preceded the clear."),
+        ),
+      ]);
+      terminating = platform.terminateOwnedProcess(
+        owner.pid,
+        async () => owner,
+      );
+      void terminating.catch(() => {});
+    } finally {
+      cleared.resolve();
+    }
+    await terminating;
+    assert.equal(completed.mock.callCount(), 0);
+    assert.equal(child.ownedRetirement.activeProcesses, 0);
+    const inspect = t.mock.fn(async () => owner);
+    await assert.rejects(
+      platform.terminateOwnedProcess(owner.pid, inspect),
+      unverifiableAt("recovery-identity"),
+    );
+    assert.equal(inspect.mock.callCount(), 2);
+
+    const [output, diagnostics] = await Promise.all([
+      collectOutput(child.stdout),
+      stderr,
+      child.ownedCompletion.then(() =>
+        assert.equal(child.stdout.readableEnded, true),
+      ),
+    ]);
+    assert.deepEqual(output, Buffer.from(nonce.repeat(repetitions), "ascii"));
+    assert.equal(diagnostics.toString("ascii"), marker);
+  },
+);
+
+nativeWindowsTest(
+  "owned Windows streams end on denied registration and cancellation",
+  async (t) => {
+    const { start, nonce, effect } = await nativeFixture(t);
+    const denied = start(
+      [`[IO.File]::WriteAllText('effect.txt', '${nonce}')`],
+      async (pid, proof) => {
+        if (pid === null) return;
+        await nativeOwner(pid, proof);
+        return false;
+      },
+      { stdio: "pipe" },
+    );
+    const written = Promise.withResolvers();
+    denied.stdin.write("pending", written.resolve);
+    denied.stdin.end();
+    const [emptyOut, emptyErr, deniedResult] = await Promise.all([
+      collectOutput(denied.stdout),
+      collectOutput(denied.stderr),
+      denied.ownedCompletion,
+      written.promise,
+    ]);
+    assert.equal(emptyOut.length, 0);
+    assert.equal(emptyErr.length, 0);
+    assert.equal(denied.ownedPayloadRequested, false);
+    assert.equal(deniedResult.retirement.resume, "not-attempted");
+    await assert.rejects(stat(effect), { code: "ENOENT" });
+
+    const controller = new AbortController();
+    const cancelled = start(
+      [
+        "$ErrorActionPreference = 'Stop'",
+        "[Console]::OpenStandardError().WriteByte(1)",
+        "[void][Console]::OpenStandardInput().ReadByte()",
+        "exit 0",
+      ],
+      async (pid, proof) => {
+        if (pid !== null) await nativeOwner(pid, proof);
+      },
+      { stdio: "pipe", signal: controller.signal },
+    );
+    const drained = Promise.all([
+      collectOutput(cancelled.stdout),
+      collectOutput(cancelled.stderr),
+    ]);
+    void drained.catch(() => {});
+    const ready = once(cancelled.stderr, "data");
+    try {
+      const [marker] = await Promise.race([
+        ready,
+        cancelled.ownedCompletion.then(() =>
+          assert.fail("The payload closed before readiness."),
+        ),
+      ]);
+      assert.deepEqual(marker, Buffer.of(1));
+    } finally {
+      controller.abort();
+    }
+    const [{ outcome, retirement }] = await Promise.all([
+      cancelled.ownedCompletion,
+      drained,
+    ]);
+    assert.equal(outcome.exitCode, null);
+    assert.equal(retirement.activeProcesses, 0);
+    assert.equal(
+      retirement.members.find(({ id }) => id === 0)?.exitedBeforeStop,
+      false,
+    );
+    assert.equal(cancelled.stdin.destroyed, true);
+    assert.equal(cancelled.stdout.readableEnded, true);
+    assert.equal(cancelled.stderr.readableEnded, true);
+  },
+);
 
 nativeWindowsTest(
   "owned Windows process exits normally after verified registration",

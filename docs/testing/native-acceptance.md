@@ -214,6 +214,12 @@ Required passes include all of the following:
   `owned Windows registration mismatch or denial never releases`.
 - Adapter fake-host cases for cancellation during registration, the release
   gate, release refusal with settlement, and rejected registration.
+- `Windows stdio arrays select the ignored or piped launch`,
+  `Windows payload stream failure during registration closes the release gate`
+  and `Windows output failure during the clear rejects completion after recovery evidence`.
+- `owned Windows streams carry payload bytes in both directions`,
+  `owned Windows termination does not wait for a paused reader` and
+  `owned Windows streams end on denied registration and cancellation`.
 - `owned Windows termination retires a released tree with descendants` and
   `a Windows Job Object withholds, releases and retires its payload`, including
   its custody identity checks.

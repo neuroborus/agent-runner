@@ -441,9 +441,12 @@ pause/cancel key unnecessary without replaying its acceptance receipt.
 In the [Windows development checkout](../user/requirements.md#windows-development-checkout),
 the product admission gate refuses every CLI `run` and MCP `run_start` that
 reaches it with `ERR_OWNED_LAUNCH_UNAVAILABLE`. The Windows adapter can
-launch and retire owned processes with ignored streams. Product admission
-requires safe native stream handling, workspace confinement and provider
-isolation. Retrying the same idempotency key reaches the gate again unless MCP
+launch and retire owned processes with ignored or piped standard streams.
+Product starts, detached MCP workflow dispatch (`ERR_DETACHED_OWNERSHIP_PENDING`)
+and trusted validation remain refused pending detached IPC, workspace and Git
+confinement, trusted validation and provider isolation. MCP launches without
+a dispatch and the existing action-free recovery rules stay in place.
+Retrying the same idempotency key reaches the gate again unless MCP
 replays a completed receipt or repairs one from durable readiness. Both receipt
 paths succeed. Action validation, idempotency conflicts,
 action lease contention and readiness inspection failures that arise before the

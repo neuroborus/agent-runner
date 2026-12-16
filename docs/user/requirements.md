@@ -44,7 +44,9 @@ Namespace evidence remains unavailable.
 - Previous-boot reconciliation requires same-host, format-1, allowlisted boot
   evidence on both sides that differs between the recorded and current boot.
 
-The Windows adapter can launch and retire owned processes with ignored
-streams. Product starts, MCP continuation and trusted validation remain
-refused on Windows pending safe native stream handling, workspace confinement
-and provider isolation.
+The Windows adapter can launch and retire owned processes with ignored or
+piped standard streams. Product starts, detached MCP workflow dispatch and
+trusted validation remain refused on Windows pending detached IPC, workspace
+and Git confinement, trusted validation and provider isolation. MCP launches
+without a dispatch, receipt replay and repair, and action-free recovery retain
+their documented behavior.

@@ -7,6 +7,18 @@ remain in the owning documentation.
 
 ## 2026-12-16
 
+- **The Windows owned-process adapter exposes piped standard streams.** The
+  launcher keeps payload I/O on host-created, fixed-direction named pipes
+  with an explicit handle list, separate from the control channel. Custody
+  requires three live, confirmed connections, and the adapter checks payload
+  transport synchronously before release. Transport EOF and caller delivery
+  are separate, so retirement, the durable clear, registry removal and
+  recovery proceed independently of reader progress. The product admission
+  gate remains in place. Native acceptance is pending for the operator on
+  the exact reviewed commit.
+  [Windows owned-process lifecycle](docs/architecture/runtime-ownership.md#windows-owned-process-lifecycle) ·
+  [Operator native acceptance](docs/testing/native-acceptance.md#windows-owned-process-acceptance)
+
 - **The private Windows Job Object launcher separates payload and control I/O.**
   Three named pipes enforce the direction of each payload stream in the kernel.
   Keeping payload I/O off the host's control channel lets retirement depend on
