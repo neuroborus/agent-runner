@@ -7,6 +7,11 @@ remain in the owning documentation.
 
 ## 2026-12-16
 
+- **Windows Git tolerates incidental timestamps on routing ancestors.**
+  Held directory identity and required names bind traversal while exact
+  misses and control listings retain full stability checks. Name replay
+  precedes retained-byte verification so late Git metadata writes still
+  reject the observation. [Git inspection](docs/architecture/git-inspection.md#windows-repository-routing)
 - **Windows Git binds worktree routing and loose HEAD through held NTFS handles.**
   Child-free observation rechecks routing and absence, including a branch
   appearing during observation, and verifies exact retained bytes independently

@@ -70,7 +70,7 @@ export async function withWindowsGitBindings(action, signal) {
     const path = win32.join(parent.path, name);
     if (!names.has(path)) {
       const { entry, stats } = await parent.anchor.queryRoutingName(name);
-      if (stats.dev !== parent.stat.dev || stats.ino !== parent.stat.ino)
+      if (!workspaceInspection.isSameDirectory(parent.stat, stats))
         throw changed();
       if (
         entry !== null &&
@@ -186,17 +186,21 @@ export async function withWindowsGitBindings(action, signal) {
       read,
       parent: (node) => held.get(win32.dirname(node.path)),
     });
-    // Keep the replayed names stable across the retained-byte verification.
-    const parents = new Map();
+    // Exact misses need stable parents across replay and the byte rereads.
+    const absenceParents = new Map();
+    for (const { parent, entry } of names.values()) {
+      signal?.throwIfAborted();
+      if (entry === null && !absenceParents.has(parent))
+        absenceParents.set(parent, await parent.anchor.stat());
+    }
     for (const { parent, name, entry } of names.values()) {
       signal?.throwIfAborted();
-      if (!parents.has(parent)) parents.set(parent, await parent.anchor.stat());
+      const before = absenceParents.get(parent);
       const { entry: current, stats } =
         await parent.anchor.queryRoutingName(name);
       if (
-        stats.dev !== parent.stat.dev ||
-        stats.ino !== parent.stat.ino ||
-        !sameObservation(parents.get(parent), stats) ||
+        !workspaceInspection.isSameDirectory(parent.stat, stats) ||
+        (before !== undefined && !sameObservation(before, stats)) ||
         current?.name !== entry?.name ||
         current?.ino !== entry?.ino ||
         current?.kind !== entry?.kind ||
@@ -205,9 +209,16 @@ export async function withWindowsGitBindings(action, signal) {
         throw changed();
     }
     await session.verify();
-    for (const [parent, before] of parents) {
+    for (const node of held.values()) {
       signal?.throwIfAborted();
-      if (!sameObservation(before, await parent.anchor.stat())) throw changed();
+      if (node.kind !== "directory") continue;
+      const before = absenceParents.get(node);
+      const stats = await node.anchor.stat();
+      if (
+        !workspaceInspection.isSameDirectory(node.stat, stats) ||
+        (before !== undefined && !sameObservation(before, stats))
+      )
+        throw changed();
     }
     signal?.throwIfAborted();
     return result;

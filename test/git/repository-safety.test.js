@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { utimesSync, writeFileSync } from "node:fs";
 import filesystem, {
   mkdir,
   mkdtemp,
@@ -163,10 +163,11 @@ test(
     const gitDir = join(repositoryPath, ".git", "worktrees", "linked");
     await writeFile(join(gitDir, "commondir"), "../..\n");
     await writeFile(join(gitDir, "gitdir"), "../../../../linked/.git\n");
-    await writeFile(
-      join(linked, ".git"),
-      "gitdir: ../repository/.git/worktrees/linked\n",
-    );
+    const marker = join(linked, ".git");
+    await rm(marker);
+    await writeFile(marker, "gitdir: ../repository/.git/worktrees/linked\n", {
+      flag: "wx",
+    });
     assert.equal(await observe(() => service.resolveProject(child)), linked);
     for (const override of [
       { GIT_CONFIG_GLOBAL: "~/global.gitconfig" },
@@ -229,17 +230,31 @@ async function inspectWindowsHeadFixture(t) {
   );
   const before = await Promise.all(paths.map((path) => readFile(path)));
   const head = before[1].toString().trim();
-  assert.deepEqual(
-    await observe(() => service.inspectHead({ projectPath: repositoryPath })),
-    {
-      head,
-      subject: "Initial subject",
-    },
-  );
+  const expected = { head, subject: "Initial subject" };
+  const inspectHead = (beforeRequest) =>
+    observe(
+      () => service.inspectHead({ projectPath: repositoryPath }),
+      beforeRequest,
+    );
+  assert.deepEqual(await inspectHead(), expected);
   assert.deepEqual(
     await Promise.all(paths.map((path) => readFile(path))),
     before,
   );
+
+  // Keep the fixture root traversal-only. The missing global rules are below it.
+  await mkdir(fixture.env.XDG_CONFIG_HOME);
+  const sibling = join(fixture.root, "sibling.txt");
+  assert.deepEqual(
+    await inspectHead(({ type }) => {
+      if (type !== "verify") return;
+      writeFileSync(sibling, "unrelated\n", { flag: "wx" });
+      // Make the timestamp drift explicit even on a coarse or coalescing clock.
+      utimesSync(fixture.root, 1, 1);
+    }),
+    expected,
+  );
+  assert.equal(await readFile(sibling, "utf8"), "unrelated\n");
 
   // Keep the commit loose and resolve the branch only through packed refs.
   await rm(paths[1]);
@@ -250,10 +265,8 @@ async function inspectWindowsHeadFixture(t) {
       "# pack-refs with: sorted \n" +
         names.map((name) => `${head} refs/heads/${name}\n`).join(""),
     );
-  const inspectHead = () =>
-    observe(() => service.inspectHead({ projectPath: repositoryPath }));
   await writePackedRefs(["a", "main", "z"]);
-  assert.deepEqual(await inspectHead(), { head, subject: "Initial subject" });
+  assert.deepEqual(await inspectHead(), expected);
   await writePackedRefs(["main", "a", "z"]);
   await assert.rejects(inspectHead, { code: "ERR_UNSUPPORTED_GIT_HEAD" });
 

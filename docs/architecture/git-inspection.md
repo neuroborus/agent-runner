@@ -73,10 +73,16 @@ or packed-only commit fails closed. The exact index bytes or their proved
 absence are retained independently of routing identity. Semantic index
 evidence awaits confined Git queries.
 
-Git repeats the name queries that established routes and absence, including
-the branch ref probe. The queried parent observations must remain stable
-through the Platform session's retained-byte reread and held-name
-verification. Drift rejects the result and the session retires before settlement.
+Git repeats every required name query and exact miss, including the branch
+ref probe, before the Platform session verifies held names and rereads
+retained bytes. This order catches metadata writes during name replay. Every
+held routing directory keeps its opening volume, full FileId, and creation
+time through verification. Incidental last-write and change timestamps can
+drift on traversal-only ancestors. A parent whose exact miss matters must
+keep its full observation stable across closing replay and byte verification.
+Deliberate control listings and retained files still require strict
+stability. Material drift rejects the result and the session retires before
+settlement.
 See the [Windows Git native receipt](../testing/windows-git-acceptance.md)
 for the exact milestone cases.
 
