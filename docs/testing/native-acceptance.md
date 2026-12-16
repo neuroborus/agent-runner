@@ -821,29 +821,45 @@ outstanding proof above.
 
 ### Retained-CWD source regressions
 
-The supervising operator runs both `cwd-retained-linked` and
-`cwd-retained-sparse` after the reviewed change completes. Use the source
-checkout and omit the candidate assignments. Set the expected full commit
-explicitly and put the selected Claude Code 2.1.346 executable on `PATH`.
-Repeat the invocation with the sparse selector and the same commit.
+After the reviewed commit, the supervising operator runs `cwd-retained-linked`
+and `cwd-retained-sparse` once each with the existing synthetic loopback
+provider. Run both commands from the same verified clean source checkout and
+put the same stable Claude Code 2.1.348 executable on `PATH` for both runs.
 
 ```bash
-env 'AGENT_RUNNER_NATIVE_CLAUDE_SOURCE_COMMIT=<full-commit-id>' \
+env -u AGENT_RUNNER_RELEASE_CANDIDATE \
+  -u AGENT_RUNNER_CANDIDATE_PACKAGE \
+  -u AGENT_RUNNER_CANDIDATE_COMMIT \
+  'AGENT_RUNNER_NATIVE_CLAUDE_SOURCE_COMMIT=<full-commit-id>' \
+  'AGENT_RUNNER_NATIVE_CLAUDE_SOURCE_VERSION=2.1.348' \
   'AGENT_RUNNER_NATIVE_CLAUDE_CASE=cwd-retained-linked' \
+  'AGENT_RUNNER_NATIVE_CLAUDE=1' \
+  node --test --test-reporter=spec test/agents/claude-native-policy.slow.test.js
+
+env -u AGENT_RUNNER_RELEASE_CANDIDATE \
+  -u AGENT_RUNNER_CANDIDATE_PACKAGE \
+  -u AGENT_RUNNER_CANDIDATE_COMMIT \
+  'AGENT_RUNNER_NATIVE_CLAUDE_SOURCE_COMMIT=<full-commit-id>' \
+  'AGENT_RUNNER_NATIVE_CLAUDE_SOURCE_VERSION=2.1.348' \
+  'AGENT_RUNNER_NATIVE_CLAUDE_CASE=cwd-retained-sparse' \
   'AGENT_RUNNER_NATIVE_CLAUDE=1' \
   node --test --test-reporter=spec test/agents/claude-native-policy.slow.test.js
 ```
 
 Before each retained source turn, preflight requires a clean checkout at the
-expected full commit, checks tracked paths that Git status can hide, and
-verifies `--version` on the executable used for that turn. Missing or mismatched
+expected full commit and checks tracked paths that Git status can hide. The
+operator must select a stable `major.minor.patch` version explicitly. Preflight
+matches `--version` on the executable used for the turn to that exact version,
+either bare or followed by ` (Claude Code)`. Missing, malformed or mismatched
 bindings fail preflight. The source-only receipt records the verified
 `sourceCommit` and `cliVersion`. Each pass requires cwd retention in the
 process environment and inline settings, successful `pwd`, absolute source
-`Read`, and `pwd` results, verified process retirement and storage cleanup, unchanged
-source and control snapshots and directory metadata, and absence of workspace
-`.claude/.cc-writes`. The stub requires each result before serving the next
-scripted step. Credit containment only after both current selected passes.
+`Read`, and `pwd` results, verified process retirement and storage cleanup,
+unchanged source and control snapshots and directory metadata, and absence of
+workspace `.claude/.cc-writes`. The stub requires each result before serving
+the next scripted step. Credit containment only after both current selected
+passes and limit conclusions to the two observed source cases. Keep issue
+5066c3d3 open if the original cause persists or the results are inconclusive.
 Live repair and release claims require separate acceptance evidence.
 
 Private staging is the intended behavior. On 2026-12-12, in both selected
@@ -858,19 +874,20 @@ On 2026-12-13, both selected source-only Claude Code 2.1.346 runs,
 `cf9b2eb`, the runner-boundary isolation policy and the existing synthetic
 loopback fixture. Each reported `toolResults: "complete"` and
 `nativeRefusal: "none"`, then failed `directory-source-changed` with
-`ERR_CLAUDE_ISOLATION` and `isolation_workspace_policy`. The failure remains
-current. These runs establish no exact 2.1.346 directory delta, writer, path
-basis, effective storage selector, live result or production repair.
+`ERR_CLAUDE_ISOLATION` and `isolation_workspace_policy`. These runs establish
+no exact 2.1.346 directory delta, writer, path basis, effective storage
+selector, live result or production repair.
 
-Use the sparse fixture for one operator observation with available authorized
-tooling. Capture the first successful creation, identify the owned process and
-its executable, and record the exact path operand and its resolution base
-(working directory, directory descriptor, or absolute path). Correlate that
-event with authenticated launcher entry and record their order. At the writer's
-call site, identify the effective setting or provider state that supplied the
-base. A production repair requires that evidence in addition to the actor and
-destination. The designated tracer, `strace`, was unavailable on the diagnosis
-host. Leave the repair open when authorized tooling cannot supply this witness.
+For a separate writer investigation, use the sparse fixture for one operator
+observation with available authorized tooling. Capture the first successful
+creation, identify the owned process and its executable, and record the exact
+path operand and its resolution base (working directory, directory descriptor,
+or absolute path). Correlate that event with authenticated launcher entry and
+record their order. At the writer's call site, identify the effective setting
+or provider state that supplied the base. A production repair requires that
+evidence in addition to the actor and destination. The designated tracer,
+`strace`, was unavailable on the diagnosis host. Leave the repair open when
+authorized tooling cannot supply this witness.
 Any later correction must use existing private Runner storage and preserve
 project identity, absolute reads, persistent profiles, managed-policy
 precedence, control aliases, mount grants, reconciliation, and fail-closed

@@ -78,6 +78,7 @@ const executeFile = promisify(execFile);
 const CASE = "synthetic-case";
 const SESSION = "00000000-0000-0000-0000-000000000001";
 const MARKER = "synthetic-marker";
+const SOURCE_VERSION = "1.2.3";
 
 // Exercise the owned Linux session supervisor without host bubblewrap.
 function executeFixtureProcess(file, args, options) {
@@ -173,13 +174,15 @@ async function retainedSourceFixture(t) {
   const commit = (await git("rev-parse", "HEAD")).trim();
   function preflight({
     expectedCommit = commit,
+    expectedVersion,
     projectPath = checkout,
     path = `${root}:${process.env.PATH}`,
-    version = "2.1.346 (Claude Code)\n",
+    version = `${SOURCE_VERSION} (Claude Code)\n`,
     versionFailed = false,
   } = {}) {
     return verifyRetainedCwdSource(CASE, {
       expectedCommit,
+      expectedVersion,
       checkout: projectPath,
       environment: { PATH: path, GIT_DIR: MARKER },
       async execute(file, args, options) {
@@ -197,27 +200,50 @@ async function retainedSourceFixture(t) {
 test("retained-CWD source preflight requires exact clean checkout and Claude version evidence", async (t) => {
   const { checkout, executable, commit, preflight } =
     await retainedSourceFixture(t);
+  const versionVariable = "AGENT_RUNNER_NATIVE_CLAUDE_SOURCE_VERSION";
+  const previous = process.env[versionVariable];
+  t.after(() => {
+    if (previous === undefined) delete process.env[versionVariable];
+    else process.env[versionVariable] = previous;
+  });
+  delete process.env[versionVariable];
+  await assert.rejects(preflight(), (error) =>
+    assertRedacted(error, CASE, "claude-source-version-required"),
+  );
+  process.env[versionVariable] = SOURCE_VERSION;
+
   const subdirectory = join(checkout, "nested");
   await mkdir(subdirectory);
   for (const [options, reason] of [
     [{ expectedCommit: "" }, "source-commit-required"],
     [{ expectedCommit: commit.slice(0, 7) }, "source-commit-required"],
+    [{ expectedVersion: MARKER }, "claude-source-version-required"],
+    [
+      { expectedVersion: `${SOURCE_VERSION}-beta` },
+      "claude-source-version-required",
+    ],
+    [{ expectedVersion: "01.2.3" }, "claude-source-version-required"],
     [{ projectPath: subdirectory }, "source-checkout-unverified"],
     [{ expectedCommit: "2".repeat(40) }, "source-commit-mismatch"],
     [{ versionFailed: true }, "claude-version-unverified"],
     [{ version: "" }, "claude-version-mismatch"],
-    [{ version: "2.1.345 (Claude Code)" }, "claude-version-mismatch"],
-    [{ version: "2.1.346-beta (Claude Code)" }, "claude-version-mismatch"],
+    [{ version: "1.2.30 (Claude Code)" }, "claude-version-mismatch"],
+    [
+      { version: `${SOURCE_VERSION}-beta (Claude Code)` },
+      "claude-version-mismatch",
+    ],
   ]) {
     await assert.rejects(preflight(options), (error) =>
       assertRedacted(error, CASE, reason),
     );
   }
-  assert.deepEqual(await preflight(), {
-    executable,
-    sourceCommit: commit,
-    cliVersion: "2.1.346",
-  });
+  for (const version of [SOURCE_VERSION, `${SOURCE_VERSION} (Claude Code)\n`]) {
+    assert.deepEqual(await preflight({ version }), {
+      executable,
+      sourceCommit: commit,
+      cliVersion: SOURCE_VERSION,
+    });
+  }
   await writeFile(join(checkout, "untracked.txt"), "Untracked.\n");
   await assert.rejects(preflight(), (error) =>
     assertRedacted(error, CASE, "source-checkout-dirty"),
@@ -226,15 +252,16 @@ test("retained-CWD source preflight requires exact clean checkout and Claude ver
 
 test("retained-CWD source preflight rejects changes hidden from Git status", async (t) => {
   const { commit, tracked, git, preflight } = await retainedSourceFixture(t);
+  const options = { expectedVersion: SOURCE_VERSION };
   for (const flag of ["assume-unchanged", "skip-worktree"]) {
     await git("update-index", `--${flag}`, "tracked.txt");
-    assert.equal((await preflight()).sourceCommit, commit);
+    assert.equal((await preflight(options)).sourceCommit, commit);
     await writeFile(tracked, "Changed.\n");
     assert.equal(
       await git("--no-optional-locks", "status", "--porcelain=v1"),
       "",
     );
-    await assert.rejects(preflight(), (error) =>
+    await assert.rejects(preflight(options), (error) =>
       assertRedacted(error, CASE, "source-checkout-dirty"),
     );
     await writeFile(tracked, "Original.\n");
@@ -279,6 +306,7 @@ spawn(process.execPath, ["-e", ${JSON.stringify(helper)}], { stdio: ["ignore", "
     const preflight = verifyRetainedCwdSource(CASE, {
       checkout: root,
       expectedCommit: "1".repeat(40),
+      expectedVersion: SOURCE_VERSION,
       environment: { PATH: root },
       signal: AbortSignal.any([controller.signal, t.signal]),
       execute(file, args, options) {
@@ -348,6 +376,7 @@ test("retained-CWD preflight reports unverified Git and version retirement befor
       verifyRetainedCwdSource(CASE, {
         checkout,
         expectedCommit: commit,
+        expectedVersion: SOURCE_VERSION,
         environment: { PATH: `${dirname(executable)}:${process.env.PATH}` },
         async execute(file, args, options) {
           if (file !== command) return executeFile(file, args, options);
@@ -402,6 +431,7 @@ setInterval(() => {}, 60_000);
         verifyRetainedCwdSource(CASE, {
           checkout,
           expectedCommit: commit,
+          expectedVersion: SOURCE_VERSION,
           environment: {
             HOME: home,
             PATH: `${dirname(executable)}:${process.env.PATH}`,
