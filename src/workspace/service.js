@@ -1,6 +1,7 @@
 import * as filesystem from "node:fs/promises";
 import { basename, dirname, join, relative, sep } from "node:path";
 
+import { workspaceInspection } from "../platform/index.js";
 import {
   assertBindings,
   assertSafe,
@@ -73,6 +74,14 @@ function freeze(value) {
   return value;
 }
 
+function assertFilesystemAvailable() {
+  assertSafe(
+    workspaceInspection !== null,
+    "Workspace filesystem operations are unavailable on this platform.",
+    "ERR_WORKSPACE_UNSUPPORTED_PLATFORM",
+  );
+}
+
 // Race evidence leaves the service with declaration scopes, never paths.
 async function scopedRace(declarations, operation) {
   try {
@@ -106,6 +115,7 @@ export function createWorkspaceService({
 } = {}) {
   const fs = fileSystem;
   async function boundary(action, signal) {
+    assertFilesystemAvailable();
     try {
       return await action();
     } catch (cause) {
@@ -352,10 +362,11 @@ export function createWorkspaceService({
       const parentPath = dirname(path);
       const parent = await openDirectory(fs, parentPath);
       try {
-        const leaf = await metadata(fs, join(parent.anchor, basename(path)));
+        const leaf = await metadata(fs, basename(path), parent.handle);
         await assertBindings(fs, [parent.binding]);
         assertSafe(
-          (await fs.realpath(parent.anchor)) === parentPath,
+          (await workspaceInspection.resolveDirectory(fs, parent.handle)) ===
+            parentPath,
           "File parent changed during inspection.",
           "ERR_WORKSPACE_SNAPSHOT_RACE",
         );
@@ -647,8 +658,10 @@ export function createWorkspaceService({
     inspectPath: inspectLocalPath,
     hasFileIsolationDrift,
     inspectControls,
-    verifyControlRoutesSync: ({ evidence }) =>
-      verifyControlRoutesSync(evidence, syncFileSystem),
+    verifyControlRoutesSync: ({ evidence }) => {
+      assertFilesystemAvailable();
+      return verifyControlRoutesSync(evidence, syncFileSystem);
+    },
     classifyControlFailure: controlFailureKind,
     readFile,
     exclusionPath,

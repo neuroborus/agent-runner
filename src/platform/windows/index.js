@@ -19,6 +19,7 @@ export {
   withScratchRetirement,
   bindScratchExecutable,
   verifyScratchExecutable,
+  workspaceInspection,
 } from "./unsupported.js";
 export { spawnOwnedProcess, terminateOwnedProcess } from "./owned-process.js";
 export {

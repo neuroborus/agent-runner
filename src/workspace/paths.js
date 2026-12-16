@@ -1,12 +1,8 @@
-import { constants } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
+import { workspaceInspection } from "../platform/index.js";
 import { markSnapshotRace, SNAPSHOT_RACE_CODE } from "./snapshot-race.js";
-
-// Node does not expose Linux O_PATH, which pins an entry without opening it
-// for I/O.
-export const O_PATH = 0x200000;
 
 export class WorkspaceSafetyError extends Error {
   constructor(message, { code = "ERR_WORKSPACE_PATH", cause } = {}) {
@@ -99,33 +95,13 @@ export function same(left, right) {
   return isDeepStrictEqual(left, right);
 }
 
-export async function metadata(fs, path) {
+export async function metadata(fs, path, parent) {
   try {
-    return await fs.lstat(path, { bigint: true });
+    return await workspaceInspection.lstat(fs, path, parent);
   } catch (cause) {
     if (cause.code === "ENOENT") return null;
     throw cause;
   }
-}
-
-export async function readDirectory(fs, path) {
-  const entries = await fs.readdir(path, {
-    withFileTypes: true,
-    encoding: "buffer",
-  });
-  return directoryEntries(entries);
-}
-
-export function directoryEntries(entries) {
-  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-  return entries
-    .map((entry) => ({
-      name: decoder.decode(entry.name),
-      directory: entry.isDirectory(),
-    }))
-    .sort((left, right) =>
-      left.name < right.name ? -1 : left.name > right.name ? 1 : 0,
-    );
 }
 
 // Bind every existing ancestor, including ancestors above the selected root.
@@ -206,23 +182,25 @@ export async function openDirectory(fs, path) {
     before.kind === "directory",
     "Workspace root must be a real directory.",
   );
-  const handle = await fs.open(
-    path,
-    constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
-  );
+  const handle = await workspaceInspection.openDirectory(fs, path);
   try {
     const stat = await handle.stat({ bigint: true });
-    const anchor = `/proc/self/fd/${handle.fd}`;
     assertStable(
       stat.isDirectory() &&
         same(identity(stat), before.identity) &&
-        (await fs.realpath(anchor)) === path,
+        (await workspaceInspection.resolveDirectory(fs, handle)) === path,
       "Workspace directory changed during inspection.",
       "directory-open",
       [path],
     );
     await assertBindings(fs, [before]);
-    return { handle, anchor, stat, binding: before };
+    return {
+      handle,
+      // Publication uses the descriptor path for its own effects.
+      anchor: workspaceInspection.directoryAnchor(handle),
+      stat,
+      binding: before,
+    };
   } catch (cause) {
     await handle.close();
     throw cause;

@@ -1,7 +1,7 @@
 # Windows Platform Adapter
 
 Read the shared [Native Platform](runtime-ownership.md#native-platform)
-contract first. It owns host selection, the public facade and its four groups,
+contract first. It owns host selection, the public facade,
 the common owned-launch gate, the
 [detached controller transport](runtime-ownership.md#detached-controller-transport)
 contract, Linux behavior and the closed Windows product admission. This

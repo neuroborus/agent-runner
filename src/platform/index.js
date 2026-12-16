@@ -45,4 +45,6 @@ export const {
   // Detached controllers.
   launchDetachedProcess,
   receiveDetachedDispatch,
+  // Workspace inspection.
+  workspaceInspection,
 } = adapter;

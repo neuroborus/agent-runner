@@ -31,5 +31,6 @@ export {
   bindScratchExecutable,
   verifyScratchExecutable,
 } from "./scratch-executable.js";
+export { workspaceInspection } from "./workspace-inspection.js";
 
 export const PROCESS_GROUPS_AVAILABLE = true;

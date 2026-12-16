@@ -28,6 +28,7 @@ function launcherError() {
 export const BUBBLEWRAP_CANDIDATES = Object.freeze([]);
 export const ISOLATION_SYSTEM_PATHS = Object.freeze([]);
 export const PROCESS_GROUPS_AVAILABLE = false;
+export const workspaceInspection = null;
 
 // The distinct code lets callers recognize a start refusal without parsing
 // the message.

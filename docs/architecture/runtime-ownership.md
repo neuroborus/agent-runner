@@ -70,10 +70,11 @@ standard-library-only `src/platform/host.js` selector is the only place that
 chooses an adapter: `win32` selects the private `src/platform/windows/index.js`
 and every other host selects the private `src/platform/linux/index.js`. Both
 adapters expose the same names, and the index statically imports both and
-re-exports the selected one. It exposes four groups: process facts, owned
-processes, trusted-command isolation and
-[detached controllers](#detached-controller-transport). Each adapter owns
-its process-groups flag, which is false on Windows and true on every other host.
+re-exports the selected one. It exposes process facts, owned processes,
+trusted-command isolation, [detached controllers](#detached-controller-transport)
+and filesystem mechanics for [Workspace inspection](workspace-inspection.md).
+Each adapter owns its process-groups flag, which is false on Windows and true
+on every other host.
 The Linux adapter's start assertion is a no-op. Its existing per-launch guards
 still apply, and its identity, namespace and child readers return `null` off
 Linux.
@@ -99,6 +100,13 @@ has no product consumer and opens neither gate. The
 [Windows Platform Adapter](windows-platform.md) owns the Windows adapter's
 process identity, Job Object launcher, owned-process lifecycle, detached
 transport mechanics and filesystem anchors.
+
+Workspace imports the selected inspection operations through the Platform
+index. The Linux adapter owns descriptor paths, flags, raw names and pinned
+reads used by inspection, capture and synchronous route replay. Workspace owns
+confinement, control policy, snapshot evidence and publication. The Windows
+adapter reports inspection unavailable, so Workspace refuses filesystem
+operations at its public boundary before I/O.
 
 Windows liveness validates the positive signed 32-bit PID before calling
 `process.kill(pid, 0)`. `true` means only that the observation did not

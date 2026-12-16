@@ -11,6 +11,13 @@ Private `paths.js`, `scope.js`, `controls.js` and `snapshot.js` own confinement,
 inspection selection, filesystem control discovery and guarded capture;
 `traversal.js` owns cancellation/progress checkpoints and `service.js` composes
 inspection and mutation guards.
+Workspace uses the [Platform index](runtime-ownership.md#native-platform) for
+Linux descriptor opens, anchor resolution, descriptor-relative child access,
+raw directory and link reads, and synchronous pinned reads. Workspace owns
+policy, evidence comparisons and publication. Filesystem operations refuse on
+Windows before I/O with `ERR_WORKSPACE_UNSUPPORTED_PLATFORM`. Pure snapshot
+projections, proof comparisons and error classifications remain available.
+
 Path compaction preserves literal, sorted ancestor coverage over resolved
 absolute paths in near-linear time, while `outputBaseline` retains its lexical
 compaction-and-equality guard for caller-supplied output roots.
