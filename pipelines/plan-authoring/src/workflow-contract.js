@@ -17,7 +17,9 @@ import {
   sameCorrectionScope,
 } from "./review-policy.js";
 
-export const PLAN_AUTHORING_STATE_VERSION = 12;
+export const PLAN_AUTHORING_STATE_VERSION = 13;
+export const REVIEW_TRANSPORT_PAUSE = "review_transport_lost";
+export const REVIEW_TRANSPORT_CHECKPOINT = "review:read-only:planning";
 export const MAX_CLARIFICATION_ROUNDS = 3;
 
 export const WORKFLOW_STATES = Object.freeze([
@@ -151,6 +153,7 @@ export const RETRYABLE_PAUSE_REASONS = Object.freeze([
   "output_exhausted",
   "backend_unavailable",
   "lazy_output_invalid",
+  REVIEW_TRANSPORT_PAUSE,
   "review_output_invalid",
   "arbitration_output_invalid",
   "revision_output_invalid",
@@ -1923,6 +1926,86 @@ export function reviewOutputPauseValid(run) {
   }
 }
 
+export function effectiveReviewCheckpoint(run) {
+  const checkpoint = run.pause?.operatorResume;
+  return checkpoint === undefined
+    ? run
+    : {
+        ...run,
+        pause: checkpoint.pause,
+        activeTurn: checkpoint.activeTurn,
+        pipelineState: {
+          ...run.pipelineState,
+          workflowState: checkpoint.workflowState,
+        },
+      };
+}
+
+export function reviewTransportCheckpoint(run) {
+  const state = run.pipelineState;
+  return (
+    run.pipelineStateVersion >= PLAN_AUTHORING_STATE_VERSION &&
+    state.settings?.mode === "independent" &&
+    state.clarificationFrozen === true &&
+    state.preflightComplete === true &&
+    state.draft !== null &&
+    state.reviewApproved === false &&
+    state.pendingEdit === null &&
+    state.pendingClarificationAppend === null &&
+    state.pendingLazyCorrection === null &&
+    state.authenticationSourceForkRecovery === null &&
+    run.availabilityRetry === null &&
+    run.inactivityRecovery === null &&
+    run.modelCatalogResume === null
+  );
+}
+
+export function reviewTransportPauseValid(run, matchesDiagnostic) {
+  run = effectiveReviewCheckpoint(run);
+  const { pause, pipelineState: state } = run;
+  if (
+    !isRecord(pause) ||
+    Reflect.ownKeys(pause).length !== 6 ||
+    !hasExactFields(pause, [
+      "reason",
+      "code",
+      "diagnosticClass",
+      "resumeState",
+      "role",
+      "draftFingerprint",
+    ]) ||
+    pause.reason !== REVIEW_TRANSPORT_PAUSE ||
+    pause.role !== "reviewer" ||
+    pause.resumeState !== "REVIEW" ||
+    typeof pause.code !== "string" ||
+    !/^[A-Z0-9_]{1,64}$/u.test(pause.code) ||
+    typeof pause.diagnosticClass !== "string" ||
+    !ADAPTER_DIAGNOSTIC_CLASS_PATTERN.test(pause.diagnosticClass) ||
+    (matchesDiagnostic !== undefined &&
+      !matchesDiagnostic(
+        run.roles.reviewer?.backend,
+        pause.code,
+        pause.diagnosticClass,
+      )) ||
+    !reviewTransportCheckpoint(run) ||
+    pause.draftFingerprint !== state.draftFingerprint ||
+    state.workflowState !== "WAITING_FOR_USER" ||
+    run.activeTurn !== null ||
+    run.preparation !== null ||
+    run.workspacePreparation != null ||
+    run.executionProcess !== null ||
+    run.executionResource !== null ||
+    run.observations?.attempts.at(-1)?.status === "active"
+  )
+    return false;
+  try {
+    normalizePipelineState({ ...state, workflowState: "REVIEW" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // The attributed Reviewer failure settles only from the exact REVIEW
 // checkpoint after custody and the turn's own observation have retired.
 function reviewerFailureValid(run, pipelineState) {
@@ -2008,6 +2091,11 @@ export function assertRun(run) {
     !reviewOutputPauseValid(run)
   )
     throw workflowError("Plan-authoring review output pause is invalid.");
+  if (
+    run.pause?.reason === REVIEW_TRANSPORT_PAUSE &&
+    !reviewTransportPauseValid(run)
+  )
+    throw workflowError("Plan-authoring review transport pause is invalid.");
   const activeRoles = resolveActiveRoles(pipelineState.settings);
   if (
     Object.keys(run.roles).length !== activeRoles.length ||

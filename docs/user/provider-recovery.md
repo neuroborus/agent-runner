@@ -30,8 +30,22 @@ retain their separate policies. See the provider contract (`docs/product/PROVIDE
 
 CLI status and MCP expose a bounded diagnosis for an unexpected App Server
 close, stream fault, incomplete drain, close timeout, or unsuccessful
-explicit-model settlement. When a native turn may already have started, the
-loss is terminal and offers no provider retry. In plan execution, durable
+explicit-model settlement.
+
+Independent plan authoring can offer a `review_transport_lost` pause at
+`REVIEW` for `ERR_CODEX_PROCESS_EXITED` with
+`app_server_stdout_undrained_before_termination`. Runner must verify that the
+same read-only Reviewer attempt registered and retired its App Server, that no
+review result was accepted, and that the unapproved draft and frozen inputs
+still match. For one action-free retry, use `agent-run resume --run <run-id>`
+or MCP `run_resume` with `action: null`, the current revision, and an
+idempotency key. Runner rechecks the frozen bindings, including the inputs and
+workspace, then starts a fresh Reviewer on the saved draft. Earlier `FAILED`
+runs remain terminal. Their saved drafts can serve as input for a new authoring
+run.
+
+Other App Server losses after a native turn may have started remain terminal
+and offer no provider retry. In plan execution, durable
 evidence for the exact writable attempt lets Runner retain safe edits and
 settle `FAILED` without invoking the lost turn or requesting restatement.
 An operator pause that wraps that failure returns to `FAILED` when resumed.

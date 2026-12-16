@@ -10,6 +10,10 @@ import {
 import {
   assertCatalogTransition,
   assertRun as validateRun,
+  effectiveReviewCheckpoint,
+  REVIEW_TRANSPORT_PAUSE,
+  reviewTransportCheckpoint,
+  reviewTransportPauseValid,
   isOutputDiagnostic,
   isPermissionDiagnosticClass,
   isReviewOutputDiagnostic,
@@ -25,6 +29,13 @@ import {
   resolveAuthoringTaskInputs,
   resolveAuthoringWorkspace,
 } from "./plan-contract.js";
+
+import {
+  assertReviewTransportRetryStart,
+  assertReviewTransportTransition,
+  matchesReviewTransportRetirement,
+  REVIEW_RETRY_ACTIVITY,
+} from "./review-transport.js";
 
 export {
   CHECK_AND_FIX_INSTRUCTIONS,
@@ -119,6 +130,8 @@ const PUBLIC_PAUSE_EXPLANATIONS = Object.freeze({
     "A material product decision is required before planning can continue.",
   read_only_mutation:
     "The repository changed during a read-only turn; inspect the workspace and start a fresh run.",
+  [REVIEW_TRANSPORT_PAUSE]:
+    "Runner verified App Server retirement after the read-only Reviewer lost its transport. A null resume starts a fresh review of the saved, unapproved draft.",
   review_output_invalid:
     "The Reviewer result violated its contract. The frozen draft, blockers and budgets are preserved; a null resume retries the same read-only review checkpoint.",
   arbitration_output_invalid:
@@ -213,7 +226,37 @@ function publicResumeState(run) {
     : null;
 }
 
-function projectPause(run) {
+// An operator wrapper restores the transport pause; only that pause retries.
+const RETAINED_TRANSPORT_EXPLANATIONS = Object.freeze({
+  operator_paused:
+    "Runner verified App Server retirement after the read-only Reviewer lost its transport. Resume restores that pause, which then offers its own null resume for a fresh review of the saved draft.",
+  operator_canceled:
+    "Runner verified App Server retirement after the read-only Reviewer lost its transport. The saved draft was not reviewed again.",
+});
+
+function projectPause(run, { matchesReviewTransportDiagnostic } = {}) {
+  const checkpoint = effectiveReviewCheckpoint(run);
+  const transportPause = checkpoint.pause?.reason === REVIEW_TRANSPORT_PAUSE;
+  const validTransportPause =
+    transportPause &&
+    matchesReviewTransportDiagnostic !== undefined &&
+    reviewTransportPauseValid(run, matchesReviewTransportDiagnostic);
+  const transportEvidence = validTransportPause
+    ? [
+        "Suspended role: reviewer.",
+        `Adapter diagnostic: ${checkpoint.pause.diagnosticClass}.`,
+        "Saved draft: preserved without Reviewer approval.",
+      ]
+    : [];
+  if (transportPause && !validTransportPause)
+    return Object.freeze({
+      reason: "unknown_pause",
+      code: null,
+      explanation: "No public diagnostic is available for this pause.",
+      evidence: Object.freeze([]),
+      resumeState: null,
+      nextActions: Object.freeze([]),
+    });
   if (["operator_paused", "operator_canceled"].includes(run.pause?.reason)) {
     const retained = run.pause.operatorResume?.pause;
     const explanation = PUBLIC_PAUSE_EXPLANATIONS[run.pause.reason];
@@ -223,10 +266,20 @@ function projectPause(run) {
       explanation,
       evidence: Object.freeze(
         Object.hasOwn(PUBLIC_PAUSE_EXPLANATIONS, retained?.reason ?? "")
-          ? [`Retained blocker: ${PUBLIC_PAUSE_EXPLANATIONS[retained.reason]}`]
+          ? [
+              `Retained blocker: ${
+                validTransportPause
+                  ? RETAINED_TRANSPORT_EXPLANATIONS[run.pause.reason]
+                  : PUBLIC_PAUSE_EXPLANATIONS[retained.reason]
+              }`,
+              ...transportEvidence,
+            ]
           : [],
       ),
-      resumeState: null,
+      resumeState:
+        validTransportPause && run.pause.reason === "operator_paused"
+          ? "REVIEW"
+          : null,
       nextActions: Object.freeze(
         run.pause.reason === "operator_paused"
           ? [Object.freeze({ type: "resume", action: null })]
@@ -266,7 +319,7 @@ function projectPause(run) {
     run.pipelineState.workflowState === "WAITING_FOR_USER"
   ) {
     try {
-      validateResumeAction(run, null);
+      validateResumeAction(run, null, matchesReviewTransportDiagnostic);
       nextActions.push(Object.freeze({ type: "resume", action: null }));
     } catch {}
   }
@@ -274,7 +327,9 @@ function projectPause(run) {
     reason,
     code: knownReason ? publicCode(run.pause.code) : null,
     explanation: publicExplanation(run.pause, explanation),
-    evidence: publicEvidence(run),
+    evidence: validTransportPause
+      ? Object.freeze(transportEvidence)
+      : publicEvidence(run),
     resumeState: publicResumeState(run),
     nextActions: Object.freeze(nextActions),
   });
@@ -306,7 +361,8 @@ function projectStatus(run) {
   });
 }
 
-function validateResumeAction(run, action) {
+function validateResumeAction(run, action, matchesReviewTransportDiagnostic) {
+  validateTransportCheckpoint(run, matchesReviewTransportDiagnostic);
   if (
     [
       "project_configuration_changed",
@@ -418,11 +474,56 @@ export function migratePlanAuthoringStateV6(run) {
   });
 }
 
+function validateTransportCheckpoint(run, matchesDiagnostic) {
+  if (effectiveReviewCheckpoint(run).pause?.reason !== REVIEW_TRANSPORT_PAUSE)
+    return;
+  if (
+    matchesDiagnostic === undefined ||
+    !reviewTransportPauseValid(run, matchesDiagnostic)
+  )
+    throw new PlanAuthoringWorkflowError(
+      "Plan-authoring review transport pause is invalid.",
+    );
+  validateRun(run);
+}
+
 export const planAuthoringPipeline = Object.freeze({
   id: PLAN_AUTHORING_PIPELINE_ID,
   quiescentCheckpoint: ({ pipelineState: state }) =>
     state.pendingEdit === null && state.pendingClarificationAppend === null,
   assertCatalogTransition,
+  assertInitialRun(run) {
+    if (effectiveReviewCheckpoint(run).pause?.reason === REVIEW_TRANSPORT_PAUSE)
+      throw new PlanAuthoringWorkflowError(
+        "An initial run cannot contain a review transport pause.",
+      );
+  },
+  assertProposedTransition(
+    previous,
+    next,
+    activity,
+    proof,
+    _completed,
+    _migration,
+    _turnStart,
+    processBinding,
+    configurationFingerprint,
+  ) {
+    return assertReviewTransportTransition(
+      previous,
+      next,
+      activity,
+      proof,
+      processBinding,
+      configurationFingerprint,
+    );
+  },
+  validateCheckpoint: validateTransportCheckpoint,
+  reviewTransportCheckpoint,
+  reviewRetryActivity: REVIEW_RETRY_ACTIVITY,
+  assertReviewTransportRetryStart,
+  matchesReviewTransportRetirement,
+  hasReviewTransportRetry: (proof) => proof?.retryFingerprint != null,
   matchesCatalogReservation,
   stateVersion: PLAN_AUTHORING_STATE_VERSION,
   migrations: Object.freeze({
@@ -454,6 +555,7 @@ export const planAuthoringPipeline = Object.freeze({
     // Admits the closed Planner revision output pause; a version-11 runtime
     // must refuse it as skew. Historical FAILED runs stay terminal.
     11: (run) => Object.freeze({ ...run.pipelineState }),
+    12: (run) => Object.freeze({ ...run.pipelineState }),
   }),
   roles: ROLES,
   roleAccess: ROLE_ACCESS,

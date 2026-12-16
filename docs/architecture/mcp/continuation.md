@@ -50,7 +50,9 @@ revision movement or transient lease ownership. A live or unverifiable recorded
 child prevents redispatch. A dead/replaced child without a ready event permits
 same-key recovery only at its unchanged revision or while its admission is
 followed exclusively by root reconciliation. Another admission or workflow turn
-makes that request stale. A durable ready event permits receipt repair even after
+makes that request stale. Before replacing a recorded dispatch whose child is
+gone, MCP refreshes the checkpoint and checks the original dispatch again.
+Matching durable readiness completes the original receipt, including after
 later pauses or input changes. Stop receipts additionally require settlement of
 the specific saved stop checkpoint. An action-free resume with no live owner
 binds to that checkpoint even when the pending stop has deferred timing.
@@ -71,12 +73,23 @@ with the restored checkpoint. A reset-only prefix can be continued after the
 prior owner is proved gone.
 The publication permits receipt repair without another child. Settlement by a
 different owner or another intervening transition cannot acknowledge that dispatch.
-Admission and readiness proofs replay the byte-certified journal prefix.
-Before acknowledging certified publication, the receipt reader verifies and
-synchronizes that prefix and its directory because a readable line may still
-be awaiting the writer's sync. A checkpoint-bound stop receipt looks up its
+Admission and readiness proofs replay the byte-certified journal prefix. For
+ordinary continuation the start must match the dispatch at the admitted revision
+plus one, followed by its matching ordinary readiness event. If publication
+races the proof, State permits the bounded journal observation continuations
+only after proving a valid extension of the original prefix. Both the first
+receipt and an incomplete exact-key retry use this proof.
+
+A readable line may still be awaiting the writer's sync. Before returning
+readiness, State flushes the certified segment prefix through safely opened
+existing files with write access for Windows flushing. It rechecks the
+certified bytes, file identities and journal namespace. Ordinary readiness
+follows the same directory-sync policy as its publication. Certified publication
+still requires directory sync. A checkpoint-bound stop receipt looks up its
 settlement in that same verified history. When the stop wraps a certified
-blocker, it requires the same synchronization proof before completing.
+blocker, it requires the same strict synchronization proof. A failed
+durability proof leaves the intent incomplete without authorizing another
+dispatch.
 
 ## Correlated recovery diagnostics
 

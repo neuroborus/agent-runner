@@ -451,6 +451,18 @@ test("operator guidance stays outside pipeline roles and run reconstruction", as
 
 test("project configuration protection stays behind the config index and runner", async () => {
   const { imports } = await sourceImports();
+  const registry = join(ROOT, "src/pipeline-registry.js");
+  const configIndex = join(ROOT, "src/config/index.js");
+  assert.equal(
+    imports.some(
+      ({ importer, specifier }) =>
+        importer === registry &&
+        specifier.startsWith(".") &&
+        resolve(dirname(importer), specifier) === configIndex,
+    ),
+    false,
+    "Configuration consumes pipeline descriptors.",
+  );
   const configFiles = join(ROOT, "src/config/files.js");
   const consumers = imports
     .filter(

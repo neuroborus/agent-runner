@@ -90,6 +90,36 @@ export function normalizeNativeTurnLoss(
     : null;
 }
 
+// This diagnosis authorizes no retry without the pipeline's custody proof.
+export function reviewTransportDiagnostic(backend, cause) {
+  if (
+    !(cause instanceof AgentBoundaryError) ||
+    cause.ownershipDiagnostic !== null ||
+    cause.executionResourceRetained === true ||
+    cause.recoverable ||
+    cause.launchRecovery !== undefined ||
+    cause.disposition !== undefined ||
+    cause.failureClass !== undefined
+  )
+    return null;
+  try {
+    const failure = normalizeNativeTurnLoss(backend, cause.failure);
+    if (
+      failure === null ||
+      cause.failure.disposition !== undefined ||
+      !PROVIDER_REGISTRY.isReviewTransportLoss(
+        backend,
+        cause.code,
+        failure.failureClass,
+      )
+    )
+      return null;
+    return { code: cause.code, diagnosticClass: failure.failureClass };
+  } catch {
+    return null;
+  }
+}
+
 // Only an actual normalized turn failure can supply a durable diagnosis.
 export function terminalAdapterDiagnostic(
   cause,
@@ -123,6 +153,7 @@ export {
   createClaudeAdapter,
 } from "./claude/index.js";
 export {
+  CODEX_APP_SERVER_PROCESS,
   CODEX_BACKEND_ID,
   CODEX_FAILURE_CLASSES,
   CodexAdapterError,

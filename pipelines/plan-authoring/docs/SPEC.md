@@ -228,8 +228,10 @@ cause, and CLI/MCP status derives its explanation from the class
 deterministically. Since state version 11, a typed terminal Reviewer permission
 denial of an unapproved `REVIEW` draft adds `role: "reviewer"`, valid only with
 settled custody, no active turn or latest observation, and intact `REVIEW`
-invariants. `FAILED` is non-resumable: after ownership cleanup, resume returns it
-without a provider probe, configuration replacement or workflow invocation.
+invariants. State version 13 admits `review_transport_lost` with a bounded
+diagnostic and one null resume at `REVIEW` for the unapproved draft.
+`FAILED` remains terminal after custody cleanup. Its preserved draft remains
+available as input to a new run.
 
 Every transition appends and syncs its complete write-ahead event before
 atomically replacing `state.json`; `progress.md` is a derived public projection.
@@ -345,7 +347,7 @@ workflow state, a deterministic fingerprint of pipeline state, input hashes,
 counters and source lineage, and the existing or newly consumed Arbiter marker.
 Unknown fields, noncanonical payloads, competing editor windows, stale numbers,
 changed checkpoint bindings and unsupported re-entry states reject.
-Versions 10–12 are owned by [Plan-Authoring Migrations](../../../docs/architecture/migrations/plan-authoring.md).
+Versions 10–13 are owned by [Plan-Authoring Migrations](../../../docs/architecture/migrations/plan-authoring.md).
 
 ## Operator Pause And Cancellation
 
@@ -666,18 +668,19 @@ retry. A Reviewer denial of an unapproved `REVIEW` draft settles atomically only
 after leased validation of the exact Reviewer turn and settled custody, retiring
 its own active observation and keeping draft, counters and recovery records;
 otherwise nothing is appended and the interrupted `REVIEW` checkpoint remains.
-Explicit native transport, overload, model-busy, and server availability use the
-injected runner coordinator after repository reconciliation. The exact role and
-logical checkpoint survive five-second exponential backoff capped by the frozen
-policy, with indefinite repeats at the ceiling. Scheduling and start are durable
-and immediately visible; overdue recovery dispatches once. A successful provider
-response resets the episode before output validation. A normalized authentication-
-required response instead retires the superseded episode before its distinct
-operator pause. Partial output, partial writes, session changes, resume, and
-restart do not reset it. Safe partial
-content and pending corrections survive; stale approvals are invalidated and the
-same correction is not charged again. Source forks are never replayed. An
-abortable wait retains exclusive ownership and honors immediate/deferred stops.
+The built-in Codex pair `ERR_CODEX_PROCESS_EXITED` and
+`app_server_stdout_undrained_before_termination` allows an explicit retry only
+for independent, read-only `REVIEW`. Runner verifies the original draft and
+frozen inputs, the read-only workspace baseline and supervised App Server
+registration and retirement within that attempt. An accepted response, provider
+recovery episode or uncertain custody prevents the pause. The upstream cause is
+undetermined. Resume consumes the pause with the Reviewer reservation and rechecks
+the frozen bindings and live configuration before dispatch. Interrupted starts
+preserve the review and child lineage. A new Reviewer session receives the
+complete request and must approve the saved draft before validation and publication.
+The [availability coordinator](../../../docs/ARCHITECTURE.md#durable-availability-episodes)
+reconciles the workspace before durable backoff at the exact role and checkpoint.
+Success or normalized authentication settlement resets that episode.
 A qualifying explicit-model catalog miss pauses at the current read-only
 checkpoint as `backend_unavailable`. Resume reconstructs the same frozen
 request without a source refork or changes to the draft and review budgets.
@@ -685,11 +688,9 @@ Admission and journal replay preserve the saved authoring state and counters
 from resume acceptance through the matching turn start.
 See the [catalog recovery contract](../../../docs/ARCHITECTURE.md#explicit-model-catalog-recovery).
 
-See the common [availability contract](../../../docs/ARCHITECTURE.md#durable-availability-episodes).
-The root agent boundary normalizes those finite adapter-owned classes before
-workflow code sees the failure. In particular, Codex collaboration activity
-despite disabled multi-agent support remains terminal
-`operation_multi_agent`; it is not an environment blocker and is not retried.
+The root agent boundary normalizes finite adapter-owned classes. Codex
+collaboration activity despite disabled multi-agent support remains terminal
+`operation_multi_agent`.
 An explicit rate, quota, credit, or spend-limit rejection is not retried through
 compaction, a fresh session, or provider fallback. Persist
 `backend_unavailable` with the current authoring state and resume by

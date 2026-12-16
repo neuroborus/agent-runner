@@ -908,7 +908,7 @@ test("writes one validated plan through independent source-session forks", async
 });
 
 test("selects lazy Planner-only mode and migrates legacy runs to independent", async (t) => {
-  assert.equal(planAuthoringPipeline.stateVersion, 12);
+  assert.equal(planAuthoringPipeline.stateVersion, 13);
   const currentState = createPlanAuthoringState();
   const legacyAuthenticationState = { ...currentState };
   delete legacyAuthenticationState.authenticationSourceForkRecovery;
@@ -1030,10 +1030,17 @@ test("selects lazy Planner-only mode and migrates legacy runs to independent", a
     const migratedEleven = planAuthoringPipeline.migrations[11](versionEleven);
     assert.deepEqual(migratedEleven, versionNine.pipelineState);
     assert.ok(Object.isFrozen(migratedEleven));
-    planAuthoringPipeline.workflow.validateRun({
+    const versionTwelve = {
       ...versionEleven,
       pipelineStateVersion: 12,
       pipelineState: migratedEleven,
+    };
+    const migratedTwelve = planAuthoringPipeline.migrations[12](versionTwelve);
+    assert.deepEqual(migratedTwelve, versionTwelve.pipelineState);
+    planAuthoringPipeline.workflow.validateRun({
+      ...versionTwelve,
+      pipelineStateVersion: 13,
+      pipelineState: migratedTwelve,
     });
   }
   assert.equal(failed.currentRun.pipelineState.workflowState, "FAILED");

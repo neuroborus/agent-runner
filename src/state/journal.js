@@ -112,6 +112,7 @@ const EVENT_FIELDS = new Set([
   "completedReportFingerprint",
   "resourceWitness",
   "certifiedProviderReset",
+  "processBinding",
 ]);
 const IMMUTABLE_STATE_FIELDS = [
   "runId",
@@ -257,6 +258,9 @@ function normalizeEvent(value, runId, lineNumber) {
       recordedAt: value.recordedAt,
       state,
       activity,
+      ...(Object.hasOwn(value, "processBinding")
+        ? { processBinding: value.processBinding }
+        : {}),
       ...(Object.hasOwn(value, "catalogCheckpoint")
         ? { catalogCheckpoint: value.catalogCheckpoint }
         : {}),
@@ -291,6 +295,10 @@ function normalizeEvent(value, runId, lineNumber) {
 }
 
 function assertInitialEvent(event, assertInitialRun) {
+  if (event.processBinding !== undefined)
+    throw new RunStoreError("An initial event cannot bind a process.", {
+      code: "ERR_INVALID_EVENT_LOG",
+    });
   if (Object.hasOwn(event, "certifiedProviderReset"))
     throw new RunStoreError("Initial run cannot clear certified recovery.", {
       code: "ERR_INVALID_EVENT_LOG",
@@ -1351,7 +1359,12 @@ async function* streamCertifiedSnapshot(
   runDirectory,
   snapshot,
   mapEvent = projectCertifiedActivity,
-  { exactNamespace = false, sync = false } = {},
+  {
+    exactNamespace = false,
+    exactEndpoint = false,
+    sync = false,
+    requireDirectorySync = sync,
+  } = {},
 ) {
   const invalid = () => {
     throw new RunStoreError("Run changed during projection streaming.", {
@@ -1369,7 +1382,8 @@ async function* streamCertifiedSnapshot(
     certificate.lastRevision !== snapshot.state.revision ||
     !sameJournalIdentity(directory, certificate.directory) ||
     bindings.length > filenames.length ||
-    (exactNamespace && bindings.length !== filenames.length) ||
+    ((exactNamespace || exactEndpoint) &&
+      bindings.length !== filenames.length) ||
     bindings.some((binding, index) => binding.filename !== filenames[index])
   )
     invalid();
@@ -1384,7 +1398,7 @@ async function* streamCertifiedSnapshot(
       binding,
       metadata,
       binding === bindings.at(-1),
-      { decode: mapEvent !== null, sync },
+      { decode: mapEvent !== null, exactEndpoint, sync },
     )) {
       if (mapEvent === null) continue;
       const event = parseJson(
@@ -1411,7 +1425,8 @@ async function* streamCertifiedSnapshot(
     observations.push(metadata.observation);
   }
   if (revision !== snapshot.state.revision) invalid();
-  if (sync) await syncDirectory(runDirectory, { required: true });
+  if (sync)
+    await syncDirectory(runDirectory, { required: requireDirectorySync });
   for (const [index, binding] of bindings.entries())
     if (
       !(await journalFileUnchanged(
@@ -1822,6 +1837,13 @@ export function createStateJournal({
         event,
         activeTurnStart,
       );
+      if (
+        event.processBinding !== undefined &&
+        assertProposedTransition === null
+      )
+        throw new RunStoreError(
+          "The execution process binding has no owning registry.",
+        );
       nextProof =
         assertProposedTransition?.(
           previous.state,
@@ -1830,6 +1852,7 @@ export function createStateJournal({
           pipelineProof,
           completedReportRetired,
           activeTurnStart,
+          event.processBinding,
         ) ?? null;
     } catch (cause) {
       if (live) throw cause;
@@ -2103,6 +2126,7 @@ export function createStateJournal({
       completedReportFingerprint,
       resourceWitness,
       certifiedProviderReset,
+      processBinding,
     } = {},
   ) {
     assertCheckpoint(state);
@@ -2157,6 +2181,7 @@ export function createStateJournal({
       recordedAt: state.updatedAt,
       state,
       activity,
+      ...(processBinding === undefined ? {} : { processBinding }),
       ...(catalogCheckpoint === undefined ? {} : { catalogCheckpoint }),
       ...(writableLossCheckpoint === undefined
         ? {}
@@ -2176,6 +2201,10 @@ export function createStateJournal({
         : { completedReportFingerprint }),
     };
     if (snapshot.lastEvent == null) {
+      if (event.processBinding !== undefined)
+        throw new RunStoreError("An initial event cannot bind a process.", {
+          code: "ERR_INVALID_EVENT_LOG",
+        });
       assertTerminalOwnershipContinuity(null, event, true);
       assertStorageContinuity(null, event);
       assertInitialRun?.(state);
@@ -2312,11 +2341,15 @@ export function createStateJournal({
   }
 
   return Object.freeze({
-    async verifyDurablePrefix(directory, snapshot) {
+    async verifyDurablePrefix(
+      directory,
+      snapshot,
+      { exactEndpoint = false, requireDirectorySync = true } = {},
+    ) {
       await verifyPrefix(
         directory,
         await certifiedSnapshot(directory, snapshot),
-        { sync: true },
+        { exactEndpoint, sync: true, requireDirectorySync },
       );
     },
     verifyCertificate: (directory, certificate) =>

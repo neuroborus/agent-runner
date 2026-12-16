@@ -24,6 +24,7 @@ import {
   normalizeFailureRecord,
   OUTPUT_EXHAUSTED_DISPOSITION,
   PROVIDER_REGISTRY,
+  reviewTransportDiagnostic,
   terminalAdapterDiagnostic,
 } from "../../src/agents/index.js";
 import {
@@ -1163,4 +1164,63 @@ test("MCP backend schemas derive from an injected registry", async (t) => {
   const serialized = JSON.stringify(startSchema);
   assert.match(serialized, /"enum":\["fake"\]/u);
   assert.doesNotMatch(serialized, /"codex"|"claude"/u);
+});
+
+test("the built-in review retry diagnosis accepts only the settled Codex transport loss", () => {
+  const code = "ERR_CODEX_PROCESS_EXITED";
+  const failureClass = "app_server_stdout_undrained_before_termination";
+  const failure = {
+    failureClass,
+    checkpoint: "turn",
+    outcome: "ambiguous",
+    effect: "possible",
+    retry: "terminal",
+  };
+  const error = new AgentBoundaryError({ code }, failure);
+  assert.deepEqual(reviewTransportDiagnostic("codex", error), {
+    code,
+    diagnosticClass: failureClass,
+  });
+  assert.equal(reviewTransportDiagnostic("claude", error), null);
+  for (const cause of [
+    { code, failure },
+    new AgentBoundaryError({ code: "ERR_OTHER" }, failure),
+    new AgentBoundaryError({ code }, { ...failure, checkpoint: "commit" }),
+    new AgentBoundaryError({ code }, { ...failure, retry: "transient" }),
+    new AgentBoundaryError(
+      { code },
+      { ...failure, disposition: "output_exhausted" },
+    ),
+    new AgentBoundaryError({ code }, { ...failure, raw: "private" }),
+    Object.assign(new AgentBoundaryError({ code }, failure), {
+      ownershipDiagnostic: { site: "state-registration" },
+    }),
+  ])
+    assert.equal(reviewTransportDiagnostic("codex", cause), null);
+
+  const codex = PROVIDER_REGISTRY.get("codex");
+  const pair = { code, failureClass };
+  assert.ok(Object.isFrozen(codex.failures.reviewTransportLosses[0]));
+  for (const reviewTransportLosses of [
+    [pair, pair],
+    [{ ...pair, extra: true }],
+    [{ ...pair, code: "native message" }],
+    [{ ...pair, failureClass: "permission_bash_unclassified" }],
+  ]) {
+    assert.throws(
+      () =>
+        createProviderRegistry([
+          {
+            ...codex,
+            failures: {
+              ...codex.failures,
+              classes: new Set(codex.failures.classes),
+              nativeLossClasses: new Set(codex.failures.nativeLossClasses),
+              reviewTransportLosses,
+            },
+          },
+        ]),
+      { code: "ERR_INVALID_PROVIDER_REGISTRY" },
+    );
+  }
 });

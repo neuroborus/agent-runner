@@ -36,3 +36,9 @@ Plan authoring state version 12 admits the closed Planner revision output pause
 preserves every draft, finding, counter, lineage, pause and terminal disposition
 unchanged, including historical `FAILED` runs, and makes a version-11 runtime
 refuse the new pause as version skew.
+
+Plan authoring state version 13 admits the independent Reviewer transport pause.
+Its version-12 identity migration retains the exact pipeline state, including
+historical failures. Under lease the migration publishes the
+[review transport compatibility fence](common-envelope.md#review-transport-barrier)
+before any scoped process event can append.

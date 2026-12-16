@@ -228,3 +228,17 @@ tier discovers all four, and none replaces another selected check. Read the
 ## Runner orchestration
 
 Read the [current contract](finalization.md#finalization-applicability).
+
+## Authoring review transport retry
+
+The ordinary gate is `npm run check` followed by `git diff --check HEAD`.
+The authorized commit boundary runs `git diff --cached --check`. The minimum
+affected slow batch covers Git-backed CLI retry and drift, MCP projection,
+shared orchestration and stops, reader skew, and package compatibility metadata.
+
+```bash
+npm run test:slow -- test/runner-authoring.slow.test.js test/integration/cli-workflows.slow.test.js test/runner-orchestration.slow.test.js test/runner-operator-stops.slow.test.js test/state/operator-stops.slow.test.js test/state/codex-reader-barrier.slow.test.js test/release-pack.slow.test.js
+```
+
+These fixtures use model-free providers. Release acceptance retains the full
+slow tier and exact-candidate checks.

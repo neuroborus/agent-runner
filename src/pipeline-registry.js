@@ -6,6 +6,7 @@ import { planAuthoringPipeline } from "@agent-runner/plan-authoring";
 import { planExecutionPipeline } from "@agent-runner/plan-execution";
 import { polishingPipeline } from "@agent-runner/polishing";
 
+import { PROVIDER_REGISTRY } from "./agents/index.js";
 import { normalizeReadOnlySnapshotChanges } from "./git/index.js";
 import {
   createRunStore as createStateRunStore,
@@ -23,15 +24,55 @@ import { projectSnapshotPause } from "./workspace/index.js";
 const PIPELINES = new Map();
 // Root-owned capabilities injected into descriptor projections, so pipelines
 // never import root modules to publish canonical diagnostics.
+const matchesReviewTransportDiagnostic =
+  PROVIDER_REGISTRY.isReviewTransportLoss;
+
 const PROJECTION_CAPABILITIES = Object.freeze({
+  matchesReviewTransportDiagnostic,
   readOnlySnapshotChanges: normalizeReadOnlySnapshotChanges,
   capabilityBlockerEvidence: projectCapabilityBlockerEvidence,
   trustedValidationFailureEvidence,
 });
 
+// Review proof binds the entire persisted record. Configuration loading and
+// live checks remain with the configuration capability.
+function frozenProjectConfigurationFingerprint({
+  projectConfigurationProtection,
+}) {
+  return createHash("sha256")
+    .update(JSON.stringify(projectConfigurationProtection ?? null))
+    .digest("hex");
+}
+
 function composePipeline(pipeline) {
   return Object.freeze({
     ...pipeline,
+    ...(pipeline.reviewTransportCheckpoint === undefined
+      ? {}
+      : {
+          validateResumeAction: (run, action) =>
+            pipeline.validateResumeAction(
+              run,
+              action,
+              matchesReviewTransportDiagnostic,
+            ),
+          validateCheckpoint: (run) =>
+            pipeline.validateCheckpoint(run, matchesReviewTransportDiagnostic),
+          assertReviewTransportRetryStart: (run, proof, matchesStart) =>
+            pipeline.assertReviewTransportRetryStart(
+              run,
+              proof,
+              matchesStart,
+              frozenProjectConfigurationFingerprint,
+            ),
+          matchesReviewTransportRetirement: (run, proof, binding) =>
+            pipeline.matchesReviewTransportRetirement(
+              run,
+              proof,
+              binding,
+              frozenProjectConfigurationFingerprint,
+            ),
+        }),
     projections: Object.freeze({
       ...pipeline.projections,
       pause(run) {
@@ -171,8 +212,17 @@ function assertProposedTransition(
   proof,
   completedReportRetired,
   activeTurnStart,
+  processBinding,
 ) {
-  return getPipeline(previous.pipelineId)?.assertProposedTransition?.(
+  const pipeline = getPipeline(previous.pipelineId);
+  if (
+    processBinding !== undefined &&
+    (pipeline?.reviewTransportCheckpoint === undefined ||
+      PROVIDER_REGISTRY.get(previous.roles.reviewer?.backend)?.failures
+        .reviewTransportLosses === undefined)
+  )
+    throw new Error("The execution process binding has no owning checkpoint.");
+  return pipeline?.assertProposedTransition?.(
     previous,
     next,
     activity,
@@ -180,6 +230,8 @@ function assertProposedTransition(
     completedReportRetired,
     matchesRunMigration,
     activeTurnStart,
+    processBinding,
+    frozenProjectConfigurationFingerprint,
   );
 }
 

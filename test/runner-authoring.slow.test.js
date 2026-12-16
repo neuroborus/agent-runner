@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -16,7 +17,9 @@ import {
   authoringFixture as fixture,
   criteria,
   emptyDecision,
+  reviewTransportDiagnostic,
 } from "./support/runner-authoring.js";
+import { reviewTransportFixture } from "./support/review-transport.js";
 
 test("a cold Reviewer permission settlement stays terminal through resume, configuration drift and status", async (t) => {
   const marker = "DO_NOT_PERSIST_DENIED_COMMAND";
@@ -528,4 +531,313 @@ test("repository-contained custom authoring requires an ignored clarification ar
   assert.equal(run.pipelineState.workflowState, "DONE");
   assert.equal(run.workspace.kind, "directory");
   assert.equal(await readFile(join(f.taskPath, "plan.md"), "utf8"), plan);
+});
+
+async function authoringCommand(args, runner) {
+  let output = "";
+  let error = "";
+  const code = await main(args, {
+    runner,
+    stdout: {
+      write: (value) => {
+        output += value;
+      },
+    },
+    stderr: {
+      write: (value) => {
+        error += value;
+      },
+    },
+  });
+  return { code, output, error };
+}
+
+test("a cold CLI resume reviews the saved draft once after a lost reservation acknowledgement", async (t) => {
+  const f = await reviewTransportFixture(t);
+  const started = await f.runner.run(f.input);
+  const { runId } = started.run;
+  const { runner, runStore } = f.reopen();
+  const paused = await runStore.loadRun(runId);
+  assert.deepEqual(paused.pause, {
+    reason: "review_transport_lost",
+    ...reviewTransportDiagnostic,
+    role: "reviewer",
+    resumeState: "REVIEW",
+    draftFingerprint: paused.pipelineState.draftFingerprint,
+  });
+  const { events } = await runStore.loadRunHistory(runId);
+  const reviewing = events.at(-2).state;
+  assert.equal(reviewing.observations.attempts.at(-1).status, "failed");
+  assert.deepEqual(paused.observations, reviewing.observations);
+  assert.equal(paused.activeTurn, null);
+  assert.equal(paused.executionProcess, null);
+  assert.equal(paused.pipelineState.draft, reviewing.pipelineState.draft);
+  assert.equal(paused.pipelineState.reviewApproved, false);
+  assert.deepEqual(paused.hashes, reviewing.hashes);
+  assert.deepEqual(paused.counters, reviewing.counters);
+  assert.deepEqual(paused.sessionLineage, reviewing.sessionLineage);
+  assert.equal(
+    paused.sessionLineage.children.at(-1).sessionId,
+    "reviewer-before-loss",
+  );
+  const planPath = join(f.taskPath, "plan.md");
+  await assert.rejects(readFile(planPath), { code: "ENOENT" });
+
+  const cli = await authoringCommand(["status", "--run", runId], runner);
+  assert.equal(cli.code, 0, cli.error);
+  assert.match(cli.output, /Resume state: REVIEW/u);
+  const [clientTransport, serverTransport] =
+    InMemoryTransport.createLinkedPair();
+  const server = createMcpServer({
+    runner,
+    runStore,
+    issueReportingEnabled: false,
+  });
+  const client = new Client({ name: "authoring-status", version: "1.0.0" });
+  t.after(async () => {
+    await client.close();
+    await server.close();
+  });
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+  const status = await client.callTool({
+    name: "run_status",
+    arguments: { runId },
+  });
+  assert.equal(status.isError, undefined);
+  const projected = status.structuredContent.pause;
+  assert.equal(projected.code, paused.pause.code);
+  assert.equal(projected.resumeState, "REVIEW");
+  assert.deepEqual(projected.nextActions, [{ type: "resume", action: null }]);
+  assert.ok(cli.output.includes(projected.explanation));
+  for (const entry of projected.evidence) assert.ok(cli.output.includes(entry));
+  assert.doesNotMatch(
+    JSON.stringify({ status, cli }),
+    /processBinding|reviewer-before-loss|PRIVATE_NATIVE_TRANSPORT_DETAIL/u,
+  );
+
+  for (const append of [false, true]) {
+    const interrupted = f.reopen((store) => ({
+      ...store,
+      async startAgentTurn(...args) {
+        if (append) await store.startAgentTurn(...args);
+        throw new Error("Injected reservation acknowledgement failure.");
+      },
+    }));
+    const failed = await authoringCommand(
+      ["resume", "--run", runId],
+      interrupted.runner,
+    );
+    assert.equal(failed.code, 1);
+    const cold = await f.reopen().runStore.loadRun(runId);
+    assert.deepEqual(cold.pause, append ? null : paused.pause);
+    assert.deepEqual(
+      cold.activeTurn,
+      append ? { role: "reviewer", phase: "review" } : null,
+    );
+    assert.equal(cold.pipelineState.draft, paused.pipelineState.draft);
+    assert.equal(f.calls.length, 3);
+  }
+
+  f.queue.push((request) => {
+    assert.equal(request.session, undefined);
+    assert.equal(request.prompt, request.recoveryPrompt);
+    assert.ok(request.prompt.includes(paused.pipelineState.draft));
+    return { status: "APPROVED", findings: [], ...emptyDecision };
+  });
+  const finished = await authoringCommand(
+    ["resume", "--run", runId],
+    f.reopen().runner,
+  );
+  assert.equal(finished.code, 0, finished.error);
+  assert.equal(f.calls.length, 4);
+  assert.equal(f.calls.at(-1).sessionNaming.role, "reviewer");
+  assert.equal(
+    (await runStore.loadRun(runId)).pipelineState.workflowState,
+    "DONE",
+  );
+  assert.equal(await readFile(planPath, "utf8"), f.plan);
+});
+
+test("review transport retries refuse input and draft drift before another Reviewer call", async (t) => {
+  for (const timing of [
+    "paused",
+    "after-start",
+    "observation-start",
+    "cold-start",
+    "substituted-draft",
+  ]) {
+    await t.test(timing, async (t) => {
+      const f = await reviewTransportFixture(t);
+      const { run: paused } = await f.runner.run(f.input);
+      const { runId } = paused;
+      const changeInput = () =>
+        writeFile(join(f.taskPath, "task.md"), "Changed task.\n");
+      if (timing === "paused") await changeInput();
+      else if (timing === "observation-start") {
+        // Drift after the workflow's own recheck must still stop dispatch,
+        // even when the bytes are restored before the failure settles.
+        const taskFile = join(f.taskPath, "task.md");
+        const original = await readFile(taskFile, "utf8");
+        const observing = f.reopen((store) => ({
+          ...store,
+          async startObservationAttempt(...args) {
+            const next = await store.startObservationAttempt(...args);
+            await changeInput();
+            return next;
+          },
+          async recordObservationBatch(...args) {
+            const next = await store.recordObservationBatch(...args);
+            await writeFile(taskFile, original);
+            return next;
+          },
+        }));
+        const result = await observing.runner.resume({ runId, action: null });
+        assert.equal(result.run.pause.reason, "input_changed");
+      } else {
+        const duringStart = f.reopen((store) => ({
+          ...store,
+          async startAgentTurn(...args) {
+            const next = await store.startAgentTurn(...args);
+            if (timing === "after-start") {
+              await changeInput();
+              return next;
+            }
+            throw new Error("Lost start acknowledgement.");
+          },
+        }));
+        if (timing === "after-start") {
+          const result = await duringStart.runner.resume({
+            runId,
+            action: null,
+          });
+          assert.equal(result.run.pause.reason, "input_changed");
+        } else {
+          await assert.rejects(
+            duringStart.runner.resume({ runId, action: null }),
+            /Lost start acknowledgement/u,
+          );
+          if (timing === "cold-start") await changeInput();
+          else {
+            const directory = await f.runStore.getRunDirectory(runId);
+            const path = join(directory, "events.jsonl");
+            const events = (await readFile(path, "utf8"))
+              .trimEnd()
+              .split("\n")
+              .map(JSON.parse);
+            const original = events.at(-1).state;
+            assert.equal(original.pause, null);
+            // Preserve the certified retry reservation itself. The later
+            // predecessor assertion must still consult its original binding.
+            const changed = structuredClone(original);
+            const draft = changed.pipelineState.draft.replace(
+              "requested behavior",
+              "new behavior",
+            );
+            assert.notEqual(draft, changed.pipelineState.draft);
+            Object.assign(changed.pipelineState, {
+              draft,
+              draftFingerprint: createHash("sha256")
+                .update(draft)
+                .digest("hex"),
+            });
+            changed.revision++;
+            changed.updatedAt = new Date(
+              Date.parse(original.updatedAt) + 1,
+            ).toISOString();
+            events.push({
+              ...events.at(-1),
+              state: changed,
+              revision: changed.revision,
+              recordedAt: changed.updatedAt,
+              activity: {
+                actor: "runner",
+                phase: "test",
+                kind: "changed",
+                message: "Replace draft in fixture history.",
+              },
+            });
+            await writeFile(
+              path,
+              events.map((event) => JSON.stringify(event)).join("\n") + "\n",
+            );
+            await assert.rejects(
+              f.reopen().runner.resume({ runId, action: null }),
+              {
+                code: "ERR_REVIEW_TRANSPORT_BINDING",
+              },
+            );
+          }
+        }
+      }
+      if (timing === "paused" || timing === "cold-start") {
+        const result = await f.reopen().runner.resume({ runId, action: null });
+        assert.equal(result.run.pause.reason, "input_changed");
+      }
+      assert.equal(f.calls.length, 3);
+      await assert.rejects(readFile(join(f.taskPath, "plan.md")), {
+        code: "ENOENT",
+      });
+    });
+  }
+});
+
+test("a review transport loss needs the retirement of that attempt's App Server", async (t) => {
+  for (const processKind of ["none", "discovery", "held"]) {
+    await t.test(processKind, async (t) => {
+      const f = await reviewTransportFixture(t, { processKind });
+      const held = processKind === "held";
+      await assert.rejects(f.runner.run(f.input), {
+        code: held
+          ? "ERR_EXECUTION_PROCESS_ACTIVE"
+          : reviewTransportDiagnostic.code,
+      });
+      const { runId } = f.calls.at(-1).sessionNaming;
+      const { runStore, runner } = f.reopen(
+        undefined,
+        held
+          ? {
+              // The supervised child has exited. Simulate loss of the original
+              // Runner owner while retaining its durable registered custody.
+              processId: 123456,
+              processIsAlive: (pid) => pid === 123456,
+              processIdentity: (pid) =>
+                pid === 123456
+                  ? {
+                      bootId: "11111111-1111-4111-8111-111111111111",
+                      startTicks: "1",
+                    }
+                  : null,
+            }
+          : {},
+      );
+      const checkpoint = await runStore.loadRun(runId);
+      assert.notEqual(checkpoint.pause?.reason, "review_transport_lost");
+      if (held) {
+        assert.ok(checkpoint.executionProcess);
+        const stop = await authoringCommand(["pause", "--run", runId], runner);
+        assert.equal(stop.code, 0, stop.error);
+        const reconciled = await authoringCommand(
+          ["resume", "--run", runId],
+          runner,
+        );
+        assert.equal(reconciled.code, 2, reconciled.error);
+        const history = await f.reopen().runStore.loadRunHistory(runId);
+        assert.equal(history.run.pause.reason, "operator_paused");
+        assert.equal(history.run.executionProcess, null);
+        assert.equal(
+          history.events.findLast(
+            ({ activity }) =>
+              activity?.phase === "execution" && activity.kind === "stopped",
+          ).processBinding,
+          undefined,
+        );
+        assert.equal(history.pipelineProof?.attempt?.retired ?? null, null);
+      } else {
+        assert.equal(checkpoint.pipelineState.workflowState, "FAILED");
+        assert.equal(checkpoint.executionProcess, null);
+      }
+      assert.equal(f.calls.length, 3);
+    });
+  }
 });

@@ -31,7 +31,11 @@ import {
   OUTPUT_EXHAUSTED_DISPOSITION,
   STRUCTURED_OUTPUT_FAILURE_CLASS,
 } from "../adapter-contract.js";
-import { APP_SERVER_LOSS, createCodexAppServerClient } from "./app-server.js";
+import {
+  APP_SERVER_LOSS,
+  CODEX_APP_SERVER_PROCESS,
+  createCodexAppServerClient,
+} from "./app-server.js";
 import { createCodexProgress } from "./progress.js";
 import { createCodexObservations } from "./observations.js";
 import { codexAvailabilityEvidence } from "./availability.js";
@@ -2429,6 +2433,9 @@ export function createCodexAdapter(options = {}) {
             ? spawnOwnedProcess
             : spawnProcess;
         workspaceStorage?.verify?.();
+        const processScope = Object.freeze({
+          purpose: CODEX_APP_SERVER_PROCESS,
+        });
         child = launchProcess(codexBinary, launch.argumentsList, {
           cwd: request.cwd,
           env: processEnvironment,
@@ -2449,6 +2456,7 @@ export function createCodexAdapter(options = {}) {
                     pid,
                     proof,
                     admission,
+                    processScope,
                   );
                   if (pid !== null) {
                     try {

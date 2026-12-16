@@ -865,6 +865,7 @@ export function createMcpControlPlane(options = {}) {
     let childExit;
     let launched = false;
     let dispatch = intent.record.context.dispatch;
+    let retiredDispatch;
     const failure = (code, message) =>
       detachedFailure(runIdValue, dispatch, code, message, () => childExit);
     const inspect = (operation) =>
@@ -974,6 +975,22 @@ export function createMcpControlPlane(options = {}) {
         )
           return;
       }
+      const ownerStatus =
+        dispatch?.owner == null || dispatch === retiredDispatch
+          ? null
+          : await inspect(() => runStore.inspectDispatchOwner(dispatch.owner));
+      if (ownerStatus === "unverifiable") break;
+      const mayLaunch = !launched && !live && ownerStatus !== "live";
+      if (
+        mayLaunch &&
+        dispatch?.owner != null &&
+        dispatch !== retiredDispatch
+      ) {
+        // The departed child may have published after the earlier journal
+        // read. Refresh status and proof before replacing its binding.
+        retiredDispatch = dispatch;
+        continue;
+      }
       if (
         pipelineRequiresWorktreeLease(run.pipelineId, run.workspace) &&
         stopCheckpointRevision === null
@@ -992,12 +1009,7 @@ export function createMcpControlPlane(options = {}) {
             `Run ${runIdValue} remains durable; retry the same idempotency key after worktree owner ${owner} releases ownership.`,
           );
       }
-      const ownerStatus =
-        dispatch?.owner == null
-          ? null
-          : await inspect(() => runStore.inspectDispatchOwner(dispatch.owner));
-      if (ownerStatus === "unverifiable") break;
-      if (!launched && !live && ownerStatus !== "live") {
+      if (mayLaunch) {
         // No started event means the child never passed exact-revision admission.
         if (
           (proof.started && !proof.retryable) ||

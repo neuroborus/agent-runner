@@ -626,7 +626,8 @@ interrupted retries rebuild read-only. Invalid Reviewer, Arbiter or Planner
 `REVISE` output pauses authoring as `{review,arbitration,revision}_output_invalid`.
 Draft, findings, budgets and Arbiter allowance survive. Each offered null resume
 retries the same read-only checkpoint once (fresh Arbiter). Reviewer permission
-`FAILED` leaves an unapproved draft and requires a new run.
+`FAILED` leaves an unapproved draft and requires a new run. For
+`review_transport_lost`, [resume the saved review](user/provider-recovery.md#codex-app-server-loss).
 `finding_repair_required` grants one repair, `fix_limit_reached` needs its budget
 grant. Never renew attempts, invent dispositions, replay effects, edit state.
 Resolve `environment_blocked` prerequisites first. Candidate edits, input/config

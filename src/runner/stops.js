@@ -174,7 +174,7 @@ export function createStopMonitor({ runId, lease, runStore, publish }) {
       await detect();
       controller.signal.throwIfAborted();
     },
-    async invoke(operation, request) {
+    async invoke(operation, request, reviewProcess) {
       const committing = request.access === "local-commit";
       if (committing) preEffectRejection = null;
       const signal =
@@ -185,6 +185,8 @@ export function createStopMonitor({ runId, lease, runStore, publish }) {
         await detect();
         controller.signal.throwIfAborted();
         let processRegistration;
+        let reviewBinding;
+        let reviewScope;
         return await operation({
           ...request,
           signal,
@@ -194,14 +196,42 @@ export function createStopMonitor({ runId, lease, runStore, publish }) {
                 onResource: (...args) =>
                   write(() => request.onResource(...args)),
               }),
-          onProcess: (pid, proof, admission) =>
+          onProcess: (pid, proof, admission, scope) =>
             write(async () => {
+              let binding;
+              if (reviewProcess !== undefined) {
+                if (pid !== null) {
+                  reviewProcess.retired(null);
+                  if (scope?.purpose === reviewProcess.purpose) {
+                    const current = await runStore.loadRun(runId);
+                    binding = {
+                      purpose: scope.purpose,
+                      turnStartRevision: reviewProcess.turnStartRevision,
+                      observationId: current.observations?.attempts.at(-1)?.id,
+                      registrationRevision: current.revision + 1,
+                    };
+                  }
+                } else {
+                  if (
+                    processRegistration != null &&
+                    scope !== reviewScope &&
+                    (reviewScope !== undefined ||
+                      scope?.purpose === reviewProcess.purpose)
+                  )
+                    throw new RunnerError(
+                      "Execution process retirement changed its registration.",
+                      { code: "ERR_EXECUTION_PROCESS_UNVERIFIABLE" },
+                    );
+                  binding = reviewBinding;
+                }
+              }
               let recorded;
               try {
                 recorded = await runStore.recordExecutionProcess(
                   lease,
                   pid,
                   proof,
+                  binding,
                 );
               } catch (cause) {
                 if (pid !== null || processRegistration == null) throw cause;
@@ -210,6 +240,15 @@ export function createStopMonitor({ runId, lease, runStore, publish }) {
                   .catch(() => null);
                 if (recorded == null) throw cause;
               }
+              if (
+                pid === null &&
+                binding !== undefined &&
+                processRegistration != null &&
+                recorded?.executionProcess === null
+              )
+                reviewProcess.retired(binding);
+              reviewBinding = pid === null ? undefined : binding;
+              reviewScope = reviewBinding === undefined ? undefined : scope;
               processRegistration = recorded?.executionProcess;
               if (pid !== null && admission?.canRelease() === false)
                 return false;

@@ -110,7 +110,9 @@ records current compatibility metadata.
 
 Read [Common envelope and pipeline migrations](architecture/migrations/common-envelope.md).
 The [execution compatibility fence](architecture/migrations/common-envelope.md#terminal-precommit-ownership-barrier)
-defines the run-specific compatibility tuple, carried forward into common envelope 35.
+defines the execution tuple carried forward into common envelope 35.
+The [authoring compatibility fence](architecture/migrations/common-envelope.md#review-transport-barrier)
+protects journaled Reviewer transport recovery in the same envelope.
 
 ## Agent Context Recovery
 

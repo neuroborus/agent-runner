@@ -38,6 +38,7 @@ import * as planExecutionSchemas from "../../pipelines/plan-execution/src/schema
 import * as planExecutionBootstrapUnitSchemas from "../../pipelines/plan-execution/src/bootstrap-unit-schemas.js";
 import * as polishingSchemas from "../../pipelines/polishing/src/schemas.js";
 import {
+  CODEX_APP_SERVER_PROCESS,
   CODEX_BACKEND_ID,
   CodexAdapterError,
   CodexWorkspaceStorageError,
@@ -1778,11 +1779,15 @@ test(
       },
     });
     const registrations = [];
+    const scopes = [];
 
     await assert.rejects(
       fixture.adapter.run(
         request({
-          onProcess: async (pid) => registrations.push(pid),
+          async onProcess(pid, _proof, _admission, scope) {
+            registrations.push(pid);
+            scopes.push(scope);
+          },
           onObservation() {
             throw new Error("private-observer-error");
           },
@@ -1790,6 +1795,8 @@ test(
       ),
       (cause) => cause === failure,
     );
+    assert.deepEqual(scopes[0], { purpose: CODEX_APP_SERVER_PROCESS });
+    assert.equal(scopes[0], scopes[1]);
     assert.equal(
       fixture.processes[0].ownedCompletionState.observedBeforeRejection,
       true,
@@ -5873,7 +5880,8 @@ test("managed discovery leaves scratch and App Server unstarted when query retir
     fixture.adapter.run(
       request({
         access: "workspace-write",
-        onProcess(pid) {
+        onProcess(pid, _proof, _admission, scope) {
+          assert.equal(scope, undefined);
           processes.push(pid);
         },
         onResource() {

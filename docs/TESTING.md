@@ -35,6 +35,10 @@ acceptance. Follow its pipeline-owner routes for pipeline-local slow records.
 
 ## Finalization
 
+For the authoring Reviewer transport retry and its same-envelope fence, use the
+[affected slow inventory](testing/slow-gates.md#authoring-review-transport-retry)
+with the ordinary gate.
+
 Read [finalization applicability](testing/finalization.md) before assigning
 per-step checks, executors, slow batches or unchanged-fingerprint evidence reuse.
 Read [native and live-provider acceptance](testing/native-acceptance.md) when

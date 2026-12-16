@@ -244,14 +244,19 @@ export async function* streamJournalPrefix(
   binding,
   metadata,
   allowAppend,
-  { decode = true, sync = false } = {},
+  { decode = true, exactEndpoint = false, sync = false } = {},
 ) {
   const invalid = () => {
     throw new RunStoreError("Run changed during projection streaming.", {
       code: "ERR_INVALID_EVENT_LOG",
     });
   };
-  const handle = await openRegularFile(filePath, constants.O_RDONLY);
+  // Windows needs write access to flush. This opens an existing file without
+  // append, creation or truncation and binds the handle before syncing.
+  const handle = await openRegularFile(
+    filePath,
+    sync ? constants.O_RDWR : constants.O_RDONLY,
+  );
   try {
     const before = observation(await handle.stat({ bigint: true }));
     if (
@@ -296,11 +301,23 @@ export async function* streamJournalPrefix(
         pendingBytes += bytesRead - start;
       }
     }
+    if (pendingBytes !== 0 || hash.digest("hex") !== binding.digest) invalid();
+    // An incomplete tail does not advance replay. Any complete record here
+    // must pass semantic validation through the snapshot extension path.
+    while (exactEndpoint && position < before.size) {
+      const { bytesRead } = await handle.read(
+        buffer,
+        0,
+        Math.min(buffer.length, before.size - position),
+        position,
+      );
+      if (bytesRead === 0 || buffer.subarray(0, bytesRead).includes(10))
+        invalid();
+      position += bytesRead;
+    }
     if (sync) await handle.sync();
     const after = observation(await handle.stat({ bigint: true }));
     if (
-      pendingBytes !== 0 ||
-      hash.digest("hex") !== binding.digest ||
       !isDeepStrictEqual(before, after) ||
       !(await journalFileUnchanged(filePath, after))
     )

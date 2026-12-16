@@ -7,6 +7,15 @@ remain in the owning documentation.
 
 ## 2026-12-16
 
+- **MCP acknowledges a ready resume through verified journal progress.**
+  The first response and an exact-key retry bind readiness to the original
+  dispatch and admitted revision. If the run advances during inspection, the
+  receipt requires proof that the original bytes survived in a valid extension.
+  The journal flushes the certified prefix under the readiness publication's
+  sync policy before MCP completes the receipt. Failed proof leaves the intent
+  incomplete, and receipt recovery starts no replacement owner.
+  [MCP admission and readiness](docs/architecture/mcp/continuation.md#admission-and-readiness)
+
 - **Windows anchors verify recorded reads through their held handles.**
   Verification checks content and then rechecks each live record's metadata
   before the terminal identity and name sweeps. Each record's reread is
@@ -54,6 +63,15 @@ remain in the owning documentation.
   acceptance is pending until the operator records the receipt for the
   resulting commit SHA.
   [Windows filesystem anchors](docs/architecture/windows-platform.md#windows-filesystem-anchors)
+- **Settled independent Reviewer transport loss preserves the draft for retry.**
+  Plan authoring can pause on the exact Codex loss after its supervised child is
+  retired and the frozen draft and workspace are verified. Explicit resume
+  reserves one fresh read-only review and keeps that binding through lost
+  acknowledgements. Version 13 fences older readers before private journal
+  metadata. Earlier failed runs remain terminal and the upstream cause is
+  undetermined.
+  [Authoring specification](pipelines/plan-authoring/docs/SPEC.md) ·
+  [Journal recovery](docs/architecture/recovery/journal.md#independent-authoring-reviewer-transport-recovery)
 
 - **Windows x64 carries the detached controller transport.** The Windows
   adapter now matches the Linux IPC contract with a plain detached spawn that

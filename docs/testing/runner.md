@@ -431,17 +431,17 @@ without byte replacement, protected controls, implicit root lookup from a commit
 subdirectory, explicit and globally configured custom scope, and both non-widening
 rejections before probes or turns. `test/runner-configuration.test.js` owns the
 relative external selector, lazy mode and exact frozen path and scope.
-Slow `test/runner-authoring.slow.test.js` owns seven disk-backed cases. Explicit
-integrated commit selection resolves the repository root; both project selectors
-keep custom scope, canonical lease and frozen bindings in one repository. Ignored
-links pass while declared source drift publishes no plan; an unignored repository
-clarification fails with no transcript or turns, then publishes the reviewed plan.
-Configured combined authoring publishes only the exact plan, never its declared
-output, with the compact baseline's artifact exemptions and no entries or link
-resolutions. MCP start recovery keeps a reserved custom workspace and exact-request
-idempotency after kind defaults change. A cold Reviewer permission settlement
-survives a failed observation write and lost acknowledgement in one journaled event,
-then stays provider-free through resume, configuration drift and CLI/MCP status
+Slow `test/runner-authoring.slow.test.js` covers integrated commit root lookup,
+custom scope, canonical lease and frozen bindings under both selectors. Ignored
+links pass, source drift prevents publication, and an unignored clarification
+blocks transcript and turns until ignored, then the reviewed plan publishes.
+Combined mode publishes the exact plan alone, with compact baseline exemptions
+and empty entries and link resolutions. MCP start recovery retains the reserved
+custom workspace and exact idempotency after kind defaults change. Cold Reviewer
+permission settlement survives observation write failure and lost acknowledgement
+in one event, with provider-free resume, configuration drift and CLI/MCP status.
+Git-backed transport covers pause and CLI/MCP status, lost start acknowledgement,
+pre-dispatch draft and input drift, and supervised, missing or reconciled custody
 (`npm run test:slow -- test/runner-authoring.slow.test.js`).
 Pipeline-owned `workflow.test.js` covers all three
 custom authoring gates, missing criteria, declaration correction and legacy
