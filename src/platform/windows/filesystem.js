@@ -1,8 +1,7 @@
 // Private Windows filesystem anchor client over the filesystem host. An anchor
 // holds one NTFS handle for every component from the drive root, so a held
 // name cannot be deleted or renamed away, and it reports identities that
-// `verify()` can rebind to their names. The adapter index does not export it,
-// and it has no product consumer.
+// `verify()` can rebind to their names. Workspace accesses it through Platform.
 import { createHash } from "node:crypto";
 
 import {
@@ -113,6 +112,7 @@ export function decodeObservation(value) {
   return Object.freeze({
     dev: BigInt(`0x${value.volume}`),
     ino: BigInt(`0x${value.fileId}`),
+    mode: BigInt(value.attributes),
     nlink: BigInt(value.links),
     size: BigInt(value.size),
     birthtimeNs: nanoseconds(value.creationTime),

@@ -14,13 +14,58 @@ inspection and mutation guards.
 Workspace uses the [Platform index](runtime-ownership.md#native-platform) for
 Linux descriptor opens, anchor resolution, descriptor-relative child access,
 raw directory and link reads, and synchronous pinned reads. Workspace owns
-policy, evidence comparisons and publication. Filesystem operations refuse on
-Windows before I/O with `ERR_WORKSPACE_UNSUPPORTED_PLATFORM`. Pure snapshot
-projections, proof comparisons and error classifications remain available.
+policy, evidence comparisons and publication. Windows uses a Platform-owned
+NTFS anchor session for read-only observation. Pure snapshot projections,
+proof comparisons and error classifications remain available.
 
 Path compaction preserves literal, sorted ancestor coverage over resolved
 absolute paths in near-linear time, while `outputBaseline` retains its lexical
 compaction-and-equality guard for caller-supplied output roots.
+
+## Windows Held-Handle Observation
+
+On Windows, `inspect`, `inspectPath`, `inspectControls`, `exclusionPath`,
+`hasFileIsolationDrift` and bounded `readFile` use the
+[Windows filesystem anchors](windows-platform.md#windows-filesystem-anchors).
+The adapter validates raw components before normalization. Selections and
+exclusions refuse raw dot-dot with either separator. Exclusions must be
+workspace-relative. Confinement and compaction compare the normalized drive
+and exact component spellings. Workspace pins the root before reading any
+confined suffix and binds explicitly authorized external paths separately.
+Child opens relative to held parents must match their selecting kind, volume
+and FileId. File-only selections cannot authorize directory descent.
+File-isolation diagnosis uses a name query and metadata-only leaf probes.
+
+Control queries keep the canonical control kind and the native long spelling.
+Exclusions use long-name and FileId evidence before any leaf open, and absent
+fixed controls use the adapter's ASCII ordinal comparison to prove
+disjointness. Bare markers can establish a boundary with an opaque excluded
+marker when the other markers match. Git directory and common-directory
+pointers are single-link reads bounded to 8 KiB. Absolute pointers start at
+their explicit drive root. Relative pointers start at the held base.
+Every hop is checked before a subsequent dot segment is applied. The
+filesystem-only exclusion key follows the nearest enclosing worktree marker.
+State and output protection apply to the observed control paths and metadata
+dependencies.
+
+Inspection rechecks held bindings, pointer bytes and established absences.
+Traversed directories are relisted for subdirectories and routing entries.
+Routing-only ancestors compare relevant names, kinds, identities and absences
+without binding unrelated sibling activity. Changed evidence fails with
+`ERR_WORKSPACE_SNAPSHOT_RACE` and retains the redacted Workspace guard when
+known. During async replay, admission compares the observed kind and
+identity of recorded declarations and their ancestors with saved bindings.
+Held-parent name evidence can establish a change before an alias or
+protected-control overlap refusal without opening either leaf. A proven change is `binding_changed`. Windows
+supplies no `listing_race` retry proof. Every owned session retires before
+the operation settles.
+
+On Windows, `snapshot`, `snapshotInputs`, `verifyControlRoutesSync`,
+`inspectInfrastructure`, `inspectInfrastructureDirectory`,
+`publishInfrastructureDirectory`, `publishInfrastructureFile`,
+`reportArtifact`, `inspectOutputDirectory` and `prepareOutputDirectory` refuse
+with `ERR_WORKSPACE_UNSUPPORTED_PLATFORM` before filesystem access.
+Product, provider and detached admission remain closed.
 
 ## Snapshot Proofs and Baselines
 

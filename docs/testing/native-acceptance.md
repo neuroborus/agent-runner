@@ -355,6 +355,39 @@ An unrun suite is NOT_RUN. Record a receipt with the full verified SHA as
 required-pass result, the summary counts, the expected skip, the exit status,
 verified retirement, fixture cleanup and the outcome.
 
+At the first Windows Workspace inspection commit and at the subsequent
+snapshot commit, run the combined native vector from the repository root:
+
+```bash
+node --test --test-reporter=spec test/platform/windows-filesystem.test.js test/workspace/windows-inspection.test.js
+```
+
+The Workspace fixture uses a real local NTFS temporary directory and the
+DOS-name prerequisites above. Its case-sensitive test needs an empty NTFS
+directory on a host that supports per-directory case sensitivity and an
+account with permission to set the flag and create both siblings there.
+The test sets `FileCaseSensitiveInfo` with `SetFileInformationByHandle`,
+reads the flag back with `GetFileInformationByHandleEx`, then verifies the
+siblings have distinct FileIds on the same volume. Inability to establish
+these prerequisites fails the test. The fixture changes only its own
+directory flag and files.
+
+At the inspection commit, all nine Workspace tests must pass:
+
+- `Windows Workspace refuses remaining filesystem operations before I/O`
+  and `Windows Workspace validates raw declarations before native probing`.
+- `Windows Workspace confines reads to an exact case-sensitive root` and
+  `Windows Workspace bounds regular reads and refuses aliases and hard links`.
+- `Windows Workspace rejects alternate-name exclusions and reserves missing control paths`.
+- `Windows Workspace refuses a file-only replacement before directory descent`
+  and `Windows Workspace relists held directories to detect new control routes`.
+- `Windows Workspace protects bare controls while leaving an excluded marker unopened`
+  and `Windows Workspace replays drive-rooted Git routes through held directories`.
+
+The combined inspection vector expects 41 tests, 40 passes and the same one
+intentional platform skip. Apply the same preflight, exact-SHA receipt,
+retirement and cleanup requirements to the combined vector.
+
 For a plan-execution run, bind an
 [after-current-commit pause](../../pipelines/plan-execution/docs/operator-stops.md)
 to the relevant step. Read MCP `run_status` while that step is current and

@@ -96,7 +96,8 @@ preparation, and isolation launcher checks fail with the closed `unavailable`
 reason. The product admission gate and detached dispatch refusal stay in place
 pending workspace and Git confinement, trusted validation and provider
 isolation. The private [filesystem anchor host](windows-platform.md#windows-filesystem-anchors)
-has no product consumer and opens neither gate. The
+supports Workspace observation. Product admission and detached dispatch remain
+closed. The
 [Windows Platform Adapter](windows-platform.md) owns the Windows adapter's
 process identity, Job Object launcher, owned-process lifecycle, detached
 transport mechanics and filesystem anchors.
@@ -105,8 +106,11 @@ Workspace imports the selected inspection operations through the Platform
 index. The Linux adapter owns descriptor paths, flags, raw names and pinned
 reads used by inspection, capture and synchronous route replay. Workspace owns
 confinement, control policy, snapshot evidence and publication. The Windows
-adapter reports inspection unavailable, so Workspace refuses filesystem
-operations at its public boundary before I/O.
+adapter exposes drive-rooted path validation and an owned NTFS anchor session
+through the same Platform index. Workspace uses the session for asynchronous
+inspection, control replay, exclusion keys, file-isolation metadata and
+bounded text reads. Snapshot capture, synchronous route replay and publication
+remain unavailable on Windows before I/O.
 
 Windows liveness validates the positive signed 32-bit PID before calling
 `process.kill(pid, 0)`. `true` means only that the observation did not

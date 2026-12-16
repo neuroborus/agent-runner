@@ -639,7 +639,8 @@ range. The client's exported pure `decodeObservation` checks every key,
 pattern and range before any `BigInt` conversion and throws `protocol`, which
 inside a reply decoder is the session's fatal `protocol` failure. It returns a
 frozen BigIntStats-shaped object: `dev` is `BigInt("0x" + volume)`, `ino` is
-`BigInt("0x" + fileId)`, `nlink` and `size` are BigInts, `birthtimeNs`,
+`BigInt("0x" + fileId)`, `mode` is the BigInt of the native attributes,
+`nlink` and `size` are BigInts, `birthtimeNs`,
 `mtimeNs` and `ctimeNs` are Unix nanoseconds
 `(BigInt(filetime) - 116444736000000000n) * 100n`, and `isDirectory()`,
 `isFile()` and `isReparsePoint()` report the kind.
@@ -755,8 +756,8 @@ the EOF probe.
 
 At EOF the host repeats the guard with the same link policy and requires the
 consumed byte count and terminal observation JSON to match the initial size
-and observation. A mismatch refuses `changed`. On success, the terminal
-frame carries the matched observation and digest of the bytes read. The host
+and observation. A terminal guard failure or a mismatch refuses `changed`.
+On success, the terminal frame carries the matched observation and digest of the bytes read. The host
 disposes of the hash and drops the cursor on completion, refusal, anchor
 release, host close, EOF or failure. The first successful read records its
 byte count, SHA-256, terminal observation JSON and link policy on the leaf.
@@ -832,7 +833,16 @@ native read. It checks each request against the remaining recorded count,
 then permits exactly one 1-byte probe. The host refuses `changed` after the
 probe consumes the extra byte.
 
-Workspace and Git integration remain deferred, and product admission stays
-closed.
+Workspace is the first consumer of the anchor client through the
+[Platform index](runtime-ownership.md#native-platform). The adapter validates
+raw relative and drive-rooted paths with either separator. Each ordinary
+component passes the native grammar before normalization. Drive-relative,
+root-relative, UNC, device and alternate-stream paths fail closed.
+Workspace owns declaration confinement and control names, keeps discovery
+handles live through closing verification and awaits session retirement.
+Startup failure also waits for retirement proof. The
+[Workspace inspection contract](workspace-inspection.md) lists the available
+operations. Windows snapshot capture, Git integration, product admission and
+detached dispatch remain deferred.
 Operator acceptance is the
 [Windows filesystem anchor acceptance](../testing/native-acceptance.md#windows-filesystem-anchor-acceptance).

@@ -20,9 +20,17 @@ import {
   CONTROL_NAMES,
   controlFailureKind,
   discoverControls,
+  markControlReplayChange,
   verifyControlRoutesSync,
 } from "./controls.js";
-import { exclusions, inspectScope } from "./scope.js";
+import { observeFileIsolation, withNativeBindings } from "./native-bindings.js";
+import {
+  assertNativeControlDisjoint,
+  bindNativeControlRoot,
+  discoverNativeControls,
+  nativeExclusionPath,
+} from "./native-controls.js";
+import { bindInspectionScope, exclusions, inspectionScope } from "./scope.js";
 import { traversalCheckpoints } from "./traversal.js";
 import { capture, fingerprints, readTextFile } from "./snapshot.js";
 import {
@@ -74,9 +82,11 @@ function freeze(value) {
   return value;
 }
 
-function assertFilesystemAvailable() {
+const heldInspection = workspaceInspection.openSession !== undefined;
+
+function assertLinuxFilesystemAvailable() {
   assertSafe(
-    workspaceInspection !== null,
+    !heldInspection,
     "Workspace filesystem operations are unavailable on this platform.",
     "ERR_WORKSPACE_UNSUPPORTED_PLATFORM",
   );
@@ -101,7 +111,9 @@ async function scopedRace(declarations, operation) {
     ];
     scopeSnapshotRace(cause, (path) =>
       trees
-        .filter(([, roots]) => roots.some((root) => within(root, path)))
+        .filter(([, roots]) =>
+          roots?.some((root) => root && within(root, path)),
+        )
         .map(([scope]) => scope),
     );
     throw cause;
@@ -112,10 +124,15 @@ async function scopedRace(declarations, operation) {
 export function createWorkspaceService({
   fileSystem = filesystem,
   syncFileSystem,
+  openInspectionSession = workspaceInspection.openSession,
 } = {}) {
   const fs = fileSystem;
+  async function linuxBoundary(action, signal) {
+    assertLinuxFilesystemAvailable();
+    return boundary(action, signal);
+  }
+
   async function boundary(action, signal) {
-    assertFilesystemAvailable();
     try {
       return await action();
     } catch (cause) {
@@ -134,13 +151,19 @@ export function createWorkspaceService({
   async function inspect(options, traversal = {}) {
     return boundary(async () => {
       const checkpoint = traversalCheckpoints(traversal);
-      const inspection = await inspectDeclarations(options, checkpoint);
+      const inspection = heldInspection
+        ? await withNativeBindings(
+            openInspectionSession,
+            traversal.signal,
+            (native) => inspectDeclarations(options, checkpoint, native),
+          )
+        : await inspectDeclarations(options, checkpoint);
       traversal.signal?.throwIfAborted();
       return inspection;
     }, traversal.signal);
   }
 
-  async function inspectDeclarations(options, checkpoint) {
+  async function inspectDeclarations(options, checkpoint, native) {
     await checkpoint("controls");
     assertSafe(
       options && typeof options === "object",
@@ -153,11 +176,14 @@ export function createWorkspaceService({
       "Unknown workspace declaration.",
     );
     const workspacePath = location(process.cwd(), options.workspacePath);
-    const workspace = await inspectPath(fs, workspacePath);
-    assertSafe(
-      workspace.kind === "directory",
-      "Workspace must be an existing ordinary directory.",
-    );
+    let workspace;
+    if (!native) {
+      workspace = await inspectPath(fs, workspacePath);
+      assertSafe(
+        workspace.kind === "directory",
+        "Workspace must be an existing ordinary directory.",
+      );
+    }
     function paths(name) {
       const values = options[name] === undefined ? [] : options[name];
       assertSafe(
@@ -190,9 +216,20 @@ export function createWorkspaceService({
       taskPath,
       stateRoot,
     };
-    return scopedRace(declarations, () =>
-      inspectDeclaredScope(options, declarations, workspace, checkpoint),
-    );
+    return scopedRace(declarations, async () => {
+      try {
+        return await inspectDeclaredScope(
+          options,
+          declarations,
+          workspace,
+          checkpoint,
+          native,
+        );
+      } catch (cause) {
+        if (native && options.reacquisition) markControlReplayChange(cause);
+        throw cause;
+      }
+    });
   }
 
   async function inspectDeclaredScope(
@@ -200,6 +237,7 @@ export function createWorkspaceService({
     declarations,
     workspace,
     checkpoint,
+    native,
   ) {
     const {
       workspacePath,
@@ -221,8 +259,7 @@ export function createWorkspaceService({
             .some((part) => CONTROL_NAMES.includes(part)),
         "Outputs must remain confined outside control paths.",
       );
-    const scope = await inspectScope(
-      fs,
+    const scope = inspectionScope(
       {
         ...declarations,
         inspectionPaths: options.inspectionPaths,
@@ -230,9 +267,15 @@ export function createWorkspaceService({
         excludePaths: options.excludePaths,
       },
       CONTROL_NAMES,
-      checkpoint,
     );
     Object.assign(declarations, scope.declarations);
+    const files = new Set(scope.selectedPaths);
+    const fileOnly = (path) =>
+      declarations.inspectionFilesOnly && files.has(path);
+    const bind = native
+      ? async (path, settings) =>
+          (await native.bind(path, { fileOnly, ...settings })).binding
+      : (path, settings) => inspectPath(fs, path, settings);
     assertSafe(
       [
         workspacePath,
@@ -258,13 +301,37 @@ export function createWorkspaceService({
       !reacquisition || same(reacquisition.declarations, declarations),
       "Control reacquisition declarations changed.",
     );
-    const discovery = await discoverControls(fs, declarations, {
-      checkpoint,
-      reacquisition,
-    });
+    if (native) {
+      workspace = await bindNativeControlRoot(native, workspacePath, {
+        reacquisition,
+        fileOnly,
+      });
+      await assertNativeControlDisjoint(
+        native,
+        workspacePath,
+        scope.excludePaths,
+        checkpoint,
+        { fileOnly, opaque: true },
+      );
+      await assertNativeControlDisjoint(
+        native,
+        workspacePath,
+        outputPaths,
+        checkpoint,
+        { fileOnly },
+      );
+    }
+    const scopeBindings = await bindInspectionScope(scope, bind, checkpoint);
+    const discovery = native
+      ? await discoverNativeControls(native, declarations, {
+          checkpoint,
+          reacquisition,
+          fileOnly,
+        })
+      : await discoverControls(fs, declarations, { checkpoint, reacquisition });
     const controls = discovery.controlPaths ?? discovery;
     // Inspection bindings feed provider projections, which never follow aliases.
-    for (const path of controls)
+    for (const path of native ? [] : controls)
       assertSafe(
         !(await metadata(fs, path))?.isSymbolicLink(),
         "Workspace inspection cannot bind provider control aliases.",
@@ -282,10 +349,10 @@ export function createWorkspaceService({
       ...(taskPath ? [taskPath] : []),
       ...controls,
     ]);
-    const nestedWorktrees = controls
+    const nestedWorktrees = (native ? discovery.gitMarkers : controls)
       .filter(
         (path) =>
-          basename(path) === ".git" &&
+          (native || basename(path) === ".git") &&
           within(workspacePath, path) &&
           dirname(path) !== workspacePath,
       )
@@ -300,14 +367,14 @@ export function createWorkspaceService({
         "Outputs cannot enter a nested Git worktree with a different exclusion key.",
       );
     }
-    const bindings = [workspace, ...scope.bindings];
+    const bindings = [workspace, ...scopeBindings];
     for (const path of [
       ...inputPaths,
       ...sourcePaths,
       ...configurationPaths,
       ...(taskPath ? [taskPath] : []),
     ])
-      bindings.push(await inspectPath(fs, path));
+      bindings.push(await bind(path));
     for (const path of [
       ...artifactPaths,
       ...infrastructurePaths,
@@ -315,9 +382,12 @@ export function createWorkspaceService({
       ...outputPaths,
       stateRoot,
     ])
-      bindings.push(await inspectPath(fs, path, { missing: true }));
-    await checkpoint("verify");
-    await assertBindings(fs, bindings);
+      bindings.push(await bind(path, { missing: true }));
+    if (native) await native.verify(checkpoint);
+    else {
+      await checkpoint("verify");
+      await assertBindings(fs, bindings);
+    }
     return freeze({
       schemaVersion: 1,
       ...declarations,
@@ -336,13 +406,41 @@ export function createWorkspaceService({
     });
   }
 
-  async function inspectLocalPath({ path, projectPath }) {
+  function confinedPath(projectPath, path) {
+    const root = location(process.cwd(), projectPath);
+    const resolved = location(root, path);
+    assertSafe(
+      resolved !== root && within(root, resolved),
+      "Path must remain inside the workspace.",
+    );
+    return { root, resolved };
+  }
+
+  async function nativeConfined(request, operation) {
+    const { root, resolved } = confinedPath(request.projectPath, request.path);
+    return scopedRace({ workspacePath: root }, () =>
+      withNativeBindings(openInspectionSession, undefined, async (native) => {
+        const { node } = await native.bind(root);
+        assertSafe(
+          node.stat.isDirectory(),
+          "Workspace must be an ordinary directory.",
+        );
+        return operation(native, root, resolved);
+      }),
+    );
+  }
+
+  async function inspectLocalPath(request) {
     return boundary(async () => {
-      const root = location(process.cwd(), projectPath);
-      const resolved = location(root, path);
-      assertSafe(
-        resolved !== root && within(root, resolved),
-        "Path must remain inside the workspace.",
+      if (heldInspection)
+        return nativeConfined(request, async (native, root, resolved) => {
+          const { binding } = await native.bind(resolved, { missing: true });
+          await native.verify();
+          return freeze({ ...binding, relativePath: relative(root, resolved) });
+        });
+      const { root, resolved } = confinedPath(
+        request.projectPath,
+        request.path,
       );
       const binding = await inspectPath(fs, resolved, { missing: true });
       return freeze({ ...binding, relativePath: relative(root, resolved) });
@@ -352,6 +450,11 @@ export function createWorkspaceService({
   // Diagnose the exact leaf without opening it or following a substituted link.
   async function hasFileIsolationDrift({ path, projectPath }) {
     return boundary(async () => {
+      if (heldInspection)
+        return nativeConfined(
+          { path, projectPath },
+          (native, _root, resolved) => observeFileIsolation(native, resolved),
+        );
       assertSafe(
         location(process.cwd(), projectPath) === projectPath &&
           location(projectPath, path) === path &&
@@ -396,10 +499,11 @@ export function createWorkspaceService({
           Array.isArray(reacquisition?.entries),
         "Control reacquisition evidence is invalid.",
       );
-      assertSafe(
-        (await inspectPath(fs, workspacePath)).kind === "directory",
-        "Workspace must be an ordinary directory.",
-      );
+      if (!heldInspection)
+        assertSafe(
+          (await inspectPath(fs, workspacePath)).kind === "directory",
+          "Workspace must be an ordinary directory.",
+        );
       const declarations = {
         workspacePath,
         stateRoot: location(process.cwd(), stateRoot),
@@ -419,6 +523,37 @@ export function createWorkspaceService({
           }),
         "Control reacquisition declarations changed.",
       );
+      if (heldInspection)
+        return scopedRace(declarations, async () => {
+          try {
+            return await withNativeBindings(
+              openInspectionSession,
+              undefined,
+              async (native) => {
+                await bindNativeControlRoot(native, workspacePath, {
+                  reacquisition,
+                });
+                const discovery = await discoverNativeControls(
+                  native,
+                  declarations,
+                  { recursive: false, reacquisition },
+                );
+                await native.verify();
+                return freeze(
+                  reacquisition === undefined
+                    ? discovery.controlPaths
+                    : {
+                        controlPaths: discovery.controlPaths,
+                        evidence: discovery.evidence,
+                      },
+                );
+              },
+            );
+          } catch (cause) {
+            if (reacquisition) markControlReplayChange(cause);
+            throw cause;
+          }
+        });
       return freeze(
         await discoverControls(fs, declarations, {
           recursive: false,
@@ -439,6 +574,19 @@ export function createWorkspaceService({
         Number.isSafeInteger(maxBytes) && maxBytes >= 0,
         "Input read limit must be a non-negative safe integer.",
       );
+      if (heldInspection)
+        return nativeConfined(
+          { path, projectPath },
+          async (native, _root, resolved) => {
+            const { node } = await native.bind(resolved, { missing: optional });
+            const text =
+              node === null
+                ? null
+                : await native.readText(node, maxBytes, "capture-file");
+            await native.verify();
+            return text;
+          },
+        );
       const binding = await inspectLocalPath({ path, projectPath });
       if (!binding.exists && optional) return null;
       assertSafe(binding.kind === "file", "Input must be a regular file.");
@@ -451,6 +599,18 @@ export function createWorkspaceService({
   async function exclusionPath({ workspacePath }) {
     return boundary(async () => {
       workspacePath = location(process.cwd(), workspacePath);
+      if (heldInspection)
+        return scopedRace({ workspacePath }, () =>
+          withNativeBindings(
+            openInspectionSession,
+            undefined,
+            async (native) => {
+              const path = await nativeExclusionPath(native, workspacePath);
+              await native.verify();
+              return path;
+            },
+          ),
+        );
       assertSafe(
         (await inspectPath(fs, workspacePath)).kind === "directory",
         "Workspace must be an ordinary directory.",
@@ -502,7 +662,7 @@ export function createWorkspaceService({
   }
 
   async function snapshot({ inspection, signal, onProgress }) {
-    return boundary(async () => {
+    return linuxBoundary(async () => {
       const checkpoint = traversalCheckpoints({ signal, onProgress });
       await checkpoint("controls");
       assertSafe(
@@ -593,7 +753,7 @@ export function createWorkspaceService({
   // Supplemental reads must not impose directory-workspace rules on unrelated
   // Git content, including ignored dependencies and their external links.
   async function snapshotInputs({ paths, stateRoot }) {
-    return boundary(async () => {
+    return linuxBoundary(async () => {
       assertSafe(Array.isArray(paths), "Input paths must be an array.");
       const roots = compactPaths(
         paths.map((path) => location(process.cwd(), path)),
@@ -659,7 +819,7 @@ export function createWorkspaceService({
     hasFileIsolationDrift,
     inspectControls,
     verifyControlRoutesSync: ({ evidence }) => {
-      assertFilesystemAvailable();
+      assertLinuxFilesystemAvailable();
       return verifyControlRoutesSync(evidence, syncFileSystem);
     },
     classifyControlFailure: controlFailureKind,
@@ -673,20 +833,20 @@ export function createWorkspaceService({
     assertSnapshotProof,
     assertUnchanged,
     inspectInfrastructure: (request) =>
-      boundary(() => inspectInfrastructure(fs, request)),
+      linuxBoundary(() => inspectInfrastructure(fs, request)),
     inspectInfrastructureDirectory: (request) =>
-      boundary(() => inspectInfrastructureDirectory(fs, request)),
+      linuxBoundary(() => inspectInfrastructureDirectory(fs, request)),
     publishInfrastructureDirectory: (request) =>
-      boundary(() => publishInfrastructureDirectory(fs, request)),
+      linuxBoundary(() => publishInfrastructureDirectory(fs, request)),
     publishInfrastructureFile: (request) =>
-      boundary(() => publishInfrastructureFile(fs, request)),
+      linuxBoundary(() => publishInfrastructureFile(fs, request)),
     reportArtifact: ({ inspection, ...request }, options) =>
-      boundary(async () => {
+      linuxBoundary(async () => {
         await snapshot({ inspection });
         return reportArtifact(fs, inspection, request, options);
       }),
     inspectOutputDirectory: ({ inspection, path }) =>
-      boundary(async () => {
+      linuxBoundary(async () => {
         await observeSnapshotRace({ guard: "workspace-service" }, () =>
           snapshot({ inspection }),
         );
@@ -699,7 +859,7 @@ export function createWorkspaceService({
       beforeCreate,
       publishDirectory,
     }) =>
-      boundary(async () => {
+      linuxBoundary(async () => {
         await observeSnapshotRace(
           {
             guard: "workspace-service",

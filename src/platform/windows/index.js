@@ -19,10 +19,10 @@ export {
   withScratchRetirement,
   bindScratchExecutable,
   verifyScratchExecutable,
-  workspaceInspection,
 } from "./unsupported.js";
 export { spawnOwnedProcess, terminateOwnedProcess } from "./owned-process.js";
 export {
   launchDetachedProcess,
   receiveDetachedDispatch,
 } from "./detached-process.js";
+export { workspaceInspection } from "./workspace-inspection.js";

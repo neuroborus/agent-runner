@@ -1016,7 +1016,7 @@ function Send-Read($Id, [long]$Cursor) {
     $terminal = Get-ReadGuard $read.entry $read.links $name
     if ($terminal -is [string]) {
       Remove-Read $Cursor
-      Send-Refusal $Id $terminal
+      Send-Refusal $Id 'changed'
       return
     }
     if ($read.consumed -ne $read.initial.size -or -not (Test-Same $terminal.json $read.initial.json)) {
@@ -1442,8 +1442,11 @@ function superviseHost(child, signal, bounds) {
     retireHost();
     if (ready !== null) {
       clearTimeout(ready.timer);
-      ready.reject(error);
+      const { reject } = ready;
       ready = null;
+      retired.then(({ verified }) =>
+        reject(verified ? error : anchorError("retirement")),
+      );
     }
     for (const entry of queue.splice(0)) {
       clearTimeout(entry.timer);

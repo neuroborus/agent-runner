@@ -27,6 +27,8 @@ export function assertStable(condition, message, workspaceGuard, paths) {
 }
 
 export function within(parent, path) {
+  if (workspaceInspection.paths)
+    return workspaceInspection.paths.within(parent, path);
   const value = relative(parent, path);
   return (
     value === "" ||
@@ -46,20 +48,28 @@ export function location(base, value) {
       !/^[a-z][a-z0-9+.-]*:\/\//iu.test(value),
     "Workspace paths must be non-empty local paths.",
   );
-  return resolve(base, value);
+  if (!workspaceInspection.paths) return resolve(base, value);
+  try {
+    return workspaceInspection.paths.location(base, value);
+  } catch (cause) {
+    throw new WorkspaceSafetyError("Invalid native workspace path.", { cause });
+  }
 }
 
 // A parent read already covers descendants; it never expands output authority.
 // Compaction requires resolved absolute paths.
 export function compactPaths(paths) {
   const sorted = [...new Set(paths)].sort();
-  if (sorted[0] === "/") return ["/"];
+  if (!workspaceInspection.paths && sorted[0] === "/") return ["/"];
 
   const root = new Map();
   const selected = [];
   // Ancestors sort first, and a null child marks an already selected path.
   nextPath: for (const path of sorted) {
-    const components = path.slice(1).split("/");
+    const native = workspaceInspection.paths?.parts(path);
+    const components = native
+      ? [native.root, ...native.components]
+      : path.slice(1).split("/");
     const leaf = components.pop();
     let node = root;
     for (const component of components) {

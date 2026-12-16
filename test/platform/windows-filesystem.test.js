@@ -32,15 +32,16 @@ import {
   startWindowsFilesystemHost,
 } from "../../src/platform/windows/filesystem-host.js";
 import {
-  BOOTSTRAP_SCRIPT,
-  nativePrelude,
-  resolveWindowsPowerShell,
-} from "../../src/platform/windows/process-facts/index.js";
-import {
   createFakeFilesystemHost,
   line,
   READY,
 } from "./windows-filesystem-host.js";
+import {
+  assignDosName,
+  observeNativeHost,
+  runFixtureScript,
+  within,
+} from "../support/windows/index.js";
 
 const windowsX64 = process.platform === "win32" && process.arch === "x64";
 const FRAME_LIMIT = 256 * 1024;
@@ -438,58 +439,6 @@ test(
     }
   },
 );
-
-async function within(promise, milliseconds, message) {
-  let timer;
-  try {
-    return await Promise.race([
-      promise,
-      new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error(message)), milliseconds);
-      }),
-    ]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-function observeNativeHost(child) {
-  let finished = false;
-  const closed = new Promise((resolve) => {
-    child.once("close", (code) => {
-      finished = true;
-      resolve(code);
-    });
-  });
-  // Keep the close listener in place even when spawn itself fails.
-  child.on("error", () => {});
-  return {
-    child,
-    closed,
-    async ensureClosed() {
-      if (finished) return;
-      if (child.exitCode === null && child.signalCode === null) {
-        try {
-          child.kill();
-        } catch {}
-      }
-      try {
-        await within(
-          closed,
-          5_000,
-          `Native host retirement was not verified (PID ${child.pid ?? "unknown"}).`,
-        );
-      } catch (error) {
-        // Release the test's references so an unverified child cannot keep
-        // the suite alive. The timeout remains a retirement failure.
-        child.stdin?.destroy();
-        child.stdout?.destroy();
-        child.unref();
-        throw error;
-      }
-    },
-  };
-}
 
 // Keep stdin open for the oversize probes so EOF cannot explain the refusal.
 async function exchangeRaw(
@@ -1413,102 +1362,6 @@ test(
 
 const renameRefused = (error) =>
   ["EACCES", "EBUSY", "EPERM"].includes(error?.code);
-
-// Set only the fixture file's alternate name. Enable SeRestorePrivilege only
-// in this disposable process, using the account's existing privilege.
-const DOS_NAME_FIXTURE_SCRIPT = String.raw`
-param($Reader, $Writer, $Encoding, $State)
-Set-StrictMode -Version 2.0
-$Marshal = [Runtime.InteropServices.Marshal]
-$zero = [IntPtr]::Zero
-${nativePrelude({
-  kernel32: {
-    CreateFileW: ["H", "H", "D", "D", "H", "D", "D", "H"],
-    CloseHandle: ["B", "H"],
-    SetFileShortNameW: ["B", "H", "H"],
-    GetShortPathNameW: ["D", "H", "H", "D"],
-  },
-  ntdll: {
-    RtlAdjustPrivilege: ["D", "D", "U", "U", "H"],
-  },
-})}
-
-$file = $Marshal::StringToHGlobalUni($Reader.ReadLine())
-$shortName = $Reader.ReadLine()
-$short = $zero
-$buffer = $zero
-try {
-  $short = $Marshal::StringToHGlobalUni($shortName)
-  $capacity = 32768
-  $buffer = $Marshal::AllocHGlobal($capacity * 2)
-  # SE_RESTORE_PRIVILEGE (18), enabled on the fixture process token.
-  $call = Invoke-Native RtlAdjustPrivilege 18 1 0 $buffer
-  if ($call[0] -ne 0) { $State.code = 3; return }
-  # DELETE | FILE_WRITE_ATTRIBUTES, exclusive, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS.
-  $call = Invoke-Native CreateFileW $file 0x10080 0 $zero 3 0x02000000 $zero
-  $handle = $call[0]
-  if ($handle -eq [IntPtr](-1)) { $State.code = 4; return }
-  try {
-    $call = Invoke-Native SetFileShortNameW $handle $short
-    if ($call[0] -eq 0) { $State.code = 5; return }
-  } finally { Close-Native $handle }
-  $call = Invoke-Native GetShortPathNameW $file $buffer $capacity
-  $length = $call[0]
-  if ($length -eq 0 -or $length -ge $capacity -or
-    -not [string]::Equals([IO.Path]::GetFileName($Marshal::PtrToStringUni($buffer, [int]$length)),
-      $shortName, [StringComparison]::Ordinal)) { $State.code = 6; return }
-  $State.code = 0
-} finally {
-  $Marshal::FreeHGlobal($buffer)
-  $Marshal::FreeHGlobal($short)
-  $Marshal::FreeHGlobal($file)
-}
-`;
-
-async function runFixtureScript(observe, source, input = "") {
-  const host = resolveWindowsPowerShell();
-  const { child, closed, ensureClosed } = observe(
-    spawnChild(
-      host.path,
-      [
-        "-NoProfile",
-        "-NonInteractive",
-        "-EncodedCommand",
-        Buffer.from(BOOTSTRAP_SCRIPT, "utf16le").toString("base64"),
-      ],
-      {
-        env: host.env,
-        shell: false,
-        stdio: ["pipe", "ignore", "ignore"],
-        windowsHide: true,
-      },
-    ),
-  );
-  child.stdin.on("error", () => {});
-  const script = Buffer.from(source, "utf8").toString("base64");
-  try {
-    child.stdin.end(`${script}\n${input}`);
-    return await within(
-      closed,
-      10_000,
-      "Filesystem fixture script did not retire.",
-    );
-  } finally {
-    await ensureClosed();
-  }
-}
-
-async function assignDosName(observe, file, shortName) {
-  assert.equal(
-    await runFixtureScript(
-      observe,
-      DOS_NAME_FIXTURE_SCRIPT,
-      `${win32.toNamespacedPath(file)}\n${shortName}\n`,
-    ),
-    0,
-    "DOS-name fixture setup failed (3: privilege, 4: open, 5: assign, 6: verify).",
-  );
-}
 
 test(
   "Windows native name queries refuse incomplete and failed results",

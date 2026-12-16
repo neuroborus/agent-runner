@@ -44,7 +44,7 @@ const ROUTING_NAMES = [
   "refs",
 ];
 
-class ControlBindingChanged extends WorkspaceSafetyError {
+export class ControlBindingChanged extends WorkspaceSafetyError {
   constructor() {
     super(LISTING_CHANGED, { code: RACE });
   }
@@ -57,9 +57,17 @@ class ControlListingRace extends WorkspaceSafetyError {
   }
 }
 
+const changedReplays = new WeakSet();
+
+export function markControlReplayChange(error) {
+  if (error?.code === RACE) changedReplays.add(error);
+}
+
 export function controlFailureKind(error) {
   if (error instanceof ControlListingRace) return "listing_race";
-  return error instanceof ControlBindingChanged ? "binding_changed" : null;
+  return error instanceof ControlBindingChanged || changedReplays.has(error)
+    ? "binding_changed"
+    : null;
 }
 
 function freeze(value) {
@@ -103,11 +111,9 @@ function listingEvidence(path, stat, names) {
   };
 }
 
-function pointerValue(path, text) {
+export function pointerValue(name, text) {
   const pattern =
-    basename(path) === ".git"
-      ? /^gitdir: ([^\r\n\0]+)\r?\n?$/u
-      : /^([^\r\n\0]+)\r?\n?$/u;
+    name === ".git" ? /^gitdir: ([^\r\n\0]+)\r?\n?$/u : /^([^\r\n\0]+)\r?\n?$/u;
   return pattern.exec(text)?.[1];
 }
 
@@ -383,7 +389,7 @@ export async function discoverControls(
     const commonPath = join(path, "commondir");
     if (await probe(commonPath)) {
       const text = await readPointer(commonPath);
-      const value = pointerValue(commonPath, text);
+      const value = pointerValue("commondir", text);
       assertSafe(
         value !== undefined,
         "Git common-directory pointer is malformed.",
@@ -480,7 +486,7 @@ export async function discoverControls(
       let gitDirectory = { path, binding: { identity: identity(stat) } };
       if (stat.isFile()) {
         const text = await readPointer(path);
-        const value = pointerValue(path, text);
+        const value = pointerValue(basename(path), text);
         assertSafe(value !== undefined, "Git directory pointer is malformed.");
         gitDirectory = await pointerDirectory(parent, value);
         record("pointer", path, { text, ...gitDirectory });
@@ -707,7 +713,7 @@ export function verifyControlRoutesSync(evidence, fs) {
       requireMatch(
         bytes.length === Number(stat.size) && text === expected.text,
       );
-      const value = pointerValue(path, text);
+      const value = pointerValue(basename(path), text);
       requireMatch(value !== undefined);
       let target = isAbsolute(value) ? sep : dirname(path);
       let binding;
