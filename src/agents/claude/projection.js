@@ -491,6 +491,13 @@ function projectArguments(args, descriptors) {
     if (size === undefined || i + size > args.length) throw new Error("unsupported sandbox arguments");
     const values = args.slice(i, i + size);
     i += size;
+    // Check producer order before projection can discard or reorder operations.
+    if (
+      !${JSON.stringify(injectHome)} &&
+      operation === "--remount-ro" &&
+      args[i] !== "--remount-ro" &&
+      args[i] !== "--dev"
+    ) throw new Error("misplaced remount");
     if (operation === "--sync-fd" || operation === "--info-fd") {
       const role = operation === "--sync-fd" ? "sync" : "info";
       if (Object.hasOwn(descriptors, role)) throw new Error("repeated sandbox descriptor");

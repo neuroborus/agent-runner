@@ -574,6 +574,114 @@ test("rejects unauthenticated and invalid fallback arguments before execution", 
         );
       },
     },
+    ...[
+      ["missing-operand", ["--tmpfs", "/etc", "--remount-ro"], "projection"],
+      ["non-normalized", ["--tmpfs", "/etc", "--remount-ro", "/etc/"]],
+      ["unmatched", ["--remount-ro", "/etc"]],
+      ...(coverAlias === undefined
+        ? []
+        : [
+            [
+              "aliased",
+              [
+                "--tmpfs",
+                coverAlias.root,
+                "--tmpfs",
+                dirname(coverAlias.target),
+                "--remount-ro",
+                dirname(coverAlias.target),
+              ],
+            ],
+          ]),
+      [
+        "discarded",
+        [
+          "--tmpfs",
+          "/etc",
+          "--tmpfs",
+          nestedTmpfsTarget,
+          "--remount-ro",
+          nestedTmpfsTarget,
+        ],
+      ],
+      [
+        "rebound",
+        [
+          "--tmpfs",
+          "/etc",
+          "--ro-bind",
+          "/etc",
+          "/etc",
+          "--remount-ro",
+          "/etc",
+        ],
+      ],
+      [
+        "unproved-placement",
+        [
+          "--ro-bind",
+          "/dev/null",
+          maskAlias,
+          "--tmpfs",
+          "/etc",
+          "--remount-ro",
+          "/etc",
+        ],
+      ],
+      [
+        "repeated",
+        ["--tmpfs", "/etc", "--remount-ro", "/etc", "--remount-ro", "/etc"],
+      ],
+    ].map(([kind, suffix, stage = "grammar_mounts"]) => ({
+      name: `remount-${kind}`,
+      stage,
+      transform({ argumentsList }) {
+        argumentsList.splice(argumentsList.indexOf("--dev"), 0, ...suffix);
+      },
+    })),
+    {
+      access: "workspace-write",
+      name: "remount-before-workspace-mount",
+      stage: "projection",
+      transform({ argumentsList }) {
+        const path = join(projectPath, "package.json");
+        argumentsList.splice(
+          argumentsList.indexOf("--dev"),
+          0,
+          "--tmpfs",
+          "/etc",
+          "--remount-ro",
+          "/etc",
+          "--ro-bind",
+          path,
+          path,
+        );
+      },
+    },
+    {
+      access: "workspace-write",
+      name: "remount-before-discarded-preparation-bind",
+      stage: "projection",
+      transform({ argumentsList }) {
+        const preparation = argumentsList.findIndex(
+          (argument, index) =>
+            argument === "--ro-bind" &&
+            argumentsList[index + 1] === projectPath &&
+            argumentsList[index + 2] === projectPath,
+        );
+        assert.ok(preparation >= 0);
+        const bind = argumentsList.splice(preparation, 3);
+        argumentsList.splice(
+          argumentsList.indexOf("--dev"),
+          0,
+          "--tmpfs",
+          "/etc",
+          "--remount-ro",
+          "/etc",
+          ...bind,
+        );
+      },
+    },
     {
       access: "workspace-write",
       name: "tmpfs-in-device-tree",
@@ -748,6 +856,16 @@ test("discards a missing tmpfs nested in its still-effective accepted tmpfs", as
     "workspace-write": {
       nested: ["--tmpfs", "/etc", "--tmpfs", nestedTarget],
       plain: ["--tmpfs", "/etc"],
+      remounted: [
+        "--tmpfs",
+        "/etc",
+        "--tmpfs",
+        "/usr/share",
+        "--remount-ro",
+        "/usr/share",
+        "--remount-ro",
+        "/etc",
+      ],
       aliasedMask: ["--ro-bind", "/dev/null", maskAlias, "--tmpfs", "/etc"],
       rebind: ["--tmpfs", "/etc", "--ro-bind", "/etc", "/etc"],
       ...(coverAlias === undefined
@@ -810,6 +928,20 @@ test("discards a missing tmpfs nested in its still-effective accepted tmpfs", as
     Object.values(runs).flatMap((mounts) => Object.keys(mounts)),
   );
   assert.deepEqual(vectors.nested, vectors.plain);
+  assert.ok(
+    includesSequence(vectors.remounted, [
+      ...runs["workspace-write"].remounted,
+      "--dev",
+      "/dev",
+      "--unshare-pid",
+      "--unshare-user",
+      "--as-pid-1",
+      "--cap-drop",
+      "ALL",
+      "--proc",
+      "/proc",
+    ]),
+  );
   await assert.rejects(lstat(nestedTarget), { code: "ENOENT" });
   assert.equal(await present("/tmp/claude"), claudeDirectoryPresent);
 });
@@ -922,7 +1054,7 @@ test("serializes every supported fallback seccomp instruction", async (t) => {
     assert.equal(
       capabilities.policyReceipt.fingerprint,
       policyFingerprint(
-        "claude-command-boundary-v14",
+        "claude-command-boundary-v15",
         {
           "read-only": "runner-boundary",
           "workspace-write": "runner-boundary",

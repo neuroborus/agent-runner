@@ -97,9 +97,13 @@ and unauthenticated invocations without a payload marker or any bubblewrap
 invocation beyond the three initial probes. A missing tmpfs target nested in an
 accepted `/etc` tmpfs must run with a bubblewrap vector equal to the cover
 alone, leave the target absent on the host and keep the host's `/tmp/claude`
-state. The same case shows that each nested-refusal vector without its target
-reaches bubblewrap: an aliased workspace file mask before the cover, that mask
-after it, a later `/etc` rebind, and a cover on the checkout root. A
+state. The same fixture checks that two admitted outside tmpfs remounts
+reach bubblewrap in the producer's order immediately before the device and
+namespace operations. The refusal matrix covers malformed, repeated, aliased,
+unmatched, discarded, displaced, unproved and misplaced remounts. Each
+nested-refusal vector without its target reaches bubblewrap: an aliased
+workspace file mask before the cover, that mask after it, a later `/etc`
+rebind, and a cover on the checkout root. A
 capability-gated Linux case runs real bubblewrap to show the nested path
 absent, the cover's host entries hidden, and the path creatable and writable
 inside the namespace only. Five matrix rows refuse with

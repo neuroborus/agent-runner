@@ -151,6 +151,17 @@ the writable Linux route.
   coverage or permission.
   `mount_tmpfs_missing` and `mount_tmpfs_type` are no longer emitted, but
   historical receipts with those labels remain valid.
+- At the end of the mount section, consecutive `--remount-ro` operations
+  immediately precede `--dev`. Each operand must be the exact normalized
+  lexical and canonical spelling of a distinct, already admitted Claude
+  anonymous tmpfs. The ordered placement proof must succeed, including the
+  Runner suffix, and the latest containing placement must be that exact
+  tmpfs. Aliases, discarded targets, and mounts hidden by a later placement
+  cannot satisfy that proof. The launcher forwards the remounts in their
+  original order, then applies the existing device, namespace and capability
+  restrictions. Invalid remount operands fail with `grammar_mounts` after
+  projection. Before discarding or reordering operations, projection verifies
+  that each remount is followed by another remount or `--dev`.
 - Retained temporary bind parent checks report `mount_tmp_parent_stat` for
   metadata lookup failure, `mount_tmp_parent_type` for type,
   `mount_tmp_parent_owner` for ownership, `mount_tmp_parent_mode` for
@@ -187,8 +198,10 @@ session and parent-lifetime flags; unique environment removals or non-protected
 assignments; network unsharing, optionally followed by same-path proxy-bridge
 binds strictly inside the private runtime trees and environment operations; a
 read-only root followed by supported bind, read-only-bind, or tmpfs operations;
-the synthetic device mount; PID and required user unsharing; an optional empty
-capability set; Claude's weaker host `/proc` bind; trailing environment
+optional consecutive `--remount-ro` operations for tmpfs targets that satisfy
+the placement proof above, immediately before the synthetic `--dev` mount;
+PID and required user unsharing; an optional empty capability set; Claude's
+weaker host `/proc` bind; trailing environment
 operations; and exactly one absolute shell, `-c`, and opaque command payload
 after `--`. Assignments after network unsharing point at Claude's discarded
 proxy bridge, so each becomes a removal; a variable Claude already removed stays
@@ -243,10 +256,11 @@ Current Claude versions also pass `--sync-fd` and `--info-fd`: a descriptor
 whose end Claude awaits before it removes its write-denied placeholders, and
 one from which it reads bubblewrap's first `child-pid` record to wait for or
 kill the sandbox. The shared projection used by both launchers accepts each
-option at most once, anywhere before `--`, only with a canonical descriptor
-number naming Claude's producer-assigned slot (`5` for end, `6` for info) and
-an inherited unnamed, connected, non-listening Unix stream socket that is
-neither standard I/O nor the other role's socket.
+option at most once before `--` and outside the restricted-host remount suffix.
+Each requires a canonical descriptor number naming Claude's producer-assigned
+slot (`5` for end, `6` for info) and an inherited unnamed, connected,
+non-listening Unix stream socket distinct from standard I/O and the other
+role's socket.
 Socket shape alone cannot prove that Claude owns a descriptor. The launcher
 token authenticates the invocation, and both roles must arrive together and
 account for every inherited socket beyond standard I/O, with no Node control

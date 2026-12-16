@@ -3823,7 +3823,7 @@ test("isolates fallback commands without blocking Claude transport", async (t) =
   assert.equal(
     capabilities.policyReceipt.fingerprint,
     policyFingerprint(
-      "claude-command-boundary-v14",
+      "claude-command-boundary-v15",
       {
         "read-only": "runner-boundary",
         "workspace-write": "runner-boundary",

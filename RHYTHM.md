@@ -7,6 +7,17 @@ remain in the owning documentation.
 
 ## 2026-12-16
 
+- **Claude retains read-only remounts of proved tmpfs mounts.** A private
+  authenticated Claude Code 2.1.348 capture showed two remounts immediately
+  before the device and namespace section. Controlled bubblewrap evidence
+  showed that both preserved hidden host entries, denied writes and left the
+  host unchanged. The restricted-host launcher now accepts that suffix only
+  for distinct, canonical anonymous tmpfs targets proved effective by its
+  ordered placement checks. It forwards those remounts in order and binds the
+  revised grammar as `claude-command-boundary-v15`. The operator still owns
+  same-profile authenticated literal `true` acceptance of the repaired launcher.
+  [Claude isolation](docs/architecture/providers/claude-isolation.md#linux-policy-selection)
+
 - **Claude accepts a missing tmpfs nested in a still-effective accepted
   tmpfs.** The authenticated `mount_tmpfs_in_tmpfs` receipt proved only lexical
   or canonical ancestry: an earlier accepted Claude tmpfs strictly enclosed one

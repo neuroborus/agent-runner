@@ -472,11 +472,16 @@ function landsAtSpelling(path, count) {
     return false;
   }
 }
+function placementsLandAtSpellings() {
+  return placements.every(
+    (placement, count) => count === 0 || landsAtSpelling(placement.path, count),
+  );
+}
 // Record each destination bubblewrap mounts, in order. Runner prefix spellings
-// carry no canonical lookup; only placements after an enclosing Claude tmpfs
-// are ever compared in that spelling. Once a nested target has been discarded,
-// every later placement must land at its spelling and stay disjoint from each
-// discarded target in both spellings, so the target keeps its cover.
+// carry no canonical lookup unless checking a discarded target. Once a nested
+// target has been discarded, every later placement must land at its spelling
+// and stay disjoint from each discarded target in both spellings, so the
+// target keeps its cover.
 function place(path, canonical, backing, enclosing = false) {
   if (discardedTargets.length > 0) {
     canonical ??= canonicalPath(path, "mount_tmpfs_in_tmpfs");
@@ -773,11 +778,7 @@ while (["--bind", "--ro-bind", "--tmpfs"].includes(sourceArguments[index])) {
           path !== canonical ||
           !strictlyContains(cover.path, path) ||
           !strictlyContains(cover.canonical, canonical) ||
-          (discardedTargets.length === 0 &&
-            !placements.every(
-              (placement, count) =>
-                count === 0 || landsAtSpelling(placement.path, count),
-            )) ||
+          (discardedTargets.length === 0 && !placementsLandAtSpellings()) ||
           placements
             .slice(placements.indexOf(cover) + 1)
             .some(
@@ -992,6 +993,24 @@ while (["--bind", "--ro-bind", "--tmpfs"].includes(sourceArguments[index])) {
 // keep the mount stage label.
 for (const [path, backing] of ${JSON.stringify(suffixPlacements)}) {
   place(path, undefined, backing);
+}
+if (sourceArguments[index] === "--remount-ro") {
+  // Prove the whole ordered mount program before trusting lexical containment.
+  // The Runner suffix is included so it cannot hide the remounted tmpfs.
+  if (!placementsLandAtSpellings()) fail();
+  const remounted = new Set();
+  while (sourceArguments[index] === "--remount-ro") {
+    index += 1;
+    const path = takeValue();
+    if (!validPath(path) || remounted.has(path)) fail();
+    const cover = placements.findLast((placement) =>
+      containsPath(placement.path, path),
+    );
+    if (!cover.enclosing || cover.path !== path || cover.canonical !== path)
+      fail();
+    remounted.add(path);
+    validatedArguments.push("--remount-ro", path);
+  }
 }
 section = "grammar_namespaces";
 take("--dev");
