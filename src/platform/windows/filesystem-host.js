@@ -58,7 +58,7 @@ const NTDLL_SIGNATURES = {
   ],
 };
 
-// Native literal-query decoding shared with the injected status fixture.
+// Native literal queries shared with the injected status fixture.
 export const DIRECTORY_NAME_QUERY_SCRIPT = String.raw`
 # Decode one FILE_ID_EXTD_BOTH_DIR_INFORMATION record. A nonzero next offset
 # cannot establish a unique match, even if the remaining records are valid.
@@ -119,6 +119,53 @@ function Query-LiteralName([IntPtr]$Handle, [string]$Name) {
   } finally {
     $Marshal::FreeHGlobal($text)
     $Marshal::FreeHGlobal($storage)
+  }
+}
+
+function Send-NameQuery($Request) {
+  $id = $Request['id']
+  $entry = Get-Leaf (Get-Anchor $Request['parent'] 'directory')
+  $initial = Get-HeldObservation $entry
+  if ($null -eq $initial) { Send-Refusal $id 'changed'; return }
+  $prior = $null
+  for ($attempt = 0; $attempt -lt 2; $attempt++) {
+    $opened = Open-Native $entry '' $DirectoryAccess $ShareHeld ($OpenOptions -bor 0x1)
+    if ($null -eq $opened.handle) {
+      if ($null -eq $prior) { Send-Refusal $id 'query' }
+      else { Send-Refusal $id 'changed' }
+      return
+    }
+    try {
+      $sameIdentity = Test-Identity $entry (Get-Observation $opened.handle)
+      if ($sameIdentity) { $result = Query-LiteralName $opened.handle $Request['name'] }
+    } finally {
+      $close = Invoke-Native CloseHandle $opened.handle
+      if ($close[0] -eq 0) { throw 'Name query handle did not close.' }
+    }
+    if (-not $sameIdentity) { Send-Refusal $id 'changed'; return }
+    $terminal = Get-HeldObservation $entry
+    if ($null -eq $terminal) { Send-Refusal $id 'changed'; return }
+    $stable = Test-Same $terminal.json $initial.json
+    if ($null -ne $prior -and (-not $stable -or $null -eq $result -or
+      -not (Test-Same $result.status $prior.status) -or -not (Test-Same $result.match $prior.match))) {
+      Send-Refusal $id 'changed'; return
+    }
+    if ($stable) {
+      if ($null -eq $result) { Send-Refusal $id 'query'; return }
+      Send-Line ('{"id":' + [string]$id + ',"type":"name-query","status":"' + $result.status +
+        '","match":' + $result.match + ',"observation":' + $terminal.json + '}')
+      return
+    }
+
+    # Sibling activity can change the parent timestamps. Confirm the same
+    # literal result under a stable observation using a fresh query handle.
+    if ($null -eq $result -or $terminal.kind -ne $initial.kind -or
+      $terminal.links -ne $initial.links -or $terminal.size -ne $initial.size -or
+      $terminal.creationTime -ne $initial.creationTime -or $terminal.attributes -ne $initial.attributes) {
+      Send-Refusal $id 'changed'; return
+    }
+    $prior = $result
+    $initial = $terminal
   }
 }
 `.trim();
@@ -573,13 +620,17 @@ function Get-Observation([IntPtr]$Handle) {
     $fileId = Format-FileId $identity 8
     $links = (Read-UInt32 $standard 16).ToString($Invariant)
     $size = $Marshal::ReadInt64($standard, 8)
+    $creationTime = Format-Count ($Marshal::ReadInt64($basic, 0))
     $json = '{"kind":"' + $kind + '","volume":"' + $volume + '","fileId":"' + $fileId +
       '","links":"' + $links + '","size":"' + (Format-Count $size) +
-      '","creationTime":"' + (Format-Count ($Marshal::ReadInt64($basic, 0))) +
+      '","creationTime":"' + $creationTime +
       '","lastWriteTime":"' + (Format-Count ($Marshal::ReadInt64($basic, 16))) +
       '","changeTime":"' + (Format-Count ($Marshal::ReadInt64($basic, 24))) +
       '","attributes":' + $attributes.ToString($Invariant) + '}'
-    return @{ kind = $kind; volume = $volume; fileId = $fileId; links = $links; size = $size; json = $json }
+    return @{
+      kind = $kind; volume = $volume; fileId = $fileId; links = $links; size = $size
+      creationTime = $creationTime; attributes = $attributes; json = $json
+    }
   } finally {
     $Marshal::FreeHGlobal($buffer)
   }
@@ -870,30 +921,6 @@ function Send-ControlComparison($Request) {
 }
 
 ${DIRECTORY_NAME_QUERY_SCRIPT}
-
-function Send-NameQuery($Request) {
-  $id = $Request['id']
-  $entry = Get-Leaf (Get-Anchor $Request['parent'] 'directory')
-  $initial = Get-HeldObservation $entry
-  if ($null -eq $initial) { Send-Refusal $id 'changed'; return }
-  $opened = Open-Native $entry '' $DirectoryAccess $ShareHeld ($OpenOptions -bor 0x1)
-  if ($null -eq $opened.handle) { Send-Refusal $id 'query'; return }
-  try {
-    if (-not (Test-Identity $entry (Get-Observation $opened.handle))) {
-      Send-Refusal $id 'changed'; return
-    }
-    $result = Query-LiteralName $opened.handle $Request['name']
-  } finally {
-    Close-Native $opened.handle
-  }
-  $terminal = Get-HeldObservation $entry
-  if ($null -eq $terminal -or -not (Test-Same $terminal.json $initial.json)) {
-    Send-Refusal $id 'changed'; return
-  }
-  if ($null -eq $result) { Send-Refusal $id 'query'; return }
-  Send-Line ('{"id":' + [string]$id + ',"type":"name-query","status":"' + $result.status +
-    '","match":' + $result.match + ',"observation":' + $terminal.json + '}')
-}
 
 function Test-NameBinding($Entry, [string]$Name) {
   $opened = Open-Native $Entry.parent $Name $ProbeAccess $ShareAll $ProbeOptions

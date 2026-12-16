@@ -711,11 +711,23 @@ or a successful continuation cannot establish a unique match. See the
 An initial `STATUS_NO_SUCH_FILE` with zero returned bytes establishes a clean
 absence. A unique successful record needs a continuation that returns
 `STATUS_NO_MORE_FILES` with zero bytes. Overflow, invalid lengths, an
-incomplete batch, ambiguity and other statuses refuse with `query`.
-The query handle closes before the reply. The terminal held-parent identity,
-path and observation must match the initial evidence. The client also
-corroborates a match against a complete held-directory listing with the
-same parent observation, exact long spelling, kind and full 128-bit FileId.
+incomplete batch, ambiguity and other statuses yield no valid literal result.
+The host verifies that each query handle closes before continuing. A failed
+close is fatal and retires the host. Each held-parent observation checks
+identity and final path.
+
+A failed initial open or an invalid first result under a stable observation
+refuses with `query`. The host repeats the literal query once on a fresh
+handle only when the first result is valid and the parent observations differ
+only in last-write or change time. Both results must agree, including the
+terminal status and any long name, DOS name, kind and FileId. Further parent
+drift, a failed reopen, or an invalid or different repeat result refuses with
+`changed`. A non-timestamp parent change or drift with an invalid first
+result also refuses with `changed`.
+
+The client also corroborates a match against a complete held-directory listing
+with the same final parent observation, exact long spelling, kind and full
+128-bit FileId.
 Uncorroborated results refuse with `changed`. The frozen result is
 `{ stats, entry }`, with directory stats and either a null entry or the
 matched listing entry plus its nullable `shortName`.

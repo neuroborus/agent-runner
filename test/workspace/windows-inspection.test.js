@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   realpathSync,
   renameSync,
+  rmdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -701,8 +702,10 @@ test(
       ]) {
         const parked = path("parked");
         renameSync(replaced, parked);
+        let junctionCreated = false;
         try {
           symlinkSync(parked, replaced, "junction");
+          junctionCreated = true;
           if (replaced !== externalSource && replaced !== selection) {
             await assert.rejects(
               service.inspectControls(replay),
@@ -725,7 +728,7 @@ test(
             ordinaryRefusal,
           );
         } finally {
-          rmSync(replaced, { force: true });
+          if (junctionCreated) rmdirSync(replaced);
           renameSync(parked, replaced);
         }
       }
@@ -743,20 +746,25 @@ test(
       );
 
       // Replacing a target must invalidate replay even with unchanged pointer text.
-      rmSync(shared);
+      rmdirSync(shared);
       mkdirSync(shared);
       await assert.rejects(service.inspectControls(replay), (error) => {
         assert.equal(service.classifyControlFailure(error), "binding_changed");
         return true;
       });
-      symlinkSync(metadata, path("junction"), "junction");
-      writeFileSync(
-        pointer,
-        `gitdir: ${path("junction").replaceAll("\\", "/")}/../metadata\n`,
-      );
-      await assert.rejects(
-        service.inspectControls(request),
-        /ordinary|real directories/u,
-      );
+      const junction = path("junction");
+      symlinkSync(metadata, junction, "junction");
+      try {
+        writeFileSync(
+          pointer,
+          `gitdir: ${junction.replaceAll("\\", "/")}/../metadata\n`,
+        );
+        await assert.rejects(
+          service.inspectControls(request),
+          /ordinary|real directories/u,
+        );
+      } finally {
+        rmdirSync(junction);
+      }
     }),
 );

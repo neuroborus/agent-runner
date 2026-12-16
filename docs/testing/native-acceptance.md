@@ -320,10 +320,12 @@ Every case is a required pass:
   `fake Windows name queries require the full listed FileId`,
   `Windows native name queries refuse incomplete and failed results` and
   `Windows anchors query long names, absence and DOS names independently`.
-  The decoder case injects NTSTATUS and returned counts into the production
-  PowerShell query code. The NTFS case requires matching volume and FileId
-  for both spellings and queries the long name, a missing name and the DOS
-  name on one held parent.
+  The injected case checks NTSTATUS and returned counts in the production
+  PowerShell query code. It exercises the timestamp-only retry, rejects
+  other parent changes, continuing drift and different literal results, and
+  requires a fatal error for failed handle closure. The NTFS case requires
+  matching volume and FileId for both spellings and queries the long name,
+  a missing name and the DOS name on one held parent.
 - `fake filesystem host decodes replies before settling them` and
   `fake filesystem anchors refuse oversized and closed calls locally`.
 - `fake filesystem listings decode bounded pages`,

@@ -1367,6 +1367,25 @@ test(
   "Windows native name queries refuse incomplete and failed results",
   { skip: !windowsX64 },
   async () => {
+    const directory = {
+      ...OBSERVATION,
+      kind: "directory",
+      size: "0",
+      attributes: 0x10,
+    };
+    const later = { ...directory, changeTime: "116444736000000002" };
+    const changedAttributes = { ...later, attributes: 0x11 };
+    const laterAgain = { ...later, changeTime: "116444736000000003" };
+    const match = {
+      name: "x",
+      shortName: null,
+      kind: "file",
+      fileId: OBSERVATION.fileId,
+    };
+    const differentMatch = {
+      ...match,
+      fileId: "00000000000000000000000000000001",
+    };
     const script = String.raw`
 param($Reader, $Writer, $Encoding, $State)
 Set-StrictMode -Version 2.0
@@ -1410,12 +1429,125 @@ if ($null -ne (Query-LiteralName $Zero 'x')) { $State.code = 6; return }
 $status = 0xC0000022L # STATUS_ACCESS_DENIED
 $bytes = 0
 if ($null -ne (Query-LiteralName $Zero 'x')) { $State.code = 7; return }
+
+# Exercise the held-parent window without timing a concurrent NTFS write.
+function Test-Same($Left, [string]$Right) { return $Left -ceq $Right }
+function Get-Leaf($Anchor) { return $Anchor }
+function Get-Anchor($Id, $Kind) { return @{ kind = $Kind } }
+function Get-HeldObservation($Entry) {
+  $json = $probe.observations[$probe.closed]
+  $observation = ConvertFrom-Json $json
+  $observation | Add-Member -NotePropertyName json -NotePropertyValue $json
+  return $observation
+}
+function Open-Native($Entry, $Name, $Access, $Share, $Options) {
+  $probe.opened += 1
+  if ($probe.opened -eq $probe.failOpen) { return @{ handle = $null } }
+  return @{ handle = [IntPtr]$probe.opened }
+}
+function Invoke-Native([string]$Operation, [IntPtr]$Handle) {
+  if ($Operation -ne 'CloseHandle' -or $Handle.ToInt64() -ne $probe.opened) {
+    throw 'Expected to close the current query handle.'
+  }
+  $probe.closeAttempts += 1
+  if ($Handle.ToInt64() -eq $probe.failClose) { return ,@(0, 6) }
+  $probe.closed += 1
+  return ,@(1, 0)
+}
+function Get-Observation([IntPtr]$Handle) { return $Handle.ToInt64() }
+function Test-Identity($Entry, $Observation) { return $Observation -ne $probe.failIdentity }
+function Query-LiteralName([IntPtr]$Handle, [string]$Name) {
+  if ($Handle.ToInt64() -eq $probe.failIdentity) { throw 'Queried a different parent.' }
+  return $probe.results[$Handle.ToInt64() - 1]
+}
+function Send-Line($Json) { $probe.reply = ConvertFrom-Json $Json }
+function Send-Refusal($Id, $Reason) {
+  $probe.reason = $Reason
+  $probe.closedAtRefusal = $probe.closed
+}
+
+$DirectoryAccess = 0
+$ShareHeld = 0
+$OpenOptions = 0
+$before = '${JSON.stringify(directory)}'
+$after = '${JSON.stringify(later)}'
+$changedAttributes = '${JSON.stringify(changedAttributes)}'
+$laterAgain = '${JSON.stringify(laterAgain)}'
+$miss = @{ status = 'no-such-file'; match = 'null' }
+$hit = @{ status = 'no-more-files'; match = '${JSON.stringify(match)}' }
+$differentHit = @{ status = 'no-more-files'; match = '${JSON.stringify(differentMatch)}' }
+$request = @{ id = 1; parent = 1; name = 'x' }
+function New-QueryProbe {
+  return @{
+    observations = @($before, $after, $after); results = @($miss, $miss)
+    opened = 0; closed = 0; closeAttempts = 0
+    failOpen = 0; failIdentity = 0; failClose = 0
+    reply = $null; reason = $null; closedAtRefusal = $null
+  }
+}
+$probe = New-QueryProbe
+Send-NameQuery $request
+if ($null -eq $probe.reply -or $probe.reply.status -ne 'no-such-file' -or
+  $probe.reply.observation.changeTime -ne '116444736000000002' -or
+  $probe.opened -ne 2 -or $probe.closed -ne 2) { $State.code = 8; return }
+
+$probe = New-QueryProbe
+$probe.results = @($miss, $hit)
+Send-NameQuery $request
+if ($probe.reason -ne 'changed' -or $null -ne $probe.reply -or
+  $probe.opened -ne 2 -or $probe.closedAtRefusal -ne 2) { $State.code = 9; return }
+
+foreach ($failOpen in @(1, 2)) {
+  $probe = New-QueryProbe
+  $probe.failOpen = $failOpen
+  Send-NameQuery $request
+  $expected = if ($failOpen -eq 1) { 'query' } else { 'changed' }
+  if ($probe.reason -ne $expected -or $null -ne $probe.reply -or
+    $probe.opened -ne $failOpen -or $probe.closed -ne ($failOpen - 1)) { $State.code = 10; return }
+}
+
+$probe = New-QueryProbe
+$probe.failIdentity = 2
+Send-NameQuery $request
+if ($probe.reason -ne 'changed' -or $null -ne $probe.reply -or
+  $probe.opened -ne 2 -or $probe.closedAtRefusal -ne 2) { $State.code = 11; return }
+
+$probe = New-QueryProbe
+$probe.results = @($hit, $differentHit)
+Send-NameQuery $request
+if ($probe.reason -ne 'changed' -or $null -ne $probe.reply -or
+  $probe.opened -ne 2 -or $probe.closedAtRefusal -ne 2) { $State.code = 12; return }
+
+$probe = New-QueryProbe
+$probe.observations[1] = $changedAttributes
+Send-NameQuery $request
+if ($probe.reason -ne 'changed' -or $null -ne $probe.reply -or
+  $probe.opened -ne 1 -or $probe.closedAtRefusal -ne 1) { $State.code = 13; return }
+
+$probe = New-QueryProbe
+$probe.observations[2] = $laterAgain
+Send-NameQuery $request
+if ($probe.reason -ne 'changed' -or $null -ne $probe.reply -or
+  $probe.opened -ne 2 -or $probe.closedAtRefusal -ne 2) { $State.code = 14; return }
+
+foreach ($failClose in @(1, 2)) {
+  $probe = New-QueryProbe
+  $probe.failClose = $failClose
+  $closeError = $null
+  try { Send-NameQuery $request }
+  catch { $closeError = $_.Exception.Message }
+  if ($closeError -ne 'Name query handle did not close.' -or
+    $probe.opened -ne $failClose -or $probe.closeAttempts -ne $failClose -or
+    $probe.closed -ne ($failClose - 1) -or $null -ne $probe.reply -or $null -ne $probe.reason) {
+    $State.code = 15; return
+  }
+}
 $State.code = 0
 `;
     assert.equal(
       await runFixtureScript(observeNativeHost, script),
       0,
-      "Native query classification failed (3: clean miss, 4: nonzero miss, 5: truncated success, 6: overflow, 7: access denial).",
+      "Native query classification failed (3: clean miss, 4: nonzero miss, 5: truncated success, 6: overflow, 7: access denial, 8: parent timestamp recheck, 9: changed status, 10: failed reopen classification, 11: identity refusal after closure, 12: changed FileId, 13: non-timestamp change, 14: retry drift, 15: failed close).",
     );
   },
 );
