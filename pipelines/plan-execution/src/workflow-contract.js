@@ -469,7 +469,7 @@ const EDIT_PAUSE_REASONS = Object.freeze({
   "product-decision": "product_decision_required",
   "proactive-clarification": "proactive_clarification",
 });
-const PAUSE_RESUME_STATES = Object.freeze({
+export const PAUSE_RESUME_STATES = Object.freeze({
   arbitration_output_invalid: Object.freeze(["RESOLVE_FINDINGS"]),
   output_exhausted: Object.freeze([
     "CLARIFY",
@@ -1000,6 +1000,17 @@ export function commitLaunchConstraint(diagnosticClass) {
   return diagnosticClass === "operation_settings_capacity"
     ? "The provider settings exceed the adapter's argument limit or cause the supervised launch to exceed the host's per-string limit."
     : null;
+}
+
+// Resume rediscovers capability requirements for unversioned plan context or
+// any persisted validation inventory that predates them.
+export function needsCapabilityRediscovery(state) {
+  return (
+    state.planContextVersion === 0 ||
+    [state.workerValidation, state.reviewerValidation].some(
+      (value) => value !== null && value.capabilityRequirements === null,
+    )
+  );
 }
 
 // Saved-state validation and resume admission share this one check; it no

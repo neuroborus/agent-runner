@@ -100,7 +100,10 @@ import {
   workspaceSelection,
 } from "./workspace.js";
 import { inspectTrustedRequirements } from "./trusted-requirements.js";
-import { createPlanProgressPublisher } from "./plan-progress.js";
+import {
+  PLAN_PROGRESS_PUBLICATION_CODE,
+  createPlanProgressPublisher,
+} from "./plan-progress.js";
 import { createSetupRuntime } from "./setup.js";
 import {
   createStopMonitor,
@@ -457,11 +460,11 @@ export function createRunner(options = {}) {
     return selected;
   }
 
-  async function publish(activity, run) {
+  async function publish(activity, run, { progress = true } = {}) {
     const pipeline = getPipeline(run.pipelineId);
     // Derived output cannot interrupt stop reconciliation. Regenerate after
     // durable settlement; consumed effects also defer publication below.
-    if (!stopPending(run))
+    if (progress && !stopPending(run))
       await publishPlanProgress(
         run,
         pipeline.projections.planProgress?.(run) ?? null,
@@ -697,6 +700,39 @@ export function createRunner(options = {}) {
     );
     await publish(activity, next);
     return next;
+  }
+
+  // Persist the pipeline's retryable pause for a refused derived publication at
+  // the inspected checkpoint. A stop accepted meanwhile keeps its precedence.
+  async function pauseForProgressPublication(pipeline, run, lease, failure) {
+    const patch = pipeline.progressPublicationPause(run);
+    if (patch === null) throw failure;
+    const activity = {
+      actor: "runner",
+      phase: "plan-progress",
+      kind: "publication-refused",
+      message:
+        "Plan progress publication failed; execution paused at its checkpoint.",
+    };
+    let next;
+    try {
+      next = await runStore.transitionRun(
+        lease,
+        patch,
+        { activity, expectedRevision: run.revision },
+        { validate: pipeline.workflow.validateRun },
+      );
+    } catch (cause) {
+      if (
+        cause?.code === "ERR_STOP_RECONCILIATION_REQUIRED" ||
+        cause?.code === "ERR_RUN_REVISION_CHANGED"
+      )
+        return { stopRace: cause };
+      throw cause;
+    }
+    // The refused artifact stays untouched until an operator resume.
+    await publish(activity, next, { progress: false });
+    return { run: next };
   }
 
   async function pauseForEarlyBoundaryRace(
@@ -3170,7 +3206,8 @@ export function createRunner(options = {}) {
       verifyProviderPolicies &&
       (workspaceCaptured || !pipeline.deferResumeProviderProbes?.(run)) &&
       !settlesWritableLoss &&
-      run.pause?.reason !== "environment_blocked" &&
+      (run.pause?.reason !== "environment_blocked" ||
+        run.pause.code === PLAN_PROGRESS_PUBLICATION_CODE) &&
       // The pipeline runs these probes itself after consuming its offer.
       pipeline.defersProviderProbes?.(run) !== true
     ) {
@@ -3205,6 +3242,7 @@ export function createRunner(options = {}) {
     let completed;
     let inspectionFailure = null;
     let workspaceFailure = null;
+    let progressFailure = null;
     let executionFailure;
     try {
       await monitor.check();
@@ -3257,6 +3295,16 @@ export function createRunner(options = {}) {
           });
         if (pipeline.inspectionFailure?.(latest, cause, null) != null)
           inspectionFailure = cause;
+        else if (
+          cause?.code === PLAN_PROGRESS_PUBLICATION_CODE &&
+          !stopPending(latest) &&
+          latest.activeTurn === null &&
+          latest.executionProcess === null &&
+          latest.executionResource === null &&
+          latest.preparation == null &&
+          pipeline.progressPublicationPause?.(latest) != null
+        )
+          progressFailure = cause;
         else if (!stopPending(latest)) throw cause;
       }
     } finally {
@@ -3291,6 +3339,17 @@ export function createRunner(options = {}) {
       (configurationFailure !== null || workspaceFailure !== null)
     )
       latest = await persistHeldWritableLoss(runStore, lease, latest, heldLoss);
+    if (progressFailure !== null && !stopPending(latest)) {
+      const paused = await pauseForProgressPublication(
+        pipeline,
+        latest,
+        lease,
+        progressFailure,
+      );
+      if (paused.stopRace === undefined) return paused.run;
+      latest = await runStore.loadRun(run.runId);
+      if (!stopPending(latest)) throw paused.stopRace;
+    }
     if (stopPending(latest)) {
       if (inventoryCheckpoint(pipeline, latest))
         return settleInventoryCheckpoint(latest, lease);

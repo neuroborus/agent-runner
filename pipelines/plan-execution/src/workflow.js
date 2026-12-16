@@ -201,6 +201,7 @@ import {
   inventoryChangeRequestApplies,
   isRecord,
   isOutputDiagnostic,
+  needsCapabilityRediscovery,
   normalizeAdapterCapabilities,
   normalizeBootstrapArbitration,
   normalizeCandidateReviewResult,
@@ -4683,10 +4684,7 @@ ${instructions}`;
       !validationMigrationMayResume() ||
       current.pendingCommit?.status === "consumed" ||
       ["DONE", "FAILED", "CANCELED"].includes(current.workflowState) ||
-      (current.planContextVersion !== 0 &&
-        ![current.workerValidation, current.reviewerValidation].some(
-          (value) => value !== null && value.capabilityRequirements === null,
-        ))
+      !needsCapabilityRediscovery(current)
     )
       return false;
     if (current.resolvedSummary === null) {
