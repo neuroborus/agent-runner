@@ -18,6 +18,7 @@ import {
 } from "./process-facts/index.js";
 
 const FRAME_LIMIT = 256 * 1024;
+export const LISTING_LIMIT = 100_000;
 // UTF-8 bytes of one request before its LF, shared with the host script.
 const REQUEST_LIMIT = 262_144;
 // Default bounds in milliseconds; `timeouts` may only shorten them.
@@ -55,12 +56,15 @@ $Marshal = [Runtime.InteropServices.Marshal]
 $Zero = [IntPtr]::Zero
 $Invariant = [Globalization.CultureInfo]::InvariantCulture
 $RequestLimit = ${REQUEST_LIMIT}
+$FrameLimit = ${FRAME_LIMIT}
+$ListingLimit = ${LISTING_LIMIT}
+$DirectoryBufferSize = 32 * 1024
 
 # Documented x64 sizes, derived from their field layouts.
 $P = [IntPtr]::Size
 $Sizes = @{
   ObjectAttributes = 48; UnicodeString = 16; IoStatusBlock = 16
-  BasicInfo = 40; StandardInfo = 24; IdInfo = 24
+  BasicInfo = 40; StandardInfo = 24; IdInfo = 24; DirectoryNameOffset = 88
 }
 
 ${nativePrelude({ kernel32: KERNEL32_SIGNATURES, ntdll: NTDLL_SIGNATURES })}
@@ -103,6 +107,8 @@ Add-Operation 'open' @('kind', 'parent', 'name')
 Add-Operation 'open' @('kind', 'parent', 'name', 'testFault')
 Add-Operation 'metadata' @('parent', 'name')
 Add-Operation 'stat' @('anchor')
+Add-Operation 'list' @('anchor')
+Add-Operation 'list-next' @('cursor')
 Add-Operation 'release' @('anchor')
 Add-Operation 'verify' @()
 Add-Operation 'close' @()
@@ -113,17 +119,21 @@ $Escapes = @{ 34 = [char]34; 92 = [char]92; 47 = [char]47; 98 = [char]8; 102 = [
 # (the drive root's absolute NT name), its DOS path and its identity.
 $Anchors = [Collections.Generic.Dictionary[long, object]]::new()
 $Entries = [Collections.Generic.List[object]]::new()
+$Listings = [Collections.Generic.Dictionary[long, object]]::new()
 $Parse = @{ text = ''; length = 0; index = 0 }
 $Sequence = @{ next = [long]1; anchor = [long]1 }
 
 function Assert-Layout {
+  # FILE_ID_EXTD_DIR_INFO starts with six DWORDs, six LARGE_INTEGERs and FILE_ID_128.
+  $directoryNameOffset = 6 * 4 + 6 * 8 + 16
   if ($P -ne 8 -or
     (6 * $P) -ne $Sizes.ObjectAttributes -or
     (2 * $P) -ne $Sizes.UnicodeString -or
     (2 * $P) -ne $Sizes.IoStatusBlock -or
     (4 * 8 + 8) -ne $Sizes.BasicInfo -or
     (2 * 8 + 8) -ne $Sizes.StandardInfo -or
-    (8 + 16) -ne $Sizes.IdInfo) {
+    (8 + 16) -ne $Sizes.IdInfo -or
+    $directoryNameOffset -ne $Sizes.DirectoryNameOffset) {
     throw 'Unexpected x64 structure layout.'
   }
 }
@@ -149,6 +159,8 @@ function Send-Refusal($Id, [string]$Reason) {
 }
 
 function Close-Held {
+  foreach ($listing in $Listings.Values) { Close-Native $listing.handle }
+  $Listings.Clear()
   foreach ($entry in $Entries) { Close-Native $entry.handle }
   $Entries.Clear()
   $Anchors.Clear()
@@ -301,6 +313,11 @@ function Get-Leaf($Anchor) {
   return $Anchor.chain[$Anchor.chain.Count - 1]
 }
 
+function Get-Listing($Cursor) {
+  if ($Cursor -isnot [long] -or -not $Listings.ContainsKey($Cursor)) { throw 'Unknown listing cursor.' }
+  return $Listings[$Cursor]
+}
+
 # The keys must equal one of the operation's exact ordinal sets, the id must
 # be the next one in sequence, and every value must have its type and range.
 function Assert-Request($Request) {
@@ -337,7 +354,9 @@ function Assert-Request($Request) {
   }
   if ($Request.Contains('name')) { Assert-Component $Request['name'] }
   if ($Request.Contains('parent')) { $null = Get-Anchor $Request['parent'] 'directory' }
-  if ($Request.Contains('anchor')) { $null = Get-Anchor $Request['anchor'] $null }
+  if (Test-Same $operation 'list') { $null = Get-Anchor $Request['anchor'] 'directory' }
+  elseif ($Request.Contains('anchor')) { $null = Get-Anchor $Request['anchor'] $null }
+  if (Test-Same $operation 'list-next') { $null = Get-Listing $Request['cursor'] }
   if ($Request.Contains('testFault')) {
     $fault = $Request['testFault']
     if (-not (Test-Same $Request['kind'] 'file') -or -not (Test-Same $fault 'share-delete')) { throw 'Invalid test fault.' }
@@ -397,6 +416,21 @@ function Format-Count([long]$Value) {
   return $Value.ToString($Invariant)
 }
 
+function Format-FileId([IntPtr]$Pointer, [int]$Offset) {
+  # FILE_ID_128 is a little-endian integer; write its most significant digit first.
+  $bytes = [byte[]]::new(16)
+  $Marshal::Copy([IntPtr]::Add($Pointer, $Offset), $bytes, 0, 16)
+  [Array]::Reverse($bytes)
+  return [BitConverter]::ToString($bytes).Replace('-', '').ToLowerInvariant()
+}
+
+function Get-Kind([uint32]$Attributes) {
+  # FILE_ATTRIBUTE_REPARSE_POINT, then FILE_ATTRIBUTE_DIRECTORY.
+  if (($Attributes -band 0x400) -ne 0) { return 'reparse' }
+  if (($Attributes -band 0x10) -ne 0) { return 'directory' }
+  return 'file'
+}
+
 # Queries FileBasicInfo, FileStandardInfo and FileIdInfo and returns the
 # identity fields with the observation's wire JSON.
 function Get-Observation([IntPtr]$Handle) {
@@ -409,17 +443,9 @@ function Get-Observation([IntPtr]$Handle) {
     Read-Information $Handle 1 $standard $Sizes.StandardInfo
     Read-Information $Handle 18 $identity $Sizes.IdInfo
     $attributes = Read-UInt32 $basic 32
-    # FILE_ATTRIBUTE_REPARSE_POINT, then FILE_ATTRIBUTE_DIRECTORY.
-    if (($attributes -band 0x400) -ne 0) { $kind = 'reparse' }
-    elseif (($attributes -band 0x10) -ne 0) { $kind = 'directory' }
-    else { $kind = 'file' }
+    $kind = Get-Kind $attributes
     $volume = [BitConverter]::ToUInt64([BitConverter]::GetBytes($Marshal::ReadInt64($identity, 0)), 0).ToString('x16', $Invariant)
-    # FILE_ID_128 is a little-endian integer; write its most significant
-    # digit first.
-    $bytes = [byte[]]::new(16)
-    $Marshal::Copy([IntPtr]::Add($identity, 8), $bytes, 0, 16)
-    [Array]::Reverse($bytes)
-    $fileId = [BitConverter]::ToString($bytes).Replace('-', '').ToLowerInvariant()
+    $fileId = Format-FileId $identity 8
     $links = (Read-UInt32 $standard 16).ToString($Invariant)
     $json = '{"kind":"' + $kind + '","volume":"' + $volume + '","fileId":"' + $fileId +
       '","links":"' + $links + '","size":"' + (Format-Count ($Marshal::ReadInt64($standard, 8))) +
@@ -565,20 +591,133 @@ function Send-Metadata($Request) {
   Send-Line ('{"id":' + [string]$Request['id'] + ',"type":"metadata","observation":' + $observation + '}')
 }
 
+function Get-HeldObservation($Entry) {
+  $observation = Get-Observation $Entry.handle
+  if (-not (Test-Identity $Entry $observation) -or -not (Test-FinalPath $Entry.handle $Entry.path)) {
+    return $null
+  }
+  return $observation
+}
+
 function Send-Stat($Request) {
   $entry = Get-Leaf (Get-Anchor $Request['anchor'] $null)
-  $observation = Get-Observation $entry.handle
-  if (-not (Test-Identity $entry $observation) -or -not (Test-FinalPath $entry.handle $entry.path)) {
-    Send-Refusal $Request['id'] 'changed'
-    return
-  }
+  $observation = Get-HeldObservation $entry
+  if ($null -eq $observation) { Send-Refusal $Request['id'] 'changed'; return }
   Send-Line ('{"id":' + [string]$Request['id'] + ',"type":"stat","observation":' + $observation.json + '}')
+}
+
+function Remove-Listing([long]$Cursor) {
+  $listing = Get-Listing $Cursor
+  $null = $Listings.Remove($Cursor)
+  Close-Native $listing.handle
+}
+
+# Escape individual UTF-16 units outside safe ASCII, including lone surrogates.
+function Format-ListingName([string]$Name) {
+  return [Text.RegularExpressions.Regex]::Replace($Name, '[^\x20-\x7E]|["\\]', [Text.RegularExpressions.MatchEvaluator]{
+    param($Match)
+    return ('\u' + ([int]$Match.Value[0]).ToString('x4', $Invariant))
+  })
+}
+
+function Send-ListingPage($Id, [long]$Cursor, $Page, [string]$Observation) {
+  $json = '{"id":' + [string]$Id + ',"type":"page","cursor":' + [string]$Cursor +
+    ',"entries":[' + ($Page -join ',') + '],"observation":' + $Observation + '}'
+  # Every unit in this frame is ASCII, so Length is also its UTF-8 byte count.
+  if ($json.Length -gt $FrameLimit) { throw 'Listing page exceeds the frame limit.' }
+  Send-Line $json
+}
+
+function Send-Listing($Id, [long]$Cursor) {
+  $listing = Get-Listing $Cursor
+  $buffer = $Marshal::AllocHGlobal($DirectoryBufferSize)
+  try {
+    $zeros = [byte[]]::new($DirectoryBufferSize)
+    $header = $Sizes.DirectoryNameOffset
+    do {
+      $Marshal::Copy($zeros, 0, $buffer, $DirectoryBufferSize)
+      # FileIdExtdDirectoryRestartInfo for the first call, FileIdExtdDirectoryInfo thereafter.
+      $call = Invoke-Native GetFileInformationByHandleEx $listing.handle $listing.infoClass $buffer $DirectoryBufferSize
+      $listing.infoClass = 19
+      if ($call[0] -eq 0) {
+        # ERROR_NO_MORE_FILES
+        if ($call[1] -ne 18) { throw 'Directory information is unavailable.' }
+        Remove-Listing $Cursor
+        $terminal = Get-HeldObservation $listing.entry
+        if ($null -eq $terminal -or -not (Test-Same $terminal.json $listing.initial)) {
+          Send-Refusal $Id 'changed'
+        } else { Send-ListingPage $Id $Cursor @() $terminal.json }
+        return
+      }
+
+      $page = [Collections.Generic.List[string]]::new()
+      $offset = 0
+      do {
+        $remaining = $DirectoryBufferSize - $offset
+        if ($remaining -lt $header) { throw 'Truncated directory record.' }
+        $record = [IntPtr]::Add($buffer, $offset)
+        $next = Read-UInt32 $record 0
+        $nameLength = Read-UInt32 $record 60
+        if ($nameLength -lt 1 -or $nameLength -gt 510 -or ($nameLength % 2) -ne 0 -or
+          ($header + $nameLength) -gt $remaining -or
+          ($next -ne 0 -and (($next % 8) -ne 0 -or $next -lt ($header + $nameLength) -or $next -gt ($remaining - $header)))) {
+          throw 'Invalid directory record.'
+        }
+        $name = $Marshal::PtrToStringUni([IntPtr]::Add($record, $header), [int]($nameLength / 2))
+        if (-not (Test-Same $name '.') -and -not (Test-Same $name '..')) {
+          $listing.entryCount += 1
+          if ($listing.entryCount -gt $ListingLimit) {
+            Remove-Listing $Cursor
+            Send-Refusal $Id 'limit'
+            return
+          }
+          $kind = Get-Kind (Read-UInt32 $record 56)
+          $fileId = Format-FileId $record 72
+          $page.Add(('{"name":"' + (Format-ListingName $name) + '","kind":"' + $kind + '","fileId":"' + $fileId + '"}'))
+        }
+        $offset += [int]$next
+      } while ($next -ne 0)
+    } while ($page.Count -eq 0)
+    Send-ListingPage $Id $Cursor $page 'null'
+  } finally {
+    $Marshal::FreeHGlobal($buffer)
+  }
+}
+
+function Start-Listing($Request) {
+  $id = $Request['id']
+  $anchor = $Request['anchor']
+  $entry = Get-Leaf (Get-Anchor $anchor 'directory')
+  $initial = Get-HeldObservation $entry
+  if ($null -eq $initial) { Send-Refusal $id 'changed'; return }
+
+  # Reopen the held leaf itself with a new enumeration position.
+  $opened = Open-Native $entry '' $DirectoryAccess $ShareHeld ($OpenOptions -bor 0x1)
+  if ($null -eq $opened.handle) { throw 'Directory reopen failed.' }
+  $registered = $false
+  try {
+    if (Test-Identity $entry (Get-Observation $opened.handle)) {
+      # Use the initiating request id as the unique cursor for this listing.
+      $Listings.Add($id, @{
+        anchor = $anchor; entry = $entry; handle = $opened.handle; initial = $initial.json
+        infoClass = 20; entryCount = 0
+      })
+      $registered = $true
+    }
+  } finally {
+    if (-not $registered) { Close-Native $opened.handle }
+  }
+  if (-not $registered) { Send-Refusal $id 'changed'; return }
+  Send-Listing $id $id
 }
 
 # Closes only the entries that no other anchor's chain references.
 function Remove-Anchor($Request) {
   $id = $Request['anchor']
   $anchor = Get-Anchor $id $null
+  foreach ($cursor in @($Listings.Keys)) {
+    if ($Listings[$cursor].anchor -eq $id) { Remove-Listing $cursor }
+  }
   $null = $Anchors.Remove($id)
   foreach ($entry in $anchor.chain) {
     $entry.refs -= 1
@@ -618,6 +757,8 @@ function Invoke-Operation($Request) {
   if (Test-Same $operation 'open') { Open-Anchor $Request }
   elseif (Test-Same $operation 'metadata') { Send-Metadata $Request }
   elseif (Test-Same $operation 'stat') { Send-Stat $Request }
+  elseif (Test-Same $operation 'list') { Start-Listing $Request }
+  elseif (Test-Same $operation 'list-next') { Send-Listing $Request['id'] $Request['cursor'] }
   elseif (Test-Same $operation 'release') { Remove-Anchor $Request }
   else { Send-Verify $Request }
 }

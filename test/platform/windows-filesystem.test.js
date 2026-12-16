@@ -9,6 +9,7 @@ import {
   renameSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -22,6 +23,7 @@ import {
   parseAnchorPath,
 } from "../../src/platform/windows/filesystem.js";
 import {
+  LISTING_LIMIT,
   spawnFilesystemHost,
   startWindowsFilesystemHost,
 } from "../../src/platform/windows/filesystem-host.js";
@@ -481,8 +483,11 @@ function observeNativeHost(child) {
 }
 
 // Keep stdin open for the oversize probes so EOF cannot explain the refusal.
-async function exchangeRaw(input, eof = false) {
-  const host = observeNativeHost(spawnFilesystemHost());
+async function exchangeRaw(
+  input,
+  eof = false,
+  host = observeNativeHost(spawnFilesystemHost()),
+) {
   const { child } = host;
   try {
     const greeting = Promise.withResolvers();
@@ -833,6 +838,166 @@ test(
   },
 );
 
+test(
+  "fake filesystem listings decode bounded pages",
+  { skip: !windowsX64 },
+  async () => {
+    const directory = { ...OBSERVATION, kind: "directory", attributes: 16 };
+    const file = (name) => ({ name, kind: "file", fileId: OBSERVATION.fileId });
+    const page = (overrides) => ({
+      type: "page",
+      cursor: 9,
+      entries: [],
+      observation: directory,
+      ...overrides,
+    });
+    const more = (entries) => page({ entries, observation: null });
+    async function withListingHost(onList, run) {
+      const fake = readyHost((request, host) => {
+        const reply = (fields) =>
+          host.reply(line({ id: request.id, ...fields }));
+        switch (request.type) {
+          case "open":
+            return reply({
+              type: "anchor",
+              anchor: request.id,
+              observation: directory,
+            });
+          case "stat":
+            return reply({ type: "stat", observation: directory });
+          case "release":
+            return reply({ type: "released" });
+          case "close":
+            reply({ type: "closed" });
+            return host.exit(0);
+          default:
+            return onList(request, reply);
+        }
+      });
+      const filesystem = await openWindowsFilesystem({ spawn: fake.spawn });
+      try {
+        await run(await filesystem.openDirectory("C:\\"), fake, filesystem);
+      } finally {
+        await filesystem.close();
+        assert.deepEqual(await filesystem.retired, { verified: true });
+      }
+    }
+
+    const names = ["\ud800", "trailing.", ".claude", ".CLAUDE"];
+    const pages = [
+      more(names.slice(0, 2).map(file)),
+      more(names.slice(2).map(file)),
+      page(),
+    ];
+    await withListingHost(
+      (_, reply) => reply(pages.shift()),
+      async (anchor, fake) => {
+        const listing = await anchor.list();
+        assert.equal(listing.stats.isDirectory(), true);
+        assert.deepEqual(
+          listing.entries,
+          names.map((name) => ({
+            name,
+            admissible: name !== "trailing.",
+            kind: "file",
+            ino: 0xffffffffffffffff0000000000000001n,
+          })),
+        );
+        assert.ok(Object.isFrozen(listing));
+        assert.ok(Object.isFrozen(listing.entries));
+        assert.ok(listing.entries.every(Object.isFrozen));
+        assert.deepEqual(fake.requests.slice(1), [
+          { id: 2, type: "list", anchor: 1 },
+          { id: 3, type: "list-next", cursor: 9 },
+          { id: 4, type: "list-next", cursor: 9 },
+        ]);
+        await anchor.close();
+        await assert.rejects(anchor.list(), anchorFailure("closed"));
+        assert.equal(fake.requests.length, 5);
+      },
+    );
+
+    for (const [label, replies, reason] of [
+      [
+        "ordinal duplicate",
+        [more([file("x")]), page({ entries: [file("x")] })],
+        "changed",
+      ],
+      ["changed cursor", [more([file("x")]), page({ cursor: 10 })], "protocol"],
+      ["fractional cursor", [page({ cursor: 1.5 })], "protocol"],
+      ["negative cursor", [page({ cursor: -1 })], "protocol"],
+      ["empty nonterminal page", [more([])], "protocol"],
+      ["non-array entries", [page({ entries: {} })], "protocol"],
+      ["extra reply field", [page({ extra: null })], "protocol"],
+      ["file observation", [page({ observation: OBSERVATION })], "protocol"],
+      ...[
+        file(""),
+        file("."),
+        file(".."),
+        file("x".repeat(256)),
+        { ...file("x"), kind: "link" },
+        { ...file("x"), fileId: OBSERVATION.fileId.toUpperCase() },
+        { ...file("x"), extra: null },
+        { name: "x", kind: "file" },
+      ].map((entry) => [
+        "invalid entry",
+        [page({ entries: [entry] })],
+        "protocol",
+      ]),
+      ...["changed", "limit"].map((reason) => [
+        "host refusal",
+        [more([file("x")]), { type: "refused", reason }],
+        reason,
+      ]),
+    ]) {
+      const requestCount = 1 + replies.length;
+      await withListingHost(
+        (_, reply) => reply(replies.shift()),
+        async (anchor, fake) => {
+          await assert.rejects(anchor.list(), anchorFailure(reason), label);
+          assert.equal(replies.length, 0, label);
+          assert.equal(fake.requests.length, requestCount, label);
+          assert.equal(fake.killed, reason === "protocol", label);
+          if (reason !== "protocol")
+            assert.equal((await anchor.stat()).isDirectory(), true);
+        },
+      );
+    }
+
+    let sent = 0;
+    await withListingHost(
+      (_, reply) => {
+        const length = Math.min(2_500, LISTING_LIMIT + 1 - sent);
+        const entries = Array.from({ length }, () => file(String(sent++)));
+        reply(sent <= LISTING_LIMIT ? more(entries) : page({ entries }));
+      },
+      async (anchor, fake) => {
+        await assert.rejects(anchor.list(), anchorFailure("protocol"));
+        assert.equal(sent, LISTING_LIMIT + 1);
+        assert.equal(fake.killed, true);
+      },
+    );
+
+    const firstPage = Promise.withResolvers();
+    await withListingHost(
+      (_, reply) => firstPage.resolve(() => reply(more([file("x")]))),
+      async (anchor, fake, filesystem) => {
+        const sibling = await filesystem.openDirectory("C:\\sibling");
+        const pending = assert.rejects(anchor.list(), anchorFailure("closed"));
+        const sendPage = await firstPage.promise;
+        const closing = anchor.close();
+        sendPage();
+        await Promise.all([pending, closing]);
+        assert.equal((await sibling.stat()).isDirectory(), true);
+        assert.deepEqual(
+          fake.requests.slice(2).map(({ type }) => type),
+          ["list", "release", "stat"],
+        );
+      },
+    );
+  },
+);
+
 const renameRefused = (error) =>
   ["EACCES", "EBUSY", "EPERM"].includes(error?.code);
 
@@ -845,13 +1010,26 @@ async function withAnchorFixture(t, run) {
   );
   const hosts = [];
   const sessions = [];
-  const start = async (options) => {
+  const observe = (child) => {
+    const host = observeNativeHost(child);
+    hosts.push(host);
+    return host;
+  };
+  const start = async ({ beforeRequest, ...options } = {}) => {
     const filesystem = await openWindowsFilesystem({
       ...options,
       spawn: (...args) => {
-        const host = observeNativeHost(spawnChild(...args));
-        hosts.push(host);
-        return host.child;
+        const { child } = observe(spawnChild(...args));
+        if (beforeRequest) {
+          const write = child.stdin.write.bind(child.stdin);
+          let bootstrap = true;
+          child.stdin.write = (chunk, ...args) => {
+            if (bootstrap) bootstrap = false;
+            else beforeRequest(JSON.parse(chunk).type);
+            return write(chunk, ...args);
+          };
+        }
+        return child;
       },
     });
     sessions.push(filesystem);
@@ -859,7 +1037,12 @@ async function withAnchorFixture(t, run) {
   };
   let completed = false;
   try {
-    await run({ root, path: (...names) => win32.join(root, ...names), start });
+    await run({
+      root,
+      path: (...names) => win32.join(root, ...names),
+      start,
+      raw: (input) => exchangeRaw(input, false, observe(spawnFilesystemHost())),
+    });
     completed = true;
   } finally {
     let verified = true;
@@ -874,7 +1057,8 @@ async function withAnchorFixture(t, run) {
         verified = false;
       }
     }
-    if (verified) rmSync(root, { recursive: true, force: true });
+    if (verified)
+      rmSync(win32.toNamespacedPath(root), { recursive: true, force: true });
     else {
       t.diagnostic(`Retained fixture with unverified retirement: ${root}`);
       if (completed) assert.fail("Host retirement was not verified.");
@@ -1114,9 +1298,100 @@ test("Windows anchors retire their handles", { skip: !windowsX64 }, (t) =>
 );
 
 test(
+  "Windows anchors list directories through held handles",
+  { skip: !windowsX64 },
+  (t) =>
+    withAnchorFixture(t, async ({ root, path, start }) => {
+      mkdirSync(path("empty"));
+      mkdirSync(path("wide"));
+      writeFileSync(path("original.txt"), "original");
+      writeFileSync(path("original.txt:extra"), "stream");
+      linkSync(path("original.txt"), path("linked.txt"));
+      symlinkSync(path("empty"), path("junction"), "junction");
+      const trailing = win32.toNamespacedPath(path("trailing."));
+      writeFileSync(trailing, "exact name");
+
+      const names = Array.from({ length: 150 }, (_, index) =>
+        String(index).padStart(3, "0").padEnd(200, "x"),
+      );
+      for (const name of names) writeFileSync(path("wide", name), "");
+
+      let continuations = 0;
+      const filesystem = await start({
+        beforeRequest(type) {
+          if (type === "list-next") continuations += 1;
+        },
+      });
+      const base = await filesystem.openDirectory(root);
+      const { entries, stats } = await base.list();
+      const byName = new Map(entries.map((entry) => [entry.name, entry]));
+      assert.deepEqual([...byName.keys()].sort(), [
+        "empty",
+        "junction",
+        "linked.txt",
+        "original.txt",
+        "trailing.",
+        "wide",
+      ]);
+      const original = await base.openFile("original.txt");
+      const originalStats = await original.stat();
+      assert.equal(stats.dev, originalStats.dev);
+      assert.equal(byName.get("original.txt").kind, "file");
+      assert.equal(byName.get("original.txt").ino, originalStats.ino);
+      assert.equal(byName.get("linked.txt").ino, originalStats.ino);
+      assert.equal(byName.get("empty").kind, "directory");
+      assert.equal(byName.get("junction").kind, "reparse");
+      assert.equal(byName.get("trailing.").admissible, false);
+      await assert.rejects(
+        base.openDirectory("junction"),
+        anchorFailure("reparse-point"),
+      );
+      await assert.rejects(base.openFile("trailing."), anchorFailure("path"));
+
+      const empty = await base.openDirectory("empty");
+      assert.deepEqual((await empty.list()).entries, []);
+      const wide = await base.openDirectory("wide");
+      const before = continuations;
+      const expected = await wide.list();
+      assert.ok(continuations - before >= 2);
+      assert.deepEqual(expected.entries.map(({ name }) => name).sort(), names);
+      const [first, second] = await Promise.all([wide.list(), wide.list()]);
+      assert.deepEqual(first.entries, expected.entries);
+      assert.deepEqual(second.entries, expected.entries);
+      await filesystem.verify();
+      await filesystem.close();
+      unlinkSync(trailing);
+    }),
+);
+
+test(
+  "Windows listings refuse an observed directory change",
+  { skip: !windowsX64 },
+  (t) =>
+    withAnchorFixture(t, async ({ root, path, start }) => {
+      writeFileSync(path("before.txt"), "before");
+      let added = false;
+      const filesystem = await start({
+        beforeRequest(type) {
+          if (type !== "list-next" || added) return;
+          writeFileSync(path("added.txt"), "added");
+          added = true;
+        },
+      });
+      const base = await filesystem.openDirectory(root);
+      await assert.rejects(base.list(), anchorFailure("changed"));
+      assert.equal(added, true);
+      assert.deepEqual(
+        (await base.list()).entries.map(({ name }) => name).sort(),
+        ["added.txt", "before.txt"],
+      );
+    }),
+);
+
+test(
   "the Windows filesystem host refuses malformed anchor fields before acting",
   { skip: !windowsX64 },
-  async () => {
+  async (t) => {
     const open = (fields) => line({ id: 1, type: "open", ...fields });
     const drive = { kind: "directory", drive: "C", components: [] };
     const inputs = [
@@ -1136,6 +1411,7 @@ test(
       open({ kind: "directory", parent: "1", name: "x" }),
       open({ kind: "directory", parent: 1, name: "x" }),
       open({ ...drive, testFault: "share-delete" }),
+      line({ id: 1, type: "list-next", cursor: 9 }),
     ];
     for (let offset = 0; offset < inputs.length; offset += 4) {
       const results = await Promise.allSettled(
@@ -1156,5 +1432,29 @@ test(
       if (failures.length > 0)
         throw new AggregateError(failures, "Native anchor cases failed.");
     }
+
+    await withAnchorFixture(t, async ({ root, path, raw }) => {
+      writeFileSync(path("notes.txt"), "notes");
+      const components = root.slice(3).split("\\");
+      const drive = root[0].toUpperCase();
+      for (const [kind, names, extra] of [
+        ["file", [...components, "notes.txt"], {}],
+        ["directory", components, { extra: null }],
+      ]) {
+        const { output, code } = await raw(
+          open({ kind, drive, components: names }) +
+            line({ id: 2, type: "list", anchor: 1, ...extra }),
+        );
+        const frames = output.trimEnd().split("\n").map(JSON.parse);
+        assert.equal(frames.length, 3);
+        const [ready, anchor, failed] = frames;
+        assert.equal(code, 2);
+        assert.deepEqual(ready, READY);
+        assert.equal(anchor.type, "anchor");
+        assert.equal(anchor.anchor, 1);
+        assert.equal(anchor.observation.kind, kind);
+        assert.deepEqual(failed, { type: "failed", reason: "protocol" });
+      }
+    });
   },
 );

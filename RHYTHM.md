@@ -7,6 +7,17 @@ remain in the owning documentation.
 
 ## 2026-12-16
 
+- **Windows directory anchors list through separate held handles.** Each
+  listing has its own enumeration position, bounded pages and a terminal
+  observation matched to the one taken before enumeration. It preserves
+  exact UTF-16 names and reports FileIds without opening children. Callers
+  use the existing opens to admit and bind a listed entry, and can relist
+  and compare when their inventory needs additional stability evidence.
+  The prior native ACCEPT receipts remain bound to `79c0c5e`, `d32433a` and
+  `24d2ed8` with 62/58/4, 8/7/1 and 20/19/1 tests/passes/skips respectively.
+  The new native receipt is pending for the resulting commit SHA.
+  [Windows filesystem anchors](docs/architecture/windows-platform.md#windows-filesystem-anchors)
+
 - **Windows paths can anchor to held NTFS handle identities.** A private
   client over the filesystem host walks a drive-rooted path one component at a
   time with parent-relative `NtCreateFile` opens. It holds every handle in the

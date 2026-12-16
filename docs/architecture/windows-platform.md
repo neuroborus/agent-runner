@@ -400,7 +400,8 @@ script's prelude holds the kernel32 `IsWow64Process2`, `CloseHandle`,
 `GetVolumeInformationByHandleW` stubs and the ntdll `NtCreateFile` stub. After
 the architecture check, the host asserts the documented x64 sizes of
 `OBJECT_ATTRIBUTES`, `UNICODE_STRING`, `IO_STATUS_BLOCK`, `FILE_BASIC_INFO`,
-`FILE_STANDARD_INFO` and `FILE_ID_INFO`.
+`FILE_STANDARD_INFO` and `FILE_ID_INFO`, and the 88-byte `FileName` offset
+of `FILE_ID_EXTD_DIR_INFO`.
 
 The host's first frame is `{"type":"ready","build":…}` or a refusal in the
 bootstrap's exact four-field shape
@@ -491,7 +492,7 @@ the adapter index or any product path imports it.
 `openWindowsFilesystem({ signal, spawn, timeouts })` starts a host session and
 returns `openDirectory(path)`, `openFile(path, options)`, `verify()`, `close()`
 and `retired`; `close()` and `retired` are the session's own. A directory
-anchor offers `stat()`, `openDirectory(name)`, `openFile(name, options)`,
+anchor offers `stat()`, `list()`, `openDirectory(name)`, `openFile(name, options)`,
 `metadata(name)` and `close()`. A file anchor offers `stat()` and `close()`.
 `options` accepts only the test-only `testFault: "share-delete"`, a closed set
 like the Job launcher's `testFailure`. It adds `FILE_SHARE_DELETE` to that one
@@ -542,6 +543,11 @@ reply expectation to the session:
   name, or refuses with `denied`.
 - `{id,type:"stat",anchor}` replies `{id,type:"stat",observation}` or refuses
   with `changed`.
+- `{id,type:"list",anchor}` starts a listing on a live directory anchor.
+  `{id,type:"list-next",cursor}` continues a live listing. Both reply
+  `{id,type:"page",cursor,entries,observation}` or refuse with `changed` or
+  `limit`. Nonterminal pages contain entries and a null observation. The
+  terminal page carries a directory observation and can be empty.
 - `{id,type:"release",anchor}` replies only `{id,type:"released"}`.
 - `{id,type:"verify"}` replies `{id,type:"verified"}` or refuses with
   `changed`.
@@ -550,10 +556,11 @@ The host checks every value before any native call and compares strings
 ordinally, so ignorable code units such as U+0000 never match: `kind` is the
 string `directory` or `file`; `drive` is one letter `A`–`Z`; `components` is an
 actual array of strings, never a scalar, each passing the grammar; `name`
-passes the grammar; `parent` is an integer naming a live directory anchor;
-`anchor` is an integer naming a live anchor; and `testFault` requires `kind`
-`file` and is exactly `share-delete`. A violation is the fatal `protocol` failure above. A
-refusal is a `{id,type:"refused",reason}` reply that leaves the host running
+passes the grammar; `parent` names a live directory anchor; `anchor` names a
+live anchor of the required kind; `cursor` names a live listing. The last
+three values are integers. The `testFault` value is exactly `share-delete`
+and requires `kind` `file`. A violation is the fatal `protocol` failure above.
+A refusal is a `{id,type:"refused",reason}` reply that leaves the host running
 and its exit code unchanged. Dispatch runs in its own `try`, and each
 operation releases its temporary handles in a `finally`. Any exception during
 dispatch, including invalid native observation data or an unexpected native
@@ -621,6 +628,49 @@ missing name. A reparse leaf reports `isReparsePoint()` true and every other
 predicate false, without the reparse point being followed. Hard links are
 reported, not refused.
 
+`list()` applies the same checks as `stat()` and records the initial
+observation. It uses `NtCreateFile` with the held directory as `RootDirectory`,
+an empty relative name and the held directory's access, sharing and options
+to obtain a separate enumeration handle. The new handle must match the held
+directory's volume and FileId. Each cursor owns its enumeration position and
+handle, so overlapping listings can advance independently.
+
+The host calls `GetFileInformationByHandleEx` with
+`FileIdExtdDirectoryRestartInfo` (20) for the first page and
+`FileIdExtdDirectoryInfo` (19) thereafter, zeroing a 32 KiB buffer before each
+call. Each 88-byte record header and its even, 1–510-byte UTF-16 name must
+fit inside the buffer. A nonzero next offset must be 8-byte aligned, span
+the header and name, and leave the next header inside the buffer. Malformed
+records and native errors other than `ERROR_NO_MORE_FILES` (18) are fatal
+`protocol`. The host skips exactly `.` and `..` by ordinal comparison and
+advances through batches that contain no usable entries. It emits each long
+name, attribute-derived `kind` and 32-digit lowercase `fileId` without opening
+children. Reparse attributes take precedence over directory attributes. JSON
+escapes preserve quotes, backslashes, controls and each surrogate code unit
+within the 256 KiB frame limit. The host refuses `limit` beyond 100,000 entries.
+
+At EOF the host repeats the held identity and final-path checks and requires
+the exact initial observation JSON, or refuses `changed`. This comparison
+provides evidence at the two observation instants. Callers that need a
+stable inventory must relist and compare in their owning capability. The
+host retires the cursor and handle on completion, refusal, anchor release,
+host close, EOF or failure. Before each request the client checks anchor
+closure and session acceptance, so a close between pages stops continuation
+locally with `closed`.
+
+The client requires exact page and entry fields, one stable nonnegative
+safe-integer cursor, names of 1–255 UTF-16 units excluding `.` and `..`, the
+three observation kinds, valid FileIds, the running entry limit and a
+terminal directory observation. Invalid frames are fatal `protocol`. After
+the terminal page, an ordinal duplicate name refuses `changed`. Case-distinct
+names and hard links are retained. The result is a frozen `{ stats, entries }`
+with frozen `{ name, admissible, kind, ino }` entries. `ino` uses the listed
+FileId and `admissible` reports only the shared component grammar. Callers
+use `openDirectory()` or `openFile()` for native admission, including reparse,
+volume and final-path checks, and compare the opened anchor's `stat().ino`
+with the listed `ino` to bind the entry. `metadata(name)` remains the
+no-follow observation of a single admissible name.
+
 `verify()` runs two separate steps over every held component. The held-object
 step re-queries each handle and requires the recorded FileId, volume,
 non-reparse state and link count; the final path is deliberately not part of
@@ -630,7 +680,7 @@ parent, the drive root through `\??\X:\`, with the same probe as
 the same volume and FileId. Any difference, or a missing name, refuses with
 `changed`. That refusal is not fatal, and the session stays usable.
 
-Enumeration, content reads and content observations, ADS coverage, and
-workspace or Git wiring remain deferred, and product admission stays closed.
+Content reads, ADS coverage, and Workspace or Git integration remain deferred,
+and product admission stays closed.
 Operator acceptance is the
 [Windows filesystem anchor acceptance](../testing/native-acceptance.md#windows-filesystem-anchor-acceptance).

@@ -3,7 +3,11 @@
 // name cannot be deleted or renamed away, and it reports identities that
 // `verify()` can rebind to their names. The adapter index does not export it,
 // and it has no product consumer.
-import { anchorError, startWindowsFilesystemHost } from "./filesystem-host.js";
+import {
+  anchorError,
+  LISTING_LIMIT,
+  startWindowsFilesystemHost,
+} from "./filesystem-host.js";
 
 const RESERVED_DEVICE =
   /^(?:CON|PRN|AUX|NUL|COM[1-9\u00b9\u00b2\u00b3]|LPT[1-9\u00b9\u00b2\u00b3])$/iu;
@@ -39,18 +43,21 @@ const OPEN_REFUSALS = Object.freeze([
 const TEST_FAULTS = new Set(["share-delete"]);
 
 // One path component, under the grammar the host's Assert-Component shares.
+function isComponent(value) {
+  return (
+    typeof value === "string" &&
+    value.length >= 1 &&
+    value.length <= 255 &&
+    value !== "." &&
+    value !== ".." &&
+    !FORBIDDEN.test(value) &&
+    !/[. ]$/u.test(value) &&
+    !RESERVED_DEVICE.test(value.split(".")[0].replace(/ +$/u, ""))
+  );
+}
+
 export function assertComponent(value) {
-  if (
-    typeof value !== "string" ||
-    value.length < 1 ||
-    value.length > 255 ||
-    value === "." ||
-    value === ".." ||
-    FORBIDDEN.test(value) ||
-    /[. ]$/u.test(value) ||
-    RESERVED_DEVICE.test(value.split(".")[0].replace(/ +$/u, ""))
-  )
-    throw anchorError("path");
+  if (!isComponent(value)) throw anchorError("path");
 }
 
 // A drive-rooted `X:\` path with `\` separators; the drive is sent uppercase.
@@ -106,6 +113,33 @@ export function decodeObservation(value) {
     isDirectory: () => kind === "directory",
     isFile: () => kind === "file",
     isReparsePoint: () => kind === "reparse",
+  });
+}
+
+function decodeListingEntry(entry) {
+  if (
+    entry === null ||
+    typeof entry !== "object" ||
+    Array.isArray(entry) ||
+    Object.keys(entry).length !== 3 ||
+    !Object.hasOwn(entry, "name") ||
+    !Object.hasOwn(entry, "kind") ||
+    !Object.hasOwn(entry, "fileId") ||
+    typeof entry.name !== "string" ||
+    entry.name.length < 1 ||
+    entry.name.length > 255 ||
+    entry.name === "." ||
+    entry.name === ".." ||
+    !KINDS.has(entry.kind) ||
+    !hex(entry.fileId, 32)
+  )
+    throw anchorError("protocol");
+  const { name, kind, fileId } = entry;
+  return Object.freeze({
+    name,
+    admissible: isComponent(name),
+    kind,
+    ino: BigInt(`0x${fileId}`),
   });
 }
 
@@ -182,6 +216,48 @@ export async function openWindowsFilesystem({ signal, spawn, timeouts } = {}) {
     if (kind === "file") return Object.freeze({ stat, close });
     return Object.freeze({
       stat,
+      async list() {
+        const entries = [];
+        const names = new Set();
+        let cursor = null;
+        const expectation = {
+          reply: "page",
+          fields: ["cursor", "entries", "observation"],
+          refusals: ["changed", "limit"],
+          decode: ({ cursor: next, entries: page, observation }) => {
+            if (
+              !Number.isSafeInteger(next) ||
+              next < 0 ||
+              (cursor !== null && next !== cursor) ||
+              !Array.isArray(page) ||
+              (observation === null && page.length === 0) ||
+              entries.length + page.length > LISTING_LIMIT
+            )
+              throw anchorError("protocol");
+            cursor = next;
+            const stats =
+              observation === null ? null : decodeObservation(observation);
+            if (stats !== null && !stats.isDirectory())
+              throw anchorError("protocol");
+            for (const value of page) {
+              const entry = decodeListingEntry(value);
+              entries.push(entry);
+              names.add(entry.name);
+            }
+            return stats;
+          },
+        };
+        let stats;
+        do {
+          assertOpen(state.closing !== null);
+          stats =
+            cursor === null
+              ? await host.request("list", { anchor: id }, expectation)
+              : await host.request("list-next", { cursor }, expectation);
+        } while (stats === null);
+        if (names.size !== entries.length) throw anchorError("changed");
+        return Object.freeze({ stats, entries: Object.freeze(entries) });
+      },
       async openDirectory(name) {
         assertOpen(state.closing !== null);
         assertComponent(name);

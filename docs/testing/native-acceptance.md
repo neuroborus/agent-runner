@@ -310,6 +310,7 @@ Every case is a required pass:
   `Windows anchor observations decode native evidence losslessly`.
 - `fake filesystem host decodes replies before settling them` and
   `fake filesystem anchors refuse oversized and closed calls locally`.
+- `fake filesystem listings decode bounded pages`.
 - `Windows anchors allow the root and descendants`,
   `Windows anchor requests settle in order`,
   `Windows anchors refuse aliases`,
@@ -318,16 +319,19 @@ Every case is a required pass:
   `Windows anchors detect a rebound name`,
   `Windows anchors retire their handles` and
   `the Windows filesystem host refuses malformed anchor fields before acting`.
+- `Windows anchors list directories through held handles` and
+  `Windows listings refuse an observed directory change`.
 
 ACCEPT requires a successful preflight, zero failures and only the intentional
 skip of `the Windows filesystem host refuses off Windows x64 before spawn`, so
-the expected summary is 20 tests, 19 passes and 1 skip. Any other skip or
+the expected summary is 23 tests, 22 passes and 1 skip. Any other skip or
 failure is REJECT. Anchor fixtures live under the real path of the temporary
-directory and are removed only after the host's retirement is verified. Report a retained fixture as unproven
-retirement and leave it in place. An unrun suite is NOT_RUN. Record a receipt
-with the full verified SHA as `revision`, the Node version, the platform proof,
-the OS build, the required-pass result, the summary counts, the expected skip,
-the exit status, cleanup and the outcome.
+directory and are removed only after the host's retirement is verified.
+Report a retained fixture as unproven retirement and leave it in place.
+An unrun suite is NOT_RUN. Record a receipt with the full verified SHA as
+`revision`, the Node version, the platform proof, the OS build, the
+required-pass result, the summary counts, the expected skip, the exit status,
+cleanup and the outcome.
 
 For a plan-execution run, bind an
 [after-current-commit pause](../../pipelines/plan-execution/docs/operator-stops.md)
