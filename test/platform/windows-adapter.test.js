@@ -18,7 +18,10 @@ import { launchJobProcess } from "../../src/platform/windows/job-launch.js";
 import { createWindowsOwnedProcesses } from "../../src/platform/windows/owned-process.js";
 import * as facts from "../../src/platform/windows/process-facts/index.js";
 import {
+  BOOTSTRAP_SCRIPT,
   IDENTITY_SCRIPT,
+  kernel32Prelude,
+  nativePrelude,
   resolveWindowsDirectory,
 } from "../../src/platform/windows/process-facts/powershell.js";
 import {
@@ -218,6 +221,50 @@ test("the Windows reader requires native AMD64 before reading boot evidence", ()
     IDENTITY_SCRIPT,
     /function Get-BootSequence \{\s+if \(-not \(Test-NativeX64\)\) \{ return \$null \}\s+\$shared = /u,
   );
+});
+
+test("the native prelude binds each library to its own DLL and type", () => {
+  const close = { CloseHandle: ["B", "H"] };
+  const prelude = nativePrelude({
+    kernel32: close,
+    ntdll: { NtClose: ["D", "H"] },
+  });
+  // Each signature sits in its own library's entry and binds that DLL.
+  assert.match(
+    prelude,
+    /@\{ type = 'AgentRunnerJobHost\.Kernel32'; dll = 'kernel32\.dll'; signatures = \[ordered\]@\{\s+CloseHandle = @\(\$B, \$H\)\s+\} \}/u,
+  );
+  assert.match(
+    prelude,
+    /@\{ type = 'AgentRunnerJobHost\.Ntdll'; dll = 'ntdll\.dll'; signatures = \[ordered\]@\{\s+NtClose = @\(\$D, \$H\)\s+\} \}/u,
+  );
+  assert.equal(kernel32Prelude(close), nativePrelude({ kernel32: close }));
+  // Both hosts share the bootstrap and its exact language-mode refusal.
+  assert.equal(facts.BOOTSTRAP_SCRIPT, BOOTSTRAP_SCRIPT);
+  assert.equal(facts.nativePrelude, nativePrelude);
+  assert.ok(
+    BOOTSTRAP_SCRIPT.includes(
+      `Write-Output '{"type":"refused","stage":"host","error":0,"reason":"language-mode"}'`,
+    ),
+  );
+});
+
+test("the native prelude refuses unknown libraries, invalid signatures and repeated names", () => {
+  for (const libraries of [
+    { user32: { CloseHandle: ["B", "H"] } },
+    { toString: { CloseHandle: ["B", "H"] } },
+    { kernel32: { "Close-Handle": ["B", "H"] } },
+    { kernel32: { CloseHandle: ["B", "Q"] } },
+    { kernel32: { CloseHandle: ["B"] } },
+    { kernel32: { CloseHandle: ["B", , "H"] } },
+    { kernel32: { CloseHandle: ["B", "V"] } },
+    { kernel32: { CloseHandle: "BH" } },
+    {
+      kernel32: { CloseHandle: ["B", "H"] },
+      ntdll: { closehandle: ["D", "H"] },
+    },
+  ])
+    assert.throws(() => nativePrelude(libraries), TypeError);
 });
 
 test("the Windows identity reader redacts a spawn failure without pipes", async () => {

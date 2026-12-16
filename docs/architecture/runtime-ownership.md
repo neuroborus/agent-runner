@@ -236,8 +236,11 @@ host script arrives over stdin and never touches disk. Its kernel32 stubs are
 attributes (`SetLastError`, Unicode, exact spelling, preserved signatures). One
 wrapper reads the last Win32 error right after each call, and the script asserts
 the documented x64 structure sizes. The host binding, the strict duplicate-key
-frame parser and the stub prelude live in the standard-library
-`process-facts/powershell.js`, shared with the identity reader.
+frame parser, the generic stdin-script bootstrap and the per-library stub
+prelude live in the standard-library `process-facts/powershell.js`, shared
+with the identity reader. The prelude emits one stub type per allowlisted
+library (`kernel32`, `ntdll`) in one dynamic module, binds each to its own DLL
+and refuses a name repeated in any letter case.
 
 The bootstrap's first statement refuses any language mode other than
 `FullLanguage` with a sole `refused` frame at stage `host` with reason

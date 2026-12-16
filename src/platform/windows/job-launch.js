@@ -12,13 +12,13 @@ import { connect as connectPipe } from "node:net";
 
 import { createOwnershipDiagnostic } from "../ownership-diagnostic.js";
 import {
-  BOOTSTRAP_SCRIPT,
   HOST_SCRIPT,
   JOB_LIMIT_FLAGS,
   MAX_JOB_MEMBERS,
   TERMINATION_CODE,
 } from "./job-host.js";
 import {
+  BOOTSTRAP_SCRIPT,
   parseFrame,
   resolveWindowsPowerShell,
   windowsProcessIdentity,

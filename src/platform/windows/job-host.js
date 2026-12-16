@@ -1,9 +1,10 @@
 // Fixed Windows PowerShell 5.1 sources for the private Job Object launcher.
-// `job-launch.js` is their only consumer: it passes the bootstrap through
-// -EncodedCommand and the host script over stdin, so neither is written to
-// disk. The host emits its kernel32 P/Invoke stubs in memory through the
-// shared prelude, compiles no C# and loads no file. It reads the shared boot
-// evidence but no System-process time, and offers no recovery entry point.
+// `job-launch.js` is their only consumer: it passes the shared bootstrap
+// through -EncodedCommand and the host script over stdin, so neither is
+// written to disk. The host emits its kernel32 P/Invoke stubs in memory
+// through the shared prelude, compiles no C# and loads no file. It reads the
+// shared boot evidence but no System-process time, and offers no recovery
+// entry point.
 // Its stdin and stdout carry only control frames; a stream launch's payload
 // bytes use separate host-created named pipes.
 import {
@@ -45,34 +46,6 @@ export const TERMINATION_CODE = 0x4a4f4221;
 // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION
 export const JOB_LIMIT_FLAGS = 0x2400;
 export const MAX_JOB_MEMBERS = 64;
-
-// The language-mode check runs first and touches no .NET type. Every later
-// error, including a .NET method exception, exits with status 2.
-export const BOOTSTRAP_SCRIPT = String.raw`
-if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
-  Write-Output '{"type":"refused","stage":"host","error":0,"reason":"language-mode"}'
-  exit 0
-}
-$ErrorActionPreference = 'Stop'
-$ProgressPreference = 'SilentlyContinue'
-$WarningPreference = 'SilentlyContinue'
-$code = 2
-try {
-  $encoding = [Text.UTF8Encoding]::new($false, $true)
-  $reader = [IO.StreamReader]::new([Console]::OpenStandardInput(), $encoding, $false)
-  $writer = [IO.StreamWriter]::new([Console]::OpenStandardOutput(), $encoding)
-  $writer.NewLine = [string][char]10
-  $source = $reader.ReadLine()
-  if ($null -eq $source) { throw 'Missing host script.' }
-  $state = @{ code = 2 }
-  $hostScript = [ScriptBlock]::Create($encoding.GetString([Convert]::FromBase64String($source)))
-  $null = & $hostScript $reader $writer $encoding $state
-  $code = $state.code
-} catch {
-  exit 2
-}
-exit $code
-`.trim();
 
 // The host creates no job or process until the parent confirms the ready
 // frame it received. The .NET console stream can hide broken-pipe write

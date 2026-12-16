@@ -1,6 +1,7 @@
 // Standard-library-only Windows process facts behind the startup facade.
 // Importing it does no work; a bounded inbox PowerShell reader starts only
-// when an identity is requested.
+// when an identity is requested. It also re-exports the host binding and
+// script fragments shared by the process-facts reader and Windows hosts.
 import { spawn } from "node:child_process";
 
 import {
@@ -12,7 +13,9 @@ import {
 
 export {
   BOOT_SEQUENCE_SCRIPT,
+  BOOTSTRAP_SCRIPT,
   kernel32Prelude,
+  nativePrelude,
   parseFrame,
   parseWindowsBootId,
   resolveWindowsDirectory,
