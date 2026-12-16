@@ -39,7 +39,18 @@ function within(parent, path) {
   );
 }
 
+function isSameDirectory(before, after) {
+  return (
+    after.isDirectory() &&
+    before.dev === after.dev &&
+    before.ino === after.ino &&
+    before.birthtimeNs === after.birthtimeNs &&
+    before.nlink === after.nlink
+  );
+}
+
 export const workspaceInspection = Object.freeze({
   openSession: openWindowsFilesystem,
+  isSameDirectory,
   paths: Object.freeze({ rawPath, location, parts, within }),
 });

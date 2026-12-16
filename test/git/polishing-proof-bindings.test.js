@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
 import filesystem from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
@@ -11,6 +12,42 @@ import {
   bindMembership,
   createProofBindings,
 } from "../../src/git/proof-bindings.js";
+import { createWindowsGitFixture, windowsX64 } from "./windows-fixture.js";
+
+test(
+  "Windows Git rejects retained index and ref byte drift",
+  { skip: !windowsX64 },
+  async (t) => {
+    const { repositoryPath, observe, service } =
+      await createWindowsGitFixture(t);
+    const paths = ["index", "refs/heads/main"].map((name) =>
+      join(repositoryPath, ".git", name),
+    );
+    for (const path of paths) {
+      const original = await filesystem.readFile(path);
+      const changed = Buffer.from(original);
+      changed[0] = original[0] === 0x61 ? 0x62 : 0x61;
+      let branchQueries = 0;
+      await assert.rejects(
+        observe(
+          () => service.inspectHead({ projectPath: repositoryPath }),
+          ({ type, name }) => {
+            if (
+              type === "query-routing-name" &&
+              name === "main" &&
+              ++branchQueries === 2
+            )
+              writeFileSync(path, changed, { flag: "r+" });
+          },
+        ),
+        { code: "ERR_GIT_SNAPSHOT_RACE" },
+      );
+      assert.equal(branchQueries, 2);
+      assert.deepEqual(await filesystem.readFile(path), changed);
+      await filesystem.writeFile(path, original);
+    }
+  },
+);
 
 test("the retained proof rereads index and worktree bytes even when metadata matches", async (t) => {
   const root = await filesystem.mkdtemp(join(tmpdir(), "agent-runner-proof-"));
