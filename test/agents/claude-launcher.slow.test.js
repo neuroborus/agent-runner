@@ -419,13 +419,73 @@ test("rejects unauthenticated and invalid fallback arguments before execution", 
     {
       access: "workspace-write",
       name: "tmpfs-on-missing",
-      stage: "mount_tmpfs_missing",
+      stage: "mount_tmpfs_out_out",
       transform({ argumentsList }) {
         argumentsList.splice(
           argumentsList.indexOf("--dev"),
           0,
           "--tmpfs",
           missingTmpfsTarget,
+        );
+      },
+    },
+    {
+      access: "workspace-write",
+      name: "tmpfs-in-accepted-tmpfs",
+      stage: "mount_tmpfs_in_tmpfs",
+      transform({ argumentsList }) {
+        argumentsList.splice(
+          argumentsList.indexOf("--dev"),
+          0,
+          "--tmpfs",
+          "/etc",
+          "--tmpfs",
+          join("/etc", basename(missingTmpfsTarget)),
+        );
+      },
+    },
+    {
+      access: "workspace-write",
+      name: "tmpfs-in-device-tree",
+      stage: "mount_tmpfs_priv_priv",
+      transform({ argumentsList }) {
+        argumentsList.splice(
+          argumentsList.indexOf("--dev"),
+          0,
+          "--tmpfs",
+          join("/dev", basename(missingTmpfsTarget)),
+        );
+      },
+    },
+    {
+      access: "workspace-write",
+      name: "tmpfs-through-private-alias",
+      stage: "mount_tmpfs_priv_out",
+      async transform({ argumentsList, environment }) {
+        // The missing leaf lies beneath the real /etc reached through the alias.
+        const alias = join(environment.TMPDIR, "claude-alias");
+        await symlink("/", alias);
+        argumentsList.splice(
+          argumentsList.indexOf("--dev"),
+          0,
+          "--tmpfs",
+          join(alias, "etc", basename(missingTmpfsTarget)),
+        );
+      },
+    },
+    {
+      access: "workspace-write",
+      name: "tmpfs-through-protected-alias",
+      stage: "mount_tmpfs_priv_prot",
+      async transform({ argumentsList, environment }) {
+        // The canonical target lies in the workspace, so it is not discarded.
+        const alias = join(environment.TMPDIR, "claude-project");
+        await symlink(projectRoot, alias);
+        argumentsList.splice(
+          argumentsList.indexOf("--dev"),
+          0,
+          "--tmpfs",
+          join(alias, basename(projectPath), basename(missingTmpfsTarget)),
         );
       },
     },

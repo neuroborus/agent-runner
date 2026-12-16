@@ -117,10 +117,25 @@ the writable Linux route.
 - Path validation reports `mount_path_parent` for a non-directory ancestor,
   `mount_path_resolve` for canonical lookup failure, and `mount_path_stat`
   for an unexpected path-kind lookup failure.
-- Tmpfs validation reports `mount_tmpfs_missing` for a missing target,
-  `mount_tmpfs_not_directory` for an existing non-directory target, and
-  `mount_tmpfs_overlap` for protected-root overlap. `mount_tmpfs_type` is no
-  longer emitted, but historical receipts with that label remain valid.
+- Tmpfs validation reports `mount_tmpfs_not_directory` for an existing
+  non-directory target and `mount_tmpfs_overlap` for protected-root overlap.
+  A missing target is still refused, and its label names the relation observed
+  from values the launcher already holds, without another filesystem lookup.
+  `mount_tmpfs_in_tmpfs` comes first: an earlier accepted Claude tmpfs
+  strictly encloses the target's lexical or canonical spelling. Otherwise the
+  label is `mount_tmpfs_<lexical>_<canonical>`, which classifies each spelling
+  on its own as `prot` within the canonical workspace or Git metadata, then
+  `priv` within a Runner-owned scope (`/dev`, `/proc`, `/run`, `/tmp` or the
+  launcher allocation), and otherwise `out`. Protected scope takes precedence
+  because a protected root may lie in a Runner-owned scope. A missing target
+  cannot equal an existing root, so "within" includes equality. Claude tmpfs
+  targets strictly inside `/tmp`, `/run` or the allocation are discarded
+  earlier only when both spellings are private and the canonical target avoids
+  the workspace and Git metadata, so private spellings still reach this label
+  for protected targets and through the device and process trees. The labels
+  report the observed relation only; they imply no coverage or permission.
+  `mount_tmpfs_missing` and `mount_tmpfs_type` are no longer emitted, but
+  historical receipts with those labels remain valid.
 - Retained temporary bind parent checks report `mount_tmp_parent_stat` for
   metadata lookup failure, `mount_tmp_parent_type` for type,
   `mount_tmp_parent_owner` for ownership, `mount_tmp_parent_mode` for

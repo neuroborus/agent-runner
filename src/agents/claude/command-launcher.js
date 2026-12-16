@@ -330,6 +330,7 @@ const presentUnsetEnvironmentNames = [];
 const environmentOperations = new Set();
 const privateWorkspaceMasks = new Map();
 const readOnlyWorkspacePaths = new Set();
+const acceptedTmpfsTargets = [];
 const temporaryBindDescriptors = [];
 let index = 0;
 let section = "grammar_prefix";
@@ -649,10 +650,52 @@ while (["--bind", "--ro-bind", "--tmpfs"].includes(sourceArguments[index])) {
     if (["/tmp", "/run"].includes(path) || privateDestination(path)) continue;
     // Claude hides denied outside directories behind empty tmpfs mounts.
     const canonical = canonicalPath(path);
-    // The launcher no longer emits mount_tmpfs_type, which stays accepted for
-    // historical observations.
+    // The launcher no longer emits mount_tmpfs_type or mount_tmpfs_missing,
+    // which stay accepted for historical observations.
     const kind = pathKind(path);
-    if (kind === "missing") fail("mount_tmpfs_missing");
+    if (kind === "missing") {
+      // Name the observed relation of a missing target from values already
+      // computed. A missing target cannot equal an existing scope root, so
+      // equality folds into containment. privateDestination discards only
+      // targets whose spellings both lie strictly inside /tmp, /run or the
+      // allocation while the canonical target avoids the workspace and Git
+      // metadata, so private spellings still arrive here for those protected
+      // targets and through the device and process trees. The labels describe
+      // the relation only and imply no safe coverage.
+      if (
+        acceptedTmpfsTargets.some(
+          ([earlierPath, earlierCanonical]) =>
+            (earlierPath !== path && containsPath(earlierPath, path)) ||
+            (earlierCanonical !== canonical &&
+              containsPath(earlierCanonical, canonical)),
+        )
+      ) fail("mount_tmpfs_in_tmpfs");
+      const scope = (value) =>
+        [canonicalCwd, ...canonicalGitDirectories].some((root) =>
+          containsPath(root, value),
+        )
+          ? "prot"
+          : ["/dev", "/proc", "/run", "/tmp", hiddenDirectory].some((root) =>
+                containsPath(root, value),
+              )
+            ? "priv"
+            : "out";
+      const lexicalScope = scope(path);
+      const canonicalScope = scope(canonical);
+      if (lexicalScope === "prot") {
+        if (canonicalScope === "prot") fail("mount_tmpfs_prot_prot");
+        if (canonicalScope === "priv") fail("mount_tmpfs_prot_priv");
+        if (canonicalScope === "out") fail("mount_tmpfs_prot_out");
+      }
+      if (lexicalScope === "priv") {
+        if (canonicalScope === "prot") fail("mount_tmpfs_priv_prot");
+        if (canonicalScope === "priv") fail("mount_tmpfs_priv_priv");
+        if (canonicalScope === "out") fail("mount_tmpfs_priv_out");
+      }
+      if (canonicalScope === "prot") fail("mount_tmpfs_out_prot");
+      if (canonicalScope === "priv") fail("mount_tmpfs_out_priv");
+      fail("mount_tmpfs_out_out");
+    }
     if (kind !== "directory") fail("mount_tmpfs_not_directory");
     if (
       [
@@ -671,6 +714,7 @@ while (["--bind", "--ro-bind", "--tmpfs"].includes(sourceArguments[index])) {
           containsPath(canonical, root),
       )
     ) fail("mount_tmpfs_overlap");
+    acceptedTmpfsTargets.push([path, canonical]);
     validatedArguments.push(operation, path);
     continue;
   }

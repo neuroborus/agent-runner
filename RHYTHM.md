@@ -7,6 +7,19 @@ remain in the owning documentation.
 
 ## 2026-12-16
 
+- **Claude missing tmpfs refusals name the observed mount relation.** The
+  operator's repeated literal `true` receipt still reported a missing tmpfs
+  target, which alone cannot choose between a small functional fix and an
+  exact upstream blocker. The same refusal now names whether an earlier
+  accepted tmpfs encloses the target or, otherwise, the protected, private or
+  outside scope of its lexical and canonical spellings, derived in memory from
+  values the launcher already holds. Every sandbox decision, forwarded argument
+  and the durable stop are unchanged. The fixed labels enter the existing
+  journaled activity message without path data or new fields and keep its
+  worst-case length, and `mount_tmpfs_missing` remains accepted for historical
+  receipts.
+  [Claude isolation](docs/architecture/providers/claude-isolation.md#linux-policy-selection)
+
 - **Claude tmpfs refusals name the host target kind.** The tmpfs type refusal
   now reports whether the host target is missing or an existing non-directory,
   taken from the single existing path-kind lookup, so a live operator run can

@@ -1316,7 +1316,7 @@ function refusalStageLiterals(source) {
 test("names fixed command refusal stages without changing exits or output", async (t) => {
   const proof = "AGENT_RUNNER_CLAUDE_COMMAND_SHELL_PROOF";
   // Accepted for historical observations but no longer emitted.
-  const historicalStages = ["mount_tmpfs_type"];
+  const historicalStages = ["mount_tmpfs_type", "mount_tmpfs_missing"];
   const stages = new Set();
   for (const nativeSandbox of [true, "nested-denied"]) {
     const native = nativeSandbox === true;
