@@ -400,6 +400,14 @@ export async function loadProjectConfiguration({
   });
 }
 
+export function frozenProjectConfigurationFingerprint({
+  projectConfigurationProtection,
+}) {
+  return createHash("sha256")
+    .update(JSON.stringify(projectConfigurationProtection ?? null))
+    .digest("hex");
+}
+
 export async function assertProjectConfigurationProtected({
   inspectPath,
   projectPath,

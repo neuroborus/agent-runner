@@ -17,6 +17,7 @@ import {
   recoverCodexWorkspaceStorage,
   CODEX_FAILURE_CLASSES,
   CODEX_NATIVE_LOSS_CLASSES,
+  CODEX_REVIEW_TRANSPORT_LOSSES,
   assertCodexWorkspaceReady,
   classifyCodexFailure,
   createCodexAdapter,
@@ -44,6 +45,42 @@ export class ProviderRegistryError extends Error {
 
 function isRecord(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function normalizeReviewTransportLosses(failures, path) {
+  if (!Object.hasOwn(failures, "reviewTransportLosses")) return undefined;
+  const entries = failures.reviewTransportLosses;
+  if (!Array.isArray(entries) || entries.length === 0 || entries.length > 256)
+    throw new ProviderRegistryError(
+      `${path} review transport policy is invalid.`,
+    );
+  const seen = new Set();
+  return Object.freeze(
+    Array.from(entries, (entry) => {
+      if (
+        !isRecord(entry) ||
+        Reflect.ownKeys(entry).length !== 2 ||
+        !Object.hasOwn(entry, "code") ||
+        !Object.hasOwn(entry, "failureClass") ||
+        typeof entry.code !== "string" ||
+        !/^[A-Z0-9_]{1,64}$/u.test(entry.code) ||
+        !failures.nativeLossClasses?.has(entry.failureClass)
+      )
+        throw new ProviderRegistryError(
+          `${path} review transport policy is invalid.`,
+        );
+      const key = `${entry.code}:${entry.failureClass}`;
+      if (seen.has(key))
+        throw new ProviderRegistryError(
+          `${path} review transport policy is duplicated.`,
+        );
+      seen.add(key);
+      return Object.freeze({
+        code: entry.code,
+        failureClass: entry.failureClass,
+      });
+    }),
+  );
 }
 
 function readonlySet(values) {
@@ -128,6 +165,7 @@ const BUILTIN_PROVIDER_DESCRIPTORS = Object.freeze([
     failures: Object.freeze({
       classes: new Set(CODEX_FAILURE_CLASSES),
       nativeLossClasses: new Set(CODEX_NATIVE_LOSS_CLASSES),
+      reviewTransportLosses: CODEX_REVIEW_TRANSPORT_LOSSES,
       classify: classifyCodexFailure,
     }),
   }),
@@ -210,7 +248,13 @@ function normalizeDescriptor(value, index) {
     typeof value.sourceSession.fork !== "boolean" ||
     !isRecord(value.failures) ||
     Reflect.ownKeys(value.failures).some(
-      (field) => !["classes", "classify", "nativeLossClasses"].includes(field),
+      (field) =>
+        ![
+          "classes",
+          "classify",
+          "nativeLossClasses",
+          "reviewTransportLosses",
+        ].includes(field),
     ) ||
     !Object.hasOwn(value.failures, "classes") ||
     !Object.hasOwn(value.failures, "classify") ||
@@ -231,6 +275,10 @@ function normalizeDescriptor(value, index) {
     throw new ProviderRegistryError(`${path} is invalid.`);
   }
   const resources = normalizeResources(value.resources, path);
+  const reviewTransportLosses = normalizeReviewTransportLosses(
+    value.failures,
+    path,
+  );
   return Object.freeze({
     id: value.id,
     ...(value.assertWorkspaceReady === undefined
@@ -253,6 +301,7 @@ function normalizeDescriptor(value, index) {
       ...(value.failures.nativeLossClasses === undefined
         ? {}
         : { nativeLossClasses: readonlySet(value.failures.nativeLossClasses) }),
+      ...(reviewTransportLosses === undefined ? {} : { reviewTransportLosses }),
       classify: value.failures.classify,
     }),
   });
@@ -384,6 +433,13 @@ export function createProviderRegistry(
       return (
         PROVIDER_NEUTRAL_LAUNCH_FAILURE_CLASSES.includes(value) ||
         normalized.some((descriptor) => descriptor.failures.classes.has(value))
+      );
+    },
+    isReviewTransportLoss(backend, code, failureClass) {
+      return (
+        get(backend)?.failures.reviewTransportLosses?.some(
+          (entry) => entry.code === code && entry.failureClass === failureClass,
+        ) === true
       );
     },
     isNativeLossClass(backend, value) {

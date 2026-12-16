@@ -40,6 +40,7 @@ import {
   PlanAuthoringWorkflowError,
   RETRYABLE_PAUSE_REASONS,
   REVIEW_OUTPUT_CONTEXTS,
+  REVIEW_TRANSPORT_PAUSE,
   WORKFLOW_STATES,
   assertRun,
   assertRuntime,
@@ -62,13 +63,13 @@ import {
   workflowError,
 } from "./workflow-contract.js";
 import {
+  approvedReviewState,
   authoringPolicy,
-  blockedCorrection,
+  blockedRevision,
   correctionDecision,
   correctionScope,
   draftCheckpoint,
   invalidateDraftReview,
-  revisionCheckpoint,
   sameCorrectionScope,
   selectRoleSession,
 } from "./review-policy.js";
@@ -330,6 +331,7 @@ export async function runPlanAuthoring({
       nextActiveTurn,
       validate,
       retireTurnObservation,
+      expectedRevision,
     } = {},
   ) {
     currentRun = await runtime.transition(
@@ -342,6 +344,7 @@ export async function runPlanAuthoring({
       },
       {
         activity: publicActivity,
+        expectedRevision,
         ...(validate === undefined ? {} : { validate }),
         ...(retireTurnObservation === undefined
           ? {}
@@ -516,7 +519,8 @@ export async function runPlanAuthoring({
     return currentRun;
   }
 
-  async function readCurrentInputs({ allowPendingAppend = false } = {}) {
+  // Returns the frozen evidence, or the drift reason without invalidating.
+  async function inspectCurrentInputs({ allowPendingAppend = false } = {}) {
     let inputSnapshot;
     try {
       inputSnapshot = await runtime.readInputs({
@@ -526,8 +530,7 @@ export async function runPlanAuthoring({
       if (!INPUT_DRIFT_ERROR_CODES.has(cause?.code)) {
         throw cause;
       }
-      await invalidateDependentWork("input_changed");
-      return null;
+      return { drift: "input_changed" };
     }
     const inputs = normalizeInputSnapshot(
       inputSnapshot,
@@ -548,10 +551,7 @@ export async function runPlanAuthoring({
       currentRun.hashes.context !== nextHashes.context ||
       (currentRun.hashes.criteria ?? null) !== nextHashes.criteria ||
       (currentRun.hashes.declaredInputs ?? null) !== nextHashes.declaredInputs;
-    if (changed) {
-      await invalidateDependentWork("input_changed");
-      return null;
-    }
+    if (changed) return { drift: "input_changed" };
     const clarification = await runtime.clarifications.inspectTranscript({
       artifactRoot: currentRun.taskPath,
       transcriptPath: clarificationPath,
@@ -564,11 +564,16 @@ export async function runPlanAuthoring({
         clarification.hash ===
           pipelineState().pendingClarificationAppend.resultHash
       )
-    ) {
-      await invalidateDependentWork("clarifications_changed");
-      return null;
-    }
-    return Object.freeze({ inputs, clarification });
+    )
+      return { drift: "clarifications_changed" };
+    return { inputs, clarification };
+  }
+
+  async function readCurrentInputs(options) {
+    const { drift, ...evidence } = await inspectCurrentInputs(options);
+    if (drift === undefined) return Object.freeze(evidence);
+    await invalidateDependentWork(drift);
+    return null;
   }
 
   async function recordSession(
@@ -630,7 +635,12 @@ export async function runPlanAuthoring({
     buildPrompt,
     { checkpoint, freshSession = false },
   ) {
-    const turn = activeTurn(role, pipelineState().workflowState);
+    const consumesReviewPause =
+      currentRun.pause?.reason === REVIEW_TRANSPORT_PAUSE;
+    const turn = activeTurn(
+      role,
+      consumesReviewPause ? "REVIEW" : pipelineState().workflowState,
+    );
     const retrying = currentRun.availabilityRetry != null;
     const recovering =
       interruptedTurn !== null ||
@@ -701,6 +711,11 @@ ${evidence.inputs.criteria ? `User criteria (${evidence.inputs.criteria.path}):\
         continueEpisode: catalogResume,
       });
     }
+    const retriesReview =
+      consumesReviewPause ||
+      (role === "reviewer" &&
+        turn.phase === "review" &&
+        (await runtime.reviewTransport?.hasRetry()) === true);
     const latestSession = [...currentRun.sessionLineage.children]
       .reverse()
       .find((child) => child.role === role);
@@ -712,7 +727,7 @@ ${evidence.inputs.criteria ? `User criteria (${evidence.inputs.criteria.path}):\
       sourceSession: currentRun.sessionLineage.source,
       sourceForkConsumed: pipelineState().lazySourceForkConsumed,
       recovering: recovering || catalogResume,
-      freshSession,
+      freshSession: freshSession || retriesReview,
     });
     const sourceForkRecovery = pipelineState().authenticationSourceForkRecovery;
     if (
@@ -724,11 +739,10 @@ ${evidence.inputs.criteria ? `User criteria (${evidence.inputs.criteria.path}):\
         "Plan-authoring authentication source-fork recovery changed checkpoint.",
       );
     }
-    const { session, previousSession, consumeSourceFork } =
+    const { session, consumeSourceFork } =
       sourceForkRecovery !== null && selectedSession.session?.mode === "fork"
         ? {
             session: undefined,
-            previousSession: undefined,
             consumeSourceFork: false,
           }
         : selectedSession;
@@ -751,6 +765,17 @@ ${evidence.inputs.criteria ? `User criteria (${evidence.inputs.criteria.path}):\
       ),
     );
     const acknowledgedSessions = new Set();
+    const recordResponseSession = (sessionId) =>
+      recordSession(
+        role,
+        sessionId,
+        acknowledgedSessions.has(sessionId)
+          ? sessionId
+          : session?.mode === "continue"
+            ? session.id
+            : undefined,
+        contextKey,
+      );
     const request = {
       onSessionCreated: async (sessionId) => {
         await recordSession(role, sessionId, undefined, contextKey);
@@ -777,8 +802,30 @@ ${evidence.inputs.criteria ? `User criteria (${evidence.inputs.criteria.path}):\
     let response;
     let agentError;
     let repositoryReconciled = false;
-    if (catalogResume) dispositionPausePersistence = true;
+    if (catalogResume || retriesReview) dispositionPausePersistence = true;
+    let retryInputDrift;
     currentRun = await runtime.startAgentTurn(turn, {
+      ...(retriesReview
+        ? {
+            // Runner calls this after observation startup, at dispatch.
+            async reviewRetry() {
+              ({ drift: retryInputDrift } = await inspectCurrentInputs());
+              if (retryInputDrift !== undefined)
+                throw workflowError(
+                  "Frozen authoring inputs changed before the Reviewer retry.",
+                  "ERR_REVIEW_RETRY_INPUT_CHANGED",
+                );
+              await safety.assertUnchanged(snapshot);
+              await safety.assertUnchanged(pipelineState().repositoryBaseline);
+            },
+          }
+        : {}),
+      ...(consumesReviewPause
+        ? {
+            reviewPauseRevision: currentRun.revision,
+            pipelineState: { ...pipelineState(), workflowState: "REVIEW" },
+          }
+        : {}),
       ...(catalogResume ? { catalogCheckpoint: availabilityCheckpoint } : {}),
       ...(consumeSourceFork
         ? {
@@ -789,15 +836,28 @@ ${evidence.inputs.criteria ? `User criteria (${evidence.inputs.criteria.path}):\
           }
         : {}),
     });
-    if (catalogResume) dispositionPausePersistence = false;
+    if (catalogResume || retriesReview) dispositionPausePersistence = false;
     assertRun(currentRun);
     interruptedTurn = null;
     interruptedRepositoryReconciled = false;
     try {
+      if (retriesReview) {
+        if ((await readCurrentInputs()) === null) return null;
+        await safety.assertUnchanged(snapshot);
+        await safety.assertUnchanged(pipelineState().repositoryBaseline);
+      }
       try {
         response = await runtime.adapters[role].run(request);
       } catch (cause) {
         agentError = cause;
+        // Confirmed dispatch drift invalidates even if the bytes are restored.
+        if (
+          retryInputDrift !== undefined &&
+          cause?.code === "ERR_REVIEW_RETRY_INPUT_CHANGED"
+        ) {
+          await invalidateDependentWork(retryInputDrift);
+          return null;
+        }
         if (isOwnershipFailure(cause)) {
           // Retained custody cannot settle the denial; keep REVIEW recoverable.
           if (reviewerPermissionDiagnostic(role, cause) !== null)
@@ -808,6 +868,7 @@ ${evidence.inputs.criteria ? `User criteria (${evidence.inputs.criteria.path}):\
       await safety.assertUnchanged(snapshot);
       await safety.assertUnchanged(pipelineState().repositoryBaseline);
       const inputsRead =
+        retriesReview ||
         custom ||
         pipelineState().settings.criteriaPath !== null ||
         pipelineState().settings.sourceReferences.length > 0;
@@ -872,6 +933,43 @@ ${evidence.inputs.criteria ? `User criteria (${evidence.inputs.criteria.path}):\
         if (!inputsRead && (await readCurrentInputs()) === null) return null;
         await failReviewerPermission(permissionDiagnostic, agentError);
       }
+      if (
+        agentError !== undefined &&
+        role === "reviewer" &&
+        turn.phase === "review"
+      ) {
+        const settled = await runtime.reviewTransport?.settled(agentError);
+        if (settled != null) {
+          if (!inputsRead && (await readCurrentInputs()) === null) return null;
+          dispositionPausePersistence = true;
+          await transition(
+            { ...pipelineState(), workflowState: "WAITING_FOR_USER" },
+            {
+              expectedRevision: settled.revision,
+              nextActiveTurn: null,
+              retireTurnObservation: true,
+              pause: {
+                reason: REVIEW_TRANSPORT_PAUSE,
+                ...settled.diagnostic,
+                resumeState: "REVIEW",
+                role,
+                draftFingerprint: pipelineState().draftFingerprint,
+              },
+              publicActivity: activity(
+                "runner",
+                "plan-authoring",
+                "paused",
+                "Read-only Reviewer transport lost. The saved draft awaits an explicit retry.",
+              ),
+            },
+          );
+          dispositionPausePersistence = false;
+          return null;
+        }
+      }
+      // Bind a child reported with the response before retiring the retry.
+      if (retriesReview && isRecord(response))
+        await recordResponseSession(response.sessionId);
     } finally {
       if (
         !dispositionPausePersistence &&
@@ -929,16 +1027,7 @@ ${evidence.inputs.criteria ? `User criteria (${evidence.inputs.criteria.path}):\
             constraint: "response-object",
           });
     }
-    await recordSession(
-      role,
-      response.sessionId,
-      acknowledgedSessions.has(response.sessionId)
-        ? response.sessionId
-        : freshSession
-          ? undefined
-          : previousSession,
-      contextKey,
-    );
+    if (!retriesReview) await recordResponseSession(response.sessionId);
     if (pipelineState().authenticationSourceForkRecovery !== null) {
       await transition({
         ...pipelineState(),
@@ -1441,48 +1530,26 @@ ${JSON.stringify(
 
   async function registerBlock(blockerKind, values) {
     const state = pipelineState();
-    const currentCounters = counters();
-    const { correctionRounds, ...accounting } = blockedCorrection(
+    const blocked = blockedRevision(
       state,
-      currentCounters,
+      counters(),
       blockerKind,
       values,
       MAX_DIAGNOSTIC_ITEMS,
     );
-    await transition(
-      {
-        ...state,
-        workflowState: revisionCheckpoint(state.settings, state.workflowState),
-        findings: values.findings ?? [],
-        validationIssues: values.validationIssues ?? [],
-        blockerKind,
-        reviewApproved: false,
-        cleanConfirmationFingerprint:
-          state.workflowState === "REVIEW"
-            ? state.cleanConfirmationFingerprint
-            : null,
-        pendingLazyCorrection: null,
-        ...accounting,
-        arbiterDirection: null,
-        canonicalPlan: null,
-      },
-      {
-        nextCounters: {
-          ...currentCounters,
-          correctionRounds,
-        },
-        publicActivity: activity(
-          blockerKind === "validation"
-            ? "runner"
-            : state.workflowState === "REVIEW"
-              ? "reviewer"
-              : "planner",
-          "revision",
-          "blocked",
-          `Plan blocked by ${blockerKind}.`,
-        ),
-      },
-    );
+    await transition(blocked.pipelineState, {
+      nextCounters: blocked.counters,
+      publicActivity: activity(
+        blockerKind === "validation"
+          ? "runner"
+          : state.workflowState === "REVIEW"
+            ? "reviewer"
+            : "planner",
+        "revision",
+        "blocked",
+        `Plan blocked by ${blockerKind}.`,
+      ),
+    });
   }
 
   async function initializeInputs() {
@@ -1611,7 +1678,10 @@ ${JSON.stringify(
     if (!(await recoverInterruptedTurn())) {
       return currentRun;
     }
-    if (pipelineState().workflowState === "WAITING_FOR_USER") {
+    if (
+      pipelineState().workflowState === "WAITING_FOR_USER" &&
+      currentRun.pause.reason !== REVIEW_TRANSPORT_PAUSE
+    ) {
       if (pipelineState().pendingEdit !== null) {
         if (!(await resumeEdit())) {
           return currentRun;
@@ -2027,7 +2097,10 @@ ${pipelineState().draft}${lazyCorrectionPrompt(correction)}`,
         continue;
       }
 
-      if (state.workflowState === "REVIEW") {
+      if (
+        state.workflowState === "REVIEW" ||
+        currentRun.pause?.reason === REVIEW_TRANSPORT_PAUSE
+      ) {
         const output = await runRole(
           "reviewer",
           REVIEW_SCHEMA,
@@ -2058,27 +2131,14 @@ ${pipelineState().draft}${reviewDirectionPrompt(pipelineState())}`,
           await registerBlock("findings", { findings: result.findings });
           continue;
         }
-        await transition(
-          {
-            ...pipelineState(),
-            workflowState: "VALIDATE",
-            findings: [],
-            validationIssues: [],
-            blockerKind: null,
-            reviewApproved: true,
-            cleanConfirmationFingerprint:
-              pipelineState().cleanConfirmationFingerprint,
-            arbiterDirection: null,
-          },
-          {
-            publicActivity: activity(
-              "reviewer",
-              "review",
-              "approved",
-              "Plan review approved.",
-            ),
-          },
-        );
+        await transition(approvedReviewState(pipelineState()), {
+          publicActivity: activity(
+            "reviewer",
+            "review",
+            "approved",
+            "Plan review approved.",
+          ),
+        });
         continue;
       }
 
@@ -2251,9 +2311,11 @@ ${findingPrompt(pipelineState())}`,
     if (
       dispositionPausePersistence ||
       pipelineState().workflowState === "FAILED" ||
-      ["ERR_AVAILABILITY_RECOVERY", "ERR_INACTIVITY_RECOVERY"].includes(
-        cause?.code,
-      )
+      [
+        "ERR_AVAILABILITY_RECOVERY",
+        "ERR_INACTIVITY_RECOVERY",
+        "ERR_REVIEW_TRANSPORT_BINDING",
+      ].includes(cause?.code)
     )
       throw cause;
     if (isOwnershipFailure(cause)) {

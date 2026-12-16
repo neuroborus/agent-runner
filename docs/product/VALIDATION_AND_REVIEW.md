@@ -37,6 +37,13 @@ exact frozen criterion/source/output declarations; only Runner writes the final
 plan. Commit planning keeps fixed coding and Git guarantees, with any supplied
 criteria as supplements. Reviewed custom plans can be executed sequentially with explicit custom selection.
 
+Independent authoring can retry a settled read-only Reviewer transport loss
+through one explicit resume of the unapproved draft. The retry remains bound to
+that review across interruption. A fresh Reviewer must approve the saved bytes
+before Runner validates and publishes them. The
+[authoring specification](../../pipelines/plan-authoring/docs/SPEC.md)
+defines the exact eligible diagnosis and custody proof.
+
 Combined authoring requires two distinct approvals over the same durable draft:
 a mutation-free Planner clean confirmation after check/fix, then independent
 Reviewer approval. Deterministic plan validation and runner-owned artifact

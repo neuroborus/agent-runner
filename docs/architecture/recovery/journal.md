@@ -49,6 +49,37 @@ without changing stale-revision, ownership, compatibility, or receipt rules.
 The owning [execution specification](../../../pipelines/plan-execution/docs/SPEC.md)
 defines eligibility and revalidation; the state layer owns all journal I/O.
 
+## Independent authoring Reviewer transport recovery
+
+Authoring's bounded transition proof binds the exact review start to a
+fingerprint of its draft and frozen inputs, baseline, settings, roles, source
+and review accounting. The registry supplies an opaque fingerprint of the exact
+frozen protection record from the configuration boundary for append, replay and
+live retry. A scoped process event references the App Server
+purpose, turn-start revision, observation ID and registration revision. The
+lease verifies registration and supervised retirement of the same process
+against that review's own observation. Replay uses the same checks. A new
+start, observation or registration resets custody proof. Ordinary verified
+owner-loss and stop cleanup clears custody without proving adapter retirement.
+
+Settlement preserves the draft and review binding exactly and retires only the
+turn's open observation, or preserves its failed observation. A completed
+response or missing process evidence prevents settlement. The single null
+resume atomically clears the pause and reserves the fresh Reviewer turn. If
+acknowledgement fails before append the pause remains retryable. If it fails
+after append, replay sees an interrupted review. The consumed pause's
+fingerprint and child lineage persist across replacement starts and operator
+wrapping until review advances, invalidates, cancels or pauses again with a
+new valid loss over the same draft. After observation startup and before dispatch,
+Runner checks the reservation and rechecks the live protected configuration.
+The workflow rechecks the frozen inputs and read-only workspace. Append and replay
+permit child acknowledgements only for the active review's own observation and
+preserve the certified lineage through retirement. Approval, findings and a
+product-decision append require the original review binding, a completed
+observation and a fresh Reviewer child from that retry reservation. A
+replacement reservation must establish its own child. This proof stays outside
+public state and activity.
+
 ## Volatile absence certificate
 
 The leased state store can assess an envelope-35 Claude allocation whose

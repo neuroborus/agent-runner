@@ -58,8 +58,15 @@ const INVENTORY_CHANGE_RUNTIME_COMPATIBILITY = Object.freeze({
 const usesScopedFindingEvidence = ({ pipelineId, pipelineStateVersion }) =>
   pipelineId === "plan-execution" && pipelineStateVersion >= 50;
 
-// Execution uses the same-envelope fence checked by predecessor readers.
+const REVIEW_TRANSPORT_RUNTIME_COMPATIBILITY = Object.freeze({
+  runnerVersion: 5,
+  runStateVersion: RUN_STATE_SCHEMA_VERSION,
+});
+
+// Same-envelope fences are checked by predecessor readers.
 export function runRuntimeCompatibility(run) {
+  if (run.pipelineId === "plan-authoring" && run.pipelineStateVersion >= 13)
+    return REVIEW_TRANSPORT_RUNTIME_COMPATIBILITY;
   if (run.pipelineId === "plan-execution" && run.pipelineStateVersion >= 52)
     return INVENTORY_CHANGE_RUNTIME_COMPATIBILITY;
   if (run.pipelineId === "plan-execution" && run.pipelineStateVersion >= 51)

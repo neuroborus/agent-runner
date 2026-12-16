@@ -184,6 +184,16 @@ writes, including when a published migration's snapshot still points to an
 earlier version. Package metadata records Execution 52; the common token stays
 `1:35`.
 
+## Review transport barrier
+
+Plan-authoring state 13 uses runner compatibility `5:35` within envelope 35.
+Initial publication or a complete leased migration records the tuple using
+existing journal fields before any scoped App Server metadata can appear. A
+version-12 reader refuses a current state snapshot or encounters the fenced
+event before the private metadata when replaying a lagging snapshot. Both
+paths report `ERR_RUNTIME_VERSION_SKEW` before any stop or resume writes.
+The other pipeline and protocol versions keep their own compatibility rules.
+
 ## Catalog recovery evidence
 
 Common envelope version 28 adds the private per-role completion receipts of

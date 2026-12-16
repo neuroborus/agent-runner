@@ -6,10 +6,12 @@ import { isDeepStrictEqual } from "node:util";
 import {
   AgentBoundaryError,
   CATALOG_VALIDATED_MODEL,
+  CODEX_APP_SERVER_PROCESS,
   CODEX_STORAGE_IDENTITY,
   OUTPUT_EXHAUSTED_DISPOSITION,
   PROVIDER_REGISTRY,
   STRUCTURED_OUTPUT_FAILURE_CLASS,
+  reviewTransportDiagnostic,
   terminalAdapterDiagnostic,
 } from "../agents/index.js";
 import {
@@ -1586,6 +1588,15 @@ export function createRunner(options = {}) {
     let completedRestatementFingerprint;
     let startedTurnPhase;
     let startedTurnRevision;
+    let startedReviewRetry;
+    let reviewProcessStart;
+    let reviewTransportFailure;
+    const reviewTransportSupported =
+      pipeline.reviewTransportCheckpoint !== undefined &&
+      PROVIDER_REGISTRY.get(run.roles.reviewer?.backend)?.failures
+        .reviewTransportLosses !== undefined;
+    const readReviewHistory = () =>
+      runStore.loadRunHistory(run.runId, { stream: true });
     let writableLossTurn;
     const custom =
       run.workspace?.kind === "directory" &&
@@ -1749,6 +1760,37 @@ export function createRunner(options = {}) {
       terminalAdapterDiagnostic: (cause) =>
         terminalAdapterDiagnostic(cause, providers),
       ownershipDiagnosticFrom,
+      ...(!reviewTransportSupported || monitor === undefined
+        ? {}
+        : {
+            reviewTransport: Object.freeze({
+              async hasRetry() {
+                const { pipelineProof } = await readReviewHistory();
+                return pipeline.hasReviewTransportRetry(pipelineProof);
+              },
+              async settled(cause) {
+                if (
+                  reviewTransportFailure === undefined ||
+                  reviewTransportFailure.cause !== cause
+                )
+                  return null;
+                const diagnostic = reviewTransportDiagnostic(
+                  run.roles.reviewer.backend,
+                  cause,
+                );
+                if (diagnostic === null) return null;
+                const { run: current, pipelineProof } =
+                  await readReviewHistory();
+                return pipeline.matchesReviewTransportRetirement(
+                  current,
+                  pipelineProof,
+                  reviewTransportFailure.binding,
+                )
+                  ? { diagnostic, revision: current.revision }
+                  : null;
+              },
+            }),
+          }),
       ...(pipeline.writableTurnLoss === true && monitor !== undefined
         ? {
             writableLoss: Object.freeze({
@@ -1942,6 +1984,7 @@ export function createRunner(options = {}) {
                     let inFlight;
                     let heldLossCause;
                     let scratchFailure;
+                    let retiredReviewProcess;
                     const readPostTurn = () =>
                       runStore.loadRun(run.runId).catch((cause) => {
                         // An unavailable snapshot cannot discharge custody.
@@ -1956,7 +1999,28 @@ export function createRunner(options = {}) {
                         (value) =>
                           inactivity.invoke(
                             role,
-                            (attempt) => selectedAdapters[role].run(attempt),
+                            async (attempt) => {
+                              if (
+                                startedReviewRetry !== undefined &&
+                                role === "reviewer"
+                              ) {
+                                const {
+                                  run: current,
+                                  activeTurnStart,
+                                  pipelineProof,
+                                } = await readReviewHistory();
+                                pipeline.assertReviewTransportRetryStart(
+                                  current,
+                                  pipelineProof,
+                                  activeTurnStart?.previousRevision ===
+                                    startedTurnRevision - 1,
+                                );
+                                await startedReviewRetry();
+                                await checkConfiguration();
+                                attempt.signal?.throwIfAborted();
+                              }
+                              return selectedAdapters[role].run(attempt);
+                            },
                             value,
                             request.access === "workspace-write" &&
                               writableLossTurn?.role === role
@@ -2000,6 +2064,17 @@ export function createRunner(options = {}) {
                             return recorded;
                           },
                         },
+                        role === "reviewer" &&
+                          request.access === "read-only" &&
+                          reviewProcessStart !== undefined
+                          ? {
+                              purpose: CODEX_APP_SERVER_PROCESS,
+                              turnStartRevision: reviewProcessStart,
+                              retired(binding) {
+                                retiredReviewProcess = binding;
+                              },
+                            }
+                          : undefined,
                       );
                       if (heldScratch.has(lease)) throw codexCustodyFailure();
                       turnResult = "completed";
@@ -2040,6 +2115,11 @@ export function createRunner(options = {}) {
                           request,
                           current,
                         );
+                      if (retiredReviewProcess != null)
+                        reviewTransportFailure = {
+                          cause,
+                          binding: retiredReviewProcess,
+                        };
                       throw cause;
                     } finally {
                       if (singleNativeTurn) {
@@ -2519,6 +2599,8 @@ export function createRunner(options = {}) {
           preparePipelineState,
           catalogCheckpoint,
           writableLossCheckpoint,
+          reviewPauseRevision,
+          reviewRetry,
         } = {},
       ) {
         try {
@@ -2531,20 +2613,39 @@ export function createRunner(options = {}) {
             );
           completedReportRole = null;
           completedRestatementFingerprint = undefined;
-          const activity = {
-            actor: activeTurn?.role,
-            phase: activeTurn?.phase,
-            kind: "turn-started",
-            message: `${activeTurn?.role} ${activeTurn?.phase} turn started.`,
-          };
+          const activity =
+            reviewPauseRevision !== undefined
+              ? pipeline.reviewRetryActivity
+              : {
+                  actor: activeTurn?.role,
+                  phase: activeTurn?.phase,
+                  kind: "turn-started",
+                  message: `${activeTurn?.role} ${activeTurn?.phase} turn started.`,
+                };
           const next = await runStore.startAgentTurn(lease, activeTurn, {
             activity,
             catalogCheckpoint,
             writableLossCheckpoint,
             pipelineState,
             preparePipelineState,
+            ...(reviewPauseRevision === undefined
+              ? {}
+              : {
+                  expectedRevision: reviewPauseRevision,
+                  resumePausedReview: true,
+                }),
             validate: pipeline.workflow.validateRun,
           });
+          reviewTransportFailure = undefined;
+          startedReviewRetry = reviewRetry;
+          reviewProcessStart =
+            activeTurn.role === "reviewer" &&
+            activeTurn.phase === "review" &&
+            catalogCheckpoint === undefined &&
+            reviewTransportSupported &&
+            pipeline.reviewTransportCheckpoint(next)
+              ? next.revision
+              : undefined;
           startedTurnPhase = next.activeTurn?.phase;
           startedTurnRevision = next.revision;
           monitor?.recordWritableNoEffect(null);

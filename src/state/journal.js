@@ -112,6 +112,7 @@ const EVENT_FIELDS = new Set([
   "completedReportFingerprint",
   "resourceWitness",
   "certifiedProviderReset",
+  "processBinding",
 ]);
 const IMMUTABLE_STATE_FIELDS = [
   "runId",
@@ -257,6 +258,9 @@ function normalizeEvent(value, runId, lineNumber) {
       recordedAt: value.recordedAt,
       state,
       activity,
+      ...(Object.hasOwn(value, "processBinding")
+        ? { processBinding: value.processBinding }
+        : {}),
       ...(Object.hasOwn(value, "catalogCheckpoint")
         ? { catalogCheckpoint: value.catalogCheckpoint }
         : {}),
@@ -291,6 +295,10 @@ function normalizeEvent(value, runId, lineNumber) {
 }
 
 function assertInitialEvent(event, assertInitialRun) {
+  if (event.processBinding !== undefined)
+    throw new RunStoreError("An initial event cannot bind a process.", {
+      code: "ERR_INVALID_EVENT_LOG",
+    });
   if (Object.hasOwn(event, "certifiedProviderReset"))
     throw new RunStoreError("Initial run cannot clear certified recovery.", {
       code: "ERR_INVALID_EVENT_LOG",
@@ -1822,6 +1830,13 @@ export function createStateJournal({
         event,
         activeTurnStart,
       );
+      if (
+        event.processBinding !== undefined &&
+        assertProposedTransition === null
+      )
+        throw new RunStoreError(
+          "The execution process binding has no owning registry.",
+        );
       nextProof =
         assertProposedTransition?.(
           previous.state,
@@ -1830,6 +1845,7 @@ export function createStateJournal({
           pipelineProof,
           completedReportRetired,
           activeTurnStart,
+          event.processBinding,
         ) ?? null;
     } catch (cause) {
       if (live) throw cause;
@@ -2103,6 +2119,7 @@ export function createStateJournal({
       completedReportFingerprint,
       resourceWitness,
       certifiedProviderReset,
+      processBinding,
     } = {},
   ) {
     assertCheckpoint(state);
@@ -2157,6 +2174,7 @@ export function createStateJournal({
       recordedAt: state.updatedAt,
       state,
       activity,
+      ...(processBinding === undefined ? {} : { processBinding }),
       ...(catalogCheckpoint === undefined ? {} : { catalogCheckpoint }),
       ...(writableLossCheckpoint === undefined
         ? {}
@@ -2176,6 +2194,10 @@ export function createStateJournal({
         : { completedReportFingerprint }),
     };
     if (snapshot.lastEvent == null) {
+      if (event.processBinding !== undefined)
+        throw new RunStoreError("An initial event cannot bind a process.", {
+          code: "ERR_INVALID_EVENT_LOG",
+        });
       assertTerminalOwnershipContinuity(null, event, true);
       assertStorageContinuity(null, event);
       assertInitialRun?.(state);

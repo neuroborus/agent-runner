@@ -40,6 +40,14 @@ backend schemas all derive from that registry. Tests may inject another complete
 descriptor; production has no dynamic discovery, plugin loading, or
 provider-specific pipeline branches.
 
+A failure descriptor may declare frozen, unique `{ code, failureClass }`
+review transport-loss entries. The class must belong to its registered native
+loss classes. The agent boundary qualifies only a normalized ambiguous,
+possible-effect, terminal turn loss without an ownership diagnostic or another
+disposition. The scoped Codex App Server callback identifies one supervised
+launch and its clear. Configuration discovery uses the ordinary callbacks.
+The policy and callback identify a candidate diagnosis for journal validation.
+
 A descriptor may register a unique storage resource `identity` and its
 `recover` hook. An optional `reconcileAbsence` hook lets the provider check
 a journal-certified volatile absence during ordinary resume. The runner owns

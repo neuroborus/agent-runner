@@ -13,6 +13,14 @@ export const APP_SERVER_LOSS = Object.freeze({
   modelSettlement: "app_server_model_settlement",
 });
 
+export const CODEX_APP_SERVER_PROCESS = "codex-app-server";
+export const CODEX_REVIEW_TRANSPORT_LOSSES = Object.freeze([
+  Object.freeze({
+    code: "ERR_CODEX_PROCESS_EXITED",
+    failureClass: APP_SERVER_LOSS.stdoutUndrainedBeforeTermination,
+  }),
+]);
+
 function isRecord(value) {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
     return false;

@@ -214,6 +214,12 @@ alongside the error code.
 Only opted-in plan execution can bind this normalized classification to a
 [private writable attempt](../state/observations.md#writable-native-loss-proof).
 
+Independent plan authoring may offer explicit review recovery for the single
+registered process-exit pair after the journal proves supervised retirement
+and the original read-only review binding. The
+[journal contract](../recovery/journal.md#independent-authoring-reviewer-transport-recovery)
+owns that settlement. Adapter reconstruction and availability rules stay separate.
+
 ## Explicit-Model Catalog Misses
 
 Codex emits the redacted `model_unavailable` class only after a well-formed

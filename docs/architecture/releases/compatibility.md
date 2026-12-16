@@ -40,3 +40,8 @@ legacy state. Permission observations are informational and confer no install
 authority. Reports require a restart when installed and running payload identities
 differ, including same-version replacements and when no newer download is needed. No payload is downloaded,
 installed, replaced, migrated or resumed by checking.
+
+The authoring state-13 package entry identifies support for
+[Reviewer transport recovery](../migrations/common-envelope.md#review-transport-barrier).
+The run-specific tuple is persisted in that run's journal before new private
+events, independently of the release metadata and common envelope version.

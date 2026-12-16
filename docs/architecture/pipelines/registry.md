@@ -20,6 +20,13 @@ interaction, effect or consumed restatement at that checkpoint. The registry
 requires checkpoint validation to pass and the predicate to return true.
 Without the predicate, the checkpoint cannot qualify.
 
+Authoring owns the closed Reviewer transport pause and its bounded
+`assertProposedTransition` proof. Root composition supplies the built-in
+provider predicate to checkpoint validation, resume admission and projection.
+It routes private process bindings only to their owning descriptor. The
+workflow and journal share structural validation for direct and
+operator-retained checkpoints.
+
 The root CLI owns `--clarify` as a common run-lifecycle option. Role and
 pipeline-specific options remain in pipeline descriptors.
 

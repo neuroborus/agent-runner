@@ -10,6 +10,7 @@ export {
 } from "./parsing.js";
 export {
   assertProjectConfigurationProtected,
+  frozenProjectConfigurationFingerprint,
   inspectFinalizationFile,
   loadProjectConfiguration,
 } from "./files.js";

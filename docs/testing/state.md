@@ -241,7 +241,10 @@ altered inventory leaves even an incomplete journal tail untouched. The slow
 `codex-reader-barrier.slow.test.js` suite checks both the envelope-31 reader and
 the base reader that understands the target tuple. At current and lagging
 snapshot positions, both readers refuse load, stop, and resume while preserving
-state, journal, progress, and directory membership.
+state, journal, progress, and directory membership. The version-12 authoring
+reader also refuses a replay containing the state-13 scoped App Server events.
+Both current and lagging snapshot positions hit the same-envelope fence before
+load, stop or resume can change state, journal or progress bytes.
 
 ## Explicit-model catalog recovery
 

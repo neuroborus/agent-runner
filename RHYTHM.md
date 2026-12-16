@@ -7,6 +7,16 @@ remain in the owning documentation.
 
 ## 2026-12-16
 
+- **Settled independent Reviewer transport loss preserves the draft for retry.**
+  Plan authoring can pause on the exact Codex loss after its supervised child is
+  retired and the frozen draft and workspace are verified. Explicit resume
+  reserves one fresh read-only review and keeps that binding through lost
+  acknowledgements. Version 13 fences older readers before private journal
+  metadata. Earlier failed runs remain terminal and the upstream cause is
+  undetermined.
+  [Authoring specification](pipelines/plan-authoring/docs/SPEC.md) ·
+  [Journal recovery](docs/architecture/recovery/journal.md#independent-authoring-reviewer-transport-recovery)
+
 - **Windows x64 carries the detached controller transport.** The Windows
   adapter now matches the Linux IPC contract with a plain detached spawn that
   stays outside every payload Job Object. It drops inherited bindings in any

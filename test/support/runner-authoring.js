@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { createClarificationService } from "../../src/clarifications/index.js";
 import { parseRunnerConfiguration } from "../../src/config/index.js";
 import { createRunner } from "../../src/runner/index.js";
-import { createRunStore } from "../../src/state/index.js";
+import { createRunStore } from "../../src/pipeline-registry.js";
 
 export const criteria = [
   {
@@ -25,7 +25,7 @@ export const emptyDecision = {
 export async function authoringFixture(
   t,
   settings = {},
-  { git, claude = false, wrapStore = (store) => store } = {},
+  { git, claude = false, storeOptions, wrapStore = (store) => store } = {},
 ) {
   const root = await mkdtemp(join(tmpdir(), "runner-custom-authoring-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -45,7 +45,7 @@ export async function authoringFixture(
   const calls = [];
   const probes = [];
   const stateRoot = join(root, "state");
-  const runStore = wrapStore(createRunStore({ stateRoot }));
+  const runStore = wrapStore(createRunStore({ ...storeOptions, stateRoot }));
   let configuration = {
     schemaVersion: 1,
     defaultBackend: "codex",
@@ -85,8 +85,8 @@ export async function authoringFixture(
       };
     },
   };
-  const createAuthoringRunner = (store) =>
-    createRunner({
+  const createAuthoringRunner = (store, buildRunner = createRunner) =>
+    buildRunner({
       adapters: { codex: adapter, ...(claude ? { claude: adapter } : {}) },
       runStore: store,
       clarifications: createClarificationService({ interactive: false }),
@@ -110,6 +110,7 @@ export async function authoringFixture(
     projectPath,
     taskPath,
     root,
+    stateRoot,
     source,
     calls,
     probes,
@@ -120,10 +121,23 @@ export async function authoringFixture(
       configuration = value;
     },
     // A fresh store and Runner read the same durable state without caches.
-    reopen() {
-      const store = createRunStore({ stateRoot });
-      return { runStore: store, runner: createAuthoringRunner(store) };
+    reopen(
+      wrap = (store) => store,
+      { buildStore = createRunStore, buildRunner, ...options } = {},
+    ) {
+      const store = wrap(
+        buildStore({ ...storeOptions, ...options, stateRoot }),
+      );
+      return {
+        runStore: store,
+        runner: createAuthoringRunner(store, buildRunner),
+      };
     },
     input: { pipelineId: "plan-authoring", projectPath, taskPath },
   };
 }
+
+export const reviewTransportDiagnostic = Object.freeze({
+  code: "ERR_CODEX_PROCESS_EXITED",
+  diagnosticClass: "app_server_stdout_undrained_before_termination",
+});

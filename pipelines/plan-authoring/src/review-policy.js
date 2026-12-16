@@ -29,7 +29,7 @@ export function draftCheckpoint(settings) {
     : "REVIEW";
 }
 
-export function revisionCheckpoint(settings, checkpoint) {
+function revisionCheckpoint(settings, checkpoint) {
   const policy = authoringPolicy(settings);
   if (policy.independentReview && checkpoint === "REVIEW") return "REVISE";
   return policy.primaryConvergence ? "CHECK_AND_FIX" : "REVISE";
@@ -57,6 +57,18 @@ export function invalidateDraftReview() {
   };
 }
 
+export function approvedReviewState(state) {
+  return {
+    ...state,
+    workflowState: "VALIDATE",
+    findings: [],
+    validationIssues: [],
+    blockerKind: null,
+    reviewApproved: true,
+    arbiterDirection: null,
+  };
+}
+
 export function selectRoleSession({
   settings,
   role,
@@ -70,17 +82,13 @@ export function selectRoleSession({
   const runScopedPrimary =
     role === "planner" &&
     authoringPolicy(settings).primarySessionScope === "run";
-  const previousSession =
-    !recovering &&
-    role !== "arbiter" &&
-    latestSession !== undefined &&
-    (runScopedPrimary || latestSession.contextKey === contextKey)
-      ? latestSession.sessionId
-      : undefined;
   let session;
   if (!freshSession && !recovering && role !== "arbiter") {
-    if (previousSession !== undefined) {
-      session = { id: previousSession, mode: "continue" };
+    if (
+      latestSession !== undefined &&
+      (runScopedPrimary || latestSession.contextKey === contextKey)
+    ) {
+      session = { id: latestSession.sessionId, mode: "continue" };
     } else if (
       sourceSession !== null &&
       (!runScopedPrimary || !sourceForkConsumed)
@@ -90,7 +98,6 @@ export function selectRoleSession({
   }
   return {
     session,
-    previousSession,
     consumeSourceFork: runScopedPrimary && session?.mode === "fork",
   };
 }
@@ -112,13 +119,7 @@ export function sameCorrectionScope(left, right) {
   );
 }
 
-export function blockedCorrection(
-  state,
-  counters,
-  blockerKind,
-  values,
-  historyLimit,
-) {
+function blockedCorrection(state, counters, blockerKind, values, historyLimit) {
   const counted = counters.revisionRounds > state.lastCountedRevision;
   const correctionRounds = counters.correctionRounds + (counted ? 1 : 0);
   return {
@@ -142,6 +143,41 @@ export function blockedCorrection(
           },
         ].slice(-historyLimit)
       : state.correctionHistory,
+  };
+}
+
+export function blockedRevision(
+  state,
+  counters,
+  blockerKind,
+  values,
+  historyLimit,
+) {
+  const { correctionRounds, ...accounting } = blockedCorrection(
+    state,
+    counters,
+    blockerKind,
+    values,
+    historyLimit,
+  );
+  return {
+    pipelineState: {
+      ...state,
+      workflowState: revisionCheckpoint(state.settings, state.workflowState),
+      findings: values.findings ?? [],
+      validationIssues: values.validationIssues ?? [],
+      blockerKind,
+      reviewApproved: false,
+      cleanConfirmationFingerprint:
+        state.workflowState === "REVIEW"
+          ? state.cleanConfirmationFingerprint
+          : null,
+      pendingLazyCorrection: null,
+      ...accounting,
+      arbiterDirection: null,
+      canonicalPlan: null,
+    },
+    counters: { ...counters, correctionRounds },
   };
 }
 

@@ -1077,6 +1077,7 @@ export function createRunStore({
     return deepFreeze({
       run: snapshot.state,
       activeTurnStart: snapshot.activeTurnStart,
+      pipelineProof: snapshot.pipelineProof,
       pendingRetainedWritableLoss: snapshot.pendingRetainedWritableLoss,
       retainedScratchFailure: snapshot.retainedScratchFailure,
       storageCleanupPending: snapshot.storageCleanupPending,
@@ -2739,7 +2740,9 @@ export function createRunStore({
     activeTurn,
     {
       activity,
+      expectedRevision,
       pipelineState,
+      resumePausedReview = false,
       preparePipelineState,
       catalogCheckpoint,
       writableLossCheckpoint,
@@ -2748,6 +2751,7 @@ export function createRunStore({
   ) {
     const normalizedPatch = normalizeTransitionPatch({
       activeTurn,
+      ...(resumePausedReview ? { pause: null } : {}),
       ...(pipelineState === undefined ? {} : { pipelineState }),
     });
     const normalizedActivity = normalizeCallerActivity(activity);
@@ -2766,6 +2770,7 @@ export function createRunStore({
       normalizedPatch,
       {
         activity: normalizedActivity,
+        expectedRevision,
         catalogCheckpoint,
         writableLossCheckpoint,
       },
@@ -3147,7 +3152,12 @@ export function createRunStore({
   async function inspectRunLeaseOwner(runId, options) {
     return runLeases.inspect(await getRunDirectory(runId), runId, options);
   }
-  async function recordExecutionProcess(lease, pid, proof = null) {
+  async function recordExecutionProcess(
+    lease,
+    pid,
+    proof = null,
+    processBinding,
+  ) {
     return runLeases.runExclusive(lease, async ({ record, runDirectory }) => {
       const snapshot = await loadSnapshot(runDirectory, record.runId);
       return storageCustody.trackProcess(
@@ -3163,6 +3173,7 @@ export function createRunStore({
             proof,
             false,
             certify,
+            processBinding,
           ),
       );
     });
@@ -3175,6 +3186,7 @@ export function createRunStore({
     proof = null,
     retiringScratch = false,
     onCertifiedAppend,
+    processBinding,
   ) {
     if (pid !== null) {
       if (!retiringScratch)
@@ -3238,6 +3250,8 @@ export function createRunStore({
     };
     await journal.appendTransition(runDirectory, next, snapshot, activity, {
       onCertifiedAppend,
+      processBinding,
+      confirmAppend: processBinding !== undefined,
     });
     return deepFreeze(next);
   }
