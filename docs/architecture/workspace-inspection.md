@@ -11,9 +11,93 @@ Private `paths.js`, `scope.js`, `controls.js` and `snapshot.js` own confinement,
 inspection selection, filesystem control discovery and guarded capture;
 `traversal.js` owns cancellation/progress checkpoints and `service.js` composes
 inspection and mutation guards.
+Workspace uses the [Platform index](runtime-ownership.md#native-platform) for
+Linux descriptor opens, anchor resolution, descriptor-relative child access,
+raw directory and link reads, and synchronous pinned reads. Workspace owns
+policy, evidence comparisons and publication. Windows uses a Platform-owned
+NTFS anchor session for read-only observation. Pure snapshot projections,
+proof comparisons and error classifications remain available.
+
 Path compaction preserves literal, sorted ancestor coverage over resolved
 absolute paths in near-linear time, while `outputBaseline` retains its lexical
 compaction-and-equality guard for caller-supplied output roots.
+
+## Windows Held-Handle Observation
+
+On Windows, `inspect`, `inspectPath`, `inspectControls`, `exclusionPath`,
+`hasFileIsolationDrift`, bounded `readFile`, `snapshot` and `snapshotInputs` use the
+[Windows filesystem anchors](windows-platform.md#windows-filesystem-anchors).
+The adapter validates raw components before normalization. Selections and
+exclusions refuse raw dot-dot with either separator. Exclusions must be
+workspace-relative. Confinement and compaction compare the normalized drive
+and exact component spellings. Workspace pins the root before reading any
+confined suffix and binds explicitly authorized external paths separately.
+Child opens relative to held parents must match their selecting kind, volume
+and FileId. File-only selections cannot authorize directory descent.
+File-isolation diagnosis uses a name query and metadata-only leaf probes.
+
+Control queries keep the canonical control kind and the native long spelling.
+Exclusions use long-name and FileId evidence before any leaf open. Fresh
+held-parent queries must agree with saved exclusion matches and the listing
+that authorizes descent. This catches a case or DOS alias that appears after
+an earlier no-match. Listed children reuse that evidence while the held parent
+still matches the listing observation. Unlisted declarations retain literal
+name checks. Absent fixed controls use the adapter's ASCII ordinal
+comparison to prove disjointness. Bare markers can establish a boundary with an opaque excluded
+marker when the other markers match. Git directory and common-directory
+pointers are single-link reads bounded to 8 KiB. Absolute pointers start at
+their explicit drive root. Relative pointers start at the held base.
+Every hop is checked before a subsequent dot segment is applied. The
+filesystem-only exclusion key follows the nearest enclosing worktree marker.
+State and output protection apply to the observed control paths and metadata
+dependencies.
+
+Inspection rechecks held bindings, pointer bytes and established absences.
+Traversed directories are relisted for subdirectories and routing entries.
+Routing-only ancestors compare relevant names, kinds, identities and absences
+without binding unrelated sibling activity. Changed evidence fails with
+`ERR_WORKSPACE_SNAPSHOT_RACE` and retains the redacted Workspace guard when
+known. During async replay, admission compares the observed kind and
+identity of recorded declarations and their ancestors with saved bindings.
+Held-parent name evidence can establish a change before an alias or
+protected-control overlap refusal without opening either leaf. A proven change is `binding_changed`. Windows
+supplies no `listing_race` retry proof. Every owned session retires before
+the operation settles.
+
+Windows snapshots rebind the saved pinned ancestors and previously present
+leaves before capture. A mismatch fails with `ERR_WORKSPACE_DRIFT`. Exact
+authorized output leaves and the state-root leaf can bind to their current
+objects or absences. Their saved ancestors remain pinned. Capture walks the
+selected and protected trees and authorized outputs through held handles.
+It prunes exclusions before probing or descending into a child and checks the
+listed kind and FileId against the child's volume and identity. Captured
+directories retain full metadata, including timestamps, and are relisted and
+checked alongside control routes and absences after the native file rereads. Snapshot records use the native
+attributes for mode projection, decimal volume and FileId for identity, and
+Unix-epoch nanoseconds for file timestamps.
+
+The digest read uses the checked selecting size and any caller limit. The
+native guard must match the full selecting observation before the first byte
+read, and the terminal metadata must still match it. Verification
+rereads the recorded bytes and checks EOF and metadata before the host retires.
+A file-specific verification refusal identifies the bound file's `capture-file`
+guard. Initial and final session sweep failures return an unattributed
+`ERR_WORKSPACE_SNAPSHOT_RACE`.
+
+On Windows, `snapshotInputs` proves that each declared root and state storage
+are disjoint in both directions before any content read. Held-parent literal
+queries resolve case and DOS aliases, and the proof compares volumes and
+FileIds along both ancestor chains. A missing state suffix binds its first
+missing component and verifies that absence. Overlap or inconclusive evidence
+fails closed. Only required binding paths and declared input trees participate,
+with no workspace-wide control discovery.
+
+On Windows, `verifyControlRoutesSync`,
+`inspectInfrastructure`, `inspectInfrastructureDirectory`,
+`publishInfrastructureDirectory`, `publishInfrastructureFile`,
+`reportArtifact`, `inspectOutputDirectory` and `prepareOutputDirectory` refuse
+with `ERR_WORKSPACE_UNSUPPORTED_PLATFORM` before filesystem access.
+Product, provider and detached admission remain closed.
 
 ## Snapshot Proofs and Baselines
 

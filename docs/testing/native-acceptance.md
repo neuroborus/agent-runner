@@ -291,7 +291,14 @@ Windows x64 checkout at that exact SHA. Follow the
 [owned-process preflight](#windows-owned-process-acceptance) to confirm the
 recorded HEAD, clean porcelain output, Node `v24` on `win32` `x64`, processor
 architecture `9` for every processor and OS build 26300. If any requirement
-fails, withhold acceptance and skip the suite. From the repository root, run:
+fails, withhold acceptance and skip the suite.
+
+The DOS-name fixture requires local NTFS temporary storage that permits 8.3
+name assignment and a token with `SeRestorePrivilege`. Missing prerequisites
+fail the test. Setup enables the privilege in its own process, sets its file's
+alternate name with `SetFileShortNameW` and verifies the basename with
+`GetShortPathNameW`. Volume, registry and account settings remain intact.
+From the repository root, run:
 
 ```bash
 node --test --test-reporter=spec test/platform/windows-filesystem.test.js
@@ -308,6 +315,16 @@ Every case is a required pass:
 - `the Windows filesystem host refuses malformed and oversized requests before acting`.
 - `Windows anchor components share one grammar` and
   `Windows anchor observations decode native evidence losslessly`.
+- `Windows name queries require a clean terminal status`,
+  `fake Windows name queries require the full listed FileId`,
+  `Windows native name queries refuse incomplete and failed results` and
+  `Windows anchors query long names, absence and DOS names independently`.
+  The injected case checks NTSTATUS and returned counts in the production
+  PowerShell query code. It exercises the timestamp-only retry, rejects
+  other parent changes, continuing drift and different literal results, and
+  requires a fatal error for failed handle closure. The NTFS case requires
+  matching volume and FileId for both spellings and queries the long name,
+  a missing name and the DOS name on one held parent.
 - `fake filesystem host decodes replies before settling them` and
   `fake filesystem anchors refuse oversized and closed calls locally`.
 - `fake filesystem listings decode bounded pages`,
@@ -327,16 +344,75 @@ Every case is a required pass:
   `Windows reads bound concurrent change`.
 - `Windows anchor verification rereads recorded content`.
 
-ACCEPT requires a successful preflight, zero failures and only the intentional
-skip of `the Windows filesystem host refuses off Windows x64 before spawn`, so
-the expected summary is 28 tests, 27 passes and 1 skip. Any other skip or
-failure is REJECT. Anchor fixtures live under the real path of the temporary
-directory and are removed only after the host's retirement is verified.
-Report a retained fixture as unproven retirement and leave it in place.
-An unrun suite is NOT_RUN. Record a receipt with the full verified SHA as
-`revision`, the Node version, the platform proof, the OS build, the
-required-pass result, the summary counts, the expected skip, the exit status,
-cleanup and the outcome.
+ACCEPT requires successful preflight, exit status 0, 32 tests, 31 passes and
+only the skip of `the Windows filesystem host refuses off Windows x64 before spawn`.
+Any other skip or failure is REJECT. An unrun suite is NOT_RUN. Remove fixtures
+from the real temporary directory only after verifying host retirement. Leave
+retained fixtures in place and report unproven retirement. Record the full
+verified SHA as `revision`, Node version, platform proof, OS build, required-pass
+result, summary counts, expected skip, exit status, verified retirement,
+fixture cleanup and outcome in the receipt.
+
+At the first Windows Workspace inspection commit and at the subsequent
+snapshot commit, run the combined native vector from the repository root:
+
+```bash
+node --test --test-reporter=spec test/platform/windows-filesystem.test.js test/workspace/windows-inspection.test.js
+```
+
+The Workspace fixture uses a real local NTFS temporary directory and the DOS-name
+prerequisites above. The case-sensitive test requires an empty NTFS directory,
+per-directory case sensitivity support and permission to set the flag and create
+both siblings. The test fails if any prerequisite is missing. It sets its own
+directory flag with `SetFileInformationByHandle` and `FileCaseSensitiveInfo`,
+reads it back with `GetFileInformationByHandleEx` and checks that both sibling
+files have distinct FileIds on the same volume. It changes only that flag and
+those files.
+
+At the inspection commit, all nine Workspace tests must pass:
+
+- `Windows Workspace refuses remaining filesystem operations before I/O`
+  and `Windows Workspace validates raw declarations before native probing`.
+- `Windows Workspace confines reads to an exact case-sensitive root` and
+  `Windows Workspace bounds regular reads and refuses aliases and hard links`.
+- `Windows Workspace rejects alternate-name exclusions and reserves missing control paths`.
+- `Windows Workspace refuses a file-only replacement before directory descent`
+  and `Windows Workspace relists held directories to detect new control routes`.
+- `Windows Workspace protects bare controls while leaving an excluded marker unopened`
+  and `Windows Workspace replays drive-rooted Git routes through held directories`.
+
+The combined inspection vector expects 41 tests, 40 passes and the same one
+intentional platform skip. Apply the same preflight, exact-SHA receipt,
+retirement and cleanup requirements to the combined vector.
+
+At the snapshot commit, repeat the complete combined vector in a clean
+checkout at the runner-verified commit SHA on Windows x64 NTFS build 26300
+with Node 24. The expected summary is 43 tests, 42 passes and the same
+intentional platform skip. Retain all inspection witnesses and require:
+
+- `fake filesystem verification follows the FIFO step machine` to reject
+  file IDs on the initial sweep and IDs for a different live or released file
+  before Workspace can attribute them.
+- `Windows Workspace captures scoped snapshots through held handles` to
+  verify the multi-chunk digest, sorted entries, explicit-scope fingerprints
+  and creation and replacement of an authorized output outside the selection.
+  Listed siblings under an excluded parent reuse the held-parent listing.
+  The fixture also checks the file reread guard, the unattributed final sweep, saved
+  protected-binding drift, and a late exclusion alias that remains unopened.
+  It also checks refusal of a same-size rewrite before reading, including
+  between the client's stat reply and the first native read, a rewrite
+  between chunks, and directory metadata drift after restoring the listing.
+- `Windows Workspace captures only declared inputs and refuses aliased state overlap`
+  to keep unrelated unsafe controls untouched and refuse direct, case-aliased
+  and DOS-aliased state overlap before reading content.
+- The extended bare-layout witness to refuse a layout that appears after
+  inspection while leaving the excluded marker unopened, and the existing
+  pre-I/O refusals for synchronous replay and publication.
+
+Keep the inspection receipt and record a separate full-SHA ACCEPT receipt
+for the snapshot commit only after the documented preflight, exit status 0,
+all required witnesses, verified retirement and fixture cleanup. This native
+acceptance remains operator-owned and needs no live providers.
 
 For a plan-execution run, bind an
 [after-current-commit pause](../../pipelines/plan-execution/docs/operator-stops.md)

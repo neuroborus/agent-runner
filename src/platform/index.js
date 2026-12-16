@@ -47,4 +47,6 @@ export const {
   receiveDetachedDispatch,
   // Git observation probes.
   gitPathProbe,
+  // Workspace inspection.
+  workspaceInspection,
 } = adapter;

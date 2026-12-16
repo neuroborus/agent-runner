@@ -1,12 +1,8 @@
-import { constants } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
+import { workspaceInspection } from "../platform/index.js";
 import { markSnapshotRace, SNAPSHOT_RACE_CODE } from "./snapshot-race.js";
-
-// Node does not expose Linux O_PATH, which pins an entry without opening it
-// for I/O.
-export const O_PATH = 0x200000;
 
 export class WorkspaceSafetyError extends Error {
   constructor(message, { code = "ERR_WORKSPACE_PATH", cause } = {}) {
@@ -31,6 +27,8 @@ export function assertStable(condition, message, workspaceGuard, paths) {
 }
 
 export function within(parent, path) {
+  if (workspaceInspection.paths)
+    return workspaceInspection.paths.within(parent, path);
   const value = relative(parent, path);
   return (
     value === "" ||
@@ -50,20 +48,28 @@ export function location(base, value) {
       !/^[a-z][a-z0-9+.-]*:\/\//iu.test(value),
     "Workspace paths must be non-empty local paths.",
   );
-  return resolve(base, value);
+  if (!workspaceInspection.paths) return resolve(base, value);
+  try {
+    return workspaceInspection.paths.location(base, value);
+  } catch (cause) {
+    throw new WorkspaceSafetyError("Invalid native workspace path.", { cause });
+  }
 }
 
 // A parent read already covers descendants; it never expands output authority.
 // Compaction requires resolved absolute paths.
 export function compactPaths(paths) {
   const sorted = [...new Set(paths)].sort();
-  if (sorted[0] === "/") return ["/"];
+  if (!workspaceInspection.paths && sorted[0] === "/") return ["/"];
 
   const root = new Map();
   const selected = [];
   // Ancestors sort first, and a null child marks an already selected path.
   nextPath: for (const path of sorted) {
-    const components = path.slice(1).split("/");
+    const native = workspaceInspection.paths?.parts(path);
+    const components = native
+      ? [native.root, ...native.components]
+      : path.slice(1).split("/");
     const leaf = components.pop();
     let node = root;
     for (const component of components) {
@@ -99,33 +105,13 @@ export function same(left, right) {
   return isDeepStrictEqual(left, right);
 }
 
-export async function metadata(fs, path) {
+export async function metadata(fs, path, parent) {
   try {
-    return await fs.lstat(path, { bigint: true });
+    return await workspaceInspection.lstat(fs, path, parent);
   } catch (cause) {
     if (cause.code === "ENOENT") return null;
     throw cause;
   }
-}
-
-export async function readDirectory(fs, path) {
-  const entries = await fs.readdir(path, {
-    withFileTypes: true,
-    encoding: "buffer",
-  });
-  return directoryEntries(entries);
-}
-
-export function directoryEntries(entries) {
-  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-  return entries
-    .map((entry) => ({
-      name: decoder.decode(entry.name),
-      directory: entry.isDirectory(),
-    }))
-    .sort((left, right) =>
-      left.name < right.name ? -1 : left.name > right.name ? 1 : 0,
-    );
 }
 
 // Bind every existing ancestor, including ancestors above the selected root.
@@ -206,23 +192,25 @@ export async function openDirectory(fs, path) {
     before.kind === "directory",
     "Workspace root must be a real directory.",
   );
-  const handle = await fs.open(
-    path,
-    constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
-  );
+  const handle = await workspaceInspection.openDirectory(fs, path);
   try {
     const stat = await handle.stat({ bigint: true });
-    const anchor = `/proc/self/fd/${handle.fd}`;
     assertStable(
       stat.isDirectory() &&
         same(identity(stat), before.identity) &&
-        (await fs.realpath(anchor)) === path,
+        (await workspaceInspection.resolveDirectory(fs, handle)) === path,
       "Workspace directory changed during inspection.",
       "directory-open",
       [path],
     );
     await assertBindings(fs, [before]);
-    return { handle, anchor, stat, binding: before };
+    return {
+      handle,
+      // Publication uses the descriptor path for its own effects.
+      anchor: workspaceInspection.directoryAnchor(handle),
+      stat,
+      binding: before,
+    };
   } catch (cause) {
     await handle.close();
     throw cause;

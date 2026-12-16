@@ -1,8 +1,7 @@
 // Private Windows filesystem anchor client over the filesystem host. An anchor
 // holds one NTFS handle for every component from the drive root, so a held
 // name cannot be deleted or renamed away, and it reports identities that
-// `verify()` can rebind to their names. The adapter index does not export it,
-// and it has no product consumer.
+// `verify()` can rebind to their names. Workspace accesses it through Platform.
 import { createHash } from "node:crypto";
 
 import {
@@ -113,6 +112,7 @@ export function decodeObservation(value) {
   return Object.freeze({
     dev: BigInt(`0x${value.volume}`),
     ino: BigInt(`0x${value.fileId}`),
+    mode: BigInt(value.attributes),
     nlink: BigInt(value.links),
     size: BigInt(value.size),
     birthtimeNs: nanoseconds(value.creationTime),
@@ -149,6 +149,35 @@ function decodeListingEntry(entry) {
     kind,
     ino: BigInt(`0x${fileId}`),
   });
+}
+
+// Only a clean first-call no-match or an exhausted unique match can finish
+// a literal query. A null match alone carries no absence evidence.
+export function decodeNameQuery({ status, match, observation }) {
+  const stats = decodeObservation(observation);
+  if (!stats.isDirectory()) throw anchorError("protocol");
+  if (status === "no-such-file" && match === null)
+    return { stats, observation, match };
+  if (
+    status !== "no-more-files" ||
+    match === null ||
+    typeof match !== "object" ||
+    Array.isArray(match) ||
+    Object.keys(match).length !== 4 ||
+    !Object.hasOwn(match, "name") ||
+    !Object.hasOwn(match, "shortName") ||
+    !Object.hasOwn(match, "kind") ||
+    !Object.hasOwn(match, "fileId") ||
+    (match.shortName !== null &&
+      (!isComponent(match.shortName) || match.shortName.length > 12))
+  )
+    throw anchorError("protocol");
+  const { shortName, ...entry } = match;
+  return {
+    stats,
+    observation,
+    match: { ...decodeListingEntry(entry), shortName },
+  };
 }
 
 function faultFields(options = {}) {
@@ -192,7 +221,8 @@ export async function openWindowsFilesystem({ signal, spawn, timeouts } = {}) {
   const host = await startWindowsFilesystemHost({ signal, spawn, timeouts });
   // Only FIFO reply decoders update these records. Local close intent and
   // promise continuations can run at different points from native dispatch.
-  const recordedCounts = new Map();
+  const readRecords = new Map();
+  const refusedFiles = new WeakMap();
 
   function assertOpen(closed = false) {
     if (closed || !host.accepting()) throw anchorError("closed");
@@ -222,6 +252,7 @@ export async function openWindowsFilesystem({ signal, spawn, timeouts } = {}) {
 
   function createAnchor(id, kind) {
     const state = { closing: null };
+    const fileObservations = kind === "file" ? new WeakMap() : null;
     const stat = async () => {
       assertOpen(state.closing !== null);
       return host.request(
@@ -231,7 +262,11 @@ export async function openWindowsFilesystem({ signal, spawn, timeouts } = {}) {
           reply: "stat",
           fields: ["observation"],
           refusals: ["changed"],
-          decode: ({ observation }) => decodeObservation(observation),
+          decode: ({ observation }) => {
+            const stats = decodeObservation(observation);
+            fileObservations?.set(stats, observation);
+            return stats;
+          },
         },
       );
     };
@@ -243,122 +278,192 @@ export async function openWindowsFilesystem({ signal, spawn, timeouts } = {}) {
         {
           reply: "released",
           decode: () => {
-            recordedCounts.delete(id);
+            readRecords.delete(id);
           },
         },
       );
       return state.closing;
     };
     if (kind === "file") {
-      return Object.freeze({
+      const file = Object.freeze({
         stat,
-        async read(options) {
-          assertOpen(state.closing !== null);
-          const { maxBytes, links } = readOptions(options);
-          const chunks = [];
-          const hash = createHash("sha256");
-          let cursor = null;
-          let total = 0;
-          const expectation = {
-            reply: "chunk",
-            fields: ["cursor", "data", "observation", "digest"],
-            refusals: ["changed", "limit", "streams", "links"],
-            decode: ({ cursor: next, data, observation, digest }) => {
-              if (
-                !Number.isSafeInteger(next) ||
-                next < 0 ||
-                (cursor !== null && next !== cursor) ||
-                typeof data !== "string" ||
-                (observation === null) !== (digest === null)
-              )
-                throw anchorError("protocol");
-              const chunk = Buffer.from(data, "base64");
-              if (
-                chunk.toString("base64") !== data ||
-                chunk.length > READ_CHUNK ||
-                (observation === null && chunk.length !== READ_CHUNK) ||
-                chunk.length > maxBytes - total
-              )
-                throw anchorError("protocol");
-              cursor = next;
-              total += chunk.length;
-              chunks.push(chunk);
-              hash.update(chunk);
-              if (observation === null) return null;
-
-              const stats = decodeObservation(observation);
-              if (
-                !stats.isFile() ||
-                stats.size !== BigInt(total) ||
-                (links === "single" && stats.nlink !== 1n) ||
-                !hex(digest, 64) ||
-                digest !== hash.digest("hex")
-              )
-                throw anchorError("protocol");
-              if (!recordedCounts.has(id)) recordedCounts.set(id, total);
-              return stats;
-            },
-          };
-          let stats;
-          do {
-            assertOpen(state.closing !== null);
-            stats =
-              cursor === null
-                ? await host.request(
-                    "read",
-                    { anchor: id, maxBytes, links },
-                    expectation,
-                  )
-                : await host.request("read-next", { cursor }, expectation);
-          } while (stats === null);
-          return Object.freeze({ bytes: Buffer.concat(chunks, total), stats });
-        },
+        read: (options) => read(options, []),
+        readDigest: (options, selected, checkpoint) =>
+          read(options, null, selected, checkpoint),
         close,
       });
-    }
-    return Object.freeze({
-      stat,
-      async list() {
-        const entries = [];
-        const names = new Set();
+
+      async function read(options, chunks, selected, checkpoint) {
+        assertOpen(state.closing !== null);
+        const { maxBytes, links } = readOptions(options);
+        const fields = { anchor: id, maxBytes, links };
+        if (chunks === null) {
+          const observation = fileObservations.get(selected);
+          if (!observation)
+            throw new TypeError(
+              "Digest read requires selecting file metadata.",
+            );
+          const canonical = Object.fromEntries(
+            OBSERVATION_FIELDS.map((field) => [field, observation[field]]),
+          );
+          fields.expected = createHash("sha256")
+            .update(JSON.stringify(canonical))
+            .digest("hex");
+        }
+        const hash = createHash("sha256");
         let cursor = null;
+        let total = 0;
         const expectation = {
-          reply: "page",
-          fields: ["cursor", "entries", "observation"],
-          refusals: ["changed", "limit"],
-          decode: ({ cursor: next, entries: page, observation }) => {
+          reply: "chunk",
+          fields: ["cursor", "data", "observation", "digest"],
+          refusals: ["changed", "limit", "streams", "links"],
+          decode: ({ cursor: next, data, observation, digest }) => {
             if (
               !Number.isSafeInteger(next) ||
               next < 0 ||
               (cursor !== null && next !== cursor) ||
-              !Array.isArray(page) ||
-              (observation === null && page.length === 0) ||
-              entries.length + page.length > LISTING_LIMIT
+              typeof data !== "string" ||
+              (observation === null) !== (digest === null)
+            )
+              throw anchorError("protocol");
+            const chunk = Buffer.from(data, "base64");
+            if (
+              chunk.toString("base64") !== data ||
+              chunk.length > READ_CHUNK ||
+              (observation === null && chunk.length !== READ_CHUNK) ||
+              chunk.length > maxBytes - total
             )
               throw anchorError("protocol");
             cursor = next;
-            const stats =
-              observation === null ? null : decodeObservation(observation);
-            if (stats !== null && !stats.isDirectory())
+            total += chunk.length;
+            chunks?.push(chunk);
+            hash.update(chunk);
+            if (observation === null) return null;
+
+            const stats = decodeObservation(observation);
+            if (
+              !stats.isFile() ||
+              stats.size !== BigInt(total) ||
+              (links === "single" && stats.nlink !== 1n) ||
+              !hex(digest, 64) ||
+              digest !== hash.digest("hex")
+            )
               throw anchorError("protocol");
-            for (const value of page) {
-              const entry = decodeListingEntry(value);
-              entries.push(entry);
-              names.add(entry.name);
-            }
-            return stats;
+            if (!readRecords.has(id))
+              readRecords.set(id, { file, count: total });
+            return { stats, digest };
           },
         };
-        let stats;
+        let terminal;
         do {
+          signal?.throwIfAborted();
+          if (cursor !== null && checkpoint) await checkpoint();
+          signal?.throwIfAborted();
           assertOpen(state.closing !== null);
-          stats =
+          terminal =
             cursor === null
-              ? await host.request("list", { anchor: id }, expectation)
-              : await host.request("list-next", { cursor }, expectation);
-        } while (stats === null);
-        if (names.size !== entries.length) throw anchorError("changed");
-        return Object.freeze({ stats, entries: Object.freeze(entries) });
+              ? await host.request("read", fields, expectation)
+              : await host.request("read-next", { cursor }, expectation);
+        } while (terminal === null);
+        return Object.freeze(
+          chunks === null
+            ? terminal
+            : { bytes: Buffer.concat(chunks, total), stats: terminal.stats },
+        );
+      }
+      return file;
+    }
+    const inventories = new WeakMap();
+
+    async function listDirectory() {
+      const entries = [];
+      const byName = new Map();
+      let cursor = null;
+      const expectation = {
+        reply: "page",
+        fields: ["cursor", "entries", "observation"],
+        refusals: ["changed", "limit"],
+        decode: ({ cursor: next, entries: page, observation }) => {
+          if (
+            !Number.isSafeInteger(next) ||
+            next < 0 ||
+            (cursor !== null && next !== cursor) ||
+            !Array.isArray(page) ||
+            (observation === null && page.length === 0) ||
+            entries.length + page.length > LISTING_LIMIT
+          )
+            throw anchorError("protocol");
+          cursor = next;
+          const stats =
+            observation === null ? null : decodeObservation(observation);
+          if (stats !== null && !stats.isDirectory())
+            throw anchorError("protocol");
+          for (const value of page) {
+            const entry = decodeListingEntry(value);
+            entries.push(entry);
+            byName.set(entry.name, entry);
+          }
+          return stats === null ? null : { stats, observation };
+        },
+      };
+      let terminal;
+      do {
+        assertOpen(state.closing !== null);
+        terminal =
+          cursor === null
+            ? await host.request("list", { anchor: id }, expectation)
+            : await host.request("list-next", { cursor }, expectation);
+      } while (terminal === null);
+      if (byName.size !== entries.length) throw anchorError("changed");
+      return { ...terminal, byName, entries: Object.freeze(entries) };
+    }
+
+    return Object.freeze({
+      stat,
+      async list() {
+        const inventory = await listDirectory();
+        const listing = Object.freeze({
+          stats: inventory.stats,
+          entries: inventory.entries,
+        });
+        inventories.set(listing, inventory);
+        return listing;
+      },
+      async queryName(name, listing) {
+        assertOpen(state.closing !== null);
+        assertComponent(name);
+        let inventory = inventories.get(listing);
+        if (listing !== undefined && inventory === undefined)
+          throw new TypeError(
+            "Name query requires a listing from this directory anchor.",
+          );
+        const { stats, observation, match } = await host.request(
+          "query-name",
+          { parent: id, name },
+          {
+            reply: "name-query",
+            fields: ["status", "match", "observation"],
+            refusals: ["changed", "query"],
+            decode: decodeNameQuery,
+          },
+        );
+        if (match !== null) inventory ??= await listDirectory();
+        if (
+          inventory &&
+          !OBSERVATION_FIELDS.every(
+            (field) => inventory.observation[field] === observation[field],
+          )
+        )
+          throw anchorError("changed");
+        if (match === null) {
+          if (inventory?.byName.has(name)) throw anchorError("changed");
+          return Object.freeze({ stats, entry: null });
+        }
+
+        const listed = inventory.byName.get(match.name);
+        if (listed?.ino !== match.ino || listed.kind !== match.kind)
+          throw anchorError("changed");
+        return Object.freeze({ stats, entry: Object.freeze(match) });
       },
       async openDirectory(name) {
         assertOpen(state.closing !== null);
@@ -399,7 +504,29 @@ export async function openWindowsFilesystem({ signal, spawn, timeouts } = {}) {
       const { drive, components } = parseAnchorPath(path);
       return open("file", { drive, components, ...faultFields(options) });
     },
-    async verify() {
+    // Both names must be ordinary ASCII components to prove disjointness.
+    async compareControlName(name, control) {
+      assertOpen();
+      assertComponent(name);
+      assertComponent(control);
+      if (/[^\x20-\x7e]/u.test(name) || /[^\x20-\x7e]/u.test(control))
+        throw anchorError("comparison");
+      return host.request(
+        "compare-control-name",
+        { name, control },
+        {
+          reply: "control-comparison",
+          fields: ["equal"],
+          refusals: ["comparison"],
+          decode: ({ equal }) => {
+            if (typeof equal !== "boolean") throw anchorError("protocol");
+            return equal;
+          },
+        },
+      );
+    },
+    verificationFile: (cause) => refusedFiles.get(cause),
+    async verify(checkpoint) {
       assertOpen();
       let records;
       let index = 0;
@@ -409,7 +536,7 @@ export async function openWindowsFilesystem({ signal, spawn, timeouts } = {}) {
       function hasLiveUnit() {
         while (true) {
           while (index < records.length) {
-            if (recordedCounts.has(records[index][0])) return true;
+            if (readRecords.has(records[index])) return true;
             index++;
             steps = 0;
           }
@@ -433,11 +560,11 @@ export async function openWindowsFilesystem({ signal, spawn, timeouts } = {}) {
             throw anchorError("protocol");
 
           if (records === undefined) {
-            records = [...recordedCounts].sort(
-              ([left], [right]) => left - right,
+            records = [...readRecords.keys()].sort(
+              (left, right) => left - right,
             );
           } else if (hasLiveUnit()) {
-            const [, count] = records[index];
+            const { count } = readRecords.get(records[index]);
             const required = recheck
               ? 1
               : Math.max(1, Math.ceil(count / READ_CHUNK));
@@ -450,10 +577,28 @@ export async function openWindowsFilesystem({ signal, spawn, timeouts } = {}) {
           cursor = next;
         },
       };
+      const continuation = {
+        ...expectation,
+        decodeRefusal(id, cause) {
+          if (
+            cause.reason !== "changed" ||
+            !hasLiveUnit() ||
+            id !== records[index]
+          )
+            throw anchorError("protocol");
+          refusedFiles.set(cause, readRecords.get(id).file);
+        },
+      };
+      signal?.throwIfAborted();
+      if (checkpoint) await checkpoint();
+      signal?.throwIfAborted();
       await host.request("verify", {}, expectation);
       while (cursor !== null) {
+        signal?.throwIfAborted();
+        if (checkpoint) await checkpoint();
+        signal?.throwIfAborted();
         assertOpen();
-        await host.request("verify-next", { cursor }, expectation);
+        await host.request("verify-next", { cursor }, continuation);
       }
     },
     close: host.close,

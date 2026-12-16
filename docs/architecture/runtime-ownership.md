@@ -71,9 +71,11 @@ chooses an adapter: `win32` selects the private `src/platform/windows/index.js`
 and every other host selects the private `src/platform/linux/index.js`. Both
 adapters expose the same names, and the index statically imports both and
 re-exports the selected one. It exposes process facts, owned processes,
-trusted-command isolation, [detached controllers](#detached-controller-transport)
-and Git observation probes. Each adapter owns its process-groups flag, which
-is false on Windows and true on every other host.
+trusted-command isolation, [detached controllers](#detached-controller-transport),
+Git observation probes, and filesystem mechanics for
+[Workspace inspection](workspace-inspection.md).
+Each adapter owns its process-groups flag, which is false on Windows and true
+on every other host.
 The Linux adapter's start assertion is a no-op. Its existing per-launch guards
 still apply, and its identity, namespace and child readers return `null` off
 Linux.
@@ -104,10 +106,25 @@ preparation, and isolation launcher checks fail with the closed `unavailable`
 reason. The product admission gate and detached dispatch refusal stay in place
 pending workspace and Git confinement, trusted validation and provider
 isolation. The private [filesystem anchor host](windows-platform.md#windows-filesystem-anchors)
-has no product consumer and opens neither gate. The
+supports Workspace observation. Product admission and detached dispatch remain
+closed. The
 [Windows Platform Adapter](windows-platform.md) owns the Windows adapter's
 process identity, Job Object launcher, owned-process lifecycle, detached
 transport mechanics and filesystem anchors.
+
+Workspace imports the selected inspection operations through the Platform
+index. The Linux adapter owns descriptor paths, flags, raw names and pinned
+reads used by inspection, capture and synchronous route replay. Workspace owns
+confinement, control policy, snapshot evidence and publication. The Windows
+adapter exposes drive-rooted path validation and an owned NTFS anchor session
+through the same Platform index. Workspace uses the session for asynchronous
+inspection, control replay, exclusion keys, file-isolation metadata and
+bounded text reads, scope-bound snapshots and declared-input captures.
+Platform owns digest streaming, file reread attribution and verified
+retirement. Synchronous route replay and publication remain unavailable on
+Windows before I/O. Product, provider and detached admission stay closed
+pending separate Git, durable state, runtime, trusted-operation, live Codex
+and Claude, and CI acceptance.
 
 Windows liveness validates the positive signed 32-bit PID before calling
 `process.kill(pid, 0)`. `true` means only that the observation did not

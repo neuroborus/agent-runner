@@ -26,3 +26,4 @@ export {
   launchDetachedProcess,
   receiveDetachedDispatch,
 } from "./detached-process.js";
+export { workspaceInspection } from "./workspace-inspection.js";

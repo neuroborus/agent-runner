@@ -31,6 +31,7 @@ export {
   bindScratchExecutable,
   verifyScratchExecutable,
 } from "./scratch-executable.js";
+export { workspaceInspection } from "./workspace-inspection.js";
 
 export { gitPathProbe } from "./git-path-probe.js";
 

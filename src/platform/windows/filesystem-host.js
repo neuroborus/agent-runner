@@ -38,10 +38,137 @@ const KERNEL32_SIGNATURES = {
   GetFinalPathNameByHandleW: ["D", "H", "H", "D", "D"],
   GetVolumeInformationByHandleW: ["B", "H", "H", "D", "H", "H", "H", "H", "D"],
   ReadFile: ["B", "H", "H", "D", "H", "H"],
+  CompareStringOrdinal: ["B", "H", "B", "H", "B", "B"],
 };
 const NTDLL_SIGNATURES = {
   NtCreateFile: ["D", "H", "D", "H", "H", "H", "D", "D", "D", "D", "H", "D"],
+  NtQueryDirectoryFile: [
+    "D",
+    "H",
+    "H",
+    "H",
+    "H",
+    "H",
+    "H",
+    "D",
+    "D",
+    "U",
+    "H",
+    "U",
+  ],
 };
+
+// Native literal queries shared with the injected status fixture.
+export const DIRECTORY_NAME_QUERY_SCRIPT = String.raw`
+# Decode one FILE_ID_EXTD_BOTH_DIR_INFORMATION record. A nonzero next offset
+# cannot establish a unique match, even if the remaining records are valid.
+function Read-QueryMatch([IntPtr]$Buffer, [long]$Count, [string]$Name) {
+  $header = $Sizes.BothNameOffset
+  if ($Count -lt $header -or $Count -gt $DirectoryBufferSize -or
+    (Read-UInt32 $Buffer 0) -ne 0) { return $null }
+  $length = Read-UInt32 $Buffer 60
+  $shortLength = $Marshal::ReadByte($Buffer, $Sizes.BothShortLengthOffset)
+  $used = $header + $length
+  if ($length -lt 2 -or $length -gt 510 -or ($length % 2) -ne 0 -or
+    $shortLength -gt 24 -or ($shortLength % 2) -ne 0 -or
+    $used -gt $Count -or $Count -gt ($used + (8 - $used % 8) % 8)) { return $null }
+
+  $longName = $Marshal::PtrToStringUni([IntPtr]::Add($Buffer, $header), [int]($length / 2))
+  $shortName = $null
+  if ($shortLength -ne 0) {
+    $shortName = $Marshal::PtrToStringUni([IntPtr]::Add($Buffer, $Sizes.BothShortNameOffset), [int]($shortLength / 2))
+  }
+  if (-not (Compare-OrdinalName $longName $Name) -and
+    ($null -eq $shortName -or -not (Compare-OrdinalName $shortName $Name))) { return $null }
+  $shortJson = 'null'
+  if ($null -ne $shortName) { $shortJson = '"' + (Format-ListingName $shortName) + '"' }
+  return ('{"name":"' + (Format-ListingName $longName) + '","shortName":' + $shortJson +
+    ',"kind":"' + (Get-Kind (Read-UInt32 $Buffer 56)) + '","fileId":"' + (Format-FileId $Buffer 72) + '"}')
+}
+
+function Query-LiteralName([IntPtr]$Handle, [string]$Name) {
+  $fixed = $Sizes.UnicodeString + $Sizes.IoStatusBlock
+  $storage = $Marshal::AllocHGlobal($fixed + $DirectoryBufferSize)
+  $text = $Zero
+  try {
+    $text = $Marshal::StringToHGlobalUni($Name)
+    $Marshal::Copy([byte[]]::new($fixed), 0, $storage, $fixed)
+    $Marshal::WriteInt16($storage, 0, [int16]($Name.Length * 2))
+    $Marshal::WriteInt16($storage, 2, [int16]($Name.Length * 2))
+    $Marshal::WriteIntPtr($storage, 8, $text)
+    $io = [IntPtr]::Add($storage, $Sizes.UnicodeString)
+    $buffer = [IntPtr]::Add($storage, $fixed)
+    # FileIdExtdBothDirectoryInformation (63), requesting all matches. The
+    # expression is captured on the first call for this file object.
+    $call = Invoke-Native NtQueryDirectoryFile $Handle $Zero $Zero $Zero $io $buffer $DirectoryBufferSize 63 0 $storage 1
+    $count = $Marshal::ReadInt64($io, 8)
+    # STATUS_NO_SUCH_FILE is a clean first-call no-match.
+    if ($call[0] -eq 0xC000000FL -and $count -eq 0) {
+      return @{ status = 'no-such-file'; match = 'null' }
+    }
+    if ($call[0] -ne 0) { return $null }
+    $match = Read-QueryMatch $buffer $count $Name
+    if ($null -eq $match) { return $null }
+
+    $Marshal::WriteInt64($io, 8, 0)
+    $call = Invoke-Native NtQueryDirectoryFile $Handle $Zero $Zero $Zero $io $buffer $DirectoryBufferSize 63 0 $Zero 0
+    # STATUS_NO_MORE_FILES terminates the continuation. A second success
+    # (including a zero-byte result), overflow or any error proves nothing.
+    if ($call[0] -ne 0x80000006L -or $Marshal::ReadInt64($io, 8) -ne 0) { return $null }
+    return @{ status = 'no-more-files'; match = $match }
+  } finally {
+    $Marshal::FreeHGlobal($text)
+    $Marshal::FreeHGlobal($storage)
+  }
+}
+
+function Send-NameQuery($Request) {
+  $id = $Request['id']
+  $entry = Get-Leaf (Get-Anchor $Request['parent'] 'directory')
+  $initial = Get-HeldObservation $entry
+  if ($null -eq $initial) { Send-Refusal $id 'changed'; return }
+  $prior = $null
+  for ($attempt = 0; $attempt -lt 2; $attempt++) {
+    $opened = Open-Native $entry '' $DirectoryAccess $ShareHeld ($OpenOptions -bor 0x1)
+    if ($null -eq $opened.handle) {
+      if ($null -eq $prior) { Send-Refusal $id 'query' }
+      else { Send-Refusal $id 'changed' }
+      return
+    }
+    try {
+      $sameIdentity = Test-Identity $entry (Get-Observation $opened.handle)
+      if ($sameIdentity) { $result = Query-LiteralName $opened.handle $Request['name'] }
+    } finally {
+      $close = Invoke-Native CloseHandle $opened.handle
+      if ($close[0] -eq 0) { throw 'Name query handle did not close.' }
+    }
+    if (-not $sameIdentity) { Send-Refusal $id 'changed'; return }
+    $terminal = Get-HeldObservation $entry
+    if ($null -eq $terminal) { Send-Refusal $id 'changed'; return }
+    $stable = Test-Same $terminal.json $initial.json
+    if ($null -ne $prior -and (-not $stable -or $null -eq $result -or
+      -not (Test-Same $result.status $prior.status) -or -not (Test-Same $result.match $prior.match))) {
+      Send-Refusal $id 'changed'; return
+    }
+    if ($stable) {
+      if ($null -eq $result) { Send-Refusal $id 'query'; return }
+      Send-Line ('{"id":' + [string]$id + ',"type":"name-query","status":"' + $result.status +
+        '","match":' + $result.match + ',"observation":' + $terminal.json + '}')
+      return
+    }
+
+    # Sibling activity can change the parent timestamps. Confirm the same
+    # literal result under a stable observation using a fresh query handle.
+    if ($null -eq $result -or $terminal.kind -ne $initial.kind -or
+      $terminal.links -ne $initial.links -or $terminal.size -ne $initial.size -or
+      $terminal.creationTime -ne $initial.creationTime -or $terminal.attributes -ne $initial.attributes) {
+      Send-Refusal $id 'changed'; return
+    }
+    $prior = $result
+    $initial = $terminal
+  }
+}
+`.trim();
 
 // Reads requests one character at a time, so neither an oversized nor an
 // unterminated line is ever buffered whole. A request is one flat JSON object
@@ -69,6 +196,7 @@ $P = [IntPtr]::Size
 $Sizes = @{
   ObjectAttributes = 48; UnicodeString = 16; IoStatusBlock = 16
   BasicInfo = 40; StandardInfo = 24; IdInfo = 24; DirectoryNameOffset = 88
+  BothShortLengthOffset = 88; BothShortNameOffset = 90; BothNameOffset = 114
   Overlapped = 32; StreamNameOffset = 24
 }
 $OverlappedZeros = [byte[]]::new($Sizes.Overlapped)
@@ -112,10 +240,13 @@ Add-Operation 'open' @('kind', 'drive', 'components', 'testFault')
 Add-Operation 'open' @('kind', 'parent', 'name')
 Add-Operation 'open' @('kind', 'parent', 'name', 'testFault')
 Add-Operation 'metadata' @('parent', 'name')
+Add-Operation 'query-name' @('parent', 'name')
+Add-Operation 'compare-control-name' @('name', 'control')
 Add-Operation 'stat' @('anchor')
 Add-Operation 'list' @('anchor')
 Add-Operation 'list-next' @('cursor')
 Add-Operation 'read' @('anchor', 'maxBytes', 'links')
+Add-Operation 'read' @('anchor', 'maxBytes', 'links', 'expected')
 Add-Operation 'read-next' @('cursor')
 Add-Operation 'release' @('anchor')
 Add-Operation 'verify' @()
@@ -145,6 +276,9 @@ function Assert-Layout {
     (2 * 8 + 8) -ne $Sizes.StandardInfo -or
     (8 + 16) -ne $Sizes.IdInfo -or
     $directoryNameOffset -ne $Sizes.DirectoryNameOffset -or
+    $directoryNameOffset -ne $Sizes.BothShortLengthOffset -or
+    ($directoryNameOffset + 2) -ne $Sizes.BothShortNameOffset -or
+    ($Sizes.BothShortNameOffset + 12 * 2) -ne $Sizes.BothNameOffset -or
     (3 * $P + 2 * 4) -ne $Sizes.Overlapped -or
     (2 * 4 + 2 * 8) -ne $Sizes.StreamNameOffset) {
     throw 'Unexpected x64 structure layout.'
@@ -167,8 +301,9 @@ function Send-Refused([string]$Reason) {
 }
 
 # A refused request leaves the host running and its exit code unchanged.
-function Send-Refusal($Id, [string]$Reason) {
-  Send-Line ('{"id":' + [string]$Id + ',"type":"refused","reason":"' + $Reason + '"}')
+function Send-Refusal($Id, [string]$Reason, $Anchor = $null) {
+  $binding = if ($null -eq $Anchor) { '' } else { ',"anchor":' + [string]$Anchor }
+  Send-Line ('{"id":' + [string]$Id + ',"type":"refused","reason":"' + $Reason + '"' + $binding + '}')
 }
 
 function Close-Held {
@@ -380,6 +515,7 @@ function Assert-Request($Request) {
     foreach ($component in $components) { Assert-Component $component }
   }
   if ($Request.Contains('name')) { Assert-Component $Request['name'] }
+  if ($Request.Contains('control')) { Assert-Component $Request['control'] }
   if ($Request.Contains('parent')) { $null = Get-Anchor $Request['parent'] 'directory' }
   if (Test-Same $operation 'list') { $null = Get-Anchor $Request['anchor'] 'directory' }
   elseif (Test-Same $operation 'read') {
@@ -388,6 +524,12 @@ function Assert-Request($Request) {
     if ($maxBytes -isnot [long] -or $maxBytes -gt 9007199254740991L) { throw 'Invalid read limit.' }
     $links = $Request['links']
     if (-not (Test-Same $links 'single') -and -not (Test-Same $links 'any')) { throw 'Invalid link policy.' }
+    if ($Request.Contains('expected')) {
+      $expected = $Request['expected']
+      if ($expected -isnot [string] -or $expected -cnotmatch '^[0-9a-f]{64}\z') {
+        throw 'Invalid selecting observation digest.'
+      }
+    }
   }
   elseif ($Request.Contains('anchor')) { $null = Get-Anchor $Request['anchor'] $null }
   if (Test-Same $operation 'list-next') { $null = Get-Listing $Request['cursor'] }
@@ -486,13 +628,17 @@ function Get-Observation([IntPtr]$Handle) {
     $fileId = Format-FileId $identity 8
     $links = (Read-UInt32 $standard 16).ToString($Invariant)
     $size = $Marshal::ReadInt64($standard, 8)
+    $creationTime = Format-Count ($Marshal::ReadInt64($basic, 0))
     $json = '{"kind":"' + $kind + '","volume":"' + $volume + '","fileId":"' + $fileId +
       '","links":"' + $links + '","size":"' + (Format-Count $size) +
-      '","creationTime":"' + (Format-Count ($Marshal::ReadInt64($basic, 0))) +
+      '","creationTime":"' + $creationTime +
       '","lastWriteTime":"' + (Format-Count ($Marshal::ReadInt64($basic, 16))) +
       '","changeTime":"' + (Format-Count ($Marshal::ReadInt64($basic, 24))) +
       '","attributes":' + $attributes.ToString($Invariant) + '}'
-    return @{ kind = $kind; volume = $volume; fileId = $fileId; links = $links; size = $size; json = $json }
+    return @{
+      kind = $kind; volume = $volume; fileId = $fileId; links = $links; size = $size
+      creationTime = $creationTime; attributes = $attributes; json = $json
+    }
   } finally {
     $Marshal::FreeHGlobal($buffer)
   }
@@ -752,6 +898,38 @@ function Start-Listing($Request) {
   Send-Listing $id $id
 }
 
+function Compare-OrdinalName([string]$Left, [string]$Right) {
+  $leftText = $Marshal::StringToHGlobalUni($Left)
+  $rightText = $Zero
+  try {
+    $rightText = $Marshal::StringToHGlobalUni($Right)
+    $call = Invoke-Native CompareStringOrdinal $leftText $Left.Length $rightText $Right.Length 1
+    if ($call[0] -lt 1 -or $call[0] -gt 3) { return $null }
+    return ($call[0] -eq 2)
+  } finally {
+    $Marshal::FreeHGlobal($rightText)
+    $Marshal::FreeHGlobal($leftText)
+  }
+}
+
+# Delimit the comparison domain for absence-based control protection.
+function Send-ControlComparison($Request) {
+  $id = $Request['id']
+  $name = $Request['name']
+  $control = $Request['control']
+  if ($name -cmatch '[^\x20-\x7E]' -or $control -cmatch '[^\x20-\x7E]') {
+    Send-Refusal $id 'comparison'
+    return
+  }
+  $equal = Compare-OrdinalName $name $control
+  if ($null -eq $equal) { Send-Refusal $id 'comparison'; return }
+  $json = 'false'
+  if ($equal) { $json = 'true' }
+  Send-Line ('{"id":' + [string]$id + ',"type":"control-comparison","equal":' + $json + '}')
+}
+
+${DIRECTORY_NAME_QUERY_SCRIPT}
+
 function Test-NameBinding($Entry, [string]$Name) {
   $opened = Open-Native $Entry.parent $Name $ProbeAccess $ShareAll $ProbeOptions
   if ($null -eq $opened.handle) { return $false }
@@ -873,7 +1051,7 @@ function Send-Read($Id, [long]$Cursor) {
     $terminal = Get-ReadGuard $read.entry $read.links $name
     if ($terminal -is [string]) {
       Remove-Read $Cursor
-      Send-Refusal $Id $terminal
+      Send-Refusal $Id 'changed'
       return
     }
     if ($read.consumed -ne $read.initial.size -or -not (Test-Same $terminal.json $read.initial.json)) {
@@ -909,6 +1087,13 @@ function Start-Read($Request) {
   $links = $Request['links']
   $initial = Get-ReadGuard $entry $links $entry.name
   if ($initial -is [string]) { Send-Refusal $id $initial; return }
+  if ($Request.Contains('expected')) {
+    $hasher = [Security.Cryptography.SHA256CryptoServiceProvider]::new()
+    try {
+      $digest = [BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($initial.json))).Replace('-', '').ToLowerInvariant()
+    } finally { $hasher.Dispose() }
+    if (-not (Test-Same $digest $Request['expected'])) { Send-Refusal $id 'changed'; return }
+  }
   $maxBytes = $Request['maxBytes']
   if ($initial.size -gt $maxBytes) { Send-Refusal $id 'limit'; return }
   $Reads.Add($id, @{
@@ -1059,14 +1244,15 @@ function Start-Verification($Request) {
 function Send-Verification($Id, [long]$Cursor) {
   $verification = Get-Verification $Cursor
   if (Find-VerificationUnit $verification) {
-    $entry = Get-Leaf $Anchors[$verification.ids[$verification.index]]
+    $anchorId = $verification.ids[$verification.index]
+    $entry = Get-Leaf $Anchors[$anchorId]
     $record = $entry.readRecord
     if ($verification.recheck) { $valid = Test-RecordedObservation $entry $record }
     else { $valid = Test-VerificationContent $verification $entry $record }
     if (-not $valid) {
       Reset-VerificationRead $verification
       $null = $Verifications.Remove($Cursor)
-      Send-Refusal $Id 'changed'
+      Send-Refusal $Id 'changed' $anchorId
       return
     }
     if ($verification.recheck -or $verification.consumed -eq $record.byteCount) {
@@ -1084,6 +1270,8 @@ function Invoke-Operation($Request) {
   $operation = $Request['type']
   if (Test-Same $operation 'open') { Open-Anchor $Request }
   elseif (Test-Same $operation 'metadata') { Send-Metadata $Request }
+  elseif (Test-Same $operation 'query-name') { Send-NameQuery $Request }
+  elseif (Test-Same $operation 'compare-control-name') { Send-ControlComparison $Request }
   elseif (Test-Same $operation 'stat') { Send-Stat $Request }
   elseif (Test-Same $operation 'list') { Start-Listing $Request }
   elseif (Test-Same $operation 'list-next') { Send-Listing $Request['id'] $Request['cursor'] }
@@ -1297,8 +1485,11 @@ function superviseHost(child, signal, bounds) {
     retireHost();
     if (ready !== null) {
       clearTimeout(ready.timer);
-      ready.reject(error);
+      const { reject } = ready;
       ready = null;
+      retired.then(({ verified }) =>
+        reject(verified ? error : anchorError("retirement")),
+      );
     }
     for (const entry of queue.splice(0)) {
       clearTimeout(entry.timer);
@@ -1340,6 +1531,7 @@ function superviseHost(child, signal, bounds) {
       reply,
       fields: replyFields = [],
       refusals = [],
+      decodeRefusal,
       decode,
     } = expectation;
     if (
@@ -1352,6 +1544,7 @@ function superviseHost(child, signal, bounds) {
       typeof reply !== "string" ||
       !Array.isArray(replyFields) ||
       !Array.isArray(refusals) ||
+      (decodeRefusal !== undefined && typeof decodeRefusal !== "function") ||
       (decode !== undefined && typeof decode !== "function")
     )
       throw new TypeError("The filesystem host request is invalid.");
@@ -1364,6 +1557,7 @@ function superviseHost(child, signal, bounds) {
           reply,
           fields: ["id", "type", ...replyFields],
           refusals,
+          decodeRefusal,
           decode,
           resolve,
           reject,
@@ -1384,13 +1578,22 @@ function superviseHost(child, signal, bounds) {
       return end(anchorError("protocol"));
     if (frame.type === "failed") return end(anchorError("protocol"));
     if (frame.type === "refused") {
-      if (
-        exact(frame, ["id", "type", "reason"]) &&
-        typeof frame.reason === "string" &&
-        head.refusals.includes(frame.reason)
-      )
-        return shift().reject(anchorError(frame.reason));
-      return end(anchorError("protocol"));
+      if (!head.refusals.includes(frame.reason))
+        return end(anchorError("protocol"));
+      const cause = anchorError(frame.reason);
+      if (!exact(frame, ["id", "type", "reason"])) {
+        if (
+          !head.decodeRefusal ||
+          !exact(frame, ["id", "type", "reason", "anchor"])
+        )
+          return end(anchorError("protocol"));
+        try {
+          head.decodeRefusal(frame.anchor, cause);
+        } catch {
+          return end(anchorError("protocol"));
+        }
+      }
+      return shift().reject(cause);
     }
     if (frame.type === head.reply && exact(frame, head.fields)) {
       // Keep close pending under its original bound and failure handlers

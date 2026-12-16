@@ -396,20 +396,19 @@ Fast `pipelines/audit/test/publication.test.js` owns escaped report-size rejecti
 before ledger acceptance and resumable retry, exact confirmed/pending projection,
 zero/Critical findings, all-mode completion, lost publication acknowledgement with
 its journaled prepared custody, completion binding, and rendering-change and
-custody pauses that keep a suspended checkpoint, with injected effects. Fast
-`test/runner-audit-publication.test.js` owns actual confined artifact replacement,
-prepared-custody and partial-write recovery without replaying accepted discovery,
-the inert equal-hash receipt, and preserved refusal of unproven custody, injected
-entry races, edits and temporary/destination/alias substitution, with generic
-unrelated descriptor errors. The final lookup fixtures hold sampled metadata
-equal, model pending entry notifications at the closing directory read, and check
-drift precedence for destination disappearance. Injected observer replies accept a
-valid closing sample delivered with exit and refuse contradictory or missing
-samples. One child process proves a quiet readback under adverse parent runtime
-options and preloads. Slow `test/runner-audit-publication.slow.test.js` owns
-public Runner/CLI metadata and MCP report projection for Git and ordinary
-directories. Its ordinary-directory terminal case reconstructs a failed audit from
-the real journal and checks matching CLI status, MCP status/wait and safe activity
+custody pauses that keep a suspended checkpoint, with injected effects. Its fast
+proofs include
+`interrupted publication settles its exact intent before any additional model turn`
+and `unreproducible rendering and temporary custody refusals keep the suspended checkpoint`.
+Fast `test/runner-audit-publication.test.js` retains
+`exclusive report temporary creation failure preserves the destination and leaves no custody`,
+`report readback observer ignores adverse parent runtime options`, and
+`artifact inspection rejects special-file substitution and growing reads before publication`.
+The [audit publication slow gates](slow-gates.md#audit-publication) own exact
+filesystem custody and interrupted writes. Slow
+`test/runner-audit-publication.slow.test.js` also owns public Runner/CLI metadata
+and MCP report projection for Git and ordinary directories. The directory case
+reloads the failed run and checks matching CLI status, MCP status/wait and activity
 without replaying discovery or report publication on terminal continuation.
 Unexpected provider probes and agent turns are rejected after terminal failure.
 Changed and missing protected configuration preserve the exact terminal run,

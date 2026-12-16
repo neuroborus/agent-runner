@@ -7,6 +7,17 @@ remain in the owning documentation.
 
 ## 2026-12-16
 
+- **Windows Workspace verifies snapshots through held NTFS handles.**
+  Workspace retains selection and control policy, binds saved identities and
+  rebinds authorized output leaves per capture. Declared-input capture proves
+  two-way state disjointness by held-parent names, volume and FileId before
+  reads. Digest-only reads keep anchors through bounded rereads and verified
+  retirement. Only a file-specific refusal carries a capture guard.
+  Issue `18b2a757-688a-4dc3-b45a-522decf2667e` awaits the operator's separate
+  native ACCEPT at the verified snapshot commit SHA. Product, provider and
+  detached admission stay closed pending Git, durable state, runtime,
+  trusted-operation, live Codex and Claude, and CI acceptance.
+  [Workspace inspection](docs/architecture/workspace-inspection.md#windows-held-handle-observation)
 - **MCP acknowledges a ready resume through verified journal progress.**
   The first response and an exact-key retry bind readiness to the original
   dispatch and admitted revision. If the run advances during inspection, the

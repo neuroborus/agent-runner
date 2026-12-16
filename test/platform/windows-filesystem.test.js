@@ -19,11 +19,13 @@ import test from "node:test";
 
 import {
   assertComponent,
+  decodeNameQuery,
   decodeObservation,
   openWindowsFilesystem,
   parseAnchorPath,
 } from "../../src/platform/windows/filesystem.js";
 import {
+  DIRECTORY_NAME_QUERY_SCRIPT,
   LISTING_LIMIT,
   READ_CHUNK,
   spawnFilesystemHost,
@@ -34,6 +36,12 @@ import {
   line,
   READY,
 } from "./windows-filesystem-host.js";
+import {
+  assignDosName,
+  observeNativeHost,
+  runFixtureScript,
+  within,
+} from "../support/windows/index.js";
 
 const windowsX64 = process.platform === "win32" && process.arch === "x64";
 const FRAME_LIMIT = 256 * 1024;
@@ -432,58 +440,6 @@ test(
   },
 );
 
-async function within(promise, milliseconds, message) {
-  let timer;
-  try {
-    return await Promise.race([
-      promise,
-      new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error(message)), milliseconds);
-      }),
-    ]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-function observeNativeHost(child) {
-  let finished = false;
-  const closed = new Promise((resolve) => {
-    child.once("close", (code) => {
-      finished = true;
-      resolve(code);
-    });
-  });
-  // Keep the close listener in place even when spawn itself fails.
-  child.on("error", () => {});
-  return {
-    child,
-    closed,
-    async ensureClosed() {
-      if (finished) return;
-      if (child.exitCode === null && child.signalCode === null) {
-        try {
-          child.kill();
-        } catch {}
-      }
-      try {
-        await within(
-          closed,
-          5_000,
-          `Native host retirement was not verified (PID ${child.pid ?? "unknown"}).`,
-        );
-      } catch (error) {
-        // Release the test's references so an unverified child cannot keep
-        // the suite alive. The timeout remains a retirement failure.
-        child.stdin?.destroy();
-        child.stdout?.destroy();
-        child.unref();
-        throw error;
-      }
-    },
-  };
-}
-
 // Keep stdin open for the oversize probes so EOF cannot explain the refusal.
 async function exchangeRaw(
   input,
@@ -666,6 +622,104 @@ const OBSERVATION = Object.freeze({
   changeTime: "116444736000000000",
   attributes: 32,
 });
+
+test("Windows name queries require a clean terminal status", () => {
+  const observation = { ...OBSERVATION, kind: "directory", attributes: 0x10 };
+  const match = {
+    name: "Long notes.txt",
+    shortName: "NOTES~7.TXT",
+    kind: "file",
+    fileId: "1234567890abcdef0000000000000001",
+  };
+  assert.equal(
+    decodeNameQuery({ status: "no-such-file", match: null, observation }).match,
+    null,
+  );
+  assert.deepEqual(
+    decodeNameQuery({ status: "no-more-files", match, observation }).match,
+    {
+      name: match.name,
+      shortName: match.shortName,
+      admissible: true,
+      kind: "file",
+      ino: BigInt(`0x${match.fileId}`),
+    },
+  );
+  for (const [status, candidate] of [
+    ["success", null],
+    ["buffer-overflow", null],
+    ["access-denied", null],
+    ["no-more-files", null],
+    ["no-such-file", match],
+  ])
+    assert.throws(
+      () => decodeNameQuery({ status, match: candidate, observation }),
+      anchorFailure("protocol"),
+    );
+});
+
+test(
+  "fake Windows name queries require the full listed FileId",
+  { skip: !windowsX64 },
+  async () => {
+    const observation = { ...OBSERVATION, kind: "directory", attributes: 0x10 };
+    const entry = {
+      name: "Long notes.txt",
+      kind: "file",
+      fileId: "1234567890abcdef0000000000000001",
+    };
+    let listedId = "00000000000000000000000000000001";
+    let queryObservation = observation;
+    const fake = readyHost(({ id, type }, host) => {
+      const reply = (fields) => host.reply(line({ id, ...fields }));
+      if (type === "open")
+        return reply({ type: "anchor", anchor: id, observation });
+      if (type === "query-name")
+        return reply({
+          type: "name-query",
+          status: "no-more-files",
+          match: { ...entry, shortName: "NOTES~7.TXT" },
+          observation: queryObservation,
+        });
+      if (type === "list")
+        return reply({
+          type: "page",
+          cursor: id,
+          entries: [{ ...entry, fileId: listedId }],
+          observation,
+        });
+      assert.equal(type, "close");
+      reply({ type: "closed" });
+      host.exit(0);
+    });
+    const filesystem = await openWindowsFilesystem({ spawn: fake.spawn });
+    try {
+      const parent = await filesystem.openDirectory("C:\\");
+      await assert.rejects(
+        parent.queryName("NOTES~7.TXT"),
+        anchorFailure("changed"),
+      );
+
+      listedId = entry.fileId;
+      const listing = await parent.list();
+      const start = fake.requests.length;
+      const match = await parent.queryName("NOTES~7.TXT", listing);
+      assert.equal(match.entry.ino, listing.entries[0].ino);
+      queryObservation = { ...observation, changeTime: "116444736000000001" };
+      await assert.rejects(
+        parent.queryName("NOTES~7.TXT", listing),
+        anchorFailure("changed"),
+      );
+      assert.deepEqual(
+        fake.requests.slice(start).map(({ type }) => type),
+        ["query-name", "query-name"],
+      );
+    } finally {
+      await filesystem.close();
+      assert.deepEqual(await filesystem.retired, { verified: true });
+    }
+  },
+);
 
 test("Windows anchor observations decode native evidence losslessly", () => {
   const stats = decodeObservation(OBSERVATION);
@@ -1182,8 +1236,14 @@ test(
               anchor: request.id,
               observation: file,
             });
+          case "stat":
+            return reply({ type: "stat", observation: file });
           case "read":
             if (deferRead) return onRequest(request, reply);
+            assert.equal(
+              request.expected,
+              createHash("sha256").update(JSON.stringify(file)).digest("hex"),
+            );
             return reply(terminal);
           case "release":
             return reply({ type: "released" });
@@ -1205,7 +1265,10 @@ test(
 
     async function record(filesystem, name = "file") {
       const anchor = await filesystem.openFile(`C:\\${name}`);
-      await anchor.read(options);
+      const result = await anchor.readDigest(options, await anchor.stat());
+      assert.equal(result.digest, terminal.digest);
+      assert.equal(result.stats.size, 1n);
+      assert.deepEqual(Object.keys(result).sort(), ["digest", "stats"]);
       return anchor;
     }
 
@@ -1274,6 +1337,60 @@ test(
       );
     }
 
+    const refusal = (anchor) => ({
+      type: "refused",
+      reason: "changed",
+      anchor,
+    });
+    for (const phase of [
+      "initial sweep",
+      "other live file",
+      "released file",
+      "current file",
+    ]) {
+      const firstStep = Promise.withResolvers();
+      let firstId;
+      let secondId;
+      let continuations = 0;
+      await withVerifyHost(
+        ({ type }, reply) => {
+          if (type === "verify") {
+            reply(phase === "initial sweep" ? refusal(firstId) : verified(7));
+          } else if (phase === "released file" && ++continuations === 1) {
+            firstStep.resolve(() => reply(verified(7)));
+          } else {
+            reply(refusal(phase === "other live file" ? secondId : firstId));
+          }
+        },
+        async (filesystem, fake) => {
+          const first = await record(filesystem, "first");
+          await record(filesystem, "second");
+          [firstId, secondId] = fake.requests
+            .filter(({ type }) => type === "open")
+            .map(({ id }) => id);
+          const pending = filesystem.verify();
+          const expected = phase === "current file" ? "changed" : "protocol";
+          const rejected = assert.rejects(pending, (error) => {
+            assert.ok(anchorFailure(expected)(error), phase);
+            assert.equal(
+              filesystem.verificationFile(error),
+              phase === "current file" ? first : undefined,
+              phase,
+            );
+            return true;
+          });
+          if (phase === "released file") {
+            const send = await firstStep.promise;
+            const released = first.close();
+            send();
+            await released;
+          }
+          await rejected;
+          assert.equal(fake.killed, expected === "protocol", phase);
+        },
+      );
+    }
+
     let sendRead;
     let continuations = 0;
     await withVerifyHost(
@@ -1304,6 +1421,7 @@ test(
       async (filesystem, fake) => {
         const first = await record(filesystem, "first");
         const second = await record(filesystem, "second");
+        const start = fake.requests.length;
         const pending = filesystem.verify();
         await Promise.all([
           pending,
@@ -1315,7 +1433,7 @@ test(
           })(),
         ]);
         assert.deepEqual(
-          fake.requests.slice(4).map(({ type }) => type),
+          fake.requests.slice(start).map(({ type }) => type),
           ["verify", "verify-next", "release", "release", "verify-next"],
         );
       },
@@ -1325,6 +1443,195 @@ test(
 
 const renameRefused = (error) =>
   ["EACCES", "EBUSY", "EPERM"].includes(error?.code);
+
+test(
+  "Windows native name queries refuse incomplete and failed results",
+  { skip: !windowsX64 },
+  async () => {
+    const directory = {
+      ...OBSERVATION,
+      kind: "directory",
+      size: "0",
+      attributes: 0x10,
+    };
+    const later = { ...directory, changeTime: "116444736000000002" };
+    const changedAttributes = { ...later, attributes: 0x11 };
+    const laterAgain = { ...later, changeTime: "116444736000000003" };
+    const match = {
+      name: "x",
+      shortName: null,
+      kind: "file",
+      fileId: OBSERVATION.fileId,
+    };
+    const differentMatch = {
+      ...match,
+      fileId: "00000000000000000000000000000001",
+    };
+    const script = String.raw`
+param($Reader, $Writer, $Encoding, $State)
+Set-StrictMode -Version 2.0
+$Marshal = [Runtime.InteropServices.Marshal]
+$Zero = [IntPtr]::Zero
+$DirectoryBufferSize = 32 * 1024
+$Sizes = @{ UnicodeString = 16; IoStatusBlock = 16; BothNameOffset = 114; BothShortLengthOffset = 88 }
+${DIRECTORY_NAME_QUERY_SCRIPT}
+
+function Read-UInt32([IntPtr]$Pointer, [int]$Offset) {
+  return [uint32]$Marshal::ReadInt32($Pointer, $Offset)
+}
+
+function Invoke-Native([string]$Operation) {
+  if ($Operation -ne 'NtQueryDirectoryFile' -or $args[10] -ne 1) {
+    throw 'Expected only the first directory query.'
+  }
+  $Marshal::WriteInt64($args[4], 8, $bytes)
+  $buffer = $args[5]
+  $Marshal::WriteInt32($buffer, 0, 0)
+  $Marshal::WriteInt32($buffer, 60, 2)
+  $Marshal::WriteByte($buffer, 88, 0)
+  $Marshal::WriteInt16($buffer, 114, [int16][char]'x')
+  return ,@($status, 0)
+}
+
+# Clean no-match is the positive control. A reported count that stops
+# before the name cannot use bytes beyond that count, even on success.
+$status = 0xC000000FL
+$bytes = 0
+$result = Query-LiteralName $Zero 'x'
+if ($null -eq $result -or $result.status -ne 'no-such-file' -or $result.match -ne 'null') {
+  $State.code = 3; return
+}
+$bytes = 114
+if ($null -ne (Query-LiteralName $Zero 'x')) { $State.code = 4; return }
+$status = 0
+if ($null -ne (Query-LiteralName $Zero 'x')) { $State.code = 5; return }
+$status = 0x80000005L # STATUS_BUFFER_OVERFLOW
+if ($null -ne (Query-LiteralName $Zero 'x')) { $State.code = 6; return }
+$status = 0xC0000022L # STATUS_ACCESS_DENIED
+$bytes = 0
+if ($null -ne (Query-LiteralName $Zero 'x')) { $State.code = 7; return }
+
+# Exercise the held-parent window without timing a concurrent NTFS write.
+function Test-Same($Left, [string]$Right) { return $Left -ceq $Right }
+function Get-Leaf($Anchor) { return $Anchor }
+function Get-Anchor($Id, $Kind) { return @{ kind = $Kind } }
+function Get-HeldObservation($Entry) {
+  $json = $probe.observations[$probe.closed]
+  $observation = ConvertFrom-Json $json
+  $observation | Add-Member -NotePropertyName json -NotePropertyValue $json
+  return $observation
+}
+function Open-Native($Entry, $Name, $Access, $Share, $Options) {
+  $probe.opened += 1
+  if ($probe.opened -eq $probe.failOpen) { return @{ handle = $null } }
+  return @{ handle = [IntPtr]$probe.opened }
+}
+function Invoke-Native([string]$Operation, [IntPtr]$Handle) {
+  if ($Operation -ne 'CloseHandle' -or $Handle.ToInt64() -ne $probe.opened) {
+    throw 'Expected to close the current query handle.'
+  }
+  $probe.closeAttempts += 1
+  if ($Handle.ToInt64() -eq $probe.failClose) { return ,@(0, 6) }
+  $probe.closed += 1
+  return ,@(1, 0)
+}
+function Get-Observation([IntPtr]$Handle) { return $Handle.ToInt64() }
+function Test-Identity($Entry, $Observation) { return $Observation -ne $probe.failIdentity }
+function Query-LiteralName([IntPtr]$Handle, [string]$Name) {
+  if ($Handle.ToInt64() -eq $probe.failIdentity) { throw 'Queried a different parent.' }
+  return $probe.results[$Handle.ToInt64() - 1]
+}
+function Send-Line($Json) { $probe.reply = ConvertFrom-Json $Json }
+function Send-Refusal($Id, $Reason) {
+  $probe.reason = $Reason
+  $probe.closedAtRefusal = $probe.closed
+}
+
+$DirectoryAccess = 0
+$ShareHeld = 0
+$OpenOptions = 0
+$before = '${JSON.stringify(directory)}'
+$after = '${JSON.stringify(later)}'
+$changedAttributes = '${JSON.stringify(changedAttributes)}'
+$laterAgain = '${JSON.stringify(laterAgain)}'
+$miss = @{ status = 'no-such-file'; match = 'null' }
+$hit = @{ status = 'no-more-files'; match = '${JSON.stringify(match)}' }
+$differentHit = @{ status = 'no-more-files'; match = '${JSON.stringify(differentMatch)}' }
+$request = @{ id = 1; parent = 1; name = 'x' }
+function New-QueryProbe {
+  return @{
+    observations = @($before, $after, $after); results = @($miss, $miss)
+    opened = 0; closed = 0; closeAttempts = 0
+    failOpen = 0; failIdentity = 0; failClose = 0
+    reply = $null; reason = $null; closedAtRefusal = $null
+  }
+}
+$probe = New-QueryProbe
+Send-NameQuery $request
+if ($null -eq $probe.reply -or $probe.reply.status -ne 'no-such-file' -or
+  $probe.reply.observation.changeTime -ne '116444736000000002' -or
+  $probe.opened -ne 2 -or $probe.closed -ne 2) { $State.code = 8; return }
+
+$probe = New-QueryProbe
+$probe.results = @($miss, $hit)
+Send-NameQuery $request
+if ($probe.reason -ne 'changed' -or $null -ne $probe.reply -or
+  $probe.opened -ne 2 -or $probe.closedAtRefusal -ne 2) { $State.code = 9; return }
+
+foreach ($failOpen in @(1, 2)) {
+  $probe = New-QueryProbe
+  $probe.failOpen = $failOpen
+  Send-NameQuery $request
+  $expected = if ($failOpen -eq 1) { 'query' } else { 'changed' }
+  if ($probe.reason -ne $expected -or $null -ne $probe.reply -or
+    $probe.opened -ne $failOpen -or $probe.closed -ne ($failOpen - 1)) { $State.code = 10; return }
+}
+
+$probe = New-QueryProbe
+$probe.failIdentity = 2
+Send-NameQuery $request
+if ($probe.reason -ne 'changed' -or $null -ne $probe.reply -or
+  $probe.opened -ne 2 -or $probe.closedAtRefusal -ne 2) { $State.code = 11; return }
+
+$probe = New-QueryProbe
+$probe.results = @($hit, $differentHit)
+Send-NameQuery $request
+if ($probe.reason -ne 'changed' -or $null -ne $probe.reply -or
+  $probe.opened -ne 2 -or $probe.closedAtRefusal -ne 2) { $State.code = 12; return }
+
+$probe = New-QueryProbe
+$probe.observations[1] = $changedAttributes
+Send-NameQuery $request
+if ($probe.reason -ne 'changed' -or $null -ne $probe.reply -or
+  $probe.opened -ne 1 -or $probe.closedAtRefusal -ne 1) { $State.code = 13; return }
+
+$probe = New-QueryProbe
+$probe.observations[2] = $laterAgain
+Send-NameQuery $request
+if ($probe.reason -ne 'changed' -or $null -ne $probe.reply -or
+  $probe.opened -ne 2 -or $probe.closedAtRefusal -ne 2) { $State.code = 14; return }
+
+foreach ($failClose in @(1, 2)) {
+  $probe = New-QueryProbe
+  $probe.failClose = $failClose
+  $closeError = $null
+  try { Send-NameQuery $request }
+  catch { $closeError = $_.Exception.Message }
+  if ($closeError -ne 'Name query handle did not close.' -or
+    $probe.opened -ne $failClose -or $probe.closeAttempts -ne $failClose -or
+    $probe.closed -ne ($failClose - 1) -or $null -ne $probe.reply -or $null -ne $probe.reason) {
+    $State.code = 15; return
+  }
+}
+$State.code = 0
+`;
+    assert.equal(
+      await runFixtureScript(observeNativeHost, script),
+      0,
+      "Native query classification failed (3: clean miss, 4: nonzero miss, 5: truncated success, 6: overflow, 7: access denial, 8: parent timestamp recheck, 9: changed status, 10: failed reopen classification, 11: identity refusal after closure, 12: changed FileId, 13: non-timestamp change, 14: retry drift, 15: failed close).",
+    );
+  },
+);
 
 // Removes the fixture only after every spawned host's retirement is
 // verified, including hosts whose startup rejected; otherwise it is kept and
@@ -1366,6 +1673,8 @@ async function withAnchorFixture(t, run) {
       root,
       path: (...names) => win32.join(root, ...names),
       start,
+      assignDosName: (file, shortName) =>
+        assignDosName(observe, file, shortName),
       raw: (input) => exchangeRaw(input, false, observe(spawnFilesystemHost())),
     });
     completed = true;
@@ -1465,6 +1774,46 @@ test("Windows anchors refuse aliases", { skip: !windowsX64 }, (t) =>
     );
     await filesystem.verify();
   }),
+);
+
+test(
+  "Windows anchors query long names, absence and DOS names independently",
+  { skip: !windowsX64 },
+  (t) =>
+    withAnchorFixture(t, async ({ root, path, start, assignDosName }) => {
+      const longName = "Long notes.txt";
+      const shortName = "NOTES~7.TXT";
+      const missing = "missing.txt";
+      writeFileSync(path(longName), "notes");
+      await assignDosName(path(longName), shortName);
+      const filesystem = await start();
+      const parent = await filesystem.openDirectory(root);
+      const long = await parent.metadata(longName);
+      const short = await parent.metadata(shortName);
+      assert.equal(short.dev, long.dev);
+      assert.equal(short.ino, long.ino);
+
+      const byLong = await parent.queryName(longName);
+      const absent = await parent.queryName(missing);
+      const byShort = await parent.queryName(shortName);
+      assert.equal(absent.entry, null);
+      for (const result of [byLong, byShort]) {
+        assert.equal(result.stats.dev, long.dev);
+        assert.deepEqual(result.entry, {
+          name: longName,
+          shortName,
+          admissible: true,
+          kind: "file",
+          ino: long.ino,
+        });
+      }
+      assert.equal(await filesystem.compareControlName(".GiT", ".git"), true);
+      assert.equal(await filesystem.compareControlName(missing, ".git"), false);
+      await assert.rejects(
+        filesystem.compareControlName("é", ".git"),
+        anchorFailure("comparison"),
+      );
+    }),
 );
 
 test(

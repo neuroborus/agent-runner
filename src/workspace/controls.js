@@ -1,20 +1,17 @@
-import * as filesystem from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 
+import { workspaceInspection } from "../platform/index.js";
 import {
   assertBindings,
   assertSafe,
   assertStable,
   identity,
-  directoryEntries,
   inspectPath,
   location,
   metadata,
   observation,
   openDirectory,
-  O_PATH,
   overlaps,
-  readDirectory,
   same,
   within,
   WorkspaceSafetyError,
@@ -47,7 +44,7 @@ const ROUTING_NAMES = [
   "refs",
 ];
 
-class ControlBindingChanged extends WorkspaceSafetyError {
+export class ControlBindingChanged extends WorkspaceSafetyError {
   constructor() {
     super(LISTING_CHANGED, { code: RACE });
   }
@@ -60,9 +57,17 @@ class ControlListingRace extends WorkspaceSafetyError {
   }
 }
 
+const changedReplays = new WeakSet();
+
+export function markControlReplayChange(error) {
+  if (error?.code === RACE) changedReplays.add(error);
+}
+
 export function controlFailureKind(error) {
   if (error instanceof ControlListingRace) return "listing_race";
-  return error instanceof ControlBindingChanged ? "binding_changed" : null;
+  return error instanceof ControlBindingChanged || changedReplays.has(error)
+    ? "binding_changed"
+    : null;
 }
 
 function freeze(value) {
@@ -106,11 +111,9 @@ function listingEvidence(path, stat, names) {
   };
 }
 
-function pointerValue(path, text) {
+export function pointerValue(name, text) {
   const pattern =
-    basename(path) === ".git"
-      ? /^gitdir: ([^\r\n\0]+)\r?\n?$/u
-      : /^([^\r\n\0]+)\r?\n?$/u;
+    name === ".git" ? /^gitdir: ([^\r\n\0]+)\r?\n?$/u : /^([^\r\n\0]+)\r?\n?$/u;
   return pattern.exec(text)?.[1];
 }
 
@@ -249,7 +252,7 @@ export async function discoverControls(
   const aliasReads = {
     checkpoint: () => checkpoint("controls"),
     stat: (path) => metadata(fs, path),
-    readlink: (path) => fs.readlink(path, { encoding: "buffer" }),
+    readlink: (path) => workspaceInspection.readLink(fs, path),
     realpath: (path) => fs.realpath(path),
   };
   const excludePaths = exclusions(declarations);
@@ -386,7 +389,7 @@ export async function discoverControls(
     const commonPath = join(path, "commondir");
     if (await probe(commonPath)) {
       const text = await readPointer(commonPath);
-      const value = pointerValue(commonPath, text);
+      const value = pointerValue("commondir", text);
       assertSafe(
         value !== undefined,
         "Git common-directory pointer is malformed.",
@@ -483,7 +486,7 @@ export async function discoverControls(
       let gitDirectory = { path, binding: { identity: identity(stat) } };
       if (stat.isFile()) {
         const text = await readPointer(path);
-        const value = pointerValue(path, text);
+        const value = pointerValue(basename(path), text);
         assertSafe(value !== undefined, "Git directory pointer is malformed.");
         gitDirectory = await pointerDirectory(parent, value);
         record("pointer", path, { text, ...gitDirectory });
@@ -574,7 +577,7 @@ export async function discoverControls(
     try {
       for (const binding of rootBindings.get(path) ?? [])
         bound(binding, parent.binding);
-      const names = await readDirectory(fs, parent.anchor);
+      const names = await workspaceInspection.readDirectory(fs, parent.handle);
       const listing = reacquire ? recordListing(path, parent, names) : null;
       for (const entry of names) {
         await checkpoint("controls");
@@ -584,7 +587,10 @@ export async function discoverControls(
         // Only timestamp churn of an unchanged route is retry-eligible.
         const before = observation(parent.stat);
         const after = observation(await parent.handle.stat({ bigint: true }));
-        const resolved = await fs.realpath(parent.anchor);
+        const resolved = await workspaceInspection.resolveDirectory(
+          fs,
+          parent.handle,
+        );
         if (!same(before, after) || resolved !== path) {
           const times = { modifiedNs: "", changedNs: "" };
           assertStable(
@@ -608,7 +614,9 @@ export async function discoverControls(
           same(
             observation(parent.stat),
             observation(await parent.handle.stat({ bigint: true })),
-          ) && (await fs.realpath(parent.anchor)) === path,
+          ) &&
+            (await workspaceInspection.resolveDirectory(fs, parent.handle)) ===
+              path,
           LISTING_CHANGED,
           "control-directory",
           [path],
@@ -635,105 +643,77 @@ export async function discoverControls(
 // Closing route checks use the recorded keys directly and never rediscover
 // controls. In particular, a listing can refuse new routes without traversing
 // any of the new entries.
-export function verifyControlRoutesSync(evidence, fs = filesystem) {
+export function verifyControlRoutesSync(evidence, fs) {
   const { declarations, entries } = evidence;
   const routes = new Map(entries);
   const requireMatch = (condition) => {
     if (!condition) throw new ControlBindingChanged();
   };
   requireMatch(routes.size === entries.length);
-  const readStat = (path) => {
-    try {
-      return fs.lstatSync(path, { bigint: true });
-    } catch (cause) {
-      if (cause.code !== "ENOENT") throw cause;
-      return null;
-    }
-  };
+  const reads = workspaceInspection.syncReads(fs);
 
   function checkBinding(path, binding) {
     requireMatch(binding.path === path);
     let ancestor;
     for (const { path, ...expected } of binding.ancestors) {
-      const stat = readStat(path);
+      const stat = reads.metadata(path);
       requireMatch(
         stat?.isDirectory() &&
           same(identity(stat), expected) &&
-          fs.realpathSync(path) === path,
+          reads.realpath(path) === path,
       );
       ancestor = path;
     }
     if (!binding.exists) {
       const component = relative(ancestor, path).split(sep)[0];
-      requireMatch(readStat(join(ancestor, component)) === null);
+      requireMatch(reads.metadata(join(ancestor, component)) === null);
       return;
     }
-    const stat = readStat(path);
+    const stat = reads.metadata(path);
     requireMatch(
       stat !== null &&
         same(identity(stat), binding.identity) &&
-        (binding.kind === "symlink" || fs.realpathSync(path) === path),
+        (binding.kind === "symlink" || reads.realpath(path) === path),
     );
   }
 
-  function pinned(path, flags, read) {
-    const fd = fs.openSync(path, flags | fs.constants.O_NOFOLLOW);
-    try {
-      const before = fs.fstatSync(fd, { bigint: true });
-      const anchor = `/proc/self/fd/${fd}`;
-      requireMatch(fs.readlinkSync(anchor) === path);
-      read(fd, anchor, before);
-      const after = readStat(path);
+  function pinned(path, withEntry, read) {
+    withEntry(path, (before, anchor, resolveAnchor) => {
+      requireMatch(resolveAnchor() === path);
+      read(anchor, before);
+      const after = reads.metadata(path);
       requireMatch(
         after !== null &&
           same(observation(before), observation(after)) &&
-          fs.readlinkSync(anchor) === path &&
-          fs.realpathSync(path) === path,
+          resolveAnchor() === path &&
+          reads.realpath(path) === path,
       );
-    } finally {
-      fs.closeSync(fd);
-    }
+    });
   }
 
   function checkPointer(path, expected) {
     const probe = routes.get(`probe:${path}`);
-    pinned(path, O_PATH, (_, anchor, stat) => {
+    pinned(path, reads.withFile, (anchor, stat) => {
       requireMatch(
         stat.isFile() &&
           stat.nlink === 1n &&
           stat.size <= 8192n &&
           same(probeEvidence(path, stat), probe),
       );
-      const bytes = Buffer.alloc(Number(stat.size) + 1);
-      let offset = 0;
-      // Follow the procfs descriptor link to read the verified inode.
-      const reader = fs.openSync(anchor, fs.constants.O_RDONLY);
-      try {
-        requireMatch(
-          same(
-            observation(stat),
-            observation(fs.fstatSync(reader, { bigint: true })),
-          ),
-        );
-        while (offset < bytes.length) {
-          const length = fs.readSync(
-            reader,
-            bytes,
-            offset,
-            bytes.length - offset,
-          );
-          if (length === 0) break;
-          offset += length;
-        }
-      } finally {
-        fs.closeSync(reader);
-      }
+      const bytes = reads.readPinnedFile(
+        anchor,
+        Number(stat.size) + 1,
+        (current) =>
+          requireMatch(same(observation(stat), observation(current))),
+      );
       const text = new TextDecoder("utf-8", {
         fatal: true,
         ignoreBOM: true,
-      }).decode(bytes.subarray(0, offset));
-      requireMatch(offset === Number(stat.size) && text === expected.text);
-      const value = pointerValue(path, text);
+      }).decode(bytes);
+      requireMatch(
+        bytes.length === Number(stat.size) && text === expected.text,
+      );
+      const value = pointerValue(basename(path), text);
       requireMatch(value !== undefined);
       let target = isAbsolute(value) ? sep : dirname(path);
       let binding;
@@ -753,25 +733,18 @@ export function verifyControlRoutesSync(evidence, fs = filesystem) {
     const path = key.slice(separator + 1);
     switch (key.slice(0, separator)) {
       case "probe":
-        requireMatch(same(probeEvidence(path, readStat(path)), expected));
+        requireMatch(same(probeEvidence(path, reads.metadata(path)), expected));
         break;
       case "metadata":
       case "scope":
         checkBinding(path, expected);
         break;
-      case "listing": {
-        const flags = fs.constants.O_RDONLY | fs.constants.O_DIRECTORY;
-        pinned(path, flags, (_, anchor, stat) => {
-          const names = directoryEntries(
-            fs.readdirSync(anchor, {
-              withFileTypes: true,
-              encoding: "buffer",
-            }),
-          );
+      case "listing":
+        pinned(path, reads.withDirectory, (anchor, stat) => {
+          const names = reads.readDirectory(anchor);
           requireMatch(same(listingEvidence(path, stat, names), expected));
         });
         break;
-      }
       case "pointer":
         checkPointer(path, expected);
         break;
@@ -786,18 +759,18 @@ export function verifyControlRoutesSync(evidence, fs = filesystem) {
           checkpoint: () => {},
           stat(path) {
             requireMatch(hops.has(path));
-            const stat = readStat(path);
+            const stat = reads.metadata(path);
             requireMatch(
               stat !== null && same(resolutionMetadata(stat), hops.get(path)),
             );
             return stat;
           },
           readlink(path) {
-            const bytes = fs.readlinkSync(path, { encoding: "buffer" });
+            const bytes = reads.readLink(path);
             requireMatch(decoder.decode(bytes) === expected.links[link++]);
             return bytes;
           },
-          realpath: (path) => fs.realpathSync(path),
+          realpath: reads.realpath,
         });
         requireMatch(same(actual, expected));
         break;

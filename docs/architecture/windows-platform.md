@@ -397,12 +397,15 @@ spawn. Otherwise it binds inbox Windows PowerShell like the
 bootstrap through `-EncodedCommand` and sends the host script over stdin. The
 script's prelude holds the kernel32 `IsWow64Process2`, `CloseHandle`,
 `GetFileInformationByHandleEx`, `GetFinalPathNameByHandleW`,
-`GetVolumeInformationByHandleW` and `ReadFile` stubs and the ntdll `NtCreateFile` stub. After
-the architecture check, the host asserts the documented x64 sizes of
+`GetVolumeInformationByHandleW`, `ReadFile` and `CompareStringOrdinal` stubs
+and the ntdll `NtCreateFile` and `NtQueryDirectoryFile` stubs. After the
+architecture check, the host asserts the documented x64 sizes of
 `OBJECT_ATTRIBUTES`, `UNICODE_STRING`, `IO_STATUS_BLOCK`, `FILE_BASIC_INFO`,
 `FILE_STANDARD_INFO`, `FILE_ID_INFO` and the 32-byte `OVERLAPPED`. It also
-asserts the 88-byte `FileName` offset of `FILE_ID_EXTD_DIR_INFO` and the
-24-byte `StreamName` offset of `FILE_STREAM_INFO`.
+asserts the 88-byte `FileName` offset of `FILE_ID_EXTD_DIR_INFO`, the short
+name fields and 114-byte `FileName` offset of
+`FILE_ID_EXTD_BOTH_DIR_INFORMATION`, and the 24-byte `StreamName` offset
+of `FILE_STREAM_INFO`.
 
 The host's first frame is `{"type":"ready","build":…}` or a refusal in the
 bootstrap's exact four-field shape
@@ -450,8 +453,8 @@ rejects locally with `path`. It then consumes no id, writes no frame and
 leaves the session usable; only path components and names vary in length.
 Otherwise requests receive increasing ids and are written at once. Replies
 settle them in FIFO order. Each pending request carries its expected reply
-type, exact reply keys, allowed refusal reasons and an optional synchronous
-`decode` function. A reply must carry the head's id and either its expected
+type, exact reply keys, allowed refusal reasons and optional synchronous
+decoders for replies and file-specific refusals. A reply must carry the head's id and either its expected
 type or `refused` with one of its reasons. Anything else, including a `failed`
 frame, is `protocol`. An allowed refusal rejects only that request with the
 refusal as its reason. A matching reply resolves with `decode(frame)`, or with
@@ -543,6 +546,13 @@ reply expectation to the session:
 - `{id,type:"metadata",parent,name}` replies
   `{id,type:"metadata",observation}`, with a `null` observation for a missing
   name, or refuses with `denied`.
+- `{id,type:"query-name",parent,name}` replies
+  `{id,type:"name-query",status,match,observation}` or refuses with `query`
+  or `changed`. A terminal `no-such-file` pairs with a null match.
+  `no-more-files` pairs with one `{name,shortName,kind,fileId}` record.
+- `{id,type:"compare-control-name",name,control}` replies
+  `{id,type:"control-comparison",equal}` with a boolean, or refuses with
+  `comparison`.
 - `{id,type:"stat",anchor}` replies `{id,type:"stat",observation}` or refuses
   with `changed`.
 - `{id,type:"list",anchor}` starts a listing on a live directory anchor.
@@ -553,7 +563,8 @@ reply expectation to the session:
 - `{id,type:"read",anchor,maxBytes,links}` starts a read on a live file anchor.
   `{id,type:"read-next",cursor}` continues a live read. Both reply
   `{id,type:"chunk",cursor,data,observation,digest}` or refuse with `changed`,
-  `limit`, `streams` or `links`. Data uses base64. Nonterminal chunks carry
+  `limit`, `streams` or `links`. A digest read adds `expected`, the lowercase
+  SHA-256 of the canonical selecting observation JSON. Data uses base64. Nonterminal chunks carry
   exactly 65,536 decoded bytes with null observation and digest fields.
   Terminal chunks carry 0–65,536 decoded bytes, a file observation and a
   lowercase hex SHA-256 digest.
@@ -561,20 +572,24 @@ reply expectation to the session:
 - `{id,type:"verify"}` starts verification and
   `{id,type:"verify-next",cursor}` advances a live verification. Both reply
   `{id,type:"verified",cursor}` or refuse with `changed`. A null cursor
-  completes verification.
+  completes verification. A refusal from a continuation's file reread or
+  metadata recheck includes that file's private `anchor` ID. Session-wide
+  sweep refusals have no anchor field.
 
 The host checks every value before any native call and compares strings
 ordinally, so ignorable code units such as U+0000 never match: `kind` is the
 string `directory` or `file`; `drive` is one letter `A`–`Z`; `components` is an
 actual array of strings, never a scalar, each passing the grammar; `name`
-passes the grammar; `parent` names a live directory anchor; `anchor` names a
-live anchor of the required kind; `cursor` names a live operation of the
-requested type. Those three values are integers. `maxBytes` is an integer from
-0 to 9,007,199,254,740,991, and `links` is exactly `single` or `any`.
+and `control` pass the component grammar; `parent` names a live directory
+anchor; `anchor` names a live anchor of the required kind; `cursor` names a
+live operation of the requested type. Those three values are integers.
+`maxBytes` is an integer from 0 to 9,007,199,254,740,991, and `links` is
+exactly `single` or `any`.
 `testFault` must be a supported fault and requires `kind` `file`. A violation
 is the fatal `protocol` failure above.
-A refusal is a `{id,type:"refused",reason}` reply that leaves the host running
-and its exit code unchanged. Dispatch runs in its own `try`, and each
+A refusal leaves the host running and its exit code unchanged. The ordinary
+shape is `{id,type:"refused",reason}`. File-specific verification refusals add
+the `anchor` field described above. Dispatch runs in its own `try`, and each
 operation releases its temporary handles in a `finally`. Any exception during
 dispatch, including invalid native observation data or an unexpected native
 failure, releases every held handle, writes
@@ -628,7 +643,8 @@ range. The client's exported pure `decodeObservation` checks every key,
 pattern and range before any `BigInt` conversion and throws `protocol`, which
 inside a reply decoder is the session's fatal `protocol` failure. It returns a
 frozen BigIntStats-shaped object: `dev` is `BigInt("0x" + volume)`, `ino` is
-`BigInt("0x" + fileId)`, `nlink` and `size` are BigInts, `birthtimeNs`,
+`BigInt("0x" + fileId)`, `mode` is the BigInt of the native attributes,
+`nlink` and `size` are BigInts, `birthtimeNs`,
 `mtimeNs` and `ctimeNs` are Unix nanoseconds
 `(BigInt(filetime) - 116444736000000000n) * 100n`, and `isDirectory()`,
 `isFile()` and `isReparsePoint()` report the kind.
@@ -684,6 +700,51 @@ volume and final-path checks, and compare the opened anchor's `stat().ino`
 with the listed `ino` to bind the entry. `metadata(name)` remains the
 no-follow observation of a single admissible name.
 
+`queryName(name)` asks NTFS for a literal component without opening the
+candidate leaf. For each expression the host reopens the held directory with
+its own query position and checks the volume and FileId of that handle. It
+calls `NtQueryDirectoryFile` with `FileIdExtdBothDirectoryInformation` (63)
+and a 32 KiB buffer. On success, the full long name and any DOS short name
+must fit in the returned byte count. Both lengths are even, the long name
+is 2–510 bytes, the short name is at most 24 bytes, and the final record may
+include alignment padding. Either spelling must compare equal to the
+expression under case-insensitive Windows ordinal comparison. Another record
+or a successful continuation cannot establish a unique match. See the
+[`NtQueryDirectoryFile` contract](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntquerydirectoryfile).
+
+An initial `STATUS_NO_SUCH_FILE` with zero returned bytes establishes a clean
+absence. A unique successful record needs a continuation that returns
+`STATUS_NO_MORE_FILES` with zero bytes. Overflow, invalid lengths, an
+incomplete batch, ambiguity and other statuses yield no valid literal result.
+The host verifies that each query handle closes before continuing. A failed
+close is fatal and retires the host. Each held-parent observation checks
+identity and final path.
+
+A failed initial open or an invalid first result under a stable observation
+refuses with `query`. The host repeats the literal query once on a fresh
+handle only when the first result is valid and the parent observations differ
+only in last-write or change time. Both results must agree, including the
+terminal status and any long name, DOS name, kind and FileId. Further parent
+drift, a failed reopen, or an invalid or different repeat result refuses with
+`changed`. A non-timestamp parent change or drift with an invalid first
+result also refuses with `changed`.
+
+The client also corroborates a match against a complete held-directory listing
+with the same final parent observation, exact long spelling, kind and full
+128-bit FileId. A caller can supply a prior listing from the same directory
+anchor. The client checks its parent observation for matches and absences
+and looks up matches by long name without enumerating again.
+Uncorroborated results refuse with `changed`. The frozen result is
+`{ stats, entry }`, with directory stats and either a null entry or the
+matched listing entry plus its nullable `shortName`.
+
+For absence-based protection, `compareControlName(name, control)` takes an
+ordinary name and a caller-supplied fixed control name. It uses
+`CompareStringOrdinal` with ignore-case. Both components must be in the
+ASCII comparison domain. Unsupported names or an unsuccessful native
+comparison refuse with `comparison`, so callers cannot infer disjointness
+from an unestablished comparison.
+
 `read()` checks the name binding with a no-follow, attribute-only probe
 relative to the held parent. The probe must find the same non-reparse volume
 and FileId. The guard then checks the held identity and final path as in
@@ -701,6 +762,10 @@ unexpected native failures are fatal `protocol`. Only one stream named
 exactly `::$DATA` is accepted. Other sets and `ERROR_MORE_DATA` refuse
 `streams`.
 
+For a digest read, the host compares the initial guard's full observation
+digest with `expected` before allocating a read cursor or reading bytes.
+A mismatch refuses `changed`. Buffered text reads keep their existing guard.
+
 Each read cursor keeps its byte offset and incremental
 `SHA256CryptoServiceProvider` hash. `ReadFile` uses that offset in an explicit
 `OVERLAPPED` on the original held handle. Short successful reads continue
@@ -713,8 +778,8 @@ the EOF probe.
 
 At EOF the host repeats the guard with the same link policy and requires the
 consumed byte count and terminal observation JSON to match the initial size
-and observation. A mismatch refuses `changed`. On success, the terminal
-frame carries the matched observation and digest of the bytes read. The host
+and observation. A terminal guard failure or a mismatch refuses `changed`.
+On success, the terminal frame carries the matched observation and digest of the bytes read. The host
 disposes of the hash and drops the cursor on completion, refusal, anchor
 release, host close, EOF or failure. The first successful read records its
 byte count, SHA-256, terminal observation JSON and link policy on the leaf.
@@ -732,7 +797,10 @@ must describe a file of the returned size and satisfy the requested link
 policy. The digest must equal the client's SHA-256 over the returned bytes.
 An invalid frame is fatal `protocol`. A successful read returns frozen
 `{ bytes, stats }`, with `bytes` as a Buffer and `stats` from the matched
-observation.
+observation. Digest-only reads use the same chunk decoder and native read
+record, discard each chunk after hashing, and return frozen `{ digest, stats }`.
+Digest reads and verification await cancellation and progress checkpoints
+between bounded requests.
 
 `verify()` first runs two sweeps over every held component. The held-object
 sweep re-queries each handle and checks FileId, volume, non-reparse state and
@@ -777,7 +845,13 @@ the same phase and release accounting using acknowledgements already
 decoded. It requires a stable nonnegative safe-integer cursor, present
 exactly while units remain. Invalid values, missing cursors and extra
 continuations fail with `protocol` before the client issues another
-continuation. The client checks session acceptance before every request.
+continuation. An attributed refusal must name the current live file record
+at FIFO decode time. An ID on the initial sweep or an ID for a different or
+released file is a fatal protocol error. The client exposes the matched file
+anchor internally to Workspace for attribution and keeps the ID private.
+The final sweep stays unattributed even if it runs in the last file's
+metadata recheck continuation. The client checks session acceptance before
+every request.
 
 A failed guard, observation, EOF, count, digest or sweep check refuses
 `changed`, drops the verification cursor and leaves the session usable.
@@ -790,7 +864,18 @@ native read. It checks each request against the remaining recorded count,
 then permits exactly one 1-byte probe. The host refuses `changed` after the
 probe consumes the extra byte.
 
-Workspace and Git integration remain deferred, and product admission stays
-closed.
+Workspace is the first consumer of the anchor client through the
+[Platform index](runtime-ownership.md#native-platform). The adapter validates
+raw relative and drive-rooted paths with either separator. Each ordinary
+component passes the native grammar before normalization. Drive-relative,
+root-relative, UNC, device and alternate-stream paths fail closed.
+Workspace owns declaration confinement and control names, keeps discovery
+handles live through closing verification and awaits session retirement.
+Startup failure also waits for retirement proof. The
+[Workspace inspection contract](workspace-inspection.md) lists the available
+operations, including held-handle snapshots and declared-input captures.
+Git integration, durable state, runtime, trusted-operation and live provider
+acceptance, and native CI remain separate milestones. Product, provider and
+detached admission stay closed.
 Operator acceptance is the
 [Windows filesystem anchor acceptance](../testing/native-acceptance.md#windows-filesystem-anchor-acceptance).
