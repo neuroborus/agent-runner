@@ -14,7 +14,9 @@ import {
 
 import { runPlanExecution } from "../src/index.js";
 import {
+  CHECK_AND_FIX_SCHEMA,
   CLEAN_CONFIRM_SCHEMA,
+  FINALIZATION_SCHEMA,
   FINDING_RESOLUTION_SCHEMA,
   IMPLEMENTATION_SCHEMA,
   REVIEW_SCHEMA,
@@ -80,6 +82,7 @@ test("a newly acknowledged commit-readiness child does not replace the logical W
 for (const mode of ["independent", "lazy", "combined"]) {
   test(`${mode} repair rejoins candidate convergence before its terminal confirmer`, async (t) => {
     const turns = [];
+    const candidateFingerprints = [];
     let beforeRepair;
     const fixture = await createFixture(t, {
       mode,
@@ -99,16 +102,75 @@ for (const mode of ["independent", "lazy", "combined"]) {
       ],
       async onRoleRun(role, request) {
         turns.push([role, fixture.currentRun.activeTurn.phase, request.access]);
+        if (
+          request.schema === IMPLEMENTATION_SCHEMA ||
+          request.schema === FINDING_RESOLUTION_SCHEMA ||
+          request.schema === CHECK_AND_FIX_SCHEMA
+        ) {
+          for (const prompt of [request.prompt, request.recoveryPrompt]) {
+            const sections = prompt.split(
+              "Exact runner-trusted commands reserved for FINALIZE:",
+            );
+            assert.equal(sections.length, 2);
+            assert.match(sections[1], /^\n\[\](?:\n|$)/u);
+          }
+        }
+        if (request.schema === FINALIZATION_SCHEMA) {
+          const {
+            candidateReviewResult,
+            candidateReviewedFingerprint,
+            candidateConfirmationFingerprint,
+            finalizationResult,
+          } = fixture.currentRun.pipelineState;
+          assert.equal(candidateReviewResult.status, "APPROVED");
+          assert.equal(
+            candidateReviewResult.fingerprint,
+            candidateReviewedFingerprint,
+          );
+          if (mode !== "independent") {
+            assert.equal(
+              candidateConfirmationFingerprint,
+              candidateReviewedFingerprint,
+            );
+          }
+          assert.equal(finalizationResult, null);
+          candidateFingerprints.push(candidateReviewedFingerprint);
+        }
         if (request.schema === FINDING_RESOLUTION_SCHEMA) {
           beforeRepair = structuredClone(fixture.currentRun);
           await writeFile(join(request.cwd, "repair.txt"), "fixed\n");
         }
+      },
+      onTransition(run, _patch, { activity } = {}) {
+        if (
+          activity?.phase === "finalization" &&
+          ["failed", "passed"].includes(activity.kind)
+        ) {
+          const { status, fingerprint, checks } =
+            run.pipelineState.finalizationResult;
+          assert.equal(fingerprint, candidateFingerprints.at(-1));
+          assert.deepEqual(
+            checks.map((check) => [check.executor, check.status]),
+            [["agent", status]],
+          );
+          turns.push(["finalization-result", status]);
+        }
+      },
+      onTrustedValidation() {
+        assert.fail(
+          "Unselected validation must never invoke the trusted executor.",
+        );
       },
     });
 
     const completed = await fixture.run();
     assert.equal(completed.pipelineState.workflowState, "DONE");
     assert.equal(completed.pipelineState.completedCommits.length, 1);
+    assert.equal(completed.pipelineState.finalizationResult.status, "PASS");
+    if (mode === "independent") {
+      assert.equal(completed.counters.fixRounds, 1);
+      assert.equal(completed.counters.correctionRounds, 0);
+    }
     const repair = fixture.transitions.find(
       ({ patch }) =>
         patch?.pipelineState.pendingCorrection === true &&
@@ -151,30 +213,32 @@ for (const mode of ["independent", "lazy", "combined"]) {
     ]) {
       assert.equal(repair.patch.pipelineState[field], null, field);
     }
+    assert.notEqual(candidateFingerprints[0], candidateFingerprints[1]);
+    const candidateTurns = [];
+    if (mode !== "independent") {
+      candidateTurns.push(
+        ["worker", "check-and-fix", "workspace-write"],
+        ["worker", "clean-confirm", "read-only"],
+      );
+    }
+    if (mode !== "lazy") {
+      candidateTurns.push(["reviewer", "review", "read-only"]);
+    }
+    assert.equal(turns.filter(([, phase]) => phase === "confirm").length, 1);
     assert.deepEqual(
-      turns.slice(turns.findIndex(([, phase]) => phase === "resolve-findings")),
-      mode === "lazy"
-        ? [
-            ["worker", "resolve-findings", "workspace-write"],
-            ["worker", "check-and-fix", "workspace-write"],
-            ["worker", "clean-confirm", "read-only"],
-            ["worker", "finalize", "workspace-write"],
-            ["worker", "confirm", "read-only"],
-            ["worker", "commit", "local-commit"],
-          ]
-        : [
-            ["worker", "resolve-findings", "workspace-write"],
-            ...(mode === "combined"
-              ? [
-                  ["worker", "check-and-fix", "workspace-write"],
-                  ["worker", "clean-confirm", "read-only"],
-                ]
-              : []),
-            ["reviewer", "review", "read-only"],
-            ["worker", "finalize", "workspace-write"],
-            ["reviewer", "confirm", "read-only"],
-            ["worker", "commit", "local-commit"],
-          ],
+      turns.slice(turns.findIndex(([, phase]) => phase === "implement")),
+      [
+        ["worker", "implement", "workspace-write"],
+        ...candidateTurns,
+        ["worker", "finalize", "workspace-write"],
+        ["finalization-result", "FAIL"],
+        ["worker", "resolve-findings", "workspace-write"],
+        ...candidateTurns,
+        ["worker", "finalize", "workspace-write"],
+        ["finalization-result", "PASS"],
+        [mode === "lazy" ? "worker" : "reviewer", "confirm", "read-only"],
+        ["worker", "commit", "local-commit"],
+      ],
     );
     assert.equal(fixture.probeCalls.arbiter, 0);
     assert.equal(fixture.calls.arbiter.length, 0);
