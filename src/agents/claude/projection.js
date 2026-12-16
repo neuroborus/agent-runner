@@ -91,6 +91,17 @@ export async function createCommandShell(home, shell, proof) {
   return path;
 }
 
+const TOOL_HOME_TMPFS = ["tmp", ".cache", ".runtime"];
+
+// The destinations toolHomeArguments mounts, in order, with how the
+// restricted-host launcher proves their strict descendants.
+export function toolHomePlacements(home) {
+  return [
+    [home, "host"],
+    ...TOOL_HOME_TMPFS.map((name) => [join(home, name), "namespace"]),
+  ];
+}
+
 export function toolHomeArguments(home, proof) {
   return [
     "--setenv",
@@ -99,7 +110,7 @@ export function toolHomeArguments(home, proof) {
     "--ro-bind",
     home,
     home,
-    ...["tmp", ".cache", ".runtime"].flatMap((name) => [
+    ...TOOL_HOME_TMPFS.flatMap((name) => [
       "--perms",
       "0700",
       "--tmpfs",

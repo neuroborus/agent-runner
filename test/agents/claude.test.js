@@ -1299,7 +1299,8 @@ async function closedReaderStatus(file, argumentsList, env) {
 
 const REFUSE_CALL = /\brefuse\((.*)$/gmu;
 const QUOTED = /"([^"\n]*)"/gu;
-const MOUNT_STAGE_CALL = /\b(?:fail\(|take\("[^"\n]*", )"([^"\n]*)"/gu;
+const MOUNT_STAGE_CALL =
+  /\b(?:fail\((?:failureStage \?\? )?|take\("[^"\n]*", )"([^"\n]*)"/gu;
 const STAGE_ASSIGNMENT = /\b(?:section|stage) = "([^"\n]*)"/gu;
 const SHELL_STAGE = /stage=([^'"\n]*)'/gu;
 
@@ -3822,7 +3823,7 @@ test("isolates fallback commands without blocking Claude transport", async (t) =
   assert.equal(
     capabilities.policyReceipt.fingerprint,
     policyFingerprint(
-      "claude-command-boundary-v13",
+      "claude-command-boundary-v14",
       {
         "read-only": "runner-boundary",
         "workspace-write": "runner-boundary",

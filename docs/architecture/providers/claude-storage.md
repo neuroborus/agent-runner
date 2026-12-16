@@ -65,7 +65,7 @@ paths hold at most 108 bytes including the terminator, and a nested ambient
 temporary root left no room for a bridge socket name. Recorded allocation
 roots, including earlier ambient ones, still recover and clean up unchanged.
 Probes exercise the projection launcher too; the contract revisions are
-`claude-isolation-v6` and `claude-command-boundary-v13`. These identities bind
+`claude-isolation-v6` and `claude-command-boundary-v14`. These identities bind
 the complete policy including cwd retention and foreground lifecycle enforcement;
 old receipts cannot authorize it. Existing runs retain immutable receipts and
 budgets; adopting the new policy requires a fresh run rather than rebinding evidence.

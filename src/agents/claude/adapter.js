@@ -1582,7 +1582,7 @@ export function createClaudeAdapter(options = {}) {
             contract: Object.values(resolvedPolicies).includes(
               "runner-boundary",
             )
-              ? "claude-command-boundary-v13"
+              ? "claude-command-boundary-v14"
               : "claude-isolation-v6",
             policies: resolvedPolicies,
             version: version.text,

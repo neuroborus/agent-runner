@@ -7,6 +7,30 @@ remain in the owning documentation.
 
 ## 2026-12-16
 
+- **Claude accepts a missing tmpfs nested in a still-effective accepted
+  tmpfs.** The authenticated `mount_tmpfs_in_tmpfs` receipt proved only lexical
+  or canonical ancestry: an earlier accepted Claude tmpfs strictly enclosed one
+  spelling of the missing target. A controlled bubblewrap run with the parent
+  tmpfs first and the missing descendant second exited 0 without host mutation.
+  The restricted-host launcher now discards such a target instead of forwarding
+  it, as it already discards Claude mounts inside the private trees. The child
+  mask is omitted because the enclosing tmpfs already supplies the same empty,
+  writable tree, and the forwarded vector equals one the grammar already
+  accepts. An ordered placement record proves the cover: each placement's
+  effective backing comes from its latest containing placement, so an anonymous
+  tmpfs no longer proves namespace-only content once a later host bind covers
+  the path. Descendants of file masks, descriptor binds, `/dev` and `/proc` stay
+  unproved. The target needs identical spellings under its latest container,
+  that tmpfs, and must overlap no Runner destination. Every placement must land
+  at its spelling, and no placement after the cover may overlap the target in
+  either recorded spelling. Aliases, intervening or later binds and unlanded
+  masks refuse conservatively with the existing labels. The contract moves to
+  `claude-command-boundary-v14`, so adoption requires a fresh run. Success on
+  the same CLI and profile stays unproved: from the reviewed local commit and
+  before any installation, the operator still owns the exact same-profile
+  authenticated literal `true` acceptance.
+  [Claude isolation](docs/architecture/providers/claude-isolation.md#linux-policy-selection)
+
 - **Claude missing tmpfs refusals name the observed mount relation.** The
   operator's repeated literal `true` receipt still reported a missing tmpfs
   target, which alone cannot choose between a small functional fix and an

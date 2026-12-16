@@ -34,6 +34,7 @@ import {
   projectionSource,
   refusalSource,
   toolHomeArguments,
+  toolHomePlacements,
 } from "./projection.js";
 
 export { CLAUDE_COMMAND_SHELL_PROOF };
@@ -213,12 +214,22 @@ function runnerBoundaryArguments({
     "--tmpfs",
     PRIVATE_RUNTIME_ROOT,
   ];
+  // Each mounted destination in order, with how its strict descendants are
+  // proved: a namespace tree holds only bubblewrap-created entries, including
+  // the directory bubblewrap creates inside the private /tmp, and a host
+  // self-bind shows the host tree at its own spelling.
+  const placements = [
+    [PRIVATE_TEMPORARY_ROOT, "namespace"],
+    ["/tmp/claude", "namespace"],
+    [PRIVATE_RUNTIME_ROOT, "namespace"],
+  ];
   if (
     !containsPath("/tmp", hiddenDirectory) &&
     !containsPath("/run", hiddenDirectory) &&
     !containsPath("/dev", hiddenDirectory)
   ) {
     filesystemArguments.push("--tmpfs", hiddenDirectory);
+    placements.push([hiddenDirectory, "namespace"]);
   }
   filesystemArguments.push(
     access === "workspace-write" && directoryPolicy === undefined
@@ -232,7 +243,13 @@ function runnerBoundaryArguments({
       path,
     ]),
   );
+  placements.push(
+    [cwd, "host"],
+    ...(directoryPolicy?.writablePaths ?? []).map((path) => [path, "host"]),
+  );
   const finalArguments = ["--as-pid-1", "--cap-drop", "ALL", "--proc", "/proc"];
+  // Bubblewrap fills /proc with its own entries and symlinks.
+  const finalPlacements = [["/proc", "opaque"]];
   for (const gitDirectory of new Set(gitDirectories)) {
     // Directory bindings precede Claude's descendant masks so those masks
     // remain effective. Repository Git mounts retain their established order.
@@ -241,8 +258,12 @@ function runnerBoundaryArguments({
       gitDirectory,
       gitDirectory,
     );
+    (directoryPolicy === undefined ? finalPlacements : placements).push([
+      gitDirectory,
+      "host",
+    ]);
   }
-  return { filesystemArguments, finalArguments };
+  return { filesystemArguments, finalArguments, placements, finalPlacements };
 }
 
 function launcherSource({
@@ -258,6 +279,8 @@ function launcherSource({
   filter,
   filesystemArguments,
   finalArguments,
+  placements,
+  finalPlacements,
   gitDirectories,
   hiddenDirectory,
   token,
@@ -268,6 +291,12 @@ function launcherSource({
   socketStatisticsBinary,
   producerIdentity,
 }) {
+  // Bubblewrap fills /dev with its own entries and symlinks.
+  const suffixPlacements = [
+    ["/dev", "opaque"],
+    ...finalPlacements,
+    ...toolHomePlacements(home),
+  ];
   return `#!${process.execPath}
 const { spawnSync } = require("node:child_process");
 const { createHash, timingSafeEqual } = require("node:crypto");
@@ -330,7 +359,8 @@ const presentUnsetEnvironmentNames = [];
 const environmentOperations = new Set();
 const privateWorkspaceMasks = new Map();
 const readOnlyWorkspacePaths = new Set();
-const acceptedTmpfsTargets = [];
+const placements = [];
+const discardedTargets = [];
 const temporaryBindDescriptors = [];
 let index = 0;
 let section = "grammar_prefix";
@@ -362,18 +392,22 @@ function containsPath(parent, child) {
   const path = relative(parent, child);
   return path === "" || (path !== ".." && !path.startsWith(".." + sep));
 }
-function canonicalPath(path) {
+function canonicalPath(path, failureStage) {
   let candidate = path;
   const missing = [];
   while (true) {
     try {
       const metadata = lstatSync(candidate);
-      if (missing.length > 0 && !metadata.isDirectory()) fail("mount_path_parent");
+      if (missing.length > 0 && !metadata.isDirectory()) {
+        fail(failureStage ?? "mount_path_parent");
+      }
       return resolve(realpathSync(candidate), ...missing);
     } catch (cause) {
-      if (!["ENOENT", "ENOTDIR"].includes(cause?.code)) fail("mount_path_resolve");
+      if (!["ENOENT", "ENOTDIR"].includes(cause?.code)) {
+        fail(failureStage ?? "mount_path_resolve");
+      }
       const parent = dirname(candidate);
-      if (parent === candidate) fail("mount_path_resolve");
+      if (parent === candidate) fail(failureStage ?? "mount_path_resolve");
       missing.unshift(basename(candidate));
       candidate = parent;
     }
@@ -404,6 +438,56 @@ function pathKind(path) {
     if (["ENOENT", "ENOTDIR"].includes(cause?.code)) return "missing";
     fail("mount_path_stat");
   }
+}
+function overlaps(a, b) {
+  return containsPath(a, b) || containsPath(b, a);
+}
+// Effective backing comes from the latest of the first count placements that
+// contains path. It hides earlier placements inside it, and a later placement
+// on a prefix of path would itself be a later container, so its backing alone
+// decides every component down to path. A namespace tree holds only
+// bubblewrap-created entries, and the grammar has no symlink operation. File
+// masks, descriptor binds, /dev and /proc never prove descendants: the mounted
+// file, the pinned tree or bubblewrap's entries are not what a host pathname
+// lookup below them describes. Host state is read at validation time, the
+// existing basis of every pathname mount.
+function landsAtSpelling(path, count) {
+  const container = placements
+    .slice(0, count)
+    .findLast((placement) => containsPath(placement.path, path));
+  if (container.path === path || container.backing === "namespace") return true;
+  if (container.backing !== "host") return false;
+  const names = relative(container.path, path).split(sep);
+  let current = container.path;
+  try {
+    return names.every((name, position) => {
+      current = join(current, name);
+      const metadata = lstatSync(current);
+      return (
+        !metadata.isSymbolicLink() &&
+        (position === names.length - 1 || metadata.isDirectory())
+      );
+    });
+  } catch {
+    return false;
+  }
+}
+// Record each destination bubblewrap mounts, in order. Runner prefix spellings
+// carry no canonical lookup; only placements after an enclosing Claude tmpfs
+// are ever compared in that spelling. Once a nested target has been discarded,
+// every later placement must land at its spelling and stay disjoint from each
+// discarded target in both spellings, so the target keeps its cover.
+function place(path, canonical, backing, enclosing = false) {
+  if (discardedTargets.length > 0) {
+    canonical ??= canonicalPath(path, "mount_tmpfs_in_tmpfs");
+    if (
+      !landsAtSpelling(path, placements.length) ||
+      discardedTargets.some(
+        (target) => overlaps(path, target) || overlaps(canonical, target),
+      )
+    ) fail("mount_tmpfs_in_tmpfs");
+  }
+  placements.push({ path, canonical, backing, enclosing });
 }
 function closeDescriptor(descriptor) {
   if (descriptor === undefined) return true;
@@ -608,6 +692,9 @@ function retainedTemporaryBind(operation, source, destination) {
   } catch {
     fail(stage);
   }
+  // Bubblewrap mounts the pinned tree, which a pathname lookup below the
+  // destination cannot prove, and the descriptor names this exact spelling.
+  place(destination, destination, "opaque");
   // Child descriptor 3 carries the seccomp filter.
   validatedArguments.push(
     "--bind-fd",
@@ -640,7 +727,11 @@ section = "grammar_mounts";
 take("--ro-bind", "mount_root");
 take("/", "mount_root");
 take("/", "mount_root");
+place("/", "/", "host");
 validatedArguments.push(...${JSON.stringify(filesystemArguments)});
+for (const [path, backing] of ${JSON.stringify(placements)}) {
+  place(path, undefined, backing);
+}
 while (["--bind", "--ro-bind", "--tmpfs"].includes(sourceArguments[index])) {
   const operation = sourceArguments[index];
   index += 1;
@@ -654,6 +745,65 @@ while (["--bind", "--ro-bind", "--tmpfs"].includes(sourceArguments[index])) {
     // which stay accepted for historical observations.
     const kind = pathKind(path);
     if (kind === "missing") {
+      const strictlyContains = (parent, child) =>
+        parent !== child && containsPath(parent, child);
+      if (
+        placements.some(
+          (placement) =>
+            placement.enclosing &&
+            (strictlyContains(placement.path, path) ||
+              strictlyContains(placement.canonical, canonical)),
+        )
+      ) {
+        // A missing target nested in an accepted tmpfs is discarded, like
+        // Claude's mounts inside the private trees, only while that tmpfs
+        // still covers it. The cover is the latest lexical container, and
+        // identical spellings keep the target in its empty, writable tree.
+        // Every placement lands at its spelling, and none after the cover
+        // overlaps the target in either recorded spelling, so nothing
+        // reaches or materializes it. The forwarded vector equals one the
+        // grammar already accepts, so later host changes can affect only
+        // mounts it already places. Any unproved nested relation keeps
+        // mount_tmpfs_in_tmpfs.
+        const cover = placements.findLast((placement) =>
+          containsPath(placement.path, path),
+        );
+        if (
+          !cover.enclosing ||
+          path !== canonical ||
+          !strictlyContains(cover.path, path) ||
+          !strictlyContains(cover.canonical, canonical) ||
+          (discardedTargets.length === 0 &&
+            !placements.every(
+              (placement, count) =>
+                count === 0 || landsAtSpelling(placement.path, count),
+            )) ||
+          placements
+            .slice(placements.indexOf(cover) + 1)
+            .some(
+              (placement) =>
+                overlaps(placement.path, path) ||
+                overlaps(placement.canonical, path),
+            )
+        ) fail("mount_tmpfs_in_tmpfs");
+        if (
+          [
+            cwd,
+            canonicalCwd,
+            ...gitDirectories,
+            ...canonicalGitDirectories,
+            ...(directoryPolicy?.writablePaths ?? []),
+            "/dev",
+            "/proc",
+            "/run",
+            "/tmp",
+            hiddenDirectory,
+          ].some((root) => overlaps(root, path))
+        ) fail("mount_tmpfs_overlap");
+        // Both spellings are equal.
+        discardedTargets.push(path);
+        continue;
+      }
       // Name the observed relation of a missing target from values already
       // computed. A missing target cannot equal an existing scope root, so
       // equality folds into containment. privateDestination discards only
@@ -662,14 +812,6 @@ while (["--bind", "--ro-bind", "--tmpfs"].includes(sourceArguments[index])) {
       // metadata, so private spellings still arrive here for those protected
       // targets and through the device and process trees. The labels describe
       // the relation only and imply no safe coverage.
-      if (
-        acceptedTmpfsTargets.some(
-          ([earlierPath, earlierCanonical]) =>
-            (earlierPath !== path && containsPath(earlierPath, path)) ||
-            (earlierCanonical !== canonical &&
-              containsPath(earlierCanonical, canonical)),
-        )
-      ) fail("mount_tmpfs_in_tmpfs");
       const scope = (value) =>
         [canonicalCwd, ...canonicalGitDirectories].some((root) =>
           containsPath(root, value),
@@ -714,7 +856,7 @@ while (["--bind", "--ro-bind", "--tmpfs"].includes(sourceArguments[index])) {
           containsPath(canonical, root),
       )
     ) fail("mount_tmpfs_overlap");
-    acceptedTmpfsTargets.push([path, canonical]);
+    place(path, canonical, "namespace", true);
     validatedArguments.push(operation, path);
     continue;
   }
@@ -804,6 +946,7 @@ while (["--bind", "--ro-bind", "--tmpfs"].includes(sourceArguments[index])) {
         if (emptyMask) {
           if (existingMaskIdentity === undefined) {
             privateWorkspaceMasks.set(canonicalDestination, maskIdentity);
+            place(destination, canonicalDestination, "namespace");
             validatedArguments.push(
               "--tmpfs",
               destination,
@@ -836,8 +979,19 @@ while (["--bind", "--ro-bind", "--tmpfs"].includes(sourceArguments[index])) {
         )
       ) fail("mount_ro_reserved");
     }
+    // Only /dev/null file masks change the source.
+    place(
+      destination,
+      canonicalDestination,
+      source === destination ? "host" : "opaque",
+    );
     validatedArguments.push(operation, source, destination);
   }
+}
+// Record the Runner suffix before leaving the mount section, so its refusals
+// keep the mount stage label.
+for (const [path, backing] of ${JSON.stringify(suffixPlacements)}) {
+  place(path, undefined, backing);
 }
 section = "grammar_namespaces";
 take("--dev");
@@ -1099,13 +1253,14 @@ export async function createClaudeCommandLauncher({
     const path = join(launcherDirectory, "bwrap");
     const packagePath = join(launcherDirectory, "package.json");
     const token = randomUUID();
-    const { filesystemArguments, finalArguments } = runnerBoundaryArguments({
-      access,
-      cwd,
-      gitDirectories,
-      hiddenDirectory: directory ?? launcherDirectory,
-      directoryPolicy,
-    });
+    const { filesystemArguments, finalArguments, placements, finalPlacements } =
+      runnerBoundaryArguments({
+        access,
+        cwd,
+        gitDirectories,
+        hiddenDirectory: directory ?? launcherDirectory,
+        directoryPolicy,
+      });
     await Promise.all([
       writeFile(
         path,
@@ -1144,6 +1299,8 @@ export async function createClaudeCommandLauncher({
               filter,
               filesystemArguments,
               finalArguments,
+              placements,
+              finalPlacements,
               gitDirectories,
               hiddenDirectory: directory ?? launcherDirectory,
               token,

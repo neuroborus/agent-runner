@@ -119,21 +119,36 @@ the writable Linux route.
   for an unexpected path-kind lookup failure.
 - Tmpfs validation reports `mount_tmpfs_not_directory` for an existing
   non-directory target and `mount_tmpfs_overlap` for protected-root overlap.
-  A missing target is still refused, and its label names the relation observed
-  from values the launcher already holds, without another filesystem lookup.
-  `mount_tmpfs_in_tmpfs` comes first: an earlier accepted Claude tmpfs
-  strictly encloses the target's lexical or canonical spelling. Otherwise the
-  label is `mount_tmpfs_<lexical>_<canonical>`, which classifies each spelling
-  on its own as `prot` within the canonical workspace or Git metadata, then
-  `priv` within a Runner-owned scope (`/dev`, `/proc`, `/run`, `/tmp` or the
-  launcher allocation), and otherwise `out`. Protected scope takes precedence
-  because a protected root may lie in a Runner-owned scope. A missing target
-  cannot equal an existing root, so "within" includes equality. Claude tmpfs
-  targets strictly inside `/tmp`, `/run` or the allocation are discarded
-  earlier only when both spellings are private and the canonical target avoids
-  the workspace and Git metadata, so private spellings still reach this label
-  for protected targets and through the device and process trees. The labels
-  report the observed relation only; they imply no coverage or permission.
+  A missing target that an earlier accepted existing-directory Claude tmpfs
+  strictly encloses in either spelling is discarded, and the command proceeds,
+  only when all of these hold. Its latest containing placement is such a tmpfs
+  that strictly encloses identical lexical and canonical spellings. Every
+  Runner and Claude placement lands at its spelling under its latest containing
+  placement's backing: a namespace tree holds only bubblewrap-created entries,
+  and below a host self-bind each component must exist as a non-symlink, with
+  every component but the last a directory. Descendants of file masks,
+  descriptor binds, `/dev` and `/proc` stay unproved. The target overlaps no
+  Runner destination, otherwise `mount_tmpfs_overlap`, and no placement after
+  the enclosing tmpfs overlaps it in either its lexical or its canonical
+  spelling. These checks add host lookups for each placement's components at
+  validation time, the existing basis for every pathname mount. The forwarded
+  vector then matches an already accepted one, so the omitted child mask
+  changes no confinement. `mount_tmpfs_in_tmpfs` reports any unproved nested
+  relation; earlier receipts with that label proved only lexical or canonical
+  ancestry. Any other missing target is still refused, and its label names the
+  relation observed from values the launcher already holds, without another
+  filesystem lookup. The label is `mount_tmpfs_<lexical>_<canonical>`, which
+  classifies each spelling on its own as `prot` within the canonical workspace
+  or Git metadata, then `priv` within a Runner-owned scope (`/dev`, `/proc`,
+  `/run`, `/tmp` or the launcher allocation), and otherwise `out`. Protected
+  scope takes precedence because a protected root may lie in a Runner-owned
+  scope. A missing target cannot equal an existing root, so "within" includes
+  equality. Claude tmpfs targets strictly inside `/tmp`, `/run` or the
+  allocation are discarded earlier only when both spellings are private and the
+  canonical target avoids the workspace and Git metadata, so private spellings
+  still reach this label for protected targets and through the device and
+  process trees. The labels report the observed relation only; they imply no
+  coverage or permission.
   `mount_tmpfs_missing` and `mount_tmpfs_type` are no longer emitted, but
   historical receipts with those labels remain valid.
 - Retained temporary bind parent checks report `mount_tmp_parent_stat` for
@@ -205,14 +220,18 @@ canonical path, and binds the pinned descriptor with `--bind-fd`, so later path
 substitution cannot redirect the mount. Claude's other mounts
 strictly inside `/tmp`, `/run`, or the hidden allocation, without overlapping
 the workspace or Git metadata, are discarded because the launcher's private
-mounts replace those trees. Other same-path read-only workspace descendants and masks
+mounts replace those trees. A missing tmpfs target is likewise discarded only
+under the nested rule above, where its still-effective enclosing Claude tmpfs
+already supplies the empty tree. Other same-path read-only workspace
+descendants and masks
 preserve Claude's command-protection policy for every access; outside the
 workspace, Claude may also mask an existing file with `/dev/null`. Every
 remaining read-only bind must not overlap the writable workspace or any part of
 the Runner-private device, process, runtime, or launcher trees. A tmpfs
 destination is either `/tmp` or `/run`, replaced by the launcher's private
-mounts, or an existing directory mask that overlaps none of the workspace, Git
-metadata, or those private trees. A later writable bind may not overlap an established
+mounts, an existing directory mask that overlaps none of the workspace, Git
+metadata, or those private trees, or a missing target discarded under the
+nested rule. A later writable bind may not overlap an established
 read-only workspace restriction, and no later mount may re-expose a path hidden
 by a private workspace mask.
 Duplicate environment operations, assignments to `ARGV0`, credentials, or the

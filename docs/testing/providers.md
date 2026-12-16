@@ -94,8 +94,22 @@ Run `npm run test:slow -- test/agents/claude-launcher.slow.test.js` for changes 
 shell authentication, fallback argument validation, filter serialization or
 admission, and direct seccomp execution. Its argument matrix rejects malformed
 and unauthenticated invocations without a payload marker or any bubblewrap
-invocation beyond the three initial probes. The suite compares every x64 and
-arm64 BPF instruction, rejects tampering before bubblewrap starts, and refuses
+invocation beyond the three initial probes. A missing tmpfs target nested in an
+accepted `/etc` tmpfs must run with a bubblewrap vector equal to the cover
+alone, leave the target absent on the host and keep the host's `/tmp/claude`
+state. The same case shows that each nested-refusal vector without its target
+reaches bubblewrap: an aliased workspace file mask before the cover, that mask
+after it, a later `/etc` rebind, and a cover on the checkout root. A
+capability-gated Linux case runs real bubblewrap to show the nested path
+absent, the cover's host entries hidden, and the path creatable and writable
+inside the namespace only. Five matrix rows refuse with
+`mount_tmpfs_in_tmpfs`: a nested target whose spellings differ through the
+checkout's tracked `.claude/skills` link beneath a checkout-root cover, a cover
+preceded by the unlanded aliased mask or followed by a host rebind, and a
+rebind or aliased mask after the discarded target. A checkout inside a
+Runner-private tree omits the alias row and its precondition with a
+diagnostic. The suite compares every x64 and arm64 BPF instruction, rejects
+tampering before bubblewrap starts, and refuses
 access when setup fails. Its "projects native and fallback directory commands
 onto declared outputs only" case runs the generated launcher against fake
 bubblewrap and selects this suite for directory command projection changes.
