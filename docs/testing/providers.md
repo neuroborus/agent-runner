@@ -221,7 +221,8 @@ Its "retains retiring directory turns when current controls reference storage
 or cannot be inspected" case keeps completed, failed and malformed-control
 allocations when a changed control references the storage or a malformed
 control cannot be inspected, and selects this suite for directory retirement
-changes.
+changes. This suite owns the control-reference, byte preservation and
+owner-recovery proofs that complement fast directory drift coverage.
 
 Run `npm run test:slow -- test/agents/claude-storage.slow.test.js` for changes to
 real-mount storage custody or Claude's temporary storage and cwd receipts.
@@ -258,11 +259,16 @@ model-free native boundary: with proven aggregate headroom, an owned vector at
 capacity launches, one byte over fails with `E2BIG`, and a control with the same
 footprint split below the per-string limit succeeds. It skips with a stated reason
 only for unknown capacity or missing headroom. Fast `test/agents/claude.test.js`
-owns settings measured from the serialized payload on the unowned route (exact
-limit with every protection, one byte over with settled storage, the
-pre-allocation lower bound), the fixture-only owned route and its `{}` control,
-unknown capacity, route selection, option validation, path-free messages and
-local-commit `not_started` proof. The registry, stop-retention, commit-safety and
+owns settings measured from the serialized payload on the unowned route. It
+calibrates padding from the read-only directory turn that leaves missing
+artifact and state exclusions absent. The capacity cases retain the same
+declarations and environment shape. They prove the 131,071-byte limit with
+protected-root denials, one byte over with settled and removed storage, and
+the pre-allocation lower bound. Both refusals launch zero provider turns and
+report only byte counts. The same file owns the fixture-only owned route and
+its `{}` control, unknown capacity, route selection, option validation and
+local-commit `not_started` proof with zero effect admissions and only the
+executor capability probe. The registry, stop-retention, commit-safety and
 provider-policy tests own registration, reduced COMMIT stop evidence, protected
 non-retryable pause publication and one-call `FAILED` CLI/MCP parity. The slow
 `test/runner-effects.slow.test.js` variant owns interrupted publication and cold

@@ -1451,31 +1451,32 @@ test("names fixed command refusal stages without changing exits or output", asyn
   );
 });
 
-test("accepts missing nested directory artifact and state exclusions without creating them", async (t) => {
-  const directory = await directoryWorkspace(t);
+function missingDirectoryExclusions(directory) {
   const artifact = join(directory.cwd, "generated", "artifacts");
   const stateRoot = join(directory.root, "private", "state", "runs");
-  const fixture = createFixture();
-  for (const access of ["read-only", "workspace-write"]) {
-    const workspacePolicy = {
+  return {
+    workspacePolicy: {
       ...directory.workspacePolicy,
       artifactPaths: [artifact],
       stateRoot,
-    };
-    assert.equal(
-      (await fixture.adapter.probe({ access, workspacePolicy }))
-        .declaredWorkspace,
-      true,
-    );
-    await fixture.adapter.run(
-      request({ cwd: directory.cwd, access, workspacePolicy }),
-    );
-    for (const missing of [
-      join(directory.cwd, "generated"),
-      dirname(dirname(stateRoot)),
-    ])
-      await assert.rejects(stat(missing), { code: "ENOENT" });
-  }
+    },
+    async assertAbsent() {
+      for (const missing of [dirname(artifact), dirname(dirname(stateRoot))])
+        await assert.rejects(stat(missing), { code: "ENOENT" });
+    },
+  };
+}
+
+test("accepts missing nested directory exclusions during workspace-write without creating them", async (t) => {
+  const directory = await directoryWorkspace(t);
+  const { workspacePolicy, assertAbsent } =
+    missingDirectoryExclusions(directory);
+  const fixture = createFixture();
+  const options = { access: "workspace-write", workspacePolicy };
+  assert.equal((await fixture.adapter.probe(options)).declaredWorkspace, true);
+  await fixture.adapter.run(request({ cwd: directory.cwd, ...options }));
+  await assertAbsent();
+
   const reservedState = join(
     await realpath("/tmp"),
     `agent-runner-claude-${process.getuid()}`,
@@ -1495,17 +1496,31 @@ test("accepts missing nested directory artifact and state exclusions without cre
     { code: "ERR_AGENT_ENVIRONMENT_PREPARATION" },
   );
   await assert.rejects(stat(dirname(reservedState)), { code: "ENOENT" });
-  assert.equal(turnCalls(fixture).length, 2);
+  assert.equal(turnCalls(fixture).length, 1);
+});
+
+test("directory policy verification rejects protected input, source and control mutations", async (t) => {
+  for (const target of ["input", "source", "control"]) {
+    const directory = await scopedDirectoryWorkspace(t);
+    const boundary = await prepareDirectoryPolicy(
+      { access: "workspace-write", workspacePolicy: directory.workspacePolicy },
+      ClaudeAdapterError,
+    );
+    const path =
+      target === "control"
+        ? join(directory.control, "settings.json")
+        : directory[target];
+    await writeFile(path, "Unexpected change.\n");
+    await assert.rejects(
+      () => boundary.verify(),
+      hasDiagnostic("ERR_CLAUDE_ISOLATION", "isolation_workspace_policy"),
+      target,
+    );
+  }
 });
 
 test("rejects directory drift after failed attempts before reconstruction", async (t) => {
-  for (const target of [
-    "input",
-    "source",
-    "control",
-    "selectedFile",
-    "output",
-  ]) {
+  for (const access of ["workspace-write", "read-only"]) {
     const directory = await scopedDirectoryWorkspace(t);
     let fresh = 0;
     const observations = [];
@@ -1513,17 +1528,15 @@ test("rejects directory drift after failed attempts before reconstruction", asyn
       async handle({ call }) {
         if (call.file !== "claude" || !call.argumentsList.includes("-p"))
           return;
-        const path =
-          target === "control"
-            ? join(directory.control, "settings.json")
-            : target === "output"
-              ? join(directory.output, "result.md")
-              : directory[target];
-        if (target === "selectedFile") {
+        if (access === "workspace-write") {
           const replacement = join(directory.output, "replacement.md");
-          await writeFile(replacement, await readFile(path));
-          await rename(replacement, path);
-        } else await writeFile(path, "Unexpected change.\n");
+          await writeFile(replacement, await readFile(directory.selectedFile));
+          await rename(replacement, directory.selectedFile);
+        } else
+          await writeFile(
+            join(directory.output, "result.md"),
+            "Unexpected change.\n",
+          );
         throw processFailure(
           undefined,
           `No conversation found with session ID: ${SOURCE_SESSION}`,
@@ -1534,7 +1547,7 @@ test("rejects directory drift after failed attempts before reconstruction", asyn
       fixture.adapter.run(
         request({
           cwd: directory.cwd,
-          access: target === "output" ? "read-only" : "workspace-write",
+          access,
           workspacePolicy: directory.workspacePolicy,
           session: { mode: "continue", id: SOURCE_SESSION },
           recoveryPrompt: "Complete durable context.",
@@ -7825,15 +7838,17 @@ function assertPathFreeCapacityError(error, bytes, limit, lowerBound) {
 
 test("Claude settings capacity is exact on the unowned argument route", async (t) => {
   const directory = await directoryWorkspace(t);
+  const exclusions = missingDirectoryExclusions(directory);
   const extraInput = join(directory.cwd, "extra-input.md");
   const extraSource = join(directory.root, "extra-source.md");
   await writeFile(extraInput, "Sample input.\n");
   await writeFile(extraSource, "Sample source.\n");
   const workspacePolicy = {
-    ...directory.workspacePolicy,
+    ...exclusions.workspacePolicy,
     inputPaths: [directory.input, extraInput],
     sourcePaths: [directory.source, extraSource],
   };
+  const options = { access: "read-only", workspacePolicy };
   const launch = (padding) => {
     const firstPadding = Math.floor(padding / 2);
     const fixture = createFixture({
@@ -7845,37 +7860,48 @@ test("Claude settings capacity is exact on the unowned argument route", async (t
       },
     });
     const records = [];
-    const run = fixture.adapter.run(
-      request({
-        cwd: directory.cwd,
-        workspacePolicy,
-        onResource: async (value) => {
-          records.push(value);
-        },
-      }),
-    );
+    const run = () =>
+      fixture.adapter.run(
+        request({
+          cwd: directory.cwd,
+          ...options,
+          onResource: async (value) => {
+            records.push(value);
+          },
+        }),
+      );
     return { fixture, records, run };
   };
-  const launchedTurn = async (padding) => {
-    const { fixture, run } = launch(padding);
-    await run;
+  const launchedTurn = async ({ fixture, run }) => {
+    await run();
     const calls = turnCalls(fixture);
     assert.equal(calls.length, 1);
     return calls[0];
   };
 
-  const baseline = await launchedTurn(0);
+  // Calibrate with the existing read-only witness for absent nested exclusions.
+  const unpadded = launch(0);
+  assert.equal(
+    (await unpadded.fixture.adapter.probe(options)).declaredWorkspace,
+    true,
+  );
+  const baseline = await launchedTurn(unpadded);
+  await exclusions.assertAbsent();
   // Each added ASCII character in a credential name adds one serialized byte.
   const padding =
     MAX_SETTINGS_BYTES -
     Buffer.byteLength(option(baseline.argumentsList, "--settings"));
-  const call = await launchedTurn(padding);
+  const call = await launchedTurn(launch(padding));
   const settings = option(call.argumentsList, "--settings");
   assert.equal(Buffer.byteLength(settings), MAX_SETTINGS_BYTES);
   const parsed = JSON.parse(settings);
-  const roots = [...workspacePolicy.inputPaths, ...workspacePolicy.sourcePaths];
-  assert.equal(new Set(roots).size, roots.length);
-  for (const root of roots) {
+  const protectedRoots = [
+    ...workspacePolicy.inputPaths,
+    ...workspacePolicy.sourcePaths,
+    directory.control,
+  ];
+  assert.equal(new Set(protectedRoots).size, protectedRoots.length);
+  for (const root of protectedRoots) {
     for (const rule of PROTECTED_DIRECTORY_EDIT_DENIALS)
       assert.ok(
         parsed.permissions.deny.includes(
@@ -7888,7 +7914,7 @@ test("Claude settings capacity is exact on the unowned argument route", async (t
 
   // One byte over: the lower bound fits, so storage is allocated and settled.
   const over = launch(padding + 1);
-  await assert.rejects(over.run, (error) => {
+  await assert.rejects(over.run(), (error) => {
     assertPathFreeCapacityError(
       error,
       MAX_SETTINGS_BYTES + 1,
@@ -7918,7 +7944,7 @@ test("Claude settings capacity is exact on the unowned argument route", async (t
   const storageEntryBytes =
     Buffer.byteLength(JSON.stringify(call.options.cwd)) + 1;
   const early = launch(padding + storageEntryBytes + 1);
-  await assert.rejects(early.run, (error) =>
+  await assert.rejects(early.run(), (error) =>
     assertPathFreeCapacityError(
       error,
       MAX_SETTINGS_BYTES + 1,
