@@ -1,0 +1,235 @@
+// Private Windows filesystem anchor client over the filesystem host. An anchor
+// holds one NTFS handle for every component from the drive root, so a held
+// name cannot be deleted or renamed away, and it reports identities that
+// `verify()` can rebind to their names. The adapter index does not export it,
+// and it has no product consumer.
+import { anchorError, startWindowsFilesystemHost } from "./filesystem-host.js";
+
+const RESERVED_DEVICE =
+  /^(?:CON|PRN|AUX|NUL|COM[1-9\u00b9\u00b2\u00b3]|LPT[1-9\u00b9\u00b2\u00b3])$/iu;
+const FORBIDDEN = /[\\/:*?"<>|\u0000-\u001f]/u;
+const DRIVE_PATH = /^([A-Za-z]):\\(.*)$/su;
+const LARGE_INTEGER = /^(?:0|[1-9][0-9]{0,18})$/u;
+const DWORD = /^(?:0|[1-9][0-9]{0,9})$/u;
+const MAX_LARGE_INTEGER = "9223372036854775807";
+const MAX_DWORD = "4294967295";
+const FILETIME_UNIX_EPOCH = 116_444_736_000_000_000n;
+const OBSERVATION_FIELDS = Object.freeze([
+  "kind",
+  "volume",
+  "fileId",
+  "links",
+  "size",
+  "creationTime",
+  "lastWriteTime",
+  "changeTime",
+  "attributes",
+]);
+const KINDS = new Set(["directory", "file", "reparse"]);
+const OPEN_REFUSALS = Object.freeze([
+  "missing",
+  "kind",
+  "reparse-point",
+  "alias",
+  "volume",
+  "file-system",
+  "denied",
+]);
+// Test-only faults. `share-delete` adds FILE_SHARE_DELETE to one file anchor.
+const TEST_FAULTS = new Set(["share-delete"]);
+
+// One path component, under the grammar the host's Assert-Component shares.
+export function assertComponent(value) {
+  if (
+    typeof value !== "string" ||
+    value.length < 1 ||
+    value.length > 255 ||
+    value === "." ||
+    value === ".." ||
+    FORBIDDEN.test(value) ||
+    /[. ]$/u.test(value) ||
+    RESERVED_DEVICE.test(value.split(".")[0].replace(/ +$/u, ""))
+  )
+    throw anchorError("path");
+}
+
+// A drive-rooted `X:\` path with `\` separators; the drive is sent uppercase.
+export function parseAnchorPath(path) {
+  const match = typeof path === "string" ? DRIVE_PATH.exec(path) : null;
+  if (match === null) throw anchorError("path");
+  const components = match[2] === "" ? [] : match[2].split("\\");
+  for (const component of components) assertComponent(component);
+  return { drive: match[1].toUpperCase(), components };
+}
+
+const decimal = (value, pattern, max) =>
+  typeof value === "string" &&
+  pattern.test(value) &&
+  (value.length < max.length || value <= max);
+const hex = (value, digits) =>
+  typeof value === "string" &&
+  value.length === digits &&
+  /^[0-9a-f]+$/u.test(value);
+const nanoseconds = (filetime) =>
+  (BigInt(filetime) - FILETIME_UNIX_EPOCH) * 100n;
+
+// Checks every pattern and range before any BigInt conversion and returns a
+// frozen BigIntStats-shaped view.
+export function decodeObservation(value) {
+  if (
+    value === null ||
+    typeof value !== "object" ||
+    Array.isArray(value) ||
+    Object.keys(value).length !== OBSERVATION_FIELDS.length ||
+    !OBSERVATION_FIELDS.every((field) => Object.hasOwn(value, field)) ||
+    !KINDS.has(value.kind) ||
+    !hex(value.volume, 16) ||
+    !hex(value.fileId, 32) ||
+    !decimal(value.links, DWORD, MAX_DWORD) ||
+    !["size", "creationTime", "lastWriteTime", "changeTime"].every((field) =>
+      decimal(value[field], LARGE_INTEGER, MAX_LARGE_INTEGER),
+    ) ||
+    !Number.isInteger(value.attributes) ||
+    value.attributes < 0 ||
+    value.attributes > 0xffff_ffff
+  )
+    throw anchorError("protocol");
+  const { kind } = value;
+  return Object.freeze({
+    dev: BigInt(`0x${value.volume}`),
+    ino: BigInt(`0x${value.fileId}`),
+    nlink: BigInt(value.links),
+    size: BigInt(value.size),
+    birthtimeNs: nanoseconds(value.creationTime),
+    mtimeNs: nanoseconds(value.lastWriteTime),
+    ctimeNs: nanoseconds(value.changeTime),
+    isDirectory: () => kind === "directory",
+    isFile: () => kind === "file",
+    isReparsePoint: () => kind === "reparse",
+  });
+}
+
+function faultFields(options = {}) {
+  if (
+    options === null ||
+    typeof options !== "object" ||
+    Array.isArray(options) ||
+    Object.keys(options).some((key) => key !== "testFault") ||
+    (options.testFault !== undefined && !TEST_FAULTS.has(options.testFault))
+  )
+    throw new TypeError("Anchor options are invalid.");
+  return options.testFault === undefined
+    ? {}
+    : { testFault: options.testFault };
+}
+
+// Every operation except `close()` checks its anchor's closure, then the
+// session's acceptance, then its arguments, before writing a request. The
+// session and anchor `close()` promises are memoized.
+export async function openWindowsFilesystem({ signal, spawn, timeouts } = {}) {
+  const host = await startWindowsFilesystemHost({ signal, spawn, timeouts });
+
+  function assertOpen(closed = false) {
+    if (closed || !host.accepting()) throw anchorError("closed");
+  }
+
+  function open(kind, fields) {
+    return host.request(
+      "open",
+      { kind, ...fields },
+      {
+        reply: "anchor",
+        fields: ["anchor", "observation"],
+        refusals: OPEN_REFUSALS,
+        decode: ({ anchor, observation }) => {
+          const stats = decodeObservation(observation);
+          if (
+            !Number.isSafeInteger(anchor) ||
+            anchor < 0 ||
+            (kind === "directory" ? !stats.isDirectory() : !stats.isFile())
+          )
+            throw anchorError("protocol");
+          return createAnchor(anchor, kind);
+        },
+      },
+    );
+  }
+
+  function createAnchor(id, kind) {
+    const state = { closing: null };
+    const stat = async () => {
+      assertOpen(state.closing !== null);
+      return host.request(
+        "stat",
+        { anchor: id },
+        {
+          reply: "stat",
+          fields: ["observation"],
+          refusals: ["changed"],
+          decode: ({ observation }) => decodeObservation(observation),
+        },
+      );
+    };
+    // Requests already queued for this anchor settle before its release.
+    const close = () => {
+      state.closing ??= host.request(
+        "release",
+        { anchor: id },
+        { reply: "released", decode: () => undefined },
+      );
+      return state.closing;
+    };
+    if (kind === "file") return Object.freeze({ stat, close });
+    return Object.freeze({
+      stat,
+      async openDirectory(name) {
+        assertOpen(state.closing !== null);
+        assertComponent(name);
+        return open("directory", { parent: id, name });
+      },
+      async openFile(name, options) {
+        assertOpen(state.closing !== null);
+        assertComponent(name);
+        return open("file", { parent: id, name, ...faultFields(options) });
+      },
+      async metadata(name) {
+        assertOpen(state.closing !== null);
+        assertComponent(name);
+        return host.request(
+          "metadata",
+          { parent: id, name },
+          {
+            reply: "metadata",
+            fields: ["observation"],
+            refusals: ["denied"],
+            decode: ({ observation }) =>
+              observation === null ? null : decodeObservation(observation),
+          },
+        );
+      },
+      close,
+    });
+  }
+
+  return Object.freeze({
+    async openDirectory(path) {
+      assertOpen();
+      return open("directory", parseAnchorPath(path));
+    },
+    async openFile(path, options) {
+      assertOpen();
+      const { drive, components } = parseAnchorPath(path);
+      return open("file", { drive, components, ...faultFields(options) });
+    },
+    async verify() {
+      assertOpen();
+      await host.request(
+        "verify",
+        {},
+        { reply: "verified", refusals: ["changed"] },
+      );
+    },
+    close: host.close,
+    retired: host.retired,
+  });
+}

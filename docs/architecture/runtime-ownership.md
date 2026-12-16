@@ -512,13 +512,18 @@ The operator verifies this lifecycle after the reviewed commit using the
 ### Windows filesystem anchors
 
 `src/platform/windows/filesystem-host.js` is a private host for Windows
-filesystem anchors. The adapter index does not export it, and it has no product
-consumer. Off Windows x64 it refuses with `ERR_WINDOWS_FILESYSTEM_ANCHOR` and
-reason `unavailable` before binding or spawn. Otherwise it binds inbox Windows
-PowerShell like the [Job Object launcher](#windows-job-object-launcher), passes
-the shared bootstrap through `-EncodedCommand` and sends the host script over
-stdin. The script's prelude holds only the `IsWow64Process2` and `CloseHandle`
-stubs.
+filesystem anchors. The adapter index does not export it, and its only consumer
+is the private anchor client described below. Off Windows x64 it refuses with
+`ERR_WINDOWS_FILESYSTEM_ANCHOR` and reason `unavailable` before binding or
+spawn. Otherwise it binds inbox Windows PowerShell like the
+[Job Object launcher](#windows-job-object-launcher), passes the shared
+bootstrap through `-EncodedCommand` and sends the host script over stdin. The
+script's prelude holds the kernel32 `IsWow64Process2`, `CloseHandle`,
+`GetFileInformationByHandleEx`, `GetFinalPathNameByHandleW` and
+`GetVolumeInformationByHandleW` stubs and the ntdll `NtCreateFile` stub. After
+the architecture check, the host asserts the documented x64 sizes of
+`OBJECT_ATTRIBUTES`, `UNICODE_STRING`, `IO_STATUS_BLOCK`, `FILE_BASIC_INFO`,
+`FILE_STANDARD_INFO` and `FILE_ID_INFO`.
 
 The host's first frame is `{"type":"ready","build":…}` or a refusal in the
 bootstrap's exact four-field shape
@@ -535,31 +540,46 @@ bootstrap write without a classifiable frame rejects with `host`.
 
 The host reads each request one character at a time from the bootstrap's
 strict UTF-8 reader and counts its UTF-8 bytes. It stops at the first LF, or as
-soon as the line would exceed 262,144 bytes. A single-pass recursive-descent
+soon as the bytes before the LF would exceed `REQUEST_LIMIT`, 262,144 bytes.
+The script interpolates that one constant from the session module, so the two
+limits cannot drift. A single-pass recursive-descent
 parser, not `ConvertFrom-Json`, accepts exactly one flat object: optional
 spaces or tabs around tokens, comma-separated `"key":value` members without a
 trailing comma, and nothing after the closing brace. Values are strings with
 JSON escapes and no raw U+0000–U+001F, arrays of strings, nonnegative integers
 without a leading zero, fraction or exponent, and `null`. Keys repeated under
 ordinal-ignore-case comparison are refused while parsing. The key set must
-equal the operation's exact ordinal set with typed values, and `id` must be
-the next integer, starting at 1. Oversize, invalid UTF-8, a CR, EOF inside a
-line, any grammar, key, type or sequence violation, or an unknown `type`
-makes the host release every handle, write exactly
+equal one of the operation's exact ordinal sets, `id` must be the next
+integer, starting at 1, and every value must pass the typed value rules of the
+anchor operations below. Oversize, invalid UTF-8, a CR, EOF inside a line, any
+grammar, key, type, value or sequence violation, or an unknown `type` makes
+the host release every handle, write exactly
 `{"type":"failed","reason":"protocol"}` and exit with status 2 before any
 native dispatch. EOF at a line boundary closes silently. `{id,type:"close"}`
-is the only operation so far. It releases every held handle, writes
-`{id,type:"closed"}` and exits with status 0. Replies carry closed reasons only.
+releases every held handle, writes `{id,type:"closed"}` and exits with status
+0; it is terminal. Replies carry closed reasons only.
 
 The session bounds each stdout line at 256 KiB on raw bytes before decoding,
 removes one trailing CR and parses it with the strict duplicate-key frame
 parser. A BOM, a duplicate or unknown key, or an oversize line is `protocol`.
-Requests receive increasing ids and are written at once. Replies settle them in
-FIFO order. Each pending request carries its expected reply type, exact reply
-keys and allowed refusal reasons. A reply must carry the head's id and either
-its expected type or `refused` with one of its reasons. Anything else,
-including a `failed` frame, is `protocol`. An allowed refusal rejects only that
-request with the refusal as its reason. Ready and each request are bounded,
+The session is `{ build, accepting, request, close, retired }`. `accepting()`
+reports synchronously whether it accepts requests: it is false before ready,
+after a failure or abort and from the first `close()` call onward. `request`
+serializes each payload once with the next id. If the payload's UTF-8 bytes,
+counted before the LF like the host counts them, exceed `REQUEST_LIMIT`, it
+rejects locally with `path`. It then consumes no id, writes no frame and
+leaves the session usable; only path components and names vary in length.
+Otherwise requests receive increasing ids and are written at once. Replies
+settle them in FIFO order. Each pending request carries its expected reply
+type, exact reply keys, allowed refusal reasons and an optional synchronous
+`decode` function. A reply must carry the head's id and either its expected
+type or `refused` with one of its reasons. Anything else, including a `failed`
+frame, is `protocol`. An allowed refusal rejects only that request with the
+refusal as its reason. A matching reply resolves with `decode(frame)`, or with
+the raw frame without a decoder. A throw from `decode` is the fatal `protocol`
+failure: it rejects that request and every queued one and retires the host
+before another line is read. The module exports `anchorError`, so the client's
+local rejections carry the same code. Ready and each request are bounded,
 by default at 10 s; a request's bound starts when it reaches the head of the
 queue. `timeouts` can only shorten bounds, for tests. An abort, a timeout, a
 protocol violation, a transport error or an unexpected exit initiates host
@@ -589,6 +609,151 @@ the retirement deadline elapses. Callers keep an earlier failure, including
 an abort reason, as their primary result. Fixture cleanup and later consumers
 read `retired` to tell verified retirement from a possibly live host.
 
-Anchor operations, enumeration, content reads, ADS coverage and workspace or
-Git wiring are not part of this host yet. Operator acceptance is the
+`src/platform/windows/filesystem.js` is the private anchor client. Nothing in
+the adapter index or any product path imports it.
+`openWindowsFilesystem({ signal, spawn, timeouts })` starts a host session and
+returns `openDirectory(path)`, `openFile(path, options)`, `verify()`, `close()`
+and `retired`; `close()` and `retired` are the session's own. A directory
+anchor offers `stat()`, `openDirectory(name)`, `openFile(name, options)`,
+`metadata(name)` and `close()`. A file anchor offers `stat()` and `close()`.
+`options` accepts only the test-only `testFault: "share-delete"`, a closed set
+like the Job launcher's `testFailure`. It adds `FILE_SHARE_DELETE` to that one
+file anchor, so native tests can rebind its name deterministically. It opens no
+gate, and no production caller uses it.
+
+A path is a drive-rooted `X:\…` path with `\` separators, and its drive letter
+is sent uppercase. A relative `name` is exactly one component. Every component
+passes one grammar, shared by the client's exported pure `assertComponent` and
+the host's `Assert-Component` and checked before any request or native call:
+
+- 1–255 UTF-16 units, and not exactly `.` or `..`; interior periods are allowed.
+- No `\ / : * ? " < >` or `|`, and no U+0000–U+001F.
+- No trailing dot or space.
+- The part before the first dot, without trailing spaces, is not a reserved DOS
+  device name, compared case-insensitively: `CON`, `PRN`, `AUX`, `NUL`,
+  `COM1`–`COM9`, `LPT1`–`LPT9` or a superscript-digit `COM` or `LPT` form.
+
+`\\?\`, `\\.\`, UNC, drive-relative `C:x` and ADS forms are therefore refused
+with `path` before any request, as is a path whose request payload would
+exceed `REQUEST_LIMIT`.
+
+Every operation except the two `close()` methods first checks its anchor's own
+closed or closing state, then `accepting()`, then its arguments, and only then
+calls `request`. A call on a closed or closing anchor, or any such call while
+the session is closing or closed, therefore rejects with `closed` without
+writing a frame, even when its arguments are malformed. The `close()` methods
+are memoized. Session `close()` returns the session's shared promise on every
+call, including during retirement and after a failure, where it follows that
+failure's retirement. `anchor.close()` creates its promise once: it marks the
+anchor closed and requests `release`, which rejects locally with `closed`
+while the session is not accepting. Requests already queued for an anchor
+settle before its release. Local rejections use
+`ERR_WINDOWS_FILESYSTEM_ANCHOR` with reason `path` or `closed`, and a reply
+that fails decoding is `protocol`.
+
+Requests serialize their fields in the order shown. Each request passes its
+reply expectation to the session:
+
+- `{id,type:"open",kind,drive,components}` and
+  `{id,type:"open",kind,parent,name}`, each with an optional trailing
+  `testFault`, reply `{id,type:"anchor",anchor,observation}`. The anchor id
+  decodes as a nonnegative safe integer, and the observation must have the
+  requested kind. Refusals are `missing`, `kind`, `reparse-point`, `alias`,
+  `volume`, `file-system` and `denied`.
+- `{id,type:"metadata",parent,name}` replies
+  `{id,type:"metadata",observation}`, with a `null` observation for a missing
+  name, or refuses with `denied`.
+- `{id,type:"stat",anchor}` replies `{id,type:"stat",observation}` or refuses
+  with `changed`.
+- `{id,type:"release",anchor}` replies only `{id,type:"released"}`.
+- `{id,type:"verify"}` replies `{id,type:"verified"}` or refuses with
+  `changed`.
+
+The host checks every value before any native call and compares strings
+ordinally, so ignorable code units such as U+0000 never match: `kind` is the
+string `directory` or `file`; `drive` is one letter `A`–`Z`; `components` is an
+actual array of strings, never a scalar, each passing the grammar; `name`
+passes the grammar; `parent` is an integer naming a live directory anchor;
+`anchor` is an integer naming a live anchor; and `testFault` requires `kind`
+`file` and is exactly `share-delete`. A violation is the fatal `protocol` failure above. A
+refusal is a `{id,type:"refused",reason}` reply that leaves the host running
+and its exit code unchanged. Dispatch runs in its own `try`, and each
+operation releases its temporary handles in a `finally`. Any exception during
+dispatch, including invalid native observation data or an unexpected native
+failure, releases every held handle, writes
+`{"type":"failed","reason":"protocol"}` and exits with status 2, so the
+session reports `protocol` rather than `host`. No NTSTATUS, path or native
+text leaves the host.
+
+An open walks from the drive root, opened once through `\??\X:\`, or from a
+held directory anchor. The drive root's file system must be `NTFS`
+(`file-system`), and its final path must be `X:\`. Each later component opens
+by one relative name through `NtCreateFile`, with `RootDirectory` set to the
+held parent and with `OBJ_CASE_INSENSITIVE`, `FILE_OPEN`,
+`FILE_OPEN_REPARSE_POINT` and `FILE_SYNCHRONOUS_IO_NONALERT`. Ancestors and
+directory anchors add `FILE_DIRECTORY_FILE`; file anchors add
+`FILE_NON_DIRECTORY_FILE`. Held handles include data access, because Windows
+skips share checks for attribute-only handles: directories use
+`FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE`, and
+files use `FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE`. The share mode
+is `FILE_SHARE_READ | FILE_SHARE_WRITE`, with delete sharing only under the
+test fault. Each traversed component and the anchor must have no reparse
+attribute (`reparse-point`), must have its parent's
+`FileIdInfo.VolumeSerialNumber` (`volume`), and must have a normalized DOS
+final path exactly equal to the requested path, comparing only the drive
+letter case-insensitively (`alias`). Not-found statuses become `missing`,
+directory/file mismatches become `kind`, and every other status becomes
+`denied`. A refused walk closes every handle it acquired before replying.
+Letter-case aliases fail the final-path check, and the grammar refuses
+trailing-dot, device and ADS forms.
+
+The host keeps an anchor table. Each anchor id maps to its kind and its chain
+of reference-counted handle entries, each with its recorded identity and name.
+An anchor keeps every handle in its chain until it closes, and a child anchor
+keeps its parent's chain held. `release` closes only the entries that no other
+anchor references; `close`, EOF and any failure close them all. Without delete
+sharing, no `DELETE` open succeeds on a held object. A held component
+therefore cannot be deleted or renamed as the source, and an ordinary
+non-POSIX rename cannot replace its name. Writes, new hard links and
+POSIX-semantics rename replacement of a held file's name are not excluded.
+
+An observation is a flat object. `kind` is `directory`, `file` or `reparse`.
+`volume` is 16 lowercase hex digits of the unsigned 64-bit
+`VolumeSerialNumber`. `fileId` is 32 lowercase hex digits of the 128-bit
+`FILE_ID_128`, read as a little-endian integer and written most significant
+digit first. `links` is a decimal string of the `NumberOfLinks` DWORD, at most
+2^32−1. `size` (`EndOfFile`), `creationTime`, `lastWriteTime` and `changeTime`
+are signed `LARGE_INTEGER` fields that the host formats with invariant-culture
+`Int64` formatting. A negative value throws, which is the fatal dispatch
+failure, so each travels as a decimal string matching `^(0|[1-9][0-9]{0,18})$`
+with a value of at most 2^63−1. `attributes` is a JSON integer in the uint32
+range. The client's exported pure `decodeObservation` checks every key,
+pattern and range before any `BigInt` conversion and throws `protocol`, which
+inside a reply decoder is the session's fatal `protocol` failure. It returns a
+frozen BigIntStats-shaped object: `dev` is `BigInt("0x" + volume)`, `ino` is
+`BigInt("0x" + fileId)`, `nlink` and `size` are BigInts, `birthtimeNs`,
+`mtimeNs` and `ctimeNs` are Unix nanoseconds
+`(BigInt(filetime) - 116444736000000000n) * 100n`, and `isDirectory()`,
+`isFile()` and `isReparsePoint()` report the kind.
+
+`stat()` re-queries the held handle and refuses with `changed` when its FileId,
+volume, reparse state or final path differs from the recorded values.
+`metadata(name)` opens the leaf with `FILE_READ_ATTRIBUTES` access alone, full
+sharing and `FILE_OPEN_REPARSE_POINT` alone, then closes it at once. It returns `null` for a
+missing name. A reparse leaf reports `isReparsePoint()` true and every other
+predicate false, without the reparse point being followed. Hard links are
+reported, not refused.
+
+`verify()` runs two separate steps over every held component. The held-object
+step re-queries each handle and requires the recorded FileId, volume,
+non-reparse state and link count; the final path is deliberately not part of
+this step. The name step then reopens each recorded name relative to its held
+parent, the drive root through `\??\X:\`, with the same probe as
+`metadata(name)`, and closes it. The open must find a non-reparse entry with
+the same volume and FileId. Any difference, or a missing name, refuses with
+`changed`. That refusal is not fatal, and the session stays usable.
+
+Enumeration, content reads and content observations, ADS coverage, and
+workspace or Git wiring remain deferred, and product admission stays closed.
+Operator acceptance is the
 [Windows filesystem anchor acceptance](../testing/native-acceptance.md#windows-filesystem-anchor-acceptance).

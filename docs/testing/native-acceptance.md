@@ -306,10 +306,24 @@ Every case is a required pass:
 - `the Windows filesystem host reports ready for build 26300 and retires on close`
   and `aborting the Windows filesystem host before ready verifies its exit`.
 - `the Windows filesystem host refuses malformed and oversized requests before acting`.
+- `Windows anchor components share one grammar` and
+  `Windows anchor observations decode native evidence losslessly`.
+- `fake filesystem host decodes replies before settling them` and
+  `fake filesystem anchors refuse oversized and closed calls locally`.
+- `Windows anchors allow the root and descendants`,
+  `Windows anchor requests settle in order`,
+  `Windows anchors refuse aliases`,
+  `Windows anchors refuse reparse points without following them`,
+  `Windows anchors apply link and identity policy`,
+  `Windows anchors detect a rebound name`,
+  `Windows anchors retire their handles` and
+  `the Windows filesystem host refuses malformed anchor fields before acting`.
 
 ACCEPT requires a successful preflight, zero failures and only the intentional
-skip of `the Windows filesystem host refuses off Windows x64 before spawn`. Any
-other skip or failure is REJECT. Report a retained fixture as unproven
+skip of `the Windows filesystem host refuses off Windows x64 before spawn`, so
+the expected summary is 20 tests, 19 passes and 1 skip. Any other skip or
+failure is REJECT. Anchor fixtures live under the real path of the temporary
+directory and are removed only after the host's retirement is verified. Report a retained fixture as unproven
 retirement and leave it in place. An unrun suite is NOT_RUN. Record a receipt
 with the full verified SHA as `revision`, the Node version, the platform proof,
 the OS build, the required-pass result, the summary counts, the expected skip,

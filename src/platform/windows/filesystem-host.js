@@ -3,7 +3,8 @@
 // admits only a native x64 host on a supported build, and exchanges strictly
 // validated, bounded LF-delimited JSON frames with it. Requests settle in FIFO
 // order, and the session reports whether the host's exit, which releases every
-// native handle it holds, was verified. It has no product consumer.
+// native handle it holds, was verified. Its only consumer is the private
+// anchor client in `filesystem.js`, which has no product consumer.
 import { spawn as spawnChild } from "node:child_process";
 import { addAbortListener } from "node:events";
 
@@ -17,6 +18,8 @@ import {
 } from "./process-facts/index.js";
 
 const FRAME_LIMIT = 256 * 1024;
+// UTF-8 bytes of one request before its LF, shared with the host script.
+const REQUEST_LIMIT = 262_144;
 // Default bounds in milliseconds; `timeouts` may only shorten them.
 const BOUNDS = Object.freeze({
   ready: 10_000,
@@ -25,32 +28,110 @@ const BOUNDS = Object.freeze({
   kill: 5_000,
 });
 const HOST_REFUSALS = new Set(["language-mode", "architecture", "build"]);
+// Return type first, then parameters, in the prelude's type letters.
+const KERNEL32_SIGNATURES = {
+  IsWow64Process2: ["B", "H", "H", "H"],
+  CloseHandle: ["B", "H"],
+  GetFileInformationByHandleEx: ["B", "H", "D", "H", "D"],
+  GetFinalPathNameByHandleW: ["D", "H", "H", "D", "D"],
+  GetVolumeInformationByHandleW: ["B", "H", "H", "D", "H", "H", "H", "H", "D"],
+};
+const NTDLL_SIGNATURES = {
+  NtCreateFile: ["D", "H", "D", "H", "H", "H", "D", "D", "D", "D", "H", "D"],
+};
 
 // Reads requests one character at a time, so neither an oversized nor an
 // unterminated line is ever buffered whole. A request is one flat JSON object
 // whose values are strings, arrays of strings, nonnegative integers or null;
-// the parser never calls ConvertFrom-Json. Any read, grammar, key, type or
-// sequence violation writes one `failed` frame before any native dispatch,
-// releases every held handle and exits with status 2. Replies carry closed
-// reasons only, never paths or native messages.
+// the parser never calls ConvertFrom-Json. Any read, grammar, key, type,
+// value or sequence violation writes one `failed` frame before any native
+// dispatch, releases every held handle and exits with status 2. So does any
+// exception during dispatch, while an ordinary refusal is a reply frame.
+// Replies carry closed reasons only, never paths or native messages.
 export const FILESYSTEM_HOST_SCRIPT = String.raw`
 param($Reader, $Writer, $Encoding, $State)
 Set-StrictMode -Version 2.0
 $Marshal = [Runtime.InteropServices.Marshal]
-$RequestLimit = 262144
+$Zero = [IntPtr]::Zero
+$Invariant = [Globalization.CultureInfo]::InvariantCulture
+$RequestLimit = ${REQUEST_LIMIT}
 
-${nativePrelude({
-  kernel32: { IsWow64Process2: ["B", "H", "H", "H"], CloseHandle: ["B", "H"] },
-})}
+# Documented x64 sizes, derived from their field layouts.
+$P = [IntPtr]::Size
+$Sizes = @{
+  ObjectAttributes = 48; UnicodeString = 16; IoStatusBlock = 16
+  BasicInfo = 40; StandardInfo = 24; IdInfo = 24
+}
+
+${nativePrelude({ kernel32: KERNEL32_SIGNATURES, ntdll: NTDLL_SIGNATURES })}
 ${BOOT_SEQUENCE_SCRIPT}
 
-# The exact property set of each operation's request.
-$Operations = [Collections.Generic.Dictionary[string, Collections.Generic.HashSet[string]]]::new([StringComparer]::Ordinal)
-$Operations.Add('close', [Collections.Generic.HashSet[string]]::new([string[]]@('id', 'type'), [StringComparer]::Ordinal))
+# FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE
+$DirectoryAccess = [uint32]0x1000A1
+# FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE. Held handles include
+# data access, because Windows skips share checks for attribute-only opens.
+$FileAccess = [uint32]0x100081
+# FILE_READ_ATTRIBUTES alone, for probes that open and close at once.
+$ProbeAccess = [uint32]0x80
+# FILE_SHARE_READ | FILE_SHARE_WRITE, without and with FILE_SHARE_DELETE.
+$ShareHeld = [uint32]3
+$ShareAll = [uint32]7
+# FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT. Held opens add
+# FILE_DIRECTORY_FILE (0x1) or FILE_NON_DIRECTORY_FILE (0x40).
+$OpenOptions = [uint32]0x200020
+# FILE_OPEN_REPARSE_POINT alone, for probes.
+$ProbeOptions = [uint32]0x200000
+# STATUS_NO_SUCH_FILE, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND
+$MissingStatuses = @(0xC000000FL, 0xC0000034L, 0xC000003AL)
+# STATUS_FILE_IS_A_DIRECTORY, STATUS_NOT_A_DIRECTORY
+$KindStatuses = @(0xC00000BAL, 0xC0000103L)
+$ReservedDevice = [Text.RegularExpressions.Regex]::new(
+  '^(?:CON|PRN|AUX|NUL|COM[1-9\u00B9\u00B2\u00B3]|LPT[1-9\u00B9\u00B2\u00B3])\z',
+  [Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant')
+
+# The allowed exact ordinal property sets of each operation's request.
+$Operations = [Collections.Generic.Dictionary[string, Collections.Generic.List[Collections.Generic.HashSet[string]]]]::new([StringComparer]::Ordinal)
+function Add-Operation([string]$Type, [string[]]$Fields) {
+  if (-not $Operations.ContainsKey($Type)) {
+    $Operations.Add($Type, [Collections.Generic.List[Collections.Generic.HashSet[string]]]::new())
+  }
+  $Operations[$Type].Add([Collections.Generic.HashSet[string]]::new([string[]](@('id', 'type') + $Fields), [StringComparer]::Ordinal))
+}
+Add-Operation 'open' @('kind', 'drive', 'components')
+Add-Operation 'open' @('kind', 'drive', 'components', 'testFault')
+Add-Operation 'open' @('kind', 'parent', 'name')
+Add-Operation 'open' @('kind', 'parent', 'name', 'testFault')
+Add-Operation 'metadata' @('parent', 'name')
+Add-Operation 'stat' @('anchor')
+Add-Operation 'release' @('anchor')
+Add-Operation 'verify' @()
+Add-Operation 'close' @()
 $Escapes = @{ 34 = [char]34; 92 = [char]92; 47 = [char]47; 98 = [char]8; 102 = [char]12; 110 = [char]10; 114 = [char]13; 116 = [char]9 }
-$Held = [Collections.Generic.List[IntPtr]]::new()
+# Each anchor id maps to its kind and its chain of handle entries from the
+# drive root. An entry is reference-counted by the anchors whose chains hold
+# it and records its parent entry, the name opened relative to that parent
+# (the drive root's absolute NT name), its DOS path and its identity.
+$Anchors = [Collections.Generic.Dictionary[long, object]]::new()
+$Entries = [Collections.Generic.List[object]]::new()
 $Parse = @{ text = ''; length = 0; index = 0 }
-$Sequence = @{ next = [long]1 }
+$Sequence = @{ next = [long]1; anchor = [long]1 }
+
+function Assert-Layout {
+  if ($P -ne 8 -or
+    (6 * $P) -ne $Sizes.ObjectAttributes -or
+    (2 * $P) -ne $Sizes.UnicodeString -or
+    (2 * $P) -ne $Sizes.IoStatusBlock -or
+    (4 * 8 + 8) -ne $Sizes.BasicInfo -or
+    (2 * 8 + 8) -ne $Sizes.StandardInfo -or
+    (8 + 16) -ne $Sizes.IdInfo) {
+    throw 'Unexpected x64 structure layout.'
+  }
+}
+
+# Ordinal, so ignorable code units such as U+0000 never compare equal.
+function Test-Same($Left, [string]$Right) {
+  return ($Left -is [string] -and [string]::Equals($Left, $Right, [StringComparison]::Ordinal))
+}
 
 function Send-Line([string]$Json) {
   $Writer.WriteLine($Json)
@@ -62,9 +143,15 @@ function Send-Refused([string]$Reason) {
   $State.code = 0
 }
 
+# A refused request leaves the host running and its exit code unchanged.
+function Send-Refusal($Id, [string]$Reason) {
+  Send-Line ('{"id":' + [string]$Id + ',"type":"refused","reason":"' + $Reason + '"}')
+}
+
 function Close-Held {
-  foreach ($handle in $Held) { Close-Native $handle }
-  $Held.Clear()
+  foreach ($entry in $Entries) { Close-Native $entry.handle }
+  $Entries.Clear()
+  $Anchors.Clear()
 }
 
 # Returns one LF-terminated line without its LF, or $null for EOF at a line
@@ -193,25 +280,351 @@ function ConvertFrom-RequestJson([string]$Line) {
   return $request
 }
 
-# The keys must equal the operation's exact ordinal set, and the id must be
-# the next one in sequence.
+# The grammar shared with the client's assertComponent.
+function Assert-Component($Value) {
+  if ($Value -isnot [string] -or $Value.Length -lt 1 -or $Value.Length -gt 255 -or
+    (Test-Same $Value '.') -or (Test-Same $Value '..') -or
+    $Value -cmatch '[\\/:*?"<>|\x00-\x1F]' -or $Value -cmatch '[. ]\z' -or
+    $ReservedDevice.IsMatch($Value.Split([char]46)[0].TrimEnd([char]32))) {
+    throw 'Invalid path component.'
+  }
+}
+
+function Get-Anchor($Id, $Kind) {
+  if ($Id -isnot [long] -or -not $Anchors.ContainsKey($Id)) { throw 'Unknown anchor.' }
+  $anchor = $Anchors[$Id]
+  if ($null -ne $Kind -and -not (Test-Same $anchor.kind $Kind)) { throw 'Unexpected anchor kind.' }
+  return $anchor
+}
+
+function Get-Leaf($Anchor) {
+  return $Anchor.chain[$Anchor.chain.Count - 1]
+}
+
+# The keys must equal one of the operation's exact ordinal sets, the id must
+# be the next one in sequence, and every value must have its type and range.
 function Assert-Request($Request) {
   $operation = $Request['type']
   if ($operation -isnot [string] -or -not $Operations.ContainsKey($operation)) { throw 'Unknown request type.' }
-  $fields = $Operations[$operation]
   # Methods, since a request key such as Count or Keys would shadow the
   # dictionary's properties.
-  if ($Request.get_Count() -ne $fields.Count) { throw 'Unexpected request fields.' }
-  foreach ($key in $Request.get_Keys()) {
-    if (-not $fields.Contains($key)) { throw 'Unexpected request field.' }
+  $count = $Request.get_Count()
+  $matched = $false
+  foreach ($fields in $Operations[$operation]) {
+    if ($fields.Count -ne $count) { continue }
+    $matched = $true
+    foreach ($key in $Request.get_Keys()) {
+      if (-not $fields.Contains($key)) { $matched = $false }
+    }
+    if ($matched) { break }
   }
+  if (-not $matched) { throw 'Unexpected request fields.' }
   $id = $Request['id']
   if ($id -isnot [long] -or $id -ne $Sequence.next) { throw 'Out-of-sequence request.' }
   $Sequence.next += 1
+  if ($Request.Contains('kind')) {
+    $kind = $Request['kind']
+    if (-not (Test-Same $kind 'directory') -and -not (Test-Same $kind 'file')) { throw 'Invalid kind.' }
+  }
+  if ($Request.Contains('drive')) {
+    $drive = $Request['drive']
+    if ($drive -isnot [string] -or $drive -cnotmatch '^[A-Z]\z') { throw 'Invalid drive.' }
+  }
+  if ($Request.Contains('components')) {
+    $components = $Request['components']
+    if ($components -isnot [string[]]) { throw 'Invalid components.' }
+    foreach ($component in $components) { Assert-Component $component }
+  }
+  if ($Request.Contains('name')) { Assert-Component $Request['name'] }
+  if ($Request.Contains('parent')) { $null = Get-Anchor $Request['parent'] 'directory' }
+  if ($Request.Contains('anchor')) { $null = Get-Anchor $Request['anchor'] $null }
+  if ($Request.Contains('testFault')) {
+    $fault = $Request['testFault']
+    if (-not (Test-Same $Request['kind'] 'file') -or -not (Test-Same $fault 'share-delete')) { throw 'Invalid test fault.' }
+  }
+}
+
+function Read-UInt32([IntPtr]$Pointer, [int]$Offset) {
+  return [uint32]([long]$Marshal::ReadInt32($Pointer, $Offset) -band 0xFFFFFFFFL)
+}
+
+# Opens one name relative to the parent entry's handle, or the drive root's
+# absolute NT name without a parent, case-insensitively and without following
+# a reparse point. Returns the handle, or null with the NTSTATUS.
+function Open-Native($Parent, [string]$Name, [uint32]$Access, [uint32]$Share, [uint32]$Options) {
+  $size = $Sizes.ObjectAttributes + $Sizes.UnicodeString + $Sizes.IoStatusBlock + $P
+  $buffer = $Marshal::AllocHGlobal($size)
+  $text = $Marshal::StringToHGlobalUni($Name)
+  try {
+    $Marshal::Copy([byte[]]::new($size), 0, $buffer, $size)
+    $unicode = [IntPtr]::Add($buffer, $Sizes.ObjectAttributes)
+    $status = [IntPtr]::Add($unicode, $Sizes.UnicodeString)
+    $handle = [IntPtr]::Add($status, $Sizes.IoStatusBlock)
+    $Marshal::WriteInt16($unicode, 0, [int16]($Name.Length * 2))
+    $Marshal::WriteInt16($unicode, 2, [int16]($Name.Length * 2))
+    $Marshal::WriteIntPtr($unicode, 8, $text)
+    $Marshal::WriteInt32($buffer, 0, $Sizes.ObjectAttributes)
+    if ($null -ne $Parent) { $Marshal::WriteIntPtr($buffer, 8, $Parent.handle) }
+    $Marshal::WriteIntPtr($buffer, 16, $unicode)
+    # OBJ_CASE_INSENSITIVE
+    $Marshal::WriteInt32($buffer, 24, 0x40)
+    # FILE_OPEN
+    $call = Invoke-Native NtCreateFile $handle $Access $buffer $status $Zero 0 $Share 1 $Options $Zero 0
+    $code = [long]$call[0]
+    # NT_SUCCESS
+    if ($code -lt 0x80000000L) { return @{ handle = $Marshal::ReadIntPtr($handle); status = $code } }
+    return @{ handle = $null; status = $code }
+  } finally {
+    $Marshal::FreeHGlobal($text)
+    $Marshal::FreeHGlobal($buffer)
+  }
+}
+
+function Get-OpenRefusal([long]$Status) {
+  if ($MissingStatuses -contains $Status) { return 'missing' }
+  if ($KindStatuses -contains $Status) { return 'kind' }
+  return 'denied'
+}
+
+function Read-Information([IntPtr]$Handle, [uint32]$Class, [IntPtr]$Buffer, [uint32]$Size) {
+  $call = Invoke-Native GetFileInformationByHandleEx $Handle $Class $Buffer $Size
+  if ($call[0] -eq 0) { throw 'File information is unavailable.' }
+}
+
+# Signed LARGE_INTEGER fields. A negative value throws, so dispatch fails.
+function Format-Count([long]$Value) {
+  if ($Value -lt 0) { throw 'Negative file information.' }
+  return $Value.ToString($Invariant)
+}
+
+# Queries FileBasicInfo, FileStandardInfo and FileIdInfo and returns the
+# identity fields with the observation's wire JSON.
+function Get-Observation([IntPtr]$Handle) {
+  $buffer = $Marshal::AllocHGlobal($Sizes.BasicInfo + $Sizes.StandardInfo + $Sizes.IdInfo)
+  try {
+    $basic = $buffer
+    $standard = [IntPtr]::Add($basic, $Sizes.BasicInfo)
+    $identity = [IntPtr]::Add($standard, $Sizes.StandardInfo)
+    Read-Information $Handle 0 $basic $Sizes.BasicInfo
+    Read-Information $Handle 1 $standard $Sizes.StandardInfo
+    Read-Information $Handle 18 $identity $Sizes.IdInfo
+    $attributes = Read-UInt32 $basic 32
+    # FILE_ATTRIBUTE_REPARSE_POINT, then FILE_ATTRIBUTE_DIRECTORY.
+    if (($attributes -band 0x400) -ne 0) { $kind = 'reparse' }
+    elseif (($attributes -band 0x10) -ne 0) { $kind = 'directory' }
+    else { $kind = 'file' }
+    $volume = [BitConverter]::ToUInt64([BitConverter]::GetBytes($Marshal::ReadInt64($identity, 0)), 0).ToString('x16', $Invariant)
+    # FILE_ID_128 is a little-endian integer; write its most significant
+    # digit first.
+    $bytes = [byte[]]::new(16)
+    $Marshal::Copy([IntPtr]::Add($identity, 8), $bytes, 0, 16)
+    [Array]::Reverse($bytes)
+    $fileId = [BitConverter]::ToString($bytes).Replace('-', '').ToLowerInvariant()
+    $links = (Read-UInt32 $standard 16).ToString($Invariant)
+    $json = '{"kind":"' + $kind + '","volume":"' + $volume + '","fileId":"' + $fileId +
+      '","links":"' + $links + '","size":"' + (Format-Count ($Marshal::ReadInt64($standard, 8))) +
+      '","creationTime":"' + (Format-Count ($Marshal::ReadInt64($basic, 0))) +
+      '","lastWriteTime":"' + (Format-Count ($Marshal::ReadInt64($basic, 16))) +
+      '","changeTime":"' + (Format-Count ($Marshal::ReadInt64($basic, 24))) +
+      '","attributes":' + $attributes.ToString($Invariant) + '}'
+    return @{ kind = $kind; volume = $volume; fileId = $fileId; links = $links; json = $json }
+  } finally {
+    $Marshal::FreeHGlobal($buffer)
+  }
+}
+
+function Get-FileSystem([IntPtr]$Handle) {
+  # MAX_PATH + 1 characters.
+  $buffer = $Marshal::AllocHGlobal(522)
+  try {
+    $call = Invoke-Native GetVolumeInformationByHandleW $Handle $Zero 0 $Zero $Zero $Zero $buffer 261
+    if ($call[0] -eq 0) { throw 'Volume information is unavailable.' }
+    return $Marshal::PtrToStringUni($buffer)
+  } finally {
+    $Marshal::FreeHGlobal($buffer)
+  }
+}
+
+# The normalized DOS final path must equal the recorded path, comparing only
+# the drive letter case-insensitively.
+function Test-FinalPath([IntPtr]$Handle, [string]$Path) {
+  $capacity = 1024
+  for ($attempt = 0; $attempt -lt 2; $attempt++) {
+    $buffer = $Marshal::AllocHGlobal($capacity * 2)
+    try {
+      # FILE_NAME_NORMALIZED | VOLUME_NAME_DOS
+      $call = Invoke-Native GetFinalPathNameByHandleW $Handle $buffer $capacity 0
+      $length = [long]$call[0]
+      if ($length -eq 0) { throw 'Final path is unavailable.' }
+      if ($length -lt $capacity) {
+        $final = $Marshal::PtrToStringUni($buffer, [int]$length)
+        if (-not $final.StartsWith('\\?\', [StringComparison]::Ordinal)) { return $false }
+        $final = $final.Substring(4)
+        return ($final.Length -eq $Path.Length -and
+          [string]::Equals($final.Substring(0, 1), $Path.Substring(0, 1), [StringComparison]::OrdinalIgnoreCase) -and
+          [string]::Equals($final.Substring(1), $Path.Substring(1), [StringComparison]::Ordinal))
+      }
+      # The required size, including the terminating null.
+      $capacity = [int]$length
+    } finally {
+      $Marshal::FreeHGlobal($buffer)
+    }
+  }
+  throw 'Final path is unavailable.'
+}
+
+function Test-Identity($Entry, $Observation) {
+  return (-not (Test-Same $Observation.kind 'reparse') -and
+    (Test-Same $Observation.volume $Entry.volume) -and (Test-Same $Observation.fileId $Entry.fileId))
+}
+
+# Opens one held component and adds it to the acquired list at once. Returns
+# the entry, or a refusal reason.
+function Open-Entry($Parent, [string]$Name, [string]$Path, [bool]$Directory, [bool]$ShareDelete, $Acquired) {
+  if ($Directory) { $access = $DirectoryAccess; $options = $OpenOptions -bor 0x1 }
+  else { $access = $FileAccess; $options = $OpenOptions -bor 0x40 }
+  if ($ShareDelete) { $share = $ShareAll } else { $share = $ShareHeld }
+  $opened = Open-Native $Parent $Name $access $share $options
+  if ($null -eq $opened.handle) { return (Get-OpenRefusal $opened.status) }
+  $entry = @{
+    handle = $opened.handle; refs = 0; parent = $Parent; name = $Name; path = $Path
+    volume = $null; fileId = $null; links = $null; observation = $null
+  }
+  $Acquired.Add($entry)
+  if ($null -eq $Parent -and -not [string]::Equals((Get-FileSystem $entry.handle), 'NTFS', [StringComparison]::Ordinal)) { return 'file-system' }
+  $observation = Get-Observation $entry.handle
+  if (Test-Same $observation.kind 'reparse') { return 'reparse-point' }
+  if ($null -ne $Parent -and -not (Test-Same $observation.volume $Parent.volume)) { return 'volume' }
+  if (-not (Test-FinalPath $entry.handle $Path)) { return 'alias' }
+  $entry.volume = $observation.volume
+  $entry.fileId = $observation.fileId
+  $entry.links = $observation.links
+  $entry.observation = $observation.json
+  return $entry
+}
+
+function Join-Component([string]$Path, [string]$Name) {
+  if ($Path.EndsWith('\', [StringComparison]::Ordinal)) { return $Path + $Name }
+  return $Path + '\' + $Name
+}
+
+# Walks from the drive root, or from a held directory anchor, one component at
+# a time. A refused walk closes every handle it acquired before replying.
+function Open-Anchor($Request) {
+  $directory = Test-Same $Request['kind'] 'directory'
+  $shareDelete = $Request.Contains('testFault')
+  $acquired = [Collections.Generic.List[object]]::new()
+  $chain = [Collections.Generic.List[object]]::new()
+  $result = $null
+  $anchor = $null
+  try {
+    if ($Request.Contains('drive')) {
+      $drive = $Request['drive']
+      $names = $Request['components']
+      $last = $names.Length
+      $result = Open-Entry $null ('\??\' + $drive + ':\') ($drive + ':\') ($last -gt 0 -or $directory) ($last -eq 0 -and $shareDelete) $acquired
+      for ($i = 0; $i -lt $last -and $result -isnot [string]; $i++) {
+        $chain.Add($result)
+        $leaf = $i -eq $last - 1
+        $result = Open-Entry $result $names[$i] (Join-Component $result.path $names[$i]) ((-not $leaf) -or $directory) ($leaf -and $shareDelete) $acquired
+      }
+    } else {
+      $parent = Get-Anchor $Request['parent'] 'directory'
+      foreach ($held in $parent.chain) { $chain.Add($held) }
+      $base = Get-Leaf $parent
+      $name = $Request['name']
+      $result = Open-Entry $base $name (Join-Component $base.path $name) $directory $shareDelete $acquired
+    }
+    if ($result -isnot [string]) {
+      $chain.Add($result)
+      foreach ($held in $chain) { $held.refs += 1 }
+      foreach ($entry in $acquired) { $Entries.Add($entry) }
+      $anchor = $Sequence.anchor
+      $Sequence.anchor += 1
+      $Anchors.Add($anchor, @{ kind = $Request['kind']; chain = $chain })
+    }
+  } finally {
+    if ($null -eq $anchor) {
+      foreach ($entry in $acquired) { Close-Native $entry.handle }
+    }
+  }
+  if ($result -is [string]) { Send-Refusal $Request['id'] $result; return }
+  Send-Line ('{"id":' + [string]$Request['id'] + ',"type":"anchor","anchor":' + [string]$anchor + ',"observation":' + $result.observation + '}')
+}
+
+# Inspects one name with attribute-only access, full sharing and without
+# following a reparse point, then closes it at once.
+function Send-Metadata($Request) {
+  $parent = Get-Leaf (Get-Anchor $Request['parent'] 'directory')
+  $opened = Open-Native $parent $Request['name'] $ProbeAccess $ShareAll $ProbeOptions
+  if ($null -ne $opened.handle) {
+    try { $observation = (Get-Observation $opened.handle).json }
+    finally { Close-Native $opened.handle }
+  } elseif (Test-Same (Get-OpenRefusal $opened.status) 'missing') { $observation = 'null' }
+  else { Send-Refusal $Request['id'] 'denied'; return }
+  Send-Line ('{"id":' + [string]$Request['id'] + ',"type":"metadata","observation":' + $observation + '}')
+}
+
+function Send-Stat($Request) {
+  $entry = Get-Leaf (Get-Anchor $Request['anchor'] $null)
+  $observation = Get-Observation $entry.handle
+  if (-not (Test-Identity $entry $observation) -or -not (Test-FinalPath $entry.handle $entry.path)) {
+    Send-Refusal $Request['id'] 'changed'
+    return
+  }
+  Send-Line ('{"id":' + [string]$Request['id'] + ',"type":"stat","observation":' + $observation.json + '}')
+}
+
+# Closes only the entries that no other anchor's chain references.
+function Remove-Anchor($Request) {
+  $id = $Request['anchor']
+  $anchor = Get-Anchor $id $null
+  $null = $Anchors.Remove($id)
+  foreach ($entry in $anchor.chain) {
+    $entry.refs -= 1
+    if ($entry.refs -eq 0) {
+      $null = $Entries.Remove($entry)
+      Close-Native $entry.handle
+    }
+  }
+  Send-Line ('{"id":' + [string]$Request['id'] + ',"type":"released"}')
+}
+
+# The held-object step re-queries every held handle; its final path is
+# deliberately not compared. The name step then reopens every recorded name
+# relative to its held parent and requires the same non-reparse object.
+function Test-Held {
+  foreach ($entry in $Entries) {
+    $observation = Get-Observation $entry.handle
+    if (-not (Test-Identity $entry $observation) -or -not (Test-Same $observation.links $entry.links)) { return $false }
+  }
+  foreach ($entry in $Entries) {
+    $opened = Open-Native $entry.parent $entry.name $ProbeAccess $ShareAll $ProbeOptions
+    if ($null -eq $opened.handle) { return $false }
+    try { $named = Get-Observation $opened.handle }
+    finally { Close-Native $opened.handle }
+    if (-not (Test-Identity $entry $named)) { return $false }
+  }
+  return $true
+}
+
+function Send-Verify($Request) {
+  if (Test-Held) { Send-Line ('{"id":' + [string]$Request['id'] + ',"type":"verified"}') }
+  else { Send-Refusal $Request['id'] 'changed' }
+}
+
+function Invoke-Operation($Request) {
+  $operation = $Request['type']
+  if (Test-Same $operation 'open') { Open-Anchor $Request }
+  elseif (Test-Same $operation 'metadata') { Send-Metadata $Request }
+  elseif (Test-Same $operation 'stat') { Send-Stat $Request }
+  elseif (Test-Same $operation 'release') { Remove-Anchor $Request }
+  else { Send-Verify $Request }
 }
 
 try {
   if (-not (Test-NativeX64)) { Send-Refused 'architecture'; return }
+  Assert-Layout
   # Null when the shared boot evidence is unavailable or unsupported.
   $boot = Get-BootSequence
   if ($null -eq $boot) { Send-Refused 'build'; return }
@@ -227,18 +640,28 @@ try {
       Send-Line '{"type":"failed","reason":"protocol"}'
       return
     }
-    # close is the only operation.
-    Close-Held
-    Send-Line ('{"id":' + [string]$request['id'] + ',"type":"closed"}')
-    $State.code = 0
-    return
+    if (Test-Same $request['type'] 'close') {
+      Close-Held
+      Send-Line ('{"id":' + [string]$request['id'] + ',"type":"closed"}')
+      $State.code = 0
+      return
+    }
+    # Refusals are replies. Any exception, including invalid native data, is
+    # fatal and leaves the exit code at 2.
+    try {
+      Invoke-Operation $request
+    } catch {
+      Close-Held
+      Send-Line '{"type":"failed","reason":"protocol"}'
+      return
+    }
   }
 } finally {
   Close-Held
 }
 `.trim();
 
-function anchorError(reason, cause) {
+export function anchorError(reason, cause) {
   return Object.assign(
     new Error(`Windows filesystem anchor failed: ${reason}.`),
     {
@@ -425,21 +848,28 @@ function superviseHost(child, signal, bounds) {
     return head;
   }
 
-  function enqueue(entry, type, fields) {
-    const frame = JSON.stringify({ id: nextId, type, ...fields });
+  // The payload was serialized with the next id.
+  function enqueue(entry, payload) {
     entry.id = nextId++;
     queue.push(entry);
     activate();
     try {
-      child.stdin.write(`${frame}\n`);
+      child.stdin.write(`${payload}\n`);
     } catch {
       end(anchorError("host"));
     }
   }
 
+  // Only path components and names vary in length, so an oversized payload
+  // is a `path` refusal. It consumes no id and writes no frame.
   function request(type, fields = {}, expectation = {}) {
     if (!accepting) return Promise.reject(anchorError("closed"));
-    const { reply, fields: replyFields = [], refusals = [] } = expectation;
+    const {
+      reply,
+      fields: replyFields = [],
+      refusals = [],
+      decode,
+    } = expectation;
     if (
       typeof type !== "string" ||
       fields === null ||
@@ -449,28 +879,33 @@ function superviseHost(child, signal, bounds) {
       Object.hasOwn(fields, "type") ||
       typeof reply !== "string" ||
       !Array.isArray(replyFields) ||
-      !Array.isArray(refusals)
+      !Array.isArray(refusals) ||
+      (decode !== undefined && typeof decode !== "function")
     )
       throw new TypeError("The filesystem host request is invalid.");
+    const payload = JSON.stringify({ id: nextId, type, ...fields });
+    if (Buffer.byteLength(payload) > REQUEST_LIMIT)
+      return Promise.reject(anchorError("path"));
     return new Promise((resolve, reject) => {
       enqueue(
         {
           reply,
           fields: ["id", "type", ...replyFields],
           refusals,
+          decode,
           resolve,
           reject,
           bound: bounds.request,
           expire: () => end(anchorError("timeout")),
         },
-        type,
-        fields,
+        payload,
       );
     });
   }
 
   // The reply must answer the queue head with its expected type, or refuse
-  // with one of its allowed reasons.
+  // with one of its allowed reasons. A decoder runs before settlement, and
+  // its failure is fatal for the head and every queued call.
   function handleReply(frame) {
     const head = queue[0];
     if (head === undefined || head.acknowledged || frame?.id !== head.id)
@@ -492,7 +927,17 @@ function superviseHost(child, signal, bounds) {
         head.acknowledged = true;
         return;
       }
-      return shift().resolve(frame);
+      let value = frame;
+      if (head.decode !== undefined) {
+        try {
+          value = head.decode(frame);
+        } catch {
+          return end(anchorError("protocol"));
+        }
+        // A decoder may abort the session, which already settled the queue.
+        if (ended) return;
+      }
+      return shift().resolve(value);
     }
     end(anchorError("protocol"));
   }
@@ -510,7 +955,13 @@ function superviseHost(child, signal, bounds) {
       ready = null;
       accepting = true;
       return resolve(
-        Object.freeze({ build: frame.build, request, close, retired }),
+        Object.freeze({
+          build: frame.build,
+          accepting: () => accepting,
+          request,
+          close,
+          retired,
+        }),
       );
     }
     if (
@@ -578,8 +1029,7 @@ function superviseHost(child, signal, bounds) {
           close: true,
           expire: forceClose,
         },
-        "close",
-        {},
+        JSON.stringify({ id: nextId, type: "close" }),
       );
     }
     return closing;

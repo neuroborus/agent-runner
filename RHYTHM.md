@@ -7,6 +7,22 @@ remain in the owning documentation.
 
 ## 2026-12-16
 
+- **Windows paths can anchor to held NTFS handle identities.** A private
+  client over the filesystem host walks a drive-rooted path one component at a
+  time with parent-relative `NtCreateFile` opens. It holds every handle in the
+  chain without delete sharing and refuses reparse points, volume changes,
+  final-path aliases and names outside one shared component grammar. Requests
+  are bounded locally and replies are decoded losslessly before they settle.
+  `verify()` re-queries each held object, then reopens each recorded name to
+  prove that it still binds to the same object. Holding excludes deleting or
+  renaming a held component and ordinary replacement of its name, but not
+  POSIX-semantics rename replacement or new hard links. A new hard link still
+  fails verification through the link count. Model-free fake-host and native
+  cases cover the primitive. Product admission is still closed, and native
+  acceptance is pending until the operator records the receipt for the
+  resulting commit SHA.
+  [Windows filesystem anchors](docs/architecture/runtime-ownership.md#windows-filesystem-anchors)
+
 - **Windows x64 carries the detached controller transport.** The Windows
   adapter now matches the Linux IPC contract with a plain detached spawn that
   stays outside every payload Job Object. It drops inherited bindings in any

@@ -1,7 +1,26 @@
 import assert from "node:assert/strict";
 import { spawn as spawnChild } from "node:child_process";
+import {
+  appendFileSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { win32 } from "node:path";
 import test from "node:test";
 
+import {
+  assertComponent,
+  decodeObservation,
+  openWindowsFilesystem,
+  parseAnchorPath,
+} from "../../src/platform/windows/filesystem.js";
 import {
   spawnFilesystemHost,
   startWindowsFilesystemHost,
@@ -571,5 +590,571 @@ test(
       output: `${line(READY)}${line({ type: "failed", reason: "protocol" })}`,
       code: 2,
     });
+  },
+);
+
+test("Windows anchor components share one grammar", () => {
+  for (const component of [
+    "notes.txt",
+    "a.b.c",
+    "CONSOLE",
+    "COM0",
+    ".profile",
+    "x".repeat(255),
+  ])
+    assert.doesNotThrow(() => assertComponent(component), component);
+  for (const component of [
+    "",
+    "x".repeat(256),
+    ".",
+    "..",
+    ...'\\/:*?"<>|'.split("").map((character) => `a${character}b`),
+    "a\u0000b",
+    "a\u001fb",
+    "x.",
+    "x ",
+    "con",
+    "NUL.txt",
+    "aux .log",
+    "COM1",
+    "lpt9",
+    "COM\u00b9",
+    "LPT\u00b3.txt",
+    1,
+  ])
+    assert.throws(
+      () => assertComponent(component),
+      anchorFailure("path"),
+      JSON.stringify(component),
+    );
+  assert.deepEqual(parseAnchorPath("c:\\"), { drive: "C", components: [] });
+  assert.deepEqual(parseAnchorPath("D:\\work\\notes.txt"), {
+    drive: "D",
+    components: ["work", "notes.txt"],
+  });
+  for (const path of [
+    "\\\\?\\C:\\work",
+    "\\\\.\\C:\\work",
+    "\\\\server\\share\\work",
+    "C:work",
+    "C:",
+    "C:/work",
+    "C:\\work\\",
+    "C:\\work\\\\notes.txt",
+    "C:\\work.\\notes.txt",
+    "C:\\notes.txt:stream",
+    "C:\\CON\\notes.txt",
+  ])
+    assert.throws(() => parseAnchorPath(path), anchorFailure("path"), path);
+});
+
+const OBSERVATION = Object.freeze({
+  kind: "file",
+  volume: "ffffffffffffffff",
+  fileId: "ffffffffffffffff0000000000000001",
+  links: "1",
+  size: "9007199254740993",
+  creationTime: "116444736000000001",
+  lastWriteTime: "116444736000000000",
+  changeTime: "116444736000000000",
+  attributes: 32,
+});
+
+test("Windows anchor observations decode native evidence losslessly", () => {
+  const stats = decodeObservation(OBSERVATION);
+  assert.equal(stats.ino, 0xffffffffffffffff0000000000000001n);
+  assert.equal(stats.dev, 0xffffffffffffffffn);
+  assert.equal(stats.size, 9007199254740993n);
+  assert.equal(stats.nlink, 1n);
+  assert.equal(stats.birthtimeNs, 100n);
+  assert.equal(stats.mtimeNs, 0n);
+  assert.deepEqual(
+    [stats.isDirectory(), stats.isFile(), stats.isReparsePoint()],
+    [false, true, false],
+  );
+  assert.ok(Object.isFrozen(stats));
+  assert.equal(
+    decodeObservation({ ...OBSERVATION, size: "9223372036854775807" }).size,
+    9223372036854775807n,
+  );
+  for (const change of [
+    { size: "9223372036854775808" },
+    { size: "01" },
+    { size: "+1" },
+    { changeTime: "-1" },
+    { lastWriteTime: "1e3" },
+    { size: 1 },
+    { links: "4294967296" },
+    { attributes: 4294967296 },
+    { volume: "FFFFFFFFFFFFFFFF" },
+    { kind: "link" },
+    { extra: null },
+  ])
+    assert.throws(
+      () => decodeObservation({ ...OBSERVATION, ...change }),
+      anchorFailure("protocol"),
+      JSON.stringify(change),
+    );
+});
+
+test(
+  "fake filesystem host decodes replies before settling them",
+  { skip: !windowsX64 },
+  async () => {
+    const fake = readyHost((request, host) => {
+      if (request.id !== 2) return;
+      host.reply(
+        line({
+          id: 1,
+          type: "stat",
+          observation: { ...OBSERVATION, size: "01" },
+        }) + line({ id: 2, type: "stat", observation: OBSERVATION }),
+      );
+    });
+    const session = await startWindowsFilesystemHost({ spawn: fake.spawn });
+    const expectation = {
+      reply: "stat",
+      fields: ["observation"],
+      refusals: [],
+      decode: ({ observation }) => decodeObservation(observation),
+    };
+    assert.throws(
+      () =>
+        session.request("stat", { anchor: 1 }, { ...expectation, decode: 1 }),
+      TypeError,
+    );
+    await Promise.all([
+      assert.rejects(
+        session.request("stat", { anchor: 1 }, expectation),
+        anchorFailure("protocol"),
+      ),
+      assert.rejects(
+        session.request("stat", { anchor: 1 }, expectation),
+        anchorFailure("protocol"),
+      ),
+    ]);
+    assert.equal(fake.killed, true);
+    assert.deepEqual(await session.retired, { verified: true });
+
+    // A decoder that aborts settles nothing after the abort.
+    const controller = new AbortController();
+    const reason = new Error("Synthetic abort in decode.");
+    const aborting = readyHost((request, host) => {
+      if (request.id === 2)
+        host.reply(line({ id: 1, type: "stat", observation: OBSERVATION }));
+    });
+    const aborted = await startWindowsFilesystemHost({
+      signal: controller.signal,
+      spawn: aborting.spawn,
+    });
+    const abortingExpectation = {
+      ...expectation,
+      decode: () => controller.abort(reason),
+    };
+    await Promise.all([
+      assert.rejects(
+        aborted.request("stat", { anchor: 1 }, abortingExpectation),
+        (error) => error === reason,
+      ),
+      assert.rejects(
+        aborted.request("stat", { anchor: 1 }, abortingExpectation),
+        (error) => error === reason,
+      ),
+    ]);
+    assert.equal(aborting.killed, true);
+    assert.deepEqual(await aborted.retired, { verified: true });
+  },
+);
+
+test(
+  "fake filesystem anchors refuse oversized and closed calls locally",
+  { skip: !windowsX64 },
+  async () => {
+    const fake = readyHost((request, host) => {
+      if (request.type === "close") {
+        host.reply(line({ id: request.id, type: "closed" }));
+        return host.exit(0);
+      }
+      host.reply(
+        line({
+          id: request.id,
+          type: "anchor",
+          anchor: 1,
+          observation: { ...OBSERVATION, kind: "directory", attributes: 16 },
+        }),
+      );
+    });
+    const filesystem = await openWindowsFilesystem({ spawn: fake.spawn });
+    // Each further 255-character component adds 258 bytes with its quotes
+    // and comma; the last one fills the payload to the exact limit.
+    const components = Array(1015).fill("a".repeat(255));
+    const payload = (list) =>
+      Buffer.byteLength(
+        JSON.stringify({
+          id: 1,
+          type: "open",
+          kind: "directory",
+          drive: "C",
+          components: list,
+        }),
+      );
+    const last = "a".repeat(REQUEST_LIMIT - payload(components) - 3);
+    assert.equal(payload([...components, last]), REQUEST_LIMIT);
+    const path = (tail) => `C:\\${[...components, tail].join("\\")}`;
+
+    await assert.rejects(
+      filesystem.openDirectory(path(`${last}a`)),
+      anchorFailure("path"),
+    );
+    assert.deepEqual(fake.requests, []);
+    const anchor = await filesystem.openDirectory(path(last));
+    assert.equal(fake.requests[0].id, 1);
+    assert.equal(
+      Buffer.byteLength(JSON.stringify(fake.requests[0])),
+      REQUEST_LIMIT,
+    );
+
+    const closing = filesystem.close();
+    assert.equal(filesystem.close(), closing);
+    await assert.rejects(anchor.metadata("x."), anchorFailure("closed"));
+    await assert.rejects(
+      filesystem.openDirectory("C:\\x."),
+      anchorFailure("closed"),
+    );
+    const released = anchor.close();
+    assert.equal(anchor.close(), released);
+    await assert.rejects(released, anchorFailure("closed"));
+    await closing;
+    assert.deepEqual(
+      fake.requests.map(({ type }) => type),
+      ["open", "close"],
+    );
+    assert.deepEqual(await filesystem.retired, { verified: true });
+  },
+);
+
+const renameRefused = (error) =>
+  ["EACCES", "EBUSY", "EPERM"].includes(error?.code);
+
+// Removes the fixture only after every spawned host's retirement is
+// verified, including hosts whose startup rejected; otherwise it is kept and
+// reported.
+async function withAnchorFixture(t, run) {
+  const root = mkdtempSync(
+    win32.join(realpathSync.native(tmpdir()), "agent-runner-anchors-"),
+  );
+  const hosts = [];
+  const sessions = [];
+  const start = async (options) => {
+    const filesystem = await openWindowsFilesystem({
+      ...options,
+      spawn: (...args) => {
+        const host = observeNativeHost(spawnChild(...args));
+        hosts.push(host);
+        return host.child;
+      },
+    });
+    sessions.push(filesystem);
+    return filesystem;
+  };
+  let completed = false;
+  try {
+    await run({ root, path: (...names) => win32.join(root, ...names), start });
+    completed = true;
+  } finally {
+    let verified = true;
+    for (const filesystem of sessions) {
+      await filesystem.close().catch(() => {});
+      if (!(await filesystem.retired).verified) verified = false;
+    }
+    for (const host of hosts) {
+      try {
+        await host.ensureClosed();
+      } catch {
+        verified = false;
+      }
+    }
+    if (verified) rmSync(root, { recursive: true, force: true });
+    else {
+      t.diagnostic(`Retained fixture with unverified retirement: ${root}`);
+      if (completed) assert.fail("Host retirement was not verified.");
+    }
+  }
+}
+
+test(
+  "Windows anchors allow the root and descendants",
+  { skip: !windowsX64 },
+  (t) =>
+    withAnchorFixture(t, async ({ root, path, start }) => {
+      mkdirSync(path("nested"));
+      writeFileSync(path("nested", "notes.txt"), "notes");
+      const filesystem = await start();
+      const drive = await filesystem.openDirectory(root.slice(0, 3));
+      const base = await filesystem.openDirectory(root);
+      const nested = await base.openDirectory("nested");
+      const byName = await nested.openFile("notes.txt");
+      const byPath = await filesystem.openFile(path("nested", "notes.txt"));
+      const [driveStats, baseStats, nestedStats, nameStats, pathStats] =
+        await Promise.all(
+          [drive, base, nested, byName, byPath].map((anchor) => anchor.stat()),
+        );
+      for (const stats of [driveStats, baseStats, nestedStats])
+        assert.equal(stats.isDirectory(), true);
+      assert.notEqual(baseStats.ino, nestedStats.ino);
+      assert.deepEqual(
+        [nameStats.isFile(), nameStats.isReparsePoint(), nameStats.nlink],
+        [true, false, 1n],
+      );
+      assert.equal(nameStats.size, 5n);
+      assert.equal(pathStats.dev, nameStats.dev);
+      assert.equal(pathStats.ino, nameStats.ino);
+      assert.equal(await nested.metadata("missing.txt"), null);
+      await filesystem.verify();
+    }),
+);
+
+test("Windows anchor requests settle in order", { skip: !windowsX64 }, (t) =>
+  withAnchorFixture(t, async ({ root, path, start }) => {
+    mkdirSync(path("nested"));
+    writeFileSync(path("notes.txt"), "notes");
+    const filesystem = await start();
+    const base = await filesystem.openDirectory(root);
+    const nested = await base.openDirectory("nested");
+    const [baseStats, nestedStats, metadata, file] = await Promise.all([
+      base.stat(),
+      nested.stat(),
+      base.metadata("notes.txt"),
+      base.openFile("notes.txt"),
+    ]);
+    assert.equal(baseStats.isDirectory(), true);
+    assert.equal(nestedStats.isDirectory(), true);
+    assert.notEqual(baseStats.ino, nestedStats.ino);
+    assert.equal(metadata.isFile(), true);
+    assert.equal((await file.stat()).ino, metadata.ino);
+  }),
+);
+
+test("Windows anchors refuse aliases", { skip: !windowsX64 }, (t) =>
+  withAnchorFixture(t, async ({ root, path, start }) => {
+    mkdirSync(path("Nested"));
+    writeFileSync(path("notes.txt"), "notes");
+    const filesystem = await start();
+    const base = await filesystem.openDirectory(root);
+    await assert.rejects(base.openDirectory("NESTED"), anchorFailure("alias"));
+    await assert.rejects(
+      filesystem.openDirectory(path("nested")),
+      anchorFailure("alias"),
+    );
+    await assert.rejects(
+      filesystem.openFile(`${path("notes.txt")}.`),
+      anchorFailure("path"),
+    );
+    await assert.rejects(
+      base.openFile("notes.txt:stream"),
+      anchorFailure("path"),
+    );
+    await filesystem.verify();
+  }),
+);
+
+test(
+  "Windows anchors refuse reparse points without following them",
+  { skip: !windowsX64 },
+  (t) =>
+    withAnchorFixture(t, async ({ root, path, start }) => {
+      mkdirSync(path("target", "inside"), { recursive: true });
+      mkdirSync(path("plain"));
+      symlinkSync(path("target"), path("junction"), "junction");
+      symlinkSync(path("absent"), path("dangling"), "junction");
+      const filesystem = await start();
+      const base = await filesystem.openDirectory(root);
+      await assert.rejects(
+        filesystem.openDirectory(path("junction", "inside")),
+        anchorFailure("reparse-point"),
+      );
+      await assert.rejects(
+        base.openDirectory("junction"),
+        anchorFailure("reparse-point"),
+      );
+      const dangling = await base.metadata("dangling");
+      assert.deepEqual(
+        [dangling.isReparsePoint(), dangling.isDirectory(), dangling.isFile()],
+        [true, false, false],
+      );
+      assert.equal((await base.metadata("plain")).isDirectory(), true);
+      rmSync(path("plain"), { recursive: true });
+      symlinkSync(path("target"), path("plain"), "junction");
+      await assert.rejects(
+        base.openDirectory("plain"),
+        anchorFailure("reparse-point"),
+      );
+    }),
+);
+
+test(
+  "Windows anchors apply link and identity policy",
+  { skip: !windowsX64 },
+  (t) =>
+    withAnchorFixture(t, async ({ root, path, start }) => {
+      writeFileSync(path("original.txt"), "original");
+      linkSync(path("original.txt"), path("linked.txt"));
+      writeFileSync(path("other.txt"), "other");
+      mkdirSync(path("held"));
+      writeFileSync(path("held", "anchored.txt"), "anchored");
+      const filesystem = await start();
+      const base = await filesystem.openDirectory(root);
+      const [original, linked, other] = await Promise.all(
+        ["original.txt", "linked.txt", "other.txt"].map(async (name) =>
+          (await base.openFile(name)).stat(),
+        ),
+      );
+      assert.equal(linked.dev, original.dev);
+      assert.equal(linked.ino, original.ino);
+      assert.equal(linked.nlink, 2n);
+      assert.notEqual(other.ino, original.ino);
+
+      const held = await base.openDirectory("held");
+      await held.openFile("anchored.txt");
+      assert.throws(
+        () =>
+          renameSync(path("held", "anchored.txt"), path("held", "moved.txt")),
+        renameRefused,
+      );
+      assert.throws(
+        () => renameSync(path("held"), path("moved")),
+        renameRefused,
+      );
+      appendFileSync(path("held", "anchored.txt"), " and appended");
+      await filesystem.verify();
+
+      linkSync(path("other.txt"), path("other-link.txt"));
+      await assert.rejects(filesystem.verify(), anchorFailure("changed"));
+    }),
+);
+
+test("Windows anchors detect a rebound name", { skip: !windowsX64 }, (t) =>
+  withAnchorFixture(t, async ({ root, path, start }) => {
+    writeFileSync(path("notes.txt"), "notes");
+    const filesystem = await start();
+    const base = await filesystem.openDirectory(root);
+    await base.openFile("notes.txt", { testFault: "share-delete" });
+    await filesystem.verify();
+    renameSync(path("notes.txt"), path("moved.txt"));
+    await assert.rejects(filesystem.verify(), anchorFailure("changed"));
+    renameSync(path("moved.txt"), path("notes.txt"));
+    await filesystem.verify();
+    renameSync(path("notes.txt"), path("moved.txt"));
+    writeFileSync(path("notes.txt"), "replacement");
+    await assert.rejects(filesystem.verify(), anchorFailure("changed"));
+
+    const second = await start();
+    await second.openFile(path("notes.txt"));
+    assert.throws(
+      () => renameSync(path("notes.txt"), path("renamed.txt")),
+      renameRefused,
+    );
+  }),
+);
+
+test("Windows anchors retire their handles", { skip: !windowsX64 }, (t) =>
+  withAnchorFixture(t, async ({ root, path, start }) => {
+    for (const name of ["child", "kept", "walk", "target", "aborted"])
+      mkdirSync(path(name));
+    symlinkSync(path("target"), path("walk", "junction"), "junction");
+    const filesystem = await start();
+    const base = await filesystem.openDirectory(root);
+
+    const child = await base.openDirectory("child");
+    assert.throws(
+      () => renameSync(path("child"), path("child-moved")),
+      renameRefused,
+    );
+    await child.close();
+    renameSync(path("child"), path("child-moved"));
+    await assert.rejects(child.stat(), anchorFailure("closed"));
+    await assert.rejects(child.metadata("x"), anchorFailure("closed"));
+
+    await base.openDirectory("kept");
+    await assert.rejects(
+      filesystem.openDirectory(path("walk", "junction")),
+      anchorFailure("reparse-point"),
+    );
+    renameSync(path("walk"), path("walk-moved"));
+    assert.throws(
+      () => renameSync(path("kept"), path("kept-moved")),
+      renameRefused,
+    );
+
+    const controller = new AbortController();
+    const reason = new Error("Synthetic abort.");
+    const aborted = await start({ signal: controller.signal });
+    await aborted.openDirectory(path("aborted"));
+    assert.throws(
+      () => renameSync(path("aborted"), path("aborted-moved")),
+      renameRefused,
+    );
+    const pending = aborted.openDirectory(path("aborted"));
+    controller.abort(reason);
+    await assert.rejects(pending, (error) => error === reason);
+    assert.deepEqual(await aborted.retired, { verified: true });
+    renameSync(path("aborted"), path("aborted-moved"));
+
+    await filesystem.close();
+    assert.deepEqual(await filesystem.retired, { verified: true });
+    renameSync(path("kept"), path("kept-moved"));
+    renameSync(root, `${root}-moved`);
+    renameSync(`${root}-moved`, root);
+    await assert.rejects(
+      filesystem.openDirectory(root),
+      anchorFailure("closed"),
+    );
+    await assert.rejects(base.stat(), anchorFailure("closed"));
+  }),
+);
+
+test(
+  "the Windows filesystem host refuses malformed anchor fields before acting",
+  { skip: !windowsX64 },
+  async () => {
+    const open = (fields) => line({ id: 1, type: "open", ...fields });
+    const drive = { kind: "directory", drive: "C", components: [] };
+    const inputs = [
+      open({ ...drive, extra: null }),
+      ...["..", "a\\b", "NUL.txt", "x."].map((component) =>
+        open({ ...drive, components: [component] }),
+      ),
+      open({ ...drive, kind: "link" }),
+      open({ ...drive, drive: "c" }),
+      open({ ...drive, drive: "CD" }),
+      open({ ...drive, kind: "file", testFault: "other" }),
+      // Ordinal comparison: an embedded U+0000 never matches.
+      open({ ...drive, kind: "directory\u0000" }),
+      open({ ...drive, kind: "file", testFault: "share-delete\u0000" }),
+      open({ ...drive, components: "Windows" }),
+      open({ ...drive, kind: 1 }),
+      open({ kind: "directory", parent: "1", name: "x" }),
+      open({ kind: "directory", parent: 1, name: "x" }),
+      open({ ...drive, testFault: "share-delete" }),
+    ];
+    for (let offset = 0; offset < inputs.length; offset += 4) {
+      const results = await Promise.allSettled(
+        inputs.slice(offset, offset + 4).map(async (input, index) => {
+          assert.deepEqual(
+            await exchangeRaw(input),
+            {
+              output: `${line(READY)}${line({ type: "failed", reason: "protocol" })}`,
+              code: 2,
+            },
+            `input ${offset + index}`,
+          );
+        }),
+      );
+      const failures = results
+        .filter((result) => result.status === "rejected")
+        .map((result) => result.reason);
+      if (failures.length > 0)
+        throw new AggregateError(failures, "Native anchor cases failed.");
+    }
   },
 );
