@@ -550,6 +550,8 @@ reply expectation to the session:
   `{id,type:"name-query",status,match,observation}` or refuses with `query`
   or `changed`. A terminal `no-such-file` pairs with a null match.
   `no-more-files` pairs with one `{name,shortName,kind,fileId}` record.
+- `{id,type:"query-routing-name",parent,name}` uses the same reply and
+  refusal forms for the private unlisted routing rule.
 - `{id,type:"compare-control-name",name,control}` replies
   `{id,type:"control-comparison",equal}` with a boolean, or refuses with
   `comparison`.
@@ -664,17 +666,19 @@ to obtain a separate enumeration handle. The new handle must match the held
 directory's volume and FileId. Each cursor owns its enumeration position and
 handle, so overlapping listings can advance independently.
 
-The host calls `GetFileInformationByHandleEx` with
-`FileIdExtdDirectoryRestartInfo` (20) for the first page and
-`FileIdExtdDirectoryInfo` (19) thereafter, zeroing a 32 KiB buffer before each
-call. Each 88-byte record header and its even, 1–510-byte UTF-16 name must
-fit inside the buffer. A nonzero next offset must be 8-byte aligned, span
-the header and name, and leave the next header inside the buffer. Malformed
-records and native errors other than `ERROR_NO_MORE_FILES` (18) are fatal
+The host calls `NtQueryDirectoryFile` with no literal filter and requests
+`FileIdExtdBothDirectoryInformation` (63) in a 32 KiB buffer. Each 114-byte
+record header and its even, 2–510-byte UTF-16 long name must fit inside the
+returned byte count. The header includes an even, 0–24-byte DOS short name.
+A nonzero next offset must be 8-byte aligned, span the header and long name,
+and leave the next header inside the returned byte count. Zero-byte
+`STATUS_NO_MORE_FILES` or a first-call zero-byte `STATUS_NO_SUCH_FILE` ends
+the listing. Malformed records and other incomplete results are fatal
 `protocol`. The host skips exactly `.` and `..` by ordinal comparison and
 advances through batches that contain no usable entries. It emits each long
-name, attribute-derived `kind` and 32-digit lowercase `fileId` without opening
-children. Reparse attributes take precedence over directory attributes. JSON
+name, nullable DOS short name, attribute-derived `kind` and full 32-digit
+lowercase `fileId` without opening children. Reparse attributes take
+precedence over directory attributes. JSON
 escapes preserve quotes, backslashes, controls and each surrogate code unit
 within the 256 KiB frame limit. The host refuses `limit` beyond 100,000 entries.
 
@@ -693,18 +697,19 @@ three observation kinds, valid FileIds, the running entry limit and a
 terminal directory observation. Invalid frames are fatal `protocol`. After
 the terminal page, an ordinal duplicate name refuses `changed`. Case-distinct
 names and hard links are retained. The result is a frozen `{ stats, entries }`
-with frozen `{ name, admissible, kind, ino }` entries. `ino` uses the listed
-FileId and `admissible` reports only the shared component grammar. Callers
+with frozen `{ name, shortName, admissible, kind, ino }` entries. `ino` uses
+the listed FileId and `admissible` reports only the shared component grammar. Callers
 use `openDirectory()` or `openFile()` for native admission, including reparse,
 volume and final-path checks, and compare the opened anchor's `stat().ino`
 with the listed `ino` to bind the entry. `metadata(name)` remains the
 no-follow observation of a single admissible name.
 
-`queryName(name)` asks NTFS for a literal component without opening the
-candidate leaf. For each expression the host reopens the held directory with
-its own query position and checks the volume and FileId of that handle. It
-calls `NtQueryDirectoryFile` with `FileIdExtdBothDirectoryInformation` (63)
-and a 32 KiB buffer. On success, the full long name and any DOS short name
+`queryName(name)` and `queryRoutingName(name)` ask NTFS for a literal component
+without opening the candidate leaf. For each expression the host reopens the
+held directory with its own query position and checks the volume and FileId
+of that handle. It calls `NtQueryDirectoryFile` with
+`FileIdExtdBothDirectoryInformation` (63) and a 32 KiB buffer. On success,
+the full long name and any DOS short name
 must fit in the returned byte count. Both lengths are even, the long name
 is 2–510 bytes, the short name is at most 24 bytes, and the final record may
 include alignment padding. Either spelling must compare equal to the
@@ -722,11 +727,11 @@ identity and final path.
 
 A failed initial open or an invalid first result under a stable observation
 refuses with `query`. The host repeats the literal query once on a fresh
-handle only when the first result is valid and the parent observations differ
-only in last-write or change time. Both results must agree, including the
-terminal status and any long name, DOS name, kind and FileId. Further parent
-drift, a failed reopen, or an invalid or different repeat result refuses with
-`changed`. A non-timestamp parent change or drift with an invalid first
+handle for `queryName` only when the first result is valid and the parent
+observations differ only in last-write or change time. Both results must agree,
+including the terminal status and any long name, DOS name, kind and FileId.
+Further parent drift, a failed reopen, or an invalid or different repeat
+result refuses with `changed`. A non-timestamp parent change or drift with an invalid first
 result also refuses with `changed`.
 
 The client also corroborates a match against a complete held-directory listing
@@ -736,7 +741,17 @@ anchor. The client checks its parent observation for matches and absences
 and looks up matches by long name without enumerating again.
 Uncorroborated results refuse with `changed`. The frozen result is
 `{ stats, entry }`, with directory stats and either a null entry or the
-matched listing entry plus its nullable `shortName`.
+matched entry with its nullable `shortName`.
+
+The private `queryRoutingName` rule uses a second fresh handle for every hit
+and for misses with timestamp drift in any observation. A single miss requires
+full equality across its opening held, fresh and closing held observations.
+The fresh handles and held observations
+must agree on parent kind, volume, full FileId, link count, size, creation time
+and attributes. The held observations still check the final path. Once both
+literal results agree, last-write and change time may differ across either
+window. The client decodes the same supported statuses and exact name evidence
+without listing the parent. Workspace replays this rule at closing.
 
 For absence-based protection, `compareControlName(name, control)` takes an
 ordinary name and a caller-supplied fixed control name. It uses

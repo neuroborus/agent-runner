@@ -74,15 +74,21 @@ function Read-QueryMatch([IntPtr]$Buffer, [long]$Count, [string]$Name) {
     $used -gt $Count -or $Count -gt ($used + (8 - $used % 8) % 8)) { return $null }
 
   $longName = $Marshal::PtrToStringUni([IntPtr]::Add($Buffer, $header), [int]($length / 2))
-  $shortName = $null
-  if ($shortLength -ne 0) {
-    $shortName = $Marshal::PtrToStringUni([IntPtr]::Add($Buffer, $Sizes.BothShortNameOffset), [int]($shortLength / 2))
-  }
+  $shortName = Read-ShortName $Buffer $shortLength
   if (-not (Compare-OrdinalName $longName $Name) -and
     ($null -eq $shortName -or -not (Compare-OrdinalName $shortName $Name))) { return $null }
+  return Format-NameEntry $Buffer $longName $shortName
+}
+
+function Read-ShortName([IntPtr]$Buffer, [int]$Length) {
+  if ($Length -eq 0) { return $null }
+  return $Marshal::PtrToStringUni([IntPtr]::Add($Buffer, $Sizes.BothShortNameOffset), [int]($Length / 2))
+}
+
+function Format-NameEntry([IntPtr]$Buffer, [string]$LongName, $ShortName) {
   $shortJson = 'null'
-  if ($null -ne $shortName) { $shortJson = '"' + (Format-ListingName $shortName) + '"' }
-  return ('{"name":"' + (Format-ListingName $longName) + '","shortName":' + $shortJson +
+  if ($null -ne $ShortName) { $shortJson = '"' + (Format-ListingName $ShortName) + '"' }
+  return ('{"name":"' + (Format-ListingName $LongName) + '","shortName":' + $shortJson +
     ',"kind":"' + (Get-Kind (Read-UInt32 $Buffer 56)) + '","fileId":"' + (Format-FileId $Buffer 72) + '"}')
 }
 
@@ -122,7 +128,14 @@ function Query-LiteralName([IntPtr]$Handle, [string]$Name) {
   }
 }
 
-function Send-NameQuery($Request) {
+function Test-QueryParent($Before, $After) {
+  return ((Test-Same $Before.volume $After.volume) -and (Test-Same $Before.fileId $After.fileId) -and
+    (Test-Same $Before.kind $After.kind) -and $Before.links -eq $After.links -and
+    $Before.size -eq $After.size -and $Before.creationTime -eq $After.creationTime -and
+    $Before.attributes -eq $After.attributes)
+}
+
+function Send-NameQuery($Request, [bool]$Routing = $false) {
   $id = $Request['id']
   $entry = Get-Leaf (Get-Anchor $Request['parent'] 'directory')
   $initial = Get-HeldObservation $entry
@@ -136,34 +149,40 @@ function Send-NameQuery($Request) {
       return
     }
     try {
-      $sameIdentity = Test-Identity $entry (Get-Observation $opened.handle)
-      if ($sameIdentity) { $result = Query-LiteralName $opened.handle $Request['name'] }
+      $fresh = Get-Observation $opened.handle
+      $sameParent = (Test-Identity $entry $fresh) -and
+        (-not $Routing -or (Test-QueryParent $initial $fresh))
+      if ($sameParent) { $result = Query-LiteralName $opened.handle $Request['name'] }
     } finally {
       $close = Invoke-Native CloseHandle $opened.handle
       if ($close[0] -eq 0) { throw 'Name query handle did not close.' }
     }
-    if (-not $sameIdentity) { Send-Refusal $id 'changed'; return }
+    if (-not $sameParent) { Send-Refusal $id 'changed'; return }
     $terminal = Get-HeldObservation $entry
-    if ($null -eq $terminal) { Send-Refusal $id 'changed'; return }
-    $stable = Test-Same $terminal.json $initial.json
-    if ($null -ne $prior -and (-not $stable -or $null -eq $result -or
-      -not (Test-Same $result.status $prior.status) -or -not (Test-Same $result.match $prior.match))) {
+    if ($null -eq $terminal -or -not (Test-QueryParent $initial $terminal)) {
       Send-Refusal $id 'changed'; return
     }
-    if ($stable) {
-      if ($null -eq $result) { Send-Refusal $id 'query'; return }
+    $stable = (Test-Same $terminal.json $initial.json) -and
+      (-not $Routing -or (Test-Same $fresh.json $initial.json))
+    if ($null -eq $result) {
+      if ($stable -and $null -eq $prior) { Send-Refusal $id 'query' }
+      else { Send-Refusal $id 'changed' }
+      return
+    }
+    if ($null -ne $prior) {
+      if ((-not $Routing -and -not $stable) -or
+        -not (Test-Same $result.status $prior.status) -or -not (Test-Same $result.match $prior.match)) {
+        Send-Refusal $id 'changed'; return
+      }
+    }
+    if ($null -ne $prior -or ($stable -and (-not $Routing -or $result.status -eq 'no-such-file'))) {
       Send-Line ('{"id":' + [string]$id + ',"type":"name-query","status":"' + $result.status +
         '","match":' + $result.match + ',"observation":' + $terminal.json + '}')
       return
     }
 
-    # Sibling activity can change the parent timestamps. Confirm the same
-    # literal result under a stable observation using a fresh query handle.
-    if ($null -eq $result -or $terminal.kind -ne $initial.kind -or
-      $terminal.links -ne $initial.links -or $terminal.size -ne $initial.size -or
-      $terminal.creationTime -ne $initial.creationTime -or $terminal.attributes -ne $initial.attributes) {
-      Send-Refusal $id 'changed'; return
-    }
+    # Routing hits use a second independent name query in place of a listing.
+    # For either mode, a miss across timestamp drift needs a fresh result.
     $prior = $result
     $initial = $terminal
   }
@@ -241,6 +260,7 @@ Add-Operation 'open' @('kind', 'parent', 'name')
 Add-Operation 'open' @('kind', 'parent', 'name', 'testFault')
 Add-Operation 'metadata' @('parent', 'name')
 Add-Operation 'query-name' @('parent', 'name')
+Add-Operation 'query-routing-name' @('parent', 'name')
 Add-Operation 'compare-control-name' @('name', 'control')
 Add-Operation 'stat' @('anchor')
 Add-Operation 'list' @('anchor')
@@ -817,18 +837,18 @@ function Send-ListingPage($Id, [long]$Cursor, $Page, [string]$Observation) {
 
 function Send-Listing($Id, [long]$Cursor) {
   $listing = Get-Listing $Cursor
-  $buffer = $Marshal::AllocHGlobal($DirectoryBufferSize)
+  $io = $Marshal::AllocHGlobal($Sizes.IoStatusBlock + $DirectoryBufferSize)
   try {
-    $zeros = [byte[]]::new($DirectoryBufferSize)
-    $header = $Sizes.DirectoryNameOffset
+    $buffer = [IntPtr]::Add($io, $Sizes.IoStatusBlock)
+    $header = $Sizes.BothNameOffset
     do {
-      $Marshal::Copy($zeros, 0, $buffer, $DirectoryBufferSize)
-      # FileIdExtdDirectoryRestartInfo for the first call, FileIdExtdDirectoryInfo thereafter.
-      $call = Invoke-Native GetFileInformationByHandleEx $listing.handle $listing.infoClass $buffer $DirectoryBufferSize
-      $listing.infoClass = 19
-      if ($call[0] -eq 0) {
-        # ERROR_NO_MORE_FILES
-        if ($call[1] -ne 18) { throw 'Directory information is unavailable.' }
+      $Marshal::WriteInt64($io, 8, 0)
+      # Use the same full FileId and DOS-name record as the literal query.
+      $call = Invoke-Native NtQueryDirectoryFile $listing.handle $Zero $Zero $Zero $io $buffer $DirectoryBufferSize 63 0 $Zero 0
+      $count = $Marshal::ReadInt64($io, 8)
+      $ended = $call[0] -eq 0x80000006L -or (-not $listing.started -and $call[0] -eq 0xC000000FL)
+      $listing.started = $true
+      if ($ended -and $count -eq 0) {
         Remove-Listing $Cursor
         $terminal = Get-HeldObservation $listing.entry
         if ($null -eq $terminal -or -not (Test-Same $terminal.json $listing.initial)) {
@@ -836,18 +856,25 @@ function Send-Listing($Id, [long]$Cursor) {
         } else { Send-ListingPage $Id $Cursor @() $terminal.json }
         return
       }
+      if ($call[0] -ne 0 -or $count -lt $header -or $count -gt $DirectoryBufferSize) {
+        throw 'Directory information is unavailable.'
+      }
 
       $page = [Collections.Generic.List[string]]::new()
       $offset = 0
       do {
-        $remaining = $DirectoryBufferSize - $offset
+        $remaining = $count - $offset
         if ($remaining -lt $header) { throw 'Truncated directory record.' }
         $record = [IntPtr]::Add($buffer, $offset)
         $next = Read-UInt32 $record 0
         $nameLength = Read-UInt32 $record 60
+        $shortLength = $Marshal::ReadByte($record, $Sizes.BothShortLengthOffset)
+        $used = $header + $nameLength
         if ($nameLength -lt 1 -or $nameLength -gt 510 -or ($nameLength % 2) -ne 0 -or
-          ($header + $nameLength) -gt $remaining -or
-          ($next -ne 0 -and (($next % 8) -ne 0 -or $next -lt ($header + $nameLength) -or $next -gt ($remaining - $header)))) {
+          $shortLength -gt 24 -or ($shortLength % 2) -ne 0 -or
+          $used -gt $remaining -or
+          ($next -eq 0 -and $remaining -gt ($used + (8 - $used % 8) % 8)) -or
+          ($next -ne 0 -and (($next % 8) -ne 0 -or $next -lt $used -or $next -gt ($remaining - $header)))) {
           throw 'Invalid directory record.'
         }
         $name = $Marshal::PtrToStringUni([IntPtr]::Add($record, $header), [int]($nameLength / 2))
@@ -858,16 +885,14 @@ function Send-Listing($Id, [long]$Cursor) {
             Send-Refusal $Id 'limit'
             return
           }
-          $kind = Get-Kind (Read-UInt32 $record 56)
-          $fileId = Format-FileId $record 72
-          $page.Add(('{"name":"' + (Format-ListingName $name) + '","kind":"' + $kind + '","fileId":"' + $fileId + '"}'))
+          $page.Add((Format-NameEntry $record $name (Read-ShortName $record $shortLength)))
         }
         $offset += [int]$next
       } while ($next -ne 0)
     } while ($page.Count -eq 0)
     Send-ListingPage $Id $Cursor $page 'null'
   } finally {
-    $Marshal::FreeHGlobal($buffer)
+    $Marshal::FreeHGlobal($io)
   }
 }
 
@@ -887,7 +912,7 @@ function Start-Listing($Request) {
       # Use the initiating request id as the unique cursor for this listing.
       $Listings.Add($id, @{
         anchor = $anchor; entry = $entry; handle = $opened.handle; initial = $initial.json
-        infoClass = 20; entryCount = 0
+        started = $false; entryCount = 0
       })
       $registered = $true
     }
@@ -1271,6 +1296,7 @@ function Invoke-Operation($Request) {
   if (Test-Same $operation 'open') { Open-Anchor $Request }
   elseif (Test-Same $operation 'metadata') { Send-Metadata $Request }
   elseif (Test-Same $operation 'query-name') { Send-NameQuery $Request }
+  elseif (Test-Same $operation 'query-routing-name') { Send-NameQuery $Request $true }
   elseif (Test-Same $operation 'compare-control-name') { Send-ControlComparison $Request }
   elseif (Test-Same $operation 'stat') { Send-Stat $Request }
   elseif (Test-Same $operation 'list') { Start-Listing $Request }

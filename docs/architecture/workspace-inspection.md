@@ -54,8 +54,18 @@ dependencies.
 
 Inspection rechecks held bindings, pointer bytes and established absences.
 Traversed directories are relisted for subdirectories and routing entries.
-Routing-only ancestors compare relevant names, kinds, identities and absences
-without binding unrelated sibling activity. Changed evidence fails with
+Unlisted routing probes compare relevant names, kinds, identities and absences
+without enumerating the parent. Projected control probes use the strict query
+and corroborate it against the traversal inventory from a separate observation
+window. Before handling a control, the exact long and DOS names, kind and
+full FileId must agree with the inventory. For a miss, the inventory must
+rule out both long and DOS spellings under ASCII case-insensitive comparison.
+A different length or a case-insensitive mismatch at an ASCII position rules
+out a spelling. A non-ASCII position alone leaves the match ambiguous. All
+evidence rules for the same held parent and literal name must agree before
+use, including DOS spelling and absence. Closing replays
+each probe's rule against its original result and checks projected probes
+against the fresh inventory and the unchanged filtered projection. Changed evidence fails with
 `ERR_WORKSPACE_SNAPSHOT_RACE` and retains the redacted Workspace guard when
 known. During async replay, admission compares the observed kind and
 identity of recorded declarations and their ancestors with saved bindings.

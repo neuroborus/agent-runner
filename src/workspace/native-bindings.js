@@ -11,6 +11,33 @@ import {
 } from "./paths.js";
 import { markSnapshotRace, SNAPSHOT_RACE_CODE } from "./snapshot-race.js";
 
+const NAME_QUERY_RULES = ["literal", "routing", "projected"];
+const ASCII_NAME = /^[\x20-\x7e]+$/u;
+
+function couldMatchControl(spelling, name) {
+  if (spelling?.length !== name.length) return false;
+  // An ASCII mismatch proves disjointness even if other positions contain
+  // non-ASCII characters whose native case folding is unknown here.
+  for (let index = 0; index < name.length; index++) {
+    const character = spelling[index];
+    if (
+      character.charCodeAt(0) <= 0x7f &&
+      character.toLowerCase() !== name[index]
+    )
+      return false;
+  }
+  return true;
+}
+
+function provesProjectedAbsence(inventory, name) {
+  if (!ASCII_NAME.test(name)) return false;
+  const folded = name.toLowerCase();
+  for (const { name, shortName } of inventory.values())
+    if (couldMatchControl(name, folded) || couldMatchControl(shortName, folded))
+      return false;
+  return true;
+}
+
 async function nativeObservation(path, guard, action, changes = ["changed"]) {
   try {
     return await action();
@@ -96,7 +123,7 @@ export async function withNativeBindings(openSession, signal, action) {
         );
         bindingChecks?.name(path, entry, guard);
       } else {
-        const match = await query(parent, name, guard);
+        const match = await query(parent, name, { bindingGuard: guard });
         await assertExclusions(parent, guard);
         assertStable(
           entry === undefined ||
@@ -120,7 +147,10 @@ export async function withNativeBindings(openSession, signal, action) {
     } else if (entry !== undefined) {
       bindingChecks?.name(path, entry, guard);
     } else if (bindingChecks?.selectName?.(path)) {
-      entry = await query(parent, name, guard);
+      entry = await query(parent, name, {
+        routing: true,
+        bindingGuard: guard,
+      });
     }
     assertSafe(
       entry === undefined || entry === null || entry.name === name,
@@ -212,7 +242,7 @@ export async function withNativeBindings(openSession, signal, action) {
     for (const [index, name] of components.entries()) {
       ancestors.push({ path: node.path, ...identity(node.stat) });
       const entry = resolveNames
-        ? await query(node, name)
+        ? await query(node, name, { routing: true })
         : await beforeChild?.(node, name);
       const selectedName = resolveNames ? (entry?.name ?? name) : name;
       const next = join(node.path, selectedName);
@@ -239,17 +269,69 @@ export async function withNativeBindings(openSession, signal, action) {
     };
   }
 
-  async function query(parent, name, bindingGuard) {
+  function assertProjectedName(parent, name, entry, inventory) {
+    const listed = inventory.get(entry?.name ?? name);
+    const exact = inventory.get(name);
+    assertStable(
+      entry === null
+        ? provesProjectedAbsence(inventory, name)
+        : listed?.ino === entry.ino &&
+            listed.kind === entry.kind &&
+            listed.shortName === entry.shortName &&
+            (exact === undefined || exact === listed),
+      "Workspace routing names changed after listing.",
+      "control-directory",
+      [parent.path],
+    );
+  }
+
+  function assertSameName(parent, before, entry) {
+    assertStable(
+      same(before.entry, entry),
+      "Workspace routing names changed during inspection.",
+      "control-directory",
+      [parent.path],
+    );
+  }
+
+  async function query(
+    parent,
+    name,
+    { bindingGuard, routing, inventory } = {},
+  ) {
     const path = join(parent.path, name);
-    if (!queries.has(path)) {
-      const { entry } = await queryName(parent, name, "control-directory");
+    const rule = inventory ? "projected" : routing ? "routing" : "literal";
+    const key = `${rule}:${path}`;
+    const previous = queries.get(key);
+    let entry = previous?.entry;
+    if (inventory || !previous) {
+      ({ entry } = await observeName(parent, name, rule));
+      if (inventory) assertProjectedName(parent, name, entry, inventory);
+      for (const other of NAME_QUERY_RULES) {
+        const earlier = queries.get(`${other}:${path}`);
+        if (earlier) assertSameName(parent, earlier, entry);
+      }
       bindingChecks?.probe?.(path, entry, parent.path);
-      queries.set(path, { parent, name, entry });
+      if (!previous) {
+        const selected = { parent, name, entry, rule };
+        queries.set(key, selected);
+        if (inventory)
+          listings
+            .get(`control-directory:${parent.path}`)
+            .probes.push(selected);
+      }
     }
-    const { entry } = queries.get(path);
     if (bindingGuard !== undefined)
       bindingChecks?.name(path, entry, bindingGuard);
     return entry;
+  }
+
+  function observeName(parent, name, rule) {
+    return rule === "routing"
+      ? nativeObservation(parent.path, "control-directory", () =>
+          parent.anchor.queryRoutingName(name),
+        )
+      : queryName(parent, name, "control-directory");
   }
 
   function queryName(parent, name, guard, listing) {
@@ -317,7 +399,13 @@ export async function withNativeBindings(openSession, signal, action) {
       guard,
       [node.path],
     );
-    listings.set(key, { node, value, project, guard });
+    listings.set(key, {
+      node,
+      value,
+      project,
+      guard,
+      probes: previous?.probes ?? [],
+    });
     if (guard === "capture-directory") captureGuards.set(node.anchor, guard);
     return { entries, value };
   }
@@ -401,7 +489,15 @@ export async function withNativeBindings(openSession, signal, action) {
         [path],
       );
     }
-    for (const { node, value, project, guard } of listings.values()) {
+    async function verifyName(query, inventory) {
+      const { parent, name, rule } = query;
+      await checkpoint("verify");
+      const { entry } = await observeName(parent, name, rule);
+      if (inventory) assertProjectedName(parent, name, entry, inventory);
+      assertSameName(parent, query, entry);
+    }
+
+    for (const { node, value, project, guard, probes } of listings.values()) {
       await checkpoint("verify");
       const entries = await observeListing(node, guard);
       assertStable(
@@ -410,21 +506,13 @@ export async function withNativeBindings(openSession, signal, action) {
         guard,
         [node.path],
       );
+      if (probes.length > 0) {
+        const inventory = new Map(entries.map((entry) => [entry.name, entry]));
+        for (const probe of probes) await verifyName(probe, inventory);
+      }
     }
-    for (const { parent, name, entry: before } of queries.values()) {
-      await checkpoint("verify");
-      const { entry } = await nativeObservation(
-        parent.path,
-        "control-directory",
-        () => parent.anchor.queryName(name),
-      );
-      assertStable(
-        same(entry, before),
-        "Workspace routing names changed during inspection.",
-        "control-directory",
-        [parent.path],
-      );
-    }
+    for (const query of queries.values())
+      if (query.rule !== "projected") await verifyName(query);
     for (const { path, anchor, stat } of held.values()) {
       await checkpoint("verify");
       const captureGuard = captureGuards.get(anchor);

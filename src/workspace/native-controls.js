@@ -8,7 +8,6 @@ import {
 } from "./controls.js";
 import {
   assertSafe,
-  assertStable,
   identity,
   observation,
   overlaps,
@@ -42,8 +41,15 @@ function potentialMarker(entry, kind) {
 
 // A match can use the long name or the DOS alias. Missing controls have no
 // FileId to compare, so only the adapter can prove name disjointness.
-async function matchingControl(native, parent, name, candidate, control) {
-  const match = parent && (await native.query(parent, control));
+async function matchingControl(
+  native,
+  parent,
+  name,
+  candidate,
+  control,
+  options,
+) {
+  const match = parent && (await native.query(parent, control, options));
   if (match && candidate) return candidate.ino === match.ino;
   return native.compareControlName(name, control);
 }
@@ -189,7 +195,7 @@ export async function assertNativeControlDisjoint(
     for (const [index, name] of names.entries()) {
       await checkpoint("controls");
       const match = parent
-        ? await native.query(parent, name, "directory-open")
+        ? await native.query(parent, name, { bindingGuard: "directory-open" })
         : null;
       assertSafe(
         match === null || match.name === name,
@@ -258,18 +264,11 @@ export async function discoverNativeControls(
   }
 
   async function probe(parent, name, inventory) {
-    const entry = await native.query(parent, name);
-    if (inventory) {
-      const selected = inventory.get(entry?.name ?? name);
-      assertStable(
-        entry === null
-          ? selected === undefined
-          : selected?.ino === entry.ino && selected.kind === entry.kind,
-        "Workspace routing names changed after listing.",
-        "control-directory",
-        [parent.path],
-      );
-    }
+    const entry = await native.query(
+      parent,
+      name,
+      inventory ? { inventory } : { routing: true },
+    );
     record(`probe:${join(parent.path, name)}`, project(entry), parent.path);
     return entry;
   }
@@ -427,7 +426,11 @@ export async function discoverNativeControls(
   async function reserveComponent(parent, name) {
     const entry = await probe(parent, name);
     for (const control of CONTROL_NAMES)
-      if (await matchingControl(native, parent, name, entry, control))
+      if (
+        await matchingControl(native, parent, name, entry, control, {
+          routing: true,
+        })
+      )
         protect(join(parent.path, entry?.name ?? name), false);
     return entry;
   }

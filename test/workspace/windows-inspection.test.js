@@ -197,6 +197,13 @@ async function withFixture(t, action) {
   function workspace(hooks = {}) {
     function instrument(anchor, path) {
       if (!anchor.list) return anchor;
+      async function query(method, name, listing) {
+        const candidate = win32.join(path, name);
+        hooks.query?.(candidate, method);
+        const result = await anchor[method](name, listing);
+        hooks.afterQuery?.(candidate, result.entry, method);
+        return result;
+      }
       return {
         ...anchor,
         async openDirectory(name) {
@@ -216,11 +223,11 @@ async function withFixture(t, action) {
           hooks.afterMetadata?.(child, stat);
           return stat;
         },
-        async queryName(name, listing) {
-          hooks.query?.(win32.join(path, name));
-          const result = await anchor.queryName(name, listing);
-          hooks.afterQuery?.(win32.join(path, name), result.entry);
-          return result;
+        queryName(name, listing) {
+          return query("queryName", name, listing);
+        },
+        queryRoutingName(name) {
+          return query("queryRoutingName", name);
         },
         async list() {
           const listing = await anchor.list();
@@ -602,9 +609,43 @@ test(
   "Windows Workspace relists held directories to detect new control routes",
   native,
   (t) =>
-    withFixture(t, async ({ path, workspace }) => {
+    withFixture(t, async ({ path, workspace, assignShortName }) => {
       const workspacePath = path("work");
       mkdirSync(workspacePath);
+      const request = { workspacePath, stateRoot: path("state") };
+      const ancestorControl = path(".agents");
+      const projectedControl = path("work", ".claude.json");
+      writeFileSync(ancestorControl, "");
+      writeFileSync(projectedControl, "{}");
+      writeFileSync(path("work", "café"), "");
+      let projections = 0;
+      let ancestorHits = 0;
+      let checkingAncestor = false;
+      const stable = workspace({
+        afterList(candidate) {
+          if (candidate === workspacePath)
+            writeFileSync(path("work", `ordinary-${++projections}.txt`), "");
+        },
+        query(candidate, method) {
+          if (candidate !== ancestorControl) return;
+          assert.equal(method, "queryRoutingName");
+          checkingAncestor = true;
+        },
+        beforeRequest(type) {
+          if (checkingAncestor) assert.equal(type, "query-routing-name");
+        },
+        afterQuery(candidate, entry) {
+          if (candidate !== ancestorControl) return;
+          assert.equal(entry.name, ".agents");
+          ancestorHits++;
+          checkingAncestor = false;
+        },
+      });
+      const { controlPaths } = await stable.inspect(request);
+      assert.ok(controlPaths.includes(projectedControl));
+      assert.equal(projections, 2);
+      assert.equal(ancestorHits, 2);
+
       let inserted = false;
       const service = workspace({
         afterList(candidate) {
@@ -613,19 +654,89 @@ test(
           inserted = true;
         },
       });
-      await assert.rejects(
-        service.inspect({ workspacePath, stateRoot: path("state") }),
-        (error) => {
-          assert.equal(error.code, race.code);
-          assert.deepEqual(describeSnapshotRaceDetail(error), {
-            snapshotRace: null,
-            workspaceGuard: "control-directory",
-            scopes: ["workspace"],
-          });
-          return true;
-        },
-      );
+      await assert.rejects(service.inspect(request), (error) => {
+        assert.equal(error.code, race.code);
+        assert.deepEqual(describeSnapshotRaceDetail(error), {
+          snapshotRace: null,
+          workspaceGuard: "control-directory",
+          scopes: ["workspace"],
+        });
+        return true;
+      });
       assert.ok(inserted);
+      rmSync(path("work", "new"), { recursive: true });
+
+      const lateControl = path("work", ".agents");
+      let projectedHit = false;
+      const late = workspace({
+        afterQuery(candidate, entry, method) {
+          if (candidate !== lateControl) return;
+          if (method === "queryRoutingName") {
+            assert.equal(entry, null);
+            writeFileSync(lateControl, "");
+          } else {
+            assert.equal(entry.name, ".agents");
+            projectedHit = true;
+          }
+        },
+        probe: (candidate) => assert.notEqual(candidate, lateControl),
+        open: (candidate) => assert.notEqual(candidate, lateControl),
+      });
+      await assert.rejects(late.inspect(request), race);
+      assert.ok(projectedHit);
+      rmSync(lateControl);
+
+      const pointer = path("work", ".git");
+      let routingHit = false;
+      const latePointer = workspace({
+        afterQuery(candidate, entry, method) {
+          if (candidate !== pointer) return;
+          if (method === "queryName") {
+            assert.equal(entry, null);
+            writeFileSync(pointer, "gitdir: metadata\n");
+          } else {
+            assert.equal(entry.name, ".git");
+            routingHit = true;
+          }
+        },
+        probe: (candidate) => assert.notEqual(candidate, pointer),
+        open: (candidate) => assert.notEqual(candidate, pointer),
+      });
+      await assert.rejects(
+        latePointer.inspect({ ...request, outputPaths: ["output.txt"] }),
+        race,
+      );
+      assert.ok(routingHit);
+      rmSync(pointer);
+
+      const nested = path("work", "nested");
+      mkdirSync(nested);
+      for (const [file, control, shortName] of [
+        [".GiT", ".git", null],
+        ["Long Name.txt", "HEAD", "HEAD"],
+      ]) {
+        const listed = win32.join(nested, file);
+        const marker = win32.join(nested, control);
+        writeFileSync(listed, "");
+        if (shortName) await assignShortName(listed, shortName);
+        let missed = false;
+        const removed = workspace({
+          afterList(candidate) {
+            if (candidate === nested) rmSync(listed);
+          },
+          afterQuery(candidate, entry, method) {
+            if (candidate !== marker) return;
+            assert.equal(method, "queryName");
+            assert.equal(entry, null);
+            missed = true;
+          },
+        });
+        await assert.rejects(removed.inspect(request), race);
+        assert.ok(
+          missed,
+          `Projected lookup must miss ${control} after removal.`,
+        );
+      }
     }),
 );
 
@@ -704,9 +815,13 @@ test(
       let reads = 0;
       let continuations = 0;
       let rereads = 0;
+      const workspaceBindings = [];
       const service = workspace({
         probe: noExcludedAccess,
         open: noExcludedAccess,
+        query(candidate, method) {
+          if (candidate === workspacePath) workspaceBindings.push(method);
+        },
         beforeRequest(type) {
           if (type === "read") reads++;
           if (type === "read-next") continuations++;
@@ -721,6 +836,10 @@ test(
       );
       writeFileSync(output, "output");
       const snapshot = await service.snapshot({ inspection });
+      assert.deepEqual(workspaceBindings, [
+        "queryRoutingName",
+        "queryRoutingName",
+      ]);
       assert.deepEqual(
         snapshot.entries
           .filter(({ kind }) => kind !== "missing")
@@ -980,12 +1099,19 @@ test(
         assert.notEqual(candidate, unsafe);
       }
       let reads = 0;
+      let lists = 0;
+      const aliasQueries = [];
+      const stateAlias = path("STATE~7");
       let beforeRead;
       const service = workspace({
         open: outsideControl,
         probe: outsideControl,
-        query: outsideControl,
+        query(candidate, method) {
+          outsideControl(candidate);
+          if (candidate === stateAlias) aliasQueries.push(method);
+        },
         beforeRequest(type) {
+          if (type === "list") lists++;
           if (type === "read") {
             reads++;
             beforeRead?.();
@@ -996,6 +1122,8 @@ test(
         paths: [input],
         stateRoot: path("STATE~7", "missing", "deeper"),
       });
+      assert.deepEqual(aliasQueries, ["queryRoutingName", "queryRoutingName"]);
+      assert.equal(lists, 2, "Only the declared input tree needs enumeration.");
       assert.deepEqual(
         snapshot.bindings.map(({ path }) => path),
         [input],

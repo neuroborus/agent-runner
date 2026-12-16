@@ -129,10 +129,15 @@ function decodeListingEntry(entry) {
     entry === null ||
     typeof entry !== "object" ||
     Array.isArray(entry) ||
-    Object.keys(entry).length !== 3 ||
+    Object.keys(entry).length !== 4 ||
     !Object.hasOwn(entry, "name") ||
     !Object.hasOwn(entry, "kind") ||
     !Object.hasOwn(entry, "fileId") ||
+    !Object.hasOwn(entry, "shortName") ||
+    (entry.shortName !== null &&
+      (typeof entry.shortName !== "string" ||
+        entry.shortName.length < 1 ||
+        entry.shortName.length > 12)) ||
     typeof entry.name !== "string" ||
     entry.name.length < 1 ||
     entry.name.length > 255 ||
@@ -142,9 +147,10 @@ function decodeListingEntry(entry) {
     !hex(entry.fileId, 32)
   )
     throw anchorError("protocol");
-  const { name, kind, fileId } = entry;
+  const { name, shortName, kind, fileId } = entry;
   return Object.freeze({
     name,
+    shortName,
     admissible: isComponent(name),
     kind,
     ino: BigInt(`0x${fileId}`),
@@ -158,25 +164,14 @@ export function decodeNameQuery({ status, match, observation }) {
   if (!stats.isDirectory()) throw anchorError("protocol");
   if (status === "no-such-file" && match === null)
     return { stats, observation, match };
-  if (
-    status !== "no-more-files" ||
-    match === null ||
-    typeof match !== "object" ||
-    Array.isArray(match) ||
-    Object.keys(match).length !== 4 ||
-    !Object.hasOwn(match, "name") ||
-    !Object.hasOwn(match, "shortName") ||
-    !Object.hasOwn(match, "kind") ||
-    !Object.hasOwn(match, "fileId") ||
-    (match.shortName !== null &&
-      (!isComponent(match.shortName) || match.shortName.length > 12))
-  )
+  if (status !== "no-more-files") throw anchorError("protocol");
+  const entry = decodeListingEntry(match);
+  if (entry.shortName !== null && !isComponent(entry.shortName))
     throw anchorError("protocol");
-  const { shortName, ...entry } = match;
   return {
     stats,
     observation,
-    match: { ...decodeListingEntry(entry), shortName },
+    match: entry,
   };
 }
 
@@ -418,6 +413,19 @@ export async function openWindowsFilesystem({ signal, spawn, timeouts } = {}) {
       return { ...terminal, byName, entries: Object.freeze(entries) };
     }
 
+    function requestName(type, name) {
+      return host.request(
+        type,
+        { parent: id, name },
+        {
+          reply: "name-query",
+          fields: ["status", "match", "observation"],
+          refusals: ["changed", "query"],
+          decode: decodeNameQuery,
+        },
+      );
+    }
+
     return Object.freeze({
       stat,
       async list() {
@@ -437,15 +445,9 @@ export async function openWindowsFilesystem({ signal, spawn, timeouts } = {}) {
           throw new TypeError(
             "Name query requires a listing from this directory anchor.",
           );
-        const { stats, observation, match } = await host.request(
+        const { stats, observation, match } = await requestName(
           "query-name",
-          { parent: id, name },
-          {
-            reply: "name-query",
-            fields: ["status", "match", "observation"],
-            refusals: ["changed", "query"],
-            decode: decodeNameQuery,
-          },
+          name,
         );
         if (match !== null) inventory ??= await listDirectory();
         if (
@@ -463,6 +465,12 @@ export async function openWindowsFilesystem({ signal, spawn, timeouts } = {}) {
         const listed = inventory.byName.get(match.name);
         if (listed?.ino !== match.ino || listed.kind !== match.kind)
           throw anchorError("changed");
+        return Object.freeze({ stats, entry: Object.freeze(match) });
+      },
+      async queryRoutingName(name) {
+        assertOpen(state.closing !== null);
+        assertComponent(name);
+        const { stats, match } = await requestName("query-routing-name", name);
         return Object.freeze({ stats, entry: Object.freeze(match) });
       },
       async openDirectory(name) {

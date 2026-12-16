@@ -284,20 +284,19 @@ missing proof and leave it in place.
 
 The supervising operator verifies the private
 [filesystem anchor host](../architecture/windows-platform.md#windows-filesystem-anchors)
-after the reviewed local commit. For a polishing run, wait for the completed
-staged handoff, verify the staged content against that handoff, create the
-authorized local commit and record its full SHA. Use the existing native
-Windows x64 checkout at that exact SHA. Follow the
+after the reviewed local commit. In polishing, verify the completed staged
+handoff before creating the authorized local commit. Use a native Windows
+x64 checkout at the full commit SHA. Follow the
 [owned-process preflight](#windows-owned-process-acceptance) to confirm the
 recorded HEAD, clean porcelain output, Node `v24` on `win32` `x64`, processor
 architecture `9` for every processor and OS build 26300. If any requirement
 fails, withhold acceptance and skip the suite.
 
 The DOS-name fixture requires local NTFS temporary storage that permits 8.3
-name assignment and a token with `SeRestorePrivilege`. Missing prerequisites
-fail the test. Setup enables the privilege in its own process, sets its file's
-alternate name with `SetFileShortNameW` and verifies the basename with
-`GetShortPathNameW`. Volume, registry and account settings remain intact.
+name assignment and a token with `SeRestorePrivilege`. Setup enables it in
+its own process, uses `SetFileShortNameW` and verifies the basename with
+`GetShortPathNameW`. Missing prerequisites fail the test. Volume, registry
+and account settings stay intact.
 From the repository root, run:
 
 ```bash
@@ -320,11 +319,13 @@ Every case is a required pass:
   `Windows native name queries refuse incomplete and failed results` and
   `Windows anchors query long names, absence and DOS names independently`.
   The injected case checks NTSTATUS and returned counts in the production
-  PowerShell query code. It exercises the timestamp-only retry, rejects
-  other parent changes, continuing drift and different literal results, and
-  requires a fatal error for failed handle closure. The NTFS case requires
-  matching volume and FileId for both spellings and queries the long name,
-  a missing name and the DOS name on one held parent.
+  PowerShell query code. Strict retries reject continuing drift. Routing
+  repeats on fresh-handle-only drift and accepts agreeing hits and misses
+  across two drifting windows, refusing changed results or other metadata
+  drift. Cached listings reject a wrong full FileId or changed timestamps.
+  Closure failure is fatal. The NTFS case queries the long name, DOS name
+  and a missing name on one held parent and matches both spellings by
+  volume and FileId.
 - `fake filesystem host decodes replies before settling them` and
   `fake filesystem anchors refuse oversized and closed calls locally`.
 - `fake filesystem listings decode bounded pages`,
@@ -351,23 +352,22 @@ from the real temporary directory only after verifying host retirement. Leave
 retained fixtures in place and report unproven retirement. Record the full
 verified SHA as `revision`, Node version, platform proof, OS build, required-pass
 result, summary counts, expected skip, exit status, verified retirement,
-fixture cleanup and outcome in the receipt.
+fixture cleanup and outcome in a separate receipt for each tested revision.
+Keep earlier receipts. Native acceptance remains operator-owned and needs
+no live providers.
 
-At the first Windows Workspace inspection commit and at the subsequent
-snapshot commit, run the combined native vector from the repository root:
+Run the combined Windows Workspace vector from the repository root:
 
 ```bash
 node --test --test-reporter=spec test/platform/windows-filesystem.test.js test/workspace/windows-inspection.test.js
 ```
 
-The Workspace fixture uses a real local NTFS temporary directory and the DOS-name
-prerequisites above. The case-sensitive test requires an empty NTFS directory,
-per-directory case sensitivity support and permission to set the flag and create
-both siblings. The test fails if any prerequisite is missing. It sets its own
-directory flag with `SetFileInformationByHandle` and `FileCaseSensitiveInfo`,
-reads it back with `GetFileInformationByHandleEx` and checks that both sibling
-files have distinct FileIds on the same volume. It changes only that flag and
-those files.
+The Workspace fixture uses local NTFS and the DOS-name prerequisites above.
+The case-sensitive test requires an empty directory and permission to set
+its per-directory case flag with `SetFileInformationByHandle` and
+`FileCaseSensitiveInfo`. It reads the flag back with `GetFileInformationByHandleEx`
+and proves distinct sibling FileIds on the same volume. It changes only that
+flag and those files, and fails if any prerequisite is missing.
 
 At the inspection commit, all nine Workspace tests must pass:
 
@@ -381,14 +381,11 @@ At the inspection commit, all nine Workspace tests must pass:
 - `Windows Workspace protects bare controls while leaving an excluded marker unopened`
   and `Windows Workspace replays drive-rooted Git routes through held directories`.
 
-The combined inspection vector expects 41 tests, 40 passes and the same one
-intentional platform skip. Apply the same preflight, exact-SHA receipt,
-retirement and cleanup requirements to the combined vector.
-
-At the snapshot commit, repeat the complete combined vector in a clean
-checkout at the runner-verified commit SHA on Windows x64 NTFS build 26300
-with Node 24. The expected summary is 43 tests, 42 passes and the same
-intentional platform skip. Retain all inspection witnesses and require:
+The same preflight, exact-SHA receipt, retirement and cleanup rules apply to
+the combined vector. At the inspection commit expect 40 of 41 cases to pass.
+At the snapshot commit and ancestor-routing repair require 42 of 43 passes,
+zero failures and the same single skip. Use Node v24.13.0 for the repair.
+Retain all inspection witnesses and require:
 
 - `fake filesystem verification follows the FIFO step machine` to reject
   file IDs on the initial sweep and IDs for a different live or released file
@@ -409,10 +406,13 @@ intentional platform skip. Retain all inspection witnesses and require:
   inspection while leaving the excluded marker unopened, and the existing
   pre-I/O refusals for synchronous replay and publication.
 
-Keep the inspection receipt and record a separate full-SHA ACCEPT receipt
-for the snapshot commit only after the documented preflight, exit status 0,
-all required witnesses, verified retirement and fixture cleanup. This native
-acceptance remains operator-owned and needs no live providers.
+The repair fixtures require unlisted queries at selection and closing for
+ancestor controls, alias-resolved inputs and saved snapshot ancestors. Hits
+avoid parent enumeration. Unrelated insertions between listing and query
+pass at discovery and closing, including with a non-ASCII file present.
+A late control after an unlisted miss stays unopened even if the projection
+agrees. So does a Git pointer after a strict miss. A projected miss after
+removal of a listed case variant or DOS alias must fail.
 
 For a plan-execution run, bind an
 [after-current-commit pause](../../pipelines/plan-execution/docs/operator-stops.md)

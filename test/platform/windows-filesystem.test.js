@@ -674,7 +674,7 @@ test(
       const reply = (fields) => host.reply(line({ id, ...fields }));
       if (type === "open")
         return reply({ type: "anchor", anchor: id, observation });
-      if (type === "query-name")
+      if (type === "query-name" || type === "query-routing-name")
         return reply({
           type: "name-query",
           status: "no-more-files",
@@ -685,7 +685,7 @@ test(
         return reply({
           type: "page",
           cursor: id,
-          entries: [{ ...entry, fileId: listedId }],
+          entries: [{ ...entry, shortName: "NOTES~7.TXT", fileId: listedId }],
           observation,
         });
       assert.equal(type, "close");
@@ -699,6 +699,11 @@ test(
         parent.queryName("NOTES~7.TXT"),
         anchorFailure("changed"),
       );
+      const tampered = await parent.list();
+      await assert.rejects(
+        parent.queryName("NOTES~7.TXT", tampered),
+        anchorFailure("changed"),
+      );
 
       listedId = entry.fileId;
       const listing = await parent.list();
@@ -710,9 +715,11 @@ test(
         parent.queryName("NOTES~7.TXT", listing),
         anchorFailure("changed"),
       );
+      const routing = await parent.queryRoutingName("NOTES~7.TXT");
+      assert.deepEqual(routing.entry, match.entry);
       assert.deepEqual(
         fake.requests.slice(start).map(({ type }) => type),
-        ["query-name", "query-name"],
+        ["query-name", "query-name", "query-routing-name"],
       );
     } finally {
       await filesystem.close();
@@ -899,7 +906,12 @@ test(
   { skip: !windowsX64 },
   async () => {
     const directory = { ...OBSERVATION, kind: "directory", attributes: 16 };
-    const file = (name) => ({ name, kind: "file", fileId: OBSERVATION.fileId });
+    const file = (name) => ({
+      name,
+      shortName: null,
+      kind: "file",
+      fileId: OBSERVATION.fileId,
+    });
     const page = (overrides) => ({
       type: "page",
       cursor: 9,
@@ -954,6 +966,7 @@ test(
           listing.entries,
           names.map((name) => ({
             name,
+            shortName: null,
             admissible: name !== "trailing.",
             kind: "file",
             ino: 0xffffffffffffffff0000000000000001n,
@@ -991,6 +1004,7 @@ test(
         file("."),
         file(".."),
         file("x".repeat(256)),
+        { ...file("x"), shortName: "x".repeat(13) },
         { ...file("x"), kind: "link" },
         { ...file("x"), fileId: OBSERVATION.fileId.toUpperCase() },
         { ...file("x"), extra: null },
@@ -1454,9 +1468,17 @@ test(
       size: "0",
       attributes: 0x10,
     };
-    const later = { ...directory, changeTime: "116444736000000002" };
+    const later = {
+      ...directory,
+      lastWriteTime: "116444736000000002",
+      changeTime: "116444736000000002",
+    };
     const changedAttributes = { ...later, attributes: 0x11 };
-    const laterAgain = { ...later, changeTime: "116444736000000003" };
+    const laterAgain = {
+      ...later,
+      lastWriteTime: "116444736000000003",
+      changeTime: "116444736000000003",
+    };
     const match = {
       name: "x",
       shortName: null,
@@ -1467,6 +1489,7 @@ test(
       ...match,
       fileId: "00000000000000000000000000000001",
     };
+    const differentAlias = { ...match, shortName: "X~1" };
     const script = String.raw`
 param($Reader, $Writer, $Encoding, $State)
 Set-StrictMode -Version 2.0
@@ -1516,7 +1539,9 @@ function Test-Same($Left, [string]$Right) { return $Left -ceq $Right }
 function Get-Leaf($Anchor) { return $Anchor }
 function Get-Anchor($Id, $Kind) { return @{ kind = $Kind } }
 function Get-HeldObservation($Entry) {
-  $json = $probe.observations[$probe.closed]
+  return (Read-ProbeObservation $probe.observations[$probe.closed])
+}
+function Read-ProbeObservation($Json) {
   $observation = ConvertFrom-Json $json
   $observation | Add-Member -NotePropertyName json -NotePropertyValue $json
   return $observation
@@ -1535,8 +1560,14 @@ function Invoke-Native([string]$Operation, [IntPtr]$Handle) {
   $probe.closed += 1
   return ,@(1, 0)
 }
-function Get-Observation([IntPtr]$Handle) { return $Handle.ToInt64() }
-function Test-Identity($Entry, $Observation) { return $Observation -ne $probe.failIdentity }
+function Get-Observation([IntPtr]$Handle) {
+  $json = $probe.freshObservations[$Handle.ToInt64() - 1]
+  if ($null -eq $json) { $json = $probe.observations[$probe.closed] }
+  $observation = Read-ProbeObservation $json
+  if ($Handle.ToInt64() -eq $probe.failIdentity) { $observation.fileId = 'wrong' }
+  return $observation
+}
+function Test-Identity($Entry, $Observation) { return $Observation.fileId -ne 'wrong' }
 function Query-LiteralName([IntPtr]$Handle, [string]$Name) {
   if ($Handle.ToInt64() -eq $probe.failIdentity) { throw 'Queried a different parent.' }
   return $probe.results[$Handle.ToInt64() - 1]
@@ -1557,10 +1588,12 @@ $laterAgain = '${JSON.stringify(laterAgain)}'
 $miss = @{ status = 'no-such-file'; match = 'null' }
 $hit = @{ status = 'no-more-files'; match = '${JSON.stringify(match)}' }
 $differentHit = @{ status = 'no-more-files'; match = '${JSON.stringify(differentMatch)}' }
+$differentDosName = @{ status = 'no-more-files'; match = '${JSON.stringify(differentAlias)}' }
 $request = @{ id = 1; parent = 1; name = 'x' }
 function New-QueryProbe {
   return @{
     observations = @($before, $after, $after); results = @($miss, $miss)
+    freshObservations = @($null, $null)
     opened = 0; closed = 0; closeAttempts = 0
     failOpen = 0; failIdentity = 0; failClose = 0
     reply = $null; reason = $null; closedAtRefusal = $null
@@ -1623,12 +1656,46 @@ foreach ($failClose in @(1, 2)) {
     $State.code = 15; return
   }
 }
+
+foreach ($result in @($hit, $miss)) {
+  $probe = New-QueryProbe
+  $probe.results = @($result, $result)
+  $probe.observations[2] = $laterAgain
+  Send-NameQuery $request $true
+  if ($null -eq $probe.reply -or $probe.reply.status -ne $result.status -or
+    $probe.reply.observation.lastWriteTime -ne '116444736000000003' -or
+    $probe.reply.observation.changeTime -ne '116444736000000003' -or
+    $probe.opened -ne 2 -or $probe.closed -ne 2) { $State.code = 16; return }
+}
+
+# A stable first hit still needs independent corroboration, without a listing.
+foreach ($different in @($differentHit, $differentDosName, $miss)) {
+  $probe = New-QueryProbe
+  $probe.results = @($hit, $different)
+  $probe.observations = @($before, $before, $laterAgain)
+  Send-NameQuery $request $true
+  if ($probe.reason -ne 'changed' -or $null -ne $probe.reply -or
+    $probe.opened -ne 2 -or $probe.closedAtRefusal -ne 2) { $State.code = 17; return }
+}
+
+$probe = New-QueryProbe
+$probe.observations[2] = $changedAttributes
+Send-NameQuery $request $true
+if ($probe.reason -ne 'changed' -or $null -ne $probe.reply -or
+  $probe.opened -ne 2 -or $probe.closedAtRefusal -ne 2) { $State.code = 18; return }
+
+$probe = New-QueryProbe
+$probe.observations = @($before, $before, $before)
+$probe.freshObservations[0] = $after
+Send-NameQuery $request $true
+if ($null -eq $probe.reply -or $probe.reply.status -ne 'no-such-file' -or
+  $probe.opened -ne 2 -or $probe.closed -ne 2) { $State.code = 19; return }
 $State.code = 0
 `;
     assert.equal(
       await runFixtureScript(observeNativeHost, script),
       0,
-      "Native query classification failed (3: clean miss, 4: nonzero miss, 5: truncated success, 6: overflow, 7: access denial, 8: parent timestamp recheck, 9: changed status, 10: failed reopen classification, 11: identity refusal after closure, 12: changed FileId, 13: non-timestamp change, 14: retry drift, 15: failed close).",
+      "Native query classification failed (3: clean miss, 4: nonzero miss, 5: truncated success, 6: overflow, 7: access denial, 8: parent timestamp recheck, 9: changed status, 10: failed reopen classification, 11: identity refusal after closure, 12: changed FileId, 13: non-timestamp change, 14: strict retry drift, 15: failed close, 16: stable routing result, 17: changed routing result, 18: non-timestamp routing change, 19: fresh-handle-only drift).",
     );
   },
 );
