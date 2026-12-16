@@ -77,14 +77,17 @@ export function createClaudeObservations(onObservation, attempt, recovery) {
         /* Invalid optional accounting cannot replace a provider failure. */
       }
     },
-    seal(valid) {
+    // The transient receipt travels beside, never inside, the native record.
+    seal(valid, trueCommandReceipt) {
       if (sealed) return;
       sealed = true;
       if (!valid && value.outcome !== "failed") {
         value.outcome = "incomplete";
         if (value.accounting === "reported") value.accounting = "incomplete";
       }
-      onObservation(normalizeProviderObservation(value));
+      onObservation(normalizeProviderObservation(value), {
+        trueCommandReceipt,
+      });
       completed.clear();
       compactions.clear();
     },

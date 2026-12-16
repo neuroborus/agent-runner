@@ -7,6 +7,15 @@ remain in the owning documentation.
 
 ## 2026-12-16
 
+- **Claude produces the true-command receipt from its Bash result.** The
+  operator surface needs a producer. Claude now reports what it returned for
+  the correlated, unique foreground Bash `true` use, conclusive only after the
+  adapter validates a normally exited, lineage-checked terminal; conflicts,
+  background lifetime and malformed framing stay inconclusive. It retains no
+  result text and records no Bash repair. A recognized marker names only a
+  reported predicate, which remains unconfirmed.
+  [Provider observations](docs/architecture/providers/observations.md#claude-true-command-receipt)
+
 - **Terminal observation activity can summarize a true-command receipt.** The
   refusal-stage markers need a correlated operator surface. A receipt-aware
   adapter can now pass a transient, closed receipt sidecar, which the Runner

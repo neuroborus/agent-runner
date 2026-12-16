@@ -1,4 +1,6 @@
+import { createHash } from "node:crypto";
 import { isRecord } from "../adapter-contract.js";
+import { COMMAND_REFUSAL_STAGES } from "../observations.js";
 import { createTurnProgress } from "../turn-progress.js";
 
 const MAX_LINE_BYTES = 16 * 1024 * 1024;
@@ -54,6 +56,125 @@ const PERMISSION_REASON_CODES = new Set(CLAUDE_PERMISSION_REASON_CODES);
 const MAX_PERMISSION_REASONS = 16_384;
 // A repeated event leaves its tool call without a known code.
 const CONFLICTING_REASON = Object.freeze({});
+const MAX_RECEIPT_IDS = 16_384;
+const MAX_RECEIPT_UNITS = 4096;
+const MAX_RECEIPT_DEPTH = 32;
+// The fixed line the launchers and shell guard write before refusing.
+const REFUSAL_MARKER = "agent-runner-claude-command: refused stage=";
+const EXIT_HEADER = "Exit code ";
+const DIGITS = "0123456789";
+const EVIDENCE = Object.freeze({ use: 1, trueUse: 2, result: 4, task: 8 });
+const receiptOf = (result, stages = [], otherOutput = false) =>
+  Object.freeze({ result, stages: Object.freeze(stages), otherOutput });
+const INCONCLUSIVE = receiptOf("inconclusive");
+
+// A digest of the sorted-key canonical JSON of a bounded plain input, or
+// undefined; no input text is retained. Every pending stack entry emits at
+// least one unit, so the stack stays bounded.
+function inputFingerprint(input) {
+  try {
+    let output = "";
+    const remaining = () => MAX_RECEIPT_UNITS - output.length;
+    const stack = [{ value: input, depth: 0 }];
+    while (stack.length > 0) {
+      const item = stack.pop();
+      if (typeof item === "string") {
+        if (item.length > remaining()) return undefined;
+        output += item;
+        continue;
+      }
+      const { value, depth } = item;
+      if (depth > MAX_RECEIPT_DEPTH) return undefined;
+      if (value === null || typeof value === "boolean") {
+        stack.push(String(value));
+      } else if (typeof value === "number") {
+        if (!Number.isFinite(value)) return undefined;
+        stack.push(JSON.stringify(value));
+      } else if (typeof value === "string") {
+        if (value.length > remaining()) return undefined;
+        stack.push(JSON.stringify(value));
+      } else if (Array.isArray(value) || isRecord(value)) {
+        const array = Array.isArray(value);
+        const keys = array ? undefined : Object.keys(value);
+        const length = array ? value.length : keys.length;
+        if (stack.length + length + 2 > remaining()) return undefined;
+        keys?.sort();
+        output += array ? "[" : "{";
+        stack.push(array ? "]" : "}");
+        for (let index = length - 1; index >= 0; index--) {
+          if (array && !Object.hasOwn(value, index)) return undefined;
+          const key = array ? index : keys[index];
+          stack.push({ value: value[key], depth: depth + 1 });
+          if (!array) stack.push(":", { value: key, depth: depth + 1 });
+          if (index > 0) stack.push(",");
+        }
+      } else {
+        return undefined;
+      }
+    }
+    return createHash("sha256").update(output).digest("hex");
+  } catch {
+    return undefined;
+  }
+}
+
+// Reads only the correlated result; command output can imitate a marker.
+function classifyResult(block) {
+  const { content, is_error: isError } = block;
+  if (isError !== undefined && typeof isError !== "boolean")
+    return INCONCLUSIVE;
+  const blocks =
+    typeof content === "string" ? [{ type: "text", text: content }] : content;
+  if (!Array.isArray(blocks)) return INCONCLUSIVE;
+
+  const texts = [];
+  let units = 0;
+  for (const item of blocks) {
+    if (
+      !isRecord(item) ||
+      item.type !== "text" ||
+      typeof item.text !== "string"
+    )
+      return INCONCLUSIVE;
+    if (isError && item.text.length > 0) {
+      units += item.text.length;
+      if (units > MAX_RECEIPT_UNITS) return INCONCLUSIVE;
+      texts.push(item.text);
+    }
+  }
+  if (!isError) return receiptOf("succeeded");
+
+  // String operations only: result text never enters shared RegExp state.
+  const lines = texts
+    .flatMap((text) =>
+      text
+        .split("\n")
+        .map((line, index, all) =>
+          index < all.length - 1 && line.endsWith("\r")
+            ? line.slice(0, -1)
+            : line,
+        ),
+    )
+    .filter((text) => text.length > 0);
+  const code = lines[0]?.startsWith(EXIT_HEADER)
+    ? lines[0].slice(EXIT_HEADER.length)
+    : "";
+  if (code.length === 0 || ![...code].every((digit) => DIGITS.includes(digit)))
+    return INCONCLUSIVE;
+  const rest = lines.slice(1);
+  if (code !== "125") return receiptOf("failed_other", [], rest.length > 0);
+  const stages = [];
+  let otherOutput = false;
+  for (const text of rest) {
+    // Keep the vocabulary constant, never a slice of the result text.
+    const stage = COMMAND_REFUSAL_STAGES.find(
+      (value) => text === REFUSAL_MARKER + value,
+    );
+    if (stage === undefined) otherOutput = true;
+    else if (stages.push(stage) > 4) return INCONCLUSIVE;
+  }
+  return receiptOf("exit_125", stages, otherOutput);
+}
 
 export function createClaudeStream(
   onProgress,
@@ -86,6 +207,81 @@ export function createClaudeStream(
     trackingError = protocolError(DIAGNOSTICS.trackingLimit);
     return trackingError;
   };
+  // The unique foreground Bash `true` use, bound to the established session.
+  // Receipt tracking keeps no text and never reaches the protocol-error path.
+  const receiptEvidence = new Map();
+  let candidate;
+  let ambiguous = false;
+  const receiptStep = (step) => {
+    try {
+      step();
+    } catch {
+      ambiguous = true;
+    }
+  };
+  const noteEvidence = (id, kind) => {
+    const seen = receiptEvidence.get(id);
+    if (seen === undefined && receiptEvidence.size >= MAX_RECEIPT_IDS)
+      ambiguous = true;
+    else receiptEvidence.set(id, (seen ?? 0) | kind);
+  };
+  function receiptUses(message) {
+    const eligible = message.role === "assistant" && identifier(message.id);
+    for (const block of message.content) {
+      if (
+        !isRecord(block) ||
+        block.type !== "tool_use" ||
+        !identifier(block.id)
+      )
+        continue;
+      const { id, name, input } = block;
+      if (id === candidate?.id) {
+        if (
+          !eligible ||
+          name !== "Bash" ||
+          !isRecord(input) ||
+          inputFingerprint(input) !== candidate.fingerprint
+        )
+          ambiguous = true;
+        continue;
+      }
+      const trueUse =
+        name === "Bash" && isRecord(input) && input.command === "true";
+      if (trueUse) {
+        const fingerprint =
+          eligible &&
+          candidate === undefined &&
+          [undefined, false].includes(input.run_in_background) &&
+          !receiptEvidence.has(id)
+            ? inputFingerprint(input)
+            : undefined;
+        if (fingerprint === undefined) ambiguous = true;
+        else candidate = { id, fingerprint, receipt: undefined };
+      }
+      noteEvidence(id, trueUse ? EVIDENCE.trueUse : EVIDENCE.use);
+    }
+  }
+  function receiptResults(message) {
+    const eligible = message.role === "user";
+    for (const block of message.content) {
+      if (
+        !isRecord(block) ||
+        block.type !== "tool_result" ||
+        !identifier(block.tool_use_id)
+      )
+        continue;
+      if (block.tool_use_id === candidate?.id) {
+        if (!eligible || candidate.receipt !== undefined) ambiguous = true;
+        else candidate.receipt = classifyResult(block);
+      }
+      noteEvidence(block.tool_use_id, EVIDENCE.result);
+    }
+  }
+  function receiptTask(id) {
+    if (!identifier(id)) return;
+    if (id === candidate?.id) ambiguous = true;
+    noteEvidence(id, EVIDENCE.task);
+  }
 
   function observe(record) {
     const matchedObservations =
@@ -127,6 +323,13 @@ export function createClaudeStream(
       return;
     }
     if (sessionId !== undefined && record.session_id !== sessionId) return;
+    // Background lifetime evidence does not depend on the progress window.
+    if (
+      sessionId !== undefined &&
+      record.type === "system" &&
+      record.subtype === "task_started"
+    )
+      receiptStep(() => receiptTask(record.tool_use_id));
     const postResultDiagnostic = POST_RESULT_DIAGNOSTICS.get(record.type);
     if (payload !== null && postResultDiagnostic !== undefined) {
       reject(postResultDiagnostic);
@@ -251,6 +454,8 @@ export function createClaudeStream(
     }
     const message = record.message;
     if (!isRecord(message) || !Array.isArray(message.content)) return;
+    if (record.type === "assistant") receiptStep(() => receiptUses(message));
+    else if (record.type === "user") receiptStep(() => receiptResults(message));
     if (
       record.type === "assistant" &&
       message.role === "assistant" &&
@@ -381,6 +586,33 @@ export function createClaudeStream(
         entry.toolName === toolName
         ? entry.code
         : undefined;
+    },
+    // Conclusive only for the adapter-accepted, lineage-checked terminal.
+    trueCommandReceipt(expectedSessionId) {
+      try {
+        if (
+          !finished ||
+          payload === null ||
+          invalidClass !== undefined ||
+          identityUncertain
+        )
+          return INCONCLUSIVE;
+        const id = this.sessionId;
+        if (
+          id === undefined ||
+          id !== payload.session_id ||
+          id !== expectedSessionId ||
+          ambiguous
+        )
+          return INCONCLUSIVE;
+        if (candidate === undefined) return null;
+        return candidate.receipt ?? receiptOf("missing");
+      } catch {
+        return INCONCLUSIVE;
+      }
+    },
+    get trueCommandObserved() {
+      return candidate !== undefined || ambiguous;
     },
     get hasRecords() {
       return hasRecords;

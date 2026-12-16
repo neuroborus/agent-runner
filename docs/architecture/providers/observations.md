@@ -33,6 +33,52 @@ accepted record counts as `inconclusive`. The receipt reports only what the
 provider returned; it proves neither a refusal predicate nor its writer.
 [Terminal activity summary](../state/observations.md#true-command-summary)
 
+## Claude True-Command Receipt
+
+Claude produces the receipt from the result of its unique foreground Bash
+`true` use. All receipt evidence comes only from records bound to the session
+established by init; pre-init and foreign records are never evidence. Receipt
+tracking never throws and never changes progress, tracking limits, protocol
+outcomes or failures, and it retains no result text, prose or other input.
+
+Only a complete assistant message, with role `assistant` and a message ID, can
+establish the candidate: a `Bash` use whose record input has `command: "true"`
+and no `run_in_background` other than `false`. Every identifiable `tool_use`
+and `tool_result` in an assistant or user record, including one in a malformed
+message, still records conflict evidence for its ID in a map bounded to 16,384
+IDs. A same-session `task_started` records background evidence regardless of
+the progress window. The candidate input is reduced to a digest of its
+iterative sorted-key canonical JSON, bounded to depth 32 and 4,096 UTF-16
+units. A sticky inconclusive state follows when the map overflows, a
+fingerprint fails, the candidate ID already has evidence, a second Bash `true`
+use appears, a Bash `true` use has any `run_in_background` value other than
+absent or `false`, a Bash `true` use sits in a malformed message, a
+same-session `task_started` names the candidate ID before, during or after the
+progress window, or a later use of the candidate ID is not an identical replay
+in a complete message. A `task_started` for another ID does not by itself
+disqualify the candidate, subject to the evidence-map bound. Identical
+replays, before or after the result, change nothing; changed input, name or
+framing does.
+
+Only a complete user message can classify the candidate's result; one in
+another message, or a second result, is inconclusive. A non-error result with
+string or all-text content is `succeeded`. An error result of at most 4,096
+units is split into nonempty lines whose first line must be `Exit code <n>`:
+125 gives `exit_125` with up to four ordered exact refusal markers, and any
+other line sets `otherOutput`; another code gives `failed_other`, whose
+`otherOutput` reports any following line, markers included. Any other shape is
+inconclusive, and markers in other results are never read.
+
+The receipt is conclusive only when the adapter accepted a normally exited
+terminal: a validated success after its fork and continuation checks, a
+lineage-checked Claude error result after process success, or the same error
+result after an integer exit code from 1 to 255 without a signal. The finished
+stream must also hold a terminal payload whose session matches the
+lineage-checked session. Truncated, signalled, denied, invalid or missing
+terminals never qualify. Without acceptance, an observed candidate or conflict reports
+`inconclusive`, which takes precedence over `null`; `null` means no Bash `true`
+use was seen, and `missing` means an accepted candidate had no result.
+
 ## Observation Contract and Native Mapping
 
 `last` and `cumulative` are separate nullable snapshots; `cumulativeScope` is

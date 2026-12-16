@@ -306,3 +306,24 @@ test("Claude observations reject malformed usage and retain incomplete failed ac
   assert.equal(values[1].outcome, "failed");
   assert.equal(values[1].cumulative.inputTokens, 0);
 });
+
+test("Claude observations pass the true-command receipt beside the native record", () => {
+  const calls = [];
+  const observer = createClaudeObservations(
+    (...values) => calls.push(values),
+    1,
+    false,
+  );
+  const receipt = {
+    result: "exit_125",
+    stages: ["cleanup"],
+    otherOutput: true,
+  };
+  observer.seal(true, receipt);
+  observer.seal(true, null);
+  assert.equal(calls.length, 1);
+  const [record, sidecar] = calls[0];
+  assert.deepEqual(sidecar, { trueCommandReceipt: receipt });
+  assert.equal(Object.hasOwn(record, "trueCommandReceipt"), false);
+  assert.deepEqual(record, normalizeProviderObservation(record));
+});

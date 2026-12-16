@@ -107,6 +107,7 @@ launchers ignore its failure and the guard writes from a subshell that ignores
 `SIGPIPE`, so it never changes the exit status. It grants nothing, a missing
 line proves nothing, and command output can imitate it, so it names a reported
 predicate rather than the subprocess that wrote it.
+[True-command receipt](observations.md#claude-true-command-receipt)
 
 ## Authenticated Launcher Grammar
 
