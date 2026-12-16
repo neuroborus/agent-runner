@@ -1351,7 +1351,7 @@ async function* streamCertifiedSnapshot(
   runDirectory,
   snapshot,
   mapEvent = projectCertifiedActivity,
-  { exactNamespace = false, sync = false } = {},
+  { exactNamespace = false, sync = false, requireDirectorySync = sync } = {},
 ) {
   const invalid = () => {
     throw new RunStoreError("Run changed during projection streaming.", {
@@ -1411,7 +1411,8 @@ async function* streamCertifiedSnapshot(
     observations.push(metadata.observation);
   }
   if (revision !== snapshot.state.revision) invalid();
-  if (sync) await syncDirectory(runDirectory, { required: true });
+  if (sync)
+    await syncDirectory(runDirectory, { required: requireDirectorySync });
   for (const [index, binding] of bindings.entries())
     if (
       !(await journalFileUnchanged(
@@ -2312,11 +2313,15 @@ export function createStateJournal({
   }
 
   return Object.freeze({
-    async verifyDurablePrefix(directory, snapshot) {
+    async verifyDurablePrefix(
+      directory,
+      snapshot,
+      { requireDirectorySync = true } = {},
+    ) {
       await verifyPrefix(
         directory,
         await certifiedSnapshot(directory, snapshot),
-        { sync: true },
+        { sync: true, requireDirectorySync },
       );
     },
     verifyCertificate: (directory, certificate) =>

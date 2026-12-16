@@ -237,6 +237,11 @@ Canonical certification at an unchanged endpoint also requires the original
 capture proof. A returned page always pairs its activities and cursor with the
 same snapshot; certification never silently replaces it with newer activities.
 
+Ordinary detached [dispatch inspection](../mcp/continuation.md#admission-and-readiness)
+uses the same continuation bound. Receipt proof additionally flushes the
+certified segments and verifies their bytes and namespace under the
+directory-sync policy of the corresponding publication.
+
 Progress publication uses retained records when they cover the complete run;
 overflow uses the same certified record stream with identical text. An
 operation-local certificate survives cache eviction or oversized checkpoint

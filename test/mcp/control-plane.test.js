@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { constants } from "node:fs";
+import filesystem, { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -32,6 +34,12 @@ import {
   RunObservationBusyError,
   RunStoreError,
 } from "../../src/state/index.js";
+import {
+  createExecutionAdapter,
+  executeFile,
+  operatorFixture,
+  runnerFor,
+} from "../support/index.js";
 
 const RUN_ID = "11111111-1111-4111-8111-111111111111";
 
@@ -804,6 +812,359 @@ test("launches continuation independently from the MCP process streams", async (
     launch(RUN_ID, null, { expectedRuntimeCompatibility: "other" }),
     (error) => error.code === "ERR_RUNTIME_VERSION_SKEW",
   );
+});
+
+function storedDetachedLauncher(admit) {
+  return createDetachedLauncher({
+    assertOwnedLaunchAvailable() {}, // The transport below spawns no process.
+    spawnProcess() {
+      const processHandle = Object.assign(new EventEmitter(), {
+        pid: process.pid,
+        send({ dispatch }, callback) {
+          Promise.resolve()
+            .then(() => admit(dispatch))
+            .then(() => callback(), callback);
+        },
+        kill() {},
+        unref() {},
+      });
+      queueMicrotask(() => {
+        processHandle.emit("spawn");
+        processHandle.emit("message", { type: "dispatch-listening" });
+      });
+      return processHandle;
+    },
+  });
+}
+
+test("first action-free resume receipt follows the verified post-commit dispatch", async (t) => {
+  let action;
+  let child;
+  let client;
+  let server;
+  // Register before the fixture and filesystem mock cleanups.
+  t.after(async () => {
+    try {
+      try {
+        await client?.close();
+      } finally {
+        await server?.close();
+      }
+    } finally {
+      // The action can start the child after the client disconnects.
+      await Promise.allSettled([action]);
+      await Promise.allSettled([child]);
+    }
+  });
+  const fixture = await operatorFixture(t, "plan-execution");
+  const storeOptions = { stateRoot: fixture.stateRoot };
+  const store = createRunStore(storeOptions);
+  const adapter = createExecutionAdapter();
+  const setup = runnerFor(
+    fixture,
+    {
+      codex: {
+        ...adapter,
+        async run(request) {
+          const result = await adapter.run(request);
+          if (request.access === "local-commit") {
+            const current = await store.loadRun(runId);
+            await setup.requestOperatorStop({
+              runId,
+              kind: "pause_requested",
+              expectedRevision: current.revision,
+              idempotencyKey: "pause-after-commit",
+            });
+          }
+          return result;
+        },
+      },
+    },
+    { runStore: store },
+  );
+  const {
+    run: { runId },
+    directoryPath,
+  } = await setup.create({
+    pipelineId: "plan-execution",
+    projectPath: fixture.projectPath,
+    taskPath: fixture.taskPath,
+  });
+  const { run: paused } = await setup.resume({ runId, action: null });
+  assert.equal(paused.pause.reason, "operator_paused");
+  assert.equal(paused.pause.operatorResume.workflowState, "DONE");
+  assert.notEqual(paused.stopRequest.reconciledRevision, null);
+  const git = async (...args) =>
+    (
+      await executeFile("git", ["-C", fixture.projectPath, ...args])
+    ).stdout.trim();
+  const head = await git("rev-parse", "HEAD");
+  const count = await git("rev-list", "--count", "HEAD");
+  assert.deepEqual(paused.pipelineState.completedCommits, [head]);
+
+  const childStore = createRunStore(storeOptions);
+  let owners = 0;
+  const childRunner = runnerFor(
+    fixture,
+    { codex: { ...adapter, run: () => assert.fail("Unexpected role turn.") } },
+    {
+      runStore: {
+        ...childStore,
+        async acquireRunLease(...args) {
+          const lease = await childStore.acquireRunLease(...args);
+          owners += 1;
+          return lease;
+        },
+      },
+    },
+  );
+  let launches = 0;
+  let dispatch;
+  const launchRun = storedDetachedLauncher((admitted) => {
+    launches += 1;
+    dispatch = admitted;
+  });
+  function observed(name, operation) {
+    return async (...args) => {
+      try {
+        return await operation(...args);
+      } catch (error) {
+        t.diagnostic(`${name} threw ${error.constructor.name} ${error.code}`);
+        throw error;
+      }
+    };
+  }
+  const parentStore = createRunStore(storeOptions);
+  let proofReads = 0;
+  let inspectProof = false;
+  const journalPath = join(directoryPath, "events.jsonl");
+  const nativeOpen = filesystem.open;
+  const mocked = t.mock.method(filesystem, "open", async (path, ...args) => {
+    const handle = await nativeOpen(path, ...args);
+    // Let the parent capture the snapshot on its first open. Interleave
+    // publication after the certified replay reads the original bytes.
+    if (path === journalPath && inspectProof && ++proofReads === 2) {
+      const read = handle.read.bind(handle);
+      t.mock.method(handle, "read", async (...args) => {
+        const block = await read(...args);
+        if (child === undefined) {
+          child = childRunner.resume({
+            runId,
+            action: null,
+            dispatch,
+            expectedRevision: dispatch.expectedRevision,
+            expectedRuntimeCompatibility: DETACHED_RUNTIME_COMPATIBILITY_TOKEN,
+          });
+          await child;
+        }
+        return block;
+      });
+    }
+    return handle;
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+  });
+  const parent = runnerFor(fixture, {}, { runStore: parentStore });
+  const control = createMcpControlPlane({
+    launchRun,
+    runner: { status: observed("runner.status", parent.status) },
+    runStore: {
+      ...parentStore,
+      inspectRecoveryDispatch: observed(
+        "store.inspectRecoveryDispatch",
+        async (...args) => {
+          inspectProof = true;
+          try {
+            return await parentStore.inspectRecoveryDispatch(...args);
+          } finally {
+            inspectProof = false;
+          }
+        },
+      ),
+    },
+  });
+  const input = {
+    runId,
+    action: null,
+    expectedRevision: paused.revision,
+  };
+  const key = "resume-after-verified-commit";
+  const identity = { key, tool: "run_resume", arguments: input };
+  const [clientTransport, serverTransport] =
+    InMemoryTransport.createLinkedPair();
+  server = createMcpServer({
+    control: {
+      ...control,
+      runResume(input, context) {
+        // Keep the underlying action as well as the cancelable request wait.
+        action = control.runResume(input);
+        return control.runResume(input, context);
+      },
+    },
+    issueReportingEnabled: false,
+  });
+  client = new Client({ name: "resume-receipt-test", version: "1.0.0" });
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+  const response = await client.callTool({
+    name: "run_resume",
+    arguments: { ...input, idempotencyKey: key },
+  });
+  const receipt = { runId };
+  assert.notEqual(
+    response.isError,
+    true,
+    JSON.stringify(response.structuredContent),
+  );
+  assert.deepEqual(response.structuredContent, receipt);
+  const freshStore = createRunStore(storeOptions);
+  const saved = await freshStore.readAction(identity);
+  assert.equal(saved.status, "completed");
+  assert.deepEqual(saved.result, receipt);
+  const { run: done } = await child;
+  assert.equal(done.pipelineState.workflowState, "DONE");
+  const { events } = await freshStore.loadRunHistory(runId);
+  const [started, resumed, ready] = events.slice(paused.revision);
+  assert.deepEqual(
+    [started, resumed, ready].map(({ activity }) => [
+      activity.phase,
+      activity.kind,
+    ]),
+    [
+      ["recovery", "dispatch-started"],
+      ["stop", "resumed"],
+      ["recovery", "dispatch-ready"],
+    ],
+  );
+  assert.equal(dispatch.expectedRevision, paused.revision);
+  assert.equal(
+    started.activity.message,
+    `Detached recovery ${dispatch.id} started.`,
+  );
+  assert.equal(
+    ready.activity.message,
+    `Detached recovery ${dispatch.id} ready.`,
+  );
+  const freshControl = createMcpControlPlane({
+    launchRun,
+    runner: runnerFor(fixture, {}, { runStore: freshStore }),
+    runStore: freshStore,
+  });
+  assert.deepEqual(
+    await freshControl.runResume({ ...input, idempotencyKey: key }),
+    receipt,
+  );
+  assert.equal(launches, 1);
+  assert.equal(owners, 1);
+  assert.equal((await freshStore.loadRun(runId)).revision, done.revision);
+  assert.equal(await git("rev-parse", "HEAD"), head);
+  assert.equal(await git("rev-list", "--count", "HEAD"), count);
+});
+
+test("ordinary readiness cannot complete a resume receipt while journal flush is denied", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "resume-flush-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const projectPath = join(root, "project");
+  await mkdir(projectPath);
+  const storeOptions = { stateRoot: join(root, "state") };
+  const childStore = createRunStore(storeOptions);
+  const pipeline = getPipeline("plan-authoring");
+  const {
+    directoryPath,
+    lease,
+    state: run,
+  } = await childStore.createRun({
+    pipelineId: pipeline.id,
+    pipelineStateVersion: pipeline.stateVersion,
+    projectPath,
+    taskPath: projectPath,
+    roles: Object.fromEntries(
+      pipeline.roles.map((role) => [role, { backend: "codex" }]),
+    ),
+    pipelineState: pipeline.workflow.createState(),
+  });
+  await lease.release();
+  const { runId } = run;
+  const args = { runId, action: null, expectedRevision: run.revision };
+  const key = "resume-with-unflushed-readiness";
+  const identity = { key, tool: "run_resume", arguments: args };
+  const input = { ...args, idempotencyKey: key };
+  const journalPath = join(directoryPath, "events.jsonl");
+  const nativeOpen = filesystem.open;
+  let denyFlush = true;
+  let refusedFlushes = 0;
+  const mocked = t.mock.method(
+    filesystem,
+    "open",
+    async (path, flags, ...args) => {
+      const handle = await nativeOpen(path, flags, ...args);
+      if (path === journalPath && flags & constants.O_RDWR && denyFlush)
+        t.mock.method(handle, "sync", () => {
+          refusedFlushes += 1;
+          throw Object.assign(new Error("Fixture denied journal sync."), {
+            code: "EACCES",
+          });
+        });
+      return handle;
+    },
+  );
+  syncBuiltinESMExports();
+  t.after(() => {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+  });
+  let launches = 0;
+  const makeControl = (runStore, launchRun) =>
+    createMcpControlPlane({
+      runner: createRunner({ runStore }),
+      runStore,
+      launchRun,
+    });
+  const control = makeControl(
+    createRunStore(storeOptions),
+    storedDetachedLauncher(async (dispatch) => {
+      launches += 1;
+      const lease = await childStore.acquireRunLease(runId);
+      try {
+        await childStore.recordRecoveryDispatch(lease, dispatch);
+        await childStore.recordRecoveryDispatch(lease, dispatch, true);
+      } finally {
+        await lease.release();
+      }
+    }),
+  );
+  const inspectionError = {
+    code: "ERR_DETACHED_START_FAILED",
+    message:
+      "Detached recovery inspection failed; retry the same idempotency key. The recovery cause is unavailable.",
+    dispatchFailure: { exitCode: null, signal: null },
+    recoveryCause: null,
+  };
+  await assert.rejects(control.runResume(input), inspectionError);
+  const receiptReader = createRunStore(storeOptions);
+  const incomplete = await receiptReader.readAction(identity);
+  assert.equal(incomplete.status, "intent");
+  const { events, run: ready } = await receiptReader.loadRunHistory(runId);
+  assert.equal(events.at(-1).activity.kind, "dispatch-ready");
+  const retry = () =>
+    makeControl(createRunStore(storeOptions), () =>
+      assert.fail("Unexpected replacement launch."),
+    ).runResume(input);
+  await assert.rejects(retry(), inspectionError);
+  assert.deepEqual(await receiptReader.readAction(identity), incomplete);
+  assert.equal(refusedFlushes, 2);
+
+  denyFlush = false;
+  assert.deepEqual(await retry(), { runId });
+  const completed = await receiptReader.readAction(identity);
+  assert.equal(completed.status, "completed");
+  assert.deepEqual(completed.context, incomplete.context);
+  assert.deepEqual(completed.result, { runId });
+  assert.equal((await receiptReader.loadRun(runId)).revision, ready.revision);
+  assert.equal(launches, 1);
 });
 
 test("MCP separates dispatch exit facts from safe correlated causes and leaves failures incomplete", async (t) => {

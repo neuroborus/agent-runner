@@ -251,7 +251,12 @@ export async function* streamJournalPrefix(
       code: "ERR_INVALID_EVENT_LOG",
     });
   };
-  const handle = await openRegularFile(filePath, constants.O_RDONLY);
+  // Windows needs write access to flush. This opens an existing file without
+  // append, creation or truncation and binds the handle before syncing.
+  const handle = await openRegularFile(
+    filePath,
+    sync ? constants.O_RDWR : constants.O_RDONLY,
+  );
   try {
     const before = observation(await handle.stat({ bigint: true }));
     if (
@@ -263,6 +268,7 @@ export async function* streamJournalPrefix(
       !(await journalFileUnchanged(filePath, before))
     )
       invalid();
+    if (sync) await handle.sync();
     const hash = createHash("sha256");
     const buffer = Buffer.alloc(64 * 1024);
     let position = 0;
@@ -296,7 +302,6 @@ export async function* streamJournalPrefix(
         pendingBytes += bytesRead - start;
       }
     }
-    if (sync) await handle.sync();
     const after = observation(await handle.stat({ bigint: true }));
     if (
       pendingBytes !== 0 ||

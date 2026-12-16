@@ -177,7 +177,7 @@ const CREATE_RUN_FIELDS = new Set([
 const MAX_RUN_ARTIFACT_BYTES = 1024 * 1024;
 const DEFAULT_ACTIVITY_LIMIT = 50;
 const MAX_ACTIVITY_LIMIT = 100;
-const MAX_ACTIVITY_PUBLICATION_RETRIES = 2;
+const MAX_JOURNAL_PUBLICATION_RETRIES = 2;
 const LEASE_OWNER_STATUSES = Object.freeze([
   "none",
   "live",
@@ -1032,6 +1032,31 @@ export function createRunStore({
     );
   }
 
+  async function observeJournalSnapshot(runDirectory, source, observe, drain) {
+    const extend = (snapshot) =>
+      journal.extendSnapshot(runDirectory, snapshot, observe);
+    for (let retries = 0; ; retries += 1) {
+      try {
+        return await drain(source);
+      } catch (cause) {
+        if (
+          !(cause instanceof RunStoreError) ||
+          cause.code !== "ERR_INVALID_EVENT_LOG"
+        )
+          throw cause;
+        // A later authoritative revision must extend the original bytes.
+        // Error codes alone grant neither a retry nor a retryable outcome.
+        const extended = await extend(source);
+        if (extended === null) throw cause;
+        source = await authorizeSnapshot(runDirectory, extended, () =>
+          extend(extended),
+        );
+        if (retries === MAX_JOURNAL_PUBLICATION_RETRIES)
+          throw new RunObservationBusyError();
+      }
+    }
+  }
+
   async function loadRun(runId, { observe = false } = {}) {
     const runDirectory = await getRunDirectory(runId);
     return deepFreeze((await loadSnapshot(runDirectory, runId, observe)).state);
@@ -1669,7 +1694,7 @@ export function createRunStore({
           ((!certified && stopRequest === null) ||
             changesOnly(previous, event.state, []));
       }
-      if (event.revision > dispatch.expectedRevision + 1) {
+      if (started && event.revision > dispatch.expectedRevision + 1) {
         if (certified) {
           ready ||=
             stopRequest === null &&
@@ -1692,7 +1717,6 @@ export function createRunStore({
       }
       previous = event.state;
     }
-    ready &&= started;
     retryable &&= started && !ready;
     return { started, ready, retryable, certified };
   }
@@ -1704,13 +1728,25 @@ export function createRunStore({
   ) {
     const dispatch = normalizeRecoveryDispatch(value);
     const directory = await getRunDirectory(runId);
-    const snapshot = await loadSnapshot(directory, runId);
-    const { started, ready, retryable } = await proveRecoveryDispatch(
-      directory,
-      snapshot,
-      dispatch,
-      stopCheckpointRevision,
-    );
+    const observe = stopCheckpointRevision === null;
+    const snapshot = await loadSnapshot(directory, runId, observe);
+    const prove = async (source) => {
+      const proof = await proveRecoveryDispatch(
+        directory,
+        source,
+        dispatch,
+        stopCheckpointRevision,
+      );
+      // Both first acknowledgement and receipt repair require durable bytes.
+      if (proof.ready && !proof.certified)
+        await journal.verifyDurablePrefix(directory, source, {
+          requireDirectorySync: false,
+        });
+      return proof;
+    };
+    const { started, ready, retryable } = observe
+      ? await observeJournalSnapshot(directory, snapshot, observe, prove)
+      : await prove(snapshot);
     return { started, ready, retryable };
   }
 
@@ -3044,36 +3080,7 @@ export function createRunStore({
       return deepFreeze({ activities, cursor });
     };
 
-    let source = snapshot;
-    for (let retries = 0; ; retries += 1) {
-      try {
-        return await drain(source);
-      } catch (cause) {
-        if (
-          !(cause instanceof RunStoreError) ||
-          cause.code !== "ERR_INVALID_EVENT_LOG"
-        )
-          throw cause;
-        // Every continuation extends the preceding operation-local certificate,
-        // retaining the original bytes and run identity even after cache eviction.
-        // A raced extension must finish its exact consumed-prefix certification
-        // before authorization, another drain, or the existing exhaustion bound.
-        // Error codes alone grant neither a retry nor a retryable outcome.
-        const extended = await journal.extendSnapshot(
-          runDirectory,
-          source,
-          observe,
-        );
-        if (extended === null) throw cause;
-        // Custody published after this capture must retain the same proof on
-        // its once-only authorization reload, rather than starting a cold read.
-        source = await authorizeSnapshot(runDirectory, extended, () =>
-          journal.extendSnapshot(runDirectory, extended, observe),
-        );
-        if (retries === MAX_ACTIVITY_PUBLICATION_RETRIES)
-          throw new RunObservationBusyError();
-      }
-    }
+    return observeJournalSnapshot(runDirectory, snapshot, observe, drain);
   }
 
   const preparation = createPreparationService({
