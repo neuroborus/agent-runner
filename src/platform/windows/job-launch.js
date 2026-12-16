@@ -1,8 +1,8 @@
 // Private Windows Job Object launcher primitive. It starts the in-memory
 // native host on inbox Windows PowerShell from the kernel-resolved Windows
 // directory and validates every host frame. It never infers cleanup from PID
-// absence, a snapshot or an unsuccessful probe, and it adds no durable
-// identity or recovery proof.
+// absence, a snapshot or an unsuccessful probe. It reports the custody
+// identity but adds no owner registration or recovery proof.
 import { spawn as spawnChild } from "node:child_process";
 
 import { createOwnershipDiagnostic } from "../ownership-diagnostic.js";
@@ -13,7 +13,11 @@ import {
   MAX_JOB_MEMBERS,
   TERMINATION_CODE,
 } from "./job-host.js";
-import { parseFrame, resolveWindowsPowerShell } from "./process-facts/index.js";
+import {
+  parseFrame,
+  resolveWindowsPowerShell,
+  windowsProcessIdentity,
+} from "./process-facts/index.js";
 
 const FRAME_LIMIT = 256 * 1024;
 const LAUNCH_BOUND_MS = 15_000;
@@ -29,6 +33,15 @@ const TEST_FAILURES = new Set([undefined, "before-create", "after-create"]);
 const SETUP_STAGES = new Set(["job", "limits", "create"]);
 const INVALID = "parent-invalid-frame";
 const UNPROVEN = "parent-missing-descendant-proof";
+const CUSTODY_FIELDS = [
+  "type",
+  "pid",
+  "limits",
+  "jobHandleInheritable",
+  "creationTime",
+  "build",
+  "bootSequence",
+];
 const MEMBER_FIELDS = ["id", "pid", "image", "imageOmitted"];
 const RETIRED_MEMBER_FIELDS = [
   ...MEMBER_FIELDS,
@@ -265,6 +278,7 @@ function superviseHost(child, request) {
   let terminal = null;
   let releaseSent = false;
   let released = false;
+  let primaryExited = false;
   let stopSent = false;
   let awaiting = null;
   let pending = null;
@@ -274,6 +288,16 @@ function superviseHost(child, request) {
   const closed = new Promise((resolve) => {
     notifyClose = resolve;
   });
+  let notifyExit;
+  const exitReported = new Promise((resolve) => {
+    notifyExit = resolve;
+  });
+  // Follows the memoized retirement without ever starting it.
+  let followRetirement;
+  const settled = new Promise((resolve) => {
+    followRetirement = resolve;
+  });
+  settled.catch(() => {});
 
   function waiter(resolve, reject, bound) {
     const entry = { resolve, reject };
@@ -329,6 +353,7 @@ function superviseHost(child, request) {
       }
       retirement = drain();
       retirement.catch(() => {});
+      followRetirement(retirement);
     }
     return retirement;
   }
@@ -442,7 +467,8 @@ function superviseHost(child, request) {
         (member.image !== null && typeof member.image !== "string") ||
         (retired &&
           (!isUint32(member.exitCode) ||
-            typeof member.exitedBeforeStop !== "boolean"))
+            typeof member.exitedBeforeStop !== "boolean" ||
+            (member.id === 0 && primaryExited && !member.exitedBeforeStop)))
       )
         return UNPROVEN;
       ids.set(member.id, member.pid);
@@ -526,18 +552,34 @@ function superviseHost(child, request) {
     }
     if (frame.type === "custody") {
       if (
-        !exact(frame, ["type", "pid", "limits", "jobHandleInheritable"]) ||
+        !exact(frame, CUSTODY_FIELDS) ||
         !isUint32(frame.pid) ||
         frame.pid === 0 ||
         frame.limits !== JOB_LIMIT_FLAGS ||
         frame.jobHandleInheritable !== false
       )
         return invalid(INVALID);
+      let identity;
+      try {
+        identity = windowsProcessIdentity(frame);
+      } catch {
+        return invalid(INVALID);
+      }
       custodyPid = frame.pid;
       known.set(0, custodyPid);
       return settlePending(
         Object.freeze({
           pid: custodyPid,
+          identity,
+          exited: exitReported,
+          settled,
+          get retiring() {
+            return retiring;
+          },
+          // Sticky from the first release write attempt.
+          get releaseSent() {
+            return releaseSent;
+          },
           release: () => command("release"),
           inspect: () => command("inspect"),
           stop: retire,
@@ -558,7 +600,23 @@ function superviseHost(child, request) {
     invalid(INVALID);
   }
 
+  // The host waits only until it reports the exit, and a wait failure may
+  // interrupt only an outstanding inspection.
+  const waitReported = (frame) =>
+    frame.stage === "wait" &&
+    released &&
+    !primaryExited &&
+    (awaiting === null || awaiting === "inspect");
+
   function handleCommandFrame(frame) {
+    // The primary's natural exit is reported once after release. It leaves
+    // a pending inspection waiting for its reply.
+    if (frame.type === "exited") {
+      if (!exact(frame, ["type"]) || !released || primaryExited)
+        return invalid(INVALID);
+      primaryExited = true;
+      return notifyExit();
+    }
     if (frame.type === "released") {
       if (!exact(frame, ["type"]) || awaiting !== "release")
         return invalid(INVALID);
@@ -589,12 +647,14 @@ function superviseHost(child, request) {
     if (frame.type === "failed") {
       if (
         !exact(frame, ["type", "stage", "error", "retirement"]) ||
-        frame.stage !== "release" ||
-        !isUint32(frame.error) ||
-        awaiting !== "release"
+        !isUint32(frame.error)
       )
         return invalid(INVALID);
-      return acceptRetirement(frame, frame.retirement, true);
+      if (frame.stage === "release" && awaiting === "release")
+        return acceptRetirement(frame, frame.retirement, true);
+      if (waitReported(frame))
+        return acceptRetirement(frame, frame.retirement, false);
+      return invalid(INVALID);
     }
     if (frame.type === "settled") {
       if (!stopSent || awaiting !== null) return invalid(INVALID);
@@ -603,6 +663,7 @@ function superviseHost(child, request) {
     }
     if (frame.type === "unsettled") {
       if (awaiting === "release") return acceptUnsettled(frame, "release");
+      if (waitReported(frame)) return acceptUnsettled(frame, "wait");
       if (!stopSent || awaiting !== null) return invalid(INVALID);
       return acceptUnsettled(frame, "stop");
     }

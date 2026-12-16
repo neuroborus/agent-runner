@@ -2,12 +2,16 @@
 // `job-launch.js` is their only consumer: it passes the bootstrap through
 // -EncodedCommand and the host script over stdin, so neither is written to
 // disk. The host emits its kernel32 P/Invoke stubs in memory through the
-// shared prelude, compiles no C# and loads no file. It reads no
-// System-process time or boot identity and offers no recovery entry point.
-import { kernel32Prelude } from "./process-facts/index.js";
+// shared prelude, compiles no C# and loads no file. It reads the shared boot
+// evidence but no System-process time, and offers no recovery entry point.
+import {
+  BOOT_SEQUENCE_SCRIPT,
+  kernel32Prelude,
+} from "./process-facts/index.js";
 
 // Return type first, then parameters, in the prelude's type letters.
 const HOST_SIGNATURES = {
+  IsWow64Process2: ["B", "H", "H", "H"],
   CreateJobObjectW: ["H", "H", "H"],
   SetInformationJobObject: ["B", "H", "D", "H", "D"],
   QueryInformationJobObject: ["B", "H", "D", "H", "D", "H"],
@@ -66,9 +70,12 @@ exit $code
 
 // The host creates no job or process until the parent confirms the ready
 // frame it received. The .NET console stream can hide broken-pipe write
-// errors, so a returned write alone never opens that gate. After custody it
-// accepts release (once), inspect and stop; stdin EOF counts as stop. Exactly
-// one terminal frame precedes a deliberate exit.
+// errors, so a returned write alone never opens that gate. Custody reports the
+// suspended primary's identity from its retained handle. After custody it
+// accepts release (once), inspect and stop; stdin EOF counts as stop. After
+// release it reports the primary's exit once with a non-terminal `exited`
+// frame, and a failed wait retires the job at stage `wait`. Exactly one
+// terminal frame precedes a deliberate exit.
 export const HOST_SCRIPT = String.raw`
 param($Reader, $Writer, $Encoding, $State)
 Set-StrictMode -Version 2.0
@@ -97,6 +104,7 @@ if (-not [Environment]::Is64BitProcess -or $P -ne 8 -or
 }
 
 ${kernel32Prelude(HOST_SIGNATURES)}
+${BOOT_SEQUENCE_SCRIPT}
 
 function Read-UInt32([IntPtr]$Pointer, [int]$Offset) {
   return [uint32]([long]$Marshal::ReadInt32($Pointer, $Offset) -band 0xFFFFFFFFL)
@@ -151,6 +159,21 @@ function Test-StopRequested {
   $command = Read-Command
   if ($null -eq $command -or $command -ceq 'stop') { return $true }
   throw 'Invalid command.'
+}
+
+# After release, keeps one stdin read outstanding and waits on the retained
+# primary handle between checks of it. A signaled primary is reported once.
+# Returns the Win32 error of a failed wait, otherwise $null.
+function Wait-Command {
+  if ($null -eq $S.read) { $S.read = $Reader.ReadLineAsync() }
+  while ($S.resume -ceq 'resumed' -and -not $S.exited -and -not $S.read.IsCompleted) {
+    $call = Invoke-Native WaitForSingleObject $Process 100
+    if ($call[0] -eq 0) {
+      Send-Frame ([ordered]@{ type = 'exited' })
+      $S.exited = $true
+    } elseif ($call[0] -ne 258) { return $call[1] }
+  }
+  return $null
 }
 
 function Test-Signaled($Handle) {
@@ -339,12 +362,18 @@ function Test-Custody {
   $call = Invoke-Native GetHandleInformation $Job $ScratchBuffer
   if ($call[0] -eq 0) { return $call[1] }
   if (((Read-UInt32 $ScratchBuffer 0) -band 1) -ne 0) { return [uint32]0 }
+  # Identity evidence: the creation time read through the retained primary
+  # handle and the current boot evidence.
+  $created = $Members[0].creationTime
+  if ($null -eq $created -or $created -eq 0) { return [uint32]0 }
+  $S.boot = Get-BootSequence
+  if ($null -eq $S.boot) { return [uint32]0 }
   return $null
 }
 
 $Buffers = [Collections.Generic.List[IntPtr]]::new()
 $Members = [Collections.Generic.List[hashtable]]::new()
-$S = @{ truncated = $false; capped = $false; unverified = 0; nextId = 0; resume = 'not-attempted'; read = $null }
+$S = @{ truncated = $false; capped = $false; unverified = 0; nextId = 0; resume = 'not-attempted'; read = $null; boot = $null; exited = $false }
 $Job = $Zero
 $Port = $Zero
 $Process = $Zero
@@ -465,9 +494,16 @@ try {
   if ($null -ne $failure) { Complete-Retirement 'custody' $failure; return }
   # A stop that arrives once the target exists retires it before custody.
   if (Test-StopRequested) { Complete-Retirement 'custody' 0; return }
-  Send-Frame ([ordered]@{ type = 'custody'; pid = [uint32]$PrimaryId; limits = $Limits; jobHandleInheritable = $false })
+  # The creation FILETIME is unsigned.
+  $created = [BitConverter]::ToUInt64([BitConverter]::GetBytes([long]$Members[0].creationTime), 0)
+  Send-Frame ([ordered]@{
+    type = 'custody'; pid = [uint32]$PrimaryId; limits = $Limits; jobHandleInheritable = $false
+    creationTime = [string]$created; build = [uint32]$S.boot.build; bootSequence = [uint32]$S.boot.bootSequence
+  })
 
   while ($true) {
+    $failure = Wait-Command
+    if ($null -ne $failure) { Complete-Retirement 'wait' $failure; return }
     $command = Read-Command
     if ($null -eq $command -or $command -ceq 'stop') { Complete-Stop; return }
     if ($command -ceq 'inspect') { Send-Members; continue }

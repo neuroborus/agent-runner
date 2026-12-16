@@ -197,8 +197,8 @@ adapter index does not export it, so the adapter surface is unchanged and
 production starts still refuse with `ERR_OWNED_LAUNCH_UNAVAILABLE`. The release
 payload ships it and `job-host.js` through the existing `src/**/*.js` allowlist.
 Off Windows x64 it refuses with `ERR_EXECUTION_PROCESS_UNVERIFIABLE` and
-`launcher-setup` before any filesystem access or spawn. It adds no durable
-identity, owner registration or recovery proof.
+`launcher-setup` before any filesystem access or spawn. It reports custody
+identity and adds no owner registration or recovery proof.
 
 Node can create a process only from a pathname, so Windows cannot bind a staged
 checked-in executable the way Linux executes verified bytes. Nothing is staged.
@@ -234,6 +234,20 @@ seen before job or target creation refuses with reason `stop`, which the
 parent accepts only after sending `stop`. One seen after creation retires the
 target as a `failed` custody frame. Only the host holds the job handle, so its
 death terminates every member, but that path earns no cleanup credit.
+
+Custody also proves the target's identity while it is still suspended. The
+host composes the shared boot-evidence fragment and reads the primary's
+creation time once, through the primary handle it retains. The `custody` frame
+adds that value as an unsigned 64-bit decimal `creationTime`, plus `build` and
+`bootSequence`. The launcher requires all three and builds the custody
+`identity` with `windowsProcessIdentity`, so it has the same `{ bootId,
+startTicks }` shape as a separate [identity read](#windows-process-identity).
+A missing, zero, non-decimal, overflowing or non-allowlisted value rejects at
+`parent-invalid-frame` before any release. When the host cannot read the
+creation time or the boot evidence, it never releases the target and retires
+it through the custody path. The outcome is a `failed` custody frame with the
+verified receipt, or `unsettled` at stage `custody` with `resume:
+"not-attempted"`.
 
 Retained process handles are the only membership evidence. The table holds at
 most 64 members per launch, deduplicated by creation time within the launch.
@@ -274,5 +288,39 @@ member 0 exempt before custody because it may have been outside the job.
 `resume` must match the command history. A mismatch rejects at
 `parent-invalid-frame`, and a membership or accounting violation rejects
 at `parent-missing-descendant-proof`. PID absence, snapshots and unsuccessful
-probes never establish cleanup. Operator acceptance is the
+probes never establish cleanup.
+
+After `released`, the host keeps one stdin read outstanding and, between
+checks of it, waits up to 100 ms on the retained primary handle. A command may
+therefore already be in flight when the host acts on the wait result. A
+signaled primary yields one non-terminal `{"type":"exited"}` frame, after which
+the host blocks on commands and answers any in-flight command as usual. A
+failed wait retires the job at stage `wait` and never answers an in-flight
+command: the outcome is `failed` at stage `wait` with the receipt, or
+`unsettled` at stage `wait`. The launcher accepts `exited` only as the exact
+single-key frame, after `released`, at most once and before any terminal
+frame, including after `stop` was sent. It resolves the handle's `exited`
+promise and leaves a pending inspection waiting for its `members` reply. A
+later retirement receipt must mark the primary as already exited. The launcher
+accepts a stage-`wait` frame only after `released` and before `exited`, with no
+command pending or with `inspect` pending, expects `resume: "resumed"` and
+classifies it like any other `failed` or `unsettled` frame:
+`ERR_WINDOWS_JOB_SETUP` with the receipt,
+or `ERR_EXECUTION_PROCESS_UNVERIFIABLE`. A pending inspection rejects with
+that same error. Any other `exited` or stage-`wait` frame, including one while
+`release` is pending, rejects at `parent-invalid-frame`.
+
+The custody handle also exposes `settled`, which follows the memoized
+retirement without ever starting it. It resolves with the receipt or rejects
+with the classified error, whatever started retirement: `stop()`, a terminal
+frame, host close, a stdout error or end, or an invalid frame. A host that
+dies after release therefore always settles its owner. Like the retirement,
+`settled` carries an internal rejection observer, so callers that only use
+`stop()` or `close()` see no unhandled rejection. Two read-only getters expose
+the release gate synchronously. `retiring` is true from the moment retirement
+starts, before the host closes. `releaseSent` becomes true just before the
+first release write attempt and is never cleared. A refusal before that
+attempt leaves it false, while a later refusal, including `already-released`,
+or a lost acknowledgement leaves it true, so a host that may have received the
+command is never reported as a non-start. Operator acceptance is the
 [Windows process identity and Job Object launcher acceptance](../testing/native-acceptance.md#windows-process-identity-and-job-object-launcher-acceptance).

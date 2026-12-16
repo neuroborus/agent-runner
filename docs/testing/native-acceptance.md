@@ -168,11 +168,14 @@ One fixture runs three launches of an inbox Windows PowerShell payload. The
 payload starts a long loopback ping and only then writes a nonce effect. A
 `before-create` launch must refuse at stage `create` with no retirement. An
 `after-create` launch must report a retired, never-resumed primary that the
-launcher terminated. Neither may leave the effect. The released launch must
-reject a second release, produce the exact nonce within 10 s and report exactly
-one ping member. Stopping it must settle with the original primary and that
-ping both terminated by the launcher, and with no truncated or capped
-membership. The fixture is removed only after verified retirement.
+launcher terminated. Neither may leave the effect. Before its release, the
+released launch's custody identity must equal a separate identity read of its
+PID and pass process-identity validation. It must reject a second release,
+produce the exact nonce within 10 s, still equal a second separate identity
+read and report exactly one ping member. Stopping it must settle with the
+original primary and that ping both terminated by the launcher, and with no
+truncated or capped membership. The fixture is removed only after verified
+retirement.
 
 Both native cases must pass on the verified host. A skip, unavailable identity,
 `host` refusal, `host-start` outcome or invalid output before `ready` earns no

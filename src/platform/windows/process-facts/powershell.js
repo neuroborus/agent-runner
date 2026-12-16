@@ -167,8 +167,9 @@ function Close-Native($Handle) { $null = Invoke-Native CloseHandle $Handle }
 // (low 16 bits), NtMajorVersion at 0x26C and BootId at 0x2C4. BootId is
 // incremented for each boot, so within this scope it is constant for one
 // kernel lifetime. Anything outside the scope is unavailable ($null). No
-// timing value is read. The fragment needs `$Marshal`.
-const BOOT_SEQUENCE_SCRIPT = String.raw`
+// timing value is read. The fragment needs `$Marshal` and an
+// `IsWow64Process2` stub.
+export const BOOT_SEQUENCE_SCRIPT = String.raw`
 function Test-NativeX64 {
   if (-not [Environment]::Is64BitProcess -or [IntPtr]::Size -ne 8) { return $false }
   $machines = $Marshal::AllocHGlobal(4)

@@ -13,7 +13,12 @@ import {
   launchJobProcess,
   quoteWindowsCommandLine,
 } from "../../src/platform/windows/job-launch.js";
+import {
+  readProcessIdentity,
+  SUPPORTED_BOOT_BUILDS,
+} from "../../src/platform/windows/process-facts/index.js";
 import { resolveWindowsDirectory } from "../../src/platform/windows/process-facts/powershell.js";
+import { validateProcessIdentity } from "../../src/state/validation.js";
 
 const windowsX64 = process.platform === "win32" && process.arch === "x64";
 
@@ -66,19 +71,28 @@ test("Windows command lines follow the C runtime quoting rules", () => {
 function launchWithHost(onCommand) {
   const windowsDirectory = resolveWindowsDirectory();
   const commands = [];
+  let host;
   const launched = launchJobProcess(join(windowsDirectory, "tool.exe"), [], {
     cwd: windowsDirectory,
     env: {},
     spawn() {
       const child = new EventEmitter();
+      host = child;
       child.stdin = new PassThrough();
       child.stdout = new PassThrough();
+      let exitCode = null;
       child.stdout.once("end", () => {
         child.stdin.destroy();
-        child.emit("close", 0, null);
+        child.emit("close", exitCode, null);
       });
       const reply = (line) => child.stdout.write(line);
-      const finish = (line) => child.stdout.end(line);
+      // Ends stdout, then closes with the given exit status. Only the first
+      // call counts, so a later queued stop cannot replace the status.
+      const finish = (line, { code = 0 } = {}) => {
+        if (exitCode !== null) return;
+        exitCode = code;
+        child.stdout.end(line);
+      };
       child.stdin.on("data", (chunk) => {
         // The script and request arrive together before any protocol command.
         for (const command of chunk.toString().trimEnd().split("\n")) {
@@ -95,12 +109,60 @@ function launchWithHost(onCommand) {
       return child;
     },
   });
-  return { launched, commands };
+  return { launched, commands, host };
 }
 
 const rejectAt = (site) => (error) =>
   error.code === "ERR_EXECUTION_PROCESS_UNVERIFIABLE" &&
   ownershipDiagnosticFrom(error)?.site === site;
+
+const line = (frame) => `${JSON.stringify(frame)}\r\n`;
+const PRIMARY_PID = 123;
+const custodyFrame = (pid = PRIMARY_PID) => ({
+  type: "custody",
+  pid,
+  limits: 0x2400,
+  jobHandleInheritable: false,
+  creationTime: "133000000000000000",
+  build: SUPPORTED_BOOT_BUILDS[0],
+  bootSequence: 7,
+});
+
+// A retirement receipt of the primary alone after release.
+const primaryReceipt = ({ exitCode, exitedBeforeStop }) => ({
+  resume: "resumed",
+  terminationCode: 0x4a4f4221,
+  activeProcesses: 0,
+  totalProcesses: 1,
+  truncated: false,
+  capped: false,
+  unverified: 0,
+  members: [
+    {
+      id: 0,
+      pid: PRIMARY_PID,
+      image: null,
+      imageOmitted: true,
+      exitCode,
+      exitedBeforeStop,
+    },
+  ],
+});
+
+// Answers ready with valid custody and passes every later command on. A stop
+// that the script leaves unanswered ends the host without a terminal frame.
+function launchInCustody(onCommand = () => {}) {
+  return launchWithHost((command, reply, finish) => {
+    if (command === null) return reply(line({ type: "ready" }));
+    if (command === "ready") return reply(line(custodyFrame()));
+    let ended = false;
+    onCommand(command, reply, (...args) => {
+      ended = true;
+      finish(...args);
+    });
+    if (command === "stop" && !ended) finish();
+  });
+}
 
 test(
   "bootstrap refusals and ready acknowledgements require unambiguous frames",
@@ -133,7 +195,12 @@ test(
   "retirement preserves membership uncertainty and accounts for verified members",
   { skip: !windowsX64 },
   async () => {
-    const primary = { id: 0, pid: 123, image: null, imageOmitted: true };
+    const primary = {
+      id: 0,
+      pid: PRIMARY_PID,
+      image: null,
+      imageOmitted: true,
+    };
     const members = Array.from({ length: 64 }, (_, id) => ({
       ...primary,
       id,
@@ -152,7 +219,6 @@ test(
         exitedBeforeStop: false,
       })),
     };
-    const line = (frame) => `${JSON.stringify(frame)}\r\n`;
 
     const beforeCustody = launchWithHost((command, reply, finish) => {
       if (command === null) reply(line({ type: "ready" }));
@@ -194,15 +260,7 @@ test(
     ]) {
       const { launched } = launchWithHost((command, reply, finish) => {
         if (command === null) reply(line({ type: "ready" }));
-        if (command === "ready")
-          reply(
-            line({
-              type: "custody",
-              pid: primary.pid,
-              limits: 0x2400,
-              jobHandleInheritable: false,
-            }),
-          );
+        if (command === "ready") reply(line(custodyFrame(primary.pid)));
         if (command === "release") reply(line({ type: "released" }));
         if (command === "inspect")
           reply(
@@ -235,6 +293,265 @@ test(
         await job.close().catch(() => {});
       }
     }
+  },
+);
+
+test(
+  "custody requires exact identity evidence before any release",
+  { skip: !windowsX64 },
+  async () => {
+    // An undefined value omits the field from the frame.
+    for (const evidence of [
+      { creationTime: undefined },
+      { creationTime: "0" },
+      { creationTime: "12a" },
+      { creationTime: "18446744073709551616" },
+      { build: undefined },
+      { build: 0 },
+      { build: SUPPORTED_BOOT_BUILDS[0] + 1 },
+      { bootSequence: undefined },
+      { bootSequence: 0 },
+      { bootSequence: 2 ** 32 },
+    ]) {
+      const { launched, commands } = launchWithHost(
+        (command, reply, finish) => {
+          if (command === null) reply(line({ type: "ready" }));
+          if (command === "ready")
+            reply(line({ ...custodyFrame(), ...evidence }));
+          if (command === "stop") finish();
+        },
+      );
+      await assert.rejects(launched, rejectAt("parent-invalid-frame"));
+      assert.equal(commands.includes("release"), false);
+    }
+  },
+);
+
+test(
+  "a stdout failure closes the release gate before the host closes",
+  { skip: !windowsX64 },
+  async () => {
+    const { launched, commands, host } = launchInCustody();
+    const job = await launched;
+    let hostClosed = false;
+    host.once("close", () => {
+      hostClosed = true;
+    });
+    assert.equal(job.retiring, false);
+    host.stdout.emit("error", new Error("Synthetic stdout failure."));
+    assert.equal(job.retiring, true);
+    assert.equal(hostClosed, false);
+    await assert.rejects(job.release(), {
+      code: "ERR_WINDOWS_JOB_STATE",
+      reason: "retiring",
+    });
+    assert.equal(job.releaseSent, false);
+    await assert.rejects(job.settled, rejectAt("parent-invalid-frame"));
+    assert.equal(commands.includes("release"), false);
+  },
+);
+
+test(
+  "the primary exit is reported once after release",
+  { skip: !windowsX64 },
+  async () => {
+    const released = line({ type: "released" });
+    const exited = line({ type: "exited" });
+    const receipt = primaryReceipt({ exitCode: 0, exitedBeforeStop: true });
+    const settle = (command, finish) =>
+      command === "stop" && finish(line({ type: "settled", ...receipt }));
+
+    const early = launchWithHost((command, reply, finish) => {
+      if (command === null) reply(line({ type: "ready" }));
+      if (command === "ready") reply(line(custodyFrame()) + exited);
+      if (command === "stop") finish();
+    });
+    const unreleased = await early.launched;
+    await assert.rejects(unreleased.settled, rejectAt("parent-invalid-frame"));
+
+    const releasing = await launchInCustody((command, reply) => {
+      if (command === "release") reply(exited);
+    }).launched;
+    await assert.rejects(releasing.release(), rejectAt("parent-invalid-frame"));
+    await assert.rejects(releasing.settled, rejectAt("parent-invalid-frame"));
+
+    const repeated = await launchInCustody((command, reply) => {
+      if (command === "release") reply(released + exited + exited);
+    }).launched;
+    await repeated.release();
+    await repeated.exited;
+    await assert.rejects(repeated.settled, rejectAt("parent-invalid-frame"));
+
+    const single = await launchInCustody((command, reply, finish) => {
+      if (command === "release") reply(released + exited);
+      settle(command, finish);
+    }).launched;
+    await single.release();
+    await single.exited;
+    assert.deepEqual(await single.stop(), receipt);
+    assert.deepEqual(await single.settled, receipt);
+
+    const contradictoryReceipt = primaryReceipt({
+      exitCode: 0,
+      exitedBeforeStop: false,
+    });
+    const contradictory = await launchInCustody((command, reply, finish) => {
+      if (command === "release") reply(released + exited);
+      if (command === "stop")
+        finish(line({ type: "settled", ...contradictoryReceipt }));
+    }).launched;
+    await contradictory.release();
+    await contradictory.exited;
+    await assert.rejects(
+      contradictory.stop(),
+      rejectAt("parent-missing-descendant-proof"),
+    );
+
+    const members = {
+      truncated: false,
+      capped: false,
+      unverified: 0,
+      members: [{ id: 0, pid: PRIMARY_PID, image: null, imageOmitted: true }],
+    };
+    const inspected = await launchInCustody((command, reply, finish) => {
+      if (command === "release") reply(released);
+      if (command === "inspect")
+        reply(exited + line({ type: "members", ...members }));
+      settle(command, finish);
+    }).launched;
+    await inspected.release();
+    const inspection = inspected.inspect();
+    await inspected.exited;
+    assert.deepEqual(await inspection, members);
+    assert.deepEqual(await inspected.stop(), receipt);
+  },
+);
+
+test(
+  "a failed primary wait retires with its receipt and interrupts inspection",
+  { skip: !windowsX64 },
+  async () => {
+    const released = line({ type: "released" });
+    const receipt = primaryReceipt({
+      exitCode: 0x4a4f4221,
+      exitedBeforeStop: false,
+    });
+    const failedWait = line({
+      type: "failed",
+      stage: "wait",
+      error: 6,
+      retirement: receipt,
+    });
+    const waitFailure = (error) => {
+      assert.ok(setupFailure("wait")(error));
+      assert.equal(error.error, 6);
+      assert.deepEqual(error.retirement, receipt);
+      return true;
+    };
+
+    const idle = await launchInCustody((command, reply, finish) => {
+      if (command === "release") {
+        reply(released);
+        finish(failedWait);
+      }
+    }).launched;
+    await idle.release();
+    await assert.rejects(idle.settled, waitFailure);
+
+    const inspecting = await launchInCustody((command, reply, finish) => {
+      if (command === "release") reply(released);
+      if (command === "inspect") finish(failedWait);
+    }).launched;
+    await inspecting.release();
+    const [inspection, settlement] = await Promise.allSettled([
+      inspecting.inspect(),
+      inspecting.settled,
+    ]);
+    assert.equal(inspection.status, "rejected");
+    assert.equal(inspection.reason, settlement.reason);
+    assert.ok(waitFailure(inspection.reason));
+
+    // The host stops waiting once it reports the exit. Each frame closes with
+    // the exit status its type requires, so only the ordering is rejected.
+    for (const [frame, code] of [
+      [failedWait, 0],
+      [
+        line({
+          type: "unsettled",
+          stage: "wait",
+          reason: "deadline",
+          resume: "resumed",
+        }),
+        1,
+      ],
+    ]) {
+      const exited = await launchInCustody((command, reply, finish) => {
+        if (command === "release") {
+          reply(released + line({ type: "exited" }));
+          finish(frame, { code });
+        }
+      }).launched;
+      await exited.release();
+      await exited.exited;
+      await assert.rejects(exited.settled, rejectAt("parent-invalid-frame"));
+    }
+  },
+);
+
+test(
+  "a lost release acknowledgement preserves the release attempt",
+  { skip: !windowsX64 },
+  async () => {
+    const { launched, commands } = launchInCustody(
+      (command, _reply, finish) => {
+        if (command === "release") finish();
+      },
+    );
+    const job = await launched;
+    assert.equal(job.releaseSent, false);
+    const release = job.release();
+    assert.equal(job.releaseSent, true);
+    await assert.rejects(release, rejectAt("parent-invalid-frame"));
+    await assert.rejects(job.settled, rejectAt("parent-invalid-frame"));
+    assert.equal(job.retiring, true);
+    assert.equal(job.releaseSent, true);
+    await assert.rejects(job.release(), {
+      code: "ERR_WINDOWS_JOB_STATE",
+      reason: "retiring",
+    });
+    assert.equal(commands.filter((command) => command === "release").length, 1);
+  },
+);
+
+test(
+  "settlement reaches the owner without a stop or unhandled rejection",
+  { skip: !windowsX64 },
+  async (t) => {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    t.after(() => process.off("unhandledRejection", onUnhandled));
+    // The host closes after release without a further frame.
+    const closeAfterRelease = async () => {
+      const job = await launchInCustody((command, reply, finish) => {
+        if (command === "release") {
+          reply(line({ type: "released" }));
+          finish();
+        }
+      }).launched;
+      await job.release();
+      return job;
+    };
+
+    const passive = await closeAfterRelease();
+    await assert.rejects(passive.settled, rejectAt("parent-invalid-frame"));
+
+    // Only close() observes the outcome, as the native teardown does.
+    const closing = await closeAfterRelease();
+    await assert.rejects(closing.close(), rejectAt("parent-invalid-frame"));
+
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(unhandled, []);
   },
 );
 
@@ -356,12 +673,17 @@ test(
 
     const { job, error } = await attempt();
     if (job === undefined) throw error;
+    // The custody identity matches separate reads before and after release.
+    assert.deepEqual(job.identity, await readProcessIdentity(job.pid));
+    assert.deepEqual(validateProcessIdentity(job.identity), job.identity);
     await job.release();
     await assert.rejects(job.release(), {
       code: "ERR_WINDOWS_JOB_STATE",
       reason: "already-released",
     });
+    assert.equal(job.releaseSent, true);
     await awaitEffect(effect, nonce, 10_000);
+    assert.deepEqual(await readProcessIdentity(job.pid), job.identity);
     const ping = join(system32, "PING.EXE").toLowerCase();
     const { members } = await job.inspect();
     const pings = members.filter(

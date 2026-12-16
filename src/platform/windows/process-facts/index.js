@@ -11,6 +11,7 @@ import {
 } from "./powershell.js";
 
 export {
+  BOOT_SEQUENCE_SCRIPT,
   kernel32Prelude,
   parseFrame,
   parseWindowsBootId,
