@@ -43,7 +43,12 @@ const OPEN_REFUSALS = Object.freeze([
   "denied",
 ]);
 // Test-only faults scoped to one file anchor.
-const TEST_FAULTS = new Set(["share-delete", "rebound-name"]);
+const TEST_FAULTS = new Set([
+  "share-delete",
+  "rebound-name",
+  "verify-bytes",
+  "verify-growth",
+]);
 
 // One path component, under the grammar the host's Assert-Component shares.
 function isComponent(value) {
@@ -185,6 +190,9 @@ function readOptions(options) {
 // session and anchor `close()` promises are memoized.
 export async function openWindowsFilesystem({ signal, spawn, timeouts } = {}) {
   const host = await startWindowsFilesystemHost({ signal, spawn, timeouts });
+  // Only FIFO reply decoders update these records. Local close intent and
+  // promise continuations can run at different points from native dispatch.
+  const recordedCounts = new Map();
 
   function assertOpen(closed = false) {
     if (closed || !host.accepting()) throw anchorError("closed");
@@ -232,7 +240,12 @@ export async function openWindowsFilesystem({ signal, spawn, timeouts } = {}) {
       state.closing ??= host.request(
         "release",
         { anchor: id },
-        { reply: "released", decode: () => undefined },
+        {
+          reply: "released",
+          decode: () => {
+            recordedCounts.delete(id);
+          },
+        },
       );
       return state.closing;
     };
@@ -282,6 +295,7 @@ export async function openWindowsFilesystem({ signal, spawn, timeouts } = {}) {
                 digest !== hash.digest("hex")
               )
                 throw anchorError("protocol");
+              if (!recordedCounts.has(id)) recordedCounts.set(id, total);
               return stats;
             },
           };
@@ -387,11 +401,60 @@ export async function openWindowsFilesystem({ signal, spawn, timeouts } = {}) {
     },
     async verify() {
       assertOpen();
-      await host.request(
-        "verify",
-        {},
-        { reply: "verified", refusals: ["changed"] },
-      );
+      let records;
+      let index = 0;
+      let steps = 0;
+      let recheck = false;
+      let cursor = null;
+      function hasLiveUnit() {
+        while (true) {
+          while (index < records.length) {
+            if (recordedCounts.has(records[index][0])) return true;
+            index++;
+            steps = 0;
+          }
+          if (recheck) return false;
+          recheck = true;
+          index = 0;
+        }
+      }
+
+      const expectation = {
+        reply: "verified",
+        fields: ["cursor"],
+        refusals: ["changed"],
+        decode: ({ cursor: next }) => {
+          if (
+            next !== null &&
+            (!Number.isSafeInteger(next) ||
+              next < 0 ||
+              (cursor !== null && next !== cursor))
+          )
+            throw anchorError("protocol");
+
+          if (records === undefined) {
+            records = [...recordedCounts].sort(
+              ([left], [right]) => left - right,
+            );
+          } else if (hasLiveUnit()) {
+            const [, count] = records[index];
+            const required = recheck
+              ? 1
+              : Math.max(1, Math.ceil(count / READ_CHUNK));
+            if (++steps === required) {
+              index++;
+              steps = 0;
+            }
+          }
+          if (hasLiveUnit() !== (next !== null)) throw anchorError("protocol");
+          cursor = next;
+        },
+      };
+      await host.request("verify", {}, expectation);
+      while (cursor !== null) {
+        assertOpen();
+        await host.request("verify-next", { cursor }, expectation);
+      }
     },
     close: host.close,
     retired: host.retired,

@@ -71,6 +71,7 @@ $Sizes = @{
   BasicInfo = 40; StandardInfo = 24; IdInfo = 24; DirectoryNameOffset = 88
   Overlapped = 32; StreamNameOffset = 24
 }
+$OverlappedZeros = [byte[]]::new($Sizes.Overlapped)
 
 ${nativePrelude({ kernel32: KERNEL32_SIGNATURES, ntdll: NTDLL_SIGNATURES })}
 ${BOOT_SEQUENCE_SCRIPT}
@@ -118,6 +119,7 @@ Add-Operation 'read' @('anchor', 'maxBytes', 'links')
 Add-Operation 'read-next' @('cursor')
 Add-Operation 'release' @('anchor')
 Add-Operation 'verify' @()
+Add-Operation 'verify-next' @('cursor')
 Add-Operation 'close' @()
 $Escapes = @{ 34 = [char]34; 92 = [char]92; 47 = [char]47; 98 = [char]8; 102 = [char]12; 110 = [char]10; 114 = [char]13; 116 = [char]9 }
 # Each anchor id maps to its kind and its chain of handle entries from the
@@ -128,6 +130,7 @@ $Anchors = [Collections.Generic.Dictionary[long, object]]::new()
 $Entries = [Collections.Generic.List[object]]::new()
 $Listings = [Collections.Generic.Dictionary[long, object]]::new()
 $Reads = [Collections.Generic.Dictionary[long, object]]::new()
+$Verifications = [Collections.Generic.Dictionary[long, object]]::new()
 $Parse = @{ text = ''; length = 0; index = 0 }
 $Sequence = @{ next = [long]1; anchor = [long]1 }
 
@@ -169,6 +172,8 @@ function Send-Refusal($Id, [string]$Reason) {
 }
 
 function Close-Held {
+  foreach ($verification in $Verifications.Values) { Reset-VerificationRead $verification }
+  $Verifications.Clear()
   foreach ($read in $Reads.Values) { $read.hash.Dispose() }
   $Reads.Clear()
   foreach ($listing in $Listings.Values) { Close-Native $listing.handle }
@@ -335,6 +340,11 @@ function Get-Read($Cursor) {
   return $Reads[$Cursor]
 }
 
+function Get-Verification($Cursor) {
+  if ($Cursor -isnot [long] -or -not $Verifications.ContainsKey($Cursor)) { throw 'Unknown verification cursor.' }
+  return $Verifications[$Cursor]
+}
+
 # The keys must equal one of the operation's exact ordinal sets, the id must
 # be the next one in sequence, and every value must have its type and range.
 function Assert-Request($Request) {
@@ -382,10 +392,12 @@ function Assert-Request($Request) {
   elseif ($Request.Contains('anchor')) { $null = Get-Anchor $Request['anchor'] $null }
   if (Test-Same $operation 'list-next') { $null = Get-Listing $Request['cursor'] }
   if (Test-Same $operation 'read-next') { $null = Get-Read $Request['cursor'] }
+  if (Test-Same $operation 'verify-next') { $null = Get-Verification $Request['cursor'] }
   if ($Request.Contains('testFault')) {
     $fault = $Request['testFault']
     if (-not (Test-Same $Request['kind'] 'file') -or
-      (-not (Test-Same $fault 'share-delete') -and -not (Test-Same $fault 'rebound-name'))) { throw 'Invalid test fault.' }
+      (-not (Test-Same $fault 'share-delete') -and -not (Test-Same $fault 'rebound-name') -and
+        -not (Test-Same $fault 'verify-bytes') -and -not (Test-Same $fault 'verify-growth'))) { throw 'Invalid test fault.' }
   }
 }
 
@@ -541,7 +553,7 @@ function Open-Entry($Parent, [string]$Name, [string]$Path, [bool]$Directory, [bo
   if ($null -eq $opened.handle) { return (Get-OpenRefusal $opened.status) }
   $entry = @{
     handle = $opened.handle; refs = 0; parent = $Parent; name = $Name; path = $Path
-    volume = $null; fileId = $null; links = $null; observation = $null; fault = $null
+    volume = $null; fileId = $null; links = $null; observation = $null; fault = $null; readRecord = $null
   }
   $Acquired.Add($entry)
   if ($null -eq $Parent -and -not [string]::Equals((Get-FileSystem $entry.handle), 'NTFS', [StringComparison]::Ordinal)) { return 'file-system' }
@@ -805,6 +817,27 @@ function Send-ReadChunk($Id, [long]$Cursor, [byte[]]$Bytes, [string]$Observation
     ',"data":"' + [Convert]::ToBase64String($Bytes) + '","observation":' + $Observation + ',"digest":' + $Digest + '}')
 }
 
+# The two offset DWORDs start at byte 16 and form a little-endian Int64.
+function Read-At([IntPtr]$Handle, [IntPtr]$Buffer, [long]$Offset, [int]$Wanted, [IntPtr]$Overlapped, [IntPtr]$ByteCount) {
+  $Marshal::Copy($OverlappedZeros, 0, $Overlapped, $Sizes.Overlapped)
+  $Marshal::WriteInt64($Overlapped, 16, $Offset)
+  $Marshal::WriteInt32($ByteCount, 0)
+  $call = Invoke-Native ReadFile $Handle $Buffer $Wanted $ByteCount $Overlapped
+  if ($call[0] -eq 0) {
+    # ERROR_HANDLE_EOF
+    if ($call[1] -eq 38) { return 0 }
+    throw 'File read failed.'
+  }
+  $count = $Marshal::ReadInt32($ByteCount)
+  if ($count -lt 0 -or $count -gt $Wanted) { throw 'Invalid read byte count.' }
+  return $count
+}
+
+function Complete-Digest($Hash) {
+  $null = $Hash.TransformFinalBlock([byte[]]::new(0), 0, 0)
+  return [BitConverter]::ToString($Hash.Hash).Replace('-', '').ToLowerInvariant()
+}
+
 function Send-Read($Id, [long]$Cursor) {
   $read = Get-Read $Cursor
   # One request owns its buffer, OVERLAPPED and DWORD byte count. The held
@@ -813,24 +846,11 @@ function Send-Read($Id, [long]$Cursor) {
   try {
     $overlapped = [IntPtr]::Add($buffer, $ReadChunk)
     $byteCount = [IntPtr]::Add($overlapped, $Sizes.Overlapped)
-    $zeros = [byte[]]::new($Sizes.Overlapped)
     $chunkBytes = 0
     $eof = $false
     while ($chunkBytes -lt $ReadChunk) {
       $wanted = [Math]::Min([long]($ReadChunk - $chunkBytes), $read.maxBytes + 1 - $read.consumed)
-      $Marshal::Copy($zeros, 0, $overlapped, $Sizes.Overlapped)
-      # The two offset DWORDs start at byte 16 and form a little-endian Int64.
-      $Marshal::WriteInt64($overlapped, 16, $read.consumed)
-      $Marshal::WriteInt32($byteCount, 0)
-      $call = Invoke-Native ReadFile $read.entry.handle ([IntPtr]::Add($buffer, $chunkBytes)) $wanted $byteCount $overlapped
-      if ($call[0] -eq 0) {
-        # ERROR_HANDLE_EOF
-        if ($call[1] -ne 38) { throw 'File read failed.' }
-        $eof = $true
-        break
-      }
-      $count = $Marshal::ReadInt32($byteCount)
-      if ($count -lt 0 -or $count -gt $wanted) { throw 'Invalid read byte count.' }
+      $count = Read-At $read.entry.handle ([IntPtr]::Add($buffer, $chunkBytes)) $read.consumed $wanted $overlapped $byteCount
       if ($count -eq 0) { $eof = $true; break }
       $chunkBytes += $count
       $read.consumed += $count
@@ -861,8 +881,20 @@ function Send-Read($Id, [long]$Cursor) {
       Send-Refusal $Id 'changed'
       return
     }
-    $null = $read.hash.TransformFinalBlock($bytes, 0, 0)
-    $digest = [BitConverter]::ToString($read.hash.Hash).Replace('-', '').ToLowerInvariant()
+    $digest = Complete-Digest $read.hash
+    $record = $read.entry.readRecord
+    if ($null -eq $record) {
+      $read.entry.readRecord = @{
+        byteCount = $read.consumed; digest = $digest; observation = $terminal.json; links = $read.links
+      }
+    } elseif ($record.byteCount -ne $read.consumed -or -not (Test-Same $record.digest $digest) -or
+      -not (Test-Same $record.observation $terminal.json)) {
+      Remove-Read $Cursor
+      Send-Refusal $Id 'changed'
+      return
+    } elseif (Test-Same $read.links 'single') {
+      $record.links = 'single'
+    }
     Remove-Read $Cursor
     Send-ReadChunk $Id $Cursor $bytes $terminal.json ('"' + $digest + '"')
   } finally {
@@ -922,9 +954,130 @@ function Test-Held {
   return $true
 }
 
-function Send-Verify($Request) {
-  if (Test-Held) { Send-Line ('{"id":' + [string]$Request['id'] + ',"type":"verified"}') }
-  else { Send-Refusal $Request['id'] 'changed' }
+function Reset-VerificationRead($Verification) {
+  if ($null -ne $Verification.hash) { $Verification.hash.Dispose() }
+  $Verification.hash = $null
+  $Verification.consumed = [long]0
+  $Verification.probed = $false
+}
+
+# Each cursor owns its read position. Released ids never come back, so the
+# snapshot needs only ids and can skip a partly read record without its handle.
+function Find-VerificationUnit($Verification) {
+  while ($true) {
+    while ($Verification.index -lt $Verification.ids.Count) {
+      if ($Anchors.ContainsKey($Verification.ids[$Verification.index])) { return $true }
+      Reset-VerificationRead $Verification
+      $Verification.index += 1
+    }
+    if ($Verification.recheck) { return $false }
+    $Verification.recheck = $true
+    $Verification.index = 0
+  }
+}
+
+function Test-RecordedObservation($Entry, $Record) {
+  $guard = Get-ReadGuard $Entry $Record.links $Entry.name
+  return ($guard -isnot [string] -and (Test-Same $guard.json $Record.observation))
+}
+
+function Read-VerificationAt($Verification, $Entry, $Record, [IntPtr]$Buffer, [int]$Wanted,
+  [IntPtr]$Overlapped, [IntPtr]$ByteCount, [bool]$Probe) {
+  if (Test-Same $Entry.fault 'verify-growth') {
+    $remaining = $Record.byteCount - $Verification.consumed
+    if ($Verification.probed -or $Wanted -lt 1 -or
+      ($Probe -and ($remaining -ne 0 -or $Wanted -ne 1)) -or
+      (-not $Probe -and $Wanted -gt $remaining)) { throw 'Invalid verification growth read.' }
+    $Verification.probed = $Probe
+    # Keep the first native read. Every subsequent call sees a source that
+    # can fill the request, including the final one-byte probe.
+    if ($Verification.consumed -gt 0) {
+      $Marshal::Copy([byte[]]::new($Wanted), 0, $Buffer, $Wanted)
+      return $Wanted
+    }
+  }
+  return (Read-At $Entry.handle $Buffer $Verification.consumed $Wanted $Overlapped $ByteCount)
+}
+
+function Test-VerificationContent($Verification, $Entry, $Record) {
+  if ($null -eq $Verification.hash) {
+    if (-not (Test-RecordedObservation $Entry $Record)) { return $false }
+    $Verification.hash = [Security.Cryptography.SHA256CryptoServiceProvider]::new()
+  }
+
+  $buffer = $Marshal::AllocHGlobal($ReadChunk + $Sizes.Overlapped + 4)
+  try {
+    $overlapped = [IntPtr]::Add($buffer, $ReadChunk)
+    $byteCount = [IntPtr]::Add($overlapped, $Sizes.Overlapped)
+    $first = $Verification.consumed -eq 0
+    $stepBytes = 0
+    while ($stepBytes -lt $ReadChunk -and $Verification.consumed -lt $Record.byteCount) {
+      $wanted = [Math]::Min([long]($ReadChunk - $stepBytes), $Record.byteCount - $Verification.consumed)
+      $count = Read-VerificationAt $Verification $Entry $Record ([IntPtr]::Add($buffer, $stepBytes)) $wanted $overlapped $byteCount $false
+      if ($count -eq 0) { return $false }
+      $stepBytes += $count
+      $Verification.consumed += $count
+    }
+    if ($stepBytes -gt 0) {
+      $bytes = [byte[]]::new($stepBytes)
+      $Marshal::Copy($buffer, $bytes, 0, $stepBytes)
+      if ($first -and (Test-Same $Entry.fault 'verify-bytes')) { $bytes[0] = $bytes[0] -bxor 0xff }
+      $null = $Verification.hash.TransformBlock($bytes, 0, $stepBytes, $bytes, 0)
+    }
+    if ($Verification.consumed -lt $Record.byteCount) { return $true }
+    $probe = Read-VerificationAt $Verification $Entry $Record $buffer 1 $overlapped $byteCount $true
+    if ((Test-Same $Entry.fault 'verify-growth') -and -not $Verification.probed) { throw 'Missing verification growth probe.' }
+    if ($probe -ne 0) { return $false }
+    $digest = Complete-Digest $Verification.hash
+    $matchesDigest = Test-Same $digest $Record.digest
+    $matchesObservation = Test-RecordedObservation $Entry $Record
+    return ($matchesDigest -and $matchesObservation)
+  } finally {
+    $Marshal::FreeHGlobal($buffer)
+  }
+}
+
+function Send-Verified($Id, [string]$Cursor) {
+  Send-Line ('{"id":' + [string]$Id + ',"type":"verified","cursor":' + $Cursor + '}')
+}
+
+function Start-Verification($Request) {
+  $id = $Request['id']
+  if (-not (Test-Held)) { Send-Refusal $id 'changed'; return }
+  $ids = [Collections.Generic.List[long]]::new()
+  foreach ($anchorId in $Anchors.Keys) {
+    if ($null -ne (Get-Leaf $Anchors[$anchorId]).readRecord) { $ids.Add($anchorId) }
+  }
+  if ($ids.Count -eq 0) { Send-Verified $id 'null'; return }
+  $ids.Sort()
+  $Verifications.Add($id, @{
+    ids = $ids; index = 0; recheck = $false; hash = $null; consumed = [long]0; probed = $false
+  })
+  Send-Verified $id ([string]$id)
+}
+
+function Send-Verification($Id, [long]$Cursor) {
+  $verification = Get-Verification $Cursor
+  if (Find-VerificationUnit $verification) {
+    $entry = Get-Leaf $Anchors[$verification.ids[$verification.index]]
+    $record = $entry.readRecord
+    if ($verification.recheck) { $valid = Test-RecordedObservation $entry $record }
+    else { $valid = Test-VerificationContent $verification $entry $record }
+    if (-not $valid) {
+      Reset-VerificationRead $verification
+      $null = $Verifications.Remove($Cursor)
+      Send-Refusal $Id 'changed'
+      return
+    }
+    if ($verification.recheck -or $verification.consumed -eq $record.byteCount) {
+      Reset-VerificationRead $verification
+      $verification.index += 1
+    }
+    if (Find-VerificationUnit $verification) { Send-Verified $Id ([string]$Cursor); return }
+  }
+  $null = $Verifications.Remove($Cursor)
+  if (Test-Held) { Send-Verified $Id 'null' }
+  else { Send-Refusal $Id 'changed' }
 }
 
 function Invoke-Operation($Request) {
@@ -937,7 +1090,8 @@ function Invoke-Operation($Request) {
   elseif (Test-Same $operation 'read') { Start-Read $Request }
   elseif (Test-Same $operation 'read-next') { Send-Read $Request['id'] $Request['cursor'] }
   elseif (Test-Same $operation 'release') { Remove-Anchor $Request }
-  else { Send-Verify $Request }
+  elseif (Test-Same $operation 'verify') { Start-Verification $Request }
+  else { Send-Verification $Request['id'] $Request['cursor'] }
 }
 
 try {

@@ -7,6 +7,17 @@ remain in the owning documentation.
 
 ## 2026-12-16
 
+- **Windows anchors verify recorded reads through their held handles.**
+  Verification checks content and then rechecks each live record's metadata
+  before the terminal identity and name sweeps. Each record's reread is
+  bounded by its original byte count plus one EOF probe byte. The client
+  tracks records and releases in reply order so it can validate every
+  continuation. The private filesystem milestone awaits native acceptance at
+  the resulting commit SHA. Workspace and Git integration are next, with
+  product admission still closed. Full Runner acceptance separately requires
+  installed CLI and MCP coverage with both providers and native CI.
+  [Windows filesystem anchors](docs/architecture/windows-platform.md#windows-filesystem-anchors)
+
 - **Windows file anchors read within a caller-supplied byte limit.** Each
   cursor reads through the original held handle at explicit offsets and
   hashes the returned bytes. The initial and terminal guards bind the name

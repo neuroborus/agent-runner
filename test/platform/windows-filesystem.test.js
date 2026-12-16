@@ -1154,6 +1154,175 @@ test(
   },
 );
 
+test(
+  "fake filesystem verification follows the FIFO step machine",
+  { skip: !windowsX64 },
+  async () => {
+    const file = { ...OBSERVATION, links: "1", size: "1" };
+    const options = { maxBytes: 1, links: "single" };
+    const terminal = {
+      type: "chunk",
+      cursor: 9,
+      data: "Bw==",
+      observation: file,
+      digest: createHash("sha256")
+        .update(Buffer.from([7]))
+        .digest("hex"),
+    };
+    const verified = (cursor) => ({ type: "verified", cursor });
+
+    async function withVerifyHost(onRequest, run, { deferRead = false } = {}) {
+      const fake = readyHost((request, host) => {
+        const reply = (fields) =>
+          host.reply(line({ id: request.id, ...fields }));
+        switch (request.type) {
+          case "open":
+            return reply({
+              type: "anchor",
+              anchor: request.id,
+              observation: file,
+            });
+          case "read":
+            if (deferRead) return onRequest(request, reply);
+            return reply(terminal);
+          case "release":
+            return reply({ type: "released" });
+          case "close":
+            reply({ type: "closed" });
+            return host.exit(0);
+          default:
+            return onRequest(request, reply);
+        }
+      });
+      const filesystem = await openWindowsFilesystem({ spawn: fake.spawn });
+      try {
+        await run(filesystem, fake);
+      } finally {
+        await filesystem.close();
+        assert.deepEqual(await filesystem.retired, { verified: true });
+      }
+    }
+
+    async function record(filesystem, name = "file") {
+      const anchor = await filesystem.openFile(`C:\\${name}`);
+      await anchor.read(options);
+      return anchor;
+    }
+
+    await withVerifyHost(
+      (_, reply) => reply(verified(null)),
+      async (filesystem, fake) => {
+        await filesystem.verify();
+        assert.deepEqual(fake.requests, [{ id: 1, type: "verify" }]);
+      },
+    );
+
+    const cases = [
+      ["exact steps", [7, 7, null]],
+      ["missing initial cursor", [null], "protocol"],
+      ["premature null", [7, null], "protocol"],
+      ["extra step", [7, 7, 7], "protocol"],
+      ["changed cursor", [7, 8], "protocol"],
+      ["noninteger cursor", [7, 1.5], "protocol"],
+      ["negative initial cursor", [-1], "protocol"],
+      ["cursor without records", [7], "protocol", false],
+      [
+        "later refusal",
+        [7, 7, { type: "refused", reason: "changed" }],
+        "changed",
+      ],
+      [
+        "fatal failure",
+        [7, { type: "failed", reason: "protocol" }],
+        "protocol",
+      ],
+    ];
+    for (const [label, replies, reason, hasRecord = true] of cases) {
+      let step = 0;
+      await withVerifyHost(
+        (_, reply) => {
+          const value = replies[step++];
+          assert.notEqual(value, undefined, label);
+          reply(
+            value !== null && typeof value === "object"
+              ? value
+              : verified(value),
+          );
+        },
+        async (filesystem, fake) => {
+          if (hasRecord) await record(filesystem);
+          const start = fake.requests.length;
+          if (reason)
+            await assert.rejects(
+              filesystem.verify(),
+              anchorFailure(reason),
+              label,
+            );
+          else await filesystem.verify();
+          assert.deepEqual(
+            fake.requests
+              .slice(start)
+              .map(({ type, cursor }) => [type, cursor]),
+            [
+              ["verify", undefined],
+              ...replies.slice(1).map(() => ["verify-next", 7]),
+            ],
+            label,
+          );
+          assert.equal(fake.killed, reason === "protocol", label);
+        },
+      );
+    }
+
+    let sendRead;
+    let continuations = 0;
+    await withVerifyHost(
+      ({ type }, reply) => {
+        if (type === "read") sendRead = () => reply(terminal);
+        else if (type === "verify") {
+          sendRead();
+          reply(verified(7));
+        } else reply(verified(++continuations === 2 ? null : 7));
+      },
+      async (filesystem) => {
+        const anchor = await filesystem.openFile("C:\\file");
+        await Promise.all([anchor.read(options), filesystem.verify()]);
+        assert.equal(continuations, 2);
+      },
+      { deferRead: true },
+    );
+
+    const firstStep = Promise.withResolvers();
+    continuations = 0;
+    await withVerifyHost(
+      ({ type }, reply) => {
+        if (type === "verify") reply(verified(7));
+        else if (++continuations === 1)
+          firstStep.resolve(() => reply(verified(7)));
+        else reply(verified(null));
+      },
+      async (filesystem, fake) => {
+        const first = await record(filesystem, "first");
+        const second = await record(filesystem, "second");
+        const pending = filesystem.verify();
+        await Promise.all([
+          pending,
+          (async () => {
+            const sendFirstStep = await firstStep.promise;
+            const releases = Promise.all([first.close(), second.close()]);
+            sendFirstStep();
+            await releases;
+          })(),
+        ]);
+        assert.deepEqual(
+          fake.requests.slice(4).map(({ type }) => type),
+          ["verify", "verify-next", "release", "release", "verify-next"],
+        );
+      },
+    );
+  },
+);
+
 const renameRefused = (error) =>
   ["EACCES", "EBUSY", "EPERM"].includes(error?.code);
 
@@ -1669,6 +1838,111 @@ test("Windows reads bound concurrent change", { skip: !windowsX64 }, (t) =>
 );
 
 test(
+  "Windows anchor verification rereads recorded content",
+  { skip: !windowsX64 },
+  (t) =>
+    withAnchorFixture(t, async ({ root, path, start }) => {
+      let continuations = 0;
+      let beforeStep;
+      const filesystem = await start({
+        beforeRequest(type) {
+          if (type === "verify") continuations = 0;
+          if (type === "verify-next") {
+            continuations++;
+            beforeStep?.(continuations);
+          }
+        },
+      });
+      const base = await filesystem.openDirectory(root);
+      const single = (maxBytes) => ({ maxBytes, links: "single" });
+      async function record(name, size, testFault) {
+        writeFileSync(path(name), Buffer.alloc(size));
+        const anchor = await base.openFile(name, { testFault });
+        await anchor.read(single(size));
+        return anchor;
+      }
+
+      async function verifyChanged(expectedSteps, mutateAt, mutate) {
+        beforeStep = (step) => {
+          if (step === mutateAt) mutate();
+        };
+        try {
+          await assert.rejects(filesystem.verify(), anchorFailure("changed"));
+          assert.equal(continuations, expectedSteps);
+        } finally {
+          beforeStep = undefined;
+        }
+      }
+
+      writeFileSync(path("small"), "a");
+      const small = await base.openFile("small");
+      const exact = await record("exact", READ_CHUNK);
+      const large = await record("large", 100_000);
+      await Promise.all([
+        small.read({ maxBytes: 1, links: "any" }),
+        filesystem.verify(),
+      ]);
+      assert.equal(continuations, 7);
+      assert.deepEqual((await small.read(single(1))).bytes, Buffer.from("a"));
+
+      appendFileSync(path("small"), "b");
+      await assert.rejects(small.read(single(2)), anchorFailure("changed"));
+      await verifyChanged(1);
+      await small.close();
+      await exact.close();
+
+      const released = Promise.withResolvers();
+      beforeStep = (step) => {
+        // Forward the first continuation before enqueuing the release.
+        if (step === 1) queueMicrotask(() => released.resolve(large.close()));
+      };
+      await Promise.all([
+        filesystem.verify().then(() => assert.equal(continuations, 2)),
+        released.promise,
+      ]);
+      beforeStep = undefined;
+
+      const empty = await record("empty", 0);
+      await filesystem.verify();
+      assert.equal(continuations, 2);
+      await empty.close();
+
+      const corrupted = await record("corrupted", 1, "verify-bytes");
+      assert.throws(
+        () => renameSync(path("corrupted"), path("renamed")),
+        renameRefused,
+      );
+      await verifyChanged(1);
+      await corrupted.close();
+      const growing = await record("growing", READ_CHUNK + 10, "verify-growth");
+      await verifyChanged(2);
+      assert.equal((await growing.stat()).size, BigInt(READ_CHUNK + 10));
+      await growing.close();
+
+      const appended = await record("appended", 100_000);
+      await verifyChanged(2, 2, () => appendFileSync(path("appended"), "x"));
+      await appended.close();
+      const streamed = await record("streamed", 100_000);
+      await verifyChanged(2, 2, () =>
+        writeFileSync(path("streamed:extra"), "x"),
+      );
+      await streamed.close();
+
+      const first = await record("first", 1);
+      const second = await record("second", 100_000);
+      // The write lands after the first content check, during the second
+      // record. The first record's metadata recheck must still see it.
+      await verifyChanged(4, 3, () => appendFileSync(path("first"), "x"));
+      await first.close();
+      await filesystem.verify();
+      assert.equal(continuations, 3);
+      await second.close();
+      await filesystem.verify();
+      assert.equal(continuations, 0);
+    }),
+);
+
+test(
   "the Windows filesystem host refuses malformed anchor fields before acting",
   { skip: !windowsX64 },
   async (t) => {
@@ -1692,7 +1966,9 @@ test(
       open({ kind: "directory", parent: 1, name: "x" }),
       open({ ...drive, testFault: "share-delete" }),
       open({ ...drive, testFault: "rebound-name" }),
+      open({ ...drive, testFault: "verify-bytes" }),
       line({ id: 1, type: "list-next", cursor: 9 }),
+      line({ id: 1, type: "verify-next", cursor: 9 }),
     ];
     for (let offset = 0; offset < inputs.length; offset += 4) {
       const results = await Promise.allSettled(
