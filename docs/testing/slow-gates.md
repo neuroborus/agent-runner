@@ -39,6 +39,35 @@ repacking or reducing assertions.
 Both the separate package-install command and complete slow still run. An unset
 variable retains fresh candidate assembly for ordinary local validation.
 
+## Audit publication
+
+`test/runner-audit-publication.slow.test.js` owns
+`artifact publication reconciles only proven custody and preserves refused files`.
+The matrix uses real confined replacement and readback to prove prepared-custody
+recovery, inert equal-hash receipts, and safe refusal of edits and substituted
+entries. It retains the separate-watcher race with matching destination identity
+and preserved temporary bytes, delayed notifications at the closing directory
+read, destination disappearance with drift precedence, observer reply handling,
+and unrelated descriptor errors. The refused scenarios preserve the assertion
+that the publisher has issued only the initial rename before testing user edits
+and symlinks.
+
+`test/runner-audit-recovery.slow.test.js` owns
+`interrupted report writes resume accepted discovery and preserve unproven custody`.
+All four variants use real artifact I/O to prove no replay of accepted discovery
+after an owned partial write, substituted temporary, missing writing custody, or
+prepared destination substitute. The three refusals preserve the saved checkpoint,
+publication record and destination bytes.
+
+Run both owners for changes to publication custody or interrupted writes:
+
+```bash
+npm run test:slow -- test/runner-audit-publication.slow.test.js test/runner-audit-recovery.slow.test.js
+```
+
+The [fast publication witnesses](runner.md#audit-composition) cover focused failure
+and policy contracts.
+
 ## Audit recovery
 
 Slow `test/runner-audit-recovery.slow.test.js` owns actual cold journal reloads

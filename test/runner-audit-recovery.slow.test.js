@@ -26,6 +26,7 @@ import {
   complete,
   decision,
   finding,
+  fixture as publicationFixture,
   recheck,
   withLegacyOverlap,
 } from "../pipelines/audit/test/support/index.js";
@@ -2118,3 +2119,130 @@ for (const sourceScope of ["directory", "git"]) {
     assert.equal(f.probes.length, probes);
   });
 }
+
+test("interrupted report writes resume accepted discovery and preserve unproven custody", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "audit-write-recovery-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const variant of [
+    "owned partial write",
+    "substituted temporary",
+    "missing writing custody",
+    "prepared destination substitute",
+  ]) {
+    await t.test(variant, async () => {
+      const projectPath = join(root, variant.replaceAll(" ", "-"));
+      await mkdir(projectPath);
+      const path = join(projectPath, "audit.md");
+      const temporaryPath = join(projectPath, ".audit.md.tmp");
+      const f = publicationFixture([READY, complete()]);
+      f.run().taskPath = projectPath;
+      const prepared = variant === "prepared destination substitute";
+      let writes = 0;
+      let renames = 0;
+      const workspace = createWorkspaceService({
+        fileSystem: {
+          ...filesystem,
+          async rename(...args) {
+            if (prepared && ++renames === 2)
+              throw new Error("Interrupted report rename");
+            return filesystem.rename(...args);
+          },
+          async open(candidate, flags, ...args) {
+            const handle = await filesystem.open(candidate, flags, ...args);
+            if (
+              !candidate.endsWith("/.audit.md.tmp") ||
+              !(
+                flags === "wx" ||
+                (typeof flags === "number" && flags & constants.O_WRONLY)
+              )
+            )
+              return handle;
+            return {
+              stat: (...values) => handle.stat(...values),
+              truncate: (...values) => handle.truncate(...values),
+              sync: () => handle.sync(),
+              close: () => handle.close(),
+              async writeFile(content) {
+                assert.equal(
+                  f.run().pipelineState.publication.temporary.phase,
+                  "writing",
+                );
+                if (!prepared && ++writes === 2) {
+                  await handle.writeFile(content.slice(0, 12));
+                  throw new Error("Interrupted temporary write");
+                }
+                return handle.writeFile(content);
+              },
+            };
+          },
+        },
+      });
+      f.runtime.workspace.reportArtifact = async (request, options) =>
+        workspace.reportArtifact(
+          {
+            inspection: await workspace.inspect({
+              workspacePath: projectPath,
+              artifactPaths: [path, temporaryPath],
+              stateRoot: join(root, "state"),
+            }),
+            ...request,
+          },
+          options,
+        );
+      await assert.rejects(f.executePublic(), {
+        code: "ERR_WORKSPACE_INSPECTION",
+      });
+      const saved = structuredClone(f.run());
+      assert.equal(saved.pipelineState.history.length, 1);
+      assert.equal(saved.pipelineState.history[0].outcome, "clean");
+      assert.equal(
+        saved.pipelineState.publication.temporary.phase,
+        prepared ? "prepared" : "writing",
+      );
+      assert.equal(saved.pipelineState.publication.pending.complete, true);
+      const partial = await readFile(temporaryPath, "utf8");
+      const original = await readFile(path, "utf8");
+      assert.match(original, /In progress/u);
+      if (variant === "substituted temporary") {
+        const replacement = join(projectPath, "replacement.md");
+        await writeFile(replacement, partial);
+        await rename(replacement, temporaryPath);
+      } else if (variant === "missing writing custody") {
+        await rm(temporaryPath);
+      } else if (prepared) {
+        const replacement = join(projectPath, "replacement.md");
+        await writeFile(replacement, partial);
+        await rename(replacement, path);
+      }
+      const destination = await readFile(path, "utf8");
+      const result = await f.executePublic();
+      assert.equal(f.calls.length, 2, "Accepted model work must not replay");
+      if (variant === "owned partial write") {
+        assert.equal(result.pipelineState.workflowState, "DONE");
+        assert.equal(result.pipelineState.publication.temporary, null);
+        assert.match(await readFile(path, "utf8"), /\*\*Status:\*\* Complete/u);
+        await assert.rejects(filesystem.stat(temporaryPath), {
+          code: "ENOENT",
+        });
+        return;
+      }
+      assert.equal(result.pause.reason, "audit_report_temporary_conflict");
+      assert.equal(result.pause.resumeState, saved.pipelineState.workflowState);
+      assert.deepEqual(
+        result.pipelineState.publication,
+        saved.pipelineState.publication,
+      );
+      assert.equal(await readFile(path, "utf8"), destination);
+      if (variant === "missing writing custody")
+        await assert.rejects(filesystem.stat(temporaryPath), {
+          code: "ENOENT",
+        });
+      else assert.equal(await readFile(temporaryPath, "utf8"), partial);
+      assert.deepEqual(auditPipeline.projections.pause(result).nextActions, []);
+      assert.throws(
+        () => auditPipeline.validateResumeAction(result, null),
+        /temporary custody cannot be verified/u,
+      );
+    });
+  }
+});
