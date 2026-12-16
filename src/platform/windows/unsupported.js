@@ -1,13 +1,7 @@
 // Fail-closed Windows implementations of the native adapter surface. Each keeps
 // its interface's result contract and never touches a caller-supplied path,
 // launcher, spawner, process callback, probe or operation.
-import { hostname } from "node:os";
-
 import { createOwnershipDiagnostic } from "../ownership-diagnostic.js";
-import {
-  parseWindowsBootId,
-  readProcessIdentity,
-} from "./process-facts/index.js";
 
 function ownedError(message, code, site) {
   return Object.assign(new Error(message), {
@@ -43,10 +37,6 @@ export function assertOwnedLaunchAvailable() {
     "ERR_OWNED_LAUNCH_UNAVAILABLE",
     "launcher-setup",
   );
-}
-
-export function spawnOwnedProcess() {
-  throw launchUnavailable();
 }
 
 export function resolveOwnedProcessLauncher() {
@@ -107,59 +97,4 @@ export function resolveIsolationLauncher() {
 
 export function createIsolatedCommand() {
   throw new Error("Command isolation is unavailable on Windows.");
-}
-
-// A previous-boot claim is proven only by same-host, in-scope format-1 boot
-// evidence on both sides that differs in build or boot sequence.
-async function provenPreviousBoot(owner, { hostName, readCurrentIdentity }) {
-  if (owner.hostname !== hostName) return false;
-  const recorded = parseWindowsBootId(owner.processIdentity?.bootId);
-  if (recorded === null) return false;
-  let current;
-  try {
-    current = parseWindowsBootId((await readCurrentIdentity())?.bootId);
-  } catch {
-    // A failed read is unavailable current evidence.
-    return false;
-  }
-  return (
-    current !== null &&
-    (current.build !== recorded.build ||
-      current.bootSequence !== recorded.bootSequence)
-  );
-}
-
-// Windows never registers or signals an owned process. Only an absent or a
-// proven previous-boot owner is reconciled; descendants of a dead owner and
-// any other owner remain unverifiable.
-export async function terminateOwnedProcess(
-  _pid,
-  inspect,
-  {
-    hostName = hostname(),
-    readCurrentIdentity = () => readProcessIdentity(process.pid),
-  } = {},
-) {
-  const owner = await inspect();
-  if (owner === null) return;
-  if (owner.previousBoot === true) {
-    if (await provenPreviousBoot(owner, { hostName, readCurrentIdentity }))
-      return;
-    throw ownedError(
-      "Owned execution process boot evidence is unverifiable.",
-      "ERR_EXECUTION_PROCESS_UNVERIFIABLE",
-      "recovery-identity",
-    );
-  }
-  if (owner.status === "dead")
-    throw ownedError(
-      "Owned execution process descendants are unverifiable.",
-      "ERR_EXECUTION_PROCESS_UNVERIFIABLE",
-      "recovery-inspection",
-    );
-  throw ownedError(
-    "Owned execution process cannot be safely terminated.",
-    "ERR_EXECUTION_PROCESS_UNVERIFIABLE",
-    "recovery-identity",
-  );
 }

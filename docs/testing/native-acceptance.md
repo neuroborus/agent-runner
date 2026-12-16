@@ -182,6 +182,50 @@ Both native cases must pass on the verified host. A skip, unavailable identity,
 acceptance. Linux skips and the earlier launcher result earn no credit for
 this reviewed source. An unrun case stays NOT_RUN.
 
+## Windows owned-process acceptance
+
+After the reviewed local commit, the supervising operator records the accepted
+commit SHA and uses an authorized Windows checkout at that exact revision. From
+the checkout root, check the following before running either suite:
+
+```bash
+git rev-parse HEAD
+git status --porcelain
+node -p "process.version + ' ' + process.platform + ' ' + process.arch"
+```
+
+HEAD must equal the recorded SHA and the porcelain output must be empty. Use
+the same Node executable throughout. It must report a `v24` version, `win32` and
+`x64`. Record the processor architecture and OS build with the
+[existing native commands](#windows-process-identity-and-job-object-launcher-acceptance).
+Every processor architecture must be `9` and the OS build must be in
+`SUPPORTED_BOOT_BUILDS`. Withhold acceptance and skip the suites if any
+preflight requirement fails.
+
+Run the two suites directly from the repository root:
+
+```bash
+node --test --test-reporter=spec test/platform/windows-adapter.test.js test/platform/windows-job.test.js
+```
+
+Required passes include all of the following:
+
+- `owned Windows process exits normally after verified registration` and
+  `owned Windows registration mismatch or denial never releases`.
+- Adapter fake-host cases for cancellation during registration, the release
+  gate, release refusal with settlement, and rejected registration.
+- `owned Windows termination retires a released tree with descendants` and
+  `a Windows Job Object withholds, releases and retires its payload`, including
+  its custody identity checks.
+- Adapter and launcher fake-host cases for uncertain retirement.
+- `Windows x64 build 26300 returns repeatable process identities within one boot`.
+
+ACCEPT requires successful preflight, zero failures, and only the intentional
+skips for the launcher and owned-launch off-Windows-x64 refusals and
+`non-Windows hosts keep the Linux adapter`. Any failure or other skip is
+REJECT. Report a retained fixture as unproven retirement and leave it in place.
+An unrun procedure is NOT_RUN. Report pass or fail without connection data.
+
 ## Live providers
 
 Live provider tests remain opt-in as described in the repository README. Normal

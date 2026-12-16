@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import { EventEmitter, once } from "node:events";
-import { hostname } from "node:os";
+import { watch } from "node:fs";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { hostname, tmpdir } from "node:os";
+import { basename, join } from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 
@@ -9,9 +13,26 @@ import { selectPlatformHost } from "../../src/platform/host.js";
 import * as platform from "../../src/platform/index.js";
 import * as linux from "../../src/platform/linux/index.js";
 import * as windows from "../../src/platform/windows/index.js";
+import { launchJobProcess } from "../../src/platform/windows/job-launch.js";
+import { createWindowsOwnedProcesses } from "../../src/platform/windows/owned-process.js";
 import * as facts from "../../src/platform/windows/process-facts/index.js";
-import { IDENTITY_SCRIPT } from "../../src/platform/windows/process-facts/powershell.js";
+import {
+  IDENTITY_SCRIPT,
+  resolveWindowsDirectory,
+} from "../../src/platform/windows/process-facts/powershell.js";
+import {
+  inspectProcessOwner,
+  readProcessIdentity,
+  verifyRegistrationIdentity,
+} from "../../src/state/process-owner.js";
 import { validateProcessIdentity } from "../../src/state/validation.js";
+
+import {
+  createFakeJobHost,
+  custodyFrame,
+  line,
+  primaryReceipt,
+} from "./windows-job-host.js";
 
 const windowsX64 = process.platform === "win32" && process.arch === "x64";
 const expectedWindowsBuild = 26300;
@@ -424,6 +445,7 @@ test("Windows termination reconciles only absent or proven previous-boot owners"
   const identity = (bootSequence) =>
     facts.windowsProcessIdentity({ build, bootSequence, creationTime: "100" });
   const previous = (processIdentity, host = hostname()) => ({
+    pid: 1,
     status: "live",
     previousBoot: true,
     hostname: host,
@@ -453,7 +475,16 @@ test("Windows termination reconciles only absent or proven previous-boot owners"
     ],
     [previous(identity(1)), null],
     [previous(identity(2))],
-    [{ status: "live", previousBoot: true }],
+    [{ pid: 1, status: "live", previousBoot: true }],
+    [{ ...previous(identity(1)), pid: 2 }],
+    [
+      {
+        ...previous({
+          bootId: `00000001-${outsideBuild}-0000-0000-000000000001`,
+        }),
+        status: "dead",
+      },
+    ],
   ])
     await assert.rejects(
       terminate(owner, current),
@@ -468,12 +499,12 @@ test("Windows termination reconciles only absent or proven previous-boot owners"
     owned("ERR_EXECUTION_PROCESS_UNVERIFIABLE", "recovery-identity"),
   );
   await assert.rejects(
-    windows.terminateOwnedProcess(1, async () => ({ status: "dead" })),
+    windows.terminateOwnedProcess(1, async () => ({ pid: 1, status: "dead" })),
     owned("ERR_EXECUTION_PROCESS_UNVERIFIABLE", "recovery-inspection"),
   );
   for (const status of ["live", "replaced", "unverifiable"])
     await assert.rejects(
-      windows.terminateOwnedProcess(1, async () => ({ status })),
+      windows.terminateOwnedProcess(1, async () => ({ pid: 1, status })),
       owned("ERR_EXECUTION_PROCESS_UNVERIFIABLE", "recovery-identity"),
     );
 });
@@ -486,5 +517,947 @@ test(
       assert.equal(platform[name], value, name);
     assert.equal(platform.PROCESS_GROUPS_AVAILABLE, true);
     assert.equal(platform.assertOwnedLaunchAvailable(), undefined);
+  },
+);
+
+test("Windows owned launches reject unsupported options before abort or launch", (t) => {
+  const launch = t.mock.fn();
+  const onProcess = t.mock.fn();
+  const { spawnOwnedProcess } = createWindowsOwnedProcesses({ launch });
+  const signal = AbortSignal.abort(new Error("Already aborted."));
+  for (const invalid of [
+    { stdio: undefined },
+    { stdio: "pipe" },
+    { stdio: ["ignore", "pipe", "ignore"] },
+    { ownershipMode: "namespaced" },
+    { onProcess: undefined },
+    { onProcess: true },
+    { extra: true },
+  ]) {
+    const options = { stdio: "ignore", onProcess, signal, ...invalid };
+    if (options.stdio === undefined) delete options.stdio;
+    if (options.onProcess === undefined) delete options.onProcess;
+    assert.throws(
+      () => spawnOwnedProcess(process.execPath, [], options),
+      owned("ERR_EXECUTION_PROCESS_UNVERIFIABLE", "launcher-setup"),
+    );
+  }
+  assert.equal(launch.mock.callCount(), 0);
+  assert.equal(onProcess.mock.callCount(), 0);
+});
+
+test("Windows owned launches preserve the pre-aborted reason", (t) => {
+  const launch = t.mock.fn();
+  const onProcess = t.mock.fn();
+  const reason = new Error("Cancelled before launch.");
+  const { spawnOwnedProcess } = createWindowsOwnedProcesses({ launch });
+  assert.throws(
+    () =>
+      spawnOwnedProcess(process.execPath, [], {
+        signal: AbortSignal.abort(reason),
+        stdio: "ignore",
+        onProcess,
+      }),
+    (error) => error === reason,
+  );
+  assert.equal(launch.mock.callCount(), 0);
+  assert.equal(onProcess.mock.callCount(), 0);
+});
+
+test(
+  "Windows owned launches with valid options refuse off Windows x64",
+  { skip: windowsX64 },
+  (t) => {
+    const launch = t.mock.fn();
+    const onProcess = t.mock.fn();
+    const { spawnOwnedProcess } = createWindowsOwnedProcesses({ launch });
+    assert.throws(
+      () =>
+        spawnOwnedProcess(process.execPath, [], { stdio: "ignore", onProcess }),
+      owned("ERR_EXECUTION_PROCESS_UNVERIFIABLE", "launcher-setup"),
+    );
+    assert.equal(launch.mock.callCount(), 0);
+    assert.equal(onProcess.mock.callCount(), 0);
+  },
+);
+
+const unverifiableAt = (site) =>
+  owned("ERR_EXECUTION_PROCESS_UNVERIFIABLE", site);
+function fakeWindowsTest(name, run) {
+  test(name, { skip: !windowsX64, timeout: 30_000 }, run);
+}
+
+const releasedFrame = line({ type: "released" });
+const exitedFrame = line({ type: "exited" });
+
+function fakeWindowsAdapter(t) {
+  const cwd = resolveWindowsDirectory();
+  const pending = new Set();
+  t.after(async () => {
+    await Promise.all([...pending].map((close) => close()));
+  });
+
+  let launch;
+  const adapter = createWindowsOwnedProcesses({
+    launch: (...args) => launch(...args),
+  });
+  function start({
+    frame = custodyFrame(),
+    sendCustody = (reply) => reply(line(frame)),
+    onProcess,
+    signal,
+    observeRelease = false,
+  } = {}) {
+    const commands = new Map(
+      ["ready", "release", "stop"].map((command) => [
+        command,
+        Promise.withResolvers(),
+      ]),
+    );
+    let finishHost;
+    const fake = createFakeJobHost((command, reply, finish) => {
+      if (command === null) {
+        finishHost = finish;
+        reply(line({ type: "ready" }));
+      }
+      commands.get(command)?.resolve({ reply, finish });
+      if (command === "ready") sendCustody(reply, finish);
+    });
+    let launched;
+    let release;
+    launch = (file, args, options) => {
+      launched = launchJobProcess(file, args, {
+        ...options,
+        spawn: fake.spawn,
+      });
+      if (!observeRelease) return launched;
+      return launched.then((job) => {
+        release = t.mock.fn(job.release);
+        return Object.create(job, { release: { value: release } });
+      });
+    };
+    const calls = [];
+    let owner;
+    const child = adapter.spawnOwnedProcess(join(cwd, "tool.exe"), [], {
+      cwd,
+      env: {},
+      signal,
+      stdio: ["ignore", "ignore", "ignore"],
+      onProcess(pid, proof, gate) {
+        calls.push([pid, child.ownedRetirement]);
+        if (pid !== null)
+          owner = {
+            pid,
+            hostname: hostname(),
+            processIdentity: proof.processIdentity,
+            status: "live",
+          };
+        return onProcess?.(pid, proof, gate);
+      },
+    });
+    const close = async () => {
+      child.kill();
+      finishHost?.();
+      await child.ownedCompletion.catch(() => {});
+    };
+    pending.add(close);
+    void child.ownedCompletion.then(
+      () => pending.delete(close),
+      () => pending.delete(close),
+    );
+    return {
+      child,
+      fake,
+      calls,
+      launched,
+      get owner() {
+        return owner;
+      },
+      get release() {
+        return release;
+      },
+      command: (name) =>
+        Promise.race([
+          commands.get(name).promise,
+          child.ownedCompletion.then(() =>
+            assert.fail(`Missing ${name} command.`),
+          ),
+        ]),
+      receipt({
+        exitCode = 0x4a4f4221,
+        exitedBeforeStop = false,
+        ...overrides
+      } = {}) {
+        return {
+          ...primaryReceipt({
+            pid: frame.pid,
+            exitCode,
+            exitedBeforeStop,
+          }),
+          ...overrides,
+        };
+      },
+    };
+  }
+  const terminate = (owner, inspect = async () => owner) =>
+    adapter.terminateOwnedProcess(owner.pid, inspect);
+  return { terminate, start };
+}
+
+fakeWindowsTest(
+  "Windows host close after release retains containment and leaves the owner",
+  async (t) => {
+    const adapter = fakeWindowsAdapter(t);
+    const launch = adapter.start();
+    const { reply, finish } = await launch.command("release");
+    reply(releasedFrame);
+    finish();
+
+    await assert.rejects(
+      launch.child.ownedCompletion,
+      unverifiableAt("parent-invalid-frame"),
+    );
+    assert.equal(launch.child.ownedContainmentRetained, true);
+    assert.deepEqual(launch.calls, [[launch.owner.pid, null]]);
+    await assert.rejects(
+      adapter.terminate(launch.owner),
+      unverifiableAt("recovery-identity"),
+    );
+  },
+);
+
+fakeWindowsTest(
+  "Windows failed wait clears a retired owner but still rejects completion",
+  async (t) => {
+    const adapter = fakeWindowsAdapter(t);
+    const launch = adapter.start();
+    const { reply } = await launch.command("release");
+    reply(releasedFrame);
+    const terminating = adapter.terminate(launch.owner);
+    const { finish } = await launch.command("stop");
+    const receipt = launch.receipt({ exitCode: 0, exitedBeforeStop: true });
+    finish(
+      line({ type: "failed", stage: "wait", error: 6, retirement: receipt }),
+    );
+
+    const job = await launch.launched;
+    const error = await job.settled.catch((error) => error);
+    assert.equal(error.code, "ERR_WINDOWS_JOB_SETUP");
+    assert.equal(error.stage, "wait");
+    await assert.rejects(
+      launch.child.ownedCompletion,
+      (cause) => cause === error,
+    );
+    await terminating;
+    assert.deepEqual(launch.child.ownedRetirement, receipt);
+    assert.deepEqual(launch.calls, [
+      [launch.owner.pid, null],
+      [null, receipt],
+    ]);
+  },
+);
+
+fakeWindowsTest(
+  "Windows launch rejection before custody records only the launcher evidence",
+  async (t) => {
+    const adapter = fakeWindowsAdapter(t);
+    const retired = primaryReceipt({
+      exitCode: 0x4a4f4221,
+      exitedBeforeStop: false,
+    });
+    retired.resume = "not-attempted";
+
+    for (const [result, code] of [
+      [{ type: "failed", stage: "custody", error: 6, retirement: retired }, 0],
+      [
+        {
+          type: "unsettled",
+          stage: "custody",
+          reason: "unsignaled-member",
+          resume: "not-attempted",
+        },
+        1,
+      ],
+    ]) {
+      const launch = adapter.start({
+        sendCustody: (_reply, finish) => finish(line(result), { code }),
+      });
+      const error = await launch.launched.catch((error) => error);
+      await assert.rejects(
+        launch.child.ownedCompletion,
+        (cause) => cause === error,
+      );
+      assert.equal(error.stage, "custody");
+      assert.deepEqual(launch.calls, []);
+      assert.equal(launch.child.ownedPayloadRequested, false);
+      if (code === 0) {
+        assert.equal(error.code, "ERR_WINDOWS_JOB_SETUP");
+        assert.deepEqual(launch.child.ownedRetirement, retired);
+        assert.equal(launch.child.ownedContainmentRetained, false);
+      } else {
+        assert.ok(unverifiableAt("parent-missing-descendant-proof")(error));
+        assert.equal(error.reason, "unsignaled-member");
+        assert.equal(launch.child.ownedRetirement, null);
+        assert.equal(launch.child.ownedContainmentRetained, true);
+      }
+    }
+  },
+);
+
+fakeWindowsTest(
+  "Windows abort before custody retires without registering",
+  async (t) => {
+    const controller = new AbortController();
+    const reason = new Error("Cancelled before custody.");
+    const launch = fakeWindowsAdapter(t).start({
+      sendCustody: () => {},
+      signal: controller.signal,
+    });
+    const { reply } = await launch.command("ready");
+    controller.abort(reason);
+    reply(line(custodyFrame()));
+    const { finish } = await launch.command("stop");
+    const receipt = launch.receipt({ resume: "not-attempted" });
+    finish(line({ type: "settled", ...receipt }));
+
+    await assert.rejects(
+      launch.child.ownedCompletion,
+      (error) => error === reason,
+    );
+    assert.deepEqual(launch.calls, []);
+    assert.deepEqual(launch.child.ownedRetirement, receipt);
+    assert.equal(launch.child.ownedPayloadRequested, false);
+  },
+);
+
+fakeWindowsTest(
+  "Windows cancellation during registration awaits late acknowledgement before clearing",
+  async (t) => {
+    const controller = new AbortController();
+    const registering = Promise.withResolvers();
+    const acknowledged = Promise.withResolvers();
+    const launch = fakeWindowsAdapter(t).start({
+      signal: controller.signal,
+      onProcess(pid, _proof, gate) {
+        if (pid !== null) {
+          registering.resolve(gate);
+          return acknowledged.promise;
+        }
+      },
+    });
+    const receipt = launch.receipt({ resume: "not-attempted" });
+    try {
+      const { canRelease } = await registering.promise;
+      assert.equal(canRelease(), true);
+      controller.abort(new Error("Cancelled during registration."));
+      assert.equal(canRelease(), false);
+      const { finish } = await launch.command("stop");
+      finish(line({ type: "settled", ...receipt }));
+      const job = await launch.launched;
+      await job.settled;
+      assert.deepEqual(launch.calls, [[launch.owner.pid, null]]);
+    } finally {
+      acknowledged.resolve();
+    }
+    assert.deepEqual(await launch.child.ownedCompletion, {
+      outcome: { type: "close", exitCode: null, signal: null },
+      descendantsStopped: false,
+      retirement: receipt,
+    });
+    assert.deepEqual(launch.calls, [
+      [launch.owner.pid, null],
+      [null, receipt],
+    ]);
+    assert.equal(launch.fake.commands.includes("release"), false);
+  },
+);
+
+fakeWindowsTest(
+  "Windows stdout failure closes the release gate during registration",
+  async (t) => {
+    const registering = Promise.withResolvers();
+    const acknowledged = Promise.withResolvers();
+    const launch = fakeWindowsAdapter(t).start({
+      onProcess(_pid, _proof, gate) {
+        registering.resolve(gate);
+        return acknowledged.promise;
+      },
+    });
+    try {
+      const { canRelease } = await registering.promise;
+      assert.equal(canRelease(), true);
+      launch.fake.host.stdout.emit("error", new Error("Lost receipt channel."));
+      assert.equal(canRelease(), false);
+      const { finish } = await launch.command("stop");
+      finish();
+    } finally {
+      acknowledged.resolve();
+    }
+    await assert.rejects(
+      launch.child.ownedCompletion,
+      unverifiableAt("parent-invalid-frame"),
+    );
+    assert.equal(launch.fake.commands.includes("release"), false);
+    assert.equal(launch.child.ownedPayloadRequested, false);
+    assert.equal(launch.child.ownedContainmentRetained, true);
+    assert.deepEqual(launch.calls, [[launch.owner.pid, null]]);
+  },
+);
+
+fakeWindowsTest(
+  "Windows release refusal during retirement yields to proven settlement",
+  async (t) => {
+    const launch = fakeWindowsAdapter(t).start({ observeRelease: true });
+    const { reply } = await launch.command("release");
+    assert.equal(launch.child.ownedPayloadRequested, true);
+    launch.child.kill();
+    launch.child.kill();
+    await assert.rejects(launch.release.mock.calls[0].result, {
+      code: "ERR_WINDOWS_JOB_STATE",
+      reason: "retiring",
+    });
+    const { finish } = await launch.command("stop");
+    reply(releasedFrame);
+    const receipt = launch.receipt();
+    finish(line({ type: "settled", ...receipt }));
+
+    assert.deepEqual((await launch.child.ownedCompletion).retirement, receipt);
+    assert.equal(launch.child.ownedPayloadRequested, true);
+    assert.equal(
+      launch.fake.commands.filter((command) => command === "stop").length,
+      1,
+    );
+    assert.deepEqual(launch.calls, [
+      [launch.owner.pid, null],
+      [null, receipt],
+    ]);
+  },
+);
+
+fakeWindowsTest(
+  "Windows lost release acknowledgement preserves read-only submission evidence",
+  async (t) => {
+    const adapter = fakeWindowsAdapter(t);
+    const launch = adapter.start();
+    const { finish } = await launch.command("release");
+    finish();
+
+    await assert.rejects(
+      launch.child.ownedCompletion,
+      unverifiableAt("parent-invalid-frame"),
+    );
+    assert.equal(launch.child.ownedPayloadRequested, true);
+    assert.equal(launch.child.ownedContainmentRetained, true);
+    assert.throws(() => {
+      launch.child.ownedRetirement = launch.receipt();
+    }, TypeError);
+    assert.equal(launch.child.ownedRetirement, null);
+    await assert.rejects(
+      adapter.terminate(launch.owner),
+      unverifiableAt("recovery-identity"),
+    );
+  },
+);
+
+fakeWindowsTest(
+  "Windows failed release clears registration and preserves error precedence",
+  async (t) => {
+    const adapter = fakeWindowsAdapter(t);
+    const clearError = new Error("Durable clear failed.");
+    for (const clearFails of [false, true]) {
+      const launch = adapter.start({
+        onProcess(pid) {
+          if (pid === null && clearFails) throw clearError;
+        },
+      });
+      const { finish } = await launch.command("release");
+      const receipt = launch.receipt({ resume: "uncertain" });
+      finish(
+        line({
+          type: "failed",
+          stage: "release",
+          error: 6,
+          retirement: receipt,
+        }),
+      );
+
+      const job = await launch.launched;
+      const failure = await job.settled.catch((error) => error);
+      assert.equal(failure.code, "ERR_WINDOWS_JOB_SETUP");
+      assert.equal(failure.stage, "release");
+      await assert.rejects(
+        launch.child.ownedCompletion,
+        (error) => error === (clearFails ? clearError : failure),
+      );
+      assert.equal(launch.child.ownedPayloadRequested, true);
+      assert.equal(launch.child.ownedContainmentRetained, false);
+      assert.deepEqual(launch.child.ownedRetirement, receipt);
+      assert.deepEqual(launch.calls, [
+        [launch.owner.pid, null],
+        [null, receipt],
+      ]);
+      if (clearFails)
+        for (let retry = 0; retry < 2; retry += 1)
+          await adapter.terminate(launch.owner);
+    }
+  },
+);
+
+fakeWindowsTest(
+  "Windows registration rejection immediately retires and preserves the original error",
+  async (t) => {
+    const adapter = fakeWindowsAdapter(t);
+    const registrationError = new Error("Durable registration failed.");
+    for (const proven of [true, false]) {
+      const launch = adapter.start({
+        frame: custodyFrame(proven ? 123 : 124),
+        onProcess() {
+          throw registrationError;
+        },
+      });
+      const { finish } = await launch.command("stop");
+      const receipt = launch.receipt({ resume: "not-attempted" });
+      const terminating = proven
+        ? null
+        : assert.rejects(
+            adapter.terminate(launch.owner),
+            unverifiableAt("parent-missing-descendant-proof"),
+          );
+      if (proven) finish(line({ type: "settled", ...receipt }));
+      else
+        finish(
+          line({
+            type: "unsettled",
+            stage: "stop",
+            reason: "unsignaled-member",
+            resume: "not-attempted",
+          }),
+          { code: 1 },
+        );
+
+      await assert.rejects(
+        launch.child.ownedCompletion,
+        (error) => error === registrationError,
+      );
+      assert.deepEqual(launch.child.ownedRetirement, proven ? receipt : null);
+      assert.equal(launch.child.ownedContainmentRetained, !proven);
+      assert.equal(launch.fake.commands.includes("release"), false);
+      assert.deepEqual(launch.calls, [[launch.owner.pid, null]]);
+      if (proven) await adapter.terminate(launch.owner);
+      else await terminating;
+    }
+  },
+);
+
+fakeWindowsTest(
+  "Windows successful clears cannot evict a retained receipt",
+  async (t) => {
+    const adapter = fakeWindowsAdapter(t);
+    const clearError = new Error("Durable clear failed.");
+    let retainedOwner;
+    for (let index = 0; index <= 64; index += 1) {
+      const launch = adapter.start({
+        frame: custodyFrame(
+          123 + index,
+          String(133000000000000000n + BigInt(index)),
+        ),
+        onProcess(pid) {
+          if (pid === null && index === 0) throw clearError;
+        },
+      });
+      const { reply } = await launch.command("release");
+      reply(releasedFrame + exitedFrame);
+      const { finish } = await launch.command("stop");
+      const receipt = launch.receipt({ exitCode: 0, exitedBeforeStop: true });
+      finish(line({ type: "settled", ...receipt }));
+
+      if (index === 0) {
+        await assert.rejects(
+          launch.child.ownedCompletion,
+          (error) => error === clearError,
+        );
+        retainedOwner = launch.owner;
+      } else await launch.child.ownedCompletion;
+      assert.equal(
+        launch.child.ownedRetirement.members[0].pid,
+        launch.owner.pid,
+      );
+    }
+    await adapter.terminate(retainedOwner);
+  },
+);
+
+fakeWindowsTest(
+  "Windows termination rereads an owner inspected before the durable clear",
+  async (t) => {
+    const adapter = fakeWindowsAdapter(t);
+    let record;
+    const launch = adapter.start({
+      onProcess(pid) {
+        if (pid === null) record = null;
+      },
+    });
+    const { reply } = await launch.command("release");
+    reply(releasedFrame);
+    const inspected = Promise.withResolvers();
+    let inspections = 0;
+    record = launch.owner;
+    const terminating = adapter.terminate(launch.owner, async () => {
+      inspections += 1;
+      const observed = record;
+      if (inspections === 1) {
+        inspected.resolve();
+        await launch.child.ownedCompletion;
+      }
+      return observed;
+    });
+    await inspected.promise;
+    reply(exitedFrame);
+    const { finish } = await launch.command("stop");
+    finish(
+      line({
+        type: "settled",
+        ...launch.receipt({ exitCode: 0, exitedBeforeStop: true }),
+      }),
+    );
+    await terminating;
+    assert.equal(inspections, 2);
+
+    const stillRecorded = t.mock.fn(async () => launch.owner);
+    await assert.rejects(
+      adapter.terminate(launch.owner, stillRecorded),
+      unverifiableAt("recovery-identity"),
+    );
+    assert.equal(stillRecorded.mock.callCount(), 2);
+  },
+);
+
+fakeWindowsTest(
+  "Windows settlement reports incomplete or stopped descendants",
+  async (t) => {
+    const adapter = fakeWindowsAdapter(t);
+    for (const [memberExited, evidence, descendantsStopped] of [
+      [false, {}, true],
+      [true, { truncated: true, unverified: 1 }, true],
+      [true, { totalProcesses: 3 }, true],
+      [true, {}, false],
+    ]) {
+      const launch = adapter.start();
+      const { reply } = await launch.command("release");
+      reply(releasedFrame + exitedFrame);
+      const { finish } = await launch.command("stop");
+      const receipt = launch.receipt({
+        exitCode: 0,
+        exitedBeforeStop: true,
+        totalProcesses: 2,
+        ...evidence,
+      });
+      receipt.members.push({
+        ...receipt.members[0],
+        pid: launch.owner.pid + 1,
+        id: 1,
+        exitedBeforeStop: memberExited,
+        exitCode: memberExited ? 0 : receipt.terminationCode,
+      });
+      finish(line({ type: "settled", ...receipt }));
+      assert.deepEqual(await launch.child.ownedCompletion, {
+        outcome: { type: "close", exitCode: 0, signal: null },
+        descendantsStopped,
+        retirement: receipt,
+      });
+    }
+  },
+);
+
+function differentGeneration(owner) {
+  return {
+    ...owner,
+    processIdentity: {
+      ...owner.processIdentity,
+      startTicks: String(BigInt(owner.processIdentity.startTicks) + 1n),
+    },
+  };
+}
+
+fakeWindowsTest(
+  "Windows termination leaves foreign and reused PID generations untouched",
+  async (t) => {
+    const adapter = fakeWindowsAdapter(t);
+    const original = adapter.start({ frame: custodyFrame(123) });
+    const unrelated = adapter.start({ frame: custodyFrame(124) });
+    for (const launch of [original, unrelated]) {
+      const { reply } = await launch.command("release");
+      reply(releasedFrame);
+    }
+
+    const stale = differentGeneration(original.owner);
+    for (const [first, current] of [
+      [{ ...original.owner, hostname: `${hostname()}-foreign` }],
+      [stale],
+      [stale, unrelated.owner],
+    ]) {
+      let calls = 0;
+      await assert.rejects(
+        adapter.terminate(original.owner, async () =>
+          ++calls === 1 ? first : (current ?? first),
+        ),
+        unverifiableAt("recovery-identity"),
+      );
+      assert.equal(calls, 2);
+      assert.equal(original.fake.commands.includes("stop"), false);
+      assert.equal(unrelated.fake.commands.includes("stop"), false);
+    }
+    for (const launch of [original, unrelated]) {
+      const terminating = adapter.terminate(launch.owner);
+      const { finish } = await launch.command("stop");
+      finish(line({ type: "settled", ...launch.receipt() }));
+      await terminating;
+      assert.equal((await launch.child.ownedCompletion).outcome.exitCode, null);
+    }
+  },
+);
+
+function nativeWindowsTest(name, run) {
+  test(name, { skip: process.platform !== "win32", timeout: 120_000 }, run);
+}
+
+async function nativeFixture(t) {
+  const windowsDirectory = resolveWindowsDirectory();
+  const fixture = await mkdtemp(join(tmpdir(), "agent-runner-windows-owned-"));
+  const file = join(
+    windowsDirectory,
+    "System32",
+    "WindowsPowerShell",
+    "v1.0",
+    "powershell.exe",
+  );
+  const nonce = randomBytes(16).toString("hex");
+  const effect = join(fixture, "effect.txt");
+  const launches = [];
+  t.after(async () => {
+    for (const child of launches) child.kill();
+    const settled = await Promise.allSettled(
+      launches.map((child) => child.ownedCompletion),
+    );
+    // A proven pre-custody refusal has no receipt and retains no containment.
+    const uncertain = launches.findIndex(
+      (child) => child.ownedContainmentRetained,
+    );
+    if (uncertain !== -1)
+      throw new Error(
+        `Windows owned-process fixture ${basename(fixture)} retained because retirement is unproven.`,
+        { cause: settled[uncertain].reason },
+      );
+    await rm(fixture, { recursive: true, force: true });
+  });
+  return {
+    effect,
+    nonce,
+    fixture,
+    start(payload, onProcess) {
+      const args = [
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-EncodedCommand",
+        Buffer.from(payload.join("\n"), "utf16le").toString("base64"),
+      ];
+      const child = platform.spawnOwnedProcess(file, args, {
+        cwd: fixture,
+        env: {
+          SystemRoot: windowsDirectory,
+          WINDIR: windowsDirectory,
+          TEMP: fixture,
+          TMP: fixture,
+        },
+        stdio: "ignore",
+        onProcess,
+      });
+      launches.push(child);
+      return child;
+    },
+  };
+}
+
+async function nativeOwner(pid, proof) {
+  const { identity } = await verifyRegistrationIdentity(pid, proof, {
+    processIdentity: readProcessIdentity,
+  });
+  const record = { pid, hostname: hostname(), processIdentity: identity };
+  const status = await inspectProcessOwner(record, {
+    hostName: record.hostname,
+    processIsAlive: platform.processIsAlive,
+    processIdentity: readProcessIdentity,
+  });
+  assert.equal(status, "live");
+  return { ...record, status };
+}
+
+nativeWindowsTest(
+  "owned Windows process exits normally after verified registration",
+  async (t) => {
+    const { start, effect, nonce } = await nativeFixture(t);
+    const calls = [];
+    const child = start(
+      [
+        "$ErrorActionPreference = 'Stop'",
+        `[IO.File]::WriteAllText('effect.txt', '${nonce}')`,
+        "exit 0",
+      ],
+      async (pid, proof, gate) => {
+        if (pid !== null) {
+          const owner = await nativeOwner(pid, proof);
+          assert.equal(child.pid, pid);
+          assert.equal(child.ownedPid, pid);
+          assert.deepEqual(proof, {
+            processIdentity: owner.processIdentity,
+            namespaceId: null,
+            launchCutoff: owner.processIdentity,
+            ancestryBaseline: null,
+            controlGroup: null,
+          });
+          assert.equal(gate.canRelease(), true);
+          calls.push({ pid, retirement: child.ownedRetirement });
+        } else calls.push({ pid, retirement: child.ownedRetirement });
+      },
+    );
+
+    const { outcome, retirement, descendantsStopped } =
+      await child.ownedCompletion;
+    assert.deepEqual(outcome, { type: "close", exitCode: 0, signal: null });
+    assert.equal(descendantsStopped, false);
+    assert.equal(retirement.activeProcesses, 0);
+    assert.equal(retirement.resume, "resumed");
+    const primary = retirement.members.find(({ id }) => id === 0);
+    assert.equal(primary.pid, child.pid);
+    assert.equal(primary.exitedBeforeStop, true);
+    assert.equal(primary.exitCode, 0);
+    assert.deepEqual(calls, [
+      { pid: child.pid, retirement: null },
+      { pid: null, retirement },
+    ]);
+    assert.equal(await readFile(effect, "utf8"), nonce);
+  },
+);
+
+nativeWindowsTest(
+  "owned Windows registration mismatch or denial never releases",
+  async (t) => {
+    const { start, effect, nonce } = await nativeFixture(t);
+    for (const mismatch of [true, false]) {
+      let cleared = 0;
+      const child = start(
+        [`[IO.File]::WriteAllText('effect.txt', '${nonce}')`],
+        async (pid, proof) => {
+          if (pid === null) {
+            cleared += 1;
+            assert.equal(child.ownedRetirement?.resume, "not-attempted");
+            return;
+          }
+          if (mismatch) {
+            const stale = differentGeneration({
+              processIdentity: proof.processIdentity,
+            });
+            await verifyRegistrationIdentity(
+              pid,
+              { ...proof, ...stale },
+              {
+                processIdentity: readProcessIdentity,
+              },
+            );
+          } else await nativeOwner(pid, proof);
+          return false;
+        },
+      );
+
+      if (mismatch)
+        await assert.rejects(
+          child.ownedCompletion,
+          unverifiableAt("state-registration"),
+        );
+      else await child.ownedCompletion;
+      assert.equal(child.ownedRetirement?.resume, "not-attempted");
+      assert.equal(child.ownedPayloadRequested, false);
+      assert.equal(cleared, mismatch ? 0 : 1);
+      await assert.rejects(stat(effect), { code: "ENOENT" });
+    }
+  },
+);
+
+function awaitNonce(fixture, effect, nonce, signal) {
+  return new Promise((resolve, reject) => {
+    const watchSignal = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
+    const watcher = watch(fixture, { signal: watchSignal });
+    const finish = (error) => {
+      watcher.close();
+      watchSignal.removeEventListener("abort", onAbort);
+      if (error) reject(error);
+      else resolve();
+    };
+    const onAbort = () => finish(watchSignal.reason);
+    const check = () =>
+      readFile(effect, "utf8").then(
+        (content) => content === nonce && finish(),
+        (error) => error.code !== "ENOENT" && finish(error),
+      );
+    watchSignal.addEventListener("abort", onAbort, { once: true });
+    watcher.on("error", finish);
+    watcher.on("change", check);
+    void check();
+  });
+}
+
+nativeWindowsTest(
+  "owned Windows termination retires a released tree with descendants",
+  async (t) => {
+    const { start, effect, nonce, fixture } = await nativeFixture(t);
+    let owner;
+    const child = start(
+      [
+        "$ErrorActionPreference = 'Stop'",
+        "$info = [Diagnostics.ProcessStartInfo]::new()",
+        "$info.FileName = [IO.Path]::Combine([Environment]::SystemDirectory, 'PING.EXE')",
+        "$info.Arguments = '-n 600 127.0.0.1'",
+        "$info.UseShellExecute = $false",
+        "$child = [Diagnostics.Process]::Start($info)",
+        "if ($null -eq $child -or $child.HasExited) { exit 3 }",
+        `[IO.File]::WriteAllText('effect.txt', '${nonce}')`,
+        "$child.WaitForExit()",
+      ],
+      async (pid, proof) => {
+        owner = pid === null ? null : await nativeOwner(pid, proof);
+      },
+    );
+    const controller = new AbortController();
+    try {
+      await Promise.race([
+        awaitNonce(fixture, effect, nonce, controller.signal),
+        child.ownedCompletion.then(() =>
+          assert.fail("The payload closed before readiness."),
+        ),
+      ]);
+    } finally {
+      controller.abort();
+    }
+    const stale = differentGeneration(owner);
+    await assert.rejects(
+      platform.terminateOwnedProcess(stale.pid, async () => stale),
+      unverifiableAt("recovery-identity"),
+    );
+    assert.equal(platform.processIsAlive(owner.pid), true);
+    await platform.terminateOwnedProcess(owner.pid, async () => owner);
+
+    const { outcome, retirement, descendantsStopped } =
+      await child.ownedCompletion;
+    assert.deepEqual(outcome, { type: "close", exitCode: null, signal: null });
+    assert.equal(descendantsStopped, true);
+    assert.equal(retirement.activeProcesses, 0);
+    const pings = retirement.members.filter(({ image }) =>
+      image?.toLowerCase().endsWith("\\ping.exe"),
+    );
+    assert.equal(pings.length, 1);
+    assert.equal(pings[0].exitedBeforeStop, false);
+    assert.equal(owner, null);
   },
 );

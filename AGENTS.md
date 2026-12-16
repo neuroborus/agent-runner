@@ -303,7 +303,7 @@ All pipelines additionally require:
 | `src/platform/linux/`                         | Private Linux supervision, isolation, and scratch helpers             |
 | `src/platform/windows/index.js`               | Private Windows adapter index                                         |
 | `src/platform/windows/process-facts/index.js` | Standard-library Windows process facts behind the facade              |
-| `src/platform/windows/`                       | Private fail-closed Windows adapter and Job Object launcher primitive |
+| `src/platform/windows/`                       | Private Windows owned Job Object lifecycle and admission refusals     |
 | `src/platform/`                               | Private shared platform modules such as ownership diagnostics         |
 | `src/agents/index.js`                         | Public agent-adapter directory boundary                               |
 | `src/agents/registry.js`                      | Frozen source-controlled provider descriptor registry                 |

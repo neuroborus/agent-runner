@@ -1,6 +1,9 @@
 import { isDeepStrictEqual } from "node:util";
 
-import { readProcessIdentity as readNativeProcessIdentity } from "../platform/index.js";
+import {
+  createOwnershipDiagnostic,
+  readProcessIdentity as readNativeProcessIdentity,
+} from "../platform/index.js";
 import { RunStoreError, validateProcessIdentity } from "./validation.js";
 
 // Process start ticks (Linux) or creation time (Windows) and boot identity
@@ -8,6 +11,27 @@ import { RunStoreError, validateProcessIdentity } from "./validation.js";
 // metadata remain unverifiable.
 export async function readProcessIdentity(pid) {
   return validateProcessIdentity(await readNativeProcessIdentity(pid));
+}
+
+export async function verifyRegistrationIdentity(
+  pid,
+  proof,
+  { processIdentity },
+) {
+  const identity = pid === null ? null : await processIdentity(pid);
+  const launchCutoff = identity === null ? null : { ...identity };
+  if (
+    proof !== null &&
+    (!isDeepStrictEqual(identity, proof.processIdentity) ||
+      (Object.hasOwn(proof, "launchCutoff") &&
+        !isDeepStrictEqual(launchCutoff, proof.launchCutoff)))
+  ) {
+    throw new RunStoreError("Execution identity changed before registration.", {
+      code: "ERR_EXECUTION_PROCESS_UNVERIFIABLE",
+      ownershipDiagnostic: createOwnershipDiagnostic("state-registration"),
+    });
+  }
+  return { identity, launchCutoff };
 }
 
 export async function inspectProcessOwner(

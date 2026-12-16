@@ -44,4 +44,7 @@ Namespace evidence remains unavailable.
 - Previous-boot reconciliation requires same-host, format-1, allowlisted boot
   evidence on both sides that differs between the recorded and current boot.
 
-Owned execution and trusted validation require Linux.
+The Windows adapter can launch and retire owned processes with ignored
+streams. Product starts, MCP continuation and trusted validation remain
+refused on Windows pending safe native stream handling, workspace confinement
+and provider isolation.

@@ -1,11 +1,9 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { EventEmitter } from "node:events";
 import { watch } from "node:fs";
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { PassThrough } from "node:stream";
+import { basename, dirname, join } from "node:path";
 import test from "node:test";
 
 import { ownershipDiagnosticFrom } from "../../src/platform/ownership-diagnostic.js";
@@ -19,12 +17,20 @@ import {
 } from "../../src/platform/windows/process-facts/index.js";
 import { resolveWindowsDirectory } from "../../src/platform/windows/process-facts/powershell.js";
 import { validateProcessIdentity } from "../../src/state/validation.js";
+import {
+  custodyFrame,
+  launchInCustody,
+  launchWithHost,
+  line,
+  PRIMARY_PID,
+  primaryReceipt,
+} from "./windows-job-host.js";
 
 const windowsX64 = process.platform === "win32" && process.arch === "x64";
 
 function setupFailure(stage) {
   return (error) =>
-    error.code === "ERR_WINDOWS_JOB_SETUP" &&
+    error?.code === "ERR_WINDOWS_JOB_SETUP" &&
     ownershipDiagnosticFrom(error)?.site === "launcher-setup" &&
     error.stage === stage;
 }
@@ -68,101 +74,9 @@ test("Windows command lines follow the C runtime quoting rules", () => {
   );
 });
 
-function launchWithHost(onCommand) {
-  const windowsDirectory = resolveWindowsDirectory();
-  const commands = [];
-  let host;
-  const launched = launchJobProcess(join(windowsDirectory, "tool.exe"), [], {
-    cwd: windowsDirectory,
-    env: {},
-    spawn() {
-      const child = new EventEmitter();
-      host = child;
-      child.stdin = new PassThrough();
-      child.stdout = new PassThrough();
-      let exitCode = null;
-      child.stdout.once("end", () => {
-        child.stdin.destroy();
-        child.emit("close", exitCode, null);
-      });
-      const reply = (line) => child.stdout.write(line);
-      // Ends stdout, then closes with the given exit status. Only the first
-      // call counts, so a later queued stop cannot replace the status.
-      const finish = (line, { code = 0 } = {}) => {
-        if (exitCode !== null) return;
-        exitCode = code;
-        child.stdout.end(line);
-      };
-      child.stdin.on("data", (chunk) => {
-        // The script and request arrive together before any protocol command.
-        for (const command of chunk.toString().trimEnd().split("\n")) {
-          if (!["ready", "release", "inspect", "stop"].includes(command))
-            continue;
-          commands.push(command);
-          queueMicrotask(() => onCommand(command, reply, finish));
-        }
-      });
-      queueMicrotask(() => {
-        child.emit("spawn");
-        onCommand(null, reply, finish);
-      });
-      return child;
-    },
-  });
-  return { launched, commands, host };
-}
-
 const rejectAt = (site) => (error) =>
   error.code === "ERR_EXECUTION_PROCESS_UNVERIFIABLE" &&
   ownershipDiagnosticFrom(error)?.site === site;
-
-const line = (frame) => `${JSON.stringify(frame)}\r\n`;
-const PRIMARY_PID = 123;
-const custodyFrame = (pid = PRIMARY_PID) => ({
-  type: "custody",
-  pid,
-  limits: 0x2400,
-  jobHandleInheritable: false,
-  creationTime: "133000000000000000",
-  build: SUPPORTED_BOOT_BUILDS[0],
-  bootSequence: 7,
-});
-
-// A retirement receipt of the primary alone after release.
-const primaryReceipt = ({ exitCode, exitedBeforeStop }) => ({
-  resume: "resumed",
-  terminationCode: 0x4a4f4221,
-  activeProcesses: 0,
-  totalProcesses: 1,
-  truncated: false,
-  capped: false,
-  unverified: 0,
-  members: [
-    {
-      id: 0,
-      pid: PRIMARY_PID,
-      image: null,
-      imageOmitted: true,
-      exitCode,
-      exitedBeforeStop,
-    },
-  ],
-});
-
-// Answers ready with valid custody and passes every later command on. A stop
-// that the script leaves unanswered ends the host without a terminal frame.
-function launchInCustody(onCommand = () => {}) {
-  return launchWithHost((command, reply, finish) => {
-    if (command === null) return reply(line({ type: "ready" }));
-    if (command === "ready") return reply(line(custodyFrame()));
-    let ended = false;
-    onCommand(command, reply, (...args) => {
-      ended = true;
-      finish(...args);
-    });
-    if (command === "stop" && !ended) finish();
-  });
-}
 
 test(
   "bootstrap refusals and ready acknowledgements require unambiguous frames",
@@ -599,10 +513,19 @@ test(
       const closed = await Promise.allSettled(
         launches.map((job) => job.close()),
       );
-      const failure = closed.find(({ status }) => status === "rejected");
-      if (failure !== undefined) throw failure.reason;
-      if (uncertain !== null) throw uncertain;
+      const failures = closed.filter(({ status }) => status === "rejected");
+      const unproven = failures.find(
+        ({ reason }) =>
+          reason?.code !== "ERR_WINDOWS_JOB_SETUP" ||
+          reason.retirement?.activeProcesses !== 0,
+      );
+      if (unproven !== undefined || uncertain !== null)
+        throw new Error(
+          `Windows Job Object fixture ${basename(fixture)} retained because retirement is unproven.`,
+          { cause: unproven === undefined ? uncertain : unproven.reason },
+        );
       await rm(fixture, { recursive: true, force: true });
+      if (failures.length > 0) throw failures[0].reason;
     });
     const effect = join(fixture, "effect.txt");
     const nonce = randomBytes(16).toString("hex");
@@ -632,9 +555,9 @@ test(
       TEMP: fixture,
       TMP: fixture,
     };
-    // Records each outcome before any assertion. Only a classified setup
-    // refusal or proven retirement is verified; every returned handle is
-    // retired in teardown.
+    // Record uncertainty before any assertion. Request errors and launcher
+    // setup refusals prove noncreation unless setup carries a retirement
+    // receipt. Every returned handle is retired in teardown.
     const attempt = async (testFailure) => {
       try {
         const job = await launchJobProcess(file, args, {
@@ -645,7 +568,11 @@ test(
         launches.push(job);
         return { job };
       } catch (error) {
-        if (error?.code !== "ERR_WINDOWS_JOB_SETUP") uncertain ??= error;
+        if (
+          !(error instanceof TypeError) &&
+          ownershipDiagnosticFrom(error)?.site !== "launcher-setup"
+        )
+          uncertain ??= error;
         return { error };
       }
     };
@@ -654,14 +581,14 @@ test(
 
     // Native setup refuses after ready and before any process exists.
     const refused = await attempt("before-create");
-    assert.ok(setupFailure("create")(refused.error));
+    assert.ok(setupFailure("create")(refused.error), refused.error);
     assert.equal(refused.error.error, 0);
     assert.equal(refused.error.retirement, null);
     await assertNoEffect();
 
     // A created but never resumed payload is aborted and retired.
     const failed = await attempt("after-create");
-    assert.ok(setupFailure("custody")(failed.error));
+    assert.ok(setupFailure("custody")(failed.error), failed.error);
     const { retirement } = failed.error;
     assert.equal(retirement.resume, "not-attempted");
     assert.equal(retirement.activeProcesses, 0);

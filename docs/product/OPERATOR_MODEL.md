@@ -439,11 +439,13 @@ ownerless applicable stop may be recovered by exact-revision, action-free
 pause/cancel key unnecessary without replaying its acceptance receipt.
 
 In the [Windows development checkout](../user/requirements.md#windows-development-checkout),
-where native owned launch is unavailable, every CLI `run` and every MCP
-`run_start` that reaches the launch gate is refused with
-`ERR_OWNED_LAUNCH_UNAVAILABLE`. Retrying the same idempotency key reaches the
-gate again unless MCP replays a completed receipt or repairs one from durable
-readiness. Both receipt paths succeed. Action validation, idempotency conflicts,
+the product admission gate refuses every CLI `run` and MCP `run_start` that
+reaches it with `ERR_OWNED_LAUNCH_UNAVAILABLE`. The Windows adapter can
+launch and retire owned processes with ignored streams. Product admission
+requires safe native stream handling, workspace confinement and provider
+isolation. Retrying the same idempotency key reaches the gate again unless MCP
+replays a completed receipt or repairs one from durable readiness. Both receipt
+paths succeed. Action validation, idempotency conflicts,
 action lease contention and readiness inspection failures that arise before the
 gate retain their existing results. Discovery, status, stops and resume keep
 their existing behavior. See the [Runner lifecycle](../architecture/run-lifecycle.md),

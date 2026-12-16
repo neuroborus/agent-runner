@@ -12,8 +12,6 @@ export {
   ownedArgumentVectorBytes,
   PROCESS_GROUPS_AVAILABLE,
   resolveOwnedProcessLauncher,
-  spawnOwnedProcess,
-  terminateOwnedProcess,
   createIsolatedCommand,
   ISOLATION_SYSTEM_PATHS,
   resolveIsolationLauncher,
@@ -22,3 +20,4 @@ export {
   bindScratchExecutable,
   verifyScratchExecutable,
 } from "./unsupported.js";
+export { spawnOwnedProcess, terminateOwnedProcess } from "./owned-process.js";

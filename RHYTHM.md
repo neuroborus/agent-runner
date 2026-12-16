@@ -5,6 +5,17 @@ sections are added immediately below this introduction. Entries describe the
 resulting behavior, rationale, and important consequences; current contracts
 remain in the owning documentation.
 
+## 2026-12-16
+
+- **Windows registers and retires owned jobs with generation-bound evidence.**
+  The adapter gates release on durable registration of the suspended target.
+  It keeps verified retirement receipts for unconfirmed clears and can
+  reconcile only the exact host, PID, boot and creation generation. The Windows
+  product admission and detached-dispatch gates stay in place pending safe
+  native streams, workspace confinement and provider isolation.
+  [Windows owned-process lifecycle](docs/architecture/runtime-ownership.md#windows-owned-process-lifecycle) ·
+  [Operator native acceptance](docs/testing/native-acceptance.md#windows-owned-process-acceptance)
+
 ## 2026-12-15
 
 - **Windows reads exact process identity from allowlisted boot evidence.** A

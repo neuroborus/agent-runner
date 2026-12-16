@@ -86,7 +86,11 @@ import {
   observationActivity,
   writableTurnLossAttempt,
 } from "./observations.js";
-import { inspectProcessOwner, readProcessIdentity } from "./process-owner.js";
+import {
+  inspectProcessOwner,
+  readProcessIdentity,
+  verifyRegistrationIdentity,
+} from "./process-owner.js";
 import { createPreservationStore } from "./preservation.js";
 import { createRecoveryFailureStore } from "./recovery-failures.js";
 import {
@@ -3151,28 +3155,17 @@ export function createRunStore({
         );
       }
     } else if (snapshot.state.executionProcess === null) return snapshot.state;
-    const identity = pid === null ? null : await processIdentity(pid);
-    const launchCutoff = identity === null ? null : { ...identity };
+    const { identity, launchCutoff } = await verifyRegistrationIdentity(
+      pid,
+      proof,
+      { processIdentity },
+    );
     const ancestryBaseline =
       pid === null ||
       proof === null ||
       !Object.hasOwn(proof, "ancestryBaseline")
         ? null
         : proof.ancestryBaseline;
-    if (
-      proof !== null &&
-      (!isDeepStrictEqual(identity, proof.processIdentity) ||
-        (Object.hasOwn(proof, "launchCutoff") &&
-          !isDeepStrictEqual(launchCutoff, proof.launchCutoff)))
-    ) {
-      throw new RunStoreError(
-        "Execution identity changed before registration.",
-        {
-          code: "ERR_EXECUTION_PROCESS_UNVERIFIABLE",
-          ownershipDiagnostic: createOwnershipDiagnostic("state-registration"),
-        },
-      );
-    }
     const next = normalizeRunState(
       {
         ...snapshot.state,

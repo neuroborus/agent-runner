@@ -87,22 +87,12 @@ optional `launchCapabilityCheck` afterward. The hook can only add a refusal.
 See the [Runner lifecycle](run-lifecycle.md#run-lifecycle) and
 [MCP dispatch ordering](mcp/dispatch.md#durable-actions-and-start-recovery).
 
-Windows owned launch, execution, launcher checks and scratch retirement refuse
-with `ERR_EXECUTION_PROCESS_UNVERIFIABLE` and `launcher-setup` without touching any
-caller-supplied launcher, spawner, process callback, probe or operation.
-Capacity and session inspection are unavailable (`null`), scratch binding
-resolves `null` before preparation, isolation launcher checks fail with the
-closed `unavailable` reason, and process groups are unavailable. Windows never
-registers or signals an owned process: termination reconciles only an absent or
-proven previous-boot owner, and refuses a dead owner at `recovery-inspection`
-and any other owner at `recovery-identity`. The portable `previousBoot` flag
-alone never retires a Windows owner. The owner's `hostname` must equal this
-host, and `parseWindowsBootId` must accept both the recorded boot ID and that
-of the memoized `readProcessIdentity(process.pid)` observation, which must be
-available. The two observations must differ in build or boot sequence. A
-foreign host, an unrecognized or out-of-scope identity, unavailable current
-evidence or equal evidence refuses at `recovery-identity`. Every Runner cold
-disposition calls this function before clearing a record.
+Windows `executeOwnedProcess`, launcher checks and scratch retirement refuse
+with `ERR_EXECUTION_PROCESS_UNVERIFIABLE` at `launcher-setup`. Capacity and
+session inspection return `null`, scratch binding resolves `null` before
+preparation, and isolation launcher checks fail with the closed `unavailable`
+reason. The product admission gate and detached dispatch refusal stay in place
+pending safe native streams, workspace confinement and provider isolation.
 
 Windows liveness validates the positive signed 32-bit PID before calling
 `process.kill(pid, 0)`. `true` means only that the observation did not
@@ -192,13 +182,12 @@ liveness recheck observes `ESRCH`.
 
 ### Windows Job Object launcher
 
-`src/platform/windows/job-launch.js` is a private launcher primitive. The
-adapter index does not export it, so the adapter surface is unchanged and
-production starts still refuse with `ERR_OWNED_LAUNCH_UNAVAILABLE`. The release
-payload ships it and `job-host.js` through the existing `src/**/*.js` allowlist.
-Off Windows x64 it refuses with `ERR_EXECUTION_PROCESS_UNVERIFIABLE` and
-`launcher-setup` before any filesystem access or spawn. It reports custody
-identity and adds no owner registration or recovery proof.
+`src/platform/windows/job-launch.js` supplies suspended custody and verified
+Job Object retirement to the Windows adapter's owned-process entry points.
+The release payload ships it, `job-host.js` and `owned-process.js` through the
+existing `src/**/*.js` allowlist. The primitive refuses off Windows x64 with
+`ERR_EXECUTION_PROCESS_UNVERIFIABLE` at `launcher-setup` before filesystem
+access or spawn. The adapter owns registration and recovery.
 
 Node can create a process only from a pathname, so Windows cannot bind a staged
 checked-in executable the way Linux executes verified bytes. Nothing is staged.
@@ -324,3 +313,75 @@ attempt leaves it false, while a later refusal, including `already-released`,
 or a lost acknowledgement leaves it true, so a host that may have received the
 command is never reported as a non-start. Operator acceptance is the
 [Windows process identity and Job Object launcher acceptance](../testing/native-acceptance.md#windows-process-identity-and-job-object-launcher-acceptance).
+
+### Windows owned-process lifecycle
+
+`spawnOwnedProcess` requires a callable `onProcess`, ignored standard streams
+(`"ignore"` or three `"ignore"` entries), and ordinary ownership if a mode is
+supplied. Only those options, `cwd`, `env` and `signal` are accepted. Invalid
+options and hosts outside Windows x64 refuse synchronously with
+`ERR_EXECUTION_PROCESS_UNVERIFIABLE` at `launcher-setup`. After option validation
+and before the host check, a pre-aborted signal throws its original reason.
+The launcher receives `cwd` and `env`, defaulting to the current process values.
+
+Before custody, launch rejection preserves the original error and creates no
+registration. A validated failed-setup receipt sets `ownedRetirement`. A request
+type error or a launcher-setup refusal without a receipt proves that no target
+was created. Other launch failures set `ownedContainmentRetained` because
+retirement is unproven. Cancellation before custody closes the release gate
+immediately. If custody arrives, the adapter stops the job without registering it.
+
+The adapter registers the suspended PID with its frozen identity as both
+process identity and launch cutoff. Namespace, ancestry and control-group
+evidence are null. State rereads the identity before publishing the owner.
+The callback's synchronous `canRelease()` stays sensitive to cancellation,
+closure and the launcher's retiring state, including stream failure during
+registration. A callback that resolves has acknowledged registration, including
+a result of `false`. A refused or rejected registration, an abort, a kill
+request or a reported natural exit initiates job retirement. Cancellation
+during registration stops the job immediately and still awaits the callback.
+
+Release requires acknowledgement, a result other than `false`, and an open
+release gate. `ownedPayloadRequested` records the launcher's sticky submission
+evidence, including a write whose acknowledgement is lost. A release command
+failure can coexist with a retirement receipt. The passive `settled` promise
+determines the launcher outcome and proves retirement without a PID probe.
+A proven receipt is recorded before clearing an acknowledged registration
+exactly once. Unproven retirement keeps containment evidence and the durable
+owner. The child's evidence properties are read-only.
+
+Completion first preserves a registration error, then a durable-clear error.
+For pre-custody cancellation with proven retirement it next rejects with the
+original abort reason, or with `ERR_EXECUTION_PROCESS_UNVERIFIABLE` at
+`parent-missing-supervision` for `kill()`. Any remaining launcher settlement
+error is preserved, including a failed wait with a receipt and exit code 0.
+Otherwise completion returns the receipt and a close outcome. The exit code
+comes from the primary only if it exited before the stop. Other closes have an
+unattributed outcome with null exit code and signal. `descendantsStopped` is
+false only with complete membership, equal total and listed member counts,
+and evidence that every non-primary member exited before the stop. Complete
+membership requires no truncation, cap or unverified members.
+
+Termination first inspects the durable owner. Absence reconciles and a
+different PID refuses at `recovery-identity`. The process-local registry binds
+active entries to host, PID, boot ID and creation time. An exact match retires
+the handle and awaits settlement of the adapter completion. The handle's
+private receipt or classified settlement error decides recovery independently
+of the launching caller's completion error. Active entries leave after
+completion settles. Proven receipts survive an unconfirmed clear, including
+registration rejection that might have published the owner. The adapter keeps
+the newest 64 such receipts for repeatable reconciliation during the Runner's
+lifetime. Successful clears and unproven retirements add no retained receipts.
+
+A registry miss causes exactly one reread. Absence can reconcile a concurrent
+clear. A different PID refuses at `recovery-identity`. A previous-boot claim
+reconciles only on the same host when both the recorded boot ID and the
+memoized current identity of the Runner satisfy `parseWindowsBootId` and differ
+in build or boot sequence. Any other previous-boot claim refuses at
+`recovery-identity`, even for a dead PID. A remaining dead owner refuses at
+`recovery-inspection`, and all other owners refuse at `recovery-identity`.
+A restart loses the registry, so an uncleared same-boot owner follows those cold
+rules. The adapter never signals a Windows PID directly.
+
+The operator verifies this lifecycle after the reviewed commit using the
+[Windows owned-process acceptance](../testing/native-acceptance.md#windows-owned-process-acceptance).
