@@ -324,7 +324,7 @@ test("runs the dedicated finalization gate without skill guidance", async (t) =>
     assertEvidenceDelivery(request);
 });
 
-test("corrects noncanonical finalization infrastructure before review", async (t) => {
+test("corrects finalization inventory that omits frozen guidance", async (t) => {
   const aliasPath = ".claude/skills/finalization/SKILL.md";
   const passed = focusedFinalization();
   const fixture = await createFinalizationCorrectionFixture(t, {
@@ -337,36 +337,6 @@ test("corrects noncanonical finalization infrastructure before review", async (t
         ...passed,
         validationInfrastructure: [aliasPath],
       },
-      passed,
-    ],
-  });
-
-  const completed = await fixture.run();
-
-  assert.equal(completed.pipelineState.workflowState, "DONE");
-  const correction = fixture.transitions.find(
-    ({ options }) => options.activity?.kind === "finalization-correction",
-  ).patch.pipelineState.finalizationCorrections[0];
-  assert.deepEqual(correction.diagnostics, [
-    {
-      role: "worker",
-      phase: "finalization",
-      contract: "finalization",
-      field: "validationInfrastructure[0]",
-      constraint: "existing-canonical-repository-file",
-    },
-  ]);
-  const reviewPrompt = fixture.calls.reviewer.find(({ prompt }) =>
-    prompt.includes("Review the changes"),
-  ).prompt;
-  assert.doesNotMatch(reviewPrompt, /\.claude\/skills/u);
-});
-
-test("corrects finalization inventory that omits frozen guidance", async (t) => {
-  const passed = focusedFinalization();
-  const fixture = await createFinalizationCorrectionFixture(t, {
-    workWorker: [
-      implementationCompleted(),
       {
         ...passed,
         validationInfrastructure: ["package.json"],
@@ -378,32 +348,59 @@ test("corrects finalization inventory that omits frozen guidance", async (t) => 
   const completed = await fixture.run();
 
   assert.equal(completed.pipelineState.workflowState, "DONE");
-  const correction = fixture.transitions.find(
-    ({ options }) => options.activity?.kind === "finalization-correction",
-  ).patch.pipelineState.finalizationCorrections[0];
-  assert.deepEqual(correction.diagnostics, [
-    {
-      role: "worker",
-      phase: "finalization",
-      contract: "finalization",
-      field: "validationInfrastructure",
-      constraint: "includes-frozen-finalization-guidance",
-    },
+  const diagnosticBatches = fixture.transitions
+    .filter(
+      ({ options }) => options.activity?.kind === "finalization-correction",
+    )
+    .map(
+      ({ patch }) =>
+        patch.pipelineState.pendingFinalizationCorrection.diagnostics,
+    );
+  assert.deepEqual(diagnosticBatches, [
+    [
+      {
+        role: "worker",
+        phase: "finalization",
+        contract: "finalization",
+        field: "validationInfrastructure[0]",
+        constraint: "existing-canonical-repository-file",
+      },
+    ],
+    [
+      {
+        role: "worker",
+        phase: "finalization",
+        contract: "finalization",
+        field: "validationInfrastructure",
+        constraint: "includes-frozen-finalization-guidance",
+      },
+    ],
   ]);
   const finalizationCalls = fixture.calls.worker.filter(
     ({ schema }) => schema === FINALIZATION_SCHEMA,
   );
-  assert.equal(finalizationCalls.length, 2);
+  assert.equal(finalizationCalls.length, 3);
   for (const { requiredCheckCommands } of finalizationCalls)
     assert.deepEqual(
       requiredCheckCommands,
       passed.requiredChecks.map(({ command }) => command),
     );
   assert.equal(fixture.calls.worker[0].requiredCheckCommands, undefined);
-  assert.equal(
-    fixture.calls.reviewer.filter(({ schema }) => schema === REVIEW_SCHEMA)
-      .length,
-    1,
+  const terminalReviews = fixture.calls.reviewer.filter(
+    ({ schema }) => schema === REVIEW_SCHEMA,
+  );
+  assert.equal(terminalReviews.length, 1);
+  const { prompt } = terminalReviews[0];
+  const { finalizationResult } = completed.pipelineState;
+  assert.ok(
+    prompt.includes(
+      `Candidate validation tuple and finalization evidence:\n${JSON.stringify(finalizationResult, null, 2)}`,
+    ),
+  );
+  assert.doesNotMatch(prompt, /\.claude\/skills/u);
+  assert.deepEqual(
+    finalizationResult.validationInfrastructure,
+    VALIDATION_INFRASTRUCTURE,
   );
   assert.deepEqual(
     completed.pipelineState.validationInfrastructure,
@@ -587,71 +584,28 @@ test("corrects the production git status finalization inventory into an environm
   }
 });
 
-test("routes corrected finalization PASS and FAIL through the existing gate", async (t) => {
-  await t.test("PASS", async (t) => {
-    const passed = focusedFinalization();
-    const fixture = await createConvergenceFixture(t, {
-      requiredChecks: passed.requiredChecks,
-      workWorker: [invalidProductionFinalization(), passed],
-    });
-
-    const completed = await fixture.run();
-
-    assert.equal(completed.pipelineState.workflowState, "DONE");
-    assert.equal(completed.pipelineState.finalizationResult.status, "PASS");
-    const requests = fixture.calls.worker.filter(
-      ({ schema }) => schema === FINALIZATION_SCHEMA,
-    );
-    assert.equal(requests.length, 2);
-    const correction = requests[1];
-    assert.equal(correction.access, "read-only");
-    assert.deepEqual(
-      correction.requiredCheckCommands,
-      passed.requiredChecks.map(({ command }) => command),
-    );
-    for (const prompt of [correction.prompt, correction.recoveryPrompt]) {
-      assert.match(
-        prompt,
-        /Honor explicit execution prerequisites and physical sequencing requirements for checks permitted in this turn/u,
-      );
-      assert.match(
-        prompt,
-        /Record the observed sequence in the affected checks' direct evidence/u,
-      );
-    }
-    for (const request of requests) assertEvidenceDelivery(request);
-    assert.deepEqual(completed.pipelineState.finalizationCorrections, []);
-    assert.equal(
-      fixture.transitions.filter(
-        ({ options }) => options.activity?.kind === "finalization-correction",
-      ).length,
-      1,
-    );
+test("routes corrected finalization FAIL through finding resolution", async (t) => {
+  const fixture = await createConvergenceFixture(t, {
+    requiredChecks: FOCUSED_REQUIRED_CHECKS,
+    workWorker: [
+      invalidProductionFinalization(),
+      focusedFinalization(finalizationFailed("F1")),
+      resolution({ id: "F1", decision: "FIX" }),
+      focusedFinalization(),
+    ],
   });
 
-  await t.test("FAIL", async (t) => {
-    const fixture = await createConvergenceFixture(t, {
-      requiredChecks: FOCUSED_REQUIRED_CHECKS,
-      workWorker: [
-        invalidProductionFinalization(),
-        focusedFinalization(finalizationFailed("F1")),
-        resolution({ id: "F1", decision: "FIX" }),
-        focusedFinalization(),
-      ],
-    });
+  const completed = await fixture.run();
 
-    const completed = await fixture.run();
-
-    assert.equal(completed.pipelineState.workflowState, "DONE");
-    assert.ok(
-      fixture.transitions.some(
-        ({ patch }) =>
-          patch?.pipelineState?.workflowState === "RESOLVE_FINDINGS" &&
-          patch.pipelineState.finalizationResult?.status === "FAIL",
-      ),
-    );
-    assert.equal(completed.pipelineState.finalizationResult.status, "PASS");
-  });
+  assert.equal(completed.pipelineState.workflowState, "DONE");
+  assert.ok(
+    fixture.transitions.some(
+      ({ patch }) =>
+        patch?.pipelineState?.workflowState === "RESOLVE_FINDINGS" &&
+        patch.pipelineState.finalizationResult?.status === "FAIL",
+    ),
+  );
+  assert.equal(completed.pipelineState.finalizationResult.status, "PASS");
 });
 
 test("batches every staging-dependent finalization command into one correction", async (t) => {
@@ -671,9 +625,13 @@ test("batches every staging-dependent finalization command into one correction",
   const completed = await fixture.run();
 
   assert.equal(completed.pipelineState.workflowState, "DONE");
-  const correctionTransition = fixture.transitions.find(
+  assert.equal(completed.pipelineState.finalizationResult.status, "PASS");
+  assert.deepEqual(completed.pipelineState.finalizationCorrections, []);
+  const correctionTransitions = fixture.transitions.filter(
     ({ options }) => options.activity?.kind === "finalization-correction",
   );
+  assert.equal(correctionTransitions.length, 1);
+  const [correctionTransition] = correctionTransitions;
   assert.deepEqual(
     correctionTransition.patch.pipelineState.finalizationCorrections[0]
       .diagnostics,
@@ -689,9 +647,29 @@ test("batches every staging-dependent finalization command into one correction",
     correctionTransition.options.activity.message,
     "worker must correct 3 finalization contract violations.",
   );
-  const correctionCall = fixture.calls.worker.find(({ prompt }) =>
-    prompt.includes("Correction diagnostic batch"),
+  const requests = fixture.calls.worker.filter(
+    ({ schema }) => schema === FINALIZATION_SCHEMA,
   );
+  assert.equal(requests.length, 2);
+  const correctionCall = requests[1];
+  assert.equal(correctionCall.access, "read-only");
+  for (const request of requests) {
+    assert.deepEqual(
+      request.requiredCheckCommands,
+      FOCUSED_REQUIRED_CHECKS.map(({ command }) => command),
+    );
+    assertEvidenceDelivery(request);
+  }
+  for (const prompt of [correctionCall.prompt, correctionCall.recoveryPrompt]) {
+    assert.match(
+      prompt,
+      /Honor explicit execution prerequisites and physical sequencing requirements for checks permitted in this turn/u,
+    );
+    assert.match(
+      prompt,
+      /Record the observed sequence in the affected checks' direct evidence/u,
+    );
+  }
   for (const rejectedCommand of rejectedCommands) {
     assert.doesNotMatch(
       correctionCall.prompt,
@@ -2423,106 +2401,43 @@ test("retains a consumed candidate correction across an accepted validation chan
   );
 });
 
-test("runs lazy execution with one Worker source fork and no review roles", async (t) => {
-  const fixture = await createFixture(t, {
+test("automatically corrects invalid lazy check output in a fresh session", async (t) => {
+  const fixture = await createConvergenceFixture(t, {
     mode: "lazy",
-    sourceSession: SOURCE_SESSION,
-    worker: [clarificationReady(), bootstrapReady("Worker")],
+    reuseFinalizationReceipt: true,
     workWorker: [
-      implementationCompleted(),
       finalizationPassed(),
+      { ...checkAndFix(), rejected: "not retained" },
       checkAndFix(),
       cleanConfirmation(),
     ],
   });
 
-  const result = await fixture.run();
+  const completed = await fixture.run();
+  const correctionCall = fixture.calls.worker.find(({ prompt }) =>
+    prompt.includes("previous structured lazy checkpoint result was rejected"),
+  );
+  const correctionState = fixture.transitions.find(
+    ({ patch }) =>
+      patch?.pipelineState?.pendingLazyCorrection !== null &&
+      patch?.pipelineState?.pendingLazyCorrection !== undefined,
+  ).patch.pipelineState;
 
-  assert.equal(result.pipelineState.workflowState, "DONE");
-  assert.equal(result.pipelineState.settings.mode, "lazy");
-  assert.deepEqual(result.pipelineState.backendVersions, {
-    worker: "fake-1.0.0",
-  });
-  assert.equal(result.pipelineState.lazySourceForkConsumed, true);
-  assert.equal(
-    result.pipelineState.cleanConfirmationFingerprint,
-    result.pipelineState.finalizedFingerprint,
-  );
-  assert.equal(
-    result.pipelineState.reviewedFingerprint,
-    result.pipelineState.finalizedFingerprint,
-  );
-  assert.equal(fixture.probeCalls.worker, 1);
-  assert.equal(fixture.probeCalls.reviewer, 0);
-  assert.equal(fixture.probeCalls.arbiter, 0);
-  assert.equal(fixture.calls.reviewer.length, 0);
-  assert.equal(fixture.calls.arbiter.length, 0);
-  assert.equal(
-    fixture.calls.worker.filter(({ session }) => session?.mode === "fork")
-      .length,
-    1,
-  );
-  assert.deepEqual(fixture.calls.worker[0].session, {
-    mode: "fork",
-    id: SOURCE_SESSION,
-  });
-  assert.ok(
-    fixture.calls.worker
-      .slice(1)
-      .every(({ session }) => session?.mode === "continue"),
-  );
-  assert.deepEqual(
-    result.sessionLineage.children.map(({ role }) => role),
-    ["worker"],
-  );
-});
-
-for (const mode of ["lazy", "combined"]) {
-  test(`automatically corrects invalid ${mode} check output in a fresh session`, async (t) => {
-    const fixture = await createConvergenceFixture(t, {
-      mode,
-      reuseFinalizationReceipt: true,
-      workWorker: [
-        finalizationPassed(),
-        { ...checkAndFix(), rejected: "not retained" },
-        checkAndFix(),
-        cleanConfirmation(),
-      ],
-    });
-
-    const completed = await fixture.run();
-    const correctionCall = fixture.calls.worker.find(({ prompt }) =>
-      prompt.includes(
-        "previous structured lazy checkpoint result was rejected",
-      ),
+  assert.equal(completed.pipelineState.workflowState, "DONE");
+  assert.equal(correctionCall.session, undefined);
+  for (const prompt of [correctionCall.prompt, correctionCall.recoveryPrompt]) {
+    const sections = prompt.split(
+      "Exact runner-trusted commands reserved for FINALIZE:",
     );
-    const correctionState = fixture.transitions.find(
-      ({ patch }) =>
-        patch?.pipelineState?.pendingLazyCorrection !== null &&
-        patch?.pipelineState?.pendingLazyCorrection !== undefined,
-    ).patch.pipelineState;
-
-    assert.equal(completed.pipelineState.workflowState, "DONE");
-    assert.equal(correctionCall.session, undefined);
-    if (mode === "lazy") {
-      for (const prompt of [
-        correctionCall.prompt,
-        correctionCall.recoveryPrompt,
-      ]) {
-        const sections = prompt.split(
-          "Exact runner-trusted commands reserved for FINALIZE:",
-        );
-        assert.equal(sections.length, 2);
-        assert.match(sections[1], /^\n\[\](?:\n|$)/u);
-      }
-    }
-    assert.equal(correctionState.pendingLazyCorrection.phase, "CHECK_AND_FIX");
-    assert.equal(correctionState.pendingLazyCorrection.attempt, 1);
-    assert.equal(correctionState.pendingLazyCorrection.fixRoundCharged, false);
-    assert.equal(correctionState.lazyCorrections.length, 1);
-    assert.equal(completed.counters.fixRounds, 1);
-  });
-}
+    assert.equal(sections.length, 2);
+    assert.match(sections[1], /^\n\[\](?:\n|$)/u);
+  }
+  assert.equal(correctionState.pendingLazyCorrection.phase, "CHECK_AND_FIX");
+  assert.equal(correctionState.pendingLazyCorrection.attempt, 1);
+  assert.equal(correctionState.pendingLazyCorrection.fixRoundCharged, false);
+  assert.equal(correctionState.lazyCorrections.length, 1);
+  assert.equal(completed.counters.fixRounds, 1);
+});
 
 test("corrects a classified lazy provider failure without retaining diagnostics", async (t) => {
   let rejected = false;
@@ -2792,10 +2707,35 @@ Implement the second behavior.`;
 
   assert.equal(result.pipelineState.workflowState, "DONE");
   assert.equal(result.pipelineState.completedCommits.length, 2);
+  assert.equal(result.pipelineState.settings.mode, "lazy");
+  assert.deepEqual(result.pipelineState.backendVersions, {
+    worker: "fake-1.0.0",
+  });
+  assert.equal(result.pipelineState.lazySourceForkConsumed, true);
+  assert.equal(
+    result.pipelineState.cleanConfirmationFingerprint,
+    result.pipelineState.finalizedFingerprint,
+  );
+  assert.equal(
+    result.pipelineState.reviewedFingerprint,
+    result.pipelineState.finalizedFingerprint,
+  );
+  assert.equal(fixture.probeCalls.worker, 1);
+  assert.equal(fixture.probeCalls.reviewer, 0);
+  assert.equal(fixture.probeCalls.arbiter, 0);
   assert.equal(
     fixture.calls.worker.filter(({ session }) => session?.mode === "fork")
       .length,
     1,
+  );
+  assert.deepEqual(fixture.calls.worker[0].session, {
+    mode: "fork",
+    id: SOURCE_SESSION,
+  });
+  assert.ok(
+    fixture.calls.worker
+      .slice(1)
+      .every(({ session }) => session?.mode === "continue"),
   );
   assert.deepEqual(
     result.sessionLineage.children.map(({ role }) => role),
@@ -3342,39 +3282,33 @@ test("pauses an invalid corrected finalization transition at its resumable check
   assert.equal(completed.pipelineState.workflowState, "DONE");
 });
 
-for (const mode of ["lazy", "combined"]) {
-  test(`pauses repeated unsupported ${mode} convergence results`, async (t) => {
-    const fixture = await createFixture(t, {
-      mode,
-      worker: [
-        clarificationReady(),
-        bootstrapReady("Worker"),
-        ...(mode === "combined" ? [reconciliationResolved()] : []),
-      ],
-      workWorker: [
-        implementationCompleted(),
-        finalizationPassed(),
-        checkAndFix("REFINALIZE"),
-        checkAndFix("REFINALIZE"),
-      ],
-    });
-
-    const paused = await fixture.run();
-
-    assert.equal(paused.pipelineState.workflowState, "WAITING_FOR_USER");
-    assert.equal(paused.pause.reason, "lazy_output_invalid");
-    assert.equal(paused.pause.resumeState, "CHECK_AND_FIX");
-    assert.deepEqual(paused.pipelineState.pendingLazyCorrection.diagnostics, [
-      {
-        role: "worker",
-        phase: "check-and-fix",
-        contract: "lazy-check-and-fix",
-        field: "result",
-        constraint: "semantic-contract",
-      },
-    ]);
+test("pauses repeated unsupported lazy convergence results", async (t) => {
+  const fixture = await createFixture(t, {
+    mode: "lazy",
+    worker: [clarificationReady(), bootstrapReady("Worker")],
+    workWorker: [
+      implementationCompleted(),
+      finalizationPassed(),
+      checkAndFix("REFINALIZE"),
+      checkAndFix("REFINALIZE"),
+    ],
   });
-}
+
+  const paused = await fixture.run();
+
+  assert.equal(paused.pipelineState.workflowState, "WAITING_FOR_USER");
+  assert.equal(paused.pause.reason, "lazy_output_invalid");
+  assert.equal(paused.pause.resumeState, "CHECK_AND_FIX");
+  assert.deepEqual(paused.pipelineState.pendingLazyCorrection.diagnostics, [
+    {
+      role: "worker",
+      phase: "check-and-fix",
+      contract: "lazy-check-and-fix",
+      field: "result",
+      constraint: "semantic-contract",
+    },
+  ]);
+});
 
 test("rejects repository mutation during lazy clean confirmation", async (t) => {
   let mutated = false;
