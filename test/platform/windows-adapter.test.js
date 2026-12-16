@@ -366,19 +366,80 @@ test("the Windows start assertion fails closed with its distinct code", () => {
   );
 });
 
-test("Windows detached launches refuse the admission channel before spawning", (t) => {
-  const spawnProcess = t.mock.fn(() => assert.fail("Unexpected spawn."));
-  assert.throws(
-    () =>
-      windows.launchDetachedProcess(process.execPath, [], {
-        environment: {},
-        ipc: true,
+test(
+  "Windows detached launches refuse the admission channel off Windows x64",
+  { skip: windowsX64 },
+  (t) => {
+    const spawnProcess = t.mock.fn(() => assert.fail("Unexpected spawn."));
+    assert.throws(
+      () =>
+        windows.launchDetachedProcess(process.execPath, [], {
+          environment: {},
+          ipc: true,
+          spawnProcess,
+        }),
+      owned("ERR_OWNED_LAUNCH_UNAVAILABLE", "launcher-setup"),
+    );
+    assert.equal(spawnProcess.mock.callCount(), 0);
+    assert.equal(windows.receiveDetachedDispatch(10_000), null);
+  },
+);
+
+test("Windows detached launches strip removed names in any letter case", (t) => {
+  const removed = [
+    "AGENT_RUNNER_PARENT_DISPATCH",
+    "AGENT_RUNNER_PARENT_RUNTIME_COMPATIBILITY",
+    "AGENT_RUNNER_PARENT_STOP_CHECKPOINT",
+    "AGENT_RUNNER_PARENT_PAYLOAD",
+  ];
+  const environment = { Path: "C:\\Windows" };
+  for (const name of removed) {
+    environment[name] = "inherited";
+    environment[name.toLowerCase()] = "inherited";
+    environment[name[0] + name.slice(1).toLowerCase()] = "inherited";
+  }
+  const bindings = {
+    AGENT_RUNNER_PARENT_DISPATCH: "1",
+    AGENT_RUNNER_PARENT_RUNTIME_COMPATIBILITY: "fixture-runtime",
+  };
+  // Only Windows x64 carries the admission channel.
+  for (const ipc of windowsX64 ? [false, true] : [false]) {
+    const child = new EventEmitter();
+    child.pid = 4_242;
+    child.kill = t.mock.fn();
+    child.unref = t.mock.fn();
+    const spawnProcess = t.mock.fn(() => child);
+    const launched = windows.launchDetachedProcess(
+      process.execPath,
+      ["resume"],
+      {
+        environment,
+        removed,
+        bindings,
+        ipc,
         spawnProcess,
-      }),
-    owned("ERR_OWNED_LAUNCH_UNAVAILABLE", "launcher-setup"),
-  );
-  assert.equal(spawnProcess.mock.callCount(), 0);
-  assert.equal(windows.receiveDetachedDispatch(10_000), null);
+        onStart() {},
+        onListening() {},
+        onExit() {},
+        onError() {},
+      },
+    );
+    assert.equal(launched.pid, 4_242);
+    assert.deepEqual(spawnProcess.mock.calls[0].arguments, [
+      process.execPath,
+      ["resume"],
+      {
+        detached: true,
+        env: { Path: "C:\\Windows", ...bindings },
+        stdio: ipc ? ["ignore", "ignore", "ignore", "ipc"] : "ignore",
+      },
+    ]);
+    assert.equal(child.listenerCount("message"), ipc ? 1 : 0);
+    launched.release(false);
+    assert.equal(child.kill.mock.callCount(), 0);
+    assert.equal(child.unref.mock.callCount(), 1);
+    assert.equal(child.listenerCount("message"), 0);
+  }
 });
 
 test("Windows owned launches refuse without touching injected effects", async (t) => {

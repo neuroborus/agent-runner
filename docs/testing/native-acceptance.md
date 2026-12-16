@@ -230,10 +230,55 @@ Required passes include all of the following:
 - `Windows x64 build 26300 returns repeatable process identities within one boot`.
 
 ACCEPT requires successful preflight, zero failures, and only the intentional
-skips for the launcher and owned-launch off-Windows-x64 refusals and
-`non-Windows hosts keep the Linux adapter`. Any failure or other skip is
-REJECT. Report a retained fixture as unproven retirement and leave it in place.
-An unrun procedure is NOT_RUN. Report pass or fail without connection data.
+skips for the launcher, owned-launch and detached admission-channel
+off-Windows-x64 refusals and `non-Windows hosts keep the Linux adapter`. Any
+failure or other skip is REJECT. Report a retained fixture as unproven
+retirement and leave it in place. An unrun procedure is NOT_RUN. Report pass
+or fail without connection data.
+
+## Windows detached controller acceptance
+
+After the reviewed local commit, the supervising operator uses the same
+authorized checkout and the
+[owned-process preflight](#windows-owned-process-acceptance): a clean checkout
+at the exact recorded commit, Node `v24` `win32` `x64`, every processor
+architecture `9` and OS build 26300. Withhold acceptance and skip the fixture
+if any preflight requirement fails. The fixture is model-free and needs no
+credentials, provider account or installation. From the repository root, run:
+
+```bash
+node --test --test-reporter=spec test/platform/windows-detached.test.js
+```
+
+Its test-only entry starts production STDIO MCP dispatchers that launch real
+detached controllers through the Windows transport. Only the fixture injects
+an accepting owned-launch assertion; product commands keep both refusals.
+A passing run prints three JSON diagnostic lines under the test result:
+`outcome: "pre-admission"`, `outcome: "post-admission"` and, after the fixture
+is removed, `cleanup: "verified"`. Record the revision, Node version, OS build
+and those three lines as the evidence for both outcomes and cleanup:
+
+- Pre-admission loss: with registration held, the dispatcher's exit is
+  verified and the controller refuses with `ERR_DETACHED_START_FAILED`, both
+  within 6 s of its receive call. The run revision is unchanged, with no lease
+  owner, no `dispatch-started` event, no payload attempt, an incomplete intent
+  with a null dispatch owner and exactly one controller spawn.
+- Post-admission loss: after `dispatch-started` and payload registration, the
+  durable custody record holds that payload's PID and generation, and the
+  dispatcher's verified exit changes neither revision, lease nor custody. A
+  fresh server's competing `run_resume` reports the live execution owner and
+  changes none of them. Opening the gate yields a Job receipt with zero active
+  processes and the registered primary's normal exit with code 0, no abort, a
+  cleared `executionProcess` before `dispatch-ready`, and a controller pid,
+  hostname and identity equal to the durable dispatch owner, which released
+  its lease before exiting. A fresh server repairs the original key's receipt, replays it identically and launches
+  nothing.
+
+Record verified cleanup: every controller launch resolved to a spawn or a
+definite failure, every dispatcher, controller and payload exited, no
+controller kept a lease and the fixture was removed. A skip, `NOT_RUN`, inconclusive refusal timing or a
+retained fixture earns no acceptance. Report a retained fixture with its
+missing proof and leave it in place.
 
 ## Live providers
 

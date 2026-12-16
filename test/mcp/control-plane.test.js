@@ -20,6 +20,7 @@ import {
   RUNTIME_VERSION_SKEW_EXIT_CODE,
 } from "../../src/index.js";
 import {
+  awaitDetachedDispatch,
   createDetachedLauncher,
   createMcpControlPlane,
   createMcpServer,
@@ -590,6 +591,28 @@ test("refuses a dispatched continuation before spawning without owned launch", a
     { code: "ERR_DETACHED_OWNERSHIP_PENDING" },
   );
   assert.equal(spawnProcess.mock.callCount(), 0);
+});
+
+test("refuses a received dispatch marker before listening without owned launch", async (t) => {
+  const assertLaunch = t.mock.fn(assertOwnedLaunchAvailable);
+  const environment = { AGENT_RUNNER_PARENT_DISPATCH: "1" };
+  await assert.rejects(
+    awaitDetachedDispatch(environment, {
+      assertOwnedLaunchAvailable: assertLaunch,
+    }),
+    (error) =>
+      error.code === "ERR_DETACHED_OWNERSHIP_PENDING" &&
+      error.cause?.code === "ERR_OWNED_LAUNCH_UNAVAILABLE",
+  );
+  assert.equal(assertLaunch.mock.callCount(), 1);
+  assert.deepEqual(environment, {});
+  assert.equal(
+    await awaitDetachedDispatch(environment, {
+      assertOwnedLaunchAvailable: assertLaunch,
+    }),
+    undefined,
+  );
+  assert.equal(assertLaunch.mock.callCount(), 1);
 });
 
 test("detached admission requires a live dispatcher", async () => {

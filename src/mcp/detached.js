@@ -20,8 +20,24 @@ export const DETACHED_STOP_CHECKPOINT_ENV =
 const DISPATCH_ENV = "AGENT_RUNNER_PARENT_DISPATCH";
 const HANDSHAKE_MS = 10_000;
 
-export async function awaitDetachedDispatch(environment) {
+export async function awaitDetachedDispatch(
+  environment,
+  {
+    assertOwnedLaunchAvailable: assertLaunch = assertOwnedLaunchAvailable,
+  } = {},
+) {
   if (environment[DISPATCH_ENV] === undefined) return undefined;
+  // A host that cannot own the dispatched execution refuses before listening
+  // or any state effect, so the receiving end stays closed with the sender.
+  try {
+    assertLaunch();
+  } catch (cause) {
+    delete environment[DISPATCH_ENV];
+    throw new RunStoreError(
+      "Detached continuation cannot own its execution on this host.",
+      { code: "ERR_DETACHED_OWNERSHIP_PENDING", cause },
+    );
+  }
   const received =
     environment[DISPATCH_ENV] === "1"
       ? receiveDetachedDispatch(HANDSHAKE_MS)

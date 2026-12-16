@@ -443,8 +443,8 @@ the product admission gate refuses every CLI `run` and MCP `run_start` that
 reaches it with `ERR_OWNED_LAUNCH_UNAVAILABLE`. The Windows adapter can
 launch and retire owned processes with ignored or piped standard streams.
 Product starts, detached MCP workflow dispatch (`ERR_DETACHED_OWNERSHIP_PENDING`)
-and trusted validation remain refused pending detached IPC, workspace and Git
-confinement, trusted validation and provider isolation. MCP launches without
+and trusted validation remain refused pending workspace and Git confinement,
+trusted validation and provider isolation. MCP launches without
 a dispatch and the existing action-free recovery rules stay in place.
 Retrying the same idempotency key reaches the gate again unless MCP
 replays a completed receipt or repairs one from durable readiness. Both receipt

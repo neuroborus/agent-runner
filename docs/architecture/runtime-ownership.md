@@ -93,8 +93,8 @@ with `ERR_EXECUTION_PROCESS_UNVERIFIABLE` at `launcher-setup`. Capacity and
 session inspection return `null`, scratch binding resolves `null` before
 preparation, and isolation launcher checks fail with the closed `unavailable`
 reason. The product admission gate and detached dispatch refusal stay in place
-pending detached IPC, workspace and Git confinement, trusted validation and
-provider isolation.
+pending workspace and Git confinement, trusted validation and provider
+isolation.
 
 Windows liveness validates the positive signed 32-bit PID before calling
 `process.kill(pid, 0)`. `true` means only that the observation did not
@@ -122,22 +122,30 @@ the spawn, the private IPC framing and process-handle cleanup.
 `launchDetachedProcess(command, args, options)` starts a detached Node child
 with ignored standard streams. It drops the caller's `removed` names from the
 inherited environment before applying the caller's `bindings`. A successful
-launch returns `pid` and `release(terminate)`, which removes any IPC message
-listener, kills the child only when asked and unreferences it. On Linux, `ipc`
-adds the private admission channel and the caller uses `deliver(dispatch,
-callback)` to send the one dispatch. In the child,
-`receiveDetachedDispatch(timeoutMs)` returns `null` without a connected
-channel. Otherwise it announces listening, resolves with the first dispatch
-message and rejects on disconnect, an unexpected message or timeout. It closes
-the channel before settling.
+launch returns `pid`, `deliver(dispatch, callback)` and `release(terminate)`.
+`ipc` adds the private admission channel, a `dispatch-listening` message
+reaches `onListening`, and `deliver` sends the one dispatch. `release` removes
+any IPC message listener, kills the child only when asked and unreferences it.
+In the child, `receiveDetachedDispatch(timeoutMs)` returns `null` without a
+connected channel. Otherwise it announces listening, resolves with the first
+dispatch message and rejects on disconnect, an unexpected message, a failed
+send or timeout. It closes the channel before settling.
 
 MCP orchestration keeps runtime pinning, the compatibility, stop-checkpoint and
 dispatch-marker bindings, dispatch validation, the owned-launch refusal, the
-ten-second bound, admission ordering and durable owner registration. The Linux
-adapter carries the Node IPC transport. The Windows adapter keeps the plain
-detached spawn for launches without a dispatch. It refuses an `ipc` launch
-with `ERR_OWNED_LAUNCH_UNAVAILABLE` before spawning, and its receiver always
-returns `null`.
+ten-second bound, admission ordering and durable owner registration. Both
+adapters carry the Node IPC transport without importing each other. The Windows
+controller is a plain detached spawn that never passes through the
+[Job Object launcher](#windows-job-object-launcher), so it stays outside every
+kill-on-close payload Job. Because a Windows child reads its environment
+case-insensitively, the Windows adapter drops every inherited name that matches
+a `removed` name in any letter case, for launches with and without `ipc`. It
+carries `ipc` only on Windows x64 and refuses it elsewhere with
+`ERR_OWNED_LAUNCH_UNAVAILABLE` at `launcher-setup` before spawning. Production
+Windows dispatch still refuses at both ends, as described in
+[MCP dispatch](mcp/dispatch.md#ownership-and-stop-reconciliation). The
+operator proves the Windows transport through
+[Windows detached controller acceptance](../testing/native-acceptance.md#windows-detached-controller-acceptance).
 
 ### Windows process identity
 

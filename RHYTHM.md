@@ -7,6 +7,20 @@ remain in the owning documentation.
 
 ## 2026-12-16
 
+- **Windows x64 carries the detached controller transport.** The Windows
+  adapter now matches the Linux IPC contract with a plain detached spawn that
+  stays outside every payload Job Object. It drops inherited bindings in any
+  letter case, because a Windows child reads its environment
+  case-insensitively, and it refuses the admission channel off Windows x64.
+  The receiving end now meets the same owned-launch assertion as the sender
+  before listening or any state effect. Production Windows dispatch therefore
+  still refuses at both ends, and only a test-only, model-free native fixture
+  proves peer loss before and after admission, live-owner exclusion, Job
+  retirement and receipt repair. Native acceptance is pending for the operator
+  on the exact reviewed commit.
+  [Detached controller transport](docs/architecture/runtime-ownership.md#detached-controller-transport) ·
+  [MCP dispatch ownership](docs/architecture/mcp/dispatch.md#ownership-and-stop-reconciliation)
+
 - **Claude retains read-only remounts of proved tmpfs mounts.** A private
   authenticated Claude Code 2.1.348 capture showed two remounts immediately
   before the device and namespace section. Controlled bubblewrap evidence

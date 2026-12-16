@@ -77,6 +77,17 @@ replaced or unverifiable dispatcher fails registration with
 `ERR_DETACHED_OWNERSHIP_PENDING`, cannot advance admission and is killed before
 receiving its dispatch.
 
+The receiving end is gated the same way. When the private dispatch marker is
+present, `awaitDetachedDispatch` calls the same owned-launch assertion before
+the platform receiver. A refusal consumes the marker and raises
+`ERR_DETACHED_OWNERSHIP_PENDING` before any listening signal, run lease,
+`dispatch-started` record or recovery-failure record. Without the marker it
+makes no assertion call, so ordinary and action-free recovery are unchanged.
+Production Windows dispatch therefore still refuses at both ends: no product
+command, flag, configuration or environment variable reaches either seam. Only
+the test-only native fixture injects an accepting assertion to prove the
+Windows transport.
+
 The launcher keeps these bindings, the owned-launch refusal, dispatch
 validation, registration and the one-shot ten-second handoff in shared
 orchestration. The selected adapter's

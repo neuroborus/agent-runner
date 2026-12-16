@@ -46,7 +46,7 @@ Namespace evidence remains unavailable.
 
 The Windows adapter can launch and retire owned processes with ignored or
 piped standard streams. Product starts, detached MCP workflow dispatch and
-trusted validation remain refused on Windows pending detached IPC, workspace
-and Git confinement, trusted validation and provider isolation. MCP launches
+trusted validation remain refused on Windows pending workspace and Git
+confinement, trusted validation and provider isolation. MCP launches
 without a dispatch, receipt replay and repair, and action-free recovery retain
 their documented behavior.
