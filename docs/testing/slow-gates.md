@@ -25,6 +25,13 @@ proves local Linux installation/protocol acceptance, not live-provider or new
 native-platform support. Required coverage is never satisfied by an unrun or
 failed invocation; complete slow includes it and replaces no separately selected
 `npm run test:slow -- test/package-install.slow.test.js` requirement.
+
+The check parses JSON from a child import probe's piped stdout and uses both
+stdin and stdout pipes for the installed MCP exchange. On unchanged source,
+the recorded run in a Linux Codex workspace-write Worker failed when the import
+probe exited zero and left stdout empty. For the evidence and exact trusted
+command selection, see the [Codex child STDIO fallback](../user/trusted-validation.md#codex-child-stdio-fallback).
+
 Release CI may supply `AGENT_RUNNER_RELEASE_CANDIDATE` pointing to its exact
 candidate receipt. That path verifies the archive/manifest, source commit and
 lock identity and installs a private copy of the verified byte snapshot, without
