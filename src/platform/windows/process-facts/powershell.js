@@ -9,7 +9,7 @@ const SYSTEM_ROOT_LINK = "\\\\?\\GLOBALROOT\\SystemRoot";
 const DRIVE_PATH = /^[A-Za-z]:\\/u;
 const MAX_UINT64 = 0xffff_ffff_ffff_ffffn;
 const WINDOWS_BOOT_ID = /^00000001-([0-9a-f]{4})-0000-0000-([0-9a-f]{12})$/u;
-const NATIVE_TYPES = new Set(["H", "D", "B", "V"]);
+const NATIVE_TYPES = new Set(["H", "D", "B", "U", "V"]);
 
 // Format-1 layout scope for the verified x64 OS build. Extend only with native
 // evidence for the additional OS build.
@@ -110,9 +110,9 @@ const NATIVE_LIBRARIES = Object.freeze({
 // Emits P/Invoke stubs for each listed library as one type of a dynamic
 // assembly, so no C# is compiled and no file is loaded. Each signature lists
 // the return type first, then the parameters: H is a handle or pointer, D a
-// DWORD, B a BOOL and V void; every stub takes at least one parameter. All
-// stubs share one method table whose PowerShell keys ignore case, so a name
-// may appear only once in any case. The fragment needs `$Marshal`.
+// DWORD, B a BOOL, U a BOOLEAN and V void; every stub takes a parameter.
+// The stubs share a case-insensitive PowerShell method table, so names must
+// be unique. The fragment needs `$Marshal`.
 export function nativePrelude(libraries) {
   const names = new Set();
   const blocks = Object.entries(libraries).map(([library, signatures]) => {
@@ -155,6 +155,7 @@ $ImportFields = [Reflection.FieldInfo[]]@(
 $H = [IntPtr]
 $D = [uint32]
 $B = [int]
+$U = [byte]
 $V = [Type]::GetType('System.Void')
 # Return type first, then parameters. BOOL is Int32 and DWORD is UInt32.
 $Libraries = @(

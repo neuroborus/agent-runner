@@ -291,7 +291,15 @@ Windows x64 checkout at that exact SHA. Follow the
 [owned-process preflight](#windows-owned-process-acceptance) to confirm the
 recorded HEAD, clean porcelain output, Node `v24` on `win32` `x64`, processor
 architecture `9` for every processor and OS build 26300. If any requirement
-fails, withhold acceptance and skip the suite. From the repository root, run:
+fails, withhold acceptance and skip the suite.
+
+The DOS-name fixture needs a local NTFS temporary directory on a volume
+that permits assigning 8.3 names and an account whose token has
+`SeRestorePrivilege`. The fixture enables the privilege in its own setup
+process, assigns an alternate name to its own file with `SetFileShortNameW`
+and verifies the alternate basename with `GetShortPathNameW`. The fixture
+changes no volume, registry or account settings. Inability to establish
+these prerequisites is a test failure. From the repository root, run:
 
 ```bash
 node --test --test-reporter=spec test/platform/windows-filesystem.test.js
@@ -308,6 +316,14 @@ Every case is a required pass:
 - `the Windows filesystem host refuses malformed and oversized requests before acting`.
 - `Windows anchor components share one grammar` and
   `Windows anchor observations decode native evidence losslessly`.
+- `Windows name queries require a clean terminal status`,
+  `fake Windows name queries require the full listed FileId`,
+  `Windows native name queries refuse incomplete and failed results` and
+  `Windows anchors query long names, absence and DOS names independently`.
+  The decoder case injects NTSTATUS and returned counts into the production
+  PowerShell query code. The NTFS case requires matching volume and FileId
+  for both spellings and queries the long name, a missing name and the DOS
+  name on one held parent.
 - `fake filesystem host decodes replies before settling them` and
   `fake filesystem anchors refuse oversized and closed calls locally`.
 - `fake filesystem listings decode bounded pages`,
@@ -327,16 +343,17 @@ Every case is a required pass:
   `Windows reads bound concurrent change`.
 - `Windows anchor verification rereads recorded content`.
 
-ACCEPT requires a successful preflight, zero failures and only the intentional
-skip of `the Windows filesystem host refuses off Windows x64 before spawn`, so
-the expected summary is 28 tests, 27 passes and 1 skip. Any other skip or
+ACCEPT requires a successful preflight, exit status 0, zero failures and only
+the intentional skip of
+`the Windows filesystem host refuses off Windows x64 before spawn`.
+The expected summary is 32 tests, 31 passes and 1 skip. Any other skip or
 failure is REJECT. Anchor fixtures live under the real path of the temporary
 directory and are removed only after the host's retirement is verified.
 Report a retained fixture as unproven retirement and leave it in place.
 An unrun suite is NOT_RUN. Record a receipt with the full verified SHA as
 `revision`, the Node version, the platform proof, the OS build, the
 required-pass result, the summary counts, the expected skip, the exit status,
-cleanup and the outcome.
+verified retirement, fixture cleanup and the outcome.
 
 For a plan-execution run, bind an
 [after-current-commit pause](../../pipelines/plan-execution/docs/operator-stops.md)

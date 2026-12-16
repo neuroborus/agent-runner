@@ -19,16 +19,23 @@ import test from "node:test";
 
 import {
   assertComponent,
+  decodeNameQuery,
   decodeObservation,
   openWindowsFilesystem,
   parseAnchorPath,
 } from "../../src/platform/windows/filesystem.js";
 import {
+  DIRECTORY_NAME_QUERY_SCRIPT,
   LISTING_LIMIT,
   READ_CHUNK,
   spawnFilesystemHost,
   startWindowsFilesystemHost,
 } from "../../src/platform/windows/filesystem-host.js";
+import {
+  BOOTSTRAP_SCRIPT,
+  nativePrelude,
+  resolveWindowsPowerShell,
+} from "../../src/platform/windows/process-facts/index.js";
 import {
   createFakeFilesystemHost,
   line,
@@ -666,6 +673,87 @@ const OBSERVATION = Object.freeze({
   changeTime: "116444736000000000",
   attributes: 32,
 });
+
+test("Windows name queries require a clean terminal status", () => {
+  const observation = { ...OBSERVATION, kind: "directory", attributes: 0x10 };
+  const match = {
+    name: "Long notes.txt",
+    shortName: "NOTES~7.TXT",
+    kind: "file",
+    fileId: "1234567890abcdef0000000000000001",
+  };
+  assert.equal(
+    decodeNameQuery({ status: "no-such-file", match: null, observation }).match,
+    null,
+  );
+  assert.deepEqual(
+    decodeNameQuery({ status: "no-more-files", match, observation }).match,
+    {
+      name: match.name,
+      shortName: match.shortName,
+      admissible: true,
+      kind: "file",
+      ino: BigInt(`0x${match.fileId}`),
+    },
+  );
+  for (const [status, candidate] of [
+    ["success", null],
+    ["buffer-overflow", null],
+    ["access-denied", null],
+    ["no-more-files", null],
+    ["no-such-file", match],
+  ])
+    assert.throws(
+      () => decodeNameQuery({ status, match: candidate, observation }),
+      anchorFailure("protocol"),
+    );
+});
+
+test(
+  "fake Windows name queries require the full listed FileId",
+  { skip: !windowsX64 },
+  async () => {
+    const observation = { ...OBSERVATION, kind: "directory", attributes: 0x10 };
+    const entry = {
+      name: "Long notes.txt",
+      kind: "file",
+      fileId: "1234567890abcdef0000000000000001",
+    };
+    const fake = readyHost(({ id, type }, host) => {
+      const reply = (fields) => host.reply(line({ id, ...fields }));
+      if (type === "open")
+        return reply({ type: "anchor", anchor: id, observation });
+      if (type === "query-name")
+        return reply({
+          type: "name-query",
+          status: "no-more-files",
+          match: { ...entry, shortName: "NOTES~7.TXT" },
+          observation,
+        });
+      if (type === "list")
+        return reply({
+          type: "page",
+          cursor: id,
+          entries: [{ ...entry, fileId: "00000000000000000000000000000001" }],
+          observation,
+        });
+      assert.equal(type, "close");
+      reply({ type: "closed" });
+      host.exit(0);
+    });
+    const filesystem = await openWindowsFilesystem({ spawn: fake.spawn });
+    try {
+      const parent = await filesystem.openDirectory("C:\\");
+      await assert.rejects(
+        parent.queryName("NOTES~7.TXT"),
+        anchorFailure("changed"),
+      );
+    } finally {
+      await filesystem.close();
+      assert.deepEqual(await filesystem.retired, { verified: true });
+    }
+  },
+);
 
 test("Windows anchor observations decode native evidence losslessly", () => {
   const stats = decodeObservation(OBSERVATION);
@@ -1326,6 +1414,159 @@ test(
 const renameRefused = (error) =>
   ["EACCES", "EBUSY", "EPERM"].includes(error?.code);
 
+// Set only the fixture file's alternate name. Enable SeRestorePrivilege only
+// in this disposable process, using the account's existing privilege.
+const DOS_NAME_FIXTURE_SCRIPT = String.raw`
+param($Reader, $Writer, $Encoding, $State)
+Set-StrictMode -Version 2.0
+$Marshal = [Runtime.InteropServices.Marshal]
+$zero = [IntPtr]::Zero
+${nativePrelude({
+  kernel32: {
+    CreateFileW: ["H", "H", "D", "D", "H", "D", "D", "H"],
+    CloseHandle: ["B", "H"],
+    SetFileShortNameW: ["B", "H", "H"],
+    GetShortPathNameW: ["D", "H", "H", "D"],
+  },
+  ntdll: {
+    RtlAdjustPrivilege: ["D", "D", "U", "U", "H"],
+  },
+})}
+
+$file = $Marshal::StringToHGlobalUni($Reader.ReadLine())
+$shortName = $Reader.ReadLine()
+$short = $zero
+$buffer = $zero
+try {
+  $short = $Marshal::StringToHGlobalUni($shortName)
+  $capacity = 32768
+  $buffer = $Marshal::AllocHGlobal($capacity * 2)
+  # SE_RESTORE_PRIVILEGE (18), enabled on the fixture process token.
+  $call = Invoke-Native RtlAdjustPrivilege 18 1 0 $buffer
+  if ($call[0] -ne 0) { $State.code = 3; return }
+  # DELETE | FILE_WRITE_ATTRIBUTES, exclusive, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS.
+  $call = Invoke-Native CreateFileW $file 0x10080 0 $zero 3 0x02000000 $zero
+  $handle = $call[0]
+  if ($handle -eq [IntPtr](-1)) { $State.code = 4; return }
+  try {
+    $call = Invoke-Native SetFileShortNameW $handle $short
+    if ($call[0] -eq 0) { $State.code = 5; return }
+  } finally { Close-Native $handle }
+  $call = Invoke-Native GetShortPathNameW $file $buffer $capacity
+  $length = $call[0]
+  if ($length -eq 0 -or $length -ge $capacity -or
+    -not [string]::Equals([IO.Path]::GetFileName($Marshal::PtrToStringUni($buffer, [int]$length)),
+      $shortName, [StringComparison]::Ordinal)) { $State.code = 6; return }
+  $State.code = 0
+} finally {
+  $Marshal::FreeHGlobal($buffer)
+  $Marshal::FreeHGlobal($short)
+  $Marshal::FreeHGlobal($file)
+}
+`;
+
+async function runFixtureScript(observe, source, input = "") {
+  const host = resolveWindowsPowerShell();
+  const { child, closed, ensureClosed } = observe(
+    spawnChild(
+      host.path,
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-EncodedCommand",
+        Buffer.from(BOOTSTRAP_SCRIPT, "utf16le").toString("base64"),
+      ],
+      {
+        env: host.env,
+        shell: false,
+        stdio: ["pipe", "ignore", "ignore"],
+        windowsHide: true,
+      },
+    ),
+  );
+  child.stdin.on("error", () => {});
+  const script = Buffer.from(source, "utf8").toString("base64");
+  try {
+    child.stdin.end(`${script}\n${input}`);
+    return await within(
+      closed,
+      10_000,
+      "Filesystem fixture script did not retire.",
+    );
+  } finally {
+    await ensureClosed();
+  }
+}
+
+async function assignDosName(observe, file, shortName) {
+  assert.equal(
+    await runFixtureScript(
+      observe,
+      DOS_NAME_FIXTURE_SCRIPT,
+      `${win32.toNamespacedPath(file)}\n${shortName}\n`,
+    ),
+    0,
+    "DOS-name fixture setup failed (3: privilege, 4: open, 5: assign, 6: verify).",
+  );
+}
+
+test(
+  "Windows native name queries refuse incomplete and failed results",
+  { skip: !windowsX64 },
+  async () => {
+    const script = String.raw`
+param($Reader, $Writer, $Encoding, $State)
+Set-StrictMode -Version 2.0
+$Marshal = [Runtime.InteropServices.Marshal]
+$Zero = [IntPtr]::Zero
+$DirectoryBufferSize = 32 * 1024
+$Sizes = @{ UnicodeString = 16; IoStatusBlock = 16; BothNameOffset = 114; BothShortLengthOffset = 88 }
+${DIRECTORY_NAME_QUERY_SCRIPT}
+
+function Read-UInt32([IntPtr]$Pointer, [int]$Offset) {
+  return [uint32]$Marshal::ReadInt32($Pointer, $Offset)
+}
+
+function Invoke-Native([string]$Operation) {
+  if ($Operation -ne 'NtQueryDirectoryFile' -or $args[10] -ne 1) {
+    throw 'Expected only the first directory query.'
+  }
+  $Marshal::WriteInt64($args[4], 8, $bytes)
+  $buffer = $args[5]
+  $Marshal::WriteInt32($buffer, 0, 0)
+  $Marshal::WriteInt32($buffer, 60, 2)
+  $Marshal::WriteByte($buffer, 88, 0)
+  $Marshal::WriteInt16($buffer, 114, [int16][char]'x')
+  return ,@($status, 0)
+}
+
+# Clean no-match is the positive control. A reported count that stops
+# before the name cannot use bytes beyond that count, even on success.
+$status = 0xC000000FL
+$bytes = 0
+$result = Query-LiteralName $Zero 'x'
+if ($null -eq $result -or $result.status -ne 'no-such-file' -or $result.match -ne 'null') {
+  $State.code = 3; return
+}
+$bytes = 114
+if ($null -ne (Query-LiteralName $Zero 'x')) { $State.code = 4; return }
+$status = 0
+if ($null -ne (Query-LiteralName $Zero 'x')) { $State.code = 5; return }
+$status = 0x80000005L # STATUS_BUFFER_OVERFLOW
+if ($null -ne (Query-LiteralName $Zero 'x')) { $State.code = 6; return }
+$status = 0xC0000022L # STATUS_ACCESS_DENIED
+$bytes = 0
+if ($null -ne (Query-LiteralName $Zero 'x')) { $State.code = 7; return }
+$State.code = 0
+`;
+    assert.equal(
+      await runFixtureScript(observeNativeHost, script),
+      0,
+      "Native query classification failed (3: clean miss, 4: nonzero miss, 5: truncated success, 6: overflow, 7: access denial).",
+    );
+  },
+);
+
 // Removes the fixture only after every spawned host's retirement is
 // verified, including hosts whose startup rejected; otherwise it is kept and
 // reported.
@@ -1366,6 +1607,8 @@ async function withAnchorFixture(t, run) {
       root,
       path: (...names) => win32.join(root, ...names),
       start,
+      assignDosName: (file, shortName) =>
+        assignDosName(observe, file, shortName),
       raw: (input) => exchangeRaw(input, false, observe(spawnFilesystemHost())),
     });
     completed = true;
@@ -1465,6 +1708,46 @@ test("Windows anchors refuse aliases", { skip: !windowsX64 }, (t) =>
     );
     await filesystem.verify();
   }),
+);
+
+test(
+  "Windows anchors query long names, absence and DOS names independently",
+  { skip: !windowsX64 },
+  (t) =>
+    withAnchorFixture(t, async ({ root, path, start, assignDosName }) => {
+      const longName = "Long notes.txt";
+      const shortName = "NOTES~7.TXT";
+      const missing = "missing.txt";
+      writeFileSync(path(longName), "notes");
+      await assignDosName(path(longName), shortName);
+      const filesystem = await start();
+      const parent = await filesystem.openDirectory(root);
+      const long = await parent.metadata(longName);
+      const short = await parent.metadata(shortName);
+      assert.equal(short.dev, long.dev);
+      assert.equal(short.ino, long.ino);
+
+      const byLong = await parent.queryName(longName);
+      const absent = await parent.queryName(missing);
+      const byShort = await parent.queryName(shortName);
+      assert.equal(absent.entry, null);
+      for (const result of [byLong, byShort]) {
+        assert.equal(result.stats.dev, long.dev);
+        assert.deepEqual(result.entry, {
+          name: longName,
+          shortName,
+          admissible: true,
+          kind: "file",
+          ino: long.ino,
+        });
+      }
+      assert.equal(await filesystem.compareControlName(".GiT", ".git"), true);
+      assert.equal(await filesystem.compareControlName(missing, ".git"), false);
+      await assert.rejects(
+        filesystem.compareControlName("é", ".git"),
+        anchorFailure("comparison"),
+      );
+    }),
 );
 
 test(

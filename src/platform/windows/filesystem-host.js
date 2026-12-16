@@ -38,10 +38,90 @@ const KERNEL32_SIGNATURES = {
   GetFinalPathNameByHandleW: ["D", "H", "H", "D", "D"],
   GetVolumeInformationByHandleW: ["B", "H", "H", "D", "H", "H", "H", "H", "D"],
   ReadFile: ["B", "H", "H", "D", "H", "H"],
+  CompareStringOrdinal: ["B", "H", "B", "H", "B", "B"],
 };
 const NTDLL_SIGNATURES = {
   NtCreateFile: ["D", "H", "D", "H", "H", "H", "D", "D", "D", "D", "H", "D"],
+  NtQueryDirectoryFile: [
+    "D",
+    "H",
+    "H",
+    "H",
+    "H",
+    "H",
+    "H",
+    "D",
+    "D",
+    "U",
+    "H",
+    "U",
+  ],
 };
+
+// Native literal-query decoding shared with the injected status fixture.
+export const DIRECTORY_NAME_QUERY_SCRIPT = String.raw`
+# Decode one FILE_ID_EXTD_BOTH_DIR_INFORMATION record. A nonzero next offset
+# cannot establish a unique match, even if the remaining records are valid.
+function Read-QueryMatch([IntPtr]$Buffer, [long]$Count, [string]$Name) {
+  $header = $Sizes.BothNameOffset
+  if ($Count -lt $header -or $Count -gt $DirectoryBufferSize -or
+    (Read-UInt32 $Buffer 0) -ne 0) { return $null }
+  $length = Read-UInt32 $Buffer 60
+  $shortLength = $Marshal::ReadByte($Buffer, $Sizes.BothShortLengthOffset)
+  $used = $header + $length
+  if ($length -lt 2 -or $length -gt 510 -or ($length % 2) -ne 0 -or
+    $shortLength -gt 24 -or ($shortLength % 2) -ne 0 -or
+    $used -gt $Count -or $Count -gt ($used + (8 - $used % 8) % 8)) { return $null }
+
+  $longName = $Marshal::PtrToStringUni([IntPtr]::Add($Buffer, $header), [int]($length / 2))
+  $shortName = $null
+  if ($shortLength -ne 0) {
+    $shortName = $Marshal::PtrToStringUni([IntPtr]::Add($Buffer, $Sizes.BothShortNameOffset), [int]($shortLength / 2))
+  }
+  if (-not (Compare-OrdinalName $longName $Name) -and
+    ($null -eq $shortName -or -not (Compare-OrdinalName $shortName $Name))) { return $null }
+  $shortJson = 'null'
+  if ($null -ne $shortName) { $shortJson = '"' + (Format-ListingName $shortName) + '"' }
+  return ('{"name":"' + (Format-ListingName $longName) + '","shortName":' + $shortJson +
+    ',"kind":"' + (Get-Kind (Read-UInt32 $Buffer 56)) + '","fileId":"' + (Format-FileId $Buffer 72) + '"}')
+}
+
+function Query-LiteralName([IntPtr]$Handle, [string]$Name) {
+  $fixed = $Sizes.UnicodeString + $Sizes.IoStatusBlock
+  $storage = $Marshal::AllocHGlobal($fixed + $DirectoryBufferSize)
+  $text = $Zero
+  try {
+    $text = $Marshal::StringToHGlobalUni($Name)
+    $Marshal::Copy([byte[]]::new($fixed), 0, $storage, $fixed)
+    $Marshal::WriteInt16($storage, 0, [int16]($Name.Length * 2))
+    $Marshal::WriteInt16($storage, 2, [int16]($Name.Length * 2))
+    $Marshal::WriteIntPtr($storage, 8, $text)
+    $io = [IntPtr]::Add($storage, $Sizes.UnicodeString)
+    $buffer = [IntPtr]::Add($storage, $fixed)
+    # FileIdExtdBothDirectoryInformation (63), requesting all matches. The
+    # expression is captured on the first call for this file object.
+    $call = Invoke-Native NtQueryDirectoryFile $Handle $Zero $Zero $Zero $io $buffer $DirectoryBufferSize 63 0 $storage 1
+    $count = $Marshal::ReadInt64($io, 8)
+    # STATUS_NO_SUCH_FILE is a clean first-call no-match.
+    if ($call[0] -eq 0xC000000FL -and $count -eq 0) {
+      return @{ status = 'no-such-file'; match = 'null' }
+    }
+    if ($call[0] -ne 0) { return $null }
+    $match = Read-QueryMatch $buffer $count $Name
+    if ($null -eq $match) { return $null }
+
+    $Marshal::WriteInt64($io, 8, 0)
+    $call = Invoke-Native NtQueryDirectoryFile $Handle $Zero $Zero $Zero $io $buffer $DirectoryBufferSize 63 0 $Zero 0
+    # STATUS_NO_MORE_FILES terminates the continuation. A second success
+    # (including a zero-byte result), overflow or any error proves nothing.
+    if ($call[0] -ne 0x80000006L -or $Marshal::ReadInt64($io, 8) -ne 0) { return $null }
+    return @{ status = 'no-more-files'; match = $match }
+  } finally {
+    $Marshal::FreeHGlobal($text)
+    $Marshal::FreeHGlobal($storage)
+  }
+}
+`.trim();
 
 // Reads requests one character at a time, so neither an oversized nor an
 // unterminated line is ever buffered whole. A request is one flat JSON object
@@ -69,6 +149,7 @@ $P = [IntPtr]::Size
 $Sizes = @{
   ObjectAttributes = 48; UnicodeString = 16; IoStatusBlock = 16
   BasicInfo = 40; StandardInfo = 24; IdInfo = 24; DirectoryNameOffset = 88
+  BothShortLengthOffset = 88; BothShortNameOffset = 90; BothNameOffset = 114
   Overlapped = 32; StreamNameOffset = 24
 }
 $OverlappedZeros = [byte[]]::new($Sizes.Overlapped)
@@ -112,6 +193,8 @@ Add-Operation 'open' @('kind', 'drive', 'components', 'testFault')
 Add-Operation 'open' @('kind', 'parent', 'name')
 Add-Operation 'open' @('kind', 'parent', 'name', 'testFault')
 Add-Operation 'metadata' @('parent', 'name')
+Add-Operation 'query-name' @('parent', 'name')
+Add-Operation 'compare-control-name' @('name', 'control')
 Add-Operation 'stat' @('anchor')
 Add-Operation 'list' @('anchor')
 Add-Operation 'list-next' @('cursor')
@@ -145,6 +228,9 @@ function Assert-Layout {
     (2 * 8 + 8) -ne $Sizes.StandardInfo -or
     (8 + 16) -ne $Sizes.IdInfo -or
     $directoryNameOffset -ne $Sizes.DirectoryNameOffset -or
+    $directoryNameOffset -ne $Sizes.BothShortLengthOffset -or
+    ($directoryNameOffset + 2) -ne $Sizes.BothShortNameOffset -or
+    ($Sizes.BothShortNameOffset + 12 * 2) -ne $Sizes.BothNameOffset -or
     (3 * $P + 2 * 4) -ne $Sizes.Overlapped -or
     (2 * 4 + 2 * 8) -ne $Sizes.StreamNameOffset) {
     throw 'Unexpected x64 structure layout.'
@@ -380,6 +466,7 @@ function Assert-Request($Request) {
     foreach ($component in $components) { Assert-Component $component }
   }
   if ($Request.Contains('name')) { Assert-Component $Request['name'] }
+  if ($Request.Contains('control')) { Assert-Component $Request['control'] }
   if ($Request.Contains('parent')) { $null = Get-Anchor $Request['parent'] 'directory' }
   if (Test-Same $operation 'list') { $null = Get-Anchor $Request['anchor'] 'directory' }
   elseif (Test-Same $operation 'read') {
@@ -752,6 +839,62 @@ function Start-Listing($Request) {
   Send-Listing $id $id
 }
 
+function Compare-OrdinalName([string]$Left, [string]$Right) {
+  $leftText = $Marshal::StringToHGlobalUni($Left)
+  $rightText = $Zero
+  try {
+    $rightText = $Marshal::StringToHGlobalUni($Right)
+    $call = Invoke-Native CompareStringOrdinal $leftText $Left.Length $rightText $Right.Length 1
+    if ($call[0] -lt 1 -or $call[0] -gt 3) { return $null }
+    return ($call[0] -eq 2)
+  } finally {
+    $Marshal::FreeHGlobal($rightText)
+    $Marshal::FreeHGlobal($leftText)
+  }
+}
+
+# Delimit the comparison domain for absence-based control protection.
+function Send-ControlComparison($Request) {
+  $id = $Request['id']
+  $name = $Request['name']
+  $control = $Request['control']
+  if ($name -cmatch '[^\x20-\x7E]' -or $control -cmatch '[^\x20-\x7E]') {
+    Send-Refusal $id 'comparison'
+    return
+  }
+  $equal = Compare-OrdinalName $name $control
+  if ($null -eq $equal) { Send-Refusal $id 'comparison'; return }
+  $json = 'false'
+  if ($equal) { $json = 'true' }
+  Send-Line ('{"id":' + [string]$id + ',"type":"control-comparison","equal":' + $json + '}')
+}
+
+${DIRECTORY_NAME_QUERY_SCRIPT}
+
+function Send-NameQuery($Request) {
+  $id = $Request['id']
+  $entry = Get-Leaf (Get-Anchor $Request['parent'] 'directory')
+  $initial = Get-HeldObservation $entry
+  if ($null -eq $initial) { Send-Refusal $id 'changed'; return }
+  $opened = Open-Native $entry '' $DirectoryAccess $ShareHeld ($OpenOptions -bor 0x1)
+  if ($null -eq $opened.handle) { Send-Refusal $id 'query'; return }
+  try {
+    if (-not (Test-Identity $entry (Get-Observation $opened.handle))) {
+      Send-Refusal $id 'changed'; return
+    }
+    $result = Query-LiteralName $opened.handle $Request['name']
+  } finally {
+    Close-Native $opened.handle
+  }
+  $terminal = Get-HeldObservation $entry
+  if ($null -eq $terminal -or -not (Test-Same $terminal.json $initial.json)) {
+    Send-Refusal $id 'changed'; return
+  }
+  if ($null -eq $result) { Send-Refusal $id 'query'; return }
+  Send-Line ('{"id":' + [string]$id + ',"type":"name-query","status":"' + $result.status +
+    '","match":' + $result.match + ',"observation":' + $terminal.json + '}')
+}
+
 function Test-NameBinding($Entry, [string]$Name) {
   $opened = Open-Native $Entry.parent $Name $ProbeAccess $ShareAll $ProbeOptions
   if ($null -eq $opened.handle) { return $false }
@@ -1084,6 +1227,8 @@ function Invoke-Operation($Request) {
   $operation = $Request['type']
   if (Test-Same $operation 'open') { Open-Anchor $Request }
   elseif (Test-Same $operation 'metadata') { Send-Metadata $Request }
+  elseif (Test-Same $operation 'query-name') { Send-NameQuery $Request }
+  elseif (Test-Same $operation 'compare-control-name') { Send-ControlComparison $Request }
   elseif (Test-Same $operation 'stat') { Send-Stat $Request }
   elseif (Test-Same $operation 'list') { Start-Listing $Request }
   elseif (Test-Same $operation 'list-next') { Send-Listing $Request['id'] $Request['cursor'] }

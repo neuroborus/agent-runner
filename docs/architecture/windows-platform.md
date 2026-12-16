@@ -397,12 +397,15 @@ spawn. Otherwise it binds inbox Windows PowerShell like the
 bootstrap through `-EncodedCommand` and sends the host script over stdin. The
 script's prelude holds the kernel32 `IsWow64Process2`, `CloseHandle`,
 `GetFileInformationByHandleEx`, `GetFinalPathNameByHandleW`,
-`GetVolumeInformationByHandleW` and `ReadFile` stubs and the ntdll `NtCreateFile` stub. After
-the architecture check, the host asserts the documented x64 sizes of
+`GetVolumeInformationByHandleW`, `ReadFile` and `CompareStringOrdinal` stubs
+and the ntdll `NtCreateFile` and `NtQueryDirectoryFile` stubs. After the
+architecture check, the host asserts the documented x64 sizes of
 `OBJECT_ATTRIBUTES`, `UNICODE_STRING`, `IO_STATUS_BLOCK`, `FILE_BASIC_INFO`,
 `FILE_STANDARD_INFO`, `FILE_ID_INFO` and the 32-byte `OVERLAPPED`. It also
-asserts the 88-byte `FileName` offset of `FILE_ID_EXTD_DIR_INFO` and the
-24-byte `StreamName` offset of `FILE_STREAM_INFO`.
+asserts the 88-byte `FileName` offset of `FILE_ID_EXTD_DIR_INFO`, the short
+name fields and 114-byte `FileName` offset of
+`FILE_ID_EXTD_BOTH_DIR_INFORMATION`, and the 24-byte `StreamName` offset
+of `FILE_STREAM_INFO`.
 
 The host's first frame is `{"type":"ready","build":…}` or a refusal in the
 bootstrap's exact four-field shape
@@ -543,6 +546,13 @@ reply expectation to the session:
 - `{id,type:"metadata",parent,name}` replies
   `{id,type:"metadata",observation}`, with a `null` observation for a missing
   name, or refuses with `denied`.
+- `{id,type:"query-name",parent,name}` replies
+  `{id,type:"name-query",status,match,observation}` or refuses with `query`
+  or `changed`. A terminal `no-such-file` pairs with a null match.
+  `no-more-files` pairs with one `{name,shortName,kind,fileId}` record.
+- `{id,type:"compare-control-name",name,control}` replies
+  `{id,type:"control-comparison",equal}` with a boolean, or refuses with
+  `comparison`.
 - `{id,type:"stat",anchor}` replies `{id,type:"stat",observation}` or refuses
   with `changed`.
 - `{id,type:"list",anchor}` starts a listing on a live directory anchor.
@@ -567,10 +577,11 @@ The host checks every value before any native call and compares strings
 ordinally, so ignorable code units such as U+0000 never match: `kind` is the
 string `directory` or `file`; `drive` is one letter `A`–`Z`; `components` is an
 actual array of strings, never a scalar, each passing the grammar; `name`
-passes the grammar; `parent` names a live directory anchor; `anchor` names a
-live anchor of the required kind; `cursor` names a live operation of the
-requested type. Those three values are integers. `maxBytes` is an integer from
-0 to 9,007,199,254,740,991, and `links` is exactly `single` or `any`.
+and `control` pass the component grammar; `parent` names a live directory
+anchor; `anchor` names a live anchor of the required kind; `cursor` names a
+live operation of the requested type. Those three values are integers.
+`maxBytes` is an integer from 0 to 9,007,199,254,740,991, and `links` is
+exactly `single` or `any`.
 `testFault` must be a supported fault and requires `kind` `file`. A violation
 is the fatal `protocol` failure above.
 A refusal is a `{id,type:"refused",reason}` reply that leaves the host running
@@ -683,6 +694,37 @@ use `openDirectory()` or `openFile()` for native admission, including reparse,
 volume and final-path checks, and compare the opened anchor's `stat().ino`
 with the listed `ino` to bind the entry. `metadata(name)` remains the
 no-follow observation of a single admissible name.
+
+`queryName(name)` asks NTFS for a literal component without opening the
+candidate leaf. For each expression the host reopens the held directory with
+its own query position and checks the volume and FileId of that handle. It
+calls `NtQueryDirectoryFile` with `FileIdExtdBothDirectoryInformation` (63)
+and a 32 KiB buffer. On success, the full long name and any DOS short name
+must fit in the returned byte count. Both lengths are even, the long name
+is 2–510 bytes, the short name is at most 24 bytes, and the final record may
+include alignment padding. Either spelling must compare equal to the
+expression under case-insensitive Windows ordinal comparison. Another record
+or a successful continuation cannot establish a unique match. See the
+[`NtQueryDirectoryFile` contract](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntquerydirectoryfile).
+
+An initial `STATUS_NO_SUCH_FILE` with zero returned bytes establishes a clean
+absence. A unique successful record needs a continuation that returns
+`STATUS_NO_MORE_FILES` with zero bytes. Overflow, invalid lengths, an
+incomplete batch, ambiguity and other statuses refuse with `query`.
+The query handle closes before the reply. The terminal held-parent identity,
+path and observation must match the initial evidence. The client also
+corroborates a match against a complete held-directory listing with the
+same parent observation, exact long spelling, kind and full 128-bit FileId.
+Uncorroborated results refuse with `changed`. The frozen result is
+`{ stats, entry }`, with directory stats and either a null entry or the
+matched listing entry plus its nullable `shortName`.
+
+For absence-based protection, `compareControlName(name, control)` takes an
+ordinary name and a caller-supplied fixed control name. It uses
+`CompareStringOrdinal` with ignore-case. Both components must be in the
+ASCII comparison domain. Unsupported names or an unsuccessful native
+comparison refuse with `comparison`, so callers cannot infer disjointness
+from an unestablished comparison.
 
 `read()` checks the name binding with a no-follow, attribute-only probe
 relative to the held parent. The probe must find the same non-reparse volume

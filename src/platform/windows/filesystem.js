@@ -151,6 +151,35 @@ function decodeListingEntry(entry) {
   });
 }
 
+// Only a clean first-call no-match or an exhausted unique match can finish
+// a literal query. A null match alone carries no absence evidence.
+export function decodeNameQuery({ status, match, observation }) {
+  const stats = decodeObservation(observation);
+  if (!stats.isDirectory()) throw anchorError("protocol");
+  if (status === "no-such-file" && match === null)
+    return { stats, observation, match };
+  if (
+    status !== "no-more-files" ||
+    match === null ||
+    typeof match !== "object" ||
+    Array.isArray(match) ||
+    Object.keys(match).length !== 4 ||
+    !Object.hasOwn(match, "name") ||
+    !Object.hasOwn(match, "shortName") ||
+    !Object.hasOwn(match, "kind") ||
+    !Object.hasOwn(match, "fileId") ||
+    (match.shortName !== null &&
+      (!isComponent(match.shortName) || match.shortName.length > 12))
+  )
+    throw anchorError("protocol");
+  const { shortName, ...entry } = match;
+  return {
+    stats,
+    observation,
+    match: { ...decodeListingEntry(entry), shortName },
+  };
+}
+
 function faultFields(options = {}) {
   if (
     options === null ||
@@ -316,49 +345,83 @@ export async function openWindowsFilesystem({ signal, spawn, timeouts } = {}) {
         close,
       });
     }
+    async function listDirectory() {
+      const entries = [];
+      const names = new Set();
+      let cursor = null;
+      const expectation = {
+        reply: "page",
+        fields: ["cursor", "entries", "observation"],
+        refusals: ["changed", "limit"],
+        decode: ({ cursor: next, entries: page, observation }) => {
+          if (
+            !Number.isSafeInteger(next) ||
+            next < 0 ||
+            (cursor !== null && next !== cursor) ||
+            !Array.isArray(page) ||
+            (observation === null && page.length === 0) ||
+            entries.length + page.length > LISTING_LIMIT
+          )
+            throw anchorError("protocol");
+          cursor = next;
+          const stats =
+            observation === null ? null : decodeObservation(observation);
+          if (stats !== null && !stats.isDirectory())
+            throw anchorError("protocol");
+          for (const value of page) {
+            const entry = decodeListingEntry(value);
+            entries.push(entry);
+            names.add(entry.name);
+          }
+          return stats === null ? null : { stats, observation };
+        },
+      };
+      let terminal;
+      do {
+        assertOpen(state.closing !== null);
+        terminal =
+          cursor === null
+            ? await host.request("list", { anchor: id }, expectation)
+            : await host.request("list-next", { cursor }, expectation);
+      } while (terminal === null);
+      if (names.size !== entries.length) throw anchorError("changed");
+      return { ...terminal, entries: Object.freeze(entries) };
+    }
+
     return Object.freeze({
       stat,
       async list() {
-        const entries = [];
-        const names = new Set();
-        let cursor = null;
-        const expectation = {
-          reply: "page",
-          fields: ["cursor", "entries", "observation"],
-          refusals: ["changed", "limit"],
-          decode: ({ cursor: next, entries: page, observation }) => {
-            if (
-              !Number.isSafeInteger(next) ||
-              next < 0 ||
-              (cursor !== null && next !== cursor) ||
-              !Array.isArray(page) ||
-              (observation === null && page.length === 0) ||
-              entries.length + page.length > LISTING_LIMIT
-            )
-              throw anchorError("protocol");
-            cursor = next;
-            const stats =
-              observation === null ? null : decodeObservation(observation);
-            if (stats !== null && !stats.isDirectory())
-              throw anchorError("protocol");
-            for (const value of page) {
-              const entry = decodeListingEntry(value);
-              entries.push(entry);
-              names.add(entry.name);
-            }
-            return stats;
+        const { stats, entries } = await listDirectory();
+        return Object.freeze({ stats, entries });
+      },
+      async queryName(name) {
+        assertOpen(state.closing !== null);
+        assertComponent(name);
+        const { stats, observation, match } = await host.request(
+          "query-name",
+          { parent: id, name },
+          {
+            reply: "name-query",
+            fields: ["status", "match", "observation"],
+            refusals: ["changed", "query"],
+            decode: decodeNameQuery,
           },
-        };
-        let stats;
-        do {
-          assertOpen(state.closing !== null);
-          stats =
-            cursor === null
-              ? await host.request("list", { anchor: id }, expectation)
-              : await host.request("list-next", { cursor }, expectation);
-        } while (stats === null);
-        if (names.size !== entries.length) throw anchorError("changed");
-        return Object.freeze({ stats, entries: Object.freeze(entries) });
+        );
+        if (match === null) return Object.freeze({ stats, entry: null });
+        const inventory = await listDirectory();
+        if (
+          !OBSERVATION_FIELDS.every(
+            (field) => inventory.observation[field] === observation[field],
+          ) ||
+          !inventory.entries.some(
+            (entry) =>
+              entry.name === match.name &&
+              entry.ino === match.ino &&
+              entry.kind === match.kind,
+          )
+        )
+          throw anchorError("changed");
+        return Object.freeze({ stats, entry: Object.freeze(match) });
       },
       async openDirectory(name) {
         assertOpen(state.closing !== null);
@@ -398,6 +461,27 @@ export async function openWindowsFilesystem({ signal, spawn, timeouts } = {}) {
       assertOpen();
       const { drive, components } = parseAnchorPath(path);
       return open("file", { drive, components, ...faultFields(options) });
+    },
+    // Both names must be ordinary ASCII components to prove disjointness.
+    async compareControlName(name, control) {
+      assertOpen();
+      assertComponent(name);
+      assertComponent(control);
+      if (/[^\x20-\x7e]/u.test(name) || /[^\x20-\x7e]/u.test(control))
+        throw anchorError("comparison");
+      return host.request(
+        "compare-control-name",
+        { name, control },
+        {
+          reply: "control-comparison",
+          fields: ["equal"],
+          refusals: ["comparison"],
+          decode: ({ equal }) => {
+            if (typeof equal !== "boolean") throw anchorError("protocol");
+            return equal;
+          },
+        },
+      );
     },
     async verify() {
       assertOpen();
