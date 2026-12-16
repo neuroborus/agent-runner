@@ -238,7 +238,8 @@ stderr server ends only write. Each is byte-type, waiting, rejects remote
 clients and requests advisory 64 KiB buffers. The host does not compare the
 actual buffer sizes. Before writing any frame, the host uses `GetNamedPipeInfo`
 only on the inbound stdin server end, which has `GENERIC_READ`. It must report
-a byte-type server end with one maximum instance. The outbound ends have only
+the server-end bit set, the message-type bit clear and one maximum instance;
+other flag bits are ignored. The outbound ends have only
 `GENERIC_WRITE`, which lacks the `FILE_READ_ATTRIBUTES` access that
 `GetNamedPipeInfo` needs on write-only handles. Successful creation with the
 fixed byte-type and `PIPE_ACCESS_OUTBOUND` arguments establishes their type and

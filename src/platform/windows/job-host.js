@@ -490,10 +490,13 @@ try {
       # end only GENERIC_WRITE. Check only the inbound stdin end with
       # GetNamedPipeInfo. Buffer sizes are advisory requests and are never
       # compared. Check outbound ends only with GetFileType, which needs no
-      # access right.
+      # access right. Compare only PIPE_SERVER_END (0x1, set) and
+      # PIPE_TYPE_MESSAGE (0x4, clear): other returned bits, such as the one
+      # that comes with remote-client rejection, are not part of the byte-mode
+      # server-end contract.
       if ($role -ceq 'stdin') {
         $call = Invoke-Native GetNamedPipeInfo $Pipes[$role] $ScratchBuffer $Zero $Zero ([IntPtr]::Add($ScratchBuffer, 4))
-        if ($call[0] -eq 0 -or (Read-UInt32 $ScratchBuffer 0) -ne 1 -or
+        if ($call[0] -eq 0 -or ((Read-UInt32 $ScratchBuffer 0) -band 5) -ne 1 -or
           (Read-UInt32 $ScratchBuffer 4) -ne 1) {
           throw 'Unexpected payload pipe.'
         }
