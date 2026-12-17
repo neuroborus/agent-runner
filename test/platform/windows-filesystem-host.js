@@ -19,10 +19,13 @@ export function createFakeFilesystemHost(
 ) {
   const requests = [];
   let killed = false;
+  let unreferenced = false;
+  let pipesDestroyed;
   function spawn() {
     const child = new EventEmitter();
     child.stdin = new PassThrough();
     child.stdout = new PassThrough();
+    pipesDestroyed = () => child.stdin.destroyed && child.stdout.destroyed;
     let status = null;
     const host = {
       reply: (text) => child.stdout.write(text),
@@ -53,12 +56,23 @@ export function createFakeFilesystemHost(
         queueMicrotask(() => host.exit(null, "SIGTERM", afterKillExit));
       return true;
     };
+    child.unref = () => {
+      unreferenced = true;
+    };
     let script = false;
     let pending = "";
     child.stdin.on("data", (chunk) => {
       pending += chunk.toString();
-      let index;
-      while ((index = pending.indexOf("\n")) !== -1) {
+      while (pending.length !== 0) {
+        if (script && pending.startsWith("!")) {
+          pending = pending.slice(1);
+          const request = { type: "cancel-package-work" };
+          requests.push(request);
+          queueMicrotask(() => onRequest(request, host));
+          continue;
+        }
+        const index = pending.indexOf("\n");
+        if (index === -1) break;
         const text = pending.slice(0, index);
         pending = pending.slice(index + 1);
         if (!script) {
@@ -79,6 +93,12 @@ export function createFakeFilesystemHost(
     spawn,
     get killed() {
       return killed;
+    },
+    get unreferenced() {
+      return unreferenced;
+    },
+    get pipesDestroyed() {
+      return pipesDestroyed();
     },
   };
 }

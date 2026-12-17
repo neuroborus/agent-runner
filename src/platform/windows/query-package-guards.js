@@ -8,27 +8,36 @@ export const PACKAGE_GUARD_SIGNATURES = {
 
 export const PACKAGE_GUARD_SCRIPT = String.raw`
 # One asynchronous file handle and one read-cache oplock per distinct
-# directory. The cap allows the inventory plus its actual held ancestry.
+# directory inside Packages. Normal no-delete directory anchors pin the
+# nonempty ancestry separately.
 $PackageGuards = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
-$PackageGuardState = @{ limit = 0; failure = $null }
+$PackageGuardState = @{ root = $null; failure = $null }
 
-function Send-PackageNativeRefusal($Id, [string]$Reason, [string]$Stage, [uint32]$Status, $CloseStatus = $null) {
-  $cleanup = if ($null -eq $CloseStatus) { '' } else { ',"closeStatus":' + [string]$CloseStatus }
-  Send-Line ('{"id":' + [string]$Id + ',"type":"refused","reason":"' + $Reason +
-    '","stage":"' + $Stage + '","nativeStatus":' + [string]$Status + $cleanup + '}')
+function Format-PackageRetirement($Retirement) {
+  if ($null -ne $Retirement) {
+    return (',"retirementStage":"' + $Retirement.stage + '","retirementStatus":' + [string]$Retirement.status)
+  }
+  return ''
 }
 
-function Send-PackageGuardRefusal($Id) {
+function Send-PackageNativeRefusal($Id, [string]$Reason, [string]$Stage, [uint32]$Status, $CloseStatus = $null, $Retirement = $null) {
+  $cleanup = if ($null -eq $CloseStatus) { '' } else { ',"closeStatus":' + [string]$CloseStatus }
+  Send-Line ('{"id":' + [string]$Id + ',"type":"refused","reason":"' + $Reason +
+    '","stage":"' + $Stage + '","nativeStatus":' + [string]$Status + $cleanup +
+    (Format-PackageRetirement $Retirement) + '}')
+}
+
+function Send-PackageGuardRefusal($Id, $Retirement = $null) {
   $failure = $PackageGuardState.failure
-  if ($null -eq $failure) { Send-Refusal $Id 'package-guard' }
-  else { Send-PackageNativeRefusal $Id 'package-guard' $failure.stage $failure.status }
+  if ($null -eq $failure) { Send-PackageWorkRefusal $Id 'package-guard' $Retirement }
+  else { Send-PackageNativeRefusal $Id 'package-guard' $failure.stage $failure.status $null $Retirement }
 }
 
 function Start-PackageGuard($Entry) {
   $PackageGuardState.failure = $null
   $identity = $Entry.volume + ':' + $Entry.fileId
   if ($PackageGuards.ContainsKey($identity)) { return }
-  if ($PackageGuards.Count -ge $PackageGuardState.limit) { throw 'Package guard limit.' }
+  if ($PackageGuards.Count -ge (1 + ${PACKAGE_ENTRY_LIMIT})) { throw 'Package guard limit.' }
 
   # Open the held object asynchronously, with OPEN_REPARSE_POINT,
   # DIRECTORY_FILE and COMPLETE_IF_OPLOCKED. A pending break is a refusal.
@@ -57,6 +66,7 @@ function Start-PackageGuard($Entry) {
     $Marshal::WriteInt16($inputBuffer, 2, 12)
     $Marshal::WriteInt32($inputBuffer, 4, 1) # OPLOCK_LEVEL_CACHE_READ
     $Marshal::WriteInt32($inputBuffer, 8, 1) # REQUEST_OPLOCK_INPUT_FLAG_REQUEST
+    Assert-PackageWork
     $call = Invoke-Native DeviceIoControl $handle 0x90240 $inputBuffer 12 $outputBuffer 24 $count $storage
     if ($call[0] -ne 0 -or $call[1] -ne 997) {
       if ($call[0] -eq 0) {
@@ -75,65 +85,114 @@ function Start-PackageGuard($Entry) {
   }
 }
 
-function Assert-PackageGuards {
+function Send-PackageGuardState($Id) {
   foreach ($guard in $PackageGuards.Values) {
-    # OVERLAPPED.Internal latches completion, including an unacknowledged
-    # read-only break. There is only one operation on this asynchronous handle.
-    if ($guard.storage -eq $Zero -or $Marshal::ReadInt64($guard.storage) -ne 0x103) { return $false } # STATUS_PENDING
-  }
-  return ($PackageGuards.Count -ne 0)
-}
-
-function Close-PackageGuards([long]$Budget) {
-  $clock = [Diagnostics.Stopwatch]::StartNew()
-  $failure = $null
-  foreach ($guard in $PackageGuards.Values) {
-    if ($guard.storage -eq $Zero) { continue }
-    $call = Invoke-Native CancelIoEx $guard.handle $guard.storage
-    # ERROR_NOT_FOUND is expected after a break races cancellation.
-    if ($null -eq $failure -and $call[0] -eq 0 -and $call[1] -ne 1168) {
-      $failure = @{ stage = 'query-package-guard-cancel'; status = $call[1] }
+    # OVERLAPPED.Internal latches even an unacknowledged read-only break.
+    $status = if ($guard.storage -eq $Zero) { 1168 } else { Read-UInt32 $guard.storage 0 }
+    if ($status -ne 0x103) {
+      Send-PackageNativeRefusal $Id 'package-break' 'query-package-guard-complete' $status
+      return
     }
   }
-  foreach ($identity in @($PackageGuards.Keys)) {
+  if ($PackageGuards.Count -eq 0) { Send-Refusal $Id 'package-break'; return }
+  Send-Line ('{"id":' + [string]$Id + ',"type":"packages-guarded"}')
+}
+
+function Close-PackageGuards([long]$Budget, [bool]$CheckCoverage = $false, $Selected = $null) {
+  $clock = [Diagnostics.Stopwatch]::StartNew()
+  $retirement = $null
+  $coverage = $null
+  $identities = if ($null -eq $Selected) { @($PackageGuards.Keys) } else { $Selected }
+  if ($CheckCoverage -and $PackageGuards.Count -eq 0) {
+    $coverage = @{ stage = 'query-package-guard-complete'; status = 1168 }
+  }
+  foreach ($identity in $identities) {
+    $guard = $PackageGuards[$identity]
+    if ($guard.storage -eq $Zero) {
+      if ($CheckCoverage -and $null -eq $coverage) {
+        $coverage = @{ stage = 'query-package-guard-complete'; status = 1168 }
+      }
+      continue
+    }
+    $pending = $Marshal::ReadInt64($guard.storage) -eq 0x103
+    $call = Invoke-Native CancelIoEx $guard.handle $guard.storage
+    $guard.cancelled = $pending -and $call[0] -ne 0
+    if ($call[0] -eq 0 -and $call[1] -ne 1168 -and $null -eq $retirement) {
+      $retirement = @{ stage = 'query-package-guard-cancel'; status = $call[1] }
+    }
+  }
+  foreach ($identity in $identities) {
     $guard = $PackageGuards[$identity]
     if ($guard.storage -ne $Zero) {
       $remaining = [uint32][Math]::Max(0, $Budget - $clock.ElapsedMilliseconds)
       $count = [IntPtr]::Add($guard.storage, 68)
       $call = Invoke-Native GetOverlappedResultEx $guard.handle $guard.storage $count $remaining 0
-      if ($call[0] -eq 0 -and $call[1] -ne 995) { # ERROR_OPERATION_ABORTED
-        if ($null -eq $failure) {
-          $failure = @{ stage = 'query-package-guard-complete'; status = $call[1] }
+      if ($Marshal::ReadInt64($guard.storage) -eq 0x103) {
+        if ($CheckCoverage -and $null -eq $coverage) {
+          $coverage = @{ stage = 'query-package-guard-complete'; status = $call[1] }
         }
-        if ($Marshal::ReadInt64($guard.storage) -eq 0x103) { continue }
+        if ($null -eq $retirement) {
+          $retirement = @{ stage = 'query-package-guard-complete'; status = $call[1] }
+        }
+        continue
+      }
+      # The one-shot oplock break completes the request before the conflicting
+      # filesystem operation can proceed. Only a canceled operation still
+      # owned at cancellation can certify an unbroken final check. Always
+      # inspect its completion, including after ERROR_NOT_FOUND.
+      if ($CheckCoverage -and $null -eq $coverage) {
+        if ($call[0] -ne 0 -or $call[1] -ne 995) {
+          $status = if ($call[0] -ne 0) { 0 } else { $call[1] }
+          $coverage = @{ stage = 'query-package-guard-complete'; status = $status }
+        } elseif (-not $guard.cancelled) {
+          $coverage = @{ stage = 'query-package-guard-cancel'; status = 1168 }
+        }
       }
       $Marshal::FreeHGlobal($guard.storage)
       $guard.storage = $Zero
     }
     $call = Invoke-Native CloseHandle $guard.handle
     if ($call[0] -ne 0) { $null = $PackageGuards.Remove($identity) }
-    elseif ($null -eq $failure) {
-      $failure = @{ stage = 'query-package-guard-close'; status = $call[1] }
+    elseif ($null -eq $retirement) {
+      $retirement = @{ stage = 'query-package-guard-close'; status = $call[1] }
     }
   }
-  return $failure
+  return @{ coverage = $coverage; retirement = $retirement }
+}
+
+function Complete-PackageGuards($Request, [bool]$CheckCoverage) {
+  $id = $Request['id']
+  $result = Close-PackageGuards $Request['budget'] $CheckCoverage
+  $listingFailure = Close-PackageListings
+  if ($null -eq $result.retirement) { $result.retirement = $listingFailure }
+  if ($null -ne $result.coverage) {
+    $failure = $result.coverage
+    Send-PackageNativeRefusal $id 'package-break' $failure.stage $failure.status $null $result.retirement
+    return
+  }
+  if ($null -ne $result.retirement) {
+    $failure = $result.retirement
+    Send-PackageNativeRefusal $id 'package-retirement' $failure.stage $failure.status
+    return
+  }
+  Send-Line ('{"id":' + [string]$id + ',"type":"package-guards-retired"}')
 }
 
 function Send-PackageRoot($Request) {
   $id = $Request['id']
   $anchor = Get-Anchor $Request['anchor'] 'directory'
-  if ($PackageGuardState.limit -ne 0) {
+  if ($null -ne $PackageGuardState.root) {
     Send-Refusal $id 'package-guard'
     return
   }
-  $PackageGuardState.limit = $anchor.chain.Count + ${PACKAGE_ENTRY_LIMIT}
+  $entry = Get-Leaf $anchor
+  $PackageGuardState.root = $Request['anchor']
   try {
-    foreach ($entry in $anchor.chain) { Start-PackageGuard $entry }
+    Start-PackageGuard $entry
   } catch {
     Send-PackageGuardRefusal $id
     return
   }
-  $entry = Get-Leaf $anchor
   $observation = Get-HeldObservation $entry
   if ($null -eq $observation) { Send-Refusal $id 'changed'; return }
   $buffer = $Marshal::AllocHGlobal(65536)

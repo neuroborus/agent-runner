@@ -7,6 +7,16 @@ remain in the owning documentation.
 
 ## 2026-12-17
 
+- **Windows sealed queries separate ancestry pins from package-directory
+  guards.** Independently held no-delete NTFS ancestry handles keep the
+  path bound without arming read-cache oplocks on unrelated ancestor
+  contents. The adapter batches held-parent inventory work and drains
+  each package-directory guard after retained-input verification.
+  A raced break refuses the query while verified retirement still permits
+  cleanup. An abandoned slice discards late results and query closure waits
+  for bounded exit observation after forced retirement. Unproved cleanup
+  retains custody. [Windows sealed queries](docs/architecture/windows-sealed-queries.md)
+
 - **Windows sealed queries bind profile custody to one verified isolate.**
   A fresh registered LPAC and private Low desktop supply the stock loader's
   startup requirements. The per-user journal retains an interrupted

@@ -8,7 +8,10 @@ import {
   parseFrame,
   resolveWindowsPowerShell,
 } from "./process-facts/index.js";
-import { QUERY_CUSTODY_HOST } from "./query-custody-host.js";
+import {
+  PROFILE_JOURNAL_WAIT_MS,
+  QUERY_CUSTODY_HOST,
+} from "./query-custody-host.js";
 
 const refusalStages = new Set([
   "derive",
@@ -349,7 +352,7 @@ export async function openQueryCustody(
   const admission = await exchange(
     `${source}\n${JSON.stringify({ name, excluded, excludedBindings, taskPath, taskBinding })}\n`,
     "locked",
-    75_000,
+    PROFILE_JOURNAL_WAIT_MS + 15_000,
     signal,
   );
   if (admission.type === "registration-pending") {

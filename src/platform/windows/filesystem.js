@@ -11,6 +11,12 @@ import {
   startWindowsFilesystemHost,
 } from "./filesystem-host.js";
 
+import {
+  PACKAGE_BIND_SLICE,
+  PACKAGE_LIST_SLICE,
+  PACKAGE_SLICE_MS,
+} from "./query-packages.js";
+
 const RESERVED_DEVICE =
   /^(?:CON|PRN|AUX|NUL|COM[1-9\u00b9\u00b2\u00b3]|LPT[1-9\u00b9\u00b2\u00b3])$/iu;
 const FORBIDDEN = /[\\/:*?"<>|\u0000-\u001f]/u;
@@ -157,6 +163,35 @@ function decodeListingEntry(entry) {
   });
 }
 
+function exactFields(value, fields) {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    Object.keys(value).length === fields.length &&
+    fields.every((field) => Object.hasOwn(value, field))
+  );
+}
+
+function decodePage({ cursor, entries, observation }, prior, limit) {
+  if (
+    !Number.isSafeInteger(cursor) ||
+    cursor < 0 ||
+    (prior !== null && cursor !== prior) ||
+    !Array.isArray(entries) ||
+    entries.length > limit ||
+    (observation === null && entries.length === 0)
+  )
+    throw anchorError("protocol");
+  const stats = observation === null ? null : decodeObservation(observation);
+  if (stats !== null && !stats.isDirectory()) throw anchorError("protocol");
+  return {
+    cursor,
+    entries: entries.map(decodeListingEntry),
+    stats,
+    observation,
+  };
+}
+
 // Only a clean first-call no-match or an exhausted unique match can finish
 // a literal query. A null match alone carries no absence evidence.
 export function decodeNameQuery({ status, match, observation }) {
@@ -237,7 +272,11 @@ async function openFilesystem({ signal, spawn, timeouts } = {}, queryScratch) {
     if (closed || !host.accepting()) throw anchorError("closed");
   }
 
+  const directoryIds = new WeakMap();
+  const packageAnchors = new Set();
+  const anchorIds = new Set();
   let guardsMayExist = false;
+  let guardsRetired = false;
   let closing;
 
   function open(kind, fields, operation = "open", timeout) {
@@ -251,14 +290,13 @@ async function openFilesystem({ signal, spawn, timeouts } = {}, queryScratch) {
         refusals:
           operation === "create-scratch"
             ? [...OPEN_REFUSALS, "changed"]
-            : operation === "open-package"
-              ? [...OPEN_REFUSALS, "package-guard", "package-open"]
-              : OPEN_REFUSALS,
+            : OPEN_REFUSALS,
         decode: ({ anchor, observation }) => {
           const stats = decodeObservation(observation);
           if (
             !Number.isSafeInteger(anchor) ||
-            anchor < 0 ||
+            anchor < 1 ||
+            anchorIds.has(anchor) ||
             (kind === "directory" ? !stats.isDirectory() : !stats.isFile())
           )
             throw anchorError("protocol");
@@ -276,6 +314,7 @@ async function openFilesystem({ signal, spawn, timeouts } = {}, queryScratch) {
   }
 
   function createAnchor(id, kind, create) {
+    anchorIds.add(id);
     const state = { closing: null };
     const fileObservations = kind === "file" ? new WeakMap() : null;
     const stat = async (phase) => {
@@ -306,6 +345,7 @@ async function openFilesystem({ signal, spawn, timeouts } = {}, queryScratch) {
           refusals: queryScratch ? ["package-retirement"] : [],
           decode: () => {
             readRecords.delete(id);
+            packageAnchors.delete(id);
           },
         },
       );
@@ -434,99 +474,32 @@ async function openFilesystem({ signal, spawn, timeouts } = {}, queryScratch) {
     }
     const inventories = new WeakMap();
 
-    async function listDirectory(phase, consume) {
-      const packageListing = consume !== undefined;
+    async function listDirectory() {
       const entries = [];
       const byName = new Map();
       let cursor = null;
-      const expectation = {
-        reply: "page",
-        fields: ["cursor", "entries", "observation"],
-        refusals: packageListing
-          ? ["changed", "limit", "package-retirement", "package-list"]
-          : queryScratch
-            ? ["changed", "limit", "package-retirement"]
-            : ["changed", "limit"],
-        decode: ({ cursor: next, entries: page, observation }) => {
-          if (
-            !Number.isSafeInteger(next) ||
-            next < 0 ||
-            (cursor !== null && next !== cursor) ||
-            !Array.isArray(page) ||
-            (observation === null && page.length === 0) ||
-            entries.length + page.length > LISTING_LIMIT
-          )
-            throw anchorError("protocol");
-          const stats =
-            observation === null ? null : decodeObservation(observation);
-          if (stats !== null && !stats.isDirectory())
-            throw anchorError("protocol");
-          return {
-            next,
-            page: page.map(decodeListingEntry),
-            stats,
-            observation,
-          };
-        },
-      };
       let terminal;
-      let active = false;
-      try {
-        do {
-          assertOpen(state.closing !== null);
-          const request = { ...expectation, timeout: phase?.() };
-          terminal =
-            cursor === null
-              ? await host.request(
-                  packageListing ? "package-list" : "list",
-                  { anchor: id },
-                  request,
-                )
-              : await host.request("list-next", { cursor }, request);
-          cursor = terminal.next;
-          active = terminal.stats === null;
-          for (const entry of terminal.page) {
-            consume?.(entry);
-            entries.push(entry);
-            byName.set(entry.name, entry);
-          }
-        } while (active);
-      } catch (cause) {
-        // The host attempts cursor closure before reporting a listing
-        // refusal. Session retirement owns late pages and failed closes.
-        if (
-          packageListing &&
-          active &&
-          ![
-            "changed",
-            "limit",
-            "timeout",
-            "package-retirement",
-            "package-list",
-          ].includes(cause?.reason) &&
-          host.accepting()
-        ) {
-          try {
-            await host.request(
-              "cancel-list",
-              { cursor },
-              { reply: "list-cancelled", refusals: ["package-retirement"] },
-            );
-          } catch (cleanup) {
-            if (cause instanceof Error) {
-              cause.listingCleanupDiagnostic =
-                "Windows package listing retirement was unproved.";
-              if (cleanup.nativeStatus !== undefined) {
-                cause.packageCleanup = {
-                  stage: cleanup.stage,
-                  nativeStatus: cleanup.nativeStatus,
-                };
-              }
-            }
-          }
+      do {
+        assertOpen(state.closing !== null);
+        terminal = await host.request(
+          cursor === null ? "list" : "list-next",
+          cursor === null ? { anchor: id } : { cursor },
+          {
+            reply: "page",
+            fields: ["cursor", "entries", "observation"],
+            refusals: queryScratch
+              ? ["changed", "limit", "package-retirement"]
+              : ["changed", "limit"],
+            decode: (frame) =>
+              decodePage(frame, cursor, LISTING_LIMIT - entries.length),
+          },
+        );
+        cursor = terminal.cursor;
+        for (const entry of terminal.entries) {
+          entries.push(entry);
+          byName.set(entry.name, entry);
         }
-        throw cause;
-      }
+      } while (terminal.stats === null);
       if (byName.size !== entries.length) throw anchorError("changed");
       return {
         stats: terminal.stats,
@@ -549,7 +522,7 @@ async function openFilesystem({ signal, spawn, timeouts } = {}, queryScratch) {
       );
     }
 
-    return Object.freeze({
+    const directory = Object.freeze({
       stat,
       async list() {
         const inventory = await listDirectory();
@@ -623,14 +596,77 @@ async function openFilesystem({ signal, spawn, timeouts } = {}, queryScratch) {
             },
           );
         },
-        async openPackage(name, kind, phase) {
+        async bindPackages(members, volume, phase) {
           assertOpen(state.closing !== null);
-          assertComponent(name);
-          return open(kind, { parent: id, name }, "open-package", phase());
+          if (
+            !Array.isArray(members) ||
+            members.length < 1 ||
+            members.length > PACKAGE_BIND_SLICE
+          )
+            throw new TypeError("Invalid package binding slice.");
+          const requested = members.flatMap(({ name, kind, ino }) => {
+            assertComponent(name);
+            if (
+              (kind !== "file" && kind !== "directory") ||
+              typeof ino !== "bigint" ||
+              ino < 0n ||
+              ino >= 1n << 128n
+            )
+              throw new TypeError("Invalid package binding.");
+            return [name, kind, ino.toString(16).padStart(32, "0")];
+          });
+          const bindings = await packageRequest(
+            "package-bind",
+            { parent: id, members: requested },
+            phase,
+            {
+              reply: "package-bound",
+              fields: ["parent", "members"],
+              refusals: [
+                ...OPEN_REFUSALS,
+                "changed",
+                "limit",
+                "package-guard",
+                "package-open",
+              ],
+              decode: (frame) => {
+                if (
+                  frame.parent !== id ||
+                  !Array.isArray(frame.members) ||
+                  frame.members.length !== members.length
+                )
+                  throw anchorError("protocol");
+                let previous = 0;
+                return frame.members.map((binding, index) => {
+                  if (!exactFields(binding, ["name", "anchor", "observation"]))
+                    throw anchorError("protocol");
+                  const { anchor, name, observation } = binding;
+                  const { kind, ino } = members[index];
+                  const stats = decodeObservation(observation);
+                  if (
+                    requested[index * 3] !== name ||
+                    !Number.isSafeInteger(anchor) ||
+                    anchor <= previous ||
+                    anchorIds.has(anchor) ||
+                    stats.dev !== volume ||
+                    stats.ino !== ino ||
+                    (kind === "directory"
+                      ? !stats.isDirectory()
+                      : !stats.isFile())
+                  )
+                    throw anchorError("protocol");
+                  previous = anchor;
+                  return { anchor, kind };
+                });
+              },
+            },
+          );
+          return bindings.map(({ anchor, kind }) => {
+            packageAnchors.add(anchor);
+            return createAnchor(anchor, kind, false);
+          });
         },
-        async listPackage(phase, consume) {
-          return listDirectory(phase, consume);
-        },
+        listPackages,
         createScratch(name, kind) {
           assertOpen(state.closing !== null);
           assertComponent(name);
@@ -664,6 +700,150 @@ async function openFilesystem({ signal, spawn, timeouts } = {}, queryScratch) {
       },
       close,
     });
+    directoryIds.set(directory, id);
+    return directory;
+  }
+
+  async function packageRequest(type, fields, phase, expectation) {
+    const timeout = Math.min(phase(), 10_000);
+    const result = await host.request(
+      type,
+      {
+        ...fields,
+        budget: Math.min(
+          timeout,
+          PACKAGE_SLICE_MS,
+          timeouts?.request ?? timeout,
+        ),
+      },
+      {
+        ...expectation,
+        refusals: [...expectation.refusals, "package-deadline"],
+        timeout: Math.min(timeout, PACKAGE_SLICE_MS + 300),
+        signal: phase.signal,
+      },
+    );
+    phase();
+    return result;
+  }
+
+  async function listPackages(parents, phase, consume, complete) {
+    assertOpen();
+    if (parents.length < 1 || parents.length > PACKAGE_LIST_SLICE)
+      throw new TypeError("Invalid package listing slice.");
+    let active = parents.map((parent, index) => {
+      const id = directoryIds.get(parent);
+      if (id === undefined)
+        throw new TypeError("Expected a held package parent.");
+      return { id, index, cursor: null, count: 0 };
+    });
+    let pagesOwnedByClient = false;
+    try {
+      while (active.length > 0) {
+        // If a phase check rejects before dispatch, the previous page's
+        // cursors are still live. The native refusal path owns dispatched slices.
+        phase();
+        pagesOwnedByClient = false;
+        const pages = await packageRequest(
+          "package-list-batch",
+          {
+            members: active.flatMap(({ id, cursor }) => [
+              String(id),
+              cursor === null ? "" : String(cursor),
+            ]),
+          },
+          phase,
+          {
+            reply: "package-pages",
+            fields: ["pages"],
+            refusals: [
+              "changed",
+              "limit",
+              "package-list",
+              "package-retirement",
+            ],
+            decode: ({ pages }) => {
+              if (!Array.isArray(pages) || pages.length !== active.length)
+                throw anchorError("protocol");
+              const cursors = new Set();
+              return pages.map((page, index) => {
+                const { id, cursor, count } = active[index];
+                if (
+                  !exactFields(page, [
+                    "parent",
+                    "cursor",
+                    "entries",
+                    "observation",
+                  ]) ||
+                  page.parent !== id ||
+                  cursors.has(page.cursor)
+                )
+                  throw anchorError("protocol");
+                cursors.add(page.cursor);
+                return decodePage(page, cursor, LISTING_LIMIT - count);
+              });
+            },
+          },
+        );
+        pagesOwnedByClient = true;
+        const remaining = [];
+        for (const [offset, { cursor, entries, stats }] of pages.entries()) {
+          const { id, index, count } = active[offset];
+          for (const entry of entries) consume(index, entry);
+          if (stats === null)
+            remaining.push({
+              id,
+              index,
+              cursor,
+              count: count + entries.length,
+            });
+          else complete(index, stats);
+        }
+        active = remaining;
+      }
+    } catch (cause) {
+      // Native refusals already retired the entire group. A client-side
+      // refusal can discard a frame whose cursors still belong to the host.
+      if (
+        (pagesOwnedByClient ||
+          phase.signal?.aborted ||
+          cause?.reason === "timeout" ||
+          cause?.stage === "query-package-deadline") &&
+        host.accepting()
+      ) {
+        try {
+          await host.request(
+            "cancel-package-listings",
+            {},
+            {
+              reply: "package-listings-cancelled",
+              refusals: ["package-retirement"],
+            },
+          );
+        } catch (retirement) {
+          if (cause instanceof Error && retirement.stage !== undefined)
+            cause.packageCleanup ??= {
+              stage: retirement.stage,
+              nativeStatus: retirement.nativeStatus,
+            };
+        }
+      }
+      throw cause;
+    }
+  }
+
+  async function verifyPackageHandles(phase) {
+    const ids = [...packageAnchors];
+    for (let offset = 0; offset < ids.length; offset += PACKAGE_BIND_SLICE) {
+      await packageRequest(
+        "package-held",
+        {
+          members: ids.slice(offset, offset + PACKAGE_BIND_SLICE).map(String),
+        },
+        phase,
+        { reply: "package-held", refusals: ["changed"] },
+      );
+    }
   }
 
   return Object.freeze({
@@ -699,6 +879,29 @@ async function openFilesystem({ signal, spawn, timeouts } = {}, queryScratch) {
     },
     verificationFile: (cause) => refusedFiles.get(cause),
     ...(queryScratch && {
+      async finishPackageGuards(phase) {
+        assertOpen();
+        try {
+          const timeout = phase();
+          await host.request(
+            "finish-package-guards",
+            { budget: Math.min(timeout, 5_000) },
+            {
+              timeout,
+              reply: "package-guards-retired",
+              refusals: ["package-break", "package-retirement"],
+            },
+          );
+          guardsRetired = true;
+        } catch (cause) {
+          if (
+            cause?.reason === "package-break" &&
+            cause.packageCleanup === undefined
+          )
+            guardsRetired = true;
+          throw cause;
+        }
+      },
       async verifyPackageGuards(phase) {
         assertOpen();
         await host.request(
@@ -778,6 +981,7 @@ async function openFilesystem({ signal, spawn, timeouts } = {}, queryScratch) {
       signal?.throwIfAborted();
       if (checkpoint) await checkpoint();
       signal?.throwIfAborted();
+      if (packageAnchors.size !== 0) await verifyPackageHandles(phase);
       await host.request("verify", {}, { ...expectation, timeout: phase?.() });
       while (cursor !== null) {
         signal?.throwIfAborted();
@@ -790,10 +994,11 @@ async function openFilesystem({ signal, spawn, timeouts } = {}, queryScratch) {
           { ...continuation, timeout: phase?.() },
         );
       }
+      if (packageAnchors.size !== 0) await verifyPackageHandles(phase);
     },
     close() {
       closing ??= (async () => {
-        if (!guardsMayExist) return host.close();
+        if (!guardsMayExist || guardsRetired) return host.close();
         try {
           await host.request(
             "retire-package-guards",
@@ -806,9 +1011,14 @@ async function openFilesystem({ signal, spawn, timeouts } = {}, queryScratch) {
         } catch (cause) {
           try {
             await host.close();
-          } catch {
-            cause.hostCleanupDiagnostic =
-              "Windows filesystem host retirement was unproved.";
+          } catch (retirement) {
+            if (retirement.hostCleanupDiagnostic !== undefined)
+              cause.hostCleanupDiagnostic ??= retirement.hostCleanupDiagnostic;
+            if (retirement.stage !== undefined)
+              cause.packageCleanup ??= {
+                stage: retirement.stage,
+                nativeStatus: retirement.nativeStatus,
+              };
           }
           throw cause;
         }

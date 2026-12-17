@@ -2,6 +2,8 @@ import { nativePrelude } from "./process-facts/index.js";
 import { PROJECTION_SIGNATURES } from "./query-file-binding.js";
 import { APP_CONTAINER_KEY } from "./query-storage.js";
 
+export const PROFILE_JOURNAL_WAIT_MS = 300_000;
+
 export const QUERY_CUSTODY_HOST = String.raw`
 param($Reader, $Writer, $Encoding, $State)
 Set-StrictMode -Version 2.0
@@ -114,7 +116,7 @@ function Hold-Ancestry([string]$Path) {
   }
 }
 
-function Open-Journal($Path) {
+function Open-Journal($Path, $AdmissionRead) {
   $security = [Security.AccessControl.FileSecurity]::new()
   $security.SetOwner($Account)
   $security.SetAccessRuleProtection($true, $false)
@@ -132,11 +134,15 @@ function Open-Journal($Path) {
     $deadline = [Diagnostics.Stopwatch]::StartNew()
     $created = $false
     do {
+      if ($AdmissionRead.IsCompleted) {
+        if ($null -eq $AdmissionRead.GetAwaiter().GetResult()) { return $null }
+        throw 'Profile authorization arrived before admission.'
+      }
       $call = Open-Path $Path 0xC0020000L 0 1 $sa
       if ($call[0] -ne [IntPtr](-1)) { $created = $true; break }
       if ($call[1] -in @(80, 183)) { $call = Open-Path $Path 0xC0020000L 0 }
       if ($call[0] -ne [IntPtr](-1)) { break }
-      if ($call[1] -ne 32 -or $deadline.ElapsedMilliseconds -gt 60000) {
+      if ($call[1] -ne 32 -or $deadline.ElapsedMilliseconds -ge ${PROFILE_JOURNAL_WAIT_MS}) {
         Stop-NativeProfile 'profile-journal' $call[1]
       }
       [Threading.Thread]::Sleep(50)
@@ -637,7 +643,15 @@ try {
     }
   }
   $Proof.stage = 'profile-journal'
-  $Journal = Open-Journal $journalPath
+  # Observe parent EOF while waiting for the account's exclusive journal.
+  # The same read supplies the first command once admission is published.
+  $admissionRead = $Reader.ReadLineAsync()
+  $Journal = Open-Journal $journalPath $admissionRead
+  if ($null -eq $Journal) { $State.code = 0; return }
+  if ($admissionRead.IsCompleted) {
+    if ($null -eq $admissionRead.GetAwaiter().GetResult()) { $State.code = 0; return }
+    throw 'Profile authorization arrived before admission.'
+  }
   $old = Read-Record
   if ($null -ne $old) {
     $Proof.stage = 'derive'
@@ -646,9 +660,10 @@ try {
       if ($null -ne $old.launch -or $null -ne $old.evidence) { throw 'Invalid interrupted registration.' }
       $absent = Test-Absent (Get-ProfileEvidence $old)
       Send @{ type = 'registration-pending'; absent = $absent }
-      if (-not $absent -or ($Reader.ReadLine() -cne '{"type":"settle-registration"}') -or
+      if (-not $absent -or ($admissionRead.GetAwaiter().GetResult() -cne '{"type":"settle-registration"}') -or
           -not (Test-Absent (Get-ProfileEvidence $old))) { throw 'Interrupted registration retains possible owned resources.' }
       Clear-ProfileJournal
+      $admissionRead = $Reader.ReadLineAsync()
     } else {
       if ($null -ne $old.launch -and $old.launch.PSObject.Properties.Name -ccontains 'retirement') {
         # The retirement proof was already recorded.
@@ -663,7 +678,7 @@ try {
 
   $Proof.stage = 'profile-protocol'
   Send @{ type = 'locked' }
-  $next = $Reader.ReadLine()
+  $next = $admissionRead.GetAwaiter().GetResult()
   if ($null -eq $next) { $State.code = 0; return }
   if ($next -cne '{"type":"register"}') { throw 'Profile registration was not authorized.' }
 

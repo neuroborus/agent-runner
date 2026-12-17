@@ -2,6 +2,9 @@ import { createHash } from "node:crypto";
 
 export const PACKAGE_ENTRY_LIMIT = 4096;
 export const PACKAGE_NAME_LIMIT = 640 * 1024;
+export const PACKAGE_BIND_SLICE = 16;
+export const PACKAGE_LIST_SLICE = 8;
+export const PACKAGE_SLICE_MS = 1_500;
 export const SEALED_JOB_LINE_LIMIT = 2 * 1024 * 1024;
 
 function packageRefusal(stage) {
@@ -79,34 +82,69 @@ export async function collectQueryPackages(root, owned, phase, limits) {
     return true;
   }
 
-  async function walk(parent, prefix, parentId) {
-    const children = new Map();
-    const { stats: listed } = await parent.listPackage(phase, (entry) => {
-      if (children.has(entry.name))
-        throw packageRefusal("query-package-binding");
-      const skip = checkEntry(entry, prefix === "");
-      const relative = prefix + entry.name;
-      if (!skip) charge(relative);
-      children.set(entry.name, { ...entry, skip, relative });
-    });
-    if (!matches(listed, ownVolume, parentId, "directory"))
-      throw packageRefusal("query-package-binding");
-    directories.push({ parent, prefix, parentId, children });
-    for (const { name, kind, ino, relative, skip } of children.values()) {
-      if (skip) {
-        excluded = true;
-        continue;
+  const first = {
+    parent: root,
+    prefix: "",
+    parentId: stats.ino,
+    children: new Map(),
+  };
+  directories.push(first);
+  for (let offset = 0; offset < directories.length;) {
+    const group = directories.slice(offset, offset + PACKAGE_LIST_SLICE);
+    await root.listPackages(
+      group.map(({ parent }) => parent),
+      phase,
+      (index, entry) => {
+        const { prefix, children } = group[index];
+        if (children.has(entry.name))
+          throw packageRefusal("query-package-binding");
+        const skip = checkEntry(entry, prefix === "");
+        const relative = prefix + entry.name;
+        if (!skip) charge(relative);
+        children.set(entry.name, { ...entry, skip, relative });
+      },
+      (index, stats) => {
+        if (!matches(stats, ownVolume, group[index].parentId, "directory"))
+          throw packageRefusal("query-package-binding");
+      },
+    );
+    offset += group.length;
+    for (const { parent, children } of group) {
+      const foreign = [];
+      for (const entry of children.values()) {
+        if (entry.skip) excluded = true;
+        else foreign.push(entry);
       }
-      names.push(relative);
-      const { anchor, stat } = await parent.openPackage(name, kind, phase);
-      if (!matches(stat, ownVolume, ino, kind))
-        throw packageRefusal("query-package-binding");
-      if (kind === "directory") await walk(anchor, relative + "\\", ino);
+      for (let index = 0; index < foreign.length; index += PACKAGE_BIND_SLICE) {
+        const batch = foreign.slice(index, index + PACKAGE_BIND_SLICE);
+        const opened = await parent.bindPackages(batch, ownVolume, phase);
+        for (const [member, entry] of batch.entries()) {
+          if (entry.kind === "directory") {
+            entry.directory = {
+              parent: opened[member],
+              prefix: entry.relative + "\\",
+              parentId: entry.ino,
+              children: new Map(),
+            };
+            directories.push(entry.directory);
+          }
+        }
+      }
     }
   }
-
-  await walk(root, "", stats.ino);
   if (!excluded) throw packageRefusal("query-package-binding");
+
+  // Batching changes the acquisition schedule, not the Job's depth-first
+  // ordering or digest. Use an explicit stack for deeply nested trees.
+  const stack = [first.children.values()];
+  while (stack.length) {
+    const { done, value } = stack.at(-1).next();
+    if (done) stack.pop();
+    else if (!value.skip) {
+      names.push(value.relative);
+      if (value.directory) stack.push(value.directory.children.values());
+    }
+  }
 
   return {
     request: {
@@ -118,35 +156,49 @@ export async function collectQueryPackages(root, owned, phase, limits) {
     },
     async verify(phase) {
       const charge = packageNameBudget(limits);
-      for (const { parent, prefix, parentId, children } of directories) {
-        const seen = new Set();
-        const { stats } = await parent.listPackage(phase, (entry) => {
-          const skip = checkEntry(entry, prefix === "");
-          if (!skip) charge(prefix + entry.name);
-          const prior = children.get(entry.name);
-          if (
-            seen.has(entry.name) ||
-            prior?.kind !== entry.kind ||
-            prior.ino !== entry.ino
-          )
-            throw packageRefusal("query-package-binding");
-          seen.add(entry.name);
-        });
-        if (
-          seen.size !== children.size ||
-          !matches(stats, ownVolume, parentId, "directory")
-        )
-          throw packageRefusal("query-package-binding");
+      for (
+        let offset = 0;
+        offset < directories.length;
+        offset += PACKAGE_LIST_SLICE
+      ) {
+        const group = directories.slice(offset, offset + PACKAGE_LIST_SLICE);
+        const seen = group.map(() => new Set());
+        await root.listPackages(
+          group.map(({ parent }) => parent),
+          phase,
+          (index, entry) => {
+            const { prefix, children } = group[index];
+            const skip = checkEntry(entry, prefix === "");
+            if (!skip) charge(prefix + entry.name);
+            const prior = children.get(entry.name);
+            if (
+              seen[index].has(entry.name) ||
+              prior?.kind !== entry.kind ||
+              prior.ino !== entry.ino
+            )
+              throw packageRefusal("query-package-binding");
+            seen[index].add(entry.name);
+          },
+          (index, stats) => {
+            const { children, parentId } = group[index];
+            if (
+              seen[index].size !== children.size ||
+              !matches(stats, ownVolume, parentId, "directory")
+            )
+              throw packageRefusal("query-package-binding");
+          },
+        );
       }
     },
   };
 }
 
 export function queryDeadline(signal, deadline) {
-  return () => {
+  const remainingTime = () => {
     signal?.throwIfAborted();
     const remaining = Math.ceil(deadline - performance.now());
     if (remaining <= 0) throw packageRefusal("query-package-deadline");
     return remaining;
   };
+  return Object.assign(remainingTime, { signal });
 }

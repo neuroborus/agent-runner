@@ -19,16 +19,7 @@ function fixture() {
     isDirectory: () => kind === "directory",
     isFile: () => kind === "file",
   });
-  const dir = (ino, pages) => ({
-    pages,
-    async listPackage(checkpoint, consume) {
-      for (const page of this.pages) {
-        checkpoint();
-        for (const entry of page) consume(entry);
-      }
-      return { stats: stat(ino, "directory") };
-    },
-  });
+  const dir = (ino, pages) => ({ ino, pages });
   const entry = (name, ino, kind = "file") => ({
     name,
     ino,
@@ -45,15 +36,26 @@ function fixture() {
     path,
     stats: stat(1n, "directory"),
   });
-  root.openPackage = async (name, kind) => {
-    opened.push(name);
-    assert.equal(name, "sibling");
-    return { anchor: sibling, stat: stat(3n, kind) };
+  root.listPackages = async (parents, checkpoint, consume, complete) => {
+    for (const [index, parent] of parents.entries()) {
+      for (const page of parent.pages) {
+        checkpoint();
+        for (const entry of page) consume(index, entry);
+      }
+      complete(index, stat(parent.ino, "directory"));
+    }
   };
-  sibling.openPackage = async (name, kind) => {
-    opened.push(name);
-    return { stat: stat(name === "é" ? 4n : 5n, kind) };
-  };
+  root.bindPackages = async (members) =>
+    members.map(({ name }) => {
+      opened.push(name);
+      assert.equal(name, "sibling");
+      return sibling;
+    });
+  sibling.bindPackages = async (members) =>
+    members.map(({ name }) => {
+      opened.push(name);
+      return {};
+    });
   return { root, sibling, opened, lone };
 }
 

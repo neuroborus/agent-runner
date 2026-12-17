@@ -277,6 +277,7 @@ async function assertPackedWindowsHead(
         service.inspectHead({
           projectPath,
           taskPath: fixture.root,
+          signal: t.signal,
           onQueryReceipt: (receipt) => receipts.push(receipt),
         }),
       (request) => {
@@ -430,7 +431,7 @@ test("Windows Git keeps a sealed query refusal when held inputs fail to close", 
 
 test(
   "Windows Git reads a packed HEAD from sealed inputs",
-  { skip: !windowsX64, timeout: 120_000 },
+  { skip: !windowsX64, timeout: 720_000 },
   withWindowsQueryFixture(async (t) => {
     const fixture = await createWindowsGitFixture(t);
     const packed = await packWindowsHead(fixture);
@@ -456,7 +457,7 @@ test(
 
 test(
   "Windows Git refuses unconfined pathname reopens",
-  { skip: !windowsX64, timeout: 120_000 },
+  { skip: !windowsX64, timeout: 720_000 },
   withWindowsQueryFixture(async (t) => {
     const fixture = await createWindowsGitFixture(t);
     const { env, git, gitBinary, observe, repositoryPath } = fixture;
@@ -504,6 +505,7 @@ test(
         service.inspectHead({
           projectPath: repositoryPath,
           taskPath: fixture.root,
+          signal: t.signal,
         }),
       ),
       (error) => {

@@ -32,6 +32,7 @@ import {
   spawnFilesystemHost,
   startWindowsFilesystemHost,
 } from "../../src/platform/windows/filesystem-host.js";
+import { PACKAGE_BATCH_SCRIPT } from "../../src/platform/windows/query-package-batch.js";
 import {
   createFakeFilesystemHost,
   line,
@@ -1460,6 +1461,157 @@ const renameRefused = (error) =>
   ["EACCES", "EBUSY", "EPERM"].includes(error?.code);
 
 test(
+  "Windows package slices stop before another open and retire refused listing groups",
+  {
+    skip: !windowsX64,
+  },
+  async () => {
+    const script = String.raw`
+param($Reader, $Writer, $Encoding, $State)
+Set-StrictMode -Version 2.0
+$Zero = [IntPtr]::Zero
+$Invariant = [Globalization.CultureInfo]::InvariantCulture
+$FrameLimit = 262144
+$Listings = [Collections.Generic.Dictionary[long, object]]::new()
+$PackageGuardState = @{ root = [long]1 }
+$probe = @{ opens = 0; closes = 0; started = 0; fail = $true; lines = [Collections.Generic.List[string]]::new() }
+${PACKAGE_BATCH_SCRIPT}
+function Get-Anchor($Id, $Kind) { return @{ chain = @(@{ path = 'C:\parent' }) } }
+function Get-Leaf($Anchor) { return $Anchor.chain[0] }
+function Assert-Component($Name) { if ($Name -notin @('one', 'two')) { throw 'Unexpected name.' } }
+function Join-Component($Parent, $Name) { return "$Parent\$Name" }
+function Test-Same($Left, $Right) { return $Left -ceq $Right }
+function Send-Line($Json) { $probe.lines.Add($Json) }
+function Format-PackageRetirement($Failure) { return '' }
+function Send-PackageNativeRefusal($Id, $Reason, $Stage, $Status, $CloseStatus, $Retirement) {
+  Send-Line "$Reason/$Stage/$Status"
+}
+function Open-Entry($Parent, $Name, $Path, $Directory, $ShareDelete, $Acquired) {
+  $probe.opens += 1
+  if ($Name -cne 'one') { throw 'Cancellation allowed a second open.' }
+  $Acquired.Add(@{ handle = [IntPtr]1 })
+  $PackageInput.buffer[0] = [char]33
+  $read = [Threading.Tasks.TaskCompletionSource[int]]::new()
+  $read.SetResult(1)
+  $PackageInput.read = $read.Task
+  return @{ kind = 'file'; fileId = '00000000000000000000000000000001' }
+}
+function Invoke-Native($Name, $Handle) {
+  if ($Name -ne 'CloseHandle' -or $Handle -ne [IntPtr]1) { throw 'Unexpected close.' }
+  $probe.closes += 1
+  return ,@(1, 0)
+}
+$PackageInput.clock = [Diagnostics.Stopwatch]::StartNew()
+$PackageInput.budget = 10000
+Bind-PackageChildren @{
+  id = 1; parent = [long]1
+  members = [string[]]@('one', 'file', '00000000000000000000000000000001',
+    'two', 'file', '00000000000000000000000000000002')
+}
+if ($probe.opens -ne 1 -or $probe.closes -ne 1 -or
+    $probe.lines.Count -ne 1 -or (ConvertFrom-Json $probe.lines[0]).reason -cne 'package-deadline') {
+  throw 'Canceled binding did not retire before refusing.'
+}
+
+function Close-ListingCursor($Cursor, $Checked) {
+  if (-not $Checked) { throw 'Expected a checked cursor close.' }
+  $probe.closes += 1
+  $null = $Listings.Remove($Cursor)
+}
+function Start-Listing($Request, $Batch) {
+  $probe.started += 1
+  if ($probe.fail -and $Request.anchor -eq 2) {
+    Send-PackageListingRefusal $Request.id 'package-list' 'query-package-list-reopen' 5
+    return
+  }
+  $Listings.Add($Request.anchor, @{ anchor = $Request.anchor; package = $true; retiring = $false })
+  $Batch.pages.Add('{}')
+}
+$PackageInput.clock = [Diagnostics.Stopwatch]::StartNew()
+$PackageInput.cancelled = $false
+$PackageBindings.Add([long]2, @{})
+$listing = @{ id = 2; members = [string[]]@('1', '', '2', '') }
+Send-PackageListings $listing
+if ($probe.started -ne 2 -or $probe.closes -ne 2 -or $Listings.Count -ne 0 -or
+    $probe.lines[1] -cne 'package-list/query-package-list-reopen/5') {
+  throw 'Later-parent refusal lost the primary failure or left a live cursor.'
+}
+$probe.fail = $false
+Send-PackageListings $listing
+if ($Listings.Count -ne 2 -or (ConvertFrom-Json $probe.lines[2]).type -cne 'package-pages') {
+  throw 'Next verification could not restart the group.'
+}
+$null = Close-PackageListings
+if ($Listings.Count -ne 0 -or $probe.closes -ne 4) { throw 'Cursor teardown was not checked.' }
+$State.code = 0
+`;
+    assert.equal(await runFixtureScript(observeNativeHost, script), 0);
+  },
+);
+
+test(
+  "Windows package enumeration retains a pending buffer after a wait fault",
+  { skip: !windowsX64 },
+  async () => {
+    const script = String.raw`
+param($Reader, $Writer, $Encoding, $State)
+Set-StrictMode -Version 2.0
+$Zero = [IntPtr]::Zero
+$Marshal = [Runtime.InteropServices.Marshal]
+$probe = @{ stage = 'poll' }
+${PACKAGE_BATCH_SCRIPT}
+function Read-UInt32([IntPtr]$Pointer, [int]$Offset) {
+  return [uint32]([long]$Marshal::ReadInt32($Pointer, $Offset) -band 0xFFFFFFFFL)
+}
+function Invoke-Native($Name, $Handle, $Argument) {
+  if ($Handle -ne $listing.handle) { throw 'Unexpected listing handle.' }
+  if ($probe.stage -eq 'poll' -and $Name -eq 'WaitForSingleObject') {
+    throw [IO.IOException]::new('Synthetic enumeration wait fault.')
+  }
+  if ($Name -eq 'CancelIoEx' -and $Argument -eq $Zero) { return ,@(1, 0) }
+  if ($Name -ne 'WaitForSingleObject' -or $Argument -ne 100) {
+    throw 'Unexpected listing retirement call.'
+  }
+  if ($probe.stage -eq 'pending') { return ,@(258, 0) }
+  # Stand in for the kernel writing completion into the still-owned buffer.
+  $Marshal::WriteInt64($listing.pending, 0, 0xC0000120L)
+  return ,@(0, 0)
+}
+$io = $Marshal::AllocHGlobal(16)
+$original = $io
+$listing = @{ handle = [IntPtr]1; pending = $Zero }
+try {
+  $Marshal::WriteInt64($io, 0, 0x103)
+  $PackageInput.clock = [Diagnostics.Stopwatch]::StartNew()
+  $PackageInput.budget = 10000
+  try {
+    $null = Wait-PackageListing $listing ([ref]$io)
+    throw 'Enumeration wait did not fault.'
+  } catch [IO.IOException] {}
+  if ($io -ne $Zero -or $listing.pending -ne $original) {
+    throw 'Faulted enumeration lost cursor ownership.'
+  }
+  $probe.stage = 'pending'
+  if ((Stop-PackageListing $listing) -ne 258 -or $listing.pending -ne $original) {
+    throw 'Unsettled enumeration released its buffer.'
+  }
+  $probe.stage = 'settled'
+  if ($null -ne (Stop-PackageListing $listing) -or $listing.pending -ne $Zero) {
+    throw 'Completed cancellation did not release its buffer.'
+  }
+  $State.code = 0
+} finally {
+  if ($io -ne $Zero) { $Marshal::FreeHGlobal($io) }
+  if ($listing.pending -ne $Zero -and $listing.pending -ne $io) {
+    $Marshal::FreeHGlobal($listing.pending)
+  }
+}
+`;
+    assert.equal(await runFixtureScript(observeNativeHost, script), 0);
+  },
+);
+
+test(
   "Windows native name queries refuse incomplete and failed results",
   { skip: !windowsX64 },
   async () => {
@@ -1985,20 +2137,38 @@ test("Windows anchors detect a rebound name", { skip: !windowsX64 }, (t) =>
     await filesystem.close();
     await second.close();
 
-    // A rename away and back leaves the listing and FileId unchanged. The
-    // pending read oplock still has to report the intervening name break.
+    // The ancestry stays pinned while activity beside the guarded tree
+    // and ordinary writes inside it leave the package guards pending.
+    mkdirSync(path("parent", "packages"), { recursive: true });
+    const guardedName = path("parent", "packages", "entry");
+    const movedName = path("parent", "packages", "moved-entry");
+    writeFileSync(guardedName, "original");
     const query = await start({ query: true });
-    const guarded = await query.openDirectory(root);
+    const guarded = await query.openDirectory(path("parent", "packages"));
     const phase = () => 10_000;
     await guarded.guardPackageAncestry(phase);
-    await query.verifyPackageGuards(phase);
-    renameSync(path("moved.txt"), path("moved-again.txt"));
-    renameSync(path("moved-again.txt"), path("moved.txt"));
-    await assert.rejects(
-      query.verifyPackageGuards(phase),
-      anchorFailure("package-break"),
+    assert.throws(
+      () => renameSync(path("parent"), path("moved-parent")),
+      renameRefused,
     );
+    writeFileSync(path("parent", "unrelated"), "unrelated");
+    appendFileSync(guardedName, " updated");
+    await query.verifyPackageGuards(phase);
+
+    // Rename and restore after the last successful check. Terminal
+    // cancellation must observe the settled break and still retire cleanly.
+    renameSync(guardedName, movedName);
+    renameSync(movedName, guardedName);
+    await assert.rejects(query.finishPackageGuards(phase), {
+      code: "ERR_WINDOWS_FILESYSTEM_ANCHOR",
+      reason: "package-break",
+      stage: "query-package-guard-complete",
+      nativeStatus: 0,
+    });
     await query.close();
+    assert.deepEqual(await query.retired, { verified: true });
+    renameSync(path("parent"), path("moved-parent"));
+    renameSync(path("moved-parent"), path("parent"));
   }),
 );
 

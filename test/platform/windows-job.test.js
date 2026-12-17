@@ -288,6 +288,198 @@ test("sealed query publication gates release and preserves redacted pipe refusal
   }
 });
 
+test("the sealed query payload deadline includes delayed release acknowledgement", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.method(AbortSignal, "timeout", (milliseconds) => {
+    const timer = new AbortController();
+    setTimeout(
+      () =>
+        timer.abort(new DOMException("Synthetic deadline.", "TimeoutError")),
+      milliseconds,
+    );
+    return timer.signal;
+  });
+
+  for (const acknowledges of [true, false]) {
+    const releaseSent = Promise.withResolvers();
+    const acknowledgement = Promise.withResolvers();
+    const inputSent = Promise.withResolvers();
+    const write = t.mock.fn((_chunk, _encoding, callback) => {
+      inputSent.resolve();
+      callback();
+    });
+    const stdin = new Writable({ write });
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const exited = Promise.withResolvers();
+    const custody = { uncertain: false };
+    const close = t.mock.fn(async () =>
+      primaryReceipt({ exitCode: 0, exitedBeforeStop: true }),
+    );
+    const result = runJob(
+      "tool.exe",
+      [],
+      {},
+      {
+        custody,
+        input: "query\n",
+        maxOutput: 512,
+        suspendedBudget: 120_000,
+        verify: async () => {},
+        launch: async () => ({
+          streams: { stdin, stdout, stderr },
+          exited: exited.promise,
+          settled: Promise.withResolvers().promise,
+          release() {
+            releaseSent.resolve();
+            return acknowledgement.promise;
+          },
+          close,
+        }),
+      },
+    );
+    const outcome = result.catch((cause) => cause);
+    try {
+      await releaseSent.promise;
+      t.mock.timers.tick(9_000);
+      if (acknowledges) {
+        acknowledgement.resolve();
+        await inputSent.promise;
+      }
+      t.mock.timers.tick(21_000);
+      // Allow the deadline to initiate retirement before yielding late output.
+      await new Promise(setImmediate);
+      assert.equal(close.mock.callCount(), 1);
+      acknowledgement.resolve();
+      assert.equal((await outcome).name, "TimeoutError");
+      assert.equal(write.mock.callCount(), acknowledges ? 1 : 0);
+      assert.equal(custody.uncertain, false);
+    } finally {
+      acknowledgement.resolve();
+      stdout.end();
+      stderr.end();
+      exited.resolve();
+      await outcome;
+    }
+  }
+});
+
+test("the absolute query clock gates release acknowledgement and transport completion", async (t) => {
+  let now;
+  t.mock.method(performance, "now", () => now);
+  // Model an overdue callback that has not run yet.
+  t.mock.method(AbortSignal, "timeout", () => new AbortController().signal);
+
+  for (const lateAcknowledgement of [true, false]) {
+    now = 1_000;
+    const releaseSent = Promise.withResolvers();
+    const acknowledgement = Promise.withResolvers();
+    const inputSent = Promise.withResolvers();
+    const write = t.mock.fn((_chunk, _encoding, callback) => {
+      inputSent.resolve();
+      callback();
+    });
+    const stdin = new Writable({ write });
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const exited = Promise.withResolvers();
+    const custody = { uncertain: false };
+    const result = runJob(
+      "tool.exe",
+      [],
+      {},
+      {
+        custody,
+        input: "query\n",
+        maxOutput: 512,
+        suspendedBudget: 120_000,
+        async verify() {
+          now = 116_000;
+        },
+        launch: async () => ({
+          streams: { stdin, stdout, stderr },
+          exited: exited.promise,
+          settled: Promise.withResolvers().promise,
+          release() {
+            releaseSent.resolve();
+            return acknowledgement.promise;
+          },
+          async close() {
+            return primaryReceipt({ exitCode: 0, exitedBeforeStop: true });
+          },
+        }),
+      },
+    );
+    const rejected = assert.rejects(result, {
+      stage: "query-package-deadline",
+    });
+    rejected.catch(() => {});
+    await releaseSent.promise;
+    if (lateAcknowledgement) now = 122_000;
+    acknowledgement.resolve();
+    if (!lateAcknowledgement) await Promise.race([inputSent.promise, result]);
+    now = 122_000;
+    stdout.end();
+    stderr.end();
+    exited.resolve();
+    await rejected;
+    assert.equal(write.mock.callCount(), lateAcknowledgement ? 0 : 1);
+    assert.equal(custody.uncertain, false);
+  }
+});
+
+test("completed payload native status survives its deadlines during retirement", async (t) => {
+  const clock = t.mock.method(performance, "now", () => 1_000);
+  const timers = [];
+  t.mock.method(AbortSignal, "timeout", () => {
+    const controller = new AbortController();
+    timers.push(controller);
+    return controller.signal;
+  });
+  const result = runJob(
+    "tool.exe",
+    [],
+    {},
+    {
+      custody: { uncertain: false },
+      input: "",
+      maxOutput: 512,
+      verify: async () => {},
+      launch: async () => {
+        const stdout = new PassThrough();
+        const stderr = new PassThrough();
+        return {
+          streams: { stdin: new PassThrough(), stdout, stderr },
+          exited: Promise.resolve(),
+          settled: Promise.withResolvers().promise,
+          async release() {
+            stdout.end();
+            stderr.end();
+          },
+          async close() {
+            assert.equal(timers.length, 2);
+            clock.mock.mockImplementation(() => 32_000);
+            const timeout = new DOMException(
+              "Synthetic deadline.",
+              "TimeoutError",
+            );
+            for (const timer of timers) timer.abort(timeout);
+            return primaryReceipt({
+              exitCode: 0xc0000022,
+              exitedBeforeStop: true,
+            });
+          },
+        };
+      },
+    },
+  );
+  await assert.rejects(result, {
+    code: "ERR_WINDOWS_QUERY_NATIVE_EXIT",
+    stage: "query-exit",
+    nativeStatus: 0xc0000022,
+  });
+});
+
 test("suspended verification shares its deadline and retires before a pending exchange returns", async (t) => {
   const clock = t.mock.method(performance, "now", () => 1_000);
   const controller = new AbortController();
@@ -390,6 +582,77 @@ test("a prelaunch package refusal skips the post-query sweep and retains cleanup
     },
   );
   assert.equal(verifications, 1);
+});
+
+test("post-query listing diagnostics survive a primary native exit refusal", async () => {
+  const enumeration = {
+    stage: "query-package-list-enumerate",
+    nativeStatus: 258,
+  };
+  const groupRetirement = {
+    stage: "query-package-list-close",
+    nativeStatus: 5,
+  };
+  const cursorClose = {
+    stage: "query-package-list-close",
+    nativeStatus: 6,
+  };
+  const latePackageFailure = {
+    ...enumeration,
+    cleanup: groupRetirement,
+    listingClose: cursorClose,
+  };
+
+  for (const isLate of [false, true]) {
+    const nativeExit = Object.assign(new Error("Synthetic native exit."), {
+      code: "ERR_WINDOWS_QUERY_NATIVE_EXIT",
+      stage: "query-exit",
+      nativeStatus: 0xc0000022,
+    });
+    const verification = new Error("Synthetic listing refusal.");
+    if (!isLate)
+      Object.assign(verification, {
+        code: "ERR_WINDOWS_FILESYSTEM_ANCHOR",
+        reason: "package-list",
+        ...enumeration,
+        packageCleanup: groupRetirement,
+        packageListingClose: cursorClose,
+      });
+
+    await assert.rejects(
+      withQueryProjection(
+        {
+          session: {
+            async verify({ afterQuery } = {}) {
+              if (afterQuery) throw verification;
+            },
+            async close() {
+              if (isLate) verification.latePackageFailure = latePackageFailure;
+            },
+          },
+          entries: [],
+          custody: { uncertain: false },
+          verifyInputs: () => assert.fail("Unexpected input verification."),
+        },
+        async () => async () => {
+          throw nativeExit;
+        },
+      ),
+      (error) => {
+        assert.equal(error, nativeExit);
+        assert.equal(error.stage, "query-exit");
+        assert.equal(error.nativeStatus, 0xc0000022);
+        if (isLate) {
+          assert.deepEqual(error.latePackageFailure, latePackageFailure);
+        } else {
+          assert.deepEqual(error.packageVerification, enumeration);
+          assert.deepEqual(error.packageCleanup, groupRetirement);
+          assert.deepEqual(error.packageListingClose, cursorClose);
+        }
+        return true;
+      },
+    );
+  }
 });
 
 test("sealed queries reconcile native wait failures only with accepted retirement", async () => {
@@ -569,8 +832,6 @@ test("package filesystem refusals carry their native path, open, listing, and re
     "query-package-guard-complete",
     258,
   );
-  const platform = Object.getOwnPropertyDescriptor(process, "platform");
-  const arch = Object.getOwnPropertyDescriptor(process, "arch");
   for (const rootRefuses of [true, false]) {
     const page = {
       type: "page",
@@ -593,18 +854,23 @@ test("package filesystem refusals carry their native path, open, listing, and re
             path: String.raw`\Device\HarddiskVolume1\Packages`,
             observation,
           },
-      "open-package": nativeRefusal(
+      "package-bind": nativeRefusal(
         "package-open",
         "query-package-open",
         0xc0000043,
       ),
       list: { type: "page", entries: [], observation },
-      "package-list": [reopenFailure, page, page, page],
-      "list-next": [
+      "package-list-batch": [
+        reopenFailure,
+        {
+          type: "package-pages",
+          pages: [
+            { parent: 1, cursor: 9, entries: page.entries, observation: null },
+          ],
+        },
         closeFailure,
         { ...enumerationFailure, closeStatus: closeFailure.nativeStatus },
       ],
-      "cancel-list": closeFailure,
       "retire-package-guards": guardFailure,
       close: { type: "closed" },
     };
@@ -617,15 +883,7 @@ test("package filesystem refusals carry their native path, open, listing, and re
       child.reply(line(frame));
       if (request.type === "close") child.exit();
     });
-    let session;
-    try {
-      Object.defineProperty(process, "platform", { value: "win32" });
-      Object.defineProperty(process, "arch", { value: "x64" });
-      session = openWindowsQueryFilesystem({ spawn: host.spawn });
-    } finally {
-      Object.defineProperties(process, { platform, arch });
-    }
-    const filesystem = await session;
+    const filesystem = await openFakeQueryFilesystem(host);
     try {
       const root = await filesystem.openDirectory("C:\\Packages");
       const phase = () => 10_000;
@@ -636,53 +894,51 @@ test("package filesystem refusals carry their native path, open, listing, and re
         });
       } else {
         await root.guardPackageAncestry(phase);
-        await assert.rejects(root.openPackage("busy", "file", phase), {
-          stage: "query-package-open",
-          nativeStatus: 0xc0000043,
-        });
+        await assert.rejects(
+          root.bindPackages(
+            [{ name: "busy", kind: "file", ino: 1n }],
+            0n,
+            phase,
+          ),
+          {
+            stage: "query-package-open",
+            nativeStatus: 0xc0000043,
+          },
+        );
         assert.deepEqual((await root.list()).entries, []);
-        await assert.rejects(
-          root.listPackage(phase, () => {}),
-          {
-            stage: reopenFailure.stage,
-            nativeStatus: reopenFailure.nativeStatus,
-          },
-        );
-        const limit = new Error("Synthetic package inventory limit.");
-        await assert.rejects(
-          root.listPackage(phase, () => {
-            throw limit;
-          }),
-          (error) => {
-            assert.equal(error, limit);
-            assert.deepEqual(error.packageCleanup, {
-              stage: closeFailure.stage,
-              nativeStatus: closeFailure.nativeStatus,
-            });
-            return true;
-          },
-        );
-        await assert.rejects(
-          root.listPackage(phase, () => {}),
-          {
+        const list = () =>
+          root.listPackages(
+            [root],
+            phase,
+            () => {},
+            () => {},
+          );
+        await assert.rejects(list(), {
+          stage: reopenFailure.stage,
+          nativeStatus: reopenFailure.nativeStatus,
+        });
+        await assert.rejects(list(), {
+          stage: closeFailure.stage,
+          nativeStatus: closeFailure.nativeStatus,
+        });
+        await assert.rejects(list(), {
+          stage: enumerationFailure.stage,
+          nativeStatus: enumerationFailure.nativeStatus,
+          packageCleanup: {
             stage: closeFailure.stage,
             nativeStatus: closeFailure.nativeStatus,
           },
-        );
-        await assert.rejects(
-          root.listPackage(phase, () => {}),
-          {
-            stage: enumerationFailure.stage,
-            nativeStatus: enumerationFailure.nativeStatus,
-            packageCleanup: {
-              stage: closeFailure.stage,
-              nativeStatus: closeFailure.nativeStatus,
-            },
-          },
-        );
-        assert.equal(
-          host.requests.filter(({ type }) => type === "cancel-list").length,
-          1,
+        });
+        assert.deepEqual(
+          host.requests
+            .filter(({ type }) => type === "package-list-batch")
+            .map(({ members }) => members),
+          [
+            ["1", ""],
+            ["1", ""],
+            ["1", "9"],
+            ["1", ""],
+          ],
         );
       }
     } finally {
@@ -693,6 +949,381 @@ test("package filesystem refusals carry their native path, open, listing, and re
     }
     assert.equal((await filesystem.retired).verified, true);
   }
+});
+
+test("package binding slices bound work and reject partial, reordered and late results", async (t) => {
+  mockWindowsPowerShell(t);
+  const observation = {
+    kind: "directory",
+    volume: "0".repeat(16),
+    fileId: "0".repeat(32),
+    links: "1",
+    size: "0",
+    creationTime: "0",
+    lastWriteTime: "0",
+    changeTime: "0",
+    attributes: 16,
+  };
+  const names = Array.from(
+    { length: 16 },
+    (_, index) => "\ud800".repeat(253) + index.toString(16).padStart(2, "0"),
+  );
+  const members = names.map((name, index) => ({
+    name,
+    kind: "file",
+    ino: BigInt(index + 1),
+  }));
+  for (const mode of [
+    "partial",
+    "order",
+    "identity",
+    "cancelled",
+    "late-retirement",
+  ]) {
+    const dispatched = Promise.withResolvers();
+    const cancelled = mode === "cancelled" || mode === "late-retirement";
+    let pendingReply;
+    const host = createFakeFilesystemHost((request, child) => {
+      if (request === null) return child.reply(line(FILESYSTEM_READY));
+      if (request.type === "open") {
+        child.reply(
+          line({ id: request.id, type: "anchor", anchor: 1, observation }),
+        );
+      } else if (request.type === "package-root") {
+        child.reply(
+          line({
+            id: request.id,
+            type: "package-root",
+            path: String.raw`\Device\HarddiskVolume1\Packages`,
+            observation,
+          }),
+        );
+      } else if (request.type === "package-bind") {
+        assert.equal(request.parent, 1);
+        assert.equal(request.budget, 1500);
+        assert.equal(request.members.length, 48);
+        assert.ok(Buffer.byteLength(JSON.stringify(request)) < 256 * 1024);
+        const bound = members.map(({ name, ino }, index) => ({
+          name,
+          anchor: index + 2,
+          observation: {
+            ...observation,
+            attributes: 0,
+            kind: "file",
+            fileId: ino.toString(16).padStart(32, "0"),
+          },
+        }));
+        if (mode === "partial") bound.pop();
+        if (mode === "order") [bound[0], bound[1]] = [bound[1], bound[0]];
+        if (mode === "identity")
+          bound[1].observation.fileId = observation.fileId;
+        pendingReply = () =>
+          child.reply(
+            line({
+              id: request.id,
+              type: "package-bound",
+              parent: 1,
+              members: bound,
+            }),
+          );
+        dispatched.resolve();
+        if (!cancelled) pendingReply();
+        if (mode === "late-retirement") {
+          pendingReply = () =>
+            child.reply(
+              line({
+                id: request.id,
+                type: "refused",
+                reason: "package-deadline",
+                retirementStage: "query-package-bind-close",
+                retirementStatus: 6,
+              }),
+            );
+        }
+      } else if (request.type === "cancel-package-work") {
+        assert.equal(cancelled, true);
+        pendingReply();
+      } else if (request.type === "retire-package-guards") {
+        child.reply(line({ id: request.id, type: "package-guards-retired" }));
+      } else if (request.type === "close") {
+        child.reply(line({ id: request.id, type: "closed" }));
+        child.exit();
+      } else assert.fail("Unexpected package binding request.");
+    });
+    const filesystem = await openFakeQueryFilesystem(host);
+    const root = await filesystem.openDirectory("C:\\Packages");
+    await root.guardPackageAncestry(() => 10_000);
+    await assert.rejects(
+      root.bindPackages([...members, members[0]], 0n, () => 10_000),
+      TypeError,
+    );
+    assert.equal(host.requests.length, 2);
+    const controller = new AbortController();
+    const phase = Object.assign(() => 10_000, { signal: controller.signal });
+    const result = root.bindPackages(members, 0n, phase);
+    if (cancelled) {
+      const cancellation = new Error("Synthetic package cancellation.");
+      const rejected = assert.rejects(
+        result,
+        (cause) => cause === cancellation,
+      );
+      await dispatched.promise;
+      controller.abort(cancellation);
+      await rejected;
+      await filesystem.close();
+      assert.deepEqual(
+        host.requests.slice(-3).map(({ type }) => type),
+        ["cancel-package-work", "retire-package-guards", "close"],
+      );
+      if (mode === "late-retirement")
+        assert.deepEqual(cancellation.latePackageFailure, {
+          cleanup: { stage: "query-package-bind-close", nativeStatus: 6 },
+        });
+    } else {
+      await assert.rejects(result, { reason: "protocol" });
+      assert.equal(host.killed, true);
+    }
+    assert.deepEqual(await filesystem.retired, { verified: true });
+  }
+});
+
+test("checked filesystem teardown retains native diagnostics after process exit", async (t) => {
+  mockWindowsPowerShell(t);
+  const host = createFakeFilesystemHost((request, child) => {
+    if (request === null) return child.reply(line(FILESYSTEM_READY));
+    assert.equal(request.type, "close");
+    child.reply(
+      line({
+        id: request.id,
+        type: "refused",
+        reason: "package-retirement",
+        stage: "query-package-bind-close",
+        nativeStatus: 6,
+      }),
+    );
+    child.exit(2);
+  });
+  const filesystem = await openFakeQueryFilesystem(host);
+  await assert.rejects(filesystem.close(), {
+    reason: "package-retirement",
+    stage: "query-package-bind-close",
+    nativeStatus: 6,
+  });
+  assert.deepEqual(await filesystem.retired, { verified: true });
+});
+
+test("a stuck Windows package call bounds retirement and retains unchecked projection custody", async (t) => {
+  mockWindowsPowerShell(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const observation = {
+    kind: "directory",
+    volume: "0".repeat(16),
+    fileId: "0".repeat(32),
+    links: "1",
+    size: "0",
+    creationTime: "0",
+    lastWriteTime: "0",
+    changeTime: "0",
+    attributes: 16,
+  };
+  const timeouts = { close: 20, kill: 30 };
+
+  for (const [operation, exits] of [
+    ["package-bind", true],
+    ["package-list-batch", true],
+    ["package-list-batch", false],
+  ]) {
+    const dispatched = Promise.withResolvers();
+    const cancelled = Promise.withResolvers();
+    const host = createFakeFilesystemHost(
+      (request, child) => {
+        if (request === null) return child.reply(line(FILESYSTEM_READY));
+        const reply = (fields) =>
+          child.reply(line({ id: request.id, ...fields }));
+        if (request.type === "open")
+          return reply({ type: "anchor", anchor: 1, observation });
+        if (request.type === "package-root")
+          return reply({
+            type: "package-root",
+            path: String.raw`\Device\HarddiskVolume1\Packages`,
+            observation,
+          });
+        if (request.type === "cancel-package-work") return cancelled.resolve();
+        assert.equal(request.type, operation);
+        dispatched.resolve({
+          exit: () => child.exit(),
+          reply: () =>
+            reply(
+              operation === "package-bind"
+                ? { type: "package-bound", parent: 1, members: [] }
+                : { type: "package-pages", pages: [] },
+            ),
+        });
+      },
+      { exitOnKill: false },
+    );
+    const filesystem = await openFakeQueryFilesystem(host, timeouts);
+    const root = await filesystem.openDirectory("C:\\Packages");
+    const abort = new AbortController();
+    const phase = Object.assign(() => 10_000, { signal: abort.signal });
+    await root.guardPackageAncestry(phase);
+    const custody = { uncertain: false };
+    const refusal = new Error("Synthetic package cancellation.");
+    const closing = Promise.withResolvers();
+    const retireProfile = t.mock.fn();
+    let failure;
+    const query = withQueryProjection(
+      {
+        session: {
+          ...filesystem,
+          close() {
+            const closed = filesystem.close();
+            closing.resolve();
+            return closed;
+          },
+        },
+        entries: [],
+        custody,
+        verifyInputs: () => assert.fail("Unexpected input verification."),
+        retireProfile,
+      },
+      async () => {
+        if (operation === "package-bind")
+          await root.bindPackages(
+            [{ name: "file", kind: "file", ino: 1n }],
+            0n,
+            phase,
+          );
+        else
+          await root.listPackages(
+            [root],
+            phase,
+            () => assert.fail("Consumed an abandoned package entry."),
+            () => assert.fail("Published an abandoned listing."),
+          );
+        assert.fail("Accepted an abandoned package result.");
+      },
+    ).catch((cause) => {
+      failure = cause;
+    });
+    const stalled = await dispatched.promise;
+    try {
+      abort.abort(refusal);
+      await cancelled.promise;
+      if (operation === "package-bind") await closing.promise;
+      assert.equal(host.killed, false);
+      t.mock.timers.tick(timeouts.close);
+      assert.equal(host.killed, true);
+      stalled.reply();
+      await new Promise(setImmediate);
+      assert.equal(failure, undefined);
+      assert.equal(host.unreferenced, false);
+      assert.equal(host.pipesDestroyed, false);
+      assert.deepEqual(
+        host.requests.slice(2).map(({ type }) => type),
+        [operation, "cancel-package-work"],
+      );
+      if (exits) stalled.exit();
+      else t.mock.timers.tick(timeouts.kill);
+      await query;
+      assert.equal(failure, refusal);
+      assert.equal(
+        refusal.hostCleanupDiagnostic,
+        exits
+          ? "Windows filesystem host exited without verified native cleanup."
+          : "Windows filesystem host exit was unproved.",
+      );
+      assert.equal(custody.cleanupUnproven, true);
+      assert.equal(retireProfile.mock.callCount(), 0);
+      assert.deepEqual(await filesystem.retired, { verified: exits });
+      assert.equal(host.unreferenced, !exits);
+      if (!exits) assert.equal(host.pipesDestroyed, true);
+    } finally {
+      stalled.exit();
+    }
+  }
+});
+
+async function openFakeQueryFilesystem(host, timeouts) {
+  const platform = Object.getOwnPropertyDescriptor(process, "platform");
+  const arch = Object.getOwnPropertyDescriptor(process, "arch");
+  try {
+    Object.defineProperty(process, "platform", { value: "win32" });
+    Object.defineProperty(process, "arch", { value: "x64" });
+    return openWindowsQueryFilesystem({ spawn: host.spawn, timeouts });
+  } finally {
+    Object.defineProperties(process, { platform, arch });
+  }
+}
+
+test("a package guard completion after retained-input verification refuses the query and allows cleanup", async (t) => {
+  mockWindowsPowerShell(t);
+  const order = [];
+  const host = createFakeFilesystemHost((request, child) => {
+    if (request === null) return child.reply(line(FILESYSTEM_READY));
+    if (request.type === "finish-package-guards") {
+      order.push("drain");
+      child.reply(
+        line({
+          id: request.id,
+          type: "refused",
+          reason: "package-break",
+          stage: "query-package-guard-complete",
+          nativeStatus: 0,
+        }),
+      );
+    } else if (request.type === "close") {
+      order.push("close");
+      child.reply(line({ id: request.id, type: "closed" }));
+      child.exit();
+    } else assert.fail("Unexpected guard request.");
+  });
+  const filesystem = await openFakeQueryFilesystem(host);
+  const custody = { uncertain: false };
+  await assert.rejects(
+    withQueryProjection(
+      {
+        session: {
+          async verify({ afterQuery } = {}) {
+            order.push(afterQuery ? "post-query" : "prelaunch");
+          },
+          async finishGuards() {
+            await filesystem.finishPackageGuards(() => 10_000);
+          },
+          close: filesystem.close,
+        },
+        entries: [],
+        custody,
+        async verifyInputs() {
+          order.push("inputs");
+        },
+        async retireProfile(closed) {
+          assert.equal(closed, true);
+          order.push("profile");
+        },
+      },
+      async () => async () => {
+        order.push("payload");
+        return "private payload result";
+      },
+    ),
+    {
+      reason: "package-break",
+      stage: "query-package-guard-complete",
+      nativeStatus: 0,
+    },
+  );
+  assert.deepEqual(order, [
+    "prelaunch",
+    "payload",
+    "post-query",
+    "inputs",
+    "drain",
+    "close",
+    "profile",
+  ]);
+  assert.deepEqual(await filesystem.retired, { verified: true });
+  assert.equal(custody.cleanupUnproven, undefined);
 });
 
 test("sealed Job bounds the complete request before spawn and sends the counted bytes", async (t) => {
@@ -2739,7 +3370,8 @@ async function assertProfileLayout(profile, absent) {
 
 test(
   "a restricted Windows Git query reads sealed inputs and denies outside access",
-  { skip: !windowsX64, timeout: 120_000 },
+  // This case owns a positive query and two complete prelaunch controls.
+  { skip: !windowsX64, timeout: 900_000 },
   withWindowsQueryFixture(async (t) => {
     const root = String.raw`\Device\HarddiskVolume1\Packages`;
     const names = ["literal", "literal\\é-\ud800"];
@@ -2824,6 +3456,7 @@ $State.code = 0
     let profile;
     let verified = false;
     const result = await probeSealedWindowsQuery({
+      signal: t.signal,
       decoy: {
         path: live,
         bytes: decoyBytes,
@@ -2925,6 +3558,7 @@ $State.code = 0
       await grantRestrictedPackageRead(sharedChild);
       await assert.rejects(
         probeSealedWindowsQuery({
+          signal: t.signal,
           excluded: [{ path: fixture }],
           taskPath: fixture,
           sharedProbe: { parent: sharedParent, child: sharedChild },
@@ -3006,6 +3640,7 @@ $State.code = 0
     try {
       await assert.rejects(
         probeSealedWindowsQuery({
+          signal: t.signal,
           excluded: [{ path: fixture }],
           files: [{ path: "input", bytes }],
           directories: [],

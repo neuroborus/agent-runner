@@ -25,6 +25,8 @@ function unavailable() {
 }
 
 const QUERY_PHASE_MS = 30_000;
+const PACKAGE_COLLECTION_MS = 90_000;
+const PACKAGE_VERIFICATION_MS = 120_000;
 
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
@@ -159,6 +161,7 @@ export async function runJob(
     beforeRelease,
     custody,
     launch = launchJobProcess,
+    suspendedBudget = QUERY_PHASE_MS,
   },
 ) {
   signal?.throwIfAborted();
@@ -189,8 +192,11 @@ export async function runJob(
   completed.catch(() => {});
   let result;
   let receipt;
-  let bounded;
+  let phase;
   let onAbort;
+  let onPayloadAbort;
+  let payloadDeadline;
+  let payloadTimeout;
   let operationFailure;
   let checkingSuspended = true;
   let retirement;
@@ -198,13 +204,21 @@ export async function runJob(
     retirement ??= job.close();
     return retirement;
   }
+  function assertPayloadTime() {
+    payloadTimeout?.throwIfAborted();
+    if (payloadDeadline !== undefined && performance.now() >= payloadDeadline)
+      throw new DOMException(
+        "The Windows sealed query payload timed out.",
+        "TimeoutError",
+      );
+  }
   try {
     // At custody the child is still suspended. ACL installation may change
     // file observations, so record the sealed digests now and before release.
-    const deadline = performance.now() + QUERY_PHASE_MS;
-    const timeout = AbortSignal.timeout(QUERY_PHASE_MS);
-    bounded = signal ? AbortSignal.any([signal, timeout]) : timeout;
-    const phase = queryDeadline(bounded, deadline);
+    const deadline = performance.now() + suspendedBudget;
+    const timeout = AbortSignal.timeout(suspendedBudget);
+    const bounded = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    phase = queryDeadline(bounded, deadline);
     const aborted = Promise.withResolvers();
     aborted.promise.catch(() => {});
     onAbort = addAbortListener(bounded, () => {
@@ -230,10 +244,24 @@ export async function runJob(
         await Promise.race([published, completed, ...interrupted]);
       }
       phase();
-      await job.release(bounded);
-      bounded.throwIfAborted();
+      // The host can resume the primary before acknowledging release.
+      payloadDeadline = performance.now() + QUERY_PHASE_MS;
+      payloadTimeout = AbortSignal.timeout(QUERY_PHASE_MS);
+      const release = job.release(bounded);
+      const payloadExpired = new Promise((_, reject) => {
+        onPayloadAbort = addAbortListener(payloadTimeout, () =>
+          reject(payloadTimeout.reason),
+        );
+      });
+      await Promise.race([release, payloadExpired, aborted.promise]);
+      phase();
+      assertPayloadTime();
       if (!isEmpty) stdin.end(input);
-      result = await Promise.race([completed, ...interrupted]);
+      result = await Promise.race([completed, payloadExpired, ...interrupted]);
+      phase();
+      assertPayloadTime();
+      onPayloadAbort[Symbol.dispose]();
+      onPayloadAbort = undefined;
     } catch (cause) {
       // Only a pipe failure can yield to the released primary's exit status.
       if (cause !== failures.transport) {
@@ -262,6 +290,7 @@ export async function runJob(
       throw cause;
     } finally {
       onAbort?.[Symbol.dispose]();
+      onPayloadAbort?.[Symbol.dispose]();
       stdin.destroy();
       stdout.destroy();
       stderr.destroy();
@@ -271,7 +300,8 @@ export async function runJob(
   const policyReceipt = launchPolicyReceipt(job, receipt);
   if (result === undefined) {
     // The collectors and deadline remain live while a pipe failure retires.
-    bounded.throwIfAborted();
+    phase();
+    assertPayloadTime();
     if (failures.outputLimit !== null) throw failures.outputLimit;
     throw queryPayloadFailure(receipt, primary, policyReceipt, true);
   }
@@ -310,6 +340,7 @@ export async function withQueryProjection(
   prepare,
 ) {
   let primaryFailure;
+  let verificationFailure;
   try {
     const run = await prepare();
     await session.verify();
@@ -323,11 +354,27 @@ export async function withQueryProjection(
         try {
           await session.verify({ afterQuery: true });
           await verifyInputs();
+          await session.finishGuards?.();
         } catch (cause) {
           if (primaryFailure === undefined) throw cause;
-          if (primaryFailure instanceof Error)
+          verificationFailure = cause;
+          if (primaryFailure instanceof Error) {
             primaryFailure.verificationDiagnostic =
               "Windows query input verification failed.";
+            if (
+              cause?.code === "ERR_WINDOWS_FILESYSTEM_ANCHOR" &&
+              cause.stage
+            ) {
+              primaryFailure.packageVerification = {
+                stage: cause.stage,
+                nativeStatus: cause.nativeStatus,
+              };
+            }
+            if (cause?.packageCleanup !== undefined)
+              primaryFailure.packageCleanup ??= cause.packageCleanup;
+            if (cause?.packageListingClose !== undefined)
+              primaryFailure.packageListingClose ??= cause.packageListingClose;
+          }
         }
       }
     }
@@ -375,6 +422,10 @@ export async function withQueryProjection(
       if (primaryFailure === undefined) throw cause;
       attachProfileCleanup(primaryFailure, cause);
       if (primaryFailure instanceof Error) {
+        if (cause?.hostCleanupDiagnostic !== undefined)
+          primaryFailure.hostCleanupDiagnostic ??= cause.hostCleanupDiagnostic;
+        if (cause?.packageCleanup !== undefined)
+          primaryFailure.packageCleanup ??= cause.packageCleanup;
         primaryFailure.cleanupDiagnostic =
           "Windows query scratch cleanup failed.";
         if (
@@ -389,6 +440,13 @@ export async function withQueryProjection(
         }
       }
     }
+    // Checked close can drain a refusal after verification has returned.
+    if (
+      primaryFailure instanceof Error &&
+      verificationFailure?.latePackageFailure !== undefined
+    )
+      primaryFailure.latePackageFailure ??=
+        verificationFailure.latePackageFailure;
     if (retirementFailure !== undefined && retirementFailure === primaryFailure)
       throw retirementFailure;
   }
@@ -642,7 +700,7 @@ async function runSealedQuery(
     ]);
     const inventoryPhase = queryDeadline(
       signal,
-      performance.now() + QUERY_PHASE_MS,
+      performance.now() + PACKAGE_COLLECTION_MS,
     );
     packageInventory = await collectQueryPackages(
       await openOutside(packages, inventoryPhase),
@@ -755,6 +813,7 @@ async function runSealedQuery(
         verify,
         beforeRelease,
         custody,
+        suspendedBudget: PACKAGE_VERIFICATION_MS,
       });
   }
   try {
@@ -777,11 +836,16 @@ async function runSealedQuery(
             // checks needed before cleanup.
             const phase = queryDeadline(
               afterQuery ? undefined : signal,
-              performance.now() + QUERY_PHASE_MS,
+              performance.now() + PACKAGE_VERIFICATION_MS,
             );
             await packageInventory.verify(phase);
             await session.verify(undefined, phase);
             await session.verifyPackageGuards(phase);
+          },
+          async finishGuards() {
+            await session.finishPackageGuards(
+              queryDeadline(undefined, performance.now() + 10_000),
+            );
           },
           async close() {
             const results = await Promise.allSettled([

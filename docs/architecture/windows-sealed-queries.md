@@ -72,13 +72,54 @@ access, without file-data access or delete sharing. Those handles identify
 the files even when applications have busy data handles. They supply no
 proof that a rename or delete open would be denied.
 
-Each listing pass budgets at most 4,096 foreign entries and 640 KiB of
+Each inventory pass budgets at most 4,096 foreign entries and 640 KiB of
 UTF-8 JSON for the relative names, including escapes and array framing.
-The adapter charges pages before retaining entries or opening descendants
-and retires incomplete cursors. The separate 512 live-input and registry
-limits and the filesystem host's per-frame limit still apply. The adapter
-serializes the complete sealed Job request once, refusing before spawn if
-the line including its LF exceeds 2 MiB. It sends the same bytes it counted.
+The adapter charges entries from each page before retaining them or opening
+descendants. The anchor host binds up to 16 children of one held parent in a
+request. The complete ordered request is checked before the first open.
+The host validates each opened kind and ID against the listing and the
+parent's volume. The client validates the count, order, exact spellings,
+observations and distinct anchor IDs before publishing any result. Traversal
+preserves the original depth-first digest order independently of acquisition
+order.
+
+Listing requests carry at most eight parent-relative 4 KiB native pages.
+Each continuation binds its cursor to the original parent. The held-handle
+sweeps issue up to 16 package rechecks per slice. The 256 KiB anchor frame
+bound applies in both directions. The separate 512 live-input and registry
+limits still apply. The adapter serializes the complete sealed Job request
+once, refusing before spawn if the line including its LF exceeds 2 MiB.
+It sends the same bytes it counted.
+
+A batch dispatch takes the remaining phase time subject to the 10-second
+request cap and the 1.5-second native work slice. The host checks a monotonic
+clock before each open, enumeration page and held-handle recheck. Package
+opens complete without waiting for an oplock break. Directory enumeration
+uses one asynchronous operation per cursor and waits only up to the
+remaining slice time. The package client sends a cancellation byte on the
+existing pipe before any later request. The host checks it between native
+calls, during enumeration waits, and before publishing a successful slice.
+The cursor owns a pending enumeration's buffer until observed completion
+or checked cancellation and drain, including after a wait fault. While a
+synchronous call is in the kernel, the host cannot observe the byte.
+The client discards late results and gives the
+exchange up to two seconds to settle. If it does not, the client requests
+termination of that exact child and gives exit observation up to five more
+seconds. The query close remains pending through that bounded wait. If exit
+remains unproved, the client closes its pipe ends and releases its child
+process reference. Cleanup requires checked session closure even if forced
+termination proves exit.
+Missing proof retains the affected custody. This bounds the caller's
+retirement handling while a driver can still delay cancellation or exit.
+
+A refused listing slice closes every cursor in the group before replying,
+including when a later parent refuses after earlier parents produced pages.
+Failed cursors leave the live listing set and stay in host custody for
+checked teardown. Another verification may open a fresh cursor. The
+adapter keeps the primary refusal, late native diagnostics and checked
+retirement evidence distinct through projection teardown. A final close
+with a native retirement failure returns its stage and status and cannot
+authorize cleanup.
 
 A held Packages handle supplies its system NT device path. The Job host
 checks a SHA-256 digest over the root and ordered relative names, with
@@ -91,28 +132,86 @@ token's impersonation it proves that route by opening the bound private
 to test each denied right on the Packages root and all covered entries.
 Only Win32 access denied (5) satisfies a required denial.
 
-Read-cache directory oplocks guard the held Packages ancestry and all
-covered descendant directories. Each distinct directory uses one
-asynchronous handle and one pending operation. The adapter requires
-unbroken coverage while it rebinds the names to held NTFS identities
-before launch and again after the probes while the payload is suspended.
-It repeats the inventory and identity checks after the query. A break is
-sticky, including a rename away and back. The filesystem host cancels and
-settles each outstanding operation before freeing its buffers and checks
-handle closure. Unproved guard retirement refuses projection cleanup.
-Collection and verification use finite phase deadlines. Suspended
-verification and release authorization share one absolute deadline that
-caps filesystem and journal exchanges. Expiry or cancellation starts Job
-retirement while an outstanding exchange settles. Retirement retains its
-own bounded waits and can reconcile a late custody frame followed by a
-validated stop receipt. A prelaunch refusal skips the post-query sweep.
-Package path, open, listing, and retirement refusals retain the native
-operation stage and unsigned status when available. A failed native
-enumeration retires its cursor before replying. A checked close failure
-keeps the cursor in host custody for teardown and reports the close status
-alongside the enumeration failure. Malformed directory records still
-refuse the protocol exchange. The existing journal and
-admission bounds still apply.
+Normal list-directory handles with no delete sharing pin the exact NTFS
+ancestry above Packages. The retained child pins prevent renames of the
+ancestor chain and keep its ordinary ancestors nonempty. The adapter
+independently rechecks held ancestry and exact path identity at verification.
+The supplemental read-cache oplocks cover Packages itself and every covered
+descendant directory. They are armed before the authoritative pre-probe
+inventory rebind. Each guard uses one asynchronous handle and one pending,
+one-shot operation. Holding the chain separately lets unrelated activity
+beside the bound ancestry proceed without breaking a package-directory
+oplock. Content reads and ordinary file-data writes can coexist with the
+directory guards.
+
+Prelaunch, suspended, release and post-query checks use the same held
+inventory. A guard completion is sticky, including for a name moved away
+and back. Rebinds and held observations refuse reparse points, identity
+changes and ambiguous names. Any premature guard completion or gap in
+coverage refuses the operation. After the last retained-input verification,
+the host cancels and drains each guard. It inspects the completion even if
+`CancelIoEx` reports `ERROR_NOT_FOUND`. Continuity through the last check
+requires a pending guard at cancellation, successful cancellation initiation
+and a settled `ERROR_OPERATION_ABORTED` result. A normal break completion
+after the last check still refuses the query. The host records that refusal
+separately from buffer and handle retirement. Verified retirement permits
+independently authorized cleanup even when continuity failed. In isolated
+build 26300 NTFS controls, a quiet guard remained pending at a zero-time
+wait, accepted cancellation, and settled with `ERROR_OPERATION_ABORTED`
+(995). Both a rename-and-restore and removal of in-place junction reparse
+metadata produced an already signaled operation. In each case cancellation
+returned `ERROR_NOT_FOUND` (1168) and the result reported a successful
+break to level zero with no acknowledgement requirement. These controls
+establish that a completed break can survive a restored name or an ordinary
+final directory observation. The native preflight and full qualification
+of the reviewed build remain operator-owned.
+
+Collection allows 90 seconds. Prelaunch and post-query verification have
+separate 120-second windows. Suspended verification and release share one
+absolute 120-second deadline that caps filesystem and journal exchanges.
+The client rechecks that deadline before publishing input after release
+acknowledgement and when observing transport completion.
+Expiry or cancellation starts Job retirement while outstanding exchanges
+settle. The 30-second payload ceiling within that deadline starts when the
+client sends release and includes the acknowledgement wait. Retirement
+retains its own bounded waits and can reconcile a late
+custody frame followed by a validated stop receipt. A prelaunch refusal
+skips the post-query sweep. Journal admission waits at most 300 seconds on
+sharing conflicts, with 15 more seconds in the parent for startup and
+admission exchange. This wait is separate from the time the owner holds the
+journal and from registration, record and retirement deadlines. While
+waiting for the lock, the host observes parent EOF before retrying and
+retires without authorizing registration.
+
+On Windows 11 build 26300 NTFS the predecessor collected 1,147 of 3,086
+children by the last sample before its 30-second collection timeout. The
+deadline-only trace collected all entries in 57.17 seconds, including about
+33 seconds of metadata binds. It then refused at `package-guards/package-break`
+and verified profile retirement. The break was on one ancestor, with zero
+breaks across 1,190 guarded package directories. The scoped diagnostic kept
+the normal ancestry handles, armed oplocks from Packages downward, and used
+extended deadlines. It collected in 57.81 seconds, reached suspended custody
+after another 50.41 seconds and spent 64.03 seconds in custody verification
+before reaching the release boundary. A separate native control verified that a
+retained directory pin prevents its parent's rename until retirement.
+These observations motivate batching, guard scope and bounded Windows
+verification windows. The scoped diagnostic already held the profile for
+over 172 seconds before release, beyond the predecessor's 60-second
+contender wait even before accounting for cleanup. The revised wait allows
+a concurrent query to outlast a measured owner without authorizing any
+change to journal ownership. These traces provide no reviewed-SHA acceptance.
+
+The earlier 54 native negative controls remain diagnostic evidence. The
+operator's reviewed-SHA receipt records stock Git image transfer, collection,
+inventory and held-handle sweeps, digest reads, admission journal wait and hold
+times, Job setup, the full per-right denial loop, cancellation and cleanup.
+The Node preflight allows fifteen minutes for one positive query and two
+prelaunch controls. The dedicated stock Git query cases allow twelve minutes
+each for journal contention, transfer, inventory, Job and verification
+windows, and cleanup.
+The phase bounds remain active independently of those case timers.
+The [Windows Git acceptance procedure](../testing/windows-git-acceptance.md#confined-head-queries)
+owns the positive preflight and the subsequent twelve-case invocation.
 
 The native folder result is checked after allocation ownership is established.
 If admission refuses or the client closes its input before the host attempts
