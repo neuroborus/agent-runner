@@ -5,11 +5,11 @@ owners. For Windows Git observation, see [Windows Git acceptance](windows-git-ac
 
 ## Operator-owned Codex file-output acceptance
 
-Existing-file output readiness regressions live in `test/agents/codex.test.js`,
-`test/agents/registry.test.js` and `test/runner-directory.test.js`. Injected native
-effects prove regular/dotfile refusal before work, mixed declarations without
-preparation, read-only preservation, descriptor validation and shape substitution
-after cached approval or pause. They establish no actual native enforcement.
+Injected `test/agents/codex.test.js` cases cover cold and cached dotfile refusal,
+read-only admission and byte preservation. `test/agents/registry.test.js` checks
+descriptors. `test/runner-directory.test.js` checks mixed outputs before probes
+or preparation and read-only admission. The slow
+`test/runner-directory-lifecycle.slow.test.js` checks paused output substitution.
 
 Operator-owned model-free native acceptance is deliberately outside ordinary
 fast/slow coverage and live-provider smoke. After pipeline gates, explicitly run:

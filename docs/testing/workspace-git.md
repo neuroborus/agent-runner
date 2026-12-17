@@ -127,7 +127,15 @@ also owns Git-free directory proofs, access-specific immutable receipts,
 protected external read mounts, execution of the fallback probe payload against
 its emitted mount topology, rejected write mounts, output substitution during
 allocation and admission, missing nested artifact/state exclusions, post-failure
-mutation guards, reconstruction and unsupported isolation. The
+mutation guards, reconstruction and unsupported isolation. The full failed
+continuation cases cover equal-byte replacement of a selected file during
+workspace-write and output mutation during read-only access. Each verifies the
+`isolation_workspace_policy` diagnosis, one incomplete observation, one provider
+turn, no fresh session authorization and retired launcher storage. Focused
+`prepareDirectoryPolicy().verify()` cases cover input, external source and
+control mutations under workspace-write, backed by the workspace inspection
+suite's snapshot and drift checks. Full adapter cases retain frozen-policy
+reconstruction and unretired continuation and compaction. The
 [slow launcher suite](providers.md#restricted-host-launchers) owns native and
 fallback output-only command projection and the real fallback probes that use
 direct seccomp to permit Git inspection and deny mutation or writes outside the
@@ -151,7 +159,7 @@ Scoped public-adapter fixtures use malformed control pointers and dangling links
 inside excluded and unselected trees to reject unrestricted preparation or
 verification. They bind receipts to inspection roots and exclusions, preserve
 frozen scope through reconstruction despite caller mutation, reject selected
-source/control drift and protected exclusions. Scoped mount preparation uses the
+file replacement and reject protected exclusions. Scoped mount preparation uses the
 verified workspace binding even when capture omits that root. Omitted-scope
 fixtures retain the existing native initialization and whole-directory
 contracts.

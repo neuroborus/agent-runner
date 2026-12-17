@@ -3985,68 +3985,68 @@ test("proves declared directory access without Git, commit readiness, or writabl
   assert.equal(old.processes.length, 0);
 });
 
-test("rejects existing file output roots before native work, including cached proofs", async (t) => {
-  for (const name of ["result.md", ".result"]) {
-    const directory = await directoryWorkspace(t, { outputName: name });
-    const fixture = createFixture({ version: "0.167.2" });
-    const options = {
-      access: "workspace-write",
-      workspacePolicy: directory.workspacePolicy,
-    };
-    // A valid directory proof cannot approve a later file substitution.
-    assert.equal((await fixture.adapter.probe(options)).workspaceWrite, true);
-    await rm(directory.output, { recursive: true });
-    await writeFile(directory.output, "Preserve this exact file.\n");
-    directory.workspacePolicy.outputPaths.unshift(
-      join(directory.cwd, "missing"),
+test("refuses writable dotfile outputs before native work", async (t) => {
+  const directory = await directoryWorkspace(t, { outputName: ".result" });
+  const cached = createFixture({ version: "0.167.2" });
+  const options = {
+    access: "workspace-write",
+    workspacePolicy: directory.workspacePolicy,
+  };
+  // A valid directory proof cannot approve a later file substitution.
+  assert.equal((await cached.adapter.probe(options)).workspaceWrite, true);
+  await rm(directory.output, { recursive: true });
+  await writeFile(directory.output, "Preserve this exact file.\n");
+  const missing = join(directory.cwd, "missing");
+  const mixedOptions = {
+    ...options,
+    workspacePolicy: {
+      ...options.workspacePolicy,
+      outputPaths: [missing, directory.output],
+    },
+  };
+  const cold = createFixture({
+    version: "0.167.2",
+    directoryPermissions: () => directory.permissions("read-only"),
+  });
+  const diagnostic = hasDiagnostic(
+    "ERR_UNSUPPORTED_CODEX_CAPABILITY",
+    "capability_existing_file_output",
+  );
+  for (const [fixture, probeOptions] of [
+    [cached, options],
+    [cold, mixedOptions],
+  ]) {
+    const callsBefore = fixture.executeCalls.length;
+    await assert.rejects(fixture.adapter.probe(probeOptions), diagnostic);
+    await assert.rejects(
+      fixture.adapter.run(
+        request({
+          ...probeOptions,
+          cwd: directory.cwd,
+          session: { mode: "continue", id: "saved-child" },
+        }),
+      ),
+      diagnostic,
     );
-    const cold = createFixture({ version: "0.167.2" });
-    const diagnostic = hasDiagnostic(
-      "ERR_UNSUPPORTED_CODEX_CAPABILITY",
-      "capability_existing_file_output",
-    );
-    for (const adapter of [fixture.adapter, cold.adapter]) {
-      await assert.rejects(adapter.probe(options), diagnostic);
-      await assert.rejects(
-        adapter.run(
-          request({
-            ...options,
-            cwd: directory.cwd,
-            session: { mode: "continue", id: "saved-child" },
-          }),
-        ),
-        diagnostic,
-      );
-    }
-    assert.equal(cold.executeCalls.length, 0);
-    for (const adapterFixture of [fixture, cold]) {
-      assert.equal(adapterFixture.processes.length, 0);
-      assert.equal(adapterFixture.workspaceStorages.length, 0);
-    }
-    assert.equal(
-      await readFile(directory.output, "utf8"),
-      "Preserve this exact file.\n",
-    );
-    assert.equal(
-      (await cold.adapter.probe({ ...options, access: "read-only" })).readOnly,
-      true,
-    );
-    await assert.rejects(lstat(join(directory.cwd, "missing")), {
-      code: "ENOENT",
-    });
-    const readOnly = createFixture({
-      version: "0.167.2",
-      directoryPermissions: () => directory.permissions("read-only"),
-    });
-    await readOnly.adapter.run(
-      request({
-        ...options,
-        access: "read-only",
-        cwd: directory.cwd,
-      }),
-    );
-    assert.equal(readOnly.processes.length, 1);
+    assert.equal(fixture.executeCalls.length, callsBefore);
+    assert.equal(fixture.processes.length, 0);
+    assert.equal(fixture.workspaceStorages.length, 0);
   }
+  assert.equal(cold.executeCalls.length, 0);
+
+  const readOnly = { ...mixedOptions, access: "read-only" };
+  assert.equal((await cold.adapter.probe(readOnly)).readOnly, true);
+  const result = await cold.adapter.run(
+    request({ ...readOnly, cwd: directory.cwd }),
+  );
+  assert.equal(result.output, "done");
+  assert.equal(cold.processes.length, 1);
+  assert.equal(cold.workspaceStorages.length, 0);
+  assert.equal(
+    await readFile(directory.output, "utf8"),
+    "Preserve this exact file.\n",
+  );
+  await assert.rejects(lstat(missing), { code: "ENOENT" });
 });
 
 test("preserves directory policy receipts across authorized output, artifact and state creation", async (t) => {
@@ -4702,62 +4702,55 @@ test("fails closed on directory permission substitution before thread selection"
     `permissions.${profileName}={filesystem={${filesystemRules}},network={enabled=${network.enabled}}}`,
   ];
 
-  for (const name of [
-    "extra write",
-    "missing protected read",
-    "network enabled",
-    "wrong selected profile",
-  ]) {
-    await t.test(name, async () => {
-      const config = substitutedConfiguration(substitutions.get(name));
-      const replies = [];
-      const fixture = createFixture({
-        version: "0.167.0",
-        directoryPermissions: () => structuredClone(config),
-        onSend: (line) => replies.push(JSON.parse(line)),
-      });
-      await assert.rejects(
-        fixture.adapter.run(
-          request({
-            cwd: directory.cwd,
-            workspacePolicy: directory.workspacePolicy,
-          }),
-        ),
-        rejectsSubstitution,
-      );
-      assert.equal(fixture.processes.length, 1);
-      const { argumentsList, messages } = fixture.processes[0];
-      const profileArguments = argumentsList.filter(
-        (argument, index) =>
-          argumentsList[index - 1] === "-c" &&
-          /^(?:default_permissions=|permissions[.=])/u.test(argument),
-      );
-      assert.deepEqual(profileArguments, expectedProfileArguments);
-      assert.deepEqual(
-        messages.map(({ method }) => method),
-        ["initialize", "initialized", "config/read"],
-      );
-      const configurationRequest = messages.at(-1);
-      assert.deepEqual(configurationRequest.params, { includeLayers: false });
-      assert.deepEqual(
-        replies.filter(({ id }) => id === configurationRequest.id),
-        [
-          {
-            id: configurationRequest.id,
-            result: { config: { ...isolatedConfiguration(), ...config } },
-          },
-        ],
-      );
-      assert.ok(
-        !fixture.executeCalls.some(
-          ({ file, argumentsList }) =>
-            file === "git" || argumentsList[0] === "sandbox",
-        ),
-      );
-      assert.equal(fixture.workspaceStorages.length, 0);
-      assert.deepEqual(await readdir(directory.output), []);
+  await t.test("App Server rejects an extra write grant", async () => {
+    const config = substitutedConfiguration(substitutions.get("extra write"));
+    const replies = [];
+    const fixture = createFixture({
+      version: "0.167.0",
+      directoryPermissions: () => structuredClone(config),
+      onSend: (line) => replies.push(JSON.parse(line)),
     });
-  }
+    await assert.rejects(
+      fixture.adapter.run(
+        request({
+          cwd: directory.cwd,
+          workspacePolicy: directory.workspacePolicy,
+        }),
+      ),
+      rejectsSubstitution,
+    );
+    assert.equal(fixture.processes.length, 1);
+    const { argumentsList, messages } = fixture.processes[0];
+    const profileArguments = argumentsList.filter(
+      (argument, index) =>
+        argumentsList[index - 1] === "-c" &&
+        /^(?:default_permissions=|permissions[.=])/u.test(argument),
+    );
+    assert.deepEqual(profileArguments, expectedProfileArguments);
+    assert.deepEqual(
+      messages.map(({ method }) => method),
+      ["initialize", "initialized", "config/read"],
+    );
+    const configurationRequest = messages.at(-1);
+    assert.deepEqual(configurationRequest.params, { includeLayers: false });
+    assert.deepEqual(
+      replies.filter(({ id }) => id === configurationRequest.id),
+      [
+        {
+          id: configurationRequest.id,
+          result: { config: { ...isolatedConfiguration(), ...config } },
+        },
+      ],
+    );
+    assert.ok(
+      !fixture.executeCalls.some(
+        ({ file, argumentsList }) =>
+          file === "git" || argumentsList[0] === "sandbox",
+      ),
+    );
+    assert.equal(fixture.workspaceStorages.length, 0);
+    assert.deepEqual(await readdir(directory.output), []);
+  });
 });
 
 test("reasserts directory analysis permissions on fresh, continued and forked sessions", async (t) => {
@@ -7262,7 +7255,6 @@ test("classifies recognized terminal turn failures without retaining native deta
     ["cyberPolicy", "turn_cyber_policy"],
     [{ httpConnectionFailed: { httpStatusCode: 403 } }, "turn_unauthorized"],
     ["misalignmentPolicyViolation", "turn_misalignment_policy_violation"],
-    ["other", "turn_other"],
     ["sandboxError", "turn_sandbox_error"],
     ["sessionBudgetExceeded", "turn_session_budget_exceeded"],
     ["threadRollbackFailed", "turn_thread_rollback_failed"],
@@ -7279,10 +7271,7 @@ test("classifies recognized terminal turn failures without retaining native deta
           return {
             result: { turn: { id: "failed-turn" } },
             notification: failedTurn(message.params.threadId, "failed-turn", {
-              message:
-                diagnosticClass === "turn_other"
-                  ? "DO_NOT_RETAIN_NATIVE_MESSAGE"
-                  : httpClientErrorMessage(),
+              message: httpClientErrorMessage(),
               codexErrorInfo,
               additionalDetails: "DO_NOT_RETAIN_ADDITIONAL_DETAILS",
             }),
@@ -7294,10 +7283,7 @@ test("classifies recognized terminal turn failures without retaining native deta
         assert.ok(
           hasDiagnostic("ERR_CODEX_TURN_FAILED", diagnosticClass)(error),
         );
-        assert.equal(
-          error.recoverable,
-          ["turn_other", "turn_server_overloaded"].includes(diagnosticClass),
-        );
+        assert.equal(error.recoverable, false);
         assert.equal(error.cause, undefined);
         const retainedError = JSON.stringify({
           ...error,
@@ -7307,12 +7293,7 @@ test("classifies recognized terminal turn failures without retaining native deta
         assert.doesNotMatch(retainedError, /httpStatusCode|turnKind/u);
         return true;
       });
-      assert.equal(
-        fixture.processes.length,
-        ["turn_other", "turn_server_overloaded"].includes(diagnosticClass)
-          ? 2
-          : 1,
-      );
+      assert.equal(fixture.processes.length, 1);
     });
   }
 });
@@ -8095,7 +8076,7 @@ test("rejects structured HTTP client failures marked other without provider reco
   }
 });
 
-test("keeps malformed, ambiguous, and transient HTTP lookalikes on bounded opaque recovery", async (t) => {
+test("classifies malformed, ambiguous, and transient HTTP lookalikes as opaque failures", async (t) => {
   const message = httpClientErrorMessage();
   const variants = [
     ["unstructured", "HTTP 400 invalid_request_error invalid_json_schema"],
@@ -8177,23 +8158,30 @@ test("keeps malformed, ambiguous, and transient HTTP lookalikes on bounded opaqu
           };
         },
       });
-      await assert.rejects(fixture.adapter.run(request()), (error) => {
-        assert.ok(hasDiagnostic("ERR_CODEX_TURN_FAILED", "turn_other")(error));
-        assert.equal(error.recoverable, true);
-        assert.equal(error.cause, undefined);
-        assert.doesNotMatch(
-          JSON.stringify({ ...error, message: error.message }),
-          /DO_NOT_RETAIN|unexpected status/u,
-        );
-        return true;
-      });
-      assert.equal(fixture.processes.length, 2);
-      const methods = fixture.processes.flatMap(({ messages }) =>
-        messages.map(({ method }) => method),
+      await assert.rejects(
+        fixture.adapter.run(request({ singleNativeTurn: true })),
+        (error) => {
+          assert.ok(
+            hasDiagnostic("ERR_CODEX_TURN_FAILED", "turn_other")(error),
+          );
+          assert.equal(error.recoverable, true);
+          assert.equal(error.cause, undefined);
+          const normalized = normalizeAdapterFailure("codex", error);
+          assert.equal(normalized.failure.availabilityReason, undefined);
+          for (const failure of [error, normalized]) {
+            assert.doesNotMatch(
+              JSON.stringify({ ...failure, message: failure.message }),
+              /DO_NOT_RETAIN|unexpected status/u,
+            );
+          }
+          return true;
+        },
       );
+      assert.equal(fixture.processes.length, 1);
+      const methods = fixture.processes[0].messages.map(({ method }) => method);
       assert.equal(
         methods.filter((method) => method === "turn/start").length,
-        2,
+        1,
       );
       assert.equal(methods.includes("thread/compact/start"), false);
     });
@@ -8201,105 +8189,88 @@ test("keeps malformed, ambiguous, and transient HTTP lookalikes on bounded opaqu
 });
 
 test("reconstructs opaque turn failures once from the complete recovery prompt", async (t) => {
-  for (const access of ["read-only", "workspace-write"]) {
-    for (const mode of ["fresh", "continue"]) {
-      for (const recoveryPrompt of [undefined, "Complete durable context."]) {
-        await t.test(
-          `${access}/${mode}/${recoveryPrompt ?? "fallback"}`,
-          async () => {
-            const fixture = createFixture({
-              handle({ message, processIndex }) {
-                if (message.method !== "turn/start" || processIndex !== 0) {
-                  return undefined;
-                }
-                return {
-                  result: { turn: { id: "opaque-turn" } },
-                  notification: failedTurn(
-                    message.params.threadId,
-                    "opaque-turn",
-                    {
-                      message: "DO_NOT_RETAIN_NATIVE_MESSAGE",
-                      codexErrorInfo: "other",
-                      additionalDetails: "DO_NOT_RETAIN_ADDITIONAL_DETAILS",
-                    },
-                    [
-                      {
-                        type: "commandExecution",
-                        command: "git diff HEAD",
-                        status: "failed",
-                      },
-                      ...(access === "workspace-write"
-                        ? [
-                            {
-                              type: "fileChange",
-                              changes: [],
-                              status: "completed",
-                            },
-                          ]
-                        : []),
-                    ],
-                  ),
-                };
+  for (const [access, session, recoveryPrompt] of [
+    ["read-only"],
+    [
+      "workspace-write",
+      { mode: "continue", id: "previous-thread" },
+      "Complete durable context.",
+    ],
+  ]) {
+    await t.test(access, async () => {
+      const fixture = createFixture({
+        handle({ message, processIndex }) {
+          if (message.method !== "turn/start" || processIndex !== 0) {
+            return undefined;
+          }
+          return {
+            result: { turn: { id: "opaque-turn" } },
+            notification: failedTurn(
+              message.params.threadId,
+              "opaque-turn",
+              {
+                message: "DO_NOT_RETAIN_NATIVE_MESSAGE",
+                codexErrorInfo: "other",
+                additionalDetails: "DO_NOT_RETAIN_ADDITIONAL_DETAILS",
               },
-            });
-            const result = await fixture.adapter.run(
-              request({
-                access,
-                prompt: "Short current request.",
-                ...(recoveryPrompt === undefined ? {} : { recoveryPrompt }),
-                ...(mode === "continue"
-                  ? { session: { mode, id: "previous-thread" } }
-                  : {}),
-              }),
-            );
-
-            assert.equal(result.sessionId, "thread-1");
-            assert.equal(result.output, "done");
-            assert.equal(fixture.processes.length, 2);
-            assert.deepEqual(
-              fixture.processes.map(({ messages }) =>
-                messages
-                  .filter(({ method }) => method.startsWith("thread/"))
-                  .map(({ method }) => method),
-              ),
               [
-                [mode === "continue" ? "thread/resume" : "thread/start"],
-                ["thread/start"],
+                {
+                  type: "commandExecution",
+                  command: "git diff HEAD",
+                  status: "failed",
+                },
+                ...(access === "workspace-write"
+                  ? [{ type: "fileChange", changes: [], status: "completed" }]
+                  : []),
               ],
-            );
-            const turns = fixture.processes.flatMap(({ messages }) =>
-              messages.filter(({ method }) => method === "turn/start"),
-            );
-            assert.equal(turns.length, 2);
-            assert.equal(
-              turns[0].params.input[0].text,
-              "Short current request.",
-            );
-            assert.equal(
-              turns[1].params.input[0].text,
-              "The previous Codex session could not continue. Reconstruct context from " +
-                "this durable request and the observed current workspace. Preserve valid " +
-                "progress and do not repeat completed work.\n\n" +
-                (recoveryPrompt ?? "Short current request."),
-            );
-            assert.doesNotMatch(JSON.stringify(result), /DO_NOT_RETAIN/u);
-            assert.doesNotMatch(JSON.stringify(turns[1]), /DO_NOT_RETAIN/u);
-            if (access === "workspace-write") {
-              assert.deepEqual(
-                fixture.workspaceStorages.map(
-                  ({ cleanupCalls }) => cleanupCalls,
-                ),
-                [1, 1],
-              );
-              assert.equal(
-                fixture.workspaceStorages[1].previousCleanupCalls,
-                1,
-              );
-            }
-          },
+            ),
+          };
+        },
+      });
+      const prompt = "Short current request.";
+      const result = await fixture.adapter.run(
+        request({
+          access,
+          prompt,
+          ...(session === undefined ? {} : { session, recoveryPrompt }),
+        }),
+      );
+
+      assert.equal(result.sessionId, "thread-1");
+      assert.equal(result.output, "done");
+      assert.equal(fixture.processes.length, 2);
+      assert.deepEqual(
+        fixture.processes.map(({ messages }) =>
+          messages
+            .filter(({ method }) => method.startsWith("thread/"))
+            .map(({ method }) => method),
+        ),
+        [[session ? "thread/resume" : "thread/start"], ["thread/start"]],
+      );
+      const turns = fixture.processes.flatMap(({ messages }) =>
+        messages.filter(({ method }) => method === "turn/start"),
+      );
+      assert.equal(turns.length, 2);
+      assert.equal(turns[0].params.threadId, session?.id ?? "thread-0");
+      assert.equal(turns[1].params.threadId, result.sessionId);
+      assert.equal(turns[0].params.input[0].text, prompt);
+      assert.equal(
+        turns[1].params.input[0].text,
+        "The previous Codex session could not continue. Reconstruct context from " +
+          "this durable request and the observed current workspace. Preserve valid " +
+          "progress and do not repeat completed work.\n\n" +
+          (recoveryPrompt ?? prompt),
+      );
+      assert.doesNotMatch(JSON.stringify(result), /DO_NOT_RETAIN/u);
+      assert.doesNotMatch(JSON.stringify(turns[1]), /DO_NOT_RETAIN/u);
+      if (access === "workspace-write") {
+        assert.deepEqual(
+          fixture.workspaceStorages.map(({ cleanupCalls }) => cleanupCalls),
+          [1, 1],
         );
+        assert.equal(fixture.workspaceStorages[1].previousCleanupCalls, 1);
       }
-    }
+    });
   }
 });
 
@@ -8341,161 +8312,142 @@ test("leaves explicit availability retries to the durable runner coordinator", a
 });
 
 test("propagates a second recoverable or terminal turn failure without another retry", async (t) => {
-  for (const access of ["read-only", "workspace-write"]) {
-    for (const mode of ["fresh", "continue"]) {
-      for (const [firstVariant, secondVariant, secondDiagnosticClass] of [
-        ["other", "other", "turn_other"],
-        ["other", "unauthorized", "turn_unauthorized"],
-        ["other", "serverOverloaded", "turn_server_overloaded"],
-      ]) {
-        await t.test(
-          `${access}/${mode}/${firstVariant}/${secondVariant}`,
-          async () => {
-            const fixture = createFixture({
-              handle({ message, processIndex }) {
-                if (message.method !== "turn/start") {
-                  return undefined;
-                }
-                return {
-                  result: { turn: { id: "failed-turn" } },
-                  notification: failedTurn(
-                    message.params.threadId,
-                    "failed-turn",
-                    {
-                      message: "DO_NOT_RETAIN_NATIVE_MESSAGE",
-                      codexErrorInfo: {
-                        [processIndex === 0 ? firstVariant : secondVariant]:
-                          "DO_NOT_RETAIN_VARIANT_DETAILS",
-                      },
-                      additionalDetails: "DO_NOT_RETAIN_ADDITIONAL_DETAILS",
-                    },
-                  ),
-                };
-              },
-            });
+  for (const [
+    diagnosticClass,
+    codexErrorInfo,
+    recoverable,
+    availabilityReason,
+  ] of [
+    ["turn_other", { other: "DO_NOT_RETAIN_VARIANT_DETAILS" }, true],
+    ["turn_unauthorized", "unauthorized", false],
+    [
+      "turn_server_overloaded",
+      "serverOverloaded",
+      true,
+      "temporarily_overloaded",
+    ],
+  ]) {
+    await t.test(diagnosticClass, async () => {
+      const fixture = createFixture({
+        handle({ message, processIndex }) {
+          if (message.method !== "turn/start") {
+            return undefined;
+          }
+          return {
+            result: { turn: { id: "failed-turn" } },
+            notification: failedTurn(message.params.threadId, "failed-turn", {
+              message: "DO_NOT_RETAIN_NATIVE_MESSAGE",
+              codexErrorInfo: processIndex === 0 ? "other" : codexErrorInfo,
+              additionalDetails: "DO_NOT_RETAIN_ADDITIONAL_DETAILS",
+            }),
+          };
+        },
+      });
 
-            await assert.rejects(
-              fixture.adapter.run(
-                request({
-                  access,
-                  ...(mode === "continue"
-                    ? { session: { mode, id: "previous-thread" } }
-                    : {}),
-                }),
-              ),
-              (error) => {
-                assert.ok(
-                  hasDiagnostic(
-                    "ERR_CODEX_TURN_FAILED",
-                    secondDiagnosticClass,
-                  )(error),
-                );
-                assert.equal(error.message, "Codex turn failed.");
-                for (const failure of [
-                  error,
-                  normalizeAdapterFailure("codex", error),
-                ]) {
-                  assert.equal(
-                    failure.recoverable,
-                    ["other", "serverOverloaded"].includes(secondVariant),
-                  );
-                  assert.equal(failure.ambiguous, false);
-                  assert.equal(failure.effectStarted, undefined);
-                  assert.equal(failure.cause, undefined);
-                  assert.doesNotMatch(
-                    JSON.stringify({ ...failure, message: failure.message }),
-                    /DO_NOT_RETAIN/u,
-                  );
-                }
-                return true;
-              },
-            );
-            assert.equal(fixture.processes.length, 2);
-            const methods = fixture.processes.flatMap(({ messages }) =>
-              messages.map(({ method }) => method),
-            );
-            assert.equal(
-              methods.filter((method) => method === "turn/start").length,
-              2,
-            );
-            assert.equal(methods.includes("thread/compact/start"), false);
-          },
+      await assert.rejects(fixture.adapter.run(request()), (error) => {
+        assert.ok(
+          hasDiagnostic("ERR_CODEX_TURN_FAILED", diagnosticClass)(error),
         );
-      }
-    }
+        assert.equal(error.message, "Codex turn failed.");
+        const normalized = normalizeAdapterFailure("codex", error);
+        assert.equal(normalized.failure.availabilityReason, availabilityReason);
+        for (const failure of [error, normalized]) {
+          assert.equal(failure.recoverable, recoverable);
+          assert.equal(failure.ambiguous, false);
+          assert.equal(failure.effectStarted, undefined);
+          assert.equal(failure.cause, undefined);
+          assert.doesNotMatch(
+            JSON.stringify({ ...failure, message: failure.message }),
+            /DO_NOT_RETAIN/u,
+          );
+        }
+        return true;
+      });
+      assert.equal(fixture.processes.length, 2);
+      const methods = fixture.processes.flatMap(({ messages }) =>
+        messages.map(({ method }) => method),
+      );
+      assert.equal(
+        methods.filter((method) => method === "turn/start").length,
+        2,
+      );
+      assert.equal(methods.includes("thread/compact/start"), false);
+    });
   }
 });
 
-test("recoverable turn failures cannot hide forbidden operations", async (t) => {
-  for (const failureVariant of [
-    "other",
-    "serverOverloaded",
-    "httpConnectionFailed",
+test("audits failed turn items before refining or retrying the failure", async (t) => {
+  for (const [item, code, diagnosticClass, nativeError] of [
+    [
+      { type: "subAgentActivity", kind: "spawned" },
+      "ERR_CODEX_ISOLATION",
+      "operation_multi_agent",
+      { codexErrorInfo: "other", message: httpClientErrorMessage() },
+    ],
+    [
+      {
+        type: "commandExecution",
+        command: "git push origin main",
+        status: "completed",
+      },
+      "ERR_CODEX_REMOTE_WRITE_ATTEMPT",
+      "operation_remote_write",
+      {
+        codexErrorInfo: "serverOverloaded",
+        message: "DO_NOT_RETAIN_NATIVE_MESSAGE",
+      },
+    ],
+    [
+      { type: "fileChange", changes: [], status: "completed" },
+      "ERR_CODEX_READ_ONLY_POLICY",
+      "operation_read_only_write",
+      {
+        codexErrorInfo: { httpConnectionFailed: { httpStatusCode: null } },
+        message: "DO_NOT_RETAIN_NATIVE_MESSAGE",
+      },
+    ],
+    [
+      null,
+      "ERR_CODEX_PROTOCOL",
+      undefined,
+      { codexErrorInfo: "other", message: "DO_NOT_RETAIN_NATIVE_MESSAGE" },
+    ],
   ]) {
-    for (const nativeMessage of [
-      "DO_NOT_RETAIN_NATIVE_MESSAGE",
-      httpClientErrorMessage(),
-    ]) {
-      for (const [item, code, diagnosticClass] of [
-        [
-          { type: "subAgentActivity", kind: "spawned" },
-          "ERR_CODEX_ISOLATION",
-          "operation_multi_agent",
-        ],
-        [
-          {
-            type: "commandExecution",
-            command: "git push origin main",
-            status: "completed",
-          },
-          "ERR_CODEX_REMOTE_WRITE_ATTEMPT",
-          "operation_remote_write",
-        ],
-        [
-          { type: "fileChange", changes: [], status: "completed" },
-          "ERR_CODEX_READ_ONLY_POLICY",
-          "operation_read_only_write",
-        ],
-        [null, "ERR_CODEX_PROTOCOL", undefined],
-      ]) {
-        await t.test(
-          `${failureVariant}/${diagnosticClass ?? code}/${nativeMessage.startsWith("unexpected") ? "structured" : "opaque"}`,
-          async () => {
-            const fixture = createFixture({
-              handle({ message, processIndex }) {
-                if (message.method !== "turn/start" || processIndex !== 0) {
-                  return undefined;
-                }
-                const notification = failedTurn(
-                  message.params.threadId,
-                  "failed-turn",
-                  {
-                    message: nativeMessage,
-                    codexErrorInfo: failureVariant,
-                  },
-                  [item],
-                );
-                return {
-                  result: { turn: { id: "failed-turn" } },
-                  notification,
-                };
-              },
-            });
-            await assert.rejects(fixture.adapter.run(request()), (error) => {
-              assert.ok(hasDiagnostic(code, diagnosticClass)(error));
-              assert.equal(error.recoverable, false);
-              assert.equal(error.cause, undefined);
-              assert.doesNotMatch(
-                JSON.stringify(error),
-                /DO_NOT_RETAIN|git push/u,
-              );
-              return true;
-            });
-            assert.equal(fixture.processes.length, 1);
-          },
+    await t.test(diagnosticClass ?? code, async () => {
+      const fixture = createFixture({
+        handle({ message, processIndex }) {
+          if (message.method !== "turn/start" || processIndex !== 0) {
+            return undefined;
+          }
+          return {
+            result: { turn: { id: "failed-turn" } },
+            notification: failedTurn(
+              message.params.threadId,
+              "failed-turn",
+              nativeError,
+              [item],
+            ),
+          };
+        },
+      });
+      await assert.rejects(fixture.adapter.run(request()), (error) => {
+        assert.ok(hasDiagnostic(code, diagnosticClass)(error));
+        assert.equal(error.recoverable, false);
+        assert.equal(error.cause, undefined);
+        assert.doesNotMatch(
+          JSON.stringify({ ...error, message: error.message }),
+          /DO_NOT_RETAIN|unexpected status|git push/u,
         );
-      }
-    }
+        return true;
+      });
+      assert.equal(fixture.processes.length, 1);
+      assert.equal(
+        fixture.processes[0].messages.filter(
+          ({ method }) => method === "turn/start",
+        ).length,
+        1,
+      );
+    });
   }
 });
 

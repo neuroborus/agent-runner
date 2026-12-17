@@ -60,12 +60,41 @@ fresh-session recovery.
 
 ## Permission failure classification
 
-The Claude test also owns factual permission classes and native-reason
-binding, with representative failed-process cases where the envelopes converge,
-order-independent mixed batches and local-commit
-`not_started` proof; the registry, persistence, polishing recovery and CLI
-tests own their terminal registration, legacy loading, redaction, cold pause
-and printed line.
+Fast `test/agents/claude.test.js` owns the guard's exact safe Git inspections
+and required-check matches, distinct lexical and malformed refusals, mixed
+denial precedence in both orders, and local-commit `not_started` proof.
+Its finished-stream case owns cache lookup, including wrong session, tool or
+ID, late delivery, invalid codes, duplicates, conflicts and overflow. Adapter
+turns retain every public native-reason class, conflicting initialization and
+protocol corruption, continuation and fork lineage, denial ID ownership, and
+mixed versus uniform reasons. Matched `memory_paused` and later result-session
+mismatch cover completed and failed exits. Matched and subagent events check
+redaction across progress, observations and normalized failures. The registry,
+persistence, polishing recovery and CLI tests own terminal registration,
+legacy loading, cold pause and the printed line.
+
+## Availability failure classification
+
+The same file exercises transport aliases and status-to-reason mapping through
+`claudeAvailabilityReason`. Local-commit adapter turns retain text and
+structured transport, overload, model busy and server unavailability,
+structured rejection precedence, permission denial, bounded diagnostics and
+a failed-exit usage limit. Numeric 501 stays recoverable without a specific
+reason, while string 503 rejects the request. Expired-token text with a
+transport error stays terminal without a structured status, while numeric 503
+keeps it recoverable without a specific reason. Each readiness refusal checks
+the public classification and COMMIT `not_started` record with
+`effectStarted: false`, zero effect admissions and only the executor
+capability probe. The interrupted workspace-write cases retain ambiguous
+effects with and without a parseable result.
+
+Fast `test/agents/codex.test.js` separates HTTP lookalike classification on a
+single native turn from the bounded opaque recovery path. Fresh read-only and
+continued writable cases cover prompt fallback, durable reconstruction and
+writable storage retirement. Failed-turn item audits retain policy and protocol
+precedence over opaque recovery, structured HTTP rejection and explicit
+availability. The second-failure cases cover redacted opaque, terminal and
+availability outcomes after one reconstruction.
 
 ## Explicit-model catalog misses
 
@@ -91,15 +120,18 @@ launcher refusal without another turn. The launch-vector fixtures retain one
 user namespace, no fallback Claude helper, provider connectivity, environment
 scrubbing, and the complete command-isolation argument contract.
 Run `npm run test:slow -- test/agents/claude-launcher.slow.test.js` for changes to
-shell authentication, fallback argument validation, filter serialization or
-admission, and direct seccomp execution. Its argument matrix rejects malformed
-and unauthenticated invocations without a payload marker or any bubblewrap
-invocation beyond the three initial probes. A missing tmpfs target nested in an
-accepted `/etc` tmpfs must run with a bubblewrap vector equal to the cover
-alone, leave the target absent on the host and keep the host's `/tmp/claude`
-state. The same fixture checks that two admitted outside tmpfs remounts
-reach bubblewrap in the producer's order immediately before the device and
-namespace operations. The refusal matrix covers malformed, repeated, aliased,
+shell authentication, Git mount ordering, projection and refusals, fallback
+argument validation, filter serialization or admission, and direct seccomp
+execution. Its argument matrix shares one generated fallback launcher per
+access mode, retaining one adapter rejection per mode. Each fresh vector
+requires exit 125, the fixed diagnostic where specified, no payload marker,
+and an unchanged bubblewrap log after the three initial probes.
+
+A missing tmpfs target nested in an accepted `/etc` tmpfs must run with a
+bubblewrap vector equal to the cover alone, leave the target absent on the host,
+and keep the host's `/tmp/claude` state. The same fixture checks that two admitted
+outside tmpfs remounts reach bubblewrap in the producer's order immediately
+before the device and namespace operations. The refusal matrix covers malformed, repeated, aliased,
 unmatched, discarded, displaced, unproved and misplaced remounts. Each
 nested-refusal vector without its target reaches bubblewrap: an aliased
 workspace file mask before the cover, that mask after it, a later `/etc`
@@ -128,21 +160,26 @@ or root-relative `Edit(/.git…)` entry and exactly the absolute protected-direc
 Edit denials; declared-directory workspace-write keeps its Git-subcommand
 denials, and a protected Git path with a rule metacharacter fails before any
 turn starts.
-Git workspace-write coverage resolves each generated native and fallback
-launcher through the turn's `PATH`, feeds it Claude's producer-ordered
-arguments for the read-only preparation settings, and replays the resulting
-bubblewrap vector through an independent test model in which a later mount
-hides earlier mounts at or beneath its destination and a mount point cannot be
-renamed or unlinked. Ordinary source files must stay creatable, renamable, and
-removable only for workspace-write, while Git metadata, a selected input beside
-a nested control, restored controls, and external paths stay unwritable and
-irreplaceable. The model first rejects both earlier failure compositions: an
-earlier nested restriction hidden by the grant and an ancestor pin after a
-selected-file protection. An earlier file mask survives a later read-only
-ancestor. Enclosing or hidden unsupported mounts, a tmpfs hiding protections, a
-same-destination bind removing a mask,
-weakened restrictions, and symlinked controls must exit before bubblewrap
-starts. A temporary managed-settings directory proves that an administrator
+Fast Git mount coverage resolves the generated launcher through the turn's
+`PATH` and runs Claude's producer vector for read-only preparation. The native
+read-only arm and the fallback read-only scaffolding case prove that ordinary
+source files stay unwritable and immovable. One workspace-write turn per
+launcher proves source writability and rename behavior. Git metadata, nested
+controls, restored settings, selected inputs, and external paths stay
+unwritable. Protected workspace files cannot be replaced through a movable
+ancestor, each selected input resolves to its own host file, and unprotected
+notes stay movable beside pinned controls.
+The fast and slow suites replay bubblewrap vectors through an independent
+mount model. A later mount hides earlier mounts at or beneath its destination,
+and mount points cannot be renamed or unlinked. The slow suite exercises a
+nested restriction hidden by the workspace grant, an ancestor pin placed after
+a selected-file protection, and an earlier file mask followed by a read-only
+ancestor. It requires refusal before bubblewrap for enclosing or hidden
+unsupported mounts, a tmpfs hiding protections, a same-destination bind removing
+a mask, weakened restrictions, symlinked controls, and absent native mount
+targets.
+
+A temporary managed-settings directory proves that an administrator
 `bwrapPath`, policy helper, or invalid drop-in leaves every access unavailable
 before any isolation proof starts. The fast probe requires `['-c', 'exit 0']`
 without the shell proof and admits otherwise proved access only on exit 125.
@@ -221,7 +258,8 @@ Its "retains retiring directory turns when current controls reference storage
 or cannot be inspected" case keeps completed, failed and malformed-control
 allocations when a changed control references the storage or a malformed
 control cannot be inspected, and selects this suite for directory retirement
-changes.
+changes. This suite owns the control-reference, byte preservation and
+owner-recovery proofs that complement fast directory drift coverage.
 
 Run `npm run test:slow -- test/agents/claude-storage.slow.test.js` for changes to
 real-mount storage custody or Claude's temporary storage and cwd receipts.
@@ -258,11 +296,16 @@ model-free native boundary: with proven aggregate headroom, an owned vector at
 capacity launches, one byte over fails with `E2BIG`, and a control with the same
 footprint split below the per-string limit succeeds. It skips with a stated reason
 only for unknown capacity or missing headroom. Fast `test/agents/claude.test.js`
-owns settings measured from the serialized payload on the unowned route (exact
-limit with every protection, one byte over with settled storage, the
-pre-allocation lower bound), the fixture-only owned route and its `{}` control,
-unknown capacity, route selection, option validation, path-free messages and
-local-commit `not_started` proof. The registry, stop-retention, commit-safety and
+owns settings measured from the serialized payload on the unowned route. It
+calibrates padding from the read-only directory turn that leaves missing
+artifact and state exclusions absent. The capacity cases retain the same
+declarations and environment shape. They prove the 131,071-byte limit with
+protected-root denials, one byte over with settled and removed storage, and
+the pre-allocation lower bound. Both refusals launch zero provider turns and
+report only byte counts. The same file owns the fixture-only owned route and
+its `{}` control, unknown capacity, route selection, option validation and
+local-commit `not_started` proof with zero effect admissions and only the
+executor capability probe. The registry, stop-retention, commit-safety and
 provider-policy tests own registration, reduced COMMIT stop evidence, protected
 non-retryable pause publication and one-call `FAILED` CLI/MCP parity. The slow
 `test/runner-effects.slow.test.js` variant owns interrupted publication and cold

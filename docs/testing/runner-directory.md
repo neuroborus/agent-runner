@@ -3,15 +3,18 @@
 Use the [topic map](README.md) for related owners and reading routes.
 
 Fast `test/runner-directory.test.js` owns descriptor-selected Git-independent
-lifecycle composition: access-specific probes, output readiness before probes
-or allocation, frozen policy/configuration, task-input rejection before content
-reads or provider probes,
+lifecycle composition. Its mixed output case refuses `.result` and a missing
+sibling together for writable access before probes or preparation, then verifies
+read-only admission for the same declaration.
+The suite also covers access-specific probes, frozen policy/configuration,
+task-input rejection before content reads or provider probes,
 near-limit declaration/storage-exclusion compatibility through the public adapter,
 confined clarification artifacts, failed-turn mutation guards, rejection of outputs
-inside nested ordinary/linked worktrees under a held Git lease
-and filesystem-bound trusted checks with exact external read mounts. Its injected
-publisher verifies no-copy and no-clobber flags, descriptor and process callback
-forwarding, and ambiguous exit handling.
+inside nested ordinary/linked worktrees under held Git leases, safe sibling
+admission under the parent lease key, and filesystem-bound trusted checks with
+exact external read mounts. Its injected publisher verifies no-copy and
+no-clobber flags, descriptor and process callback forwarding, and ambiguous exit
+handling.
 `test/workspace/output-directory.test.js` retains descriptor-confined publication
 and refusal of substituted or arriving roots.
 
@@ -29,6 +32,9 @@ durable store with frozen selection and configuration, and canonical lease
 contention where creation inside a repository records the enclosing worktree,
 resume is refused while a competing lease is held and completes after its release.
 Operator pause preserves the checkpoint, then resumes or cancels without Git.
+On resume, Runner rechecks output readiness after a cached writable probe and
+rejects a directory replaced by a file before dispatch. The saved workspace,
+provider policies, roles and replacement bytes stay unchanged.
 Clarification submission rejects a changed declared workspace input or a newly
 created optional task input without changing the transcript, stored run or
 pending authorization, or probing providers; the following resume records the
@@ -38,7 +44,7 @@ keeping undeclared project content frozen against drift. A reused Runner binds
 each foreground directory run to the current provider policy and refuses the
 older run.
 Run `npm run test:slow -- test/runner-directory-lifecycle.slow.test.js` when
-changing these boundaries.
+changing these boundaries, including cached writable readiness on resume.
 
 Slow `test/runner-directory-custody.slow.test.js` owns real trusted-validation
 custody recovery. Same-Runner trusted cleanup retains allocations and Runner

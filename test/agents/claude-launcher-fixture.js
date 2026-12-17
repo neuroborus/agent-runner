@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
@@ -6,15 +7,22 @@ import {
   mkdir,
   mkdtemp,
   open,
+  readFile,
   realpath,
   rm,
   stat,
   writeFile,
 } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { delimiter, isAbsolute, join } from "node:path";
+import { delimiter, dirname, isAbsolute, join, relative } from "node:path";
 
-import { COMMAND_LAUNCHER_TOKEN, PROJECT_PATH } from "./claude-fixture.js";
+import {
+  COMMAND_LAUNCHER_TOKEN,
+  PROJECT_PATH,
+  createFixture,
+  executeFile,
+  request,
+} from "./claude-fixture.js";
 
 export const CLAUDE_LOG_PATH = join(homedir(), ".npm/_logs");
 
@@ -283,6 +291,243 @@ export async function createFakeBubblewrap(t, beforeRemove = () => {}) {
     await rm(directory, { force: true, recursive: true });
   });
   return { bindLogPath, directory, filterLogPath, helperLogPath, logPath };
+}
+
+const BUBBLEWRAP_ARITY = Object.freeze({
+  "--bind": 2,
+  "--ro-bind": 2,
+  "--setenv": 2,
+  "--cap-drop": 1,
+  "--chdir": 1,
+  "--dev": 1,
+  "--dir": 1,
+  "--perms": 1,
+  "--proc": 1,
+  "--remount-ro": 1,
+  "--seccomp": 1,
+  "--tmpfs": 1,
+  "--unsetenv": 1,
+});
+
+function isWithin(path, parent) {
+  return (
+    path === parent || path.startsWith(parent === "/" ? "/" : `${parent}/`)
+  );
+}
+
+// Replays bubblewrap mounts independently of the launcher. Bind sources come
+// from the host, and a later mount hides every earlier mount at or beneath
+// its destination, so only the final tree decides what commands can change.
+export function effectiveMountTree(argumentsList) {
+  const end = argumentsList.indexOf("--");
+  assert.ok(end >= 0, "missing bubblewrap payload separator");
+  let mounts = [];
+  for (
+    let index = 0;
+    index < end;
+    index += 1 + (BUBBLEWRAP_ARITY[argumentsList[index]] ?? 0)
+  ) {
+    const [operation, first, second] = argumentsList.slice(index, index + 3);
+    if (operation === "--remount-ro") {
+      mounts.find(({ destination }) => destination === first).writable = false;
+    } else if (
+      ["--bind", "--ro-bind", "--tmpfs", "--dev", "--proc"].includes(operation)
+    ) {
+      const bind = operation.endsWith("bind");
+      const destination = bind ? second : first;
+      mounts = mounts.filter(
+        (mount) => !isWithin(mount.destination, destination),
+      );
+      mounts.push({
+        destination,
+        source: bind ? first : operation,
+        writable: operation !== "--ro-bind",
+      });
+    }
+  }
+  const covering = (path) =>
+    mounts
+      .filter(({ destination }) => isWithin(path, destination))
+      .sort(
+        (left, right) => right.destination.length - left.destination.length,
+      )[0];
+  // Namespace-local tmpfs content never reaches the host.
+  const hostWritable = (path) => {
+    const { source, writable } = covering(path);
+    return writable && source.startsWith("/");
+  };
+  // Creating, renaming or unlinking needs a writable parent; a mount point stays busy.
+  const movable = (path) =>
+    !mounts.some(({ destination }) => destination === path) &&
+    hostWritable(dirname(path));
+  return {
+    covering,
+    hostWritable,
+    movable,
+    // Rename-and-replace needs one movable entry between the workspace and the path.
+    replaceable(path, root) {
+      for (let current = path; current !== root; current = dirname(current))
+        if (movable(current)) return true;
+      return false;
+    },
+  };
+}
+
+// Claude's producer order for the read-only preparation settings: its
+// default workspace write, then the reservation that omits covered masks.
+export function gitMountProducerArguments(
+  project,
+  { native, before = [], after = [] },
+) {
+  return [
+    "--new-session",
+    "--die-with-parent",
+    "--unsetenv",
+    "ANTHROPIC_API_KEY",
+    "--unshare-net",
+    "--ro-bind",
+    "/",
+    "/",
+    ...before,
+    "--bind",
+    project,
+    project,
+    "--ro-bind",
+    project,
+    project,
+    ...after,
+    "--dev",
+    "/dev",
+    "--unshare-pid",
+    "--unshare-user",
+    "--cap-drop",
+    "ALL",
+    ...(native ? ["--proc", "/proc"] : ["--bind", "/proc", "/proc"]),
+    "--unsetenv",
+    "SRT_ALLOW_NESTED_USERNS",
+    "--",
+    "/bin/sh",
+    "-c",
+    "edit",
+  ];
+}
+
+export async function createGitMountFixture(t) {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "claude-mounts-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const project = join(root, "project");
+  const outside = join(root, "outside");
+  const nested = join(project, "nested");
+  const selected = join(nested, "RUNNER.md");
+  const control = join(nested, ".mcp.json");
+  const notes = join(nested, "notes.md");
+  const source = join(project, "src", "module.js");
+  await mkdir(join(project, ".git"), { recursive: true });
+  await Promise.all(
+    [join(project, ".claude"), join(project, "src"), nested, outside].map(
+      (path) => mkdir(path),
+    ),
+  );
+  await Promise.all([
+    writeFile(join(project, ".git", "config"), ""),
+    writeFile(join(project, "package.json"), "{}"),
+    writeFile(join(project, ".claude", "settings.json"), "{}\n"),
+    writeFile(join(outside, "external.md"), "External.\n"),
+    writeFile(control, "{}\n"),
+    writeFile(selected, "Run checks.\n"),
+    writeFile(notes, "Notes.\n"),
+    writeFile(source, "export {};\n"),
+  ]);
+  const bwrap = await createFakeBubblewrap(t);
+  const readLog = () => readFile(bwrap.logPath, "utf8");
+
+  const runTurn = async ({ native, access }, inspect) => {
+    let inspectionError;
+    const fixture = createFixture({
+      nativeSandbox: native ? true : "nested-denied",
+      env: {
+        ...process.env,
+        ANTHROPIC_API_KEY: "provider-token",
+        AGENT_RUNNER_FAKE_BWRAP_LOG: bwrap.logPath,
+        AGENT_RUNNER_FAKE_BWRAP_NATIVE: native ? "1" : "0",
+        PATH: `${bwrap.directory}${delimiter}${process.env.PATH ?? ""}`,
+      },
+      async handle({ call }) {
+        if (call.file === "git" && call.argumentsList.includes("rev-parse"))
+          return { stdout: `${project}/.git\n.git\n`, stderr: "" };
+        if (call.file !== "claude" || !call.argumentsList.includes("-p"))
+          return;
+        try {
+          const launcher = await resolveTestExecutable(
+            "bwrap",
+            call.options.env.PATH,
+          );
+          assert.equal(launcher, call.commandLauncherPath);
+          const launch = (argumentsList) =>
+            executeFile(launcher, argumentsList, { env: call.options.env });
+          const producer = (mounts) =>
+            gitMountProducerArguments(project, { native, ...mounts });
+          await inspect({ launch, producer });
+        } catch (cause) {
+          inspectionError = cause;
+          throw cause;
+        }
+      },
+    });
+    await fixture.adapter
+      .run(request({ cwd: project, access, readPaths: [selected] }))
+      .catch((cause) => {
+        throw inspectionError ?? cause;
+      });
+  };
+
+  return {
+    root,
+    project,
+    nested,
+    selected,
+    control,
+    notes,
+    source,
+    outside,
+    readLog,
+    runTurn,
+    async launchTree(launch, args) {
+      await launch(args);
+      return effectiveMountTree(
+        JSON.parse((await readLog()).trim().split("\n").at(-1)),
+      );
+    },
+  };
+}
+
+export function assertGitWorkspaceWriteMounts(
+  tree,
+  { project, selected, control, outside, nested, source },
+) {
+  assert.equal(tree.hostWritable(source), true);
+  // Ordinary source files can be created, renamed and unlinked.
+  for (const path of [source, join(project, "src", "created.js")])
+    assert.equal(tree.movable(path), true);
+  const settings = join(project, ".claude", "settings.json");
+  for (const path of [
+    selected,
+    control,
+    join(project, ".git", "config"),
+    settings,
+  ]) {
+    assert.equal(tree.hostWritable(path), false, path);
+    assert.equal(tree.replaceable(path, project), false, path);
+  }
+  const external = join(outside, "external.md");
+  assert.equal(tree.hostWritable(external), false, external);
+  assert.equal(tree.movable(external), false, external);
+  assert.equal(tree.movable(nested), false);
+  // Both files remain visible at their original host paths.
+  for (const path of [selected, settings]) {
+    const { source, destination } = tree.covering(path);
+    assert.equal(join(source, relative(destination, path)), path);
+  }
 }
 
 export async function resolveTestExecutable(binary, path = process.env.PATH) {

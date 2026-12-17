@@ -40,9 +40,12 @@ import {
   turnCalls,
 } from "./claude-fixture.js";
 import {
+  assertGitWorkspaceWriteMounts,
   claudeBubblewrapArguments,
   createFakeBubblewrap,
   createFallbackProject,
+  createGitMountFixture,
+  effectiveMountTree,
   directSeccompBubblewrap,
   expectedSeccompFilter,
   includesSequence,
@@ -148,6 +151,116 @@ test("refuses commands that another selected bubblewrap starts", async (t) => {
     request({ cwd: projectPath, access: "workspace-write" }),
   );
   assert.equal(checked, true);
+});
+
+test("preserves Git mount ordering and rejects unsafe mount compositions", async (t) => {
+  const mounts = await createGitMountFixture(t);
+  const { root, project, nested, selected, control, notes, source } = mounts;
+  // The rejected compositions show that the model catches both failures: an
+  // earlier nested restriction hidden by the grant left its ancestor movable,
+  // and a later ancestor pin made the selected file writable again.
+  const rejectedHidden = effectiveMountTree([
+    ...["--ro-bind", "/", "/", "--ro-bind", nested, nested],
+    ...["--bind", project, project, "--ro-bind", control, control, "--"],
+  ]);
+  assert.equal(rejectedHidden.replaceable(control, project), true);
+  const rejectedOrder = effectiveMountTree([
+    ...["--ro-bind", "/", "/", "--bind", project, project],
+    ...["--ro-bind", selected, selected, "--bind", nested, nested, "--"],
+  ]);
+  assert.equal(rejectedOrder.hostWritable(selected), true);
+
+  for (const native of [true, false]) {
+    await mounts.runTurn(
+      { native, access: "workspace-write" },
+      async ({ launch, producer }) => {
+        const hidden = await mounts.launchTree(
+          launch,
+          producer({ before: ["--ro-bind", nested, nested] }),
+        );
+        assertGitWorkspaceWriteMounts(hidden, mounts);
+        assert.deepEqual(hidden.covering(notes), {
+          destination: nested,
+          source: nested,
+          writable: false,
+        });
+
+        // A later read-only ancestor no longer hides an earlier file mask.
+        const masked = await mounts.launchTree(
+          launch,
+          producer({
+            before: ["--ro-bind", "/dev/null", notes],
+            after: ["--ro-bind", nested, nested],
+          }),
+        );
+        assertGitWorkspaceWriteMounts(masked, mounts);
+        assert.equal(masked.covering(notes).source, "/dev/null");
+        assert.equal(masked.hostWritable(notes), false);
+
+        const accepted = await mounts.readLog();
+        const rejected = async (args, name) => {
+          await assert.rejects(launch(args), { code: 125 }, name);
+          assert.equal(await mounts.readLog(), accepted, name);
+        };
+        const link = join(project, "src", ".bashrc");
+        await symlink("module.js", link);
+        try {
+          await rejected(producer(), "symlinked control");
+        } finally {
+          await rm(link);
+        }
+        await rejected(
+          producer({ after: ["--ro-bind", root, root] }),
+          "enclosing bind",
+        );
+        await rejected(
+          producer({ before: ["--tmpfs", join(project, "src")] }),
+          "hidden tmpfs",
+        );
+        await rejected(
+          producer({ after: ["--tmpfs", nested] }),
+          "tmpfs over protections",
+        );
+        await rejected(
+          producer({
+            before: ["--ro-bind", "/dev/null", notes],
+            after: ["--ro-bind", notes, notes],
+          }),
+          "bind over a file mask",
+        );
+        await rejected(
+          producer({
+            after: [
+              "--ro-bind",
+              "/dev/null",
+              source,
+              "--bind",
+              join(project, "src"),
+              join(project, "src"),
+            ],
+          }),
+          "writable bind over a restriction",
+        );
+        if (native) {
+          for (const operation of ["--dir", "--tmpfs", "--dev", "--proc"]) {
+            const args = claudeBubblewrapArguments({
+              projectPath: project,
+              access: "workspace-write",
+              payload: "inspect",
+            });
+            args.splice(
+              args.indexOf("--"),
+              0,
+              operation,
+              join(project, "absent-mount-target"),
+            );
+            await rejected(args, operation);
+          }
+        }
+      },
+    );
+  }
+  assert.equal((await mounts.readLog()).trim().split("\n").length, 4);
 });
 
 test("rejects unauthenticated and invalid fallback arguments before execution", async (t) => {
@@ -766,8 +879,10 @@ test("rejects unauthenticated and invalid fallback arguments before execution", 
       },
     },
   ];
-  let caseIndex = 0;
-  let launcherError;
+  let accessMode;
+  let representativeError;
+  let batchError;
+  let initialProbes;
   const fixture = createFixture({
     env: {
       ...process.env,
@@ -776,63 +891,87 @@ test("rejects unauthenticated and invalid fallback arguments before execution", 
       PATH: `${fakeBubblewrap.directory}${delimiter}${process.env.PATH ?? ""}`,
     },
     executeFallbackLauncher: true,
-    handle: async ({ call }) => {
+    async handle({ call }) {
       if (call.file !== "claude" || !call.argumentsList.includes("-p")) return;
-      const current = cases[caseIndex];
-      caseIndex += 1;
-      const markerPath = join(markerDirectory, current.name);
       const managedSettings = JSON.parse(
         option(call.argumentsList, "--managed-settings"),
       );
-      const emptyMaskPath = await mkdtemp(
-        join(call.options.env.TMPDIR, "claude-empty-"),
+      const batch = cases.filter(
+        (current) => (current.access ?? "read-only") === accessMode,
       );
-      await chmod(emptyMaskPath, 0o700);
-      const argumentsList = claudeBubblewrapArguments({
-        projectPath,
-        access: current.access ?? "read-only",
-        emptyMaskPath,
-        payload: `printf executed > '${markerPath}'`,
-      });
-      const environment = {
-        ...call.options.env,
-        AGENT_RUNNER_FAKE_BWRAP_EXECUTE_PAYLOAD: "1",
-      };
-      await current.transform({ argumentsList, environment, emptyMaskPath });
-      await executeFile(managedSettings.sandbox.bwrapPath, argumentsList, {
-        encoding: "utf8",
-        env: environment,
-        timeout: 10_000,
-      }).catch((error) => {
-        launcherError = error;
-        throw error;
-      });
+      let firstRefusal;
+      try {
+        for (const current of batch) {
+          const markerPath = join(markerDirectory, current.name);
+          const emptyMaskPath = await mkdtemp(
+            join(call.options.env.TMPDIR, "claude-empty-"),
+          );
+          await chmod(emptyMaskPath, 0o700);
+          const argumentsList = claudeBubblewrapArguments({
+            projectPath,
+            access: accessMode,
+            emptyMaskPath,
+            payload: `printf executed > ${shellArgument(markerPath)}`,
+          });
+          const environment = {
+            ...call.options.env,
+            AGENT_RUNNER_FAKE_BWRAP_EXECUTE_PAYLOAD: "1",
+          };
+          await current.transform({
+            argumentsList,
+            environment,
+            emptyMaskPath,
+          });
+          await assert.rejects(
+            executeFile(managedSettings.sandbox.bwrapPath, argumentsList, {
+              encoding: "utf8",
+              env: environment,
+              timeout: 10_000,
+            }),
+            (error) => {
+              assert.equal(error.code, 125, current.name);
+              if (current.stage !== undefined) {
+                assert.equal(
+                  error.stderr,
+                  `agent-runner-claude-command: refused stage=${current.stage}\n`,
+                  current.name,
+                );
+              }
+              firstRefusal ??= error;
+              return true;
+            },
+          );
+          await assert.rejects(readFile(markerPath), { code: "ENOENT" });
+          assert.equal(
+            await readFile(fakeBubblewrap.logPath, "utf8"),
+            initialProbes,
+            current.name,
+          );
+        }
+      } catch (cause) {
+        batchError = cause;
+        throw cause;
+      }
+      // Exercise the adapter's rejection with the first refusal per access.
+      representativeError = firstRefusal;
+      throw representativeError;
     },
     nativeSandbox: "nested-denied",
   });
 
   assert.equal((await fixture.adapter.probe()).readOnly, true);
-  const initialProbes = await readFile(fakeBubblewrap.logPath, "utf8");
+  initialProbes = await readFile(fakeBubblewrap.logPath, "utf8");
   assert.equal(initialProbes.trim().split("\n").length, 3);
-  for (const current of cases) {
-    launcherError = undefined;
+  for (accessMode of ["read-only", "workspace-write"]) {
+    representativeError = undefined;
     await assert.rejects(
-      fixture.adapter.run(
-        request({ cwd: projectPath, access: current.access ?? "read-only" }),
-      ),
-      hasCode("ERR_CLAUDE_PROCESS_INTERRUPTED"),
+      fixture.adapter.run(request({ cwd: projectPath, access: accessMode })),
+      (error) => {
+        if (batchError !== undefined) throw batchError;
+        assert.ok(representativeError, accessMode);
+        return hasCode("ERR_CLAUDE_PROCESS_INTERRUPTED")(error);
+      },
     );
-    assert.equal(launcherError?.code, 125, current.name);
-    if (current.stage !== undefined) {
-      assert.equal(
-        launcherError.stderr,
-        `agent-runner-claude-command: refused stage=${current.stage}\n`,
-        current.name,
-      );
-    }
-    await assert.rejects(readFile(join(markerDirectory, current.name)), {
-      code: "ENOENT",
-    });
   }
   assert.equal(await readFile(fakeBubblewrap.logPath, "utf8"), initialProbes);
 });

@@ -24,7 +24,6 @@ import {
   isAbsolute,
   join,
   parse,
-  relative,
   resolve,
   sep,
 } from "node:path";
@@ -45,6 +44,7 @@ import {
   recoverClaudeStorage,
   CLAUDE_STORAGE_IDENTITY,
 } from "../../src/agents/claude/index.js";
+import { claudeAvailabilityReason } from "../../src/agents/claude/availability.js";
 import {
   claudeManagedBubblewrapOverride,
   createClaudeCommandLauncher,
@@ -56,6 +56,7 @@ import {
   createClaudeStream,
 } from "../../src/agents/claude/stream.js";
 import {
+  ADAPTER_FAILURE_CLASS,
   STRUCTURED_OUTPUT_FAILURE_CLASS,
   normalizeAdapterFailure,
 } from "../../src/agents/index.js";
@@ -106,9 +107,13 @@ import {
   CLAUDE_LOG_PATH,
   COMMON_DENY_POLICY,
   PROTECTED_DIRECTORY_EDIT_DENIALS,
+  assertGitWorkspaceWriteMounts,
   claudeBubblewrapArguments,
   createFakeBubblewrap,
   createFallbackProject,
+  createGitMountFixture,
+  effectiveMountTree,
+  gitMountProducerArguments,
   includesSequence,
   policyFingerprint,
   resolveTestExecutable,
@@ -1451,31 +1456,32 @@ test("names fixed command refusal stages without changing exits or output", asyn
   );
 });
 
-test("accepts missing nested directory artifact and state exclusions without creating them", async (t) => {
-  const directory = await directoryWorkspace(t);
+function missingDirectoryExclusions(directory) {
   const artifact = join(directory.cwd, "generated", "artifacts");
   const stateRoot = join(directory.root, "private", "state", "runs");
-  const fixture = createFixture();
-  for (const access of ["read-only", "workspace-write"]) {
-    const workspacePolicy = {
+  return {
+    workspacePolicy: {
       ...directory.workspacePolicy,
       artifactPaths: [artifact],
       stateRoot,
-    };
-    assert.equal(
-      (await fixture.adapter.probe({ access, workspacePolicy }))
-        .declaredWorkspace,
-      true,
-    );
-    await fixture.adapter.run(
-      request({ cwd: directory.cwd, access, workspacePolicy }),
-    );
-    for (const missing of [
-      join(directory.cwd, "generated"),
-      dirname(dirname(stateRoot)),
-    ])
-      await assert.rejects(stat(missing), { code: "ENOENT" });
-  }
+    },
+    async assertAbsent() {
+      for (const missing of [dirname(artifact), dirname(dirname(stateRoot))])
+        await assert.rejects(stat(missing), { code: "ENOENT" });
+    },
+  };
+}
+
+test("accepts missing nested directory exclusions during workspace-write without creating them", async (t) => {
+  const directory = await directoryWorkspace(t);
+  const { workspacePolicy, assertAbsent } =
+    missingDirectoryExclusions(directory);
+  const fixture = createFixture();
+  const options = { access: "workspace-write", workspacePolicy };
+  assert.equal((await fixture.adapter.probe(options)).declaredWorkspace, true);
+  await fixture.adapter.run(request({ cwd: directory.cwd, ...options }));
+  await assertAbsent();
+
   const reservedState = join(
     await realpath("/tmp"),
     `agent-runner-claude-${process.getuid()}`,
@@ -1495,17 +1501,31 @@ test("accepts missing nested directory artifact and state exclusions without cre
     { code: "ERR_AGENT_ENVIRONMENT_PREPARATION" },
   );
   await assert.rejects(stat(dirname(reservedState)), { code: "ENOENT" });
-  assert.equal(turnCalls(fixture).length, 2);
+  assert.equal(turnCalls(fixture).length, 1);
+});
+
+test("directory policy verification rejects protected input, source and control mutations", async (t) => {
+  for (const target of ["input", "source", "control"]) {
+    const directory = await scopedDirectoryWorkspace(t);
+    const boundary = await prepareDirectoryPolicy(
+      { access: "workspace-write", workspacePolicy: directory.workspacePolicy },
+      ClaudeAdapterError,
+    );
+    const path =
+      target === "control"
+        ? join(directory.control, "settings.json")
+        : directory[target];
+    await writeFile(path, "Unexpected change.\n");
+    await assert.rejects(
+      () => boundary.verify(),
+      hasDiagnostic("ERR_CLAUDE_ISOLATION", "isolation_workspace_policy"),
+      target,
+    );
+  }
 });
 
 test("rejects directory drift after failed attempts before reconstruction", async (t) => {
-  for (const target of [
-    "input",
-    "source",
-    "control",
-    "selectedFile",
-    "output",
-  ]) {
+  for (const access of ["workspace-write", "read-only"]) {
     const directory = await scopedDirectoryWorkspace(t);
     let fresh = 0;
     const observations = [];
@@ -1513,17 +1533,15 @@ test("rejects directory drift after failed attempts before reconstruction", asyn
       async handle({ call }) {
         if (call.file !== "claude" || !call.argumentsList.includes("-p"))
           return;
-        const path =
-          target === "control"
-            ? join(directory.control, "settings.json")
-            : target === "output"
-              ? join(directory.output, "result.md")
-              : directory[target];
-        if (target === "selectedFile") {
+        if (access === "workspace-write") {
           const replacement = join(directory.output, "replacement.md");
-          await writeFile(replacement, await readFile(path));
-          await rename(replacement, path);
-        } else await writeFile(path, "Unexpected change.\n");
+          await writeFile(replacement, await readFile(directory.selectedFile));
+          await rename(replacement, directory.selectedFile);
+        } else
+          await writeFile(
+            join(directory.output, "result.md"),
+            "Unexpected change.\n",
+          );
         throw processFailure(
           undefined,
           `No conversation found with session ID: ${SOURCE_SESSION}`,
@@ -1534,7 +1552,7 @@ test("rejects directory drift after failed attempts before reconstruction", asyn
       fixture.adapter.run(
         request({
           cwd: directory.cwd,
-          access: target === "output" ? "read-only" : "workspace-write",
+          access,
           workspacePolicy: directory.workspacePolicy,
           session: { mode: "continue", id: SOURCE_SESSION },
           recoveryPrompt: "Complete durable context.",
@@ -4981,6 +4999,13 @@ test("classifies Claude permission denials only by facts established at the guar
     "npm run synthetic-docs-check ",
     "env npm run synthetic-docs-check",
   ];
+  await fixture.probe();
+  const sandboxCalls = localCommitSandboxCalls(fixture);
+  assert.equal(sandboxCalls.length, 1);
+  assert.match(
+    option(sandboxCalls[0].argumentsList, "-e"),
+    /agent-runner-claude-commit-ok/u,
+  );
   // Both process envelopes converge on one denial classification, so
   // representative rows also cross the failed envelope.
   const crossEnvelope = new Set([
@@ -5002,11 +5027,6 @@ test("classifies Claude permission denials only by facts established at the guar
     ],
     ["ordinary write", [unknownBash], "permission_bash_unclassified"],
     ["unexposed tool", [unexposed], "permission_tool_unexposed"],
-    [
-      "safe inspection and unknown Bash",
-      [safeBash, unknownBash],
-      "permission_bash_unclassified",
-    ],
     [
       "unknown Bash then unexposed tool",
       [unknownBash, unexposed],
@@ -5152,6 +5172,7 @@ test("classifies Claude permission denials only by facts established at the guar
             const normalized = normalizeAdapterFailure("claude", error);
             assert.equal(normalized.diagnosticClass, diagnosticClass);
             assert.equal(normalized.recoverable, recoverable);
+            if (commit) assert.equal(normalized.effectStarted, false);
             assert.doesNotMatch(
               `${error.message}${JSON.stringify(normalized)}`,
               /touch|generated|PRIVATE_DENIAL|private-denial|WebFetch|\bgit\b|out\.txt|npm|synthetic/u,
@@ -5165,6 +5186,7 @@ test("classifies Claude permission denials only by facts established at the guar
         );
         assert.equal(turnCalls(fixture).length, 1);
         assert.equal(commitExecutions, 0);
+        if (commit) assert.equal(localCommitSandboxCalls(fixture).length, 0);
         assert.ok(fixture.calls.every((call) => call.file !== "touch"));
       });
 });
@@ -5254,42 +5276,7 @@ test("classifies Claude permission denials by uniquely matched native reasons", 
       [unknown],
       `permission_reason_${code}`,
     ]),
-    ["missing event", [], [unknown], fallback],
-    ["mismatched id", [reason({ tool_use_id: "call-9" })], [unknown], fallback],
-    ["mismatched tool", [reason({ tool_name: "Read" })], [unknown], fallback],
-    [
-      "another session",
-      [reason({ session_id: CHILD_SESSION })],
-      [unknown],
-      fallback,
-    ],
-    ["after result", [], [unknown], fallback, { after: [reason()] }],
     ["subagent event", [reason({ agent_id: "agent-1" })], [unknown], fallback],
-    ["duplicate event", [reason(), reason()], [unknown], fallback],
-    [
-      "conflicting events",
-      [reason(), reason({ decision_reason_code: "outside_reads_blocked" })],
-      [unknown],
-      fallback,
-    ],
-    [
-      "absent code",
-      [reason({ decision_reason_code: undefined })],
-      [unknown],
-      fallback,
-    ],
-    [
-      "unrecognized code",
-      [reason({ decision_reason_code: "synthetic_code" })],
-      [unknown],
-      fallback,
-    ],
-    [
-      "non-string code",
-      [reason({ decision_reason_code: 1 })],
-      [unknown],
-      fallback,
-    ],
     [
       "mixed codes",
       [
@@ -5307,17 +5294,6 @@ test("classifies Claude permission denials by uniquely matched native reasons", 
       [reason(), reason({ tool_use_id: "call-2" })],
       [unknown, other],
       "permission_reason_memory_paused",
-    ],
-    [
-      "overflow",
-      [
-        reason(),
-        ...Array.from({ length: 16_384 }, (_, index) =>
-          reason({ tool_use_id: `overflow-${index}` }),
-        ),
-      ],
-      [unknown],
-      fallback,
     ],
     [
       "later result-session mismatch",
@@ -5409,7 +5385,8 @@ test("classifies Claude permission denials by uniquely matched native reasons", 
   ])
     for (const failed of crossEnvelope.has(name) ? [false, true] : [false])
       await t.test(`${name} (${failed ? "failed" : "completed"})`, async () => {
-        const events = [];
+        const progress = [];
+        const observations = [];
         const payload = result({
           error: failed,
           permission_denials: denials,
@@ -5417,7 +5394,7 @@ test("classifies Claude permission denials by uniquely matched native reasons", 
             ? {}
             : { sessionId: options.resultSession }),
         });
-        const stdout = [init(), ...records, payload, ...(options.after ?? [])]
+        const stdout = [init(), ...records, payload]
           .map((record) =>
             typeof record === "string" ? record : JSON.stringify(record),
           )
@@ -5426,8 +5403,8 @@ test("classifies Claude permission denials by uniquely matched native reasons", 
           fixture.run(
             request({
               access: "workspace-write",
-              onProgress: (event) => events.push(event),
-              onObservation: (event) => events.push(event),
+              onProgress: (event) => progress.push(event),
+              onObservation: (...args) => observations.push(args),
               ...(options.session === undefined
                 ? {}
                 : { session: options.session }),
@@ -5462,57 +5439,100 @@ test("classifies Claude permission denials by uniquely matched native reasons", 
             const normalized = normalizeAdapterFailure("claude", error);
             assert.equal(normalized.diagnosticClass, diagnosticClass);
             assert.equal(normalized.recoverable, false);
+            const privateText =
+              /PRIVATE_|private-uuid|touch|generated|synthetic|call-|agent-1/u;
+            assert.doesNotMatch(error.message, privateText);
+            assert.doesNotMatch(normalized.message, privateText);
             assert.doesNotMatch(
-              `${error.message}${JSON.stringify(normalized)}${JSON.stringify(events)}`,
-              /PRIVATE_|private-uuid|touch|generated|synthetic|call-|agent-1/u,
+              JSON.stringify({ normalized, progress, observations }),
+              privateText,
             );
             return true;
           },
         );
         assert.equal(turnCalls(fixture).length, 1);
+        if (name === "matched memory_paused" || name === "subagent event") {
+          assert.ok(progress.length > 0);
+          assert.ok(observations.length > 0);
+        }
       });
 });
 
 test("binds a cached Claude permission reason only to the finished stream", () => {
-  const stream = createClaudeStream(
-    undefined,
-    () => new Error("protocol"),
-    undefined,
-    undefined,
-  );
-  stream.write(
-    [
-      { type: "system", subtype: "init", session_id: FRESH_SESSION },
-      {
-        type: "system",
-        subtype: "permission_denied",
-        session_id: FRESH_SESSION,
-        tool_name: "Bash",
-        tool_use_id: "call-1",
-        decision_reason_code: "memory_paused",
-      },
-      result({ permission_denials: [] }),
-    ]
-      .map((record) => `${JSON.stringify(record)}\n`)
-      .join(""),
-  );
+  const init = { type: "system", subtype: "init", session_id: FRESH_SESSION };
+  const reason = (id, fields = {}) => ({
+    type: "system",
+    subtype: "permission_denied",
+    session_id: FRESH_SESSION,
+    tool_name: "Bash",
+    tool_use_id: id,
+    decision_reason_code: "memory_paused",
+    ...fields,
+  });
+  const createStream = () =>
+    createClaudeStream(undefined, () => new Error("protocol"));
+  const writeRecords = (stream, records) =>
+    stream.write(
+      records.map((record) => `${JSON.stringify(record)}\n`).join(""),
+    );
+
+  const stream = createStream();
+  writeRecords(stream, [
+    init,
+    reason("matched"),
+    reason("another-session", { session_id: CHILD_SESSION }),
+    reason("wrong-tool", { tool_name: "Read" }),
+    reason("absent-code", { decision_reason_code: undefined }),
+    reason("unrecognized-code", { decision_reason_code: "synthetic_code" }),
+    reason("non-string-code", { decision_reason_code: 1 }),
+    reason("duplicate"),
+    reason("duplicate"),
+    reason("conflict"),
+    reason("conflict", { decision_reason_code: "outside_reads_blocked" }),
+    result(),
+    reason("late"),
+  ]);
   assert.ok(Object.isFrozen(stream));
   assert.equal(
-    stream.permissionReason(FRESH_SESSION, "call-1", "Bash"),
+    stream.permissionReason(FRESH_SESSION, "matched", "Bash"),
     undefined,
   );
   stream.finish();
   assert.equal(
-    stream.permissionReason(FRESH_SESSION, "call-1", "Bash"),
+    stream.permissionReason(FRESH_SESSION, "matched", "Bash"),
     "memory_paused",
   );
   for (const [sessionId, id, tool] of [
-    [CHILD_SESSION, "call-1", "Bash"],
-    [FRESH_SESSION, "call-2", "Bash"],
-    [FRESH_SESSION, "call-1", "Read"],
-    [FRESH_SESSION, "call-1", undefined],
+    [CHILD_SESSION, "matched", "Bash"],
+    [FRESH_SESSION, "unmatched-id", "Bash"],
+    [FRESH_SESSION, "matched", "Read"],
+    [FRESH_SESSION, "matched", undefined],
+    [FRESH_SESSION, "another-session", "Bash"],
+    [FRESH_SESSION, "wrong-tool", "Bash"],
+    [FRESH_SESSION, "absent-code", "Bash"],
+    [FRESH_SESSION, "unrecognized-code", "Bash"],
+    [FRESH_SESSION, "non-string-code", "Bash"],
+    [FRESH_SESSION, "duplicate", "Bash"],
+    [FRESH_SESSION, "conflict", "Bash"],
+    [FRESH_SESSION, "late", "Bash"],
   ])
-    assert.equal(stream.permissionReason(sessionId, id, tool), undefined);
+    assert.equal(stream.permissionReason(sessionId, id, tool), undefined, id);
+
+  const overflow = createStream();
+  writeRecords(overflow, [
+    init,
+    reason("matched"),
+    ...Array.from({ length: 16_384 }, (_, index) =>
+      reason(`overflow-${index}`),
+    ),
+    result(),
+  ]);
+  overflow.finish();
+  assert.equal(overflow.sessionId, FRESH_SESSION);
+  assert.equal(
+    overflow.permissionReason(FRESH_SESSION, "matched", "Bash"),
+    undefined,
+  );
 });
 
 test("rejects permission fallback and explicit model rerouting", async (t) => {
@@ -5746,16 +5766,8 @@ test("classifies explicit usage limits without retrying the rejected turn", asyn
   }
 });
 
-test("normalizes Claude availability while preserving rejection precedence and commit proof", async () => {
-  let payload;
-  const fixture = createFixture({
-    handle({ call }) {
-      if (call.file === "claude" && call.argumentsList.includes("-p")) {
-        return { stdout: JSON.stringify(payload), stderr: "" };
-      }
-    },
-  });
-  for (const [message, fields, expected, expectedCode] of [
+test("maps Claude availability aliases and statuses without adapter setup", () => {
+  for (const [message, status, expected] of [
     ...[
       "network is offline",
       "EAI_AGAIN",
@@ -5763,9 +5775,9 @@ test("normalizes Claude availability while preserving rejection precedence and c
       "connection refused",
       "ECONNRESET",
       "request timed out",
-    ].map((text) => [text, {}, "transport_unavailable"]),
-    ["overloaded_error", {}, "temporarily_overloaded"],
-    ["model is busy", {}, "model_busy"],
+    ].map((text) => [text, undefined, "transport_unavailable"]),
+    ["overloaded_error", undefined, "temporarily_overloaded"],
+    ["model is busy", undefined, "model_busy"],
     ...[
       [408, "transport_unavailable"],
       [425, "server_unavailable"],
@@ -5774,96 +5786,218 @@ test("normalizes Claude availability while preserving rejection precedence and c
       [503, "server_unavailable"],
       [504, "transport_unavailable"],
       [529, "temporarily_overloaded"],
-    ].map(([api_error_status, reason]) => [
-      "native error",
-      { api_error_status },
-      reason,
-    ]),
-    ...[400, 401, 403, 429, 501, "503"].map((api_error_status) => [
+    ].map(([status, reason]) => ["native error", status, reason]),
+    ...[400, 401, 403, 429, 501, "503"].map((status) => [
       "ECONNRESET",
-      { api_error_status },
+      status,
       undefined,
     ]),
+    ["model is busy; quota exhausted", undefined, undefined],
+    ["permission denied; connection reset", undefined, undefined],
+    ["refresh token expired; ECONNRESET", undefined, undefined],
     ...[
-      [503, "ERR_CLAUDE_USAGE_LIMIT"],
-      [401, "ERR_CLAUDE_AUTHENTICATION_UNAVAILABLE"],
-      [403, "ERR_CLAUDE_AUTHENTICATION_UNAVAILABLE"],
-      [400, "ERR_CLAUDE_REQUEST_REJECTED"],
-    ].map(([api_error_status, code]) => [
+      "refresh token expired",
+      "not authenticated; ECONNRESET",
+      "please log in; ECONNRESET",
+      "rate_limit_error; ECONNRESET",
+    ].map((text) => [text, 503, undefined]),
+    ["ENOTFOUND " + "x".repeat(4_096), undefined, undefined],
+    ["unclassified failure", undefined, undefined],
+  ])
+    assert.equal(
+      claudeAvailabilityReason(message, status),
+      expected,
+      String(status ?? message.slice(0, 40)),
+    );
+});
+
+test("normalizes Claude availability while preserving rejection precedence and commit proof", async (t) => {
+  const fixture = createSerialTurnFixture();
+  await fixture.probe();
+  const sandboxCalls = localCommitSandboxCalls(fixture);
+  assert.equal(sandboxCalls.length, 1);
+  assert.match(
+    option(sandboxCalls[0].argumentsList, "-e"),
+    /agent-runner-claude-commit-ok/u,
+  );
+
+  const provider = [
+    "ERR_CLAUDE_PROVIDER_UNAVAILABLE",
+    "provider_unavailable",
+    true,
+  ];
+  const usage = ["ERR_CLAUDE_USAGE_LIMIT", "usage_limit", true];
+  const auth = [
+    "ERR_CLAUDE_AUTHENTICATION_UNAVAILABLE",
+    "authentication_unavailable",
+    false,
+  ];
+  const rejected = ["ERR_CLAUDE_REQUEST_REJECTED", undefined, false];
+  const unclassified = ["ERR_CLAUDE_TURN_FAILED", undefined, false];
+  for (const [
+    name,
+    output,
+    fields,
+    classification,
+    availabilityReason,
+    failed,
+  ] of [
+    ["text transport", "ECONNRESET", {}, provider, "transport_unavailable"],
+    [
+      "status transport",
+      "native error",
+      { api_error_status: 408 },
+      provider,
+      "transport_unavailable",
+    ],
+    ["overload", "overloaded_error", {}, provider, "temporarily_overloaded"],
+    ["model busy", "model is busy", {}, provider, "model_busy"],
+    [
+      "server unavailable",
+      "native error",
+      { api_error_status: 503 },
+      provider,
+      "server_unavailable",
+    ],
+    [
+      "unmapped transient status",
+      "ECONNRESET",
+      { api_error_status: 501 },
+      provider,
+    ],
+    ["string status", "ECONNRESET", { api_error_status: "503" }, rejected],
+    [
+      "budget before transient status",
+      "ENOTFOUND",
+      { api_error_status: 503, terminal_reason: "budget_exhausted" },
+      usage,
+    ],
+    ...[401, 403].map((api_error_status) => [
+      `authentication status ${api_error_status} before budget`,
       "ENOTFOUND",
       { api_error_status, terminal_reason: "budget_exhausted" },
-      undefined,
-      code,
+      auth,
     ]),
     [
+      "request rejection before budget",
+      "ENOTFOUND",
+      { api_error_status: 400, terminal_reason: "budget_exhausted" },
+      rejected,
+    ],
+    [
+      "structured output before budget",
       "ENOTFOUND",
       {
         subtype: "error_max_structured_output_retries",
         terminal_reason: "budget_exhausted",
       },
-      undefined,
-      "ERR_CLAUDE_STRUCTURED_OUTPUT",
+      ["ERR_CLAUDE_STRUCTURED_OUTPUT", undefined, false],
     ],
-    ["ENOTFOUND", { terminal_reason: "api_error" }, undefined],
-    ["model is busy; quota exhausted", {}, undefined],
-    ["permission denied; connection reset", {}, undefined],
-    ["refresh token expired; ECONNRESET", {}, undefined],
-    ["refresh token expired", { api_error_status: 503 }, undefined],
-    ...["not authenticated", "please log in"].map((message) => [
-      `${message}; ECONNRESET`,
-      { api_error_status: 503 },
-      undefined,
-    ]),
-    ["rate_limit_error; ECONNRESET", { api_error_status: 503 }, undefined],
-    ["ENOTFOUND" + "x".repeat(4_096), {}, undefined],
-    ["unclassified failure", {}, undefined],
     [
+      "API error before transport",
+      "ENOTFOUND",
+      { terminal_reason: "api_error" },
+      rejected,
+    ],
+    ["quota before model busy", "model is busy; quota exhausted", {}, usage],
+    [
+      "permission text masks transport",
+      "permission denied; connection reset",
+      {},
+      unclassified,
+    ],
+    [
+      "expired token before text transport",
+      "refresh token expired; ECONNRESET",
+      {},
+      auth,
+    ],
+    [
+      "transient status with expired token",
+      "refresh token expired",
+      { api_error_status: 503 },
+      provider,
+    ],
+    [
+      "transient status with rate limit text",
+      "rate_limit_error; ECONNRESET",
+      { api_error_status: 503 },
+      provider,
+    ],
+    ["bounded diagnostics", "ENOTFOUND " + "x".repeat(4_096), {}, unclassified],
+    [
+      "permission denial before model busy",
       "model is busy",
       {
         permission_denials: [
           { tool_name: "Agent", tool_input: "DO_NOT_RETAIN" },
         ],
       },
+      ["ERR_CLAUDE_PERMISSION_DENIED", "permission_tool_unexposed", false],
+    ],
+    [
+      "failed exit with usage limit",
+      "API rate_limit_error",
+      {},
+      usage,
       undefined,
+      true,
     ],
   ]) {
-    payload = result({
-      error: true,
-      output: `${message}: DO_NOT_RETAIN`,
-      ...fields,
-    });
-    await assert.rejects(
-      fixture.adapter.run(
-        request({
-          access: "local-commit",
-          authorizationId: "availability-authorization",
-          commit: {
-            expectedHead: EXPECTED_HEAD,
-            message: "fix(test): preserve readiness",
+    await t.test(name, async () => {
+      const [code, diagnosticClass, recoverable] = classification;
+      const payload = result({
+        error: true,
+        output: `DO_NOT_RETAIN: ${output}`,
+        ...fields,
+      });
+      let commitExecutions = 0;
+      await assert.rejects(
+        fixture.run(
+          request({
+            access: "local-commit",
+            authorizationId: "availability-authorization",
+            commit: {
+              expectedHead: EXPECTED_HEAD,
+              message: "fix(test): preserve readiness",
+            },
+            onCommitExecution() {
+              commitExecutions += 1;
+            },
+          }),
+          () => {
+            if (failed) throw processFailure(payload);
+            return { stdout: JSON.stringify(payload), stderr: "" };
           },
-        }),
-      ),
-      (error) => {
-        const normalized = normalizeAdapterFailure("claude", error);
-        assert.equal(normalized.failure.availabilityReason, expected, message);
-        if (expectedCode !== undefined)
-          assert.equal(normalized.code, expectedCode);
-        assert.equal(normalized.effectStarted, false);
-        assert.equal(normalized.failure.commitExecutor, "not_started");
-        if (expected !== undefined) assert.equal(normalized.recoverable, true);
-        assert.doesNotMatch(JSON.stringify(error), /DO_NOT_RETAIN/u);
-        assert.doesNotMatch(JSON.stringify(normalized), /DO_NOT_RETAIN/u);
-        return true;
-      },
-    );
+        ),
+        (error) => {
+          const normalized = normalizeAdapterFailure("claude", error);
+          assert.equal(normalized.code, code);
+          assert.equal(normalized.diagnosticClass, diagnosticClass);
+          assert.equal(normalized.recoverable, recoverable);
+          assert.equal(normalized.ambiguous, false);
+          assert.equal(normalized.effectStarted, false);
+          assert.deepEqual(normalized.failure, {
+            failureClass: diagnosticClass ?? ADAPTER_FAILURE_CLASS,
+            checkpoint: "commit",
+            outcome: "rejected",
+            effect: "none",
+            retry: recoverable ? "transient" : "terminal",
+            commitExecutor: "not_started",
+            ...(availabilityReason === undefined ? {} : { availabilityReason }),
+          });
+          assert.doesNotMatch(
+            `${error.message}${JSON.stringify(error)}${normalized.message}${JSON.stringify(normalized)}`,
+            /DO_NOT_RETAIN/u,
+          );
+          return true;
+        },
+      );
+      assert.equal(commitExecutions, 0);
+      assert.equal(turnCalls(fixture).length, 1);
+      assert.equal(localCommitSandboxCalls(fixture).length, 0);
+    });
   }
-  assert.equal(
-    fixture.calls.filter(
-      ({ file, argumentsList }) =>
-        file === "bwrap" && argumentsList.includes("git"),
-    ).length,
-    0,
-  );
 });
 
 test("Claude availability diagnostics cannot hide interrupted effects", async () => {
@@ -6138,39 +6272,6 @@ test("makes only unclassified read-only result failures resumable", async () => 
       return true;
     });
   }
-});
-
-test("keeps a usage-rejected local commit unambiguous", async () => {
-  const fixture = createFixture({
-    handle({ call }) {
-      if (call.file === "claude" && call.argumentsList.includes("-p")) {
-        throw processFailure(
-          result({ error: true, output: "API rate_limit_error" }),
-        );
-      }
-      return undefined;
-    },
-  });
-
-  await assert.rejects(
-    fixture.adapter.run(
-      request({
-        access: "local-commit",
-        authorizationId: "authorization-1",
-        commit: {
-          expectedHead: EXPECTED_HEAD,
-          message: "test(scope): verify usage limit",
-        },
-      }),
-    ),
-    (error) =>
-      hasCode("ERR_CLAUDE_USAGE_LIMIT")(error) &&
-      error.recoverable === true &&
-      error.ambiguous === false &&
-      error.effectStarted === false,
-  );
-  assert.equal(turnCalls(fixture).length, 1);
-  assert.equal(localCommitSandboxCalls(fixture).length, 1);
 });
 
 test("classifies fresh-turn profile, authentication, and provider failures", async (t) => {
@@ -7221,20 +7322,34 @@ test("keeps missing HOME/config scaffolding outside every project view", async (
           assert.ok(settings.sandbox.filesystem.denyWrite.includes(project));
           // Reproduce bubblewrap's host-visible creation of absent mask targets.
           // Both views must stay unchanged while the provider is still running.
-          await executeFile(call.commandLauncherPath, args, {
-            env: {
-              ...call.options.env,
-              AGENT_RUNNER_FAKE_BWRAP_LOG: bwrap.logPath,
-              AGENT_RUNNER_FAKE_BWRAP_MATERIALIZE: project,
-              AGENT_RUNNER_FAKE_BWRAP_NATIVE: policy === "native" ? "1" : "0",
-            },
-          });
+          const env = {
+            ...call.options.env,
+            AGENT_RUNNER_FAKE_BWRAP_LOG: bwrap.logPath,
+            AGENT_RUNNER_FAKE_BWRAP_MATERIALIZE: project,
+            AGENT_RUNNER_FAKE_BWRAP_NATIVE: policy === "native" ? "1" : "0",
+          };
+          const lastMounts = async () =>
+            JSON.parse(
+              (await readFile(bwrap.logPath, "utf8")).trim().split("\n").at(-1),
+            );
+          if (policy === "runner-boundary" && accessMode === "read-only") {
+            const launcher = await resolveTestExecutable("bwrap", env.PATH);
+            assert.equal(launcher, call.commandLauncherPath);
+            await executeFile(
+              launcher,
+              gitMountProducerArguments(project, { native: false }),
+              { env },
+            );
+            const tree = effectiveMountTree(await lastMounts());
+            const source = join(project, "content.txt");
+            assert.equal(tree.hostWritable(source), false);
+            assert.equal(tree.movable(source), false);
+          }
+          await executeFile(call.commandLauncherPath, args, { env });
           assert.deepEqual(await readdir(project), listing);
           assert.equal(await status(), initialStatus);
           assert.equal(await fingerprint(), baseline);
-          const mounts = JSON.parse(
-            (await readFile(bwrap.logPath, "utf8")).trim().split("\n").at(-1),
-          );
+          const mounts = await lastMounts();
           const homeIndex = mounts.findIndex(
             (value, index) =>
               value === "--setenv" && mounts[index + 1] === "HOME",
@@ -7273,328 +7388,27 @@ test("keeps missing HOME/config scaffolding outside every project view", async (
   }
 });
 
-test("rejects absent native project targets before any mount can create them", async (t) => {
-  const bwrap = await createFakeBubblewrap(t);
-  const project = join(bwrap.directory, "project");
-  await mkdir(join(project, ".git"), { recursive: true });
-  await writeFile(join(project, ".git", "config"), "");
-  await writeFile(join(project, "package.json"), "{}");
-  const fixture = createFixture({
-    env: {
-      ...process.env,
-      AGENT_RUNNER_FAKE_BWRAP_LOG: bwrap.logPath,
-      AGENT_RUNNER_FAKE_BWRAP_NATIVE: "1",
-      PATH: `${bwrap.directory}${delimiter}${process.env.PATH}`,
-    },
-    async handle({ call }) {
-      if (call.file === "git" && call.argumentsList.includes("rev-parse"))
-        return { stdout: `${project}/.git\n.git\n`, stderr: "" };
-      if (call.file !== "claude" || !call.argumentsList.includes("-p")) return;
-      for (const operation of ["--dir", "--tmpfs", "--dev", "--proc"]) {
-        const args = claudeBubblewrapArguments({
-          access: "workspace-write",
-          payload: "inspect",
-        }).map((value) => value.replaceAll(PROJECT_PATH, project));
-        args.splice(
-          args.indexOf("--"),
-          0,
-          operation,
-          join(project, "absent-mount-target"),
-        );
-        await assert.rejects(
-          executeFile(call.commandLauncherPath, args, {
-            env: call.options.env,
-          }),
-          { code: 125 },
-          operation,
-        );
-      }
-      await assert.rejects(access(bwrap.logPath), { code: "ENOENT" });
-    },
-  });
-  await fixture.adapter.run(
-    request({ access: "workspace-write", cwd: project }),
-  );
-});
-
-const BUBBLEWRAP_ARITY = Object.freeze({
-  "--bind": 2,
-  "--ro-bind": 2,
-  "--setenv": 2,
-  "--cap-drop": 1,
-  "--chdir": 1,
-  "--dev": 1,
-  "--dir": 1,
-  "--perms": 1,
-  "--proc": 1,
-  "--remount-ro": 1,
-  "--seccomp": 1,
-  "--tmpfs": 1,
-  "--unsetenv": 1,
-});
-
-function isWithin(path, parent) {
-  return (
-    path === parent || path.startsWith(parent === "/" ? "/" : `${parent}/`)
-  );
-}
-
-// Replays bubblewrap mounts independently of the launcher. Bind sources come
-// from the host, and a later mount hides every earlier mount at or beneath
-// its destination, so only the final tree decides what commands can change.
-function effectiveMountTree(argumentsList) {
-  let mounts = [];
-  for (
-    let index = 0;
-    argumentsList[index] !== "--";
-    index += 1 + (BUBBLEWRAP_ARITY[argumentsList[index]] ?? 0)
-  ) {
-    const [operation, first, second] = argumentsList.slice(index, index + 3);
-    if (operation === "--remount-ro") {
-      mounts.find(({ destination }) => destination === first).writable = false;
-    } else if (
-      ["--bind", "--ro-bind", "--tmpfs", "--dev", "--proc"].includes(operation)
-    ) {
-      const bind = operation.endsWith("bind");
-      const destination = bind ? second : first;
-      mounts = mounts.filter(
-        (mount) => !isWithin(mount.destination, destination),
-      );
-      mounts.push({
-        destination,
-        source: bind ? first : operation,
-        writable: operation !== "--ro-bind",
-      });
-    }
-  }
-  const covering = (path) =>
-    mounts
-      .filter(({ destination }) => isWithin(path, destination))
-      .sort(
-        (left, right) => right.destination.length - left.destination.length,
-      )[0];
-  // Namespace-local tmpfs content never reaches the host.
-  const hostWritable = (path) => {
-    const { source, writable } = covering(path);
-    return writable && source.startsWith("/");
-  };
-  // Creating, renaming or unlinking needs a writable parent; a mount point stays busy.
-  const movable = (path) =>
-    !mounts.some(({ destination }) => destination === path) &&
-    hostWritable(dirname(path));
-  return {
-    covering,
-    hostWritable,
-    movable,
-    // Rename-and-replace needs one movable entry between the workspace and the path.
-    replaceable(path, root) {
-      for (let current = path; current !== root; current = dirname(current))
-        if (movable(current)) return true;
-      return false;
-    },
-  };
-}
-
 test("normalizes Git workspace-write mounts so every protection stays effective", async (t) => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), "claude-mounts-")));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const project = join(root, "project");
-  const outside = join(root, "outside");
-  const nested = join(project, "nested");
-  const selected = join(nested, "RUNNER.md");
-  const control = join(nested, ".mcp.json");
-  const notes = join(nested, "notes.md");
-  const source = join(project, "src", "module.js");
-  await mkdir(join(project, ".git"), { recursive: true });
-  await Promise.all(
-    [join(project, ".claude"), join(project, "src"), nested, outside].map(
-      (path) => mkdir(path),
-    ),
+  const mounts = await createGitMountFixture(t);
+  await mounts.runTurn(
+    { native: true, access: "read-only" },
+    async ({ launch, producer }) => {
+      const tree = await mounts.launchTree(launch, producer());
+      assert.equal(tree.hostWritable(mounts.source), false);
+      assert.equal(tree.movable(mounts.source), false);
+    },
   );
-  await Promise.all([
-    writeFile(join(project, ".git", "config"), ""),
-    writeFile(control, "{}\n"),
-    writeFile(selected, "Run checks.\n"),
-    writeFile(notes, "Notes.\n"),
-    writeFile(source, "export {};\n"),
-  ]);
-  // The rejected compositions show that the model catches both failures: an
-  // earlier nested restriction hidden by the grant left its ancestor movable,
-  // and a later ancestor pin made the selected file writable again.
-  const rejectedHidden = effectiveMountTree([
-    ...["--ro-bind", "/", "/", "--ro-bind", nested, nested],
-    ...["--bind", project, project, "--ro-bind", control, control, "--"],
-  ]);
-  assert.equal(rejectedHidden.replaceable(control, project), true);
-  const rejectedOrder = effectiveMountTree([
-    ...["--ro-bind", "/", "/", "--bind", project, project],
-    ...["--ro-bind", selected, selected, "--bind", nested, nested, "--"],
-  ]);
-  assert.equal(rejectedOrder.hostWritable(selected), true);
-
-  for (const policy of ["native", "runner-boundary"]) {
-    const bwrap = await createFakeBubblewrap(t);
-    const logged = async () =>
-      (await readFile(bwrap.logPath, "utf8").catch(() => ""))
-        .trim()
-        .split("\n")
-        .filter(Boolean)
-        .map((line) => JSON.parse(line));
-    // Claude's producer order for the read-only preparation settings: its
-    // default workspace write, then the reservation that omits covered masks.
-    const producer = ({ before = [], after = [] } = {}) => [
-      "--new-session",
-      "--die-with-parent",
-      "--unsetenv",
-      "ANTHROPIC_API_KEY",
-      "--unshare-net",
-      "--ro-bind",
-      "/",
-      "/",
-      ...before,
-      "--bind",
-      project,
-      project,
-      "--ro-bind",
-      project,
-      project,
-      ...after,
-      "--dev",
-      "/dev",
-      "--unshare-pid",
-      "--unshare-user",
-      "--cap-drop",
-      "ALL",
-      ...(policy === "native"
-        ? ["--proc", "/proc"]
-        : ["--bind", "/proc", "/proc"]),
-      "--unsetenv",
-      "SRT_ALLOW_NESTED_USERNS",
-      "--",
-      "/bin/sh",
-      "-c",
-      "edit",
-    ];
-    let access;
-    const fixture = createFixture({
-      nativeSandbox: policy === "native" ? true : "nested-denied",
-      env: {
-        ...process.env,
-        ANTHROPIC_API_KEY: "provider-token",
-        AGENT_RUNNER_FAKE_BWRAP_LOG: bwrap.logPath,
-        AGENT_RUNNER_FAKE_BWRAP_NATIVE: policy === "native" ? "1" : "0",
-        PATH: `${bwrap.directory}${delimiter}${process.env.PATH ?? ""}`,
+  for (const native of [true, false]) {
+    await mounts.runTurn(
+      { native, access: "workspace-write" },
+      async ({ launch, producer }) => {
+        const tree = await mounts.launchTree(launch, producer());
+        assertGitWorkspaceWriteMounts(tree, mounts);
+        assert.equal(tree.movable(mounts.notes), true);
       },
-      async handle({ call }) {
-        if (call.file === "git" && call.argumentsList.includes("rev-parse"))
-          return { stdout: `${project}/.git\n.git\n`, stderr: "" };
-        if (call.file !== "claude" || !call.argumentsList.includes("-p"))
-          return;
-        // Claude's PATH lookup reaches the managed, authenticated launcher.
-        assert.equal(
-          await resolveTestExecutable("bwrap", call.options.env.PATH),
-          call.commandLauncherPath,
-        );
-        const launch = async (argumentsList) => {
-          await executeFile(call.commandLauncherPath, argumentsList, {
-            env: call.options.env,
-          });
-          return effectiveMountTree((await logged()).at(-1));
-        };
-        const ordinary = await launch(producer());
-        if (access === "read-only") {
-          assert.equal(ordinary.hostWritable(source), false);
-          assert.equal(ordinary.movable(source), false);
-          return;
-        }
-        const hidden = await launch(
-          producer({ before: ["--ro-bind", nested, nested] }),
-        );
-        // A later read-only ancestor no longer hides an earlier file mask.
-        const masked = await launch(
-          producer({
-            before: ["--ro-bind", "/dev/null", notes],
-            after: ["--ro-bind", nested, nested],
-          }),
-        );
-        assert.equal(masked.covering(notes).source, "/dev/null");
-        assert.equal(masked.hostWritable(notes), false);
-        for (const tree of [ordinary, hidden, masked]) {
-          // Ordinary source files can be created, renamed and unlinked.
-          for (const path of [source, join(project, "src", "created.js")])
-            assert.equal(tree.movable(path), true);
-          for (const path of [
-            selected,
-            control,
-            join(project, ".git", "config"),
-            join(project, ".claude", "settings.json"),
-            join(outside, "external.md"),
-          ]) {
-            assert.equal(tree.hostWritable(path), false, path);
-            if (isWithin(path, project))
-              assert.equal(tree.replaceable(path, project), false, path);
-          }
-          assert.equal(tree.movable(nested), false);
-          // The final view of the selected input is its own host file.
-          const view = tree.covering(selected);
-          assert.equal(
-            join(view.source, relative(view.destination, selected)),
-            selected,
-          );
-        }
-        // The pinned ancestor stays writable beside its protected entries,
-        // while the reapplied earlier restriction keeps its own semantics.
-        assert.equal(ordinary.movable(notes), true);
-        assert.deepEqual(hidden.covering(notes), {
-          destination: nested,
-          source: nested,
-          writable: false,
-        });
-        // Unsupported compositions fail before bubblewrap starts.
-        const accepted = (await logged()).length;
-        const rejected = (argumentsList) =>
-          assert.rejects(
-            executeFile(call.commandLauncherPath, argumentsList, {
-              env: call.options.env,
-            }),
-            { code: 125 },
-          );
-        const link = join(project, "src", ".bashrc");
-        await symlink("module.js", link);
-        try {
-          await rejected(producer());
-        } finally {
-          await rm(link);
-        }
-        await rejected(producer({ after: ["--ro-bind", root, root] }));
-        await rejected(producer({ before: ["--tmpfs", join(project, "src")] }));
-        // A later tmpfs would hide the protections beneath the pinned ancestor.
-        await rejected(producer({ after: ["--tmpfs", nested] }));
-        // A later bind at the same destination would remove an earlier mask.
-        await rejected(
-          producer({
-            before: ["--ro-bind", "/dev/null", notes],
-            after: ["--ro-bind", notes, notes],
-          }),
-        );
-        await rejected(
-          producer({
-            after: [
-              ...["--ro-bind", "/dev/null", source],
-              ...["--bind", join(project, "src"), join(project, "src")],
-            ],
-          }),
-        );
-        assert.equal((await logged()).length, accepted);
-      },
-    });
-    for (access of ["read-only", "workspace-write"]) {
-      await fixture.adapter.run(
-        request({ cwd: project, access, readPaths: [selected] }),
-      );
-    }
-    assert.equal((await logged()).length, 4);
+    );
   }
+  assert.equal((await mounts.readLog()).trim().split("\n").length, 3);
 });
 
 test("fails closed when administrator managed settings may select another bubblewrap", async (t) => {
@@ -7825,15 +7639,17 @@ function assertPathFreeCapacityError(error, bytes, limit, lowerBound) {
 
 test("Claude settings capacity is exact on the unowned argument route", async (t) => {
   const directory = await directoryWorkspace(t);
+  const exclusions = missingDirectoryExclusions(directory);
   const extraInput = join(directory.cwd, "extra-input.md");
   const extraSource = join(directory.root, "extra-source.md");
   await writeFile(extraInput, "Sample input.\n");
   await writeFile(extraSource, "Sample source.\n");
   const workspacePolicy = {
-    ...directory.workspacePolicy,
+    ...exclusions.workspacePolicy,
     inputPaths: [directory.input, extraInput],
     sourcePaths: [directory.source, extraSource],
   };
+  const options = { access: "read-only", workspacePolicy };
   const launch = (padding) => {
     const firstPadding = Math.floor(padding / 2);
     const fixture = createFixture({
@@ -7845,37 +7661,48 @@ test("Claude settings capacity is exact on the unowned argument route", async (t
       },
     });
     const records = [];
-    const run = fixture.adapter.run(
-      request({
-        cwd: directory.cwd,
-        workspacePolicy,
-        onResource: async (value) => {
-          records.push(value);
-        },
-      }),
-    );
+    const run = () =>
+      fixture.adapter.run(
+        request({
+          cwd: directory.cwd,
+          ...options,
+          onResource: async (value) => {
+            records.push(value);
+          },
+        }),
+      );
     return { fixture, records, run };
   };
-  const launchedTurn = async (padding) => {
-    const { fixture, run } = launch(padding);
-    await run;
+  const launchedTurn = async ({ fixture, run }) => {
+    await run();
     const calls = turnCalls(fixture);
     assert.equal(calls.length, 1);
     return calls[0];
   };
 
-  const baseline = await launchedTurn(0);
+  // Calibrate with the existing read-only witness for absent nested exclusions.
+  const unpadded = launch(0);
+  assert.equal(
+    (await unpadded.fixture.adapter.probe(options)).declaredWorkspace,
+    true,
+  );
+  const baseline = await launchedTurn(unpadded);
+  await exclusions.assertAbsent();
   // Each added ASCII character in a credential name adds one serialized byte.
   const padding =
     MAX_SETTINGS_BYTES -
     Buffer.byteLength(option(baseline.argumentsList, "--settings"));
-  const call = await launchedTurn(padding);
+  const call = await launchedTurn(launch(padding));
   const settings = option(call.argumentsList, "--settings");
   assert.equal(Buffer.byteLength(settings), MAX_SETTINGS_BYTES);
   const parsed = JSON.parse(settings);
-  const roots = [...workspacePolicy.inputPaths, ...workspacePolicy.sourcePaths];
-  assert.equal(new Set(roots).size, roots.length);
-  for (const root of roots) {
+  const protectedRoots = [
+    ...workspacePolicy.inputPaths,
+    ...workspacePolicy.sourcePaths,
+    directory.control,
+  ];
+  assert.equal(new Set(protectedRoots).size, protectedRoots.length);
+  for (const root of protectedRoots) {
     for (const rule of PROTECTED_DIRECTORY_EDIT_DENIALS)
       assert.ok(
         parsed.permissions.deny.includes(
@@ -7888,7 +7715,7 @@ test("Claude settings capacity is exact on the unowned argument route", async (t
 
   // One byte over: the lower bound fits, so storage is allocated and settled.
   const over = launch(padding + 1);
-  await assert.rejects(over.run, (error) => {
+  await assert.rejects(over.run(), (error) => {
     assertPathFreeCapacityError(
       error,
       MAX_SETTINGS_BYTES + 1,
@@ -7918,7 +7745,7 @@ test("Claude settings capacity is exact on the unowned argument route", async (t
   const storageEntryBytes =
     Buffer.byteLength(JSON.stringify(call.options.cwd)) + 1;
   const early = launch(padding + storageEntryBytes + 1);
-  await assert.rejects(early.run, (error) =>
+  await assert.rejects(early.run(), (error) =>
     assertPathFreeCapacityError(
       error,
       MAX_SETTINGS_BYTES + 1,
