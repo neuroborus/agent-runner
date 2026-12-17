@@ -5,6 +5,14 @@ sections are added immediately below this introduction. Entries describe the
 resulting behavior, rationale, and important consequences; current contracts
 remain in the owning documentation.
 
+## 2026-12-17
+
+- **Adapter consistency is assessed at the observable contract.** Reviewers
+  can verify equivalent guarantees and test coverage while each adapter keeps
+  its native mechanics. Common service-directory criteria give reviewers a way
+  to compare permission boundaries across different storage layouts.
+  [Implementation consistency](.agents/skills/implementation-consistency/SKILL.md)
+
 ## 2026-12-16
 
 - **Windows Git tolerates incidental timestamps on routing ancestors.**

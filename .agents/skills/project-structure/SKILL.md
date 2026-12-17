@@ -58,6 +58,8 @@ For maintained Markdown placement and navigation, use
 
 ## Targeted Reviews
 
+For analogous behavior across adapters or changes to provider service directories,
+use [implementation-consistency](../implementation-consistency/SKILL.md).
 For OS-specific production code or APIs that expose native details, use
 [platform-boundaries](../platform-boundaries/SKILL.md).
 For changed structured role/public contracts, use [contract-review](../contract-review/SKILL.md).

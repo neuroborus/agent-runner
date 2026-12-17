@@ -36,6 +36,9 @@ before adding, moving or splitting maintained Markdown.
 Use the [platform-boundaries skill](.agents/skills/platform-boundaries/SKILL.md)
 when designing or reviewing OS-specific production behavior, including changes
 to the native sandbox mechanics currently in `src/agents/claude/`.
+Use the [implementation-consistency skill](.agents/skills/implementation-consistency/SKILL.md)
+when implementing or reviewing analogous behavior across adapters, including
+provider service directories.
 Use the product-document rows in `docs/README.md` for current workflow meaning,
 business rules, operator guarantees, and accepted nuances. `RHYTHM.md` records
 meaningful implemented decisions and their rationale; it does not replace a
