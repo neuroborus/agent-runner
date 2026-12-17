@@ -1,13 +1,20 @@
 // Operations enabled only for the private projection session. All changes
 // are relative to held directory handles or use the exclusive create handle.
 export const QUERY_CREATION_SCRIPT = String.raw`
-function New-ScratchSecurity {
+function New-ScratchSecurity([bool]$Directory) {
   $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
   try { $user = $identity.User } finally { $identity.Dispose() }
-  $security = [Security.AccessControl.DirectorySecurity]::new()
+  if ($Directory) {
+    $security = [Security.AccessControl.DirectorySecurity]::new()
+    $rule = [Security.AccessControl.FileSystemAccessRule]::new(
+      $user, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')
+  } else {
+    $security = [Security.AccessControl.FileSecurity]::new()
+    $rule = [Security.AccessControl.FileSystemAccessRule]::new($user, 'FullControl', 'Allow')
+  }
+  $security.SetOwner($user)
   $security.SetAccessRuleProtection($true, $false)
-  $security.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
-    $user, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+  $security.AddAccessRule($rule)
   $bytes = $security.GetSecurityDescriptorBinaryForm()
   $buffer = $Marshal::AllocHGlobal($bytes.Length)
   $Marshal::Copy($bytes, 0, $buffer, $bytes.Length)

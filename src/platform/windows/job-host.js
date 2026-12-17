@@ -7,6 +7,9 @@
 // entry point.
 // Its stdin and stdout carry only control frames; a stream launch's payload
 // bytes use separate host-created named pipes.
+import { QUERY_DESKTOP_SCRIPT } from "./query-desktop.js";
+import { QUERY_LIBRARIES, QUERY_POLICY } from "./query-policy.js";
+import { QUERY_STORAGE_SCRIPT } from "./query-storage.js";
 import { BOOT_SEQUENCE_SCRIPT, nativePrelude } from "./process-facts/index.js";
 
 import {
@@ -54,58 +57,6 @@ export const QUERY_JOB_LIMIT_FLAGS = JOB_LIMIT_FLAGS | 0x208;
 const QUERY_JOB_MEMORY = 384 * 1024 * 1024;
 export const MAX_JOB_MEMBERS = 64;
 
-const RESTRICTED_QUERY_POLICY = String.raw`
-function New-QueryToken($Restriction) {
-  $call = Invoke-Native OpenProcessToken ([IntPtr](-1)) 11 $ScratchBuffer
-  if ($call[0] -eq 0) { return ,@($Zero, $call[1]) }
-  $original = $Marshal::ReadIntPtr($ScratchBuffer, 0)
-  try {
-    $sid = [Security.Principal.SecurityIdentifier]::new($Restriction.sid)
-    $bytes = [byte[]]::new($sid.BinaryLength)
-    $sid.GetBinaryForm($bytes, 0)
-    $sidBuffer = New-Buffer $bytes.Length
-    $Marshal::Copy($bytes, 0, $sidBuffer, $bytes.Length)
-    # x64 SID_AND_ATTRIBUTES, one dedicated restricting SID. The second
-    # access check applies to reads as well as writes.
-    $restricting = New-Buffer 16
-    $Marshal::WriteIntPtr($restricting, 0, $sidBuffer)
-    $call = Invoke-Native CreateRestrictedToken $original 1 0 $Zero 0 $Zero 1 $restricting $ScratchBuffer
-    if ($call[0] -eq 0) { return ,@($Zero, $call[1]) }
-    return ,@($Marshal::ReadIntPtr($ScratchBuffer, 0), [uint32]0)
-  } finally { Close-Native $original }
-}
-
-function Test-QueryToken($Restriction) {
-  $call = Invoke-Native OpenProcessToken $Process 8 $ScratchBuffer
-  if ($call[0] -eq 0) { return $false }
-  $token = $Marshal::ReadIntPtr($ScratchBuffer, 0)
-  try {
-    # TokenRestrictedSids (11), with precisely one SID_AND_ATTRIBUTES.
-    $capacity = 256
-    $data = New-Buffer $capacity
-    $call = Invoke-Native GetTokenInformation $token 11 $data $capacity $ScratchBuffer
-    if ($call[0] -eq 0 -or (Read-UInt32 $data 0) -ne 1) { return $false }
-    $sid = $Marshal::ReadIntPtr($data, 8)
-    $call = Invoke-Native ConvertSidToStringSidW $sid $ScratchBuffer
-    if ($call[0] -eq 0) { return $false }
-    $text = $Marshal::ReadIntPtr($ScratchBuffer, 0)
-    try { return ($Marshal::PtrToStringUni($text) -ceq $Restriction.sid) }
-    finally { $null = Invoke-Native LocalFree $text }
-  } finally { Close-Native $token }
-}
-
-function Start-QueryProcess($Strings) {
-  $token = New-QueryToken $Restriction
-  if ($token[0] -eq $Zero) { return ,@(0, $token[1]) }
-  try {
-    return ,(Invoke-Native CreateProcessAsUserW $token[0] $Strings[0] $Strings[1] $Zero $Zero $Inherit $flags $Strings[2] $Strings[3] $StartupBuffer $ProcessBuffer)
-  } finally { Close-Native $token[0] }
-}
-
-function Add-QueryAttributes { return ,@(1, [uint32]0) }
-function Protect-QueryProjection { return (Protect-Projection $Restriction) }
-`.trim();
-
 // The host creates no job or process until the parent confirms the ready
 // frame it received. The .NET console stream can hide broken-pipe write
 // errors, so a returned write alone never opens that gate. A stream request
@@ -119,13 +70,7 @@ function Protect-QueryProjection { return (Protect-Projection $Restriction) }
 // release it reports the primary's exit once with a non-terminal `exited`
 // frame, and a failed wait retires the job at stage `wait`. Exactly one
 // terminal frame precedes a deliberate exit.
-export function createJobHostScript({
-  queryPolicy = RESTRICTED_QUERY_POLICY,
-  queryAttributeCount = 0,
-  queryAttributeStage = "create",
-  queryCreateStage = "create",
-  queryLibraries = {},
-} = {}) {
+function createJobHostScript() {
   return String.raw`
 param($Reader, $Writer, $Encoding, $State)
 Set-StrictMode -Version 2.0
@@ -155,34 +100,28 @@ if (-not [Environment]::Is64BitProcess -or $P -ne 8 -or
 }
 
 ${nativePrelude({
-  ...queryLibraries,
-  kernel32: { ...HOST_SIGNATURES, ...queryLibraries.kernel32 },
+  ...QUERY_LIBRARIES,
+  kernel32: { ...HOST_SIGNATURES, ...QUERY_LIBRARIES.kernel32 },
   advapi32: {
-    ...queryLibraries.advapi32,
+    ...QUERY_LIBRARIES.advapi32,
     OpenProcessToken: ["B", "H", "D", "H"],
     GetSecurityDescriptorDacl: ["B", "H", "H", "H", "H"],
     SetSecurityInfo: ["D", "H", "D", "D", "H", "H", "H", "H"],
     GetTokenInformation: ["B", "H", "D", "H", "D", "H"],
     ConvertSidToStringSidW: ["B", "H", "H"],
-    CreateRestrictedToken: ["B", "H", "D", "D", "H", "D", "H", "D", "H", "H"],
-    CreateProcessAsUserW: [
-      "B",
-      "H",
-      "H",
-      "H",
-      "H",
-      "H",
-      "B",
-      "D",
-      "H",
-      "H",
-      "H",
-      "H",
-    ],
   },
 })}
 ${BOOT_SEQUENCE_SCRIPT}
 ${PROJECTION_BINDING_SCRIPT}
+
+function Test-ExactAcl($Expected, $Actual) {
+  if ($null -eq $Actual -or $Actual.BinaryLength -ne $Expected.BinaryLength) { return $false }
+  $left = [byte[]]::new($Expected.BinaryLength)
+  $right = [byte[]]::new($Actual.BinaryLength)
+  $Expected.GetBinaryForm($left, 0)
+  $Actual.GetBinaryForm($right, 0)
+  return ([Convert]::ToBase64String($left) -ceq [Convert]::ToBase64String($right))
+}
 
 # Restriction has no write grants, and OWNER RIGHTS suppresses the implicit
 # WRITE_DAC grant if the restricted process has the same user as the owner.
@@ -226,6 +165,21 @@ function Protect-Projection($Restriction) {
       # SE_FILE_OBJECT, PROTECTED_DACL_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION.
       $call = Invoke-Native SetSecurityInfo $handle 1 ([uint32]2147483652L) $Zero $Zero $dacl $Zero
       if ($call[0] -ne 0) { return [uint32]$call[0] }
+      $readback = [IntPtr]::Add($ScratchBuffer, 24)
+      $call = Invoke-Native GetSecurityInfo $handle 1 5 $Zero $Zero $Zero $Zero $readback
+      if ($call[0] -ne 0) { return [uint32]$call[0] }
+      $native = $Marshal::ReadIntPtr($readback)
+      try {
+        $length = (Invoke-Native GetSecurityDescriptorLength $native)[0]
+        if ($length -lt 20 -or $length -gt 4096) { return [uint32]13 }
+        $actualBytes = [byte[]]::new($length)
+        $Marshal::Copy($native, $actualBytes, 0, $length)
+        $actual = [Security.AccessControl.RawSecurityDescriptor]::new($actualBytes, 0)
+        $expected = [Security.AccessControl.RawSecurityDescriptor]::new($bytes, 0)
+        if ($actual.Owner -ne $user -or
+            ($actual.ControlFlags -band [Security.AccessControl.ControlFlags]::DiscretionaryAclProtected) -eq 0 -or
+            -not (Test-ExactAcl $expected.DiscretionaryAcl $actual.DiscretionaryAcl)) { return [uint32]13 }
+      } finally { $null = Invoke-Native LocalFree $native }
     } finally {
       if ($descriptor -ne $Zero) { $Marshal::FreeHGlobal($descriptor) }
       Close-Native $handle
@@ -234,7 +188,9 @@ function Protect-Projection($Restriction) {
   return [uint32]0
 }
 
-${queryPolicy}
+${QUERY_DESKTOP_SCRIPT}
+${QUERY_STORAGE_SCRIPT}
+${QUERY_POLICY}
 
 function Test-QueryIdentity($Restriction) {
   $image = $Members[0].image
@@ -585,9 +541,10 @@ try {
   $Restriction = $null
   if ($fields -ccontains 'restriction') {
     $Restriction = $Request.restriction
-    if ($null -eq $PipeRequest -or $Restriction.sid -cnotmatch '^S-1-5-21-(?:[1-9][0-9]{0,9}-){3}1000\z' -or
+    if ($null -eq $PipeRequest -or $Restriction.profile.sid -cnotmatch '^S-1-15-2-(?:[0-9]{1,10}-){6}[0-9]{1,10}\z' -or
+      $Restriction.station -cnotmatch '^RunnerQuery[0-9a-f]{32}\z' -or $Restriction.control -isnot [bool] -or
       @($Restriction.entries).Count -notin (1..256)) { throw 'Invalid restriction.' }
-    foreach ($leaf in $Restriction.entries) {
+    foreach ($leaf in @($Restriction.entries) + @($Restriction.profile.storage) + @($Restriction.decoy | Where-Object { $null -ne $_ })) {
       Assert-Text $leaf.path
       if ($leaf.path -cnotmatch '^[A-Za-z]:\\' -or $leaf.kind -cnotin @('directory', 'data', 'image') -or
         $leaf.volume -cnotmatch '^[0-9a-f]{16}\z' -or $leaf.fileId -cnotmatch '^[0-9a-f]{32}\z' -or
@@ -645,7 +602,17 @@ try {
     }
   }
 
-  Send-Frame ([ordered]@{ type = 'ready' })
+  if ($null -eq $Restriction) {
+    Send-Frame ([ordered]@{ type = 'ready' })
+  } else {
+    $hostBoot = Get-BootSequence
+    $hostCreated = Get-CreationTime ([IntPtr](-1))
+    if ($null -eq $hostBoot -or $null -eq $hostCreated -or $hostCreated -le 0) { throw 'Query host generation unproved.' }
+    Send-Frame ([ordered]@{
+      type = 'ready'; pid = [uint32]$PID; creationTime = [string]$hostCreated
+      build = [uint32]$hostBoot.build; bootSequence = [uint32]$hostBoot.bootSequence
+    })
+  }
 
   # Only the parent's confirmation proves that ready was delivered.
   $confirmation = Read-Command
@@ -691,7 +658,10 @@ try {
 
   $AttributeCount = 1
   if ($null -ne $Pipes) { $AttributeCount = 2 }
-  if ($null -ne $Restriction) { $AttributeCount += ${queryAttributeCount} }
+  if ($null -ne $Restriction) {
+    $AttributeCount += 1
+    if (-not $Restriction.control) { $AttributeCount += 1 }
+  }
   $SizeOut = [IntPtr]::Add($ScratchBuffer, 8)
   $call = Invoke-Native InitializeProcThreadAttributeList $Zero $AttributeCount 0 $SizeOut
   $attributeSize = $Marshal::ReadInt64($SizeOut)
@@ -729,8 +699,15 @@ try {
   }
 
   if ($null -ne $Restriction) {
+    # CreateProcessW also runs under the inbox host's deliberately minimal
+    # environment. Set its required account values from the verified profile.
+    $env:USERPROFILE = $Restriction.profile.userProfile
+    $env:APPDATA = $Restriction.profile.roaming
+    $env:LOCALAPPDATA = $Restriction.profile.local
+    $desktopFailure = New-QueryDesktop
+    if ($null -ne $desktopFailure) { Send-Refused $Policy.stage $desktopFailure; return }
     $attributes = Add-QueryAttributes
-    if ($attributes[0] -eq 0) { Send-Refused '${queryAttributeStage}' $attributes[1]; return }
+    if ($attributes[0] -eq 0) { Send-Refused 'query-attributes' $attributes[1]; return }
   }
 
   $block = [string][char]0
@@ -764,7 +741,7 @@ try {
   }
   if ($call[0] -eq 0) {
     $stage = 'create'
-    if ($null -ne $Restriction) { $stage = '${queryCreateStage}' }
+    if ($null -ne $Restriction) { $stage = 'query-create' }
     Send-Refused $stage $call[1]
     return
   }
@@ -775,7 +752,7 @@ try {
 
   if ($TestFailure -ceq 'after-create') { Complete-Retirement 'custody' 0; return }
   if ($null -ne $Restriction -and -not (Test-QueryIdentity $Restriction)) {
-    Complete-Retirement 'custody' 0
+    Complete-Retirement $Policy.stage $Policy.status
     return
   }
   $failure = Test-Custody
@@ -784,10 +761,18 @@ try {
   if (Test-StopRequested) { Complete-Retirement 'custody' 0; return }
   # The creation FILETIME is unsigned.
   $created = [BitConverter]::ToUInt64([BitConverter]::GetBytes([long]$Members[0].creationTime), 0)
-  Send-Frame ([ordered]@{
+  $custodyFrame = [ordered]@{
     type = 'custody'; pid = [uint32]$PrimaryId; limits = $Limits; jobHandleInheritable = $false
     creationTime = [string]$created; build = [uint32]$S.boot.build; bootSequence = [uint32]$S.boot.bootSequence
-  })
+  }
+  if ($null -ne $Restriction) {
+    $mode = if ($Restriction.control) { 'appcontainer' } else { 'lpac' }
+    $custodyFrame['policy'] = [ordered]@{
+      mode = $mode; packageSid = $Restriction.profile.sid
+      capability = 'registryRead'; optOutProof = $Policy.optOutProof
+    }
+  }
+  Send-Frame $custodyFrame
 
   while ($true) {
     $failure = Wait-Command
@@ -820,6 +805,7 @@ try {
   if ($Port -ne $Zero) { Close-Native $Port }
   if ($Job -ne $Zero) { Close-Native $Job }
   Close-Pipes
+  Close-QueryDesktop
   foreach ($pointer in $Buffers) { $Marshal::FreeHGlobal($pointer) }
 }
 `.trim();

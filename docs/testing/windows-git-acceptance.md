@@ -1,10 +1,10 @@
 # Windows Git Acceptance
 
 The supervising operator owns the native receipt for each reviewed Windows
-Git milestone. Use Runner's `after-current-commit` pause while executing the
-plan while the repair step is selected. Verify that the stop settled durably
-at the full reviewed commit SHA, then verify a clean checkout of that SHA
-on the existing Windows x64 NTFS build 26300 host.
+Git milestone. For a milestone delivered through plan execution, select
+Runner's `after-current-commit` pause for the repair step and verify that the
+stop settled durably at the full reviewed commit SHA. Verify a clean checkout
+of the reviewed SHA on the existing Windows x64 NTFS build 26300 host.
 Use the [Windows filesystem preflight](native-acceptance.md#windows-filesystem-anchor-acceptance)
 for host proof and the native DOS-name and reparse fixtures. Record Node
 `v24.13.0`, Git for Windows `2.56.1.windows.2`, the verified Git executable,
@@ -39,23 +39,20 @@ resuming or advancing.
 
 ## Confined HEAD queries
 
-For the profileless candidate, finish independent polishing first. The runner
-executes the trusted `npm run check` and `git diff --check HEAD` in
-`FINALIZE` and performs staged hygiene in `HANDOFF` after terminal review.
-Use the exact reviewed local revision for the operator-owned native procedure
-below. Keep the original run at its settled pause and continue using the
-current installed runtime.
+Complete one polishing run with independent candidate review and terminal
+confirmation. Runner executes the selected fast and HEAD-relative checks in
+`FINALIZE` and performs staged hygiene in `HANDOFF`. The operator verifies
+the unchanged staged handoff, creates the local commit, and transfers the
+verified bundle to the existing native lab checkout. Bind the native receipt
+to that exact reviewed SHA.
 
-Use the same host, pinned executables and fixture settings for the next
-SHA-bound receipt. Set `AGENT_RUNNER_TEST_GIT_FOR_WINDOWS` to the verified
-machine executable explicitly. Verify that the 64-bit machine registration
-selects the protected x64 Git for Windows `2.56.1.windows.2` installation
-and that its redirector resolves to the native `ucrt64/bin/git.exe` and
-required sibling DLLs. First run the restricted Node preflight on the exact
-qualification SHA with the test-only LPAC preload. Ordinary invocations use
-the strict diagnostic token. The preload selects the same candidate at the
-private Job launch boundary for the Node probe and the packed-HEAD queries.
-It supplies no production setting or workflow admission.
+Use pinned noninteractive OpenSSH on the documented stock host. Set
+`AGENT_RUNNER_TEST_GIT_FOR_WINDOWS` to the verified executable. Verify the
+64-bit machine registration and the stock `ucrt64/bin/git.exe` and its
+required sibling DLLs. The registered executable can have multiple NTFS
+links. The adapter verifies its held identity, link count and bytes, and
+copies it into the sealed projection. Run the restricted Node preflight
+directly on the reviewed SHA before running the native batch.
 
 Before running either command, set `AGENT_RUNNER_TEST_WINDOWS_LPAC_ROOT` to
 the authorized, canonical lab work directory on NTFS. Set `TEMP` and `TMP`
@@ -64,27 +61,15 @@ binds the lab and temporary directories on NTFS before fixture setup and
 keeps fixture and projection writes there.
 
 ```powershell
-node --import ./test/support/windows/lpac-preload.js --test --test-reporter=spec --test-name-pattern='^a restricted Windows Git query reads sealed inputs and denies outside access$' test/platform/windows-job.test.js
+node --test --test-reporter=spec --test-name-pattern='^a restricted Windows Git query reads sealed inputs and denies outside access$' test/platform/windows-job.test.js
 ```
 
-The previous profile-backed candidate stopped before creating fixtures or
-starting a native payload. Its `unconfined-profile-state` refusal carried
-no native status or custody. [`CreateAppContainerProfile`][appcontainer-profile]
-provisions per-user application data and registry state outside lab custody.
-
-The current candidate derives a fresh package SID with
-`DeriveAppContainerSidFromAppContainerName` and attempts suspended
-`CreateProcessW` with explicit security capabilities and LPAC opt-out.
-It makes no profile lifecycle calls. Require absence of the unique package's
-per-user SID mapping and both name- and SID-keyed storage. Observe profile
-absence before launch and after exact retirement or proven noncreation of
-every Job using the SID. Host registry and system ACLs stay read-only. Missing selection, unsafe temp placement, or
-unproven profile absence fails qualification. Record a native refusal with
-its exact status and phase. A `profileless-create` status is from
-`CreateProcessW`. A `profileless-attributes` refusal precedes creation.
-Keep the twelve-case batch pending after a failed preflight.
-
-[appcontainer-profile]: https://learn.microsoft.com/en-us/windows/win32/api/userenv/nf-userenv-createappcontainerprofile
+The sealed-query adapter uses the documented profile API and a private Low
+station and desktop. It journals the unique per-user profile under verified
+LocalAppData, outside the lab fixture and projection. Record exact refusals
+and their checked phase. `query-create` is the `CreateProcessW` stage.
+`query-attributes` precedes creation. Keep the twelve-case batch pending
+after a failed preflight.
 
 For a payload pipe failure, use the bounded adapter record printed by the
 Node probe or the wrapped `ERR_GIT_UNAVAILABLE` cause in the stock Git case.
@@ -100,26 +85,27 @@ Use the denied operation, access mask, loader stack or return path, and the
 pre-stop exit to separate the fatal denial from incidental ones. Keep raw
 captures in private operator storage and retain a sanitized SHA-bound receipt.
 On source base `b391b1175ab833bb037c513959196ea0edb56b54`, the strict Node
-preflight released one Job payload, observed `0xC0000022` before stop,
-retired with zero active processes, and recorded no successful selected
-case. The causal trace identifies the final Image File Execution Options
-registry open during loader heap initialization.
-The earlier NLS CodePage and Session Manager opens were denied before that
-exit. The stock 64-bit DACLs on all three keys grant registry read to All
-Application Packages. These observations constrain the loader hypothesis.
-They supply no positive LPAC startup or file-confinement evidence.
+preflight released one Job payload, observed `0xC0000022` before stop and
+retired with zero active processes. The fatal loader call was
+`NtOpenDirectoryObject` on `\KnownDlls` with mask `0x3`. IFEO registry
+denials were recoverable. The subsequent profileless experiment at
+`3e857922` stopped at `CreateProcessW` with Win32 2 and no payload custody.
+The registered profile and private desktop diagnostics reached stock Node
+and stock Git. Diagnostic outcomes carry no Runner acceptance credit.
 
 Acceptance requires proof on the retained primary token before each release.
 Record the LPAC opt-out, expected package identity and exact capability set
-of one enabled `registryRead` in bounded evidence tied to the launch custody.
+of one enabled `registryRead` in the bounded Node and stock Git receipts.
+Record the primary PID, boot identity and creation time, the reported
+`optOutProof` method, and verified retirement. A stock Git exit after
+completed transport reports its unsigned status at `git-exit`.
 If the LPAC token information class is unsupported, require a synthetic access
 check that grants the package SID and rejects the otherwise matching All
 Application Packages grant. Refuse missing evidence or policy mismatch.
 Keep the LPAC primary suspended while the ordinary AppContainer control
 proves access to the owned live decoy with its held token and the All
 Application Packages grant. Verify retirement of the control Job without
-resuming it, then check profile absence again while the LPAC primary remains
-suspended. Verify the decoy binding and query deadline before release. The
+resuming it. Verify the decoy binding and query deadline before release. The
 released LPAC Node payload must receive an OS denial on that same file.
 Account for effective shared-file and writable grants, including package
 storage. Use read-only access checks against host resources and test
@@ -129,8 +115,7 @@ access outside the sealed-query boundary refuses qualification.
 Require one passing preflight case with zero skips, exact projected bytes,
 both expected OS denials, and a clean exit with verified retirement and
 cleanup. After that positive receipt, run the twelve exact cases in one
-parallel Node invocation from the same clean checkout. Use the same preload
-and lab settings.
+parallel Node invocation from the same clean checkout. Use the same lab settings.
 
 ```powershell
 $cases = @(
@@ -148,7 +133,7 @@ $cases = @(
   'Windows anchor verification rereads recorded content'
 )
 $pattern = '^(' + ($cases -join '|') + ')$'
-node --import ./test/support/windows/lpac-preload.js --test --test-concurrency=4 --test-reporter=spec --test-name-pattern=$pattern test/platform/windows-job.test.js test/git/repository-safety.test.js test/git/polishing-proof-bindings.test.js test/platform/windows-filesystem.test.js
+node --test --test-concurrency=4 --test-reporter=spec --test-name-pattern=$pattern test/platform/windows-job.test.js test/git/repository-safety.test.js test/git/polishing-proof-bindings.test.js test/platform/windows-filesystem.test.js
 ```
 
 Record the full SHA, clean state, executable, host and fixture proof, checkout

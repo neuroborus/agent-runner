@@ -112,6 +112,11 @@ const NATIVE_LIBRARIES = Object.freeze({
     dll: "kernelbase.dll",
     type: "AgentRunnerJobHost.Kernelbase",
   }),
+  user32: Object.freeze({
+    dll: "user32.dll",
+    type: "AgentRunnerJobHost.User32",
+  }),
+  ole32: Object.freeze({ dll: "ole32.dll", type: "AgentRunnerJobHost.Ole32" }),
   userenv: Object.freeze({
     dll: "userenv.dll",
     type: "AgentRunnerJobHost.Userenv",
@@ -122,7 +127,8 @@ const NATIVE_LIBRARIES = Object.freeze({
 // Emits P/Invoke stubs for each listed library as one type of a dynamic
 // assembly, so no C# is compiled and no file is loaded. Each signature lists
 // the return type first, then the parameters: H is a handle or pointer, D a
-// DWORD, B a BOOL, U a BOOLEAN and V void; every stub takes a parameter.
+// DWORD, B a BOOL, U a BOOLEAN and V void. A zero-argument stub lists only
+// its return type.
 // The stubs share a case-insensitive PowerShell method table, so names must
 // be unique. The fragment needs `$Marshal`.
 export function nativePrelude(libraries) {
@@ -134,7 +140,7 @@ export function nativePrelude(libraries) {
       if (
         !/^[A-Za-z0-9]+$/u.test(name) ||
         !Array.isArray(types) ||
-        types.length < 2 ||
+        types.length === 0 ||
         // Visit every slot, so a sparse array cannot skip one; void is
         // only a return type.
         !Array.from(types).every(
@@ -178,8 +184,10 @@ foreach ($Library in $Libraries) {
   $TypeBuilder = $Module.DefineType($Library.type, 'Public, Abstract, Sealed')
   foreach ($Name in $Library.signatures.Keys) {
     $Types = $Library.signatures[$Name]
+    $ParameterTypes = [Type[]]@()
+    if ($Types.Count -gt 1) { $ParameterTypes = [Type[]]$Types[1..($Types.Count - 1)] }
     $Stub = $TypeBuilder.DefineMethod($Name, 'Public, Static, PinvokeImpl',
-      $Types[0], [Type[]]@($Types[1..($Types.Count - 1)]))
+      $Types[0], $ParameterTypes)
     $Stub.SetCustomAttribute([Reflection.Emit.CustomAttributeBuilder]::new(
       $ImportConstructor, [object[]]@($Library.dll), $ImportFields,
       [object[]]@($Name, $true, [Runtime.InteropServices.CharSet]::Unicode, $true, $true)))

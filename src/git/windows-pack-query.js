@@ -175,6 +175,8 @@ export async function readWindowsPackedCommit(
     head,
     limit,
     signal,
+    taskDirectory,
+    onQueryReceipt,
   },
 ) {
   assertStandaloneWindowsIndex(index);
@@ -190,10 +192,9 @@ export async function readWindowsPackedCommit(
   try {
     result = await runSealedWindowsQuery({
       binary,
-      excluded: [root, gitDir, commonDir].map(({ path, identity }) => ({
-        path,
-        identity,
-      })),
+      taskDirectory,
+      excluded: [root, gitDir, commonDir],
+      liveInputs: bindings.queryInputs([root, gitDir, commonDir]),
       files,
       directories: ["worktree", "git/refs"],
       signal,
@@ -224,7 +225,6 @@ export async function readWindowsPackedCommit(
       },
     });
   } catch (cause) {
-    signal?.throwIfAborted();
     if (
       cause instanceof GitSafetyError ||
       cause?.code === "ERR_WINDOWS_FILESYSTEM_ANCHOR"
@@ -232,7 +232,8 @@ export async function readWindowsPackedCommit(
       throw cause;
     throw new WindowsGitQueryError(cause);
   }
-  const { stdout, stderr, exitCode } = result;
+  const { stdout, stderr, policyReceipt } = result;
+  onQueryReceipt?.(policyReceipt);
   const newline = stdout.indexOf(0x0a);
   const header =
     newline > 0 && newline <= 80
@@ -242,7 +243,6 @@ export async function readWindowsPackedCommit(
       : null;
   const length = header === null ? 0 : Number(header[2]);
   if (
-    exitCode !== 0 ||
     stderr.length !== 0 ||
     header === null ||
     header[1] !== head ||

@@ -207,3 +207,21 @@ export async function enableCaseSensitivity(observe, directory) {
     "Case-sensitive fixture setup failed (3: open, 4: set, 5: verify).",
   );
 }
+
+// Test-owned files only. The DACL gives the restricted package group
+// read-data on a child without granting it access on the parent.
+export async function grantRestrictedPackageRead(path) {
+  const script = String.raw`
+param($Reader, $Writer, $Encoding, $State)
+$leaf = $Reader.ReadLine()
+$acl = [IO.File]::GetAccessControl($leaf)
+$restricted = [Security.Principal.SecurityIdentifier]::new('S-1-15-2-2')
+$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($restricted, 'ReadData', 'Allow'))
+[IO.File]::SetAccessControl($leaf, $acl)
+$State.code = 0
+`;
+  assert.equal(
+    await runFixtureScript(observeNativeHost, script, path + "\n"),
+    0,
+  );
+}

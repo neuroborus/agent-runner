@@ -5,6 +5,16 @@ sections are added immediately below this introduction. Entries describe the
 resulting behavior, rationale, and important consequences; current contracts
 remain in the owning documentation.
 
+## 2026-12-17
+
+- **Windows sealed queries bind profile custody to one verified isolate.**
+  A fresh registered LPAC and private Low desktop supply the stock loader's
+  startup requirements. The per-user journal retains an interrupted
+  registration or unproved launch and prevents reuse until exact settlement.
+  Native acceptance is tied to the reviewed SHA and Windows product admission
+  remains closed.
+  [Windows sealed queries](docs/architecture/windows-sealed-queries.md)
+
 ## 2026-12-16
 
 - **Windows Git confines pack-only HEAD decoding.** The adapter seals held

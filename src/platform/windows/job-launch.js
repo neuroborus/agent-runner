@@ -37,6 +37,45 @@ const MAX_UNVERIFIED = 2 ** 31 - 1;
 const ABSOLUTE_PATH = /^(?:[A-Za-z]:\\|\\\\[^\\?.][^\\]*\\[^\\]+)/u;
 const TEST_FAILURES = new Set([undefined, "before-create", "after-create"]);
 const SETUP_STAGES = new Set(["job", "limits", "create"]);
+const DESKTOP_READBACK_STAGES = new Set([
+  "query-desktop-name",
+  "query-desktop-flags",
+  "query-desktop-security",
+]);
+const QUERY_SETUP_STAGES = new Set([
+  "query-desktop",
+  ...DESKTOP_READBACK_STAGES,
+  "query-attributes",
+  "query-create",
+]);
+const QUERY_POLICY_STAGES = new Set([
+  "query-token",
+  "query-control",
+  "query-storage",
+  "query-open-token",
+  "query-token-1",
+  "query-token-25",
+  "query-token-29",
+  "query-token-30",
+  "query-token-31",
+  "query-token-46",
+  "query-opt-out-access",
+  "query-opt-out-token",
+  "query-control-impersonate",
+  "query-control-open",
+  "query-control-read",
+  "query-storage-token",
+  "query-storage-impersonate",
+  "query-storage-open",
+  "query-storage-location",
+  "query-storage-key",
+  "query-registry-close",
+  "query-shared-registry",
+  "query-shared-file",
+  "query-shared-child",
+  "query-live-config",
+  "query-live-input",
+]);
 const STREAM_ROLES = ["stdin", "stdout", "stderr"];
 const INVALID = "parent-invalid-frame";
 const UNPROVEN = "parent-missing-descendant-proof";
@@ -258,16 +297,14 @@ export async function launchJobProcess(
     connect = connectPipe,
     testFailure,
     restriction,
-    // Module-local qualification can inject a fixed host script. The sealed
-    // query and ordinary Job callers supply no override.
-    testHost,
+    authorizeCreation,
   } = {},
 ) {
   let request;
   let host;
   try {
-    if (testHost !== undefined && (!streams || restriction === undefined))
-      throw new TypeError("A qualification host requires a sealed query.");
+    if (restriction !== undefined && typeof authorizeCreation !== "function")
+      throw new TypeError("A sealed query requires launch custody.");
     if (typeof streams !== "boolean")
       throw new TypeError("streams must be a boolean.");
     if (process.platform !== "win32" || process.arch !== "x64")
@@ -324,10 +361,10 @@ export async function launchJobProcess(
       ),
     );
   }
-  return superviseHost(child, request, connect, testHost);
+  return superviseHost(child, request, connect, authorizeCreation);
 }
 
-function superviseHost(child, request, connect, testHost) {
+function superviseHost(child, request, connect, authorizeCreation) {
   // Preserve a BOM so the JSON parser rejects it as invalid frame syntax.
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   const known = new Map();
@@ -344,7 +381,10 @@ function superviseHost(child, request, connect, testHost) {
   let invalidSite = null;
   // The host's ready frame was accepted; the parent then confirms it.
   let readyReceived = false;
+  let hostGeneration = null;
   let confirmed = false;
+  let authorization = null;
+  let authorizationFailure;
   // Launcher-owned payload sockets by role until custody hands them off.
   const sockets = request.streams === undefined ? null : new Map();
   let streamLoss = null;
@@ -451,7 +491,7 @@ function superviseHost(child, request, connect, testHost) {
 
   // Writes the confirmation the host waits for before creating anything.
   function confirm() {
-    if (confirmed || stopSent || retiring) return;
+    if (confirmed || stopSent || retiring || authorization !== null) return;
     if (
       sockets !== null &&
       (streamLoss !== null ||
@@ -459,8 +499,25 @@ function superviseHost(child, request, connect, testHost) {
         ![...sockets.values()].every(live))
     )
       return;
-    confirmed = true;
-    child.stdin.write("ready\n", () => {});
+    const send = () => {
+      if (stopSent || retiring) return;
+      confirmed = true;
+      child.stdin.write("ready\n", () => {});
+    };
+    if (authorizeCreation === undefined) {
+      send();
+      return;
+    }
+    authorization = (async () => {
+      await authorizeCreation(hostGeneration);
+      send();
+    })().catch(() => {
+      authorizationFailure = unverifiable(
+        "Windows query launch authorization was not verified.",
+        "launcher-setup",
+      );
+      abandon();
+    });
   }
 
   // Stdin only writes and the outputs only read, matching the server ends.
@@ -549,6 +606,8 @@ function superviseHost(child, request, connect, testHost) {
         );
     }
     try {
+      await authorization;
+      if (authorizationFailure !== undefined) throw authorizationFailure;
       return await classify();
     } catch (cause) {
       // Closure settles the host. A malformed or incomplete exchange still
@@ -580,11 +639,19 @@ function superviseHost(child, request, connect, testHost) {
     const { frame, retirement: receipt } = terminal;
     if (frame.type === "refused" && exit.code === 0)
       return Promise.reject(
-        setupError("The Windows Job Object host refused setup.", {
-          stage: frame.stage,
-          error: frame.error,
-          ...(Object.hasOwn(frame, "reason") ? { reason: frame.reason } : {}),
-        }),
+        noPayload(
+          setupError("The Windows Job Object host refused setup.", {
+            stage: frame.stage,
+            error: frame.error,
+            ...(Object.hasOwn(frame, "reason") ? { reason: frame.reason } : {}),
+            ...(DESKTOP_READBACK_STAGES.has(frame.stage)
+              ? {
+                  policyDisposition:
+                    frame.error === 0 ? "mismatch" : "native-refusal",
+                }
+              : {}),
+          }),
+        ),
       );
     if (frame.type === "failed" && exit.code === 0)
       return Promise.reject(
@@ -592,6 +659,12 @@ function superviseHost(child, request, connect, testHost) {
           stage: frame.stage,
           error: frame.error,
           retirement: receipt,
+          ...(QUERY_POLICY_STAGES.has(frame.stage)
+            ? {
+                policyDisposition:
+                  frame.error === 0 ? "mismatch" : "native-refusal",
+              }
+            : {}),
         }),
       );
     if (frame.type === "settled" && exit.code === 0) return receipt;
@@ -602,7 +675,14 @@ function superviseHost(child, request, connect, testHost) {
           frame.reason === "deadline"
             ? "parent-termination-deadline"
             : UNPROVEN,
-          { stage: frame.stage, reason: frame.reason, resume: frame.resume },
+          {
+            stage: frame.stage,
+            reason: frame.reason,
+            resume: frame.resume,
+            ...(frame.stage === "query-revert-token"
+              ? { nativeStatus: frame.error }
+              : {}),
+          },
         ),
       );
     return rejectAt(INVALID);
@@ -716,8 +796,8 @@ function superviseHost(child, request, connect, testHost) {
         !(stopped || exact(frame, ["type", "stage", "error"])) ||
         !(
           SETUP_STAGES.has(frame.stage) ||
-          (testHost !== undefined &&
-            testHost.setupStages.includes(frame.stage)) ||
+          (request.restriction !== undefined &&
+            QUERY_SETUP_STAGES.has(frame.stage)) ||
           (frame.stage === "streams" && sockets !== null)
         ) ||
         !isUint32(frame.error)
@@ -726,8 +806,27 @@ function superviseHost(child, request, connect, testHost) {
       return finish(frame);
     }
     if (frame.type === "custody") {
+      const policy = frame.policy;
+      const restriction = request.restriction;
+      const fields =
+        restriction === undefined
+          ? CUSTODY_FIELDS
+          : [...CUSTODY_FIELDS, "policy"];
       if (
-        !exact(frame, CUSTODY_FIELDS) ||
+        !exact(frame, fields) ||
+        (restriction !== undefined &&
+          (!exact(policy, [
+            "mode",
+            "packageSid",
+            "capability",
+            "optOutProof",
+          ]) ||
+            policy.mode !== (restriction.control ? "appcontainer" : "lpac") ||
+            policy.packageSid !== restriction.profile?.sid ||
+            policy.capability !== "registryRead" ||
+            !["token-information", "synthetic-access"].includes(
+              policy.optOutProof,
+            ))) ||
         !isUint32(frame.pid) ||
         frame.pid === 0 ||
         frame.limits !==
@@ -771,6 +870,7 @@ function superviseHost(child, request, connect, testHost) {
         Object.freeze({
           pid: custodyPid,
           identity,
+          ...(policy === undefined ? {} : { policy: Object.freeze(policy) }),
           streams,
           exited: exitReported,
           settled,
@@ -791,13 +891,38 @@ function superviseHost(child, request, connect, testHost) {
     if (frame.type === "failed") {
       if (
         !exact(frame, ["type", "stage", "error", "retirement"]) ||
-        frame.stage !== "custody" ||
+        (frame.stage !== "custody" &&
+          !(
+            request.restriction !== undefined &&
+            QUERY_POLICY_STAGES.has(frame.stage)
+          )) ||
         !isUint32(frame.error)
       )
         return invalid(INVALID);
       return acceptRetirement(frame, frame.retirement, false);
     }
-    if (frame.type === "unsettled") return acceptUnsettled(frame, "custody");
+    if (frame.type === "unsettled") {
+      if (
+        request.restriction !== undefined &&
+        frame.stage === "query-revert-token"
+      ) {
+        if (
+          !exact(frame, ["type", "stage", "reason", "resume", "error"]) ||
+          frame.reason !== "impersonation" ||
+          frame.resume !== "not-attempted" ||
+          !isUint32(frame.error) ||
+          frame.error === 0
+        )
+          return invalid(INVALID);
+        return finish(frame);
+      }
+      const stage =
+        request.restriction !== undefined &&
+        QUERY_POLICY_STAGES.has(frame.stage)
+          ? frame.stage
+          : "custody";
+      return acceptUnsettled(frame, stage);
+    }
     invalid(INVALID);
   }
 
@@ -880,7 +1005,32 @@ function superviseHost(child, request, connect, testHost) {
     )
       return invalid(INVALID);
     if (!readyReceived) {
-      if (exact(frame, ["type"]) && frame.type === "ready") {
+      if (frame.type === "ready") {
+        if (request.restriction === undefined) {
+          if (!exact(frame, ["type"])) return invalid(INVALID);
+        } else {
+          if (
+            !exact(frame, [
+              "type",
+              "pid",
+              "creationTime",
+              "build",
+              "bootSequence",
+            ]) ||
+            !isUint32(frame.pid) ||
+            frame.pid === 0 ||
+            frame.pid !== child.pid
+          )
+            return invalid(INVALID);
+          try {
+            hostGeneration = {
+              pid: frame.pid,
+              ...windowsProcessIdentity(frame),
+            };
+          } catch {
+            return invalid(INVALID);
+          }
+        }
         readyReceived = true;
         // The host creates nothing until this confirmation of a received
         // ready frame; after stop it is never sent. A stream launch first
@@ -991,7 +1141,7 @@ function superviseHost(child, request, connect, testHost) {
     else if (terminal === null) abandon();
   });
   child.stdin.write(
-    `${Buffer.from(testHost?.script ?? HOST_SCRIPT, "utf8").toString("base64")}\n${JSON.stringify(request)}\n`,
+    `${Buffer.from(HOST_SCRIPT, "utf8").toString("base64")}\n${JSON.stringify(request)}\n`,
     () => {},
   );
   return launched;

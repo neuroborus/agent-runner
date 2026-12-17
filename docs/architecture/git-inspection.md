@@ -76,13 +76,17 @@ membership, selected files, loose-object absence, and original routing and
 configuration stay bound through verification after child closure.
 
 Git asks the adapter to seal the selected pair and a minimal detached layout
-derived from the held object ID. The object-only query needs no worktree files,
+derived from the held object ID. For packed HEAD inspection from plan
+execution, it passes the held task directory as an additional exclusion.
+The object-only query needs no worktree files,
 literal index projection, or live config and ref files. It supplies explicit
 projected Git, worktree, and object paths with isolated home and config,
 disables prompts, optional locks, replacement objects, lazy fetch, and all
 protocols, and admits no helper process. Environment names are folded before
 Git applies config-source precedence or suppression. Case-insensitive
-duplicates and config injections fail before launch. The child corroborates
+duplicates and config injections fail before launch. On Windows the adapter
+checks the final projected home and explicit Git controls and verifies that
+the LPAC token cannot open the caller's live Git configuration. The child corroborates
 the held ID by returning one bounded commit record of the declared size.
 Git hashes the canonical commit header and decoded payload and compares
 the SHA-1 with the selected ID before extracting a subject. Malformed HEAD,
@@ -91,7 +95,7 @@ routes, and unsupported or oversized packs fail closed.
 
 The exact index bytes or their proved absence remain evidence independent of
 routing identity. Semantic index evidence awaits the scoped source-selection
-milestone. The [Windows adapter](windows-platform.md#windows-sealed-queries)
+milestone. The [Windows sealed queries contract](windows-sealed-queries.md)
 owns native path operations and sealed query custody.
 
 Git repeats every required name query and exact miss, including the branch

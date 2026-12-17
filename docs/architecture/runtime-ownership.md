@@ -89,7 +89,7 @@ owns the queries, proof limits, retained observations, rechecks and fingerprint
 serialization. Windows refuses the Linux-style probe surface.
 [Windows Git observation](git-inspection.md#windows-repository-routing) uses
 the held `workspaceInspection` session and the adapter's
-[sealed query capability](windows-platform.md#windows-sealed-queries) for
+[sealed query capability](windows-sealed-queries.md) for
 pack-only HEAD.
 
 The Windows adapter owns every unsupported Windows outcome and never imports

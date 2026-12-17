@@ -14,6 +14,7 @@ export function createFakeJobHost(onCommand) {
   function spawn(_file, _args, options) {
     const child = new EventEmitter();
     host = child;
+    child.pid = PRIMARY_PID + 1;
     stdio = options.stdio;
     child.stdin = new PassThrough();
     child.stdout = new PassThrough();

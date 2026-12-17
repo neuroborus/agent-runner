@@ -302,6 +302,16 @@ async function openFilesystem({ signal, spawn, timeouts } = {}, queryScratch) {
           read(options, null, selected, checkpoint),
         close,
         ...(create && { write }),
+        ...(queryScratch && {
+          async proveProtectedImageSource() {
+            assertOpen(state.closing !== null);
+            await host.request(
+              "verify-image-source",
+              { anchor: id },
+              { reply: "image-source-verified", refusals: ["denied"] },
+            );
+          },
+        }),
       });
 
       async function write(bytes, checkpoint) {

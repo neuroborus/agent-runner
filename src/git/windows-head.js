@@ -141,7 +141,7 @@ function readCommitSubject(payload) {
 export async function inspectWindowsHead(
   bindings,
   routing,
-  { binary, packDirectory, readIndex, signal },
+  { binary, packDirectory, readIndex, signal, taskPath, onQueryReceipt },
 ) {
   const { commonDir, gitDir, objects } = routing;
   const { child, read, route } = bindings;
@@ -170,7 +170,13 @@ export async function inspectWindowsHead(
   const file = fanout && (await child(fanout, head.slice(2), "file"));
   let payload;
   if (file === null) {
+    const taskDirectory =
+      taskPath === undefined
+        ? undefined
+        : await route(taskPath, undefined, "directory");
     payload = await readWindowsPackedCommit(bindings, {
+      taskDirectory,
+      onQueryReceipt,
       binary,
       routing,
       packDirectory,

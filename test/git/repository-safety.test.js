@@ -31,7 +31,11 @@ import {
   withWindowsGitBindings,
 } from "../../src/git/windows-bindings.js";
 import { createFixtureGitBinary } from "../support/git.js";
-import { lpacQualification } from "../support/windows/lpac-qualification.js";
+import { grantRestrictedPackageRead } from "../support/windows/index.js";
+import {
+  queryFixtureMustBeRetained,
+  withWindowsQueryFixture,
+} from "../support/windows/query-fixture.js";
 import {
   createWindowsGitFixture,
   initWindowsUnborn,
@@ -246,7 +250,13 @@ async function packWindowsHead(fixture) {
   return { head, controls, pack, names };
 }
 
-async function assertPackedWindowsHead(fixture, service, projectPath, packed) {
+async function assertPackedWindowsHead(
+  fixture,
+  service,
+  projectPath,
+  packed,
+  t,
+) {
   const { head, controls, pack, names } = packed;
   const { observe, repositoryPath } = fixture;
   const paths = [
@@ -259,19 +269,65 @@ async function assertPackedWindowsHead(fixture, service, projectPath, packed) {
   const readInputs = () => Promise.all(paths.map((path) => readFile(path)));
   const before = await readInputs();
   const launches = [];
+  const receipts = [];
+  const taskBindings = [];
   assert.deepEqual(
     await observe(
-      () => service.inspectHead({ projectPath }),
+      () =>
+        service.inspectHead({
+          projectPath,
+          taskPath: fixture.root,
+          onQueryReceipt: (receipt) => receipts.push(receipt),
+        }),
       (request) => {
         if (request.file) launches.push(request);
+        if (request.taskBinding) taskBindings.push(request.taskBinding);
       },
     ),
     { head, subject: "Initial subject" },
   );
   assert.equal(launches.length, 1);
+  assert.equal(receipts.length, 1);
+  assert.equal(taskBindings.length, 1);
+  assert.equal(taskBindings[0].path, fixture.root);
+  const [receipt] = receipts;
+  t.diagnostic(JSON.stringify(receipt));
+  assert.equal(receipt.profileRetired, true);
+  assert.equal(receipt.primary.policy.mode, "lpac");
+  assert.equal(receipt.primary.policy.capability, "registryRead");
+  assert.match(
+    receipt.primary.policy.optOutProof,
+    /^(?:token-information|synthetic-access)$/u,
+  );
+  assert.match(receipt.primary.generation.startTicks, /^[1-9][0-9]*$/u);
+  assert.equal(receipt.primary.activeProcesses, 0);
+  assert.equal(receipt.primary.totalProcesses, 1);
+  assert.equal(receipt.primary.exitCode, 0);
   const [request] = launches;
   assert.match(request.file, /\\distribution\\ucrt64\\bin\\git\.exe$/iu);
-  assert.ok(request.restriction.sid.startsWith("S-1-5-21-"));
+  assert.ok(request.restriction.profile.sid.startsWith("S-1-15-2-"));
+  assert.equal(request.restriction.control, false);
+  assert.equal(
+    receipt.primary.policy.packageSid,
+    request.restriction.profile.sid,
+  );
+  assert.ok(
+    request.restriction.liveInputs.includes(fixture.env.GIT_CONFIG_GLOBAL),
+  );
+  assert.ok(
+    paths.every((path) => request.restriction.liveInputs.includes(path)),
+  );
+  for (const name of ["HOME", "USERPROFILE", "XDG_CONFIG_HOME"])
+    assert.ok(request.env.includes(`${name}=${request.cwd}`));
+  assert.ok(
+    request.env.includes(`GIT_CONFIG_GLOBAL=${join(request.cwd, "global")}`),
+  );
+  assert.ok(
+    request.env.includes(`APPDATA=${request.restriction.profile.roaming}`),
+  );
+  assert.ok(
+    request.env.includes(`LOCALAPPDATA=${request.restriction.profile.local}`),
+  );
   assert.ok(relative(repositoryPath, request.cwd).startsWith(".."));
   assert.ok(request.env.includes("GIT_CONFIG_NOSYSTEM=1"));
   assert.ok(request.env.includes("GIT_OPTIONAL_LOCKS=0"));
@@ -332,12 +388,50 @@ test("Windows Git keeps a sealed query refusal when held inputs fail to close", 
     withWindowsGitBindings(async () => "subject", undefined, openSession),
     (error) => error === closeFailure,
   );
+  for (const nativeUnsettled of [true, false]) {
+    const controller = new AbortController();
+    const uncertain = new WindowsGitQueryError(
+      Object.assign(native, {
+        queryCleanupUnproven: nativeUnsettled,
+      }),
+    );
+    await assert.rejects(
+      withWindowsGitBindings(
+        async () => {
+          controller.abort();
+          throw uncertain;
+        },
+        controller.signal,
+        nativeUnsettled ? async () => ({ close: async () => {} }) : openSession,
+      ),
+      (error) => error === uncertain && queryFixtureMustBeRetained(error),
+    );
+  }
+  const controller = new AbortController();
+  const projectionFailure = Object.assign(
+    new Error("Projection close failed."),
+    { code: "ERR_WINDOWS_FILESYSTEM_ANCHOR", queryCleanupUnproven: true },
+  );
+  await assert.rejects(
+    withWindowsGitBindings(
+      async () => {
+        controller.abort();
+        throw projectionFailure;
+      },
+      controller.signal,
+      openSession,
+    ),
+    (error) =>
+      error instanceof WindowsGitQueryError &&
+      error.cause === projectionFailure &&
+      queryFixtureMustBeRetained(error),
+  );
 });
 
 test(
   "Windows Git reads a packed HEAD from sealed inputs",
   { skip: !windowsX64, timeout: 120_000 },
-  lpacQualification("git", async (t) => {
+  withWindowsQueryFixture(async (t) => {
     const fixture = await createWindowsGitFixture(t);
     const packed = await packWindowsHead(fixture);
     await assertPackedWindowsHead(
@@ -345,14 +439,14 @@ test(
       createGitService({ env: fixture.env, gitBinary: fixture.gitBinary }),
       fixture.repositoryPath,
       packed,
+      t,
     ).catch((error) => {
       if (error instanceof WindowsGitQueryError && error.closeDiagnostic)
         t.diagnostic(error.closeDiagnostic);
       const cause = error.cause;
       if (
         error.code === "ERR_GIT_UNAVAILABLE" &&
-        (cause?.code === "ERR_WINDOWS_QUERY_NATIVE_EXIT" ||
-          cause?.code === "ERR_WINDOWS_QUERY_TRANSPORT")
+        cause?.code?.startsWith("ERR_WINDOWS_")
       )
         t.diagnostic(JSON.stringify(cause));
       throw error;
@@ -363,7 +457,7 @@ test(
 test(
   "Windows Git refuses unconfined pathname reopens",
   { skip: !windowsX64, timeout: 120_000 },
-  async (t) => {
+  withWindowsQueryFixture(async (t) => {
     const fixture = await createWindowsGitFixture(t);
     const { env, git, gitBinary, observe, repositoryPath } = fixture;
     const service = createGitService({ env, gitBinary });
@@ -398,6 +492,29 @@ test(
           cause.cause?.message === reason,
       );
     }
+    const includedConfig = join(fixture.root, "included.gitconfig");
+    await writeFile(includedConfig, "", { flag: "wx" });
+    await writeFile(
+      env.GIT_CONFIG_GLOBAL,
+      "[include]\npath = included.gitconfig\n",
+    );
+    await grantRestrictedPackageRead(includedConfig);
+    await assert.rejects(
+      observe(() =>
+        service.inspectHead({
+          projectPath: repositoryPath,
+          taskPath: fixture.root,
+        }),
+      ),
+      (error) => {
+        if (queryFixtureMustBeRetained(error)) throw error;
+        return (
+          error.cause?.stage === "query-live-input" &&
+          error.cause?.policyDisposition === "mismatch"
+        );
+      },
+    );
+    await writeFile(env.GIT_CONFIG_GLOBAL, "");
     const decoy = await fixture.createRepository("decoy", "Decoy subject");
     const decoyObjects = join(decoy, ".git", "objects");
     const alternate = join(controls, "objects", "info", "alternates");
@@ -446,7 +563,7 @@ test(
     });
     assert.deepEqual(await readFile(index), before);
     assert.equal(await git("-C", decoy, "rev-parse", "HEAD"), decoyHead);
-  },
+  }),
 );
 
 async function inspectWindowsHeadFixture(t) {
@@ -689,7 +806,7 @@ test("preflights clean repositories and records branch or detached state", async
 
 test(
   "ignores ambient repository redirection",
-  lpacQualification("git", async (t) => {
+  withWindowsQueryFixture(async (t) => {
     if (windowsX64) {
       const fixture = await createWindowsGitFixture(t);
       const { env, git, gitBinary, observe, repositoryPath } = fixture;
@@ -716,7 +833,7 @@ test(
         await observe(() => service.resolveProject(projectPath)),
         repositoryPath,
       );
-      await assertPackedWindowsHead(fixture, service, projectPath, packed);
+      await assertPackedWindowsHead(fixture, service, projectPath, packed, t);
 
       const duplicate = createGitService({
         env: { ...redirected, GIT_DIR: join(repositoryPath, ".git") },

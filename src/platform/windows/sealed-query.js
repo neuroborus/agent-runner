@@ -6,6 +6,8 @@ import { win32 } from "node:path";
 
 import { assertComponent, openWindowsQueryFilesystem } from "./filesystem.js";
 import { launchJobProcess, provedNoJobPayload } from "./job-launch.js";
+import { closeQueryCustody, openQueryCustody } from "./query-custody.js";
+import { queryEnvironment, queryLiveConfigPaths } from "./query-environment.js";
 import { collectQueryImages } from "./query-images.js";
 import { queryEntryBinding } from "./query-file-binding.js";
 import { removeQueryScratch } from "./query-scratch.js";
@@ -52,7 +54,7 @@ function inputCompletion(stdin, transportFailure) {
   return promise;
 }
 
-function queryTransportFailure(receipt, primary) {
+function queryPayloadFailure(receipt, primary, policyReceipt, transport) {
   const { resume, activeProcesses, totalProcesses } = receipt;
   const exitedBeforeStop = primary?.exitedBeforeStop === true;
   const nativeStatus = primary?.exitCode;
@@ -73,16 +75,14 @@ function queryTransportFailure(receipt, primary) {
       code: hasNativeExit
         ? "ERR_WINDOWS_QUERY_NATIVE_EXIT"
         : "ERR_WINDOWS_QUERY_TRANSPORT",
-      ...(hasNativeExit ? { nativeStatus } : {}),
+      ...(hasNativeExit && {
+        nativeStatus,
+        ...(transport ? {} : { stage: "query-exit" }),
+      }),
+      ...(policyReceipt === undefined ? {} : { policyReceipt }),
       custody: { resume, activeProcesses, totalProcesses, exitedBeforeStop },
     },
   );
-}
-
-function restrictingSid() {
-  const entropy = randomBytes(12);
-  const fields = [0, 4, 8].map((offset) => entropy.readUInt32LE(offset) || 1);
-  return `S-1-5-21-${fields.join("-")}-1000`;
 }
 
 function assertRetired(receipt) {
@@ -100,9 +100,39 @@ function isJobSetupFailure(cause) {
   return provedNoJobPayload(cause) || cause?.code === "ERR_WINDOWS_JOB_SETUP";
 }
 
+function compactRetirement(receipt) {
+  return {
+    resume: receipt.resume,
+    activeProcesses: receipt.activeProcesses,
+    totalProcesses: receipt.totalProcesses,
+    members: receipt.members.map(({ id, pid, exitCode, exitedBeforeStop }) => ({
+      id,
+      pid,
+      exitCode,
+      exitedBeforeStop,
+    })),
+  };
+}
+
+function launchPolicyReceipt(job, retirement) {
+  if (job.policy === undefined) return undefined;
+  const { resume, activeProcesses, totalProcesses, members } = retirement;
+  const primary = members.find(({ id }) => id === 0);
+  return Object.freeze({
+    generation: Object.freeze({ pid: job.pid, ...job.identity }),
+    policy: job.policy,
+    resume,
+    activeProcesses,
+    totalProcesses,
+    exitCode: primary.exitCode,
+    exitedBeforeStop: primary.exitedBeforeStop,
+  });
+}
+
 function reconcileFailedRetirement(cause, custody) {
   try {
     assertRetired(cause.retirement);
+    custody.receipt = compactRetirement(cause.retirement);
     custody.uncertain = false;
   } catch {
     cause.retirementDiagnostic = "Windows query retirement was not verified.";
@@ -114,7 +144,15 @@ export async function runJob(
   executable,
   args,
   options,
-  { input, maxOutput, signal, verify, custody, launch = launchJobProcess },
+  {
+    input,
+    maxOutput,
+    signal,
+    verify,
+    beforeRelease,
+    custody,
+    launch = launchJobProcess,
+  },
 ) {
   signal?.throwIfAborted();
   custody.uncertain = true;
@@ -124,7 +162,10 @@ export async function runJob(
   } catch (cause) {
     if (isJobSetupFailure(cause)) {
       if (cause.retirement) reconcileFailedRetirement(cause, custody);
-      else custody.uncertain = false;
+      else if (provedNoJobPayload(cause)) {
+        custody.receipt = { noncreation: true };
+        custody.uncertain = false;
+      }
     }
     throw cause;
   }
@@ -146,7 +187,6 @@ export async function runJob(
   try {
     // At custody the child is still suspended. ACL installation may change
     // file observations, so record the sealed digests now and before release.
-    await verify();
     const timeout = AbortSignal.timeout(30_000);
     bounded = signal ? AbortSignal.any([signal, timeout]) : timeout;
     const aborted = Promise.withResolvers();
@@ -159,6 +199,9 @@ export async function runJob(
     const interrupted = [aborted.promise, stopped];
     const isEmpty = input.length === 0;
     try {
+      bounded.throwIfAborted();
+      await verify();
+      await beforeRelease?.(job, bounded);
       bounded.throwIfAborted();
       if (isEmpty) {
         stdin.end();
@@ -178,6 +221,7 @@ export async function runJob(
     try {
       receipt = await job.close();
       assertRetired(receipt);
+      custody.receipt = compactRetirement(receipt);
       custody.uncertain = false;
     } catch (cause) {
       // A failed native release or wait may still prove exact retirement.
@@ -194,19 +238,29 @@ export async function runJob(
     }
   }
   const primary = receipt.members.find(({ id }) => id === 0);
+  const policyReceipt = launchPolicyReceipt(job, receipt);
   if (result === undefined) {
     // The collectors and deadline remain live while a pipe failure retires.
     bounded.throwIfAborted();
     if (failures.outputLimit !== null) throw failures.outputLimit;
-    throw queryTransportFailure(receipt, primary);
+    throw queryPayloadFailure(receipt, primary, policyReceipt, true);
   }
-  if (!primary?.exitedBeforeStop || receipt.totalProcesses !== 1)
+  if (
+    receipt.resume !== "resumed" ||
+    !primary?.exitedBeforeStop ||
+    receipt.totalProcesses !== 1
+  )
     throw unavailable();
+  // Classify the validated status before input verification and teardown can
+  // fail. Those later failures attach bounded diagnostics to this refusal.
+  if (primary.exitCode !== 0)
+    throw queryPayloadFailure(receipt, primary, policyReceipt, false);
   return {
     stdout: result[0],
     stderr: result[1],
     exitCode: primary.exitCode,
     retirement: receipt,
+    policyReceipt,
   };
 }
 
@@ -222,7 +276,7 @@ export function probeSealedWindowsQuery(options) {
 
 // Keep verification and cleanup failures bounded when a Job failure is primary.
 export async function withQueryProjection(
-  { session, entries, custody, verifyInputs },
+  { session, entries, custody, verifyInputs, retireProfile },
   prepare,
 ) {
   let primaryFailure;
@@ -235,6 +289,8 @@ export async function withQueryProjection(
       if (
         cause === custody.closeFailure ||
         isJobSetupFailure(cause) ||
+        cause?.code === "ERR_EXECUTION_PROCESS_UNVERIFIABLE" ||
+        cause?.code === "ERR_WINDOWS_QUERY_CUSTODY" ||
         cause?.code === "ERR_WINDOWS_QUERY_NATIVE_EXIT" ||
         cause?.code === "ERR_WINDOWS_QUERY_TRANSPORT"
       )
@@ -255,8 +311,12 @@ export async function withQueryProjection(
   } finally {
     try {
       await session.close();
-      if (!custody.uncertain) await removeQueryScratch(entries);
+      if (!custody.uncertain) {
+        await retireProfile?.();
+        await removeQueryScratch(entries);
+      }
     } catch (cause) {
+      custody.cleanupUnproven = true;
       if (primaryFailure === undefined) throw cause;
       primaryFailure.cleanupDiagnostic =
         "Windows query scratch cleanup failed.";
@@ -267,25 +327,89 @@ export async function withQueryProjection(
 // Private read-only launch primitive. The caller owns the query and supplies a
 // complete projection manifest and the live paths to exclude from scratch.
 async function runSealedQuery(
-  { binary, excluded, files, directories, command, verifyInputs, signal },
+  {
+    binary,
+    excluded,
+    files,
+    directories,
+    command,
+    verifyInputs,
+    signal,
+    decoy,
+    taskPath,
+    taskDirectory,
+    liveInputs = [],
+    sharedProbe,
+  },
   probe,
 ) {
+  if (process.platform !== "win32" || process.arch !== "x64")
+    throw unavailable();
   const custody = { uncertain: false };
+  const control = { uncertain: false };
   const entries = [];
-  // Hold projection handles until Job retirement, including on cancellation.
-  const session = await openWindowsQueryFilesystem();
+  const temp = await realpath(tmpdir());
+  signal?.throwIfAborted();
+  let ledger;
+  try {
+    ledger = await openQueryCustody({
+      excluded: [temp, ...excluded.map(({ path }) => path)],
+      excludedBindings: excluded
+        .filter(({ stat }) => stat !== undefined)
+        .map(queryEntryBinding),
+      taskPath: taskDirectory?.path ?? taskPath,
+      taskBinding:
+        taskDirectory === undefined ? null : queryEntryBinding(taskDirectory),
+      signal,
+    });
+  } catch (cause) {
+    if (cause?.code === "ERR_WINDOWS_QUERY_CUSTODY")
+      cause.queryCleanupUnproven = true;
+    throw cause;
+  }
+  let session;
+  let authorized = false;
+  let profileRetired = false;
+  let primaryFailure;
+
+  async function retireProfile() {
+    if (control.uncertain) throw unavailable();
+    if (authorized) {
+      if (custody.receipt === undefined) throw unavailable();
+      await ledger.record("retired", {
+        receipt: {
+          projectionSessionClosed: true,
+          primary: custody.receipt,
+          control: control.receipt ?? null,
+        },
+      });
+    }
+    await ledger.finish();
+    profileRetired = true;
+  }
+
+  const policyReceipt = (primary) =>
+    Object.freeze({
+      primary,
+      control: control.policyReceipt ?? null,
+      profileRetired,
+    });
+
   async function prepare() {
-    const temp = await realpath(tmpdir());
+    signal?.throwIfAborted();
     const { paths: nativePaths, identity } = workspaceInspection;
+    const task =
+      taskDirectory ?? (taskPath === undefined ? null : { path: taskPath });
+    const sourceExclusions = task === null ? excluded : [...excluded, task];
     const identities = new Set(
-      excluded.flatMap((entry) =>
+      sourceExclusions.flatMap((entry) =>
         entry.identity === undefined ? [] : [entry.identity.join(":")],
       ),
     );
 
     async function openOutside(path) {
       if (
-        excluded.some((entry) =>
+        sourceExclusions.some((entry) =>
           nativePaths.withinIgnoringCase(entry.path, path),
         )
       )
@@ -302,9 +426,9 @@ async function runSealedQuery(
     }
 
     const tempDirectory = await openOutside(temp);
-    const { images, executable, windowsDirectory, system32 } =
+    const { images, executable, windowsDirectory, system32, sourceDirectory } =
       await collectQueryImages(binary, {
-        excluded,
+        excluded: sourceExclusions,
         openOutside,
         probe,
         signal,
@@ -378,25 +502,140 @@ async function runSealedQuery(
       return paths.get(relative).path;
     };
     const { args, input, maxOutput, env = {} } = command(projected);
-    const osEnv = {
-      ...env,
-      SystemRoot: windowsDirectory,
-      PATH: system32,
-      TEMP: scratch,
-      TMP: scratch,
-    };
+    const profile = ledger.profile;
+    const osEnv = queryEnvironment(env, {
+      probe,
+      projected,
+      profile,
+      windowsDirectory,
+      system32,
+    });
+    let decoyBinding = null;
+    let decoyAnchor;
+    if (decoy !== undefined) {
+      if (
+        !probe ||
+        !Buffer.isBuffer(decoy.bytes) ||
+        decoy.stat?.nlink !== 1n ||
+        decoy.bytes.length < 1 ||
+        decoy.bytes.length > 256 ||
+        !excluded.some(({ path }) =>
+          nativePaths.withinIgnoringCase(path, decoy.path),
+        )
+      )
+        throw unavailable();
+      decoyAnchor = await session.openFile(decoy.path);
+      const stat = await decoyAnchor.stat();
+      const expected = queryEntryBinding({
+        path: decoy.path,
+        kind: "data",
+        stat: decoy.stat,
+      });
+      const observed = queryEntryBinding({
+        path: decoy.path,
+        kind: "data",
+        stat,
+      });
+      if (
+        expected.volume !== observed.volume ||
+        expected.fileId !== observed.fileId ||
+        expected.creationTime !== observed.creationTime ||
+        expected.links !== observed.links
+      )
+        throw unavailable();
+      const read = await decoyAnchor.read({
+        maxBytes: decoy.bytes.length,
+        links: "single",
+      });
+      if (!read.bytes.equals(decoy.bytes)) throw unavailable();
+      // Release the pre-ACL content observation. ACL installation updates
+      // metadata, and the post-control recheck records a fresh observation.
+      await decoyAnchor.close();
+      decoyAnchor = await session.openFile(decoy.path);
+      await decoy.session.verify();
+      decoyBinding = { ...expected, bytes: decoy.bytes.toString("base64") };
+    }
+    const packageRoot = win32.dirname(profile.storage.path);
+    const shared = new Set([
+      profile.userProfile,
+      profile.local,
+      profile.roaming,
+      packageRoot,
+      temp,
+      sourceDirectory,
+    ]);
+    const inventory = [];
+    async function listShared(parent, path) {
+      signal?.throwIfAborted();
+      const { entries } = await parent.list();
+      if (shared.size + entries.length > 512) throw unavailable();
+      const names = entries.map(({ name, ino }) => [name, ino]);
+      inventory.push({ parent, names });
+      for (const { name, kind, admissible } of entries) {
+        const childPath = win32.join(path, name);
+        if (nativePaths.withinIgnoringCase(profile.storage.path, childPath))
+          continue;
+        if (!admissible || !["file", "directory"].includes(kind))
+          throw unavailable();
+        shared.add(childPath);
+        const child =
+          kind === "directory"
+            ? await parent.openDirectory(name)
+            : await parent.openFile(name);
+        if (kind === "directory") await listShared(child, childPath);
+      }
+    }
+    await listShared(await openOutside(packageRoot), packageRoot);
+    if (sharedProbe !== undefined) {
+      const { parent, child } = sharedProbe;
+      if (
+        !probe ||
+        !excluded.some(({ path }) =>
+          nativePaths.withinIgnoringCase(path, parent),
+        )
+      )
+        throw unavailable();
+      await session.openDirectory(parent);
+      await session.openFile(child);
+      if (win32.dirname(child) !== parent) throw unavailable();
+      shared.add(parent);
+    }
+    if (liveInputs.length > 512) throw unavailable();
+    const station = () => `RunnerQuery${randomBytes(16).toString("hex")}`;
     const options = {
       cwd: scratch,
       env: osEnv,
       streams: true,
+      async authorizeCreation(host) {
+        authorized = true;
+        await ledger.record("authorize", { host });
+      },
       restriction: {
-        sid: restrictingSid(),
+        profile,
+        station: station(),
+        control: false,
+        decoy: decoyBinding,
+        shared: [...shared],
+        sharedProbe: sharedProbe?.child ?? null,
+        liveConfigs: probe ? [] : queryLiveConfigPaths(profile),
+        liveInputs: liveInputs.map(({ path }) => path),
         // Keep the scratch root last. It remains held through launch and
         // verified closure, as do every projected directory and file.
         entries: [...entries].reverse().map(queryEntryBinding),
       },
     };
     const verify = async () => {
+      for (const { parent, names } of inventory) {
+        const { entries } = await parent.list();
+        if (
+          entries.length !== names.length ||
+          entries.some(
+            ({ name, ino }, index) =>
+              name !== names[index][0] || ino !== names[index][1],
+          )
+        )
+          throw unavailable();
+      }
       for (const { anchor, bytes } of sealed) {
         signal?.throwIfAborted();
         const stats = await anchor.stat();
@@ -410,17 +649,136 @@ async function runSealedQuery(
       await session.verify();
     };
 
+    const beforeRelease = async (job, bounded) => {
+      if (decoyBinding !== null) {
+        await verifyControl(
+          projected(executable),
+          args,
+          {
+            ...options,
+            restriction: {
+              ...options.restriction,
+              control: true,
+              station: station(),
+            },
+            authorizeCreation: (host) =>
+              ledger.record("authorize-control", { host }),
+          },
+          control,
+          bounded,
+        );
+        const read = await decoyAnchor.read({
+          maxBytes: decoy.bytes.length,
+          links: "single",
+        });
+        if (!read.bytes.equals(decoy.bytes)) throw unavailable();
+        await decoy.session.verify();
+        await session.verify();
+      }
+      await verifyInputs();
+      bounded.throwIfAborted();
+      await ledger.record("release", {
+        primary: {
+          pid: job.pid,
+          ...job.identity,
+          jobMembership: "sole-suspended-primary",
+          policy: job.policy,
+        },
+      });
+    };
     return () =>
       runJob(projected(executable), args, options, {
         input,
         maxOutput,
         signal,
         verify,
+        beforeRelease,
         custody,
       });
   }
-  return withQueryProjection(
-    { session, entries, custody, verifyInputs },
-    prepare,
-  );
+  try {
+    try {
+      session = await openWindowsQueryFilesystem();
+    } catch (cause) {
+      await retireProfile();
+      throw cause;
+    }
+    const result = await withQueryProjection(
+      {
+        session:
+          decoy === undefined
+            ? session
+            : {
+                verify: () => session.verify(),
+                async close() {
+                  try {
+                    await session.close();
+                  } finally {
+                    await decoy.session.close();
+                  }
+                },
+              },
+        entries,
+        custody,
+        verifyInputs,
+        retireProfile,
+      },
+      prepare,
+    );
+    return {
+      ...result,
+      profileRetired,
+      policyReceipt: policyReceipt(result.policyReceipt),
+    };
+  } catch (cause) {
+    if (
+      cause?.code === "ERR_WINDOWS_QUERY_NATIVE_EXIT" &&
+      cause.stage === "query-exit"
+    ) {
+      if (!probe) cause.stage = "git-exit";
+      cause.policyReceipt = policyReceipt(cause.policyReceipt);
+    }
+    if (
+      custody.uncertain ||
+      control.uncertain ||
+      custody.cleanupUnproven ||
+      cause?.code === "ERR_WINDOWS_QUERY_CUSTODY"
+    ) {
+      if (cause instanceof Error) cause.queryCleanupUnproven = true;
+      else cause = Object.assign(unavailable(), { queryCleanupUnproven: true });
+    }
+    primaryFailure = cause;
+    throw cause;
+  } finally {
+    await closeQueryCustody(ledger, primaryFailure);
+  }
+}
+
+async function verifyControl(file, args, options, custody, signal) {
+  signal.throwIfAborted();
+  custody.uncertain = true;
+  let job;
+  try {
+    job = await launchJobProcess(file, args, options);
+  } catch (cause) {
+    if (cause?.retirement !== undefined && cause.retirement !== null)
+      reconcileFailedRetirement(cause, custody);
+    else if (provedNoJobPayload(cause)) {
+      custody.receipt = { noncreation: true };
+      custody.uncertain = false;
+    }
+    throw cause;
+  }
+
+  try {
+    const receipt = await job.close();
+    assertRetired(receipt);
+    if (receipt.resume !== "not-attempted" || receipt.totalProcesses !== 1)
+      throw unavailable();
+    custody.receipt = compactRetirement(receipt);
+    custody.policyReceipt = launchPolicyReceipt(job, receipt);
+    custody.uncertain = false;
+  } finally {
+    for (const stream of Object.values(job.streams)) stream.destroy();
+  }
 }

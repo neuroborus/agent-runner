@@ -13,6 +13,7 @@ export class WindowsGitQueryError extends GitSafetyError {
       code: "ERR_GIT_UNAVAILABLE",
       cause,
     });
+    if (cause?.queryCleanupUnproven) this.queryCleanupUnproven = true;
   }
 }
 
@@ -243,12 +244,28 @@ export async function withWindowsGitBindings(
       list,
       read,
       verify,
+      // Every held file can contain live Git input, including a config
+      // include outside the worktree. Traversal ancestors are not inputs.
+      queryInputs: (roots) =>
+        [...held.values()].filter(
+          ({ kind, path }) =>
+            kind === "file" ||
+            roots.some((root) => paths.withinIgnoringCase(root.path, path)),
+        ),
       paths,
       parent: (node) => held.get(paths.parent(node.path)),
     });
   } catch (cause) {
+    if (cause instanceof WindowsGitQueryError || cause?.queryCleanupUnproven) {
+      // Projection teardown can surface an anchor error. Preserve its query
+      // custody marker even if the separate Git input session also fails.
+      queryFailure =
+        cause instanceof WindowsGitQueryError
+          ? cause
+          : new WindowsGitQueryError(cause);
+      throw queryFailure;
+    }
     signal?.throwIfAborted();
-    if (cause instanceof WindowsGitQueryError) queryFailure = cause;
     if (cause?.code !== "ERR_WINDOWS_FILESYSTEM_ANCHOR") throw cause;
     if (cause.reason === "changed") throw changed(cause);
     throw new GitSafetyError(
@@ -263,8 +280,13 @@ export async function withWindowsGitBindings(
       await session?.close();
     } catch (cause) {
       if (queryFailure === undefined) throw cause;
+      queryFailure.queryCleanupUnproven = true;
       queryFailure.closeDiagnostic =
         "Windows Git input session closure failed.";
     }
+    // A close failure can arrive after cancellation was requested. Keep the
+    // query refusal until session closure decides whether it can be masked.
+    if (queryFailure !== undefined && !queryFailure.queryCleanupUnproven)
+      signal?.throwIfAborted();
   }
 }

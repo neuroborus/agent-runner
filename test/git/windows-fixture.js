@@ -9,14 +9,18 @@ import { promisify } from "node:util";
 import { createGitService } from "../../src/git/index.js";
 import { workspaceInspection } from "../../src/platform/index.js";
 import { observeNativeHost, within } from "../support/windows/index.js";
-import { createLpacFixture } from "../support/windows/lpac-qualification.js";
+import {
+  createWindowsQueryFixture,
+  retainUnsettledQueryFixture,
+} from "../support/windows/query-fixture.js";
 
 const executeFile = promisify(execFile);
 export const windowsX64 =
   process.platform === "win32" && process.arch === "x64";
 
 export async function createWindowsGitFixture(t) {
-  const { path: root, cleanup } = await createLpacFixture("agent-runner-git-");
+  const { path: root, cleanup } =
+    await createWindowsQueryFixture("agent-runner-git-");
   const hosts = [];
   t.after(async () => {
     try {
@@ -161,6 +165,9 @@ export async function createWindowsGitFixture(t) {
     syncBuiltinESMExports();
     try {
       return await action();
+    } catch (cause) {
+      retainUnsettledQueryFixture(cause);
+      throw cause;
     } finally {
       mock.mock.restore();
       syncBuiltinESMExports();

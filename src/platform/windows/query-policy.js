@@ -1,80 +1,21 @@
-import { createJobHostScript } from "../../../src/platform/windows/job-host.js";
-import { nativePrelude } from "../../../src/platform/windows/process-facts/index.js";
-
-const LOCAL_FREE = ["H", "H"];
-const profileEvidence = String.raw`
-  # Read only. Inspect the per-user mapping and storage keys and both forms
-  # of the package storage name. Other failures are never treated as absence.
-  $local = [Environment]::GetFolderPath('LocalApplicationData')
-  if ([string]::IsNullOrEmpty($local)) { throw 'Local application data unavailable.' }
-  $packages = [IO.Path]::Combine($local, 'Packages')
-  foreach ($leaf in @($request.name, $sid)) {
-    try {
-      $null = [IO.File]::GetAttributes([IO.Path]::Combine($packages, $leaf))
-      return $false
-    } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {}
-  }
-  $base = 'Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\'
-  $locations = @(
-    'Mappings\' + $sid
-    'Storage\' + $sid
-    'Storage\' + $request.name
-  )
-  foreach ($location in $locations) {
-    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($base + $location, $false)
-    if ($null -ne $key) { $key.Dispose(); return $false }
-  }
-  return $true
-`;
-
-export const PROFILE_SCRIPT = String.raw`
-$ErrorActionPreference = 'Stop'
-$Marshal = [Runtime.InteropServices.Marshal]
-$request = ConvertFrom-Json ([Text.Encoding]::UTF8.GetString(
-  [Convert]::FromBase64String([Console]::ReadLine())))
-function Test-ProfileAbsent($sid) {
-  ${profileEvidence}
-}
-$sid = $request.sid
-$errorCode = [uint32]0
-if ($null -eq $sid) {
-  ${nativePrelude({
-    kernel32: { LocalFree: LOCAL_FREE, CloseHandle: ["B", "H"] },
-    userenv: { DeriveAppContainerSidFromAppContainerName: ["D", "H", "H"] },
-    advapi32: {
-      ConvertSidToStringSidW: ["B", "H", "H"],
-      FreeSid: ["H", "H"],
-    },
-  })}
-  $name = $Marshal::StringToHGlobalUni($request.name)
-  $buffer = $Marshal::AllocHGlobal(16)
-  try {
-    $call = Invoke-Native DeriveAppContainerSidFromAppContainerName $name $buffer
-    $errorCode = $call[0]
-    if ($errorCode -eq 0) {
-      $pointer = $Marshal::ReadIntPtr($buffer)
-      try {
-        $call = Invoke-Native ConvertSidToStringSidW $pointer ([IntPtr]::Add($buffer, 8))
-        if ($call[0] -eq 0) { throw 'SID could not be inspected.' }
-        $text = $Marshal::ReadIntPtr($buffer, 8)
-        try { $sid = $Marshal::PtrToStringUni($text) }
-        finally { $null = Invoke-Native LocalFree $text }
-      } finally { $null = Invoke-Native FreeSid $pointer }
-    }
-  } finally {
-    $Marshal::FreeHGlobal($buffer)
-    $Marshal::FreeHGlobal($name)
-  }
-}
-$absent = $false
-if ($errorCode -eq 0) { $absent = Test-ProfileAbsent $sid }
-ConvertTo-Json -Compress -InputObject @{ sid = $sid; status = $errorCode; absent = $absent }
-`;
-
-const queryLibraries = {
+export const QUERY_LIBRARIES = {
   kernel32: { ReadFile: ["B", "H", "H", "D", "H", "H"] },
   kernelbase: { DeriveCapabilitySidsFromName: ["B", "H", "H", "H", "H", "H"] },
+  user32: {
+    CreateWindowStationW: ["H", "H", "D", "D", "H"],
+    GetProcessWindowStation: ["H"],
+    SetProcessWindowStation: ["B", "H"],
+    CreateDesktopW: ["H", "H", "H", "H", "D", "D", "H"],
+    CloseDesktop: ["B", "H"],
+    CloseWindowStation: ["B", "H"],
+    GetUserObjectInformationW: ["B", "H", "D", "H", "D", "H"],
+  },
+  ntdll: { NtQueryKey: ["D", "H", "D", "H", "D", "H"] },
   advapi32: {
+    RegCloseKey: ["D", "H"],
+    RegOpenKeyExW: ["D", "H", "H", "D", "D", "H"],
+    GetSecurityInfo: ["D", "H", "D", "D", "H", "H", "H", "H", "H"],
+    GetSecurityDescriptorLength: ["D", "H"],
     AccessCheck: ["B", "H", "H", "D", "H", "H", "H", "H", "H"],
     DuplicateToken: ["B", "H", "D", "H"],
     EqualSid: ["B", "H", "H"],
@@ -83,23 +24,37 @@ const queryLibraries = {
   },
 };
 
-export function profilelessHost({ sid, decoy, isControl }) {
-  // Package SID comes from the fixed derivation script. The decoy record is
-  // data encoded separately from PowerShell syntax.
-  const data = Buffer.from(JSON.stringify({ sid, decoy, isControl }), "utf8");
-  const attributeStage = "profileless-attributes";
-  const createStage = "profileless-create";
-  return {
-    setupStages: [attributeStage, createStage],
-    script: createJobHostScript({
-      queryLibraries,
-      queryAttributeCount: isControl ? 1 : 2,
-      queryAttributeStage: attributeStage,
-      queryCreateStage: createStage,
-      queryPolicy: String.raw`
-$Profileless = ConvertFrom-Json ([Text.Encoding]::UTF8.GetString(
-  [Convert]::FromBase64String('${data.toString("base64")}')))
-$Policy = @{ package = $Zero; capability = $Zero }
+export const QUERY_POLICY = String.raw`
+$Policy = @{
+  package = $Zero; capability = $Zero; station = $Zero; desktop = $Zero
+  stage = 'query-token'; status = [uint32]0; optOutProof = $null
+}
+
+function Refuse-QueryNative([string]$Stage, [uint32]$Status) {
+  $Policy.stage = $Stage
+  $Policy.status = $Status
+  return $false
+}
+
+function Restore-QueryThreadToken {
+  $call = Invoke-Native SetThreadToken $Zero $Zero
+  if ($call[0] -eq 0) {
+    # While impersonation remains active the host cannot attest retirement.
+    # Publish only the bounded status on the existing control handle.
+    Send-Frame ([ordered]@{
+      type = 'unsettled'; stage = 'query-revert-token'; reason = 'impersonation'
+      resume = $S.resume; error = $call[1]
+    })
+    [Environment]::Exit(1)
+  }
+}
+
+function Read-QueryToken($Token, [uint32]$Kind, $Data, [uint32]$Size) {
+  $Policy.stage = 'query-token-' + $Kind
+  $call = Invoke-Native GetTokenInformation $Token $Kind $Data $Size $ScratchBuffer
+  if ($call[0] -eq 0) { return (Refuse-QueryNative $Policy.stage $call[1]) }
+  return $true
+}
 
 function Copy-Sid([string]$Text) {
   $identity = [Security.Principal.SecurityIdentifier]::new($Text)
@@ -119,7 +74,7 @@ function Free-CapabilitySids($Sids, $Count) {
 }
 
 function Add-QueryAttributes {
-  $Policy.package = Copy-Sid $Profileless.sid
+  $Policy.package = Copy-Sid $Restriction.profile.sid
   $output = New-Buffer 32
   $name = $Marshal::StringToHGlobalUni('registryRead')
   try {
@@ -150,7 +105,7 @@ function Add-QueryAttributes {
   $Marshal::WriteInt32($security, 16, 1)
   $call = Invoke-Native UpdateProcThreadAttribute $AttributeList 0 ([IntPtr]0x20009) $security ([IntPtr]24) $Zero $Zero
   if ($call[0] -eq 0) { return ,$call }
-  if (-not $Profileless.isControl) {
+  if (-not $Restriction.control) {
     # PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY with OPT_OUT.
     $optOut = New-Buffer 4
     $Marshal::WriteInt32($optOut, 1)
@@ -161,11 +116,11 @@ function Add-QueryAttributes {
 }
 
 function Protect-QueryProjection {
-  if ($Profileless.isControl) {
+  if ($Restriction.control) {
     # Use the same handle-bound ACL writer for the owned, single-link decoy.
-    return (Protect-Projection @{ sid = 'S-1-15-2-1'; entries = @($Profileless.decoy) })
+    return (Protect-Projection @{ sid = 'S-1-15-2-1'; entries = @($Restriction.decoy) })
   }
-  return (Protect-Projection @{ sid = $Profileless.sid; entries = $Restriction.entries })
+  return (Protect-Projection @{ sid = $Restriction.profile.sid; entries = $Restriction.entries })
 }
 
 function Start-QueryProcess($Strings) {
@@ -192,7 +147,10 @@ function Test-ReadGrant($Token, [string]$Sid) {
   $result = New-Buffer 16
   $Marshal::WriteInt32($result, 0, 256)
   $call = Invoke-Native AccessCheck $security $Token 1 $mapping $privileges $result ([IntPtr]::Add($result, 4)) ([IntPtr]::Add($result, 8))
-  if ($call[0] -eq 0) { throw 'Synthetic access check failed.' }
+  if ($call[0] -eq 0) {
+    $null = Refuse-QueryNative 'query-opt-out-access' $call[1]
+    throw 'Synthetic access check failed.'
+  }
   $granted = Read-UInt32 $result 4
   if ((Read-UInt32 $result 8) -ne 0 -and $granted -eq 1) { return $true }
   if ((Read-UInt32 $result 8) -eq 0 -and $granted -eq 0) { return $false }
@@ -200,20 +158,25 @@ function Test-ReadGrant($Token, [string]$Sid) {
 }
 
 function Test-OptOut($Token) {
+  $Policy.stage = 'query-token-46'
   $call = Invoke-Native GetTokenInformation $Token 46 $ScratchBuffer 4 ([IntPtr]::Add($ScratchBuffer, 8))
   if ($call[0] -ne 0) {
     $expected = 1
-    if ($Profileless.isControl) { $expected = 0 }
-    return ((Read-UInt32 $ScratchBuffer 8) -eq 4 -and (Read-UInt32 $ScratchBuffer 0) -eq $expected)
+    if ($Restriction.control) { $expected = 0 }
+    if ((Read-UInt32 $ScratchBuffer 8) -ne 4 -or (Read-UInt32 $ScratchBuffer 0) -ne $expected) { return $false }
+    $Policy.optOutProof = 'token-information'
+    return $true
   }
   # Only an unsupported information class permits the effective access proof.
-  if ($call[1] -notin @(1, 50, 87, 120, 124)) { return $false }
+  if ($call[1] -notin @(1, 50, 87, 120, 124)) { return (Refuse-QueryNative 'query-token-46' $call[1]) }
   $call = Invoke-Native DuplicateToken $Token 2 $ScratchBuffer
-  if ($call[0] -eq 0) { return $false }
+  if ($call[0] -eq 0) { return (Refuse-QueryNative 'query-opt-out-token' $call[1]) }
   $duplicate = $Marshal::ReadIntPtr($ScratchBuffer)
   try {
-    return ((Test-ReadGrant $duplicate $Profileless.sid) -and
-      ((Test-ReadGrant $duplicate 'S-1-15-2-1') -eq $Profileless.isControl))
+    if (-not (Test-ReadGrant $duplicate $Restriction.profile.sid) -or
+        (Test-ReadGrant $duplicate 'S-1-15-2-1') -ne $Restriction.control) { return $false }
+    $Policy.optOutProof = 'synthetic-access'
+    return $true
   } finally { Close-Native $duplicate }
 }
 
@@ -221,42 +184,55 @@ function Test-ControlDecoy($Token) {
   # Read the same bound decoy with the ordinary AppContainer's effective
   # token. Its primary never executes, and impersonation is scoped to the read.
   $call = Invoke-Native ImpersonateLoggedOnUser $Token
-  if ($call[0] -eq 0) { return $false }
+  if ($call[0] -eq 0) { return (Refuse-QueryNative 'query-control-impersonate' $call[1]) }
   try {
-    $opened = Open-BoundProjectionEntry $Profileless.decoy 0x120089
-    if ($opened[0] -eq $Zero) { return $false }
+    $opened = Open-BoundProjectionEntry $Restriction.decoy 0x120089
+    if ($opened[0] -eq $Zero) { return (Refuse-QueryNative 'query-control-open' $opened[1]) }
     try {
-      $bytes = [Text.Encoding]::UTF8.GetBytes('live decoy')
+      $bytes = [Convert]::FromBase64String($Restriction.decoy.bytes)
+      if ($bytes.Length -lt 1 -or $bytes.Length -gt 256) { return $false }
       $buffer = New-Buffer ($bytes.Length + 1)
       $call = Invoke-Native ReadFile $opened[0] $buffer ($bytes.Length + 1) $ScratchBuffer $Zero
-      return ($call[0] -ne 0 -and (Read-UInt32 $ScratchBuffer 0) -eq $bytes.Length -and
-        $Marshal::PtrToStringAnsi($buffer, $bytes.Length) -ceq 'live decoy')
+      if ($call[0] -eq 0) { return (Refuse-QueryNative 'query-control-read' $call[1]) }
+      if ((Read-UInt32 $ScratchBuffer 0) -ne $bytes.Length) { return $false }
+      $actual = [byte[]]::new($bytes.Length)
+      $Marshal::Copy($buffer, $actual, 0, $actual.Length)
+      return ([Convert]::ToBase64String($actual) -ceq $Restriction.decoy.bytes)
     } finally { Close-Native $opened[0] }
   } finally {
-    if ((Invoke-Native SetThreadToken $Zero $Zero)[0] -eq 0) { [Environment]::Exit(2) }
+    Restore-QueryThreadToken
   }
 }
 
 function Test-QueryToken($Restriction) {
   # TOKEN_QUERY | TOKEN_DUPLICATE, on the retained suspended primary.
   $call = Invoke-Native OpenProcessToken $Process 10 $ScratchBuffer
-  if ($call[0] -eq 0) { return $false }
+  if ($call[0] -eq 0) { return (Refuse-QueryNative 'query-open-token' $call[1]) }
   $token = $Marshal::ReadIntPtr($ScratchBuffer)
   try {
     $data = New-Buffer 512
-    if ((Invoke-Native GetTokenInformation $token 29 $data 4 $ScratchBuffer)[0] -eq 0 -or
+    if (-not (Read-QueryToken $token 1 $data 512)) { return $false }
+    $user = [Security.Principal.SecurityIdentifier]::new($Marshal::ReadIntPtr($data))
+    if ($user.Value -cne $Restriction.profile.account) { return $false }
+    if (-not (Read-QueryToken $token 25 $data 512)) { return $false }
+    $integrity = [Security.Principal.SecurityIdentifier]::new($Marshal::ReadIntPtr($data))
+    if ($integrity.Value -cne 'S-1-16-4096') { return $false }
+    if (-not (Read-QueryToken $token 29 $data 4) -or
         (Read-UInt32 $data 0) -ne 1) { return $false }
-    if ((Invoke-Native GetTokenInformation $token 31 $data 512 $ScratchBuffer)[0] -eq 0) { return $false }
+    if (-not (Read-QueryToken $token 31 $data 512)) { return $false }
     $package = $Marshal::ReadIntPtr($data)
     if ($package -eq $Zero -or (Invoke-Native EqualSid $package $Policy.package)[0] -eq 0) { return $false }
-    if ((Invoke-Native GetTokenInformation $token 30 $data 512 $ScratchBuffer)[0] -eq 0 -or
+    if (-not (Read-QueryToken $token 30 $data 512) -or
         (Read-UInt32 $data 0) -ne 1 -or ((Read-UInt32 $data 16) -band 20) -ne 4) { return $false }
     $capability = $Marshal::ReadIntPtr($data, 8)
     if ($capability -eq $Zero -or (Invoke-Native EqualSid $capability $Policy.capability)[0] -eq 0) { return $false }
-    return ((Test-OptOut $token) -and (-not $Profileless.isControl -or (Test-ControlDecoy $token)))
+    if (-not (Test-OptOut $token)) { return $false }
+    if ($Restriction.control) {
+      $Policy.stage = 'query-control'
+      return (Test-ControlDecoy $token)
+    }
+    $Policy.stage = 'query-storage'
+    return (Test-QueryStorage $token)
   } catch { return $false } finally { Close-Native $token }
 }
-`.trim(),
-    }),
-  };
-}
+`.trim();

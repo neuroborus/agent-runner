@@ -18,12 +18,12 @@ export function queryEntryBinding({ path, kind, stat }) {
 // Returns a verified handle and zero, or a zero handle and the open status.
 // The verified handle is the only handle that may be used for the effect.
 export const PROJECTION_BINDING_SCRIPT = String.raw`
-function Open-BoundProjectionEntry($entry, [uint32]$access) {
+function Open-BoundProjectionEntry($entry, [uint32]$access, [uint32]$share = 3) {
   $expected = '\\?\' + $entry.path
   $path = $Marshal::StringToHGlobalUni($expected)
   try {
     # READ/WRITE sharing, OPEN_EXISTING, OPEN_REPARSE_POINT, BACKUP_SEMANTICS.
-    $call = Invoke-Native CreateFileW $path $access 3 $Zero 3 0x2200000 $Zero
+    $call = Invoke-Native CreateFileW $path $access $share $Zero 3 0x2200000 $Zero
   } finally { $Marshal::FreeHGlobal($path) }
   $handle = $call[0]
   if ($handle -eq [IntPtr]::new(-1)) {

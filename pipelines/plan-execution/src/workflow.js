@@ -1651,6 +1651,7 @@ ${instructions}`;
     const evidence = await stepPolicy.inspectPlanPosition({
       git: safety,
       projectPath: currentRun.projectPath,
+      taskPath: currentRun.taskPath,
       baseline: current.repositoryBaseline,
       step,
     });

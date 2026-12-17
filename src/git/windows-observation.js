@@ -190,13 +190,18 @@ export function createWindowsGitObservation(env, binary) {
         typeof options !== "object" ||
         Array.isArray(options) ||
         (options.signal !== undefined &&
-          !(options.signal instanceof AbortSignal))
+          !(options.signal instanceof AbortSignal)) ||
+        (options.taskPath !== undefined &&
+          (typeof options.taskPath !== "string" ||
+            options.taskPath.trim() === "")) ||
+        (options.onQueryReceipt !== undefined &&
+          typeof options.onQueryReceipt !== "function")
       ) {
         throw new GitSafetyError("HEAD-inspection options are invalid.", {
           code: "ERR_INVALID_GIT_OPTIONS",
         });
       }
-      const { projectPath, signal } = options;
+      const { projectPath, signal, taskPath } = options;
       return observe(
         projectPath,
         async (routing, bindings) => {
@@ -205,6 +210,8 @@ export function createWindowsGitObservation(env, binary) {
             ...inputs,
             binary,
             signal,
+            taskPath,
+            onQueryReceipt: options.onQueryReceipt,
           });
         },
         signal,

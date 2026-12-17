@@ -18,6 +18,7 @@ import {
 } from "./process-facts/index.js";
 
 import { QUERY_CREATION_SCRIPT } from "./query-creation.js";
+import { QUERY_IMAGE_SECURITY } from "./query-image-security.js";
 
 const FRAME_LIMIT = 256 * 1024;
 export const LISTING_LIMIT = 100_000;
@@ -225,8 +226,18 @@ $OverlappedZeros = [byte[]]::new($Sizes.Overlapped)
 
 ${nativePrelude({
   kernel32: queryScratch
-    ? { ...KERNEL32_SIGNATURES, WriteFile: ["B", "H", "H", "D", "H", "H"] }
+    ? {
+        ...KERNEL32_SIGNATURES,
+        WriteFile: ["B", "H", "H", "D", "H", "H"],
+        LocalFree: ["H", "H"],
+      }
     : KERNEL32_SIGNATURES,
+  ...(queryScratch && {
+    advapi32: {
+      GetSecurityInfo: ["D", "H", "D", "D", "H", "H", "H", "H", "H"],
+      GetSecurityDescriptorLength: ["D", "H"],
+    },
+  }),
   ntdll: NTDLL_SIGNATURES,
 })}
 ${BOOT_SEQUENCE_SCRIPT}
@@ -283,6 +294,7 @@ Add-Operation 'close' @()
 if (${queryScratch ? "$true" : "$false"}) {
   Add-Operation 'create-scratch' @('kind', 'parent', 'name')
   Add-Operation 'write-scratch' @('anchor', 'length')
+  Add-Operation 'verify-image-source' @('anchor')
 }
 $Escapes = @{ 34 = [char]34; 92 = [char]92; 47 = [char]47; 98 = [char]8; 102 = [char]12; 110 = [char]10; 114 = [char]13; 116 = [char]9 }
 # Each anchor id maps to its kind and its chain of handle entries from the
@@ -748,7 +760,7 @@ function Open-Entry($Parent, [string]$Name, [string]$Path, [bool]$Directory, [bo
   $entry = @{
     handle = $opened.handle; refs = 0; parent = $Parent; name = $Name; path = $Path
     volume = $null; fileId = $null; links = $null; observation = $null; fault = $null; readRecord = $null
-    scratch = $Create
+    scratch = $Create; protectedImageSource = $false
   }
   $Acquired.Add($entry)
   if ($null -eq $Parent -and -not [string]::Equals((Get-FileSystem $entry.handle), 'NTFS', [StringComparison]::Ordinal)) { return 'file-system' }
@@ -805,8 +817,8 @@ function Open-Anchor($Request, [bool]$Create = $false) {
             Send-Refusal $Request['id'] 'denied'
             return
           }
-          $security = New-ScratchSecurity
         }
+        $security = New-ScratchSecurity $directory
       }
       try {
         $result = Open-Entry $base $name (Join-Component $base.path $name) $directory $shareDelete $acquired $Create $security
@@ -1207,6 +1219,7 @@ function Test-Held {
   }
   foreach ($entry in $Entries) {
     if (-not (Test-NameBinding $entry $entry.name)) { return $false }
+    if ($entry.protectedImageSource -and -not (Test-ImageSourceSecurity $entry)) { return $false }
   }
   return $true
 }
@@ -1339,12 +1352,14 @@ function Send-Verification($Id, [long]$Cursor) {
 }
 
 ${queryScratch ? QUERY_CREATION_SCRIPT : ""}
+${queryScratch ? QUERY_IMAGE_SECURITY : ""}
 
 function Invoke-Operation($Request) {
   $operation = $Request['type']
   if (Test-Same $operation 'open') { Open-Anchor $Request }
   elseif (Test-Same $operation 'create-scratch') { Open-Anchor $Request $true }
   elseif (Test-Same $operation 'write-scratch') { Write-Scratch $Request }
+  elseif (Test-Same $operation 'verify-image-source') { Confirm-ImageSourceSecurity $Request }
   elseif (Test-Same $operation 'metadata') { Send-Metadata $Request }
   elseif (Test-Same $operation 'query-name') { Send-NameQuery $Request }
   elseif (Test-Same $operation 'query-routing-name') { Send-NameQuery $Request $true }

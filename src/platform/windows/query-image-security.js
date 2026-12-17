@@ -1,0 +1,63 @@
+export const QUERY_IMAGE_SECURITY = String.raw`
+$ImageOwners = @(
+  'S-1-5-18', # SYSTEM
+  'S-1-5-32-544', # Administrators
+  'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464' # TrustedInstaller
+)
+
+function Test-ImageSourceSecurity($Entry) {
+  # Read the security descriptor through a handle to the same anchored NTFS
+  # object. The original data/ancestry handle remains open without delete sharing.
+  $opened = Open-Native $Entry.parent $Entry.name 0x20080 $ShareAll $ProbeOptions
+  if ($null -eq $opened.handle) { return $false }
+  $out = $Zero
+  $native = $Zero
+  try {
+    if (-not (Test-Identity $Entry (Get-Observation $opened.handle)) -or
+        -not (Test-FinalPath $opened.handle $Entry.path)) { return $false }
+    $out = $Marshal::AllocHGlobal(8)
+    $Marshal::WriteIntPtr($out, $Zero)
+    # SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION.
+    $call = Invoke-Native GetSecurityInfo $opened.handle 1 5 $Zero $Zero $Zero $Zero $out
+    $native = $Marshal::ReadIntPtr($out)
+    if ($call[0] -ne 0 -or $native -eq $Zero) { return $false }
+    $length = (Invoke-Native GetSecurityDescriptorLength $native)[0]
+    if ($length -lt 20 -or $length -gt 65536) { return $false }
+    $bytes = [byte[]]::new($length)
+    $Marshal::Copy($native, $bytes, 0, $length)
+    $security = [Security.AccessControl.RawSecurityDescriptor]::new($bytes, 0)
+    if ($null -eq $security.Owner -or $security.Owner.Value -cnotin $ImageOwners -or
+        $null -eq $security.DiscretionaryAcl) { return $false }
+
+    # GENERIC_ALL/WRITE, DELETE, WRITE_DAC/OWNER, write data/attributes/EA,
+    # and DELETE_CHILD. At the volume root, adding new siblings alone does
+    # not let a principal change or remove an existing bound path component.
+    $mutating = if ($null -eq $Entry.parent) { 0x500d0150 } else { 0x500d0156 }
+    foreach ($ace in $security.DiscretionaryAcl) {
+      if (($ace.AceFlags -band [Security.AccessControl.AceFlags]::InheritOnly) -ne 0) { continue }
+      if ($ace -isnot [Security.AccessControl.CommonAce] -or $ace.IsCallback -or
+          $ace.AceQualifier -notin @('AccessAllowed', 'AccessDenied')) { return $false }
+      if ($ace.AceQualifier -eq 'AccessAllowed' -and
+          ($ace.AccessMask -band $mutating) -ne 0 -and
+          $ace.SecurityIdentifier.Value -cnotin $ImageOwners) { return $false }
+    }
+    return $true
+  } finally {
+    if ($native -ne $Zero) { $null = Invoke-Native LocalFree $native }
+    if ($out -ne $Zero) { $Marshal::FreeHGlobal($out) }
+    Close-Native $opened.handle
+  }
+}
+
+function Confirm-ImageSourceSecurity($Request) {
+  $anchor = Get-Anchor $Request['anchor'] 'file'
+  foreach ($entry in $anchor.chain) {
+    if (-not (Test-ImageSourceSecurity $entry)) {
+      Send-Refusal $Request['id'] 'denied'
+      return
+    }
+    $entry.protectedImageSource = $true
+  }
+  Send-Line ('{"id":' + [string]$Request['id'] + ',"type":"image-source-verified"}')
+}
+`.trim();
