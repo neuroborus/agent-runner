@@ -58,6 +58,8 @@ For maintained Markdown placement and navigation, use
 
 ## Targeted Reviews
 
+For OS-specific production code or APIs that expose native details, use
+[platform-boundaries](../platform-boundaries/SKILL.md).
 For changed structured role/public contracts, use [contract-review](../contract-review/SKILL.md).
 For changed effects or lifecycle ownership, use [effect-review](../effect-review/SKILL.md).
 Apply the relevant procedure within the existing role and gate; these routes do

@@ -33,6 +33,9 @@ under `pipelines/*/docs/` before changing workflow behavior, prompts, review
 resolution, or pipeline CLI contracts.
 Use the [documentation-structure skill](.agents/skills/documentation-structure/SKILL.md)
 before adding, moving or splitting maintained Markdown.
+Use the [platform-boundaries skill](.agents/skills/platform-boundaries/SKILL.md)
+when designing or reviewing OS-specific production behavior, including changes
+to the native sandbox mechanics currently in `src/agents/claude/`.
 Use the product-document rows in `docs/README.md` for current workflow meaning,
 business rules, operator guarantees, and accepted nuances. `RHYTHM.md` records
 meaningful implemented decisions and their rationale; it does not replace a
@@ -308,7 +311,7 @@ All pipelines additionally require:
 | `src/agents/index.js`                         | Public agent-adapter directory boundary                               |
 | `src/agents/registry.js`                      | Frozen source-controlled provider descriptor registry                 |
 | `src/agents/claude/index.js`                  | Public Claude provider boundary                                       |
-| `src/agents/claude/`                          | Private Claude adapter, directory policy, commit, and native sandbox  |
+| `src/agents/claude/`                          | Private Claude protocol, directory policy, commit, and sandbox policy |
 | `src/agents/codex/index.js`                   | Public Codex provider boundary                                        |
 | `src/agents/codex/`                           | Private Codex adapter, transport, commit, and storage implementation  |
 | `src/agents/`                                 | Shared agent contracts, registration, and provider implementations    |

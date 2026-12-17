@@ -26,15 +26,17 @@
 - `src/trusted-validation/index.js`: expose the runner-trusted validation boundary.
 - `src/trusted-validation/`: keep contract normalization, snapshot handling,
   sandbox policy, and exact-command execution owned by that boundary.
-- `src/platform/index.js`: expose the native-platform boundary with static Linux selection.
-- `src/platform/`: keep Linux process facts, owned-process supervision, and
-  trusted-command isolation private to that boundary.
+- `src/platform/`: see [Native Platform](../../../../docs/architecture/runtime-ownership.md#native-platform)
+  for the public boundary, host selection, and adapter ownership.
 - `src/agents/codex/index.js`: expose the Codex provider boundary.
 - `src/agents/codex/`: keep Codex processes, App Server transport, flags,
   parsing, sessions, local commits, and workspace storage private to that provider.
 - `src/agents/claude/index.js`: expose the Claude provider boundary.
-- `src/agents/claude/`: keep Claude Code processes, flags, parsing, sessions,
-  local commits, and native sandbox behavior private to that provider.
+- `src/agents/claude/`: keep the Claude Code protocol, flags, parsing, sessions,
+  directory policy, local commits, and Claude-specific sandbox policy private
+  to that provider. The current implementation also contains Linux sandbox
+  launch, `/proc` inspection, and seccomp mechanics. Apply
+  [platform-boundaries](../../platform-boundaries/SKILL.md) when changing those mechanics.
 - `src/agents/index.js`: expose the agent-adapter directory API.
 - `src/agents/registry.js`: own the frozen source-controlled provider
   descriptors used by configuration, runner construction, source checks,
