@@ -6,7 +6,11 @@ import { win32 } from "node:path";
 
 import { assertComponent, openWindowsQueryFilesystem } from "./filesystem.js";
 import { launchJobProcess, provedNoJobPayload } from "./job-launch.js";
-import { closeQueryCustody, openQueryCustody } from "./query-custody.js";
+import {
+  attachProfileCleanup,
+  closeQueryCustody,
+  openQueryCustody,
+} from "./query-custody.js";
 import { queryEnvironment, queryLiveConfigPaths } from "./query-environment.js";
 import { collectQueryImages } from "./query-images.js";
 import { queryEntryBinding } from "./query-file-binding.js";
@@ -184,6 +188,7 @@ export async function runJob(
   let receipt;
   let bounded;
   let onAbort;
+  let profileFailure;
   try {
     // At custody the child is still suspended. ACL installation may change
     // file observations, so record the sealed digests now and before release.
@@ -214,6 +219,11 @@ export async function runJob(
       result = await Promise.race([completed, ...interrupted]);
     } catch (cause) {
       // Only a pipe failure can yield to the released primary's exit status.
+      if (
+        cause?.code === "ERR_WINDOWS_QUERY_CUSTODY" ||
+        cause?.profileCustody !== undefined
+      )
+        profileFailure = cause;
       if (cause !== failures.transport) throw cause;
       bounded.throwIfAborted();
     }
@@ -229,6 +239,12 @@ export async function runJob(
       custody.closeFailure = cause;
       if (cause?.code === "ERR_WINDOWS_JOB_SETUP" && cause.retirement)
         reconcileFailedRetirement(cause, custody);
+      if (profileFailure !== undefined) {
+        if (custody.uncertain)
+          profileFailure.retirementDiagnostic =
+            "Windows query retirement was not verified.";
+        throw profileFailure;
+      }
       throw cause;
     } finally {
       onAbort?.[Symbol.dispose]();
@@ -308,19 +324,54 @@ export async function withQueryProjection(
         }
       }
     }
+  } catch (cause) {
+    if (cause instanceof Error) primaryFailure ??= cause;
+    throw cause;
   } finally {
+    let projectionSessionClosed = false;
+    let retirementFailure;
     try {
       await session.close();
+      projectionSessionClosed = true;
       if (!custody.uncertain) {
-        await retireProfile?.();
+        try {
+          await retireProfile?.(true);
+        } catch (cause) {
+          if (
+            cause?.code !== "ERR_WINDOWS_QUERY_CUSTODY" ||
+            cause.profileRetired !== true
+          )
+            throw cause;
+          // A timeout still refuses the query, even if shutdown collected
+          // the retirement proof needed for identity-checked scratch cleanup.
+          retirementFailure = cause;
+          if (primaryFailure === undefined) primaryFailure = cause;
+          else attachProfileCleanup(primaryFailure, cause);
+        }
         await removeQueryScratch(entries);
       }
     } catch (cause) {
       custody.cleanupUnproven = true;
+      // The Job host can prove noncreation independently of projection
+      // closure. Keep the projection if its closure failed.
+      if (
+        !projectionSessionClosed &&
+        !custody.uncertain &&
+        custody.receipt?.noncreation === true
+      ) {
+        try {
+          await retireProfile?.(false);
+        } catch (cleanup) {
+          attachProfileCleanup(primaryFailure ?? cause, cleanup);
+        }
+      }
       if (primaryFailure === undefined) throw cause;
+      attachProfileCleanup(primaryFailure, cause);
       primaryFailure.cleanupDiagnostic =
         "Windows query scratch cleanup failed.";
     }
+    if (retirementFailure !== undefined && retirementFailure === primaryFailure)
+      throw retirementFailure;
   }
 }
 
@@ -363,36 +414,35 @@ async function runSealedQuery(
       signal,
     });
   } catch (cause) {
-    if (cause?.code === "ERR_WINDOWS_QUERY_CUSTODY")
+    if (cause?.code === "ERR_WINDOWS_QUERY_CUSTODY" && !cause.profileRetired)
       cause.queryCleanupUnproven = true;
     throw cause;
   }
   let session;
   let authorized = false;
-  let profileRetired = false;
   let primaryFailure;
 
-  async function retireProfile() {
+  async function retireProfile(projectionSessionClosed) {
     if (control.uncertain) throw unavailable();
+    if (ledger.profileRetired) return;
     if (authorized) {
       if (custody.receipt === undefined) throw unavailable();
       await ledger.record("retired", {
         receipt: {
-          projectionSessionClosed: true,
+          projectionSessionClosed,
           primary: custody.receipt,
           control: control.receipt ?? null,
         },
       });
     }
     await ledger.finish();
-    profileRetired = true;
   }
 
   const policyReceipt = (primary) =>
     Object.freeze({
       primary,
       control: control.policyReceipt ?? null,
-      profileRetired,
+      profileRetired: ledger.profileRetired,
     });
 
   async function prepare() {
@@ -555,26 +605,38 @@ async function runSealedQuery(
       await decoy.session.verify();
       decoyBinding = { ...expected, bytes: decoy.bytes.toString("base64") };
     }
-    const packageRoot = win32.dirname(profile.storage.path);
+    const packages = win32.dirname(profile.package.path);
     const shared = new Set([
       profile.userProfile,
       profile.local,
       profile.roaming,
-      packageRoot,
+      packages,
       temp,
       sourceDirectory,
     ]);
     const inventory = [];
+    let foundOwnedPackage = false;
     async function listShared(parent, path) {
       signal?.throwIfAborted();
-      const { entries } = await parent.list();
+      const { entries, stats } = await parent.list();
       if (shared.size + entries.length > 512) throw unavailable();
       const names = entries.map(({ name, ino }) => [name, ino]);
       inventory.push({ parent, names });
-      for (const { name, kind, admissible } of entries) {
+      for (const { name, kind, admissible, ino } of entries) {
         const childPath = win32.join(path, name);
-        if (nativePaths.withinIgnoringCase(profile.storage.path, childPath))
+        if (nativePaths.withinIgnoringCase(profile.package.path, childPath)) {
+          if (
+            foundOwnedPackage ||
+            path !== packages ||
+            !admissible ||
+            kind !== "directory" ||
+            stats.dev !== BigInt(`0x${profile.package.volume}`) ||
+            ino !== BigInt(`0x${profile.package.fileId}`)
+          )
+            throw unavailable();
+          foundOwnedPackage = true;
           continue;
+        }
         if (!admissible || !["file", "directory"].includes(kind))
           throw unavailable();
         shared.add(childPath);
@@ -585,7 +647,8 @@ async function runSealedQuery(
         if (kind === "directory") await listShared(child, childPath);
       }
     }
-    await listShared(await openOutside(packageRoot), packageRoot);
+    await listShared(await openOutside(packages), packages);
+    if (!foundOwnedPackage) throw unavailable();
     if (sharedProbe !== undefined) {
       const { parent, child } = sharedProbe;
       if (
@@ -700,7 +763,12 @@ async function runSealedQuery(
     try {
       session = await openWindowsQueryFilesystem();
     } catch (cause) {
-      await retireProfile();
+      try {
+        await retireProfile(false);
+      } catch (cleanup) {
+        custody.cleanupUnproven = true;
+        attachProfileCleanup(cause, cleanup);
+      }
       throw cause;
     }
     const result = await withQueryProjection(
@@ -727,7 +795,7 @@ async function runSealedQuery(
     );
     return {
       ...result,
-      profileRetired,
+      profileRetired: ledger.profileRetired,
       policyReceipt: policyReceipt(result.policyReceipt),
     };
   } catch (cause) {
@@ -742,7 +810,7 @@ async function runSealedQuery(
       custody.uncertain ||
       control.uncertain ||
       custody.cleanupUnproven ||
-      cause?.code === "ERR_WINDOWS_QUERY_CUSTODY"
+      (cause?.code === "ERR_WINDOWS_QUERY_CUSTODY" && !ledger.profileRetired)
     ) {
       if (cause instanceof Error) cause.queryCleanupUnproven = true;
       else cause = Object.assign(unavailable(), { queryCleanupUnproven: true });
@@ -751,6 +819,8 @@ async function runSealedQuery(
     throw cause;
   } finally {
     await closeQueryCustody(ledger, primaryFailure);
+    if (primaryFailure instanceof Error && ledger.profileRetired)
+      primaryFailure.profileRetired = true;
   }
 }
 

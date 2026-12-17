@@ -30,7 +30,6 @@ ${nativePrelude({
     RegQueryValueExW: ["D", "H", "H", "H", "H", "H", "H"],
   },
   ntdll: {
-    NtCreateKey: ["D", "H", "D", "H", "D", "H", "D", "H"],
     NtQueryKey: ["D", "H", "D", "H", "D", "H"],
     NtDeleteKey: ["D", "H"],
   },
@@ -64,25 +63,31 @@ function Open-Path($Path, $Access, $Share, $Mode = 3, $Security = $Zero) {
 }
 
 function Get-Binding($Handle, $Path, [bool]$Directory) {
-  $length = (Invoke-Native GetFinalPathNameByHandleW $Handle $Buffer 32768 0)[0]
-  if ($length -eq 0 -or $length -gt 32767 -or
+  $call = Invoke-Native GetFinalPathNameByHandleW $Handle $Buffer 32768 0
+  $length = $call[0]
+  if ($length -eq 0) { Stop-NativeProfile $Proof.stage $call[1] }
+  if ($length -gt 32767 -or
       -not (Same-Path ($Marshal::PtrToStringUni($Buffer, $length)) ('\\?\' + $Path))) {
     throw 'Custody final path changed.'
   }
-  if ((Invoke-Native GetVolumeInformationByHandleW $Handle $Zero 0 $Zero $Zero $Zero $Buffer 64)[0] -eq 0 -or
-      $Marshal::PtrToStringUni($Buffer) -cne 'NTFS') { throw 'Custody volume is not NTFS.' }
-  if ((Invoke-Native GetFileInformationByHandleEx $Handle 18 $Buffer 24)[0] -eq 0) { throw 'Custody file ID missing.' }
+  $call = Invoke-Native GetVolumeInformationByHandleW $Handle $Zero 0 $Zero $Zero $Zero $Buffer 64
+  if ($call[0] -eq 0) { Stop-NativeProfile $Proof.stage $call[1] }
+  if ($Marshal::PtrToStringUni($Buffer) -cne 'NTFS') { throw 'Custody volume is not NTFS.' }
+  $call = Invoke-Native GetFileInformationByHandleEx $Handle 18 $Buffer 24
+  if ($call[0] -eq 0) { Stop-NativeProfile $Proof.stage $call[1] }
   $id = [byte[]]::new(16)
   $Marshal::Copy([IntPtr]::Add($Buffer, 8), $id, 0, 16)
   [Array]::Reverse($id)
   $volume = ([BitConverter]::ToUInt64([BitConverter]::GetBytes($Marshal::ReadInt64($Buffer)), 0)).ToString('x16')
-  if ((Invoke-Native GetFileInformationByHandleEx $Handle 0 $Buffer 40)[0] -eq 0) { throw 'Custody metadata missing.' }
+  $call = Invoke-Native GetFileInformationByHandleEx $Handle 0 $Buffer 40
+  if ($call[0] -eq 0) { Stop-NativeProfile $Proof.stage $call[1] }
   $attributes = $Marshal::ReadInt32($Buffer, 32)
   if (($attributes -band 0x400) -ne 0 -or ((($attributes -band 16) -ne 0) -ne $Directory)) {
     throw 'Custody type changed.'
   }
   $creation = $Marshal::ReadInt64($Buffer).ToString()
-  if ((Invoke-Native GetFileInformationByHandleEx $Handle 1 $Buffer 24)[0] -eq 0) { throw 'Custody link count missing.' }
+  $call = Invoke-Native GetFileInformationByHandleEx $Handle 1 $Buffer 24
+  if ($call[0] -eq 0) { Stop-NativeProfile $Proof.stage $call[1] }
   $links = $Marshal::ReadInt32($Buffer, 16)
   if (-not $Directory -and $links -ne 1) { throw 'Custody file is shared.' }
   $kind = if ($Directory) { 'directory' } else { 'data' }
@@ -103,7 +108,7 @@ function Hold-Ancestry([string]$Path) {
     # FILE_LIST_DIRECTORY invokes share checks. Attribute-only handles
     # would permit rename despite omitting FILE_SHARE_DELETE.
     $call = Open-Path $prefix 0x81 3
-    if ($call[0] -eq [IntPtr](-1)) { throw 'Custody parent is unavailable.' }
+    if ($call[0] -eq [IntPtr](-1)) { Stop-NativeProfile $Proof.stage $call[1] }
     $Held[$prefix] = $call[0]
     $null = Get-Binding $call[0] $prefix $true
   }
@@ -131,7 +136,9 @@ function Open-Journal($Path) {
       if ($call[0] -ne [IntPtr](-1)) { $created = $true; break }
       if ($call[1] -in @(80, 183)) { $call = Open-Path $Path 0xC0020000L 0 }
       if ($call[0] -ne [IntPtr](-1)) { break }
-      if ($call[1] -ne 32 -or $deadline.ElapsedMilliseconds -gt 60000) { throw 'Profile custody is unavailable.' }
+      if ($call[1] -ne 32 -or $deadline.ElapsedMilliseconds -gt 60000) {
+        Stop-NativeProfile 'profile-journal' $call[1]
+      }
       [Threading.Thread]::Sleep(50)
     } while ($true)
   } finally {
@@ -159,6 +166,7 @@ function Open-Journal($Path) {
 }
 
 function Write-Record($Record) {
+  $Proof.stage = 'profile-journal'
   $bytes = $Encoding.GetBytes((ConvertTo-Json -Compress -Depth 16 -InputObject $Record) + [char]10)
   if ($bytes.Length -gt 32768 -or $Journal.Length + $bytes.Length -gt 524288) { throw 'Profile custody record is too large.' }
   $Journal.Position = $Journal.Length
@@ -202,7 +210,7 @@ function Read-Record {
 function Test-LaunchRetired($Evidence, $Primary, [bool]$Control) {
   if ($null -eq $Evidence) { return $false }
   if ($Evidence.PSObject.Properties.Name -ccontains 'noncreation') {
-    return ($null -eq $Primary -and $Evidence.noncreation -eq $true)
+    return ($null -eq $Primary -and $Evidence.noncreation -is [bool] -and $Evidence.noncreation)
   }
   $members = @($Evidence.members)
   return ($Evidence.activeProcesses -eq 0 -and $Evidence.totalProcesses -eq 1 -and
@@ -213,11 +221,17 @@ function Test-LaunchRetired($Evidence, $Primary, [bool]$Control) {
 }
 
 function Assert-LaunchRetired($Launch, $Receipt) {
-  if ($Receipt.projectionSessionClosed -ne $true -or
+  # With no created primary and no control authorization, the projection
+  # session can remain unresolved without affecting profile retirement.
+  $noncreation = ($null -eq $Launch.control -and $null -eq $Receipt.control -and
+    $null -ne $Receipt.primary -and $Receipt.primary.PSObject.Properties.Name -ccontains 'noncreation')
+  if ($Receipt.projectionSessionClosed -isnot [bool] -or
+      (-not $Receipt.projectionSessionClosed -and -not $noncreation) -or
       -not (Test-LaunchRetired $Receipt.primary $Launch.primary $false) -or
       ($null -ne $Launch.control -and -not (Test-LaunchRetired $Receipt.control $null $true))) {
     throw 'Durable launch retirement evidence is incomplete.'
   }
+  return $noncreation
 }
 
 function Invoke-Profile($Operation, $Name) {
@@ -232,10 +246,8 @@ function Invoke-Profile($Operation, $Name) {
     }
     $ptr = $Marshal::ReadIntPtr($Out)
     try {
-      if ($call[0] -ne 0 -or $ptr -eq $Zero) {
-        Send @{ type = 'refused'; stage = $Operation; status = $call[0] }
-        throw 'Profile native operation refused.'
-      }
+      if ($call[0] -ne 0) { Stop-NativeProfile $Operation $call[0] }
+      if ($ptr -eq $Zero) { throw 'Profile native operation returned no SID.' }
       return ([Security.Principal.SecurityIdentifier]::new($ptr)).Value
     } finally { if ($ptr -ne $Zero) { $null = Invoke-Native FreeSid $ptr } }
   } finally { $Marshal::FreeHGlobal($text) }
@@ -244,7 +256,7 @@ function Invoke-Profile($Operation, $Name) {
 function Get-RegistryBinding($Key) {
   $handle = $Key.Handle.DangerousGetHandle()
   $call = Invoke-Native NtQueryKey $handle 3 $Buffer 4096 $Out
-  if ($call[0] -ne 0) { Stop-NativeProfile 'profile-key' $call[0] }
+  if ($call[0] -ne 0) { Stop-NativeProfile $Proof.stage $call[0] }
   $size = $Marshal::ReadInt32($Buffer)
   if ($size -le 0 -or $size -gt 4092 -or $size % 2 -ne 0) { throw 'Invalid profile key name.' }
   $name = $Marshal::PtrToStringUni([IntPtr]::Add($Buffer, 4), $size / 2)
@@ -252,7 +264,8 @@ function Get-RegistryBinding($Key) {
 }
 
 function Stop-NativeProfile($Stage, [uint32]$Status) {
-  Send @{ type = 'refused'; stage = $Stage; status = $Status }
+  $Proof.stage = $Stage
+  $Proof.status = $Status
   throw 'Profile native operation refused.'
 }
 
@@ -264,13 +277,13 @@ function Open-ProfileKey($Path, [uint32]$Rights = 0x20019) {
     # prove absence. A link at an owned name is present and ambiguous.
     $call = Invoke-Native RegOpenKeyExW ([IntPtr](-2147483647)) $name 8 $Rights $Out
     if ($call[0] -in @(2, 3)) { return $null }
-    if ($call[0] -ne 0) { Stop-NativeProfile 'profile-key-open' $call[0] }
+    if ($call[0] -ne 0) { Stop-NativeProfile $Proof.stage $call[0] }
     $handle = [Microsoft.Win32.SafeHandles.SafeRegistryHandle]::new($Marshal::ReadIntPtr($Out), $true)
     try {
       $Marshal::WriteInt32($Buffer, 4, 0)
       $call = Invoke-Native RegQueryValueExW ($handle.DangerousGetHandle()) $linkValue $Zero $Buffer $Zero ([IntPtr]::Add($Buffer, 4))
       if ($call[0] -eq 0 -and $Marshal::ReadInt32($Buffer) -eq 6) { throw 'Profile key is a registry link.' }
-      if ($call[0] -notin @(0, 2)) { Stop-NativeProfile 'profile-key-open' $call[0] }
+      if ($call[0] -notin @(0, 2)) { Stop-NativeProfile $Proof.stage $call[0] }
       return [Microsoft.Win32.RegistryKey]::FromHandle($handle)
     } catch { $handle.Dispose(); throw }
   } finally {
@@ -279,42 +292,56 @@ function Open-ProfileKey($Path, [uint32]$Rights = 0x20019) {
   }
 }
 
-function Get-ProfileEvidence($Record, [bool]$RetainMapping = $false) {
+function Get-ProfileKeyEvidence($Key, $Kind) {
+  $binding = Get-RegistryBinding $Key
+  # Query the live key as well as its native name. A deleted key handle can
+  # still have a name, which must not let a replacement satisfy custody.
+  # KeyFullInformation includes the last-write FILETIME and child counts.
+  $call = Invoke-Native NtQueryKey ($Key.Handle.DangerousGetHandle()) 2 $Buffer 4096 $Out
+  if ($call[0] -ne 0) { Stop-NativeProfile $Proof.stage $call[0] }
+  if ($Marshal::ReadInt32($Out) -lt 44) { throw 'Profile key information is incomplete.' }
+  $binding['lastWrite'] = $Marshal::ReadInt64($Buffer).ToString()
+  $binding['subkeys'] = $Marshal::ReadInt32($Buffer, 20)
+  if ($Kind -ceq 'mapping') {
+    $binding['display'] = $Key.GetValue('DisplayName', $null, 'DoNotExpandEnvironmentNames')
+    $binding['moniker'] = $Key.GetValue('Moniker', $null, 'DoNotExpandEnvironmentNames')
+  } else {
+    $binding['values'] = $Marshal::ReadInt32($Buffer, 32)
+  }
+  return $binding
+}
+
+function Get-ProfileEvidence($Record, [bool]$Retain = $false) {
   $keys = [ordered]@{}
   $locations = [ordered]@{
     mapping = 'Mappings\' + $Record.sid
+    'registry-name' = 'Storage\' + $Record.name
+    'registry-children' = 'Storage\' + $Record.name + '\Children'
     registry = 'Storage\' + $Record.sid
-    registryByName = 'Storage\' + $Record.name
   }
   foreach ($kind in $locations.Keys) {
+    $Proof.stage = 'profile-' + $kind
     $path = '${APP_CONTAINER_KEY}\' + $locations[$kind]
-    # Storage observed by name is read-only evidence. Only the handle
-    # returned by exclusive creation can enter custody for that key.
-    $retain = $RetainMapping -and $kind -ceq 'mapping'
-    $rights = if ($retain) { 0x30019 } else { 0x20019 }
+    # The measured registration does not create a SID-keyed storage leaf.
+    # A key found there cannot become owned through observation.
+    $retainKey = $Retain -and $kind -cne 'registry'
+    $rights = if ($retainKey) { 0x30019 } else { 0x20019 }
     $key = Open-ProfileKey $path $rights
     if ($null -eq $key) { continue }
     try {
-      $keys[$kind] = Get-RegistryBinding $key
-      if ($kind -ceq 'mapping') {
-        $keys[$kind].display = $key.GetValue('DisplayName')
-        $keys[$kind].moniker = $key.GetValue('Moniker')
-      }
+      $keys[$kind] = Get-ProfileKeyEvidence $key $kind
       if ($OwnedKeys.ContainsKey($kind)) {
-        $heldKey = $OwnedKeys[$kind]
-        # Query this object directly as well. A new key at the same name must
-        # not mask a deleted handle whose native name is still available.
-        $null = $heldKey.SubKeyCount
-        $held = Get-RegistryBinding $heldKey
-        if (-not (Same-Path $held.path $keys[$kind].path)) { throw 'Retained profile key changed.' }
-        if ($kind -ceq 'mapping' -and ($heldKey.GetValue('DisplayName') -cne $keys[$kind].display -or
-            $heldKey.GetValue('Moniker') -cne $keys[$kind].moniker)) { throw 'Retained profile mapping changed.' }
-      } elseif ($retain) {
-        $OwnedKeys['mapping'] = $key
+        $held = Get-ProfileKeyEvidence $OwnedKeys[$kind] $kind
+        if ((ConvertTo-Json -Compress $held) -cne (ConvertTo-Json -Compress $keys[$kind])) {
+          throw 'Retained profile key changed.'
+        }
+      } elseif ($retainKey) {
+        $OwnedKeys[$kind] = $key
         $key = $null
       }
     } finally { if ($null -ne $key) { $key.Dispose() } }
   }
+  $Proof.stage = 'profile-package'
   $folders = [ordered]@{}
   foreach ($leaf in @($Record.name, $Record.sid)) {
     $path = [IO.Path]::Combine($Local, 'Packages', $leaf)
@@ -333,117 +360,86 @@ function Test-Absent($Evidence) {
   return ($Evidence.keys.Count -eq 0 -and $Evidence.folders.Count -eq 0)
 }
 
-function Get-StorageKeyName($Mapping) {
+function Assert-RegistryLayout($Record, $Keys) {
+  $Proof.stage = 'profile-mapping'
+  $mapping = $Keys['mapping']
+  if ($null -eq $mapping -or $mapping.display -isnot [string] -or $mapping.moniker -isnot [string] -or
+      $mapping.display -cne $Record.name -or $mapping.moniker -cne $Record.name -or $mapping.subkeys -ne 0) {
+    throw 'Per-user profile mapping is unproved.'
+  }
   $relative = '${APP_CONTAINER_KEY}'
   $root = '\REGISTRY\USER\' + $Account.Value
-  $classAlias = $root + '_Classes\' + $relative.Substring('Software\Classes\'.Length)
-  $classKey = $root + '\' + $relative
-  $mapping = '\Mappings\' + $Mapping.sid
-  foreach ($prefix in @($classAlias, $classKey)) {
-    if (Same-Path $Mapping.path ($prefix + $mapping)) { return ($prefix + '\Storage\' + $Mapping.sid) }
+  $suffix = '\Mappings\' + $Record.sid
+  $accountPaths = @(($root + '_Classes\' + $relative.Substring('Software\Classes\'.Length)),
+    ($root + '\' + $relative))
+  if (-not ($accountPaths | Where-Object { Same-Path $mapping.path ($_ + $suffix) })) {
+    throw 'Profile registry mapping is outside the bound account.'
   }
-  throw 'Profile registry mapping is outside the bound account.'
+  $namePath = $mapping.path.Substring(0, $mapping.path.Length - $suffix.Length) + '\Storage\' + $Record.name
+  $Proof.stage = 'profile-registry-name'
+  if ($null -eq $Keys['registry-name'] -or -not (Same-Path $Keys['registry-name'].path $namePath) -or
+      $Keys['registry-name'].subkeys -ne 1 -or $Keys['registry-name'].values -ne 0) {
+    throw 'Profile name-keyed storage is unproved.'
+  }
+  $Proof.stage = 'profile-registry-children'
+  if ($null -eq $Keys['registry-children'] -or -not (Same-Path $Keys['registry-children'].path ($namePath + '\Children')) -or
+      $Keys['registry-children'].subkeys -ne 0 -or $Keys['registry-children'].values -ne 0) {
+    throw 'Profile storage Children key is unproved.'
+  }
+  $Proof.stage = 'profile-registry'
+  if ($Keys.Contains('registry')) { throw 'Profile SID-keyed storage has no creation proof.' }
 }
 
-function New-OwnedRegistryStorage($Record) {
-  $path = Get-StorageKeyName $Record.evidence.keys.mapping
-  $parentPath = $path.Substring(0, $path.LastIndexOf('\'))
-  $parent = Open-ProfileKey '${APP_CONTAINER_KEY}\Storage' 0x2001d
-  if ($null -eq $parent) { throw 'Profile registry storage parent is missing.' }
-  $object = $Zero
-  $name = $Zero
-  $security = $Zero
+function Assert-ProfileFolder($Sid, $Application) {
+  $Proof.stage = 'profile-folder'
+  $text = $Marshal::StringToHGlobalUni($Sid)
   try {
-    if (-not (Same-Path (Get-RegistryBinding $parent).path $parentPath)) {
-      throw 'Profile registry storage parent changed.'
-    }
-    # Grant query/set to this package, under its account, on this key only.
-    # OWNER RIGHTS suppresses implicit owner grants and the label permits
-    # the Low package to use this private key without elevating its token.
-    $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new(
-      "O:$($Account.Value)D:P(A;;KA;;;$($Account.Value))(A;;RC;;;OW)(A;;0x3;;;$($Record.sid))S:(ML;;NW;;;LW)")
-    $bytes = [byte[]]::new($descriptor.BinaryLength)
-    $descriptor.GetBinaryForm($bytes, 0)
-    $security = $Marshal::AllocHGlobal($bytes.Length)
-    $Marshal::Copy($bytes, 0, $security, $bytes.Length)
-
-    # x64 OBJECT_ATTRIBUTES (48), UNICODE_STRING (16), and disposition (4).
-    $object = $Marshal::AllocHGlobal(68)
-    $Marshal::Copy([byte[]]::new(68), 0, $object, 68)
-    $unicode = [IntPtr]::Add($object, 48)
-    $disposition = [IntPtr]::Add($object, 64)
-    $name = $Marshal::StringToHGlobalUni($Record.sid)
-    $length = $Record.sid.Length * 2
-    $Marshal::WriteInt16($unicode, 0, [int16]$length)
-    $Marshal::WriteInt16($unicode, 2, [int16]($length + 2))
-    $Marshal::WriteIntPtr($unicode, 8, $name)
-    $Marshal::WriteInt32($object, 0, 48)
-    $Marshal::WriteIntPtr($object, 8, $parent.Handle.DangerousGetHandle())
-    $Marshal::WriteIntPtr($object, 16, $unicode)
-    # OBJ_DONT_REPARSE | OBJ_OPENLINK | OBJ_CASE_INSENSITIVE.
-    $Marshal::WriteInt32($object, 24, 0x1140)
-    $Marshal::WriteIntPtr($object, 32, $security)
-
-    $call = Invoke-Native NtCreateKey $Out 0x30019 $object 0 $Zero 0 $disposition
-    if ($call[0] -ne 0) { Stop-NativeProfile 'profile-key-create' $call[0] }
-    $handle = [Microsoft.Win32.SafeHandles.SafeRegistryHandle]::new($Marshal::ReadIntPtr($Out), $true)
-    try {
-      # REG_CREATED_NEW_KEY. A successful open of an existing key supplies
-      # no ownership. Keep only the handle returned by exclusive creation.
-      if ($Marshal::ReadInt32($disposition) -ne 1) { throw 'Profile registry storage already exists.' }
-      $key = [Microsoft.Win32.RegistryKey]::FromHandle($handle)
-      $binding = Get-RegistryBinding $key
-      if (-not (Same-Path $binding.path $path)) { throw 'Created profile registry storage path changed.' }
-      $OwnedKeys['registry'] = $key
-      $handle = $null
-      return $binding
-    } finally { if ($null -ne $handle) { $handle.Dispose() } }
-  } finally {
-    if ($security -ne $Zero) { $Marshal::FreeHGlobal($security) }
-    if ($name -ne $Zero) { $Marshal::FreeHGlobal($name) }
-    if ($object -ne $Zero) { $Marshal::FreeHGlobal($object) }
-    $parent.Dispose()
-  }
-}
-
-function Bind-Profile($Record, [bool]$RetainMapping = $false) {
-  $evidence = Get-ProfileEvidence $Record $RetainMapping
-  if (-not $evidence.keys.Contains('mapping') -or $evidence.keys.Contains('registryByName') -or
-      $evidence.keys.mapping.display -cne $Record.name -or
-      -not (Same-Path $evidence.keys.mapping.moniker $Record.name) -or $evidence.folders.Count -ne 1) {
-    throw 'Per-user profile mapping or storage is unproved.'
-  }
-  $evidence.keys.mapping['sid'] = $Record.sid
-  $registry = Get-StorageKeyName $evidence.keys.mapping
-  if ($evidence.keys.Contains('registry') -and -not (Same-Path $evidence.keys.registry.path $registry)) {
-    throw 'Profile storage registry key is not private.'
-  }
-
-  $sid = $Marshal::StringToHGlobalUni($Record.sid)
-  try {
-    $call = Invoke-Native GetAppContainerFolderPath $sid $Out
+    $Marshal::WriteIntPtr($Out, $Zero)
+    $call = Invoke-Native GetAppContainerFolderPath $text $Out
     if ($call[0] -ne 0) { Stop-NativeProfile 'profile-folder' $call[0] }
     $pointer = $Marshal::ReadIntPtr($Out)
-    try { $path = $Marshal::PtrToStringUni($pointer) }
-    finally { $null = Invoke-Native CoTaskMemFree $pointer }
-  } finally { $Marshal::FreeHGlobal($sid) }
-  $storage = @($evidence.folders.Values)[0]
-  if (-not (Same-Path $path $storage.path)) { throw 'Profile folder does not match the owned allocation.' }
-  if ($null -ne $Record.evidence -and $Record.evidence.Contains('storageChildren')) {
-    $evidence['registrationWindow'] = $Record.evidence.registrationWindow
-    $evidence['storageChildren'] = $Record.evidence.storageChildren
-  }
-  return $evidence
+    try {
+      if ($pointer -eq $Zero) { throw 'Profile API returned no folder.' }
+      $path = $Marshal::PtrToStringUni($pointer)
+    } finally { $null = Invoke-Native CoTaskMemFree $pointer }
+  } finally { $Marshal::FreeHGlobal($text) }
+  if (-not (Same-Path $path $Application.path)) { throw 'Profile folder does not name the owned AC directory.' }
+
+  # Resolve the returned spelling without following a reparse leaf. The
+  # original AC handle still prevents deletion and must be shared for DELETE.
+  $call = Open-Path $path 0x80 7
+  if ($call[0] -eq [IntPtr](-1)) { Stop-NativeProfile $Proof.stage $call[1] }
+  try {
+    $bound = Get-Binding $call[0] $path $true
+    if ($bound.volume -cne $Application.volume -or $bound.fileId -cne $Application.fileId) {
+      throw 'Profile folder does not identify the owned AC directory.'
+    }
+  } finally { Close-Native $call[0] }
 }
 
 function Assert-ProfileEvidence($Record) {
-  $current = ConvertTo-Json -InputObject (Bind-Profile $Record) -Compress -Depth 10
-  if ($current -cne (ConvertTo-Json -InputObject $Record.evidence -Compress -Depth 10)) {
-    throw 'Profile registration evidence changed.'
+  $current = Get-ProfileEvidence $Record
+  Assert-RegistryLayout $Record $current.keys
+  foreach ($kind in $OwnedKeys.Keys) {
+    $Proof.stage = 'profile-' + $kind
+    if ((ConvertTo-Json -Compress $current.keys[$kind]) -cne
+        (ConvertTo-Json -Compress $Record.evidence.keys[$kind])) { throw 'Profile registry evidence changed.' }
   }
+  $Proof.stage = 'profile-package'
+  $bound = Get-Binding $Owned.storage $storage.path $true
+  if ($current.folders.Count -ne 1 -or
+      (ConvertTo-Json -Compress $current.folders[$Record.name]) -cne (ConvertTo-Json -Compress $storage) -or
+      (ConvertTo-Json -Compress $bound) -cne (ConvertTo-Json -Compress $storage)) {
+    throw 'Profile package binding changed.'
+  }
+  $Proof.stage = 'profile-inventory'
+  $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+  Collect-StorageChildren $Owned.storage $storage.path $Children $seen $false
+  if ($seen.Count -ne $Children.Count) { throw 'Profile storage registration inventory changed.' }
 }
 
 function Clear-ProfileJournal {
+  $Proof.stage = 'profile-journal'
   $Journal.SetLength($Header.Length)
   $Journal.Flush($true)
 }
@@ -482,6 +478,9 @@ function Collect-StorageChildren($Parent, $Path, $Children, $Seen, [bool]$Initia
           if ($Seen.Contains($child)) { throw 'Profile storage child name was duplicated.' }
           $Seen.Add($child)
           if ($Initial) {
+            if (-not $directory -or $child -cnotin $initialDirectories) {
+              throw 'Profile storage has an unexpected initial descendant.'
+            }
             $call = Open-Path $child 0x10081 3
             if ($call[0] -eq [IntPtr](-1)) { Stop-NativeProfile 'storage-open' $call[1] }
             $Children.Add($child, @{ handle = $call[0]; binding = $null })
@@ -524,39 +523,35 @@ function Remove-Profile($Record) {
   # Once continuous registry custody has been lost, a name or timestamp
   # cannot prove ownership of a remaining key. Recovery may settle only a
   # recorded deletion with no surviving resources.
+  $Proof.stage = 'profile-retirement'
   if ($Owned.storage -eq $Zero -or -not $OwnedKeys.ContainsKey('mapping') -or
-      -not $OwnedKeys.ContainsKey('registry')) {
-    if ($Record.phase -ceq 'deleting' -and (Test-Absent (Get-ProfileEvidence $Record))) {
-      Clear-ProfileJournal
-      return
+      -not $OwnedKeys.ContainsKey('registry-name') -or -not $OwnedKeys.ContainsKey('registry-children')) {
+    if ($Record.phase -ceq 'deleting') {
+      $remaining = Get-ProfileEvidence $Record
+      $Proof.stage = 'profile-retirement'
+      if (Test-Absent $remaining) {
+        Clear-ProfileJournal
+        return
+      }
     }
     throw 'Profile deletion lacks continuous object custody.'
   }
   Assert-ProfileEvidence $Record
-  $current = Get-Binding $Owned.storage $storage.path $true
-  if ((ConvertTo-Json -Compress $current) -cne (ConvertTo-Json -Compress $storage)) {
-    throw 'Profile resources changed; retained for reconciliation.'
-  }
-  foreach ($key in $OwnedKeys.Values) {
-    if ($key.SubKeyCount -ne 0) { throw 'Profile registry contains unowned child keys.' }
-  }
-
-  $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-  Collect-StorageChildren $Owned.storage $storage.path $Children $seen $false
-  if ($seen.Count -ne $Children.Count) { throw 'Profile storage registration inventory changed.' }
   $children = @($Children.Values)
   try {
     $Record.phase = 'deleting'
     Write-Record $Record
     # Delete the bound key objects and storage handles. None of the native
     # deletion calls reopen a profile, registry key or file by name.
-    foreach ($kind in @('registry', 'mapping')) {
+    $Proof.stage = 'registry-delete'
+    foreach ($kind in @('registry-children', 'registry-name', 'mapping')) {
       $key = $OwnedKeys[$kind]
       $call = Invoke-Native NtDeleteKey ($key.Handle.DangerousGetHandle())
       if ($call[0] -ne 0) { Stop-NativeProfile 'registry-delete' $call[0] }
       $key.Dispose()
       $OwnedKeys.Remove($kind)
     }
+    $Proof.stage = 'storage-delete'
     for ($i = $children.Count - 1; $i -ge 0; $i--) {
       Set-StorageDisposition $children[$i].handle
       $call = Invoke-Native CloseHandle $children[$i].handle
@@ -568,7 +563,9 @@ function Remove-Profile($Record) {
     $Owned.storage = $Zero
     if ($call[0] -eq 0) { Stop-NativeProfile 'storage-close' $call[1] }
   } finally { Close-StorageChildren }
-  if (-not (Test-Absent (Get-ProfileEvidence $Record))) { throw 'Profile retirement unverified.' }
+  $remaining = Get-ProfileEvidence $Record
+  $Proof.stage = 'profile-retirement'
+  if (-not (Test-Absent $remaining)) { throw 'Profile retirement unverified.' }
   Clear-ProfileJournal
 }
 
@@ -576,6 +573,8 @@ $Buffer = $Marshal::AllocHGlobal(65536)
 $Out = $Marshal::AllocHGlobal(8)
 $Held = @{}
 $Journal = $null
+$Proof = @{ type = 'refused'; stage = 'profile-account' }
+$canRetireUnlaunched = $false
 $Owned = @{ storage = $Zero }
 $OwnedKeys = @{}
 $Children = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal)
@@ -624,9 +623,11 @@ try {
       throw 'Required exclusion identity changed.'
     }
   }
+  $Proof.stage = 'profile-journal'
   $Journal = Open-Journal $journalPath
   $old = Read-Record
   if ($null -ne $old) {
+    $Proof.stage = 'derive'
     if ($old.sid -cne (Invoke-Profile 'derive' $old.name)) { throw 'Profile SID binding changed.' }
     if ($old.phase -ceq 'registering') {
       if ($null -ne $old.launch -or $null -ne $old.evidence) { throw 'Invalid interrupted registration.' }
@@ -637,8 +638,8 @@ try {
       Clear-ProfileJournal
     } else {
       if ($null -ne $old.launch -and $old.launch.PSObject.Properties.Name -ccontains 'retirement') {
-        # The closed exchange and held session were already recorded.
-        Assert-LaunchRetired $old.launch $old.launch.retirement
+        # The retirement proof was already recorded.
+        $null = Assert-LaunchRetired $old.launch $old.launch.retirement
         $old.launch = $null
         Write-Record $old
       }
@@ -647,28 +648,42 @@ try {
     }
   }
 
+  $Proof.stage = 'profile-protocol'
   Send @{ type = 'locked' }
   $next = $Reader.ReadLine()
   if ($null -eq $next) { $State.code = 0; return }
   if ($next -cne '{"type":"register"}') { throw 'Profile registration was not authorized.' }
 
+  $Proof.stage = 'derive'
   $sid = Invoke-Profile 'derive' $request.name
   $record = [pscustomobject][ordered]@{
     version = 1; name = $request.name; sid = $sid; account = $Account.Value; local = $Local
     localBinding = $LocalBinding; priorAbsent = $true; phase = 'registering'; evidence = $null; launch = $null
   }
-  if (-not (Test-Absent (Get-ProfileEvidence $record))) { throw 'Profile already exists.' }
-  # Registration intent also covers exclusive allocation of this SID's
-  # storage leaf under the verified per-user registry parent.
+  $prior = Get-ProfileEvidence $record
+  $Proof.stage = 'profile-prior-absence'
+  if (-not (Test-Absent $prior)) { throw 'Profile already exists.' }
   Write-Record $record
+  $Proof.stage = 'register'
   $registrationStart = [DateTime]::UtcNow.ToFileTimeUtc()
   if ((Invoke-Profile 'register' $record.name) -cne $sid) { throw 'Registered profile SID does not match.' }
   $registrationEnd = [DateTime]::UtcNow.ToFileTimeUtc()
-  $record.evidence = Bind-Profile $record $true
-  if ($record.evidence.keys.Contains('registry')) {
-    throw 'Observed profile registry storage lacks creation provenance.'
+  # Prior absence and the successful exact registration grant custody only
+  # after the account paths, measured layout and retained objects agree.
+  $record.evidence = Get-ProfileEvidence $record $true
+  Assert-RegistryLayout $record $record.evidence.keys
+  foreach ($kind in $OwnedKeys.Keys) {
+    $Proof.stage = 'profile-' + $kind
+    $lastWrite = [long]$record.evidence.keys[$kind].lastWrite
+    if ($lastWrite -lt $registrationStart -or $lastWrite -gt $registrationEnd) {
+      throw 'Profile key lacks registration provenance.'
+    }
   }
-  $storage = @($record.evidence.folders.Values)[0]
+  $Proof.stage = 'profile-package'
+  $storage = $record.evidence.folders[$record.name]
+  if ($record.evidence.folders.Count -ne 1 -or $null -eq $storage -or $storage.volume -cne $LocalBinding.volume) {
+    throw 'Profile package root is unproved.'
+  }
   if ([long]$storage.creationTime -lt $registrationStart -or [long]$storage.creationTime -gt $registrationEnd) {
     throw 'Profile storage lacks registration provenance.'
   }
@@ -679,28 +694,39 @@ try {
   if ((ConvertTo-Json -Compress $current) -cne (ConvertTo-Json -Compress $storage)) {
     throw 'Profile storage custody changed.'
   }
-  # A sealed read-only query has no authority to allocate file descendants.
-  # Retain exactly the OS-created objects observed immediately after registration.
+  $Proof.stage = 'profile-inventory'
+  $applicationPath = [IO.Path]::Combine($storage.path, 'AC')
+  $initialDirectories = @($applicationPath, ($applicationPath + '\INetCache'), ($applicationPath + '\INetCookies'),
+    ($applicationPath + '\INetHistory'), ($applicationPath + '\Temp'))
   $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
   Collect-StorageChildren $Owned.storage $storage.path $Children $seen $true
-  $record.evidence.keys['registry'] = New-OwnedRegistryStorage $record
+  if ($seen.Count -ne $initialDirectories.Count) { throw 'Profile storage inventory is incomplete.' }
+  $application = $Children[$applicationPath].binding
   $record.evidence['registrationWindow'] = @{ start = [string]$registrationStart; end = [string]$registrationEnd }
   $record.evidence['storageChildren'] = @($Children.Values | ForEach-Object { $_.binding })
   Assert-ProfileEvidence $record
   $record.phase = 'registered'
   Write-Record $record
+  $canRetireUnlaunched = $true
+
+  # Path admission supplies no deletion authority.
+  Assert-ProfileFolder $sid $application
+  $Proof.stage = 'profile-protocol'
   Send ([ordered]@{
     type = 'profile'; account = $Account.Value; sid = $sid; local = $Local; roaming = $Roaming
-    userProfile = $UserProfile; storage = $storage
-    registry = Get-StorageKeyName $record.evidence.keys.mapping
+    userProfile = $UserProfile; package = $storage; storage = $application
+    registry = $record.evidence.keys['registry-name'].path
   })
 
   while ($null -ne ($line = $Reader.ReadLine())) {
+    $Proof.stage = 'profile-protocol'
     $message = ConvertFrom-Json $line
     switch -CaseSensitive ($message.type) {
       'authorize' {
         if ($null -ne $record.launch) { throw 'Launch custody already reserved.' }
         Assert-ProfileEvidence $record
+        # A failed journal write could still have persisted launch intent.
+        $canRetireUnlaunched = $false
         $record.launch = [pscustomobject]@{ host = $message.host; primary = $null; control = $null }
         Write-Record $record
       }
@@ -717,17 +743,21 @@ try {
       }
       'retired' {
         if ($null -eq $record.launch) { throw 'No launch custody to settle.' }
-        # The client may send this only after the closed native exchange
-        # and every projection/decoy handle session have settled.
-        Assert-LaunchRetired $record.launch $message.receipt
+        # The closed native exchange is required for every retirement.
+        # Noncreation alone can settle the profile if projection closure fails.
+        $noncreation = Assert-LaunchRetired $record.launch $message.receipt
         Assert-ProfileEvidence $record
         $record.launch | Add-Member -NotePropertyName retirement -NotePropertyValue $message.receipt
         Write-Record $record
         $record.launch = $null
         Write-Record $record
+        # If acknowledgement is lost, EOF can settle this proved noncreation
+        # with the same held handles before they close.
+        $canRetireUnlaunched = $noncreation
       }
       'finish' {
         if ($null -ne $record.launch) { throw 'Profile launch remains unresolved.' }
+        $canRetireUnlaunched = $false
         Remove-Profile $record
         Send @{ type = 'retired' }
         $State.code = 0
@@ -737,6 +767,29 @@ try {
     }
     Send @{ type = 'recorded' }
   }
+  if ($canRetireUnlaunched) {
+    $canRetireUnlaunched = $false
+    Remove-Profile $record
+    Send @{ type = 'prelaunch-retired' }
+    $State.code = 0
+  }
+} catch {
+  if ($canRetireUnlaunched) {
+    $refusal = $Proof.Clone()
+    $Proof.Remove('status')
+    try {
+      Remove-Profile $record
+      $refusal.settlement = 'retired'
+      $State.code = 0
+    } catch {
+      $refusal.settlement = 'unproved'
+      $refusal.cleanup = $Proof
+    }
+    Send $refusal
+    return
+  }
+  Send $Proof
+  throw
 } finally {
   Close-StorageChildren
   foreach ($key in $OwnedKeys.Values) { $key.Dispose() }

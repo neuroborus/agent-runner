@@ -34,6 +34,7 @@ import { resolveWindowsDirectory } from "../../src/platform/windows/process-fact
 import {
   closeQueryCustody,
   openQueryCustody,
+  queryCustodyDetails,
 } from "../../src/platform/windows/query-custody.js";
 import { queryEnvironment } from "../../src/platform/windows/query-environment.js";
 import { removeQueryScratch } from "../../src/platform/windows/query-scratch.js";
@@ -298,6 +299,7 @@ test("sealed queries reconcile native wait failures only with accepted retiremen
           entries: [],
           custody,
           verifyInputs: async () => events.push("verify live inputs"),
+          retireProfile: () => assert.fail("Projection session is still held."),
         },
         async () => () =>
           runJob(
@@ -479,7 +481,7 @@ test("sealed query custody retains inputs after authorization without a native r
   assert.deepEqual(events, ["close inputs"]);
 
   const profile = { sid: "S-1-15-2-1-2-3-4-5-6-7" };
-  const makeLaunch = (terminal) => {
+  const makeLaunch = (terminal, authorizeCreation = async () => {}) => {
     const fake = createFakeJobHost((command, reply, finish) => {
       if (command === null) {
         const { pid, build, bootSequence, creationTime } = custodyFrame(
@@ -499,7 +501,7 @@ test("sealed query custody retains inputs after authorization without a native r
         env: {},
         streams: true,
         restriction: { profile, control: false },
-        authorizeCreation: async () => {},
+        authorizeCreation,
         spawn: fake.spawn,
         connect: createFakeConnector().connect,
       });
@@ -550,10 +552,117 @@ test("sealed query custody retains inputs after authorization without a native r
       error.retirement === undefined &&
       !provedNoJobPayload(error),
   );
+
+  await assert.rejects(
+    makeLaunch(
+      () => assert.fail("Custody refusal must withhold confirmation."),
+      async () => {
+        throw Object.assign(new Error("Private custody refusal."), {
+          code: "ERR_WINDOWS_QUERY_CUSTODY",
+          stage: "recorded",
+          profileRefusal: {
+            stage: "profile-registry-children",
+            nativeStatus: 0xc0000022,
+            path: "C:\\private",
+          },
+          profileCleanup: {
+            stage: "registry-delete",
+            nativeStatus: 0xc000017c,
+            path: "C:\\private",
+          },
+        });
+      },
+    ),
+    (error) => {
+      assert.equal(provedNoJobPayload(error), true);
+      assert.deepEqual(error.profileCustody, {
+        stage: "recorded",
+        refusal: {
+          stage: "profile-registry-children",
+          nativeStatus: 0xc0000022,
+        },
+        cleanup: { stage: "registry-delete", nativeStatus: 0xc000017c },
+      });
+      assert.equal(error.cause, undefined);
+      return true;
+    },
+  );
+
+  for (const [stage, status, disposition] of [
+    ["query-storage-binding", 0, "mismatch"],
+    ["query-storage-open", 5, "native-refusal"],
+    ["query-storage-open", 0, "native-refusal"],
+  ]) {
+    await assert.rejects(
+      makeLaunch((_, finish) =>
+        finish(
+          line({
+            type: "failed",
+            stage,
+            error: status,
+            retirement: unreleasedReceipt,
+          }),
+        ),
+      ),
+      {
+        code: "ERR_WINDOWS_JOB_SETUP",
+        stage,
+        error: status,
+        policyDisposition: disposition,
+      },
+    );
+  }
+
+  const noncreation = makeLaunch((_, finish) =>
+    finish(line({ type: "refused", stage: "query-create", error: 5 })),
+  );
+  const noPayloadCustody = { uncertain: false };
+  const profileRetirement = [];
+  await assert.rejects(
+    withQueryProjection(
+      {
+        session: {
+          verify: async () => {},
+          async close() {
+            throw new Error("Unproved projection closure.");
+          },
+        },
+        entries: [],
+        custody: noPayloadCustody,
+        verifyInputs: async () => {},
+        async retireProfile(projectionSessionClosed) {
+          profileRetirement.push({
+            projectionSessionClosed,
+            receipt: noPayloadCustody.receipt,
+          });
+        },
+      },
+      async () => () =>
+        runJob(
+          "tool.exe",
+          [],
+          {},
+          {
+            input: "",
+            maxOutput: 512,
+            custody: noPayloadCustody,
+            launch: () => noncreation,
+          },
+        ),
+    ),
+    (error) =>
+      setupFailure("query-create")(error) &&
+      error.error === 5 &&
+      provedNoJobPayload(error),
+  );
+  assert.deepEqual(profileRetirement, [
+    { projectionSessionClosed: false, receipt: { noncreation: true } },
+  ]);
+  assert.equal(noPayloadCustody.cleanupUnproven, true);
 });
 
 test("custody entry can settle a flushed registration intent only after absence", async () => {
-  const createFailure = { stage: "profile-key-create", status: 0xc0000022 };
+  const createFailure = { stage: "register", status: 0x80070005 };
   for (const { absent, registerFailure } of [
     { absent: true },
     { absent: false },
@@ -574,7 +683,7 @@ test("custody entry can settle a flushed registration intent only after absence"
         const response = {
           open:
             absent === null
-              ? { type: "refused", stage: "profile-key-open", status: 5 }
+              ? { type: "refused", stage: "profile-mapping", status: 5 }
               : { type: "registration-pending", absent },
           "settle-registration": { type: "locked" },
           register:
@@ -617,11 +726,138 @@ test("custody entry can settle a flushed registration intent only after absence"
       await assert.rejects(admitted, {
         code: "ERR_WINDOWS_QUERY_CUSTODY",
         ...(absent === null
-          ? { stage: "profile-key-open", nativeStatus: 5 }
+          ? { stage: "profile-mapping", nativeStatus: 5 }
           : { stage: "registration-recovery" }),
       });
       assert.deepEqual(commands, ["open"]);
     }
+  }
+});
+
+test("prelaunch profile settlement requires a receipt and clean host closure", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const cleanup = { stage: "registry-delete", status: 0xc0000022 };
+  const settledRefusal = { settlement: "retired", status: 0x80070005 };
+  for (const {
+    folderRefusal,
+    eofReply,
+    duplicate,
+    late,
+    exitCode,
+    retired,
+  } of [
+    { eofReply: { type: "prelaunch-retired" }, exitCode: 0, retired: true },
+    { exitCode: 0 },
+    { eofReply: { type: "refused", ...cleanup }, exitCode: 2 },
+    { folderRefusal: { settlement: "retired" }, exitCode: 0, retired: true },
+    { folderRefusal: { settlement: "retired" }, duplicate: true, exitCode: 0 },
+    { folderRefusal: { settlement: "retired" }, exitCode: 2 },
+    {
+      folderRefusal: { settlement: "unproved", status: 0x80070005, cleanup },
+      exitCode: 2,
+    },
+    { folderRefusal: settledRefusal, late: true, exitCode: 0, retired: true },
+    { folderRefusal: settledRefusal, late: true, exitCode: 2 },
+    {
+      folderRefusal: { settlement: "unproved", status: 0x80070005, cleanup },
+      late: true,
+      exitCode: 2,
+    },
+  ]) {
+    const registering = Promise.withResolvers();
+    const refusalReply =
+      folderRefusal === undefined
+        ? { type: "profile" }
+        : { type: "refused", stage: "profile-folder", ...folderRefusal };
+    function start() {
+      const child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stdin.once("data", () => {
+        child.stdout.write(line({ type: "locked" }));
+        child.stdin.once("data", (chunk) => {
+          assert.equal(JSON.parse(chunk.toString()).type, "register");
+          registering.resolve();
+          if (!late)
+            child.stdout.write(line(refusalReply).repeat(duplicate ? 2 : 1));
+        });
+      });
+      child.stdin.once("end", () => {
+        const reply = late ? refusalReply : eofReply;
+        child.stdout.end(reply === undefined ? undefined : line(reply));
+        child.emit("close", exitCode, null);
+      });
+      return child;
+    }
+
+    const admitted = openQueryCustody(
+      { excluded: [] },
+      { start, resolveHost: () => ({ path: "powershell.exe", env: {} }) },
+    );
+    let refusal;
+    if (late) {
+      await registering.promise;
+      t.mock.timers.tick(15_000);
+    }
+    if (folderRefusal !== undefined) {
+      await assert.rejects(admitted, (error) => {
+        assert.equal(error.code, "ERR_WINDOWS_QUERY_CUSTODY");
+        assert.equal(error.stage, late ? "profile" : "profile-folder");
+        assert.equal(
+          error.nativeStatus,
+          late ? undefined : folderRefusal.status,
+        );
+        assert.equal(error.profileRetired, retired);
+        if (late) {
+          assert.deepEqual(queryCustodyDetails(error), {
+            stage: "profile",
+            refusal: {
+              stage: "profile-folder",
+              nativeStatus: folderRefusal.status,
+            },
+            ...(folderRefusal.cleanup !== undefined && {
+              cleanup: { stage: cleanup.stage, nativeStatus: cleanup.status },
+            }),
+          });
+        }
+        refusal = error;
+        return true;
+      });
+    } else {
+      const ledger = await admitted;
+      refusal = new Error("Projection preparation refused.");
+      try {
+        await assert.rejects(
+          withQueryProjection(
+            {
+              session: {
+                async close() {
+                  throw new Error("Projection session closure failed.");
+                },
+              },
+              entries: [],
+              custody: { uncertain: false },
+              retireProfile: () =>
+                assert.fail("Projection session is still held."),
+            },
+            async () => {
+              throw refusal;
+            },
+          ),
+          (error) => error === refusal,
+        );
+      } finally {
+        await closeQueryCustody(ledger, refusal);
+      }
+      assert.equal(ledger.profileRetired, retired === true);
+    }
+    assert.equal(refusal.queryCleanupUnproven, retired ? undefined : true);
+    assert.deepEqual(
+      refusal.profileCleanup,
+      eofReply?.type === "refused" || folderRefusal?.cleanup !== undefined
+        ? { stage: cleanup.stage, nativeStatus: cleanup.status }
+        : undefined,
+    );
   }
 });
 
@@ -631,7 +867,7 @@ test("an unverified custody host close keeps the primary refusal and retains the
     async () => {
       throw closeDeadline;
     },
-    async () => false,
+    async () => ({ verified: false }),
   ]) {
     const primary = Object.assign(new Error("Native startup failure."), {
       nativeStatus: 5,
@@ -645,6 +881,88 @@ test("an unverified custody host close keeps the primary refusal and retains the
       closeQueryCustody(ledger),
       (error) => error !== closeDeadline && queryFixtureMustBeRetained(error),
     );
+  }
+});
+
+test("final custody close preserves authorization diagnostics on a Job closure failure", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const refusal = {
+    stage: "profile-registry-children",
+    nativeStatus: 0xc0000022,
+  };
+  const cleanup = { stage: "registry-delete", nativeStatus: 0xc000017c };
+  for (const { late, retired, closeFirst } of [
+    { late: true, retired: false },
+    { late: false, retired: false },
+    { late: true, retired: true },
+    { late: true, retired: true, closeFirst: true },
+  ]) {
+    const stopping = Promise.withResolvers();
+    const reply = line({
+      type: "refused",
+      stage: refusal.stage,
+      status: refusal.nativeStatus,
+      settlement: retired ? "retired" : "unproved",
+      ...(!retired && {
+        cleanup: { stage: cleanup.stage, status: cleanup.nativeStatus },
+      }),
+    });
+    let host;
+    const ledger = await openQueryCustody(
+      { excluded: [] },
+      {
+        resolveHost: () => ({ path: "powershell.exe", env: {} }),
+        start() {
+          host = new EventEmitter();
+          host.stdin = new PassThrough();
+          host.stdout = new PassThrough();
+          host.stdin.on("data", (chunk) => {
+            const request = JSON.parse(
+              chunk.toString().trimEnd().split("\n").at(-1),
+            );
+            if (request.type === undefined)
+              host.stdout.write(line({ type: "locked" }));
+            if (request.type === "register")
+              host.stdout.write(line({ type: "profile" }));
+            if (request.type === "authorize" && !late) host.stdout.write(reply);
+          });
+          host.stdin.once("end", stopping.resolve);
+          return host;
+        },
+      },
+    );
+    const authorization = ledger.record("authorize", {
+      host: { pid: PRIMARY_PID },
+    });
+    const rejected = assert.rejects(authorization, (error) => {
+      assert.deepEqual(queryCustodyDetails(error), {
+        ...(late ? { stage: "recorded", refusal } : refusal),
+        ...(!retired && { cleanup }),
+      });
+      return true;
+    });
+    if (!closeFirst) {
+      if (late) t.mock.timers.tick(15_000);
+      await stopping.promise;
+    }
+
+    const primary = Object.assign(
+      new Error("The Windows Job Object host did not close."),
+      {
+        code: "ERR_EXECUTION_PROCESS_UNVERIFIABLE",
+        ...(retired && { queryCleanupUnproven: true }),
+      },
+    );
+    const closed = closeQueryCustody(ledger, primary);
+    if (closeFirst) await stopping.promise;
+    host.stdout.end(late ? reply : undefined);
+    host.emit("close", retired ? 0 : 2, null);
+    await Promise.all([closed, rejected]);
+    assert.equal(ledger.profileRetired, retired);
+    assert.equal(primary.code, "ERR_EXECUTION_PROCESS_UNVERIFIABLE");
+    assert.equal(primary.queryCleanupUnproven, true);
+    assert.deepEqual(primary.profileRefusal, refusal);
+    assert.deepEqual(primary.profileCleanup, retired ? undefined : cleanup);
   }
 });
 
@@ -668,7 +986,9 @@ test("a Windows query setup refusal stays primary when scratch cleanup produces 
     isDirectory: () => path === windowsDirectory,
     isFile: () => path === powershell,
   }));
-  const verifyDeletion = t.mock.method(fs.promises, "lstat", () => null);
+  const verifyDeletion = t.mock.method(fs.promises, "lstat", async () => {
+    throw Object.assign(new Error("Scratch was removed."), { code: "ENOENT" });
+  });
   syncBuiltinESMExports();
   t.after(() => {
     lstat.mock.restore();
@@ -686,6 +1006,7 @@ test("a Windows query setup refusal stays primary when scratch cleanup produces 
     if (command === null) finish(line({ type: "ready" }), { code: 2 });
   });
   const diagnostic = "synthetic native cleanup error";
+  let scratchDiagnostic = diagnostic;
   const events = [];
   t.mock.method(
     childProcess.ChildProcess.prototype,
@@ -701,7 +1022,7 @@ test("a Windows query setup refusal stays primary when scratch cleanup produces 
       this.stdin = new PassThrough();
       this.stderr = new PassThrough();
       this.stdin.resume();
-      this.stdin.once("end", () => this.stderr.end(diagnostic));
+      this.stdin.once("end", () => this.stderr.end(scratchDiagnostic));
       this.stderr.once("end", () => this.emit("close", 0, null));
     },
   );
@@ -724,7 +1045,7 @@ test("a Windows query setup refusal stays primary when scratch cleanup produces 
     }
   }
 
-  function run(host, connector, verifyInputs) {
+  function project(prepare, { verifyInputs, retireProfile, custody }) {
     return withQueryProjection(
       {
         session: {
@@ -738,11 +1059,19 @@ test("a Windows query setup refusal stays primary when scratch cleanup produces 
             stat: { dev: 1n, ino: 2n, birthtimeNs: 0n, nlink: 1n },
           },
         ],
-        custody: { uncertain: false },
+        custody,
         verifyInputs,
+        retireProfile,
       },
-      async () => () => launch(host, connector),
+      prepare,
     );
+  }
+
+  function run(host, connector, verifyInputs) {
+    return project(async () => () => launch(host, connector), {
+      custody: { uncertain: false },
+      verifyInputs,
+    });
   }
 
   await assert.rejects(
@@ -803,6 +1132,98 @@ test("a Windows query setup refusal stays primary when scratch cleanup produces 
   assert.equal(interrupted.commands.includes("ready"), false);
   assert.deepEqual(events, ["verify inputs", "close", "cleanup"]);
   assert.equal(verifyDeletion.mock.callCount(), 0);
+
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  scratchDiagnostic = "";
+  for (const [command, stage, receipt] of [
+    ["retired", "recorded", ["recorded", "prelaunch-retired"]],
+    ["finish", "retired", ["retired"]],
+    ["finish", "retired", []],
+  ]) {
+    events.length = 0;
+    const waiting = Promise.withResolvers();
+    const commands = [];
+    function start() {
+      const child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stdin.on("data", (chunk) => {
+        const request = JSON.parse(
+          chunk.toString().trimEnd().split("\n").at(-1),
+        );
+        commands.push(request.type ?? "open");
+        if (request.type === command) waiting.resolve();
+        else
+          child.stdout.write(
+            line({
+              type:
+                { open: "locked", register: "profile" }[commands.at(-1)] ??
+                "recorded",
+            }),
+          );
+      });
+      child.stdin.once("end", () => {
+        child.stdout.end(receipt.map((type) => line({ type })).join(""));
+        child.emit("close", 0, null);
+      });
+      return child;
+    }
+
+    const ledger = await openQueryCustody(
+      { excluded: [] },
+      { start, resolveHost: () => ({ path: powershell, env: {} }) },
+    );
+    await ledger.record("authorize", { host: { pid: PRIMARY_PID } });
+    const custody = { uncertain: false, receipt: { noncreation: true } };
+    const rejected = assert.rejects(
+      project(async () => async () => {}, {
+        custody,
+        verifyInputs: async () => {},
+        async retireProfile(projectionSessionClosed) {
+          await ledger.record("retired", {
+            receipt: {
+              projectionSessionClosed,
+              primary: custody.receipt,
+              control: null,
+            },
+          });
+          await ledger.finish();
+        },
+      }),
+      (error) => {
+        assert.equal(error.code, "ERR_WINDOWS_QUERY_CUSTODY");
+        assert.equal(error.stage, stage);
+        assert.equal(
+          error.profileRetired,
+          receipt.length > 0 ? true : undefined,
+        );
+        assert.equal(
+          error.queryCleanupUnproven,
+          receipt.length > 0 ? undefined : true,
+        );
+        return true;
+      },
+    );
+    await waiting.promise;
+    t.mock.timers.tick(15_000);
+    await rejected;
+    assert.equal(ledger.profileRetired, receipt.length > 0);
+    assert.equal(
+      custody.cleanupUnproven,
+      receipt.length > 0 ? undefined : true,
+    );
+    assert.deepEqual(
+      events,
+      receipt.length > 0 ? ["close", "cleanup"] : ["close"],
+    );
+    assert.deepEqual(
+      commands,
+      command === "retired"
+        ? ["open", "register", "authorize", "retired"]
+        : ["open", "register", "authorize", "retired", "finish"],
+    );
+  }
+  assert.equal(verifyDeletion.mock.callCount(), 2);
 });
 
 test(

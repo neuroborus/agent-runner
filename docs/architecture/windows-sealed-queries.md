@@ -41,14 +41,51 @@ suspended process generation and Job membership, retirement, and deletion.
 The adapter flushes intent before each effect. Recovery rederives the SID and
 settles interrupted registration or deletion when absence is proved. Live
 retirement uses held registry, NTFS and registration-time descendant bindings.
-After profile registration, the custody host requires the registry storage
-leaf to be absent. It creates only the SID leaf relative to the verified
-storage parent, requires the native new-key disposition, and retains that
-exact handle through deletion. A key already present after registration or
-encountered during creation is preserved with the journal before any launch.
-The suspended token proves access with a noncreating open. Launch and
-retirement check the original binding and preserve the journal and key when
-ownership or continuity cannot be proved.
+The host journals prior absence, requires a successful registration with the
+derived SID, and retains the account's SID mapping and OS-created name-keyed
+storage through deletion. Moniker and DisplayName must match the generated
+name. The storage key must contain only an empty `Children` key, which is held
+separately. The three keys' native last-write times must fall within the
+successful registration window. A SID-keyed storage leaf has no creation
+proof in this layout and blocks admission. The suspended token proves query
+and set access to the held name-keyed storage with a noncreating open under
+impersonation. The shared registry parent and foreign descendants remain
+subject to denial checks.
+
+The host binds the named package root and the measured initial NTFS directory
+inventory within the registration window. The root contains only `AC`,
+which contains `INetCache`, `INetCookies`, `INetHistory`, and `Temp`.
+All are ordinary directories held by identity. The host opens the path
+returned by the native API and checks its NTFS volume and file ID against the
+held direct `AC` child. The suspended token's private filesystem probe uses
+that child. It reports native open and handle-query failures with their
+unsigned status and uses a separate phase for structural binding mismatches.
+The shared file scan covers `LocalAppData\Packages` and foreign package
+descendants. It skips only the bound package root.
+
+The native folder result is checked after allocation ownership is established.
+If admission refuses or the client closes its input before the host attempts
+to journal launch authorization, the host rechecks ownership, journals
+deletion, retires held objects children first, verifies absence and clears the
+journal. After launch authorization, verified primary noncreation with no
+control authorization also permits profile retirement if projection closure
+fails. Once the host journals that proof, it can also retire the profile on
+input closure if the client times out before requesting deletion. A
+projection whose closure failed is retained. Any created payload still
+requires verified Job retirement and projection closure.
+The client requires a settlement receipt and clean host closure, including
+when the receipt arrives during bounded shutdown after an exchange timeout.
+It drains buffered and late frames through the same reader and rejects
+duplicate settlement frames. With Job and projection closure proved, the
+receipt permits identity-checked scratch cleanup. The client keeps the
+exchange timeout, late native refusal and failed settlement distinct in the
+bounded evidence. If the Job host reaches its closure deadline first, the
+final custody close adds the bounded native refusal and any settlement failure
+to the Job error. It preserves Job cleanup uncertainty even when the profile
+retirement is verified.
+Registry failures report the specific mapping or storage proof phase and
+the unsigned native status when available. Raw diagnostics stay private.
+Launch and retirement recheck the original registry and NTFS bindings.
 Unproved custody or later descendants retain the profile and projection
 and block a new query. Host exit alone supplies no settlement.
 The Job host uses a new private noninteractive station and desktop with

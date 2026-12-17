@@ -15,8 +15,8 @@ export function queryEntryBinding({ path, kind, stat }) {
   };
 }
 
-// Returns a verified handle and zero, or a zero handle and the open status.
-// The verified handle is the only handle that may be used for the effect.
+// Returns a verified handle and zero, or a zero handle and the native status.
+// Structural mismatches throw. Only the verified handle may be used.
 export const PROJECTION_BINDING_SCRIPT = String.raw`
 function Open-BoundProjectionEntry($entry, [uint32]$access, [uint32]$share = 3) {
   $expected = '\\?\' + $entry.path
@@ -27,18 +27,21 @@ function Open-BoundProjectionEntry($entry, [uint32]$access, [uint32]$share = 3) 
   } finally { $Marshal::FreeHGlobal($path) }
   $handle = $call[0]
   if ($handle -eq [IntPtr]::new(-1)) {
-    if ($call[1] -ne 0) { return ,@($Zero, $call[1]) }
-    throw 'Projection open failed.'
+    return ,@($Zero, $call[1])
   }
   $buffer = $Zero
+  $verified = $false
   try {
     $buffer = $Marshal::AllocHGlobal(65536)
-    $length = (Invoke-Native GetFinalPathNameByHandleW $handle $buffer 32768 0)[0]
+    $call = Invoke-Native GetFinalPathNameByHandleW $handle $buffer 32768 0
+    $length = $call[0]
+    if ($length -eq 0) { return ,@($Zero, $call[1]) }
     if ($length -ne $expected.Length) { throw 'Projection identity mismatch.' }
     $final = $Marshal::PtrToStringUni($buffer, [int]$length)
     if (-not [string]::Equals($final.Substring(0, 5), $expected.Substring(0, 5), [StringComparison]::OrdinalIgnoreCase) -or
         -not [string]::Equals($final.Substring(5), $expected.Substring(5), [StringComparison]::Ordinal)) { throw 'Projection identity mismatch.' }
-    if ((Invoke-Native GetFileInformationByHandleEx $handle 18 $buffer 24)[0] -eq 0) { throw 'Projection identity mismatch.' }
+    $call = Invoke-Native GetFileInformationByHandleEx $handle 18 $buffer 24
+    if ($call[0] -eq 0) { return ,@($Zero, $call[1]) }
     $identity = [byte[]]::new(24)
     $Marshal::Copy($buffer, $identity, 0, 24)
     $volume = [BitConverter]::ToUInt64($identity, 0).ToString('x16')
@@ -48,18 +51,21 @@ function Open-BoundProjectionEntry($entry, [uint32]$access, [uint32]$share = 3) 
     if ($volume -cne $entry.volume -or
         [BitConverter]::ToString($id).Replace('-', '').ToLowerInvariant() -cne $entry.fileId) { throw 'Projection identity mismatch.' }
 
-    if ((Invoke-Native GetFileInformationByHandleEx $handle 0 $buffer 40)[0] -eq 0) { throw 'Projection identity mismatch.' }
+    $call = Invoke-Native GetFileInformationByHandleEx $handle 0 $buffer 40
+    if ($call[0] -eq 0) { return ,@($Zero, $call[1]) }
     $attributes = $Marshal::ReadInt32($buffer, 32)
     if (($attributes -band 0x400) -ne 0 -or
         (($attributes -band 0x10) -ne 0) -ne ($entry.kind -ceq 'directory') -or
         $Marshal::ReadInt64($buffer, 0).ToString([Globalization.CultureInfo]::InvariantCulture) -cne $entry.creationTime) { throw 'Projection identity mismatch.' }
-    if ((Invoke-Native GetFileInformationByHandleEx $handle 1 $buffer 24)[0] -eq 0 -or
-        $Marshal::ReadInt32($buffer, 16).ToString([Globalization.CultureInfo]::InvariantCulture) -cne $entry.links) { throw 'Projection identity mismatch.' }
+    $call = Invoke-Native GetFileInformationByHandleEx $handle 1 $buffer 24
+    if ($call[0] -eq 0) { return ,@($Zero, $call[1]) }
+    if ($Marshal::ReadInt32($buffer, 16).ToString([Globalization.CultureInfo]::InvariantCulture) -cne $entry.links) {
+      throw 'Projection identity mismatch.'
+    }
+    $verified = $true
     return ,@($handle, [uint32]0)
-  } catch {
-    Close-Native $handle
-    throw
   } finally {
+    if (-not $verified) { Close-Native $handle }
     if ($buffer -ne $Zero) { $Marshal::FreeHGlobal($buffer) }
   }
 }

@@ -84,8 +84,8 @@ function Test-QueryStorage($Token) {
   $registryRoot = $boundProfile.registry.Substring(0, $boundProfile.registry.LastIndexOf('\'))
   $Policy.stage = 'query-shared-registry'
   $siblings = @(Get-SiblingStorageKeys $registryRoot $boundProfile.registry)
-  # The query has a usable, identity-bound private storage allocation. The
-  # directory read is an access check against the exact registered root.
+  # The directory read checks access to the held AC child identified by
+  # GetAppContainerFolderPath. The shared scan excludes the owned package.
   $duplicateBuffer = New-Buffer 8
   $call = Invoke-Native DuplicateToken $Token 2 $duplicateBuffer
   if ($call[0] -eq 0) { return (Refuse-QueryNative 'query-storage-token' $call[1]) }
@@ -94,6 +94,8 @@ function Test-QueryStorage($Token) {
     $call = Invoke-Native ImpersonateLoggedOnUser $duplicate
     if ($call[0] -eq 0) { return (Refuse-QueryNative 'query-storage-impersonate' $call[1]) }
     try {
+      $Policy.stage = 'query-storage-binding'
+      $Policy.status = [uint32]0
       $owned = Open-BoundProjectionEntry $boundProfile.storage 0x81 7
       if ($owned[0] -eq $Zero) { return (Refuse-QueryNative 'query-storage-open' $owned[1]) }
       Close-Native $owned[0]

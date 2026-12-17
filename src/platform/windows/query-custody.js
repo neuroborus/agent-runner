@@ -10,11 +10,116 @@ import {
 } from "./process-facts/index.js";
 import { QUERY_CUSTODY_HOST } from "./query-custody-host.js";
 
+const refusalStages = new Set([
+  "derive",
+  "register",
+  "profile-account",
+  "profile-journal",
+  "profile-prior-absence",
+  "profile-mapping",
+  "profile-registry",
+  "profile-registry-name",
+  "profile-registry-children",
+  "profile-package",
+  "profile-inventory",
+  "profile-folder",
+  "profile-protocol",
+  "profile-retirement",
+  "registry-delete",
+  "storage-open",
+  "storage-list",
+  "storage-delete",
+  "storage-close",
+]);
+
+const exchangeStages = new Set([
+  "locked",
+  "registration-recovery",
+  "profile",
+  "recorded",
+  "retired",
+  "host-close",
+]);
+
+function refusalDetails(reply) {
+  if (!refusalStages.has(reply?.stage)) return;
+  const { stage, status } = reply;
+  if (status === undefined) return { stage };
+  if (Number.isInteger(status) && status >= 0 && status <= 0xffffffff)
+    return { stage, nativeStatus: status };
+}
+
+function hostRefusalDetails(reply) {
+  const details = refusalDetails(reply);
+  if (details === undefined) return;
+  const cleanup =
+    reply.settlement === "unproved" ? refusalDetails(reply.cleanup) : undefined;
+  return cleanup === undefined
+    ? details
+    : { ...details, profileCleanup: cleanup };
+}
+
+function refusalFields(details) {
+  const { profileCleanup, ...profileRefusal } = details;
+  return {
+    profileRefusal,
+    ...(profileCleanup !== undefined && { profileCleanup }),
+  };
+}
+
+function reportsRetirement(reply, expected) {
+  if (expected === "retired" && reply?.type === "retired")
+    return Object.keys(reply).length === 1;
+  return (
+    (expected === "profile" || expected === "recorded") &&
+    reply?.type === "refused" &&
+    reply.settlement === "retired" &&
+    Object.keys(reply).every((key) =>
+      ["type", "stage", "status", "settlement"].includes(key),
+    ) &&
+    refusalDetails(reply) !== undefined
+  );
+}
+
+function matchesReply(reply, expected) {
+  return (
+    reply?.type === expected ||
+    (expected === "locked" && reply?.type === "registration-pending")
+  );
+}
+
 function unavailable(details) {
   return Object.assign(
     new Error("Windows sealed query profile custody could not be verified."),
     { code: "ERR_WINDOWS_QUERY_CUSTODY", ...details },
   );
+}
+
+export function queryCustodyDetails(cause) {
+  if (cause?.code !== "ERR_WINDOWS_QUERY_CUSTODY") return;
+  const details =
+    refusalDetails({ stage: cause.stage, status: cause.nativeStatus }) ??
+    (exchangeStages.has(cause.stage) ? { stage: cause.stage } : undefined);
+  if (details === undefined) return;
+  const cleanup = refusalDetails({
+    stage: cause.profileCleanup?.stage,
+    status: cause.profileCleanup?.nativeStatus,
+  });
+  const refusal = refusalDetails({
+    stage: cause.profileRefusal?.stage,
+    status: cause.profileRefusal?.nativeStatus,
+  });
+  return {
+    ...details,
+    ...(cleanup !== undefined && { cleanup }),
+    ...(refusal !== undefined && { refusal }),
+  };
+}
+
+export function attachProfileCleanup(failure, cause) {
+  const details = queryCustodyDetails(cause);
+  if (failure instanceof Error && details !== undefined)
+    failure.profileCleanup ??= details;
 }
 
 export async function openQueryCustody(
@@ -48,10 +153,50 @@ export async function openQueryCustody(
   );
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
   const reader = lines[Symbol.asyncIterator]();
+  let reading;
   let stopped;
+  let registrationRequested = false;
+  let retirementReported = false;
+  let profileRetired = false;
+  let refusal;
 
-  function stop() {
+  function stop(expectedReply = reading?.type) {
     stopped ??= (async () => {
+      const pendingRead = reading;
+      async function drain() {
+        // Continue the exchange's read after a timeout and inspect any
+        // already buffered frames before accepting the host's closure.
+        let next = await (pendingRead?.next ?? reader.next());
+        let count = 0;
+        while (!next.done) {
+          // Shutdown can receive one pending reply and one EOF receipt.
+          if (++count > 2 || next.value.length > 16_384) return false;
+          if (retirementReported || refusal !== undefined) return false;
+          const reply = parseFrame(next.value);
+          const retired =
+            reportsRetirement(reply, expectedReply) ||
+            (registrationRequested &&
+              reply?.type === "prelaunch-retired" &&
+              Object.keys(reply).length === 1);
+          if (
+            ["retired", "prelaunch-retired", "refused"].includes(reply?.type)
+          ) {
+            if (retired) retirementReported = true;
+            if (reply.type === "refused") {
+              refusal = hostRefusalDetails(reply) ?? null;
+              if (refusal === null) return false;
+            } else if (!retired) return false;
+          } else if (
+            count !== 1 ||
+            pendingRead === undefined ||
+            !matchesReply(reply, expectedReply)
+          ) {
+            return false;
+          }
+          next = await reader.next();
+        }
+        return true;
+      }
       child.stdin.end();
       const kill = setTimeout(() => {
         try {
@@ -60,9 +205,11 @@ export async function openQueryCustody(
         } catch {}
       }, 5000);
       let deadline;
+      let verified = false;
+      let closeFailure;
       try {
-        return await Promise.race([
-          closed,
+        const [closedCleanly, validSettlement] = await Promise.race([
+          Promise.all([closed, drain().catch(() => false)]),
           new Promise((_, reject) => {
             deadline = setTimeout(
               () => reject(unavailable({ stage: "host-close" })),
@@ -70,16 +217,29 @@ export async function openQueryCustody(
             );
           }),
         ]);
+        const closedVerified = closedCleanly && validSettlement;
+        profileRetired = closedVerified && retirementReported;
+        verified =
+          closedVerified &&
+          (profileRetired || (!registrationRequested && refusal === undefined));
       } catch (cause) {
         child.stdin.destroy();
         child.stdout.destroy();
         child.unref?.();
-        throw cause;
+        closeFailure = queryCustodyDetails(cause);
       } finally {
         clearTimeout(kill);
         clearTimeout(deadline);
         lines.close();
       }
+      // Both the pending exchange and final close get the native diagnostics,
+      // even when a refusal also proves that the profile was retired.
+      if (refusal !== undefined && refusal !== null) {
+        return expectedReply === undefined
+          ? { verified, profileCleanup: refusal }
+          : { verified, ...refusalFields(refusal) };
+      }
+      return { verified, profileCleanup: closeFailure };
     })();
     return stopped;
   }
@@ -88,9 +248,11 @@ export async function openQueryCustody(
     let timer;
     let listener;
     try {
+      if (stopped !== undefined) throw unavailable({ stage: type });
       child.stdin.write(input);
+      reading = { type, next: reader.next() };
       const next = await Promise.race([
-        reader.next(),
+        reading.next,
         new Promise((_, reject) => {
           timer = setTimeout(
             () => reject(unavailable({ stage: type })),
@@ -100,33 +262,19 @@ export async function openQueryCustody(
             listener = addAbortListener(abort, () => reject(abort.reason));
         }),
       ]);
+      // Once shutdown starts it owns the pending read and any buffered frames.
+      if (stopped !== undefined) throw unavailable({ stage: type });
+      reading = undefined;
       if (next.done || next.value.length > 16_384)
         throw unavailable({ stage: type });
       const reply = parseFrame(next.value);
-      if (
-        reply?.type === "refused" &&
-        [
-          "derive",
-          "register",
-          "profile-folder",
-          "profile-key",
-          "profile-key-open",
-          "profile-key-create",
-          "registry-delete",
-          "storage-open",
-          "storage-list",
-          "storage-delete",
-          "storage-close",
-        ].includes(reply.stage) &&
-        Number.isInteger(reply.status) &&
-        reply.status >= 0 &&
-        reply.status <= 0xffffffff
-      )
-        throw unavailable({ stage: reply.stage, nativeStatus: reply.status });
-      if (
-        reply?.type !== type &&
-        !(type === "locked" && reply?.type === "registration-pending")
-      )
+      if (reportsRetirement(reply, type)) retirementReported = true;
+      if (reply?.type === "refused") {
+        refusal = hostRefusalDetails(reply) ?? null;
+        if (refusal !== null) throw unavailable(refusal);
+      }
+      if (!matchesReply(reply, type)) throw unavailable({ stage: type });
+      if (type === "retired" && !retirementReported)
         throw unavailable({ stage: type });
       return reply;
     } catch (cause) {
@@ -134,7 +282,10 @@ export async function openQueryCustody(
         cause?.code === "ERR_WINDOWS_QUERY_CUSTODY"
           ? cause
           : unavailable({ stage: type });
-      await closeQueryCustody({ close: stop }, failure);
+      await closeQueryCustody({ close: () => stop(type) }, failure);
+      if (profileRetired) failure.profileRetired = true;
+      if (type === "profile" && !failure.profileRetired)
+        failure.queryCleanupUnproven = true;
       if (!failure.queryCleanupUnproven) abort?.throwIfAborted();
       throw failure;
     } finally {
@@ -173,6 +324,7 @@ export async function openQueryCustody(
     await closeQueryCustody({ close: stop });
     signal.throwIfAborted();
   }
+  registrationRequested = true;
   const { type: _type, ...profile } = await exchange(
     '{"type":"register"}\n',
     "profile",
@@ -183,25 +335,39 @@ export async function openQueryCustody(
     profile,
     record,
     close: stop,
+    get profileRetired() {
+      return profileRetired;
+    },
     async finish() {
       await exchange('{"type":"finish"}\n', "retired");
-      if (!(await stop())) throw unavailable();
+      await closeQueryCustody({ close: stop });
     },
   };
 }
 
 export async function closeQueryCustody(ledger, primaryFailure) {
+  let result;
   try {
-    if ((await ledger.close()) === true) return;
-  } catch {
-    // Timeout and abnormal exit both leave retirement unproved.
+    result = await ledger.close();
+  } catch (cause) {
+    result = { verified: false, profileCleanup: queryCustodyDetails(cause) };
   }
+  const { verified, profileRefusal, profileCleanup } = result;
+  if (verified && !(primaryFailure instanceof Error)) return;
   const failure =
     primaryFailure instanceof Error
       ? primaryFailure
       : unavailable({ stage: "host-close" });
+  if (
+    profileRefusal !== undefined &&
+    (failure.stage !== profileRefusal.stage ||
+      failure.nativeStatus !== profileRefusal.nativeStatus)
+  )
+    failure.profileRefusal ??= profileRefusal;
+  if (profileCleanup !== undefined) failure.profileCleanup ??= profileCleanup;
+  if (verified) return;
   failure.queryCleanupUnproven = true;
-  failure.cleanupDiagnostic =
+  failure.cleanupDiagnostic ??=
     "Windows query custody host closure could not be verified.";
   if (failure !== primaryFailure) throw failure;
 }

@@ -24,6 +24,7 @@ import {
   resolveWindowsPowerShell,
   windowsProcessIdentity,
 } from "./process-facts/index.js";
+import { queryCustodyDetails } from "./query-custody.js";
 
 const FRAME_LIMIT = 256 * 1024;
 const LAUNCH_BOUND_MS = 15_000;
@@ -67,6 +68,7 @@ const QUERY_POLICY_STAGES = new Set([
   "query-storage-token",
   "query-storage-impersonate",
   "query-storage-open",
+  "query-storage-binding",
   "query-storage-location",
   "query-storage-key",
   "query-registry-close",
@@ -511,10 +513,12 @@ function superviseHost(child, request, connect, authorizeCreation) {
     authorization = (async () => {
       await authorizeCreation(hostGeneration);
       send();
-    })().catch(() => {
+    })().catch((cause) => {
+      const profileCustody = queryCustodyDetails(cause);
       authorizationFailure = unverifiable(
         "Windows query launch authorization was not verified.",
         "launcher-setup",
+        profileCustody === undefined ? undefined : { profileCustody },
       );
       abandon();
     });
@@ -603,6 +607,9 @@ function superviseHost(child, request, connect, authorizeCreation) {
         throw unverifiable(
           "The Windows Job Object host did not close.",
           "parent-termination-deadline",
+          authorizationFailure?.profileCustody === undefined
+            ? undefined
+            : { profileCustody: authorizationFailure.profileCustody },
         );
     }
     try {
@@ -662,7 +669,9 @@ function superviseHost(child, request, connect, authorizeCreation) {
           ...(QUERY_POLICY_STAGES.has(frame.stage)
             ? {
                 policyDisposition:
-                  frame.error === 0 ? "mismatch" : "native-refusal",
+                  frame.error !== 0 || frame.stage === "query-storage-open"
+                    ? "native-refusal"
+                    : "mismatch",
               }
             : {}),
         }),

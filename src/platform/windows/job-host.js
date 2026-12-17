@@ -145,7 +145,10 @@ function Protect-Projection($Restriction) {
     $bytes = $security.GetSecurityDescriptorBinaryForm()
     # WRITE_DAC | READ_CONTROL | FILE_READ_ATTRIBUTES, on the verified handle.
     $opened = Open-BoundProjectionEntry $leaf 0x60080
-    if ($opened[0] -eq $Zero) { return [uint32]$opened[1] }
+    if ($opened[0] -eq $Zero) {
+      if ($opened[1] -ne 0) { return [uint32]$opened[1] }
+      throw 'Projection open or binding failed.'
+    }
     $handle = $opened[0]
     $descriptor = $Zero
     try {
