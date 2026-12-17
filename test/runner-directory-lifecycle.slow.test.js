@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -199,6 +199,42 @@ test("directory stop reconciliation preserves the checkpoint and resumes or canc
       "frozen input\n",
     );
   }
+});
+
+test("paused directory runs recheck current output shapes before a cached writable turn", async (t) => {
+  const f = await fixture(t);
+  const path = join(f.projectPath, "out");
+  await mkdir(path);
+  const runner = f.runner(
+    async ({ run, runtime, operatorStop }) => {
+      if (operatorStop) return run;
+      await runtime.adapters.planner.probe({ access: "workspace-write" });
+      // Substitution after the cached probe must not reach the fake native adapter.
+      await rm(path, { recursive: true });
+      await writeFile(path, "Retain output\n");
+      await turn(runtime, run, "workspace-write", "implement");
+      assert.fail("Unsupported output cannot reach implementation.");
+    },
+    { initialRoleAccess: () => ["read-only"] },
+  );
+  const { run } = await runner.create(f.input);
+  await f.store.requestOperatorStop({
+    runId: run.runId,
+    kind: "pause_requested",
+    expectedRevision: run.revision,
+    idempotencyKey: "pause-before-write",
+  });
+  const paused = (await runner.resume({ runId: run.runId })).run;
+  assert.equal(paused.pause.reason, "operator_paused");
+  await assert.rejects(runner.resume({ runId: run.runId }), {
+    code: "ERR_PROVIDER_POLICY_CHANGED",
+  });
+  const saved = await f.store.loadRun(run.runId);
+  assert.deepEqual(saved.workspace, paused.workspace);
+  assert.deepEqual(saved.providerPolicies, paused.providerPolicies);
+  assert.deepEqual(saved.roles, paused.roles);
+  assert.equal(f.calls.length, 0);
+  assert.equal(await readFile(path, "utf8"), "Retain output\n");
 });
 
 test("directory recovery freezes project content when the task root equals or contains the workspace", async (t) => {

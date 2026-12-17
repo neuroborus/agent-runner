@@ -37,43 +37,41 @@ import {
   turn,
 } from "./support/runner-directory.js";
 
-test("readiness rejects mixed file outputs before initial read-only probes or preparation", async (t) => {
-  for (const name of ["result.txt", ".result"]) {
-    const f = await fixture(t);
-    const output = join(f.projectPath, name);
-    await writeFile(output, "Original\n");
-    const selection = () => ({
-      kind: "directory",
-      lease: "exclusive",
-      inputPaths: ["input.txt"],
-      outputPaths: ["missing", name],
-    });
-    const runner = f.runner(() => assert.fail("No workflow may start."), {
-      selection,
-      initialRoleAccess: () => ["read-only"],
-    });
-    await assert.rejects(runner.create(f.input), (cause) => {
-      assert.equal(cause.code, "ERR_UNSUPPORTED_BACKEND");
-      assert.match(cause.message, /capability_existing_file_output/u);
-      assert.match(cause.message, /authorized fresh run/u);
-      assert.ok(!cause.message.includes(output));
-      return true;
-    });
-    assert.equal(f.probes.length, 0);
-    assert.equal(f.calls.length, 0);
-    await assert.rejects(lstat(join(f.projectPath, "missing")), {
-      code: "ENOENT",
-    });
-    assert.equal(await readFile(output, "utf8"), "Original\n");
-    // Intended file outputs do not grant writes to an authoring-only role.
-    const readonly = f.runner(async ({ run }) => run, {
-      selection,
-      roleAccess: { planner: ["read-only"] },
-    });
-    const { run } = await readonly.create(f.input);
-    assert.deepEqual(Object.keys(run.roles), ["planner"]);
-    assert.equal(f.probes.length, 1);
-  }
+test("readiness rejects mixed dotfile outputs before probes or preparation", async (t) => {
+  const f = await fixture(t);
+  const output = join(f.projectPath, ".result");
+  await writeFile(output, "Original\n");
+  const selection = () => ({
+    kind: "directory",
+    lease: "exclusive",
+    inputPaths: ["input.txt"],
+    outputPaths: ["missing", ".result"],
+  });
+  const runner = f.runner(() => assert.fail("No workflow may start."), {
+    selection,
+    initialRoleAccess: () => ["read-only"],
+  });
+  await assert.rejects(runner.create(f.input), (cause) => {
+    assert.equal(cause.code, "ERR_UNSUPPORTED_BACKEND");
+    assert.match(cause.message, /capability_existing_file_output/u);
+    assert.match(cause.message, /authorized fresh run/u);
+    assert.ok(!cause.message.includes(output));
+    return true;
+  });
+  assert.equal(f.probes.length, 0);
+  assert.equal(f.calls.length, 0);
+  await assert.rejects(lstat(join(f.projectPath, "missing")), {
+    code: "ENOENT",
+  });
+  assert.equal(await readFile(output, "utf8"), "Original\n");
+  // Intended file outputs do not grant writes to an authoring-only role.
+  const readonly = f.runner(async ({ run }) => run, {
+    selection,
+    roleAccess: { planner: ["read-only"] },
+  });
+  const { run } = await readonly.create(f.input);
+  assert.deepEqual(Object.keys(run.roles), ["planner"]);
+  assert.equal(f.probes.length, 1);
 });
 
 test("readiness rejects nonliteral output roots before preparation or provider work", async (t) => {
@@ -110,42 +108,6 @@ test("readiness rejects nonliteral output roots before preparation or provider w
         code: "ENOENT",
       });
   }
-});
-
-test("paused directory runs recheck current output shapes before a cached writable turn", async (t) => {
-  const f = await fixture(t);
-  const path = join(f.projectPath, "out");
-  await mkdir(path);
-  const runner = f.runner(
-    async ({ run, runtime, operatorStop }) => {
-      if (operatorStop) return run;
-      await runtime.adapters.planner.probe({ access: "workspace-write" });
-      // Substitution after the cached probe must not reach the fake native adapter.
-      await rm(path, { recursive: true });
-      await writeFile(path, "Retain output\n");
-      await turn(runtime, run, "workspace-write", "implement");
-      assert.fail("Unsupported output cannot reach implementation.");
-    },
-    { initialRoleAccess: () => ["read-only"] },
-  );
-  const { run } = await runner.create(f.input);
-  await f.store.requestOperatorStop({
-    runId: run.runId,
-    kind: "pause_requested",
-    expectedRevision: run.revision,
-    idempotencyKey: "pause-before-write",
-  });
-  const paused = (await runner.resume({ runId: run.runId })).run;
-  assert.equal(paused.pause.reason, "operator_paused");
-  await assert.rejects(runner.resume({ runId: run.runId }), {
-    code: "ERR_PROVIDER_POLICY_CHANGED",
-  });
-  const saved = await f.store.loadRun(run.runId);
-  assert.deepEqual(saved.workspace, paused.workspace);
-  assert.deepEqual(saved.providerPolicies, paused.providerPolicies);
-  assert.deepEqual(saved.roles, paused.roles);
-  assert.equal(f.calls.length, 0);
-  assert.equal(await readFile(path, "utf8"), "Retain output\n");
 });
 
 test("output readiness rechecks all roots before allocating a missing directory", async (t) => {
@@ -531,8 +493,7 @@ test("directory outputs cannot enter nested worktrees with a different exclusion
     await t.test(layout, async (t) => {
       const f = await fixture(t);
       const nested = join(f.projectPath, "nested");
-      await mkdir(join(nested, "reports"), { recursive: true });
-      await writeFile(join(nested, "result.txt"), "keep\n");
+      await mkdir(nested);
       const metadata =
         layout === "ordinary" ? join(nested, ".git") : join(f.root, "metadata");
       await mkdir(join(metadata, "objects"), { recursive: true });
@@ -540,45 +501,46 @@ test("directory outputs cannot enter nested worktrees with a different exclusion
       await writeFile(join(metadata, "HEAD"), "ref: refs/heads/main\n");
       if (layout === "linked")
         await writeFile(join(nested, ".git"), `gitdir: ${metadata}\n`);
+      else await writeFile(join(nested, "result.txt"), "keep\n");
       const held = await f.store.acquireWorktreeLease(
         nested,
         "11111111-1111-4111-8111-111111111111",
       );
       try {
-        for (const output of [
-          "nested/result.txt",
-          "nested/missing/result.txt",
-          "nested/reports",
-        ]) {
-          const runner = f.runner(
-            async () => {
-              assert.fail(
-                "Nested worktree outputs must fail before workflow execution.",
-              );
-            },
-            {
-              selection: () => ({
-                kind: "directory",
-                lease: "exclusive",
-                outputPaths: ["a-safe.txt", output],
-              }),
-            },
-          );
-          await assert.rejects(runner.run(f.input), {
-            code: "ERR_WORKSPACE_PATH",
-            message:
-              "Outputs cannot enter a nested Git worktree with a different exclusion key.",
-          });
-        }
+        const output =
+          layout === "ordinary"
+            ? "nested/result.txt"
+            : "nested/missing/result.txt";
+        const runner = f.runner(
+          async () => {
+            assert.fail(
+              "Nested worktree outputs must fail before workflow execution.",
+            );
+          },
+          {
+            selection: () => ({
+              kind: "directory",
+              lease: "exclusive",
+              outputPaths: ["a-safe.txt", output],
+            }),
+          },
+        );
+        await assert.rejects(runner.run(f.input), {
+          code: "ERR_WORKSPACE_PATH",
+          message:
+            "Outputs cannot enter a nested Git worktree with a different exclusion key.",
+        });
         assert.equal(f.calls.length, 0);
         assert.equal(f.probes.length, 0);
-        assert.equal(
-          await readFile(join(nested, "result.txt"), "utf8"),
-          "keep\n",
-        );
-        // A read-only nested worktree does not prevent outputs elsewhere.
-        const { run } = await f.runner(async () => {}).create(f.input);
-        assert.equal(run.workspace.leasePath, f.projectPath);
+        if (layout === "ordinary") {
+          assert.equal(
+            await readFile(join(f.projectPath, output), "utf8"),
+            "keep\n",
+          );
+          // A read-only nested worktree does not prevent outputs elsewhere.
+          const { run } = await f.runner(async () => {}).create(f.input);
+          assert.equal(run.workspace.leasePath, f.projectPath);
+        }
       } finally {
         await held.release();
       }

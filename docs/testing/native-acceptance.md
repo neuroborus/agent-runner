@@ -5,11 +5,11 @@ for related owners and required reading routes.
 
 ## Operator-owned Codex file-output acceptance
 
-The "refuses writable dotfile outputs before native work" case in
-`test/agents/codex.test.js` covers cold and cached refusal and read-only success
-with unchanged `.result`. `test/agents/registry.test.js` covers descriptor
-validation. `test/runner-directory.test.js` covers mixed declarations without
-preparation and paused substitution. The operator verifies native enforcement.
+`test/agents/codex.test.js` checks cold and cached dotfile refusal, read-only
+admission and unchanged `.result`. `test/agents/registry.test.js` checks descriptors.
+The "readiness rejects mixed dotfile outputs before probes or preparation" case
+in `test/runner-directory.test.js` also proves read-only admission. The slow
+`test/runner-directory-lifecycle.slow.test.js` covers paused output substitution.
 
 Operator-owned model-free native acceptance is deliberately outside ordinary
 fast/slow coverage and live-provider smoke. After pipeline gates, explicitly run:
