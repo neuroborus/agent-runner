@@ -39,24 +39,51 @@ resuming or advancing.
 ## Confined HEAD queries
 
 Use the same host, pinned executables and fixture settings for the next
-SHA-bound receipt. Run all twelve exact cases in PowerShell, including the
-seven held-routing regressions.
+SHA-bound receipt. Set `AGENT_RUNNER_TEST_GIT_FOR_WINDOWS` to the verified
+machine executable explicitly. Verify that the 64-bit machine registration
+selects the protected x64 Git for Windows `2.56.1.windows.2` installation
+and that its redirector resolves to the native `ucrt64/bin/git.exe` and
+required sibling DLLs. First run the restricted production probe on the exact
+repair SHA.
 
 ```powershell
-node --test --test-reporter=spec --test-name-pattern='^(a Windows Job Object withholds, releases and retires its payload|a restricted Windows Git query reads sealed inputs and denies outside access)$' test/platform/windows-job.test.js
-node --test --test-reporter=spec --test-name-pattern='^(Windows Git reads a packed HEAD from sealed inputs|Windows Git refuses unconfined pathname reopens|ignores ambient repository redirection|Windows Git binds linked worktree routing before discovery|inspects immutable HEAD subjects without changing repository state)$' test/git/repository-safety.test.js
-node --test --test-reporter=spec --test-name-pattern='^Windows Git rejects retained index and ref byte drift$' test/git/polishing-proof-bindings.test.js
-node --test --test-reporter=spec --test-name-pattern='^(Windows anchors refuse aliases|Windows anchors refuse reparse points without following them|Windows anchors detect a rebound name|Windows anchor verification rereads recorded content)$' test/platform/windows-filesystem.test.js
+node --test --test-reporter=spec --test-name-pattern='^a restricted Windows Git query reads sealed inputs and denies outside access$' test/platform/windows-job.test.js
 ```
 
-Record the full SHA, executable, checkout settings, each case's result, each
-invocation's exit status, verified retirement and fixture cleanup. The probe
-uses the production token, ACL and Job path to read exact projected bytes
-and demonstrate OS denial of a projected-file write and a live-decoy reopen.
+If setup fails, use the bounded `create` status to target the diagnosis
+before another native run. Once the probe passes, run the twelve exact cases
+in one parallel Node invocation from the same clean checkout.
+
+```powershell
+$cases = @(
+  'a Windows Job Object withholds, releases and retires its payload'
+  'a restricted Windows Git query reads sealed inputs and denies outside access'
+  'Windows Git reads a packed HEAD from sealed inputs'
+  'Windows Git refuses unconfined pathname reopens'
+  'ignores ambient repository redirection'
+  'Windows Git binds linked worktree routing before discovery'
+  'inspects immutable HEAD subjects without changing repository state'
+  'Windows Git rejects retained index and ref byte drift'
+  'Windows anchors refuse aliases'
+  'Windows anchors refuse reparse points without following them'
+  'Windows anchors detect a rebound name'
+  'Windows anchor verification rereads recorded content'
+)
+$pattern = '^(' + ($cases -join '|') + ')$'
+node --test --test-concurrency=4 --test-reporter=spec --test-name-pattern=$pattern test/platform/windows-job.test.js test/git/repository-safety.test.js test/git/polishing-proof-bindings.test.js test/platform/windows-filesystem.test.js
+```
+
+Record the full SHA, clean state, executable, host and fixture proof, checkout
+settings, each case's result, exit status, verified retirement and fixture
+cleanup. The probe uses the production token, ACL and Job path to read exact
+projected bytes and demonstrate OS denial of a projected-file write and a
+live-decoy reopen.
 It also verifies no-payload proof on a closed preconfirmation handshake,
 cleanup after a proven prelaunch failure, exclusive creation and continuous
-directory custody, and preservation of a foreign replacement at cleanup. The Git cases cover
-the real restricted stock Git child, a pack-only commit, a distinct decoy,
+directory custody, and preservation of a foreign replacement at cleanup.
+The Git cases cover the real restricted stock Git child, a pack-only commit, a distinct decoy,
 prelaunch duplicate-key refusal, and refusal of unregistered or live-tree
-images, unsafe object routes, and split storage. All twelve must pass with zero skips.
-Require a separate ACCEPT receipt for that SHA before resuming.
+images, unsafe object routes, and split storage. All twelve must pass with
+zero skips. Keep the original run at its settled pause. Subsequent Git
+observation work requires an ACCEPT receipt for the exact repair SHA and a
+new run with a separate reviewed plan based on that SHA.

@@ -27,7 +27,9 @@ $buffer = $Marshal::AllocHGlobal(1)
 try {
   $Marshal::WriteByte($buffer, 0, 1)
   foreach ($entry in $entries) {
-    $handle = Open-BoundProjectionEntry $entry 0x10080
+    $opened = Open-BoundProjectionEntry $entry 0x10080
+    if ($opened[0] -eq $Zero) { exit 2 }
+    $handle = $opened[0]
     try {
       # FileDispositionInfo: mark this handle for deletion on close.
       if ((Invoke-Native SetFileInformationByHandle $handle 4 $buffer 1)[0] -eq 0) { exit 2 }

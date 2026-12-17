@@ -265,7 +265,7 @@ async function assertPackedWindowsHead(fixture, service, projectPath, packed) {
   );
   assert.equal(launches.length, 1);
   const [request] = launches;
-  assert.match(request.file, /\\distribution\\mingw64\\bin\\git\.exe$/iu);
+  assert.match(request.file, /\\distribution\\ucrt64\\bin\\git\.exe$/iu);
   assert.ok(request.restriction.sid.startsWith("S-1-5-21-"));
   assert.ok(relative(repositoryPath, request.cwd).startsWith(".."));
   assert.ok(request.env.includes("GIT_CONFIG_NOSYSTEM=1"));
@@ -319,8 +319,8 @@ test(
         "Windows Git image source does not match the machine installation.",
       ],
     ]) {
-      const lookalike = join(parent, "mingw64", "bin", "git.exe");
-      await mkdir(join(parent, "mingw64", "bin"), { recursive: true });
+      const lookalike = join(parent, "ucrt64", "bin", "git.exe");
+      await mkdir(join(parent, "ucrt64", "bin"), { recursive: true });
       await copyFile(gitBinary, lookalike);
       const untrusted = createGitService({ env, gitBinary: lookalike });
       await assert.rejects(

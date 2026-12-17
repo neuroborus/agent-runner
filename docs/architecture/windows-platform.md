@@ -403,39 +403,52 @@ and files relative to held parents using NTFS exclusive creation. Each
 manifest identity comes from the same handle returned by creation. Bytes
 are written on the original file handle in bounded chunks. A read handle
 must match that identity before use. Ordinary filesystem inspection cannot
-request these writes. Queries receive paths only for manifest entries. Stock Git runs from the copied native `mingw64/bin/git.exe` in
-its relative distribution layout. The adapter binds the operator-verified
-machine installation using the 64-bit local-machine Git for Windows
-registration. An explicit executable must identify the registered
-redirector or native image. The adapter also checks the image directory's
-held ancestry against the worktree and Git controls before reading any image.
-It reads the x64 PE import tables, copies required sibling images by held
-handles, verifies the copied digests, and rechecks the original images
-after retirement. System DLLs use the inbox loader and
-existing permissions. The adapter refuses dependencies it cannot establish
-and never adjusts installation or system ACLs.
+request these writes. Queries receive paths only for manifest entries.
+The adapter binds the operator-verified x64 Git for Windows installation
+using its 64-bit local-machine registration. An explicit executable must
+identify that installation's `cmd/git.exe` redirector or its native
+`ucrt64/bin/git.exe` image. The adapter holds the protected `ucrt64/bin`
+directory and checks its ancestry against the worktree and Git controls
+before reading any image. It preserves the UCRT64 relative layout in the
+projection. It reads the x64 PE import tables, copies required sibling images
+by held handles, verifies the copied digests, and rechecks the original images
+after retirement. System DLLs use the inbox loader and existing permissions.
+The adapter refuses dependencies it cannot establish and leaves installation
+and system ACLs intact.
 
 The Job host grants a fresh dedicated restricting SID read access to data
 and read and execute to projected directories and images. It limits
 owner rights on the projection and uses a restricted primary token for
-both read and write access checks. Each ACL is applied through a handle
-checked against the manifest's creation identity and literal name. The host creates the child suspended with
-only the three payload pipe handles inherited and binds the executable and
-the single restricting SID on the retained process. The query job permits
-one process and caps committed memory at 384 MiB. The child environment
-is constructed from projected settings and the bound Windows directory.
+both read and write access checks. The host opens the ACL-update handle
+with `READ_CONTROL`, `WRITE_DAC`, and `FILE_READ_ATTRIBUTES` and checks
+it against the manifest's creation identity and literal name.
+It applies the DACL through that handle. A failed `CreateFileW` open or
+`GetSecurityDescriptorDacl` call reports its nonzero last-error status. A
+failed `SetSecurityInfo` reports its return DWORD. These failures use the
+`create` stage, with status 31 for projection setup failures without a native
+status. The host creates the child suspended with only the three payload
+pipe handles inherited and binds the executable and the single restricting
+SID on the retained process. The query job permits one process and caps
+committed memory at 384 MiB. The child environment comes from projected
+settings and the bound Windows directory.
 Failure to bind the image, token, job, or loader access refuses the query.
 
 The adapter verifies the sealed digests at custody before releasing the
 child. It bounds captured output and execution time, awaits verified Job
 retirement on failure or cancellation, and retains the projection when
 retirement is unproved. A launcher refusal that proves no payload started
-permits cleanup, including a closed handshake before parent confirmation. After closure the adapter verifies the projection again
-and rechecks the caller's held inputs. Once the filesystem session closes,
-it opens each manifest entry for deletion without following reparse points
-or sharing deletion. It checks the full NTFS identity, literal final path,
+permits cleanup, including a closed handshake before parent confirmation.
+After closure the adapter verifies the projection again and rechecks the
+caller's held inputs. Once the filesystem session closes, it opens each
+manifest entry for deletion without following reparse points or sharing
+deletion. It checks the full NTFS identity, literal final path,
 kind and link count on that handle, then sets disposition on the same
 handle. It verifies the scratch directory is gone before returning evidence.
+The query PowerShell host suppresses Progress records at the source, and
+any remaining stderr fails the host operation. When input verification or
+scratch cleanup also fails, the adapter preserves the primary Job setup
+error, including a failed launch with proof that no payload started.
+Secondary diagnostics use fixed messages.
 This query path supplies no Windows workflow admission or repository write
 authority.
 

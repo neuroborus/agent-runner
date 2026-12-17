@@ -143,8 +143,10 @@ function Protect-Projection($Restriction) {
     $security.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($owner, $access, 'Allow'))
     $security.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, $access, 'Allow'))
     $bytes = $security.GetSecurityDescriptorBinaryForm()
-    # WRITE_DAC | FILE_READ_ATTRIBUTES. Apply only to the verified handle.
-    $handle = Open-BoundProjectionEntry $leaf 0x40080
+    # WRITE_DAC | READ_CONTROL | FILE_READ_ATTRIBUTES, on the verified handle.
+    $opened = Open-BoundProjectionEntry $leaf 0x60080
+    if ($opened[0] -eq $Zero) { return [uint32]$opened[1] }
+    $handle = $opened[0]
     $descriptor = $Zero
     try {
       $descriptor = $Marshal::AllocHGlobal($bytes.Length)
@@ -152,18 +154,23 @@ function Protect-Projection($Restriction) {
       $daclOut = [IntPtr]::Add($ScratchBuffer, 8)
       $defaulted = [IntPtr]::Add($ScratchBuffer, 16)
       $call = Invoke-Native GetSecurityDescriptorDacl $descriptor $ScratchBuffer $daclOut $defaulted
+      if ($call[0] -eq 0) {
+        if ($call[1] -ne 0) { return [uint32]$call[1] }
+        throw 'Projection DACL is unavailable.'
+      }
       $dacl = $Marshal::ReadIntPtr($daclOut)
-      if ($call[0] -eq 0 -or $Marshal::ReadInt32($ScratchBuffer) -eq 0 -or $dacl -eq $Zero) {
+      if ($Marshal::ReadInt32($ScratchBuffer) -eq 0 -or $dacl -eq $Zero) {
         throw 'Projection DACL is unavailable.'
       }
       # SE_FILE_OBJECT, PROTECTED_DACL_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION.
       $call = Invoke-Native SetSecurityInfo $handle 1 ([uint32]2147483652L) $Zero $Zero $dacl $Zero
-      if ($call[0] -ne 0) { throw 'Projection ACL failed.' }
+      if ($call[0] -ne 0) { return [uint32]$call[0] }
     } finally {
       if ($descriptor -ne $Zero) { $Marshal::FreeHGlobal($descriptor) }
       Close-Native $handle
     }
   }
+  return [uint32]0
 }
 
 function New-QueryToken($Restriction) {
@@ -708,7 +715,9 @@ try {
     if ($null -eq $Restriction) {
       $call = Invoke-Native CreateProcessW $strings[0] $strings[1] $Zero $Zero $Inherit $flags $strings[2] $strings[3] $StartupBuffer $ProcessBuffer
     } else {
-      try { Protect-Projection $Restriction } catch { Send-Refused 'create' 5; return }
+      try { $aclError = Protect-Projection $Restriction }
+      catch { $aclError = 31 } # ERROR_GEN_FAILURE when no native status is available.
+      if ($aclError -ne 0) { Send-Refused 'create' $aclError; return }
       $token = New-QueryToken $Restriction
       if ($token[0] -eq $Zero) { Send-Refused 'create' $token[1]; return }
       try {

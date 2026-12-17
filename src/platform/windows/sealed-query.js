@@ -47,6 +47,10 @@ function assertRetired(receipt) {
     throw unavailable();
 }
 
+function isJobSetupFailure(cause) {
+  return provedNoJobPayload(cause) || cause?.code === "ERR_WINDOWS_JOB_SETUP";
+}
+
 async function runJob(
   executable,
   args,
@@ -59,9 +63,15 @@ async function runJob(
   try {
     job = await launchJobProcess(executable, args, options);
   } catch (cause) {
-    if (provedNoJobPayload(cause) || cause?.code === "ERR_WINDOWS_JOB_SETUP") {
-      if (cause.retirement) assertRetired(cause.retirement);
-      custody.uncertain = false;
+    if (isJobSetupFailure(cause)) {
+      try {
+        if (cause.retirement) assertRetired(cause.retirement);
+        custody.uncertain = false;
+      } catch {
+        // Keep scratch under custody when this receipt cannot prove retirement.
+        cause.retirementDiagnostic =
+          "Windows query retirement was not verified.";
+      }
     }
     throw cause;
   }
@@ -132,6 +142,43 @@ export function probeSealedWindowsQuery(options) {
   return runSealedQuery(options, true);
 }
 
+// Keep secondary failures bounded while preserving the original Job setup failure.
+export async function withQueryProjection(
+  { session, entries, custody, verifyInputs },
+  prepare,
+) {
+  let setupFailure;
+  try {
+    const run = await prepare();
+    try {
+      await session.verify();
+      return await run();
+    } catch (cause) {
+      if (isJobSetupFailure(cause)) setupFailure = cause;
+      throw cause;
+    } finally {
+      if (!custody.uncertain) {
+        try {
+          await session.verify();
+          await verifyInputs();
+        } catch (cause) {
+          if (setupFailure === undefined) throw cause;
+          setupFailure.verificationDiagnostic =
+            "Windows query input verification failed.";
+        }
+      }
+    }
+  } finally {
+    try {
+      await session.close();
+      if (!custody.uncertain) await removeQueryScratch(entries);
+    } catch (cause) {
+      if (setupFailure === undefined) throw cause;
+      setupFailure.cleanupDiagnostic = "Windows query scratch cleanup failed.";
+    }
+  }
+}
+
 // Private read-only launch primitive. The caller owns the query and supplies a
 // complete projection manifest and the live paths to exclude from scratch.
 async function runSealedQuery(
@@ -142,7 +189,7 @@ async function runSealedQuery(
   const entries = [];
   // Hold projection handles until Job retirement, including on cancellation.
   const session = await openWindowsQueryFilesystem();
-  try {
+  async function prepare() {
     const temp = await realpath(tmpdir());
     const { paths: nativePaths, identity } = workspaceInspection;
     const identities = new Set(
@@ -278,23 +325,17 @@ async function runSealedQuery(
       await session.verify();
     };
 
-    try {
-      await session.verify();
-      return await runJob(projected(executable), args, options, {
+    return () =>
+      runJob(projected(executable), args, options, {
         input,
         maxOutput,
         signal,
         verify,
         custody,
       });
-    } finally {
-      if (!custody.uncertain) {
-        await session.verify();
-        await verifyInputs();
-      }
-    }
-  } finally {
-    await session.close();
-    if (!custody.uncertain) await removeQueryScratch(entries);
   }
+  return withQueryProjection(
+    { session, entries, custody, verifyInputs },
+    prepare,
+  );
 }

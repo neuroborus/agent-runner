@@ -7,6 +7,7 @@ import { workspaceInspection } from "./workspace-inspection.js";
 
 const IMAGE_LIMIT = 128 * 1024 * 1024;
 const MAX_IMAGES = 32;
+const STOCK_GIT_BIN = "ucrt64/bin";
 
 function invalidImage() {
   return new Error("The Windows query image or its imports cannot be bound.");
@@ -131,7 +132,7 @@ async function stockGitPath(binary, excluded) {
   const root = await realpath(configured);
   if (win32.normalize(configured).toUpperCase() !== root.toUpperCase())
     throw invalidImage();
-  const native = win32.join(root, "mingw64", "bin", "git.exe");
+  const native = win32.join(root, STOCK_GIT_BIN, "git.exe");
   const redirector = win32.join(root, "cmd", "git.exe");
   if (
     binary !== "git" &&
@@ -171,7 +172,7 @@ export async function collectQueryImages(
     ? await realpath(process.execPath)
     : await stockGitPath(binary, excluded);
   const directory = await openOutside(win32.dirname(source));
-  const prefix = probe ? "distribution" : "distribution/mingw64/bin";
+  const prefix = probe ? "distribution" : `distribution/${STOCK_GIT_BIN}`;
   const images = new Map();
   let remainingBytes = IMAGE_LIMIT;
 

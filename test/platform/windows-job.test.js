@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { realpathSync, watch } from "node:fs";
+import fs, { realpathSync, watch } from "node:fs";
 import {
   mkdir,
   mkdtemp,
@@ -15,6 +15,7 @@ import {
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { PassThrough } from "node:stream";
 import test from "node:test";
 
 import { ownershipDiagnosticFrom } from "../../src/platform/ownership-diagnostic.js";
@@ -30,10 +31,15 @@ import {
 } from "../../src/platform/windows/process-facts/index.js";
 import { resolveWindowsDirectory } from "../../src/platform/windows/process-facts/powershell.js";
 import { removeQueryScratch } from "../../src/platform/windows/query-scratch.js";
+import {
+  probeSealedWindowsQuery,
+  withQueryProjection,
+} from "../../src/platform/windows/sealed-query.js";
 import { workspaceInspection } from "../../src/platform/windows/index.js";
 import { validateProcessIdentity } from "../../src/state/validation.js";
 import {
   createFakeConnector,
+  createFakeJobHost,
   custodyFrame,
   launchInCustody,
   launchWithHost,
@@ -50,6 +56,156 @@ function setupFailure(stage) {
     ownershipDiagnosticFrom(error)?.site === "launcher-setup" &&
     error.stage === stage;
 }
+
+test("a Windows query setup refusal stays primary when scratch cleanup produces stderr", async (t) => {
+  const windowsDirectory = "C:\\Windows";
+  const powershell = `${windowsDirectory}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`;
+  const systemRootLink = String.raw`\\?\GLOBALROOT\SystemRoot`;
+  t.mock.method(realpathSync, "native", (path) => {
+    if (path === systemRootLink) return windowsDirectory;
+    assert.equal(path, powershell);
+    return path;
+  });
+  const lstat = t.mock.method(fs, "lstatSync", (path) => ({
+    isDirectory: () => path === windowsDirectory,
+    isFile: () => path === powershell,
+  }));
+  const verifyDeletion = t.mock.method(fs.promises, "lstat", () => null);
+  syncBuiltinESMExports();
+  t.after(() => {
+    lstat.mock.restore();
+    verifyDeletion.mock.restore();
+    syncBuiltinESMExports();
+  });
+
+  const status = 1314;
+  const refusal = createFakeJobHost((command, reply, finish) => {
+    if (command === null) reply(line({ type: "ready" }));
+    if (command === "ready")
+      finish(line({ type: "refused", stage: "create", error: status }));
+  });
+  const interrupted = createFakeJobHost((command, _reply, finish) => {
+    if (command === null) finish(line({ type: "ready" }), { code: 2 });
+  });
+  const diagnostic = "synthetic native cleanup error";
+  const events = [];
+  t.mock.method(
+    childProcess.ChildProcess.prototype,
+    "spawn",
+    function (options) {
+      assert.equal(options.file, powershell);
+      const script = Buffer.from(options.args.at(-1), "base64").toString(
+        "utf16le",
+      );
+      assert.match(script, /\$ProgressPreference = 'SilentlyContinue'/u);
+      assert.match(script, /SetFileInformationByHandle/u);
+      events.push("cleanup");
+      this.stdin = new PassThrough();
+      this.stderr = new PassThrough();
+      this.stdin.resume();
+      this.stdin.once("end", () => this.stderr.end(diagnostic));
+      this.stderr.once("end", () => this.emit("close", 0, null));
+    },
+  );
+
+  function launch(host, connector) {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform");
+    const arch = Object.getOwnPropertyDescriptor(process, "arch");
+    try {
+      Object.defineProperty(process, "platform", { value: "win32" });
+      Object.defineProperty(process, "arch", { value: "x64" });
+      return launchJobProcess("C:\\scratch\\git.exe", [], {
+        cwd: "C:\\scratch",
+        env: {},
+        streams: true,
+        spawn: host.spawn,
+        connect: connector.connect,
+      });
+    } finally {
+      Object.defineProperties(process, { platform, arch });
+    }
+  }
+
+  function run(host, connector, verifyInputs) {
+    return withQueryProjection(
+      {
+        session: {
+          verify: async () => {},
+          close: async () => events.push("close"),
+        },
+        entries: [
+          {
+            path: "C:\\scratch",
+            kind: "directory",
+            stat: { dev: 1n, ino: 2n, birthtimeNs: 0n, nlink: 1n },
+          },
+        ],
+        custody: { uncertain: false },
+        verifyInputs,
+      },
+      async () => () => launch(host, connector),
+    );
+  }
+
+  await assert.rejects(
+    run(refusal, createFakeConnector(), async () =>
+      events.push("verify inputs"),
+    ),
+    (error) => {
+      assert.ok(setupFailure("create")(error));
+      assert.equal(error.error, status);
+      assert.equal(
+        error.cleanupDiagnostic,
+        "Windows query scratch cleanup failed.",
+      );
+      assert.equal(error.cause, undefined);
+      assert.equal(JSON.stringify(error).includes(diagnostic), false);
+      assert.equal(error.message.includes(diagnostic), false);
+      return true;
+    },
+  );
+  assert.deepEqual(refusal.commands, ["ready"]);
+  assert.deepEqual(events, ["verify inputs", "close", "cleanup"]);
+
+  events.length = 0;
+  await assert.rejects(
+    run(
+      interrupted,
+      createFakeConnector({
+        stdin: "manual",
+        stdout: "manual",
+        stderr: "manual",
+      }),
+      async () => {
+        events.push("verify inputs");
+        throw new Error(diagnostic);
+      },
+    ),
+    (error) => {
+      assert.equal(error.code, "ERR_EXECUTION_PROCESS_UNVERIFIABLE");
+      assert.equal(
+        ownershipDiagnosticFrom(error)?.site,
+        "parent-invalid-frame",
+      );
+      assert.equal(provedNoJobPayload(error), true);
+      assert.equal(
+        error.verificationDiagnostic,
+        "Windows query input verification failed.",
+      );
+      assert.equal(
+        error.cleanupDiagnostic,
+        "Windows query scratch cleanup failed.",
+      );
+      assert.equal(error.cause, undefined);
+      assert.equal(JSON.stringify(error).includes(diagnostic), false);
+      assert.equal(error.message.includes(diagnostic), false);
+      return true;
+    },
+  );
+  assert.equal(interrupted.commands.includes("ready"), false);
+  assert.deepEqual(events, ["verify inputs", "close", "cleanup"]);
+  assert.equal(verifyDeletion.mock.callCount(), 0);
+});
 
 test(
   "the Job Object launcher refuses off Windows x64 before any spawn",
@@ -1014,9 +1170,6 @@ test(
   "a restricted Windows Git query reads sealed inputs and denies outside access",
   { skip: !windowsX64, timeout: 120_000 },
   async (t) => {
-    const { probeSealedWindowsQuery } =
-      await import("../../src/platform/windows/sealed-query.js");
-
     // A real ready frame followed by host closure must preserve the launch
     // error and prove noncreation while stream connections are still pending.
     const connector = createFakeConnector(ALL_MANUAL);

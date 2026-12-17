@@ -15,16 +15,21 @@ export function queryEntryBinding({ path, kind, stat }) {
   };
 }
 
-// The returned handle is the only handle that may be used for the effect.
+// Returns a verified handle and zero, or a zero handle and the open status.
+// The verified handle is the only handle that may be used for the effect.
 export const PROJECTION_BINDING_SCRIPT = String.raw`
 function Open-BoundProjectionEntry($entry, [uint32]$access) {
   $expected = '\\?\' + $entry.path
   $path = $Marshal::StringToHGlobalUni($expected)
   try {
     # READ/WRITE sharing, OPEN_EXISTING, OPEN_REPARSE_POINT, BACKUP_SEMANTICS.
-    $handle = (Invoke-Native CreateFileW $path $access 3 $Zero 3 0x2200000 $Zero)[0]
+    $call = Invoke-Native CreateFileW $path $access 3 $Zero 3 0x2200000 $Zero
   } finally { $Marshal::FreeHGlobal($path) }
-  if ($handle -eq [IntPtr]::new(-1)) { throw 'Projection open failed.' }
+  $handle = $call[0]
+  if ($handle -eq [IntPtr]::new(-1)) {
+    if ($call[1] -ne 0) { return ,@($Zero, $call[1]) }
+    throw 'Projection open failed.'
+  }
   $buffer = $Zero
   try {
     $buffer = $Marshal::AllocHGlobal(65536)
@@ -50,7 +55,7 @@ function Open-BoundProjectionEntry($entry, [uint32]$access) {
         $Marshal::ReadInt64($buffer, 0).ToString([Globalization.CultureInfo]::InvariantCulture) -cne $entry.creationTime) { throw 'Projection identity mismatch.' }
     if ((Invoke-Native GetFileInformationByHandleEx $handle 1 $buffer 24)[0] -eq 0 -or
         $Marshal::ReadInt32($buffer, 16).ToString([Globalization.CultureInfo]::InvariantCulture) -cne $entry.links) { throw 'Projection identity mismatch.' }
-    return $handle
+    return ,@($handle, [uint32]0)
   } catch {
     Close-Native $handle
     throw

@@ -9,13 +9,14 @@ const executeFile = promisify(execFile);
 // stdin so they never become PowerShell source or consume command-line space.
 export async function runQueryHostScript(source, input) {
   const host = resolveWindowsPowerShell();
+  const script = `$ProgressPreference = 'SilentlyContinue'\n${source}`;
   const child = executeFile(
     host.path,
     [
       "-NoProfile",
       "-NonInteractive",
       "-EncodedCommand",
-      Buffer.from(source, "utf16le").toString("base64"),
+      Buffer.from(script, "utf16le").toString("base64"),
     ],
     { env: host.env, windowsHide: true, timeout: 10_000, maxBuffer: 8192 },
   );
