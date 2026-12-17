@@ -38,6 +38,11 @@ import {
   queryCustodyDetails,
 } from "../../src/platform/windows/query-custody.js";
 import { queryEnvironment } from "../../src/platform/windows/query-environment.js";
+import { QUERY_PACKAGE_POLICY } from "../../src/platform/windows/query-package-policy.js";
+import {
+  encodePackageName,
+  packageNameDigest,
+} from "../../src/platform/windows/query-packages.js";
 import { removeQueryScratch } from "../../src/platform/windows/query-scratch.js";
 import { APP_CONTAINER_KEY } from "../../src/platform/windows/query-storage.js";
 import {
@@ -57,6 +62,10 @@ import {
   observeNativeHost,
   runFixtureScript,
 } from "../support/windows/index.js";
+import {
+  createFakeFilesystemHost,
+  READY as FILESYSTEM_READY,
+} from "./windows-filesystem-host.js";
 import {
   createFakeConnector,
   createFakeJobHost,
@@ -279,6 +288,110 @@ test("sealed query publication gates release and preserves redacted pipe refusal
   }
 });
 
+test("suspended verification shares its deadline and retires before a pending exchange returns", async (t) => {
+  const clock = t.mock.method(performance, "now", () => 1_000);
+  const controller = new AbortController();
+  const recording = Promise.withResolvers();
+  const finishExchange = Promise.withResolvers();
+  const retired = Promise.withResolvers();
+  const custody = { uncertain: false };
+  const receipt = {
+    ...primaryReceipt({ exitCode: 0, exitedBeforeStop: false }),
+    resume: "not-attempted",
+  };
+  let verificationPhase;
+  const close = t.mock.fn(async () => {
+    retired.resolve(receipt);
+    return receipt;
+  });
+  const result = runJob(
+    "tool.exe",
+    [],
+    {},
+    {
+      custody,
+      signal: controller.signal,
+      input: "",
+      maxOutput: 512,
+      async verify(phase) {
+        verificationPhase = phase;
+        assert.equal(phase(), 30_000);
+        clock.mock.mockImplementation(() => 29_000);
+      },
+      async beforeRelease(_job, phase) {
+        assert.equal(phase, verificationPhase);
+        assert.equal(phase(), 2_000);
+        recording.resolve();
+        await finishExchange.promise;
+      },
+      launch: async () => ({
+        streams: {
+          stdin: new PassThrough(),
+          stdout: new PassThrough(),
+          stderr: new PassThrough(),
+        },
+        exited: Promise.withResolvers().promise,
+        settled: retired.promise,
+        release: () => assert.fail("Cancelled query released."),
+        close,
+      }),
+    },
+  );
+  const cancelled = new Error("Synthetic caller cancellation.");
+  const rejected = assert.rejects(result, (error) => error === cancelled);
+  await Promise.race([recording.promise, result]);
+  controller.abort(cancelled);
+  const closeCalls = close.mock.callCount();
+  finishExchange.resolve();
+  await rejected;
+  assert.equal(
+    closeCalls,
+    1,
+    "Retirement starts while the exchange is pending.",
+  );
+  assert.equal(close.mock.callCount(), 1);
+  assert.equal(custody.uncertain, false);
+});
+
+test("a prelaunch package refusal skips the post-query sweep and retains cleanup evidence", async () => {
+  const refusal = new Error("Synthetic package guard break.");
+  const cleanup = Object.assign(new Error("Synthetic guard closure failure."), {
+    code: "ERR_WINDOWS_FILESYSTEM_ANCHOR",
+    reason: "package-retirement",
+    stage: "query-package-guard-close",
+    nativeStatus: 6,
+  });
+  let verifications = 0;
+  await assert.rejects(
+    withQueryProjection(
+      {
+        session: {
+          async verify() {
+            if (++verifications === 1) throw refusal;
+            throw new Error("Unexpected post-query sweep.");
+          },
+          async close() {
+            throw cleanup;
+          },
+        },
+        entries: [],
+        custody: { uncertain: false },
+        verifyInputs: () => assert.fail("Unexpected input sweep."),
+      },
+      async () => () => assert.fail("Unexpected Job launch."),
+    ),
+    (error) => {
+      assert.equal(error, refusal);
+      assert.deepEqual(error.packageCleanup, {
+        stage: "query-package-guard-close",
+        nativeStatus: 6,
+      });
+      return true;
+    },
+  );
+  assert.equal(verifications, 1);
+});
+
 test("sealed queries reconcile native wait failures only with accepted retirement", async () => {
   for (const isQualified of [true, false]) {
     const custody = { uncertain: false };
@@ -393,7 +506,7 @@ test("the sealed Windows Git environment keeps projected config and rejects fold
   );
 });
 
-test("sealed query custody retains inputs after authorization without a native receipt", async (t) => {
+function mockWindowsPowerShell(t) {
   const windowsDirectory = "C:\\Windows";
   const powershell = `${windowsDirectory}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`;
   t.mock.method(realpathSync, "native", (path) =>
@@ -410,6 +523,234 @@ test("sealed query custody retains inputs after authorization without a native r
     t.mock.restoreAll();
     syncBuiltinESMExports();
   });
+}
+
+test("package filesystem refusals carry their native path, open, listing, and retirement status", async (t) => {
+  mockWindowsPowerShell(t);
+  const observation = {
+    kind: "directory",
+    volume: "0".repeat(16),
+    fileId: "0".repeat(32),
+    links: "1",
+    size: "0",
+    creationTime: "0",
+    lastWriteTime: "0",
+    changeTime: "0",
+    attributes: 16,
+  };
+  const nativeRefusal = (reason, stage, nativeStatus) => ({
+    type: "refused",
+    reason,
+    stage,
+    nativeStatus,
+  });
+  const rootFailure = nativeRefusal(
+    "package-path",
+    "query-package-root-path",
+    5,
+  );
+  const closeFailure = nativeRefusal(
+    "package-retirement",
+    "query-package-list-close",
+    6,
+  );
+  const reopenFailure = nativeRefusal(
+    "package-list",
+    "query-package-list-reopen",
+    0xc0000043,
+  );
+  const enumerationFailure = nativeRefusal(
+    "package-list",
+    "query-package-list-enumerate",
+    0xc0000022,
+  );
+  const guardFailure = nativeRefusal(
+    "package-retirement",
+    "query-package-guard-complete",
+    258,
+  );
+  const platform = Object.getOwnPropertyDescriptor(process, "platform");
+  const arch = Object.getOwnPropertyDescriptor(process, "arch");
+  for (const rootRefuses of [true, false]) {
+    const page = {
+      type: "page",
+      entries: [
+        {
+          name: "entry",
+          kind: "file",
+          fileId: "0".repeat(32),
+          shortName: null,
+        },
+      ],
+      observation: null,
+    };
+    const replies = {
+      open: { type: "anchor", anchor: 1, observation },
+      "package-root": rootRefuses
+        ? rootFailure
+        : {
+            type: "package-root",
+            path: String.raw`\Device\HarddiskVolume1\Packages`,
+            observation,
+          },
+      "open-package": nativeRefusal(
+        "package-open",
+        "query-package-open",
+        0xc0000043,
+      ),
+      list: { type: "page", entries: [], observation },
+      "package-list": [reopenFailure, page, page, page],
+      "list-next": [
+        closeFailure,
+        { ...enumerationFailure, closeStatus: closeFailure.nativeStatus },
+      ],
+      "cancel-list": closeFailure,
+      "retire-package-guards": guardFailure,
+      close: { type: "closed" },
+    };
+    const host = createFakeFilesystemHost((request, child) => {
+      if (request === null) return child.reply(line(FILESYSTEM_READY));
+      const queue = replies[request.type];
+      const reply = Array.isArray(queue) ? queue.shift() : queue;
+      const frame = { id: request.id, ...reply };
+      if (frame.type === "page") frame.cursor = request.id;
+      child.reply(line(frame));
+      if (request.type === "close") child.exit();
+    });
+    let session;
+    try {
+      Object.defineProperty(process, "platform", { value: "win32" });
+      Object.defineProperty(process, "arch", { value: "x64" });
+      session = openWindowsQueryFilesystem({ spawn: host.spawn });
+    } finally {
+      Object.defineProperties(process, { platform, arch });
+    }
+    const filesystem = await session;
+    try {
+      const root = await filesystem.openDirectory("C:\\Packages");
+      const phase = () => 10_000;
+      if (rootRefuses) {
+        await assert.rejects(root.guardPackageAncestry(phase), {
+          stage: rootFailure.stage,
+          nativeStatus: rootFailure.nativeStatus,
+        });
+      } else {
+        await root.guardPackageAncestry(phase);
+        await assert.rejects(root.openPackage("busy", "file", phase), {
+          stage: "query-package-open",
+          nativeStatus: 0xc0000043,
+        });
+        assert.deepEqual((await root.list()).entries, []);
+        await assert.rejects(
+          root.listPackage(phase, () => {}),
+          {
+            stage: reopenFailure.stage,
+            nativeStatus: reopenFailure.nativeStatus,
+          },
+        );
+        const limit = new Error("Synthetic package inventory limit.");
+        await assert.rejects(
+          root.listPackage(phase, () => {
+            throw limit;
+          }),
+          (error) => {
+            assert.equal(error, limit);
+            assert.deepEqual(error.packageCleanup, {
+              stage: closeFailure.stage,
+              nativeStatus: closeFailure.nativeStatus,
+            });
+            return true;
+          },
+        );
+        await assert.rejects(
+          root.listPackage(phase, () => {}),
+          {
+            stage: closeFailure.stage,
+            nativeStatus: closeFailure.nativeStatus,
+          },
+        );
+        await assert.rejects(
+          root.listPackage(phase, () => {}),
+          {
+            stage: enumerationFailure.stage,
+            nativeStatus: enumerationFailure.nativeStatus,
+            packageCleanup: {
+              stage: closeFailure.stage,
+              nativeStatus: closeFailure.nativeStatus,
+            },
+          },
+        );
+        assert.equal(
+          host.requests.filter(({ type }) => type === "cancel-list").length,
+          1,
+        );
+      }
+    } finally {
+      await assert.rejects(filesystem.close(), {
+        stage: guardFailure.stage,
+        nativeStatus: guardFailure.nativeStatus,
+      });
+    }
+    assert.equal((await filesystem.retired).verified, true);
+  }
+});
+
+test("sealed Job bounds the complete request before spawn and sends the counted bytes", async (t) => {
+  mockWindowsPowerShell(t);
+  const platform = Object.getOwnPropertyDescriptor(process, "platform");
+  const arch = Object.getOwnPropertyDescriptor(process, "arch");
+  function launch(options) {
+    try {
+      Object.defineProperty(process, "platform", { value: "win32" });
+      Object.defineProperty(process, "arch", { value: "x64" });
+      return launchJobProcess("C:\\scratch\\tool.exe", [], {
+        cwd: "C:\\scratch",
+        env: { EXAMPLE: "é" },
+        restriction: { packages: { names: ["file"] } },
+        async authorizeCreation() {},
+        ...options,
+      });
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+      Object.defineProperty(process, "arch", arch);
+    }
+  }
+
+  const refusal = {
+    type: "refused",
+    stage: "host",
+    error: 0,
+    reason: "language-mode",
+  };
+  const host = createFakeJobHost((command, _reply, finish) => {
+    if (command === null) finish(line(refusal));
+  });
+  await assert.rejects(launch({ spawn: host.spawn }), {
+    reason: "language-mode",
+  });
+  const expected = Buffer.from(JSON.stringify(host.request) + "\n", "utf8");
+  assert.deepEqual(host.requestBytes, expected);
+
+  const spawn = t.mock.fn(() => assert.fail("oversized request reached spawn"));
+  await assert.rejects(
+    launch({ spawn, requestLimit: expected.length - 1 }),
+    (error) =>
+      error.stage === "query-request-limit" && provedNoJobPayload(error),
+  );
+  assert.equal(spawn.mock.callCount(), 0);
+
+  const exact = createFakeJobHost((command, _reply, finish) => {
+    if (command === null) finish(line(refusal));
+  });
+  await assert.rejects(
+    launch({ spawn: exact.spawn, requestLimit: expected.length }),
+    { reason: "language-mode" },
+  );
+  assert.deepEqual(exact.requestBytes, expected);
+});
+
+test("sealed query custody retains inputs after authorization without a native receipt", async (t) => {
+  mockWindowsPowerShell(t);
 
   const intent = Promise.withResolvers();
   const flush = Promise.withResolvers();
@@ -487,7 +828,7 @@ test("sealed query custody retains inputs after authorization without a native r
   assert.deepEqual(events, ["close inputs"]);
 
   const profile = { sid: "S-1-15-2-1-2-3-4-5-6-7" };
-  const makeLaunch = (terminal, authorizeCreation = async () => {}) => {
+  const makeLaunch = (terminal, authorizeCreation = async () => {}, signal) => {
     const fake = createFakeJobHost((command, reply, finish) => {
       if (command === null) {
         const { pid, build, bootSequence, creationTime } = custodyFrame(
@@ -508,6 +849,7 @@ test("sealed query custody retains inputs after authorization without a native r
         streams: true,
         restriction: { profile, control: false },
         authorizeCreation,
+        signal,
         spawn: fake.spawn,
         connect: createFakeConnector().connect,
       });
@@ -538,6 +880,46 @@ test("sealed query custody retains inputs after authorization without a native r
     await job.close();
     for (const stream of Object.values(job.streams)) stream.destroy();
   }
+
+  const cancellation = new AbortController();
+  const cancelledCustody = { uncertain: false };
+  await assert.rejects(
+    runJob(
+      "tool.exe",
+      [],
+      {},
+      {
+        input: "",
+        maxOutput: 512,
+        signal: cancellation.signal,
+        custody: cancelledCustody,
+        launch: () =>
+          makeLaunch(
+            (reply) => {
+              cancellation.abort();
+              reply(line({ ...custodyFrame(), limits: 0x2608, policy }));
+            },
+            undefined,
+            cancellation.signal,
+          ),
+      },
+    ),
+    { code: "ERR_WINDOWS_JOB_SETUP", stage: "launch-interrupted" },
+  );
+  assert.equal(cancelledCustody.uncertain, false);
+  assert.deepEqual(cancelledCustody.receipt, {
+    resume: "not-attempted",
+    activeProcesses: 0,
+    totalProcesses: 1,
+    members: unreleasedReceipt.members.map(
+      ({ id, pid, exitCode, exitedBeforeStop }) => ({
+        id,
+        pid,
+        exitCode,
+        exitedBeforeStop,
+      }),
+    ),
+  });
 
   await assert.rejects(
     makeLaunch((_, finish) =>
@@ -665,6 +1047,90 @@ test("sealed query custody retains inputs after authorization without a native r
     { projectionSessionClosed: false, receipt: { noncreation: true } },
   ]);
   assert.equal(noPayloadCustody.cleanupUnproven, true);
+});
+
+test("a timed-out custody record permits retirement only after a valid late acknowledgement", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const lateReply of [
+    { type: "recorded" },
+    { type: "recorded", extra: true },
+    null,
+  ]) {
+    const commands = [];
+    let child;
+    const ledger = await openQueryCustody(
+      { excluded: [] },
+      {
+        resolveHost: () => ({ path: "powershell.exe", env: {} }),
+        start() {
+          child = new EventEmitter();
+          child.stdin = new PassThrough();
+          child.stdout = new PassThrough();
+          child.stdin.on("data", (chunk) => {
+            const { type = "open" } = JSON.parse(
+              chunk.toString().trimEnd().split("\n").at(-1),
+            );
+            commands.push(type);
+            const reply = {
+              open: "locked",
+              register: "profile",
+              authorize: "recorded",
+              retired: "recorded",
+              finish: "retired",
+            }[type];
+            if (reply) child.stdout.write(line({ type: reply }));
+          });
+          child.stdin.once("end", () => {
+            child.stdout.end();
+            child.emit("close", 0, null);
+          });
+          return child;
+        },
+      },
+    );
+    try {
+      await ledger.record("authorize", { host: { pid: PRIMARY_PID + 1 } });
+      const release = ledger.record(
+        "release",
+        { primary: { pid: PRIMARY_PID } },
+        () => 25,
+      );
+      const rejected = assert.rejects(release, {
+        code: "ERR_WINDOWS_QUERY_CUSTODY",
+        stage: "recorded",
+      });
+      t.mock.timers.tick(25);
+      await rejected;
+      assert.equal(child.stdin.writableEnded, false);
+
+      const retirement = ledger.record("retired", {
+        receipt: {
+          projectionSessionClosed: true,
+          primary: {
+            ...primaryReceipt({ exitCode: 0, exitedBeforeStop: false }),
+            resume: "not-attempted",
+          },
+          control: null,
+        },
+      });
+      assert.deepEqual(commands, ["open", "register", "authorize", "release"]);
+      if (lateReply === null) t.mock.timers.tick(5_000);
+      else child.stdout.write(line(lateReply));
+      if (lateReply !== null && !lateReply.extra) {
+        await retirement;
+        await ledger.finish();
+        assert.equal(ledger.profileRetired, true);
+        assert.deepEqual(commands.slice(-2), ["retired", "finish"]);
+      } else {
+        await assert.rejects(retirement, { queryCleanupUnproven: true });
+        assert.equal(ledger.profileRetired, false);
+        assert.equal(commands.at(-1), "release");
+      }
+    } finally {
+      await ledger.close();
+    }
+    assert.equal(child.stdin.writableEnded, true);
+  }
 });
 
 test("custody entry can settle a flushed registration intent only after absence", async () => {
@@ -2275,6 +2741,33 @@ test(
   "a restricted Windows Git query reads sealed inputs and denies outside access",
   { skip: !windowsX64, timeout: 120_000 },
   withWindowsQueryFixture(async (t) => {
+    const root = String.raw`\Device\HarddiskVolume1\Packages`;
+    const names = ["literal", "literal\\é-\ud800"];
+    const request = {
+      root,
+      names: names.map(encodePackageName),
+      digest: packageNameDigest(root, names),
+      volume: "0".repeat(16),
+      fileId: "0".repeat(32),
+    };
+    assert.equal(
+      await runFixtureScript(
+        observeNativeHost,
+        `
+${QUERY_PACKAGE_POLICY}
+$request = ConvertFrom-Json ($Reader.ReadLine())
+$parsed = Read-PackageRequest $request
+if ($parsed.names.Count -ne 2 -or $parsed.names[0] -cne 'literal' -or
+    -not [string]::Equals($parsed.names[1], ('literal\\' + [char]0xe9 + '-' + [char]0xd800), [StringComparison]::Ordinal)) {
+  throw 'Literal package names changed.'
+}
+$State.code = 0
+`,
+        `${JSON.stringify(request)}\n`,
+      ),
+      0,
+    );
+
     // A real ready frame followed by host closure must preserve the launch
     // error and prove noncreation while stream connections are still pending.
     const connector = createFakeConnector(ALL_MANUAL);

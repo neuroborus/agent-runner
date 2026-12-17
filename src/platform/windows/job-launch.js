@@ -8,6 +8,7 @@
 // the caller at custody without ever reading or writing them.
 import { spawn as spawnChild } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { addAbortListener } from "node:events";
 import { connect as connectPipe } from "node:net";
 
 import { createOwnershipDiagnostic } from "../ownership-diagnostic.js";
@@ -25,6 +26,7 @@ import {
   windowsProcessIdentity,
 } from "./process-facts/index.js";
 import { queryCustodyDetails } from "./query-custody.js";
+import { SEALED_JOB_LINE_LIMIT } from "./query-packages.js";
 
 const FRAME_LIMIT = 256 * 1024;
 const LAUNCH_BOUND_MS = 15_000;
@@ -74,6 +76,9 @@ const QUERY_POLICY_STAGES = new Set([
   "query-registry-close",
   "query-shared-registry",
   "query-shared-file",
+  "query-package-root",
+  "query-package-route",
+  "query-package-stop",
   "query-shared-child",
   "query-live-config",
   "query-live-input",
@@ -300,11 +305,15 @@ export async function launchJobProcess(
     testFailure,
     restriction,
     authorizeCreation,
+    requestLimit = SEALED_JOB_LINE_LIMIT,
+    signal,
   } = {},
 ) {
   let request;
   let host;
+  let line;
   try {
+    signal?.throwIfAborted();
     if (restriction !== undefined && typeof authorizeCreation !== "function")
       throw new TypeError("A sealed query requires launch custody.");
     if (typeof streams !== "boolean")
@@ -321,6 +330,18 @@ export async function launchJobProcess(
       testFailure,
       restriction,
     });
+    if (
+      !Number.isSafeInteger(requestLimit) ||
+      requestLimit < 1 ||
+      requestLimit > SEALED_JOB_LINE_LIMIT
+    )
+      throw new TypeError("The sealed Job request limit is invalid.");
+    line = Buffer.from(JSON.stringify(request) + "\n", "utf8");
+    if (restriction !== undefined && line.length > requestLimit)
+      throw setupError(
+        "The sealed Windows Job request exceeds its line limit.",
+        { stage: "query-request-limit" },
+      );
     if (typeof spawn !== "function")
       throw new TypeError("spawn must be a function.");
     if (typeof connect !== "function")
@@ -363,10 +384,24 @@ export async function launchJobProcess(
       ),
     );
   }
-  return superviseHost(child, request, connect, authorizeCreation);
+  return superviseHost(
+    child,
+    request,
+    line,
+    connect,
+    authorizeCreation,
+    signal,
+  );
 }
 
-function superviseHost(child, request, connect, authorizeCreation) {
+function superviseHost(
+  child,
+  request,
+  line,
+  connect,
+  authorizeCreation,
+  signal,
+) {
   // Preserve a BOM so the JSON parser rejects it as invalid frame syntax.
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   const known = new Map();
@@ -416,11 +451,13 @@ function superviseHost(child, request, connect, authorizeCreation) {
   });
   settled.catch(() => {});
 
-  function waiter(resolve, reject, bound) {
+  function waiter(resolve, reject, bound, signal) {
     const entry = { resolve, reject };
-    entry.timer = setTimeout(() => {
+    const stop = () => {
       if (pending === entry) abandon();
-    }, bound);
+    };
+    entry.timer = setTimeout(stop, bound);
+    if (signal) entry.abort = addAbortListener(signal, stop);
     return entry;
   }
 
@@ -429,6 +466,7 @@ function superviseHost(child, request, connect, authorizeCreation) {
     pending = null;
     if (entry === null) return;
     clearTimeout(entry.timer);
+    entry.abort?.[Symbol.dispose]();
     entry.resolve(value);
   }
 
@@ -447,17 +485,25 @@ function superviseHost(child, request, connect, authorizeCreation) {
       return;
     }
     clearTimeout(entry.timer);
+    entry.abort?.[Symbol.dispose]();
     const reject = (error) => {
       destroySockets();
       entry.reject(error);
     };
+    const launchingQuery =
+      request.restriction !== undefined && custodyPid === null;
     retire().then(
-      () =>
+      (receipt) =>
         reject(
-          unverifiable(
-            "The Windows Job Object host did not complete the exchange.",
-            INVALID,
-          ),
+          launchingQuery
+            ? setupError(
+                "The Windows Job Object launch was interrupted and retired.",
+                { stage: "launch-interrupted", retirement: receipt },
+              )
+            : unverifiable(
+                "The Windows Job Object host did not complete the exchange.",
+                INVALID,
+              ),
         ),
       reject,
     );
@@ -472,7 +518,10 @@ function superviseHost(child, request, connect, authorizeCreation) {
     destroySockets();
     const entry = pending;
     pending = null;
-    if (entry !== null) clearTimeout(entry.timer);
+    if (entry !== null) {
+      clearTimeout(entry.timer);
+      entry.abort?.[Symbol.dispose]();
+    }
     const retired = retire();
     if (entry === null) return;
     retired.then(
@@ -570,6 +619,7 @@ function superviseHost(child, request, connect, authorizeCreation) {
       pending = null;
       if (entry !== null) {
         clearTimeout(entry.timer);
+        entry.abort?.[Symbol.dispose]();
         entry.reject(stateError("retiring"));
       }
       retirement = drain();
@@ -666,7 +716,8 @@ function superviseHost(child, request, connect, authorizeCreation) {
           stage: frame.stage,
           error: frame.error,
           retirement: receipt,
-          ...(QUERY_POLICY_STAGES.has(frame.stage)
+          ...(QUERY_POLICY_STAGES.has(frame.stage) &&
+          frame.stage !== "query-package-stop"
             ? {
                 policyDisposition:
                   frame.error !== 0 || frame.stage === "query-storage-open"
@@ -890,7 +941,7 @@ function superviseHost(child, request, connect, authorizeCreation) {
           get releaseSent() {
             return releaseSent;
           },
-          release: () => command("release"),
+          release: (signal) => command("release", signal),
           inspect: () => command("inspect"),
           stop: retire,
           close: retire,
@@ -1048,6 +1099,14 @@ function superviseHost(child, request, connect, authorizeCreation) {
         else if (!stopSent && !retiring) connectStreams();
         return;
       }
+      if (
+        request.restriction !== undefined &&
+        exact(frame, ["type", "stage", "error"]) &&
+        frame.type === "refused" &&
+        frame.stage === "query-package-request" &&
+        frame.error === 0
+      )
+        return finish(frame);
       // The bootstrap refusal must be the sole frame.
       if (
         exact(frame, ["type", "stage", "error", "reason"]) &&
@@ -1085,13 +1144,14 @@ function superviseHost(child, request, connect, authorizeCreation) {
     handleFrame(frame);
   }
 
-  function command(name) {
+  function command(name, signal) {
+    if (signal?.aborted) return Promise.reject(signal.reason);
     if (retiring) return Promise.reject(stateError("retiring"));
     if (name === "release" && releaseSent)
       return Promise.reject(stateError("already-released"));
     if (pending !== null) return Promise.reject(stateError("busy"));
     return new Promise((resolve, reject) => {
-      pending = waiter(resolve, reject, COMMAND_BOUND_MS);
+      pending = waiter(resolve, reject, COMMAND_BOUND_MS, signal);
       awaiting = name;
       if (name === "release") releaseSent = true;
       // A failed write surfaces through the host's close classification.
@@ -1110,7 +1170,7 @@ function superviseHost(child, request, connect, authorizeCreation) {
       "launcher-setup",
     );
   const launched = new Promise((resolve, reject) => {
-    pending = waiter(resolve, reject, LAUNCH_BOUND_MS);
+    pending = waiter(resolve, reject, LAUNCH_BOUND_MS, signal);
   });
   child.once("spawn", () => {
     spawned = true;
@@ -1150,8 +1210,9 @@ function superviseHost(child, request, connect, authorizeCreation) {
     else if (terminal === null) abandon();
   });
   child.stdin.write(
-    `${Buffer.from(HOST_SCRIPT, "utf8").toString("base64")}\n${JSON.stringify(request)}\n`,
+    `${Buffer.from(HOST_SCRIPT, "utf8").toString("base64")}\n`,
     () => {},
   );
+  child.stdin.write(line, () => {});
   return launched;
 }

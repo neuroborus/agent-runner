@@ -6,7 +6,7 @@ function Test-SharedFile($Path, [bool]$MayBeAbsent) {
   try {
     # Probe the exact object. Combined access requests can hide an
     # individual grant. No check may follow a reparse leaf or write bytes.
-    foreach ($access in @(1, 2, 4, 16, 64, 256, 65536, 262144, 524288)) {
+    foreach ($access in $SharedFileRights) {
       $call = Invoke-Native CreateFileW $pathBuffer $access 7 $Zero 3 0x2200000 $Zero
       if ($call[0] -ne [IntPtr](-1)) {
         Close-Native $call[0]
@@ -80,6 +80,9 @@ function Test-SharedRegistry($Root, [bool]$MayBeAbsent, [bool]$Sibling) {
 }
 
 function Test-QueryStorage($Token) {
+  $Policy.stage = 'query-package-root'
+  $Policy.status = [uint32]0
+  if (-not (Test-NativePackageRoot $Packages)) { return $false }
   $boundProfile = $Restriction.profile
   $registryRoot = $boundProfile.registry.Substring(0, $boundProfile.registry.LastIndexOf('\'))
   $Policy.stage = 'query-shared-registry'
@@ -100,7 +103,16 @@ function Test-QueryStorage($Token) {
       if ($owned[0] -eq $Zero) { return (Refuse-QueryNative 'query-storage-open' $owned[1]) }
       Close-Native $owned[0]
 
+      $Policy.stage = 'query-package-route'
+      if ($boundProfile.storage.volume -cne $Packages.volume -or
+          -not [string]::Equals($boundProfile.storage.path, ($boundProfile.package.path + '\AC'), [StringComparison]::Ordinal)) { return $false }
+      $ownName = $boundProfile.package.path.Substring($boundProfile.package.path.LastIndexOf('\') + 1)
+      $owned = Open-BoundProjectionEntry $boundProfile.storage 0x81 7 ($Packages.root + '\' + $ownName + '\AC')
+      if ($owned[0] -eq $Zero) { return (Refuse-QueryNative 'query-package-route' $owned[1]) }
+      Close-Native $owned[0]
+
       $Policy.stage = 'query-shared-file'
+      if (-not (Test-NativePackageDenials $Packages)) { return $false }
       foreach ($path in $Restriction.shared) {
         if (-not (Test-SharedFile $path $false)) { return $false }
       }

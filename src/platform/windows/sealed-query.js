@@ -14,6 +14,7 @@ import {
 import { queryEnvironment, queryLiveConfigPaths } from "./query-environment.js";
 import { collectQueryImages } from "./query-images.js";
 import { queryEntryBinding } from "./query-file-binding.js";
+import { collectQueryPackages, queryDeadline } from "./query-packages.js";
 import { removeQueryScratch } from "./query-scratch.js";
 import { workspaceInspection } from "./workspace-inspection.js";
 
@@ -22,6 +23,8 @@ function unavailable() {
     "Windows sealed query custody or projection could not be verified.",
   );
 }
+
+const QUERY_PHASE_MS = 30_000;
 
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
@@ -162,7 +165,7 @@ export async function runJob(
   custody.uncertain = true;
   let job;
   try {
-    job = await launch(executable, args, options);
+    job = await launch(executable, args, { ...options, signal });
   } catch (cause) {
     if (isJobSetupFailure(cause)) {
       if (cause.retirement) reconcileFailedRetirement(cause, custody);
@@ -188,15 +191,28 @@ export async function runJob(
   let receipt;
   let bounded;
   let onAbort;
-  let profileFailure;
+  let operationFailure;
+  let checkingSuspended = true;
+  let retirement;
+  function retire() {
+    retirement ??= job.close();
+    return retirement;
+  }
   try {
     // At custody the child is still suspended. ACL installation may change
     // file observations, so record the sealed digests now and before release.
-    const timeout = AbortSignal.timeout(30_000);
+    const deadline = performance.now() + QUERY_PHASE_MS;
+    const timeout = AbortSignal.timeout(QUERY_PHASE_MS);
     bounded = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const phase = queryDeadline(bounded, deadline);
     const aborted = Promise.withResolvers();
     aborted.promise.catch(() => {});
-    onAbort = addAbortListener(bounded, () => aborted.reject(bounded.reason));
+    onAbort = addAbortListener(bounded, () => {
+      aborted.reject(bounded.reason);
+      // Start retirement even while an in-flight verification or journal
+      // exchange is settling. Keep its ownership until the callback returns.
+      if (checkingSuspended) retire().catch(() => {});
+    });
     const stopped = job.settled.then(() => {
       throw unavailable();
     });
@@ -204,46 +220,44 @@ export async function runJob(
     const interrupted = [aborted.promise, stopped];
     const isEmpty = input.length === 0;
     try {
-      bounded.throwIfAborted();
-      await verify();
-      await beforeRelease?.(job, bounded);
-      bounded.throwIfAborted();
+      phase();
+      await verify(phase);
+      await beforeRelease?.(job, phase, bounded);
+      checkingSuspended = false;
+      phase();
       if (isEmpty) {
         stdin.end();
         await Promise.race([published, completed, ...interrupted]);
       }
-      bounded.throwIfAborted();
+      phase();
       await job.release(bounded);
       bounded.throwIfAborted();
       if (!isEmpty) stdin.end(input);
       result = await Promise.race([completed, ...interrupted]);
     } catch (cause) {
       // Only a pipe failure can yield to the released primary's exit status.
-      if (
-        cause?.code === "ERR_WINDOWS_QUERY_CUSTODY" ||
-        cause?.profileCustody !== undefined
-      )
-        profileFailure = cause;
-      if (cause !== failures.transport) throw cause;
+      if (cause !== failures.transport) {
+        operationFailure = cause;
+        throw cause;
+      }
       bounded.throwIfAborted();
     }
   } finally {
     try {
-      receipt = await job.close();
+      receipt = await retire();
       assertRetired(receipt);
       custody.receipt = compactRetirement(receipt);
       custody.uncertain = false;
     } catch (cause) {
       // A failed native release or wait may still prove exact retirement.
       // Keep that failure primary while running the normal cleanup.
-      custody.closeFailure = cause;
       if (cause?.code === "ERR_WINDOWS_JOB_SETUP" && cause.retirement)
         reconcileFailedRetirement(cause, custody);
-      if (profileFailure !== undefined) {
-        if (custody.uncertain)
-          profileFailure.retirementDiagnostic =
+      if (operationFailure !== undefined) {
+        if (custody.uncertain && operationFailure instanceof Error)
+          operationFailure.retirementDiagnostic =
             "Windows query retirement was not verified.";
-        throw profileFailure;
+        throw operationFailure;
       }
       throw cause;
     } finally {
@@ -298,29 +312,22 @@ export async function withQueryProjection(
   let primaryFailure;
   try {
     const run = await prepare();
+    await session.verify();
     try {
-      await session.verify();
       return await run();
     } catch (cause) {
-      if (
-        cause === custody.closeFailure ||
-        isJobSetupFailure(cause) ||
-        cause?.code === "ERR_EXECUTION_PROCESS_UNVERIFIABLE" ||
-        cause?.code === "ERR_WINDOWS_QUERY_CUSTODY" ||
-        cause?.code === "ERR_WINDOWS_QUERY_NATIVE_EXIT" ||
-        cause?.code === "ERR_WINDOWS_QUERY_TRANSPORT"
-      )
-        primaryFailure = cause;
+      primaryFailure = cause;
       throw cause;
     } finally {
       if (!custody.uncertain) {
         try {
-          await session.verify();
+          await session.verify({ afterQuery: true });
           await verifyInputs();
         } catch (cause) {
           if (primaryFailure === undefined) throw cause;
-          primaryFailure.verificationDiagnostic =
-            "Windows query input verification failed.";
+          if (primaryFailure instanceof Error)
+            primaryFailure.verificationDiagnostic =
+              "Windows query input verification failed.";
         }
       }
     }
@@ -367,8 +374,20 @@ export async function withQueryProjection(
       }
       if (primaryFailure === undefined) throw cause;
       attachProfileCleanup(primaryFailure, cause);
-      primaryFailure.cleanupDiagnostic =
-        "Windows query scratch cleanup failed.";
+      if (primaryFailure instanceof Error) {
+        primaryFailure.cleanupDiagnostic =
+          "Windows query scratch cleanup failed.";
+        if (
+          cause?.code === "ERR_WINDOWS_FILESYSTEM_ANCHOR" &&
+          cause.reason === "package-retirement" &&
+          cause.nativeStatus !== undefined
+        ) {
+          primaryFailure.packageCleanup ??= {
+            stage: cause.stage,
+            nativeStatus: cause.nativeStatus,
+          };
+        }
+      }
     }
     if (retirementFailure !== undefined && retirementFailure === primaryFailure)
       throw retirementFailure;
@@ -422,6 +441,7 @@ async function runSealedQuery(
   let session;
   let authorized = false;
   let primaryFailure;
+  let packageInventory;
 
   async function retireProfile(projectionSessionClosed) {
     if (control.uncertain) throw unavailable();
@@ -465,7 +485,7 @@ async function runSealedQuery(
       ),
     );
 
-    async function openOutside(path) {
+    async function openOutside(path, phase) {
       if (
         sourceExclusions.some((entry) =>
           nativePaths.withinIgnoringCase(entry.path, path),
@@ -473,11 +493,11 @@ async function runSealedQuery(
       )
         throw unavailable();
       const { root, components } = nativePaths.parts(path);
-      let ancestor = await session.openDirectory(root);
+      let ancestor = await session.openDirectory(root, phase);
       for (const component of [null, ...components]) {
         if (component !== null)
-          ancestor = await ancestor.openDirectory(component);
-        if (identities.has(identity(await ancestor.stat()).join(":")))
+          ancestor = await ancestor.openDirectory(component, phase);
+        if (identities.has(identity(await ancestor.stat(phase)).join(":")))
           throw unavailable();
       }
       return ancestor;
@@ -617,45 +637,18 @@ async function runSealedQuery(
       profile.userProfile,
       profile.local,
       profile.roaming,
-      packages,
       temp,
       sourceDirectory,
     ]);
-    const inventory = [];
-    let foundOwnedPackage = false;
-    async function listShared(parent, path) {
-      signal?.throwIfAborted();
-      const { entries, stats } = await parent.list();
-      if (shared.size + entries.length > 512) throw unavailable();
-      const names = entries.map(({ name, ino }) => [name, ino]);
-      inventory.push({ parent, names });
-      for (const { name, kind, admissible, ino } of entries) {
-        const childPath = win32.join(path, name);
-        if (nativePaths.withinIgnoringCase(profile.package.path, childPath)) {
-          if (
-            foundOwnedPackage ||
-            path !== packages ||
-            !admissible ||
-            kind !== "directory" ||
-            stats.dev !== BigInt(`0x${profile.package.volume}`) ||
-            ino !== BigInt(`0x${profile.package.fileId}`)
-          )
-            throw unavailable();
-          foundOwnedPackage = true;
-          continue;
-        }
-        if (!admissible || !["file", "directory"].includes(kind))
-          throw unavailable();
-        shared.add(childPath);
-        const child =
-          kind === "directory"
-            ? await parent.openDirectory(name)
-            : await parent.openFile(name);
-        if (kind === "directory") await listShared(child, childPath);
-      }
-    }
-    await listShared(await openOutside(packages), packages);
-    if (!foundOwnedPackage) throw unavailable();
+    const inventoryPhase = queryDeadline(
+      signal,
+      performance.now() + QUERY_PHASE_MS,
+    );
+    packageInventory = await collectQueryPackages(
+      await openOutside(packages, inventoryPhase),
+      profile.package,
+      inventoryPhase,
+    );
     if (sharedProbe !== undefined) {
       const { parent, child } = sharedProbe;
       if (
@@ -686,6 +679,7 @@ async function runSealedQuery(
         control: false,
         decoy: decoyBinding,
         shared: [...shared],
+        packages: packageInventory.request,
         sharedProbe: sharedProbe?.child ?? null,
         liveConfigs: probe ? [] : queryLiveConfigPaths(profile),
         liveInputs: liveInputs.map(({ path }) => path),
@@ -694,32 +688,24 @@ async function runSealedQuery(
         entries: [...entries].reverse().map(queryEntryBinding),
       },
     };
-    const verify = async () => {
-      for (const { parent, names } of inventory) {
-        const { entries } = await parent.list();
-        if (
-          entries.length !== names.length ||
-          entries.some(
-            ({ name, ino }, index) =>
-              name !== names[index][0] || ino !== names[index][1],
-          )
-        )
-          throw unavailable();
-      }
+    const verify = async (phase) => {
+      await packageInventory.verify(phase);
       for (const { anchor, bytes } of sealed) {
         signal?.throwIfAborted();
-        const stats = await anchor.stat();
+        const stats = await anchor.stat(phase);
         const read = await anchor.readDigest(
           { maxBytes: bytes.length, links: "single" },
           stats,
-          () => signal?.throwIfAborted(),
+          undefined,
+          phase,
         );
         if (read.digest !== digest(bytes)) throw unavailable();
       }
-      await session.verify();
+      await session.verify(undefined, phase);
+      await session.verifyPackageGuards(phase);
     };
 
-    const beforeRelease = async (job, bounded) => {
+    const beforeRelease = async (job, phase, bounded) => {
       if (decoyBinding !== null) {
         await verifyControl(
           projected(executable),
@@ -732,29 +718,34 @@ async function runSealedQuery(
               station: station(),
             },
             authorizeCreation: (host) =>
-              ledger.record("authorize-control", { host }),
+              ledger.record("authorize-control", { host }, phase),
           },
           control,
           bounded,
         );
-        const read = await decoyAnchor.read({
-          maxBytes: decoy.bytes.length,
-          links: "single",
-        });
+        const read = await decoyAnchor.read(
+          { maxBytes: decoy.bytes.length, links: "single" },
+          phase,
+        );
         if (!read.bytes.equals(decoy.bytes)) throw unavailable();
-        await decoy.session.verify();
-        await session.verify();
+        await decoy.session.verify(undefined, phase);
+        await session.verify(undefined, phase);
       }
       await verifyInputs();
-      bounded.throwIfAborted();
-      await ledger.record("release", {
-        primary: {
-          pid: job.pid,
-          ...job.identity,
-          jobMembership: "sole-suspended-primary",
-          policy: job.policy,
+      await ledger.record(
+        "release",
+        {
+          primary: {
+            pid: job.pid,
+            ...job.identity,
+            jobMembership: "sole-suspended-primary",
+            policy: job.policy,
+          },
         },
-      });
+        phase,
+      );
+      if (decoyBinding !== null) await packageInventory.verify(phase);
+      await session.verifyPackageGuards(phase);
     };
     return () =>
       runJob(projected(executable), args, options, {
@@ -780,19 +771,27 @@ async function runSealedQuery(
     }
     const result = await withQueryProjection(
       {
-        session:
-          decoy === undefined
-            ? session
-            : {
-                verify: () => session.verify(),
-                async close() {
-                  try {
-                    await session.close();
-                  } finally {
-                    await decoy.session.close();
-                  }
-                },
-              },
+        session: {
+          async verify({ afterQuery = false } = {}) {
+            // Cancellation refuses launch but does not cancel the post-Job
+            // checks needed before cleanup.
+            const phase = queryDeadline(
+              afterQuery ? undefined : signal,
+              performance.now() + QUERY_PHASE_MS,
+            );
+            await packageInventory.verify(phase);
+            await session.verify(undefined, phase);
+            await session.verifyPackageGuards(phase);
+          },
+          async close() {
+            const results = await Promise.allSettled([
+              session.close(),
+              decoy?.session.close(),
+            ]);
+            const failure = results.find(({ status }) => status === "rejected");
+            if (failure) throw failure.reason;
+          },
+        },
         entries,
         custody,
         verifyInputs,
@@ -836,7 +835,7 @@ async function verifyControl(file, args, options, custody, signal) {
   custody.uncertain = true;
   let job;
   try {
-    job = await launchJobProcess(file, args, options);
+    job = await launchJobProcess(file, args, { ...options, signal });
   } catch (cause) {
     if (cause?.retirement !== undefined && cause.retirement !== null)
       reconcileFailedRetirement(cause, custody);

@@ -22,6 +22,7 @@ import {
   decodeNameQuery,
   decodeObservation,
   openWindowsFilesystem,
+  openWindowsQueryFilesystem,
   parseAnchorPath,
 } from "../../src/platform/windows/filesystem.js";
 import {
@@ -1714,8 +1715,9 @@ async function withAnchorFixture(t, run) {
     hosts.push(host);
     return host;
   };
-  const start = async ({ beforeRequest, ...options } = {}) => {
-    const filesystem = await openWindowsFilesystem({
+  const start = async ({ beforeRequest, query = false, ...options } = {}) => {
+    const open = query ? openWindowsQueryFilesystem : openWindowsFilesystem;
+    const filesystem = await open({
       ...options,
       spawn: (...args) => {
         const { child } = observe(spawnChild(...args));
@@ -1979,6 +1981,24 @@ test("Windows anchors detect a rebound name", { skip: !windowsX64 }, (t) =>
       () => renameSync(path("notes.txt"), path("renamed.txt")),
       renameRefused,
     );
+
+    await filesystem.close();
+    await second.close();
+
+    // A rename away and back leaves the listing and FileId unchanged. The
+    // pending read oplock still has to report the intervening name break.
+    const query = await start({ query: true });
+    const guarded = await query.openDirectory(root);
+    const phase = () => 10_000;
+    await guarded.guardPackageAncestry(phase);
+    await query.verifyPackageGuards(phase);
+    renameSync(path("moved.txt"), path("moved-again.txt"));
+    renameSync(path("moved-again.txt"), path("moved.txt"));
+    await assert.rejects(
+      query.verifyPackageGuards(phase),
+      anchorFailure("package-break"),
+    );
+    await query.close();
   }),
 );
 

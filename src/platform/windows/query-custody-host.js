@@ -550,7 +550,7 @@ function Remove-Profile($Record) {
     throw 'Profile deletion lacks continuous object custody.'
   }
   Assert-ProfileEvidence $Record
-  $children = @($Children.Values)
+  $storageDeletionOrder = @($Children.Values)
   try {
     $Record.phase = 'deleting'
     Write-Record $Record
@@ -565,17 +565,17 @@ function Remove-Profile($Record) {
       $OwnedKeys.Remove($kind)
     }
     $Proof.stage = 'storage-delete'
-    for ($i = $children.Count - 1; $i -ge 0; $i--) {
-      Set-StorageDisposition $children[$i].handle
-      $call = Invoke-Native CloseHandle $children[$i].handle
-      $children[$i].handle = $Zero
+    for ($i = $storageDeletionOrder.Count - 1; $i -ge 0; $i--) {
+      Set-StorageDisposition $storageDeletionOrder[$i].handle
+      $call = Invoke-Native CloseHandle $storageDeletionOrder[$i].handle
+      $storageDeletionOrder[$i].handle = $Zero
       if ($call[0] -eq 0) { Stop-NativeProfile 'storage-close' $call[1] }
     }
     Set-StorageDisposition $Owned.storage
     $call = Invoke-Native CloseHandle $Owned.storage
     $Owned.storage = $Zero
     if ($call[0] -eq 0) { Stop-NativeProfile 'storage-close' $call[1] }
-  } finally { Close-StorageChildren }
+  } finally { Close-StorageChildren $Children }
   $remaining = Get-ProfileEvidence $Record
   $Proof.stage = 'profile-retirement'
   if (-not (Test-Absent $remaining)) { throw 'Profile retirement unverified.' }
@@ -592,8 +592,8 @@ $Owned = @{ storage = $Zero }
 $OwnedKeys = @{}
 $Children = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal)
 
-function Close-StorageChildren {
-  foreach ($child in $Children.Values) {
+function Close-StorageChildren($Custody) {
+  foreach ($child in $Custody.Values) {
     if ($child.handle -ne $Zero) {
       Close-Native $child.handle
       $child.handle = $Zero
@@ -804,7 +804,7 @@ try {
   Send $Proof
   throw
 } finally {
-  Close-StorageChildren
+  Close-StorageChildren $Children
   foreach ($key in $OwnedKeys.Values) { $key.Dispose() }
   if ($Owned.storage -ne $Zero) { Close-Native $Owned.storage }
   if ($null -ne $Journal) { $Journal.Dispose() }

@@ -32,6 +32,8 @@ const refusalStages = new Set([
   "storage-close",
 ]);
 
+const LATE_RECORD_BOUND_MS = 5_000;
+
 const exchangeStages = new Set([
   "locked",
   "registration-recovery",
@@ -82,6 +84,8 @@ function reportsRetirement(reply, expected) {
 }
 
 function matchesReply(reply, expected) {
+  if (expected === "recorded")
+    return reply?.type === "recorded" && Object.keys(reply).length === 1;
   return (
     reply?.type === expected ||
     (expected === "locked" && reply?.type === "registration-pending")
@@ -154,6 +158,7 @@ export async function openQueryCustody(
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
   const reader = lines[Symbol.asyncIterator]();
   let reading;
+  let lateRecord;
   let stopped;
   let registrationRequested = false;
   let retirementReported = false;
@@ -244,53 +249,98 @@ export async function openQueryCustody(
     return stopped;
   }
 
-  async function exchange(input, type, timeout = 15_000, abort) {
+  async function waitForReply(next, timeout, timeoutFailure, abort) {
     let timer;
     let listener;
     try {
-      if (stopped !== undefined) throw unavailable({ stage: type });
-      child.stdin.write(input);
-      reading = { type, next: reader.next() };
-      const next = await Promise.race([
-        reading.next,
+      return await Promise.race([
+        next,
         new Promise((_, reject) => {
-          timer = setTimeout(
-            () => reject(unavailable({ stage: type })),
-            timeout,
-          );
+          timer = setTimeout(() => reject(timeoutFailure), timeout);
           if (abort !== undefined)
             listener = addAbortListener(abort, () => reject(abort.reason));
         }),
       ]);
-      // Once shutdown starts it owns the pending read and any buffered frames.
+    } finally {
+      clearTimeout(timer);
+      listener?.[Symbol.dispose]();
+    }
+  }
+
+  function acceptReply(next, type) {
+    // Once shutdown starts it owns the pending read and any buffered frames.
+    if (stopped !== undefined) throw unavailable({ stage: type });
+    reading = undefined;
+    if (next.done || next.value.length > 16_384)
+      throw unavailable({ stage: type });
+    const reply = parseFrame(next.value);
+    if (reportsRetirement(reply, type)) retirementReported = true;
+    if (reply?.type === "refused") {
+      refusal = hostRefusalDetails(reply) ?? null;
+      if (refusal !== null) throw unavailable(refusal);
+    }
+    if (!matchesReply(reply, type)) throw unavailable({ stage: type });
+    if (type === "retired" && !retirementReported)
+      throw unavailable({ stage: type });
+    return reply;
+  }
+
+  async function shutDownExchange(type, failure) {
+    await closeQueryCustody({ close: () => stop(type) }, failure);
+    if (profileRetired) failure.profileRetired = true;
+    if (type === "profile" && !failure.profileRetired)
+      failure.queryCleanupUnproven = true;
+  }
+
+  async function settleLateRecord(failure) {
+    try {
+      const next = await waitForReply(
+        reading.next,
+        LATE_RECORD_BOUND_MS,
+        failure,
+      );
+      acceptReply(next, "recorded");
+    } catch {
+      await shutDownExchange("recorded", failure);
+    } finally {
+      lateRecord = undefined;
+    }
+  }
+
+  async function exchange(
+    input,
+    type,
+    timeout = 15_000,
+    abort,
+    settleRecord = false,
+  ) {
+    const timeoutFailure = unavailable({ stage: type });
+    try {
+      if (lateRecord !== undefined) await lateRecord;
       if (stopped !== undefined) throw unavailable({ stage: type });
-      reading = undefined;
-      if (next.done || next.value.length > 16_384)
-        throw unavailable({ stage: type });
-      const reply = parseFrame(next.value);
-      if (reportsRetirement(reply, type)) retirementReported = true;
-      if (reply?.type === "refused") {
-        refusal = hostRefusalDetails(reply) ?? null;
-        if (refusal !== null) throw unavailable(refusal);
-      }
-      if (!matchesReply(reply, type)) throw unavailable({ stage: type });
-      if (type === "retired" && !retirementReported)
-        throw unavailable({ stage: type });
-      return reply;
+      child.stdin.write(input);
+      reading = { type, next: reader.next() };
+      const next = await waitForReply(
+        reading.next,
+        timeout,
+        timeoutFailure,
+        abort,
+      );
+      return acceptReply(next, type);
     } catch (cause) {
+      if (settleRecord && cause === timeoutFailure && stopped === undefined) {
+        // Refuse the launch or release now. Only cleanup may use a late
+        // acknowledgement, and it must settle before the next journal write.
+        lateRecord = settleLateRecord(cause);
+        throw cause;
+      }
       const failure =
         cause?.code === "ERR_WINDOWS_QUERY_CUSTODY"
           ? cause
           : unavailable({ stage: type });
-      await closeQueryCustody({ close: () => stop(type) }, failure);
-      if (profileRetired) failure.profileRetired = true;
-      if (type === "profile" && !failure.profileRetired)
-        failure.queryCleanupUnproven = true;
+      await shutDownExchange(type, failure);
       if (!failure.queryCleanupUnproven) abort?.throwIfAborted();
       throw failure;
-    } finally {
-      clearTimeout(timer);
-      listener?.[Symbol.dispose]();
     }
   }
 
@@ -329,8 +379,19 @@ export async function openQueryCustody(
     '{"type":"register"}\n',
     "profile",
   );
-  const record = (type, evidence) =>
-    exchange(`${JSON.stringify({ type, ...evidence })}\n`, "recorded");
+  async function record(type, evidence, phase) {
+    const input = `${JSON.stringify({ type, ...evidence })}\n`;
+    const timeout = phase === undefined ? undefined : Math.min(phase(), 15_000);
+    const reply = await exchange(
+      input,
+      "recorded",
+      timeout,
+      undefined,
+      phase !== undefined,
+    );
+    phase?.();
+    return reply;
+  }
   return {
     profile,
     record,

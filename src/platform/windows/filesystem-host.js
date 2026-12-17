@@ -18,6 +18,10 @@ import {
 } from "./process-facts/index.js";
 
 import { QUERY_CREATION_SCRIPT } from "./query-creation.js";
+import {
+  PACKAGE_GUARD_SCRIPT,
+  PACKAGE_GUARD_SIGNATURES,
+} from "./query-package-guards.js";
 import { QUERY_IMAGE_SECURITY } from "./query-image-security.js";
 
 const FRAME_LIMIT = 256 * 1024;
@@ -32,6 +36,24 @@ const BOUNDS = Object.freeze({
   close: 2_000,
   kill: 5_000,
 });
+const PACKAGE_REFUSAL_STAGES = new Map([
+  ["package-open", ["query-package-open"]],
+  ["package-path", ["query-package-root-path"]],
+  [
+    "package-list",
+    ["query-package-list-reopen", "query-package-list-enumerate"],
+  ],
+  ["package-guard", ["query-package-guard-open", "query-package-oplock"]],
+  [
+    "package-retirement",
+    [
+      "query-package-guard-cancel",
+      "query-package-guard-complete",
+      "query-package-guard-close",
+      "query-package-list-close",
+    ],
+  ],
+]);
 const HOST_REFUSALS = new Set(["language-mode", "architecture", "build"]);
 // Return type first, then parameters, in the prelude's type letters.
 const KERNEL32_SIGNATURES = {
@@ -228,6 +250,7 @@ ${nativePrelude({
   kernel32: queryScratch
     ? {
         ...KERNEL32_SIGNATURES,
+        ...PACKAGE_GUARD_SIGNATURES,
         WriteFile: ["B", "H", "H", "D", "H", "H"],
         LocalFree: ["H", "H"],
       }
@@ -295,6 +318,12 @@ if (${queryScratch ? "$true" : "$false"}) {
   Add-Operation 'create-scratch' @('kind', 'parent', 'name')
   Add-Operation 'write-scratch' @('anchor', 'length')
   Add-Operation 'verify-image-source' @('anchor')
+  Add-Operation 'open-package' @('kind', 'parent', 'name')
+  Add-Operation 'package-root' @('anchor')
+  Add-Operation 'package-list' @('anchor')
+  Add-Operation 'package-guards' @()
+  Add-Operation 'retire-package-guards' @('budget')
+  Add-Operation 'cancel-list' @('cursor')
 }
 $Escapes = @{ 34 = [char]34; 92 = [char]92; 47 = [char]47; 98 = [char]8; 102 = [char]12; 110 = [char]10; 114 = [char]13; 116 = [char]9 }
 # Each anchor id maps to its kind and its chain of handle entries from the
@@ -351,6 +380,7 @@ function Send-Refusal($Id, [string]$Reason, $Anchor = $null) {
 }
 
 function Close-Held {
+  ${queryScratch ? "if ($PackageGuards.Count -ne 0 -and $null -ne (Close-PackageGuards 2000)) { throw 'Package guard retirement is unproved.' }" : ""}
   foreach ($verification in $Verifications.Values) { Reset-VerificationRead $verification }
   $Verifications.Clear()
   foreach ($read in $Reads.Values) { $read.hash.Dispose() }
@@ -561,7 +591,9 @@ function Assert-Request($Request) {
   if ($Request.Contains('name')) { Assert-Component $Request['name'] }
   if ($Request.Contains('control')) { Assert-Component $Request['control'] }
   if ($Request.Contains('parent')) { $null = Get-Anchor $Request['parent'] 'directory' }
-  if (Test-Same $operation 'list') { $null = Get-Anchor $Request['anchor'] 'directory' }
+  if ((Test-Same $operation 'list') -or (Test-Same $operation 'package-list')) {
+    $null = Get-Anchor $Request['anchor'] 'directory'
+  }
   elseif (Test-Same $operation 'read') {
     $null = Get-Anchor $Request['anchor'] 'file'
     $maxBytes = $Request['maxBytes']
@@ -576,7 +608,11 @@ function Assert-Request($Request) {
     }
   }
   elseif ($Request.Contains('anchor')) { $null = Get-Anchor $Request['anchor'] $null }
-  if (Test-Same $operation 'list-next') { $null = Get-Listing $Request['cursor'] }
+  if ((Test-Same $operation 'retire-package-guards') -and
+      ($Request['budget'] -isnot [long] -or $Request['budget'] -lt 1 -or $Request['budget'] -gt 10000)) {
+    throw 'Invalid package retirement budget.'
+  }
+  if ((Test-Same $operation 'list-next') -or (Test-Same $operation 'cancel-list')) { $null = Get-Listing $Request['cursor'] }
   if (Test-Same $operation 'read-next') { $null = Get-Read $Request['cursor'] }
   if (Test-Same $operation 'verify-next') { $null = Get-Verification $Request['cursor'] }
   if ($Request.Contains('testFault')) {
@@ -746,9 +782,12 @@ function Test-Identity($Entry, $Observation) {
 # Opens one held component and adds it to the acquired list at once. Returns
 # the entry, or a refusal reason.
 function Open-Entry($Parent, [string]$Name, [string]$Path, [bool]$Directory, [bool]$ShareDelete, $Acquired,
-    [bool]$Create = $false, [IntPtr]$Security = [IntPtr]::Zero) {
+    [bool]$Create = $false, [IntPtr]$Security = [IntPtr]::Zero, [bool]$Package = $false) {
   if ($Directory) { $access = $DirectoryAccess; $options = $OpenOptions -bor 0x1 }
   else { $access = $FileAccess; $options = $OpenOptions -bor 0x40 }
+  # Foreign package files carry identity evidence only. Attribute and
+  # security access do not participate in the ordinary file share checks.
+  if ($Package -and -not $Directory) { $access = [uint32]0x120080 }
   if ($ShareDelete) { $share = $ShareAll } else { $share = $ShareHeld }
   $disposition = 1
   if ($Create) {
@@ -756,11 +795,14 @@ function Open-Entry($Parent, [string]$Name, [string]$Path, [bool]$Directory, [bo
     if (-not $Directory) { $access = $access -bor 2 } # FILE_WRITE_DATA
   }
   $opened = Open-Native $Parent $Name $access $share $options $disposition $Security
-  if ($null -eq $opened.handle) { return (Get-OpenRefusal $opened.status) }
+  if ($null -eq $opened.handle) {
+    if ($Package) { return @{ nativeOpenFailure = [uint32]$opened.status } }
+    return (Get-OpenRefusal $opened.status)
+  }
   $entry = @{
     handle = $opened.handle; refs = 0; parent = $Parent; name = $Name; path = $Path
     volume = $null; fileId = $null; links = $null; observation = $null; fault = $null; readRecord = $null
-    scratch = $Create; protectedImageSource = $false
+    scratch = $Create; protectedImageSource = $false; package = $Package
   }
   $Acquired.Add($entry)
   if ($null -eq $Parent -and -not [string]::Equals((Get-FileSystem $entry.handle), 'NTFS', [StringComparison]::Ordinal)) { return 'file-system' }
@@ -782,7 +824,7 @@ function Join-Component([string]$Path, [string]$Name) {
 
 # Walks from the drive root, or from a held directory anchor, one component at
 # a time. A refused walk closes every handle it acquired before replying.
-function Open-Anchor($Request, [bool]$Create = $false) {
+function Open-Anchor($Request, [bool]$Create = $false, [bool]$Package = $false) {
   $directory = Test-Same $Request['kind'] 'directory'
   $fault = $Request['testFault']
   $shareDelete = Test-Same $fault 'share-delete'
@@ -821,9 +863,22 @@ function Open-Anchor($Request, [bool]$Create = $false) {
         $security = New-ScratchSecurity $directory
       }
       try {
-        $result = Open-Entry $base $name (Join-Component $base.path $name) $directory $shareDelete $acquired $Create $security
+        $result = Open-Entry $base $name (Join-Component $base.path $name) $directory $shareDelete $acquired $Create $security $Package
       } finally {
         if ($security -ne $Zero) { $Marshal::FreeHGlobal($security) }
+      }
+    }
+    if ($Package -and $result -isnot [string]) {
+      if ($result.ContainsKey('nativeOpenFailure')) {
+        Send-PackageNativeRefusal $Request['id'] 'package-open' 'query-package-open' $result.nativeOpenFailure
+        return
+      }
+      if ($directory) {
+        try { Start-PackageGuard $result }
+        catch {
+          Send-PackageGuardRefusal $Request['id']
+          return
+        }
       }
     }
     if ($result -isnot [string]) {
@@ -872,10 +927,21 @@ function Send-Stat($Request) {
   Send-Line ('{"id":' + [string]$Request['id'] + ',"type":"stat","observation":' + $observation.json + '}')
 }
 
-function Remove-Listing([long]$Cursor) {
+# Keep a cursor whose checked close failed so teardown can still own it.
+function Close-ListingCursor([long]$Cursor, [bool]$Checked) {
   $listing = Get-Listing $Cursor
+  $result = Invoke-Native CloseHandle $listing.handle
+  if ($Checked -and $result[0] -eq 0) { return $result[1] }
   $null = $Listings.Remove($Cursor)
-  Close-Native $listing.handle
+}
+
+function Remove-Listing([long]$Cursor, $Id, [bool]$Checked = ${queryScratch ? "$true" : "$false"}) {
+  $status = Close-ListingCursor $Cursor $Checked
+  if ($null -ne $status) {
+    Send-PackageNativeRefusal $Id 'package-retirement' 'query-package-list-close' $status
+    return $false
+  }
+  return $true
 }
 
 # Escape individual UTF-16 units outside safe ASCII, including lone surrogates.
@@ -908,11 +974,18 @@ function Send-Listing($Id, [long]$Cursor) {
       $ended = $call[0] -eq 0x80000006L -or (-not $listing.started -and $call[0] -eq 0xC000000FL)
       $listing.started = $true
       if ($ended -and $count -eq 0) {
-        Remove-Listing $Cursor
+        if (-not (Remove-Listing $Cursor $Id)) { return }
         $terminal = Get-HeldObservation $listing.entry
         if ($null -eq $terminal -or -not (Test-Same $terminal.json $listing.initial)) {
           Send-Refusal $Id 'changed'
         } else { Send-ListingPage $Id $Cursor @() $terminal.json }
+        return
+      }
+      # A terminal status carrying data is malformed, as is an invalid
+      # count on a successful call. Neither is a native refusal.
+      if ($listing.package -and -not $ended -and $call[0] -ne 0) {
+        $closeStatus = Close-ListingCursor $Cursor $true
+        Send-PackageNativeRefusal $Id 'package-list' 'query-package-list-enumerate' $call[0] $closeStatus
         return
       }
       if ($call[0] -ne 0 -or $count -lt $header -or $count -gt $DirectoryBufferSize) {
@@ -940,7 +1013,7 @@ function Send-Listing($Id, [long]$Cursor) {
         if (-not (Test-Same $name '.') -and -not (Test-Same $name '..')) {
           $listing.entryCount += 1
           if ($listing.entryCount -gt $ListingLimit) {
-            Remove-Listing $Cursor
+            if (-not (Remove-Listing $Cursor $Id)) { return }
             Send-Refusal $Id 'limit'
             return
           }
@@ -955,7 +1028,7 @@ function Send-Listing($Id, [long]$Cursor) {
   }
 }
 
-function Start-Listing($Request) {
+function Start-Listing($Request, [bool]$Package = $false) {
   $id = $Request['id']
   $anchor = $Request['anchor']
   $entry = Get-Leaf (Get-Anchor $anchor 'directory')
@@ -964,14 +1037,18 @@ function Start-Listing($Request) {
 
   # Reopen the held leaf itself with a new enumeration position.
   $opened = Open-Native $entry '' $DirectoryAccess $ShareHeld ($OpenOptions -bor 0x1)
-  if ($null -eq $opened.handle) { throw 'Directory reopen failed.' }
+  if ($null -eq $opened.handle) {
+    if (-not $Package) { throw 'Directory reopen failed.' }
+    Send-PackageNativeRefusal $id 'package-list' 'query-package-list-reopen' $opened.status
+    return
+  }
   $registered = $false
   try {
     if (Test-Identity $entry (Get-Observation $opened.handle)) {
       # Use the initiating request id as the unique cursor for this listing.
       $Listings.Add($id, @{
         anchor = $anchor; entry = $entry; handle = $opened.handle; initial = $initial.json
-        started = $false; entryCount = 0
+        started = $false; entryCount = 0; package = $Package
       })
       $registered = $true
     }
@@ -1193,7 +1270,7 @@ function Remove-Anchor($Request) {
   $id = $Request['anchor']
   $anchor = Get-Anchor $id $null
   foreach ($cursor in @($Listings.Keys)) {
-    if ($Listings[$cursor].anchor -eq $id) { Remove-Listing $cursor }
+    if ($Listings[$cursor].anchor -eq $id -and -not (Remove-Listing $cursor $Request['id'])) { return }
   }
   foreach ($cursor in @($Reads.Keys)) {
     if ($Reads[$cursor].anchor -eq $id) { Remove-Read $cursor }
@@ -1218,7 +1295,8 @@ function Test-Held {
     if (-not (Test-Identity $entry $observation) -or -not (Test-Same $observation.links $entry.links)) { return $false }
   }
   foreach ($entry in $Entries) {
-    if (-not (Test-NameBinding $entry $entry.name)) { return $false }
+    # Package names are rebound by the budgeted parent-relative inventory.
+    if (-not $entry.package -and -not (Test-NameBinding $entry $entry.name)) { return $false }
     if ($entry.protectedImageSource -and -not (Test-ImageSourceSecurity $entry)) { return $false }
   }
   return $true
@@ -1351,12 +1429,36 @@ function Send-Verification($Id, [long]$Cursor) {
   else { Send-Refusal $Id 'changed' }
 }
 
+${queryScratch ? PACKAGE_GUARD_SCRIPT : ""}
 ${queryScratch ? QUERY_CREATION_SCRIPT : ""}
 ${queryScratch ? QUERY_IMAGE_SECURITY : ""}
 
 function Invoke-Operation($Request) {
   $operation = $Request['type']
   if (Test-Same $operation 'open') { Open-Anchor $Request }
+  elseif (Test-Same $operation 'open-package') { Open-Anchor $Request $false $true }
+  elseif (Test-Same $operation 'package-root') { Send-PackageRoot $Request }
+  elseif (Test-Same $operation 'package-guards') {
+    if (Assert-PackageGuards) { Send-Line ('{"id":' + [string]$Request['id'] + ',"type":"packages-guarded"}') }
+    else { Send-Refusal $Request['id'] 'package-break' }
+  }
+  elseif (Test-Same $operation 'retire-package-guards') {
+    try {
+      $failure = Close-PackageGuards $Request['budget']
+      if ($null -ne $failure) {
+        Send-PackageNativeRefusal $Request['id'] 'package-retirement' $failure.stage $failure.status
+        return
+      }
+      foreach ($cursor in @($Listings.Keys)) {
+        if (-not (Remove-Listing $cursor $Request['id'] $true)) { return }
+      }
+      Send-Line ('{"id":' + [string]$Request['id'] + ',"type":"package-guards-retired"}')
+    } catch { Send-Refusal $Request['id'] 'package-retirement' }
+  }
+  elseif (Test-Same $operation 'cancel-list') {
+    if (-not (Remove-Listing $Request['cursor'] $Request['id'] $true)) { return }
+    Send-Line ('{"id":' + [string]$Request['id'] + ',"type":"list-cancelled"}')
+  }
   elseif (Test-Same $operation 'create-scratch') { Open-Anchor $Request $true }
   elseif (Test-Same $operation 'write-scratch') { Write-Scratch $Request }
   elseif (Test-Same $operation 'verify-image-source') { Confirm-ImageSourceSecurity $Request }
@@ -1366,6 +1468,7 @@ function Invoke-Operation($Request) {
   elseif (Test-Same $operation 'compare-control-name') { Send-ControlComparison $Request }
   elseif (Test-Same $operation 'stat') { Send-Stat $Request }
   elseif (Test-Same $operation 'list') { Start-Listing $Request }
+  elseif (Test-Same $operation 'package-list') { Start-Listing $Request $true }
   elseif (Test-Same $operation 'list-next') { Send-Listing $Request['id'] $Request['cursor'] }
   elseif (Test-Same $operation 'read') { Start-Read $Request }
   elseif (Test-Same $operation 'read-next') { Send-Read $Request['id'] $Request['cursor'] }
@@ -1430,6 +1533,10 @@ export function anchorError(reason, cause) {
 function assertAvailable() {
   if (process.platform !== "win32" || process.arch !== "x64")
     throw anchorError("unavailable");
+}
+
+function isUint32(value) {
+  return Number.isInteger(value) && value >= 0 && value <= 0xffff_ffff;
 }
 
 function exact(value, fields) {
@@ -1634,6 +1741,7 @@ function superviseHost(child, signal, bounds) {
       decodeRefusal,
       decode,
       body,
+      timeout,
     } = expectation;
     if (
       typeof type !== "string" ||
@@ -1642,6 +1750,8 @@ function superviseHost(child, signal, bounds) {
       Array.isArray(fields) ||
       Object.hasOwn(fields, "id") ||
       Object.hasOwn(fields, "type") ||
+      (timeout !== undefined &&
+        (!Number.isSafeInteger(timeout) || timeout < 1)) ||
       typeof reply !== "string" ||
       !Array.isArray(replyFields) ||
       !Array.isArray(refusals) ||
@@ -1660,20 +1770,25 @@ function superviseHost(child, signal, bounds) {
     if (Buffer.byteLength(payload) > REQUEST_LIMIT)
       return Promise.reject(anchorError("path"));
     return new Promise((resolve, reject) => {
-      enqueue(
-        {
-          reply,
-          fields: ["id", "type", ...replyFields],
-          refusals,
-          decodeRefusal,
-          decode,
-          resolve,
-          reject,
-          bound: bounds.request,
-          expire: () => end(anchorError("timeout")),
+      const entry = {
+        reply,
+        fields: ["id", "type", ...replyFields],
+        refusals,
+        decodeRefusal,
+        decode,
+        resolve,
+        reject,
+        bound: Math.min(timeout ?? bounds.request, bounds.request),
+        expire() {
+          const cause = anchorError("timeout");
+          if (timeout === undefined) return end(cause);
+          // Keep the FIFO reply channel alive briefly for explicit guard
+          // retirement, even though the operation already missed its phase.
+          reject(cause);
+          entry.timer = setTimeout(() => end(cause), bounds.close);
         },
-        body === undefined ? payload : `${payload}\n${body}`,
-      );
+      };
+      enqueue(entry, body === undefined ? payload : `${payload}\n${body}`);
     });
   }
 
@@ -1689,7 +1804,32 @@ function superviseHost(child, signal, bounds) {
       if (!head.refusals.includes(frame.reason))
         return end(anchorError("protocol"));
       const cause = anchorError(frame.reason);
-      if (!exact(frame, ["id", "type", "reason"])) {
+      const nativeFields = ["id", "type", "reason", "stage", "nativeStatus"];
+      const hasCloseFailure = exact(frame, [...nativeFields, "closeStatus"]);
+      if (hasCloseFailure || exact(frame, nativeFields)) {
+        const stages = PACKAGE_REFUSAL_STAGES.get(frame.reason);
+        if (
+          !stages?.includes(frame.stage) ||
+          !isUint32(frame.nativeStatus) ||
+          (hasCloseFailure &&
+            (frame.stage !== "query-package-list-enumerate" ||
+              !isUint32(frame.closeStatus)))
+        )
+          return end(anchorError("protocol"));
+        cause.stage = frame.stage;
+        cause.nativeStatus = frame.nativeStatus;
+        if (hasCloseFailure) {
+          cause.packageCleanup = {
+            stage: "query-package-list-close",
+            nativeStatus: frame.closeStatus,
+          };
+        }
+      } else if (
+        frame.reason === "package-open" ||
+        frame.reason === "package-list"
+      ) {
+        return end(anchorError("protocol"));
+      } else if (!exact(frame, ["id", "type", "reason"])) {
         if (
           !head.decodeRefusal ||
           !exact(frame, ["id", "type", "reason", "anchor"])

@@ -9,6 +9,8 @@
 // bytes use separate host-created named pipes.
 import { QUERY_DESKTOP_SCRIPT } from "./query-desktop.js";
 import { QUERY_LIBRARIES, QUERY_POLICY } from "./query-policy.js";
+import { QUERY_PACKAGE_POLICY } from "./query-package-policy.js";
+import { SEALED_JOB_LINE_LIMIT } from "./query-packages.js";
 import { QUERY_STORAGE_SCRIPT } from "./query-storage.js";
 import { BOOT_SEQUENCE_SCRIPT, nativePrelude } from "./process-facts/index.js";
 
@@ -192,6 +194,7 @@ function Protect-Projection($Restriction) {
 }
 
 ${QUERY_DESKTOP_SCRIPT}
+${QUERY_PACKAGE_POLICY}
 ${QUERY_STORAGE_SCRIPT}
 ${QUERY_POLICY}
 
@@ -542,8 +545,13 @@ try {
     throw 'Request paths must be absolute.'
   }
   $Restriction = $null
+  $Packages = $null
   if ($fields -ccontains 'restriction') {
     $Restriction = $Request.restriction
+    try {
+      if ($Encoding.GetByteCount($line) + 1 -gt ${SEALED_JOB_LINE_LIMIT}) { throw 'Sealed request limit.' }
+      $Packages = Read-PackageRequest $Restriction.packages
+    } catch { Send-Refused 'query-package-request' 0; return }
     if ($null -eq $PipeRequest -or $Restriction.profile.sid -cnotmatch '^S-1-15-2-(?:[0-9]{1,10}-){6}[0-9]{1,10}\z' -or
       $Restriction.station -cnotmatch '^RunnerQuery[0-9a-f]{32}\z' -or $Restriction.control -isnot [bool] -or
       @($Restriction.entries).Count -notin (1..256)) { throw 'Invalid restriction.' }

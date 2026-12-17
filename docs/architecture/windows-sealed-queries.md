@@ -64,8 +64,55 @@ returned by the native API and checks its NTFS volume and file ID against the
 held direct `AC` child. The suspended token's private filesystem probe uses
 that child. It reports native open and handle-query failures with their
 unsigned status and uses a separate phase for structural binding mismatches.
-The shared file scan covers `LocalAppData\Packages` and foreign package
-descendants. It skips only the bound package root.
+The shared file scan covers `LocalAppData\Packages` and every foreign
+descendant. It excludes only the direct owned directory whose literal name,
+NTFS volume and file ID match the custody record. Foreign files are opened
+relative to held parents using read-attributes, read-control and synchronize
+access, without file-data access or delete sharing. Those handles identify
+the files even when applications have busy data handles. They supply no
+proof that a rename or delete open would be denied.
+
+Each listing pass budgets at most 4,096 foreign entries and 640 KiB of
+UTF-8 JSON for the relative names, including escapes and array framing.
+The adapter charges pages before retaining entries or opening descendants
+and retires incomplete cursors. The separate 512 live-input and registry
+limits and the filesystem host's per-frame limit still apply. The adapter
+serializes the complete sealed Job request once, refusing before spawn if
+the line including its LF exceeds 2 MiB. It sends the same bytes it counted.
+
+A held Packages handle supplies its system NT device path. The Job host
+checks a SHA-256 digest over the root and ordered relative names, with
+each raw UTF-16 string framed by its little-endian byte length. A reserved
+NUL escape carries unpaired UTF-16 code units through JSON losslessly.
+The host reopens the root through `\\?\GLOBALROOT` and matches the literal
+path, volume, file ID and ordinary directory kind. Under the suspended
+token's impersonation it proves that route by opening the bound private
+`AC` directory on the same volume. It uses the same route and exact names
+to test each denied right on the Packages root and all covered entries.
+Only Win32 access denied (5) satisfies a required denial.
+
+Read-cache directory oplocks guard the held Packages ancestry and all
+covered descendant directories. Each distinct directory uses one
+asynchronous handle and one pending operation. The adapter requires
+unbroken coverage while it rebinds the names to held NTFS identities
+before launch and again after the probes while the payload is suspended.
+It repeats the inventory and identity checks after the query. A break is
+sticky, including a rename away and back. The filesystem host cancels and
+settles each outstanding operation before freeing its buffers and checks
+handle closure. Unproved guard retirement refuses projection cleanup.
+Collection and verification use finite phase deadlines. Suspended
+verification and release authorization share one absolute deadline that
+caps filesystem and journal exchanges. Expiry or cancellation starts Job
+retirement while an outstanding exchange settles. Retirement retains its
+own bounded waits and can reconcile a late custody frame followed by a
+validated stop receipt. A prelaunch refusal skips the post-query sweep.
+Package path, open, listing, and retirement refusals retain the native
+operation stage and unsigned status when available. A failed native
+enumeration retires its cursor before replying. A checked close failure
+keeps the cursor in host custody for teardown and reports the close status
+alongside the enumeration failure. Malformed directory records still
+refuse the protocol exchange. The existing journal and
+admission bounds still apply.
 
 The native folder result is checked after allocation ownership is established.
 If admission refuses or the client closes its input before the host attempts
@@ -77,6 +124,11 @@ fails. Once the host journals that proof, it can also retire the profile on
 input closure if the client times out before requesting deletion. A
 projection whose closure failed is retained. Any created payload still
 requires verified Job retirement and projection closure.
+A suspended-phase journal timeout refuses the operation immediately.
+The client gives the pending acknowledgement up to five more seconds to
+settle on the same channel. An exact late acknowledgement allows the client
+to submit verified retirement. Missing or invalid acknowledgement triggers
+bounded shutdown without a further journal write.
 The client requires a settlement receipt and clean host closure, including
 when the receipt arrives during bounded shutdown after an exchange timeout.
 It drains buffered and late frames through the same reader and rejects

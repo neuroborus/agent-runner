@@ -18,9 +18,16 @@ export function queryEntryBinding({ path, kind, stat }) {
 // Returns a verified handle and zero, or a zero handle and the native status.
 // Structural mismatches throw. Only the verified handle may be used.
 export const PROJECTION_BINDING_SCRIPT = String.raw`
-function Open-BoundProjectionEntry($entry, [uint32]$access, [uint32]$share = 3) {
+function Open-BoundProjectionEntry($entry, [uint32]$access, [uint32]$share = 3, [string]$nativePath = '') {
   $expected = '\\?\' + $entry.path
-  $path = $Marshal::StringToHGlobalUni($expected)
+  $finalMode = 0
+  $openPath = $expected
+  if ($nativePath.Length -ne 0) {
+    $expected = $nativePath
+    $openPath = '\\?\GLOBALROOT' + $nativePath
+    $finalMode = 2 # VOLUME_NAME_NT
+  }
+  $path = $Marshal::StringToHGlobalUni($openPath)
   try {
     # READ/WRITE sharing, OPEN_EXISTING, OPEN_REPARSE_POINT, BACKUP_SEMANTICS.
     $call = Invoke-Native CreateFileW $path $access $share $Zero 3 0x2200000 $Zero
@@ -33,12 +40,14 @@ function Open-BoundProjectionEntry($entry, [uint32]$access, [uint32]$share = 3) 
   $verified = $false
   try {
     $buffer = $Marshal::AllocHGlobal(65536)
-    $call = Invoke-Native GetFinalPathNameByHandleW $handle $buffer 32768 0
+    $call = Invoke-Native GetFinalPathNameByHandleW $handle $buffer 32768 $finalMode
     $length = $call[0]
     if ($length -eq 0) { return ,@($Zero, $call[1]) }
     if ($length -ne $expected.Length) { throw 'Projection identity mismatch.' }
     $final = $Marshal::PtrToStringUni($buffer, [int]$length)
-    if (-not [string]::Equals($final.Substring(0, 5), $expected.Substring(0, 5), [StringComparison]::OrdinalIgnoreCase) -or
+    if ($finalMode -eq 2) {
+      if (-not [string]::Equals($final, $expected, [StringComparison]::Ordinal)) { throw 'Projection identity mismatch.' }
+    } elseif (-not [string]::Equals($final.Substring(0, 5), $expected.Substring(0, 5), [StringComparison]::OrdinalIgnoreCase) -or
         -not [string]::Equals($final.Substring(5), $expected.Substring(5), [StringComparison]::Ordinal)) { throw 'Projection identity mismatch.' }
     $call = Invoke-Native GetFileInformationByHandleEx $handle 18 $buffer 24
     if ($call[0] -eq 0) { return ,@($Zero, $call[1]) }

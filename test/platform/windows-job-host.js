@@ -10,6 +10,7 @@ export function createFakeJobHost(onCommand) {
   const commands = [];
   let host;
   let request;
+  let requestBytes;
   let stdio;
   function spawn(_file, _args, options) {
     const child = new EventEmitter();
@@ -32,9 +33,12 @@ export function createFakeJobHost(onCommand) {
       child.stdout.end(line);
     };
     child.stdin.on("data", (chunk) => {
-      // The script and request arrive together before any protocol command.
+      // The script and request both arrive before any protocol command.
       for (const command of chunk.toString().trimEnd().split("\n")) {
-        if (command.startsWith("{")) request ??= JSON.parse(command);
+        if (command.startsWith("{") && request === undefined) {
+          request = JSON.parse(command);
+          requestBytes = chunk.subarray(chunk.indexOf(0x7b));
+        }
         if (!["ready", "release", "inspect", "stop"].includes(command))
           continue;
         commands.push(command);
@@ -55,6 +59,9 @@ export function createFakeJobHost(onCommand) {
     // The parsed launch request and the host's spawn stdio.
     get request() {
       return request;
+    },
+    get requestBytes() {
+      return requestBytes;
     },
     get stdio() {
       return stdio;
