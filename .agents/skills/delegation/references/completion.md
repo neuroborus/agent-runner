@@ -4,9 +4,9 @@
 
 - For skill edits, read [instruction-authoring](../../instruction-authoring/SKILL.md)
   and [skill-authoring](../../skill-authoring/SKILL.md), including its discovered
-  general authoring guidance. Reuse the actual Runner primary and independent
-  Reviewer for corrections and complete zero-finding reviews within existing
-  pipeline budgets; do not spawn redundant reviewers.
+  general authoring guidance. For Runner-owned edits, reuse the actual Runner
+  primary and independent Reviewer for corrections and complete zero-finding
+  reviews within existing pipeline budgets. Avoid redundant reviewers.
 - Review the complete resulting skill tree and consumers: discovery,
   frontmatter, metadata, relative links/anchors, required reading routes,
   examples and permission preservation. Every skill Markdown file, including
@@ -21,6 +21,8 @@
   validation, mandatory authoring checks or independent review.
 
 ## Phase-owned acceptance
+
+These phase boundaries apply to Runner-owned work.
 
 - Follow the [finalization skill](../../finalization/SKILL.md) and established
   instruction/documentation inventory. Read the exact frozen entry and its
@@ -59,5 +61,7 @@
   messaging, restart, global-update, foreign-run or remote-write authority.
   Installation remains operator-owned and necessary only when actual release
   content changes; preserve user configuration and durable runs.
-- Integrate reviewed changes through a fresh Runner gate against current target
-  contracts. Never replace newer contracts with stale source content.
+- During integration, follow the [conflict-resolution route](../SKILL.md#authorship-and-operator-work)
+  and apply the selected workflow's review to its assigned scope. Use a fresh
+  Runner gate for other integration work. Review against current target
+  contracts and preserve newer contracts from the target.

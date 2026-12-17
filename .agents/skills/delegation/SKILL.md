@@ -1,21 +1,27 @@
 ---
 name: delegation
-description: Route repository implementation through Runner and supervise repair or skill tasks, task-scoped roles, isolated audits, and authorized delivery.
+description: Route repository implementation and Git conflict resolution, and supervise repair or skill tasks, task-scoped roles, isolated audits, and authorized delivery.
 ---
 
-# Runner-Owned Delegation
+# Repository Delegation
 
-Use Runner for implementation authorship by default. Before supervising work,
-read [AGENTS.md](../../../AGENTS.md), the [document map](../../../docs/README.md)
-and the [operator guide](../../../docs/OPERATOR_GUIDE.md). Owning pipeline
+Before supervising work, read [AGENTS.md](../../../AGENTS.md), the
+[document map](../../../docs/README.md) and the
+[operator guide](../../../docs/OPERATOR_GUIDE.md). Owning pipeline
 specifications retain role permissions, frozen-input, review, recovery and
 effect boundaries; this skill grants no additional access or operational authority.
 
 ## Authorship and operator work
 
 - Route source, tests, fixtures, helpers, tracked documentation, prompts and
-  instruction edits through Runner. Use `plan-authoring` and `plan-execution`
-  for planned implementation, or `polishing` for an existing change set.
+  instruction edits through Runner outside the conflict resolution described
+  below. Use `plan-authoring` and `plan-execution` for planned implementation,
+  or `polishing` for an existing change set.
+- Use [subagent-quality-loop](../subagent-quality-loop/SKILL.md) for all
+  documentation conflicts in a merge, rebase or other Git integration,
+  including conflicts in `RHYTHM.md`.
+  The same workflow is optional for code conflicts totaling at most 5,000
+  conflicting code lines per integration. Use Runner for larger code conflicts.
 - Already-assigned Runner agents perform only their authorized role. Operators
   own pipeline invocation and supervision; do not create nested role pairs or
   substitute provider subagents for actual Runner roles.

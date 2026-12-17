@@ -1,11 +1,12 @@
 ---
 name: subagent-quality-loop
-description: Execute, check or refine a task with a separate executor and independent reviewer until a complete review finds zero issues. Use when the user asks in any language for subagent quality control, such as "finish with subagents", "check with subagents", "follow through with subagents", or "improve with subagents".
+description: Execute, check or refine a task with a separate executor and independent reviewer until a complete review finds zero issues. Use when the user asks in any language for subagent quality control, such as "finish with subagents", "check with subagents", "follow through with subagents", or "improve with subagents", or when an applicable standing instruction authorizes it.
 ---
 
 # Subagent Quality Loop
 
-Use this workflow for any task domain when the user requests execution, verification or improvement through subagents.
+Use this workflow for execution, verification or improvement when the user
+requests it for the task or authorizes it through an applicable standing instruction.
 The parent owns scope and acceptance. A separate executor performs the work, and a separate independent reviewer checks it.
 Completion requires one complete review pass of the final result with **zero findings**.
 

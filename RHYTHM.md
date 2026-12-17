@@ -7,6 +7,13 @@ remain in the owning documentation.
 
 ## 2026-12-17
 
+- **Git conflict resolution has a dedicated review route.** Runner authors
+  implementation. The subagent quality loop handles every documentation
+  conflict, including `RHYTHM.md`, and can handle code conflicts totaling
+  at most 5,000 conflicting code lines. This gives the exact resolution an
+  independent review and preserves the implementation gate.
+  [Delegation](.agents/skills/delegation/SKILL.md#authorship-and-operator-work)
+
 - **Adapter consistency is assessed at the observable contract.** Reviewers
   can verify equivalent guarantees and test coverage while each adapter keeps
   its native mechanics. Common service-directory criteria give reviewers a way
