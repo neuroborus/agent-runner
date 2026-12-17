@@ -39,18 +39,22 @@ AppContainer profile. An exclusive, protected NTFS custody file under
 verified LocalAppData journals registration, creation authorization, the
 suspended process generation and Job membership, retirement, and deletion.
 The adapter flushes intent before each effect. Recovery rederives the SID and
-settles interrupted registration or deletion when absence is proved. Live
+settles interrupted registration with a prior-absence and no-launch record
+after verifying that both registry trees and the package root are absent.
+Interrupted deletion also requires verified absence for recovery. Live
 retirement uses held registry, NTFS and registration-time descendant bindings.
 The host journals prior absence, requires a successful registration with the
-derived SID, and retains the account's SID mapping and OS-created name-keyed
-storage through deletion. Moniker and DisplayName must match the generated
-name. The storage key must contain only an empty `Children` key, which is held
-separately. The three keys' native last-write times must fall within the
-successful registration window. A SID-keyed storage leaf has no creation
-proof in this layout and blocks admission. The suspended token proves query
-and set access to the held name-keyed storage with a noncreating open under
-impersonation. The shared registry parent and foreign descendants remain
-subject to denial checks.
+derived SID, and binds `Mappings\<package-SID>` and `Storage\<profile-name>`
+under the same account. Each root has exactly one ordinary, empty `Children`
+key. The mapping holds exactly `Moniker` and `DisplayName`, both matching the
+profile name. The storage root has no values. The host retains all four keys,
+verifies their native paths, and requires their last-write times to fall
+within the registration window. It compares held and reopened bindings
+through retirement. Links, replacements, additional descendants and SID-keyed
+storage block custody. The mapping child uses the `profile-mapping` refusal
+phase. The suspended token proves query and set access to the held name-keyed
+storage with a noncreating open under impersonation. The shared registry
+parent and foreign descendants remain subject to denial checks.
 
 The host binds the named package root and the measured initial NTFS directory
 inventory within the registration window. The root contains only `AC`,

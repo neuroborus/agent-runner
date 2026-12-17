@@ -4,6 +4,7 @@ import { randomBytes } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import fs, { realpathSync, watch } from "node:fs";
 import {
+  lstat,
   mkdir,
   mkdtemp,
   readFile,
@@ -38,6 +39,7 @@ import {
 } from "../../src/platform/windows/query-custody.js";
 import { queryEnvironment } from "../../src/platform/windows/query-environment.js";
 import { removeQueryScratch } from "../../src/platform/windows/query-scratch.js";
+import { APP_CONTAINER_KEY } from "../../src/platform/windows/query-storage.js";
 import {
   probeSealedWindowsQuery,
   runJob,
@@ -50,7 +52,11 @@ import {
   withWindowsQueryFixture,
   queryFixtureMustBeRetained,
 } from "../support/windows/query-fixture.js";
-import { grantRestrictedPackageRead } from "../support/windows/index.js";
+import {
+  grantRestrictedPackageRead,
+  observeNativeHost,
+  runFixtureScript,
+} from "../support/windows/index.js";
 import {
   createFakeConnector,
   createFakeJobHost,
@@ -2185,6 +2191,86 @@ test(
   },
 );
 
+// The bootstrap can exit 0 on refusal before running the probe.
+const PROFILE_LAYOUT_COMPLETE = 42;
+const PROFILE_LAYOUT_PROBE = String.raw`
+param($Reader, $Writer, $Encoding, $State)
+$profile = ConvertFrom-Json ($Reader.ReadLine())
+$name = [IO.Path]::GetFileName($profile.packagePath)
+
+function Assert-Branch($Branch, $Leaf, $Values) {
+  $parent = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('${APP_CONTAINER_KEY}\' + $Branch)
+  if ($null -eq $parent) { throw 'Profile branch is missing.' }
+  try {
+    if ($profile.absent) {
+      if ($parent.GetSubKeyNames() -contains $Leaf) { throw 'Profile key survived retirement.' }
+      return
+    }
+    $key = $parent.OpenSubKey($Leaf)
+    if ($null -eq $key) { throw 'Profile key is missing.' }
+    try {
+      $subkeys = @($key.GetSubKeyNames())
+      if ($subkeys.Count -ne 1 -or $subkeys[0] -cne 'Children' -or $key.ValueCount -ne $Values.Count) {
+        throw 'Unexpected profile registry layout.'
+      }
+      foreach ($value in $Values) {
+        $actual = $key.GetValue($value, $null, 'DoNotExpandEnvironmentNames')
+        if ($actual -isnot [string] -or $actual -cne $name) {
+          throw 'Profile mapping value differs from the name.'
+        }
+      }
+      $child = $key.OpenSubKey('Children')
+      if ($null -eq $child) { throw 'Profile Children key is missing.' }
+      try {
+        if ($child.SubKeyCount -ne 0 -or $child.ValueCount -ne 0) { throw 'Profile Children key is not empty.' }
+      } finally { $child.Dispose() }
+    } finally { $key.Dispose() }
+  } finally { $parent.Dispose() }
+}
+
+Assert-Branch 'Mappings' $profile.sid @('Moniker', 'DisplayName')
+Assert-Branch 'Storage' $name @()
+
+function Assert-Directory($Path, $Children) {
+  $attributes = [IO.File]::GetAttributes($Path)
+  if (-not ($attributes -band [IO.FileAttributes]::Directory) -or
+      ($attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Profile directory is not ordinary.' }
+  $entries = @([IO.Directory]::GetFileSystemEntries($Path))
+  if ($entries.Count -ne $Children.Count) { throw 'Unexpected profile directory inventory.' }
+  foreach ($entry in $entries) {
+    if ([IO.Path]::GetFileName($entry) -cnotin $Children) { throw 'Unexpected profile directory entry.' }
+  }
+}
+
+if (-not $profile.absent) {
+  $local = [Environment]::GetFolderPath('LocalApplicationData')
+  if ($name -cnotmatch '^runnerquery[0-9a-f]{32}\z' -or
+      $profile.packagePath -ne [IO.Path]::Combine($local, 'Packages', $name) -or
+      $profile.applicationPath -ne [IO.Path]::Combine($profile.packagePath, 'AC')) {
+    throw 'Profile package or AC path differs from the registration.'
+  }
+  $children = @('INetCache', 'INetCookies', 'INetHistory', 'Temp')
+  Assert-Directory $profile.packagePath @('AC')
+  Assert-Directory $profile.applicationPath $children
+  foreach ($leaf in $children) { Assert-Directory ([IO.Path]::Combine($profile.applicationPath, $leaf)) @() }
+}
+$State.code = ${PROFILE_LAYOUT_COMPLETE}
+`;
+
+async function assertProfileLayout(profile, absent) {
+  assert.equal(
+    await runFixtureScript(
+      observeNativeHost,
+      PROFILE_LAYOUT_PROBE,
+      `${JSON.stringify({ ...profile, absent })}\n`,
+    ),
+    PROFILE_LAYOUT_COMPLETE,
+    absent
+      ? "Profile registry absence was not verified after retirement."
+      : "Profile layout differed from the registered shape.",
+  );
+}
+
 test(
   "a restricted Windows Git query reads sealed inputs and denies outside access",
   { skip: !windowsX64, timeout: 120_000 },
@@ -2242,6 +2328,7 @@ test(
     const bytes = Buffer.from([0, 1, 0x7f, 0x80, 0xff]);
     let scratch;
     let sealed;
+    let profile;
     let verified = false;
     const result = await probeSealedWindowsQuery({
       decoy: {
@@ -2253,6 +2340,10 @@ test(
       excluded: [{ path: fixture }],
       files: [{ path: "input", bytes }],
       directories: [],
+      async verifyProfile(binding) {
+        await assertProfileLayout(binding, false);
+        profile = binding;
+      },
       command(path) {
         scratch = path("");
         sealed = path("input");
@@ -2295,6 +2386,9 @@ test(
     assert.equal(result.exitCode, 0);
     assert.equal(result.stderr.length, 0);
     assert.equal(policyReceipt.profileRetired, true);
+    assert.equal(policyReceipt.primary.policy.packageSid, profile.sid);
+    await assertProfileLayout(profile, true);
+    await assert.rejects(lstat(profile.packagePath), { code: "ENOENT" });
     assert.equal(policyReceipt.primary.policy.mode, "lpac");
     assert.equal(policyReceipt.primary.policy.capability, "registryRead");
     assert.match(

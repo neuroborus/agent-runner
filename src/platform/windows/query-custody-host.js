@@ -302,25 +302,29 @@ function Get-ProfileKeyEvidence($Key, $Kind) {
   if ($Marshal::ReadInt32($Out) -lt 44) { throw 'Profile key information is incomplete.' }
   $binding['lastWrite'] = $Marshal::ReadInt64($Buffer).ToString()
   $binding['subkeys'] = $Marshal::ReadInt32($Buffer, 20)
+  $binding['values'] = $Marshal::ReadInt32($Buffer, 32)
   if ($Kind -ceq 'mapping') {
     $binding['display'] = $Key.GetValue('DisplayName', $null, 'DoNotExpandEnvironmentNames')
     $binding['moniker'] = $Key.GetValue('Moniker', $null, 'DoNotExpandEnvironmentNames')
-  } else {
-    $binding['values'] = $Marshal::ReadInt32($Buffer, 32)
   }
   return $binding
+}
+
+function Set-RegistryProofStage($Kind) {
+  $Proof.stage = if ($Kind -ceq 'mapping-children') { 'profile-mapping' } else { 'profile-' + $Kind }
 }
 
 function Get-ProfileEvidence($Record, [bool]$Retain = $false) {
   $keys = [ordered]@{}
   $locations = [ordered]@{
     mapping = 'Mappings\' + $Record.sid
+    'mapping-children' = 'Mappings\' + $Record.sid + '\Children'
     'registry-name' = 'Storage\' + $Record.name
     'registry-children' = 'Storage\' + $Record.name + '\Children'
     registry = 'Storage\' + $Record.sid
   }
   foreach ($kind in $locations.Keys) {
-    $Proof.stage = 'profile-' + $kind
+    Set-RegistryProofStage $kind
     $path = '${APP_CONTAINER_KEY}\' + $locations[$kind]
     # The measured registration does not create a SID-keyed storage leaf.
     # A key found there cannot become owned through observation.
@@ -360,11 +364,17 @@ function Test-Absent($Evidence) {
   return ($Evidence.keys.Count -eq 0 -and $Evidence.folders.Count -eq 0)
 }
 
+function Test-EmptyRegistryChild($Child, $ParentPath) {
+  return ($null -ne $Child -and (Same-Path $Child.path ($ParentPath + '\Children')) -and
+    $Child.subkeys -eq 0 -and $Child.values -eq 0)
+}
+
 function Assert-RegistryLayout($Record, $Keys) {
   $Proof.stage = 'profile-mapping'
   $mapping = $Keys['mapping']
   if ($null -eq $mapping -or $mapping.display -isnot [string] -or $mapping.moniker -isnot [string] -or
-      $mapping.display -cne $Record.name -or $mapping.moniker -cne $Record.name -or $mapping.subkeys -ne 0) {
+      $mapping.display -cne $Record.name -or $mapping.moniker -cne $Record.name -or
+      $mapping.subkeys -ne 1 -or $mapping.values -ne 2) {
     throw 'Per-user profile mapping is unproved.'
   }
   $relative = '${APP_CONTAINER_KEY}'
@@ -375,6 +385,9 @@ function Assert-RegistryLayout($Record, $Keys) {
   if (-not ($accountPaths | Where-Object { Same-Path $mapping.path ($_ + $suffix) })) {
     throw 'Profile registry mapping is outside the bound account.'
   }
+  if (-not (Test-EmptyRegistryChild $Keys['mapping-children'] $mapping.path)) {
+    throw 'Profile mapping Children key is unproved.'
+  }
   $namePath = $mapping.path.Substring(0, $mapping.path.Length - $suffix.Length) + '\Storage\' + $Record.name
   $Proof.stage = 'profile-registry-name'
   if ($null -eq $Keys['registry-name'] -or -not (Same-Path $Keys['registry-name'].path $namePath) -or
@@ -382,8 +395,7 @@ function Assert-RegistryLayout($Record, $Keys) {
     throw 'Profile name-keyed storage is unproved.'
   }
   $Proof.stage = 'profile-registry-children'
-  if ($null -eq $Keys['registry-children'] -or -not (Same-Path $Keys['registry-children'].path ($namePath + '\Children')) -or
-      $Keys['registry-children'].subkeys -ne 0 -or $Keys['registry-children'].values -ne 0) {
+  if (-not (Test-EmptyRegistryChild $Keys['registry-children'] $namePath)) {
     throw 'Profile storage Children key is unproved.'
   }
   $Proof.stage = 'profile-registry'
@@ -421,7 +433,7 @@ function Assert-ProfileEvidence($Record) {
   $current = Get-ProfileEvidence $Record
   Assert-RegistryLayout $Record $current.keys
   foreach ($kind in $OwnedKeys.Keys) {
-    $Proof.stage = 'profile-' + $kind
+    Set-RegistryProofStage $kind
     if ((ConvertTo-Json -Compress $current.keys[$kind]) -cne
         (ConvertTo-Json -Compress $Record.evidence.keys[$kind])) { throw 'Profile registry evidence changed.' }
   }
@@ -524,8 +536,9 @@ function Remove-Profile($Record) {
   # cannot prove ownership of a remaining key. Recovery may settle only a
   # recorded deletion with no surviving resources.
   $Proof.stage = 'profile-retirement'
-  if ($Owned.storage -eq $Zero -or -not $OwnedKeys.ContainsKey('mapping') -or
-      -not $OwnedKeys.ContainsKey('registry-name') -or -not $OwnedKeys.ContainsKey('registry-children')) {
+  $keyDeletionOrder = @('registry-children', 'mapping-children', 'registry-name', 'mapping')
+  $missing = $keyDeletionOrder | Where-Object { -not $OwnedKeys.ContainsKey($_) }
+  if ($Owned.storage -eq $Zero -or $missing) {
     if ($Record.phase -ceq 'deleting') {
       $remaining = Get-ProfileEvidence $Record
       $Proof.stage = 'profile-retirement'
@@ -544,7 +557,7 @@ function Remove-Profile($Record) {
     # Delete the bound key objects and storage handles. None of the native
     # deletion calls reopen a profile, registry key or file by name.
     $Proof.stage = 'registry-delete'
-    foreach ($kind in @('registry-children', 'registry-name', 'mapping')) {
+    foreach ($kind in $keyDeletionOrder) {
       $key = $OwnedKeys[$kind]
       $call = Invoke-Native NtDeleteKey ($key.Handle.DangerousGetHandle())
       if ($call[0] -ne 0) { Stop-NativeProfile 'registry-delete' $call[0] }
@@ -673,7 +686,7 @@ try {
   $record.evidence = Get-ProfileEvidence $record $true
   Assert-RegistryLayout $record $record.evidence.keys
   foreach ($kind in $OwnedKeys.Keys) {
-    $Proof.stage = 'profile-' + $kind
+    Set-RegistryProofStage $kind
     $lastWrite = [long]$record.evidence.keys[$kind].lastWrite
     if ($lastWrite -lt $registrationStart -or $lastWrite -gt $registrationEnd) {
       throw 'Profile key lacks registration provenance.'

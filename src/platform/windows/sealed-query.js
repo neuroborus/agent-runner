@@ -391,6 +391,7 @@ async function runSealedQuery(
     taskDirectory,
     liveInputs = [],
     sharedProbe,
+    verifyProfile,
   },
   probe,
 ) {
@@ -447,6 +448,13 @@ async function runSealedQuery(
 
   async function prepare() {
     signal?.throwIfAborted();
+    const profile = ledger.profile;
+    if (probe)
+      await verifyProfile?.({
+        sid: profile.sid,
+        packagePath: profile.package.path,
+        applicationPath: profile.storage.path,
+      });
     const { paths: nativePaths, identity } = workspaceInspection;
     const task =
       taskDirectory ?? (taskPath === undefined ? null : { path: taskPath });
@@ -552,7 +560,6 @@ async function runSealedQuery(
       return paths.get(relative).path;
     };
     const { args, input, maxOutput, env = {} } = command(projected);
-    const profile = ledger.profile;
     const osEnv = queryEnvironment(env, {
       probe,
       projected,
