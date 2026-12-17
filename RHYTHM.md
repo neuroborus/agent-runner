@@ -7,6 +7,13 @@ remain in the owning documentation.
 
 ## 2026-12-17
 
+- **The Windows custody host can retire one bound released diagnostic.**
+  Recovery requires the exact protected prefix, conclusive native generation
+  evidence and original registry and NTFS bindings. A flushed deletion intent
+  and a replayable completion preserve custody across disconnects. Registration
+  follows operator acknowledgement and closure of the separate recovery
+  exchange. [Windows sealed queries](docs/architecture/windows-sealed-queries.md#released-profile-recovery)
+
 - **Windows sealed queries separate ancestry pins from package-directory
   guards.** Independently held no-delete NTFS ancestry handles keep the
   path bound without arming read-cache oplocks on unrelated ancestor

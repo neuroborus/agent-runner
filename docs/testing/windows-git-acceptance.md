@@ -39,12 +39,18 @@ resuming or advancing.
 
 ## Confined HEAD queries
 
-Complete one polishing run with independent candidate review and terminal
+For a polishing delivery, complete independent candidate review and terminal
 confirmation. Runner executes the selected fast and HEAD-relative checks in
 `FINALIZE` and performs staged hygiene in `HANDOFF`. The operator verifies
-the unchanged staged handoff, creates the local commit, and transfers the
-verified bundle to the existing native lab checkout. Bind the native receipt
-to that exact reviewed SHA.
+the unchanged staged handoff and creates the local commit. For a plan-execution
+delivery, use the verified commit at the settled pause described above.
+Transfer the verified bundle to the existing native lab checkout and bind the
+native receipt to that exact reviewed SHA.
+
+For the retained released diagnostic, qualify the SHA that includes the
+package throughput and guard correction and the custody recovery. Complete
+the [private recovery checkpoint](#retained-released-profile) before the
+preflight or any new registration.
 
 Use pinned noninteractive OpenSSH on the documented stock host. Set
 `AGENT_RUNNER_TEST_GIT_FOR_WINDOWS` to the verified executable. Verify the
@@ -158,3 +164,49 @@ zero skips. Associate the same ACCEPT receipt with local issues `f47686b0`,
 production decision on this build. Keep delivery local.
 Subsequent Git observation work requires an ACCEPT receipt for the exact repair
 SHA and a new run with a separate reviewed plan based on that SHA.
+
+## Retained released profile
+
+The ordinary Linux suite exercises the private recovery decisions and replay
+against injected native observations. The retained profile supplies the
+separate Windows proof of process facts, native object ownership and deletion.
+
+Under the original Windows account, capture the complete protected journal
+read-only and keep the original in native custody. Confirm the capture against
+the diagnostic observations, including the complete five-row launch order,
+account and derived profile SID, all three process generations on the native
+boot, release policy and original registry and NTFS evidence. Compute SHA-256
+over the original bytes from the header through the fifth row's LF. Preserve
+that binding on reconnect, including when recovery records follow the prefix.
+Keep the capture and exact identifiers in operator-owned storage.
+
+Confirm the [registry continuity assumptions](../architecture/windows-sealed-queries.md#released-profile-recovery)
+from the release-time recheck through the held-handle recovery recheck.
+The controlled payload must have left the four keys and timestamps intact.
+Any unproved continuity, hive restore, key replacement or timestamp replay
+leaves the retained profile and journal in custody.
+
+From the exact reviewed checkout, the operator uses the private
+`recoverReleasedQueryCustody(request, acknowledge)` exchange in
+`src/platform/windows/query-custody.js`. Pass the bound `account`, `name`,
+`sid`, lower-case `prefixSha256`, and `registryContinuityVerified: true`
+only after confirming the corresponding observations. The acknowledgement
+callback receives the flushed `recovery-complete` checkpoint. Match its
+account, profile and prefix digest against the capture. Verify
+`intentSha256` against the exact UTF-8 `intentRow` supplied with the
+checkpoint, including its LF, and match the intent's prefix digest and
+process outcomes to the bound release. The host holds the journal
+exclusively during the callback.
+The prefix digest binds all original resource identities. Capture the
+checkpoint and verify absence of the exact mapping, name-keyed storage, their
+`Children` keys and the package tree before recording the SHA-bound receipt.
+Return `{ type: "acknowledge-recovery", prefixSha256, intentSha256 }` only
+after that record is durable, using the exact checkpoint digests. Withhold
+acknowledgement if any proof is missing. Reconnect with the original request
+after a lost completion reply and verify the same checkpoint.
+
+Wait for acknowledgement and clean exchange closure before any new registration.
+Keep any historical projection subject to its own cleanup proof. Run the
+documented preflight and all twelve confined HEAD cases at the same SHA with
+zero skips. Use this retained profile as the native recovery proof and record
+the recovery receipt alongside the native qualification receipt.

@@ -243,6 +243,8 @@ the unsigned native status when available. Raw diagnostics stay private.
 Launch and retirement recheck the original registry and NTFS bindings.
 Unproved custody or later descendants retain the profile and projection
 and block a new query. Host exit alone supplies no settlement.
+The [private recovery exchange](#released-profile-recovery) can establish new
+profile retirement proof for one bound diagnostic.
 The Job host uses a new private noninteractive station and desktop with
 verified Low integrity, account owner, and exact account and package ACLs.
 It gives the package SID read access to projected data and read and execute
@@ -299,3 +301,59 @@ registry denials were recoverable. The profileless attempt stopped at
 `CreateProcessW` with Win32 2 and no payload custody.
 This query path supplies no Windows workflow admission or repository write
 authority.
+
+## Released profile recovery
+
+The private operator exchange opens the existing protected journal
+exclusively. It requires the original account, profile name and SID, and
+SHA-256 of the exact header and five LF-terminated v1 rows. The operator binds
+these fields to a read-only capture and the reviewed diagnostic before
+requesting recovery. The adapter checks prior absence, registration, primary
+host authorization, control host authorization, and release in that order
+while the native host holds the journal.
+The release row must bind the rederived package SID, `registryRead`, the LPAC
+opt-out proof and the sole suspended primary. The reviewed producer records
+release after verified retirement of the never-resumed control Job and before
+asking the primary Job host to resume. Its anonymous, non-inheritable Job
+has an active-process limit of one, no breakaway and kill-on-close.
+
+The host requires the same supported native boot. Before deletion it proves
+retirement of both recorded host generations and the recorded primary.
+`ERROR_INVALID_PARAMETER` from `OpenProcess` proves absence for a validated,
+nonzero PID. A query-and-synchronize handle proves replacement by creation
+FILETIME or proves exit of the matching generation with a zero-time wait.
+Live, denied, unsupported and inconclusive observations refuse recovery.
+CIM remains diagnostic only. The host never signals a recorded PID.
+
+The host reacquires the exact package root and descendants on held NTFS
+handles and compares their original paths, volumes, file IDs, creation times,
+kinds and link counts. The mapping, name-keyed storage and both `Children`
+keys must have the recorded native paths, registration-window last-write
+times, counts and mapping values. Registry timestamps support continuity only
+for this bound diagnostic. From the last successful release-time recheck of
+the original held objects through the recovery recheck, including any
+execution after primary resume, the controlled payload must have left the
+keys and their timestamps intact. Windows, the original account and privileged
+operators must have left the hive, keys and timestamps intact throughout
+that interval. A hive restore, key replacement, timestamp replay or unavailable
+provenance retains custody.
+
+Under the same lock, the host revalidates the prefix and held evidence,
+flushes a deletion intent that binds the prefix and process observations, and
+deletes children first through the verified handles. An intact replay
+requires fresh native proof and another durable flush of the validated intent
+before deletion. Total verified absence after a valid flushed intent permits
+settlement without deletion. A torn journal or partial, drifted or uncertain
+resource set refuses further effects. After confirming absence, the host
+flushes a separate completion bound to the exact intent row and original
+release prefix. Reconnect verifies the recorded binding and absence, flushes
+the completion again, and republishes the same checkpoint. Complete cached
+bytes alone supply no durability proof. An exact acknowledgement permits
+truncation to the journal header. EOF or an invalid acknowledgement retains
+the completion for replay.
+
+The recovery exchange closes before ordinary registration can begin on a
+new connection. Its checkpoint establishes profile retirement for the bound
+diagnostic. Normal Job and profile receipts keep their own proof paths.
+Removal of historical projection files still requires independent proof
+of projection custody and ownership.

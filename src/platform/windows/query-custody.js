@@ -12,6 +12,10 @@ import {
   PROFILE_JOURNAL_WAIT_MS,
   QUERY_CUSTODY_HOST,
 } from "./query-custody-host.js";
+import {
+  settleReleasedQueryRecovery,
+  validRecoveryRequest,
+} from "./query-custody-recovery.js";
 
 const refusalStages = new Set([
   "derive",
@@ -40,6 +44,13 @@ const LATE_RECORD_BOUND_MS = 5_000;
 const exchangeStages = new Set([
   "locked",
   "registration-recovery",
+  "recovery-journal",
+  "recovery-inspected",
+  "recovery-intent-durable",
+  "recovery-deleted",
+  "recovery-completion-durable",
+  "recovery-complete",
+  "recovery-acknowledged",
   "profile",
   "recorded",
   "retired",
@@ -86,9 +97,22 @@ function reportsRetirement(reply, expected) {
   );
 }
 
+const exactReplyStages = new Set([
+  "recorded",
+  "recovery-intent-durable",
+  "recovery-deleted",
+  "recovery-completion-durable",
+  "recovery-acknowledged",
+]);
+
+function replyLimit(type) {
+  // The protected journal is at most 512 KiB before JSON escaping.
+  return type === "recovery-journal" ? 4 * 1024 * 1024 : 16_384;
+}
+
 function matchesReply(reply, expected) {
-  if (expected === "recorded")
-    return reply?.type === "recorded" && Object.keys(reply).length === 1;
+  if (exactReplyStages.has(expected))
+    return reply?.type === expected && Object.keys(reply).length === 1;
   return (
     reply?.type === expected ||
     (expected === "locked" && reply?.type === "registration-pending")
@@ -129,7 +153,26 @@ export function attachProfileCleanup(failure, cause) {
     failure.profileCleanup ??= details;
 }
 
-export async function openQueryCustody(
+export function openQueryCustody(options, transport) {
+  return runQueryCustody(options, transport);
+}
+
+// Private operator exchange. The callback observes and records the checkpoint
+// before returning its exact acknowledgement. This host never registers.
+export async function recoverReleasedQueryCustody(
+  request,
+  acknowledge,
+  transport,
+) {
+  if (!validRecoveryRequest(request) || typeof acknowledge !== "function")
+    throw unavailable({ stage: "profile-journal" });
+  return runQueryCustody({ excluded: [] }, transport, {
+    request: { ...request },
+    acknowledge,
+  });
+}
+
+async function runQueryCustody(
   {
     excluded,
     excludedBindings = [],
@@ -138,6 +181,7 @@ export async function openQueryCustody(
     signal,
   },
   { start = spawn, resolveHost = resolveWindowsPowerShell } = {},
+  recovery,
 ) {
   const host = resolveHost();
   const child = start(
@@ -178,7 +222,8 @@ export async function openQueryCustody(
         let count = 0;
         while (!next.done) {
           // Shutdown can receive one pending reply and one EOF receipt.
-          if (++count > 2 || next.value.length > 16_384) return false;
+          if (++count > 2 || next.value.length > replyLimit(expectedReply))
+            return false;
           if (retirementReported || refusal !== undefined) return false;
           const reply = parseFrame(next.value);
           const retired =
@@ -274,7 +319,7 @@ export async function openQueryCustody(
     // Once shutdown starts it owns the pending read and any buffered frames.
     if (stopped !== undefined) throw unavailable({ stage: type });
     reading = undefined;
-    if (next.done || next.value.length > 16_384)
+    if (next.done || next.value.length > replyLimit(type))
       throw unavailable({ stage: type });
     const reply = parseFrame(next.value);
     if (reportsRetirement(reply, type)) retirementReported = true;
@@ -347,8 +392,31 @@ export async function openQueryCustody(
     }
   }
 
-  const name = `runnerquery${randomBytes(16).toString("hex")}`;
   const source = Buffer.from(QUERY_CUSTODY_HOST).toString("base64");
+  if (recovery !== undefined) {
+    let failure;
+    try {
+      const request = recovery.request;
+      const facts = await exchange(
+        `${source}\n${JSON.stringify({ excluded, excludedBindings, taskPath, taskBinding, recovery: request })}\n`,
+        "recovery-journal",
+        PROFILE_JOURNAL_WAIT_MS + 15_000,
+      );
+      return await settleReleasedQueryRecovery(
+        request,
+        facts,
+        (message, type) => exchange(`${JSON.stringify(message)}\n`, type),
+        recovery.acknowledge,
+        unavailable,
+      );
+    } catch (cause) {
+      failure = cause;
+      throw cause;
+    } finally {
+      await closeQueryCustody({ close: stop }, failure);
+    }
+  }
+  const name = `runnerquery${randomBytes(16).toString("hex")}`;
   const admission = await exchange(
     `${source}\n${JSON.stringify({ name, excluded, excludedBindings, taskPath, taskBinding })}\n`,
     "locked",

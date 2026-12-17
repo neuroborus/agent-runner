@@ -1,5 +1,9 @@
 import { nativePrelude } from "./process-facts/index.js";
 import { PROJECTION_SIGNATURES } from "./query-file-binding.js";
+import {
+  QUERY_RECOVERY_NATIVE_SIGNATURES,
+  QUERY_RECOVERY_SCRIPT,
+} from "./query-custody-recovery-host.js";
 import { APP_CONTAINER_KEY } from "./query-storage.js";
 
 export const PROFILE_JOURNAL_WAIT_MS = 300_000;
@@ -12,6 +16,7 @@ $Zero = [IntPtr]::Zero
 ${nativePrelude({
   kernel32: {
     ...PROJECTION_SIGNATURES,
+    ...QUERY_RECOVERY_NATIVE_SIGNATURES,
     CloseHandle: ["B", "H"],
     SetFileInformationByHandle: ["B", "H", "D", "H", "D"],
     GetVolumeInformationByHandleW: [
@@ -64,12 +69,14 @@ function Open-Path($Path, $Access, $Share, $Mode = 3, $Security = $Zero) {
   } finally { $Marshal::FreeHGlobal($text) }
 }
 
-function Get-Binding($Handle, $Path, [bool]$Directory) {
+function Get-Binding($Handle, $Path, [bool]$Directory, [bool]$ExactPath = $false) {
   $call = Invoke-Native GetFinalPathNameByHandleW $Handle $Buffer 32768 0
   $length = $call[0]
   if ($length -eq 0) { Stop-NativeProfile $Proof.stage $call[1] }
-  if ($length -gt 32767 -or
-      -not (Same-Path ($Marshal::PtrToStringUni($Buffer, $length)) ('\\?\' + $Path))) {
+  if ($length -gt 32767) { throw 'Custody final path is too long.' }
+  $actual = $Marshal::PtrToStringUni($Buffer, $length)
+  $comparison = if ($ExactPath) { [StringComparison]::Ordinal } else { [StringComparison]::OrdinalIgnoreCase }
+  if (-not [string]::Equals($actual, ('\\?\' + $Path), $comparison)) {
     throw 'Custody final path changed.'
   }
   $call = Invoke-Native GetVolumeInformationByHandleW $Handle $Zero 0 $Zero $Zero $Zero $Buffer 64
@@ -116,7 +123,7 @@ function Hold-Ancestry([string]$Path) {
   }
 }
 
-function Open-Journal($Path, $AdmissionRead) {
+function Open-Journal($Path, $AdmissionRead, [bool]$Existing) {
   $security = [Security.AccessControl.FileSecurity]::new()
   $security.SetOwner($Account)
   $security.SetAccessRuleProtection($true, $false)
@@ -138,9 +145,13 @@ function Open-Journal($Path, $AdmissionRead) {
         if ($null -eq $AdmissionRead.GetAwaiter().GetResult()) { return $null }
         throw 'Profile authorization arrived before admission.'
       }
-      $call = Open-Path $Path 0xC0020000L 0 1 $sa
-      if ($call[0] -ne [IntPtr](-1)) { $created = $true; break }
-      if ($call[1] -in @(80, 183)) { $call = Open-Path $Path 0xC0020000L 0 }
+      if ($Existing) {
+        $call = Open-Path $Path 0xC0020000L 0
+      } else {
+        $call = Open-Path $Path 0xC0020000L 0 1 $sa
+        if ($call[0] -ne [IntPtr](-1)) { $created = $true; break }
+        if ($call[1] -in @(80, 183)) { $call = Open-Path $Path 0xC0020000L 0 }
+      }
       if ($call[0] -ne [IntPtr](-1)) { break }
       if ($call[1] -ne 32 -or $deadline.ElapsedMilliseconds -ge ${PROFILE_JOURNAL_WAIT_MS}) {
         Stop-NativeProfile 'profile-journal' $call[1]
@@ -171,16 +182,20 @@ function Open-Journal($Path, $AdmissionRead) {
   }
 }
 
-function Write-Record($Record) {
+function Add-JournalRow([string]$Row) {
   $Proof.stage = 'profile-journal'
-  $bytes = $Encoding.GetBytes((ConvertTo-Json -Compress -Depth 16 -InputObject $Record) + [char]10)
+  $bytes = $Encoding.GetBytes($Row)
   if ($bytes.Length -gt 32768 -or $Journal.Length + $bytes.Length -gt 524288) { throw 'Profile custody record is too large.' }
   $Journal.Position = $Journal.Length
   $Journal.Write($bytes, 0, $bytes.Length)
+}
+
+function Write-Record($Record) {
+  Add-JournalRow ((ConvertTo-Json -Compress -Depth 16 -InputObject $Record) + [char]10)
   $Journal.Flush($true)
 }
 
-function Read-Record {
+function Read-JournalText {
   if ($Journal.Length -lt $Header.Length -or $Journal.Length -gt 524288) { throw 'Invalid profile custody length.' }
   $Journal.Position = 0
   $bytes = [byte[]]::new($Journal.Length)
@@ -194,7 +209,12 @@ function Read-Record {
   if (-not $content.StartsWith($Encoding.GetString($Header), [StringComparison]::Ordinal)) {
     throw 'Profile custody header is unproved.'
   }
-  if ($bytes.Length -eq $Header.Length) { return $null }
+  return $content
+}
+
+function Read-Record {
+  $content = Read-JournalText
+  if ($content.Length -eq $Header.Length) { return $null }
   $lines = $content.Substring($Header.Length).Split([char]10)
   if ($lines[-1] -cne '') { throw 'Interrupted profile custody write.' }
   # Check the immutable binding on every complete prefix before using the tip.
@@ -436,12 +456,13 @@ function Assert-ProfileFolder($Sid, $Application) {
 }
 
 function Assert-ProfileEvidence($Record) {
+  $storage = $Record.evidence.folders.($Record.name)
   $current = Get-ProfileEvidence $Record
   Assert-RegistryLayout $Record $current.keys
   foreach ($kind in $OwnedKeys.Keys) {
     Set-RegistryProofStage $kind
     if ((ConvertTo-Json -Compress $current.keys[$kind]) -cne
-        (ConvertTo-Json -Compress $Record.evidence.keys[$kind])) { throw 'Profile registry evidence changed.' }
+        (ConvertTo-Json -Compress $Record.evidence.keys.$kind)) { throw 'Profile registry evidence changed.' }
   }
   $Proof.stage = 'profile-package'
   $bound = Get-Binding $Owned.storage $storage.path $true
@@ -462,7 +483,7 @@ function Clear-ProfileJournal {
   $Journal.Flush($true)
 }
 
-function Collect-StorageChildren($Parent, $Path, $Children, $Seen, [bool]$Initial) {
+function Collect-StorageChildren($Parent, $Path, $Children, $Seen, [bool]$Initial, $RecoveryBindings = $null) {
   # FileIdExtdDirectoryInfo, queried on the held parent. Bind each child to
   # the file ID observed in that enumeration before keeping a delete handle.
   $page = $Marshal::AllocHGlobal(65536)
@@ -496,7 +517,10 @@ function Collect-StorageChildren($Parent, $Path, $Children, $Seen, [bool]$Initia
           if ($Seen.Contains($child)) { throw 'Profile storage child name was duplicated.' }
           $Seen.Add($child)
           if ($Initial) {
-            if (-not $directory -or $child -cnotin $initialDirectories) {
+            $expected = if ($null -ne $RecoveryBindings) { $RecoveryBindings[$child] }
+            if (-not $directory -or
+                ($null -eq $RecoveryBindings -and $child -cnotin $initialDirectories) -or
+                ($null -ne $RecoveryBindings -and $null -eq $expected)) {
               throw 'Profile storage has an unexpected initial descendant.'
             }
             $call = Open-Path $child 0x10081 3
@@ -506,7 +530,7 @@ function Collect-StorageChildren($Parent, $Path, $Children, $Seen, [bool]$Initia
             throw 'Profile storage contains an unowned descendant.'
           }
           $heldChild = $Children[$child]
-          $bound = Get-Binding $heldChild.handle $child $directory
+          $bound = Get-Binding $heldChild.handle $child $directory ($null -ne $RecoveryBindings)
           $id = [byte[]]::new(16)
           $Marshal::Copy([IntPtr]::Add($page, $offset + 72), $id, 0, 16)
           [Array]::Reverse($id)
@@ -514,7 +538,11 @@ function Collect-StorageChildren($Parent, $Path, $Children, $Seen, [bool]$Initia
             throw 'Profile storage child changed during enumeration.'
           }
           if ($Initial) {
-            if ($bound.volume -cne $storage.volume -or [long]$bound.creationTime -lt $registrationStart -or
+            if ($null -ne $RecoveryBindings) {
+              if (-not (Same-RecoveryValue $bound $expected)) {
+                throw 'Profile storage child lost its registration binding.'
+              }
+            } elseif ($bound.volume -cne $storage.volume -or [long]$bound.creationTime -lt $registrationStart -or
                 [long]$bound.creationTime -gt $registrationEnd) {
               throw 'Profile storage child lacks registration provenance.'
             }
@@ -523,7 +551,7 @@ function Collect-StorageChildren($Parent, $Path, $Children, $Seen, [bool]$Initia
           elseif ((ConvertTo-Json -Compress $bound) -cne (ConvertTo-Json -Compress $heldChild.binding)) {
             throw 'Profile storage child lost its registration binding.'
           }
-          if ($directory) { Collect-StorageChildren $heldChild.handle $child $Children $Seen $Initial }
+          if ($directory) { Collect-StorageChildren $heldChild.handle $child $Children $Seen $Initial $RecoveryBindings }
         }
         $offset += $next
       } while ($next -ne 0)
@@ -538,12 +566,10 @@ function Set-StorageDisposition($Handle) {
 }
 
 function Remove-Profile($Record) {
-  # Once continuous registry custody has been lost, a name or timestamp
-  # cannot prove ownership of a remaining key. Recovery may settle only a
-  # recorded deletion with no surviving resources.
+  # Ordinary retirement cannot reacquire a lost registry binding. Its
+  # interrupted deletion path settles only verified total absence.
   $Proof.stage = 'profile-retirement'
-  $keyDeletionOrder = @('registry-children', 'mapping-children', 'registry-name', 'mapping')
-  $missing = $keyDeletionOrder | Where-Object { -not $OwnedKeys.ContainsKey($_) }
+  $missing = $KeyDeletionOrder | Where-Object { -not $OwnedKeys.ContainsKey($_) }
   if ($Owned.storage -eq $Zero -or $missing) {
     if ($Record.phase -ceq 'deleting') {
       $remaining = Get-ProfileEvidence $Record
@@ -556,14 +582,19 @@ function Remove-Profile($Record) {
     throw 'Profile deletion lacks continuous object custody.'
   }
   Assert-ProfileEvidence $Record
+  $Record.phase = 'deleting'
+  Write-Record $Record
+  Remove-HeldProfile $Record
+  Clear-ProfileJournal
+}
+
+function Remove-HeldProfile($Record) {
   $storageDeletionOrder = @($Children.Values)
   try {
-    $Record.phase = 'deleting'
-    Write-Record $Record
     # Delete the bound key objects and storage handles. None of the native
     # deletion calls reopen a profile, registry key or file by name.
     $Proof.stage = 'registry-delete'
-    foreach ($kind in $keyDeletionOrder) {
+    foreach ($kind in $KeyDeletionOrder) {
       $key = $OwnedKeys[$kind]
       $call = Invoke-Native NtDeleteKey ($key.Handle.DangerousGetHandle())
       if ($call[0] -ne 0) { Stop-NativeProfile 'registry-delete' $call[0] }
@@ -585,8 +616,9 @@ function Remove-Profile($Record) {
   $remaining = Get-ProfileEvidence $Record
   $Proof.stage = 'profile-retirement'
   if (-not (Test-Absent $remaining)) { throw 'Profile retirement unverified.' }
-  Clear-ProfileJournal
 }
+
+${QUERY_RECOVERY_SCRIPT}
 
 $Buffer = $Marshal::AllocHGlobal(65536)
 $Out = $Marshal::AllocHGlobal(8)
@@ -596,6 +628,7 @@ $Proof = @{ type = 'refused'; stage = 'profile-account' }
 $canRetireUnlaunched = $false
 $Owned = @{ storage = $Zero }
 $OwnedKeys = @{}
+$KeyDeletionOrder = @('registry-children', 'mapping-children', 'registry-name', 'mapping')
 $Children = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal)
 
 function Close-StorageChildren($Custody) {
@@ -609,6 +642,7 @@ function Close-StorageChildren($Custody) {
 $Header = $Encoding.GetBytes('Agent Runner sealed query custody 1' + [char]10)
 try {
   $request = ConvertFrom-Json ($Reader.ReadLine())
+  $recovering = $request.PSObject.Properties.Name -ccontains 'recovery'
   $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
   try { $Account = $identity.User } finally { $identity.Dispose() }
   $Local = [Environment]::GetFolderPath('LocalApplicationData')
@@ -646,11 +680,16 @@ try {
   # Observe parent EOF while waiting for the account's exclusive journal.
   # The same read supplies the first command once admission is published.
   $admissionRead = $Reader.ReadLineAsync()
-  $Journal = Open-Journal $journalPath $admissionRead
+  $Journal = Open-Journal $journalPath $admissionRead $recovering
   if ($null -eq $Journal) { $State.code = 0; return }
   if ($admissionRead.IsCompleted) {
     if ($null -eq $admissionRead.GetAwaiter().GetResult()) { $State.code = 0; return }
     throw 'Profile authorization arrived before admission.'
+  }
+  if ($recovering) {
+    Invoke-ReleasedRecovery $request.recovery $admissionRead
+    $State.code = 0
+    return
   }
   $old = Read-Record
   if ($null -ne $old) {
