@@ -347,7 +347,7 @@ function Set-RegistryProofStage($Kind) {
 
 ${QUERY_WITNESS_CUSTODY_SCRIPT}
 
-function Get-ProfileEvidence($Record, [bool]$Retain = $false) {
+function Get-ProfileEvidence($Record, [bool]$Retain = $false, [switch]$FinalRegistrationRecheck) {
   $keys = [ordered]@{}
   $locations = [ordered]@{
     mapping = 'Mappings\' + $Record.sid
@@ -379,6 +379,9 @@ function Get-ProfileEvidence($Record, [bool]$Retain = $false) {
     } finally { if ($null -ne $key) { $key.Dispose() } }
   }
   $Proof.stage = 'profile-package'
+  $collectionReason = if ($FinalRegistrationRecheck) { 'final-folder-collection' } else { 'folder-collection' }
+  $bindingReason = if ($FinalRegistrationRecheck) { 'final-folder-binding' } else { 'folder-binding' }
+  $Proof.reason = $collectionReason
   $folders = [ordered]@{}
   foreach ($leaf in @($Record.name, $Record.sid)) {
     $path = [IO.Path]::Combine($Local, 'Packages', $leaf)
@@ -387,10 +390,19 @@ function Get-ProfileEvidence($Record, [bool]$Retain = $false) {
       if ($call[1] -notin @(2, 3)) { Stop-NativeProfile 'storage-open' $call[1] }
       continue
     }
-    try { $folders[$leaf] = Get-Binding $call[0] $path $true }
-    finally { Close-Native $call[0] }
+    try {
+      $Proof.reason = $bindingReason
+      $folders[$leaf] = Get-Binding $call[0] $path $true
+    } finally { Close-Native $call[0] }
+    $Proof.reason = $collectionReason
   }
-  Assert-QueryWitnessAbsent $Held[$Local] $Record.name
+  $Proof.Remove('reason')
+  try { Assert-QueryWitnessAbsent $Held[$Local] $Record.name }
+  catch {
+    # Explicit native refusals already carry the profile-witness stage and status.
+    if ($Proof.stage -ceq 'profile-package') { $Proof.reason = 'witness-probe' }
+    throw
+  }
   return [ordered]@{ keys = $keys; folders = $folders }
 }
 
@@ -465,7 +477,8 @@ function Assert-ProfileFolder($Sid, $Application) {
 
 function Assert-ProfileEvidence($Record) {
   $storage = $Record.evidence.folders.($Record.name)
-  $current = Get-ProfileEvidence $Record
+  $finalRegistrationRecheck = $Record.phase -ceq 'registering'
+  $current = Get-ProfileEvidence $Record -FinalRegistrationRecheck:$finalRegistrationRecheck
   Assert-RegistryLayout $Record $current.keys
   foreach ($kind in $OwnedKeys.Keys) {
     Set-RegistryProofStage $kind
@@ -473,12 +486,14 @@ function Assert-ProfileEvidence($Record) {
         (ConvertTo-Json -Compress $Record.evidence.keys.$kind)) { throw 'Profile registry evidence changed.' }
   }
   $Proof.stage = 'profile-package'
+  if ($finalRegistrationRecheck) { $Proof.reason = 'final-root-binding' }
   $bound = Get-Binding $Owned.storage $storage.path $true
   if ($current.folders.Count -ne 1 -or
       (ConvertTo-Json -Compress $current.folders[$Record.name]) -cne (ConvertTo-Json -Compress $storage) -or
       (ConvertTo-Json -Compress $bound) -cne (ConvertTo-Json -Compress $storage)) {
     throw 'Profile package binding changed.'
   }
+  $Proof.Remove('reason')
   $Proof.stage = 'profile-inventory'
   $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
   Collect-StorageChildren $Owned.storage $storage.path $Children $seen $false
@@ -755,13 +770,18 @@ try {
     }
   }
   $Proof.stage = 'profile-package'
+  $Proof.reason = 'root-count'
   $storage = $record.evidence.folders[$record.name]
-  if ($record.evidence.folders.Count -ne 1 -or $null -eq $storage -or $storage.volume -cne $LocalBinding.volume) {
+  if ($record.evidence.folders.Count -ne 1 -or $null -eq $storage) {
     throw 'Profile package root is unproved.'
   }
+  $Proof.reason = 'root-volume'
+  if ($storage.volume -cne $LocalBinding.volume) { throw 'Profile package root is unproved.' }
+  $Proof.reason = 'root-creation-window'
   if ([long]$storage.creationTime -lt $registrationStart -or [long]$storage.creationTime -gt $registrationEnd) {
     throw 'Profile storage lacks registration provenance.'
   }
+  $Proof.reason = 'retained-root-binding'
   $openedStorage = Open-Path $storage.path 0x10081 3
   if ($openedStorage[0] -eq [IntPtr](-1)) { Stop-NativeProfile 'storage-open' $openedStorage[1] }
   $Owned.storage = $openedStorage[0]
@@ -769,6 +789,7 @@ try {
   if ((ConvertTo-Json -Compress $current) -cne (ConvertTo-Json -Compress $storage)) {
     throw 'Profile storage custody changed.'
   }
+  $Proof.Remove('reason')
   $Proof.stage = 'profile-inventory'
   $applicationPath = [IO.Path]::Combine($storage.path, 'AC')
   $initialDirectories = @($applicationPath, ($applicationPath + '\INetCache'), ($applicationPath + '\INetCookies'),
@@ -852,6 +873,7 @@ try {
   if ($canRetireUnlaunched) {
     $refusal = $Proof.Clone()
     $Proof.Remove('status')
+    $Proof.Remove('reason')
     try {
       Remove-Profile $record
       $refusal.settlement = 'retired'

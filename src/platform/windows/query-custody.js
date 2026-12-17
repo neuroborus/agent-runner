@@ -42,6 +42,32 @@ const refusalStages = new Set([
 
 const LATE_RECORD_BOUND_MS = 5_000;
 
+const refusalReasons = new Map([
+  [
+    "profile-package",
+    new Set([
+      "folder-collection",
+      "folder-binding",
+      "final-folder-collection",
+      "final-folder-binding",
+      "witness-probe",
+      "root-count",
+      "root-volume",
+      "root-creation-window",
+      "retained-root-binding",
+      "final-root-binding",
+    ]),
+  ],
+  [
+    "storage-open",
+    new Set([
+      "folder-collection",
+      "final-folder-collection",
+      "retained-root-binding",
+    ]),
+  ],
+]);
+
 const exchangeStages = new Set([
   "locked",
   "registration-recovery",
@@ -58,12 +84,20 @@ const exchangeStages = new Set([
   "host-close",
 ]);
 
-function refusalDetails(reply) {
+function refusalDetails(reply, statusField = "status") {
   if (!refusalStages.has(reply?.stage)) return;
-  const { stage, status } = reply;
-  if (status === undefined) return { stage };
-  if (Number.isInteger(status) && status >= 0 && status <= 0xffffffff)
-    return { stage, nativeStatus: status };
+  const { stage, reason } = reply;
+  const status = reply[statusField];
+  if (
+    status !== undefined &&
+    !(Number.isInteger(status) && status >= 0 && status <= 0xffffffff)
+  )
+    return;
+  return {
+    stage,
+    ...(refusalReasons.get(stage)?.has(reason) && { reason }),
+    ...(status !== undefined && { nativeStatus: status }),
+  };
 }
 
 function hostRefusalDetails(reply) {
@@ -92,8 +126,10 @@ function reportsRetirement(reply, expected) {
     reply?.type === "refused" &&
     reply.settlement === "retired" &&
     Object.keys(reply).every((key) =>
-      ["type", "stage", "status", "settlement"].includes(key),
+      ["type", "stage", "reason", "status", "settlement"].includes(key),
     ) &&
+    (reply.reason === undefined ||
+      refusalReasons.get(reply.stage)?.has(reply.reason)) &&
     refusalDetails(reply) !== undefined
   );
 }
@@ -130,17 +166,11 @@ function unavailable(details) {
 export function queryCustodyDetails(cause) {
   if (cause?.code !== "ERR_WINDOWS_QUERY_CUSTODY") return;
   const details =
-    refusalDetails({ stage: cause.stage, status: cause.nativeStatus }) ??
+    refusalDetails(cause, "nativeStatus") ??
     (exchangeStages.has(cause.stage) ? { stage: cause.stage } : undefined);
   if (details === undefined) return;
-  const cleanup = refusalDetails({
-    stage: cause.profileCleanup?.stage,
-    status: cause.profileCleanup?.nativeStatus,
-  });
-  const refusal = refusalDetails({
-    stage: cause.profileRefusal?.stage,
-    status: cause.profileRefusal?.nativeStatus,
-  });
+  const cleanup = refusalDetails(cause.profileCleanup, "nativeStatus");
+  const refusal = refusalDetails(cause.profileRefusal, "nativeStatus");
   return {
     ...details,
     ...(cleanup !== undefined && { cleanup }),
@@ -494,7 +524,8 @@ export async function closeQueryCustody(ledger, primaryFailure) {
   if (
     profileRefusal !== undefined &&
     (failure.stage !== profileRefusal.stage ||
-      failure.nativeStatus !== profileRefusal.nativeStatus)
+      failure.nativeStatus !== profileRefusal.nativeStatus ||
+      failure.reason !== profileRefusal.reason)
   )
     failure.profileRefusal ??= profileRefusal;
   if (profileCleanup !== undefined) failure.profileCleanup ??= profileCleanup;

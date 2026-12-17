@@ -57,8 +57,8 @@ storage with a noncreating open under impersonation. The shared registry
 parent and foreign descendants remain subject to denial checks.
 
 The host binds the named package root and the measured initial NTFS directory
-inventory within the registration window. The root contains only `AC`,
-which contains `INetCache`, `INetCookies`, `INetHistory`, and `Temp`.
+inventory within the inclusive registration FILETIME window. The root contains
+only `AC`, which contains `INetCache`, `INetCookies`, `INetHistory`, and `Temp`.
 All are ordinary directories held by identity. The host opens the path
 returned by the native API and checks its NTFS volume and file ID against the
 held direct `AC` child. The suspended token's private filesystem probe uses
@@ -321,7 +321,34 @@ final custody close adds the bounded native refusal and any settlement failure
 to the Job error. It preserves Job cleanup uncertainty even when the profile
 retirement is verified.
 Registry failures report the specific mapping or storage proof phase and
-the unsigned native status when available. Raw diagnostics stay private.
+the unsigned native status when available. Package evidence can carry an
+allowlisted `reason` alongside `profile-package`:
+
+- `folder-collection` and `folder-binding` identify failures while locating
+  candidate roots and reading their bindings, respectively.
+- `final-folder-collection` and `final-folder-binding` identify those
+  failures while reopening candidate roots for the final registration recheck.
+- `root-count` covers an absent named root or an unexpected number of roots.
+  `root-volume` covers the comparison with the held LocalAppData volume.
+- `root-creation-window` identifies the package root creation FILETIME check.
+  Diagnosis requires the host-read value and both bounds from the same attempt.
+- `retained-root-binding` identifies the initial retained root open and binding
+  comparison. `final-root-binding` identifies the subsequent comparison of the
+  reopened and held root bindings against the initial binding before the host
+  writes the `registered` row.
+- `witness-probe` identifies an exception during the witness absence probe.
+  Explicit native refusals from that probe report `profile-witness` with the
+  native status.
+
+Native root open failures keep `storage-open` and the unsigned status, with
+`folder-collection`, `final-folder-collection`, or `retained-root-binding` as
+applicable. The client projects only reasons allowed for the reported stage.
+Exception text, paths, timestamps and stacks stay private. A reason supplies
+diagnostic context only.
+A registering row with no launch, evidence or persisted window establishes
+no deletion authority, and later shape checks cannot establish the historical
+registration window.
+
 Launch and retirement recheck the original registry and NTFS bindings.
 Unproved custody or later descendants retain the profile and projection
 and block a new query. Host exit alone supplies no settlement.

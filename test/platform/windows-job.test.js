@@ -1696,7 +1696,8 @@ test("sealed query custody retains inputs after authorization without a native r
           code: "ERR_WINDOWS_QUERY_CUSTODY",
           stage: "recorded",
           profileRefusal: {
-            stage: "profile-registry-children",
+            stage: "profile-package",
+            reason: "folder-binding",
             nativeStatus: 0xc0000022,
             path: "C:\\private",
           },
@@ -1713,7 +1714,8 @@ test("sealed query custody retains inputs after authorization without a native r
       assert.deepEqual(error.profileCustody, {
         stage: "recorded",
         refusal: {
-          stage: "profile-registry-children",
+          stage: "profile-package",
+          reason: "folder-binding",
           nativeStatus: 0xc0000022,
         },
         cleanup: { stage: "registry-delete", nativeStatus: 0xc000017c },
@@ -1953,6 +1955,78 @@ test("custody entry can settle a flushed registration intent only after absence"
   }
 });
 
+test("prelaunch custody projects only bounded registration reasons", async () => {
+  for (const { reply, expected } of [
+    {
+      reply: { stage: "profile-package", reason: "root-creation-window" },
+      expected: { reason: "root-creation-window" },
+    },
+    {
+      reply: { stage: "storage-open", reason: "folder-collection", status: 5 },
+      expected: { reason: "folder-collection", nativeStatus: 5 },
+    },
+    {
+      reply: {
+        stage: "storage-open",
+        reason: "final-folder-collection",
+        status: 5,
+      },
+      expected: { reason: "final-folder-collection", nativeStatus: 5 },
+    },
+    {
+      reply: { stage: "profile-package", reason: "final-folder-binding" },
+      expected: { reason: "final-folder-binding" },
+    },
+    {
+      reply: { stage: "profile-package", reason: "witness-probe" },
+      expected: { reason: "witness-probe" },
+    },
+    {
+      reply: { stage: "profile-witness", status: 183, reason: "witness-probe" },
+      expected: { nativeStatus: 183 },
+    },
+    {
+      reply: { stage: "profile-package", reason: "C:\\private" },
+      expected: {},
+    },
+  ]) {
+    function start() {
+      const child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stdin.once("data", () => {
+        child.stdout.write(line({ type: "locked" }));
+        child.stdin.once("data", () => {
+          child.stdout.write(line({ type: "refused", ...reply }));
+        });
+      });
+      child.stdin.once("end", () => {
+        child.stdout.end();
+        child.emit("close", 2, null);
+      });
+      return child;
+    }
+
+    await assert.rejects(
+      openQueryCustody(
+        { excluded: [] },
+        { start, resolveHost: () => ({ path: "powershell.exe", env: {} }) },
+      ),
+      (error) => {
+        assert.equal(error.code, "ERR_WINDOWS_QUERY_CUSTODY");
+        assert.equal(error.queryCleanupUnproven, true);
+        assert.equal(error.profileRetired, undefined);
+        assert.deepEqual(queryCustodyDetails(error), {
+          stage: reply.stage,
+          ...expected,
+        });
+        assert.equal(error.reason, expected.reason);
+        return true;
+      },
+    );
+  }
+});
+
 test("prelaunch profile settlement requires a receipt and clean host closure", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const cleanup = { stage: "registry-delete", status: 0xc0000022 };
@@ -1969,6 +2043,10 @@ test("prelaunch profile settlement requires a receipt and clean host closure", a
     { exitCode: 0 },
     { eofReply: { type: "refused", ...cleanup }, exitCode: 2 },
     { folderRefusal: { settlement: "retired" }, exitCode: 0, retired: true },
+    {
+      folderRefusal: { settlement: "retired", reason: "folder-binding" },
+      exitCode: 0,
+    },
     { folderRefusal: { settlement: "retired" }, duplicate: true, exitCode: 0 },
     { folderRefusal: { settlement: "retired" }, exitCode: 2 },
     {
@@ -2106,7 +2184,8 @@ test("an unverified custody host close keeps the primary refusal and retains the
 test("final custody close preserves authorization diagnostics on a Job closure failure", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const refusal = {
-    stage: "profile-registry-children",
+    stage: "profile-package",
+    reason: "folder-binding",
     nativeStatus: 0xc0000022,
   };
   const cleanup = { stage: "registry-delete", nativeStatus: 0xc000017c };
@@ -2120,6 +2199,7 @@ test("final custody close preserves authorization diagnostics on a Job closure f
     const reply = line({
       type: "refused",
       stage: refusal.stage,
+      reason: refusal.reason,
       status: refusal.nativeStatus,
       settlement: retired ? "retired" : "unproved",
       ...(!retired && {
