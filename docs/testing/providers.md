@@ -112,15 +112,18 @@ launcher refusal without another turn. The launch-vector fixtures retain one
 user namespace, no fallback Claude helper, provider connectivity, environment
 scrubbing, and the complete command-isolation argument contract.
 Run `npm run test:slow -- test/agents/claude-launcher.slow.test.js` for changes to
-shell authentication, fallback argument validation, filter serialization or
-admission, and direct seccomp execution. Its argument matrix rejects malformed
-and unauthenticated invocations without a payload marker or any bubblewrap
-invocation beyond the three initial probes. A missing tmpfs target nested in an
-accepted `/etc` tmpfs must run with a bubblewrap vector equal to the cover
-alone, leave the target absent on the host and keep the host's `/tmp/claude`
-state. The same fixture checks that two admitted outside tmpfs remounts
-reach bubblewrap in the producer's order immediately before the device and
-namespace operations. The refusal matrix covers malformed, repeated, aliased,
+shell authentication, Git mount ordering, projection and refusals, fallback
+argument validation, filter serialization or admission, and direct seccomp
+execution. Its argument matrix shares one generated fallback launcher per
+access mode, retaining one adapter rejection per mode. Each fresh vector
+requires exit 125, the fixed diagnostic where specified, no payload marker,
+and an unchanged bubblewrap log after the three initial probes.
+
+A missing tmpfs target nested in an accepted `/etc` tmpfs must run with a
+bubblewrap vector equal to the cover alone, leave the target absent on the host,
+and keep the host's `/tmp/claude` state. The same fixture checks that two admitted
+outside tmpfs remounts reach bubblewrap in the producer's order immediately
+before the device and namespace operations. The refusal matrix covers malformed, repeated, aliased,
 unmatched, discarded, displaced, unproved and misplaced remounts. Each
 nested-refusal vector without its target reaches bubblewrap: an aliased
 workspace file mask before the cover, that mask after it, a later `/etc`
@@ -149,21 +152,26 @@ or root-relative `Edit(/.git…)` entry and exactly the absolute protected-direc
 Edit denials; declared-directory workspace-write keeps its Git-subcommand
 denials, and a protected Git path with a rule metacharacter fails before any
 turn starts.
-Git workspace-write coverage resolves each generated native and fallback
-launcher through the turn's `PATH`, feeds it Claude's producer-ordered
-arguments for the read-only preparation settings, and replays the resulting
-bubblewrap vector through an independent test model in which a later mount
-hides earlier mounts at or beneath its destination and a mount point cannot be
-renamed or unlinked. Ordinary source files must stay creatable, renamable, and
-removable only for workspace-write, while Git metadata, a selected input beside
-a nested control, restored controls, and external paths stay unwritable and
-irreplaceable. The model first rejects both earlier failure compositions: an
-earlier nested restriction hidden by the grant and an ancestor pin after a
-selected-file protection. An earlier file mask survives a later read-only
-ancestor. Enclosing or hidden unsupported mounts, a tmpfs hiding protections, a
-same-destination bind removing a mask,
-weakened restrictions, and symlinked controls must exit before bubblewrap
-starts. A temporary managed-settings directory proves that an administrator
+Fast Git mount coverage resolves the generated launcher through the turn's
+`PATH` and runs Claude's producer vector for read-only preparation. The native
+read-only arm and the fallback read-only scaffolding case prove that ordinary
+source files stay unwritable and immovable. One workspace-write turn per
+launcher proves source writability and rename behavior. Git metadata, nested
+controls, restored settings, selected inputs, and external paths stay
+unwritable. Protected workspace files cannot be replaced through a movable
+ancestor, each selected input resolves to its own host file, and unprotected
+notes stay movable beside pinned controls.
+The fast and slow suites replay bubblewrap vectors through an independent
+mount model. A later mount hides earlier mounts at or beneath its destination,
+and mount points cannot be renamed or unlinked. The slow suite exercises a
+nested restriction hidden by the workspace grant, an ancestor pin placed after
+a selected-file protection, and an earlier file mask followed by a read-only
+ancestor. It requires refusal before bubblewrap for enclosing or hidden
+unsupported mounts, a tmpfs hiding protections, a same-destination bind removing
+a mask, weakened restrictions, symlinked controls, and absent native mount
+targets.
+
+A temporary managed-settings directory proves that an administrator
 `bwrapPath`, policy helper, or invalid drop-in leaves every access unavailable
 before any isolation proof starts. The fast probe requires `['-c', 'exit 0']`
 without the shell proof and admits otherwise proved access only on exit 125.

@@ -24,7 +24,6 @@ import {
   isAbsolute,
   join,
   parse,
-  relative,
   resolve,
   sep,
 } from "node:path";
@@ -108,9 +107,13 @@ import {
   CLAUDE_LOG_PATH,
   COMMON_DENY_POLICY,
   PROTECTED_DIRECTORY_EDIT_DENIALS,
+  assertGitWorkspaceWriteMounts,
   claudeBubblewrapArguments,
   createFakeBubblewrap,
   createFallbackProject,
+  createGitMountFixture,
+  effectiveMountTree,
+  gitMountProducerArguments,
   includesSequence,
   policyFingerprint,
   resolveTestExecutable,
@@ -7317,20 +7320,34 @@ test("keeps missing HOME/config scaffolding outside every project view", async (
           assert.ok(settings.sandbox.filesystem.denyWrite.includes(project));
           // Reproduce bubblewrap's host-visible creation of absent mask targets.
           // Both views must stay unchanged while the provider is still running.
-          await executeFile(call.commandLauncherPath, args, {
-            env: {
-              ...call.options.env,
-              AGENT_RUNNER_FAKE_BWRAP_LOG: bwrap.logPath,
-              AGENT_RUNNER_FAKE_BWRAP_MATERIALIZE: project,
-              AGENT_RUNNER_FAKE_BWRAP_NATIVE: policy === "native" ? "1" : "0",
-            },
-          });
+          const env = {
+            ...call.options.env,
+            AGENT_RUNNER_FAKE_BWRAP_LOG: bwrap.logPath,
+            AGENT_RUNNER_FAKE_BWRAP_MATERIALIZE: project,
+            AGENT_RUNNER_FAKE_BWRAP_NATIVE: policy === "native" ? "1" : "0",
+          };
+          const lastMounts = async () =>
+            JSON.parse(
+              (await readFile(bwrap.logPath, "utf8")).trim().split("\n").at(-1),
+            );
+          if (policy === "runner-boundary" && accessMode === "read-only") {
+            const launcher = await resolveTestExecutable("bwrap", env.PATH);
+            assert.equal(launcher, call.commandLauncherPath);
+            await executeFile(
+              launcher,
+              gitMountProducerArguments(project, { native: false }),
+              { env },
+            );
+            const tree = effectiveMountTree(await lastMounts());
+            const source = join(project, "content.txt");
+            assert.equal(tree.hostWritable(source), false);
+            assert.equal(tree.movable(source), false);
+          }
+          await executeFile(call.commandLauncherPath, args, { env });
           assert.deepEqual(await readdir(project), listing);
           assert.equal(await status(), initialStatus);
           assert.equal(await fingerprint(), baseline);
-          const mounts = JSON.parse(
-            (await readFile(bwrap.logPath, "utf8")).trim().split("\n").at(-1),
-          );
+          const mounts = await lastMounts();
           const homeIndex = mounts.findIndex(
             (value, index) =>
               value === "--setenv" && mounts[index + 1] === "HOME",
@@ -7369,328 +7386,27 @@ test("keeps missing HOME/config scaffolding outside every project view", async (
   }
 });
 
-test("rejects absent native project targets before any mount can create them", async (t) => {
-  const bwrap = await createFakeBubblewrap(t);
-  const project = join(bwrap.directory, "project");
-  await mkdir(join(project, ".git"), { recursive: true });
-  await writeFile(join(project, ".git", "config"), "");
-  await writeFile(join(project, "package.json"), "{}");
-  const fixture = createFixture({
-    env: {
-      ...process.env,
-      AGENT_RUNNER_FAKE_BWRAP_LOG: bwrap.logPath,
-      AGENT_RUNNER_FAKE_BWRAP_NATIVE: "1",
-      PATH: `${bwrap.directory}${delimiter}${process.env.PATH}`,
-    },
-    async handle({ call }) {
-      if (call.file === "git" && call.argumentsList.includes("rev-parse"))
-        return { stdout: `${project}/.git\n.git\n`, stderr: "" };
-      if (call.file !== "claude" || !call.argumentsList.includes("-p")) return;
-      for (const operation of ["--dir", "--tmpfs", "--dev", "--proc"]) {
-        const args = claudeBubblewrapArguments({
-          access: "workspace-write",
-          payload: "inspect",
-        }).map((value) => value.replaceAll(PROJECT_PATH, project));
-        args.splice(
-          args.indexOf("--"),
-          0,
-          operation,
-          join(project, "absent-mount-target"),
-        );
-        await assert.rejects(
-          executeFile(call.commandLauncherPath, args, {
-            env: call.options.env,
-          }),
-          { code: 125 },
-          operation,
-        );
-      }
-      await assert.rejects(access(bwrap.logPath), { code: "ENOENT" });
-    },
-  });
-  await fixture.adapter.run(
-    request({ access: "workspace-write", cwd: project }),
-  );
-});
-
-const BUBBLEWRAP_ARITY = Object.freeze({
-  "--bind": 2,
-  "--ro-bind": 2,
-  "--setenv": 2,
-  "--cap-drop": 1,
-  "--chdir": 1,
-  "--dev": 1,
-  "--dir": 1,
-  "--perms": 1,
-  "--proc": 1,
-  "--remount-ro": 1,
-  "--seccomp": 1,
-  "--tmpfs": 1,
-  "--unsetenv": 1,
-});
-
-function isWithin(path, parent) {
-  return (
-    path === parent || path.startsWith(parent === "/" ? "/" : `${parent}/`)
-  );
-}
-
-// Replays bubblewrap mounts independently of the launcher. Bind sources come
-// from the host, and a later mount hides every earlier mount at or beneath
-// its destination, so only the final tree decides what commands can change.
-function effectiveMountTree(argumentsList) {
-  let mounts = [];
-  for (
-    let index = 0;
-    argumentsList[index] !== "--";
-    index += 1 + (BUBBLEWRAP_ARITY[argumentsList[index]] ?? 0)
-  ) {
-    const [operation, first, second] = argumentsList.slice(index, index + 3);
-    if (operation === "--remount-ro") {
-      mounts.find(({ destination }) => destination === first).writable = false;
-    } else if (
-      ["--bind", "--ro-bind", "--tmpfs", "--dev", "--proc"].includes(operation)
-    ) {
-      const bind = operation.endsWith("bind");
-      const destination = bind ? second : first;
-      mounts = mounts.filter(
-        (mount) => !isWithin(mount.destination, destination),
-      );
-      mounts.push({
-        destination,
-        source: bind ? first : operation,
-        writable: operation !== "--ro-bind",
-      });
-    }
-  }
-  const covering = (path) =>
-    mounts
-      .filter(({ destination }) => isWithin(path, destination))
-      .sort(
-        (left, right) => right.destination.length - left.destination.length,
-      )[0];
-  // Namespace-local tmpfs content never reaches the host.
-  const hostWritable = (path) => {
-    const { source, writable } = covering(path);
-    return writable && source.startsWith("/");
-  };
-  // Creating, renaming or unlinking needs a writable parent; a mount point stays busy.
-  const movable = (path) =>
-    !mounts.some(({ destination }) => destination === path) &&
-    hostWritable(dirname(path));
-  return {
-    covering,
-    hostWritable,
-    movable,
-    // Rename-and-replace needs one movable entry between the workspace and the path.
-    replaceable(path, root) {
-      for (let current = path; current !== root; current = dirname(current))
-        if (movable(current)) return true;
-      return false;
-    },
-  };
-}
-
 test("normalizes Git workspace-write mounts so every protection stays effective", async (t) => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), "claude-mounts-")));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const project = join(root, "project");
-  const outside = join(root, "outside");
-  const nested = join(project, "nested");
-  const selected = join(nested, "RUNNER.md");
-  const control = join(nested, ".mcp.json");
-  const notes = join(nested, "notes.md");
-  const source = join(project, "src", "module.js");
-  await mkdir(join(project, ".git"), { recursive: true });
-  await Promise.all(
-    [join(project, ".claude"), join(project, "src"), nested, outside].map(
-      (path) => mkdir(path),
-    ),
+  const mounts = await createGitMountFixture(t);
+  await mounts.runTurn(
+    { native: true, access: "read-only" },
+    async ({ launch, producer }) => {
+      const tree = await mounts.launchTree(launch, producer());
+      assert.equal(tree.hostWritable(mounts.source), false);
+      assert.equal(tree.movable(mounts.source), false);
+    },
   );
-  await Promise.all([
-    writeFile(join(project, ".git", "config"), ""),
-    writeFile(control, "{}\n"),
-    writeFile(selected, "Run checks.\n"),
-    writeFile(notes, "Notes.\n"),
-    writeFile(source, "export {};\n"),
-  ]);
-  // The rejected compositions show that the model catches both failures: an
-  // earlier nested restriction hidden by the grant left its ancestor movable,
-  // and a later ancestor pin made the selected file writable again.
-  const rejectedHidden = effectiveMountTree([
-    ...["--ro-bind", "/", "/", "--ro-bind", nested, nested],
-    ...["--bind", project, project, "--ro-bind", control, control, "--"],
-  ]);
-  assert.equal(rejectedHidden.replaceable(control, project), true);
-  const rejectedOrder = effectiveMountTree([
-    ...["--ro-bind", "/", "/", "--bind", project, project],
-    ...["--ro-bind", selected, selected, "--bind", nested, nested, "--"],
-  ]);
-  assert.equal(rejectedOrder.hostWritable(selected), true);
-
-  for (const policy of ["native", "runner-boundary"]) {
-    const bwrap = await createFakeBubblewrap(t);
-    const logged = async () =>
-      (await readFile(bwrap.logPath, "utf8").catch(() => ""))
-        .trim()
-        .split("\n")
-        .filter(Boolean)
-        .map((line) => JSON.parse(line));
-    // Claude's producer order for the read-only preparation settings: its
-    // default workspace write, then the reservation that omits covered masks.
-    const producer = ({ before = [], after = [] } = {}) => [
-      "--new-session",
-      "--die-with-parent",
-      "--unsetenv",
-      "ANTHROPIC_API_KEY",
-      "--unshare-net",
-      "--ro-bind",
-      "/",
-      "/",
-      ...before,
-      "--bind",
-      project,
-      project,
-      "--ro-bind",
-      project,
-      project,
-      ...after,
-      "--dev",
-      "/dev",
-      "--unshare-pid",
-      "--unshare-user",
-      "--cap-drop",
-      "ALL",
-      ...(policy === "native"
-        ? ["--proc", "/proc"]
-        : ["--bind", "/proc", "/proc"]),
-      "--unsetenv",
-      "SRT_ALLOW_NESTED_USERNS",
-      "--",
-      "/bin/sh",
-      "-c",
-      "edit",
-    ];
-    let access;
-    const fixture = createFixture({
-      nativeSandbox: policy === "native" ? true : "nested-denied",
-      env: {
-        ...process.env,
-        ANTHROPIC_API_KEY: "provider-token",
-        AGENT_RUNNER_FAKE_BWRAP_LOG: bwrap.logPath,
-        AGENT_RUNNER_FAKE_BWRAP_NATIVE: policy === "native" ? "1" : "0",
-        PATH: `${bwrap.directory}${delimiter}${process.env.PATH ?? ""}`,
+  for (const native of [true, false]) {
+    await mounts.runTurn(
+      { native, access: "workspace-write" },
+      async ({ launch, producer }) => {
+        const tree = await mounts.launchTree(launch, producer());
+        assertGitWorkspaceWriteMounts(tree, mounts);
+        assert.equal(tree.movable(mounts.notes), true);
       },
-      async handle({ call }) {
-        if (call.file === "git" && call.argumentsList.includes("rev-parse"))
-          return { stdout: `${project}/.git\n.git\n`, stderr: "" };
-        if (call.file !== "claude" || !call.argumentsList.includes("-p"))
-          return;
-        // Claude's PATH lookup reaches the managed, authenticated launcher.
-        assert.equal(
-          await resolveTestExecutable("bwrap", call.options.env.PATH),
-          call.commandLauncherPath,
-        );
-        const launch = async (argumentsList) => {
-          await executeFile(call.commandLauncherPath, argumentsList, {
-            env: call.options.env,
-          });
-          return effectiveMountTree((await logged()).at(-1));
-        };
-        const ordinary = await launch(producer());
-        if (access === "read-only") {
-          assert.equal(ordinary.hostWritable(source), false);
-          assert.equal(ordinary.movable(source), false);
-          return;
-        }
-        const hidden = await launch(
-          producer({ before: ["--ro-bind", nested, nested] }),
-        );
-        // A later read-only ancestor no longer hides an earlier file mask.
-        const masked = await launch(
-          producer({
-            before: ["--ro-bind", "/dev/null", notes],
-            after: ["--ro-bind", nested, nested],
-          }),
-        );
-        assert.equal(masked.covering(notes).source, "/dev/null");
-        assert.equal(masked.hostWritable(notes), false);
-        for (const tree of [ordinary, hidden, masked]) {
-          // Ordinary source files can be created, renamed and unlinked.
-          for (const path of [source, join(project, "src", "created.js")])
-            assert.equal(tree.movable(path), true);
-          for (const path of [
-            selected,
-            control,
-            join(project, ".git", "config"),
-            join(project, ".claude", "settings.json"),
-            join(outside, "external.md"),
-          ]) {
-            assert.equal(tree.hostWritable(path), false, path);
-            if (isWithin(path, project))
-              assert.equal(tree.replaceable(path, project), false, path);
-          }
-          assert.equal(tree.movable(nested), false);
-          // The final view of the selected input is its own host file.
-          const view = tree.covering(selected);
-          assert.equal(
-            join(view.source, relative(view.destination, selected)),
-            selected,
-          );
-        }
-        // The pinned ancestor stays writable beside its protected entries,
-        // while the reapplied earlier restriction keeps its own semantics.
-        assert.equal(ordinary.movable(notes), true);
-        assert.deepEqual(hidden.covering(notes), {
-          destination: nested,
-          source: nested,
-          writable: false,
-        });
-        // Unsupported compositions fail before bubblewrap starts.
-        const accepted = (await logged()).length;
-        const rejected = (argumentsList) =>
-          assert.rejects(
-            executeFile(call.commandLauncherPath, argumentsList, {
-              env: call.options.env,
-            }),
-            { code: 125 },
-          );
-        const link = join(project, "src", ".bashrc");
-        await symlink("module.js", link);
-        try {
-          await rejected(producer());
-        } finally {
-          await rm(link);
-        }
-        await rejected(producer({ after: ["--ro-bind", root, root] }));
-        await rejected(producer({ before: ["--tmpfs", join(project, "src")] }));
-        // A later tmpfs would hide the protections beneath the pinned ancestor.
-        await rejected(producer({ after: ["--tmpfs", nested] }));
-        // A later bind at the same destination would remove an earlier mask.
-        await rejected(
-          producer({
-            before: ["--ro-bind", "/dev/null", notes],
-            after: ["--ro-bind", notes, notes],
-          }),
-        );
-        await rejected(
-          producer({
-            after: [
-              ...["--ro-bind", "/dev/null", source],
-              ...["--bind", join(project, "src"), join(project, "src")],
-            ],
-          }),
-        );
-        assert.equal((await logged()).length, accepted);
-      },
-    });
-    for (access of ["read-only", "workspace-write"]) {
-      await fixture.adapter.run(
-        request({ cwd: project, access, readPaths: [selected] }),
-      );
-    }
-    assert.equal((await logged()).length, 4);
+    );
   }
+  assert.equal((await mounts.readLog()).trim().split("\n").length, 3);
 });
 
 test("fails closed when administrator managed settings may select another bubblewrap", async (t) => {
