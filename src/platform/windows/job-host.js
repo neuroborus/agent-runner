@@ -54,6 +54,58 @@ export const QUERY_JOB_LIMIT_FLAGS = JOB_LIMIT_FLAGS | 0x208;
 const QUERY_JOB_MEMORY = 384 * 1024 * 1024;
 export const MAX_JOB_MEMBERS = 64;
 
+const RESTRICTED_QUERY_POLICY = String.raw`
+function New-QueryToken($Restriction) {
+  $call = Invoke-Native OpenProcessToken ([IntPtr](-1)) 11 $ScratchBuffer
+  if ($call[0] -eq 0) { return ,@($Zero, $call[1]) }
+  $original = $Marshal::ReadIntPtr($ScratchBuffer, 0)
+  try {
+    $sid = [Security.Principal.SecurityIdentifier]::new($Restriction.sid)
+    $bytes = [byte[]]::new($sid.BinaryLength)
+    $sid.GetBinaryForm($bytes, 0)
+    $sidBuffer = New-Buffer $bytes.Length
+    $Marshal::Copy($bytes, 0, $sidBuffer, $bytes.Length)
+    # x64 SID_AND_ATTRIBUTES, one dedicated restricting SID. The second
+    # access check applies to reads as well as writes.
+    $restricting = New-Buffer 16
+    $Marshal::WriteIntPtr($restricting, 0, $sidBuffer)
+    $call = Invoke-Native CreateRestrictedToken $original 1 0 $Zero 0 $Zero 1 $restricting $ScratchBuffer
+    if ($call[0] -eq 0) { return ,@($Zero, $call[1]) }
+    return ,@($Marshal::ReadIntPtr($ScratchBuffer, 0), [uint32]0)
+  } finally { Close-Native $original }
+}
+
+function Test-QueryToken($Restriction) {
+  $call = Invoke-Native OpenProcessToken $Process 8 $ScratchBuffer
+  if ($call[0] -eq 0) { return $false }
+  $token = $Marshal::ReadIntPtr($ScratchBuffer, 0)
+  try {
+    # TokenRestrictedSids (11), with precisely one SID_AND_ATTRIBUTES.
+    $capacity = 256
+    $data = New-Buffer $capacity
+    $call = Invoke-Native GetTokenInformation $token 11 $data $capacity $ScratchBuffer
+    if ($call[0] -eq 0 -or (Read-UInt32 $data 0) -ne 1) { return $false }
+    $sid = $Marshal::ReadIntPtr($data, 8)
+    $call = Invoke-Native ConvertSidToStringSidW $sid $ScratchBuffer
+    if ($call[0] -eq 0) { return $false }
+    $text = $Marshal::ReadIntPtr($ScratchBuffer, 0)
+    try { return ($Marshal::PtrToStringUni($text) -ceq $Restriction.sid) }
+    finally { $null = Invoke-Native LocalFree $text }
+  } finally { Close-Native $token }
+}
+
+function Start-QueryProcess($Strings) {
+  $token = New-QueryToken $Restriction
+  if ($token[0] -eq $Zero) { return ,@(0, $token[1]) }
+  try {
+    return ,(Invoke-Native CreateProcessAsUserW $token[0] $Strings[0] $Strings[1] $Zero $Zero $Inherit $flags $Strings[2] $Strings[3] $StartupBuffer $ProcessBuffer)
+  } finally { Close-Native $token[0] }
+}
+
+function Add-QueryAttributes { return ,@(1, [uint32]0) }
+function Protect-QueryProjection { return (Protect-Projection $Restriction) }
+`.trim();
+
 // The host creates no job or process until the parent confirms the ready
 // frame it received. The .NET console stream can hide broken-pipe write
 // errors, so a returned write alone never opens that gate. A stream request
@@ -67,7 +119,14 @@ export const MAX_JOB_MEMBERS = 64;
 // release it reports the primary's exit once with a non-terminal `exited`
 // frame, and a failed wait retires the job at stage `wait`. Exactly one
 // terminal frame precedes a deliberate exit.
-export const HOST_SCRIPT = String.raw`
+export function createJobHostScript({
+  queryPolicy = RESTRICTED_QUERY_POLICY,
+  queryAttributeCount = 0,
+  queryAttributeStage = "create",
+  queryCreateStage = "create",
+  queryLibraries = {},
+} = {}) {
+  return String.raw`
 param($Reader, $Writer, $Encoding, $State)
 Set-StrictMode -Version 2.0
 $Marshal = [Runtime.InteropServices.Marshal]
@@ -96,8 +155,10 @@ if (-not [Environment]::Is64BitProcess -or $P -ne 8 -or
 }
 
 ${nativePrelude({
-  kernel32: HOST_SIGNATURES,
+  ...queryLibraries,
+  kernel32: { ...HOST_SIGNATURES, ...queryLibraries.kernel32 },
   advapi32: {
+    ...queryLibraries.advapi32,
     OpenProcessToken: ["B", "H", "D", "H"],
     GetSecurityDescriptorDacl: ["B", "H", "H", "H", "H"],
     SetSecurityInfo: ["D", "H", "D", "D", "H", "H", "H", "H"],
@@ -173,45 +234,13 @@ function Protect-Projection($Restriction) {
   return [uint32]0
 }
 
-function New-QueryToken($Restriction) {
-  $call = Invoke-Native OpenProcessToken ([IntPtr](-1)) 11 $ScratchBuffer
-  if ($call[0] -eq 0) { return ,@($Zero, $call[1]) }
-  $original = $Marshal::ReadIntPtr($ScratchBuffer, 0)
-  try {
-    $sid = [Security.Principal.SecurityIdentifier]::new($Restriction.sid)
-    $bytes = [byte[]]::new($sid.BinaryLength)
-    $sid.GetBinaryForm($bytes, 0)
-    $sidBuffer = New-Buffer $bytes.Length
-    $Marshal::Copy($bytes, 0, $sidBuffer, $bytes.Length)
-    # x64 SID_AND_ATTRIBUTES, one dedicated restricting SID. The second
-    # access check applies to reads as well as writes.
-    $restricting = New-Buffer 16
-    $Marshal::WriteIntPtr($restricting, 0, $sidBuffer)
-    $call = Invoke-Native CreateRestrictedToken $original 1 0 $Zero 0 $Zero 1 $restricting $ScratchBuffer
-    if ($call[0] -eq 0) { return ,@($Zero, $call[1]) }
-    return ,@($Marshal::ReadIntPtr($ScratchBuffer, 0), [uint32]0)
-  } finally { Close-Native $original }
-}
+${queryPolicy}
 
 function Test-QueryIdentity($Restriction) {
   $image = $Members[0].image
-  if ($null -eq $image -or -not [string]::Equals($image, $Request.file, [StringComparison]::OrdinalIgnoreCase)) { return $false }
-  $call = Invoke-Native OpenProcessToken $Process 8 $ScratchBuffer
-  if ($call[0] -eq 0) { return $false }
-  $token = $Marshal::ReadIntPtr($ScratchBuffer, 0)
-  try {
-    # TokenRestrictedSids (11), with precisely one SID_AND_ATTRIBUTES.
-    $capacity = 256
-    $data = New-Buffer $capacity
-    $call = Invoke-Native GetTokenInformation $token 11 $data $capacity $ScratchBuffer
-    if ($call[0] -eq 0 -or (Read-UInt32 $data 0) -ne 1) { return $false }
-    $sid = $Marshal::ReadIntPtr($data, 8)
-    $call = Invoke-Native ConvertSidToStringSidW $sid $ScratchBuffer
-    if ($call[0] -eq 0) { return $false }
-    $text = $Marshal::ReadIntPtr($ScratchBuffer, 0)
-    try { return ($Marshal::PtrToStringUni($text) -ceq $Restriction.sid) }
-    finally { $null = Invoke-Native LocalFree $text }
-  } finally { Close-Native $token }
+  return ($null -ne $image -and
+    [string]::Equals($image, $Request.file, [StringComparison]::OrdinalIgnoreCase) -and
+    (Test-QueryToken $Restriction))
 }
 
 function Read-UInt32([IntPtr]$Pointer, [int]$Offset) {
@@ -662,6 +691,7 @@ try {
 
   $AttributeCount = 1
   if ($null -ne $Pipes) { $AttributeCount = 2 }
+  if ($null -ne $Restriction) { $AttributeCount += ${queryAttributeCount} }
   $SizeOut = [IntPtr]::Add($ScratchBuffer, 8)
   $call = Invoke-Native InitializeProcThreadAttributeList $Zero $AttributeCount 0 $SizeOut
   $attributeSize = $Marshal::ReadInt64($SizeOut)
@@ -698,6 +728,11 @@ try {
     $Inherit = 1
   }
 
+  if ($null -ne $Restriction) {
+    $attributes = Add-QueryAttributes
+    if ($attributes[0] -eq 0) { Send-Refused '${queryAttributeStage}' $attributes[1]; return }
+  }
+
   $block = [string][char]0
   if ($Environment.Count -gt 0) {
     $block = ''
@@ -715,14 +750,10 @@ try {
     if ($null -eq $Restriction) {
       $call = Invoke-Native CreateProcessW $strings[0] $strings[1] $Zero $Zero $Inherit $flags $strings[2] $strings[3] $StartupBuffer $ProcessBuffer
     } else {
-      try { $aclError = Protect-Projection $Restriction }
+      try { $aclError = Protect-QueryProjection }
       catch { $aclError = 31 } # ERROR_GEN_FAILURE when no native status is available.
       if ($aclError -ne 0) { Send-Refused 'create' $aclError; return }
-      $token = New-QueryToken $Restriction
-      if ($token[0] -eq $Zero) { Send-Refused 'create' $token[1]; return }
-      try {
-        $call = Invoke-Native CreateProcessAsUserW $token[0] $strings[0] $strings[1] $Zero $Zero $Inherit $flags $strings[2] $strings[3] $StartupBuffer $ProcessBuffer
-      } finally { Close-Native $token[0] }
+      $call = Start-QueryProcess $strings
     }
   } finally {
     $null = Invoke-Native DeleteProcThreadAttributeList $AttributeList
@@ -731,7 +762,12 @@ try {
     # Payload EOF then depends only on job members.
     Close-Pipes
   }
-  if ($call[0] -eq 0) { Send-Refused 'create' $call[1]; return }
+  if ($call[0] -eq 0) {
+    $stage = 'create'
+    if ($null -ne $Restriction) { $stage = '${queryCreateStage}' }
+    Send-Refused $stage $call[1]
+    return
+  }
   $Process = $Marshal::ReadIntPtr($ProcessBuffer, 0)
   $Thread = $Marshal::ReadIntPtr($ProcessBuffer, 8)
   $PrimaryId = Read-UInt32 $ProcessBuffer 16
@@ -787,3 +823,6 @@ try {
   foreach ($pointer in $Buffers) { $Marshal::FreeHGlobal($pointer) }
 }
 `.trim();
+}
+
+export const HOST_SCRIPT = createJobHostScript();

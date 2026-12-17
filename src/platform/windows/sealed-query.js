@@ -100,6 +100,15 @@ function isJobSetupFailure(cause) {
   return provedNoJobPayload(cause) || cause?.code === "ERR_WINDOWS_JOB_SETUP";
 }
 
+function reconcileFailedRetirement(cause, custody) {
+  try {
+    assertRetired(cause.retirement);
+    custody.uncertain = false;
+  } catch {
+    cause.retirementDiagnostic = "Windows query retirement was not verified.";
+  }
+}
+
 // Owns the suspended Job and its payload pipes from launch through retirement.
 export async function runJob(
   executable,
@@ -114,14 +123,8 @@ export async function runJob(
     job = await launch(executable, args, options);
   } catch (cause) {
     if (isJobSetupFailure(cause)) {
-      try {
-        if (cause.retirement) assertRetired(cause.retirement);
-        custody.uncertain = false;
-      } catch {
-        // Keep scratch under custody when this receipt cannot prove retirement.
-        cause.retirementDiagnostic =
-          "Windows query retirement was not verified.";
-      }
+      if (cause.retirement) reconcileFailedRetirement(cause, custody);
+      else custody.uncertain = false;
     }
     throw cause;
   }
@@ -162,7 +165,7 @@ export async function runJob(
         await Promise.race([published, completed, ...interrupted]);
       }
       bounded.throwIfAborted();
-      await job.release();
+      await job.release(bounded);
       bounded.throwIfAborted();
       if (!isEmpty) stdin.end(input);
       result = await Promise.race([completed, ...interrupted]);
@@ -176,6 +179,13 @@ export async function runJob(
       receipt = await job.close();
       assertRetired(receipt);
       custody.uncertain = false;
+    } catch (cause) {
+      // A failed native release or wait may still prove exact retirement.
+      // Keep that failure primary while running the normal cleanup.
+      custody.closeFailure = cause;
+      if (cause?.code === "ERR_WINDOWS_JOB_SETUP" && cause.retirement)
+        reconcileFailedRetirement(cause, custody);
+      throw cause;
     } finally {
       onAbort?.[Symbol.dispose]();
       stdin.destroy();
@@ -223,6 +233,7 @@ export async function withQueryProjection(
       return await run();
     } catch (cause) {
       if (
+        cause === custody.closeFailure ||
         isJobSetupFailure(cause) ||
         cause?.code === "ERR_WINDOWS_QUERY_NATIVE_EXIT" ||
         cause?.code === "ERR_WINDOWS_QUERY_TRANSPORT"

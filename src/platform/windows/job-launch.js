@@ -258,11 +258,16 @@ export async function launchJobProcess(
     connect = connectPipe,
     testFailure,
     restriction,
+    // Module-local qualification can inject a fixed host script. The sealed
+    // query and ordinary Job callers supply no override.
+    testHost,
   } = {},
 ) {
   let request;
   let host;
   try {
+    if (testHost !== undefined && (!streams || restriction === undefined))
+      throw new TypeError("A qualification host requires a sealed query.");
     if (typeof streams !== "boolean")
       throw new TypeError("streams must be a boolean.");
     if (process.platform !== "win32" || process.arch !== "x64")
@@ -319,10 +324,10 @@ export async function launchJobProcess(
       ),
     );
   }
-  return superviseHost(child, request, connect);
+  return superviseHost(child, request, connect, testHost);
 }
 
-function superviseHost(child, request, connect) {
+function superviseHost(child, request, connect, testHost) {
   // Preserve a BOM so the JSON parser rejects it as invalid frame syntax.
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   const known = new Map();
@@ -711,6 +716,8 @@ function superviseHost(child, request, connect) {
         !(stopped || exact(frame, ["type", "stage", "error"])) ||
         !(
           SETUP_STAGES.has(frame.stage) ||
+          (testHost !== undefined &&
+            testHost.setupStages.includes(frame.stage)) ||
           (frame.stage === "streams" && sockets !== null)
         ) ||
         !isUint32(frame.error)
@@ -984,7 +991,7 @@ function superviseHost(child, request, connect) {
     else if (terminal === null) abandon();
   });
   child.stdin.write(
-    `${Buffer.from(HOST_SCRIPT, "utf8").toString("base64")}\n${JSON.stringify(request)}\n`,
+    `${Buffer.from(testHost?.script ?? HOST_SCRIPT, "utf8").toString("base64")}\n${JSON.stringify(request)}\n`,
     () => {},
   );
   return launched;

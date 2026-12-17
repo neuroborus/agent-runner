@@ -441,7 +441,8 @@ premature close before completion refuses the query even if output arrived.
 The adapter awaits verified Job retirement on failure or cancellation and
 retains the projection when retirement is unproved. A launcher refusal that
 proves no payload started permits cleanup, including a closed handshake
-before parent confirmation.
+before parent confirmation. A native release or wait failure with verified
+retirement remains the query failure and permits the same cleanup.
 After closure the adapter verifies the projection again and rechecks the
 caller's held inputs. Once the filesystem session closes, it opens each
 manifest entry for deletion without following reparse points or sharing

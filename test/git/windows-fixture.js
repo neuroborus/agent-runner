@@ -1,33 +1,31 @@
 import assert from "node:assert/strict";
 import childProcess, { execFile } from "node:child_process";
 import { realpathSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
-import { tmpdir } from "node:os";
 import { win32 } from "node:path";
 import { promisify } from "node:util";
 
 import { createGitService } from "../../src/git/index.js";
 import { workspaceInspection } from "../../src/platform/index.js";
 import { observeNativeHost, within } from "../support/windows/index.js";
+import { createLpacFixture } from "../support/windows/lpac-qualification.js";
 
 const executeFile = promisify(execFile);
 export const windowsX64 =
   process.platform === "win32" && process.arch === "x64";
 
 export async function createWindowsGitFixture(t) {
-  const root = await mkdtemp(
-    win32.join(realpathSync.native(tmpdir()), "agent-runner-git-"),
-  );
+  const { path: root, cleanup } = await createLpacFixture("agent-runner-git-");
   const hosts = [];
   t.after(async () => {
     try {
       for (const host of hosts) await host.ensureClosed();
     } catch (error) {
-      t.diagnostic(`Retained fixture with unverified retirement: ${root}`);
+      t.diagnostic("Retained fixture with unverified retirement.");
       throw error;
     }
-    await rm(root, { force: true, recursive: true });
+    await cleanup();
   });
   const gitBinary = realpathSync.native(
     process.env.AGENT_RUNNER_TEST_GIT_FOR_WINDOWS ??

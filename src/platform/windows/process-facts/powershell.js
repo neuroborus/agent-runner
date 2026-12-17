@@ -108,6 +108,14 @@ const NATIVE_LIBRARIES = Object.freeze({
     dll: "advapi32.dll",
     type: "AgentRunnerJobHost.Advapi32",
   }),
+  kernelbase: Object.freeze({
+    dll: "kernelbase.dll",
+    type: "AgentRunnerJobHost.Kernelbase",
+  }),
+  userenv: Object.freeze({
+    dll: "userenv.dll",
+    type: "AgentRunnerJobHost.Userenv",
+  }),
   ntdll: Object.freeze({ dll: "ntdll.dll", type: "AgentRunnerJobHost.Ntdll" }),
 });
 

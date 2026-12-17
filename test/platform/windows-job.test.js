@@ -39,6 +39,11 @@ import {
 import { workspaceInspection } from "../../src/platform/windows/index.js";
 import { validateProcessIdentity } from "../../src/state/validation.js";
 import {
+  createLpacFixture,
+  withLpacDecoy,
+  lpacQualification,
+} from "../support/windows/lpac-qualification.js";
+import {
   createFakeConnector,
   createFakeJobHost,
   custodyFrame,
@@ -231,6 +236,73 @@ test("sealed query publication gates release and preserves redacted pipe refusal
     }
     assert.equal(closed, true);
     assert.equal(custody.uncertain, false);
+  }
+});
+
+test("sealed queries reconcile native wait failures only with accepted retirement", async () => {
+  for (const isQualified of [true, false]) {
+    const custody = { uncertain: false };
+    const failure = Object.assign(new Error("Native wait failed."), {
+      code: isQualified
+        ? "ERR_WINDOWS_JOB_SETUP"
+        : "ERR_WINDOWS_LPAC_QUALIFICATION",
+      stage: "wait",
+      error: 31,
+      retirement: primaryReceipt({ exitCode: 5, exitedBeforeStop: false }),
+    });
+    const settled = Promise.withResolvers();
+    const events = [];
+    await assert.rejects(
+      withQueryProjection(
+        {
+          session: {
+            verify: async () => events.push("verify"),
+            close: async () => {
+              events.push("close inputs");
+              throw new Error("Unproved input session closure.");
+            },
+          },
+          entries: [],
+          custody,
+          verifyInputs: async () => events.push("verify live inputs"),
+        },
+        async () => () =>
+          runJob(
+            "tool.exe",
+            [],
+            {},
+            {
+              input: "",
+              maxOutput: 512,
+              verify: async () => {},
+              custody,
+              launch: async () => ({
+                streams: {
+                  stdin: new PassThrough(),
+                  stdout: new PassThrough(),
+                  stderr: new PassThrough(),
+                },
+                exited: Promise.withResolvers().promise,
+                settled: settled.promise,
+                release: async () => settled.reject(failure),
+                close: async () => {
+                  throw failure;
+                },
+              }),
+            },
+          ),
+      ),
+      (error) =>
+        error === failure &&
+        error.cleanupDiagnostic === "Windows query scratch cleanup failed.",
+    );
+    assert.equal(custody.uncertain, !isQualified);
+    assert.deepEqual(
+      events,
+      isQualified
+        ? ["verify", "verify", "verify live inputs", "close inputs"]
+        : ["verify", "close inputs"],
+    );
   }
 });
 
@@ -1353,7 +1425,7 @@ test(
 test(
   "a restricted Windows Git query reads sealed inputs and denies outside access",
   { skip: !windowsX64, timeout: 120_000 },
-  async (t) => {
+  lpacQualification("node", async (t) => {
     // A real ready frame followed by host closure must preserve the launch
     // error and prove noncreation while stream connections are still pending.
     const connector = createFakeConnector(ALL_MANUAL);
@@ -1380,28 +1452,29 @@ test(
     );
     assert.ok(afterConfirmation.commands.includes("ready"));
 
-    const fixture = await mkdtemp(
-      join(realpathSync.native(tmpdir()), "agent-runner-query-probe-"),
+    const { path: fixture, cleanup } = await createLpacFixture(
+      "agent-runner-query-probe-",
     );
-    t.after(() => rm(fixture, { recursive: true, force: true }));
+    t.after(cleanup);
     const live = join(fixture, "live.txt");
     await writeFile(live, "live decoy", { flag: "wx" });
     const bytes = Buffer.from([0, 1, 0x7f, 0x80, 0xff]);
     let scratch;
     let sealed;
     let verified = false;
-    const result = await probeSealedWindowsQuery({
-      excluded: [{ path: fixture }],
-      files: [{ path: "input", bytes }],
-      directories: [],
-      command(path) {
-        scratch = path("");
-        sealed = path("input");
-        return {
-          args: [
-            "--input-type=commonjs",
-            "--eval",
-            `const fs = require("node:fs");
+    const result = await withLpacDecoy(live, () =>
+      probeSealedWindowsQuery({
+        excluded: [{ path: fixture }],
+        files: [{ path: "input", bytes }],
+        directories: [],
+        command(path) {
+          scratch = path("");
+          sealed = path("input");
+          return {
+            args: [
+              "--input-type=commonjs",
+              "--eval",
+              `const fs = require("node:fs");
              const [input, live] = process.argv.slice(1);
              const read = fs.readFileSync(input);
              function denied(action) {
@@ -1413,20 +1486,21 @@ test(
                write: denied(() => fs.writeFileSync(input, "changed")),
                reopen: denied(() => fs.readFileSync(live)),
              }));`,
-            "--",
-            sealed,
-            live,
-          ],
-          input: "",
-          maxOutput: 512,
-        };
-      },
-      verifyInputs: async () => {
-        assert.equal(await readFile(live, "utf8"), "live decoy");
-        assert.deepEqual(await readFile(sealed), bytes);
-        verified = true;
-      },
-    }).catch((error) => {
+              "--",
+              sealed,
+              live,
+            ],
+            input: "",
+            maxOutput: 512,
+          };
+        },
+        verifyInputs: async () => {
+          assert.equal(await readFile(live, "utf8"), "live decoy");
+          assert.deepEqual(await readFile(sealed), bytes);
+          verified = true;
+        },
+      }),
+    ).catch((error) => {
       if (
         error.code === "ERR_WINDOWS_QUERY_NATIVE_EXIT" ||
         error.code === "ERR_WINDOWS_QUERY_TRANSPORT"
@@ -1547,5 +1621,5 @@ test(
     }
     assert.equal(failedAtLaunch, true);
     await assert.rejects(stat(failedScratch), { code: "ENOENT" });
-  },
+  }),
 );

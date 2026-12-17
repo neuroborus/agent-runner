@@ -31,6 +31,7 @@ import {
   withWindowsGitBindings,
 } from "../../src/git/windows-bindings.js";
 import { createFixtureGitBinary } from "../support/git.js";
+import { lpacQualification } from "../support/windows/lpac-qualification.js";
 import {
   createWindowsGitFixture,
   initWindowsUnborn,
@@ -336,7 +337,7 @@ test("Windows Git keeps a sealed query refusal when held inputs fail to close", 
 test(
   "Windows Git reads a packed HEAD from sealed inputs",
   { skip: !windowsX64, timeout: 120_000 },
-  async (t) => {
+  lpacQualification("git", async (t) => {
     const fixture = await createWindowsGitFixture(t);
     const packed = await packWindowsHead(fixture);
     await assertPackedWindowsHead(
@@ -356,7 +357,7 @@ test(
         t.diagnostic(JSON.stringify(cause));
       throw error;
     });
-  },
+  }),
 );
 
 test(
@@ -686,79 +687,82 @@ test("preflights clean repositories and records branch or detached state", async
   );
 });
 
-test("ignores ambient repository redirection", async (t) => {
-  if (windowsX64) {
-    const fixture = await createWindowsGitFixture(t);
-    const { env, git, gitBinary, observe, repositoryPath } = fixture;
-    const packed = await packWindowsHead(fixture);
-    const decoy = await fixture.createRepository("decoy", "Decoy subject");
-    const decoyHead = await git("-C", decoy, "rev-parse", "HEAD");
-    assert.notEqual(decoyHead, packed.head);
-    const projectPath = join(repositoryPath, "nested");
+test(
+  "ignores ambient repository redirection",
+  lpacQualification("git", async (t) => {
+    if (windowsX64) {
+      const fixture = await createWindowsGitFixture(t);
+      const { env, git, gitBinary, observe, repositoryPath } = fixture;
+      const packed = await packWindowsHead(fixture);
+      const decoy = await fixture.createRepository("decoy", "Decoy subject");
+      const decoyHead = await git("-C", decoy, "rev-parse", "HEAD");
+      assert.notEqual(decoyHead, packed.head);
+      const projectPath = join(repositoryPath, "nested");
+      await mkdir(projectPath);
+      const redirected = {
+        ...env,
+        gIt_CeIlInG_dIrEcToRiEs: repositoryPath,
+        GiT_DiR: join(decoy, ".git"),
+        Git_Work_Tree: decoy,
+        Git_Common_Dir: join(decoy, ".git"),
+        Git_Index_File: join(decoy, ".git", "index"),
+        Git_Object_Directory: join(decoy, ".git", "objects"),
+        Git_Alternate_Object_Directories: join(decoy, ".git", "objects"),
+        Git_Ssh: join(decoy, "helper.exe"),
+        Email: "decoy@example.invalid",
+      };
+      const service = createGitService({ env: redirected, gitBinary });
+      assert.equal(
+        await observe(() => service.resolveProject(projectPath)),
+        repositoryPath,
+      );
+      await assertPackedWindowsHead(fixture, service, projectPath, packed);
+
+      const duplicate = createGitService({
+        env: { ...redirected, GIT_DIR: join(repositoryPath, ".git") },
+        gitBinary,
+      });
+      let launches = 0;
+      await assert.rejects(
+        observe(
+          () => duplicate.inspectHead({ projectPath }),
+          undefined,
+          () => launches++,
+        ),
+        { code: "ERR_UNSUPPORTED_GIT_CONFIGURATION" },
+      );
+      assert.equal(launches, 0);
+      return;
+    }
+    if (process.platform === "win32") return t.skip("Requires Windows x64.");
+    const target = await createFixture(t);
+    const redirected = await createFixture(t);
+    const projectPath = join(target.repositoryPath, "nested");
     await mkdir(projectPath);
-    const redirected = {
-      ...env,
-      gIt_CeIlInG_dIrEcToRiEs: repositoryPath,
-      GiT_DiR: join(decoy, ".git"),
-      Git_Work_Tree: decoy,
-      Git_Common_Dir: join(decoy, ".git"),
-      Git_Index_File: join(decoy, ".git", "index"),
-      Git_Object_Directory: join(decoy, ".git", "objects"),
-      Git_Alternate_Object_Directories: join(decoy, ".git", "objects"),
-      Git_Ssh: join(decoy, "helper.exe"),
-      Email: "decoy@example.invalid",
-    };
-    const service = createGitService({ env: redirected, gitBinary });
-    assert.equal(
-      await observe(() => service.resolveProject(projectPath)),
-      repositoryPath,
-    );
-    await assertPackedWindowsHead(fixture, service, projectPath, packed);
-
-    const duplicate = createGitService({
-      env: { ...redirected, GIT_DIR: join(repositoryPath, ".git") },
-      gitBinary,
+    const service = createGitService({
+      env: {
+        ...target.env,
+        GIT_CEILING_DIRECTORIES: target.repositoryPath,
+        GIT_DIR: join(redirected.repositoryPath, ".git"),
+        GIT_INDEX_FILE: join(redirected.repositoryPath, ".git", "index"),
+        GIT_WORK_TREE: redirected.repositoryPath,
+      },
     });
-    let launches = 0;
-    await assert.rejects(
-      observe(
-        () => duplicate.inspectHead({ projectPath }),
-        undefined,
-        () => launches++,
-      ),
-      { code: "ERR_UNSUPPORTED_GIT_CONFIGURATION" },
-    );
-    assert.equal(launches, 0);
-    return;
-  }
-  if (process.platform === "win32") return t.skip("Requires Windows x64.");
-  const target = await createFixture(t);
-  const redirected = await createFixture(t);
-  const projectPath = join(target.repositoryPath, "nested");
-  await mkdir(projectPath);
-  const service = createGitService({
-    env: {
-      ...target.env,
-      GIT_CEILING_DIRECTORIES: target.repositoryPath,
-      GIT_DIR: join(redirected.repositoryPath, ".git"),
-      GIT_INDEX_FILE: join(redirected.repositoryPath, ".git", "index"),
-      GIT_WORK_TREE: redirected.repositoryPath,
-    },
-  });
 
-  const snapshot = await service.snapshot({
-    projectPath,
-  });
-  assert.equal(snapshot.projectPath, target.repositoryPath);
-  assert.equal(
-    snapshot.head,
-    (
-      await target.service.snapshot({
-        projectPath: target.repositoryPath,
-      })
-    ).head,
-  );
-});
+    const snapshot = await service.snapshot({
+      projectPath,
+    });
+    assert.equal(snapshot.projectPath, target.repositoryPath);
+    assert.equal(
+      snapshot.head,
+      (
+        await target.service.snapshot({
+          projectPath: target.repositoryPath,
+        })
+      ).head,
+    );
+  }),
+);
 
 test("enforces caller-selected cleanliness and identity requirements", async (t) => {
   const clean = await createFixture(t);
