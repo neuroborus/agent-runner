@@ -296,14 +296,14 @@ The DOS-name fixture requires local NTFS temporary storage that permits 8.3
 name assignment and a token with `SeRestorePrivilege`. Setup enables it in
 its own process, uses `SetFileShortNameW` and verifies the basename with
 `GetShortPathNameW`. Missing prerequisites fail the test. Volume, registry
-and account settings stay intact.
-From the repository root, run:
+and account settings stay intact. Run from the repository root.
 
 ```bash
 node --test --test-reporter=spec test/platform/windows-filesystem.test.js
 ```
 
-Every case is a required pass:
+Require every case below and every
+[sealed-query filesystem control](windows-git-acceptance.md#sealed-query-filesystem-controls).
 
 - `fake filesystem host refusals reject as host refusals`,
   `fake filesystem host frames are validated against the pending close`,
@@ -345,7 +345,7 @@ Every case is a required pass:
   `Windows reads bound concurrent change`.
 - `Windows anchor verification rereads recorded content`.
 
-ACCEPT requires successful preflight, exit status 0, 32 tests, 31 passes and
+ACCEPT requires successful preflight, exit status 0, 43 tests, 42 passes and
 only the skip of `the Windows filesystem host refuses off Windows x64 before spawn`.
 Any other skip or failure is REJECT. An unrun suite is NOT_RUN. Remove fixtures
 from the real temporary directory only after verifying host retirement. Leave

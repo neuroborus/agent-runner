@@ -256,12 +256,16 @@ export function openWindowsQueryFilesystem(options) {
   return openFilesystem(options, true);
 }
 
-async function openFilesystem({ signal, spawn, timeouts } = {}, queryScratch) {
+async function openFilesystem(
+  { signal, spawn, timeouts, onQueryWork } = {},
+  queryScratch,
+) {
   const host = await startWindowsFilesystemHost({
     signal,
     spawn,
     timeouts,
     queryScratch,
+    onQueryWork,
   });
   // Only FIFO reply decoders update these records. Local close intent and
   // promise continuations can run at different points from native dispatch.
@@ -570,18 +574,26 @@ async function openFilesystem({ signal, spawn, timeouts } = {}, queryScratch) {
         return Object.freeze({ stats, entry: Object.freeze(match) });
       },
       ...(queryScratch && {
-        async guardPackageAncestry(phase) {
+        async guardPackageAncestry(phase, ownedDirectory) {
           assertOpen(state.closing !== null);
           const timeout = phase();
+          const owned = directoryIds.get(ownedDirectory);
+          if (ownedDirectory !== undefined && owned === undefined)
+            throw new TypeError("Expected a held owned package directory.");
           guardsMayExist = true;
           return host.request(
             "package-root",
-            { anchor: id },
+            { anchor: id, ...(owned === undefined ? {} : { owned }) },
             {
               timeout,
               reply: "package-root",
               fields: ["path", "observation"],
-              refusals: ["changed", "package-guard", "package-path"],
+              refusals: [
+                "changed",
+                "package-guard",
+                "package-path",
+                "package-break",
+              ],
               decode: ({ path, observation }) => {
                 const stats = decodeObservation(observation);
                 if (
@@ -626,8 +638,9 @@ async function openFilesystem({ signal, spawn, timeouts } = {}, queryScratch) {
                 ...OPEN_REFUSALS,
                 "changed",
                 "limit",
-                "package-guard",
+                "links",
                 "package-open",
+                "package-break",
               ],
               decode: (frame) => {
                 if (
@@ -650,6 +663,7 @@ async function openFilesystem({ signal, spawn, timeouts } = {}, queryScratch) {
                     anchorIds.has(anchor) ||
                     stats.dev !== volume ||
                     stats.ino !== ino ||
+                    (kind === "file" && stats.nlink !== 1n) ||
                     (kind === "directory"
                       ? !stats.isDirectory()
                       : !stats.isFile())
@@ -664,6 +678,12 @@ async function openFilesystem({ signal, spawn, timeouts } = {}, queryScratch) {
           return bindings.map(({ anchor, kind }) => {
             packageAnchors.add(anchor);
             return createAnchor(anchor, kind, false);
+          });
+        },
+        completePackageCollection(phase) {
+          assertOpen(state.closing !== null);
+          return checkPackageGuards("complete-package-collection", phase, {
+            anchor: id,
           });
         },
         listPackages,
@@ -846,6 +866,20 @@ async function openFilesystem({ signal, spawn, timeouts } = {}, queryScratch) {
     }
   }
 
+  async function checkPackageGuards(type, phase, fields) {
+    const timeout = phase();
+    await host.request(
+      type,
+      { ...fields, budget: Math.min(timeout, PACKAGE_SLICE_MS) },
+      {
+        timeout,
+        reply: "packages-guarded",
+        refusals: ["package-break"],
+      },
+    );
+    phase();
+  }
+
   return Object.freeze({
     async openDirectory(path, phase) {
       assertOpen();
@@ -902,17 +936,9 @@ async function openFilesystem({ signal, spawn, timeouts } = {}, queryScratch) {
           throw cause;
         }
       },
-      async verifyPackageGuards(phase) {
+      verifyPackageGuards(phase) {
         assertOpen();
-        await host.request(
-          "package-guards",
-          {},
-          {
-            timeout: phase(),
-            reply: "packages-guarded",
-            refusals: ["package-break"],
-          },
-        );
+        return checkPackageGuards("package-guards", phase);
       },
     }),
     async verify(checkpoint, phase) {

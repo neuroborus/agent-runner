@@ -162,6 +162,7 @@ export async function runJob(
     custody,
     launch = launchJobProcess,
     suspendedBudget = QUERY_PHASE_MS,
+    markPhase,
   },
 ) {
   signal?.throwIfAborted();
@@ -238,6 +239,7 @@ export async function runJob(
       await verify(phase);
       await beforeRelease?.(job, phase, bounded);
       checkingSuspended = false;
+      markPhase?.("payload-and-job-retirement");
       phase();
       if (isEmpty) {
         stdin.end();
@@ -330,8 +332,8 @@ export function runSealedWindowsQuery(options) {
   return runSealedQuery(options, false);
 }
 
-export function probeSealedWindowsQuery(options) {
-  return runSealedQuery(options, true);
+export function probeSealedWindowsQuery(options, measurements) {
+  return runSealedQuery(options, true, measurements);
 }
 
 // Keep verification and cleanup failures bounded when a Job failure is primary.
@@ -471,10 +473,13 @@ async function runSealedQuery(
     verifyProfile,
   },
   probe,
+  measurements,
 ) {
   if (process.platform !== "win32" || process.arch !== "x64")
     throw unavailable();
   const custody = { uncertain: false };
+  const markPhase = measurements?.markPhase;
+  markPhase?.("setup");
   const control = { uncertain: false };
   const entries = [];
   const temp = await realpath(tmpdir());
@@ -702,11 +707,13 @@ async function runSealedQuery(
       signal,
       performance.now() + PACKAGE_COLLECTION_MS,
     );
+    markPhase?.("collection");
     packageInventory = await collectQueryPackages(
       await openOutside(packages, inventoryPhase),
       profile.package,
       inventoryPhase,
     );
+    markPhase?.("setup-after-collection");
     if (sharedProbe !== undefined) {
       const { parent, child } = sharedProbe;
       if (
@@ -747,6 +754,7 @@ async function runSealedQuery(
       },
     };
     const verify = async (phase) => {
+      markPhase?.("custody");
       await packageInventory.verify(phase);
       for (const { anchor, bytes } of sealed) {
         signal?.throwIfAborted();
@@ -764,6 +772,7 @@ async function runSealedQuery(
     };
 
     const beforeRelease = async (job, phase, bounded) => {
+      markPhase?.("pre-release");
       if (decoyBinding !== null) {
         await verifyControl(
           projected(executable),
@@ -802,11 +811,14 @@ async function runSealedQuery(
         },
         phase,
       );
-      if (decoyBinding !== null) await packageInventory.verify(phase);
+      // The control only witnesses the bound decoy. The held observations
+      // and continuous package watches still cover the inventory proved at
+      // custody, including changes restored before this guard check.
       await session.verifyPackageGuards(phase);
     };
-    return () =>
-      runJob(projected(executable), args, options, {
+    return () => {
+      markPhase?.("suspended-probe");
+      return runJob(projected(executable), args, options, {
         input,
         maxOutput,
         signal,
@@ -814,11 +826,15 @@ async function runSealedQuery(
         beforeRelease,
         custody,
         suspendedBudget: PACKAGE_VERIFICATION_MS,
+        markPhase,
       });
+    };
   }
   try {
     try {
-      session = await openWindowsQueryFilesystem();
+      session = await openWindowsQueryFilesystem({
+        onQueryWork: measurements?.onQueryWork,
+      });
     } catch (cause) {
       try {
         await retireProfile(false);
@@ -832,6 +848,7 @@ async function runSealedQuery(
       {
         session: {
           async verify({ afterQuery = false } = {}) {
+            markPhase?.(afterQuery ? "post-query" : "prelaunch");
             // Cancellation refuses launch but does not cancel the post-Job
             // checks needed before cleanup.
             const phase = queryDeadline(
@@ -848,6 +865,7 @@ async function runSealedQuery(
             );
           },
           async close() {
+            markPhase?.("cleanup");
             const results = await Promise.allSettled([
               session.close(),
               decoy?.session.close(),

@@ -18,6 +18,20 @@ $PackageInput = @{
 }
 
 function Read-PackageInput {
+  $watch = $PackageGuardState.volumeWatch
+  if ($null -ne $watch -and $null -eq $PackageGuardState.coverage) {
+    if ($null -eq $PackageInput.read) {
+      $PackageInput.read = $Reader.ReadAsync($PackageInput.buffer, 0, 1)
+    }
+    # Keep one input read pending while draining the busy volume stream.
+    # A drain also runs between requests so a queue of fast requests cannot
+    # starve it. A package bind publishes its IDs before the next drain.
+    do {
+      if ($Marshal::ReadInt64($watch.storage) -ne 0x103) {
+        Drain-PackageWatch $watch ([Diagnostics.Stopwatch]::StartNew()) 100
+      }
+    } while ($null -eq $PackageGuardState.coverage -and -not $PackageInput.read.Wait(100))
+  }
   if ($null -eq $PackageInput.read) { return $Reader.Read() }
   $count = $PackageInput.read.GetAwaiter().GetResult()
   $PackageInput.read = $null
@@ -126,6 +140,7 @@ function Send-PackageWorkRefusal($Id, [string]$Reason, $Retirement) {
 }
 
 function Bind-PackageChildren($Request) {
+  if (-not $PackageGuardState.collecting) { throw 'Package collection already complete.' }
   $id = $Request['id']
   $parent = Get-PackageParent $Request['parent']
   $base = Get-Leaf $parent
@@ -148,9 +163,13 @@ function Bind-PackageChildren($Request) {
       throw 'Invalid or repeated package member.'
     }
   }
+  $failure = $PackageGuardState.coverage
+  if ($null -ne $failure) {
+    Send-PackageNativeRefusal $id 'package-break' $failure.stage $failure.status
+    return
+  }
 
   $acquired = [Collections.Generic.List[object]]::new()
-  $sliceGuards = [Collections.Generic.List[string]]::new()
   $bound = $false
   $reason = $null
   $status = $null
@@ -166,19 +185,18 @@ function Bind-PackageChildren($Request) {
       if ($entry.ContainsKey('nativeOpenFailure')) {
         $reason = 'package-open'; $status = $entry.nativeOpenFailure; break
       }
-      if (-not (Test-Same $entry.kind $kind) -or -not (Test-Same $entry.fileId $members[$i + 2])) {
+      if (-not (Test-Same $entry.kind $kind) -or -not (Test-Same $entry.fileId $members[$i + 2]) -or
+          $entry.fileId -cnotmatch '^0000000000000000[0-9a-f]{16}\z' -or
+          $PackageOwnedEventIds.Contains($entry.fileId)) {
         $reason = 'changed'; break
       }
-      if ($directory) {
-        if ((Get-PackageTime) -le 0) { $reason = 'package-deadline'; break }
-        $identity = $entry.volume + ':' + $entry.fileId
-        if ($PackageGuards.ContainsKey($identity)) { $reason = 'changed'; break }
-        try { Start-PackageGuard $entry }
-        catch [OperationCanceledException] { throw }
-        catch { $reason = 'package-guard'; break }
-        finally {
-          if ($PackageGuards.ContainsKey($identity)) { $sliceGuards.Add($identity) }
-        }
+      if ($PackageVolumeEventIds.Contains($entry.fileId)) {
+        Add-PackageCoverageFailure 'query-package-link-change' 0
+        $reason = 'package-break'; break
+      }
+      # A path watch cannot certify mutations through a different hard link.
+      if (-not $directory -and -not (Test-Same $entry.links '1')) {
+        $reason = 'links'; break
       }
     }
     if ($null -eq $reason -and (Get-PackageTime) -le 0) {
@@ -203,6 +221,7 @@ function Bind-PackageChildren($Request) {
         $Anchors.Add($anchor, @{ kind = $kind; chain = $chain })
         $PackageBindings.Add($anchor, $entry)
         $null = $PackageNames.Add($entry.path)
+        $null = $PackageForeignIds.Add($entry.fileId)
       }
       $bound = $true
       # Once registered, these handles belong to checked session teardown.
@@ -220,17 +239,14 @@ function Bind-PackageChildren($Request) {
           $retirement = @{ stage = 'query-package-bind-close'; status = $failure }
         }
       }
-      if ($sliceGuards.Count -ne 0) {
-        # Leave time for the request to settle before the client's late bound.
-        $guardRetirement = (Close-PackageGuards 100 $false $sliceGuards).retirement
-        if ($null -eq $retirement) { $retirement = $guardRetirement }
-      }
     }
   }
   if ($reason -eq 'package-open') {
     Send-PackageNativeRefusal $id $reason 'query-package-open' $status $null $retirement
-  } elseif ($reason -eq 'package-guard') { Send-PackageGuardRefusal $id $retirement }
-  elseif ($null -ne $reason) { Send-PackageWorkRefusal $id $reason $retirement }
+  } elseif ($reason -eq 'package-break') {
+    $failure = $PackageGuardState.coverage
+    Send-PackageNativeRefusal $id $reason $failure.stage $failure.status $null $retirement
+  } elseif ($null -ne $reason) { Send-PackageWorkRefusal $id $reason $retirement }
 }
 
 function Send-PackageListings($Request) {
@@ -334,6 +350,7 @@ function Close-PackageResources {
   $failure = (Close-PackageGuards 2000).retirement
   $listingFailure = Close-PackageListings
   if ($null -eq $failure) { $failure = $listingFailure }
+  if ($null -ne $failure) { return $failure }
   foreach ($handle in $PackageUnclosed.ToArray()) {
     $call = Invoke-Native CloseHandle $handle
     if ($call[0] -ne 0) { $null = $PackageUnclosed.Remove($handle) }

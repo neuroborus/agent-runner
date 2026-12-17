@@ -7,6 +7,14 @@ remain in the owning documentation.
 
 ## 2026-12-17
 
+- **Windows sealed queries require a terminal notification on each native
+  watch.** The held Packages tree, its parent and its NTFS volume supply
+  continuous name and identity evidence while the query reuses its custody
+  inventory. Identity-checked witnesses establish terminal coverage before
+  the host retires the watches. The profile's durable binding also covers
+  the sibling witness path, so recovery requires its verified absence.
+  [Windows sealed queries](docs/architecture/windows-sealed-queries.md)
+
 - **The Windows custody host can retire one bound released diagnostic.**
   Recovery requires the exact protected prefix, conclusive native generation
   evidence and original registry and NTFS bindings. A flushed deletion intent

@@ -172,6 +172,11 @@ function custody({
         switch (message.type) {
           case "inspect-recovery":
             effects.push("inspect");
+            if (resources === "witness-remains") {
+              send({ type: "refused", stage: "profile-witness", status: 183 });
+              close(2);
+              return;
+            }
             if (resources === "partial" || resources === "drifted") {
               send({ type: "refused", stage: "profile-inventory" });
               close(2);
@@ -298,6 +303,7 @@ test("recovery refuses live or unknown generations and resource drift", async ()
     resources = "intact",
     processes,
     stage = "profile-retirement",
+    nativeStatus,
   } of [
     {
       processes: {
@@ -318,10 +324,19 @@ test("recovery refuses live or unknown generations and resource drift", async ()
       resources: "drifted",
       stage: "profile-inventory",
     },
+    {
+      journal: completeJournal,
+      resources: "witness-remains",
+      stage: "profile-witness",
+      nativeStatus: 183,
+    },
     { journal: completeJournal },
   ]) {
     const host = custody({ journal, resources });
-    await assert.rejects(host.connect({ processes }), { stage });
+    await assert.rejects(host.connect({ processes }), {
+      stage,
+      ...(nativeStatus === undefined ? {} : { nativeStatus }),
+    });
     assert.deepEqual(host.effects, ["inspect"]);
     assert.deepEqual(host.state, { journal, durable: journal, resources });
   }

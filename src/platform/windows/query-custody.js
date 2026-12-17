@@ -28,6 +28,7 @@ const refusalStages = new Set([
   "profile-registry-name",
   "profile-registry-children",
   "profile-package",
+  "profile-witness",
   "profile-inventory",
   "profile-folder",
   "profile-protocol",

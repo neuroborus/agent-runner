@@ -125,46 +125,99 @@ A held Packages handle supplies its system NT device path. The Job host
 checks a SHA-256 digest over the root and ordered relative names, with
 each raw UTF-16 string framed by its little-endian byte length. A reserved
 NUL escape carries unpaired UTF-16 code units through JSON losslessly.
-The host reopens the root through `\\?\GLOBALROOT` and matches the literal
-path, volume, file ID and ordinary directory kind. Under the suspended
+The host reopens the root through `\\?\GLOBALROOT` before and after the
+token checks and matches the literal path, volume, file ID and ordinary
+directory kind. Under the suspended
 token's impersonation it proves that route by opening the bound private
 `AC` directory on the same volume. It uses the same route and exact names
 to test each denied right on the Packages root and all covered entries.
 Only Win32 access denied (5) satisfies a required denial.
 
-Normal list-directory handles with no delete sharing pin the exact NTFS
-ancestry above Packages. The retained child pins prevent renames of the
-ancestor chain and keep its ordinary ancestors nonempty. The adapter
-independently rechecks held ancestry and exact path identity at verification.
-The supplemental read-cache oplocks cover Packages itself and every covered
-descendant directory. They are armed before the authoritative pre-probe
-inventory rebind. Each guard uses one asynchronous handle and one pending,
-one-shot operation. Holding the chain separately lets unrelated activity
-beside the bound ancestry proceed without breaking a package-directory
-oplock. Content reads and ordinary file-data writes can coexist with the
-directory guards.
+Normal list-directory handles with no delete sharing pin the NTFS ancestry,
+the exact Packages directory, and the bound private package root. The guard
+reopens the held Packages directory and its held parent on separate
+asynchronous handles and verifies their IDs, creation times, kinds and
+literal final paths. Before authoritative collection, it establishes a
+recursive NTFS `ReadDirectoryChangesExW` subscription on Packages and a
+nonrecursive subscription on its parent. The parent subscription covers
+the Packages entry itself, including reparse metadata changes on that
+entry. These subscriptions replace the directory read-cache oplocks.
+The oplocks could lose certification on activity unrelated to rebinding.
 
-Prelaunch, suspended, release and post-query checks use the same held
-inventory. A guard completion is sticky, including for a name moved away
-and back. Rebinds and held observations refuse reparse points, identity
-changes and ambiguous names. Any premature guard completion or gap in
-coverage refuses the operation. After the last retained-input verification,
-the host cancels and drains each guard. It inspects the completion even if
-`CancelIoEx` reports `ERROR_NOT_FOUND`. Continuity through the last check
-requires a pending guard at cancellation, successful cancellation initiation
-and a settled `ERROR_OPERATION_ABORTED` result. A normal break completion
-after the last check still refuses the query. The host records that refusal
-separately from buffer and handle retirement. Verified retirement permits
-independently authorized cleanup even when continuity failed. In isolated
-build 26300 NTFS controls, a quiet guard remained pending at a zero-time
-wait, accepted cancellation, and settled with `ERROR_OPERATION_ABORTED`
-(995). Both a rename-and-restore and removal of in-place junction reparse
-metadata produced an already signaled operation. In each case cancellation
-returned `ERROR_NOT_FOUND` (1168) and the result reported a successful
-break to level zero with no acknowledgement requirement. These controls
-establish that a completed break can survive a restored name or an ordinary
-final directory observation. The native preflight and full qualification
-of the reviewed build remain operator-owned.
+Each path subscription uses a 16 KiB buffer and watches file names, directory
+names, attributes and security. Size and timestamp activity alone stays
+outside the mask. Extended records carry the file and parent IDs. The
+parent subscription can disregard a sibling record only when both the
+name and ID are disjoint from Packages and the ID is outside the bound
+inventory. The recursive Packages subscription can
+disregard only demonstrably confined descendants of the exact bound
+private root. It checks the ID against foreign bindings, including ones
+collected after the notification, so an owned path to a foreign hard link
+does not qualify. A foreign file with multiple links is refused at binding
+because the path watches cannot certify changes through a link outside the
+watched tree. The held sweep still checks the single-link count.
+
+An additional recursive file-name subscription covers the exact held NTFS
+volume root of Packages. Hard links share the file's volume and ID. The
+host checks the native volume-root route before collecting the inventory.
+During collection, the host keeps a bounded set of up to 16,384 distinct
+unmatched notification IDs. Binding refuses an ID in that set, including
+when the link count returned to one before binding. Collection completion
+drains the live watches before discarding unmatched IDs and ends further
+binding. Notifications on bound IDs still refuse through final proof on
+the same subscriptions, including for names outside both Packages watches.
+The host examines the extended records by ID and neither decodes nor
+reports outside names. The volume stream uses a 64 KiB buffer and drains
+between requests and while the host waits on its single input read.
+Changes to the owned root itself, malformed or ambiguous records, foreign
+changes, lost notifications, and exhaustion of the collection history
+all refuse the query.
+
+Each rearm uses the same open file object and the NTFS notification buffer
+that spans successive requests on that object. The host checks all three watches
+and the native root route around the suspended probe. Collection, the
+prelaunch and custody rechecks, and the post-query recheck still enumerate
+and match the exact inventory. The ordinary AppContainer control proves
+only the protected decoy. Its post-control checks still verify the decoy
+bytes, the held package and projection handles, and the retained inputs.
+The release boundary reuses the custody listing through those held bindings
+and continuous native evidence instead of listing the entire foreign tree
+again.
+
+After the final input proof, the host creates two empty terminal witnesses:
+one beside Packages on the held parent and one inside the bound private
+package. These are transient adapter-owned files. Exclusive, parent-relative
+creation binds the file ID and literal name at the create handle. Each
+witness has a private ACL and delete-on-close disposition. The parent
+witness also covers the volume subscription.
+Each watch must return one exact witness creation with the held parent and
+file IDs. A contradictory record elsewhere in the batch refuses coverage.
+The host checks complete notification batches in order and rearms
+on the same file object until that record arrives. A harmless completion can
+leave earlier records or overflow buffered behind it. A completion with zero
+bytes, malformed evidence, native overflow, or a missing witness at the
+deadline refuses coverage.
+
+The same finite terminal budget reserves time to cancel and settle any
+requests left pending after a refusal. `ERROR_NOT_FOUND` from cancellation
+still requires the actual overlapped result. `ERROR_OPERATION_ABORTED`
+proves retirement of that I/O only. The host retains buffers and custody
+while settlement remains unproved. It checks watch closure and confirms
+the absence of each witness after closing its original create handle.
+The durable profile name and LocalAppData binding reserve the sibling name
+before creation. Registration checks prior absence. Normal retirement and
+released recovery prove absence of that exact name relative to the held
+LocalAppData directory before settling custody. They never delete a
+leftover or replacement sibling. A live filesystem host holds the private
+package against deletion while it can create the sibling. Recovery still
+verifies the package layout or absence under the original custody rules.
+The [native controls](../testing/native-acceptance.md#windows-filesystem-anchor-acceptance)
+cover a foreign rename-and-restore, transient hard links outside both
+Packages watches before and after binding, a restored in-place reparse
+change on the held Packages root, and overflow buffered after a successful
+drain. A focused injected control covers cancellation winning after rearm
+with overflow still buffered. Verified retirement permits authorized cleanup
+after a coverage refusal.
 
 Collection allows 90 seconds. Prelaunch and post-query verification have
 separate 120-second windows. Suspended verification and release share one
@@ -200,6 +253,35 @@ over 172 seconds before release, beyond the predecessor's 60-second
 contender wait even before accounting for cleanup. The revised wait allows
 a concurrent query to outlast a measured owner without authorizing any
 change to journal ownership. These traces provide no reviewed-SHA acceptance.
+
+The next intact positive at the recovered baseline lost package-guard
+certification at `query-package-guard-complete` with native status 0 and
+verified profile retirement. That result did not establish a covered
+identity change.
+The operator's external traces measured collection at 46.74 seconds in
+one attempt and about 48 seconds in the second. The first custody check
+took about 67 to 68 seconds. The second trace reached post-query
+verification 120.059 seconds after suspended custody and preserved verified
+profile retirement. The primary error was a `TimeoutError` with numeric
+code 23. The preflight diagnostic prints the original error name and code
+with the available native stage, status and cleanup fields.
+
+For the measured 3,086-entry profile, the control-bearing path now
+performs four inventory walks including collection. The baseline
+performed five. This removes one complete set of 3,086 foreign-entry
+observations and its directory-page transfers in the suspended interval.
+The Node preflight asserts four complete listings with matching entry and
+directory counts. On either exit it reports elapsed time by phase, completed
+listing pages and entries, decoded payload byte lengths sent by the host,
+and bytes returned by native reads during the held digest rechecks. Work
+observed before a refusal stays in the phase that dispatched it. The receipt
+compares collection, prelaunch, suspended custody, pre-release, and
+post-query results with the baseline raw phase trace. Compare listing
+counts and transferred and reread bytes separately. Where the baseline
+trace has only elapsed time, only compare elapsed time.
+The correction retains all existing phase budgets, including
+the single suspended release deadline and the 30-second running ceiling.
+Elapsed time on the reviewed build requires the operator's native trace.
 
 The earlier 54 native negative controls remain diagnostic evidence. The
 operator's reviewed-SHA receipt records stock Git image transfer, collection,

@@ -42,25 +42,44 @@ const PACKAGE_REFUSAL_STAGES = new Map([
   ["package-open", ["query-package-open"]],
   [
     "package-break",
-    ["query-package-guard-complete", "query-package-guard-cancel"],
+    [
+      "query-package-guard-complete",
+      "query-package-watch-submit",
+      "query-package-watch-fence",
+      "query-package-root-path",
+      "query-package-link-change",
+    ],
   ],
   ["package-path", ["query-package-root-path"]],
   [
     "package-list",
     ["query-package-list-reopen", "query-package-list-enumerate"],
   ],
-  ["package-guard", ["query-package-guard-open", "query-package-oplock"]],
+  ["package-guard", ["query-package-guard-open", "query-package-watch-submit"]],
   [
     "package-retirement",
     [
-      "query-package-guard-cancel",
       "query-package-guard-complete",
       "query-package-guard-close",
+      "query-package-witness-close",
       "query-package-list-close",
       "query-package-bind-close",
     ],
   ],
 ]);
+const QUERY_WORK_FIELDS = [
+  "listingPages",
+  "listedEntries",
+  "listedDirectories",
+  "transferredBytes",
+  "rereadBytes",
+];
+const QUERY_WORK_OPERATIONS = [
+  "package-list-batch",
+  "read",
+  "read-next",
+  "verify-next",
+];
 const HOST_REFUSALS = new Set(["language-mode", "architecture", "build"]);
 // Return type first, then parameters, in the prelude's type letters.
 const KERNEL32_SIGNATURES = {
@@ -229,7 +248,7 @@ function Send-NameQuery($Request, [bool]$Routing = $false) {
 // dispatch, releases every held handle and exits with status 2. So does any
 // exception during dispatch, while an ordinary refusal is a reply frame.
 // Replies carry closed reasons only, never paths or native messages.
-function filesystemHostScript(queryScratch) {
+function filesystemHostScript(queryScratch, measure = false) {
   return String.raw`
 param($Reader, $Writer, $Encoding, $State)
 Set-StrictMode -Version 2.0
@@ -334,7 +353,9 @@ if (${queryScratch ? "$true" : "$false"}) {
   Add-Operation 'cancel-package-listings' @()
   Add-Operation 'skip-package-work' @()
   Add-Operation 'package-root' @('anchor')
-  Add-Operation 'package-guards' @()
+  Add-Operation 'package-root' @('anchor', 'owned')
+  Add-Operation 'package-guards' @('budget')
+  Add-Operation 'complete-package-collection' @('anchor', 'budget')
   Add-Operation 'retire-package-guards' @('budget')
   Add-Operation 'finish-package-guards' @('budget')
 }
@@ -377,9 +398,24 @@ function Test-Same($Left, [string]$Right) {
 }
 
 function Send-Line([string]$Json) {
+  ${
+    measure
+      ? String.raw`
+  $QueryWork = $QueryMeasurement.pending
+  if ($null -ne $QueryWork) {
+    $measurement = '{"id":' + [string]$QueryWork.id + ',"type":"query-work"'
+    foreach ($field in @(${QUERY_WORK_FIELDS.map((field) => `'${field}'`).join(", ")})) {
+      $measurement += ',"' + $field + '":' + [string]$QueryWork[$field]
+    }
+    $Writer.WriteLine($measurement + '}')
+    $QueryMeasurement.pending = $null
+  }`
+      : ""
+  }
   $Writer.WriteLine($Json)
   $Writer.Flush()
 }
+${measure ? "$QueryMeasurement = @{ pending = $null }" : ""}
 
 function Send-Refused([string]$Reason) {
   Send-Line ('{"type":"refused","stage":"host","error":0,"reason":"' + $Reason + '"}')
@@ -394,6 +430,7 @@ function Send-Refusal($Id, [string]$Reason, $Anchor = $null) {
 
 function Close-Held {
   $failure = ${queryScratch ? "Close-PackageResources" : "$null"}
+  if ($null -ne $failure) { return $failure }
   foreach ($verification in $Verifications.Values) { Reset-VerificationRead $verification }
   $Verifications.Clear()
   foreach ($read in $Reads.Values) { $read.hash.Dispose() }
@@ -626,9 +663,10 @@ function Assert-Request($Request) {
     }
   }
   elseif ($Request.Contains('anchor')) { $null = Get-Anchor $Request['anchor'] $null }
-  if ($operation -in @('retire-package-guards', 'finish-package-guards') -and
+  if ($Request.Contains('owned')) { $null = Get-Anchor $Request['owned'] 'directory' }
+  if ($operation -in @('package-guards', 'complete-package-collection', 'retire-package-guards', 'finish-package-guards') -and
       ($Request['budget'] -isnot [long] -or $Request['budget'] -lt 1 -or $Request['budget'] -gt 10000)) {
-    throw 'Invalid package retirement budget.'
+    throw 'Invalid package guard budget.'
   }
   if ($operation -in @('package-bind', 'package-list-batch', 'package-held') -and
       ($Request['budget'] -isnot [long] -or $Request['budget'] -lt 1 -or $Request['budget'] -gt ${PACKAGE_SLICE_MS})) {
@@ -844,6 +882,7 @@ function Open-Entry($Parent, [string]$Name, [string]$Path, [bool]$Directory, [bo
   $entry.kind = $observation.kind
   $entry.volume = $observation.volume
   $entry.fileId = $observation.fileId
+  $entry.creationTime = $observation.creationTime
   $entry.links = $observation.links
   $entry.observation = $observation.json
   return $entry
@@ -983,6 +1022,16 @@ function Send-ListingRefusal($Id, $Batch, [string]$Reason, $Stage = $null, $Stat
 
 function Send-ListingPage($Id, [long]$Cursor, $Page, [string]$Observation, $Batch, $Anchor) {
   if ($null -ne $Batch) {
+    ${
+      measure
+        ? String.raw`
+    if ($null -ne $QueryWork) {
+      $QueryWork.listingPages += 1
+      $QueryWork.listedEntries += $Page.Count
+      if ($Observation -cne 'null') { $QueryWork.listedDirectories += 1 }
+    }`
+        : ""
+    }
     $Batch.pages.Add(('{"parent":' + [string]$Anchor + ',"cursor":' + [string]$Cursor +
       ',"entries":[' + ($Page -join ',') + '],"observation":' + $Observation + '}'))
     return
@@ -1229,6 +1278,7 @@ function Remove-Read([long]$Cursor) {
 }
 
 function Send-ReadChunk($Id, [long]$Cursor, [byte[]]$Bytes, [string]$Observation, [string]$Digest) {
+  ${measure ? "if ($null -ne $QueryWork) { $QueryWork.transferredBytes = $Bytes.Length }" : ""}
   Send-Line ('{"id":' + [string]$Id + ',"type":"chunk","cursor":' + [string]$Cursor +
     ',"data":"' + [Convert]::ToBase64String($Bytes) + '","observation":' + $Observation + ',"digest":' + $Digest + '}')
 }
@@ -1346,7 +1396,7 @@ function Start-Read($Request) {
 function Remove-Anchor($Request) {
   $id = $Request['anchor']
   $anchor = Get-Anchor $id $null
-  ${queryScratch ? "if ($id -eq $PackageGuardState.root -or $PackageBindings.ContainsKey($id)) { throw 'Package bindings must survive until session close.' }" : ""}
+  ${queryScratch ? "if ($id -eq $PackageGuardState.root -or $id -eq $PackageGuardState.owned -or $PackageBindings.ContainsKey($id)) { throw 'Package bindings must survive until session close.' }" : ""}
   foreach ($cursor in @($Listings.Keys)) {
     if ($Listings[$cursor].anchor -eq $id -and -not (Remove-Listing $cursor $Request['id'])) { return }
   }
@@ -1423,7 +1473,14 @@ function Read-VerificationAt($Verification, $Entry, $Record, [IntPtr]$Buffer, [i
       return $Wanted
     }
   }
-  return (Read-At $Entry.handle $Buffer $Verification.consumed $Wanted $Overlapped $ByteCount)
+  ${
+    measure
+      ? String.raw`
+  $count = Read-At $Entry.handle $Buffer $Verification.consumed $Wanted $Overlapped $ByteCount
+  if ($null -ne $QueryWork) { $QueryWork.rereadBytes += $count }
+  return $count`
+      : "return (Read-At $Entry.handle $Buffer $Verification.consumed $Wanted $Overlapped $ByteCount)"
+  }
 }
 
 function Test-VerificationContent($Verification, $Entry, $Record) {
@@ -1523,7 +1580,8 @@ function Invoke-Operation($Request) {
   elseif (Test-Same $operation 'cancel-package-listings') { Cancel-PackageListings $Request['id'] }
   elseif (Test-Same $operation 'skip-package-work') { Send-Refusal $Request['id'] 'package-deadline' }
   elseif (Test-Same $operation 'package-root') { Send-PackageRoot $Request }
-  elseif (Test-Same $operation 'package-guards') { Send-PackageGuardState $Request['id'] }
+  elseif (Test-Same $operation 'package-guards') { Send-PackageGuardState $Request }
+  elseif (Test-Same $operation 'complete-package-collection') { Send-PackageGuardState $Request $true }
   elseif ($operation -in @('retire-package-guards', 'finish-package-guards')) {
     Complete-PackageGuards $Request (Test-Same $operation 'finish-package-guards')
   }
@@ -1578,6 +1636,16 @@ try {
     # Refusals are replies. Any exception, including invalid native data, is
     # fatal and leaves the exit code at 2.
     try {
+      ${
+        measure
+          ? String.raw`
+      $QueryWork = $null
+      if ($request['type'] -cin @(${QUERY_WORK_OPERATIONS.map((type) => `'${type}'`).join(", ")})) {
+        $QueryWork = @{ id = $request['id']; ${QUERY_WORK_FIELDS.map((field) => `${field} = 0`).join("; ")} }
+      }
+      $QueryMeasurement.pending = $QueryWork`
+          : ""
+      }
       Invoke-Operation $request
     } catch {
       $null = Close-Held
@@ -1648,6 +1716,7 @@ function hostBounds(timeouts) {
 export function spawnFilesystemHost({
   spawn = spawnChild,
   queryScratch = false,
+  measure = false,
 } = {}) {
   assertAvailable();
   if (typeof spawn !== "function")
@@ -1679,7 +1748,7 @@ export function spawnFilesystemHost({
     // Sessions also classify stdin errors alongside their reply stream.
     child.stdin.on("error", () => {});
     const script = queryScratch
-      ? filesystemHostScript(true)
+      ? filesystemHostScript(true, measure)
       : FILESYSTEM_HOST_SCRIPT;
     child.stdin.write(`${Buffer.from(script, "utf8").toString("base64")}\n`);
   } catch (cause) {
@@ -1702,23 +1771,33 @@ export async function startWindowsFilesystemHost({
   spawn = spawnChild,
   timeouts = {},
   queryScratch = false,
+  onQueryWork,
 } = {}) {
   assertAvailable();
+  if (
+    onQueryWork !== undefined &&
+    (!queryScratch || typeof onQueryWork !== "function")
+  )
+    throw new TypeError("Query measurements require a query filesystem host.");
   if (signal !== undefined && !(signal instanceof AbortSignal))
     throw new TypeError("signal must be an AbortSignal.");
   const bounds = hostBounds(timeouts);
   signal?.throwIfAborted();
   let child;
   try {
-    child = spawnFilesystemHost({ spawn, queryScratch });
+    child = spawnFilesystemHost({
+      spawn,
+      queryScratch,
+      measure: onQueryWork !== undefined,
+    });
   } catch (error) {
     signal?.throwIfAborted();
     throw error;
   }
-  return superviseHost(child, signal, bounds, queryScratch);
+  return superviseHost(child, signal, bounds, queryScratch, onQueryWork);
 }
 
-function superviseHost(child, signal, bounds, queryScratch) {
+function superviseHost(child, signal, bounds, queryScratch, onQueryWork) {
   // Preserve a BOM so the JSON parser rejects it as invalid frame syntax.
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   const queue = [];
@@ -1805,6 +1884,13 @@ function superviseHost(child, signal, bounds, queryScratch) {
   function enqueue(entry, payload) {
     entry.id = nextId++;
     entry.payload = `${payload}\n`;
+    if (onQueryWork && QUERY_WORK_OPERATIONS.includes(entry.type)) {
+      try {
+        entry.reportWork = onQueryWork();
+      } catch {
+        // A diagnostic consumer cannot change the query result.
+      }
+    }
     queue.push(entry);
     activate();
     if (!queryScratch) writeRequest(entry);
@@ -1917,6 +2003,27 @@ function superviseHost(child, signal, bounds, queryScratch) {
     const head = queue[0];
     if (head === undefined || head.acknowledged || frame?.id !== head.id)
       return end(anchorError("protocol"));
+    if (frame.type === "query-work") {
+      if (
+        onQueryWork === undefined ||
+        head.measured ||
+        !QUERY_WORK_OPERATIONS.includes(head.type) ||
+        !exact(frame, ["id", "type", ...QUERY_WORK_FIELDS]) ||
+        !QUERY_WORK_FIELDS.every((field) => isUint32(frame[field]))
+      )
+        return end(anchorError("protocol"));
+      head.measured = true;
+      try {
+        head.reportWork?.(
+          Object.fromEntries(
+            QUERY_WORK_FIELDS.map((field) => [field, frame[field]]),
+          ),
+        );
+      } catch {
+        // A diagnostic consumer cannot change the query result.
+      }
+      return;
+    }
     if (frame.type === "failed") return end(anchorError("protocol"));
     if (frame.type === "refused") {
       if (!head.refusals.includes(frame.reason))

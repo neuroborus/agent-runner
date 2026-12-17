@@ -63,10 +63,22 @@ function matches(stats, volume, ino, kind) {
 // The parent-relative walk preserves literal UTF-16 names and never reads
 // package file data. Directory guards stay owned by the filesystem session.
 export async function collectQueryPackages(root, owned, phase, limits) {
-  const { path, stats } = await root.guardPackageAncestry(phase);
   const ownVolume = BigInt(`0x${owned.volume}`);
   const ownId = BigInt(`0x${owned.fileId}`);
   const ownName = owned.path.slice(owned.path.lastIndexOf("\\") + 1);
+  const ownedDirectory = await root.openDirectory(ownName, phase);
+  const ownStats = await ownedDirectory.stat(phase);
+  if (
+    !matches(ownStats, ownVolume, ownId, "directory") ||
+    (ownStats.birthtimeNs / 100n + 116444736000000000n).toString() !==
+      owned.creationTime ||
+    ownStats.nlink.toString() !== owned.links
+  )
+    throw packageRefusal("query-package-binding");
+  const { path, stats } = await root.guardPackageAncestry(
+    phase,
+    ownedDirectory,
+  );
   if (stats.dev !== ownVolume) throw packageRefusal("query-package-binding");
   const names = [];
   const directories = [];
@@ -133,6 +145,7 @@ export async function collectQueryPackages(root, owned, phase, limits) {
     }
   }
   if (!excluded) throw packageRefusal("query-package-binding");
+  await root.completePackageCollection(phase);
 
   // Batching changes the acquisition schedule, not the Job's depth-first
   // ordering or digest. Use an explicit stack for deeply nested trees.

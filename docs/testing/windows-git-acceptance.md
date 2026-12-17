@@ -76,6 +76,9 @@ LocalAppData, outside the lab fixture and projection. Record exact refusals
 and their checked phase. `query-create` is the `CreateProcessW` stage.
 `query-attributes` precedes creation. Keep the twelve-case batch pending
 after a failed preflight.
+Keep the preflight's phase measurements even on refusal. Compare completed
+listing work, transferred bytes, native digest rereads and elapsed times
+as described in the [sealed-query contract](../architecture/windows-sealed-queries.md).
 
 For a payload pipe failure, use the bounded adapter record printed by the
 Node probe or the wrapped `ERR_GIT_UNAVAILABLE` cause in the stock Git case.
@@ -164,6 +167,24 @@ zero skips. Associate the same ACCEPT receipt with local issues `f47686b0`,
 production decision on this build. Keep delivery local.
 Subsequent Git observation work requires an ACCEPT receipt for the exact repair
 SHA and a new run with a separate reviewed plan based on that SHA.
+
+## Sealed-query filesystem controls
+
+These cases belong to the full [Windows filesystem anchor acceptance](native-acceptance.md#windows-filesystem-anchor-acceptance)
+invocation. Require a pass for each case and record its result in that receipt.
+
+- `Windows package slices stop before another open and retire refused listing groups`
+  and `Windows package enumeration retains a pending buffer after a wait fault`.
+- `Windows profile custody requires absence of the reserved terminal witness`,
+  `Windows package retirement rejects contradictory witness records in one batch`,
+  `Windows package retirement observes and removes terminal witnesses` and
+  `Windows package retirement requires a terminal record even when cancellation settles a rearm`.
+- `Windows package binding refuses files linked outside the watched tree`,
+  `Windows package binding refuses a transient hard link drained after listing`,
+  `Windows package retirement refuses a transient hard link outside both watched paths`,
+  `Windows package retirement refuses reparse metadata set and restored on the held Packages root`
+  and `Windows package retirement refuses overflow buffered after a clean drain`.
+  Require checked host retirement after each refusal.
 
 ## Retained released profile
 

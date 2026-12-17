@@ -9,6 +9,8 @@ const owned = {
   path: "C:\\Packages\\ours",
   volume: "0000000000000001",
   fileId: "00000000000000000000000000000002",
+  creationTime: "116444736000000000",
+  links: "1",
 };
 const phase = () => 10_000;
 
@@ -16,6 +18,8 @@ function fixture() {
   const stat = (ino, kind) => ({
     dev: 1n,
     ino,
+    nlink: 1n,
+    birthtimeNs: 0n,
     isDirectory: () => kind === "directory",
     isFile: () => kind === "file",
   });
@@ -32,11 +36,19 @@ function fixture() {
     [entry("ours", 2n, "directory"), entry("sibling", 3n, "directory")],
   ]);
   const opened = [];
-  root.guardPackageAncestry = async () => ({
-    path,
-    stats: stat(1n, "directory"),
-  });
+  const ownedDirectory = { stat: async () => stat(2n, "directory") };
+  root.openDirectory = async (name) => {
+    assert.equal(name, "ours");
+    return ownedDirectory;
+  };
+  let watching = false;
+  root.guardPackageAncestry = async (_phase, directory) => {
+    assert.equal(directory, ownedDirectory);
+    watching = true;
+    return { path, stats: stat(1n, "directory") };
+  };
   root.listPackages = async (parents, checkpoint, consume, complete) => {
+    assert.equal(watching, true);
     for (const [index, parent] of parents.entries()) {
       for (const page of parent.pages) {
         checkpoint();
@@ -56,6 +68,10 @@ function fixture() {
       opened.push(name);
       return {};
     });
+  root.completePackageCollection = async (checkpoint) => {
+    checkpoint();
+    assert.deepEqual(opened, ["sibling", "é", lone]);
+  };
   return { root, sibling, opened, lone };
 }
 

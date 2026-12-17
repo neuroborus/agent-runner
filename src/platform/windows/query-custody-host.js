@@ -1,6 +1,10 @@
 import { nativePrelude } from "./process-facts/index.js";
 import { PROJECTION_SIGNATURES } from "./query-file-binding.js";
 import {
+  QUERY_WITNESS_CUSTODY_SCRIPT,
+  QUERY_WITNESS_CUSTODY_SIGNATURES,
+} from "./query-package-fences.js";
+import {
   QUERY_RECOVERY_NATIVE_SIGNATURES,
   QUERY_RECOVERY_SCRIPT,
 } from "./query-custody-recovery-host.js";
@@ -37,6 +41,7 @@ ${nativePrelude({
     RegQueryValueExW: ["D", "H", "H", "H", "H", "H", "H"],
   },
   ntdll: {
+    ...QUERY_WITNESS_CUSTODY_SIGNATURES,
     NtQueryKey: ["D", "H", "D", "H", "D", "H"],
     NtDeleteKey: ["D", "H"],
   },
@@ -340,6 +345,8 @@ function Set-RegistryProofStage($Kind) {
   $Proof.stage = if ($Kind -ceq 'mapping-children') { 'profile-mapping' } else { 'profile-' + $Kind }
 }
 
+${QUERY_WITNESS_CUSTODY_SCRIPT}
+
 function Get-ProfileEvidence($Record, [bool]$Retain = $false) {
   $keys = [ordered]@{}
   $locations = [ordered]@{
@@ -383,6 +390,7 @@ function Get-ProfileEvidence($Record, [bool]$Retain = $false) {
     try { $folders[$leaf] = Get-Binding $call[0] $path $true }
     finally { Close-Native $call[0] }
   }
+  Assert-QueryWitnessAbsent $Held[$Local] $Record.name
   return [ordered]@{ keys = $keys; folders = $folders }
 }
 

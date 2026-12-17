@@ -163,10 +163,12 @@ function Test-QueryStorage($Token) {
       foreach ($path in $siblings) {
         if (-not (Test-SharedRegistry $path $false $true)) { return $false }
       }
-      return $true
     } finally {
       Restore-QueryThreadToken
     }
+    $Policy.stage = 'query-package-root'
+    $Policy.status = [uint32]0
+    return (Test-NativePackageRoot $Packages)
   } finally { Close-Native $duplicate }
 }
 `.trim();

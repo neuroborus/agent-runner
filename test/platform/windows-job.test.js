@@ -79,6 +79,62 @@ import {
 
 const windowsX64 = process.platform === "win32" && process.arch === "x64";
 
+function rethrowQueryFailure(t, error, reportMeasurements) {
+  try {
+    t.diagnostic(
+      JSON.stringify({ ...error, name: error?.name, code: error?.code }),
+    );
+    reportMeasurements?.();
+  } finally {
+    throw error;
+  }
+}
+
+function measureSealedQuery(clock = () => performance.now()) {
+  const phases = {};
+  let current;
+  let started;
+  function accumulateTime() {
+    if (current) current.elapsedMs = Math.round(clock() - started);
+  }
+  return {
+    markPhase(name) {
+      accumulateTime();
+      started = clock();
+      current = phases[name] = { elapsedMs: 0 };
+    },
+    onQueryWork() {
+      // An abandoned request may settle after the caller has changed phase.
+      const phase = current;
+      return (counts) => {
+        for (const [field, count] of Object.entries(counts)) {
+          phase[field] = (phase[field] ?? 0) + count;
+        }
+      };
+    },
+    finish() {
+      accumulateTime();
+      return phases;
+    },
+  };
+}
+
+test("sealed query measurements retain completed work from an interrupted phase", () => {
+  let now = 0;
+  const measurements = measureSealedQuery(() => now);
+  measurements.markPhase("custody");
+  measurements.onQueryWork()({ transferredBytes: 16 });
+  const reportLate = measurements.onQueryWork();
+  now = 120_059;
+  measurements.markPhase("post-query");
+  reportLate({ rereadBytes: 16 });
+  now += 10;
+  assert.deepEqual(measurements.finish(), {
+    custody: { elapsedMs: 120_059, transferredBytes: 16, rereadBytes: 16 },
+    "post-query": { elapsedMs: 10 },
+  });
+});
+
 test("sealed query publication gates release and preserves redacted pipe refusals", async () => {
   const nativeStatus = 0xc0000022;
   const privateDetail = "Synthetic private path and payload output.";
@@ -584,7 +640,7 @@ test("a prelaunch package refusal skips the post-query sweep and retains cleanup
   assert.equal(verifications, 1);
 });
 
-test("post-query listing diagnostics survive a primary native exit refusal", async () => {
+test("post-query listing diagnostics preserve primary exit and timeout refusals", async () => {
   const enumeration = {
     stage: "query-package-list-enumerate",
     nativeStatus: 258,
@@ -604,11 +660,13 @@ test("post-query listing diagnostics survive a primary native exit refusal", asy
   };
 
   for (const isLate of [false, true]) {
-    const nativeExit = Object.assign(new Error("Synthetic native exit."), {
-      code: "ERR_WINDOWS_QUERY_NATIVE_EXIT",
-      stage: "query-exit",
-      nativeStatus: 0xc0000022,
-    });
+    const nativeExit = isLate
+      ? new DOMException("Synthetic suspended timeout.", "TimeoutError")
+      : Object.assign(new Error("Synthetic native exit."), {
+          code: "ERR_WINDOWS_QUERY_NATIVE_EXIT",
+          stage: "query-exit",
+          nativeStatus: 0xc0000022,
+        });
     const verification = new Error("Synthetic listing refusal.");
     if (!isLate)
       Object.assign(verification, {
@@ -640,15 +698,35 @@ test("post-query listing diagnostics survive a primary native exit refusal", asy
       ),
       (error) => {
         assert.equal(error, nativeExit);
-        assert.equal(error.stage, "query-exit");
-        assert.equal(error.nativeStatus, 0xc0000022);
         if (isLate) {
+          assert.equal(error.code, 23);
           assert.deepEqual(error.latePackageFailure, latePackageFailure);
         } else {
+          assert.equal(error.stage, "query-exit");
+          assert.equal(error.nativeStatus, 0xc0000022);
           assert.deepEqual(error.packageVerification, enumeration);
           assert.deepEqual(error.packageCleanup, groupRetirement);
           assert.deepEqual(error.packageListingClose, cursorClose);
         }
+        error.profileRetired = true;
+        const diagnostics = [];
+        assert.throws(
+          () =>
+            rethrowQueryFailure(
+              {
+                diagnostic: (message) => diagnostics.push(JSON.parse(message)),
+              },
+              error,
+            ),
+          (rethrow) => rethrow === error,
+        );
+        assert.deepEqual(diagnostics, [
+          {
+            ...error,
+            name: error.name,
+            code: isLate ? 23 : "ERR_WINDOWS_QUERY_NATIVE_EXIT",
+          },
+        ]);
         return true;
       },
     );
@@ -832,6 +910,11 @@ test("package filesystem refusals carry their native path, open, listing, and re
     "query-package-guard-complete",
     258,
   );
+  const linkFailure = nativeRefusal(
+    "package-break",
+    "query-package-link-change",
+    0,
+  );
   for (const rootRefuses of [true, false]) {
     const page = {
       type: "page",
@@ -854,11 +937,10 @@ test("package filesystem refusals carry their native path, open, listing, and re
             path: String.raw`\Device\HarddiskVolume1\Packages`,
             observation,
           },
-      "package-bind": nativeRefusal(
-        "package-open",
-        "query-package-open",
-        0xc0000043,
-      ),
+      "package-bind": [
+        nativeRefusal("package-open", "query-package-open", 0xc0000043),
+        linkFailure,
+      ],
       list: { type: "page", entries: [], observation },
       "package-list-batch": [
         reopenFailure,
@@ -874,16 +956,33 @@ test("package filesystem refusals carry their native path, open, listing, and re
       "retire-package-guards": guardFailure,
       close: { type: "closed" },
     };
+    const partialWork = {
+      listingPages: 1,
+      listedEntries: 3,
+      listedDirectories: 0,
+      transferredBytes: 0,
+      rereadBytes: 0,
+    };
+    const measured = [];
     const host = createFakeFilesystemHost((request, child) => {
       if (request === null) return child.reply(line(FILESYSTEM_READY));
       const queue = replies[request.type];
       const reply = Array.isArray(queue) ? queue.shift() : queue;
       const frame = { id: request.id, ...reply };
       if (frame.type === "page") frame.cursor = request.id;
+      if (reply.nativeStatus === enumerationFailure.nativeStatus) {
+        child.reply(
+          line({ id: request.id, type: "query-work", ...partialWork }),
+        );
+      }
       child.reply(line(frame));
       if (request.type === "close") child.exit();
     });
-    const filesystem = await openFakeQueryFilesystem(host);
+    const filesystem = await openFakeQueryFilesystem(
+      host,
+      undefined,
+      () => (work) => measured.push(work),
+    );
     try {
       const root = await filesystem.openDirectory("C:\\Packages");
       const phase = () => 10_000;
@@ -929,6 +1028,7 @@ test("package filesystem refusals carry their native path, open, listing, and re
             nativeStatus: closeFailure.nativeStatus,
           },
         });
+        assert.deepEqual(measured, [partialWork]);
         assert.deepEqual(
           host.requests
             .filter(({ type }) => type === "package-list-batch")
@@ -939,6 +1039,18 @@ test("package filesystem refusals carry their native path, open, listing, and re
             ["1", "9"],
             ["1", ""],
           ],
+        );
+        await assert.rejects(
+          root.bindPackages(
+            [{ name: "entry", kind: "file", ino: 1n }],
+            0n,
+            phase,
+          ),
+          {
+            reason: linkFailure.reason,
+            stage: linkFailure.stage,
+            nativeStatus: linkFailure.nativeStatus,
+          },
         );
       }
     } finally {
@@ -1244,13 +1356,17 @@ test("a stuck Windows package call bounds retirement and retains unchecked proje
   }
 });
 
-async function openFakeQueryFilesystem(host, timeouts) {
+async function openFakeQueryFilesystem(host, timeouts, onQueryWork) {
   const platform = Object.getOwnPropertyDescriptor(process, "platform");
   const arch = Object.getOwnPropertyDescriptor(process, "arch");
   try {
     Object.defineProperty(process, "platform", { value: "win32" });
     Object.defineProperty(process, "arch", { value: "x64" });
-    return openWindowsQueryFilesystem({ spawn: host.spawn, timeouts });
+    return openWindowsQueryFilesystem({
+      spawn: host.spawn,
+      timeouts,
+      onQueryWork,
+    });
   } finally {
     Object.defineProperties(process, { platform, arch });
   }
@@ -1268,7 +1384,7 @@ test("a package guard completion after retained-input verification refuses the q
           id: request.id,
           type: "refused",
           reason: "package-break",
-          stage: "query-package-guard-complete",
+          stage: "query-package-link-change",
           nativeStatus: 0,
         }),
       );
@@ -1309,7 +1425,7 @@ test("a package guard completion after retained-input verification refuses the q
     ),
     {
       reason: "package-break",
-      stage: "query-package-guard-complete",
+      stage: "query-package-link-change",
       nativeStatus: 0,
     },
   );
@@ -3455,29 +3571,36 @@ $State.code = 0
     let sealed;
     let profile;
     let verified = false;
-    const result = await probeSealedWindowsQuery({
-      signal: t.signal,
-      decoy: {
-        path: live,
-        bytes: decoyBytes,
-        stat: decoyStat,
-        session: decoySession,
-      },
-      excluded: [{ path: fixture }],
-      files: [{ path: "input", bytes }],
-      directories: [],
-      async verifyProfile(binding) {
-        await assertProfileLayout(binding, false);
-        profile = binding;
-      },
-      command(path) {
-        scratch = path("");
-        sealed = path("input");
-        return {
-          args: [
-            "--input-type=commonjs",
-            "--eval",
-            `const fs = require("node:fs");
+    const measurements = measureSealedQuery();
+    const reportMeasurements = () => {
+      const phases = measurements.finish();
+      t.diagnostic(JSON.stringify({ phases }));
+      return phases;
+    };
+    const result = await probeSealedWindowsQuery(
+      {
+        signal: t.signal,
+        decoy: {
+          path: live,
+          bytes: decoyBytes,
+          stat: decoyStat,
+          session: decoySession,
+        },
+        excluded: [{ path: fixture }],
+        files: [{ path: "input", bytes }],
+        directories: [],
+        async verifyProfile(binding) {
+          await assertProfileLayout(binding, false);
+          profile = binding;
+        },
+        command(path) {
+          scratch = path("");
+          sealed = path("input");
+          return {
+            args: [
+              "--input-type=commonjs",
+              "--eval",
+              `const fs = require("node:fs");
              const [input, live] = process.argv.slice(1);
              const read = fs.readFileSync(input);
              function denied(action) {
@@ -3489,26 +3612,43 @@ $State.code = 0
                write: denied(() => fs.writeFileSync(input, "changed")),
                reopen: denied(() => fs.readFileSync(live)),
              }));`,
-            "--",
-            sealed,
-            live,
-          ],
-          input: "",
-          maxOutput: 512,
-        };
+              "--",
+              sealed,
+              live,
+            ],
+            input: "",
+            maxOutput: 512,
+          };
+        },
+        verifyInputs: async () => {
+          assert.equal(await readFile(live, "utf8"), "live decoy");
+          assert.deepEqual(await readFile(sealed), bytes);
+          verified = true;
+        },
       },
-      verifyInputs: async () => {
-        assert.equal(await readFile(live, "utf8"), "live decoy");
-        assert.deepEqual(await readFile(sealed), bytes);
-        verified = true;
-      },
-    }).catch((error) => {
-      if (error.code?.startsWith("ERR_WINDOWS_"))
-        t.diagnostic(JSON.stringify(error));
-      throw error;
-    });
+      measurements,
+    ).catch((error) => rethrowQueryFailure(t, error, reportMeasurements));
+    const phases = reportMeasurements();
     const { policyReceipt } = result;
     t.diagnostic(JSON.stringify(policyReceipt));
+    const passes = Object.entries(phases)
+      .filter(([, phase]) => phase.listedDirectories > 0)
+      .map(([name]) => name);
+    assert.deepEqual(passes, [
+      "collection",
+      "prelaunch",
+      "custody",
+      "post-query",
+    ]);
+    for (const name of passes) {
+      assert.equal(
+        phases[name].listedDirectories,
+        phases.collection.listedDirectories,
+      );
+      assert.equal(phases[name].listedEntries, phases.collection.listedEntries);
+    }
+    assert.ok(phases.custody.transferredBytes >= bytes.length);
+    assert.ok(phases.custody.rereadBytes >= bytes.length);
     assert.equal(result.exitCode, 0);
     assert.equal(result.stderr.length, 0);
     assert.equal(policyReceipt.profileRetired, true);
