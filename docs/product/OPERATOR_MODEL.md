@@ -647,10 +647,14 @@ rules. Public projections never expose private process proofs.
 ## Pauses, resume, and observability
 
 The runner service distinguishes an operator pause from cancellation. A pause
-retains the frozen run and its reconciled checkpoint; its null resume action
-restores any existing blocker before ordinary work can continue. Cancellation
-produces inspectable terminal `CANCELED` state and cannot be resumed. Safe
-partial workspace changes and task artifacts remain available in either case.
+retains the frozen run and its reconciled checkpoint. Ordinarily its null resume
+action restores any existing blocker before ordinary work can continue. When a
+retained Codex attempt requires cancellation, CLI and MCP preserve the settled
+pause and its provider diagnosis and direct cancellation at the inspected
+revision. An applicable stop retains its action-free reconciliation path.
+Cancellation produces inspectable terminal `CANCELED` state and cannot be
+resumed. Safe partial workspace changes and task artifacts remain available in
+either case.
 CLI shorthand captures one status revision and key, while explicit CLI and MCP
 requests require both values for repeatable automation. Exact retries replay
 their durable receipt; stale requests are never refreshed implicitly.

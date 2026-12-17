@@ -56,6 +56,7 @@ import { createRuntimeAdmission } from "../runtime/index.js";
 import {
   COMPLETED_REPORT_RETIREMENT_ACTIVITY,
   deepFreeze,
+  isTerminalForOperatorStop,
   matchesObservedInactivityExpiry,
   normalizeRunMigration,
   projectObservations,
@@ -332,6 +333,14 @@ function retainedScratchFailure({ code, failure }) {
       : { code },
     { ...terminal, retry: "terminal" },
   );
+}
+
+function assertRetainedScratchRetryAllowed(run, failure) {
+  if (failure != null && failure.restatement === undefined && !stopPending(run))
+    throw new RunnerError("The retained writable attempt cannot be retried.", {
+      code: "ERR_RETAINED_SCRATCH_RETRY_BLOCKED",
+      cause: retainedScratchFailure(failure),
+    });
 }
 
 export function createRunner(options = {}) {
@@ -3066,21 +3075,10 @@ export function createRunner(options = {}) {
     ) {
       return pauseForProjectConfiguration(run, lease);
     }
-    const scratchFailure = await runStore.loadRetainedScratchFailure?.(
-      run.runId,
+    assertRetainedScratchRetryAllowed(
+      run,
+      await runStore.loadRetainedScratchFailure?.(run.runId),
     );
-    if (
-      scratchFailure != null &&
-      scratchFailure.restatement === undefined &&
-      !stopPending(run)
-    )
-      throw new RunnerError(
-        "The retained writable attempt cannot be retried.",
-        {
-          code: "ERR_RETAINED_SCRATCH_RETRY_BLOCKED",
-          cause: retainedScratchFailure(scratchFailure),
-        },
-      );
     if (run.workspacePreparation != null) {
       // Detached readiness acknowledges durable, exclusively owned preparation;
       // it never waits for recursive capture or grants provider authority.
@@ -4302,6 +4300,34 @@ export function createRunner(options = {}) {
     });
   }
 
+  function projectRetainedScratchFailure(run, failure) {
+    if (failure == null || failure.restatement !== undefined) return {};
+    const pending = stopPending(run);
+    if (!pending && (isTerminalForOperatorStop(run) || isNonResumable(run)))
+      return {};
+    return {
+      retainedScratchFailure: {
+        providerCode: failure.code,
+        diagnosticClass: failure.failure.failureClass,
+        nextAction: pending ? "resume-stop" : "cancel",
+      },
+    };
+  }
+
+  async function executionResult(runId) {
+    if (!runStore.loadRunHistory) return result(await runStore.loadRun(runId));
+    const { run, retainedScratchFailure } = await runStore.loadRunHistory(
+      runId,
+      { stream: true },
+    );
+    return result(
+      run,
+      run.pause?.reason === "operator_paused"
+        ? projectRetainedScratchFailure(run, retainedScratchFailure)
+        : {},
+    );
+  }
+
   function requiresRunMigration(stored, compatible) {
     return (
       stored.schemaVersion !== RUN_STATE_SCHEMA_VERSION ||
@@ -4899,7 +4925,7 @@ export function createRunner(options = {}) {
         throw cause;
       }
     }
-    return result(await runStore.loadRun(created.state.runId));
+    return executionResult(created.state.runId);
   }
 
   async function resumeLeased(normalized, lease, onRecoveryStage) {
@@ -5219,7 +5245,11 @@ export function createRunner(options = {}) {
     let executionFailure = null;
     try {
       onRecoveryStage("state-recovery");
-      const inspected = await runStore.loadRun(normalized.runId);
+      const history = await runStore.loadRunHistory?.(normalized.runId, {
+        stream: true,
+      });
+      const inspected =
+        history?.run ?? (await runStore.loadRun(normalized.runId));
       if (
         normalized.expectedRevision !== null &&
         inspected.revision !== normalized.expectedRevision
@@ -5228,6 +5258,17 @@ export function createRunner(options = {}) {
           code: "ERR_RUN_REVISION_CHANGED",
         });
       }
+      // Refuse ordinary resume before recovery can restore the preserved
+      // checkpoint. Use the retained failure from the same journal snapshot.
+      if (
+        normalized.stopCheckpointRevision === null &&
+        inspected.pause?.reason === "operator_paused" &&
+        !isNonResumable(inspected)
+      )
+        assertRetainedScratchRetryAllowed(
+          inspected,
+          history?.retainedScratchFailure,
+        );
       if (normalized.dispatch !== null)
         await runStore.recordRecoveryDispatch(lease, normalized.dispatch);
       await resumeLeased(normalized, lease, onRecoveryStage);
@@ -5275,7 +5316,7 @@ export function createRunner(options = {}) {
         throw cause;
       }
     }
-    return result(await runStore.loadRun(normalized.runId));
+    return executionResult(normalized.runId);
   }
 
   async function status(runId, { observe = false } = {}) {
@@ -5291,19 +5332,10 @@ export function createRunner(options = {}) {
       allowMigration: true,
     });
     await pipeline.prepareRecovery?.(run, history);
-    const failure = history.retainedScratchFailure;
-    const retainedFailure =
-      failure != null &&
-      failure.restatement === undefined &&
-      !isNonResumable(run)
-        ? {
-            retainedScratchFailure: {
-              providerCode: failure.code,
-              diagnosticClass: failure.failure.failureClass,
-              nextAction: stopPending(run) ? "resume-stop" : "cancel",
-            },
-          }
-        : {};
+    const retainedFailure = projectRetainedScratchFailure(
+      run,
+      history.retainedScratchFailure,
+    );
     const retainedLease = retainedRunLeases.get(runId);
     const codexStorage =
       run.executionResource?.commandIdentity === CODEX_STORAGE_IDENTITY;

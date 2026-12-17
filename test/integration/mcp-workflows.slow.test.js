@@ -11,6 +11,7 @@ import {
   createMcpControlPlane,
   createRunStore,
   createWorkspaceService,
+  main,
 } from "../../src/index.js";
 import {
   CODEX_STORAGE_IDENTITY,
@@ -47,6 +48,39 @@ const nativeLoss = (diagnosticClass = "app_server_unexpected_close") =>
     diagnosticClass,
     ambiguous: true,
   });
+
+const retainedOverload = () =>
+  new CodexAdapterError("Private overload detail.", {
+    code: "ERR_CODEX_TURN_FAILED",
+    diagnosticClass: "turn_server_overloaded",
+    availabilityReason: "temporarily_overloaded",
+    recoverable: true,
+  });
+
+async function retainedScratchCli(runner, args, expectedExit, expectedError) {
+  let output = "";
+  let errors = "";
+  assert.equal(
+    await main(args, {
+      runner,
+      stdout: {
+        write(chunk) {
+          output += chunk;
+        },
+      },
+      stderr: {
+        write(chunk) {
+          errors += chunk;
+        },
+      },
+    }),
+    expectedExit,
+    errors,
+  );
+  if (expectedError === undefined) assert.equal(errors, "");
+  else assert.match(errors, expectedError);
+  return output;
+}
 
 async function retainScratch(request, failure) {
   const id = "11111111-1111-4111-8111-111111111111";
@@ -90,22 +124,36 @@ async function retainScratch(request, failure) {
   });
 }
 
-test("polishing preserves a retained post-start overload without a writable retry after restart", async (t) => {
+async function retainedScratchCheckpoint(t, pauseVia) {
   const paths = await fixture(t, { plan: null });
   const content = join(paths.projectPath, "candidate.js");
   await writeFile(content, "export const value = 1;\n");
+  const head = await gitOutput(paths.projectPath, ["rev-parse", "HEAD"]);
   const store = createRunStore({ stateRoot: paths.stateRoot });
   const delegate = createBackend("codex");
-  const overload = new CodexAdapterError("Private overload detail.", {
-    code: "ERR_CODEX_TURN_FAILED",
-    diagnosticClass: "turn_server_overloaded",
-    availabilityReason: "temporarily_overloaded",
-    recoverable: true,
-  });
+  const overload = retainedOverload();
   const { code, failure } = normalizeAdapterFailure("codex", overload);
   let writes = 0;
   let retrySchedules = 0;
   let failedPublications = 0;
+  let runId;
+  let pauseRequest;
+  let pauseReceipt;
+  async function requestPause() {
+    const saved = await store.loadRun(runId);
+    assert.equal(saved.executionResource, null);
+    assert.deepEqual(await store.loadRetainedScratchFailure(runId), {
+      code,
+      failure,
+    });
+    pauseRequest = {
+      runId,
+      expectedRevision: saved.revision,
+      kind: "pause_requested",
+      idempotencyKey: "pause-retained-failure",
+    };
+    pauseReceipt = await store.requestOperatorStop(pauseRequest);
+  }
   const warm = runnerFor(
     paths,
     {
@@ -117,6 +165,10 @@ test("polishing preserves a retained post-start overload without a writable retr
           assert.equal(++writes, 1);
           await writeFile(content, "export const value = 2;\n");
           await retainScratch(request, { code, failure });
+          if (pauseVia === "run") {
+            [runId] = await readdir(join(paths.stateRoot, "runs"));
+            await requestPause();
+          }
           throw overload;
         },
       },
@@ -131,7 +183,10 @@ test("polishing preserves a retained post-start overload without a writable retr
           );
         },
         transitionRun(lease, patch, options, guard) {
-          if (patch.pipelineState?.workflowState === "FAILED") {
+          if (
+            pauseVia !== "run" &&
+            patch.pipelineState?.workflowState === "FAILED"
+          ) {
             failedPublications++;
             throw new Error("Synthetic loss before terminal publication.");
           }
@@ -140,20 +195,35 @@ test("polishing preserves a retained post-start overload without a writable retr
       },
     },
   );
-  const {
-    run: { runId },
-  } = await warm.create({
-    pipelineId: "polishing",
-    projectPath: paths.projectPath,
-    taskPath: paths.taskPath,
-  });
-  const terminal = {
-    code,
-    diagnosticClass: failure.failureClass,
-    recoverable: false,
-  };
-  await assert.rejects(warm.resume({ runId }), terminal);
-  assert.equal(failedPublications, 1);
+  let foregroundOutput;
+  if (pauseVia === "run") {
+    foregroundOutput = await retainedScratchCli(
+      warm,
+      [
+        "run",
+        "polishing",
+        "--project",
+        paths.projectPath,
+        "--task",
+        paths.taskPath,
+      ],
+      2,
+    );
+  } else {
+    ({
+      run: { runId },
+    } = await warm.create({
+      pipelineId: "polishing",
+      projectPath: paths.projectPath,
+      taskPath: paths.taskPath,
+    }));
+    await assert.rejects(warm.resume({ runId }), {
+      code,
+      diagnosticClass: failure.failureClass,
+      recoverable: false,
+    });
+    assert.equal(failedPublications, 1);
+  }
   assert.equal(retrySchedules, 0);
 
   const replacement = createRunStore({ stateRoot: paths.stateRoot });
@@ -170,12 +240,24 @@ test("polishing preserves a retained post-start overload without a writable retr
     { runStore: replacement },
   );
   const blocked = "ERR_RETAINED_SCRATCH_RETRY_BLOCKED";
-  await assert.rejects(cold.resume({ runId }), { code: blocked });
   const control = createMcpControlPlane({
     runner: cold,
     runStore: replacement,
     launchRun: assert.fail,
   });
+  if (pauseVia === "resume") {
+    await requestPause();
+    const pending = await control.runStatus({ runId });
+    assert.equal(pending.stop.state, "applicable");
+    assert.equal(pending.retainedScratchFailure.nextAction, "resume-stop");
+    foregroundOutput = await retainedScratchCli(
+      cold,
+      ["resume", "--run", runId],
+      2,
+    );
+  } else if (pauseVia === null) {
+    await assert.rejects(cold.resume({ runId }), { code: blocked });
+  }
   const status = await control.runStatus({ runId });
   const diagnosis = {
     providerCode: code,
@@ -189,6 +271,56 @@ test("polishing preserves a retained post-start overload without a writable retr
     timeoutMs: 0,
   });
   assert.equal(waited.timedOut, false);
+  assert.equal(waited.revision, status.revision);
+  assert.deepEqual(waited.retainedScratchFailure, diagnosis);
+  const cancellation = `Cancel the open checkpoint at revision ${status.revision}.`;
+  const statusOutput = await retainedScratchCli(
+    cold,
+    ["status", "--run", runId],
+    0,
+  );
+  assert.ok(statusOutput.includes(cancellation));
+  if (pauseVia !== null) {
+    for (const output of [foregroundOutput, statusOutput]) {
+      assert.match(output, /Pause: operator_paused/u);
+      assert.match(output, /Stop settlement: quiescent/u);
+      assert.ok(output.includes(`(${code}, ${diagnosis.diagnosticClass})`));
+      assert.ok(output.includes(cancellation));
+      assert.doesNotMatch(output, /\bresume\b|Private overload detail/iu);
+    }
+    for (const projection of [status, waited]) {
+      assert.equal(projection.status, "WAITING_FOR_USER");
+      assert.equal(projection.stop.state, "settled");
+      assert.equal(projection.stop.settlement.kind, "quiescent");
+      assert.equal(projection.pause.reason, "operator_paused");
+      assert.deepEqual(projection.pause.nextActions, []);
+      assert.ok(projection.pause.explanation.includes(cancellation));
+      assert.doesNotMatch(
+        JSON.stringify(projection.pause),
+        /\bresume\b|Private overload detail/iu,
+      );
+    }
+    assert.deepEqual(
+      await store.requestOperatorStop(pauseRequest),
+      pauseReceipt,
+    );
+    const { pause } = await replacement.loadRun(runId);
+    await retainedScratchCli(
+      cold,
+      [
+        "resume",
+        "--run",
+        runId,
+        "--expected-revision",
+        String(status.revision),
+      ],
+      1,
+      /ERR_RETAINED_SCRATCH_RETRY_BLOCKED/u,
+    );
+    const rejected = await replacement.loadRun(runId);
+    assert.equal(rejected.revision, status.revision);
+    assert.deepEqual(rejected.pause, pause);
+  }
   const resume = {
     runId,
     action: null,
@@ -210,24 +342,185 @@ test("polishing preserves a retained post-start overload without a writable retr
   assert.equal(intent.status, "intent");
   assert.equal(intent.context.dispatch, undefined);
   assert.equal((await replacement.loadRun(runId)).revision, status.revision);
+  const git = createGitService();
+  const workspace = { projectPath: paths.projectPath };
+  const fingerprint = await git.contentFingerprint(workspace);
   const stop = detached(cold);
   const stopControl = createMcpControlPlane({
     runner: cold,
     runStore: replacement,
     launchRun: stop.launchRun,
   });
-  try {
-    await stopControl.runCancel({
+  const cancel = {
+    runId,
+    expectedRevision: status.revision,
+    idempotencyKey: "cancel-retained-failure",
+  };
+  // Observe durable admission before the detached owner can settle it.
+  const accepted =
+    pauseVia === "resume"
+      ? await replacement.requestOperatorStop({
+          ...cancel,
+          kind: "cancel_requested",
+        })
+      : null;
+  if (accepted !== null) {
+    const pending = await control.runStatus({ runId });
+    const pendingWait = await control.runWait({
       runId,
-      expectedRevision: status.revision,
-      idempotencyKey: "cancel-retained-failure",
+      cursor: pending.revision,
+      timeoutMs: 0,
     });
+    const reconciliation = `Resume without an action at revision ${pending.revision} to reconcile the pending stop.`;
+    assert.equal(pending.revision, accepted.revision);
+    assert.equal(pendingWait.timedOut, false);
+    for (const projection of [pending, pendingWait]) {
+      assert.equal(projection.status, "WAITING_FOR_USER");
+      assert.equal(projection.stop.kind, "cancel_requested");
+      assert.equal(projection.stop.state, "applicable");
+      assert.equal(projection.pause.reason, "operator_paused");
+      assert.deepEqual(projection.pause.nextActions, []);
+      assert.ok(projection.pause.explanation.includes(reconciliation));
+      assert.deepEqual(projection.retainedScratchFailure, {
+        ...diagnosis,
+        nextAction: "resume-stop",
+      });
+    }
+    const pendingOutput = await retainedScratchCli(
+      cold,
+      ["status", "--run", runId],
+      0,
+    );
+    assert.ok(pendingOutput.includes(reconciliation));
+    assert.doesNotMatch(
+      pendingOutput,
+      /Retry with: agent-run resume|Cancel the open checkpoint/u,
+    );
+  }
+  let cancelReceipt;
+  try {
+    cancelReceipt = await stopControl.runCancel(cancel);
   } finally {
     await stop.settle();
   }
-  assert.equal((await stopControl.runStatus({ runId })).status, "CANCELED");
+  if (accepted !== null) assert.deepEqual(cancelReceipt, accepted);
+  assert.deepEqual(await stopControl.runCancel(cancel), cancelReceipt);
+  const canceled = await stopControl.runStatus({ runId });
+  const canceledWait = await stopControl.runWait({
+    runId,
+    cursor: canceled.revision,
+    timeoutMs: 0,
+  });
+  assert.equal(canceledWait.timedOut, false);
+  for (const projection of [canceled, canceledWait]) {
+    assert.equal(projection.status, "CANCELED");
+    assert.equal(projection.stop.state, "settled");
+    assert.deepEqual(projection.pause.nextActions, []);
+    assert.equal(projection.retainedScratchFailure, undefined);
+  }
+  const canceledOutput = await retainedScratchCli(
+    cold,
+    ["status", "--run", runId],
+    0,
+  );
+  assert.match(canceledOutput, /Pause: operator_canceled/u);
+  assert.doesNotMatch(canceledOutput, /Cancel the open checkpoint/u);
+  assert.deepEqual(await replacement.loadRetainedScratchFailure(runId), {
+    code,
+    failure,
+  });
   assert.equal(writes, 1);
+  assert.equal(await gitOutput(paths.projectPath, ["rev-parse", "HEAD"]), head);
+  assert.equal(await git.contentFingerprint(workspace), fingerprint);
   assert.equal(await readFile(content, "utf8"), "export const value = 2;\n");
+}
+
+for (const [pauseVia, checkpoint] of [
+  [null, "after restart"],
+  ["resume", "after action-free CLI stop recovery"],
+  ["run", "during a foreground CLI pause"],
+]) {
+  test(`polishing preserves a retained post-start overload without a writable retry ${checkpoint}`, (t) =>
+    retainedScratchCheckpoint(t, pauseVia));
+}
+
+test("terminal plan execution with retained scratch offers no cancellation", async (t) => {
+  const paths = await fixture(t);
+  const store = createRunStore({ stateRoot: paths.stateRoot });
+  const delegate = createExecutionAdapter();
+  const overload = retainedOverload();
+  const { code, failure } = normalizeAdapterFailure("codex", overload);
+  const warm = runnerFor(
+    paths,
+    {
+      codex: {
+        ...delegate,
+        async run(request) {
+          assert.notEqual(request.access, "local-commit");
+          if (request.schema !== FINALIZATION_SCHEMA)
+            return delegate.run(request);
+          assert.equal(request.access, "workspace-write");
+          await retainScratch(request, { code, failure });
+          throw overload;
+        },
+      },
+    },
+    { runStore: store },
+  );
+  const {
+    run: { runId },
+  } = await warm.create({
+    pipelineId: "plan-execution",
+    projectPath: paths.projectPath,
+    taskPath: paths.taskPath,
+  });
+  await assert.rejects(warm.resume({ runId }), {
+    code,
+    diagnosticClass: failure.failureClass,
+    recoverable: false,
+  });
+
+  const replacement = createRunStore({ stateRoot: paths.stateRoot });
+  const cold = runnerFor(
+    paths,
+    { codex: { probe: assert.fail, run: assert.fail } },
+    { runStore: replacement },
+  );
+  assert.deepEqual(await replacement.loadRetainedScratchFailure(runId), {
+    code,
+    failure,
+  });
+  const control = createMcpControlPlane({
+    runner: cold,
+    runStore: replacement,
+    launchRun: assert.fail,
+  });
+  const status = await control.runStatus({ runId });
+  assert.equal(status.status, "FAILED");
+  await assert.rejects(
+    control.runCancel({
+      runId,
+      expectedRevision: status.revision,
+      idempotencyKey: "cancel-terminal-retained-failure",
+    }),
+    { code: "ERR_RUN_TERMINAL" },
+  );
+  const waited = await control.runWait({
+    runId,
+    cursor: status.revision,
+    timeoutMs: 0,
+  });
+  assert.equal(waited.timedOut, false);
+  assert.equal(waited.revision, status.revision);
+  assert.equal(waited.status, "FAILED");
+  assert.equal(status.retainedScratchFailure, undefined);
+  assert.equal(waited.retainedScratchFailure, undefined);
+  const output = await retainedScratchCli(cold, ["status", "--run", runId], 0);
+  assert.match(output, /State: FAILED/u);
+  assert.doesNotMatch(
+    output,
+    /Cancel the open checkpoint|Private overload detail/u,
+  );
 });
 
 test("plan execution restates a retained malformed result read-only after restart", async (t) => {

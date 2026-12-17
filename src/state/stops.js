@@ -8,10 +8,11 @@ import {
   writableTurnLossAttempt,
 } from "./observations.js";
 import {
-  resolveCommitBoundary,
   assertRunCanAdvance,
   hasExecutionCustody,
   hasSnapshotRaceBlocker,
+  isTerminalForOperatorStop,
+  resolveCommitBoundary,
   retainsCustodyWithRaceBlocker,
   stopIsPending,
 } from "./stop-policy.js";
@@ -31,7 +32,6 @@ const KINDS = new Map([
   ["pause_requested", "run_pause"],
   ["cancel_requested", "run_cancel"],
 ]);
-const TERMINAL_STATES = new Set(["DONE", "FAILED", "CANCELED"]);
 
 function reject(message, code) {
   throw new RunStoreError(message, { code });
@@ -206,11 +206,7 @@ export function createStopService({
             return receipt(runId, event.state.stopRequest);
         }
         const current = snapshot.state;
-        if (
-          TERMINAL_STATES.has(current.pipelineState.workflowState) ||
-          (current.stopRequest?.kind === "cancel_requested" &&
-            !stopIsPending(current))
-        ) {
+        if (isTerminalForOperatorStop(current)) {
           reject(
             "Terminal runs do not accept new stop requests.",
             "ERR_RUN_TERMINAL",

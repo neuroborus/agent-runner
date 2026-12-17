@@ -31,6 +31,7 @@ import {
 import {
   createRunner,
   pipelineRequiresWorktreeLease,
+  projectOperatorPause,
 } from "../runner/index.js";
 import {
   projectAvailabilityRetry,
@@ -598,7 +599,11 @@ function statusProjection(
   const pipeline = getPipeline(run.pipelineId);
   const status = pipeline.projections.status(run);
   const clarification = pipeline.projections.clarification(run);
-  const pause = pipeline.projections.pause(run);
+  const pause = projectOperatorPause(
+    pipeline.projections.pause(run),
+    retainedScratchFailure,
+    run.revision,
+  );
   return {
     runId: run.runId,
     pipelineId: run.pipelineId,

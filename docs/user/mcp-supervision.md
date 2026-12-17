@@ -105,8 +105,14 @@ are rejected.
 
 Use `run_pause` or `run_cancel` with `expectedRevision` from the inspected
 status or wait result and a unique `idempotencyKey`. A pause preserves the
-reconciled checkpoint for an action-free resume; cancellation reaches terminal
-`CANCELED` and cannot be revived. Exact retries use the same arguments and key.
+reconciled checkpoint and ordinarily offers action-free resume. When a settled
+pause has `retainedScratchFailure.nextAction` set to `cancel`, status and wait
+preserve the pause and direct `run_cancel` at the inspected revision. Once
+cancellation is accepted, the pause remains visible until settlement.
+The `resume-stop` action refers to the action-free reconciliation described
+above. The pause offers no checkpoint restoration during that interval.
+Cancellation reaches terminal `CANCELED` and cannot be revived. Exact retries
+use the same arguments and key.
 Older or conflicting requests fail instead of silently adopting a newer
 revision. The optional `timing` field accepts `immediate` (the default) or
 `after-current-commit` under the same execution-only rules as the CLI. Omitted

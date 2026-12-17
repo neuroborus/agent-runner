@@ -32,14 +32,17 @@ PIDs. Shared-host discovery cannot prove absence against arbitrary same-user
 processes hiding all ancestry and token evidence; see the
 [safety contract](../../../docs/product/SAFETY_MODEL.md#inputs-artifacts-and-state).
 
-A completed operator pause uses `WAITING_FOR_USER`, `operator_paused`, and a
-null resume action. Its private checkpoint preserves the reconciled workflow
-position, logical turn, and preceding pause. Resuming an already paused
-checkpoint restores its blockers and pending editor authorization without
-consuming them. Session reconstruction uses frozen roles, mode, settings, and
-source lineage; an interrupted role does not refork its source. `CANCELED` is
-terminal and inspectable, and every resume path rejects it. A settled pause
-accepts only a fresh cancellation at its current revision; until reconciliation
+A completed operator pause uses `WAITING_FOR_USER` and `operator_paused`.
+It ordinarily offers a null resume action. The
+[run lifecycle](../../../docs/architecture/run-lifecycle.md#run-lifecycle)
+defines the cancel-only retained-attempt exception. The private checkpoint
+preserves the reconciled workflow position, logical turn, and preceding pause.
+When offered, resume restores the paused checkpoint's blockers and pending
+editor authorization without consuming them. Session reconstruction uses
+frozen roles, mode, settings, and source lineage. An interrupted role does not
+refork its source. `CANCELED` is terminal and inspectable, and every resume path
+rejects it. A settled pause accepts only a fresh cancellation at its current
+revision. Until reconciliation,
 validation accepts that pending cancellation over the preserved pause checkpoint,
 which reconciliation wraps once as `operator_canceled` without provider work.
 

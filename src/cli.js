@@ -18,7 +18,11 @@ import {
   listPipelines,
   resolveStopBoundary,
 } from "./pipeline-registry.js";
-import { createRunner, parseSourceSession } from "./runner/index.js";
+import {
+  createRunner,
+  parseSourceSession,
+  projectOperatorPause,
+} from "./runner/index.js";
 import { createRuntimeAdmission } from "./runtime/index.js";
 import { createUpdateService, isUpdateVersion } from "./update/index.js";
 import {
@@ -362,7 +366,11 @@ function runSummary({
   const pipeline = getPipeline(run.pipelineId);
   const status = pipeline.projections.status(run);
   const clarification = pipeline.projections.clarification(run);
-  const pause = pipeline.projections.pause(run);
+  const pause = projectOperatorPause(
+    pipeline.projections.pause(run),
+    retainedScratchFailure,
+    run.revision,
+  );
   const lines = [
     `Run: ${run.runId}`,
     `Pipeline: ${run.pipelineId}`,
@@ -396,10 +404,13 @@ function runSummary({
       retainedScratchFailure;
     lines.push(
       `Retained Codex attempt cannot retry (${providerCode}, ${diagnosticClass}).`,
-      nextAction === "cancel"
-        ? "Cancel the open checkpoint."
-        : "Resume the same run without an action to reconcile the pending stop.",
     );
+    if (pause?.reason !== "operator_paused")
+      lines.push(
+        nextAction === "cancel"
+          ? `Cancel the open checkpoint at revision ${run.revision}.`
+          : "Resume the same run without an action to reconcile the pending stop.",
+      );
   }
   const stop = projectOperatorStop(run);
   if (stop !== null) {

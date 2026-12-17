@@ -88,10 +88,11 @@ states establish the decision before more provider work and use the existing
 read-only validation migration before writable work when their prior inventory
 cannot prove the new contract.
 
-The private `src/state/stop-policy.js` owns three distinct decisions: whether a
-request awaits reconciliation, whether that request blocks execution, and
-whether unresolved stop accounting or a recorded execution process retains
-ownership. Immediate requests block execution. Deferred requests retain ownership
+The state stop policy identifies terminal runs for request acceptance and
+public offers. It also owns whether a request awaits
+reconciliation, whether it blocks execution, and whether unresolved stop
+accounting or a recorded execution process retains ownership. Immediate
+requests block execution. Deferred requests retain ownership
 while allowing progress within their immutable target. The runner monitor keeps
 watching for immediate cancellation supersession without aborting deferred work.
 Envelope validation owns

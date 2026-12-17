@@ -14,6 +14,15 @@ export function stopIsPending(state) {
   );
 }
 
+export function isTerminalForOperatorStop(state) {
+  return (
+    ["DONE", "FAILED", "CANCELED"].includes(
+      state.pipelineState.workflowState,
+    ) ||
+    (state.stopRequest?.kind === "cancel_requested" && !stopIsPending(state))
+  );
+}
+
 export function resolveCommitBoundary(state, resolver) {
   const boundary =
     typeof resolver === "function"

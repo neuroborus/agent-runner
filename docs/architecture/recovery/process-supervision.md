@@ -170,11 +170,14 @@ can obtain a new authorization; uncertain or begun effects remain verification-o
 Provider error redaction retains that runner-owned pre-effect stop proof while
 discarding native error wrappers; unrelated rejections remain blockers.
 
-Reconciliation produces `WAITING_FOR_USER` with `operator_paused` and an
-explicit null resume action, or terminal `CANCELED`. A bounded private
-`operatorResume` record retains the reconciled workflow position, active-turn
-reconstruction marker, and any preceding pause. Null resume restores an existing
-pause without consuming its editor authorization or bypassing its blockers.
+Reconciliation produces `WAITING_FOR_USER` with `operator_paused`, or terminal
+`CANCELED`. A settled pause ordinarily offers an explicit null resume action.
+A [cancel-only retained attempt](../run-lifecycle.md#run-lifecycle) withdraws
+that action from public output. An applicable stop retains its action-free
+reconciliation path. A bounded private `operatorResume` record retains the
+reconciled workflow position, active-turn reconstruction marker, and any
+preceding pause. When offered, null resume restores an existing pause without
+consuming its editor authorization or bypassing its blockers.
 Otherwise it reconstructs the preserved logical role from frozen configuration
 and session lineage only after reacquiring any required worktree lease.
 Invalidated content returns through the pipeline's

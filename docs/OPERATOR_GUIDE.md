@@ -415,15 +415,15 @@ operational acceptance (`docs/product/SAFETY_MODEL.md#ownership-repair-operation
 before dependent work.
 
 Stop with `agent-run pause --run <run-id>` or `agent-run cancel --run <run-id>`.
-Shorthand binds one status revision to a new key. Automation passes both
-`--expected-revision` and `--idempotency-key`; MCP uses `run_pause`/`run_cancel`
-alike. Retry exact values; stale requests are never refreshed. A pause resumes
-or cancels with a fresh status revision and key; cancellation is terminal and
-old intents cannot revive it. Requests survive disconnect/owner loss. Follow
-status/wait while the owner or detached same-run continuation reconciles them.
-MCP waits for durable settlement or correlated child exit, not transient lease
-acquisition. Exit before settlement retains applicable, retryable recovery,
-including the distinct runtime-version-skew restart path.
+Shorthand binds the status revision to a fresh key. Automation supplies both
+`--expected-revision` and `--idempotency-key`, as with MCP `run_pause`/`run_cancel`.
+Replay exact requests. Stale revisions fail. Follow the settled pause's offered
+actions, including [cancel-only recovery](user/provider-recovery.md#codex-writable-scratch-custody)
+at the inspected revision with a fresh key. Cancellation is terminal even on
+intent replay. Stops survive disconnect and owner loss. Follow status or wait
+for durable settlement or correlated child exit. Lease acquisition alone does
+not settle a stop. Applicable stops retain action-free reconciliation,
+including the runtime-version-skew restart path.
 
 Add `--timing after-current-commit` to CLI pause/cancel, or
 `timing: "after-current-commit"` to MCP `run_pause`/`run_cancel`, to stop after
@@ -431,11 +431,11 @@ the selected execution step. Omission and explicit `immediate` are equivalent.
 Authoring, polishing, clarification/bootstrap, and checkpoints without a
 selected step reject deferred timing; terminal runs reject new stops. Suspended
 execution steps are eligible.
-For a deferred request, supervise its durable target instead of starting another owner. A
-successful target commit and stop outcome are recorded together; a blocked or
-interrupted target stops at its reconciled checkpoint without extra work. Resume
-restores any underlying blocker. A pause after the final commit resumes directly
-to `DONE`; cancellation preserves all completed commits.
+Supervise the deferred target under its existing owner. Runner records a
+successful target commit and stop together. A blocked or interrupted target
+stops at its reconciled checkpoint without extra work. When offered, resume
+restores any blocker or goes straight to `DONE` after the final commit.
+Cancellation preserves all completed commits.
 
 An immediate cancel can supersede a pending deferred pause. A deferred cancel
 cannot postpone an earlier immediate pause: inspect both effective and

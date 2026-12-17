@@ -41,6 +41,20 @@ reconciliation or effect verification still requires the worktree lease.
 `resume` recovers the durable event history and reconstructs the same
 runtime from persisted state without reloading either configuration source or
 requiring a live native session. `status` remains lock-free.
+
+Status derives the checkpoint and any bounded retained-scratch diagnosis from
+the same journal snapshot. Foreground `run` and `resume` use the
+same diagnosis when returning an operator pause. At `operator_paused`, CLI
+summaries and MCP status and wait withdraw the descriptor's checkpoint
+restoration offer for both retained-scratch actions. They direct cancellation
+at the inspected revision for `cancel` and action-free stop reconciliation
+for `resume-stop`, preserving the pause reason, stop projection, and bounded
+provider diagnosis. Under the run lease, ordinary resume fails before restoring
+a cancellation-only checkpoint. The state service's terminal-stop policy also
+governs fresh cancellation offers. Terminal runs retain the private journal
+evidence. An applicable stop retains its separately bound reconciliation path,
+and an eligible read-only restatement retains its existing recovery path.
+
 An optional descriptor-owned `workflow.nonResumableStates` list prevents further
 preparation, provider probing or workflow invocation at those states. Runner
 returns only after ordinary owned-process, resource and observation retirement;

@@ -48,10 +48,12 @@ owns witness validation.
 
 If the journal already rules out continuation of an open retained Codex
 attempt, `run_status` and `run_wait` expose the bounded provider diagnosis and
-the cancellation action. An exact-key replay preserves any acknowledged
-receipt. An incomplete dispatch reports `ERR_RETAINED_SCRATCH_RETRY_BLOCKED`
-without launching a replacement for the failed work. An applicable stop can
-still use its separately bound reconciliation path.
+direct cancellation at the inspected revision. For a settled operator pause,
+they preserve the pause and settlement and withdraw the descriptor's resume
+offer. An exact-key replay preserves any acknowledged receipt. An incomplete
+dispatch reports `ERR_RETAINED_SCRATCH_RETRY_BLOCKED` without launching a
+replacement for the failed work. An applicable stop can still use its
+separately bound reconciliation path.
 
 ## Ownership and stop reconciliation
 

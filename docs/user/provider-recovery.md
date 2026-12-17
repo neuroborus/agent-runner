@@ -61,10 +61,15 @@ signals unresolved custody.
 
 If the retained attempt failed after it could have written, Runner keeps its
 bounded provider diagnosis and prevents writable replay. Plan execution can
-still use its existing read-only result restatement for malformed output. When
-terminal publication was interrupted and no continuation is available, CLI
-status and MCP `run_status` expose the diagnosis and offer cancellation at the
-inspected revision. Replaying a detached resume key cannot retry that work.
+still use its existing read-only result restatement for malformed output.
+Cancel an open checkpoint only when CLI `status` or MCP `run_status` or
+`run_wait` offers cancellation. Use the inspected revision and a fresh key.
+For a settled cancellation-only pause, those views and foreground CLI `run`
+and `resume` summaries preserve the pause and diagnosis and withdraw the
+resume offer. Terminal runs retain the diagnosis in the journal and reject
+new stop requests. An applicable stop still permits action-free reconciliation
+under its existing ownership rules. Exact stop retries replay the original
+receipt. Replaying a detached resume key cannot retry the retained work.
 
 CLI status and MCP `run_status` report active scratch allocation and
 settlement under a verified live execution owner, even between subprocesses.

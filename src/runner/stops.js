@@ -25,6 +25,23 @@ export function stopPending(run) {
   );
 }
 
+export function projectOperatorPause(pause, retainedScratchFailure, revision) {
+  const nextAction = retainedScratchFailure?.nextAction;
+  if (
+    pause?.reason !== "operator_paused" ||
+    (nextAction !== "cancel" && nextAction !== "resume-stop")
+  )
+    return pause;
+  return Object.freeze({
+    ...pause,
+    explanation:
+      nextAction === "cancel"
+        ? `The operator paused this run. Cancel the open checkpoint at revision ${revision}.`
+        : `The operator paused this run. Resume without an action at revision ${revision} to reconcile the pending stop.`,
+    nextActions: Object.freeze([]),
+  });
+}
+
 function stopImmediately(run) {
   return (
     stopPending(run) &&

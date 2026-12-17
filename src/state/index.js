@@ -19,6 +19,7 @@ export {
   projectLaunchRecovery,
 } from "./launch-recovery.js";
 export { projectOperatorStop } from "./stop-projection.js";
+export { isTerminalForOperatorStop } from "./stop-policy.js";
 export { projectObservations, observationActivity } from "./observations.js";
 export {
   CONFIGURATION_REFUSAL_ACTIVITY,
