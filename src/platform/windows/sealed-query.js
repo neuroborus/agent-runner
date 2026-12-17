@@ -19,15 +19,64 @@ function unavailable() {
 
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
-async function collectOutput(stream, limit) {
+async function collectOutput(stream, limit, failures) {
   let total = 0;
   const chunks = [];
-  for await (const chunk of stream) {
-    total += chunk.length;
-    if (total > limit) throw unavailable();
-    chunks.push(chunk);
+  try {
+    for await (const chunk of stream) {
+      total += chunk.length;
+      if (total > limit) {
+        failures.outputLimit ??= unavailable();
+        break;
+      }
+      chunks.push(chunk);
+    }
+  } catch {
+    if (total <= limit) throw failures.transport;
   }
+  if (total > limit) throw failures.outputLimit;
   return Buffer.concat(chunks, total);
+}
+
+function inputCompletion(stdin, transportFailure) {
+  const { promise, resolve, reject } = Promise.withResolvers();
+  const failed = () => reject(transportFailure);
+  stdin.on("error", failed);
+  stdin.once("close", failed);
+  stdin.once("finish", () => {
+    resolve();
+    stdin.destroy();
+  });
+  if (stdin.destroyed || stdin.errored) failed();
+  promise.catch(() => {});
+  return promise;
+}
+
+function queryTransportFailure(receipt, primary) {
+  const { resume, activeProcesses, totalProcesses } = receipt;
+  const exitedBeforeStop = primary?.exitedBeforeStop === true;
+  const nativeStatus = primary?.exitCode;
+  const hasNativeExit =
+    resume === "resumed" &&
+    totalProcesses === 1 &&
+    exitedBeforeStop &&
+    Number.isInteger(nativeStatus) &&
+    nativeStatus > 0 &&
+    nativeStatus <= 0xffffffff;
+  return Object.assign(
+    new Error(
+      hasNativeExit
+        ? "The Windows sealed query payload exited with a native failure."
+        : "A Windows sealed query payload pipe failed.",
+    ),
+    {
+      code: hasNativeExit
+        ? "ERR_WINDOWS_QUERY_NATIVE_EXIT"
+        : "ERR_WINDOWS_QUERY_TRANSPORT",
+      ...(hasNativeExit ? { nativeStatus } : {}),
+      custody: { resume, activeProcesses, totalProcesses, exitedBeforeStop },
+    },
+  );
 }
 
 function restrictingSid() {
@@ -51,17 +100,18 @@ function isJobSetupFailure(cause) {
   return provedNoJobPayload(cause) || cause?.code === "ERR_WINDOWS_JOB_SETUP";
 }
 
-async function runJob(
+// Owns the suspended Job and its payload pipes from launch through retirement.
+export async function runJob(
   executable,
   args,
   options,
-  { input, maxOutput, signal, verify, custody },
+  { input, maxOutput, signal, verify, custody, launch = launchJobProcess },
 ) {
   signal?.throwIfAborted();
   custody.uncertain = true;
   let job;
   try {
-    job = await launchJobProcess(executable, args, options);
+    job = await launch(executable, args, options);
   } catch (cause) {
     if (isJobSetupFailure(cause)) {
       try {
@@ -77,38 +127,50 @@ async function runJob(
   }
 
   const { stdin, stdout, stderr } = job.streams;
-  const transport = Promise.withResolvers();
-  transport.promise.catch(() => {});
-  stdin.on("error", transport.reject);
-  const output = Promise.all([
-    collectOutput(stdout, maxOutput),
-    collectOutput(stderr, 8192),
+  const failures = { transport: new Error(), outputLimit: null };
+  const published = inputCompletion(stdin, failures.transport);
+  const completed = Promise.all([
+    collectOutput(stdout, maxOutput, failures),
+    collectOutput(stderr, 8192, failures),
     job.exited,
+    published,
   ]);
-  output.catch(() => {});
+  completed.catch(() => {});
   let result;
   let receipt;
+  let bounded;
   let onAbort;
   try {
     // At custody the child is still suspended. ACL installation may change
     // file observations, so record the sealed digests now and before release.
     await verify();
     const timeout = AbortSignal.timeout(30_000);
-    const bounded = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    bounded = signal ? AbortSignal.any([signal, timeout]) : timeout;
     const aborted = Promise.withResolvers();
     aborted.promise.catch(() => {});
     onAbort = addAbortListener(bounded, () => aborted.reject(bounded.reason));
-    bounded.throwIfAborted();
-    await job.release();
-    stdin.end(input, () => stdin.destroy());
-    result = await Promise.race([
-      output,
-      transport.promise,
-      aborted.promise,
-      job.settled.then(() => {
-        throw unavailable();
-      }),
-    ]);
+    const stopped = job.settled.then(() => {
+      throw unavailable();
+    });
+    stopped.catch(() => {});
+    const interrupted = [aborted.promise, stopped];
+    const isEmpty = input.length === 0;
+    try {
+      bounded.throwIfAborted();
+      if (isEmpty) {
+        stdin.end();
+        await Promise.race([published, completed, ...interrupted]);
+      }
+      bounded.throwIfAborted();
+      await job.release();
+      bounded.throwIfAborted();
+      if (!isEmpty) stdin.end(input);
+      result = await Promise.race([completed, ...interrupted]);
+    } catch (cause) {
+      // Only a pipe failure can yield to the released primary's exit status.
+      if (cause !== failures.transport) throw cause;
+      bounded.throwIfAborted();
+    }
   } finally {
     try {
       receipt = await job.close();
@@ -122,6 +184,12 @@ async function runJob(
     }
   }
   const primary = receipt.members.find(({ id }) => id === 0);
+  if (result === undefined) {
+    // The collectors and deadline remain live while a pipe failure retires.
+    bounded.throwIfAborted();
+    if (failures.outputLimit !== null) throw failures.outputLimit;
+    throw queryTransportFailure(receipt, primary);
+  }
   if (!primary?.exitedBeforeStop || receipt.totalProcesses !== 1)
     throw unavailable();
   return {
@@ -142,19 +210,24 @@ export function probeSealedWindowsQuery(options) {
   return runSealedQuery(options, true);
 }
 
-// Keep secondary failures bounded while preserving the original Job setup failure.
+// Keep verification and cleanup failures bounded when a Job failure is primary.
 export async function withQueryProjection(
   { session, entries, custody, verifyInputs },
   prepare,
 ) {
-  let setupFailure;
+  let primaryFailure;
   try {
     const run = await prepare();
     try {
       await session.verify();
       return await run();
     } catch (cause) {
-      if (isJobSetupFailure(cause)) setupFailure = cause;
+      if (
+        isJobSetupFailure(cause) ||
+        cause?.code === "ERR_WINDOWS_QUERY_NATIVE_EXIT" ||
+        cause?.code === "ERR_WINDOWS_QUERY_TRANSPORT"
+      )
+        primaryFailure = cause;
       throw cause;
     } finally {
       if (!custody.uncertain) {
@@ -162,8 +235,8 @@ export async function withQueryProjection(
           await session.verify();
           await verifyInputs();
         } catch (cause) {
-          if (setupFailure === undefined) throw cause;
-          setupFailure.verificationDiagnostic =
+          if (primaryFailure === undefined) throw cause;
+          primaryFailure.verificationDiagnostic =
             "Windows query input verification failed.";
         }
       }
@@ -173,8 +246,9 @@ export async function withQueryProjection(
       await session.close();
       if (!custody.uncertain) await removeQueryScratch(entries);
     } catch (cause) {
-      if (setupFailure === undefined) throw cause;
-      setupFailure.cleanupDiagnostic = "Windows query scratch cleanup failed.";
+      if (primaryFailure === undefined) throw cause;
+      primaryFailure.cleanupDiagnostic =
+        "Windows query scratch cleanup failed.";
     }
   }
 }

@@ -103,7 +103,9 @@ drift on traversal-only ancestors. A parent whose exact miss matters must
 keep its full observation stable across closing replay and byte verification.
 Deliberate control listings and retained files still require strict
 stability. Material drift rejects the result and the session retires before
-settlement.
+settlement. A held-input session close failure rejects an otherwise
+successful query. If the sealed query already failed, Git preserves its
+`ERR_GIT_UNAVAILABLE` wrapper and cause and adds a fixed close diagnostic.
 See the [Windows Git native receipt](../testing/windows-git-acceptance.md)
 for the exact milestone cases.
 

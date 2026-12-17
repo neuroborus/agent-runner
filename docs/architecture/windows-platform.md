@@ -434,10 +434,14 @@ settings and the bound Windows directory.
 Failure to bind the image, token, job, or loader access refuses the query.
 
 The adapter verifies the sealed digests at custody before releasing the
-child. It bounds captured output and execution time, awaits verified Job
-retirement on failure or cancellation, and retains the projection when
-retirement is unproved. A launcher refusal that proves no payload started
-permits cleanup, including a closed handshake before parent confirmation.
+child. Empty input finishes without a write before release. Nonempty input
+is sent after release. Both require clean stdin completion within the query
+deadline, together with bounded output and primary exit. A pipe error or
+premature close before completion refuses the query even if output arrived.
+The adapter awaits verified Job retirement on failure or cancellation and
+retains the projection when retirement is unproved. A launcher refusal that
+proves no payload started permits cleanup, including a closed handshake
+before parent confirmation.
 After closure the adapter verifies the projection again and rechecks the
 caller's held inputs. Once the filesystem session closes, it opens each
 manifest entry for deletion without following reparse points or sharing
@@ -445,10 +449,29 @@ deletion. It checks the full NTFS identity, literal final path,
 kind and link count on that handle, then sets disposition on the same
 handle. It verifies the scratch directory is gone before returning evidence.
 The query PowerShell host suppresses Progress records at the source, and
-any remaining stderr fails the host operation. When input verification or
-scratch cleanup also fails, the adapter preserves the primary Job setup
-error, including a failed launch with proof that no payload started.
-Secondary diagnostics use fixed messages.
+any remaining stderr fails the host operation.
+
+After verified retirement, a pipe failure yields to the validated unsigned
+nonzero status of a released sole primary that exited before stop
+(`ERR_WINDOWS_QUERY_NATIVE_EXIT`). A pipe failure without that proof reports
+`ERR_WINDOWS_QUERY_TRANSPORT`. Both carry bounded custody fields and redact
+raw pipe messages, paths and payload bytes. Cancellation, deadline,
+output-limit and unproven-retirement failures keep their dispositions.
+The deadline and output limits remain active during retirement after a pipe
+failure.
+Completed transport returns the existing result, including a nonzero exit
+for Git to interpret. Git wraps the normalized refusal as `ERR_GIT_UNAVAILABLE`.
+Input verification or scratch cleanup failures still refuse the query and add
+fixed diagnostics to a selected pipe or native exit failure or a primary Job
+setup failure, including a failed launch with proof that no payload started.
+
+The bounded native Node startup trace identifies a denied Image File Execution
+Options key open during heap initialization immediately before
+`0xC0000022`. The loader continued after the two earlier registry denials.
+Admitting that stock image would require a supported way to supply the
+loader's pre-entry registry access within the confined process while preserving
+the private SID's read and write checks on files. The adapter has no such
+mechanism and preserves the refusal.
 This query path supplies no Windows workflow admission or repository write
 authority.
 

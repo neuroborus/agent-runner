@@ -2,7 +2,10 @@ import { createHash } from "node:crypto";
 
 import { runSealedWindowsQuery } from "../platform/index.js";
 import { GitSafetyError } from "./command.js";
-import { unsupportedWindowsRepository } from "./windows-bindings.js";
+import {
+  unsupportedWindowsRepository,
+  WindowsGitQueryError,
+} from "./windows-bindings.js";
 
 const PACK_LIMIT = 64 * 1024 * 1024;
 const PACK_INDEX_LIMIT = 8 * 1024 * 1024;
@@ -227,10 +230,7 @@ export async function readWindowsPackedCommit(
       cause?.code === "ERR_WINDOWS_FILESYSTEM_ANCHOR"
     )
       throw cause;
-    throw new GitSafetyError("Windows sealed Git query is unavailable.", {
-      code: "ERR_GIT_UNAVAILABLE",
-      cause,
-    });
+    throw new WindowsGitQueryError(cause);
   }
   const { stdout, stderr, exitCode } = result;
   const newline = stdout.indexOf(0x0a);

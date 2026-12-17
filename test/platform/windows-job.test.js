@@ -15,7 +15,7 @@ import {
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { PassThrough } from "node:stream";
+import { PassThrough, Writable } from "node:stream";
 import test from "node:test";
 
 import { ownershipDiagnosticFrom } from "../../src/platform/ownership-diagnostic.js";
@@ -33,6 +33,7 @@ import { resolveWindowsDirectory } from "../../src/platform/windows/process-fact
 import { removeQueryScratch } from "../../src/platform/windows/query-scratch.js";
 import {
   probeSealedWindowsQuery,
+  runJob,
   withQueryProjection,
 } from "../../src/platform/windows/sealed-query.js";
 import { workspaceInspection } from "../../src/platform/windows/index.js";
@@ -49,6 +50,189 @@ import {
 } from "./windows-job-host.js";
 
 const windowsX64 = process.platform === "win32" && process.arch === "x64";
+
+test("sealed query publication gates release and preserves redacted pipe refusals", async () => {
+  const nativeStatus = 0xc0000022;
+  const privateDetail = "Synthetic private path and payload output.";
+  for (const { input, exitCode, pipeFailure, lateFailure } of [
+    { input: "", exitCode: 0 },
+    { input: "query\n", exitCode: 3 },
+    { input: "query\n", exitCode: 0, pipeFailure: "close" },
+    { input: "query\n", exitCode: nativeStatus, pipeFailure: "error" },
+    {
+      input: "query\n",
+      exitCode: nativeStatus,
+      pipeFailure: "error",
+      lateFailure: "output-limit",
+    },
+    {
+      input: "query\n",
+      exitCode: nativeStatus,
+      pipeFailure: "error",
+      lateFailure: "abort",
+    },
+  ]) {
+    const release = Promise.withResolvers();
+    const retirement = Promise.withResolvers();
+    const closing = Promise.withResolvers();
+    const finishRetirement = Promise.withResolvers();
+    const exited = Promise.withResolvers();
+    const finalizing = Promise.withResolvers();
+    const controller = new AbortController();
+    const addsDiagnostics =
+      exitCode === nativeStatus && lateFailure === undefined;
+    const writes = [];
+    const stdin = new Writable({
+      write(chunk, _encoding, callback) {
+        assert.ok(released);
+        writes.push(chunk.toString());
+        callback();
+      },
+      final(callback) {
+        finalizing.resolve(callback);
+      },
+    });
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const custody = { uncertain: false };
+    const receipt = primaryReceipt({ exitCode, exitedBeforeStop: true });
+    let released = false;
+    let closed = false;
+    const result = withQueryProjection(
+      {
+        entries: [],
+        custody,
+        session: {
+          verify: async () => {},
+          close: async () => {
+            if (addsDiagnostics) throw new Error(privateDetail);
+          },
+        },
+        verifyInputs: async () => {
+          if (addsDiagnostics) throw new Error(privateDetail);
+        },
+      },
+      async () => () =>
+        runJob(
+          "tool.exe",
+          [],
+          {},
+          {
+            input,
+            maxOutput: 512,
+            signal: controller.signal,
+            verify: async () => {},
+            custody,
+            launch: async () => ({
+              streams: { stdin, stdout, stderr },
+              exited: exited.promise,
+              settled: retirement.promise,
+              release: async () => {
+                released = true;
+                release.resolve();
+              },
+              close: async () => {
+                closed = true;
+                closing.resolve();
+                if (lateFailure) await finishRetirement.promise;
+                retirement.resolve(receipt);
+                return receipt;
+              },
+            }),
+          },
+        ),
+    );
+    result.catch(() => {});
+
+    if (input === "") {
+      const finish = await finalizing.promise;
+      assert.equal(released, false);
+      assert.deepEqual(writes, []);
+      finish();
+    }
+    await release.promise;
+    if (input === "") assert.equal(stdin.writableFinished, true);
+    if (!lateFailure) {
+      const drained = Promise.all([once(stdout, "end"), once(stderr, "end")]);
+      stdout.end(privateDetail);
+      stderr.end();
+      await drained;
+    }
+    exited.resolve();
+
+    if (input !== "") {
+      const finish = await finalizing.promise;
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(closed, false, "Settlement must await stdin completion.");
+      assert.deepEqual(writes, [input]);
+      if (pipeFailure === "close") stdin.destroy();
+      else if (pipeFailure === "error") stdin.destroy(new Error(privateDetail));
+      else finish();
+    }
+    if (lateFailure) {
+      const abortReason = new Error("Synthetic caller cancellation.");
+      await closing.promise;
+      try {
+        if (lateFailure === "output-limit") {
+          const outputClosed = new Promise((resolve) =>
+            stdout.once("close", resolve),
+          );
+          stdout.write(Buffer.alloc(513));
+          await outputClosed;
+        } else {
+          controller.abort(abortReason);
+        }
+      } finally {
+        finishRetirement.resolve();
+      }
+      await assert.rejects(result, (error) => {
+        if (lateFailure === "abort") assert.equal(error, abortReason);
+        else
+          assert.equal(
+            error.message,
+            "Windows sealed query custody or projection could not be verified.",
+          );
+        assert.equal(error.nativeStatus, undefined);
+        return true;
+      });
+    } else if (pipeFailure) {
+      await assert.rejects(result, (error) => {
+        assert.deepEqual(
+          { ...error },
+          {
+            code:
+              exitCode === nativeStatus
+                ? "ERR_WINDOWS_QUERY_NATIVE_EXIT"
+                : "ERR_WINDOWS_QUERY_TRANSPORT",
+            custody: {
+              resume: "resumed",
+              activeProcesses: 0,
+              totalProcesses: 1,
+              exitedBeforeStop: true,
+            },
+            ...(exitCode === nativeStatus
+              ? {
+                  nativeStatus,
+                  verificationDiagnostic:
+                    "Windows query input verification failed.",
+                  cleanupDiagnostic: "Windows query scratch cleanup failed.",
+                }
+              : {}),
+          },
+        );
+        assert.equal(error.cause, undefined);
+        assert.equal(error.message.includes(privateDetail), false);
+        return true;
+      });
+    } else {
+      const observed = await result;
+      assert.equal(observed.stdout.toString(), privateDetail);
+      assert.equal(observed.exitCode, exitCode);
+    }
+    assert.equal(closed, true);
+    assert.equal(custody.uncertain, false);
+  }
+});
 
 function setupFailure(stage) {
   return (error) =>
@@ -1242,7 +1426,29 @@ test(
         assert.deepEqual(await readFile(sealed), bytes);
         verified = true;
       },
+    }).catch((error) => {
+      if (
+        error.code === "ERR_WINDOWS_QUERY_NATIVE_EXIT" ||
+        error.code === "ERR_WINDOWS_QUERY_TRANSPORT"
+      )
+        t.diagnostic(JSON.stringify(error));
+      throw error;
     });
+    if (result.exitCode !== 0) {
+      const { resume, activeProcesses, totalProcesses, members } =
+        result.retirement;
+      t.diagnostic(
+        JSON.stringify({
+          exitCode: result.exitCode,
+          custody: {
+            resume,
+            activeProcesses,
+            totalProcesses,
+            exitedBeforeStop: members[0].exitedBeforeStop,
+          },
+        }),
+      );
+    }
     assert.equal(result.exitCode, 0);
     assert.equal(result.stderr.length, 0);
     const observed = JSON.parse(result.stdout);

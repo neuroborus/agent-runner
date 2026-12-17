@@ -2,8 +2,9 @@
 
 The supervising operator owns the native receipt for each reviewed Windows
 Git milestone. Use Runner's `after-current-commit` pause while executing the
-plan. After the authorized local commit, verify the full reviewed commit SHA
-and a clean checkout on the existing Windows x64 NTFS build 26300 host.
+plan while the repair step is selected. Verify that the stop settled durably
+at the full reviewed commit SHA, then verify a clean checkout of that SHA
+on the existing Windows x64 NTFS build 26300 host.
 Use the [Windows filesystem preflight](native-acceptance.md#windows-filesystem-anchor-acceptance)
 for host proof and the native DOS-name and reparse fixtures. Record Node
 `v24.13.0`, Git for Windows `2.56.1.windows.2`, the verified Git executable,
@@ -50,9 +51,30 @@ repair SHA.
 node --test --test-reporter=spec --test-name-pattern='^a restricted Windows Git query reads sealed inputs and denies outside access$' test/platform/windows-job.test.js
 ```
 
-If setup fails, use the bounded `create` status to target the diagnosis
-before another native run. Once the probe passes, run the twelve exact cases
-in one parallel Node invocation from the same clean checkout.
+If setup fails, use the bounded `create` status. For a payload pipe failure,
+use the bounded adapter record printed by the Node probe or the wrapped
+`ERR_GIT_UNAVAILABLE` cause in the stock Git case. A validated pre-stop
+nonzero status of the released primary takes precedence over the pipe
+failure. The Node probe also prints exit and custody evidence for a nonzero
+exit after completed transport. Record verified Job retirement along with any
+verification, cleanup, or held-input session close diagnostics.
+
+Diagnose a failure before another native attempt. For a startup denial,
+capture from before launch with time and size caps. Bind the trace to the
+custody PID and creation FILETIME verified while the member is suspended.
+Use the denied operation, access mask, loader stack or return path, and the
+pre-stop exit to separate the fatal denial from incidental ones. Keep raw
+captures in private operator storage and retain a sanitized SHA-bound receipt.
+The baseline Node receipt identifies the Image File Execution Options
+registry open during heap initialization immediately before `0xC0000022`.
+The startup denial still requires loader access under confinement. A separate
+design could decode packed objects from held bytes in the parent,
+or isolate the stock child in a private OS namespace with its own registry and
+filesystem boundaries. Either requires separate review and native proof.
+
+Once the probe passes with both expected denials, verified retirement and
+cleanup, run the twelve exact cases in one parallel Node invocation from the
+same clean checkout.
 
 ```powershell
 $cases = @(
@@ -74,16 +96,17 @@ node --test --test-concurrency=4 --test-reporter=spec --test-name-pattern=$patte
 ```
 
 Record the full SHA, clean state, executable, host and fixture proof, checkout
-settings, each case's result, exit status, verified retirement and fixture
-cleanup. The probe uses the production token, ACL and Job path to read exact
-projected bytes and demonstrate OS denial of a projected-file write and a
-live-decoy reopen.
+settings, each case's result, both invocation exit statuses, verified
+retirement and fixture cleanup. The probe uses the production token, ACL
+and Job path to read exact projected bytes and demonstrate OS denial of a
+projected-file write and a live-decoy reopen.
 It also verifies no-payload proof on a closed preconfirmation handshake,
 cleanup after a proven prelaunch failure, exclusive creation and continuous
 directory custody, and preservation of a foreign replacement at cleanup.
 The Git cases cover the real restricted stock Git child, a pack-only commit, a distinct decoy,
 prelaunch duplicate-key refusal, and refusal of unregistered or live-tree
 images, unsafe object routes, and split storage. All twelve must pass with
-zero skips. Keep the original run at its settled pause. Subsequent Git
-observation work requires an ACCEPT receipt for the exact repair SHA and a
-new run with a separate reviewed plan based on that SHA.
+zero skips. Associate the same ACCEPT receipt with local issues `f47686b0`,
+`31b34013` and `7872f380`. Keep the original run at its settled pause.
+Subsequent Git observation work requires an ACCEPT receipt for the exact repair
+SHA and a new run with a separate reviewed plan based on that SHA.

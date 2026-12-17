@@ -7,6 +7,15 @@ export function unsupportedWindowsRepository(message) {
   });
 }
 
+export class WindowsGitQueryError extends GitSafetyError {
+  constructor(cause) {
+    super("Windows sealed Git query is unavailable.", {
+      code: "ERR_GIT_UNAVAILABLE",
+      cause,
+    });
+  }
+}
+
 function changed(cause) {
   return new GitSafetyError(
     "Windows Git bindings changed during observation.",
@@ -23,9 +32,14 @@ function kind(stat) {
   return stat.isDirectory() ? "directory" : stat.isFile() ? "file" : "reparse";
 }
 
-export async function withWindowsGitBindings(action, signal) {
+export async function withWindowsGitBindings(
+  action,
+  signal,
+  openSession = workspaceInspection.openSession,
+) {
   signal?.throwIfAborted();
   let session;
+  let queryFailure;
   const held = new Map();
   const names = new Map();
   const listings = new Map();
@@ -222,7 +236,7 @@ export async function withWindowsGitBindings(action, signal) {
   }
 
   try {
-    session = await workspaceInspection.openSession({ signal });
+    session = await openSession({ signal });
     return await action({
       route,
       child,
@@ -234,6 +248,7 @@ export async function withWindowsGitBindings(action, signal) {
     });
   } catch (cause) {
     signal?.throwIfAborted();
+    if (cause instanceof WindowsGitQueryError) queryFailure = cause;
     if (cause?.code !== "ERR_WINDOWS_FILESYSTEM_ANCHOR") throw cause;
     if (cause.reason === "changed") throw changed(cause);
     throw new GitSafetyError(
@@ -244,6 +259,12 @@ export async function withWindowsGitBindings(action, signal) {
       },
     );
   } finally {
-    await session?.close();
+    try {
+      await session?.close();
+    } catch (cause) {
+      if (queryFailure === undefined) throw cause;
+      queryFailure.closeDiagnostic =
+        "Windows Git input session closure failed.";
+    }
   }
 }

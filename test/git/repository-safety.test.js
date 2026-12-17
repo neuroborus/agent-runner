@@ -26,6 +26,10 @@ import {
   GitSafetyError,
   normalizeReadOnlySnapshotChanges,
 } from "../../src/git/index.js";
+import {
+  WindowsGitQueryError,
+  withWindowsGitBindings,
+} from "../../src/git/windows-bindings.js";
 import { createFixtureGitBinary } from "../support/git.js";
 import {
   createWindowsGitFixture,
@@ -286,6 +290,49 @@ async function assertPackedWindowsHead(fixture, service, projectPath, packed) {
   assert.deepEqual(await readdir(pack), names);
 }
 
+test("Windows Git keeps a sealed query refusal when held inputs fail to close", async () => {
+  const native = Object.assign(new Error("Synthetic native failure."), {
+    code: "ERR_WINDOWS_QUERY_NATIVE_EXIT",
+    nativeStatus: 0xc0000022,
+    custody: {
+      resume: "resumed",
+      activeProcesses: 0,
+      totalProcesses: 1,
+      exitedBeforeStop: true,
+    },
+    verificationDiagnostic: "Windows query input verification failed.",
+  });
+  const closeFailure = new Error("Synthetic private close detail.");
+  const openSession = async () => ({
+    close: async () => {
+      throw closeFailure;
+    },
+  });
+  await assert.rejects(
+    withWindowsGitBindings(
+      async () => {
+        throw new WindowsGitQueryError(native);
+      },
+      undefined,
+      openSession,
+    ),
+    (error) => {
+      assert.equal(error.code, "ERR_GIT_UNAVAILABLE");
+      assert.equal(error.cause, native);
+      assert.equal(
+        error.closeDiagnostic,
+        "Windows Git input session closure failed.",
+      );
+      assert.equal(JSON.stringify(error).includes(closeFailure.message), false);
+      return true;
+    },
+  );
+  await assert.rejects(
+    withWindowsGitBindings(async () => "subject", undefined, openSession),
+    (error) => error === closeFailure,
+  );
+});
+
 test(
   "Windows Git reads a packed HEAD from sealed inputs",
   { skip: !windowsX64, timeout: 120_000 },
@@ -297,7 +344,18 @@ test(
       createGitService({ env: fixture.env, gitBinary: fixture.gitBinary }),
       fixture.repositoryPath,
       packed,
-    );
+    ).catch((error) => {
+      if (error instanceof WindowsGitQueryError && error.closeDiagnostic)
+        t.diagnostic(error.closeDiagnostic);
+      const cause = error.cause;
+      if (
+        error.code === "ERR_GIT_UNAVAILABLE" &&
+        (cause?.code === "ERR_WINDOWS_QUERY_NATIVE_EXIT" ||
+          cause?.code === "ERR_WINDOWS_QUERY_TRANSPORT")
+      )
+        t.diagnostic(JSON.stringify(cause));
+      throw error;
+    });
   },
 );
 
