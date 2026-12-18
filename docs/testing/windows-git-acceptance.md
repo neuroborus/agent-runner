@@ -39,20 +39,22 @@ resuming or advancing.
 
 ## Focused Session 0 Job qualification
 
-After the console-mode repair's deferred pause settles, verify its full
+After the exact-right repair's deferred pause settles, verify its full
 reviewed SHA and clean Windows checkout. Use the existing Session 0 fixture
 under the authorized disposable standard account. Bind each invocation to
 that SHA and to the actual standard-account logon and Session 0 using host
 logon evidence and the Node process identity and session. Set
 `AGENT_RUNNER_TEST_WINDOWS_LPAC_ROOT` to the canonical NTFS lab work directory
 and set `TEMP` and `TMP` to the same existing canonical directory inside it.
-Run both cases directly with Node, without models or operator-added fault
-injection. The ordinary Job smoke includes its built-in `before-create`
+Run the cases in the order shown, directly with Node and with the account's
+existing privileges. The ordinary Job smoke includes its built-in `before-create`
 refusal and `after-create` retirement controls before the successful launch.
+Use no model calls or operator-added fault injection.
 
 ```powershell
 node --test --test-reporter=spec --test-name-pattern='^a restricted Windows Git query reads sealed inputs and denies outside access$' test/platform/windows-job.test.js
 node --test --test-reporter=spec --test-name-pattern='^a Windows Job Object withholds, releases and retires its payload$' test/platform/windows-job.test.js
+node --test --test-reporter=spec --test-name-pattern='^a restricted Windows Git query preserves prelaunch and filesystem controls$' test/platform/windows-job.test.js
 ```
 
 Record each invocation's exit status and require the named case to pass with
@@ -64,9 +66,19 @@ profile and fixture cleanup. For the ordinary Job smoke, verify retirement of
 the primary and its intentional ping child, zero active processes, and fixture
 cleanup.
 
-Keep the run paused after recording the focused receipt. Broader interactive
-acceptance, the shared-child ACL issue `e8a0ede2`, and interactive
-`CreateProcessW` error 5 issue `9dc684d4` remain open.
+For the controls, require exact literal NT name marshalling at the open
+boundary, including the longest accepted Package path and an unpaired UTF-16
+surrogate. Require raw readback of the fixture child's `FILE_READ_DATA`-only
+ACE for the actual package SID and the exact `query-shared-child` mismatch.
+The mismatch proves effective access under the suspended LPAC token and must
+carry a checked Job receipt with one retained member, one total process,
+zero active processes, and resume `not-attempted`. Verify profile and
+identity-checked fixture retirement, and retain resources if custody is
+unproved. Record the Package inventory measurements with the focused receipt.
+
+Keep the run paused after recording the focused receipt. Interactive
+qualification remains pending while the separate `CreateProcessW` error 5
+issue `9dc684d4` persists.
 
 ## Confined HEAD queries
 

@@ -144,9 +144,23 @@ The host reopens the root through `\\?\GLOBALROOT` before and after the
 token checks and matches the literal path, volume, file ID and ordinary
 directory kind. Under the suspended
 token's impersonation it proves that route by opening the bound private
-`AC` directory on the same volume. It uses the same route and exact names
-to test each denied right on the Packages root and all covered entries.
-Only Win32 access denied (5) satisfies a required denial.
+`AC` directory on the same volume. The access probes use the verified
+`\Device\…` root and exact relative names for Packages, and the bound
+`\??\` drive route for shared files and live inputs. The x64 native open
+layout carries the raw UTF-16 spelling with checked unsigned byte lengths,
+including the 32,755-code-unit Package path limit.
+
+Each `NtOpenFile` requests one tested right with full sharing,
+`FILE_OPEN_REPARSE_POINT` and `FILE_COMPLETE_IF_OPLOCKED`. Separately
+requesting each right exposes grants that the broader Win32 request could
+mask. Handle-free `STATUS_ACCESS_DENIED` satisfies a required denial.
+Only optional live-config probes also accept handle-free known absence.
+Every returned handle requires checked closure before classification.
+`STATUS_SUCCESS` and `STATUS_OPLOCK_BREAK_IN_PROGRESS` with a valid handle
+prove a grant and cause a policy mismatch after closure, without file I/O.
+Other statuses and inconsistent results cause bounded native refusals at
+the owning stage. If closure is unproved, Runner refuses and retains query
+custody pending verified retirement. Registry storage has separate checks.
 
 Normal list-directory handles with no delete sharing pin the NTFS ancestry,
 the exact Packages directory, and the bound private package root. The guard
@@ -317,7 +331,7 @@ for journal contention, transfer, inventory, Job and verification windows,
 and cleanup.
 The phase bounds remain active independently of those case timers.
 The [focused Session 0 procedure](../testing/windows-git-acceptance.md#focused-session-0-job-qualification)
-owns the positive preflight and ordinary Job smoke in that logon.
+owns the positive preflight, ordinary Job smoke, and exact-right controls in that logon.
 The [Windows Git acceptance procedure](../testing/windows-git-acceptance.md#confined-head-queries)
 requires the interactive preflight followed by thirteen passing cases with
 zero skips.
@@ -420,6 +434,11 @@ gave one member and zero active processes in each Job, the expected LPAC read
 and denials, control retirement before resume, and verified profile retirement
 and cleanup.
 The replay reached the separate shared-child ACL assertion (`e8a0ede2`).
+The exact-right control installs a raw `FILE_READ_DATA` ACE for the actual
+query package SID on the identity-checked fixture child. It reads back that
+ACE and confines traversal grants to fixture-owned directories. A checked
+`query-shared-child` mismatch proves the right under the same suspended LPAC
+token and requires verified Job retirement before any resume attempt.
 Interactive `CreateProcessW` error 5 also reproduced with the detached flag
 (`9dc684d4`).
 

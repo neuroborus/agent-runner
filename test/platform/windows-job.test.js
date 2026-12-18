@@ -31,20 +31,31 @@ import {
   SUPPORTED_BOOT_BUILDS,
   windowsProcessIdentity,
 } from "../../src/platform/windows/process-facts/index.js";
-import { resolveWindowsDirectory } from "../../src/platform/windows/process-facts/powershell.js";
+import {
+  nativePrelude,
+  resolveWindowsDirectory,
+} from "../../src/platform/windows/process-facts/powershell.js";
 import {
   closeQueryCustody,
   openQueryCustody,
   queryCustodyDetails,
 } from "../../src/platform/windows/query-custody.js";
 import { queryEnvironment } from "../../src/platform/windows/query-environment.js";
+import {
+  PROJECTION_BINDING_SCRIPT,
+  PROJECTION_SIGNATURES,
+  queryEntryBinding,
+} from "../../src/platform/windows/query-file-binding.js";
 import { QUERY_PACKAGE_POLICY } from "../../src/platform/windows/query-package-policy.js";
 import {
   encodePackageName,
   packageNameDigest,
 } from "../../src/platform/windows/query-packages.js";
 import { removeQueryScratch } from "../../src/platform/windows/query-scratch.js";
-import { APP_CONTAINER_KEY } from "../../src/platform/windows/query-storage.js";
+import {
+  APP_CONTAINER_KEY,
+  QUERY_STORAGE_SCRIPT,
+} from "../../src/platform/windows/query-storage.js";
 import {
   probeSealedWindowsQuery,
   runJob,
@@ -56,9 +67,9 @@ import {
   createWindowsQueryFixture,
   withWindowsQueryFixture,
   queryFixtureMustBeRetained,
+  retainUnsettledQueryFixture,
 } from "../support/windows/query-fixture.js";
 import {
-  grantRestrictedPackageRead,
   observeNativeHost,
   runFixtureScript,
 } from "../support/windows/index.js";
@@ -1783,25 +1794,45 @@ test("sealed query custody retains inputs after authorization without a native r
     ),
   });
 
-  await assert.rejects(
-    makeLaunch((_, finish) =>
-      finish(
-        line({
-          type: "unsettled",
-          stage: "query-revert-token",
-          reason: "impersonation",
-          resume: "not-attempted",
-          error: 5,
-        }),
-        { code: 1 },
+  for (const [stage, reason] of [
+    ["query-revert-token", "impersonation"],
+    ["query-shared-child", "file-handle-close"],
+  ]) {
+    const unsettledCustody = { uncertain: false };
+    await assert.rejects(
+      runJob(
+        "tool.exe",
+        [],
+        {},
+        {
+          maxOutput: 512,
+          signal: new AbortController().signal,
+          custody: unsettledCustody,
+          launch: () =>
+            makeLaunch((_, finish) =>
+              finish(
+                line({
+                  type: "unsettled",
+                  stage,
+                  reason,
+                  resume: "not-attempted",
+                  error: 5,
+                }),
+                { code: 1 },
+              ),
+            ),
+        },
       ),
-    ),
-    (error) =>
-      error.stage === "query-revert-token" &&
-      error.nativeStatus === 5 &&
-      error.retirement === undefined &&
-      !provedNoJobPayload(error),
-  );
+      (error) =>
+        error.stage === stage &&
+        error.reason === reason &&
+        error.nativeStatus === 5 &&
+        error.retirement === undefined &&
+        !provedNoJobPayload(error),
+    );
+    assert.equal(unsettledCustody.uncertain, true);
+    assert.equal(unsettledCustody.receipt, undefined);
+  }
 
   await assert.rejects(
     makeLaunch(
@@ -2343,6 +2374,25 @@ test("an unverified custody host close keeps the primary refusal and retains the
       (error) => error !== closeDeadline && queryFixtureMustBeRetained(error),
     );
   }
+});
+
+test("the native fixture host reports unverified retirement to fixture cleanup", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const child = Object.assign(new EventEmitter(), {
+    exitCode: null,
+    signalCode: null,
+    kill: t.mock.fn(),
+    unref: t.mock.fn(),
+  });
+  const host = observeNativeHost(child);
+  const rejected = assert.rejects(
+    host.ensureClosed(),
+    queryFixtureMustBeRetained,
+  );
+  t.mock.timers.tick(5_000);
+  await rejected;
+  assert.equal(child.kill.mock.callCount(), 1);
+  assert.equal(child.unref.mock.callCount(), 1);
 });
 
 test("final custody close preserves authorization diagnostics on a Job closure failure", async (t) => {
@@ -3728,6 +3778,77 @@ async function assertProfileLayout(profile, absent) {
   );
 }
 
+const SHARED_CHILD_ACL_PROBE = String.raw`
+param($Reader, $Writer, $Encoding, $State)
+$Marshal = [Runtime.InteropServices.Marshal]
+$Zero = [IntPtr]::Zero
+${nativePrelude({
+  kernel32: {
+    ...PROJECTION_SIGNATURES,
+    CloseHandle: ["B", "H"],
+    LocalFree: ["H", "H"],
+  },
+  advapi32: {
+    GetSecurityInfo: ["D", "H", "D", "D", "H", "H", "H", "H", "H"],
+    GetSecurityDescriptorLength: ["D", "H"],
+    SetSecurityInfo: ["D", "H", "D", "D", "H", "H", "H", "H"],
+  },
+})}
+${PROJECTION_BINDING_SCRIPT}
+
+function Read-FixtureDacl($Handle, $Out) {
+  if ((Invoke-Native GetSecurityInfo $Handle 1 4 $Zero $Zero $Zero $Zero $Out)[0] -ne 0) {
+    throw 'Fixture DACL read failed.'
+  }
+  $descriptor = $Marshal::ReadIntPtr($Out)
+  try {
+    $length = (Invoke-Native GetSecurityDescriptorLength $descriptor)[0]
+    if ($length -lt 20 -or $length -gt 4096) { throw 'Invalid fixture descriptor length.' }
+    $bytes = [byte[]]::new($length)
+    $Marshal::Copy($descriptor, $bytes, 0, $length)
+    $security = [Security.AccessControl.RawSecurityDescriptor]::new($bytes, 0)
+    if (-not ($security.ControlFlags -band [Security.AccessControl.ControlFlags]::DiscretionaryAclProtected)) {
+      throw 'Fixture DACL is not protected.'
+    }
+    return ,$security.DiscretionaryAcl
+  } finally { $null = Invoke-Native LocalFree $descriptor }
+}
+
+$request = ConvertFrom-Json ($Reader.ReadLine())
+$sid = [Security.Principal.SecurityIdentifier]::new($request.sid)
+$out = $Marshal::AllocHGlobal(8)
+try {
+  foreach ($entry in $request.entries) {
+    $mask = if ($entry.kind -ceq 'directory') { 0x20 } else { 1 }
+    $handle = (Open-BoundProjectionEntry $entry 0x60080 7)[0]
+    if ($handle -eq $Zero) { throw 'Fixture identity is unproved.' }
+    try {
+      $acl = Read-FixtureDacl $handle $out
+      $ace = [Security.AccessControl.CommonAce]::new('None', 'AccessAllowed', $mask, $sid, $false, $null)
+      $acl.InsertAce($acl.Count, $ace)
+      $bytes = [byte[]]::new($acl.BinaryLength)
+      $acl.GetBinaryForm($bytes, 0)
+      $dacl = $Marshal::AllocHGlobal($bytes.Length)
+      try {
+        $Marshal::Copy($bytes, 0, $dacl, $bytes.Length)
+        if ((Invoke-Native SetSecurityInfo $handle 1 4 $Zero $Zero $dacl $Zero)[0] -ne 0) {
+          throw 'Fixture DACL write failed.'
+        }
+      } finally { $Marshal::FreeHGlobal($dacl) }
+      $actual = Read-FixtureDacl $handle $out
+      $grants = @($actual | Where-Object { $_.SecurityIdentifier -eq $sid })
+      if ($grants.Count -ne 1 -or $grants[0].AceType -ne 'AccessAllowed' -or
+          $grants[0].AceFlags -ne 'None' -or $grants[0].AccessMask -ne $mask) {
+        throw 'Fixture package ACE changed.'
+      }
+    } finally {
+      if ((Invoke-Native CloseHandle $handle)[0] -eq 0) { throw 'Fixture ACL handle retirement failed.' }
+    }
+  }
+} finally { $Marshal::FreeHGlobal($out) }
+$State.code = 43
+`;
+
 test(
   "a restricted Windows Git query reads sealed inputs and denies outside access",
   { skip: !windowsX64, timeout: 900_000 },
@@ -3886,7 +4007,11 @@ test(
   { skip: !windowsX64, timeout: 900_000 },
   withWindowsQueryFixture(async (t) => {
     const root = String.raw`\Device\HarddiskVolume1\Packages`;
-    const names = ["literal", "literal\\é-\ud800"];
+    const tail = "é-\ud800";
+    const padding = 32_755 - root.length - 1 - tail.length;
+    const segments = Math.floor(padding / 2);
+    const remainder = "x".repeat(padding % 2);
+    const names = ["literal", "x\\".repeat(segments) + remainder + tail];
     const request = {
       root,
       names: names.map(encodePackageName),
@@ -3897,19 +4022,98 @@ test(
     assert.equal(
       await runFixtureScript(
         observeNativeHost,
-        `
+        String.raw`
+param($Reader, $Writer, $Encoding, $State)
+$Marshal = [Runtime.InteropServices.Marshal]
+$Zero = [IntPtr]::Zero
+$Policy = @{ stage = 'query-shared-file'; status = 0; fileCloseUnproved = $false }
+
+class FixtureFileOpen {
+  static [string[]]$Names
+  static [uint32[]]$Rights
+  static [int]$Calls
+  static [uint32]$Status = 0xC0000022L
+  static [IntPtr]$Handle = [IntPtr]::Zero
+
+  static [uint32] NtOpenFile([IntPtr]$Out, [uint32]$Access, [IntPtr]$Attributes, [IntPtr]$Io, [uint32]$Share, [uint32]$Options) {
+    $marshal = [Runtime.InteropServices.Marshal]
+    $callIndex = [FixtureFileOpen]::Calls
+    [FixtureFileOpen]::Calls = $callIndex + 1
+    $rights = [FixtureFileOpen]::Rights
+    $expected = [FixtureFileOpen]::Names[[int][Math]::Floor($callIndex / $rights.Length)]
+    $unicode = $marshal::ReadIntPtr($Attributes, 16)
+    if ($Access -ne $rights[$callIndex % $rights.Length] -or $Share -ne 7 -or $Options -ne 0x200100 -or
+        $marshal::ReadInt32($Attributes, 0) -ne 48 -or $marshal::ReadIntPtr($Attributes, 8) -ne [IntPtr]::Zero -or
+        $marshal::ReadInt32($Attributes, 24) -ne 0x40 -or
+        $marshal::ReadIntPtr($Out) -ne [IntPtr]::Zero -or
+        $Io -ne [IntPtr]::Add($Attributes, 64) -or $Out -ne [IntPtr]::Add($Attributes, 80)) {
+      throw 'Native file open arguments changed.'
+    }
+    $length = $marshal::ReadInt16($unicode, 0) -band 0xffff
+    $maximum = $marshal::ReadInt16($unicode, 2) -band 0xffff
+    $text = $marshal::ReadIntPtr($unicode, 8)
+    if ($length -ne 2 * $expected.Length -or $maximum -ne $length -or
+        -not [string]::Equals($marshal::PtrToStringUni($text, $length / 2), $expected, [StringComparison]::Ordinal)) {
+      throw 'Marshalled native name changed.'
+    }
+    $marshal::WriteIntPtr($Out, [FixtureFileOpen]::Handle)
+    return [FixtureFileOpen]::Status
+  }
+}
+
 ${QUERY_PACKAGE_POLICY}
+${QUERY_STORAGE_SCRIPT}
+function Test-StopRequested { return $false }
+function Refuse-QueryNative($Stage, $Status) { $Policy.status = $Status; return $false }
+$close = @{ count = 0; succeed = 1 }
+function Invoke-Native($Name, $Handle) {
+  if ($Name -cne 'CloseHandle' -or $Handle -ne [FixtureFileOpen]::Handle) { throw 'Unexpected handle operation.' }
+  $close.count++
+  return ,@($close.succeed, 6)
+}
+
 $request = ConvertFrom-Json ($Reader.ReadLine())
 $parsed = Read-PackageRequest $request
-if ($parsed.names.Count -ne 2 -or $parsed.names[0] -cne 'literal' -or
-    -not [string]::Equals($parsed.names[1], ('literal\\' + [char]0xe9 + '-' + [char]0xd800), [StringComparison]::Ordinal)) {
-  throw 'Literal package names changed.'
+$Methods = @{ NtOpenFile = [FixtureFileOpen].GetMethod('NtOpenFile') }
+$root = '${root}'
+$longName = ('x\' * ${segments}) + '${remainder}' + [char]0xe9 + '-' + [char]0xd800
+[FixtureFileOpen]::Names = @($root, ($root + '\literal'), ($root + '\' + $longName))
+[FixtureFileOpen]::Rights = @(1, 2, 4, 16, 64, 256, 65536, 262144, 524288)
+if (-not (Test-NativePackageDenials $parsed) -or [FixtureFileOpen]::Calls -ne 27) {
+  throw 'Literal package denial probes changed.'
 }
-$State.code = 0
+
+# Drive names use the same open and result rule. Use one right per case
+# so handle-bearing results must close before a decision can be observed.
+[FixtureFileOpen]::Names = @('\??\C:\literal')
+[FixtureFileOpen]::Rights = @(1)
+foreach ($case in @(
+  @{ status = 0xC0000034L; handle = 0; optional = $true; denied = $true; evidence = 0 }
+  @{ status = 0xC0000034L; handle = 0; optional = $false; denied = $false; evidence = 0xC0000034L }
+  @{ status = 0; handle = 0; optional = $false; denied = $false; evidence = 13 }
+  @{ status = 0; handle = -1; optional = $false; denied = $false; evidence = 13 }
+  @{ status = 0; handle = 42; optional = $false; denied = $false; evidence = 0 }
+  @{ status = 0x108; handle = 42; optional = $false; denied = $false; evidence = 0 }
+  @{ status = 0xC0000022L; handle = 42; optional = $false; denied = $false; evidence = 0xC0000022L }
+  @{ status = 0; handle = 42; optional = $false; denied = $false; evidence = 6; closeFails = $true }
+)) {
+  [FixtureFileOpen]::Calls = 0
+  [FixtureFileOpen]::Status = $case.status
+  [FixtureFileOpen]::Handle = [IntPtr]$case.handle
+  $close.count = 0
+  $close.succeed = [int](-not $case.closeFails)
+  $Policy.status = 0
+  if ((Test-SharedFile 'C:\literal' $case.optional ([uint32]1)) -ne $case.denied -or
+      [FixtureFileOpen]::Calls -ne 1 -or $close.count -ne [int]($case.handle -gt 0) -or
+      $Policy.status -ne $case.evidence -or $Policy.fileCloseUnproved -ne [bool]$case.closeFails) {
+    throw 'Native open evidence changed.'
+  }
+}
+$State.code = 44
 `,
         `${JSON.stringify(request)}\n`,
       ),
-      0,
+      44,
     );
 
     // A real ready frame followed by host closure must preserve the launch
@@ -3948,39 +4152,88 @@ $State.code = 0
 
     const sharedParent = join(fixture, "shared");
     const sharedChild = join(sharedParent, "child");
-    const { anchor: sharedAnchor } = await fixtureAnchor.createScratch(
-      "shared",
-      "directory",
-    );
+    const shared = await fixtureAnchor.createScratch("shared", "directory");
     try {
-      const { anchor: child } = await sharedAnchor.createScratch(
-        "child",
-        "file",
-      );
-      await child.close();
-      await grantRestrictedPackageRead(sharedChild);
-      await assert.rejects(
-        probeSealedWindowsQuery({
-          signal: t.signal,
-          excluded: [{ path: fixture }],
-          taskPath: fixture,
-          sharedProbe: { parent: sharedParent, child: sharedChild },
-          files: [{ path: "input", bytes }],
-          directories: [],
-          command: () => ({ args: [], input: "", maxOutput: 512 }),
-          verifyInputs: async () => {},
-        }),
-        (cause) => {
-          if (cause.queryCleanupUnproven) throw cause;
-          return (
-            cause.code === "ERR_WINDOWS_JOB_SETUP" &&
-            cause.stage === "query-shared-child" &&
-            cause.policyDisposition === "mismatch"
-          );
-        },
-      );
+      const { anchor: child, stat: childStat } =
+        await shared.anchor.createScratch("child", "file");
+      try {
+        assert.equal(childStat.nlink, 1n);
+        const bindings = [
+          {
+            path: fixture,
+            kind: "directory",
+            stat: await fixtureAnchor.stat(),
+          },
+          { path: sharedParent, kind: "directory", stat: shared.stat },
+          { path: sharedChild, kind: "data", stat: childStat },
+        ].map(queryEntryBinding);
+        let profile;
+        const measurements = measureSealedQuery();
+        await assert.rejects(
+          probeSealedWindowsQuery(
+            {
+              signal: t.signal,
+              excluded: [{ path: fixture }],
+              taskPath: fixture,
+              sharedProbe: { parent: sharedParent, child: sharedChild },
+              files: [{ path: "input", bytes }],
+              directories: [],
+              async verifyProfile(binding) {
+                const exitCode = await runFixtureScript(
+                  observeNativeHost,
+                  SHARED_CHILD_ACL_PROBE,
+                  JSON.stringify({ sid: binding.sid, entries: bindings }) +
+                    "\n",
+                ).catch((cause) => {
+                  retainUnsettledQueryFixture(cause);
+                  throw cause;
+                });
+                assert.equal(
+                  exitCode,
+                  43,
+                  "The bound fixture DACL and raw package ACE were not verified.",
+                );
+                profile = binding;
+              },
+              command: () => ({ args: [], input: "", maxOutput: 512 }),
+              verifyInputs: async () => {},
+            },
+            measurements,
+          ),
+          (cause) => {
+            if (queryFixtureMustBeRetained(cause)) {
+              retainUnsettledQueryFixture(cause);
+              throw cause;
+            }
+            assert.equal(cause.code, "ERR_WINDOWS_JOB_SETUP");
+            assert.equal(cause.stage, "query-shared-child");
+            assert.equal(cause.policyDisposition, "mismatch");
+            assert.equal(cause.error, 0);
+            assert.equal(cause.retirement.resume, "not-attempted");
+            assert.equal(cause.retirement.activeProcesses, 0);
+            assert.equal(cause.retirement.totalProcesses, 1);
+            assert.equal(cause.retirement.members.length, 1);
+            assert.equal(cause.retirement.members[0].exitedBeforeStop, false);
+            assert.equal(cause.profileRetired, true);
+            assert.equal(cause.verificationDiagnostic, undefined);
+            const { resume, activeProcesses, totalProcesses } =
+              cause.retirement;
+            t.diagnostic(
+              JSON.stringify({
+                phases: measurements.finish(),
+                retirement: { resume, activeProcesses, totalProcesses },
+              }),
+            );
+            return true;
+          },
+        );
+        await assertProfileLayout(profile, true);
+        await assert.rejects(lstat(profile.packagePath), { code: "ENOENT" });
+      } finally {
+        await child.close();
+      }
     } finally {
-      await sharedAnchor.close();
+      await shared.anchor.close();
     }
 
     const creation = await openWindowsQueryFilesystem();

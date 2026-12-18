@@ -797,7 +797,14 @@ try {
 
   if ($TestFailure -ceq 'after-create') { Complete-Retirement 'custody' 0; return }
   if ($null -ne $Restriction -and -not (Test-QueryIdentity $Restriction)) {
-    Complete-Retirement $Policy.stage $Policy.status
+    if ($Policy.fileCloseUnproved) {
+      # Attempt Job retirement, but withhold the receipt while native
+      # file-handle retirement is unproved.
+      $null = Invoke-Settlement
+      Send-Unsettled $Policy.stage 'file-handle-close' $Policy.status
+    } else {
+      Complete-Retirement $Policy.stage $Policy.status
+    }
     return
   }
   $failure = Test-Custody

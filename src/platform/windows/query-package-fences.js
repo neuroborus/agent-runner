@@ -1,3 +1,8 @@
+import {
+  NT_OPEN_FILE_SIGNATURE,
+  QUERY_NATIVE_OPEN_LAYOUT,
+} from "./query-native-open.js";
+
 // The durable profile name and held local directory reserve the sibling
 // path before either native host can create a terminal witness.
 const QUERY_WITNESS_NAME_SCRIPT = String.raw`
@@ -8,31 +13,18 @@ function Get-QueryWitnessName([string]$ProfileName) {
 `.trim();
 
 export const QUERY_WITNESS_CUSTODY_SIGNATURES = {
-  NtOpenFile: ["D", "H", "D", "H", "H", "D", "D"],
+  NtOpenFile: NT_OPEN_FILE_SIGNATURE,
 };
 
 export const QUERY_WITNESS_CUSTODY_SCRIPT = String.raw`
 ${QUERY_WITNESS_NAME_SCRIPT}
+${QUERY_NATIVE_OPEN_LAYOUT}
 
 function Assert-QueryWitnessAbsent([IntPtr]$Parent, [string]$ProfileName) {
-  $name = Get-QueryWitnessName $ProfileName
-  # x64 OBJECT_ATTRIBUTES (48), UNICODE_STRING (16), IO_STATUS_BLOCK
-  # (16), and the returned handle (8). Anchor this open to the held parent.
-  $buffer = $Marshal::AllocHGlobal(88)
-  $text = $Zero
+  $buffer = New-QueryOpenName (Get-QueryWitnessName $ProfileName) $Parent
   try {
-    $text = $Marshal::StringToHGlobalUni($name)
-    $Marshal::Copy([byte[]]::new(88), 0, $buffer, 88)
-    $unicode = [IntPtr]::Add($buffer, 48)
     $io = [IntPtr]::Add($buffer, 64)
     $out = [IntPtr]::Add($buffer, 80)
-    $Marshal::WriteInt32($buffer, 0, 48)
-    $Marshal::WriteIntPtr($buffer, 8, $Parent)
-    $Marshal::WriteIntPtr($buffer, 16, $unicode)
-    $Marshal::WriteInt32($buffer, 24, 0x40) # OBJ_CASE_INSENSITIVE
-    $Marshal::WriteInt16($unicode, 0, [int16]($name.Length * 2))
-    $Marshal::WriteInt16($unicode, 2, [int16]($name.Length * 2))
-    $Marshal::WriteIntPtr($unicode, 8, $text)
     # Attribute-only open, full sharing, no reparse traversal or oplock wait.
     $call = Invoke-Native NtOpenFile $out 0x80 $buffer $io 7 0x200100
     if ($call[0] -in @(0xC000000FL, 0xC0000034L)) { return }
@@ -43,7 +35,6 @@ function Assert-QueryWitnessAbsent([IntPtr]$Parent, [string]$ProfileName) {
     }
     Stop-NativeProfile 'profile-witness' $call[0]
   } finally {
-    $Marshal::FreeHGlobal($text)
     $Marshal::FreeHGlobal($buffer)
   }
 }

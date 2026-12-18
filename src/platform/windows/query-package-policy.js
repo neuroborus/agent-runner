@@ -1,7 +1,51 @@
+import { QUERY_NATIVE_OPEN_LAYOUT } from "./query-native-open.js";
 import { PACKAGE_ENTRY_LIMIT } from "./query-packages.js";
 
 export const QUERY_PACKAGE_POLICY = String.raw`
+${QUERY_NATIVE_OPEN_LAYOUT}
+
 $SharedFileRights = [uint32[]]@(1, 2, 4, 16, 64, 256, 65536, 262144, 524288)
+
+function Test-QueryFileDenials([string]$Path, $Native, [bool]$MayBeAbsent, $Rights = $SharedFileRights) {
+  $buffer = $Zero
+  try {
+    $buffer = New-QueryOpenName $Path $Zero
+    $io = [IntPtr]::Add($buffer, 64)
+    $out = [IntPtr]::Add($buffer, 80)
+    foreach ($right in $Rights) {
+      $Marshal::WriteIntPtr($out, $Zero)
+      # Full sharing, FILE_OPEN_REPARSE_POINT | FILE_COMPLETE_IF_OPLOCKED.
+      # Keep the typed call on the hot path and request only this access bit.
+      $status = $Native::NtOpenFile($out, $right, $buffer, $io, [uint32]7, [uint32]0x200100)
+      $handle = $Marshal::ReadIntPtr($out)
+      if ($handle -eq $Zero) {
+        if ($status -eq 0xC0000022L) { continue } # STATUS_ACCESS_DENIED
+        if ($MayBeAbsent -and $status -in @(0xC000000FL, 0xC0000034L, 0xC000003AL)) { continue }
+        # A success status with no handle cannot prove a grant.
+        if ($status -eq 0) { $status = 13 }
+        return (Refuse-QueryNative $Policy.stage $status)
+      }
+      # User file handles are positive. Negative values include pseudo-handles.
+      if ($handle.ToInt64() -lt 0) { return (Refuse-QueryNative $Policy.stage 13) }
+      $Policy.fileCloseUnproved = $true
+      $closed = Invoke-Native CloseHandle $handle
+      if ($closed[0] -eq 0) {
+        $status = if ($closed[1] -eq 0) { 6 } else { $closed[1] }
+        return (Refuse-QueryNative $Policy.stage $status)
+      }
+      $Policy.fileCloseUnproved = $false
+      # STATUS_SUCCESS and STATUS_OPLOCK_BREAK_IN_PROGRESS with a handle
+      # prove a grant. The checked close is the only operation on it.
+      if ($status -in @(0, 0x108)) { return (Refuse-QueryNative $Policy.stage 0) }
+      return (Refuse-QueryNative $Policy.stage $status)
+    }
+    return $true
+  } catch {
+    return (Refuse-QueryNative $Policy.stage 13)
+  } finally {
+    if ($buffer -ne $Zero) { $Marshal::FreeHGlobal($buffer) }
+  }
+}
 
 function ConvertFrom-PackageName($Name) {
   if ($Name -isnot [string]) { throw 'Invalid package name.' }
@@ -18,7 +62,7 @@ function Read-PackageRequest($Inventory) {
       $Inventory.fileId -cnotmatch '^[0-9a-f]{32}\z' -or
       $Inventory.digest -cnotmatch '^[0-9a-f]{64}\z') { throw 'Invalid package inventory.' }
   $root = ConvertFrom-PackageName $Inventory.root
-  if ($root -cnotmatch '^\\Device\\[^\\\x00]+\\' -or $root.Contains([char]0)) { throw 'Invalid package root.' }
+  if ($root -cnotmatch '^\\Device\\[^\\\x00]+\\' -or $root.Length -gt 32755 -or $root.Contains([char]0)) { throw 'Invalid package root.' }
 
   $names = [Collections.Generic.List[string]]::new()
   $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -80,28 +124,16 @@ function Test-NativePackageRoot($Packages) {
 }
 
 function Test-NativePackageDenials($Packages) {
-  # Bind arguments to the prelude's typed stub directly for the hot loop.
-  # Each access remains a separate real open on the impersonating thread.
-  $native = $Methods.CreateFileW.DeclaringType
-  $invalid = [IntPtr](-1)
-  $prefix = '\\?\GLOBALROOT' + $Packages.root
+  $native = $Methods.NtOpenFile.DeclaringType
   $index = 0
   foreach ($name in @('') + $Packages.names.ToArray()) {
     if (($index % 32) -eq 0 -and (Test-StopRequested)) {
       return (Refuse-QueryNative 'query-package-stop' 0)
     }
     $index += 1
-    $path = $prefix
+    $path = $Packages.root
     if ($name.Length -ne 0) { $path += '\' + $name }
-    $text = $Marshal::StringToHGlobalUni($path)
-    try {
-      foreach ($right in $SharedFileRights) {
-        $handle = $native::CreateFileW($text, $right, [uint32]7, $Zero, [uint32]3, [uint32]0x2200000, $Zero)
-        $errorCode = $Marshal::GetLastWin32Error()
-        if ($handle -ne $invalid) { Close-Native $handle; return $false }
-        if ($errorCode -ne 5) { return (Refuse-QueryNative 'query-shared-file' $errorCode) }
-      }
-    } finally { $Marshal::FreeHGlobal($text) }
+    if (-not (Test-QueryFileDenials $path $native $false)) { return $false }
   }
   return $true
 }

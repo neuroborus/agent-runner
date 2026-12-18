@@ -54,7 +54,9 @@ export function observeNativeHost(child) {
         child.stdin?.destroy();
         child.stdout?.destroy();
         child.unref();
-        throw error;
+        throw Object.assign(error, {
+          closeDiagnostic: "Native fixture host retirement was not verified.",
+        });
       }
     },
   };

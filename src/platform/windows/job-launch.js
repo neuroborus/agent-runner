@@ -57,6 +57,12 @@ const QUERY_SETUP_STAGES = new Set([
   "query-attributes",
   "query-create",
 ]);
+const QUERY_FILE_DENIAL_STAGES = new Set([
+  "query-shared-file",
+  "query-shared-child",
+  "query-live-config",
+  "query-live-input",
+]);
 const QUERY_POLICY_STAGES = new Set([
   "query-token",
   "query-control",
@@ -81,13 +87,10 @@ const QUERY_POLICY_STAGES = new Set([
   "query-storage-key",
   "query-registry-close",
   "query-shared-registry",
-  "query-shared-file",
+  ...QUERY_FILE_DENIAL_STAGES,
   "query-package-root",
   "query-package-route",
   "query-package-stop",
-  "query-shared-child",
-  "query-live-config",
-  "query-live-input",
 ]);
 const STREAM_ROLES = ["stdin", "stdout", "stderr"];
 const INVALID = "parent-invalid-frame";
@@ -1060,11 +1063,14 @@ function superviseHost(
     if (frame.type === "unsettled") {
       if (
         request.restriction !== undefined &&
-        frame.stage === "query-revert-token"
+        (frame.stage === "query-revert-token" ||
+          (QUERY_FILE_DENIAL_STAGES.has(frame.stage) &&
+            frame.reason === "file-handle-close"))
       ) {
         if (
           !exact(frame, ["type", "stage", "reason", "resume", "error"]) ||
-          frame.reason !== "impersonation" ||
+          (frame.stage === "query-revert-token" &&
+            frame.reason !== "impersonation") ||
           frame.resume !== "not-attempted" ||
           !isUint32(frame.error) ||
           frame.error === 0

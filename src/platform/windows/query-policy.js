@@ -1,3 +1,5 @@
+import { NT_OPEN_FILE_SIGNATURE } from "./query-native-open.js";
+
 export const QUERY_LIBRARIES = {
   kernel32: { ReadFile: ["B", "H", "H", "D", "H", "H"] },
   kernelbase: { DeriveCapabilitySidsFromName: ["B", "H", "H", "H", "H", "H"] },
@@ -11,6 +13,7 @@ export const QUERY_LIBRARIES = {
     GetUserObjectInformationW: ["B", "H", "D", "H", "D", "H"],
   },
   ntdll: {
+    NtOpenFile: NT_OPEN_FILE_SIGNATURE,
     NtQueryKey: ["D", "H", "D", "H", "D", "H"],
     NtQueryObject: ["D", "H", "D", "H", "D", "H"],
   },
@@ -31,6 +34,7 @@ export const QUERY_POLICY = String.raw`
 $Policy = @{
   package = $Zero; capability = $Zero; station = $Zero; desktop = $Zero
   stage = 'query-token'; status = [uint32]0; optOutProof = $null
+  fileCloseUnproved = $false
 }
 
 function Refuse-QueryNative([string]$Stage, [uint32]$Status) {

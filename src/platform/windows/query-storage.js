@@ -1,23 +1,9 @@
 export const APP_CONTAINER_KEY = String.raw`Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer`;
 
 export const QUERY_STORAGE_SCRIPT = String.raw`
-function Test-SharedFile($Path, [bool]$MayBeAbsent) {
-  $pathBuffer = $Marshal::StringToHGlobalUni('\\?\' + $Path)
-  try {
-    # Probe the exact object. Combined access requests can hide an
-    # individual grant. No check may follow a reparse leaf or write bytes.
-    foreach ($access in $SharedFileRights) {
-      $call = Invoke-Native CreateFileW $pathBuffer $access 7 $Zero 3 0x2200000 $Zero
-      if ($call[0] -ne [IntPtr](-1)) {
-        Close-Native $call[0]
-        return $false
-      }
-      if ($call[1] -eq 5) { continue }
-      if ($MayBeAbsent -and $call[1] -in @(2, 3)) { continue }
-      return (Refuse-QueryNative $Policy.stage $call[1])
-    }
-    return $true
-  } finally { $Marshal::FreeHGlobal($pathBuffer) }
+function Test-SharedFile($Path, [bool]$MayBeAbsent, $Rights = $SharedFileRights) {
+  if ($Path -cnotmatch '^[A-Za-z]:\\') { return (Refuse-QueryNative $Policy.stage 13) }
+  return (Test-QueryFileDenials ('\??\' + $Path) $Methods.NtOpenFile.DeclaringType $MayBeAbsent $Rights)
 }
 
 function Add-SiblingStorageKeys($Parent, $Root, $OwnPath, $Keys) {
@@ -118,7 +104,8 @@ function Test-QueryStorage($Token) {
       }
       if ($null -ne $Restriction.sharedProbe) {
         $Policy.stage = 'query-shared-child'
-        if (-not (Test-SharedFile $Restriction.sharedProbe $false)) { return $false }
+        # The opt-in fixture control proves FILE_READ_DATA on its child.
+        if (-not (Test-SharedFile $Restriction.sharedProbe $false ([uint32]1))) { return $false }
       }
       $Policy.stage = 'query-live-input'
       foreach ($path in $Restriction.liveInputs) {
