@@ -52,7 +52,10 @@ package throughput and guard correction and the custody recovery. Complete
 the [private recovery checkpoint](#retained-released-profile) before the
 preflight or any new registration.
 
-Use pinned noninteractive OpenSSH on the documented stock host. Set
+Start qualification in a disposable standard account's ordinary interactive
+logon. Start Node through the account's normal session and effective
+permissions. The disposable account stands in for the user's own account.
+Set
 `AGENT_RUNNER_TEST_GIT_FOR_WINDOWS` to the verified executable. Verify the
 64-bit machine registration and the stock `ucrt64/bin/git.exe` and its
 required sibling DLLs. The registered executable can have multiple NTFS
@@ -72,10 +75,13 @@ node --test --test-reporter=spec --test-name-pattern='^a restricted Windows Git 
 
 The sealed-query adapter uses the documented profile API and a private Low
 station and desktop. It journals the unique per-user profile under verified
-LocalAppData, outside the lab fixture and projection. Record exact refusals
-and their checked phase. `query-create` is the `CreateProcessW` stage.
+LocalAppData, outside the lab fixture and projection. Run the positive probe
+with the stock implementation and no fault injection. Record the interactive
+logon type and session, exact result and checked phase. `query-station-create`
+reports refusal to create the exclusive logon-derived station, including the
+native collision status. `query-create` is the `CreateProcessW` stage.
 `query-attributes` precedes creation. Keep the twelve-case batch pending
-after a failed preflight.
+after a failed preflight and preserve the existing station and desktops.
 Keep the preflight's phase measurements even on refusal. Compare completed
 listing work, transferred bytes, native digest rereads and elapsed times
 as described in the [sealed-query contract](../architecture/windows-sealed-queries.md).
@@ -113,8 +119,11 @@ check that grants the package SID and rejects the otherwise matching All
 Application Packages grant. Refuse missing evidence or policy mismatch.
 Keep the LPAC primary suspended while the ordinary AppContainer control
 proves access to the owned live decoy with its held token and the All
-Application Packages grant. Verify retirement of the control Job without
-resuming it. Verify the decoy binding and query deadline before release. The
+Application Packages grant. Require native acceptance of the exact duplicate
+on the same station and verified creation of a distinct desktop. Require
+`duplicate-closed` for the never-resumed control and `recipient-exited` from
+the primary host. The launcher verifies both before allowing primary release.
+Verify the decoy binding and query deadline before release. The
 released LPAC Node payload must receive an OS denial on that same file.
 Account for effective shared-file and writable grants, including package
 storage. Use read-only access checks against host resources and test
@@ -176,6 +185,37 @@ receipt. Require a pass with zero skips.
 ```powershell
 node --test --test-reporter=spec --test-name-pattern='^Windows custody duplicate blocks deletion after original handle closes$' test/platform/windows-filesystem.test.js
 ```
+
+Run the two focused station controls after the duplicate-handle control.
+Require a pass with zero skips for each case.
+
+```powershell
+node --test --test-reporter=spec --test-name-pattern='^a sealed Windows query (refuses a fixture-owned derived station|settles station handoff loss and denies control release)$' test/platform/windows-job.test.js
+```
+
+Record the create-only refusal before payload creation and checked preservation
+and closure of both fixture objects. Record successful duplication followed
+by loss of the sender reply, control noncreation, exact recipient exit, LPAC
+retirement without resume, and profile cleanup. For cancellation before the
+sender opens the recipient, require a `query-station-duplicate` refusal with
+control noncreation, primary Job retirement without resume, nontransfer,
+and profile cleanup. Record both the launcher guard and the native control
+release refusal at `query-control-release`. Require checked control Job,
+desktop and duplicate retirement and LPAC retirement without resume.
+Keep station names and native handle values private.
+
+Qualify pinned noninteractive OpenSSH on the documented stock host separately.
+Run its own uninstrumented Node preflight in the actual host logon. Bind the
+observed logon type and Windows session to that invocation using the host's
+existing logon and process evidence. Record whether the logon already owned
+the derived station, the observed create-only result and native status, and
+any query, retirement and cleanup results for that host. An isolated station
+creation diagnostic earns no query acceptance. Require the applicable
+stock-Git batch cases on the same reviewed SHA in that host before qualifying
+its restricted queries. Scope each SHA-bound receipt to the tested restricted
+query entry points and host logon. Keep the separate Windows workflow
+admission gate closed. Reconsider deployment only if native evidence rules
+out the user's ordinary in-session path.
 
 ## Sealed-query filesystem controls
 

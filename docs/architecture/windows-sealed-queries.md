@@ -373,9 +373,27 @@ Unproved custody or later descendants retain the profile and projection
 and block a new query. Host exit alone supplies no settlement.
 The [private recovery exchange](#released-profile-recovery) can establish new
 profile retirement proof for one bound diagnostic.
-The Job host uses a new private noninteractive station and desktop with
-verified Low integrity, account owner, and exact account and package ACLs.
-It gives the package SID read access to projected data and read and execute
+Under the per-account custody lock, the LPAC Job host calls
+`CreateWindowStationW(NULL, CWF_CREATE_ONLY, …)` with the query's existing
+account and package security descriptor. It verifies the logon-derived name,
+nonvisibility, owner, protected exact DACL and Low label on its retained
+handle. A collision refuses at `query-station-create` with the native status
+before payload creation. The adapter leaves an existing station and its
+desktops untouched. Only disposable Job hosts temporarily associate with the
+fresh station. Each verifies restoration of its original association and
+builds the startup path from the verified live station and desktop.
+
+Packed-HEAD queries use only the LPAC Job. The decoy probe alone creates
+an ordinary AppContainer in a separate Job, on the same station by
+[authenticated handle duplication](windows-platform.md#windows-job-object-launcher)
+with a distinct private desktop. The LPAC host pins the original through
+both Jobs. The adapter and custody journal require the never-resumed
+control's Job and duplicate closure evidence and exact recipient exit
+before release, alongside the decoy, input and deadline checks. On loss,
+the journal keeps transfer retirement separate from payload noncreation
+and Job retirement. It retains custody when required proof is missing.
+
+The Job host gives the package SID read access to projected data and read and execute
 to directories and images, with restricted owner rights. It changes ACLs
 only through identity-checked handles to newly owned resources.
 The suspended primary inherits exactly three payload pipe handles and must

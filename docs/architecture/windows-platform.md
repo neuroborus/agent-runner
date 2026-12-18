@@ -124,6 +124,37 @@ only after sending `stop`. One seen after creation retires the
 target as a `failed` custody frame. Only the host holds the job handle, so its
 death terminates every member, but that path earns no cleanup credit.
 
+A sealed decoy control has an additional precreation gate. After its stream
+connections bind to the launcher and the custody journal acknowledges its
+generation, the launcher requests one station duplicate from the suspended
+LPAC host. The private envelope binds the profile SID and both host
+generations. The native hosts check PID, creation FILETIME, boot and build,
+account SID, authentication LUID and session on live process handles.
+The sender gives the recipient only a non-inheritable handle with
+`READ_CONTROL`, `WINSTA_READATTRIBUTES` and `WINSTA_CREATEDESKTOP`.
+The control checks handle flags and access, validates the live station,
+creates and verifies its separate desktop, then acknowledges the exact
+envelope. Only that acknowledgement permits `ready` to confirm payload
+creation. Native object names and handle values stay on the private
+exchange. The launcher and native host both forbid control release.
+
+Stop, EOF, deadline and acknowledgement loss withhold release. The sender
+records successful duplication before sending a reply and retains the
+recipient process handle. On a missing reply, the launcher stops the
+recipient before joining sender retirement. Settlement requires a signaled
+wait on the exact recipient handle even when the control created no payload.
+That wait and checked desktop and station closure must fit the five-second
+Job settlement budget. A station transfer refusal reports
+`query-station-duplicate` and retires the suspended primary with nontransfer
+evidence. The status is zero for a recipient verification refusal before
+duplication, including when a cancelled recipient has already exited.
+A refusal from `DuplicateHandle` carries its Win32 status. The native host
+refuses a control release request at `query-control-release` and retires the
+never-resumed Job with checked desktop and duplicate closure. Successful decoy control completion also
+requires those closure checks and a validated never-resumed,
+zero-active-member Job receipt. Missing settlement evidence retains query
+custody.
+
 A stream launch (`streams: true`) carries payload bytes over three named
 pipes that are separate from the host's stdio. The host is still spawned with
 `["pipe", "pipe", "ignore"]`, so its stdin and stdout remain the control

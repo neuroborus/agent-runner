@@ -10,7 +10,10 @@ export const QUERY_LIBRARIES = {
     CloseWindowStation: ["B", "H"],
     GetUserObjectInformationW: ["B", "H", "D", "H", "D", "H"],
   },
-  ntdll: { NtQueryKey: ["D", "H", "D", "H", "D", "H"] },
+  ntdll: {
+    NtQueryKey: ["D", "H", "D", "H", "D", "H"],
+    NtQueryObject: ["D", "H", "D", "H", "D", "H"],
+  },
   advapi32: {
     RegCloseKey: ["D", "H"],
     RegOpenKeyExW: ["D", "H", "H", "D", "D", "H"],

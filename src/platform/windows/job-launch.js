@@ -38,7 +38,12 @@ const MAX_UNVERIFIED = 2 ** 31 - 1;
 // Drive-rooted or fully qualified UNC (`\\server\share`); device paths such
 // as `\\?\` and `\\.\` and drive-relative paths are refused.
 const ABSOLUTE_PATH = /^(?:[A-Za-z]:\\|\\\\[^\\?.][^\\]*\\[^\\]+)/u;
-const TEST_FAILURES = new Set([undefined, "before-create", "after-create"]);
+const TEST_FAILURES = new Set([
+  undefined,
+  "before-create",
+  "after-create",
+  "station-reply-loss",
+]);
 const SETUP_STAGES = new Set(["job", "limits", "create"]);
 const DESKTOP_READBACK_STAGES = new Set([
   "query-desktop-name",
@@ -46,6 +51,7 @@ const DESKTOP_READBACK_STAGES = new Set([
   "query-desktop-security",
 ]);
 const QUERY_SETUP_STAGES = new Set([
+  "query-station-create",
   "query-desktop",
   ...DESKTOP_READBACK_STAGES,
   "query-attributes",
@@ -185,6 +191,13 @@ function exact(value, fields) {
   );
 }
 
+function sameNativeGeneration(value, expected) {
+  const keys = ["pid", "creationTime", "build", "bootSequence"];
+  return (
+    exact(value, keys) && keys.every((key) => value[key] === expected[key])
+  );
+}
+
 function quoteArgument(argument) {
   if (argument !== "" && !/[ \t\n\v"]/u.test(argument)) return argument;
   let quoted = '"';
@@ -305,6 +318,8 @@ export async function launchJobProcess(
     testFailure,
     restriction,
     authorizeCreation,
+    offerStation,
+    probeControlRelease = false,
     requestLimit = SEALED_JOB_LINE_LIMIT,
     signal,
   } = {},
@@ -316,6 +331,8 @@ export async function launchJobProcess(
     signal?.throwIfAborted();
     if (restriction !== undefined && typeof authorizeCreation !== "function")
       throw new TypeError("A sealed query requires launch custody.");
+    if (restriction?.control === true && typeof offerStation !== "function")
+      throw new TypeError("A sealed control requires a station offer.");
     if (typeof streams !== "boolean")
       throw new TypeError("streams must be a boolean.");
     if (process.platform !== "win32" || process.arch !== "x64")
@@ -390,6 +407,8 @@ export async function launchJobProcess(
     line,
     connect,
     authorizeCreation,
+    offerStation,
+    probeControlRelease,
     signal,
   );
 }
@@ -400,6 +419,8 @@ function superviseHost(
   line,
   connect,
   authorizeCreation,
+  offerStation,
+  probeControlRelease,
   signal,
 ) {
   // Preserve a BOM so the JSON parser rejects it as invalid frame syntax.
@@ -419,6 +440,13 @@ function superviseHost(
   // The host's ready frame was accepted; the parent then confirms it.
   let readyReceived = false;
   let hostGeneration = null;
+  let nativeGeneration;
+  let stationEnvelope;
+  let stationTarget;
+  let stationOffered = false;
+  let stationRetired = false;
+  const control = request.restriction?.control === true;
+  const decoy = request.restriction?.decoy != null;
   let confirmed = false;
   let authorization = null;
   let authorizationFailure;
@@ -475,8 +503,8 @@ function superviseHost(
     for (const { socket } of sockets.values()) socket.destroy();
   }
 
-  // The exchange cannot complete: retire first, then reject with the
-  // classified outcome.
+  // The sender cannot settle a transferred handle until the recipient
+  // exits. Notify the waiting recipient before joining sender retirement.
   function abandon() {
     const entry = pending;
     pending = null;
@@ -490,6 +518,11 @@ function superviseHost(
       destroySockets();
       entry.reject(error);
     };
+    if (awaiting === "duplicate") {
+      reject(stateError("station-exchange-interrupted"));
+      retire();
+      return;
+    }
     const launchingQuery =
       request.restriction !== undefined && custodyPid === null;
     retire().then(
@@ -540,7 +573,13 @@ function superviseHost(
   const live = ({ socket, connected }) =>
     connected && !socket.connecting && !socket.destroyed;
 
-  // Writes the confirmation the host waits for before creating anything.
+  function confirmPayload() {
+    if (stopSent || retiring) return;
+    confirmed = true;
+    child.stdin.write("ready\n", () => {});
+  }
+
+  // The control's exact acknowledgement is an additional precreation gate.
   function confirm() {
     if (confirmed || stopSent || retiring || authorization !== null) return;
     if (
@@ -550,18 +589,12 @@ function superviseHost(
         ![...sockets.values()].every(live))
     )
       return;
-    const send = () => {
-      if (stopSent || retiring) return;
-      confirmed = true;
-      child.stdin.write("ready\n", () => {});
-    };
     if (authorizeCreation === undefined) {
-      send();
+      confirmPayload();
       return;
     }
     authorization = (async () => {
       await authorizeCreation(hostGeneration);
-      send();
     })().catch((cause) => {
       const profileCustody = queryCustodyDetails(cause);
       authorizationFailure = unverifiable(
@@ -571,6 +604,20 @@ function superviseHost(
       );
       abandon();
     });
+    // Retirement joins the journal exchange. It can stop a control while
+    // the sender's offer is still pending and must never wait for the offer.
+    authorization
+      .then(async () => {
+        if (stopSent || retiring) return;
+        if (!control) {
+          confirmPayload();
+          return;
+        }
+        stationEnvelope = await offerStation(nativeGeneration);
+        if (stopSent || retiring) return;
+        child.stdin.write(`station:${stationEnvelope}\n`, () => {});
+      })
+      .catch(abandon);
   }
 
   // Stdin only writes and the outputs only read, matching the server ends.
@@ -739,7 +786,7 @@ function superviseHost(
             stage: frame.stage,
             reason: frame.reason,
             resume: frame.resume,
-            ...(frame.stage === "query-revert-token"
+            ...(Object.hasOwn(frame, "error")
               ? { nativeStatus: frame.error }
               : {}),
           },
@@ -806,7 +853,18 @@ function superviseHost(
   }
 
   function checkRetirement(value, releaseFailed) {
-    if (!exact(value, RETIREMENT_FIELDS)) return UNPROVEN;
+    const fields = decoy
+      ? [...RETIREMENT_FIELDS, "stationRetirement"]
+      : RETIREMENT_FIELDS;
+    if (!exact(value, fields)) return UNPROVEN;
+    if (decoy) {
+      const proof = value.stationRetirement;
+      const valid = control
+        ? proof === "duplicate-closed"
+        : (proof === "recipient-exited" && stationTarget !== undefined) ||
+          (proof === "not-transferred" && !stationOffered);
+      if (!valid) return UNPROVEN;
+    }
     if (value.resume !== expectedResume(releaseFailed)) return INVALID;
     if (
       value.terminationCode !== TERMINATION_CODE ||
@@ -834,8 +892,13 @@ function superviseHost(
   }
 
   function acceptUnsettled(frame, stage) {
+    const fields = ["type", "stage", "reason", "resume"];
+    if (stage === "query-station-duplicate") {
+      if (!isUint32(frame.error)) return invalid(INVALID);
+      fields.push("error");
+    }
     if (
-      !exact(frame, ["type", "stage", "reason", "resume"]) ||
+      !exact(frame, fields) ||
       frame.stage !== stage ||
       !["deadline", "unsignaled-member"].includes(frame.reason) ||
       frame.resume !== expectedResume(stage === "release")
@@ -941,7 +1004,40 @@ function superviseHost(
           get releaseSent() {
             return releaseSent;
           },
+          ...(decoy &&
+            !control && {
+              duplicateStation(recipient, signal) {
+                if (stationTarget !== undefined)
+                  return Promise.reject(
+                    stateError("station-already-requested"),
+                  );
+                if (
+                  signal?.aborted ||
+                  retiring ||
+                  pending !== null ||
+                  releaseSent
+                )
+                  return Promise.reject(stateError("station-unavailable"));
+                stationTarget = {
+                  query: restriction.profile.sid,
+                  source: nativeGeneration,
+                  recipient,
+                };
+                return command(
+                  "duplicate",
+                  signal,
+                  JSON.stringify(stationTarget),
+                );
+              },
+              settleStation: (signal) => command("settle-station", signal),
+            }),
           release: (signal) => command("release", signal),
+          // Opt-in native control for the disposable acceptance probe.
+          ...(control &&
+            probeControlRelease && {
+              probeRelease: (signal) =>
+                command("probe-control-release", signal),
+            }),
           inspect: () => command("inspect"),
           stop: retire,
           close: retire,
@@ -994,7 +1090,57 @@ function superviseHost(
     !primaryExited &&
     (awaiting === null || awaiting === "inspect");
 
+  const stationCommandFailed = (frame) =>
+    (awaiting === "duplicate" && frame.stage === "query-station-duplicate") ||
+    (awaiting === "probe-control-release" &&
+      frame.stage === "query-control-release");
+
+  const stopReplyExpected = () =>
+    stopSent &&
+    (awaiting === null ||
+      awaiting === "duplicate" ||
+      awaiting === "settle-station");
+
   function handleCommandFrame(frame) {
+    if (frame.type === "station-transfer") {
+      if (
+        awaiting !== "duplicate" ||
+        !exact(frame, ["type", "envelope"]) ||
+        typeof frame.envelope !== "string" ||
+        frame.envelope.length > 1024 ||
+        /[\r\n]/u.test(frame.envelope)
+      )
+        return invalid(INVALID);
+      try {
+        const offer = parseFrame(frame.envelope);
+        if (
+          !exact(offer, ["query", "source", "recipient", "handle"]) ||
+          offer.query !== stationTarget.query ||
+          !sameNativeGeneration(offer.source, stationTarget.source) ||
+          !sameNativeGeneration(offer.recipient, stationTarget.recipient) ||
+          typeof offer.handle !== "string" ||
+          !/^[1-9][0-9]{0,18}$/u.test(offer.handle)
+        )
+          return invalid(INVALID);
+      } catch {
+        return invalid(INVALID);
+      }
+      stationOffered = true;
+      awaiting = null;
+      return settlePending(frame.envelope);
+    }
+    if (frame.type === "station-retired") {
+      if (
+        awaiting !== "settle-station" ||
+        !stationOffered ||
+        !exact(frame, ["type", "proof"]) ||
+        frame.proof !== "recipient-exited"
+      )
+        return invalid(INVALID);
+      stationRetired = true;
+      awaiting = null;
+      return settlePending(frame.proof);
+    }
     // The primary's natural exit is reported once after release. It leaves
     // a pending inspection waiting for its reply.
     if (frame.type === "exited") {
@@ -1038,19 +1184,29 @@ function superviseHost(
         return invalid(INVALID);
       if (frame.stage === "release" && awaiting === "release")
         return acceptRetirement(frame, frame.retirement, true);
+      if (stationCommandFailed(frame)) {
+        if (
+          frame.stage === "query-station-duplicate" &&
+          frame.retirement?.stationRetirement !== "not-transferred"
+        )
+          return invalid(UNPROVEN);
+        return acceptRetirement(frame, frame.retirement, false);
+      }
       if (waitReported(frame))
         return acceptRetirement(frame, frame.retirement, false);
       return invalid(INVALID);
     }
     if (frame.type === "settled") {
-      if (!stopSent || awaiting !== null) return invalid(INVALID);
+      if (!stopReplyExpected()) return invalid(INVALID);
       const { type: _type, ...value } = frame;
       return acceptRetirement(frame, value, false);
     }
     if (frame.type === "unsettled") {
       if (awaiting === "release") return acceptUnsettled(frame, "release");
+      if (stationCommandFailed(frame))
+        return acceptUnsettled(frame, frame.stage);
       if (waitReported(frame)) return acceptUnsettled(frame, "wait");
-      if (!stopSent || awaiting !== null) return invalid(INVALID);
+      if (!stopReplyExpected()) return invalid(INVALID);
       return acceptUnsettled(frame, "stop");
     }
     invalid(INVALID);
@@ -1083,6 +1239,8 @@ function superviseHost(
           )
             return invalid(INVALID);
           try {
+            const { type: _type, ...generation } = frame;
+            nativeGeneration = Object.freeze(generation);
             hostGeneration = {
               pid: frame.pid,
               ...windowsProcessIdentity(frame),
@@ -1118,16 +1276,30 @@ function superviseHost(
         return finish(frame);
       return invalid(INVALID);
     }
-    // Before the confirmation the host can only acknowledge a stop.
-    if (
-      !confirmed &&
-      !(
-        frame.type === "refused" &&
-        frame.stage === "job" &&
-        frame.reason === "stop"
+    if (!confirmed) {
+      if (
+        control &&
+        stationEnvelope !== undefined &&
+        exact(frame, ["type", "envelope"]) &&
+        frame.type === "station-accepted" &&
+        frame.envelope === stationEnvelope
+      ) {
+        stationEnvelope = undefined;
+        return confirmPayload();
+      }
+      if (
+        frame.type !== "refused" ||
+        !(
+          (frame.stage === "job" && frame.reason === "stop") ||
+          (control &&
+            stationEnvelope !== undefined &&
+            (frame.stage === "streams" ||
+              DESKTOP_READBACK_STAGES.has(frame.stage) ||
+              frame.stage === "query-desktop"))
+        )
       )
-    )
-      return invalid(INVALID);
+        return invalid(INVALID);
+    }
     if (custodyPid === null) return handleSetupFrame(frame);
     handleCommandFrame(frame);
   }
@@ -1144,9 +1316,13 @@ function superviseHost(
     handleFrame(frame);
   }
 
-  function command(name, signal) {
+  function command(name, signal, data) {
     if (signal?.aborted) return Promise.reject(signal.reason);
     if (retiring) return Promise.reject(stateError("retiring"));
+    if (name === "release" && (control || (decoy && !stationRetired)))
+      return Promise.reject(stateError("release-forbidden"));
+    if (name === "settle-station" && (!stationOffered || stationRetired))
+      return Promise.reject(stateError("station-unavailable"));
     if (name === "release" && releaseSent)
       return Promise.reject(stateError("already-released"));
     if (pending !== null) return Promise.reject(stateError("busy"));
@@ -1155,7 +1331,9 @@ function superviseHost(
       awaiting = name;
       if (name === "release") releaseSent = true;
       // A failed write surfaces through the host's close classification.
-      child.stdin.write(`${name}\n`, () => {});
+      const wireName = name === "probe-control-release" ? "release" : name;
+      const line = data === undefined ? wireName : `${wireName}:${data}`;
+      child.stdin.write(`${line}\n`, () => {});
     });
   }
 

@@ -7,6 +7,14 @@ remain in the owning documentation.
 
 ## 2026-12-18
 
+- **Windows sealed queries exclusively create the logon-derived station.**
+  The LPAC Job host retains the verified private station. The decoy probe
+  duplicates only the rights needed for readback and a separate control
+  desktop into the exact control host generation. Control Job retirement and
+  duplicate settlement precede LPAC release. A collision refuses before
+  payload creation and preserves the existing station.
+  [Windows sealed queries](docs/architecture/windows-sealed-queries.md)
+
 - **Windows sealed queries bind collection to the original package custody.**
   The filesystem host observes the exact Packages child while an
   attribute-only duplicate preserves the original no-delete-sharing state.

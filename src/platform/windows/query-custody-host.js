@@ -236,6 +236,14 @@ function Assert-LaunchRetired($Launch, $Receipt) {
       ($null -ne $Launch.control -and -not (Test-LaunchRetired $Receipt.control $null $true))) {
     throw 'Durable launch retirement evidence is incomplete.'
   }
+  if ($null -ne $Launch.control) {
+    $controlNoncreation = $Receipt.control.PSObject.Properties.Name -ccontains 'noncreation'
+    if ($Receipt.primary.stationRetirement -cnotin @('not-transferred', 'recipient-exited') -or
+        (-not $controlNoncreation -and ($Receipt.primary.stationRetirement -cne 'recipient-exited' -or
+          $Receipt.control.stationRetirement -cne 'duplicate-closed'))) {
+      throw 'Station transfer retirement evidence is incomplete.'
+    }
+  }
   return $noncreation
 }
 
@@ -823,6 +831,12 @@ try {
       }
       'release' {
         if ($null -eq $record.launch -or $null -ne $record.launch.primary) { throw 'Invalid payload release.' }
+        if ($null -ne $record.launch.control -and
+            ($message.stationRetirement -cne 'recipient-exited' -or
+             -not (Test-LaunchRetired $message.controlRetirement $null $true) -or
+             $message.controlRetirement.stationRetirement -cne 'duplicate-closed')) {
+          throw 'Station transfer is not settled for release.'
+        }
         Assert-ProfileEvidence $record
         $record.launch.primary = $message.primary
         Write-Record $record

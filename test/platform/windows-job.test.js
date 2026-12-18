@@ -62,6 +62,7 @@ import {
   observeNativeHost,
   runFixtureScript,
 } from "../support/windows/index.js";
+import { withHeldDerivedStation } from "../support/windows/query-station.js";
 import {
   createFakeFilesystemHost,
   READY as FILESYSTEM_READY,
@@ -1494,6 +1495,120 @@ test("sealed Job bounds the complete request before spawn and sends the counted 
     { reason: "language-mode" },
   );
   assert.deepEqual(exact.requestBytes, expected);
+});
+
+test("sealed station reply loss and native refusal preserve checked retirement", async (t) => {
+  mockWindowsPowerShell(t);
+  const profile = { sid: "S-1-15-2-1-2-3-4-5-6-7" };
+  const senderPid = PRIMARY_PID + 1;
+  const recipientPid = PRIMARY_PID + 2;
+  function ready(hostPid) {
+    const { pid, build, bootSequence, creationTime } = custodyFrame(hostPid);
+    return line({ type: "ready", pid, build, bootSequence, creationTime });
+  }
+
+  function launch(host, control, offerStation) {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform");
+    const arch = Object.getOwnPropertyDescriptor(process, "arch");
+    try {
+      Object.defineProperty(process, "platform", { value: "win32" });
+      Object.defineProperty(process, "arch", { value: "x64" });
+      return launchJobProcess("C:\\scratch\\tool.exe", [], {
+        cwd: "C:\\scratch",
+        env: {},
+        streams: true,
+        restriction: { profile, control, decoy: {} },
+        spawn: host.spawn,
+        connect: createFakeConnector().connect,
+        authorizeCreation: async () => {},
+        offerStation,
+      });
+    } finally {
+      Object.defineProperties(process, { platform, arch });
+    }
+  }
+
+  for (const replyLost of [true, false]) {
+    const controller = new AbortController();
+    const controlStopped = Promise.withResolvers();
+    const primary = createFakeJobHost((command, reply, finish) => {
+      if (command === null) reply(ready(senderPid));
+      else if (command === "ready")
+        reply(
+          line({
+            ...custodyFrame(),
+            limits: 0x2608,
+            policy: {
+              mode: "lpac",
+              packageSid: profile.sid,
+              capability: "registryRead",
+              optOutProof: "synthetic-access",
+            },
+          }),
+        );
+      else if (command.startsWith("duplicate:")) {
+        const { recipient } = JSON.parse(command.slice("duplicate:".length));
+        assert.equal(recipient.pid, recipientPid);
+        if (replyLost) controller.abort();
+        else
+          finish(
+            line({
+              type: "failed",
+              stage: "query-station-duplicate",
+              error: 5,
+              retirement: {
+                ...unreleasedReceipt,
+                stationRetirement: "not-transferred",
+              },
+            }),
+          );
+      } else if (command === "stop")
+        // The sender cannot attest retirement until its exact recipient exits.
+        controlStopped.promise.then(() =>
+          finish(
+            line({
+              type: "settled",
+              ...unreleasedReceipt,
+              stationRetirement: "recipient-exited",
+            }),
+          ),
+        );
+    }, senderPid);
+    const control = createFakeJobHost((command, reply, finish) => {
+      if (command === null) reply(ready(recipientPid));
+      if (command === "stop") {
+        finish(
+          line({ type: "refused", stage: "job", error: 0, reason: "stop" }),
+        );
+        controlStopped.resolve();
+      }
+    }, recipientPid);
+
+    const job = await launch(primary, false);
+    try {
+      await assert.rejects(
+        launch(control, true, (recipient) =>
+          job.duplicateStation(recipient, controller.signal),
+        ),
+        provedNoJobPayload,
+      );
+      assert.deepEqual(control.commands, ["stop"]);
+      if (replyLost)
+        assert.equal((await job.close()).stationRetirement, "recipient-exited");
+      else
+        await assert.rejects(job.close(), {
+          code: "ERR_WINDOWS_JOB_SETUP",
+          stage: "query-station-duplicate",
+          error: 5,
+          retirement: {
+            ...unreleasedReceipt,
+            stationRetirement: "not-transferred",
+          },
+        });
+    } finally {
+      for (const stream of Object.values(job.streams)) stream.destroy();
+    }
+  }
 });
 
 test("sealed query custody retains inputs after authorization without a native receipt", async (t) => {
@@ -3802,6 +3917,11 @@ $State.code = 0
     );
     assert.equal(policyReceipt.control.resume, "not-attempted");
     assert.equal(policyReceipt.control.activeProcesses, 0);
+    assert.equal(policyReceipt.control.exitedBeforeStop, false);
+    // Only the exact accepted duplicate and independently verified private
+    // desktop can reach control custody. Primary release requires its exit.
+    assert.equal(policyReceipt.control.stationRetirement, "duplicate-closed");
+    assert.equal(policyReceipt.primary.stationRetirement, "recipient-exited");
     const observed = JSON.parse(result.stdout);
     assert.deepEqual(observed.read, [...bytes]);
     for (const blocked of [observed.write, observed.reopen])
@@ -3936,5 +4056,160 @@ $State.code = 0
     }
     assert.equal(failedAtLaunch, true);
     await assert.rejects(stat(failedScratch), { code: "ENOENT" });
+  }),
+);
+
+test(
+  "a sealed Windows query refuses a fixture-owned derived station",
+  { skip: !windowsX64, timeout: 240_000 },
+  withWindowsQueryFixture(async (t) => {
+    await withHeldDerivedStation(async () => {
+      await assert.rejects(
+        probeSealedWindowsQuery({
+          signal: t.signal,
+          excluded: [],
+          files: [],
+          directories: [],
+          command: () => ({ args: [], input: "", maxOutput: 32 }),
+          verifyInputs: async () => {},
+        }),
+        (cause) => {
+          assert.equal(cause.code, "ERR_WINDOWS_JOB_SETUP");
+          assert.equal(cause.stage, "query-station-create");
+          assert.equal(cause.error, 183); // ERROR_ALREADY_EXISTS
+          assert.equal(provedNoJobPayload(cause), true);
+          assert.equal(cause.profileRetired, true);
+          return true;
+        },
+      );
+    });
+  }),
+);
+
+test(
+  "a sealed Windows query settles station handoff loss and denies control release",
+  { skip: !windowsX64, timeout: 720_000 },
+  withWindowsQueryFixture(async (t) => {
+    const {
+      path: fixture,
+      anchor,
+      cleanup,
+    } = await createWindowsQueryFixture("agent-runner-station-probe-");
+    t.after(cleanup);
+    async function probe(leaf, hooks) {
+      const bytes = Buffer.from("owned decoy");
+      const { anchor: writer, stat } = await anchor.createScratch(leaf, "file");
+      try {
+        await writer.write(bytes, () => t.signal.throwIfAborted());
+      } finally {
+        await writer.close();
+      }
+      const path = join(fixture, leaf);
+      const session = await openWindowsQueryFilesystem();
+      try {
+        await session.openFile(path);
+        return await probeSealedWindowsQuery(
+          {
+            signal: t.signal,
+            decoy: { path, bytes, stat, session },
+            excluded: [{ path: fixture }],
+            files: [],
+            directories: [],
+            command: () => ({ args: ["--version"], input: "", maxOutput: 64 }),
+            verifyInputs: async () => {},
+          },
+          hooks,
+        );
+      } finally {
+        await session.close();
+      }
+    }
+
+    await assert.rejects(
+      probe("interrupt.txt", { loseStationReply: true }),
+      (cause) => {
+        if (cause.queryCleanupUnproven) throw cause;
+        assert.equal(cause.primaryResume, "not-attempted");
+        assert.equal(cause.controlNoncreation, true);
+        assert.equal(cause.stationRetirement, "recipient-exited");
+        assert.equal(cause.profileRetired, true);
+        return true;
+      },
+    );
+    // Hold the real duplicate command until the control has closed on EOF.
+    // The sender receives the original authorized generation after its exit.
+    const spawn = childProcess.spawn;
+    let recipient;
+    let controlExit;
+    const mock = t.mock.method(childProcess, "spawn", (...args) => {
+      const child = spawn(...args);
+      const write = child.stdin?.write.bind(child.stdin);
+      if (write === undefined) return child;
+      t.mock.method(child.stdin, "write", (chunk, ...rest) => {
+        if (Buffer.isBuffer(chunk) && chunk[0] === 0x7b) {
+          const request = JSON.parse(chunk.toString("utf8"));
+          if (request.restriction?.control === true) recipient = child;
+        }
+        if (typeof chunk === "string" && chunk.startsWith("duplicate:")) {
+          const offer = JSON.parse(chunk.slice("duplicate:".length));
+          assert.ok(recipient);
+          assert.equal(offer.recipient.pid, recipient.pid);
+          recipient.once("close", (code) => {
+            controlExit = code;
+            write(chunk, ...rest);
+          });
+          recipient.stdin.end();
+          return true;
+        }
+        return write(chunk, ...rest);
+      });
+      return child;
+    });
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(probe("cancelled.txt"), (cause) => {
+        if (cause.queryCleanupUnproven) throw cause;
+        assert.equal(cause.code, "ERR_WINDOWS_JOB_SETUP");
+        assert.equal(cause.stage, "query-station-duplicate");
+        assert.equal(cause.error, 0);
+        assert.equal(cause.retirement.activeProcesses, 0);
+        assert.equal(cause.retirement.totalProcesses, 1);
+        assert.equal(cause.primaryResume, "not-attempted");
+        assert.equal(cause.controlNoncreation, true);
+        assert.equal(cause.stationRetirement, "not-transferred");
+        assert.equal(cause.profileRetired, true);
+        return true;
+      });
+      assert.equal(controlExit, 0);
+    } finally {
+      mock.mock.restore();
+      syncBuiltinESMExports();
+    }
+
+    await assert.rejects(
+      probe("withheld.txt", {
+        async verifyControlRelease(release, probeRelease) {
+          await assert.rejects(release(), {
+            code: "ERR_WINDOWS_JOB_STATE",
+            reason: "release-forbidden",
+          });
+          await probeRelease();
+        },
+      }),
+      (cause) => {
+        if (cause.queryCleanupUnproven) throw cause;
+        assert.equal(cause.code, "ERR_WINDOWS_JOB_SETUP");
+        assert.equal(cause.stage, "query-control-release");
+        assert.equal(cause.error, 5); // ERROR_ACCESS_DENIED
+        assert.equal(cause.retirement.resume, "not-attempted");
+        assert.equal(cause.retirement.activeProcesses, 0);
+        assert.equal(cause.retirement.totalProcesses, 1);
+        assert.equal(cause.retirement.stationRetirement, "duplicate-closed");
+        assert.equal(cause.primaryResume, "not-attempted");
+        assert.equal(cause.stationRetirement, "recipient-exited");
+        assert.equal(cause.profileRetired, true);
+        return true;
+      },
+    );
   }),
 );

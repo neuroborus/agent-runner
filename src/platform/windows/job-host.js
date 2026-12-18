@@ -35,6 +35,9 @@ const HOST_SIGNATURES = {
   CreateProcessW: ["B", "H", "H", "H", "H", "B", "D", "H", "H", "H", "H"],
   ResumeThread: ["D", "H"],
   TerminateProcess: ["B", "H", "D"],
+  DuplicateHandle: ["B", "H", "H", "H", "H", "D", "B", "D"],
+  GetProcessId: ["D", "H"],
+  ProcessIdToSessionId: ["B", "D", "H"],
   OpenProcess: ["H", "D", "B", "D"],
   GetProcessTimes: ["B", "H", "H", "H", "H", "H"],
   QueryFullProcessImageNameW: ["B", "H", "D", "H", "H"],
@@ -115,15 +118,6 @@ ${nativePrelude({
 })}
 ${BOOT_SEQUENCE_SCRIPT}
 ${PROJECTION_BINDING_SCRIPT}
-
-function Test-ExactAcl($Expected, $Actual) {
-  if ($null -eq $Actual -or $Actual.BinaryLength -ne $Expected.BinaryLength) { return $false }
-  $left = [byte[]]::new($Expected.BinaryLength)
-  $right = [byte[]]::new($Actual.BinaryLength)
-  $Expected.GetBinaryForm($left, 0)
-  $Actual.GetBinaryForm($right, 0)
-  return ([Convert]::ToBase64String($left) -ceq [Convert]::ToBase64String($right))
-}
 
 # Restriction has no write grants, and OWNER RIGHTS suppresses the implicit
 # WRITE_DAC grant if the restricted process has the same user as the owner.
@@ -233,12 +227,16 @@ function Send-Frame($Frame) {
 }
 
 function Send-Refused([string]$Stage, [uint32]$Code) {
+  Close-QueryStationSource
+  Close-QueryDesktop
   Send-Frame ([ordered]@{ type = 'refused'; stage = $Stage; error = $Code })
   $State.code = 0
 }
 
 # Only written while no process exists, so it proves no target was created.
 function Send-Stopped([string]$Stage) {
+  Close-QueryStationSource
+  Close-QueryDesktop
   Send-Frame ([ordered]@{ type = 'refused'; stage = $Stage; error = 0; reason = 'stop' })
   $State.code = 0
 }
@@ -434,17 +432,31 @@ function Invoke-Settlement {
     totalProcesses = [uint32]$totals.total; truncated = [bool]$S.truncated
     capped = [bool]$S.capped; unverified = [int]$S.unverified; members = $list.ToArray()
   }
+  $remaining = 5000 - $clock.ElapsedMilliseconds
+  if ($remaining -le 0 -or -not (Wait-QueryStationRecipient $remaining)) { return $late }
+  Close-QueryDesktop
+  if ($null -ne $Restriction -and $null -ne $Restriction.decoy) {
+    $receipt['stationRetirement'] = if ($Restriction.control) { 'duplicate-closed' }
+      elseif ($Transfer.retired) { 'recipient-exited' } else { 'not-transferred' }
+  }
+  if ($clock.ElapsedMilliseconds -ge 5000) { return $late }
   return @{ ok = $true; receipt = $receipt }
 }
 
-function Send-Unsettled([string]$Stage, [string]$Reason) {
-  Send-Frame ([ordered]@{ type = 'unsettled'; stage = $Stage; reason = $Reason; resume = $S.resume })
+function Send-Unsettled([string]$Stage, [string]$Reason, $Code = $null) {
+  $frame = [ordered]@{ type = 'unsettled'; stage = $Stage; reason = $Reason; resume = $S.resume }
+  if ($null -ne $Code) { $frame['error'] = $Code }
+  Send-Frame $frame
   $State.code = 1
 }
 
 function Complete-Retirement([string]$Stage, [uint32]$Code) {
   $result = Invoke-Settlement
-  if (-not $result.ok) { Send-Unsettled $Stage $result.reason; return }
+  if (-not $result.ok) {
+    $status = if ($Stage -ceq 'query-station-duplicate') { $Code } else { $null }
+    Send-Unsettled $Stage $result.reason $status
+    return
+  }
   Send-Frame ([ordered]@{ type = 'failed'; stage = $Stage; error = $Code; retirement = $result.receipt })
   $State.code = 0
 }
@@ -535,7 +547,7 @@ try {
   }
   $TestFailure = $null
   if ($fields -ccontains 'testFailure') { $TestFailure = $Request.testFailure }
-  if ($TestFailure -cnotin @($null, 'before-create', 'after-create')) { throw 'Invalid test failure.' }
+  if ($TestFailure -cnotin @($null, 'before-create', 'after-create', 'station-reply-loss')) { throw 'Invalid test failure.' }
   Assert-Text $Request.file
   Assert-Text $Request.commandLine
   Assert-Text $Request.cwd
@@ -553,7 +565,7 @@ try {
       $Packages = Read-PackageRequest $Restriction.packages
     } catch { Send-Refused 'query-package-request' 0; return }
     if ($null -eq $PipeRequest -or $Restriction.profile.sid -cnotmatch '^S-1-15-2-(?:[0-9]{1,10}-){6}[0-9]{1,10}\z' -or
-      $Restriction.station -cnotmatch '^RunnerQuery[0-9a-f]{32}\z' -or $Restriction.control -isnot [bool] -or
+      $Restriction.control -isnot [bool] -or ($Restriction.control -and $null -eq $Restriction.decoy) -or
       @($Restriction.entries).Count -notin (1..256)) { throw 'Invalid restriction.' }
     foreach ($leaf in @($Restriction.entries) + @($Restriction.profile.storage) + @($Restriction.decoy | Where-Object { $null -ne $_ })) {
       Assert-Text $leaf.path
@@ -616,6 +628,8 @@ try {
   if ($null -eq $Restriction) {
     Send-Frame ([ordered]@{ type = 'ready' })
   } else {
+    $HostLogon = Get-QueryLogon ([IntPtr](-1))
+    if ($HostLogon.account -cne $Restriction.profile.account) { throw 'Query host account disagrees.' }
     $hostBoot = Get-BootSequence
     $hostCreated = Get-CreationTime ([IntPtr](-1))
     if ($null -eq $hostBoot -or $null -eq $hostCreated -or $hostCreated -le 0) { throw 'Query host generation unproved.' }
@@ -625,10 +639,14 @@ try {
     })
   }
 
-  # Only the parent's confirmation proves that ready was delivered.
+  # The control receives its offer on the private command channel. Its
+  # acknowledgement must reach the launcher before payload confirmation.
   $confirmation = Read-Command
   if ($null -eq $confirmation -or $confirmation -ceq 'stop') { Send-Stopped 'job'; return }
-  if ($confirmation -cne 'ready') { throw 'Invalid command.' }
+  $isControl = $null -ne $Restriction -and $Restriction.control
+  if ($isControl) {
+    if (-not $confirmation.StartsWith('station:', [StringComparison]::Ordinal)) { throw 'Missing station offer.' }
+  } elseif ($confirmation -cne 'ready') { throw 'Invalid command.' }
   if ($null -ne $Pipes) {
     # One instance per name, so a matching client is the only peer.
     foreach ($role in @($Pipes.Keys)) {
@@ -636,6 +654,17 @@ try {
       if ($call[0] -eq 0) { Send-Refused 'streams' $call[1]; return }
       if ((Read-UInt32 $ScratchBuffer 0) -ne $ClientPid) { Send-Refused 'streams' 0; return }
     }
+  }
+  if ($isControl) {
+    $envelope = $confirmation.Substring(8)
+    Receive-QueryStation $envelope
+    $desktopFailure = New-QueryDesktop
+    if ($null -ne $desktopFailure) { Send-Refused $Policy.stage $desktopFailure; return }
+    Send-Frame ([ordered]@{ type = 'station-accepted'; envelope = $envelope })
+    $confirmation = Read-Command
+    if ($null -eq $confirmation -or $confirmation -ceq 'stop') { Send-Stopped 'job'; return }
+    if ($confirmation -cne 'ready') { throw 'Invalid command.' }
+    Confirm-QueryStationSource
   }
   $call = Invoke-Native CreateJobObjectW $Zero $Zero
   if ($call[0] -eq $Zero) { Send-Refused 'job' $call[1]; return }
@@ -715,8 +744,10 @@ try {
     $env:USERPROFILE = $Restriction.profile.userProfile
     $env:APPDATA = $Restriction.profile.roaming
     $env:LOCALAPPDATA = $Restriction.profile.local
-    $desktopFailure = New-QueryDesktop
-    if ($null -ne $desktopFailure) { Send-Refused $Policy.stage $desktopFailure; return }
+    if (-not $isControl) {
+      $desktopFailure = New-QueryDesktop
+      if ($null -ne $desktopFailure) { Send-Refused $Policy.stage $desktopFailure; return }
+    }
     $attributes = Add-QueryAttributes
     if ($attributes[0] -eq 0) { Send-Refused 'query-attributes' $attributes[1]; return }
   }
@@ -791,7 +822,27 @@ try {
     $command = Read-Command
     if ($null -eq $command -or $command -ceq 'stop') { Complete-Stop; return }
     if ($command -ceq 'inspect') { Send-Members; continue }
-    if ($command -cne 'release' -or $S.resume -cne 'not-attempted') { throw 'Invalid command.' }
+    if ($command.StartsWith('duplicate:', [StringComparison]::Ordinal)) {
+      $duplicateFailure = Send-QueryStation $command.Substring(10)
+      if ($null -ne $duplicateFailure) {
+        Complete-Retirement 'query-station-duplicate' $duplicateFailure
+        return
+      }
+      continue
+    }
+    if ($command -ceq 'settle-station' -and $Transfer.recipient -ne $Zero -and $S.resume -ceq 'not-attempted') {
+      if (-not (Wait-QueryStationRecipient 4000)) { throw 'Station recipient is still live.' }
+      Send-Frame ([ordered]@{ type = 'station-retired'; proof = 'recipient-exited' })
+      continue
+    }
+    if ($command -ceq 'release' -and $isControl) {
+      Complete-Retirement 'query-control-release' 5
+      return
+    }
+    if ($command -cne 'release' -or $S.resume -cne 'not-attempted' -or
+        ($null -ne $Restriction -and $null -ne $Restriction.decoy -and -not $Transfer.retired)) {
+      throw 'Invalid command.'
+    }
     $call = Invoke-Native ResumeThread $Thread
     if ($call[0] -ne 1) {
       $S.resume = 'uncertain'
@@ -816,7 +867,8 @@ try {
   if ($Port -ne $Zero) { Close-Native $Port }
   if ($Job -ne $Zero) { Close-Native $Job }
   Close-Pipes
-  Close-QueryDesktop
+  Close-QueryStationSource
+  if (Wait-QueryStationRecipient 0) { Close-QueryDesktop }
   foreach ($pointer in $Buffers) { $Marshal::FreeHGlobal($pointer) }
 }
 `.trim();

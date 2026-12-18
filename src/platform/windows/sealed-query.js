@@ -114,6 +114,9 @@ function compactRetirement(receipt) {
     resume: receipt.resume,
     activeProcesses: receipt.activeProcesses,
     totalProcesses: receipt.totalProcesses,
+    ...(receipt.stationRetirement && {
+      stationRetirement: receipt.stationRetirement,
+    }),
     members: receipt.members.map(({ id, pid, exitCode, exitedBeforeStop }) => ({
       id,
       pid,
@@ -133,6 +136,9 @@ function launchPolicyReceipt(job, retirement) {
     resume,
     activeProcesses,
     totalProcesses,
+    ...(retirement.stationRetirement && {
+      stationRetirement: retirement.stationRetirement,
+    }),
     exitCode: primary.exitCode,
     exitedBeforeStop: primary.exitedBeforeStop,
   });
@@ -283,6 +289,9 @@ export async function runJob(
       // Keep that failure primary while running the normal cleanup.
       if (cause?.code === "ERR_WINDOWS_JOB_SETUP" && cause.retirement)
         reconcileFailedRetirement(cause, custody);
+      // The control's precreation stop can precede the sender's checked
+      // duplication refusal. Report the native cause after joining both.
+      if (cause?.stage === "query-station-duplicate") throw cause;
       if (operationFailure !== undefined) {
         if (custody.uncertain && operationFailure instanceof Error)
           operationFailure.retirementDiagnostic =
@@ -475,7 +484,11 @@ async function runSealedQuery(
   probe,
   measurements,
 ) {
-  if (process.platform !== "win32" || process.arch !== "x64")
+  if (
+    process.platform !== "win32" ||
+    process.arch !== "x64" ||
+    (!probe && decoy !== undefined)
+  )
     throw unavailable();
   const custody = { uncertain: false };
   const markPhase = measurements?.markPhase;
@@ -739,18 +752,20 @@ async function runSealedQuery(
       shared.add(parent);
     }
     if (liveInputs.length > 512) throw unavailable();
-    const station = () => `RunnerQuery${randomBytes(16).toString("hex")}`;
     const options = {
       cwd: scratch,
       env: osEnv,
       streams: true,
+      ...(decoyBinding !== null &&
+        measurements?.loseStationReply && {
+          testFailure: "station-reply-loss",
+        }),
       async authorizeCreation(host) {
         authorized = true;
         await ledger.record("authorize", { host });
       },
       restriction: {
         profile,
-        station: station(),
         control: false,
         decoy: decoyBinding,
         shared: [...shared],
@@ -783,23 +798,30 @@ async function runSealedQuery(
 
     const beforeRelease = async (job, phase, bounded) => {
       markPhase?.("pre-release");
+      let stationRetirement;
       if (decoyBinding !== null) {
         await verifyControl(
           projected(executable),
           args,
           {
             ...options,
+            testFailure: undefined,
+            probeControlRelease:
+              measurements?.verifyControlRelease !== undefined,
             restriction: {
               ...options.restriction,
               control: true,
-              station: station(),
             },
             authorizeCreation: (host) =>
               ledger.record("authorize-control", { host }, phase),
+            offerStation: (recipient) =>
+              job.duplicateStation(recipient, bounded),
           },
           control,
           bounded,
+          measurements?.verifyControlRelease,
         );
+        stationRetirement = await job.settleStation(bounded);
         const read = await decoyAnchor.read(
           { maxBytes: decoy.bytes.length, links: "single" },
           phase,
@@ -818,6 +840,10 @@ async function runSealedQuery(
             jobMembership: "sole-suspended-primary",
             policy: job.policy,
           },
+          ...(stationRetirement && {
+            stationRetirement,
+            controlRetirement: control.receipt,
+          }),
         },
         phase,
       );
@@ -913,6 +939,11 @@ async function runSealedQuery(
       if (cause instanceof Error) cause.queryCleanupUnproven = true;
       else cause = Object.assign(unavailable(), { queryCleanupUnproven: true });
     }
+    if (probe && cause instanceof Error && custody.receipt?.stationRetirement) {
+      cause.stationRetirement = custody.receipt.stationRetirement;
+      cause.primaryResume = custody.receipt.resume;
+      cause.controlNoncreation = control.receipt?.noncreation === true;
+    }
     primaryFailure = cause;
     throw cause;
   } finally {
@@ -922,7 +953,14 @@ async function runSealedQuery(
   }
 }
 
-async function verifyControl(file, args, options, custody, signal) {
+async function verifyControl(
+  file,
+  args,
+  options,
+  custody,
+  signal,
+  verifyRelease,
+) {
   signal.throwIfAborted();
   custody.uncertain = true;
   let job;
@@ -939,13 +977,40 @@ async function verifyControl(file, args, options, custody, signal) {
   }
 
   try {
-    const receipt = await job.close();
-    assertRetired(receipt);
-    if (receipt.resume !== "not-attempted" || receipt.totalProcesses !== 1)
-      throw unavailable();
-    custody.receipt = compactRetirement(receipt);
-    custody.policyReceipt = launchPolicyReceipt(job, receipt);
-    custody.uncertain = false;
+    try {
+      await verifyRelease?.(
+        () => job.release(signal),
+        () => job.probeRelease(signal),
+      );
+    } finally {
+      let receipt;
+      let denial;
+      try {
+        receipt = await job.close();
+      } catch (cause) {
+        if (cause?.stage !== "query-control-release" || !cause.retirement)
+          throw cause;
+        receipt = cause.retirement;
+        denial = cause;
+      }
+      assertRetired(receipt);
+      if (
+        receipt.resume !== "not-attempted" ||
+        receipt.totalProcesses !== 1 ||
+        receipt.stationRetirement !== "duplicate-closed"
+      )
+        throw unavailable();
+      custody.receipt = compactRetirement(receipt);
+      custody.policyReceipt = launchPolicyReceipt(job, receipt);
+      custody.uncertain = false;
+      const [member] = receipt.members;
+      if (
+        member.exitedBeforeStop ||
+        member.exitCode !== receipt.terminationCode
+      )
+        throw unavailable();
+      if (denial !== undefined) throw denial;
+    }
   } finally {
     for (const stream of Object.values(job.streams)) stream.destroy();
   }
