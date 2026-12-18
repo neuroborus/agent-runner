@@ -445,10 +445,13 @@ async function exchangeRaw(
   input,
   eof = false,
   host = observeNativeHost(spawnFilesystemHost()),
+  continueListing,
 ) {
   const { child } = host;
+  let pendingContinuation;
   try {
     const greeting = Promise.withResolvers();
+    const continuation = continueListing ? Promise.withResolvers() : null;
     let output = Buffer.alloc(0);
     let overflow = false;
     let readFailure;
@@ -460,6 +463,7 @@ async function exchangeRaw(
       greeting.reject(new Error("Host exited before ready.")),
     );
     child.stdout.on("data", (chunk) => {
+      if (overflow) return;
       if (output.length + chunk.length > 1024) {
         overflow = true;
         greeting.reject(new Error("Excess native host output."));
@@ -467,8 +471,31 @@ async function exchangeRaw(
       }
       output = Buffer.concat([output, chunk]);
       const newline = output.indexOf(0x0a);
-      if (newline !== -1)
-        greeting.resolve(output.subarray(0, newline + 1).toString("utf8"));
+      if (newline === -1) return;
+      greeting.resolve(output.subarray(0, newline + 1).toString("utf8"));
+      if (!pendingContinuation) return;
+      const anchorEnd = output.indexOf(0x0a, newline + 1);
+      if (anchorEnd === -1) return;
+      const pageEnd = output.indexOf(0x0a, anchorEnd + 1);
+      if (pageEnd === -1) return;
+      const nextRequest = pendingContinuation;
+      pendingContinuation = undefined;
+      try {
+        assert.equal(
+          pageEnd + 1,
+          output.length,
+          "Unexpected output before listing continuation.",
+        );
+        const page = JSON.parse(
+          output.subarray(anchorEnd + 1, pageEnd).toString("utf8"),
+        );
+        child.stdin.write(nextRequest(page), (error) => {
+          if (error) continuation.reject(error);
+          else continuation.resolve();
+        });
+      } catch (error) {
+        continuation.reject(error);
+      }
     });
     assert.equal(
       await within(
@@ -478,17 +505,25 @@ async function exchangeRaw(
       ),
       line(READY),
     );
+    pendingContinuation = continueListing;
     if (eof) child.stdin.end(input);
     else child.stdin.write(input);
-    const code = await within(
-      host.closed,
+    const [code] = await within(
+      Promise.all([
+        host.closed.then((exitCode) => {
+          if (readFailure) throw readFailure;
+          assert.equal(overflow, false, "Excess native host output.");
+          assert.equal(pendingContinuation, undefined, "Missing listing page.");
+          return exitCode;
+        }),
+        continuation?.promise,
+      ]),
       10_000,
       "Native host did not exit after input.",
     );
-    if (readFailure) throw readFailure;
-    assert.equal(overflow, false, "Excess native host output.");
     return { output: output.toString("utf8"), code };
   } finally {
+    pendingContinuation = undefined;
     await host.ensureClosed();
   }
 }
@@ -1742,7 +1777,13 @@ async function withAnchorFixture(t, run) {
       start,
       assignDosName: (file, shortName) =>
         assignDosName(observe, file, shortName),
-      raw: (input) => exchangeRaw(input, false, observe(spawnFilesystemHost())),
+      raw: (input, continueListing) =>
+        exchangeRaw(
+          input,
+          false,
+          observe(spawnFilesystemHost()),
+          continueListing,
+        ),
     });
     completed = true;
   } finally {
@@ -2411,7 +2452,7 @@ test(
       const components = root.slice(3).split("\\");
       const drive = root[0].toUpperCase();
       const read = { type: "read", anchor: 1, maxBytes: 5, links: "single" };
-      for (const [kind, requests] of [
+      for (const [kind, requests, continueListing] of [
         ["file", [{ type: "list", anchor: 1 }]],
         ["directory", [{ type: "list", anchor: 1, extra: null }]],
         ["directory", [read]],
@@ -2420,10 +2461,15 @@ test(
         ["file", [{ ...read, links: "single\u0000" }]],
         [
           "directory",
-          [
-            { type: "list", anchor: 1 },
-            { type: "read-next", cursor: 2 },
-          ],
+          [{ type: "list", anchor: 1 }],
+          ({ id, type, cursor, entries, observation }) => {
+            assert.equal(id, 2);
+            assert.equal(type, "page");
+            assert.ok(Number.isSafeInteger(cursor) && cursor >= 0);
+            assert.ok(Array.isArray(entries) && entries.length > 0);
+            assert.equal(observation, null);
+            return line({ id: id + 1, type: "read-next", cursor });
+          },
         ],
       ]) {
         const names =
@@ -2433,20 +2479,19 @@ test(
             requests
               .map((fields, index) => line({ id: index + 2, ...fields }))
               .join(""),
+          continueListing,
         );
         const frames = output.trimEnd().split("\n").map(JSON.parse);
-        assert.equal(frames.length, requests.length + 2);
+        assert.equal(
+          frames.length,
+          requests.length + (continueListing ? 3 : 2),
+        );
         const [ready, anchor] = frames;
         assert.equal(code, 2);
         assert.deepEqual(ready, READY);
         assert.equal(anchor.type, "anchor");
         assert.equal(anchor.anchor, 1);
         assert.equal(anchor.observation.kind, kind);
-        if (requests.length === 2) {
-          assert.equal(frames[2].type, "page");
-          assert.equal(frames[2].cursor, 2);
-          assert.equal(frames[2].observation, null);
-        }
         assert.deepEqual(frames.at(-1), { type: "failed", reason: "protocol" });
       }
     });
