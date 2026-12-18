@@ -37,6 +37,37 @@ Every named case must pass. Skips, earlier receipts, and ordinary Linux checks
 earn no native credit. Require an ACCEPT receipt for that SHA before
 resuming or advancing.
 
+## Focused Session 0 Job qualification
+
+After the console-mode repair's deferred pause settles, verify its full
+reviewed SHA and clean Windows checkout. Use the existing Session 0 fixture
+under the authorized disposable standard account. Bind each invocation to
+that SHA and to the actual standard-account logon and Session 0 using host
+logon evidence and the Node process identity and session. Set
+`AGENT_RUNNER_TEST_WINDOWS_LPAC_ROOT` to the canonical NTFS lab work directory
+and set `TEMP` and `TMP` to the same existing canonical directory inside it.
+Run both cases directly with Node, without models or operator-added fault
+injection. The ordinary Job smoke includes its built-in `before-create`
+refusal and `after-create` retirement controls before the successful launch.
+
+```powershell
+node --test --test-reporter=spec --test-name-pattern='^a restricted Windows Git query reads sealed inputs and denies outside access$' test/platform/windows-job.test.js
+node --test --test-reporter=spec --test-name-pattern='^a Windows Job Object withholds, releases and retires its payload$' test/platform/windows-job.test.js
+```
+
+Record each invocation's exit status and require the named case to pass with
+zero skips. For the restricted probe, verify exact projected bytes, OS denials on
+the projected-file write and live-decoy reopen, primary exit code zero before
+stop, and control retirement without resume. Require one retained member, one
+total process, and zero active processes in each restricted Job, plus verified
+profile and fixture cleanup. For the ordinary Job smoke, verify retirement of
+the primary and its intentional ping child, zero active processes, and fixture
+cleanup.
+
+Keep the run paused after recording the focused receipt. Broader interactive
+acceptance, the shared-child ACL issue `e8a0ede2`, and interactive
+`CreateProcessW` error 5 issue `9dc684d4` remain open.
+
 ## Confined HEAD queries
 
 For a polishing delivery, complete independent candidate review and terminal
@@ -80,7 +111,7 @@ with the stock implementation and no fault injection. Record the interactive
 logon type and session, exact result and checked phase. `query-station-create`
 reports refusal to create the exclusive logon-derived station, including the
 native collision status. `query-create` is the `CreateProcessW` stage.
-`query-attributes` precedes creation. Keep the twelve-case batch pending
+`query-attributes` precedes creation. Keep the thirteen-case batch pending
 after a failed preflight and preserve the existing station and desktops.
 Keep the preflight's phase measurements even on refusal. Compare completed
 listing work, transferred bytes, native digest rereads and elapsed times
@@ -132,13 +163,14 @@ access outside the sealed-query boundary refuses qualification.
 
 Require one passing preflight case with zero skips, exact projected bytes,
 both expected OS denials, and a clean exit with verified retirement and
-cleanup. After that positive receipt, run the twelve exact cases in one
+cleanup. After that positive receipt, run the thirteen exact cases in one
 parallel Node invocation from the same clean checkout. Use the same lab settings.
 
 ```powershell
 $cases = @(
   'a Windows Job Object withholds, releases and retires its payload'
   'a restricted Windows Git query reads sealed inputs and denies outside access'
+  'a restricted Windows Git query preserves prelaunch and filesystem controls'
   'Windows Git reads a packed HEAD from sealed inputs'
   'Windows Git refuses unconfined pathname reopens'
   'ignores ambient repository redirection'
@@ -165,14 +197,15 @@ resources and evidence when those proofs are missing. Keep full
 diagnostics private. A passing probe uses the sealed-query ACL and Job path
 with the selected token to read exact projected bytes and demonstrate OS
 denial of a projected-file write and a live-decoy reopen.
-It also verifies no-payload proof on a closed preconfirmation handshake,
+The separate controls case verifies literal package names, launch-handshake
+refusals and their noncreation evidence, the shared-child ACL refusal,
 cleanup after a proven prelaunch failure, exclusive creation and continuous
 directory custody, and preservation of a foreign replacement at cleanup.
 The Git cases cover the restricted stock Git child, a pack-only commit, a
 distinct decoy, prelaunch duplicate-key refusal, and refusal of unregistered
-or live-tree images, unsafe object routes, and split storage. All twelve must pass with
-zero skips. Associate the same ACCEPT receipt with local issues `f47686b0`,
-`31b34013` and `7872f380`. Use a successful qualification to inform the next
+or live-tree images, unsafe object routes, and split storage. All thirteen
+must pass with zero skips. Associate the same ACCEPT receipt with local issues
+`f47686b0`, `31b34013` and `7872f380`. Use a successful qualification to inform the next
 production decision on this build. Keep delivery local.
 Subsequent Git observation work requires an ACCEPT receipt for the exact repair
 SHA and a new run with a separate reviewed plan based on that SHA.
@@ -277,6 +310,6 @@ after a lost completion reply and verify the same checkpoint.
 
 Wait for acknowledgement and clean exchange closure before any new registration.
 Keep any historical projection subject to its own cleanup proof. Run the
-documented preflight and all twelve confined HEAD cases at the same SHA with
+documented preflight and all thirteen confined HEAD cases at the same SHA with
 zero skips. Use this retained profile as the native recovery proof and record
 the recovery receipt alongside the native qualification receipt.

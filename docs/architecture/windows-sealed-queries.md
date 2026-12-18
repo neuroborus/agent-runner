@@ -306,13 +306,21 @@ The earlier 54 native negative controls remain diagnostic evidence. The
 operator's reviewed-SHA receipt records stock Git image transfer, collection,
 inventory and held-handle sweeps, digest reads, admission journal wait and hold
 times, Job setup, the full per-right denial loop, cancellation and cleanup.
-The Node preflight allows fifteen minutes for one positive query and two
-prelaunch controls. The dedicated stock Git query cases allow twelve minutes
-each for journal contention, transfer, inventory, Job and verification
-windows, and cleanup.
+The Node preflight allows fifteen minutes for the positive query. It checks
+exact projected bytes, both OS denials, suspended control retirement, primary
+exit before stop, one total and zero active processes in each Job, and
+profile and fixture cleanup. A separate controls case allows fifteen minutes
+for literal package names, interrupted launch handshakes, shared-child ACL
+refusal, directory custody, replacement preservation, and failed-launch
+cleanup. The dedicated stock Git query cases allow twelve minutes each
+for journal contention, transfer, inventory, Job and verification windows,
+and cleanup.
 The phase bounds remain active independently of those case timers.
+The [focused Session 0 procedure](../testing/windows-git-acceptance.md#focused-session-0-job-qualification)
+owns the positive preflight and ordinary Job smoke in that logon.
 The [Windows Git acceptance procedure](../testing/windows-git-acceptance.md#confined-head-queries)
-owns the positive preflight and the subsequent twelve-case invocation.
+requires the interactive preflight followed by thirteen passing cases with
+zero skips.
 
 The native folder result is checked after allocation ownership is established.
 If admission refuses or the client closes its input before the host attempts
@@ -392,6 +400,28 @@ control's Job and duplicate closure evidence and exact recipient exit
 before release, alongside the decoy, input and deadline checks. On loss,
 the journal keeps transfer retirement separate from payload noncreation
 and Job retirement. It retains custody when required proof is missing.
+
+The restricted LPAC primary and AppContainer control use explicit stream
+handles and launch with `DETACHED_PROCESS`. Ordinary Jobs use
+`CREATE_NO_WINDOW`. Both restricted launches still join their Jobs atomically
+with a one-process quota and prove suspended custody on their private desktops.
+Retirement requires one retained member, one total process, and zero active
+processes in each restricted Job. Any unknown member prevents retirement proof.
+
+In the standard-account Session 0 observation for `c441a224`,
+`CREATE_NO_WINDOW` produced two total processes in the primary Job with only
+the primary retained. The completion queue recorded a second arrival and exit
+after primary resume. The primary exited with code zero, the control was never
+resumed, and final accounting showed zero active and zero limit-caused
+terminations. Runner refused retirement and retained the profile journal.
+The disposable account was verified retired afterward.
+Replaying with only the restricted launch flag changed to `DETACHED_PROCESS`
+gave one member and zero active processes in each Job, the expected LPAC read
+and denials, control retirement before resume, and verified profile retirement
+and cleanup.
+The replay reached the separate shared-child ACL assertion (`e8a0ede2`).
+Interactive `CreateProcessW` error 5 also reproduced with the detached flag
+(`9dc684d4`).
 
 The Job host gives the package SID read access to projected data and read and execute
 to directories and images, with restricted owner rights. It changes ACLs

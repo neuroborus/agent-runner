@@ -7,6 +7,13 @@ remain in the owning documentation.
 
 ## 2026-12-18
 
+- **Restricted Windows query payloads launch detached from the console.**
+  The LPAC primary and AppContainer control use explicit stream handles.
+  The Session 0 single-flag replay kept each restricted Job at one member.
+  Ordinary Jobs retain their existing console mode, and an unknown member
+  still prevents restricted Job retirement.
+  [Windows sealed queries](docs/architecture/windows-sealed-queries.md)
+
 - **Windows sealed queries exclusively create the logon-derived station.**
   The LPAC Job host retains the verified private station. The decoy probe
   duplicates only the rights needed for readback and a separate control

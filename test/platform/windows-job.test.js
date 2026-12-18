@@ -3730,62 +3730,8 @@ async function assertProfileLayout(profile, absent) {
 
 test(
   "a restricted Windows Git query reads sealed inputs and denies outside access",
-  // This case owns a positive query and two complete prelaunch controls.
   { skip: !windowsX64, timeout: 900_000 },
   withWindowsQueryFixture(async (t) => {
-    const root = String.raw`\Device\HarddiskVolume1\Packages`;
-    const names = ["literal", "literal\\é-\ud800"];
-    const request = {
-      root,
-      names: names.map(encodePackageName),
-      digest: packageNameDigest(root, names),
-      volume: "0".repeat(16),
-      fileId: "0".repeat(32),
-    };
-    assert.equal(
-      await runFixtureScript(
-        observeNativeHost,
-        `
-${QUERY_PACKAGE_POLICY}
-$request = ConvertFrom-Json ($Reader.ReadLine())
-$parsed = Read-PackageRequest $request
-if ($parsed.names.Count -ne 2 -or $parsed.names[0] -cne 'literal' -or
-    -not [string]::Equals($parsed.names[1], ('literal\\' + [char]0xe9 + '-' + [char]0xd800), [StringComparison]::Ordinal)) {
-  throw 'Literal package names changed.'
-}
-$State.code = 0
-`,
-        `${JSON.stringify(request)}\n`,
-      ),
-      0,
-    );
-
-    // A real ready frame followed by host closure must preserve the launch
-    // error and prove noncreation while stream connections are still pending.
-    const connector = createFakeConnector(ALL_MANUAL);
-    const interrupted = launchStreams((command, _reply, finish) => {
-      if (command === null) finish(line({ type: "ready" }), { code: 2 });
-    }, connector);
-    await assert.rejects(
-      interrupted.launched,
-      (error) =>
-        rejectAt("parent-invalid-frame")(error) && provedNoJobPayload(error),
-    );
-    assert.equal(connector.calls.length, 3);
-    assert.equal(allDestroyed(connector.sockets), true);
-    assert.equal(interrupted.commands.includes("ready"), false);
-
-    const afterConfirmation = launchStreams((command, reply, finish) => {
-      if (command === null) reply(line({ type: "ready" }));
-      if (command === "ready") finish(undefined, { code: 2 });
-    }, createFakeConnector());
-    await assert.rejects(
-      afterConfirmation.launched,
-      (error) =>
-        rejectAt("parent-invalid-frame")(error) && !provedNoJobPayload(error),
-    );
-    assert.ok(afterConfirmation.commands.includes("ready"));
-
     const {
       path: fixture,
       anchor: fixtureAnchor,
@@ -3806,7 +3752,7 @@ $State.code = 0
       await decoyWriter.close();
     }
     // The probe retires the decoy's read session. Keep fixture creation and
-    // cleanup custody in the enclosing session for the remaining controls.
+    // cleanup custody in the enclosing session.
     decoySession = await openWindowsQueryFilesystem();
     const heldDecoy = await decoySession.openFile(live);
     assert.equal((await heldDecoy.stat()).ino, decoyStat.ino);
@@ -3917,6 +3863,7 @@ $State.code = 0
     );
     assert.equal(policyReceipt.control.resume, "not-attempted");
     assert.equal(policyReceipt.control.activeProcesses, 0);
+    assert.equal(policyReceipt.control.totalProcesses, 1);
     assert.equal(policyReceipt.control.exitedBeforeStop, false);
     // Only the exact accepted duplicate and independently verified private
     // desktop can reach control custody. Primary release requires its exit.
@@ -3931,6 +3878,73 @@ $State.code = 0
     assert.equal(result.retirement.members[0].exitedBeforeStop, true);
     assert.equal(verified, true);
     await assert.rejects(stat(scratch), { code: "ENOENT" });
+  }),
+);
+
+test(
+  "a restricted Windows Git query preserves prelaunch and filesystem controls",
+  { skip: !windowsX64, timeout: 900_000 },
+  withWindowsQueryFixture(async (t) => {
+    const root = String.raw`\Device\HarddiskVolume1\Packages`;
+    const names = ["literal", "literal\\é-\ud800"];
+    const request = {
+      root,
+      names: names.map(encodePackageName),
+      digest: packageNameDigest(root, names),
+      volume: "0".repeat(16),
+      fileId: "0".repeat(32),
+    };
+    assert.equal(
+      await runFixtureScript(
+        observeNativeHost,
+        `
+${QUERY_PACKAGE_POLICY}
+$request = ConvertFrom-Json ($Reader.ReadLine())
+$parsed = Read-PackageRequest $request
+if ($parsed.names.Count -ne 2 -or $parsed.names[0] -cne 'literal' -or
+    -not [string]::Equals($parsed.names[1], ('literal\\' + [char]0xe9 + '-' + [char]0xd800), [StringComparison]::Ordinal)) {
+  throw 'Literal package names changed.'
+}
+$State.code = 0
+`,
+        `${JSON.stringify(request)}\n`,
+      ),
+      0,
+    );
+
+    // A real ready frame followed by host closure must preserve the launch
+    // error and prove noncreation while stream connections are still pending.
+    const connector = createFakeConnector(ALL_MANUAL);
+    const interrupted = launchStreams((command, _reply, finish) => {
+      if (command === null) finish(line({ type: "ready" }), { code: 2 });
+    }, connector);
+    await assert.rejects(
+      interrupted.launched,
+      (error) =>
+        rejectAt("parent-invalid-frame")(error) && provedNoJobPayload(error),
+    );
+    assert.equal(connector.calls.length, 3);
+    assert.equal(allDestroyed(connector.sockets), true);
+    assert.equal(interrupted.commands.includes("ready"), false);
+
+    const afterConfirmation = launchStreams((command, reply, finish) => {
+      if (command === null) reply(line({ type: "ready" }));
+      if (command === "ready") finish(undefined, { code: 2 });
+    }, createFakeConnector());
+    await assert.rejects(
+      afterConfirmation.launched,
+      (error) =>
+        rejectAt("parent-invalid-frame")(error) && !provedNoJobPayload(error),
+    );
+    assert.ok(afterConfirmation.commands.includes("ready"));
+
+    const {
+      path: fixture,
+      anchor: fixtureAnchor,
+      cleanup,
+    } = await createWindowsQueryFixture("agent-runner-query-controls-");
+    t.after(cleanup);
+    const bytes = Buffer.from([0, 1, 0x7f, 0x80, 0xff]);
 
     const sharedParent = join(fixture, "shared");
     const sharedChild = join(sharedParent, "child");
@@ -4004,6 +4018,8 @@ $State.code = 0
 
     // Replacing a recorded name must preserve both the replacement and the
     // displaced owned file. The native deletion binds the opened handle.
+    const live = join(fixture, "live.txt");
+    await writeFile(live, "live decoy", { flag: "wx" });
     const session = await workspaceInspection.openSession();
     let liveStat;
     try {

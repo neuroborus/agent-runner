@@ -757,8 +757,11 @@ try {
     $block = ''
     foreach ($entry in $Environment) { $block += $entry + [char]0 }
   }
-  # CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW
-  $flags = [uint32](0x4 -bor 0x80000 -bor 0x400 -bor 0x8000000)
+  # Ordinary Jobs use CREATE_NO_WINDOW. Restricted queries use explicit
+  # streams and DETACHED_PROCESS to avoid console helpers in their Jobs.
+  $consoleFlag = if ($null -eq $Restriction) { 0x8000000 } else { 0x8 }
+  # CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT
+  $flags = [uint32](0x4 -bor 0x80000 -bor 0x400 -bor $consoleFlag)
   if (Test-StopRequested) { Send-Stopped 'create'; return }
   $strings = [Collections.Generic.List[IntPtr]]::new()
   try {
