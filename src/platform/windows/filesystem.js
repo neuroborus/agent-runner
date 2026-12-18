@@ -10,6 +10,7 @@ import {
   READ_CHUNK,
   startWindowsFilesystemHost,
 } from "./filesystem-host.js";
+import { windowsProcessIdentity } from "./process-facts/index.js";
 
 import {
   PACKAGE_BIND_SLICE,
@@ -292,9 +293,7 @@ async function openFilesystem(
         fields: ["anchor", "observation"],
         timeout,
         refusals:
-          operation === "create-scratch"
-            ? [...OPEN_REFUSALS, "changed"]
-            : OPEN_REFUSALS,
+          operation === "open" ? OPEN_REFUSALS : [...OPEN_REFUSALS, "changed"],
         decode: ({ anchor, observation }) => {
           const stats = decodeObservation(observation);
           if (
@@ -309,9 +308,9 @@ async function openFilesystem(
             kind,
             operation === "create-scratch",
           );
-          return operation === "open"
-            ? opened
-            : { anchor: opened, stat: stats };
+          return operation === "create-scratch"
+            ? { anchor: opened, stat: stats }
+            : opened;
         },
       },
     );
@@ -574,6 +573,16 @@ async function openFilesystem(
         return Object.freeze({ stats, entry: Object.freeze(match) });
       },
       ...(queryScratch && {
+        openOwnedPackage(name, phase) {
+          assertOpen(state.closing !== null);
+          assertComponent(name);
+          return open(
+            "directory",
+            { parent: id, name },
+            "open-owned-package",
+            phase(),
+          );
+        },
         async guardPackageAncestry(phase, ownedDirectory) {
           assertOpen(state.closing !== null);
           const timeout = phase();
@@ -913,6 +922,40 @@ async function openFilesystem(
     },
     verificationFile: (cause) => refusedFiles.get(cause),
     ...(queryScratch && {
+      async generation() {
+        assertOpen();
+        return host.request(
+          "query-generation",
+          {},
+          {
+            reply: "query-generation",
+            fields: ["pid", "bootSequence", "creationTime"],
+            decode: ({ pid, bootSequence, creationTime }) => {
+              if (!Number.isInteger(pid) || pid <= 0 || pid !== host.pid)
+                throw anchorError("protocol");
+              return Object.freeze({
+                pid,
+                ...windowsProcessIdentity({
+                  build: host.build,
+                  bootSequence,
+                  creationTime,
+                }),
+              });
+            },
+          },
+        );
+      },
+      async bindOwnedPackage(
+        handle,
+        { path, volume, fileId, creationTime, links },
+      ) {
+        assertOpen();
+        await host.request(
+          "bind-owned-package",
+          { handle, path, volume, fileId, creationTime, links },
+          { reply: "owned-package-bound" },
+        );
+      },
       async finishPackageGuards(phase) {
         assertOpen();
         try {

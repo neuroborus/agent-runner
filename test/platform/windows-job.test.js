@@ -2027,6 +2027,55 @@ test("prelaunch custody projects only bounded registration reasons", async () =>
   }
 });
 
+test("lost filesystem binding acknowledgement leaves custody open until projection shutdown", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const bindingReceived = Promise.withResolvers();
+  const filesystem = {
+    pid: 40,
+    bootId: "00000001-66bc-0000-0000-000000000001",
+    startTicks: "200",
+  };
+  let filesystemExited = false;
+  let custodyClosed = false;
+  function start() {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stdin.once("data", () => {
+      child.stdout.write(line({ type: "locked" }));
+      child.stdin.once("data", () => {
+        child.stdout.write(line({ type: "profile" }));
+        child.stdin.once("data", (chunk) => {
+          assert.deepEqual(JSON.parse(chunk.toString()), {
+            type: "bind-filesystem",
+            filesystem,
+          });
+          bindingReceived.resolve();
+        });
+      });
+    });
+    child.stdin.once("end", () => {
+      custodyClosed = true;
+      assert.equal(filesystemExited, true);
+      child.stdout.end(line({ type: "prelaunch-retired" }));
+      child.emit("close", 0, null);
+    });
+    return child;
+  }
+  const ledger = await openQueryCustody(
+    { excluded: [] },
+    { start, resolveHost: () => ({ path: "powershell.exe", env: {} }) },
+  );
+  const binding = ledger.bindFilesystem(filesystem);
+  await bindingReceived.promise;
+  t.mock.timers.tick(15_000);
+  await assert.rejects(binding, { stage: "filesystem-bound" });
+  assert.equal(custodyClosed, false);
+  filesystemExited = true;
+  await closeQueryCustody(ledger);
+  assert.equal(ledger.profileRetired, true);
+});
+
 test("prelaunch profile settlement requires a receipt and clean host closure", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const cleanup = { stage: "registry-delete", status: 0xc0000022 };

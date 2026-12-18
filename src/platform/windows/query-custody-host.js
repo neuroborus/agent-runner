@@ -1,16 +1,40 @@
 import { nativePrelude } from "./process-facts/index.js";
+import { QUERY_CUSTODY_JOURNAL_SCRIPT } from "./query-custody-journal.js";
+import {
+  QUERY_RECOVERY_NATIVE_SIGNATURES,
+  QUERY_RECOVERY_SCRIPT,
+} from "./query-custody-recovery-host.js";
 import { PROJECTION_SIGNATURES } from "./query-file-binding.js";
 import {
   QUERY_WITNESS_CUSTODY_SCRIPT,
   QUERY_WITNESS_CUSTODY_SIGNATURES,
 } from "./query-package-fences.js";
-import {
-  QUERY_RECOVERY_NATIVE_SIGNATURES,
-  QUERY_RECOVERY_SCRIPT,
-} from "./query-custody-recovery-host.js";
 import { APP_CONTAINER_KEY } from "./query-storage.js";
 
 export const PROFILE_JOURNAL_WAIT_MS = 300_000;
+
+export const QUERY_DUPLICATE_SIGNATURE = [
+  "B",
+  "H",
+  "H",
+  "H",
+  "H",
+  "D",
+  "B",
+  "D",
+];
+
+export const QUERY_DUPLICATE_SCRIPT = String.raw`
+function Copy-QueryPackageHandle($Original, $Target, $Out) {
+  # A non-inheritable FILE_READ_ATTRIBUTES handle to the original file
+  # object. The new handle does not acquire DELETE.
+  $call = Invoke-Native DuplicateHandle ([IntPtr](-1)) $Original $Target $Out 0x80 0 0
+  if ($call[0] -eq 0) { Stop-NativeProfile 'profile-filesystem' $call[1] }
+  $copy = $Marshal::ReadIntPtr($Out)
+  if ($copy -eq $Zero) { throw 'Profile filesystem handle is unproved.' }
+  return $copy.ToInt64().ToString()
+}
+`.trim();
 
 export const QUERY_CUSTODY_HOST = String.raw`
 param($Reader, $Writer, $Encoding, $State)
@@ -21,6 +45,7 @@ ${nativePrelude({
   kernel32: {
     ...PROJECTION_SIGNATURES,
     ...QUERY_RECOVERY_NATIVE_SIGNATURES,
+    DuplicateHandle: QUERY_DUPLICATE_SIGNATURE,
     CloseHandle: ["B", "H"],
     SetFileInformationByHandle: ["B", "H", "D", "H", "D"],
     GetVolumeInformationByHandleW: [
@@ -185,57 +210,6 @@ function Open-Journal($Path, $AdmissionRead, [bool]$Existing) {
     $handle.Dispose()
     throw
   }
-}
-
-function Add-JournalRow([string]$Row) {
-  $Proof.stage = 'profile-journal'
-  $bytes = $Encoding.GetBytes($Row)
-  if ($bytes.Length -gt 32768 -or $Journal.Length + $bytes.Length -gt 524288) { throw 'Profile custody record is too large.' }
-  $Journal.Position = $Journal.Length
-  $Journal.Write($bytes, 0, $bytes.Length)
-}
-
-function Write-Record($Record) {
-  Add-JournalRow ((ConvertTo-Json -Compress -Depth 16 -InputObject $Record) + [char]10)
-  $Journal.Flush($true)
-}
-
-function Read-JournalText {
-  if ($Journal.Length -lt $Header.Length -or $Journal.Length -gt 524288) { throw 'Invalid profile custody length.' }
-  $Journal.Position = 0
-  $bytes = [byte[]]::new($Journal.Length)
-  $offset = 0
-  while ($offset -lt $bytes.Length) {
-    $count = $Journal.Read($bytes, $offset, $bytes.Length - $offset)
-    if ($count -eq 0) { throw 'Incomplete profile custody.' }
-    $offset += $count
-  }
-  $content = $Encoding.GetString($bytes)
-  if (-not $content.StartsWith($Encoding.GetString($Header), [StringComparison]::Ordinal)) {
-    throw 'Profile custody header is unproved.'
-  }
-  return $content
-}
-
-function Read-Record {
-  $content = Read-JournalText
-  if ($content.Length -eq $Header.Length) { return $null }
-  $lines = $content.Substring($Header.Length).Split([char]10)
-  if ($lines[-1] -cne '') { throw 'Interrupted profile custody write.' }
-  # Check the immutable binding on every complete prefix before using the tip.
-  $first = ConvertFrom-Json $lines[0]
-  if ($first.phase -cne 'registering' -or $null -ne $first.evidence -or $null -ne $first.launch) {
-    throw 'Missing profile registration intent.'
-  }
-  foreach ($line in $lines[0..($lines.Length - 2)]) {
-    $row = ConvertFrom-Json $line
-    if ($row.version -ne 1 -or $row.name -cne $first.name -or
-        $row.sid -cne $first.sid -or $row.account -cne $Account.Value -or
-        $row.local -cne $Local -or $row.priorAbsent -ne $true -or
-        (ConvertTo-Json -Compress $row.localBinding) -cne (ConvertTo-Json -Compress $LocalBinding) -or
-        $row.phase -cnotin @('registering', 'registered', 'deleting')) { throw 'Invalid profile custody binding.' }
-  }
-  return $row
 }
 
 function Test-LaunchRetired($Evidence, $Primary, [bool]$Control) {
@@ -501,12 +475,6 @@ function Assert-ProfileEvidence($Record) {
   if ($seen.Count -ne $Children.Count) { throw 'Profile storage registration inventory changed.' }
 }
 
-function Clear-ProfileJournal {
-  $Proof.stage = 'profile-journal'
-  $Journal.SetLength($Header.Length)
-  $Journal.Flush($true)
-}
-
 function Collect-StorageChildren($Parent, $Path, $Children, $Seen, [bool]$Initial, $RecoveryBindings = $null) {
   # FileIdExtdDirectoryInfo, queried on the held parent. Bind each child to
   # the file ID observed in that enumeration before keeping a delete handle.
@@ -589,29 +557,6 @@ function Set-StorageDisposition($Handle) {
   if ($call[0] -eq 0) { Stop-NativeProfile 'storage-delete' $call[1] }
 }
 
-function Remove-Profile($Record) {
-  # Ordinary retirement cannot reacquire a lost registry binding. Its
-  # interrupted deletion path settles only verified total absence.
-  $Proof.stage = 'profile-retirement'
-  $missing = $KeyDeletionOrder | Where-Object { -not $OwnedKeys.ContainsKey($_) }
-  if ($Owned.storage -eq $Zero -or $missing) {
-    if ($Record.phase -ceq 'deleting') {
-      $remaining = Get-ProfileEvidence $Record
-      $Proof.stage = 'profile-retirement'
-      if (Test-Absent $remaining) {
-        Clear-ProfileJournal
-        return
-      }
-    }
-    throw 'Profile deletion lacks continuous object custody.'
-  }
-  Assert-ProfileEvidence $Record
-  $Record.phase = 'deleting'
-  Write-Record $Record
-  Remove-HeldProfile $Record
-  Clear-ProfileJournal
-}
-
 function Remove-HeldProfile($Record) {
   $storageDeletionOrder = @($Children.Values)
   try {
@@ -642,7 +587,28 @@ function Remove-HeldProfile($Record) {
   if (-not (Test-Absent $remaining)) { throw 'Profile retirement unverified.' }
 }
 
+${QUERY_CUSTODY_JOURNAL_SCRIPT}
 ${QUERY_RECOVERY_SCRIPT}
+${QUERY_DUPLICATE_SCRIPT}
+
+function Open-QueryFilesystemProcess($Generation) {
+  $Proof.stage = 'profile-filesystem'
+  Assert-QueryFilesystemGeneration $Generation
+  # PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE.
+  $call = Invoke-Native OpenProcess 0x101040 0 ([uint32]$Generation.pid)
+  if ($call[0] -eq $Zero) { Stop-NativeProfile 'profile-filesystem' $call[1] }
+  $target = $call[0]
+  try {
+    if ((Get-QueryProcessCreation $target) -cne $Generation.startTicks -or
+        (Invoke-Native WaitForSingleObject $target 0)[0] -ne 258) {
+      throw 'Profile filesystem process is unproved.'
+    }
+    return $target
+  } catch {
+    Close-Native $target
+    throw
+  }
+}
 
 $Buffer = $Marshal::AllocHGlobal(65536)
 $Out = $Marshal::AllocHGlobal(8)
@@ -727,6 +693,11 @@ try {
           -not (Test-Absent (Get-ProfileEvidence $old))) { throw 'Interrupted registration retains possible owned resources.' }
       Clear-ProfileJournal
       $admissionRead = $Reader.ReadLineAsync()
+    } elseif ($old.version -eq 2) {
+      # Without continuous original custody only an existing deletion intent
+      # can settle here, and only when every owned object is already absent.
+      if ($old.phase -cne 'deleting') { throw 'Interrupted profile retains possible owned resources.' }
+      Remove-Profile $old
     } else {
       if ($null -ne $old.launch -and $old.launch.PSObject.Properties.Name -ccontains 'retirement') {
         # The retirement proof was already recorded.
@@ -748,8 +719,8 @@ try {
   $Proof.stage = 'derive'
   $sid = Invoke-Profile 'derive' $request.name
   $record = [pscustomobject][ordered]@{
-    version = 1; name = $request.name; sid = $sid; account = $Account.Value; local = $Local
-    localBinding = $LocalBinding; priorAbsent = $true; phase = 'registering'; evidence = $null; launch = $null
+    version = 2; name = $request.name; sid = $sid; account = $Account.Value; local = $Local
+    localBinding = $LocalBinding; priorAbsent = $true; phase = 'registering'; evidence = $null; launch = $null; filesystem = $null
   }
   $prior = Get-ProfileEvidence $record
   $Proof.stage = 'profile-prior-absence'
@@ -815,12 +786,30 @@ try {
     registry = $record.evidence.keys['registry-name'].path
   })
 
-  while ($null -ne ($line = $Reader.ReadLine())) {
+  :custodyLoop while ($null -ne ($line = $Reader.ReadLine())) {
     $Proof.stage = 'profile-protocol'
     $message = ConvertFrom-Json $line
     switch -CaseSensitive ($message.type) {
+      'bind-filesystem' {
+        if ($null -ne $record.filesystem -or $null -ne $record.launch -or
+            -not (Test-RecoveryFields $message @('type', 'filesystem'))) { throw 'Invalid filesystem binding request.' }
+        Assert-ProfileEvidence $record
+        $target = Open-QueryFilesystemProcess $message.filesystem
+        try {
+          # A failed write can leave a torn or complete unacknowledged binding.
+          # Neither permits deletion through this exchange.
+          $canRetireUnlaunched = $false
+          $record.filesystem = $message.filesystem
+          Write-Record $record
+          $canRetireUnlaunched = $true
+          $Proof.stage = 'profile-filesystem'
+          $copy = Copy-QueryPackageHandle $Owned.storage $target $Out
+          Send @{ type = 'filesystem-bound'; filesystem = $record.filesystem; handle = $copy }
+        } finally { Close-Native $target }
+        continue custodyLoop
+      }
       'authorize' {
-        if ($null -ne $record.launch) { throw 'Launch custody already reserved.' }
+        if ($null -eq $record.filesystem -or $null -ne $record.launch) { throw 'Invalid launch custody.' }
         Assert-ProfileEvidence $record
         # A failed journal write could still have persisted launch intent.
         $canRetireUnlaunched = $false
@@ -841,7 +830,7 @@ try {
       'retired' {
         if ($null -eq $record.launch) { throw 'No launch custody to settle.' }
         # The closed native exchange is required for every retirement.
-        # Noncreation alone can settle the profile if projection closure fails.
+        # Noncreation can settle Job custody even when projection closure fails.
         $noncreation = Assert-LaunchRetired $record.launch $message.receipt
         Assert-ProfileEvidence $record
         $record.launch | Add-Member -NotePropertyName retirement -NotePropertyValue $message.receipt
@@ -849,7 +838,7 @@ try {
         $record.launch = $null
         Write-Record $record
         # If acknowledgement is lost, EOF can settle this proved noncreation
-        # with the same held handles before they close.
+        # with the same held handles, after proving filesystem host exit.
         $canRetireUnlaunched = $noncreation
       }
       'finish' {

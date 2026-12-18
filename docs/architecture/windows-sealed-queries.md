@@ -41,8 +41,13 @@ suspended process generation and Job membership, retirement, and deletion.
 The adapter flushes intent before each effect. Recovery rederives the SID and
 settles interrupted registration with a prior-absence and no-launch record
 after verifying that both registry trees and the package root are absent.
-Interrupted deletion also requires verified absence for recovery. Live
-retirement uses held registry, NTFS and registration-time descendant bindings.
+New histories use version 2 from registration intent. After registration the
+third row either binds the filesystem host generation or records deletion
+intent with a null binding. A never-bound profile can be deleted through the
+original registry, NTFS and registration-time descendant handles after the
+identity and witness checks. A reconnect can settle that deletion intent only
+after verifying total absence. An intact pre-release profile without the
+original handles retains custody.
 The host journals prior absence, requires a successful registration with the
 derived SID, and binds `Mappings\<package-SID>` and `Storage\<profile-name>`
 under the same account. Each root has exactly one ordinary, empty `Children`
@@ -65,9 +70,19 @@ held direct `AC` child. The suspended token's private filesystem probe uses
 that child. It reports native open and handle-query failures with their
 unsigned status and uses a separate phase for structural binding mismatches.
 The shared file scan covers `LocalAppData\Packages` and every foreign
-descendant. It excludes only the direct owned directory whose literal name,
-NTFS volume and file ID match the custody record. Foreign files are opened
-relative to held parents using read-attributes, read-control and synchronize
+descendant. Before collection the custody host verifies the filesystem host's
+PID, boot ID and creation FILETIME on the target process handle, flushes that
+generation's binding and duplicates the original package handle into it.
+The duplicate is non-inheritable and grants only attribute reads. It keeps
+the original no-delete-sharing protection in force until filesystem host
+exit, even if the custody exchange closes.
+The adapter checks that the acknowledgement names the same generation. The
+filesystem host checks the duplicate against the registered package and uses
+a private parent-relative open with directory
+observation rights and delete sharing for that one child. The opened path,
+volume, file ID, directory kind, creation time and link count must match
+before guards or listing. The scan excludes that child. The host opens foreign
+files relative to held parents using read-attributes, read-control and synchronize
 access, without file-data access or delete sharing. Those handles identify
 the files even when applications have busy data handles. They supply no
 proof that a rename or delete open would be denied.
@@ -186,10 +201,12 @@ again.
 
 After the final input proof, the host creates two empty terminal witnesses:
 one beside Packages on the held parent and one inside the bound private
-package. These are transient adapter-owned files. Exclusive, parent-relative
-creation binds the file ID and literal name at the create handle. Each
-witness has a private ACL and delete-on-close disposition. The parent
-witness also covers the volume subscription.
+package. Guard admission accepts only the owned anchor verified against the
+custody duplicate. Guard-only probes can exercise watch failures without
+witness authority. Witnesses are transient adapter-owned files. Exclusive,
+parent-relative creation binds the file ID and literal name at the create
+handle. Each witness has a private ACL and delete-on-close disposition.
+The parent witness also covers the volume subscription.
 Each watch must return one exact witness creation with the held parent and
 file IDs. A contradictory record elsewhere in the batch refuses coverage.
 The host checks complete notification batches in order and rearms
@@ -208,9 +225,11 @@ The durable profile name and LocalAppData binding reserve the sibling name
 before creation. Registration checks prior absence. Normal retirement and
 released recovery prove absence of that exact name relative to the held
 LocalAppData directory before settling custody. They never delete a
-leftover or replacement sibling. A live filesystem host holds the private
-package against deletion while it can create the sibling. Recovery still
-verifies the package layout or absence under the original custody rules.
+leftover or replacement sibling. The private witness must succeed before the
+sibling can be created. Once the filesystem binding is durable, retirement
+requires native proof under the journal lock that the bound generation has
+exited or is absent. This applies to explicit finish, EOF and error cleanup,
+including a lost binding acknowledgement or proved Job noncreation.
 The [native controls](../testing/native-acceptance.md#windows-filesystem-anchor-acceptance)
 cover a foreign rename-and-restore, transient hard links outside both
 Packages watches before and after binding, a restored in-place reparse
@@ -415,11 +434,14 @@ authority.
 
 The private operator exchange opens the existing protected journal
 exclusively. It requires the original account, profile name and SID, and
-SHA-256 of the exact header and five LF-terminated v1 rows. The operator binds
+SHA-256 of the exact header and six LF-terminated v2 rows, or the exact
+historical header and five LF-terminated v1 rows. The operator binds
 these fields to a read-only capture and the reviewed diagnostic before
-requesting recovery. The adapter checks prior absence, registration, primary
-host authorization, control host authorization, and release in that order
-while the native host holds the journal.
+requesting recovery. Both readers verify prior absence, registration, the
+filesystem generation binding for v2, primary host authorization, control host
+authorization and release in that order. Every subsequent v2 custody row
+carries the same generation. Torn, changed and mixed-version records refuse
+recovery.
 The release row must bind the rederived package SID, `registryRead`, the LPAC
 opt-out proof and the sole suspended primary. The reviewed producer records
 release after verified retirement of the never-resumed control Job and before
@@ -427,7 +449,8 @@ asking the primary Job host to resume. Its anonymous, non-inheritable Job
 has an active-process limit of one, no breakaway and kill-on-close.
 
 The host requires the same supported native boot. Before deletion it proves
-retirement of both recorded host generations and the recorded primary.
+retirement of both Job host generations, the recorded primary and, in v2,
+the filesystem host generation.
 `ERROR_INVALID_PARAMETER` from `OpenProcess` proves absence for a validated,
 nonzero PID. A query-and-synchronize handle proves replacement by creation
 FILETIME or proves exit of the matching generation with a zero-time wait.
@@ -448,7 +471,8 @@ that interval. A hive restore, key replacement, timestamp replay or unavailable
 provenance retains custody.
 
 Under the same lock, the host revalidates the prefix and held evidence,
-flushes a deletion intent that binds the prefix and process observations, and
+flushes a deletion intent that binds the prefix and process observations,
+including the filesystem exit proof in v2, and
 deletes children first through the verified handles. An intact replay
 requires fresh native proof and another durable flush of the validated intent
 before deletion. Total verified absence after a valid flushed intent permits

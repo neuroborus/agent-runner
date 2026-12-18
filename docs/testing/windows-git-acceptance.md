@@ -168,6 +168,15 @@ production decision on this build. Keep delivery local.
 Subsequent Git observation work requires an ACCEPT receipt for the exact repair
 SHA and a new run with a separate reviewed plan based on that SHA.
 
+For the owned package directory repair, run the custody control separately
+after the preflight passes. Use the same clean SHA and lab settings. Record
+the case result, exit status, verified retirement and cleanup in the same
+receipt. Require a pass with zero skips.
+
+```powershell
+node --test --test-reporter=spec --test-name-pattern='^Windows custody duplicate blocks deletion after original handle closes$' test/platform/windows-filesystem.test.js
+```
+
 ## Sealed-query filesystem controls
 
 These cases belong to the full [Windows filesystem anchor acceptance](native-acceptance.md#windows-filesystem-anchor-acceptance)

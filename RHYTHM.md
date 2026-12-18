@@ -5,6 +5,15 @@ sections are added immediately below this introduction. Entries describe the
 resulting behavior, rationale, and important consequences; current contracts
 remain in the owning documentation.
 
+## 2026-12-18
+
+- **Windows sealed queries bind collection to the original package custody.**
+  The filesystem host observes the exact Packages child while an
+  attribute-only duplicate preserves the original no-delete-sharing state.
+  Journal v2 binds that host before duplication and requires native exit
+  evidence before profile retirement or released recovery.
+  [Windows sealed queries](docs/architecture/windows-sealed-queries.md)
+
 ## 2026-12-17
 
 - **Windows sealed queries require a terminal notification on each native

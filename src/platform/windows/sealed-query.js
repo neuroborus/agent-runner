@@ -503,12 +503,17 @@ async function runSealedQuery(
   }
   let session;
   let authorized = false;
+  let bindingUnacknowledged = false;
   let primaryFailure;
   let packageInventory;
 
   async function retireProfile(projectionSessionClosed) {
     if (control.uncertain) throw unavailable();
     if (ledger.profileRetired) return;
+    if (bindingUnacknowledged) {
+      await closeQueryCustody(ledger);
+      return;
+    }
     if (authorized) {
       if (custody.receipt === undefined) throw unavailable();
       await ledger.record("retired", {
@@ -538,6 +543,11 @@ async function runSealedQuery(
         packagePath: profile.package.path,
         applicationPath: profile.storage.path,
       });
+    const filesystem = await session.generation();
+    bindingUnacknowledged = true;
+    const handle = await ledger.bindFilesystem(filesystem);
+    bindingUnacknowledged = false;
+    await session.bindOwnedPackage(handle, profile.package);
     const { paths: nativePaths, identity } = workspaceInspection;
     const task =
       taskDirectory ?? (taskPath === undefined ? null : { path: taskPath });

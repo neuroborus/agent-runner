@@ -7,6 +7,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   readdirSync,
   realpathSync,
   renameSync,
@@ -38,6 +39,11 @@ import {
   kernel32Prelude,
   nativePrelude,
 } from "../../src/platform/windows/process-facts/index.js";
+import {
+  QUERY_DUPLICATE_SCRIPT,
+  QUERY_DUPLICATE_SIGNATURE,
+} from "../../src/platform/windows/query-custody-host.js";
+import { queryEntryBinding } from "../../src/platform/windows/query-file-binding.js";
 import { PACKAGE_BATCH_SCRIPT } from "../../src/platform/windows/query-package-batch.js";
 import {
   QUERY_WITNESS_CUSTODY_SCRIPT,
@@ -55,6 +61,10 @@ import {
   runFixtureScript,
   within,
 } from "../support/windows/index.js";
+import {
+  createWindowsQueryFixture,
+  withWindowsQueryFixture,
+} from "../support/windows/query-fixture.js";
 
 const windowsX64 = process.platform === "win32" && process.arch === "x64";
 const witnessProfile = "runnerquery" + "0".repeat(32);
@@ -1906,10 +1916,12 @@ $State.code = 0
 // Removes the fixture only after every spawned host's retirement is
 // verified, including hosts whose startup rejected; otherwise it is kept and
 // reported.
-async function withAnchorFixture(t, run) {
-  const root = mkdtempSync(
-    win32.join(realpathSync.native(tmpdir()), "agent-runner-anchors-"),
-  );
+async function withAnchorFixture(t, run, qualifiedFixture) {
+  const root =
+    qualifiedFixture?.path ??
+    mkdtempSync(
+      win32.join(realpathSync.native(tmpdir()), "agent-runner-anchors-"),
+    );
   const hosts = [];
   const sessions = [];
   const observe = (child) => {
@@ -1959,7 +1971,9 @@ async function withAnchorFixture(t, run) {
   } finally {
     let verified = true;
     for (const filesystem of sessions) {
-      await filesystem.close().catch(() => {});
+      await filesystem.close().catch(() => {
+        if (qualifiedFixture) verified = false;
+      });
       if (!(await filesystem.retired).verified) verified = false;
     }
     for (const host of hosts) {
@@ -1969,13 +1983,103 @@ async function withAnchorFixture(t, run) {
         verified = false;
       }
     }
-    if (verified)
-      rmSync(win32.toNamespacedPath(root), { recursive: true, force: true });
-    else {
+    if (!verified) {
       t.diagnostic(`Retained fixture with unverified retirement: ${root}`);
       if (completed) assert.fail("Host retirement was not verified.");
+    } else if (qualifiedFixture) {
+      // The enclosing qualification session closes before the cleanup hook.
+      t.after(() => qualifiedFixture.cleanup());
+    } else {
+      rmSync(win32.toNamespacedPath(root), { recursive: true, force: true });
     }
   }
+}
+
+const CUSTODY_DUPLICATE_SCRIPT = String.raw`
+param($Reader, $Writer, $Encoding, $State)
+$Marshal = [Runtime.InteropServices.Marshal]
+$Zero = [IntPtr]::Zero
+${kernel32Prelude({
+  CreateFileW: ["H", "H", "D", "D", "H", "D", "D", "H"],
+  CloseHandle: ["B", "H"],
+  OpenProcess: ["H", "D", "B", "D"],
+  GetProcessTimes: ["B", "H", "H", "H", "H", "H"],
+  DuplicateHandle: QUERY_DUPLICATE_SIGNATURE,
+})}
+function Stop-NativeProfile($Stage, $Status) { throw 'DuplicateHandle failed.' }
+${QUERY_DUPLICATE_SCRIPT}
+$request = ConvertFrom-Json ($Reader.ReadLine())
+$file = $Marshal::StringToHGlobalUni('\\?\' + $request.path)
+try {
+  if ($request.target -eq 0) {
+    $probe = Invoke-Native CreateFileW $file 0x10000 7 $Zero 3 0x02200000 $Zero
+    if ($probe[0] -eq [IntPtr](-1)) {
+      if ($probe[1] -eq 32) { $State.code = 32 }
+    } else {
+      Close-Native $probe[0]
+      $State.code = 0
+    }
+    return
+  }
+  $original = (Invoke-Native CreateFileW $file 0x10081 3 $Zero 3 0x02200000 $Zero)[0]
+  if ($original -eq [IntPtr](-1)) { throw 'Original fixture handle is unavailable.' }
+  $target = $Zero
+  $out = $Marshal::AllocHGlobal(32)
+  try {
+    $target = (Invoke-Native OpenProcess 0x1040 0 $request.target)[0]
+    if ($target -eq $Zero) { throw 'Fixture filesystem host is unavailable.' }
+    $times = Invoke-Native GetProcessTimes $target $out ([IntPtr]::Add($out, 8)) ([IntPtr]::Add($out, 16)) ([IntPtr]::Add($out, 24))
+    if ($times[0] -eq 0 -or $Marshal::ReadInt64($out) -ne [long]$request.startTicks) {
+      throw 'Fixture filesystem host generation changed.'
+    }
+    $duplicate = Copy-QueryPackageHandle $original $target $out
+  } finally {
+    if ($target -ne $Zero) { Close-Native $target }
+    $Marshal::FreeHGlobal($out)
+    if ((Invoke-Native CloseHandle $original)[0] -eq 0) { throw 'Fixture original did not close.' }
+  }
+  $receipt = [IO.File]::Open($request.receipt, [IO.FileMode]::CreateNew)
+  try {
+    $bytes = $Encoding.GetBytes($duplicate)
+    $receipt.Write($bytes, 0, $bytes.Length)
+  } finally { $receipt.Dispose() }
+  $State.code = 0
+} finally { $Marshal::FreeHGlobal($file) }
+`;
+
+async function bindFixturePackage(
+  filesystem,
+  parent,
+  ownedPath,
+  receipt,
+  runScript,
+) {
+  const ordinary = await parent.openDirectory(witnessProfile);
+  let stat;
+  try {
+    stat = await ordinary.stat();
+  } finally {
+    await ordinary.close();
+  }
+  const binding = queryEntryBinding({
+    path: ownedPath,
+    kind: "directory",
+    stat,
+  });
+  const generation = await filesystem.generation();
+  const run = (target) =>
+    runScript(
+      CUSTODY_DUPLICATE_SCRIPT,
+      line({
+        path: ownedPath,
+        receipt,
+        target,
+        startTicks: generation.startTicks,
+      }),
+    );
+  assert.equal(await run(generation.pid), 0);
+  await filesystem.bindOwnedPackage(readFileSync(receipt, "utf8"), binding);
+  return { binding, probeDelete: () => run(0) };
 }
 
 test(
@@ -2170,7 +2274,7 @@ test(
 );
 
 test("Windows anchors detect a rebound name", { skip: !windowsX64 }, (t) =>
-  withAnchorFixture(t, async ({ root, path, start }) => {
+  withAnchorFixture(t, async ({ root, path, start, runScript }) => {
     writeFileSync(path("notes.txt"), "notes");
     const filesystem = await start();
     const base = await filesystem.openDirectory(root);
@@ -2207,9 +2311,16 @@ test("Windows anchors detect a rebound name", { skip: !windowsX64 }, (t) =>
     });
     const guarded = await query.openDirectory(path("parent", "packages"));
     const phase = () => 10_000;
+    await bindFixturePackage(
+      query,
+      guarded,
+      path("parent", "packages", witnessProfile),
+      path("duplicate.txt"),
+      runScript,
+    );
     await guarded.guardPackageAncestry(
       phase,
-      await guarded.openDirectory(witnessProfile),
+      await guarded.openOwnedPackage(witnessProfile, phase),
     );
     assert.throws(
       () => renameSync(path("parent"), path("moved-parent")),
@@ -2500,14 +2611,27 @@ test(
   "Windows package retirement observes and removes terminal witnesses",
   { skip: !windowsX64 },
   (t) =>
-    withAnchorFixture(t, async ({ path, start }) => {
+    withAnchorFixture(t, async ({ path, start, runScript }) => {
       mkdirSync(path("packages", witnessProfile), { recursive: true });
       const query = await start({ query: true });
       const root = await query.openDirectory(path("packages"));
       const phase = () => 10_000;
+      const ordinary = await root.openDirectory(witnessProfile);
+      await assert.rejects(
+        root.guardPackageAncestry(phase, ordinary),
+        anchorFailure("changed"),
+      );
+      await ordinary.close();
+      await bindFixturePackage(
+        query,
+        root,
+        path("packages", witnessProfile),
+        path("duplicate.txt"),
+        runScript,
+      );
       await root.guardPackageAncestry(
         phase,
-        await root.openDirectory(witnessProfile),
+        await root.openOwnedPackage(witnessProfile, phase),
       );
       await root.completePackageCollection(phase);
       writeFileSync(path("packages", witnessProfile, "earlier"), "confined");
@@ -2515,7 +2639,11 @@ test(
       await query.finishPackageGuards(phase);
       await query.close();
       assert.deepEqual(await query.retired, { verified: true });
-      assert.deepEqual(readdirSync(path()).sort(), ["packages", "unrelated"]);
+      assert.deepEqual(readdirSync(path()).sort(), [
+        "duplicate.txt",
+        "packages",
+        "unrelated",
+      ]);
       assert.deepEqual(readdirSync(path("packages", witnessProfile)), [
         "earlier",
       ]);
@@ -2526,14 +2654,21 @@ test(
   "Windows package retirement refuses overflow buffered after a clean drain",
   { skip: !windowsX64 },
   (t) =>
-    withAnchorFixture(t, async ({ path, start }) => {
+    withAnchorFixture(t, async ({ path, start, runScript }) => {
       mkdirSync(path("packages", witnessProfile), { recursive: true });
       const query = await start({ query: true });
       const root = await query.openDirectory(path("packages"));
       const phase = () => 10_000;
+      await bindFixturePackage(
+        query,
+        root,
+        path("packages", witnessProfile),
+        path("duplicate.txt"),
+        runScript,
+      );
       await root.guardPackageAncestry(
         phase,
-        await root.openDirectory(witnessProfile),
+        await root.openOwnedPackage(witnessProfile, phase),
       );
       await query.verifyPackageGuards(phase);
 
@@ -2651,6 +2786,58 @@ test(
       await query.close();
       assert.deepEqual(await query.retired, { verified: true });
     }),
+);
+
+test(
+  "Windows custody duplicate blocks deletion after original handle closes",
+  { skip: !windowsX64 },
+  withWindowsQueryFixture(async (t) => {
+    const fixture = await createWindowsQueryFixture("agent-runner-custody-");
+    await withAnchorFixture(
+      t,
+      async ({ path, start, runScript }) => {
+        const ownedPath = path("Packages", witnessProfile);
+        mkdirSync(ownedPath, { recursive: true });
+        const filesystem = await start({ query: true });
+        const parent = await filesystem.openDirectory(path("Packages"));
+        const { binding, probeDelete } = await bindFixturePackage(
+          filesystem,
+          parent,
+          ownedPath,
+          path("duplicate.txt"),
+          runScript,
+        );
+        await assert.rejects(
+          parent.openDirectory(witnessProfile),
+          anchorFailure("denied"),
+        );
+        const observation = await parent.openOwnedPackage(
+          witnessProfile,
+          () => 10_000,
+        );
+        assert.deepEqual(
+          queryEntryBinding({
+            path: ownedPath,
+            kind: "directory",
+            stat: await observation.stat(),
+          }),
+          binding,
+        );
+        await observation.close();
+        assert.equal(await probeDelete(), 32);
+        assert.throws(
+          () => renameSync(ownedPath, path("Packages", "moved")),
+          renameRefused,
+        );
+
+        await filesystem.close();
+        assert.deepEqual(await filesystem.retired, { verified: true });
+        assert.equal(await probeDelete(), 0);
+        renameSync(ownedPath, path("Packages", "moved"));
+      },
+      fixture,
+    );
+  }),
 );
 
 test("Windows anchors retire their handles", { skip: !windowsX64 }, (t) =>

@@ -277,6 +277,7 @@ ${nativePrelude({
     ? {
         ...KERNEL32_SIGNATURES,
         ...PACKAGE_GUARD_SIGNATURES,
+        GetProcessTimes: ["B", "H", "H", "H", "H", "H"],
         WaitForSingleObject: ["D", "H", "D"],
         WriteFile: ["B", "H", "H", "D", "H", "H"],
         LocalFree: ["H", "H"],
@@ -344,6 +345,9 @@ Add-Operation 'verify' @()
 Add-Operation 'verify-next' @('cursor')
 Add-Operation 'close' @()
 if (${queryScratch ? "$true" : "$false"}) {
+  Add-Operation 'query-generation' @()
+  Add-Operation 'bind-owned-package' @('handle', 'path', 'volume', 'fileId', 'creationTime', 'links')
+  Add-Operation 'open-owned-package' @('kind', 'parent', 'name')
   Add-Operation 'create-scratch' @('kind', 'parent', 'name')
   Add-Operation 'write-scratch' @('anchor', 'length')
   Add-Operation 'verify-image-source' @('anchor')
@@ -371,6 +375,7 @@ $Reads = [Collections.Generic.Dictionary[long, object]]::new()
 $Verifications = [Collections.Generic.Dictionary[long, object]]::new()
 $Parse = @{ text = ''; length = 0; index = 0 }
 $Sequence = @{ next = [long]1; anchor = [long]1; listing = [long]1 }
+$PackageCustody = @{ handle = $Zero; binding = $null; anchor = $null }
 
 function Assert-Layout {
   # FILE_ID_EXTD_DIR_INFO starts with six DWORDs, six LARGE_INTEGERs and FILE_ID_128.
@@ -893,12 +898,58 @@ function Join-Component([string]$Path, [string]$Name) {
   return $Path + '\' + $Name
 }
 
+${
+  queryScratch
+    ? String.raw`
+function Send-QueryGeneration($Request) {
+  $times = $Marshal::AllocHGlobal(32)
+  try {
+    $call = Invoke-Native GetProcessTimes ([IntPtr](-1)) $times ([IntPtr]::Add($times, 8)) ([IntPtr]::Add($times, 16)) ([IntPtr]::Add($times, 24))
+    if ($call[0] -eq 0) { throw 'Query filesystem generation is unproved.' }
+    $created = [BitConverter]::ToUInt64([BitConverter]::GetBytes($Marshal::ReadInt64($times)), 0)
+    Send-Line ('{"id":' + [string]$Request['id'] + ',"type":"query-generation","pid":' + [string]$PID +
+      ',"bootSequence":' + [string]$boot.bootSequence + ',"creationTime":"' + [string]$created + '"}')
+  } finally { $Marshal::FreeHGlobal($times) }
+}
+
+function Test-OwnedPackage($Observed, $Binding) {
+  return ((Test-Same $Observed.kind 'directory') -and (Test-Same $Observed.volume $Binding.volume) -and
+    (Test-Same $Observed.fileId $Binding.fileId) -and (Test-Same $Observed.creationTime $Binding.creationTime) -and
+    (Test-Same $Observed.links $Binding.links))
+}
+
+function Bind-OwnedPackage($Request) {
+  if ($PackageCustody.handle -ne $Zero -or $null -ne $PackageGuardState.root -or
+      $Request['handle'] -isnot [string] -or $Request['handle'] -cnotmatch '^[1-9][0-9]{0,18}\z' -or
+      $Request['path'] -isnot [string] -or
+      $Request['path'] -cnotmatch '^[A-Za-z]:\\.*\\(?i:packages)\\runnerquery[0-9a-f]{32}\z') {
+    throw 'Invalid owned package custody.'
+  }
+  $handle = [IntPtr][long]::Parse($Request['handle'], $Invariant)
+  $binding = @{
+    path = $Request['path']; volume = $Request['volume']; fileId = $Request['fileId']
+    creationTime = $Request['creationTime']; links = $Request['links']
+  }
+  if (-not (Test-OwnedPackage (Get-Observation $handle) $binding) -or
+      -not (Test-FinalPath $handle $binding.path)) { throw 'Owned package custody changed.' }
+
+  # This is a reduced-access duplicate of the original file object. Only
+  # process exit releases it, including on EOF and failed checked closure.
+  $PackageCustody.handle = $handle
+  $PackageCustody.binding = $binding
+  Send-Line ('{"id":' + [string]$Request['id'] + ',"type":"owned-package-bound"}')
+}
+`
+    : ""
+}
+
 # Walks from the drive root, or from a held directory anchor, one component at
 # a time. A refused walk closes every handle it acquired before replying.
 function Open-Anchor($Request, [bool]$Create = $false) {
   $directory = Test-Same $Request['kind'] 'directory'
   $fault = $Request['testFault']
-  $shareDelete = Test-Same $fault 'share-delete'
+  $owned = Test-Same $Request['type'] 'open-owned-package'
+  $shareDelete = $owned -or (Test-Same $fault 'share-delete')
   $acquired = [Collections.Generic.List[object]]::new()
   $chain = [Collections.Generic.List[object]]::new()
   $result = $null
@@ -919,6 +970,12 @@ function Open-Anchor($Request, [bool]$Create = $false) {
       foreach ($held in $parent.chain) { $chain.Add($held) }
       $base = Get-Leaf $parent
       $name = $Request['name']
+      $path = Join-Component $base.path $name
+      if ($owned -and (-not $directory -or $null -eq $PackageCustody.binding -or
+          $null -ne $PackageCustody.anchor -or -not (Test-Same $path $PackageCustody.binding.path))) {
+        Send-Refusal $Request['id'] 'changed'
+        return
+      }
       $security = $Zero
       if ($Create) {
         if ($null -eq (Get-HeldObservation $base) -or -not (Test-NameBinding $base $base.name)) {
@@ -934,10 +991,18 @@ function Open-Anchor($Request, [bool]$Create = $false) {
         $security = New-ScratchSecurity $directory
       }
       try {
-        $result = Open-Entry $base $name (Join-Component $base.path $name) $directory $shareDelete $acquired $Create $security
+        $result = Open-Entry $base $name $path $directory $shareDelete $acquired $Create $security
       } finally {
         if ($security -ne $Zero) { $Marshal::FreeHGlobal($security) }
       }
+    }
+    ${
+      queryScratch
+        ? String.raw`
+    if ($owned -and $result -isnot [string] -and -not (Test-OwnedPackage $result $PackageCustody.binding)) {
+      $result = 'changed'
+    }`
+        : ""
     }
     if ($result -isnot [string]) {
       if (-not $shareDelete) { $result.fault = $fault }
@@ -947,6 +1012,7 @@ function Open-Anchor($Request, [bool]$Create = $false) {
       $anchor = $Sequence.anchor
       $Sequence.anchor += 1
       $Anchors.Add($anchor, @{ kind = $Request['kind']; chain = $chain })
+      if ($owned) { $PackageCustody.anchor = $anchor }
     }
   } finally {
     if ($null -eq $anchor) {
@@ -1574,6 +1640,9 @@ ${queryScratch ? QUERY_IMAGE_SECURITY : ""}
 function Invoke-Operation($Request) {
   $operation = $Request['type']
   if (Test-Same $operation 'open') { Open-Anchor $Request }
+  elseif (Test-Same $operation 'query-generation') { Send-QueryGeneration $Request }
+  elseif (Test-Same $operation 'bind-owned-package') { Bind-OwnedPackage $Request }
+  elseif (Test-Same $operation 'open-owned-package') { Open-Anchor $Request }
   elseif ($operation -cin @('package-bind', 'package-list-batch', 'package-held')) {
     Invoke-PackageWork $Request
   }
@@ -2159,6 +2228,7 @@ function superviseHost(child, signal, bounds, queryScratch, onQueryWork) {
       return resolve(
         Object.freeze({
           build: frame.build,
+          pid: child.pid,
           accepting: () => accepting,
           request,
           close,

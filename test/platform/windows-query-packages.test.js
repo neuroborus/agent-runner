@@ -37,7 +37,7 @@ function fixture() {
   ]);
   const opened = [];
   const ownedDirectory = { stat: async () => stat(2n, "directory") };
-  root.openDirectory = async (name) => {
+  root.openOwnedPackage = async (name) => {
     assert.equal(name, "ours");
     return ownedDirectory;
   };

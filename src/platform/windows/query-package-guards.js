@@ -345,6 +345,14 @@ function Send-PackageRoot($Request) {
     return
   }
   $ownedId = $Request['owned']
+  # A guard-only probe has neither a custody binding nor an owned anchor.
+  # A witness-capable guard requires the anchor admitted against that binding.
+  if (($null -ne $ownedId -or $null -ne $PackageCustody.binding) -and
+      ($null -eq $PackageCustody.binding -or $null -eq $ownedId -or
+        $ownedId -ne $PackageCustody.anchor)) {
+    Send-Refusal $id 'changed'
+    return
+  }
   if ($null -ne $ownedId) {
     $owned = Get-Leaf (Get-Anchor $ownedId 'directory')
     if (-not [object]::ReferenceEquals($owned.parent, $entry)) { Send-Refusal $id 'changed'; return }

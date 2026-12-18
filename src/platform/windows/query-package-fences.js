@@ -122,8 +122,8 @@ function Confirm-PackageWatchFences($Clock, [long]$Budget) {
     Add-PackageCoverageFailure 'query-package-watch-fence' 1460
     return
   }
-  # The sibling cannot be created without the held, no-delete package
-  # ancestor and its private witness, which remain held through this call.
+  # The private witness must succeed first. For a sealed query the duplicate
+  # keeps the package's original no-delete sharing in force until host exit.
   $root = Get-Leaf (Get-Anchor $PackageGuardState.root 'directory')
   $parentWitness = New-PackageWatchWitness $root.parent $name
   if ($null -eq $parentWitness) { return }

@@ -95,11 +95,11 @@ function validLaunch(steps, sid) {
   );
 }
 
-function checkpointFor(request, intentRow) {
+function checkpointFor(request, intentRow, version) {
   const { account, name, sid, prefixSha256 } = request;
   return {
     type: "recovery-complete",
-    version: 1,
+    version,
     account,
     name,
     sid,
@@ -119,24 +119,32 @@ function readJournal(request, facts) {
   )
     return;
   const lines = text.slice(header.length, -1).split("\n");
+  const first = parseFrame(lines[0]);
+  const version = first?.version;
+  if (version !== 1 && version !== 2) return;
+  const launchOffset = version === 2 ? 3 : 2;
+  const prefixLength = launchOffset + 3;
   if (
-    lines.length < 5 ||
-    lines.length > 7 ||
+    lines.length < prefixLength ||
+    lines.length > prefixLength + 2 ||
     lines.some(
       (line) =>
         !line.startsWith("{") ||
         !line.endsWith("}") ||
         Buffer.byteLength(line) >= 32_768,
     ) ||
-    digest(header + lines.slice(0, 5).join("\n") + "\n") !==
+    digest(header + lines.slice(0, prefixLength).join("\n") + "\n") !==
       request.prefixSha256
   )
     return;
   const rows = lines.map(parseFrame);
-  const released = rows[4];
+  const released = rows[prefixLength - 1];
+  const filesystem = released?.filesystem;
+  const processRoles = version === 2 ? [...roles, "filesystem"] : roles;
   if (
+    (version === 2 && !isGeneration(filesystem)) ||
     !rows
-      .slice(0, 5)
+      .slice(0, prefixLength)
       .every(
         (row, index) =>
           exactFields(row, [
@@ -150,8 +158,9 @@ function readJournal(request, facts) {
             "phase",
             "evidence",
             "launch",
+            ...(version === 2 ? ["filesystem"] : []),
           ]) &&
-          row.version === 1 &&
+          row.version === version &&
           row.phase === (index === 0 ? "registering" : "registered") &&
           row.priorAbsent === true &&
           row.name === request.name &&
@@ -162,34 +171,46 @@ function readJournal(request, facts) {
           (index === 0
             ? row.evidence === null
             : same(row.evidence, released.evidence)) &&
-          (index >= 2 || row.launch === null),
+          (version === 1 ||
+            same(row.filesystem, index < 2 ? null : filesystem)) &&
+          (index >= launchOffset || row.launch === null),
       ) ||
     !validLaunch(
-      rows.slice(2, 5).map(({ launch }) => launch),
+      rows.slice(launchOffset, prefixLength).map(({ launch }) => launch),
       request.sid,
-    )
+    ) ||
+    (version === 2 &&
+      (filesystem.bootId !== released.launch.host.bootId ||
+        roles.some((role) => released.launch[role].pid === filesystem.pid) ||
+        BigInt(filesystem.startTicks) >
+          BigInt(released.launch.host.startTicks)))
   )
     return;
 
-  const intent = rows[5];
-  if (intent === undefined) return { launch: released.launch };
+  const generations =
+    version === 2 ? { ...released.launch, filesystem } : released.launch;
+  const entry = { version, generations, processRoles };
+  const intent = rows[prefixLength];
+  if (intent === undefined) return entry;
   if (
     !exactFields(intent, ["type", "version", "prefixSha256", "processes"]) ||
     intent.type !== "recovery-delete-intent" ||
-    intent.version !== 1 ||
+    intent.version !== version ||
     intent.prefixSha256 !== request.prefixSha256 ||
-    !exactFields(intent.processes, roles) ||
-    !roles.every((role) => proofKinds.includes(intent.processes[role]))
+    !exactFields(intent.processes, processRoles) ||
+    !processRoles.every((role) => proofKinds.includes(intent.processes[role]))
   )
     return;
-  const intentRow = lines[5] + "\n";
-  const completionRow = lines.length === 7 ? lines[6] + "\n" : undefined;
+  const intentRow = lines[prefixLength] + "\n";
+  const completion = lines[prefixLength + 1];
+  const completionRow =
+    completion === undefined ? undefined : completion + "\n";
   if (
     completionRow !== undefined &&
-    !same(rows[6], checkpointFor(request, intentRow))
+    !same(rows[prefixLength + 1], checkpointFor(request, intentRow, version))
   )
     return;
-  return { launch: released.launch, intentRow, completionRow };
+  return { ...entry, intentRow, completionRow };
 }
 
 function processProof(generation, observation) {
@@ -233,7 +254,8 @@ export async function settleReleasedQueryRecovery(
   } catch {
     // An unsupported or unproved boot supplies no recovery authority.
   }
-  if (bootId !== entry.launch.host.bootId)
+  const { generations, processRoles, version } = entry;
+  if (bootId !== generations.host.bootId)
     throw unavailable({ stage: "profile-retirement" });
 
   const inspection = await exchange(
@@ -245,24 +267,31 @@ export async function settleReleasedQueryRecovery(
   const { absent, processes } = inspection;
   let { intentRow } = entry;
   if (absent === false && entry.completionRow === undefined) {
-    if (!exactFields(processes, roles))
+    if (!exactFields(processes, processRoles))
       throw unavailable({ stage: "profile-retirement" });
     const proofs = Object.fromEntries(
-      roles.map((role) => [
+      processRoles.map((role) => [
         role,
-        processProof(entry.launch[role], processes[role]),
+        processProof(generations[role], processes[role]),
       ]),
     );
-    if (!roles.every((role) => proofKinds.includes(proofs[role])))
+    if (!processRoles.every((role) => proofKinds.includes(proofs[role])))
       throw unavailable({ stage: "profile-retirement" });
     intentRow ??=
       JSON.stringify({
         type: "recovery-delete-intent",
-        version: 1,
+        version,
         prefixSha256: request.prefixSha256,
         processes: proofs,
       }) + "\n";
-  } else if (absent !== true || processes !== null || intentRow === undefined) {
+  } else if (
+    absent !== true ||
+    intentRow === undefined ||
+    (version === 1
+      ? processes !== null
+      : !exactFields(processes, ["filesystem"]) ||
+        !processProof(generations.filesystem, processes.filesystem))
+  ) {
     throw unavailable({ stage: "profile-retirement" });
   }
 
@@ -275,7 +304,7 @@ export async function settleReleasedQueryRecovery(
       await exchange({ type: "delete-released-profile" }, "recovery-deleted");
   }
 
-  const checkpoint = checkpointFor(request, intentRow);
+  const checkpoint = checkpointFor(request, intentRow, version);
   await exchange(
     {
       type: "persist-recovery-completion",

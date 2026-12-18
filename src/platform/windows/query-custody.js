@@ -31,6 +31,7 @@ const refusalStages = new Set([
   "profile-witness",
   "profile-inventory",
   "profile-folder",
+  "profile-filesystem",
   "profile-protocol",
   "profile-retirement",
   "registry-delete",
@@ -79,6 +80,7 @@ const exchangeStages = new Set([
   "recovery-complete",
   "recovery-acknowledged",
   "profile",
+  "filesystem-bound",
   "recorded",
   "retired",
   "host-close",
@@ -122,7 +124,7 @@ function reportsRetirement(reply, expected) {
   if (expected === "retired" && reply?.type === "retired")
     return Object.keys(reply).length === 1;
   return (
-    (expected === "profile" || expected === "recorded") &&
+    ["profile", "recorded", "filesystem-bound"].includes(expected) &&
     reply?.type === "refused" &&
     reply.settlement === "retired" &&
     Object.keys(reply).every((key) =>
@@ -417,6 +419,9 @@ async function runQueryCustody(
         cause?.code === "ERR_WINDOWS_QUERY_CUSTODY"
           ? cause
           : unavailable({ stage: type });
+      // Binding may be durable even when this reply never arrives. Let the
+      // caller close the target filesystem host before sending custody EOF.
+      if (type === "filesystem-bound") throw failure;
       await shutDownExchange(type, failure);
       if (!failure.queryCleanupUnproven) abort?.throwIfAborted();
       throw failure;
@@ -497,6 +502,25 @@ async function runQueryCustody(
   return {
     profile,
     record,
+    async bindFilesystem(filesystem) {
+      const reply = await exchange(
+        `${JSON.stringify({ type: "bind-filesystem", filesystem })}\n`,
+        "filesystem-bound",
+      );
+      if (
+        Object.keys(reply).length !== 3 ||
+        typeof reply.handle !== "string" ||
+        !/^[1-9][0-9]{0,18}$/u.test(reply.handle) ||
+        reply.filesystem === null ||
+        typeof reply.filesystem !== "object" ||
+        Object.keys(reply.filesystem).length !== 3 ||
+        !Object.keys(filesystem).every(
+          (key) => reply.filesystem[key] === filesystem[key],
+        )
+      )
+        throw unavailable({ stage: "filesystem-bound" });
+      return reply.handle;
+    },
     close: stop,
     get profileRetired() {
       return profileRetired;

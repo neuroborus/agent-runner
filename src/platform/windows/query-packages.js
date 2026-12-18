@@ -66,7 +66,7 @@ export async function collectQueryPackages(root, owned, phase, limits) {
   const ownVolume = BigInt(`0x${owned.volume}`);
   const ownId = BigInt(`0x${owned.fileId}`);
   const ownName = owned.path.slice(owned.path.lastIndexOf("\\") + 1);
-  const ownedDirectory = await root.openDirectory(ownName, phase);
+  const ownedDirectory = await root.openOwnedPackage(ownName, phase);
   const ownStats = await ownedDirectory.stat(phase);
   if (
     !matches(ownStats, ownVolume, ownId, "directory") ||

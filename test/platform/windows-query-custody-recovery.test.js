@@ -5,8 +5,14 @@ import { win32 } from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 
+import { QUERY_CUSTODY_JOURNAL_SCRIPT } from "../../src/platform/windows/query-custody-journal.js";
+import { QUERY_RECOVERY_SCRIPT } from "../../src/platform/windows/query-custody-recovery-host.js";
 import { recoverReleasedQueryCustody } from "../../src/platform/windows/query-custody.js";
 import { APP_CONTAINER_KEY } from "../../src/platform/windows/query-storage.js";
+import {
+  observeNativeHost,
+  runFixtureScript,
+} from "../support/windows/index.js";
 
 const account = "S-1-5-21-1-2-3-1000";
 const name = `runnerquery${"a".repeat(32)}`;
@@ -34,15 +40,18 @@ const directory = (path, id) => ({
   links: "1",
 });
 
-function releaseRows() {
+const filesystem = { pid: 36, bootId, startTicks: "200" };
+
+function releaseRows(version = 1) {
   const common = {
-    version: 1,
+    version,
     name,
     sid,
     account,
     local,
     localBinding: directory(local, 1),
     priorAbsent: true,
+    ...(version === 2 && { filesystem: null }),
   };
   const root = win32.join(local, "Packages", name);
   const registry = (path, subkeys, values) => ({
@@ -89,13 +98,18 @@ function releaseRows() {
       optOutProof: "token-information",
     },
   };
-  return [
+  const rows = [
     { ...common, phase: "registering", evidence: null, launch: null },
     { ...registered, launch: null },
     { ...registered, launch: { host, control: null, primary: null } },
     { ...registered, launch: { host, control, primary: null } },
     { ...registered, launch: { host, control, primary } },
   ];
+  if (version === 2) {
+    rows.splice(2, 0, { ...registered, launch: null });
+    for (const row of rows.slice(2)) row.filesystem = filesystem;
+  }
+  return rows;
 }
 
 const rows = releaseRows();
@@ -127,17 +141,49 @@ const observations = {
 // Each connection injects the native observations and records effects. A
 // failed flush leaves complete bytes visible without updating durable bytes.
 function custody({
-  journal = prefix,
+  version = 1,
+  release = version === 1
+    ? prefix
+    : header + releaseRows(version).map(line).join(""),
+  journal = release,
   durable = journal,
   resources = "intact",
 } = {}) {
+  const inputRequest = recoveryRequest(sha256(release));
+  const legacyIntent = JSON.parse(intentRow);
+  const expectedIntent =
+    version === 1
+      ? intentRow
+      : line({
+          ...legacyIntent,
+          version,
+          prefixSha256: inputRequest.prefixSha256,
+          processes: { ...legacyIntent.processes, filesystem: "exited" },
+        });
+  const expectedCompletion = {
+    ...completion,
+    version,
+    prefixSha256: inputRequest.prefixSha256,
+    intentSha256: sha256(expectedIntent),
+  };
+  const expectedCheckpoint = {
+    ...expectedCompletion,
+    intentRow: expectedIntent,
+  };
+  const nativeObservations =
+    version === 1
+      ? observations
+      : {
+          ...observations,
+          filesystem: { creationTime: filesystem.startTicks, wait: 0 },
+        };
   const effects = [];
   async function connect({
-    input = request,
+    input = inputRequest,
     boot = { build: 26300, bootSequence: 1 },
-    processes = observations,
+    processes = nativeObservations,
     interrupt,
-    publication = checkpoint,
+    publication = expectedCheckpoint,
     acknowledge = () => undefined,
   } = {}) {
     function start() {
@@ -185,14 +231,19 @@ function custody({
             send({
               type: "recovery-inspected",
               absent: resources === "absent",
-              processes: resources === "absent" ? null : processes,
+              processes:
+                resources !== "absent"
+                  ? processes
+                  : version === 1
+                    ? null
+                    : { filesystem: processes.filesystem },
             });
             return;
           case "persist-recovery-intent":
           case "persist-recovery-completion": {
             const intent = message.type === "persist-recovery-intent";
             const phase = intent ? "intent" : "completion";
-            const row = intent ? intentRow : line(completion);
+            const row = intent ? expectedIntent : line(expectedCompletion);
             assert.equal(message.row, row);
             if (!journal.endsWith(row)) {
               effects.push("write-" + phase);
@@ -208,7 +259,7 @@ function custody({
             return;
           }
           case "delete-released-profile":
-            assert.equal(durable, prefix + intentRow);
+            assert.equal(durable, release + expectedIntent);
             assert.equal(resources, "intact");
             effects.push("delete");
             resources = "absent";
@@ -216,13 +267,16 @@ function custody({
             return;
           case "publish-recovery":
             assert.equal(resources, "absent");
-            assert.equal(durable, completeJournal);
+            assert.equal(
+              durable,
+              release + expectedIntent + line(expectedCompletion),
+            );
             effects.push("publish");
             if (interrupt === "publish") close(2);
             else send(publication);
             return;
           case "acknowledge-recovery":
-            assert.deepEqual(message, acknowledgement(checkpoint));
+            assert.deepEqual(message, acknowledgement(expectedCheckpoint));
             effects.push("clear");
             journal = durable = header;
             send({ type: "recovery-acknowledged" });
@@ -455,3 +509,150 @@ test("a new recovery deletes only after its intent is durable", async () => {
     resources: "absent",
   });
 });
+
+test("v2 recovery binds the filesystem generation across release and replay", async () => {
+  for (const corrupt of [
+    (rows) => {
+      rows[2].filesystem = null;
+    },
+    (rows) => {
+      rows[3].filesystem = { ...filesystem, startTicks: "199" };
+    },
+    (rows) => {
+      rows[4].version = 1;
+    },
+  ]) {
+    const rows = releaseRows(2);
+    corrupt(rows);
+    const host = custody({
+      version: 2,
+      release: header + rows.map(line).join(""),
+    });
+    await assert.rejects(host.connect(), { stage: "profile-journal" });
+    assert.deepEqual(host.effects, []);
+  }
+  const release = header + releaseRows(2).map(line).join("");
+  const torn = custody({ version: 2, release, journal: release.slice(0, -1) });
+  await assert.rejects(torn.connect(), { stage: "profile-journal" });
+  assert.deepEqual(torn.effects, []);
+
+  const host = custody({ version: 2 });
+  const live = {
+    ...observations,
+    filesystem: { creationTime: "200", wait: 258 },
+  };
+  const unproved = { ...observations, filesystem: { openError: 5 } };
+  for (const processes of [live, unproved]) {
+    await assert.rejects(host.connect({ processes }), {
+      stage: "profile-retirement",
+    });
+  }
+  assert.deepEqual(host.effects, ["inspect", "inspect"]);
+  await assert.rejects(host.connect({ interrupt: "intent" }), {
+    stage: "recovery-intent-durable",
+  });
+  assert.equal(host.state.resources, "intact");
+  await assert.rejects(host.connect({ processes: unproved }), {
+    stage: "profile-retirement",
+  });
+  assert.equal(host.state.resources, "intact");
+  await assert.rejects(host.connect(), { stage: "recovery-acknowledged" });
+  assert.equal(host.state.resources, "absent");
+  await assert.rejects(host.connect({ processes: unproved }), {
+    stage: "profile-retirement",
+  });
+  const result = await host.connect({ acknowledge: acknowledgement });
+  assert.equal(result.version, 2);
+  assert.equal(JSON.parse(result.intentRow).processes.filesystem, "exited");
+  assert.equal(host.effects.filter((effect) => effect === "delete").length, 1);
+  assert.equal(host.state.journal, header);
+});
+
+test(
+  "Windows v2 ordinary retirement requires held custody or verified absence and filesystem exit",
+  { skip: process.platform !== "win32" || process.arch !== "x64" },
+  async () => {
+    const script = String.raw`
+param($Reader, $Writer, $Encoding, $State)
+Set-StrictMode -Version 2.0
+${QUERY_CUSTODY_JOURNAL_SCRIPT}
+${QUERY_RECOVERY_SCRIPT}
+$Header = $Encoding.GetBytes('Agent Runner sealed query custody 1' + [char]10)
+$Zero = [IntPtr]::Zero
+$Proof = @{}
+$KeyDeletionOrder = @('key')
+$OwnedKeys = @{ key = 1 }
+$Owned = @{ storage = [IntPtr]1 }
+$rows = (ConvertFrom-Json ($Reader.ReadLine())).rows
+$Local = $rows[0].local
+$LocalBinding = $rows[0].localBinding
+$Account = @{ Value = $rows[0].account }
+$probe = @{ absent = $false; intent = $null; deletes = 0; clears = 0 }
+
+function Get-BootSequence { return @{ build = 26300; bootSequence = 1 } }
+function Get-RecoveryBindings($Record) { return @{} }
+function Assert-RecoveryRegistryParents($Bindings) {}
+function Get-ProfileEvidence($Record) { return $probe.absent }
+function Test-Absent($Evidence) { return $Evidence }
+function Assert-ProfileEvidence($Record) {
+  if ($probe.absent) { throw 'Fixture profile is absent.' }
+}
+function Get-RecoveryProcessObservation($Generation) {
+  if ($probe.exit -eq 'unproved') { throw 'Fixture process inspection denied.' }
+  return @{ creationTime = $Generation.startTicks; wait = $probe.exit }
+}
+function Write-Record($Record) { $probe.intent = $Record }
+function Remove-HeldProfile($Record) {
+  if ($null -eq $probe.intent) { throw 'Deletion lacked intent.' }
+  $probe.deletes++
+  $probe.absent = $true
+}
+function Clear-ProfileJournal { $probe.clears++ }
+function Assert-Refused($Record) {
+  try { Remove-Profile $Record } catch { return }
+  throw 'Unsafe fixture retirement was accepted.'
+}
+
+# Pre-binding retirement can delete only through the original held objects.
+Assert-CustodyRows $rows[0..1]
+$neverBound = ConvertFrom-Json (ConvertTo-Json -Compress -Depth 16 $rows[1])
+Remove-Profile $neverBound
+if ($probe.deletes -ne 1 -or $probe.clears -ne 1 -or
+    $probe.intent.phase -cne 'deleting' -or $null -ne $probe.intent.filesystem -or
+    $null -ne $probe.intent.filesystemExit) { $State.code = 3; return }
+Assert-CustodyRows @($rows[0], $rows[1], $neverBound)
+$Owned.storage = $Zero
+$probe.absent = $false
+Assert-Refused $neverBound
+$probe.absent = $true
+Assert-Refused $rows[1]
+Remove-Profile $neverBound
+if ($probe.clears -ne 2 -or $probe.deletes -ne 1) { $State.code = 4; return }
+
+# Once bound, live or unavailable exit proof prevents even intent creation.
+$Owned.storage = [IntPtr]1
+$probe.absent = $false
+$probe.intent = $null
+Assert-CustodyRows $rows
+foreach ($exit in @(258, 'unproved')) {
+  $probe.exit = $exit
+  Assert-Refused $rows[2]
+}
+if ($null -ne $probe.intent -or $probe.deletes -ne 1) { $State.code = 5; return }
+$probe.exit = 0
+Remove-Profile $rows[2]
+if ($probe.deletes -ne 2 -or $probe.clears -ne 3 -or
+    $probe.intent.filesystemExit -cne 'exited') { $State.code = 6; return }
+$State.code = 0
+`;
+    assert.equal(
+      await runFixtureScript(
+        observeNativeHost,
+        script,
+        line({ rows: releaseRows(2).slice(0, 3) }),
+      ),
+      0,
+      "Ordinary profile retirement violated the fixture's custody or exit proof.",
+    );
+  },
+);

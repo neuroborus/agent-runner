@@ -35,6 +35,42 @@ function Test-RecoveryInteger($Value) {
   return ($Value -is [int] -or $Value -is [long])
 }
 
+function Assert-QueryFilesystemGeneration($Generation) {
+  if (-not (Test-RecoveryFields $Generation @('pid', 'bootId', 'startTicks')) -or
+      -not (Test-RecoveryInteger $Generation.pid) -or $Generation.pid -le 0 -or
+      $Generation.pid -gt [uint32]::MaxValue -or
+      $Generation.bootId -isnot [string] -or
+      -not (Test-RecoveryTicks $Generation.startTicks)) {
+    throw 'Invalid profile filesystem generation.'
+  }
+  $boot = Get-BootSequence
+  if ($null -eq $boot -or
+      -not [string]::Equals($Generation.bootId, ('00000001-{0:x4}-0000-0000-{1:x12}' -f $boot.build, $boot.bootSequence), [StringComparison]::Ordinal)) {
+    throw 'Profile filesystem boot identity is unproved.'
+  }
+}
+
+function Get-QueryProcessCreation($Handle) {
+  $call = Invoke-Native GetProcessTimes $Handle $Buffer ([IntPtr]::Add($Buffer, 8)) ([IntPtr]::Add($Buffer, 16)) ([IntPtr]::Add($Buffer, 24))
+  if ($call[0] -eq 0) { Stop-NativeProfile $Proof.stage $call[1] }
+  $created = [BitConverter]::ToUInt64([BitConverter]::GetBytes($Marshal::ReadInt64($Buffer)), 0)
+  if ($created -eq 0) { throw 'Process creation time is unproved.' }
+  return [string]$created
+}
+
+function Get-RecoveryProof($Generation, $Observation) {
+  if ($Observation.Contains('openError') -and $Observation.openError -eq 87) { return 'absent' }
+  if ($Observation.creationTime -cne $Generation.startTicks) { return 'replaced' }
+  if ($Observation.Contains('wait') -and $Observation.wait -eq 0) { return 'exited' }
+  throw 'Profile process retirement is unproved.'
+}
+
+function Get-FilesystemExit($Generation) {
+  $Proof.stage = 'profile-retirement'
+  Assert-QueryFilesystemGeneration $Generation
+  return (Get-RecoveryProof $Generation (Get-RecoveryProcessObservation $Generation))
+}
+
 function Assert-RecoveryDirectory($Entry, $Path, $Volume, $Start, $End) {
   if (-not (Test-RecoveryFields $Entry @('path', 'kind', 'volume', 'fileId', 'creationTime', 'links')) -or
       $Entry.path -isnot [string] -or $Entry.path -cne $Path -or
@@ -104,13 +140,11 @@ function Get-RecoveryProcessObservation($Generation) {
   }
   $handle = $call[0]
   try {
-    $call = Invoke-Native GetProcessTimes $handle $Buffer ([IntPtr]::Add($Buffer, 8)) ([IntPtr]::Add($Buffer, 16)) ([IntPtr]::Add($Buffer, 24))
-    if ($call[0] -eq 0) { Stop-NativeProfile 'profile-retirement' $call[1] }
-    $created = [BitConverter]::ToUInt64([BitConverter]::GetBytes($Marshal::ReadInt64($Buffer)), 0)
-    if ($created -ne [uint64]$Generation.startTicks) { return @{ creationTime = [string]$created } }
+    $created = Get-QueryProcessCreation $handle
+    if ($created -cne $Generation.startTicks) { return @{ creationTime = $created } }
     $call = Invoke-Native WaitForSingleObject $handle 0
     if ($call[0] -notin @(0, 258)) { Stop-NativeProfile 'profile-retirement' $call[1] }
-    return @{ creationTime = [string]$created; wait = $call[0] }
+    return @{ creationTime = $created; wait = $call[0] }
   } finally { Close-Native $handle }
 }
 
@@ -189,10 +223,71 @@ function Sync-RecoveryRow($Text, $Stored, [string]$Expected) {
 }
 
 function Assert-RecoveryAbsent($Record, $Bindings) {
+  if ($Record.version -eq 2) { $null = Get-FilesystemExit $Record.filesystem }
   Assert-RecoveryRegistryParents $Bindings
   $remaining = Get-ProfileEvidence $Record
   $Proof.stage = 'profile-retirement'
   if (-not (Test-Absent $remaining)) { throw 'Released retirement is unverified.' }
+}
+
+function Get-RecoveryDigest([string]$Text) {
+  $hash = [Security.Cryptography.SHA256]::Create()
+  try { return [BitConverter]::ToString($hash.ComputeHash($Encoding.GetBytes($Text))).Replace('-', '').ToLowerInvariant() }
+  finally { $hash.Dispose() }
+}
+
+function Read-ReleasedPrefix($Lines, $Request) {
+  $first = ConvertFrom-Json $Lines[0]
+  if (-not (Test-RecoveryInteger $first.version) -or $first.version -notin @(1, 2)) {
+    throw 'Unknown released profile version.'
+  }
+  $count = if ($first.version -eq 2) { 6 } else { 5 }
+  if ($Lines.Count -lt $count -or $Lines.Count -gt $count + 2 -or
+      (Get-RecoveryDigest ($Encoding.GetString($Header) + ($Lines[0..($count - 1)] -join [char]10) + [char]10)) -cne $Request.prefixSha256) {
+    throw 'Released profile prefix digest changed.'
+  }
+  $rows = @($Lines[0..($count - 1)] | ForEach-Object { ConvertFrom-Json $_ })
+  Assert-CustodyRows $rows
+  $record = $rows[-1]
+  if ($record.name -cne $Request.name -or $record.sid -cne $Request.sid -or
+      $record.account -cne $Request.account -or $null -eq $record.evidence) {
+    throw 'Released profile identity changed.'
+  }
+  for ($i = 1; $i -lt $count; $i++) {
+    $row = $rows[$i]
+    if ($row.phase -cne 'registered' -or
+        -not (Same-RecoveryValue $row.evidence $record.evidence) -or
+        ($i -lt $count - 3 -and $null -ne $row.launch)) { throw 'Invalid released profile prefix.' }
+  }
+  $authorized = $rows[$count - 3].launch
+  $control = $rows[$count - 2].launch
+  foreach ($launch in @($authorized, $control, $record.launch)) {
+    if (-not (Test-RecoveryFields $launch @('host', 'control', 'primary')) -or
+        -not (Same-RecoveryValue $launch.host $record.launch.host)) {
+      throw 'Invalid released launch prefix.'
+    }
+  }
+  if ($null -ne $authorized.control -or $null -ne $authorized.primary -or
+      $null -ne $control.primary -or $null -eq $record.launch.primary -or
+      $null -eq $record.launch.control -or -not (Same-RecoveryValue $control.control $record.launch.control)) {
+    throw 'Invalid released launch sequence.'
+  }
+  return @{ record = $record; count = $count }
+}
+
+function Assert-ReleasedIntent($Row, $Record, $Request, $Generations, $Observations) {
+  $intent = ConvertFrom-Json $Row
+  if (-not (Test-RecoveryFields $intent @('type', 'version', 'prefixSha256', 'processes')) -or
+      $intent.type -cne 'recovery-delete-intent' -or -not (Test-RecoveryInteger $intent.version) -or
+      $intent.version -ne $Record.version -or $intent.prefixSha256 -cne $Request.prefixSha256 -or
+      -not (Test-RecoveryFields $intent.processes @($Generations.Keys))) { throw 'Invalid released deletion intent.' }
+  foreach ($role in $Generations.Keys) {
+    if ($intent.processes.$role -cnotin @('absent', 'replaced', 'exited') -or
+        ($null -ne $Observations -and
+          $intent.processes.$role -cne (Get-RecoveryProof $Generations[$role] $Observations[$role]))) {
+      throw 'Invalid released process proof.'
+    }
+  }
 }
 
 function Invoke-ReleasedRecovery($Request, $AdmissionRead) {
@@ -210,27 +305,36 @@ function Invoke-ReleasedRecovery($Request, $AdmissionRead) {
   # resource path and process generation from that same journal.
   if ($null -eq (Wait-RecoveryCommand 'inspect-recovery' ($AdmissionRead.GetAwaiter().GetResult()))) { return }
   Assert-RecoveryJournalText $text
-  $lines = $text.Substring($Header.Length).Split([char]10)
-  $record = ConvertFrom-Json $lines[4]
-  $intent = if ($lines.Count -ge 7) { $lines[5] + [char]10 }
-  $completion = if ($lines.Count -eq 8) { $lines[6] + [char]10 }
+  $lines = Read-CustodyLines $text
+  $prefix = Read-ReleasedPrefix $lines $Request
+  $record = $prefix.record
+  $intent = if ($lines.Count -gt $prefix.count) { $lines[$prefix.count] + [char]10 }
+  $completion = if ($lines.Count -eq $prefix.count + 2) { $lines[$prefix.count + 1] + [char]10 }
+  $generations = [ordered]@{ host = $record.launch.host; control = $record.launch.control; primary = $record.launch.primary }
+  if ($record.version -eq 2) { $generations['filesystem'] = $record.filesystem }
+  if ($null -ne $intent) { Assert-ReleasedIntent $intent $record $Request $generations $null }
   $bindings = Get-RecoveryBindings $record
   Assert-RecoveryRegistryParents $bindings
   $absent = Test-Absent (Get-ProfileEvidence $record)
   $processes = $null
-  if (-not $absent -and $null -eq $completion) {
-    Open-ReleasedProfile $record $bindings
+  if ($record.version -eq 2 -or (-not $absent -and $null -eq $completion)) {
     $Proof.stage = 'profile-retirement'
     $processes = [ordered]@{}
-    foreach ($role in @('host', 'control', 'primary')) {
-      $processes[$role] = Get-RecoveryProcessObservation $record.launch.$role
+    foreach ($role in $generations.Keys) {
+      if (($absent -or $null -ne $completion) -and $role -cne 'filesystem') { continue }
+      $processes[$role] = Get-RecoveryProcessObservation $generations[$role]
+      $null = Get-RecoveryProof $generations[$role] $processes[$role]
     }
   }
+  if (-not $absent -and $null -eq $completion) { Open-ReleasedProfile $record $bindings }
   Send @{ type = 'recovery-inspected'; absent = $absent; processes = $processes }
 
   if ($null -eq $completion) {
     $command = Wait-RecoveryCommand 'persist-recovery-intent' ($Reader.ReadLine())
     if ($null -eq $command) { return }
+    if ($null -eq $intent -and -not $absent) {
+      Assert-ReleasedIntent $command.row $record $Request $generations $processes
+    }
     if ($absent) {
       if ($null -eq $intent) { throw 'Released absence has no durable deletion intent.' }
       Assert-RecoveryAbsent $record $bindings
@@ -249,6 +353,12 @@ function Invoke-ReleasedRecovery($Request, $AdmissionRead) {
     Assert-RecoveryJournalText $text
     Assert-RecoveryRegistryParents $bindings
     Assert-ProfileEvidence $record
+    if ($record.version -eq 2) {
+      $Proof.stage = 'profile-retirement'
+      foreach ($generation in $generations.Values) {
+        $null = Get-RecoveryProof $generation (Get-RecoveryProcessObservation $generation)
+      }
+    }
     Remove-HeldProfile $record
     Send @{ type = 'recovery-deleted' }
   }

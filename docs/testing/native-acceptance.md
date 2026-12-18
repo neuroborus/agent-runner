@@ -284,19 +284,19 @@ missing proof and leave it in place.
 
 The supervising operator verifies the private
 [filesystem anchor host](../architecture/windows-platform.md#windows-filesystem-anchors)
-after the reviewed local commit. In polishing, verify the completed staged
-handoff before creating the authorized local commit. Use a native Windows
-x64 checkout at the full commit SHA. Follow the
-[owned-process preflight](#windows-owned-process-acceptance) to confirm the
-recorded HEAD, clean porcelain output, Node `v24` on `win32` `x64`, processor
-architecture `9` for every processor and OS build 26300. If any requirement
-fails, withhold acceptance and skip the suite.
+from a native Windows x64 checkout at the full reviewed commit SHA. In
+polishing, verify the completed staged handoff before creating the commit.
+Use the [owned-process preflight](#windows-owned-process-acceptance) to
+confirm HEAD, clean porcelain output, Node `v24` on `win32` `x64`, architecture
+`9` on every processor and OS build 26300. Run only after preflight passes.
 
-The DOS-name fixture requires local NTFS temporary storage that permits 8.3
-name assignment and a token with `SeRestorePrivilege`. Setup enables it in
-its own process, uses `SetFileShortNameW` and verifies the basename with
-`GetShortPathNameW`. Missing prerequisites fail the test. Volume, registry
-and account settings stay intact. Run from the repository root.
+The DOS-name fixture requires local NTFS temporary storage with 8.3 name
+assignment and a token with `SeRestorePrivilege`. Setup enables the privilege
+in its own process, assigns the name with `SetFileShortNameW` and verifies it
+with `GetShortPathNameW`. Missing prerequisites fail the test. Preserve host
+volume, registry and account settings. Run from the repository root with the
+[confined lab and temporary paths](windows-git-acceptance.md#confined-head-queries)
+for the custody duplicate control.
 
 ```bash
 node --test --test-reporter=spec test/platform/windows-filesystem.test.js
@@ -345,7 +345,7 @@ Require every case below and every
   `Windows reads bound concurrent change`.
 - `Windows anchor verification rereads recorded content`.
 
-ACCEPT requires successful preflight, exit status 0, 43 tests, 42 passes and
+ACCEPT requires successful preflight, exit status 0, 44 tests, 43 passes and
 only the skip of `the Windows filesystem host refuses off Windows x64 before spawn`.
 Any other skip or failure is REJECT. An unrun suite is NOT_RUN. Remove fixtures
 from the real temporary directory only after verifying host retirement. Leave
