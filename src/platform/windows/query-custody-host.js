@@ -368,8 +368,9 @@ function Get-ProfileEvidence($Record, [bool]$Retain = $false, [switch]$FinalRegi
     try {
       $keys[$kind] = Get-ProfileKeyEvidence $key $kind
       if ($OwnedKeys.ContainsKey($kind)) {
-        $held = Get-ProfileKeyEvidence $OwnedKeys[$kind] $kind
-        if ((ConvertTo-Json -Compress $held) -cne (ConvertTo-Json -Compress $keys[$kind])) {
+        $retainedKeyEvidence = Get-ProfileKeyEvidence $OwnedKeys[$kind] $kind
+        if ((ConvertTo-Json -Compress $retainedKeyEvidence) -cne
+            (ConvertTo-Json -Compress $keys[$kind])) {
           throw 'Retained profile key changed.'
         }
       } elseif ($retainKey) {
