@@ -796,9 +796,8 @@ function Get-Kind([uint32]$Attributes) {
   return 'file'
 }
 
-# Queries FileBasicInfo, FileStandardInfo and FileIdInfo. Private state guards
-# can request binding fields without constructing the wire JSON.
-function Get-Observation([IntPtr]$Handle, [switch]$BindingOnly) {
+# Queries FileBasicInfo, FileStandardInfo and FileIdInfo for a wire observation.
+function Get-Observation([IntPtr]$Handle, [switch]$CaptureStateBinding) {
   $buffer = $Marshal::AllocHGlobal($Sizes.BasicInfo + $Sizes.StandardInfo + $Sizes.IdInfo)
   try {
     $basic = $buffer
@@ -813,23 +812,29 @@ function Get-Observation([IntPtr]$Handle, [switch]$BindingOnly) {
     $fileId = Format-FileId $identity 8
     $links = (Read-UInt32 $standard 16).ToString($Invariant)
     $size = $Marshal::ReadInt64($standard, 8)
-    $creationTime = Format-Count ($Marshal::ReadInt64($basic, 0))
-    if ($BindingOnly) {
-      # Preserve the wire path's signed-field checks before comparing bindings.
-      if ($size -lt 0 -or $Marshal::ReadInt64($basic, 16) -lt 0 -or
-          $Marshal::ReadInt64($basic, 24) -lt 0) { throw 'Negative file information.' }
-      return @{ kind = $kind; volume = $volume; fileId = $fileId; links = $links; creationTime = $creationTime }
-    }
+    $created = $Marshal::ReadInt64($basic, 0)
+    $creationTime = Format-Count $created
     $json = '{"kind":"' + $kind + '","volume":"' + $volume + '","fileId":"' + $fileId +
       '","links":"' + $links + '","size":"' + (Format-Count $size) +
       '","creationTime":"' + $creationTime +
       '","lastWriteTime":"' + (Format-Count ($Marshal::ReadInt64($basic, 16))) +
       '","changeTime":"' + (Format-Count ($Marshal::ReadInt64($basic, 24))) +
       '","attributes":' + $attributes.ToString($Invariant) + '}'
-    return @{
+    $observation = @{
       kind = $kind; volume = $volume; fileId = $fileId; links = $links; size = $size
       creationTime = $creationTime; attributes = $attributes; json = $json
     }
+    if ($CaptureStateBinding) {
+      # Signed reads retain every bit of the volume serial and FILE_ID_128.
+      $observation.stateBinding = @{
+        volume = $Marshal::ReadInt64($identity, 0)
+        fileIdLow = $Marshal::ReadInt64($identity, 8)
+        fileIdHigh = $Marshal::ReadInt64($identity, 16)
+        kindBits = $attributes -band 0x410 # DIRECTORY and REPARSE_POINT
+        creationTime = $created
+      }
+    }
+    return $observation
   } finally {
     $Marshal::FreeHGlobal($buffer)
   }
@@ -913,7 +918,7 @@ function Open-Entry($Parent, [string]$Name, [string]$Path, [bool]$Directory, [bo
   $Acquired.Add($entry)
   if ($Package -and $opened.status -ne 0) { return @{ nativeOpenFailure = [uint32]$opened.status } }
   if ($null -eq $Parent -and -not [string]::Equals((Get-FileSystem $entry.handle), 'NTFS', [StringComparison]::Ordinal)) { return 'file-system' }
-  $observation = Get-Observation $entry.handle
+  $observation = Get-Observation $entry.handle${privateState ? " -CaptureStateBinding" : ""}
   if (Test-Same $observation.kind 'reparse') { return 'reparse-point' }
   if ($null -ne $Parent -and -not (Test-Same $observation.volume $Parent.volume)) { return 'volume' }
   if (-not (Test-FinalPath $entry.handle $Path)) { return 'alias' }
@@ -923,6 +928,7 @@ function Open-Entry($Parent, [string]$Name, [string]$Path, [bool]$Directory, [bo
   $entry.creationTime = $observation.creationTime
   $entry.links = $observation.links
   $entry.observation = $observation.json
+  ${privateState ? "$entry.stateBinding = $observation.stateBinding" : ""}
   return $entry
 }
 
@@ -1069,8 +1075,8 @@ function Send-Metadata($Request) {
   Send-Line ('{"id":' + [string]$Request['id'] + ',"type":"metadata","observation":' + $observation + '}')
 }
 
-function Get-HeldObservation($Entry, [switch]$BindingOnly) {
-  $observation = Get-Observation $Entry.handle -BindingOnly:$BindingOnly
+function Get-HeldObservation($Entry) {
+  $observation = Get-Observation $Entry.handle
   if (-not (Test-Identity $Entry $observation) -or -not (Test-FinalPath $Entry.handle $Entry.path)) {
     return $null
   }
@@ -1335,10 +1341,10 @@ function Send-ControlComparison($Request) {
 
 ${DIRECTORY_NAME_QUERY_SCRIPT}
 
-function Test-NameBinding($Entry, [string]$Name, [switch]$BindingOnly) {
+function Test-NameBinding($Entry, [string]$Name) {
   $opened = Open-Native $Entry.parent $Name $ProbeAccess $ShareAll $ProbeOptions
   if ($null -eq $opened.handle) { return $false }
-  try { return (Test-Identity $Entry (Get-Observation $opened.handle -BindingOnly:$BindingOnly)) }
+  try { return (Test-Identity $Entry (Get-Observation $opened.handle)) }
   finally { Close-Native $opened.handle }
 }
 

@@ -144,6 +144,41 @@ function Test-StateSecurity($Entry, [bool]$Private) {
   }
 }
 
+# Return the fresh link count on a match, or null on binding drift. The
+# three queries and signed-field checks retain the observation's failure order.
+function Get-StateBindingLinks($Entry, [IntPtr]$Handle, [switch]$CheckPath, [switch]$CheckCreationTime) {
+  $basic = $Marshal::AllocHGlobal($Sizes.BasicInfo + $Sizes.StandardInfo + $Sizes.IdInfo)
+  try {
+    $standard = [IntPtr]::Add($basic, $Sizes.BasicInfo)
+    $identity = [IntPtr]::Add($standard, $Sizes.StandardInfo)
+    if ($FileInformationNative::GetFileInformationByHandleEx($Handle, 0, $basic, $Sizes.BasicInfo) -eq 0 -or
+        $FileInformationNative::GetFileInformationByHandleEx($Handle, 1, $standard, $Sizes.StandardInfo) -eq 0 -or
+        $FileInformationNative::GetFileInformationByHandleEx($Handle, 18, $identity, $Sizes.IdInfo) -eq 0) {
+      throw 'File information is unavailable.'
+    }
+    $created = $Marshal::ReadInt64($basic, 0)
+    if ($created -lt 0 -or $Marshal::ReadInt64($standard, 8) -lt 0 -or
+        $Marshal::ReadInt64($basic, 16) -lt 0 -or $Marshal::ReadInt64($basic, 24) -lt 0) {
+      throw 'Negative file information.'
+    }
+    $expected = $Entry.stateBinding
+    if (($Marshal::ReadInt32($basic, 32) -band 0x400) -ne 0 -or
+        $Marshal::ReadInt64($identity, 0) -ne $expected.volume -or
+        $Marshal::ReadInt64($identity, 8) -ne $expected.fileIdLow -or
+        $Marshal::ReadInt64($identity, 16) -ne $expected.fileIdHigh -or
+        ($CheckPath -and -not (Test-FinalPath $Handle $Entry.path)) -or
+        ($CheckCreationTime -and $created -ne $expected.creationTime)) { return $null }
+    return [uint32]([long]$Marshal::ReadInt32($standard, 16) -band 0xFFFFFFFFL)
+  } finally { $Marshal::FreeHGlobal($basic) }
+}
+
+function Test-StateNameBinding($Entry) {
+  $opened = Open-Native $Entry.parent $Entry.name $ProbeAccess $ShareAll $ProbeOptions
+  if ($null -eq $opened.handle) { return $false }
+  try { return ($null -ne (Get-StateBindingLinks $Entry $opened.handle)) }
+  finally { Close-Native $opened.handle }
+}
+
 # Ask NTFS for the directory access actually needed by the owner. The
 # DACL check alone does not enforce mandatory integrity or token restrictions.
 function Test-StateDirectoryAccess($Entry) {
@@ -152,8 +187,7 @@ function Test-StateDirectoryAccess($Entry) {
   $opened = Open-Native $Entry '' 0x1201ff $ShareAll ($OpenOptions -bor 1)
   if ($null -eq $opened.handle) { return $false }
   try {
-    $observed = Get-Observation $opened.handle -BindingOnly
-    return ((Test-Identity $Entry $observed) -and $observed.creationTime -ceq $Entry.creationTime)
+    return ($null -ne (Get-StateBindingLinks $Entry $opened.handle -CheckCreationTime))
   } finally { Close-Native $opened.handle }
 }
 
@@ -174,16 +208,15 @@ function Test-NoDirectoryStreams([IntPtr]$Handle) {
 }
 
 function Test-StateEntry($Entry, [bool]$Private) {
-  $observed = Get-HeldObservation $Entry -BindingOnly
-  if ($null -eq $observed -or $observed.creationTime -cne $Entry.creationTime -or
-      -not (Test-NameBinding $Entry $Entry.name -BindingOnly) -or -not (Test-StateSecurity $Entry $Private)) {
+  $links = Get-StateBindingLinks $Entry $Entry.handle -CheckPath -CheckCreationTime
+  if ($null -eq $links -or -not (Test-StateNameBinding $Entry) -or -not (Test-StateSecurity $Entry $Private)) {
     return $false
   }
   if (-not $Private) { return $true }
-  if ($Entry.kind -ceq 'directory') {
+  if (($Entry.stateBinding.kindBits -band 0x10) -ne 0) {
     return ((Test-NoDirectoryStreams $Entry.handle) -and (Test-StateDirectoryAccess $Entry))
   }
-  return ($observed.links -ceq '1' -and (Test-DefaultStream $Entry.handle))
+  return ($links -eq 1 -and (Test-DefaultStream $Entry.handle))
 }
 
 function Test-StateChain($Anchor) {
@@ -257,7 +290,7 @@ function Open-StateFile($Parent, [string]$Name, [uint32]$Access, [bool]$CheckCon
 function Bind-StateFile($Parent, [string]$Name, [IntPtr]$Handle) {
   $accepted = $false
   try {
-    $observed = Get-Observation $Handle
+    $observed = Get-Observation $Handle -CaptureStateBinding
     $observed.handle = $Handle
     $observed.parent = $Parent
     $observed.name = $Name
