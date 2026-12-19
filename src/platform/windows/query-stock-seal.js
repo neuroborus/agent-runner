@@ -239,12 +239,18 @@ function Add-StockTerminalObservation($Entry, $Record, [string]$Stage) {
   $pair = @{
     lastAccessTime = $observation.lastAccessTime; changeTime = $observation.changeTime
   }
-  # This is the first observation on this record before the digest reread.
-  # Later checks compare against that sample, including after the EOF probe.
-  $expected = if ($Stage -ceq 'prehash') { $image.before } else { $image.terminal.prehash }
+  $expected = switch -CaseSensitive ($Stage) {
+    'prehash' { $image.before }
+    'postEof' { $image.terminal['prehash'] }
+    'final' { $image.terminal['postEof'] }
+  }
   if ($null -eq $expected) { return $false }
   $same = $pair.lastAccessTime -ceq $expected.lastAccessTime -and $pair.changeTime -ceq $expected.changeTime
-  if (-not $same -and ($Stage -cne 'prehash' -or
+  if ($Stage -ceq 'postEof') {
+    # The same-handle digest and EOF reread can advance LastAccessTime.
+    if ($pair.changeTime -cne $expected.changeTime -or
+        [long]$pair.lastAccessTime -lt [long]$expected.lastAccessTime) { return $false }
+  } elseif (-not $same -and ($Stage -cne 'prehash' -or
       [long]$pair.lastAccessTime -le [long]$expected.lastAccessTime -or
       [long]$pair.changeTime -le [long]$expected.changeTime)) { return $false }
   $image.terminal.Add($Stage, $pair)

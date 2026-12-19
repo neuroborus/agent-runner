@@ -70,7 +70,40 @@ test("sealed stock verification admits only an unchanged or strictly advancing p
   }
 });
 
-test("sealed stock verification refuses later drift and missing custody or retirement", () => {
+test("sealed stock verification admits a readback access advance and requires exact final continuity", () => {
+  const accessTime = 133_000_000_000_000_000n;
+  const prehash = pair(accessTime, 204);
+  const postEof = pair(accessTime + 1n, 204);
+  const terminal = { prehash, postEof, final: postEof };
+  const result = verifyStockTimestamps(
+    bindings,
+    [observed(prehash, { terminal })],
+    retirement,
+  );
+  assert.equal(result.get(name).admission, "advanced");
+
+  const decreased = pair(accessTime - 1n, 204);
+  const changed = pair(accessTime + 1n, 205);
+  for (const invalid of [
+    { prehash, postEof: decreased, final: decreased },
+    { prehash, postEof: changed, final: changed },
+    { prehash, final: postEof },
+    { ...terminal, final: prehash },
+    { ...terminal, final: changed },
+  ]) {
+    assert.throws(
+      () =>
+        verifyStockTimestamps(
+          bindings,
+          [observed(prehash, { terminal: invalid })],
+          retirement,
+        ),
+      { reason: "changed" },
+    );
+  }
+});
+
+test("sealed stock verification refuses missing or mismatched custody and retirement", () => {
   const valid = observed(advanced);
   const secondName = "second.dll";
   const second = { ...valid, name: secondName, fileId: "4".repeat(32) };
@@ -86,10 +119,6 @@ test("sealed stock verification refuses later drift and missing custody or retir
     { ...second, parentId: "5".repeat(32) },
     { ...second, frozenChangeTime: "200" },
     valid,
-    ...["postEof", "final"].map((stage) => ({
-      ...second,
-      terminal: { ...second.terminal, [stage]: pair(205, 206) },
-    })),
   ]) {
     assert.throws(
       () =>

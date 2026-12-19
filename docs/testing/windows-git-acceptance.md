@@ -97,11 +97,14 @@ strict refusal on the original libiconv reader after the paired advance,
 with independent same-handle length, EOF and digest readback.
 
 For the timestamp acceptance commit, the focused case must return the
-packed HEAD and exact subject after sole-member Job retirement. Record the
-unchanged or advanced pair, the pre-release sample and terminal observations,
-and the identity, creation, and custody evidence for each of the four sealed
-images. Require a strict advance in both timestamps on the original libiconv
-reader and the independent same-handle length, EOF and digest readback.
+packed HEAD and exact subject from live Git output after sole-member Job
+retirement. Record each of the four sealed images' identity, creation and
+custody evidence and its pre-release, prehash, post-EOF and final samples.
+Require a strict advance in both timestamps from pre-release to prehash on
+the original libiconv reader and independent same-handle length, EOF and
+digest readback. For each image, require non-decreasing LastAccessTime and
+unchanged ChangeTime from prehash to post-EOF, then exact final equality
+to the accepted post-EOF pair.
 Require the restored reparse control to fail on the bound attribute event.
 Require the disposable projected content and security controls to refuse
 drift. The stock source control binds a byte-identical disposable copy in the
@@ -124,9 +127,10 @@ node --test --test-reporter=spec --test-name-pattern=$pattern test/platform/wind
 
 Record the base and tested SHA, exact names and outcomes, verified Git version,
 standard-account and LPAC token and Session 0 evidence, the byte-identical
-original custody journal comparison, and checked Job, handle, profile and
-fixture retirement. Require zero failures, skips, omissions, or
-operator-added instrumentation. Retain resources when retirement is unproved.
+original custody journal comparison, and checked Job, handle, profile,
+fixture, temporary-account and private-station retirement. Require all five
+cases to pass with no skips or operator-added instrumentation. Retain
+resources when retirement is unproved.
 Keep delivery pending until the supervising operator records the exact-SHA
 native receipt.
 

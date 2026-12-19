@@ -54,25 +54,23 @@ export function verifyStockTimestamps(bindings, observations, retirement) {
     )
       throw refused();
     const { before, terminal, frozenChangeTime } = observation;
-    const sampled = terminal?.prehash;
+    const { prehash, postEof, final } = terminal ?? {};
     if (
       !isPair(before) ||
       before.changeTime !== frozenChangeTime ||
-      !isPair(sampled) ||
-      !isPair(terminal.postEof) ||
-      !isPair(terminal.final) ||
-      fields.some(
-        (field) =>
-          sampled[field] !== terminal.postEof[field] ||
-          sampled[field] !== terminal.final[field],
-      )
+      !isPair(prehash) ||
+      !isPair(postEof) ||
+      !isPair(final) ||
+      postEof.changeTime !== prehash.changeTime ||
+      BigInt(postEof.lastAccessTime) < BigInt(prehash.lastAccessTime) ||
+      fields.some((field) => final[field] !== postEof[field])
     )
       throw refused();
 
-    const unchanged = fields.every((field) => sampled[field] === before[field]);
+    const unchanged = fields.every((field) => prehash[field] === before[field]);
     if (
       !unchanged &&
-      !fields.every((field) => BigInt(sampled[field]) > BigInt(before[field]))
+      !fields.every((field) => BigInt(prehash[field]) > BigInt(before[field]))
     )
       throw refused();
     admitted.set(observation.name, {

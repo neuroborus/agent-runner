@@ -74,14 +74,16 @@ After the custody reads, the original read record stays immutable. Immediately
 before release, each held reader must still match ChangeTime and every other
 shared field in that record. The filesystem host returns the frozen and
 current shared observations for comparison before the adapter sends release.
-The host retains its LastAccessTime and ChangeTime pair sampled at that point. Only the post-Job `verify-next` sweep
-for a successfully resumed and verified retired sole-member Job can use the
-timestamp exception. Each image supplies a single post-Job pair before
-rereading, and that pair must be unchanged or advance strictly in both
-timestamps. The prehash, post-EOF and final observations must all match
-that pair. All other fields, the exact length and EOF, and the complete
-digest match the frozen record. The held reader must still bind the literal
-name, original identity, single link, default stream, owner and DACL.
+The host retains its LastAccessTime and ChangeTime pair sampled at that point.
+Only the post-Job `verify-next` sweep for a successfully resumed and verified
+retired sole-member Job can use the timestamp exception. Each image's prehash
+pair must match the pre-release pair or advance strictly in both timestamps.
+After the same-handle digest and EOF reread, LastAccessTime may stay equal or
+advance from prehash and ChangeTime must stay equal. The final pair must match
+the accepted post-EOF pair exactly. The host and the separate JS proof decoder
+both enforce this sequence. All other fields, the exact length and EOF, and
+the complete digest match the frozen record. The held reader must still bind
+the literal name, original identity, single link, default stream, owner and DACL.
 
 The original readers and route watches survive readback and checked fencing.
 The adapter withholds output until inputs, terminal bindings, fences, and

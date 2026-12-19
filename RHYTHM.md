@@ -7,6 +7,13 @@ remain in the owning documentation.
 
 ## 2026-12-19
 
+- **Admit access-time advances during sealed stock DLL readback.**
+  Windows can advance LastAccessTime during the protected same-handle digest
+  and EOF reread. ChangeTime must stay fixed, and exact final equality to the
+  accepted post-EOF pair confines the allowance to that read and catches
+  later drift.
+  [Windows sealed queries](docs/architecture/windows-sealed-queries.md)
+
 - **Admit paired access timestamps on sealed stock Git imports.**
   Each selected DLL keeps its own creation and held-reader binding, with
   checked write denials under both the standard account and suspended LPAC
