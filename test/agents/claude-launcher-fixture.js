@@ -610,6 +610,7 @@ export function policyFingerprint(
   policies,
   version = "2.1.233",
   architecture = "x64",
+  directoryDeny,
 ) {
   const fallbackFilterIdentity = Object.values(policies).includes(
     "runner-boundary",
@@ -626,7 +627,7 @@ export function policyFingerprint(
           disableBypassPermissionsMode: "disable",
           permissionMode: "auto",
           permissions: {
-            deny: COMMON_DENY_POLICY,
+            deny: directoryDeny ?? COMMON_DENY_POLICY,
             protectedDirectoryDeny: PROTECTED_DIRECTORY_EDIT_DENIALS,
           },
           sandbox: {
@@ -654,9 +655,10 @@ export function policyFingerprint(
               strictAllowlist: true,
             },
           },
-          tools: readOnly
-            ? "Bash,Read,Glob,Grep"
-            : "Bash,Read,Edit,Write,Glob,Grep",
+          tools:
+            readOnly || directoryDeny !== undefined
+              ? "Bash,Read,Glob,Grep"
+              : "Bash,Read,Edit,Write,Glob,Grep",
         },
       ];
     }),

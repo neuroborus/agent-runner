@@ -93,6 +93,10 @@ initialize a repository or probe local-commit readiness. Repository proofs keep
 their own policy selection. Immutable directory receipts bind the installed
 version, isolation/tool policy, requested access and filesystem-owned declarations
 and immutable bindings. Authorized output changes do not change those receipts.
+The read-only receipt also binds omission of native workspace registration under
+both isolation modes. Runner rejects affected prior frozen receipts with
+`ERR_PROVIDER_POLICY_CHANGED` before provider work. Start a fresh run to adopt the
+policy. The declared-output and Git receipts keep their existing identities.
 Only the requested access is advertised, with no local-commit capability.
 Restricted-host directory probes check write denial on the mounted reference file
 and a separate host-root path; a reference's parent under private `/tmp` may be

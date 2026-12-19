@@ -714,7 +714,7 @@ test("CLI and MCP project one fixed authentication recovery action", async () =>
   );
 });
 
-test("Runner recreation retains frozen availability policy and rejects provider policy drift", async (t) => {
+test("Runner recreation retains frozen availability policy and rejects same-version provider policy drift", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "agent-runner-policy-resume-"));
   const projectPath = join(root, "project");
   const taskPath = join(root, "task");
@@ -760,12 +760,17 @@ test("Runner recreation retains frozen availability policy and rejects provider 
       async preflight() {},
     },
   };
+  const policyReceipt = {
+    schemaVersion: 1,
+    fingerprint: "a".repeat(64),
+    supportedAccess: ["read-only", "workspace-write", "local-commit"],
+  };
   const original = createRunner({
     ...services,
     adapters: {
       codex: {
         async probe() {
-          return capabilities();
+          return capabilities({ policyReceipt });
         },
         async run() {
           assert.fail("Creation must not execute provider work.");
@@ -781,7 +786,7 @@ test("Runner recreation retains frozen availability policy and rejects provider 
     settingOverrides: { mode: "lazy" },
   });
   const receipt = created.run.providerPolicies.planner;
-  assert.match(receipt.fingerprint, /^[a-f0-9]{64}$/u);
+  assert.deepEqual(receipt, policyReceipt);
   assert.equal(created.run.availabilityPolicy.maxDelayMs, 9_000);
   assert.equal(created.run.availabilityRetry, null);
   configuration = parseRunnerConfiguration(
@@ -798,7 +803,9 @@ test("Runner recreation retains frozen availability policy and rejects provider 
     adapters: {
       codex: {
         async probe() {
-          return capabilities({ version: "fixture-2" });
+          return capabilities({
+            policyReceipt: { ...policyReceipt, fingerprint: "b".repeat(64) },
+          });
         },
         async run() {
           providerRuns += 1;
@@ -811,7 +818,7 @@ test("Runner recreation retains frozen availability policy and rejects provider 
     recreated.resume({ runId: created.run.runId }),
     (error) => {
       assert.equal(error.code, "ERR_PROVIDER_POLICY_CHANGED");
-      assert.doesNotMatch(error.message, /fixture-1|fixture-2/u);
+      assert.doesNotMatch(error.message, /fixture-1|[ab]{64}/u);
       return true;
     },
   );

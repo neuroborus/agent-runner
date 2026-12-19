@@ -5,6 +5,16 @@ sections are added immediately below this introduction. Entries describe the
 resulting behavior, rationale, and important consequences; current contracts
 remain in the owning documentation.
 
+## 2026-12-19
+
+- **Claude skips workspace registration for read-only ordinary-directory turns.**
+  The launch keeps the private native cwd and absolute file-tool paths, and its
+  changed receipt requires a fresh run. The in-memory Claude Code 2.1.353
+  experiment passed both retained cases with registration omitted. Containment
+  awaits both selectors on the same clean reviewed commit, with legacy adoption
+  checked separately. Real-profile smoke remains deferred.
+  [Claude native initialization](docs/architecture/providers/claude-storage.md#native-initialization)
+
 ## 2026-12-17
 
 - **Git conflict resolution has a dedicated review route.** Runner authors

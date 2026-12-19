@@ -572,7 +572,7 @@ async function preparePermission(group) {
   }
 
   let baseline = false;
-  let cwdAdoption = false;
+  let adoptionWorkspace;
   let activeTurn;
   let activeScenario;
   let descriptorCapture;
@@ -612,7 +612,7 @@ async function preparePermission(group) {
             argumentsList,
           );
           group.observePolicy(activeScenario, settings);
-          if (cwdAdoption || activeScenario.startsWith("cwd-retained-"))
+          if (adoptionWorkspace || activeScenario.startsWith("cwd-retained-"))
             witness(
               activeScenario,
               "maintained-cwd-missing",
@@ -621,15 +621,23 @@ async function preparePermission(group) {
             );
           if (descriptorCapture !== undefined)
             await installDescriptorTap(options.env, descriptorCapture);
-          if (!baseline && !cwdAdoption)
+          if (!baseline && !adoptionWorkspace)
             return { argumentsList, options: turnOptions };
+          const rewritten = [...argumentsList];
           if (baseline) {
             settings.sandbox.autoAllowBashIfSandboxed = false;
             settings.permissions.deny = [...PRIOR_WORKSPACE_DENY_POLICY];
           }
-          // The directory differential removes only cwd retention from both
-          // environments; permissions and command projection remain identical.
-          if (cwdAdoption) {
+          // Reproduce legacy adoption with the workspace registered and cwd
+          // retention disabled in both launch environments.
+          if (adoptionWorkspace) {
+            if (!rewritten.includes("--add-dir"))
+              rewritten.splice(
+                settingsIndex + 1,
+                0,
+                "--add-dir",
+                adoptionWorkspace,
+              );
             delete settings.env[MAINTAINED_CWD];
             turnOptions.env = Object.fromEntries(
               Object.entries(options.env).filter(
@@ -637,7 +645,6 @@ async function preparePermission(group) {
               ),
             );
           }
-          const rewritten = [...argumentsList];
           rewritten[settingsIndex] = JSON.stringify(settings);
           return { argumentsList: rewritten, options: turnOptions };
         },
@@ -773,7 +780,7 @@ async function preparePermission(group) {
       ? join(base, "producer-sockets.jsonl")
       : undefined;
     baseline = prior;
-    cwdAdoption = adoptCwd;
+    adoptionWorkspace = adoptCwd ? repository : undefined;
     const progress = [];
     const observations = [];
     activeScenario = scenario;
@@ -800,7 +807,7 @@ async function preparePermission(group) {
     });
     activeTurn = undefined;
     baseline = false;
-    cwdAdoption = false;
+    adoptionWorkspace = undefined;
     witness(scenario, "tool-result-order-mismatch", !state.resultOrderRejected);
     witness(scenario, "malformed-provider-request", state.malformed === 0);
     assertPublicRedacted(

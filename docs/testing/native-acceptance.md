@@ -501,9 +501,10 @@ fixture and candidate cleanup.
   row covers command and shell only. The model-free `socket-leak-control`
   must detect an intentionally inherited socket and carries diagnostic credit
   only.
-- `cwd-retention-differential` changes only
-  `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR` in the generated and process
-  environments. A lone adopted `pwd` leaves the linked fixture unchanged.
+- In `cwd-retention-differential`, the legacy adoption override restores
+  `--add-dir <workspace>` if absent and removes
+  `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR` from inline settings and the process
+  environment. A lone adopted `pwd` leaves the linked fixture unchanged.
   For both linked and sparse controls, adopted `pwd`, absolute source `Read`
   and `pwd` complete before the adapter rejects drift. Each control gains an
   empty mode-0700 `.claude/.cc-writes` and a changed snapshot. Both retained
@@ -897,18 +898,17 @@ outstanding proof above.
 
 ### Retained-CWD source regressions
 
-The supervising operator owns any further retained-CWD acceptance after a
-separately reviewed commit. For an authorized repeat of the 2.1.348 selection,
-run `cwd-retained-linked` and `cwd-retained-sparse` once each with the existing
-synthetic loopback provider. Use the same verified clean source checkout and
-the same stable Claude Code 2.1.348 executable on `PATH` for both runs.
+The supervising operator runs both retained selectors after the reviewed commit
+using the existing uninstrumented synthetic loopback. Use the same verified
+stable Claude Code 2.1.353 executable on `PATH` and clean commit for both runs.
+Verify the legacy adoption selectors separately.
 
 ```bash
 env -u AGENT_RUNNER_RELEASE_CANDIDATE \
   -u AGENT_RUNNER_CANDIDATE_PACKAGE \
   -u AGENT_RUNNER_CANDIDATE_COMMIT \
   'AGENT_RUNNER_NATIVE_CLAUDE_SOURCE_COMMIT=<full-commit-id>' \
-  'AGENT_RUNNER_NATIVE_CLAUDE_SOURCE_VERSION=2.1.348' \
+  'AGENT_RUNNER_NATIVE_CLAUDE_SOURCE_VERSION=2.1.353' \
   'AGENT_RUNNER_NATIVE_CLAUDE_CASE=cwd-retained-linked' \
   'AGENT_RUNNER_NATIVE_CLAUDE=1' \
   node --test --test-reporter=spec test/agents/claude-native-policy.slow.test.js
@@ -917,7 +917,7 @@ env -u AGENT_RUNNER_RELEASE_CANDIDATE \
   -u AGENT_RUNNER_CANDIDATE_PACKAGE \
   -u AGENT_RUNNER_CANDIDATE_COMMIT \
   'AGENT_RUNNER_NATIVE_CLAUDE_SOURCE_COMMIT=<full-commit-id>' \
-  'AGENT_RUNNER_NATIVE_CLAUDE_SOURCE_VERSION=2.1.348' \
+  'AGENT_RUNNER_NATIVE_CLAUDE_SOURCE_VERSION=2.1.353' \
   'AGENT_RUNNER_NATIVE_CLAUDE_CASE=cwd-retained-sparse' \
   'AGENT_RUNNER_NATIVE_CLAUDE=1' \
   node --test --test-reporter=spec test/agents/claude-native-policy.slow.test.js
@@ -931,13 +931,13 @@ either bare or followed by ` (Claude Code)`. Missing, malformed or mismatched
 bindings fail preflight. The source-only receipt records the verified
 `sourceCommit` and `cliVersion`. Each pass requires cwd retention in the
 process environment and inline settings, successful `pwd`, absolute source
-`Read`, and `pwd` results, verified process retirement and storage cleanup,
+`Read`, and `pwd` results, terminal success, verified retirement and cleanup,
 unchanged source and control snapshots and directory metadata, and absence of
 workspace `.claude/.cc-writes`. The stub requires each result before serving
-the next scripted step. Credit containment only after both current selected
-passes and limit conclusions to the two observed source cases. Keep issue
-5066c3d3 open if the original cause persists or the results are inconclusive.
-Live repair and release claims require separate acceptance evidence.
+the next scripted step. Both selectors must pass on the same clean exact commit
+and verified executable to establish containment for the linked and sparse cases.
+Keep issue 5066c3d3 open if either result fails or is inconclusive. Live and
+release acceptance require separate evidence.
 
 Private staging is the intended behavior. On 2026-12-12, in both selected
 source-only Claude Code 2.1.345 runs, all three tools completed without native
@@ -970,10 +970,9 @@ creation, identify the owned process and its executable, and record the exact
 path operand and its resolution base (working directory, directory descriptor,
 or absolute path). Correlate that event with authenticated launcher entry and
 record their order. At the writer's call site, identify the effective setting
-or provider state that supplied the base. A production repair requires that
-evidence in addition to the actor and destination. The designated tracer,
-`strace`, was unavailable on the diagnosis host. Leave the repair open when
-authorized tooling cannot supply this witness.
+or provider state that supplied the base. Claims about the historical cause
+require that witness, including the actor and destination. The designated
+tracer, `strace`, was unavailable on the diagnosis host.
 Any later correction must use existing private Runner storage and preserve
 project identity, absolute reads, persistent profiles, managed-policy
 precedence, control aliases, mount grants, reconciliation, and fail-closed

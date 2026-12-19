@@ -9,11 +9,13 @@ Native turns start in a mode-0700 `native` directory within their journaled
 adapter allocation, rather than in the task workspace. The public CLI's atomic
 staging initialization can create `.claude/.cc-writes` there before any sandboxed
 tool starts; a command-only projection cannot contain that earlier effect.
-`--add-dir` declares the real workspace, and fixed system instructions require
-absolute workspace paths for file tools and reading the applicable workspace
-instructions. Before each sandboxed command Claude prepares staging under its
-session cwd. Without cwd retention it adopts a command's projected workspace cwd
-inside the declared root, so a later command creates an empty mode-0700
+Claude omits `--add-dir <workspace>` for explicitly declared ordinary-directory
+read-only turns. Git and declared-output turns still register the workspace.
+Fixed system instructions require absolute workspace paths for file tools and
+reading applicable workspace instructions. Before each sandboxed command Claude
+prepares staging under its session cwd. With workspace registration and without
+cwd retention, it adopts a command's projected workspace cwd inside the declared
+root, so a later command creates an empty mode-0700
 `.claude/.cc-writes` in the workspace. Launches force
 `CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR=1` in both the isolated process
 environment and inline settings, overriding inherited values, with the intent
@@ -24,7 +26,9 @@ The adapter then rejected source snapshot and control drift after
 `.claude/.cc-writes` appeared in the first tool interval. The writer and
 effective storage selector remain unresolved. The
 [retained-CWD acceptance procedure](../../testing/native-acceptance.md#retained-cwd-source-regressions)
-owns the passing criteria and the witness required for a production repair.
+requires both selectors to pass on the same clean exact commit for linked and
+sparse containment. Historical cause claims require a separate writer and
+path-resolution witness. Live and release acceptance remain separate.
 Launches also force `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` in both the
 isolated process environment and inline settings so tool work completes in
 the foreground before the result. Conflicting inherited values are discarded;

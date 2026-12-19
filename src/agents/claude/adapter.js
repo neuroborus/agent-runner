@@ -649,6 +649,10 @@ function accessConfigurationFor(request) {
     : READ_ONLY_ACCESS;
 }
 
+function isReadOnlyDirectory({ access, workspacePolicy }) {
+  return workspacePolicy?.kind === "directory" && access === "read-only";
+}
+
 // Reject a protected path that could broaden or split its native rule.
 function protectedDirectoryEditDenials(paths) {
   if (
@@ -823,8 +827,7 @@ function commandArguments(request, settings, session, commandLauncherPath) {
         ]),
     "--settings",
     settings,
-    "--add-dir",
-    request.cwd,
+    ...(isReadOnlyDirectory(request) ? [] : ["--add-dir", request.cwd]),
     "--append-system-prompt",
     `The task workspace is ${JSON.stringify(request.cwd)}. ` +
       "Native startup uses a separate private directory. Use absolute workspace paths " +
@@ -1661,6 +1664,9 @@ export function createClaudeAdapter(options = {}) {
                 JSON.stringify({
                   policy: capabilities.policyReceipt.fingerprint,
                   directory: boundary.fingerprint,
+                  ...(isReadOnlyDirectory(options)
+                    ? { workspaceRegistration: "omitted" }
+                    : {}),
                 }),
               )
               .digest("hex"),

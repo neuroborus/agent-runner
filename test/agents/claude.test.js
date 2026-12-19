@@ -940,7 +940,7 @@ test("missing exact output mounts fail before native work and existing files kee
   assert.equal(await readFile(directory.output, "utf8"), "Exact file\n");
 });
 
-async function assertDirectoryReceipts(fixture, directory) {
+async function assertDirectoryReceipts(fixture, directory, isolation) {
   const artifactPath = join(directory.root, "artifacts");
   const workspacePolicy = {
     ...directory.workspacePolicy,
@@ -948,15 +948,36 @@ async function assertDirectoryReceipts(fixture, directory) {
   };
   const receipts = [];
   for (const access of ["read-only", "workspace-write"]) {
+    const isReadOnly = access === "read-only";
     await rm(artifactPath, { recursive: true, force: true });
     const options = { access, workspacePolicy };
     const capabilities = await fixture.adapter.probe(options);
     assert.equal(capabilities.declaredWorkspace, true);
     assert.equal(capabilities.localCommit, false);
-    assert.equal(capabilities.readOnly, access === "read-only");
-    assert.equal(capabilities.workspaceWrite, access === "workspace-write");
+    assert.equal(capabilities.readOnly, isReadOnly);
+    assert.equal(capabilities.workspaceWrite, !isReadOnly);
     assert.deepEqual(capabilities.policyReceipt.supportedAccess, [access]);
     assert.ok(Object.isFrozen(capabilities.policyReceipt));
+    const policy = policyFingerprint(
+      isolation === "native"
+        ? "claude-isolation-v6"
+        : "claude-command-boundary-v15",
+      {
+        "read-only": isReadOnly ? isolation : "unavailable",
+        "workspace-write": isReadOnly ? "unavailable" : isolation,
+        "local-commit": "unavailable",
+      },
+      capabilities.version,
+      "x64",
+      DIRECTORY_DENY_POLICY,
+    );
+    const boundary = await prepareDirectoryPolicy(options, ClaudeAdapterError);
+    const priorFingerprint = createHash("sha256")
+      .update(JSON.stringify({ policy, directory: boundary.fingerprint }))
+      .digest("hex");
+    if (isReadOnly)
+      assert.notEqual(capabilities.policyReceipt.fingerprint, priorFingerprint);
+    else assert.equal(capabilities.policyReceipt.fingerprint, priorFingerprint);
     receipts.push(capabilities.policyReceipt.fingerprint);
     await writeFile(join(directory.output, "result.md"), "Output.\n");
     await mkdir(artifactPath);
@@ -997,7 +1018,7 @@ test("proves directory access without Git or commit preparation and binds each r
       PATH: `${fake.directory}${delimiter}${process.env.PATH ?? ""}`,
     },
   });
-  await assertDirectoryReceipts(fixture, directory);
+  await assertDirectoryReceipts(fixture, directory, "native");
   // A later repository probe must still perform its independent Git proof.
   assert.equal((await fixture.adapter.probe()).localCommit, true);
   assert.ok(fixture.calls.some(isProbeRepositorySetup));
@@ -1065,7 +1086,7 @@ test("executes the fallback directory probe with a file reference inside private
       true,
     );
   }
-  await assertDirectoryReceipts(fixture, directory);
+  await assertDirectoryReceipts(fixture, directory, "runner-boundary");
   const invocations = (await readFile(fake.logPath, "utf8"))
     .trim()
     .split("\n")
@@ -4825,6 +4846,7 @@ test("keeps Git-subcommand denials for directory workspace-write turns", async (
   );
 
   const turn = turnCalls(fixture)[0];
+  assert.equal(option(turn.argumentsList, "--add-dir"), directory.cwd);
   const settings = JSON.parse(option(turn.argumentsList, "--settings"));
   const protectedPaths = settings.sandbox.filesystem.denyWrite.filter(
     (path) => path !== directory.cwd && path !== turn.options.cwd,

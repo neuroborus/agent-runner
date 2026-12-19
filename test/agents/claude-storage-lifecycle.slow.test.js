@@ -25,7 +25,8 @@ import { recoverClaudeStorage } from "../../src/agents/claude/index.js";
 import { createWorkspaceService } from "../../src/workspace/index.js";
 import { UNAVAILABLE_STORAGE_EVIDENCE } from "../support/claude-storage-evidence.js";
 import {
-  CHILD_SESSION,
+  FRESH_SESSION,
+  READ_ONLY_TOOLS,
   createFixture,
   directoryCommandArguments,
   directoryWorkspace,
@@ -224,7 +225,8 @@ test("isolates native initialization before directory commands and retains it un
           assert.equal(call.options.cwd, join(allocation, "native"));
           assert.equal(call.options.env.HOME, providerHome);
           assert.equal(call.options.env.CLAUDE_CONFIG_DIR, profile);
-          assert.equal(option(call.argumentsList, "--add-dir"), directory.cwd);
+          assert.ok(!call.argumentsList.includes("--add-dir"));
+          assert.equal(option(call.argumentsList, "--tools"), READ_ONLY_TOOLS);
           assert.ok(
             option(call.argumentsList, "--append-system-prompt").includes(
               JSON.stringify(directory.cwd),
@@ -321,16 +323,17 @@ test("isolates native initialization before directory commands and retains it un
         .catch((cause) => {
           throw launchError ?? cause;
         });
-    await run();
+    const { sessionId } = await run();
+    assert.equal(sessionId, FRESH_SESSION);
     assert.equal(resource, null);
     await assert.rejects(access(allocation), { code: "ENOENT" });
     interrupted = true;
-    await assert.rejects(run({ id: CHILD_SESSION, mode: "continue" }), {
+    await assert.rejects(run({ id: sessionId, mode: "continue" }), {
       code: "ERR_EXECUTION_PROCESS_UNVERIFIABLE",
     });
     assert.equal(
       option(turnCalls(fixture)[1].argumentsList, "--resume"),
-      CHILD_SESSION,
+      sessionId,
     );
     assert.notEqual(providerDirectories[0], providerDirectories[1]);
     assert.equal(resource.phase, "allocated");
