@@ -121,7 +121,7 @@ export async function createWindowsQueryFixture(prefix) {
       if (state.isQueryUnsettled || !state.isSessionClosed)
         throw refusal("cleanup", "fixture-custody-unproven");
       try {
-        await removeWindowsQueryFixture(root);
+        await removeBoundWindowsFixture(root);
       } catch {
         throw refusal("cleanup", "fixture-removal-unproven");
       }
@@ -129,7 +129,7 @@ export async function createWindowsQueryFixture(prefix) {
   };
 }
 
-async function removeWindowsQueryFixture(root) {
+export async function removeBoundWindowsFixture(root) {
   const session = await workspaceInspection.openSession();
   const entries = [];
   const anchors = [];

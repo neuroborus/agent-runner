@@ -317,3 +317,35 @@ Read the [current contract](#state-and-journal-coverage).
 ## Action-read safety
 
 Read the [current contract](#state-and-journal-coverage).
+
+## Windows private state preflight, fixture and receipt
+
+In plan execution, the supervising operator requests the revision-bound
+`after-current-commit` pause while the state step is selected. After the
+verified local commit, record its full SHA. Use a clean checkout at that SHA,
+Windows build 26300 on native x64, an NTFS lab volume and Node 24. Record PowerShell
+and Node versions, architecture and build, the filesystem, and evidence that
+the test process runs in the operator's genuine interactive, unelevated session.
+Use the existing session and token. No extra sign-in or provider is needed.
+
+Create an exclusively owned disposable directory on the lab NTFS volume.
+Verify its owner and ACL, including that the parent cannot grant another
+ordinary account replacement authority. Point `TEMP` and `TMP` in the
+test shell at the disposable directory and confirm Node's `os.tmpdir()`
+selects it. Keep permanent state, application preferences, the regular profile,
+and the operator journal outside the fixture. The tests create their own
+state roots beneath it. The lab volume must support local NTFS transactions
+under that token. Preserve the shell's original settings.
+
+Run the three [literal direct selectors](native-acceptance.md#windows-private-state-acceptance).
+Require five, three and two passes respectively, with zero skips, a zero
+exit status for each invocation, and verified cleanup. The replay case
+interrupts the native host at the rename boundary and verifies that the
+previous canonical snapshot and the unresolved configuration intent survive. Record every named
+result, invocation exit and skip count, the full SHA and preflight evidence,
+native handle and child-process retirement, and fixture cleanup. The fixtures
+verify the original private root and bind each entry before removal. Check
+that the lab directory is empty and remove only the owned disposable root
+after retirement. If ownership or retirement is uncertain, retain the affected
+fixture and record the missing proof. Keep the prior 30-case Job receipt
+scoped to its own SHA and record this result separately.

@@ -1,14 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { watch } from "node:fs";
-import {
-  lstat,
-  mkdir,
-  readdir,
-  realpath,
-  rm,
-  rmdir,
-  unlink,
-} from "node:fs/promises";
+import { lstat, mkdir, realpath, rm, rmdir, unlink } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -46,10 +38,12 @@ import {
 } from "./availability.js";
 import {
   atomicWriteFile,
+  listManagedDirectory,
   publishExclusiveFile,
   readOptionalPublishedText,
   resolveRunArtifactPath,
   syncDirectory,
+  withHeldRecord,
 } from "./files.js";
 import {
   DEFAULT_PROVIDER_INACTIVITY_TIMEOUT_MS,
@@ -74,6 +68,7 @@ import {
 } from "./journal.js";
 import { createLeaseManager } from "./lease.js";
 import { createMutationBoundary } from "./mutation.js";
+import { bindPrivateStorage, privateStorageFor } from "./private-storage.js";
 import {
   createPreparationService,
   hasPreparationCustody,
@@ -418,6 +413,12 @@ export function createRunStore({
   }
 
   const requestedStateRoot = resolve(stateRoot);
+  const privateStorage = bindPrivateStorage(requestedStateRoot, stateRoot);
+  // NTFS resolves the state name only through its no-follow parent anchors.
+  const potentialStateBoundary = () =>
+    privateStorage.enabled
+      ? requestedStateRoot
+      : canonicalPotentialPath(requestedStateRoot);
   let rootInitialization;
 
   function currentDate() {
@@ -470,17 +471,20 @@ export function createRunStore({
     processIdentity,
     onPublicationBoundary: onLeasePublicationBoundary,
   });
-  async function withRunMutation(record, operation, leaseDirectory) {
-    let directory;
-    try {
-      directory = await getRunDirectory(record.runId);
-    } catch (cause) {
-      if (cause?.code !== "ERR_RUN_NOT_FOUND") throw cause;
-      // Guidance owners have no run; serialize their writes in the lease directory.
-      directory = leaseDirectory;
-    }
-    return mutate(directory, operation);
-  }
+  const withRunMutation = privateStorage.wrap(
+    async (record, operation, leaseDirectory) => {
+      if (privateStorage.enabled) return mutate(leaseDirectory, operation);
+      let directory;
+      try {
+        directory = await getRunDirectory(record.runId);
+      } catch (cause) {
+        if (cause?.code !== "ERR_RUN_NOT_FOUND") throw cause;
+        // Guidance owners have no run; serialize their writes in the lease directory.
+        directory = leaseDirectory;
+      }
+      return mutate(directory, operation);
+    },
+  );
   async function beforeRelease(record) {
     let run;
     try {
@@ -499,6 +503,7 @@ export function createRunStore({
   }
   const runLeases = createLeaseManager({
     withMutation: withRunMutation,
+    wrap: privateStorage.wrap,
     beforeRelease,
     hostName,
     processId,
@@ -510,6 +515,22 @@ export function createRunStore({
   });
   const worktreeLeases = createLeaseManager({
     withMutation: withRunMutation,
+    async withOwnerMutation(record, leaseDirectory, operation) {
+      if (!privateStorage.enabled) return operation();
+      let ownerDirectory;
+      try {
+        ownerDirectory = await getRunDirectory(record.runId);
+      } catch (cause) {
+        if (cause?.code !== "ERR_RUN_NOT_FOUND") throw cause;
+        // Guidance owners have only the already-held workspace boundary.
+        return operation();
+      }
+      // Workspace target first, then its recorded owner's run. Run-held
+      // operations pin workspace lease files without acquiring this target gate.
+      if (ownerDirectory === leaseDirectory) return operation();
+      return mutate(ownerDirectory, operation);
+    },
+    wrap: privateStorage.wrap,
     beforeRelease,
     async canReclaim(record, requestingRunId) {
       if (record.runId === requestingRunId) return true;
@@ -641,6 +662,12 @@ export function createRunStore({
   });
 
   async function inspectRoot() {
+    const storage = await privateStorageFor(requestedStateRoot);
+    if (storage !== null) {
+      const runsPath = join(requestedStateRoot, RUNS_DIRECTORY);
+      await storage.inspectDirectory(runsPath);
+      return { rootPath: requestedStateRoot, runsPath };
+    }
     const canonicalRoot = await realpath(requestedStateRoot);
     const runsPath = join(canonicalRoot, RUNS_DIRECTORY);
     const metadata = await lstat(runsPath);
@@ -653,6 +680,16 @@ export function createRunStore({
   }
 
   async function ensureRoot() {
+    const storage = await privateStorageFor(requestedStateRoot, {
+      create: true,
+    });
+    if (storage !== null) {
+      await ensureManagedDirectory(
+        join(requestedStateRoot, RUNS_DIRECTORY),
+        "State runs path",
+      );
+      return inspectRoot();
+    }
     if (rootInitialization === undefined) {
       rootInitialization = (async () => {
         await mkdir(requestedStateRoot, { recursive: true, mode: 0o700 });
@@ -668,9 +705,15 @@ export function createRunStore({
     return inspectRoot();
   }
 
+  async function mkdirManaged(directoryPath, options) {
+    const storage = await privateStorageFor(directoryPath);
+    if (storage !== null) await storage.mkdir(directoryPath, options);
+    else await mkdir(directoryPath, { mode: 0o700 });
+  }
+
   async function ensureManagedDirectory(directoryPath, description) {
     try {
-      await mkdir(directoryPath, { mode: 0o700 });
+      await mkdirManaged(directoryPath, { allowExisting: true });
     } catch (cause) {
       if (cause?.code !== "EEXIST") {
         throw cause;
@@ -680,6 +723,11 @@ export function createRunStore({
   }
 
   async function inspectManagedDirectory(directoryPath, description) {
+    const storage = await privateStorageFor(directoryPath);
+    if (storage !== null) {
+      await storage.inspectDirectory(directoryPath);
+      return directoryPath;
+    }
     const metadata = await lstat(directoryPath);
     if (metadata.isSymbolicLink() || !metadata.isDirectory()) {
       throw new RunStoreError(`${description} must be a real directory.`, {
@@ -693,12 +741,13 @@ export function createRunStore({
     projectPath,
     allowMissing = false,
     readOnly = false,
+    allowMissingKey = false,
   ) {
     const [canonicalProjectPath, potentialStateRoot] = await Promise.all([
       allowMissing
         ? canonicalPotentialPath(projectPath)
         : canonicalDirectory(projectPath, "Project path"),
-      canonicalPotentialPath(requestedStateRoot),
+      potentialStateBoundary(),
     ]);
     assertDisjointStateRoot(
       potentialStateRoot,
@@ -719,9 +768,16 @@ export function createRunStore({
       : ensureManagedDirectory;
     try {
       await managedDirectory(worktreesPath, "State worktrees path");
-      return await managedDirectory(leasePath, "Worktree lease path");
     } catch (cause) {
       if (readOnly && cause?.code === "ENOENT") return null;
+      throw cause;
+    }
+    try {
+      return await managedDirectory(leasePath, "Worktree lease path");
+    } catch (cause) {
+      if (readOnly && cause?.code === "ENOENT") {
+        return allowMissingKey ? leasePath : null;
+      }
       throw cause;
     }
   }
@@ -742,11 +798,15 @@ export function createRunStore({
     }
     const runDirectory = join(runsPath, runId);
     try {
-      const metadata = await lstat(runDirectory);
-      if (metadata.isSymbolicLink() || !metadata.isDirectory()) {
-        throw new RunStoreError("Run path must be a real directory.", {
-          code: "ERR_INVALID_RUN_STATE",
-        });
+      if (privateStorage.enabled) {
+        await inspectManagedDirectory(runDirectory, "Run path");
+      } else {
+        const metadata = await lstat(runDirectory);
+        if (metadata.isSymbolicLink() || !metadata.isDirectory()) {
+          throw new RunStoreError("Run path must be a real directory.", {
+            code: "ERR_INVALID_RUN_STATE",
+          });
+        }
       }
     } catch (cause) {
       if (cause?.code === "ENOENT") {
@@ -774,7 +834,7 @@ export function createRunStore({
     const [projectPath, taskPath, potentialStateRoot] = await Promise.all([
       canonicalDirectory(input.projectPath, "Project path"),
       canonicalDirectory(input.taskPath, "Task path"),
-      canonicalPotentialPath(requestedStateRoot),
+      potentialStateBoundary(),
     ]);
     assertDisjointStateRoot(potentialStateRoot, projectPath, taskPath);
 
@@ -789,7 +849,7 @@ export function createRunStore({
       assertRunId(runId);
       runDirectory = join(runsPath, runId);
       try {
-        await mkdir(runDirectory, { mode: 0o700 });
+        await mkdirManaged(runDirectory);
         break;
       } catch (cause) {
         if (cause?.code !== "EEXIST") {
@@ -813,7 +873,8 @@ export function createRunStore({
 
     let lease;
     try {
-      lease = await runLeases.acquire(runDirectory, runId);
+      if (!privateStorage.enabled)
+        lease = await runLeases.acquire(runDirectory, runId);
       const createdAt = timestamp();
       const clientAttribution =
         input.clientAttribution === undefined
@@ -918,12 +979,22 @@ export function createRunStore({
             }
           : input.activity,
       );
-      await journal.appendTransition(
-        runDirectory,
-        state,
-        { lastEvent: null, hasPartialTail: false, validByteLength: 0 },
-        activity,
-      );
+      lease ??= await runLeases.acquire(runDirectory, runId);
+      const publishInitialTransition = () =>
+        journal.appendTransition(
+          runDirectory,
+          state,
+          {
+            lastEvent: null,
+            hasPartialTail: false,
+            validByteLength: 0,
+            snapshotFile: null,
+          },
+          activity,
+        );
+      if (privateStorage.enabled)
+        await runLeases.runExclusive(lease, publishInitialTransition);
+      else await publishInitialTransition();
 
       return Object.freeze({
         directoryPath: runDirectory,
@@ -931,6 +1002,8 @@ export function createRunStore({
         state: deepFreeze(state),
       });
     } catch (cause) {
+      // A failure can leave a native lease or journal publication awaiting proof.
+      if (privateStorage.enabled) throw cause;
       if (lease === undefined) {
         try {
           await rmdir(runDirectory);
@@ -950,7 +1023,7 @@ export function createRunStore({
     const [project, task, potentialStateRoot] = await Promise.all([
       canonicalDirectory(projectPath, "Project path"),
       canonicalDirectory(taskPath, "Task path"),
-      canonicalPotentialPath(requestedStateRoot),
+      potentialStateBoundary(),
     ]);
     assertDisjointStateRoot(potentialStateRoot, project, task);
     return Object.freeze({ projectPath: project, taskPath: task });
@@ -964,7 +1037,7 @@ export function createRunStore({
       throw new RunStoreError("Runtime boundaries are invalid.", {
         code: "ERR_UNSAFE_STATE_ROOT",
       });
-    const root = await canonicalPotentialPath(requestedStateRoot);
+    const root = await potentialStateBoundary();
     for (const path of paths) {
       const boundary = await canonicalPotentialPath(resolve(path));
       assertDisjointStateRoot(root, boundary, boundary);
@@ -996,6 +1069,15 @@ export function createRunStore({
   // Custody and state-root checks every service snapshot passes. Only a caller
   // supplying `reload` may reread once before rejecting unmerged custody.
   async function authorizeSnapshot(runDirectory, snapshot, reload = null) {
+    if (privateStorage.enabled) {
+      const { projectPath, taskPath } = snapshot.state;
+      assertDisjointStateRoot(requestedStateRoot, projectPath, taskPath);
+      const [project, task] = await Promise.all([
+        canonicalPotentialPath(projectPath),
+        canonicalPotentialPath(taskPath),
+      ]);
+      assertDisjointStateRoot(requestedStateRoot, project, task);
+    }
     if (
       snapshot.state.preparation === null &&
       (await hasPreparationCustody(runDirectory))
@@ -1089,7 +1171,7 @@ export function createRunStore({
       snapshot.state,
       snapshot.activeTurnStart,
     );
-    const events = {
+    const eventSource = {
       async *[Symbol.asyncIterator]() {
         for await (const event of journal.replaySnapshot(
           runDirectory,
@@ -1099,6 +1181,10 @@ export function createRunStore({
           yield deepFreeze(event);
       },
     };
+    const events =
+      privateStorage.enabled && stream
+        ? privateStorage.iterate(eventSource)
+        : eventSource;
     return deepFreeze({
       run: snapshot.state,
       activeTurnStart: snapshot.activeTurnStart,
@@ -1169,6 +1255,13 @@ export function createRunStore({
     // Serialize admission, rather than check then acquire: parent and child
     // scopes have distinct keys but must never both gain exclusive ownership.
     return mutate(dirname(worktreeDirectory), async () => {
+      if (privateStorage.enabled) {
+        try {
+          await loadSnapshot(await getRunDirectory(runId), runId);
+        } catch (cause) {
+          if (cause?.code !== "ERR_RUN_NOT_FOUND") throw cause;
+        }
+      }
       const scopePath = join(worktreeDirectory, "scope.json");
       const source = `${JSON.stringify({ schemaVersion: 1, path: scope })}\n`;
       const saved = await readOptionalPublishedText(scopePath);
@@ -1198,16 +1291,25 @@ export function createRunStore({
         (!isAbsolute(name) && name !== ".." && !name.startsWith(`..${sep}`))
       );
     };
-    for (const key of await readdir(dirname(directory))) {
+    for (const key of await listManagedDirectory(dirname(directory))) {
       if (
         !/^[a-f0-9]{64}$/u.test(key) ||
         join(dirname(directory), key) === directory
       )
         continue;
-      const candidate = await ensureManagedDirectory(
-        join(dirname(directory), key),
-        "Workspace lease path",
-      );
+      const openDirectory = privateStorage.enabled
+        ? inspectManagedDirectory
+        : ensureManagedDirectory;
+      let candidate;
+      try {
+        candidate = await openDirectory(
+          join(dirname(directory), key),
+          "Workspace lease path",
+        );
+      } catch (cause) {
+        if (privateStorage.enabled && cause?.code === "ENOENT") continue;
+        throw cause;
+      }
       const source = await readOptionalPublishedText(
         join(candidate, "scope.json"),
       );
@@ -1241,7 +1343,19 @@ export function createRunStore({
 
   async function worktreeLeaseOwner(projectPath, runId) {
     assertRunId(runId);
-    const worktreeDirectory = await getWorktreeLeaseDirectory(projectPath);
+    let worktreeDirectory;
+    try {
+      worktreeDirectory = await getWorktreeLeaseDirectory(
+        projectPath,
+        false,
+        privateStorage.enabled,
+        privateStorage.enabled,
+      );
+    } catch (cause) {
+      if (privateStorage.enabled && cause?.code === "ENOENT") return null;
+      throw cause;
+    }
+    if (worktreeDirectory === null) return null;
     return (
       (await worktreeLeases.owner(worktreeDirectory, runId)) ??
       (await overlappingWorktreeOwner(
@@ -1327,7 +1441,7 @@ export function createRunStore({
       const worktreeDirectory = await getWorktreeLeaseDirectory(
         initial.workspace?.leasePath ?? initial.projectPath,
         false,
-        observe,
+        observe || privateStorage.enabled,
       );
       if (worktreeDirectory !== null) directories.push(worktreeDirectory);
     }
@@ -1381,8 +1495,8 @@ export function createRunStore({
           signal.reason ?? new DOMException("Aborted", "AbortError"),
         );
       // Node cannot observe the exit of a non-child owner, and its death need
-      // not change any file. Classify the lease owner read-only; only a
-      // positive loss that differs from the baseline ends the wait.
+      // not change any file. A changed loss classification or a pending
+      // native publication can end an ownership wait without repairing it.
       const probe = async () => {
         if (settled || probing) return;
         probing = true;
@@ -1392,7 +1506,11 @@ export function createRunStore({
           });
           const status = owner?.status ?? "none";
           baseline ??= status;
-          if (["dead", "replaced"].includes(status) && status !== baseline) {
+          if (
+            status !== baseline &&
+            (["dead", "replaced"].includes(status) ||
+              (privateStorage.enabled && status === "unverifiable"))
+          ) {
             ownershipChanged = true;
             void load();
           }
@@ -1412,7 +1530,11 @@ export function createRunStore({
               if (
                 includeOwnership &&
                 (filename === null ||
-                  [".lease", ".lease-reclaiming"].includes(filename.toString()))
+                  [
+                    ".lease",
+                    ".lease-reclaiming",
+                    ".lease-publication",
+                  ].includes(filename.toString()))
               )
                 ownershipChanged = true;
               if (
@@ -2280,26 +2402,44 @@ export function createRunStore({
       const binding = configurationRefusalBinding(snapshot, activeTurn);
       const existing = await readConfigurationRefusalIntent(runDirectory);
       if (existing !== null) {
-        assertConfigurationRefusalIntent(existing, record.runId, binding, true);
+        assertConfigurationRefusalIntent(
+          existing.text,
+          record.runId,
+          binding,
+          true,
+        );
         // A later matching configuration cannot prove an earlier guard passed.
         return null;
       }
-      await atomicWriteFile(
+      const identity = await atomicWriteFile(
         configurationRefusalIntentPath(runDirectory),
         configurationRefusalIntent(record.runId, binding, true),
+        { priorIdentity: null },
       );
-      openConfigurationGuards.set(binding, lease);
+      openConfigurationGuards.set(binding, { lease, identity });
       return deepFreeze(binding);
     });
   }
 
-  async function clearConfigurationRefusalIntent(runDirectory) {
-    await unlink(configurationRefusalIntentPath(runDirectory));
+  async function clearConfigurationRefusalIntent(
+    runDirectory,
+    intent,
+    witnesses,
+  ) {
+    const path = configurationRefusalIntentPath(runDirectory);
+    const storage = await privateStorageFor(path);
+    if (storage !== null)
+      await storage.changeName(path, undefined, intent.metadata, {
+        expectedText: intent.text,
+        witnesses,
+      });
+    else await unlink(path);
     await syncDirectory(runDirectory);
   }
 
   async function finishConfigurationGuard(lease, binding) {
-    if (openConfigurationGuards.get(binding) !== lease)
+    const guard = openConfigurationGuards.get(binding);
+    if (guard === undefined || guard.lease !== lease)
       throw new RunStoreError(
         "Only the guard that opened custody can confirm a clean outcome.",
         { code: "ERR_EXECUTION_RECEIPT_UNPUBLISHED" },
@@ -2309,13 +2449,24 @@ export function createRunStore({
       const snapshot = await loadSnapshot(runDirectory, record.runId);
       const current = configurationRefusalBinding(snapshot, binding.activeTurn);
       const intent = await readConfigurationRefusalIntent(runDirectory);
-      assertConfigurationRefusalIntent(intent, record.runId, current, true);
-      if (!isDeepStrictEqual(current, binding))
+      assertConfigurationRefusalIntent(
+        intent?.text,
+        record.runId,
+        current,
+        true,
+      );
+      const storage = await privateStorageFor(runDirectory);
+      if (
+        !isDeepStrictEqual(current, binding) ||
+        (storage !== null &&
+          storage.identityKey(intent.metadata) !==
+            storage.identityKey(guard.identity))
+      )
         throw new RunStoreError(
-          "Configuration guard belongs to a different turn.",
+          "Configuration guard belongs to a different turn or intent file.",
           { code: "ERR_EXECUTION_RECEIPT_UNPUBLISHED" },
         );
-      await clearConfigurationRefusalIntent(runDirectory);
+      await clearConfigurationRefusalIntent(runDirectory, intent);
     });
   }
 
@@ -2327,19 +2478,25 @@ export function createRunStore({
       const existing = await readConfigurationRefusalIntent(runDirectory);
       if (
         existing === null ||
-        existing === configurationRefusalIntent(record.runId, binding, true)
+        existing.text ===
+          configurationRefusalIntent(record.runId, binding, true)
       )
         await atomicWriteFile(
           configurationRefusalIntentPath(runDirectory),
           configurationRefusalIntent(record.runId, binding),
+          {
+            priorIdentity: existing?.metadata ?? null,
+            priorText: existing?.text,
+          },
         );
-      else assertConfigurationRefusalIntent(existing, record.runId, binding);
+      else
+        assertConfigurationRefusalIntent(existing.text, record.runId, binding);
       return deepFreeze(binding);
     });
   }
 
   // Evidence only: publication never advances the workflow.
-  async function appendConfigurationRefusal(runDirectory, snapshot, intent) {
+  async function appendConfigurationRefusal(runDirectory, snapshot) {
     const state = snapshot.state;
     const next = normalizeRunState(
       {
@@ -2355,7 +2512,6 @@ export function createRunStore({
       snapshot,
       normalizePublicActivity(CONFIGURATION_REFUSAL_ACTIVITY),
     );
-    if (intent !== null) await clearConfigurationRefusalIntent(runDirectory);
     return deepFreeze(next);
   }
 
@@ -2373,8 +2529,11 @@ export function createRunStore({
         );
       const intent = await readConfigurationRefusalIntent(runDirectory);
       if (intent !== null)
-        assertConfigurationRefusalIntent(intent, record.runId, binding);
-      return appendConfigurationRefusal(runDirectory, snapshot, intent);
+        assertConfigurationRefusalIntent(intent.text, record.runId, binding);
+      const state = await appendConfigurationRefusal(runDirectory, snapshot);
+      if (intent !== null)
+        await clearConfigurationRefusalIntent(runDirectory, intent);
+      return state;
     });
   }
 
@@ -2387,25 +2546,52 @@ export function createRunStore({
         snapshot,
         snapshot.state.activeTurn,
       );
-      if (intent === configurationRefusalIntent(record.runId, binding, true)) {
+      if (
+        intent.text === configurationRefusalIntent(record.runId, binding, true)
+      ) {
         // A certified refusal for this turn already supplies the stop even
         // if a subsequent guard was interrupted without a recorded outcome.
+        let refused = false;
         for await (const event of journal.replaySnapshot(
           runDirectory,
           snapshot,
+          { certify: true },
         )) {
           if (
             event.revision > binding.startRevision &&
             isDeepStrictEqual(event.activity, CONFIGURATION_REFUSAL_ACTIVITY)
-          ) {
-            await clearConfigurationRefusalIntent(runDirectory);
-            return deepFreeze(snapshot.state);
-          }
+          )
+            refused = true;
         }
-        return null;
+        if (!refused) return null;
+        return journal.withProtectedPrefix(
+          runDirectory,
+          snapshot,
+          async (witnesses) => {
+            await clearConfigurationRefusalIntent(
+              runDirectory,
+              intent,
+              witnesses,
+            );
+            return deepFreeze(snapshot.state);
+          },
+        );
       }
-      assertConfigurationRefusalIntent(intent, record.runId, binding);
-      return appendConfigurationRefusal(runDirectory, snapshot, intent);
+      assertConfigurationRefusalIntent(intent.text, record.runId, binding);
+      const append = () => appendConfigurationRefusal(runDirectory, snapshot);
+      const storage = await privateStorageFor(runDirectory);
+      const state =
+        storage === null
+          ? await append()
+          : await withHeldRecord(
+              storage,
+              configurationRefusalIntentPath(runDirectory),
+              512,
+              intent,
+              append,
+            );
+      await clearConfigurationRefusalIntent(runDirectory, intent);
+      return state;
     });
   }
 
@@ -3481,7 +3667,7 @@ export function createRunStore({
     });
   }
 
-  return Object.freeze({
+  const methods = {
     captureWorkspacePreparation: workspacePreparation.capture,
     capturePreservation: preservation.capture,
     restorePreservation: preservation.restore,
@@ -3565,5 +3751,23 @@ export function createRunStore({
     withGuidanceLease,
     withIssueLease: actions.withIssueLease,
     writeRunArtifact,
-  });
+  };
+  if (privateStorage.enabled) {
+    // Runtime selection and MCP actions use their existing storage contracts.
+    const otherStorage = new Set([
+      "admitRuntime",
+      "activateRuntime",
+      "readRuntime",
+      "releaseRuntime",
+      "beginAction",
+      "readAction",
+      "holdActionIntent",
+      "withIssueLease",
+    ]);
+    for (const [name, method] of Object.entries(methods)) {
+      if (typeof method === "function" && !otherStorage.has(name))
+        methods[name] = privateStorage.wrap(method);
+    }
+  }
+  return Object.freeze(methods);
 }

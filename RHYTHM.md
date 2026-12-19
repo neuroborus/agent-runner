@@ -7,6 +7,12 @@ remain in the owning documentation.
 
 ## 2026-12-19
 
+- **Windows run state uses verified private NTFS custody.**
+  RunStore reserves a lease target before publication and preserves uncertain
+  claims across publisher exit. Buffered registration and leased replay
+  establish write-ahead durability before replacing the snapshot.
+  [External State Storage](docs/architecture/state/storage.md#private-windows-run-state)
+
 - **Windows buffers ordinary commands in suspended owned Jobs.**
   Absolute executable and working directory paths bind before quoting. The
   adapter preserves byte limits and cancellation while using the existing

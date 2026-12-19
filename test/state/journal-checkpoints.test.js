@@ -6,6 +6,7 @@ import nativeFilesystem, {
   copyFileSync,
   mkdirSync,
   readdirSync,
+  readFileSync,
   renameSync,
   utimesSync,
   writeFileSync,
@@ -27,7 +28,7 @@ import {
 } from "node:fs/promises";
 import filesystem from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 
@@ -49,7 +50,15 @@ import {
   createRunStore,
   RunObservationBusyError,
 } from "../../src/state/index.js";
-import { createStateJournal } from "../../src/state/journal.js";
+import { appendDurableLine } from "../../src/state/files.js";
+import {
+  readJournalSegment,
+  verifyJournalEndpoint,
+} from "../../src/state/journal-files.js";
+import {
+  configurationRefusalIntentPath,
+  createStateJournal,
+} from "../../src/state/journal.js";
 import {
   collectProjection,
   createProjection,
@@ -75,6 +84,11 @@ import {
   publishedCustodyActivityCase,
   settleUnstartedPreparation,
 } from "./preparation-custody-support.js";
+
+import {
+  privateStateFixture,
+  windowsPrivateStateTest,
+} from "./windows-private-state-fixture.js";
 
 test("repeated control claims preserve unchanged journal certification during warm and cold reads", async (t) => {
   let publications = 0;
@@ -4395,3 +4409,431 @@ test("a retained clear validates its exact resource, attempt, and custody-only t
     retryable: true,
   });
 });
+
+test("a certified append rejects a different opened journal segment before writing", async (t) => {
+  const { created } = await fixture(t);
+  const eventPath = join(created.directoryPath, "captured.jsonl");
+  const source = '{"event":1}\n';
+  const limit = 1_024;
+  await writeFile(eventPath, source, { flag: "wx" });
+  const { binding } = await readJournalSegment(eventPath, limit);
+  await rename(eventPath, `${eventPath}.old`);
+  await writeFile(eventPath, source, { flag: "wx" });
+
+  await assert.rejects(
+    appendDurableLine(eventPath, '{"event":2}', {
+      verifyAppendHandle: (handle) =>
+        verifyJournalEndpoint(eventPath, limit, binding, handle),
+    }),
+    { code: "ERR_INVALID_EVENT_LOG" },
+  );
+  assert.equal(await readFile(eventPath, "utf8"), source);
+});
+
+windowsPrivateStateTest(
+  "Windows private state refuses buffered registration on journal flush failure",
+  async (t, native) => {
+    let fail = false;
+    let afterAppend;
+    let initialJournal;
+    let initialSegmentPinned = false;
+    native.enableFlushFault();
+    const { created, store } = await privateStateFixture(t, native, {
+      onLeasePublicationBoundary({ filePath, phase }) {
+        if (phase === "reserved" && basename(filePath) === ".lease")
+          initialJournal = join(dirname(filePath), "events.jsonl");
+      },
+      async onTransitionBoundary(phase) {
+        if (fail && phase === "before-journal-directory-sync") {
+          fail = false;
+          native.failNextFlush();
+        }
+        if (phase === "snapshot-prepared") {
+          if (!initialSegmentPinned) {
+            assert.throws(
+              () => renameSync(initialJournal, `${initialJournal}.saved`),
+              {
+                code: /^(?:EPERM|EACCES|EBUSY)$/u,
+              },
+            );
+            const leasePath = join(dirname(initialJournal), ".lease");
+            assert.throws(() => renameSync(leasePath, `${leasePath}.saved`), {
+              code: /^(?:EPERM|EACCES|EBUSY)$/u,
+            });
+            initialSegmentPinned = true;
+          }
+        }
+        if (phase === "before-journal-directory-sync") await afterAppend?.();
+      },
+    });
+    assert.equal(initialSegmentPinned, true);
+    const path = join(created.directoryPath, "state.json");
+    const snapshot = await readFile(path);
+    fail = true;
+    await assert.rejects(
+      store.recordExecutionProcess(created.lease, process.pid),
+      {
+        code: "ERR_STATE_SYNC_UNCONFIRMED",
+      },
+    );
+    assert.equal(native.flushAttempts(), 1);
+    assert.deepEqual(await readFile(path), snapshot);
+    await store.recoverRun(created.lease);
+    await store.recordExecutionProcess(created.lease, null);
+
+    const substitute = await store.writeRunArtifact(
+      created.lease,
+      "live-prefix.txt",
+      "fixture",
+    );
+    const activeFixture = await store.writeRunArtifact(
+      created.lease,
+      "active-segment.txt",
+      "fixture",
+    );
+    const sealed = join(created.directoryPath, "events.jsonl");
+    const journal = join(created.directoryPath, "events-000001.jsonl");
+    const history = await readFile(sealed, "utf8");
+    const split = history.indexOf("\n") + 1;
+    await writeFile(activeFixture, history.slice(split));
+    await writeFile(sealed, history.slice(0, split));
+    await rename(activeFixture, journal);
+
+    let sealedChecks = 0;
+    const assertSealed = () => {
+      assert.throws(() => writeFileSync(sealed, history.slice(0, split)), {
+        code: /^(?:EPERM|EACCES|EBUSY)$/u,
+      });
+      assert.throws(() => renameSync(sealed, `${sealed}.saved`), {
+        code: /^(?:EPERM|EACCES|EBUSY)$/u,
+      });
+      sealedChecks++;
+    };
+    native.beforeRequest(
+      ({ type, name, access }) =>
+        type === "state-open" &&
+        name === basename(journal) &&
+        access === "append",
+      () => {
+        native.beforeRequest(
+          ({ type }) => type === "state-write",
+          assertSealed,
+        );
+      },
+    );
+    afterAppend = assertSealed;
+    await store.recordExecutionProcess(created.lease, process.pid);
+    afterAppend = undefined;
+    assert.equal(sealedChecks, 2);
+    assert.equal(await readFile(sealed, "utf8"), history.slice(0, split));
+    await store.recordExecutionProcess(created.lease, null);
+
+    const activePrefix = await readFile(journal, "utf8");
+    const beforeRepair = await readFile(path);
+    await appendFile(journal, '{"partial":');
+    sealedChecks = 0;
+    native.beforeRequest(
+      ({ type }) => type === "state-truncate",
+      () => {
+        assertSealed();
+        native.beforeRequest(
+          ({ type }) => type === "state-flush-file",
+          assertSealed,
+        );
+      },
+    );
+    await store.recoverRun(created.lease);
+    assert.equal(sealedChecks, 2);
+    assert.equal(await readFile(sealed, "utf8"), history.slice(0, split));
+    assert.equal(await readFile(journal, "utf8"), activePrefix);
+    assert.deepEqual(await readFile(path), beforeRepair);
+
+    const original = join(created.directoryPath, "live-prefix-original.txt");
+    for (const rebind of [true, false]) {
+      const before = await readFile(path);
+      let written;
+      native.beforeRequest(
+        ({ type, name, access }) =>
+          type === "state-open" &&
+          name === basename(journal) &&
+          access === "verify",
+        () => {
+          written = readFileSync(journal, "utf8");
+          if (rebind) {
+            writeFileSync(substitute, written);
+            renameSync(journal, original);
+            renameSync(substitute, journal);
+          } else {
+            const end = written.lastIndexOf("\n", written.length - 2) + 1;
+            const event = JSON.parse(written.slice(end));
+            // Reorder fields without changing the parsed event or its byte length.
+            const { schemaVersion, ...rest } = event;
+            const changed =
+              written.slice(0, end) +
+              JSON.stringify({ ...rest, schemaVersion }) +
+              "\n";
+            assert.notEqual(changed, written);
+            writeFileSync(journal, changed);
+          }
+        },
+      );
+      await assert.rejects(
+        store.recordExecutionProcess(created.lease, process.pid),
+        {
+          code: "ERR_INVALID_EVENT_LOG",
+        },
+      );
+      assert.ok(written);
+      assert.deepEqual(await readFile(path), before);
+      if (rebind) {
+        await rename(journal, substitute);
+        await rename(original, journal);
+      } else await writeFile(journal, written);
+      await store.recoverRun(created.lease);
+      await store.recordExecutionProcess(created.lease, null);
+    }
+
+    await store.transitionRun(created.lease, {
+      pipelineState: { payload: "x".repeat(8_192) },
+    });
+    const prior = await readFile(path, "utf8");
+    const changed = prior.slice(0, -1) + " ";
+    afterAppend = async () => {
+      afterAppend = undefined;
+      await writeFile(path, changed);
+    };
+    await assert.rejects(
+      store.recordExecutionProcess(created.lease, process.pid),
+      {
+        code: "ERR_UNSAFE_STATE_FILE",
+      },
+    );
+    assert.equal(await readFile(path, "utf8"), changed);
+    await writeFile(path, prior);
+    await store.recoverRun(created.lease);
+    await store.recordExecutionProcess(created.lease, null);
+  },
+);
+
+windowsPrivateStateTest(
+  "Windows private state replays synced buffered registration after snapshot interruption",
+  async (t, native) => {
+    const { created, stateRoot, start, store } = await privateStateFixture(
+      t,
+      native,
+    );
+    const { runId } = created.state;
+    const substituteJournal = await store.writeRunArtifact(
+      created.lease,
+      "replay-prefix.txt",
+      "fixture",
+    );
+    const substituteIntent = await store.writeRunArtifact(
+      created.lease,
+      "intent-copy.txt",
+      "fixture",
+    );
+    const substituteState = await store.writeRunArtifact(
+      created.lease,
+      "state-copy.txt",
+      "fixture",
+    );
+    await created.lease.release();
+    const snapshotPath = join(created.directoryPath, "state.json");
+    const journalPath = join(created.directoryPath, "events.jsonl");
+    const intentPath = configurationRefusalIntentPath(created.directoryPath);
+    const before = await readFile(snapshotPath);
+    const writer = start("interrupt-registration");
+    const pid = writer.child.pid;
+    const reported = await writer.next();
+    assert.equal(typeof reported.failure, "string");
+    assert.equal(reported.interruptions, 1);
+    assert.deepEqual(await writer.exit, [0, null]);
+    const journal = await readFile(journalPath);
+    assert.deepEqual(await readFile(snapshotPath), before);
+    const originalJournal = join(created.directoryPath, "original-prefix.txt");
+    let rebindJournal = false;
+    let rebindState = false;
+    const cold = createRunStore({
+      stateRoot,
+      async onTransitionBoundary(phase) {
+        if (phase === "replay-snapshot-prepared" && rebindJournal) {
+          rebindJournal = false;
+          await rename(journalPath, originalJournal);
+          await rename(substituteJournal, journalPath);
+        }
+        if (phase === "replay-snapshot-prepared" && rebindState) {
+          rebindState = false;
+          await rename(snapshotPath, `${snapshotPath}.saved`);
+          await rename(substituteState, snapshotPath);
+        }
+      },
+    });
+    const unrelated = join(created.directoryPath, ".state.fixture.tmp");
+    let published = false;
+    native.beforeRequest(
+      ({ type }) => type === "list-next",
+      () => {
+        writeFileSync(unrelated, "unrelated publication", { flag: "wx" });
+        published = true;
+      },
+    );
+    const observed = await cold.loadRun(runId, { observe: true });
+    assert.equal(published, true);
+    await rm(unrelated);
+    assert.equal(observed.revision, created.state.revision + 1);
+    assert.equal(observed.executionProcess.pid, pid);
+    assert.deepEqual(await readFile(snapshotPath), before);
+    const lease = await cold.acquireRunLease(runId);
+    try {
+      await writeFile(substituteJournal, journal);
+      rebindJournal = true;
+      await assert.rejects(cold.recoverRun(lease), {
+        code: "ERR_INVALID_EVENT_LOG",
+      });
+      assert.equal(rebindJournal, false);
+      assert.deepEqual(await readFile(snapshotPath), before);
+      await rename(journalPath, substituteJournal);
+      await rename(originalJournal, journalPath);
+
+      await writeFile(substituteState, before);
+      const substituteId = (await stat(substituteState, { bigint: true })).ino;
+      rebindState = true;
+      await assert.rejects(cold.recoverRun(lease), {
+        code: "ERR_UNSAFE_STATE_FILE",
+      });
+      assert.equal(rebindState, false);
+      assert.equal(
+        (await stat(snapshotPath, { bigint: true })).ino,
+        substituteId,
+      );
+      assert.deepEqual(await readFile(snapshotPath), before);
+      await rename(snapshotPath, substituteState);
+      await rename(`${snapshotPath}.saved`, snapshotPath);
+
+      let checkedPin = false;
+      native.beforeRequest(
+        ({ type, destination }) =>
+          type === "state-replace" && destination === "state.json",
+        () => {
+          assert.throws(() => renameSync(journalPath, originalJournal), {
+            code: /^(?:EPERM|EACCES|EBUSY)$/u,
+          });
+          checkedPin = true;
+        },
+      );
+      assert.deepEqual(await cold.recoverRun(lease), observed);
+      assert.equal(checkedPin, true);
+      assert.deepEqual(
+        JSON.parse(await readFile(snapshotPath, "utf8")),
+        observed,
+      );
+      assert.deepEqual(await readFile(journalPath), journal);
+      await cold.recordExecutionProcess(lease, null);
+      const turn = { role: "planner", phase: "clarify" };
+      await cold.startAgentTurn(lease, turn, {
+        activity: {
+          actor: turn.role,
+          phase: turn.phase,
+          kind: "turn-started",
+          message: "Planner turn started.",
+        },
+      });
+      for (const rebind of [true, false]) {
+        const binding = await cold.beginConfigurationGuard(lease, turn);
+        const savedIntent = await readFile(intentPath, "utf8");
+        const originalIntent = join(
+          created.directoryPath,
+          "original-intent.txt",
+        );
+        const changedIntent = rebind
+          ? savedIntent
+          : savedIntent.replace('"checking":true', '"checking":null');
+        if (rebind) await writeFile(substituteIntent, changedIntent);
+        else assert.notEqual(changedIntent, savedIntent);
+        native.beforeRequest(
+          ({ type, name }) =>
+            type === "state-remove" && name === basename(intentPath),
+          () => {
+            if (rebind) {
+              renameSync(intentPath, originalIntent);
+              renameSync(substituteIntent, intentPath);
+            } else {
+              writeFileSync(intentPath, changedIntent);
+            }
+          },
+        );
+        await assert.rejects(cold.finishConfigurationGuard(lease, binding), {
+          code: "ERR_UNSAFE_STATE_FILE",
+        });
+        assert.equal(await readFile(intentPath, "utf8"), changedIntent);
+        await assert.rejects(cold.finishAgentTurn(lease, turn), {
+          code: "ERR_EXECUTION_RECEIPT_UNPUBLISHED",
+        });
+        if (rebind) {
+          await rename(intentPath, substituteIntent);
+          await rm(originalIntent);
+        } else {
+          await writeFile(intentPath, savedIntent);
+        }
+      }
+    } finally {
+      await lease.release();
+    }
+
+    const intent = await readFile(intentPath);
+    const interruptedGuard = start("interrupt-configuration");
+    const guardReport = await interruptedGuard.next();
+    assert.equal(typeof guardReport.failure, "string");
+    assert.equal(guardReport.interruptions, 1);
+    assert.deepEqual(await interruptedGuard.exit, [0, null]);
+    assert.deepEqual(await readFile(intentPath), intent);
+
+    const reopened = createRunStore({ stateRoot });
+    const continuation = await reopened.acquireRunLease(runId);
+    try {
+      const { activeTurn } = await reopened.loadRun(runId);
+      await assert.rejects(reopened.finishAgentTurn(continuation, activeTurn), {
+        code: "ERR_EXECUTION_RECEIPT_UNPUBLISHED",
+      });
+      await reopened.prepareConfigurationRefusal(continuation, activeTurn);
+      let intentPinned = false;
+      native.beforeRequest(
+        ({ type, destination }) =>
+          type === "state-replace" && destination === "state.json",
+        () => {
+          assert.throws(() => renameSync(intentPath, `${intentPath}.saved`), {
+            code: /^(?:EPERM|EACCES|EBUSY)$/u,
+          });
+          intentPinned = true;
+        },
+      );
+      const refused = await reopened.recoverConfigurationRefusal(continuation);
+      assert.equal(intentPinned, true);
+      assert.ok(
+        await reopened.beginConfigurationGuard(continuation, activeTurn),
+      );
+      const certifiedJournal = await readFile(journalPath);
+      let refusalPinned = false;
+      native.beforeRequest(
+        ({ type, name }) =>
+          type === "state-remove" && name === basename(intentPath),
+        () => {
+          assert.throws(() => renameSync(journalPath, originalJournal), {
+            code: /^(?:EPERM|EACCES|EBUSY)$/u,
+          });
+          refusalPinned = true;
+        },
+      );
+      assert.deepEqual(
+        await reopened.recoverConfigurationRefusal(continuation),
+        refused,
+      );
+      assert.equal(refusalPinned, true);
+      assert.deepEqual(await readFile(journalPath), certifiedJournal);
+      await reopened.finishAgentTurn(continuation, activeTurn);
+    } finally {
+      await continuation.release();
+    }
+  },
+);

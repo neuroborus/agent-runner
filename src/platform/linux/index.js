@@ -37,3 +37,6 @@ export { gitPathProbe } from "./git-path-probe.js";
 
 export const PROCESS_GROUPS_AVAILABLE = true;
 export const runSealedWindowsQuery = undefined;
+
+// Linux retains the portable state filesystem driver.
+export const createPrivateStateStorage = () => null;

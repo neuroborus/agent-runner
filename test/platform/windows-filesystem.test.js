@@ -2274,7 +2274,7 @@ test(
 );
 
 test("Windows anchors detect a rebound name", { skip: !windowsX64 }, (t) =>
-  withAnchorFixture(t, async ({ root, path, start, runScript }) => {
+  withAnchorFixture(t, async ({ root, path, start }) => {
     writeFileSync(path("notes.txt"), "notes");
     const filesystem = await start();
     const base = await filesystem.openDirectory(root);
@@ -2297,67 +2297,74 @@ test("Windows anchors detect a rebound name", { skip: !windowsX64 }, (t) =>
 
     await filesystem.close();
     await second.close();
-
-    // The pinned ancestry and the watches allow disjoint and confined activity.
-    mkdirSync(path("parent", "packages"), { recursive: true });
-    mkdirSync(path("parent", "packages", witnessProfile));
-    const guardedName = path("parent", "packages", "entry");
-    const movedName = path("parent", "packages", "moved-entry");
-    writeFileSync(guardedName, "original");
-    const requests = [];
-    const query = await start({
-      query: true,
-      beforeRequest: (type) => requests.push(type),
-    });
-    const guarded = await query.openDirectory(path("parent", "packages"));
-    const phase = () => 10_000;
-    await bindFixturePackage(
-      query,
-      guarded,
-      path("parent", "packages", witnessProfile),
-      path("duplicate.txt"),
-      runScript,
-    );
-    await guarded.guardPackageAncestry(
-      phase,
-      await guarded.openOwnedPackage(witnessProfile, phase),
-    );
-    assert.throws(
-      () => renameSync(path("parent"), path("moved-parent")),
-      renameRefused,
-    );
-    await guarded.listPackages(
-      [guarded],
-      phase,
-      () => {},
-      () => {},
-    );
-    await query.verifyPackageGuards(phase);
-    requests.length = 0;
-    writeFileSync(path("parent", "unrelated"), "unrelated");
-    appendFileSync(guardedName, " updated");
-    writeFileSync(
-      path("parent", "packages", witnessProfile, "new"),
-      "confined",
-    );
-    await query.verifyPackageGuards(phase);
-    assert.deepEqual(requests, ["package-guards"]);
-
-    // Rename and restore after the last successful check. Terminal
-    // cancellation must observe the actual completion and retire cleanly.
-    renameSync(guardedName, movedName);
-    renameSync(movedName, guardedName);
-    await assert.rejects(query.finishPackageGuards(phase), {
-      code: "ERR_WINDOWS_FILESYSTEM_ANCHOR",
-      reason: "package-break",
-      stage: "query-package-guard-complete",
-      nativeStatus: 0,
-    });
-    await query.close();
-    assert.deepEqual(await query.retired, { verified: true });
-    renameSync(path("parent"), path("moved-parent"));
-    renameSync(path("moved-parent"), path("parent"));
   }),
+);
+
+test(
+  "Windows package guards detect a restored name",
+  { skip: !windowsX64 },
+  (t) =>
+    withAnchorFixture(t, async ({ path, start, runScript }) => {
+      // The pinned ancestry and the watches allow disjoint and confined activity.
+      mkdirSync(path("parent", "packages"), { recursive: true });
+      mkdirSync(path("parent", "packages", witnessProfile));
+      const guardedName = path("parent", "packages", "entry");
+      const movedName = path("parent", "packages", "moved-entry");
+      writeFileSync(guardedName, "original");
+      const requests = [];
+      const query = await start({
+        query: true,
+        beforeRequest: (type) => requests.push(type),
+      });
+      const guarded = await query.openDirectory(path("parent", "packages"));
+      const phase = () => 10_000;
+      await bindFixturePackage(
+        query,
+        guarded,
+        path("parent", "packages", witnessProfile),
+        path("duplicate.txt"),
+        runScript,
+      );
+      await guarded.guardPackageAncestry(
+        phase,
+        await guarded.openOwnedPackage(witnessProfile, phase),
+      );
+      assert.throws(
+        () => renameSync(path("parent"), path("moved-parent")),
+        renameRefused,
+      );
+      await guarded.listPackages(
+        [guarded],
+        phase,
+        () => {},
+        () => {},
+      );
+      await query.verifyPackageGuards(phase);
+      requests.length = 0;
+      writeFileSync(path("parent", "unrelated"), "unrelated");
+      appendFileSync(guardedName, " updated");
+      writeFileSync(
+        path("parent", "packages", witnessProfile, "new"),
+        "confined",
+      );
+      await query.verifyPackageGuards(phase);
+      assert.deepEqual(requests, ["package-guards"]);
+
+      // Rename and restore after the last successful check. Terminal
+      // cancellation must observe the actual completion and retire cleanly.
+      renameSync(guardedName, movedName);
+      renameSync(movedName, guardedName);
+      await assert.rejects(query.finishPackageGuards(phase), {
+        code: "ERR_WINDOWS_FILESYSTEM_ANCHOR",
+        reason: "package-break",
+        stage: "query-package-guard-complete",
+        nativeStatus: 0,
+      });
+      await query.close();
+      assert.deepEqual(await query.retired, { verified: true });
+      renameSync(path("parent"), path("moved-parent"));
+      renameSync(path("moved-parent"), path("parent"));
+    }),
 );
 
 const REPARSE_TOGGLE_SCRIPT = String.raw`

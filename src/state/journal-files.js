@@ -3,7 +3,12 @@ import { constants } from "node:fs";
 import { lstat } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 
-import { openObservationSnapshot, openRegularFile } from "./files.js";
+import {
+  openObservationSnapshot,
+  openRegularFile,
+  statManagedFile,
+} from "./files.js";
+import { privateStorageFor } from "./private-storage.js";
 import { RunStoreError } from "./validation.js";
 
 function identity(stat) {
@@ -13,12 +18,14 @@ function identity(stat) {
     mode: String(stat.mode),
     uid: String(stat.uid),
     gid: String(stat.gid),
+    ...(stat.creation === undefined ? {} : { creation: stat.creation }),
   };
 }
 
 function observation(stat) {
   return {
     ...identity(stat),
+    ...(stat.isReparsePoint ? { creation: String(stat.birthtimeNs) } : {}),
     size: Number(stat.size),
     mtime: String(stat.mtimeNs),
     ctime: String(stat.ctimeNs),
@@ -27,6 +34,9 @@ function observation(stat) {
 }
 
 export async function observeJournalDirectory(directory) {
+  const storage = await privateStorageFor(directory);
+  if (storage !== null)
+    return observation(await storage.statDirectory(directory));
   const stat = await lstat(directory, { bigint: true });
   if (!stat.isDirectory() || stat.isSymbolicLink()) {
     throw new RunStoreError("Run path must be a real directory.", {
@@ -46,7 +56,7 @@ export async function journalFileUnchanged(filePath, expected) {
       expected !== null &&
       isDeepStrictEqual(
         expected,
-        observation(await lstat(filePath, { bigint: true })),
+        observation(await statManagedFile(filePath, { bigint: true })),
       )
     );
   } catch (cause) {
@@ -102,13 +112,19 @@ export async function withObservedSnapshot(directory, filePath, replay) {
 
 // The caller proves the complete captured prefix and namespace on both sides
 // of repair. This handle binds the authorized size change to that capture.
-export async function truncateJournalTail(filePath, size, expected) {
+export async function truncateJournalTail(
+  filePath,
+  size,
+  expected,
+  heldHandle,
+) {
   const invalid = () => {
     throw new RunStoreError("Run changed during event tail repair.", {
       code: "ERR_INVALID_EVENT_LOG",
     });
   };
-  const handle = await openRegularFile(filePath, constants.O_RDWR);
+  const handle =
+    heldHandle ?? (await openRegularFile(filePath, constants.O_RDWR));
   try {
     const before = observation(await handle.stat({ bigint: true }));
     if (
@@ -130,7 +146,7 @@ export async function truncateJournalTail(filePath, size, expected) {
       invalid();
     return after;
   } finally {
-    await handle.close();
+    if (heldHandle === undefined) await handle.close();
   }
 }
 
@@ -188,7 +204,9 @@ export async function readJournalSegment(
     const source = Buffer.concat(chunks);
     const completeEnd = source.lastIndexOf(10) + 1;
     const after = observation(await handle.stat({ bigint: true }));
-    const pathAfter = observation(await lstat(filePath, { bigint: true }));
+    const pathAfter = observation(
+      await statManagedFile(filePath, { bigint: true }),
+    );
     const stable =
       position === before.size &&
       before.links === 1 &&
@@ -244,7 +262,13 @@ export async function* streamJournalPrefix(
   binding,
   metadata,
   allowAppend,
-  { decode = true, exactEndpoint = false, sync = false } = {},
+  {
+    decode = true,
+    exactEndpoint = false,
+    sync = false,
+    heldHandle,
+    extendWith,
+  } = {},
 ) {
   const invalid = () => {
     throw new RunStoreError("Run changed during projection streaming.", {
@@ -253,10 +277,12 @@ export async function* streamJournalPrefix(
   };
   // Windows needs write access to flush. This opens an existing file without
   // append, creation or truncation and binds the handle before syncing.
-  const handle = await openRegularFile(
-    filePath,
-    sync ? constants.O_RDWR : constants.O_RDONLY,
-  );
+  const handle =
+    heldHandle ??
+    (await openRegularFile(
+      filePath,
+      sync ? constants.O_RDWR : constants.O_RDONLY,
+    ));
   try {
     const before = observation(await handle.stat({ bigint: true }));
     if (
@@ -301,6 +327,8 @@ export async function* streamJournalPrefix(
         pendingBytes += bytesRead - start;
       }
     }
+    if (extendWith !== undefined)
+      metadata.extendedDigest = hash.copy().update(extendWith).digest("hex");
     if (pendingBytes !== 0 || hash.digest("hex") !== binding.digest) invalid();
     // An incomplete tail does not advance replay. Any complete record here
     // must pass semantic validation through the snapshot extension path.
@@ -324,6 +352,31 @@ export async function* streamJournalPrefix(
       invalid();
     metadata.observation = after;
   } finally {
-    await handle.close();
+    if (heldHandle === undefined) await handle.close();
   }
+}
+// Certify the active endpoint on the handle that will append.
+export async function verifyJournalEndpoint(
+  filePath,
+  limit,
+  binding,
+  handle,
+  { extendWith } = {},
+) {
+  const metadata = {};
+  for await (const unused of streamJournalPrefix(
+    filePath,
+    limit,
+    binding,
+    metadata,
+    false,
+    {
+      decode: false,
+      heldHandle: handle,
+      extendWith,
+    },
+  )) {
+    void unused;
+  }
+  return metadata.extendedDigest;
 }

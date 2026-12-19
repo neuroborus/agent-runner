@@ -28,10 +28,10 @@ Run these exact cases directly from the verified checkout in PowerShell.
 ```powershell
 node --test --test-reporter=spec --test-name-pattern='^(Windows Git binds linked worktree routing before discovery|inspects immutable HEAD subjects without changing repository state)$' test/git/repository-safety.test.js
 node --test --test-reporter=spec --test-name-pattern='^Windows Git rejects retained index and ref byte drift$' test/git/polishing-proof-bindings.test.js
-node --test --test-reporter=spec --test-name-pattern='^(Windows anchors refuse aliases|Windows anchors refuse reparse points without following them|Windows anchors detect a rebound name|Windows anchor verification rereads recorded content)$' test/platform/windows-filesystem.test.js
+node --test --test-reporter=spec --test-name-pattern='^(Windows anchors refuse aliases|Windows anchors refuse reparse points without following them|Windows anchors detect a rebound name|Windows package guards detect a restored name|Windows anchor verification rereads recorded content)$' test/platform/windows-filesystem.test.js
 ```
 
-Record each of the seven case results, the exit status of each invocation,
+Record each of the eight case results, the exit status of each invocation,
 verified retirement and fixture cleanup, and the full SHA in the receipt.
 Every named case must pass. Skips, earlier receipts, and ordinary Linux checks
 earn no native credit. Require an ACCEPT receipt for that SHA before
@@ -123,7 +123,7 @@ with the stock implementation and no fault injection. Record the interactive
 logon type and session, exact result and checked phase. `query-station-create`
 reports refusal to create the exclusive logon-derived station, including the
 native collision status. `query-create` is the `CreateProcessW` stage.
-`query-attributes` precedes creation. Keep the thirteen-case batch pending
+`query-attributes` precedes creation. Keep the fourteen-case batch pending
 after a failed preflight and preserve the existing station and desktops.
 Keep the preflight's phase measurements even on refusal. Compare completed
 listing work, transferred bytes, native digest rereads and elapsed times
@@ -175,7 +175,7 @@ access outside the sealed-query boundary refuses qualification.
 
 Require one passing preflight case with zero skips, exact projected bytes,
 both expected OS denials, and a clean exit with verified retirement and
-cleanup. After that positive receipt, run the thirteen exact cases in one
+cleanup. After that positive receipt, run the fourteen exact cases in one
 parallel Node invocation from the same clean checkout. Use the same lab settings.
 
 ```powershell
@@ -192,6 +192,7 @@ $cases = @(
   'Windows anchors refuse aliases'
   'Windows anchors refuse reparse points without following them'
   'Windows anchors detect a rebound name'
+  'Windows package guards detect a restored name'
   'Windows anchor verification rereads recorded content'
 )
 $pattern = '^(' + ($cases -join '|') + ')$'
@@ -215,7 +216,7 @@ cleanup after a proven prelaunch failure, exclusive creation and continuous
 directory custody, and preservation of a foreign replacement at cleanup.
 The Git cases cover the restricted stock Git child, a pack-only commit, a
 distinct decoy, prelaunch duplicate-key refusal, and refusal of unregistered
-or live-tree images, unsafe object routes, and split storage. All thirteen
+or live-tree images, unsafe object routes, and split storage. All fourteen
 must pass with zero skips. Associate the same ACCEPT receipt with local issues
 `f47686b0`, `31b34013` and `7872f380`. Use a successful qualification to inform the next
 production decision on this build. Keep delivery local.
@@ -267,6 +268,7 @@ out the user's ordinary in-session path.
 These cases belong to the full [Windows filesystem anchor acceptance](native-acceptance.md#windows-filesystem-anchor-acceptance)
 invocation. Require a pass for each case and record its result in that receipt.
 
+- `Windows package guards detect a restored name`.
 - `Windows package slices stop before another open and retire refused listing groups`
   and `Windows package enumeration retains a pending buffer after a wait fault`.
 - `Windows profile custody requires absence of the reserved terminal witness`,
@@ -322,6 +324,6 @@ after a lost completion reply and verify the same checkpoint.
 
 Wait for acknowledgement and clean exchange closure before any new registration.
 Keep any historical projection subject to its own cleanup proof. Run the
-documented preflight and all thirteen confined HEAD cases at the same SHA with
+documented preflight and all fourteen confined HEAD cases at the same SHA with
 zero skips. Use this retained profile as the native recovery proof and record
 the recovery receipt alongside the native qualification receipt.

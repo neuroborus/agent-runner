@@ -335,7 +335,7 @@ Require every case below and every
   `Windows reads bound concurrent change`.
 - `Windows anchor verification rereads recorded content`.
 
-ACCEPT requires successful preflight, exit status 0, 44 tests, 43 passes and
+ACCEPT requires successful preflight, exit status 0, 45 tests, 44 passes and
 only the skip of `the Windows filesystem host refuses off Windows x64 before spawn`.
 Any other skip or failure is REJECT. An unrun suite is NOT_RUN. Remove fixtures
 from the real temporary directory only after verifying host retirement. Leave
@@ -421,6 +421,16 @@ Resume a paused execution only after recording ACCEPT for each completed
 step that requires native acceptance at its exact SHA. Keep follow-on work
 pending while acceptance is REJECT or NOT_RUN. Any subsequent fix needs its
 own reviewed revision and receipt.
+
+## Windows private state acceptance
+
+Follow the [private-state preflight, fixture and receipt procedure](state.md#windows-private-state-preflight-fixture-and-receipt).
+
+```powershell
+node --test --test-reporter=spec --test-name-pattern='^(?:Windows anchors allow the root and descendants|Windows anchors refuse aliases|Windows anchors refuse reparse points without following them|Windows anchors detect a rebound name|Windows anchors retire their handles)$' test/platform/windows-filesystem.test.js
+node --test --test-reporter=spec --test-name-pattern='^(?:Windows private state grants exactly one durable execution lease|Windows private state retains unacknowledged lease publication across reopen|Windows private state refuses unsafe root and file bindings)$' test/state/safety.test.js
+node --test --test-reporter=spec --test-name-pattern='^(?:Windows private state refuses buffered registration on journal flush failure|Windows private state replays synced buffered registration after snapshot interruption)$' test/state/journal-checkpoints.test.js
+```
 
 ## Live providers
 

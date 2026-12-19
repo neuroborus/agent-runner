@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
+import { constants } from "node:fs";
 import { join } from "node:path";
-import { readdir } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 
 import {
@@ -41,6 +41,7 @@ import {
   sameJournalIdentity,
   streamJournalPrefix,
   truncateJournalTail,
+  verifyJournalEndpoint,
   withObservedSnapshot,
 } from "./journal-files.js";
 import {
@@ -51,7 +52,11 @@ import {
 import {
   appendDurableLine,
   atomicWriteFile,
+  listManagedDirectory,
+  openRegularFile,
+  publishExclusiveFile,
   readOptionalText,
+  readStableFile,
   syncDirectory,
 } from "./files.js";
 import {
@@ -77,6 +82,8 @@ import {
   runRuntimeCompatibility,
 } from "./validation.js";
 
+import { privateStorageFor } from "./private-storage.js";
+
 const STATE_FILENAME = "state.json";
 const EVENTS_FILENAME = "events.jsonl";
 const PROGRESS_FILENAME = "progress.md";
@@ -84,10 +91,18 @@ const PROGRESS_FILENAME = "progress.md";
 export const configurationRefusalIntentPath = (directory) =>
   join(directory, ".custody-configuration-refusal.json");
 
-export function readConfigurationRefusalIntent(directory) {
-  return readOptionalText(configurationRefusalIntentPath(directory), {
-    maxBytes: 512,
-  });
+export async function readConfigurationRefusalIntent(directory) {
+  const path = configurationRefusalIntentPath(directory);
+  if (privateStorageFor(path) === null) {
+    const text = await readOptionalText(path, { maxBytes: 512 });
+    return text === null ? null : { text };
+  }
+  try {
+    return await readStableFile(path, 512);
+  } catch (cause) {
+    if (cause?.code === "ENOENT") return null;
+    throw cause;
+  }
 }
 
 export function configurationRefusalIntent(runId, binding, checking = false) {
@@ -1071,7 +1086,7 @@ function retainsOperatorTurn(previous, event) {
 }
 
 async function readJournalFilenames(runDirectory) {
-  const filenames = (await readdir(runDirectory)).filter(
+  const filenames = (await listManagedDirectory(runDirectory)).filter(
     (name) => name === EVENTS_FILENAME || /^events-[0-9]+\.jsonl$/iu.test(name),
   );
   // The original journal stays at its historical path; later segments are
@@ -1362,8 +1377,10 @@ async function* streamCertifiedSnapshot(
   {
     exactNamespace = false,
     exactEndpoint = false,
+    requireComplete = false,
     sync = false,
     requireDirectorySync = sync,
+    heldSegments,
   } = {},
 ) {
   const invalid = () => {
@@ -1397,8 +1414,13 @@ async function* streamCertifiedSnapshot(
       MAX_EVENT_LOG_BYTES,
       binding,
       metadata,
-      binding === bindings.at(-1),
-      { decode: mapEvent !== null, exactEndpoint, sync },
+      !requireComplete && binding === bindings.at(-1),
+      {
+        decode: mapEvent !== null,
+        exactEndpoint,
+        sync,
+        heldHandle: heldSegments?.get(binding.filename),
+      },
     )) {
       if (mapEvent === null) continue;
       const event = parseJson(
@@ -1647,6 +1669,26 @@ async function loadSnapshot(
       );
     }
   };
+  if (privateStorageFor(path) !== null) {
+    let captured;
+    try {
+      // Capture the serialized snapshot, which can exceed compact record bounds.
+      captured = await readStableFile(path, null);
+    } catch (cause) {
+      if (cause?.code !== "ENOENT") throw cause;
+      return { ...(await replay(null)), snapshotFile: null };
+    }
+    return {
+      ...(await replay(captured.text)),
+      snapshotFile: {
+        identity: captured.metadata,
+        proof: {
+          size: Number(captured.metadata.size),
+          digest: createHash("sha256").update(captured.text).digest("hex"),
+        },
+      },
+    };
+  }
   return observe
     ? withObservedSnapshot(runDirectory, path, replay)
     : replay(await readOptionalText(path));
@@ -1673,10 +1715,11 @@ async function* renderProgress(state, activities) {
   if (!hasActivity) yield "No public activity yet.\n";
 }
 
-async function writeState(runDirectory, state) {
+async function writeState(runDirectory, state, options) {
   await atomicWriteFile(
     join(runDirectory, STATE_FILENAME),
     `${JSON.stringify(state, null, 2)}\n`,
+    options,
   );
 }
 
@@ -1890,7 +1933,9 @@ export function createStateJournal({
     checkpointBytes -= checkpoints.get(directory)?.bytes ?? 0;
     checkpoints.delete(directory);
   }
-  function remember(directory, snapshot) {
+  function remember(directory, source) {
+    // The destination proof belongs to this read, independently of the cache.
+    const { snapshotFile: _snapshotFile, ...snapshot } = source;
     forget(directory);
     if (snapshot.certificate === null || snapshot.hasPartialTail) return;
     // Measure bounded components separately and stop on overflow rather than
@@ -1910,7 +1955,8 @@ export function createStateJournal({
       checkpointBytes + bytes > MAX_CHECKPOINT_BYTES
     )
       forget(checkpoints.keys().next().value);
-    checkpoints.set(directory, { snapshot: deepFreeze(snapshot), bytes });
+    deepFreeze(source);
+    checkpoints.set(directory, { snapshot: Object.freeze(snapshot), bytes });
     checkpointBytes += bytes;
   }
   async function loadCheckpoint(directory, runId, observe = false) {
@@ -1967,7 +2013,11 @@ export function createStateJournal({
       !isDeepStrictEqual(certified.state, snapshot.state)
     )
       throw changedProjection();
-    return certified;
+    // Recertification may prove the same journal capture but cannot replace
+    // the original snapshot observation that authorizes a write.
+    return snapshot.snapshotFile === undefined
+      ? certified
+      : { ...certified, snapshotFile: snapshot.snapshotFile };
   }
 
   function capturedProof(snapshot) {
@@ -1975,7 +2025,7 @@ export function createStateJournal({
     return certificate ? { ...snapshot, certificate } : null;
   }
 
-  async function verifyRepairCapture(directory, snapshot) {
+  async function verifyRepairCapture(directory, snapshot, heldSegments) {
     const bindings = snapshot.certificate?.bindings;
     if (!bindings || snapshot.fileObservations?.length !== bindings.length)
       throw changedProjection();
@@ -2001,35 +2051,54 @@ export function createStateJournal({
           throw changedProjection();
     };
     await verifyObservations();
-    await verifyPrefix(directory, snapshot);
+    await verifyPrefix(directory, snapshot, {
+      exactEndpoint: heldSegments !== undefined,
+      heldSegments,
+    });
     await verifyObservations();
   }
 
   async function removePartialEventTail(directory, snapshot) {
     if (!snapshot.hasPartialTail) return snapshot;
-    await verifyRepairCapture(directory, snapshot);
-    const binding = snapshot.certificate.bindings.at(-1);
+    const binding = snapshot.certificate?.bindings.at(-1);
     if (
+      !binding ||
       binding.filename !== snapshot.eventFilename ||
       binding.length !== snapshot.validByteLength
     )
       throw changedProjection();
-    const observation = await truncateJournalTail(
-      join(directory, binding.filename),
-      binding.length,
-      snapshot.fileObservations.at(-1),
-    );
-    // Only filesystem observations change. The semantic certificate continues
-    // to own exactly the original consumed bytes, state and revision endpoint.
-    const repaired = {
-      ...snapshot,
-      fileObservations: [
-        ...snapshot.fileObservations.slice(0, -1),
-        observation,
-      ],
+    const path = join(directory, binding.filename);
+    const repair = async (heldSegments) => {
+      await verifyRepairCapture(directory, snapshot, heldSegments);
+      const observation = await truncateJournalTail(
+        path,
+        binding.length,
+        snapshot.fileObservations.at(-1),
+        heldSegments?.get(binding.filename),
+      );
+      // The semantic certificate still owns the original consumed bytes,
+      // state and revision endpoint. Only the filesystem observations change.
+      const repaired = {
+        ...snapshot,
+        fileObservations: [
+          ...snapshot.fileObservations.slice(0, -1),
+          observation,
+        ],
+      };
+      await verifyRepairCapture(directory, repaired, heldSegments);
+      return deepFreeze({ ...repaired, hasPartialTail: false });
     };
-    await verifyRepairCapture(directory, repaired);
-    return deepFreeze({ ...repaired, hasPartialTail: false });
+    const storage = await privateStorageFor(directory);
+    if (storage === null) return repair();
+    const handle = await openRegularFile(path, constants.O_RDWR);
+    try {
+      return await withHeldSegments(directory, snapshot, storage, repair, {
+        filename: binding.filename,
+        handle,
+      });
+    } finally {
+      await handle.close();
+    }
   }
 
   async function* publicActivities(
@@ -2163,7 +2232,7 @@ export function createStateJournal({
           activity.phase === "stop" &&
           activity.kind === "reconciled";
         if (
-          intent !== checking ||
+          intent.text !== checking ||
           state.activeTurn !== null ||
           (!cancelsQuiescentTurn &&
             mayRetireConfigurationGuard?.(state) !== true)
@@ -2239,29 +2308,107 @@ export function createStateJournal({
       });
     }
 
+    const storage = await privateStorageFor(runDirectory);
+    const privateStorage = storage !== null;
+    const requireDurability = privateStorage || confirmAppend;
+    const publicationOptions = {
+      requireDirectorySync: requireDurability,
+      ...(privateStorage && {
+        beforeDirectorySync: () =>
+          onTransitionBoundary("before-journal-directory-sync"),
+      }),
+    };
     let published;
     let journalSynced = false;
+    let writtenSegment;
     try {
       snapshot = await removePartialEventTail(runDirectory, snapshot);
-      // A cold reader can observe a complete predecessor whose writer failed
-      // to sync it. A new segment cannot make older segment bytes durable.
-      if ((confirmAppend || rotate) && snapshot.lastEvent != null)
-        await verifyPrefix(runDirectory, snapshot, { sync: true });
-      if (beforeAppend !== undefined) await beforeAppend();
-      if (rotate) {
-        // Publish a complete first record atomically before state replacement.
-        // Readers can observe either prefix without a missing or partial segment.
-        await atomicWriteFile(
-          join(runDirectory, eventFilename(segmentCount)),
-          `${serializedEvent}\n`,
-          { requireDirectorySync: confirmAppend },
-        );
+      // Windows certifies and flushes the predecessor on handles held
+      // through the actual write. Keep the portable publication sequence.
+      if (!privateStorage) {
+        if ((requireDurability || rotate) && snapshot.lastEvent != null)
+          await verifyPrefix(runDirectory, snapshot, { sync: true });
+        await beforeAppend?.();
+      }
+      const filename = rotate
+        ? eventFilename(segmentCount)
+        : (snapshot.eventFilename ?? EVENTS_FILENAME);
+      const eventPath = join(runDirectory, filename);
+      const source = `${serializedEvent}\n`;
+      let writtenIdentity;
+      let writtenSize;
+      let writtenDigest;
+      if (privateStorage && (rotate || snapshot.lastEvent == null)) {
+        if (!rotate) await beforeAppend?.();
+        writtenIdentity = await publishExclusiveFile(eventPath, source, {
+          ...publicationOptions,
+          ...(rotate && {
+            withPublication: (publish) =>
+              withHeldPrefix(
+                runDirectory,
+                snapshot,
+                storage,
+                async (witnesses) => {
+                  await beforeAppend?.();
+                  return publish(witnesses);
+                },
+                { requireComplete: true },
+              ),
+          }),
+        });
+        writtenSize = Buffer.byteLength(source);
+        writtenDigest = createHash("sha256").update(source).digest("hex");
+      } else if (rotate) {
+        // Readers see a complete first record in the new segment.
+        await atomicWriteFile(eventPath, source, publicationOptions);
       } else {
-        await appendDurableLine(
-          join(runDirectory, snapshot.eventFilename ?? EVENTS_FILENAME),
-          serializedEvent,
-          { requireDirectorySync: confirmAppend },
-        );
+        const binding = snapshot.certificate?.bindings.at(-1);
+        writtenIdentity = await appendDurableLine(eventPath, serializedEvent, {
+          ...publicationOptions,
+          ...(privateStorage && {
+            withAppend: (handle, append) =>
+              withHeldPrefix(
+                runDirectory,
+                snapshot,
+                storage,
+                async () => {
+                  await beforeAppend?.();
+                  return append();
+                },
+                { heldSegment: { filename, handle }, requireComplete: true },
+              ),
+            verifyAppendHandle: async (handle) => {
+              if (
+                !binding ||
+                binding.filename !== snapshot.eventFilename ||
+                binding.length !== snapshot.validByteLength
+              )
+                throw changedProjection();
+              writtenSize = binding.length + Buffer.byteLength(source);
+              writtenDigest = await verifyJournalEndpoint(
+                eventPath,
+                MAX_EVENT_LOG_BYTES,
+                binding,
+                handle,
+                { extendWith: source },
+              );
+            },
+          }),
+        });
+      }
+      if (privateStorage) {
+        // Pin the original written endpoint before loading a new certificate.
+        // Snapshot publication reflushes the verified prefix under its pins.
+        const handle = await storage.openPublicationWitness(eventPath, {
+          writable: true,
+        });
+        writtenSegment = { filename, handle };
+        const held = await handle.stat({ bigint: true });
+        if (
+          storage.identityKey(held) !== storage.identityKey(writtenIdentity) ||
+          held.size !== BigInt(writtenSize)
+        )
+          throw changedProjection();
       }
       journalSynced = true;
       if (snapshot.lastEvent != null)
@@ -2275,11 +2422,24 @@ export function createStateJournal({
           snapshot.lastEvent == null ? null : snapshot,
         ),
       );
-      if (!isDeepStrictEqual(published.lastEvent, event))
+      const activeBinding = published.certificate.bindings.at(-1);
+      if (
+        !isDeepStrictEqual(published.lastEvent, event) ||
+        (writtenSegment !== undefined &&
+          (activeBinding.filename !== writtenSegment.filename ||
+            activeBinding.digest !== writtenDigest ||
+            activeBinding.length !== writtenSize))
+      )
         throw changedProjection();
       onCertifiedAppend?.(published.certificate);
       await publicationBoundary(runDirectory, "event-appended", published);
-      await writeState(runDirectory, state);
+      await publishCertifiedState(
+        runDirectory,
+        state,
+        published,
+        snapshot.snapshotFile,
+        { writtenSegment },
+      );
       await publicationBoundary(runDirectory, "state-replaced", published);
       await writeProgress(runDirectory, published);
       await publicationBoundary(runDirectory, "progress-replaced", published);
@@ -2306,7 +2466,12 @@ export function createStateJournal({
         throw changedProjection();
       remember(runDirectory, verified);
     } catch (cause) {
-      if (confirmAppend && journalSynced && snapshot.certificate) {
+      if (
+        !privateStorage &&
+        confirmAppend &&
+        journalSynced &&
+        snapshot.certificate
+      ) {
         // Prove the intended event extends the consumed predecessor. If
         // publication was already certified, its bytes must still match.
         const verified = await reloadObservation(runDirectory, snapshot, {
@@ -2321,6 +2486,88 @@ export function createStateJournal({
       }
       if (published) await verifyFailure(runDirectory, published, cause);
       throw cause;
+    } finally {
+      await writtenSegment?.handle.close();
+    }
+  }
+
+  async function publishCertifiedState(
+    directory,
+    state,
+    snapshot,
+    snapshotFile,
+    { replay = false, writtenSegment } = {},
+  ) {
+    const storage = await privateStorageFor(directory);
+    if (storage === null) return writeState(directory, state);
+    if (snapshotFile === undefined) throw changedProjection();
+    await writeState(directory, state, {
+      priorIdentity: snapshotFile?.identity ?? null,
+      priorProof: snapshotFile?.proof,
+      async withPublication(publish) {
+        await onTransitionBoundary(
+          replay ? "replay-snapshot-prepared" : "snapshot-prepared",
+        );
+        await withHeldPrefix(directory, snapshot, storage, publish, {
+          heldSegment: writtenSegment,
+        });
+      },
+    });
+  }
+
+  async function withHeldPrefix(
+    directory,
+    snapshot,
+    storage,
+    operation,
+    { heldSegment, requireComplete = false } = {},
+  ) {
+    return withHeldSegments(
+      directory,
+      snapshot,
+      storage,
+      async (heldSegments) => {
+        await verifyPrefix(directory, snapshot, {
+          exactEndpoint: true,
+          sync: true,
+          heldSegments,
+          requireComplete,
+        });
+        // Publication and retirement can pass these pins to the native effect.
+        // An append uses its already verified writer and keeps the other pins.
+        return operation([...heldSegments.values()]);
+      },
+      heldSegment,
+    );
+  }
+
+  async function withHeldSegments(
+    directory,
+    snapshot,
+    storage,
+    operation,
+    heldSegment,
+  ) {
+    const heldSegments = new Map();
+    try {
+      for (const { filename } of snapshot.certificate.bindings) {
+        const handle =
+          filename === heldSegment?.filename
+            ? heldSegment.handle
+            : await storage.openPublicationWitness(join(directory, filename), {
+                writable: true,
+              });
+        heldSegments.set(filename, handle);
+      }
+      return await operation(heldSegments);
+    } finally {
+      const retired = await Promise.allSettled(
+        [...heldSegments.values()]
+          .filter((handle) => handle !== heldSegment?.handle)
+          .map((handle) => handle.close()),
+      );
+      const failure = retired.find(({ status }) => status === "rejected");
+      if (failure !== undefined) throw failure.reason;
     }
   }
 
@@ -2329,7 +2576,13 @@ export function createStateJournal({
     try {
       snapshot = await removePartialEventTail(runDirectory, snapshot);
       if (snapshot.stateLagged) {
-        await writeState(runDirectory, snapshot.state);
+        await publishCertifiedState(
+          runDirectory,
+          snapshot.state,
+          snapshot,
+          snapshot.snapshotFile,
+          { replay: true },
+        );
       }
 
       await writeProgress(runDirectory, snapshot);
@@ -2341,6 +2594,16 @@ export function createStateJournal({
   }
 
   return Object.freeze({
+    async withProtectedPrefix(directory, snapshot, operation) {
+      const storage = await privateStorageFor(directory);
+      if (storage === null) return operation();
+      return withHeldPrefix(
+        directory,
+        await certifiedSnapshot(directory, snapshot),
+        storage,
+        operation,
+      );
+    },
     async verifyDurablePrefix(
       directory,
       snapshot,

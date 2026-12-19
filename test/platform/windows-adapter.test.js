@@ -230,6 +230,7 @@ test("the native prelude binds each library to its own DLL and type", () => {
     ntdll: { NtClose: ["D", "H"] },
     user32: { GetProcessWindowStation: ["H"] },
     ole32: { CoTaskMemFree: ["V", "H"] },
+    ktmw32: { CommitTransaction: ["B", "H"] },
   });
   // Each signature sits in its own library's entry and binds that DLL.
   assert.match(
@@ -247,6 +248,10 @@ test("the native prelude binds each library to its own DLL and type", () => {
   assert.match(
     prelude,
     /@\{ type = 'AgentRunnerJobHost\.Ole32'; dll = 'ole32\.dll'; signatures = \[ordered\]@\{\s+CoTaskMemFree = @\(\$V, \$H\)\s+\} \}/u,
+  );
+  assert.match(
+    prelude,
+    /dll = \[IO\.Path\]::Combine\(\[Environment\]::SystemDirectory, 'ktmw32\.dll'\); signatures = \[ordered\]@\{\s+CommitTransaction = @\(\$B, \$H\)/u,
   );
   assert.equal(kernel32Prelude(close), nativePrelude({ kernel32: close }));
   // Both hosts share the bootstrap and its exact language-mode refusal.

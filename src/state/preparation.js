@@ -1,10 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
 import { createOwnershipDiagnostic } from "../platform/index.js";
-import { appendDurableLine, readStableText, removeFile } from "./files.js";
+import {
+  appendDurableLine,
+  readStableText,
+  removeFile,
+  statManagedFile,
+} from "./files.js";
 import {
   observeJournalDirectory,
   readJournalSegment,
@@ -38,7 +42,7 @@ function invalid() {
 
 export async function hasPreparationCustody(directory) {
   try {
-    await lstat(join(directory, FILENAME));
+    await statManagedFile(join(directory, FILENAME));
     return true;
   } catch (cause) {
     if (cause?.code === "ENOENT") return false;
