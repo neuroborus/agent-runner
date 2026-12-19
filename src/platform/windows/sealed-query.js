@@ -786,8 +786,10 @@ async function runSealedQuery(
       ...images.filter((image) => image !== stockImage),
     ];
     if (stockImage !== undefined) {
-      // The isolated reparse control needs an empty route entry.
-      if (stockFixture?.mode === "reparse") projection.unshift(stockImage);
+      // Reparse needs an empty route. Sampling must reach the sealed reader
+      // before another projected DLL can refuse verification.
+      if (stockFixture?.mode === "reparse" || stockFixture?.mode === "sample")
+        projection.unshift(stockImage);
       else projection.push(stockImage);
     }
     for (const image of projection) {
