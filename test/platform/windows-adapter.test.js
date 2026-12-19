@@ -526,9 +526,28 @@ test("Windows owned launches refuse without touching injected effects", async (t
   );
   assert.throws(() => windows.ownedArgumentVectorBytes([]), unverifiable);
   await assert.rejects(
-    windows.executeOwnedProcess(process.execPath, [], options),
+    windows.executeOwnedProcess("C:\\tools\\fixture.exe", [], {
+      ...options,
+      cwd: "C:\\work",
+    }),
     unverifiable,
   );
+  const buffered = { cwd: "C:\\work", onProcess: unexpectedEffect };
+  const isolation = { ownershipMode: "native-sandbox-provider" };
+  const { executeOwnedProcess } = createWindowsOwnedProcesses({
+    launch: unexpectedEffect,
+  });
+  for (const request of [
+    { ...buffered, ...isolation },
+    Object.assign(Object.create(isolation), buffered),
+    Object.defineProperty({ ...buffered }, "ownershipMode", {
+      value: isolation.ownershipMode,
+    }),
+  ])
+    await assert.rejects(
+      executeOwnedProcess("C:\\tools\\fixture.exe", [], request),
+      { ...unverifiable, message: /ordinary ownership/u },
+    );
   await assert.rejects(
     windows.withScratchRetirement(
       { onProcess: unexpectedEffect },
@@ -731,6 +750,268 @@ const exitedFrame = line({ type: "exited" });
 const retirementFrame = (receipt) => line({ type: "settled", ...receipt });
 const streamFailure = (cause) => (error) =>
   error.code === "ERR_WINDOWS_PAYLOAD_STREAM" && error.cause === cause;
+
+test("Windows buffered launches bind absolute paths before inspecting arguments", async (t) => {
+  const launch = t.mock.fn();
+  const { executeOwnedProcess } = createWindowsOwnedProcesses({ launch });
+  const file = "C:\\tools\\fixture.exe";
+  const cwd = "\\\\server\\share\\work";
+  const reason = new Error("Already cancelled.");
+  const onProcess = t.mock.fn();
+  const args = [];
+  Object.defineProperty(args, 0, {
+    get: () => assert.fail("Arguments were inspected before path binding."),
+  });
+  for (const [command, directory, field] of [
+    ["git", cwd, "file"],
+    ["C:fixture.exe", cwd, "file"],
+    ['C:\\tools\\bad"name.exe', cwd, "file"],
+    ["\\\\server", cwd, "file"],
+    [file, "relative", "cwd"],
+    [file, 'C:\\bad"name', "cwd"],
+    [file, "\\\\server\\bad*share\\work", "cwd"],
+    [file, "\\\\server\\..\\work", "cwd"],
+    [file, "\\\\?\\C:\\work", "cwd"],
+  ])
+    await assert.rejects(
+      executeOwnedProcess(command, args, { cwd: directory, onProcess }),
+      { name: "TypeError", message: new RegExp("^" + field + " must be") },
+    );
+  await assert.rejects(
+    executeOwnedProcess(file, [], {
+      cwd,
+      onProcess,
+      signal: AbortSignal.abort(reason),
+    }),
+    (error) => error === reason,
+  );
+  await assert.rejects(
+    executeOwnedProcess(file, [], { cwd, onProcess, deadlineNs: "0" }),
+    { code: "ERR_OWNED_PROCESS_DEADLINE" },
+  );
+  assert.equal(launch.mock.callCount(), 0);
+  assert.equal(onProcess.mock.callCount(), 0);
+});
+
+function bufferedJob(t, { monotonicNow, onRelease = () => {} } = {}) {
+  const { connect, sockets } = createFakeConnector();
+  const stopped = Promise.withResolvers();
+  let forceClose;
+  const fake = createFakeJobHost((command, reply, finish) => {
+    if (command === null) {
+      forceClose = finish;
+      reply(line({ type: "ready" }));
+    }
+    if (command === "ready") reply(line(custodyFrame()));
+    if (command === "release") {
+      reply(releasedFrame);
+      onRelease(sockets);
+    }
+    if (command === "stop") stopped.resolve(finish);
+  });
+  let retired;
+  const adapter = createWindowsOwnedProcesses({
+    monotonicNow,
+    async launch(file, args, options) {
+      const job = await launchJobProcess(file, args, {
+        ...options,
+        spawn: fake.spawn,
+        connect,
+      });
+      void job.settled.then(
+        (receipt) => {
+          retired = receipt;
+        },
+        () => {},
+      );
+      return job;
+    },
+  });
+  const controller = new AbortController();
+  let completion;
+  let admission;
+  t.after(async () => {
+    controller.abort();
+    forceClose?.();
+    await completion?.catch(() => {});
+  });
+  return {
+    fake,
+    start(file, args, { onProcess, signal, ...options }) {
+      completion = adapter.executeOwnedProcess(file, args, {
+        env: {},
+        ...options,
+        signal: signal
+          ? AbortSignal.any([signal, controller.signal])
+          : controller.signal,
+        onProcess(pid, proof, gate) {
+          if (pid === null) {
+            assert.equal(proof, undefined);
+            assert.ok(retired);
+            assert.equal(admission.retirement, retired);
+          } else {
+            assert.equal(gate.retirement, null);
+            admission = gate;
+          }
+          return onProcess?.(pid, proof, gate);
+        },
+      });
+      void completion.catch(() => {});
+      return completion;
+    },
+    async settle() {
+      const finish = await Promise.race([
+        stopped.promise,
+        completion.then(() => assert.fail("Expected Job stop.")),
+      ]);
+      for (const output of [sockets.stdout, sockets.stderr])
+        if (!output.destroyed) output.push(null);
+      finish(
+        retirementFrame({
+          ...primaryReceipt({ exitCode: 0x4a4f4221, exitedBeforeStop: false }),
+          resume: fake.commands.includes("release")
+            ? "resumed"
+            : "not-attempted",
+        }),
+      );
+    },
+  };
+}
+
+fakeWindowsTest(
+  "Windows buffered command capacity uses the exact quoted UTF-16 launch",
+  async (t) => {
+    const cwd = process.cwd();
+    const file = "\\\\server\\share\\test tools\\fixture.exe";
+    const suffix = '😀 \\"\\';
+    const prefix = '"' + file + '" "';
+    const quotedSuffix = suffix.slice(0, -3) + '\\\\\\"\\\\"';
+    const fitting = "a".repeat(32_766 - prefix.length - quotedSuffix.length);
+    const tooLong = bufferedJob(t);
+    const register = t.mock.fn(() => false);
+    await assert.rejects(
+      tooLong.start(file, [fitting + "a" + suffix], {
+        cwd,
+        onProcess: register,
+      }),
+      {
+        name: "TypeError",
+        message: "The command line exceeds the Windows limit.",
+      },
+    );
+    assert.equal(tooLong.fake.host, undefined);
+    assert.equal(register.mock.callCount(), 0);
+    const exact = bufferedJob(t);
+    const rejected = assert.rejects(
+      exact.start(file, [fitting + suffix], { onProcess: register }),
+      { code: "ERR_OWNED_PROCESS_FAILED" },
+    );
+    await exact.settle();
+    await rejected;
+    assert.equal(exact.fake.request.file, file);
+    assert.equal(exact.fake.request.cwd, cwd);
+    assert.equal(
+      exact.fake.request.commandLine,
+      prefix + fitting + quotedSuffix,
+    );
+    assert.equal(exact.fake.request.commandLine.length, 32_766);
+    assert.deepEqual(exact.fake.commands, ["ready", "stop"]);
+  },
+);
+
+fakeWindowsTest(
+  "Windows buffered deadline and timeout stop before registration can release",
+  async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    for (const timeout of [false, true]) {
+      let now = 0n;
+      const job = bufferedJob(t, { monotonicNow: () => now });
+      const registered = Promise.withResolvers();
+      const acknowledge = Promise.withResolvers();
+      const cleared = t.mock.fn();
+      const result = job.start("C:\\tools\\fixture.exe", [], {
+        ...(timeout ? { timeout: 20 } : { deadlineNs: "20000000" }),
+        async onProcess(pid, _proof, gate) {
+          if (pid === null) return cleared();
+          registered.resolve(gate);
+          await acknowledge.promise;
+        },
+      });
+      const rejected = assert.rejects(result, {
+        code: timeout ? "ETIMEDOUT" : "ERR_OWNED_PROCESS_DEADLINE",
+      });
+      try {
+        const gate = await Promise.race([registered.promise, result]);
+        assert.equal(gate.canRelease(), true);
+        now = 20_000_000n;
+        if (timeout) {
+          t.mock.timers.tick(20);
+          await job.settle();
+          assert.equal(cleared.mock.callCount(), 0);
+        }
+      } finally {
+        acknowledge.resolve();
+      }
+      if (!timeout) await job.settle();
+      await rejected;
+      assert.equal(cleared.mock.callCount(), 1);
+      assert.deepEqual(job.fake.commands, ["ready", "stop"]);
+    }
+  },
+);
+
+fakeWindowsTest(
+  "Windows buffered overflow counts stdout and stderr together",
+  async (t) => {
+    const job = bufferedJob(t, {
+      onRelease({ stdout, stderr }) {
+        stdout.push(Buffer.from("ab"));
+        stderr.push(Buffer.from("cd"));
+      },
+    });
+    const result = job.start("C:\\tools\\fixture.exe", [], { maxBuffer: 3 });
+    const rejected = assert.rejects(result, {
+      code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
+      stdout: "ab",
+      stderr: "",
+    });
+    await job.settle();
+    await rejected;
+    assert.deepEqual(job.fake.commands, ["ready", "release", "stop"]);
+  },
+);
+
+fakeWindowsTest(
+  "Windows buffered abort preserves its reason and denied registration never releases",
+  async (t) => {
+    const reason = new Error("Stop the buffered fixture.");
+    for (const aborted of [false, true]) {
+      const controller = new AbortController();
+      const job = bufferedJob(t, { onRelease: () => controller.abort(reason) });
+      const calls = [];
+      const result = job.start("C:\\tools\\fixture.exe", [], {
+        signal: controller.signal,
+        onProcess(pid) {
+          calls.push(pid);
+          return aborted;
+        },
+      });
+      const rejected = assert.rejects(
+        result,
+        aborted
+          ? (error) => error === reason
+          : { code: "ERR_OWNED_PROCESS_FAILED", stdout: "", stderr: "" },
+      );
+      await job.settle();
+      await rejected;
+      assert.deepEqual(calls, [custodyFrame().pid, null]);
+      assert.deepEqual(
+        job.fake.commands,
+        aborted ? ["ready", "release", "stop"] : ["ready", "stop"],
+      );
+    }
+  },
+);
 
 function destroyStreams(child) {
   for (const stream of child.stdio) stream?.destroy();
@@ -1604,22 +1885,43 @@ async function nativeFixture(t) {
   const nonce = randomBytes(16).toString("hex");
   const effect = join(fixture, "effect.txt");
   const launches = [];
+  const buffered = [];
+  const env = {
+    SystemRoot: windowsDirectory,
+    WINDIR: windowsDirectory,
+    TEMP: fixture,
+    TMP: fixture,
+  };
+  const argsFor = (payload) => [
+    "-NoProfile",
+    "-NonInteractive",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-EncodedCommand",
+    Buffer.from(payload.join("\n"), "utf16le").toString("base64"),
+  ];
   t.after(async () => {
     for (const child of launches) {
       child.kill();
       destroyStreams(child);
     }
-    const settled = await Promise.allSettled(
-      launches.map((child) => child.ownedCompletion),
-    );
+    const settled = await Promise.allSettled([
+      ...launches.map((child) => child.ownedCompletion),
+      ...buffered.map(({ completion }) => completion),
+    ]);
     // A proven pre-custody refusal has no receipt and retains no containment.
     const uncertain = launches.findIndex(
       (child) => child.ownedContainmentRetained,
     );
-    if (uncertain !== -1)
+    const unproved = buffered.findIndex(({ retirement }) => !retirement);
+    if (uncertain !== -1 || unproved !== -1)
       throw new Error(
         `Windows owned-process fixture ${basename(fixture)} retained because retirement is unproven.`,
-        { cause: settled[uncertain].reason },
+        {
+          cause:
+            settled[uncertain === -1 ? launches.length + unproved : uncertain]
+              .reason,
+        },
       );
     await rm(fixture, { recursive: true, force: true });
   });
@@ -1628,28 +1930,33 @@ async function nativeFixture(t) {
     nonce,
     fixture,
     start(payload, onProcess, { stdio = "ignore", signal } = {}) {
-      const args = [
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-EncodedCommand",
-        Buffer.from(payload.join("\n"), "utf16le").toString("base64"),
-      ];
-      const child = platform.spawnOwnedProcess(file, args, {
+      const child = platform.spawnOwnedProcess(file, argsFor(payload), {
         cwd: fixture,
-        env: {
-          SystemRoot: windowsDirectory,
-          WINDIR: windowsDirectory,
-          TEMP: fixture,
-          TMP: fixture,
-        },
+        env,
         stdio,
         signal,
         onProcess,
       });
       launches.push(child);
       return child;
+    },
+    execute(payload, { onProcess, ...options }) {
+      const entry = { retirement: null };
+      let registration;
+      entry.completion = windows.executeOwnedProcess(file, argsFor(payload), {
+        cwd: fixture,
+        env,
+        timeout: 45_000,
+        ...options,
+        async onProcess(pid, proof, admission) {
+          if (pid !== null) registration = admission;
+          const result = await onProcess(pid, proof, admission);
+          if (pid === null) entry.retirement = registration?.retirement;
+          return result;
+        },
+      });
+      buffered.push(entry);
+      return entry.completion;
     },
   };
 }
@@ -1673,6 +1980,73 @@ function collectOutput(stream) {
   stream.on("data", (chunk) => chunks.push(chunk));
   return once(stream, "end").then(() => Buffer.concat(chunks));
 }
+
+nativeWindowsTest(
+  "owned Windows buffered execution preserves decoded output and exit after retirement",
+  async (t) => {
+    const { execute, nonce } = await nativeFixture(t);
+    const encoding = "utf16le";
+    const stdout = "stdin round trip Ω 😀";
+    const stderr = "stderr " + nonce;
+    const input = Buffer.from(stdout, encoding);
+    for (const exitCode of [0, 23]) {
+      const chunks = [];
+      const calls = [];
+      let owner;
+      let admission;
+      const result = execute(
+        [
+          "$ErrorActionPreference = 'Stop'",
+          "$bytes = [Text.Encoding]::Unicode.GetBytes('" + stderr + "')",
+          "[Console]::OpenStandardError().Write($bytes, 0, $bytes.Length)",
+          "[Console]::OpenStandardInput().CopyTo([Console]::OpenStandardOutput())",
+          "exit " + exitCode,
+        ],
+        {
+          encoding,
+          input,
+          onStdout(chunk) {
+            assert.ok(Buffer.isBuffer(chunk));
+            chunks.push(chunk);
+          },
+          async onProcess(pid, proof, gate) {
+            calls.push(pid);
+            if (pid === null) {
+              assert.equal(proof, undefined);
+              const { retirement } = admission;
+              assert.equal(retirement.activeProcesses, 0);
+              assert.equal(retirement.resume, "resumed");
+              const primary = retirement.members.find(({ id }) => id === 0);
+              assert.equal(primary.pid, owner.pid);
+              assert.equal(primary.exitedBeforeStop, true);
+              assert.equal(primary.exitCode, exitCode);
+              t.diagnostic(
+                "Buffered exit " +
+                  exitCode +
+                  " had verified Job retirement before clear.",
+              );
+              return;
+            }
+            owner = await nativeOwner(pid, proof);
+            assert.equal(gate.retirement, null);
+            admission = gate;
+            assert.equal(gate.canRelease(), true);
+          },
+        },
+      );
+      if (exitCode === 0) assert.deepEqual(await result, { stdout, stderr });
+      else
+        await assert.rejects(result, {
+          code: exitCode,
+          signal: null,
+          stdout,
+          stderr,
+        });
+      assert.deepEqual(Buffer.concat(chunks), input);
+      assert.deepEqual(calls, [owner.pid, null]);
+    }
+  },
+);
 
 nativeWindowsTest(
   "owned Windows streams carry payload bytes in both directions",

@@ -23,6 +23,14 @@ remain in the owning documentation.
   with the original record and other comparisons preserved.
   [Windows sealed queries](docs/architecture/windows-sealed-queries.md)
 
+- **Windows buffers ordinary commands in suspended owned Jobs.**
+  Absolute executable and working directory paths bind before quoting. The
+  adapter preserves byte limits and cancellation while using the existing
+  registration gate and independent retirement proof. A failed drain cannot
+  delay custody clear after verified retirement, and an uncertain settlement
+  keeps the owner. Workflow admission and provider isolation remain closed.
+  [Windows Platform Adapter](docs/architecture/windows-platform.md#windows-owned-process-lifecycle)
+
 - **Seal the manifest-selected stock Git DLL from exclusive creation.**
   Arm NTFS route and link watches before creating the DLL with its final
   owner and protected DACL. After checked writer closure, pin the same

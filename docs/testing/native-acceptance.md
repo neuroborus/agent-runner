@@ -184,57 +184,47 @@ this reviewed source. An unrun case stays NOT_RUN.
 
 ## Windows owned-process acceptance
 
-After the reviewed local commit, the supervising operator records the accepted
-commit SHA and uses an authorized Windows checkout at that exact revision. From
-the checkout root, check the following before running either suite:
+Request the revision-bound `after-current-commit` pause while this step is
+current. After commit verification, match the settled SHA to the completed step
+and use a clean checkout at that exact SHA on the x64 NTFS build 26300 lab.
+Prove own-token cases in the standard local account's normal Winlogon session.
+Session 0 evidence covers only the fixture exercised there.
 
-```bash
+```powershell
 git rev-parse HEAD
 git status --porcelain
 node -p "process.version + ' ' + process.platform + ' ' + process.arch"
 ```
 
-HEAD must equal the recorded SHA and the porcelain output must be empty. Use
-the same Node executable throughout. It must report a `v24` version, `win32` and
-`x64`. Record the processor architecture and OS build with the
-[existing native commands](#windows-process-identity-and-job-object-launcher-acceptance).
-Every processor architecture must be `9` and the OS build must be in
-`SUPPORTED_BOOT_BUILDS`. Withhold acceptance and skip the suites if any
-preflight requirement fails.
+Require the settled SHA, empty porcelain output, and Node `v24` `win32` `x64`.
+Use the same Node throughout. Run the [native preflight](#windows-process-identity-and-job-object-launcher-acceptance).
+Require processor architecture `9` on every processor and build 26300.
+Withhold acceptance if any preflight requirement fails.
 
-Run the two suites directly from the repository root:
+Run the fixture allowlists directly from the checkout root. Each alternative
+in these commands names one required pass.
 
-```bash
-node --test --test-reporter=spec test/platform/windows-adapter.test.js test/platform/windows-job.test.js
+```powershell
+node --test --test-reporter=spec --test-name-pattern='^(?:Windows x64 build 26300 returns repeatable process identities within one boot|Windows stdio arrays select the ignored or piped launch|Windows payload stream failure during registration closes the release gate|Windows output failure during the clear rejects completion after recovery evidence|Windows cancellation during registration awaits late acknowledgement before clearing|Windows stdout failure closes the release gate during registration|Windows release refusal during retirement yields to proven settlement|Windows failed release clears registration and preserves error precedence|Windows registration rejection immediately retires and preserves the original error|Windows launch rejection before custody records only the launcher evidence|Windows host close after release retains containment and leaves the owner|Windows lost release acknowledgement preserves read-only submission evidence|owned Windows streams carry payload bytes in both directions|owned Windows termination does not wait for a paused reader|owned Windows streams end on denied registration and cancellation|owned Windows process exits normally after verified registration|owned Windows registration mismatch or denial never releases|owned Windows termination retires a released tree with descendants|Windows buffered launches bind absolute paths before inspecting arguments|Windows buffered command capacity uses the exact quoted UTF-16 launch|Windows buffered deadline and timeout stop before registration can release|Windows buffered overflow counts stdout and stderr together|Windows buffered abort preserves its reason and denied registration never releases|owned Windows buffered execution preserves decoded output and exit after retirement)$' test/platform/windows-adapter.test.js
+node --test --test-reporter=spec --test-name-pattern='^(?:retirement preserves membership uncertainty and accounts for verified members|custody requires exact identity evidence before any release|a lost release acknowledgement preserves the release attempt|settlement reaches the owner without a stop or unhandled rejection|a Windows Job Object withholds, releases and retires its payload|a Windows Job Object stream launch carries directional payload bytes)$' test/platform/windows-job.test.js
 ```
 
-Required passes include all of the following:
+The identity and Job fixtures require repeatable live identity with distinct
+creation times, no effect before release, and one release with matching
+identity. The directional Job fixture requires exact stdin-to-stdout bytes,
+the stderr nonce, stdin finish before exit, and a settled receipt with primary
+exit code 0. Uncertain settlement retains custody. The direct buffered fixture
+requires exact decoded stdout and stderr in the requested encoding, exact raw
+stdout callback bytes, and a verified Job receipt before clear for both exits.
+The receipt must show zero active members and the registered primary's exact
+exit code. The nonzero result must report that code and the captured output.
 
-- `owned Windows process exits normally after verified registration` and
-  `owned Windows registration mismatch or denial never releases`.
-- Adapter fake-host cases for cancellation during registration, the release
-  gate, release refusal with settlement, and rejected registration.
-- `Windows stdio arrays select the ignored or piped launch`,
-  `Windows payload stream failure during registration closes the release gate`
-  and `Windows output failure during the clear rejects completion after recovery evidence`.
-- `owned Windows streams carry payload bytes in both directions`,
-  `owned Windows termination does not wait for a paused reader` and
-  `owned Windows streams end on denied registration and cancellation`.
-- `owned Windows termination retires a released tree with descendants` and
-  `a Windows Job Object withholds, releases and retires its payload`, including
-  its custody identity checks.
-- `a Windows Job Object stream launch carries directional payload bytes`, with
-  exact stdin-to-stdout bytes, the exact stderr nonce, stdin `finish` before
-  the primary's exit, and a settled receipt whose primary exited with code 0.
-- Adapter and launcher fake-host cases for uncertain retirement.
-- `Windows x64 build 26300 returns repeatable process identities within one boot`.
-
-ACCEPT requires successful preflight, zero failures, and only the intentional
-skips for the launcher, owned-launch and detached admission-channel
-off-Windows-x64 refusals and `non-Windows hosts keep the Linux adapter`. Any
-failure or other skip is REJECT. Report a retained fixture as unproven
-retirement and leave it in place. An unrun procedure is NOT_RUN. Report pass
-or fail without connection data.
+Record the full SHA, host, architecture and build, Node and PowerShell versions,
+token and session evidence, each selected result, exit status, skip counts,
+retirement and cleanup. ACCEPT requires every selected case to appear and pass.
+A missing, skipped, failed or unrun required case blocks acceptance. Retain
+fixtures with unproved retirement. Resume the settled checkpoint only after
+ACCEPT. Bind further review to the affected criterion and exact revision.
 
 ## Windows detached controller acceptance
 

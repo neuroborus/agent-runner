@@ -291,6 +291,35 @@ command is never reported as a non-start. Operator acceptance is the
 
 ## Windows owned-process lifecycle
 
+`executeOwnedProcess` binds the executable and working directory to absolute
+drive or supported UNC paths before rendering the command line. It captures the
+current directory once when omitted. Bare executables, relative paths and
+malformed drive or UNC paths refuse before quoting. The Job request enforces
+32,766 UTF-16 code units excluding the terminator against the exact
+Windows-quoted command line it submits.
+
+The buffered call uses the ordinary piped lifecycle below. It writes the input
+and closes stdin, passes raw stdout chunks to the callback, and counts stdout
+and stderr bytes together before decoding either stream. A nonzero close
+reports the exact exit code and captured output. Overflow, timeout in
+milliseconds, absolute monotonic deadline in nanoseconds, and abort stop the
+owned Job. The earlier deadline governs when both are supplied, and abort
+preserves the request signal's reason after safe settlement. Registration
+acknowledgement gates release. Buffered registration exposes a read-only
+`retirement` getter on its admission handle. It is null until verified Job
+retirement, then exposes the receipt before the existing `onProcess(null)`
+clear, independently of output draining. An uncertain settlement retains custody.
+
+Managed Claude Git metadata and Codex and Claude commit prequeries still
+request ordinary ownership with their request signals and 10, 60 and 10 second
+timeouts respectively. Bare `git` with `-C` refuses until provider-specific
+path binding is available. Effectful commits and the managed Claude stdin and
+streamed stdout turn still request `native-sandbox-provider`. Codex
+`mcp list --json` retains `codex-mcp-discovery` and
+`standalone-codex-mcp-discovery`, its 30-second absolute deadline and its timeout
+signal combined with any request signal. These isolated modes, workflow
+admission, activation and detached dispatch remain closed on Windows.
+
 `spawnOwnedProcess` requires a callable `onProcess` and ordinary ownership if
 a mode is supplied. Standard streams accept `"ignore"`, `"pipe"` or an array
 of exactly three identical entries of either value. Only those options, `cwd`,

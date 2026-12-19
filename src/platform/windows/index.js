@@ -6,7 +6,6 @@ export {
   assertOwnedLaunchAvailable,
   assertOwnedProcessLauncherProtected,
   BUBBLEWRAP_CANDIDATES,
-  executeOwnedProcess,
   inspectOwnedSessionProcesses,
   ownedArgumentCapacity,
   ownedArgumentVectorBytes,
@@ -21,7 +20,11 @@ export {
   verifyScratchExecutable,
   gitPathProbe,
 } from "./unsupported.js";
-export { spawnOwnedProcess, terminateOwnedProcess } from "./owned-process.js";
+export {
+  executeOwnedProcess,
+  spawnOwnedProcess,
+  terminateOwnedProcess,
+} from "./owned-process.js";
 export {
   launchDetachedProcess,
   receiveDetachedDispatch,
