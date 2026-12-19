@@ -34,7 +34,7 @@ function Test-ImageSourceSecurity($Entry) {
     # not let a principal change or remove an existing bound path component.
     $mutating = if ($null -eq $Entry.parent) { 0x500d0150 } else { 0x500d0156 }
     foreach ($ace in $security.DiscretionaryAcl) {
-      if (($ace.AceFlags -band [Security.AccessControl.AceFlags]::InheritOnly) -ne 0) { continue }
+      if (([int]$ace.AceFlags -band [int][Security.AccessControl.AceFlags]::InheritOnly) -ne 0) { continue }
       if ($ace -isnot [Security.AccessControl.CommonAce] -or $ace.IsCallback -or
           $ace.AceQualifier -notin @('AccessAllowed', 'AccessDenied')) { return $false }
       if ($ace.AceQualifier -eq 'AccessAllowed' -and

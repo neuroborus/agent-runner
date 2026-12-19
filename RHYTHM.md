@@ -5,6 +5,17 @@ sections are added immediately below this introduction. Entries describe the
 resulting behavior, rationale, and important consequences; current contracts
 remain in the owning documentation.
 
+## 2026-12-19
+
+- **Windows sealed queries accept protected stock Git imports with hard links.**
+  Stock Git installations can link required sibling DLLs. Only the
+  machine-registered executable and its recursively selected imports use
+  the held multiple-link policy after owner and DACL checks on each source
+  and its canonical ancestry. Exact identity, positive and stable link
+  counts, held-byte digest rechecks, and checked retirement still apply.
+  Integer flag tests preserve the inherit-only ACE filter on PowerShell 5.1.
+  [Windows sealed queries](docs/architecture/windows-sealed-queries.md)
+
 ## 2026-12-18
 
 - **Restricted Windows query payloads launch detached from the console.**

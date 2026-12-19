@@ -176,13 +176,15 @@ export async function collectQueryImages(
   const images = new Map();
   let remainingBytes = IMAGE_LIMIT;
 
-  async function collect(name, links = "single") {
+  async function collect(name) {
     if (images.size >= MAX_IMAGES) throw invalidImage();
     const file = await directory.openFile(name);
     if (!probe) await file.proveProtectedImageSource();
+    // Stock Git images can have installation hard links. The held canonical
+    // source still verifies its count, identity and bytes.
     const { bytes, stats } = await file.read({
       maxBytes: remainingBytes,
-      links,
+      links: probe ? "single" : "any",
     });
     if (stats.nlink === 0n) throw invalidImage();
     remainingBytes -= bytes.length;
@@ -206,9 +208,7 @@ export async function collectQueryImages(
   }
 
   const basename = win32.basename(source);
-  // Stock Git's registered executable has installation hard links. The
-  // held canonical source still verifies its count, identity and bytes.
-  await collect(basename, probe ? "single" : "any");
+  await collect(basename);
   return {
     sourceDirectory: win32.dirname(source),
     system32,

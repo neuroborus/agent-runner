@@ -25,12 +25,14 @@ directory and checks its ancestry against the same exclusions before
 reading any image. It verifies ownership and checks the DACL of each held
 stock image and its canonical ancestors for untrusted modification rights,
 then repeats those checks through retirement. It preserves the UCRT64 relative
-layout in the projection. It reads the x64 PE import tables, copies required sibling images
-by held handles, verifies the copied digests, and rechecks the original images
-after retirement. The registered native Git executable can have multiple
-NTFS links. Its held source verifies the link count as well as identity and
-bytes. The projected copy, sibling DLLs, and probe Node image each require
-one link. System DLLs use the inbox loader and existing permissions.
+layout in the projection. The adapter reads the x64 PE import tables and
+recursively selects required sibling images. The registered executable and
+those imports can have multiple NTFS links after each held source and its
+ancestors pass the protection proof. Held-handle reads require exact identity
+and a positive, stable link count. The adapter verifies the projected digests
+and rechecks the original held bytes after Job retirement. Live repository
+inputs, projected copies, and diagnostic probe images each require one link.
+System DLLs use the inbox loader and existing permissions.
 The adapter refuses dependencies it cannot establish and leaves installation
 and system ACLs intact.
 
