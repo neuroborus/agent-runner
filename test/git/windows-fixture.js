@@ -1,33 +1,35 @@
 import assert from "node:assert/strict";
 import childProcess, { execFile } from "node:child_process";
 import { realpathSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
-import { tmpdir } from "node:os";
 import { win32 } from "node:path";
 import { promisify } from "node:util";
 
 import { createGitService } from "../../src/git/index.js";
 import { workspaceInspection } from "../../src/platform/index.js";
 import { observeNativeHost, within } from "../support/windows/index.js";
+import {
+  createWindowsQueryFixture,
+  retainUnsettledQueryFixture,
+} from "../support/windows/query-fixture.js";
 
 const executeFile = promisify(execFile);
 export const windowsX64 =
   process.platform === "win32" && process.arch === "x64";
 
 export async function createWindowsGitFixture(t) {
-  const root = await mkdtemp(
-    win32.join(realpathSync.native(tmpdir()), "agent-runner-git-"),
-  );
+  const { path: root, cleanup } =
+    await createWindowsQueryFixture("agent-runner-git-");
   const hosts = [];
   t.after(async () => {
     try {
       for (const host of hosts) await host.ensureClosed();
     } catch (error) {
-      t.diagnostic(`Retained fixture with unverified retirement: ${root}`);
+      t.diagnostic("Retained fixture with unverified retirement.");
       throw error;
     }
-    await rm(root, { force: true, recursive: true });
+    await cleanup();
   });
   const gitBinary = realpathSync.native(
     process.env.AGENT_RUNNER_TEST_GIT_FOR_WINDOWS ??
@@ -67,69 +69,91 @@ export async function createWindowsGitFixture(t) {
       })
     ).stdout.trim();
   assert.equal(await git("--version"), "git version 2.56.1.windows.2");
-  const repositoryPath = win32.join(root, "repository");
-  await git(
-    "init",
-    "-q",
-    "--template=",
-    "-b",
-    "main",
-    "--object-format=sha1",
-    "--ref-format=files",
-    repositoryPath,
-  );
-  await git("-C", repositoryPath, "config", "--local", "core.autocrlf", "true");
-  await git(
-    "-C",
-    repositoryPath,
-    "config",
-    "--local",
-    "core.filemode",
-    "false",
-  );
-  await git(
-    "-C",
-    repositoryPath,
-    "config",
-    "--local",
-    "core.ignorecase",
-    "true",
-  );
-  await git(
-    "-C",
-    repositoryPath,
-    "config",
-    "--local",
-    "core.symlinks",
-    "false",
-  );
-  await writeFile(win32.join(repositoryPath, "tracked.txt"), "initial\r\n");
-  await git("-C", repositoryPath, "add", "tracked.txt");
-  await git(
-    "-C",
-    repositoryPath,
-    "-c",
-    "user.name=Fixture User",
-    "-c",
-    "user.email=fixture@example.com",
-    "commit",
-    "-qm",
+  async function createRepository(name, subject) {
+    const repositoryPath = win32.join(root, name);
+    await git(
+      "init",
+      "-q",
+      "--template=",
+      "-b",
+      "main",
+      "--object-format=sha1",
+      "--ref-format=files",
+      repositoryPath,
+    );
+    await git(
+      "-C",
+      repositoryPath,
+      "config",
+      "--local",
+      "core.autocrlf",
+      "true",
+    );
+    await git(
+      "-C",
+      repositoryPath,
+      "config",
+      "--local",
+      "core.filemode",
+      "false",
+    );
+    await git(
+      "-C",
+      repositoryPath,
+      "config",
+      "--local",
+      "core.ignorecase",
+      "true",
+    );
+    await git(
+      "-C",
+      repositoryPath,
+      "config",
+      "--local",
+      "core.symlinks",
+      "false",
+    );
+    await writeFile(win32.join(repositoryPath, "tracked.txt"), "initial\r\n");
+    await git("-C", repositoryPath, "add", "tracked.txt");
+    await git(
+      "-C",
+      repositoryPath,
+      "-c",
+      "user.name=Fixture User",
+      "-c",
+      "user.email=fixture@example.com",
+      "commit",
+      "-qm",
+      subject,
+    );
+    return repositoryPath;
+  }
+  const repositoryPath = await createRepository(
+    "repository",
     "Initial subject",
   );
 
-  // A selected observation can launch the Platform filesystem host only.
-  async function observe(action, beforeRequest = () => {}) {
+  // Filesystem anchors and restricted jobs both use the bound Platform host.
+  async function observe(
+    action,
+    beforeRequest = () => {},
+    beforeSpawn = () => {},
+  ) {
     const first = hosts.length;
     const spawn = childProcess.spawn;
     const mock = t.mock.method(childProcess, "spawn", (file, ...args) => {
+      beforeSpawn();
       assert.match(win32.basename(file), /^powershell\.exe$/iu);
       const child = spawn(file, ...args);
       hosts.push(observeNativeHost(child));
       const write = child.stdin.write.bind(child.stdin);
-      let bootstrap = true;
       child.stdin.write = (frame, ...rest) => {
-        if (bootstrap) bootstrap = false;
-        else beforeRequest(JSON.parse(frame));
+        if (typeof frame === "string") {
+          // The custody host receives its script and initial request together.
+          const [first, second] = frame.split("\n", 2);
+          const request = first.startsWith("{") ? first : second;
+          if (request?.startsWith("{")) beforeRequest(JSON.parse(request));
+        }
         return write(frame, ...rest);
       };
       return child;
@@ -137,15 +161,18 @@ export async function createWindowsGitFixture(t) {
     syncBuiltinESMExports();
     try {
       return await action();
+    } catch (cause) {
+      retainUnsettledQueryFixture(cause);
+      throw cause;
     } finally {
       mock.mock.restore();
       syncBuiltinESMExports();
       for (const host of hosts.slice(first)) {
         assert.ok(
           host.child.exitCode !== null || host.child.signalCode !== null,
-          "The anchor host must retire before the observation settles.",
+          "The native host must retire before the observation settles.",
         );
-        await within(host.closed, 5000, "The anchor host pipes did not close.");
+        await within(host.closed, 5000, "The native host pipes did not close.");
       }
     }
   }
@@ -155,6 +182,8 @@ export async function createWindowsGitFixture(t) {
     root,
     repositoryPath,
     git,
+    gitBinary,
+    createRepository,
     observe,
     service: createGitService({
       env,

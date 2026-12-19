@@ -100,10 +100,11 @@ export async function inspectCommitWorkspace({
 export async function inspectCommitPlanPosition({
   git,
   projectPath,
+  taskPath,
   baseline,
   step,
 }) {
-  const observed = await git.inspectHead({ projectPath });
+  const observed = await git.inspectHead({ projectPath, taskPath });
   if (observed.head === baseline.head && observed.subject !== step.subject)
     return null;
   const snapshot = await git.snapshot({

@@ -4,8 +4,11 @@ import { createHash } from "node:crypto";
 import {
   appendFileSync,
   linkSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
+  readdirSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -22,6 +25,7 @@ import {
   decodeNameQuery,
   decodeObservation,
   openWindowsFilesystem,
+  openWindowsQueryFilesystem,
   parseAnchorPath,
 } from "../../src/platform/windows/filesystem.js";
 import {
@@ -31,6 +35,21 @@ import {
   spawnFilesystemHost,
   startWindowsFilesystemHost,
 } from "../../src/platform/windows/filesystem-host.js";
+import {
+  kernel32Prelude,
+  nativePrelude,
+} from "../../src/platform/windows/process-facts/index.js";
+import {
+  QUERY_DUPLICATE_SCRIPT,
+  QUERY_DUPLICATE_SIGNATURE,
+} from "../../src/platform/windows/query-custody-host.js";
+import { queryEntryBinding } from "../../src/platform/windows/query-file-binding.js";
+import { PACKAGE_BATCH_SCRIPT } from "../../src/platform/windows/query-package-batch.js";
+import {
+  QUERY_WITNESS_CUSTODY_SCRIPT,
+  QUERY_WITNESS_CUSTODY_SIGNATURES,
+} from "../../src/platform/windows/query-package-fences.js";
+import { PACKAGE_GUARD_SCRIPT } from "../../src/platform/windows/query-package-guards.js";
 import {
   createFakeFilesystemHost,
   line,
@@ -42,8 +61,13 @@ import {
   runFixtureScript,
   within,
 } from "../support/windows/index.js";
+import {
+  createWindowsQueryFixture,
+  withWindowsQueryFixture,
+} from "../support/windows/query-fixture.js";
 
 const windowsX64 = process.platform === "win32" && process.arch === "x64";
+const witnessProfile = "runnerquery" + "0".repeat(32);
 const FRAME_LIMIT = 256 * 1024;
 const REQUEST_LIMIT = 262_144;
 
@@ -1494,6 +1518,160 @@ const renameRefused = (error) =>
   ["EACCES", "EBUSY", "EPERM"].includes(error?.code);
 
 test(
+  "Windows package slices stop before another open and retire refused listing groups",
+  {
+    skip: !windowsX64,
+  },
+  async () => {
+    const script = String.raw`
+param($Reader, $Writer, $Encoding, $State)
+Set-StrictMode -Version 2.0
+$Zero = [IntPtr]::Zero
+$Invariant = [Globalization.CultureInfo]::InvariantCulture
+$FrameLimit = 262144
+$Listings = [Collections.Generic.Dictionary[long, object]]::new()
+$PackageGuardState = @{ root = [long]1; collecting = $true; coverage = $null }
+$PackageOwnedEventIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+$PackageForeignIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+$PackageVolumeEventIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+$probe = @{ opens = 0; closes = 0; started = 0; fail = $true; lines = [Collections.Generic.List[string]]::new() }
+${PACKAGE_BATCH_SCRIPT}
+function Get-Anchor($Id, $Kind) { return @{ chain = @(@{ path = 'C:\parent' }) } }
+function Get-Leaf($Anchor) { return $Anchor.chain[0] }
+function Assert-Component($Name) { if ($Name -notin @('one', 'two')) { throw 'Unexpected name.' } }
+function Join-Component($Parent, $Name) { return "$Parent\$Name" }
+function Test-Same($Left, $Right) { return $Left -ceq $Right }
+function Send-Line($Json) { $probe.lines.Add($Json) }
+function Format-PackageRetirement($Failure) { return '' }
+function Send-PackageNativeRefusal($Id, $Reason, $Stage, $Status, $CloseStatus, $Retirement) {
+  Send-Line "$Reason/$Stage/$Status"
+}
+function Open-Entry($Parent, $Name, $Path, $Directory, $ShareDelete, $Acquired) {
+  $probe.opens += 1
+  if ($Name -cne 'one') { throw 'Cancellation allowed a second open.' }
+  $Acquired.Add(@{ handle = [IntPtr]1 })
+  $PackageInput.buffer[0] = [char]33
+  $read = [Threading.Tasks.TaskCompletionSource[int]]::new()
+  $read.SetResult(1)
+  $PackageInput.read = $read.Task
+  return @{ kind = 'file'; fileId = '00000000000000000000000000000001'; links = '1' }
+}
+function Invoke-Native($Name, $Handle) {
+  if ($Name -ne 'CloseHandle' -or $Handle -ne [IntPtr]1) { throw 'Unexpected close.' }
+  $probe.closes += 1
+  return ,@(1, 0)
+}
+$PackageInput.clock = [Diagnostics.Stopwatch]::StartNew()
+$PackageInput.budget = 10000
+Bind-PackageChildren @{
+  id = 1; parent = [long]1
+  members = [string[]]@('one', 'file', '00000000000000000000000000000001',
+    'two', 'file', '00000000000000000000000000000002')
+}
+if ($probe.opens -ne 1 -or $probe.closes -ne 1 -or
+    $probe.lines.Count -ne 1 -or (ConvertFrom-Json $probe.lines[0]).reason -cne 'package-deadline') {
+  throw 'Canceled binding did not retire before refusing.'
+}
+
+function Close-ListingCursor($Cursor, $Checked) {
+  if (-not $Checked) { throw 'Expected a checked cursor close.' }
+  $probe.closes += 1
+  $null = $Listings.Remove($Cursor)
+}
+function Start-Listing($Request, $Batch) {
+  $probe.started += 1
+  if ($probe.fail -and $Request.anchor -eq 2) {
+    Send-PackageListingRefusal $Request.id 'package-list' 'query-package-list-reopen' 5
+    return
+  }
+  $Listings.Add($Request.anchor, @{ anchor = $Request.anchor; package = $true; retiring = $false })
+  $Batch.pages.Add('{}')
+}
+$PackageInput.clock = [Diagnostics.Stopwatch]::StartNew()
+$PackageInput.cancelled = $false
+$PackageBindings.Add([long]2, @{})
+$listing = @{ id = 2; members = [string[]]@('1', '', '2', '') }
+Send-PackageListings $listing
+if ($probe.started -ne 2 -or $probe.closes -ne 2 -or $Listings.Count -ne 0 -or
+    $probe.lines[1] -cne 'package-list/query-package-list-reopen/5') {
+  throw 'Later-parent refusal lost the primary failure or left a live cursor.'
+}
+$probe.fail = $false
+Send-PackageListings $listing
+if ($Listings.Count -ne 2 -or (ConvertFrom-Json $probe.lines[2]).type -cne 'package-pages') {
+  throw 'Next verification could not restart the group.'
+}
+$null = Close-PackageListings
+if ($Listings.Count -ne 0 -or $probe.closes -ne 4) { throw 'Cursor teardown was not checked.' }
+$State.code = 0
+`;
+    assert.equal(await runFixtureScript(observeNativeHost, script), 0);
+  },
+);
+
+test(
+  "Windows package enumeration retains a pending buffer after a wait fault",
+  { skip: !windowsX64 },
+  async () => {
+    const script = String.raw`
+param($Reader, $Writer, $Encoding, $State)
+Set-StrictMode -Version 2.0
+$Zero = [IntPtr]::Zero
+$Marshal = [Runtime.InteropServices.Marshal]
+$probe = @{ stage = 'poll' }
+${PACKAGE_BATCH_SCRIPT}
+function Read-UInt32([IntPtr]$Pointer, [int]$Offset) {
+  return [uint32]([long]$Marshal::ReadInt32($Pointer, $Offset) -band 0xFFFFFFFFL)
+}
+function Invoke-Native($Name, $Handle, $Argument) {
+  if ($Handle -ne $listing.handle) { throw 'Unexpected listing handle.' }
+  if ($probe.stage -eq 'poll' -and $Name -eq 'WaitForSingleObject') {
+    throw [IO.IOException]::new('Synthetic enumeration wait fault.')
+  }
+  if ($Name -eq 'CancelIoEx' -and $Argument -eq $Zero) { return ,@(1, 0) }
+  if ($Name -ne 'WaitForSingleObject' -or $Argument -ne 100) {
+    throw 'Unexpected listing retirement call.'
+  }
+  if ($probe.stage -eq 'pending') { return ,@(258, 0) }
+  # Stand in for the kernel writing completion into the still-owned buffer.
+  $Marshal::WriteInt64($listing.pending, 0, 0xC0000120L)
+  return ,@(0, 0)
+}
+$io = $Marshal::AllocHGlobal(16)
+$original = $io
+$listing = @{ handle = [IntPtr]1; pending = $Zero }
+try {
+  $Marshal::WriteInt64($io, 0, 0x103)
+  $PackageInput.clock = [Diagnostics.Stopwatch]::StartNew()
+  $PackageInput.budget = 10000
+  try {
+    $null = Wait-PackageListing $listing ([ref]$io)
+    throw 'Enumeration wait did not fault.'
+  } catch [IO.IOException] {}
+  if ($io -ne $Zero -or $listing.pending -ne $original) {
+    throw 'Faulted enumeration lost cursor ownership.'
+  }
+  $probe.stage = 'pending'
+  if ((Stop-PackageListing $listing) -ne 258 -or $listing.pending -ne $original) {
+    throw 'Unsettled enumeration released its buffer.'
+  }
+  $probe.stage = 'settled'
+  if ($null -ne (Stop-PackageListing $listing) -or $listing.pending -ne $Zero) {
+    throw 'Completed cancellation did not release its buffer.'
+  }
+  $State.code = 0
+} finally {
+  if ($io -ne $Zero) { $Marshal::FreeHGlobal($io) }
+  if ($listing.pending -ne $Zero -and $listing.pending -ne $io) {
+    $Marshal::FreeHGlobal($listing.pending)
+  }
+}
+`;
+    assert.equal(await runFixtureScript(observeNativeHost, script), 0);
+  },
+);
+
+test(
   "Windows native name queries refuse incomplete and failed results",
   { skip: !windowsX64 },
   async () => {
@@ -1738,10 +1916,12 @@ $State.code = 0
 // Removes the fixture only after every spawned host's retirement is
 // verified, including hosts whose startup rejected; otherwise it is kept and
 // reported.
-async function withAnchorFixture(t, run) {
-  const root = mkdtempSync(
-    win32.join(realpathSync.native(tmpdir()), "agent-runner-anchors-"),
-  );
+async function withAnchorFixture(t, run, qualifiedFixture) {
+  const root =
+    qualifiedFixture?.path ??
+    mkdtempSync(
+      win32.join(realpathSync.native(tmpdir()), "agent-runner-anchors-"),
+    );
   const hosts = [];
   const sessions = [];
   const observe = (child) => {
@@ -1749,8 +1929,9 @@ async function withAnchorFixture(t, run) {
     hosts.push(host);
     return host;
   };
-  const start = async ({ beforeRequest, ...options } = {}) => {
-    const filesystem = await openWindowsFilesystem({
+  const start = async ({ beforeRequest, query = false, ...options } = {}) => {
+    const open = query ? openWindowsQueryFilesystem : openWindowsFilesystem;
+    const filesystem = await open({
       ...options,
       spawn: (...args) => {
         const { child } = observe(spawnChild(...args));
@@ -1777,6 +1958,7 @@ async function withAnchorFixture(t, run) {
       start,
       assignDosName: (file, shortName) =>
         assignDosName(observe, file, shortName),
+      runScript: (script, input) => runFixtureScript(observe, script, input),
       raw: (input, continueListing) =>
         exchangeRaw(
           input,
@@ -1789,7 +1971,9 @@ async function withAnchorFixture(t, run) {
   } finally {
     let verified = true;
     for (const filesystem of sessions) {
-      await filesystem.close().catch(() => {});
+      await filesystem.close().catch(() => {
+        if (qualifiedFixture) verified = false;
+      });
       if (!(await filesystem.retired).verified) verified = false;
     }
     for (const host of hosts) {
@@ -1799,13 +1983,103 @@ async function withAnchorFixture(t, run) {
         verified = false;
       }
     }
-    if (verified)
-      rmSync(win32.toNamespacedPath(root), { recursive: true, force: true });
-    else {
+    if (!verified) {
       t.diagnostic(`Retained fixture with unverified retirement: ${root}`);
       if (completed) assert.fail("Host retirement was not verified.");
+    } else if (qualifiedFixture) {
+      // The enclosing qualification session closes before the cleanup hook.
+      t.after(() => qualifiedFixture.cleanup());
+    } else {
+      rmSync(win32.toNamespacedPath(root), { recursive: true, force: true });
     }
   }
+}
+
+const CUSTODY_DUPLICATE_SCRIPT = String.raw`
+param($Reader, $Writer, $Encoding, $State)
+$Marshal = [Runtime.InteropServices.Marshal]
+$Zero = [IntPtr]::Zero
+${kernel32Prelude({
+  CreateFileW: ["H", "H", "D", "D", "H", "D", "D", "H"],
+  CloseHandle: ["B", "H"],
+  OpenProcess: ["H", "D", "B", "D"],
+  GetProcessTimes: ["B", "H", "H", "H", "H", "H"],
+  DuplicateHandle: QUERY_DUPLICATE_SIGNATURE,
+})}
+function Stop-NativeProfile($Stage, $Status) { throw 'DuplicateHandle failed.' }
+${QUERY_DUPLICATE_SCRIPT}
+$request = ConvertFrom-Json ($Reader.ReadLine())
+$file = $Marshal::StringToHGlobalUni('\\?\' + $request.path)
+try {
+  if ($request.target -eq 0) {
+    $probe = Invoke-Native CreateFileW $file 0x10000 7 $Zero 3 0x02200000 $Zero
+    if ($probe[0] -eq [IntPtr](-1)) {
+      if ($probe[1] -eq 32) { $State.code = 32 }
+    } else {
+      Close-Native $probe[0]
+      $State.code = 0
+    }
+    return
+  }
+  $original = (Invoke-Native CreateFileW $file 0x10081 3 $Zero 3 0x02200000 $Zero)[0]
+  if ($original -eq [IntPtr](-1)) { throw 'Original fixture handle is unavailable.' }
+  $target = $Zero
+  $out = $Marshal::AllocHGlobal(32)
+  try {
+    $target = (Invoke-Native OpenProcess 0x1040 0 $request.target)[0]
+    if ($target -eq $Zero) { throw 'Fixture filesystem host is unavailable.' }
+    $times = Invoke-Native GetProcessTimes $target $out ([IntPtr]::Add($out, 8)) ([IntPtr]::Add($out, 16)) ([IntPtr]::Add($out, 24))
+    if ($times[0] -eq 0 -or $Marshal::ReadInt64($out) -ne [long]$request.startTicks) {
+      throw 'Fixture filesystem host generation changed.'
+    }
+    $duplicate = Copy-QueryPackageHandle $original $target $out
+  } finally {
+    if ($target -ne $Zero) { Close-Native $target }
+    $Marshal::FreeHGlobal($out)
+    if ((Invoke-Native CloseHandle $original)[0] -eq 0) { throw 'Fixture original did not close.' }
+  }
+  $receipt = [IO.File]::Open($request.receipt, [IO.FileMode]::CreateNew)
+  try {
+    $bytes = $Encoding.GetBytes($duplicate)
+    $receipt.Write($bytes, 0, $bytes.Length)
+  } finally { $receipt.Dispose() }
+  $State.code = 0
+} finally { $Marshal::FreeHGlobal($file) }
+`;
+
+async function bindFixturePackage(
+  filesystem,
+  parent,
+  ownedPath,
+  receipt,
+  runScript,
+) {
+  const ordinary = await parent.openDirectory(witnessProfile);
+  let stat;
+  try {
+    stat = await ordinary.stat();
+  } finally {
+    await ordinary.close();
+  }
+  const binding = queryEntryBinding({
+    path: ownedPath,
+    kind: "directory",
+    stat,
+  });
+  const generation = await filesystem.generation();
+  const run = (target) =>
+    runScript(
+      CUSTODY_DUPLICATE_SCRIPT,
+      line({
+        path: ownedPath,
+        receipt,
+        target,
+        startTicks: generation.startTicks,
+      }),
+    );
+  assert.equal(await run(generation.pid), 0);
+  await filesystem.bindOwnedPackage(readFileSync(receipt, "utf8"), binding);
+  return { binding, probeDelete: () => run(0) };
 }
 
 test(
@@ -2000,7 +2274,7 @@ test(
 );
 
 test("Windows anchors detect a rebound name", { skip: !windowsX64 }, (t) =>
-  withAnchorFixture(t, async ({ root, path, start }) => {
+  withAnchorFixture(t, async ({ root, path, start, runScript }) => {
     writeFileSync(path("notes.txt"), "notes");
     const filesystem = await start();
     const base = await filesystem.openDirectory(root);
@@ -2019,6 +2293,549 @@ test("Windows anchors detect a rebound name", { skip: !windowsX64 }, (t) =>
     assert.throws(
       () => renameSync(path("notes.txt"), path("renamed.txt")),
       renameRefused,
+    );
+
+    await filesystem.close();
+    await second.close();
+
+    // The pinned ancestry and the watches allow disjoint and confined activity.
+    mkdirSync(path("parent", "packages"), { recursive: true });
+    mkdirSync(path("parent", "packages", witnessProfile));
+    const guardedName = path("parent", "packages", "entry");
+    const movedName = path("parent", "packages", "moved-entry");
+    writeFileSync(guardedName, "original");
+    const requests = [];
+    const query = await start({
+      query: true,
+      beforeRequest: (type) => requests.push(type),
+    });
+    const guarded = await query.openDirectory(path("parent", "packages"));
+    const phase = () => 10_000;
+    await bindFixturePackage(
+      query,
+      guarded,
+      path("parent", "packages", witnessProfile),
+      path("duplicate.txt"),
+      runScript,
+    );
+    await guarded.guardPackageAncestry(
+      phase,
+      await guarded.openOwnedPackage(witnessProfile, phase),
+    );
+    assert.throws(
+      () => renameSync(path("parent"), path("moved-parent")),
+      renameRefused,
+    );
+    await guarded.listPackages(
+      [guarded],
+      phase,
+      () => {},
+      () => {},
+    );
+    await query.verifyPackageGuards(phase);
+    requests.length = 0;
+    writeFileSync(path("parent", "unrelated"), "unrelated");
+    appendFileSync(guardedName, " updated");
+    writeFileSync(
+      path("parent", "packages", witnessProfile, "new"),
+      "confined",
+    );
+    await query.verifyPackageGuards(phase);
+    assert.deepEqual(requests, ["package-guards"]);
+
+    // Rename and restore after the last successful check. Terminal
+    // cancellation must observe the actual completion and retire cleanly.
+    renameSync(guardedName, movedName);
+    renameSync(movedName, guardedName);
+    await assert.rejects(query.finishPackageGuards(phase), {
+      code: "ERR_WINDOWS_FILESYSTEM_ANCHOR",
+      reason: "package-break",
+      stage: "query-package-guard-complete",
+      nativeStatus: 0,
+    });
+    await query.close();
+    assert.deepEqual(await query.retired, { verified: true });
+    renameSync(path("parent"), path("moved-parent"));
+    renameSync(path("moved-parent"), path("parent"));
+  }),
+);
+
+const REPARSE_TOGGLE_SCRIPT = String.raw`
+param($Reader, $Writer, $Encoding, $State)
+Set-StrictMode -Version 2.0
+$Marshal = [Runtime.InteropServices.Marshal]
+$Zero = [IntPtr]::Zero
+${kernel32Prelude({
+  CloseHandle: ["B", "H"],
+  CreateFileW: ["H", "H", "D", "D", "H", "D", "D", "H"],
+  DeviceIoControl: ["B", "H", "D", "H", "D", "H", "D", "H", "H"],
+  GetFileInformationByHandleEx: ["B", "H", "D", "H", "D"],
+})}
+function Open-TestDirectory($Name, [uint32]$Access) {
+  $text = $Marshal::StringToHGlobalUni($Name)
+  try { return (Invoke-Native CreateFileW $text $Access 7 $Zero 3 0x2200000 $Zero)[0] }
+  finally { $Marshal::FreeHGlobal($text) }
+}
+$template = Open-TestDirectory ($Reader.ReadLine()) 0
+$directory = Open-TestDirectory ($Reader.ReadLine()) 0x40000000
+$data = $Marshal::AllocHGlobal(16384)
+$count = $Marshal::AllocHGlobal(4)
+$attributes = $Marshal::AllocHGlobal(8)
+try {
+  if ($template -eq [IntPtr](-1) -or $directory -eq [IntPtr](-1)) { $State.code = 3; return }
+  $read = Invoke-Native DeviceIoControl $template 0x900A8 $Zero 0 $data 16384 $count $Zero
+  if ($read[0] -eq 0) { $State.code = 4; return }
+  $length = $Marshal::ReadInt32($count)
+  $set = Invoke-Native DeviceIoControl $directory 0x900A4 $data $length $Zero 0 $count $Zero
+  if ($set[0] -eq 0) { $State.code = 5; return }
+  try {
+    $read = Invoke-Native GetFileInformationByHandleEx $directory 9 $attributes 8
+    $changed = $read[0] -ne 0 -and ($Marshal::ReadInt32($attributes) -band 0x400) -ne 0
+  } finally {
+    $Marshal::WriteInt32($data, 4, 0)
+    $removed = Invoke-Native DeviceIoControl $directory 0x900AC $data 8 $Zero 0 $count $Zero
+  }
+  $read = Invoke-Native GetFileInformationByHandleEx $directory 9 $attributes 8
+  if (-not $changed -or $removed[0] -eq 0 -or $read[0] -eq 0 -or
+      ($Marshal::ReadInt32($attributes) -band 0x400) -ne 0) { $State.code = 6; return }
+  $State.code = 0
+} finally {
+  if ($template -ne [IntPtr](-1)) { Close-Native $template }
+  if ($directory -ne [IntPtr](-1)) { Close-Native $directory }
+  $Marshal::FreeHGlobal($attributes)
+  $Marshal::FreeHGlobal($count)
+  $Marshal::FreeHGlobal($data)
+}
+`;
+
+test(
+  "Windows package retirement refuses reparse metadata set and restored on the held Packages root",
+  { skip: !windowsX64 },
+  (t) =>
+    withAnchorFixture(t, async ({ path, start, runScript }) => {
+      mkdirSync(path("packages"));
+      mkdirSync(path("target"));
+      symlinkSync(path("target"), path("template"), "junction");
+      const query = await start({ query: true });
+      const root = await query.openDirectory(path("packages"));
+      const phase = () => 10_000;
+      await root.guardPackageAncestry(phase);
+      await query.verifyPackageGuards(phase);
+      const template = win32.toNamespacedPath(path("template"));
+      const packages = win32.toNamespacedPath(path("packages"));
+      assert.equal(
+        await runScript(
+          REPARSE_TOGGLE_SCRIPT,
+          template + "\n" + packages + "\n",
+        ),
+        0,
+        "The held root must become a junction and then an ordinary directory again.",
+      );
+      await query.verify();
+      await assert.rejects(query.finishPackageGuards(phase), {
+        code: "ERR_WINDOWS_FILESYSTEM_ANCHOR",
+        reason: "package-break",
+        stage: "query-package-guard-complete",
+        nativeStatus: 0,
+      });
+      await query.close();
+      assert.deepEqual(await query.retired, { verified: true });
+    }),
+);
+
+test(
+  "Windows package retirement requires a terminal record even when cancellation settles a rearm",
+  { skip: !windowsX64 },
+  async () => {
+    const script = String.raw`
+param($Reader, $Writer, $Encoding, $State)
+Set-StrictMode -Version 2.0
+$Marshal = [Runtime.InteropServices.Marshal]
+$Zero = [IntPtr]::Zero
+${PACKAGE_GUARD_SCRIPT}
+
+$probe = @{ rearmed = $false; cancelled = $false; retired = 0; bufferedStatus = 1022 }
+$PackageGuardState.owned = [long]2
+function Get-Anchor($Id, $Kind) { return @{ parent = @{}; name = '${witnessProfile}' } }
+function Get-Leaf($Anchor) { return $Anchor }
+function Test-PackageWatchBinding {}
+function New-PackageWatchWitness($Parent, $Name) { return @{ name = $Name } }
+function Test-PackageWatchCompletion($Guard, $Result) {
+  if ($Result.status -ne 0 -or $Result.bytes -ne 100) { throw 'Expected the harmless first completion.' }
+  return $true
+}
+function Submit-PackageWatch($Guard) {
+  if ($Guard.pending -or $probe.rearmed) { throw 'Unexpected rearm.' }
+  $probe.rearmed = $true
+  $Guard.pending = $true
+}
+function Observe-PackageWatch($Guard, [uint32]$Wait) {
+  if ($Guard.scope -ceq 'parent' -and -not $probe.rearmed) {
+    $Guard.pending = $false
+    return @{ pending = $false; status = 0; bytes = 100 }
+  }
+  if ($Guard.scope -ceq 'parent' -and -not $probe.cancelled) {
+    # The second request has yet to reach the buffered overflow.
+    return @{ pending = $true; status = 258; bytes = 0 }
+  }
+  $Guard.pending = $false
+  return @{ pending = $false; status = 995; bytes = 0 }
+}
+function Invoke-Native($Name, $Handle, $Storage = $Zero) {
+  if ($Name -ceq 'CancelIoEx') {
+    if ($Handle -eq [IntPtr]1 -and $probe.rearmed) { $probe.cancelled = $true }
+    return ,@(1, 0)
+  }
+  if ($Name -cne 'CloseHandle') { throw 'Unexpected native call.' }
+  $probe.retired += 1
+  return ,@(1, 0)
+}
+$id = 0
+foreach ($scope in @('parent', 'packages', 'volume')) {
+  $id += 1
+  $PackageGuards.Add(@{ scope = $scope; handle = [IntPtr]$id; storage = $Zero
+    pending = $true; witness = $null; witnessSeen = $false; witnessName = $null })
+}
+$result = Close-PackageGuards 5000 $true
+if ($result.coverage.stage -cne 'query-package-watch-fence' -or
+    $result.coverage.status -ne 258 -or $null -ne $result.retirement -or
+    -not $probe.cancelled -or $probe.bufferedStatus -ne 1022 -or
+    $probe.retired -ne 3 -or $PackageGuards.Count -ne 0) {
+  throw 'Cancellation certified an undrained stream or lost checked retirement.'
+}
+$State.code = 0
+`;
+    assert.equal(await runFixtureScript(observeNativeHost, script), 0);
+  },
+);
+
+test(
+  "Windows profile custody requires absence of the reserved terminal witness",
+  { skip: !windowsX64 },
+  (t) =>
+    withAnchorFixture(t, async ({ path, runScript }) => {
+      const script = String.raw`
+param($Reader, $Writer, $Encoding, $State)
+Set-StrictMode -Version 2.0
+$Marshal = [Runtime.InteropServices.Marshal]
+$Zero = [IntPtr]::Zero
+${nativePrelude({
+  kernel32: {
+    CreateFileW: ["H", "H", "D", "D", "H", "D", "D", "H"],
+    CloseHandle: ["B", "H"],
+  },
+  ntdll: QUERY_WITNESS_CUSTODY_SIGNATURES,
+})}
+${QUERY_WITNESS_CUSTODY_SCRIPT}
+function Stop-NativeProfile($Stage, $Status) {
+  $failure.stage = $Stage
+  $failure.status = $Status
+  throw 'Witness is unproved.'
+}
+$failure = @{ stage = $null; status = $null }
+$directory = $Reader.ReadLine()
+$text = $Marshal::StringToHGlobalUni($directory)
+try { $opened = Invoke-Native CreateFileW $text 0x81 3 $Zero 3 0x2200000 $Zero }
+finally { $Marshal::FreeHGlobal($text) }
+if ($opened[0] -eq [IntPtr](-1)) { throw 'Fixture parent did not open.' }
+try {
+  # Stand in for a witness left after the creator was interrupted.
+  try { Assert-QueryWitnessAbsent $opened[0] '${witnessProfile}' }
+  catch { if ($failure.stage -cne 'profile-witness' -or $failure.status -ne 183) { throw } }
+  if ($failure.status -ne 183) { throw 'Retirement accepted an existing witness.' }
+  $witness = [IO.Path]::Combine($directory, (Get-QueryWitnessName '${witnessProfile}'))
+  if (-not [IO.File]::Exists($witness)) { throw 'Custody removed the witness.' }
+  [IO.File]::Delete($witness)
+  Assert-QueryWitnessAbsent $opened[0] '${witnessProfile}'
+} finally {
+  if ((Invoke-Native CloseHandle $opened[0])[0] -eq 0) { throw 'Fixture parent did not close.' }
+}
+$State.code = 0
+`;
+      writeFileSync(path("agent-runner-query-fence-" + witnessProfile), "");
+      assert.equal(
+        await runScript(script, win32.toNamespacedPath(path()) + "\n"),
+        0,
+      );
+    }),
+);
+
+test(
+  "Windows package retirement rejects contradictory witness records in one batch",
+  { skip: !windowsX64 },
+  async () => {
+    const script = String.raw`
+param($Reader, $Writer, $Encoding, $State)
+Set-StrictMode -Version 2.0
+$Marshal = [Runtime.InteropServices.Marshal]
+$Zero = [IntPtr]::Zero
+${PACKAGE_GUARD_SCRIPT}
+function Get-Anchor($Id, $Kind) { return @{} }
+function Get-Leaf($Anchor) { return $Anchor }
+function Test-Same($Left, $Right) { return $Left -ceq $Right }
+function Read-UInt32([IntPtr]$Pointer, [int]$Offset) {
+  return [uint32]$Marshal::ReadInt32($Pointer, $Offset)
+}
+function Write-WitnessRecord([IntPtr]$Record, [int]$Next, [int]$Action) {
+  $name = [Text.Encoding]::Unicode.GetBytes('marker')
+  $Marshal::WriteInt32($Record, 0, $Next)
+  $Marshal::WriteInt32($Record, 4, $Action)
+  $Marshal::WriteInt64($Record, 64, 5)
+  $Marshal::WriteInt64($Record, 72, 7)
+  $Marshal::WriteInt32($Record, 80, $name.Length)
+  $Marshal::Copy($name, 0, [IntPtr]::Add($Record, 84), $name.Length)
+}
+$data = $Marshal::AllocHGlobal(192)
+try {
+  $guard = @{
+    scope = 'volume'; capacity = 192; buffer = $data; witnessName = 'marker'; witnessSeen = $false
+    witness = @{ fileId = '00000000000000000000000000000005'
+      parent = @{ fileId = '00000000000000000000000000000007' } }
+  }
+  Write-WitnessRecord $data 0 1
+  if (-not (Test-PackageWatchRecords $guard 96) -or -not $guard.witnessSeen) { throw 'Creation was not accepted.' }
+  foreach ($action in @(1, 2, 4, 5)) {
+    $guard.witnessSeen = $false
+    Write-WitnessRecord $data 96 1
+    Write-WitnessRecord ([IntPtr]::Add($data, 96)) 0 $action
+    if (Test-PackageWatchRecords $guard 192) { throw 'Contradictory terminal batch was accepted.' }
+  }
+} finally { $Marshal::FreeHGlobal($data) }
+$State.code = 0
+`;
+    assert.equal(await runFixtureScript(observeNativeHost, script), 0);
+  },
+);
+
+test(
+  "Windows package retirement observes and removes terminal witnesses",
+  { skip: !windowsX64 },
+  (t) =>
+    withAnchorFixture(t, async ({ path, start, runScript }) => {
+      mkdirSync(path("packages", witnessProfile), { recursive: true });
+      const query = await start({ query: true });
+      const root = await query.openDirectory(path("packages"));
+      const phase = () => 10_000;
+      const ordinary = await root.openDirectory(witnessProfile);
+      await assert.rejects(
+        root.guardPackageAncestry(phase, ordinary),
+        anchorFailure("changed"),
+      );
+      await ordinary.close();
+      await bindFixturePackage(
+        query,
+        root,
+        path("packages", witnessProfile),
+        path("duplicate.txt"),
+        runScript,
+      );
+      await root.guardPackageAncestry(
+        phase,
+        await root.openOwnedPackage(witnessProfile, phase),
+      );
+      await root.completePackageCollection(phase);
+      writeFileSync(path("packages", witnessProfile, "earlier"), "confined");
+      writeFileSync(path("unrelated"), "disjoint");
+      await query.finishPackageGuards(phase);
+      await query.close();
+      assert.deepEqual(await query.retired, { verified: true });
+      assert.deepEqual(readdirSync(path()).sort(), [
+        "duplicate.txt",
+        "packages",
+        "unrelated",
+      ]);
+      assert.deepEqual(readdirSync(path("packages", witnessProfile)), [
+        "earlier",
+      ]);
+    }),
+);
+
+test(
+  "Windows package retirement refuses overflow buffered after a clean drain",
+  { skip: !windowsX64 },
+  (t) =>
+    withAnchorFixture(t, async ({ path, start, runScript }) => {
+      mkdirSync(path("packages", witnessProfile), { recursive: true });
+      const query = await start({ query: true });
+      const root = await query.openDirectory(path("packages"));
+      const phase = () => 10_000;
+      await bindFixturePackage(
+        query,
+        root,
+        path("packages", witnessProfile),
+        path("duplicate.txt"),
+        runScript,
+      );
+      await root.guardPackageAncestry(
+        phase,
+        await root.openOwnedPackage(witnessProfile, phase),
+      );
+      await query.verifyPackageGuards(phase);
+
+      // The first harmless completion leaves notifications buffered on the
+      // same file object. Fill that buffer entirely with confined events.
+      for (let index = 0; index < 256; index++) {
+        writeFileSync(path("packages", witnessProfile, "entry-" + index), "");
+      }
+      await assert.rejects(query.finishPackageGuards(phase), (error) => {
+        assert.equal(error.code, "ERR_WINDOWS_FILESYSTEM_ANCHOR");
+        assert.equal(error.reason, "package-break");
+        assert.equal(error.stage, "query-package-guard-complete");
+        assert.ok([1022, 234].includes(error.nativeStatus));
+        assert.equal(error.packageCleanup, undefined);
+        return true;
+      });
+      await query.close();
+      assert.deepEqual(await query.retired, { verified: true });
+    }),
+);
+
+test(
+  "Windows package binding refuses files linked outside the watched tree",
+  { skip: !windowsX64 },
+  (t) =>
+    withAnchorFixture(t, async ({ path, start }) => {
+      mkdirSync(path("packages"));
+      writeFileSync(path("outside"), "shared object");
+      linkSync(path("outside"), path("packages", "entry"));
+      const query = await start({ query: true });
+      const root = await query.openDirectory(path("packages"));
+      const phase = () => 10_000;
+      await root.guardPackageAncestry(phase);
+      const { entries } = await root.list();
+      assert.equal(entries.length, 1);
+      await assert.rejects(
+        root.bindPackages(entries, (await root.stat()).dev, phase),
+        anchorFailure("links"),
+      );
+      await query.close();
+      assert.deepEqual(await query.retired, { verified: true });
+    }),
+);
+
+test(
+  "Windows package retirement refuses a transient hard link outside both watched paths",
+  { skip: !windowsX64 },
+  (t) =>
+    withAnchorFixture(t, async ({ path, start }) => {
+      mkdirSync(path("local", "packages"), { recursive: true });
+      mkdirSync(path("outside"));
+      const source = path("local", "packages", "entry");
+      const alias = path("outside", "alias");
+      writeFileSync(source, "shared object");
+      const query = await start({ query: true });
+      const root = await query.openDirectory(path("local", "packages"));
+      const phase = () => 10_000;
+      const { stats } = await root.guardPackageAncestry(phase);
+      const { entries } = await root.list();
+      assert.equal(entries.length, 1);
+      const [bound] = await root.bindPackages(entries, stats.dev, phase);
+      assert.equal((await bound.stat()).nlink, 1n);
+      await root.completePackageCollection(phase);
+
+      linkSync(source, alias);
+      assert.equal(lstatSync(source).nlink, 2);
+      unlinkSync(alias);
+      assert.equal((await bound.stat()).nlink, 1n);
+
+      await assert.rejects(query.finishPackageGuards(phase), {
+        code: "ERR_WINDOWS_FILESYSTEM_ANCHOR",
+        reason: "package-break",
+        stage: "query-package-link-change",
+        nativeStatus: 0,
+      });
+      await query.close();
+      assert.deepEqual(await query.retired, { verified: true });
+    }),
+);
+
+test(
+  "Windows package binding refuses a transient hard link drained after listing",
+  { skip: !windowsX64 },
+  (t) =>
+    withAnchorFixture(t, async ({ path, start }) => {
+      mkdirSync(path("local", "packages"), { recursive: true });
+      mkdirSync(path("outside"));
+      const source = path("local", "packages", "entry");
+      const alias = path("outside", "alias");
+      writeFileSync(source, "shared object");
+      const query = await start({ query: true });
+      const root = await query.openDirectory(path("local", "packages"));
+      const phase = () => 10_000;
+      const { stats } = await root.guardPackageAncestry(phase);
+      const entries = [];
+      await root.listPackages(
+        [root],
+        phase,
+        (_index, entry) => entries.push(entry),
+        () => {},
+      );
+      assert.equal(entries.length, 1);
+      linkSync(source, alias);
+      assert.equal(lstatSync(source).nlink, 2);
+      unlinkSync(alias);
+      assert.equal(lstatSync(source).nlink, 1);
+      // Force a successful drain while this file ID is still unbound.
+      await query.verifyPackageGuards(phase);
+      await assert.rejects(root.bindPackages(entries, stats.dev, phase), {
+        code: "ERR_WINDOWS_FILESYSTEM_ANCHOR",
+        reason: "package-break",
+        stage: "query-package-link-change",
+        nativeStatus: 0,
+      });
+      await query.close();
+      assert.deepEqual(await query.retired, { verified: true });
+    }),
+);
+
+test(
+  "Windows custody duplicate blocks deletion after original handle closes",
+  { skip: !windowsX64 },
+  withWindowsQueryFixture(async (t) => {
+    const fixture = await createWindowsQueryFixture("agent-runner-custody-");
+    await withAnchorFixture(
+      t,
+      async ({ path, start, runScript }) => {
+        const ownedPath = path("Packages", witnessProfile);
+        mkdirSync(ownedPath, { recursive: true });
+        const filesystem = await start({ query: true });
+        const parent = await filesystem.openDirectory(path("Packages"));
+        const { binding, probeDelete } = await bindFixturePackage(
+          filesystem,
+          parent,
+          ownedPath,
+          path("duplicate.txt"),
+          runScript,
+        );
+        await assert.rejects(
+          parent.openDirectory(witnessProfile),
+          anchorFailure("denied"),
+        );
+        const observation = await parent.openOwnedPackage(
+          witnessProfile,
+          () => 10_000,
+        );
+        assert.deepEqual(
+          queryEntryBinding({
+            path: ownedPath,
+            kind: "directory",
+            stat: await observation.stat(),
+          }),
+          binding,
+        );
+        await observation.close();
+        assert.equal(await probeDelete(), 32);
+        assert.throws(
+          () => renameSync(ownedPath, path("Packages", "moved")),
+          renameRefused,
+        );
+
+        await filesystem.close();
+        assert.deepEqual(await filesystem.retired, { verified: true });
+        assert.equal(await probeDelete(), 0);
+        renameSync(ownedPath, path("Packages", "moved"));
+      },
+      fixture,
     );
   }),
 );

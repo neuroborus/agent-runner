@@ -39,6 +39,29 @@ function within(parent, path) {
   );
 }
 
+function absoluteChild(base, suffix) {
+  if (!/^[a-z]:[\\/]/iu.test(base)) return null;
+  // Keep the original components for held traversal, including dot segments.
+  return `${base.replace(/[\\/]$/u, "")}/${suffix}`;
+}
+
+function identity(stat) {
+  return [stat.dev, stat.ino, stat.birthtimeNs].map(String);
+}
+
+function sameObservation(before, after) {
+  return [
+    "dev",
+    "ino",
+    "birthtimeNs",
+    "mtimeNs",
+    "ctimeNs",
+    "mode",
+    "size",
+    "nlink",
+  ].every((field) => before[field] === after[field]);
+}
+
 function isSameDirectory(before, after) {
   return (
     after.isDirectory() &&
@@ -52,5 +75,22 @@ function isSameDirectory(before, after) {
 export const workspaceInspection = Object.freeze({
   openSession: openWindowsFilesystem,
   isSameDirectory,
-  paths: Object.freeze({ rawPath, location, parts, within }),
+  identity,
+  sameObservation,
+  paths: Object.freeze({
+    rawPath,
+    location,
+    parts,
+    within,
+    withinIgnoringCase: (parent, path) =>
+      within(parent.toUpperCase(), path.toUpperCase()),
+    isAbsolute: win32.isAbsolute,
+    hasRepeatedSeparator: (path) => /[\\/]{2}/u.test(path),
+    hasNonRootTrailingSeparator: (path) =>
+      /[\\/]$/u.test(path) && !/^[a-z]:[\\/]$/iu.test(path),
+    hasHomePrefix: (path) => /^~[\\/]/u.test(path),
+    absoluteChild,
+    join: win32.join,
+    parent: win32.dirname,
+  }),
 });

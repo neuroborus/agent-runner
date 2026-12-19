@@ -228,6 +228,8 @@ test("the native prelude binds each library to its own DLL and type", () => {
   const prelude = nativePrelude({
     kernel32: close,
     ntdll: { NtClose: ["D", "H"] },
+    user32: { GetProcessWindowStation: ["H"] },
+    ole32: { CoTaskMemFree: ["V", "H"] },
   });
   // Each signature sits in its own library's entry and binds that DLL.
   assert.match(
@@ -237,6 +239,14 @@ test("the native prelude binds each library to its own DLL and type", () => {
   assert.match(
     prelude,
     /@\{ type = 'AgentRunnerJobHost\.Ntdll'; dll = 'ntdll\.dll'; signatures = \[ordered\]@\{\s+NtClose = @\(\$D, \$H\)\s+\} \}/u,
+  );
+  assert.match(
+    prelude,
+    /@\{ type = 'AgentRunnerJobHost\.User32'; dll = 'user32\.dll'; signatures = \[ordered\]@\{\s+GetProcessWindowStation = @\(\$H\)\s+\} \}/u,
+  );
+  assert.match(
+    prelude,
+    /@\{ type = 'AgentRunnerJobHost\.Ole32'; dll = 'ole32\.dll'; signatures = \[ordered\]@\{\s+CoTaskMemFree = @\(\$V, \$H\)\s+\} \}/u,
   );
   assert.equal(kernel32Prelude(close), nativePrelude({ kernel32: close }));
   // Both hosts share the bootstrap and its exact language-mode refusal.
@@ -251,11 +261,11 @@ test("the native prelude binds each library to its own DLL and type", () => {
 
 test("the native prelude refuses unknown libraries, invalid signatures and repeated names", () => {
   for (const libraries of [
-    { user32: { CloseHandle: ["B", "H"] } },
+    { unlisted: { CloseHandle: ["B", "H"] } },
     { toString: { CloseHandle: ["B", "H"] } },
     { kernel32: { "Close-Handle": ["B", "H"] } },
     { kernel32: { CloseHandle: ["B", "Q"] } },
-    { kernel32: { CloseHandle: ["B"] } },
+    { kernel32: { CloseHandle: [] } },
     { kernel32: { CloseHandle: ["B", , "H"] } },
     { kernel32: { CloseHandle: ["B", "V"] } },
     { kernel32: { CloseHandle: "BH" } },

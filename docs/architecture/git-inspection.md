@@ -66,12 +66,37 @@ alternate object route fails closed.
 HEAD observation reads the held HEAD, relevant loose ref and packed refs.
 A packed-ref file marked `sorted` must list ref names in strict byte order.
 A symbolic HEAD is unborn only when both stores prove the branch absent.
-For a resolved ID the service reads only the corresponding loose object.
+For a resolved ID the service first probes the corresponding loose object.
 Bounded inflation, the object header, declared size, and SHA-1 must verify
-before the service extracts the UTF-8 subject. A malformed HEAD, ambiguous ref,
-or packed-only commit fails closed. The exact index bytes or their proved
-absence are retained independently of routing identity. Semantic index
-evidence awaits confined Git queries.
+before Git extracts the UTF-8 subject. For a pack-only commit, Git checks the
+held literal index for standalone storage, verifies the pack directory
+listing, and selects a SHA-1 pack index containing the ID. The held pack
+and its index must agree with their contents and names. The directory
+membership, selected files, loose-object absence, and original routing and
+configuration stay bound through verification after child closure.
+
+Git asks the adapter to seal the selected pair and a minimal detached layout
+derived from the held object ID. For packed HEAD inspection from plan
+execution, it passes the held task directory as an additional exclusion.
+The object-only query needs no worktree files,
+literal index projection, or live config and ref files. It supplies explicit
+projected Git, worktree, and object paths with isolated home and config,
+disables prompts, optional locks, replacement objects, lazy fetch, and all
+protocols, and admits no helper process. Environment names are folded before
+Git applies config-source precedence or suppression. Case-insensitive
+duplicates and config injections fail before launch. On Windows the adapter
+checks the final projected home and explicit Git controls and verifies that
+the LPAC token cannot open the caller's live Git configuration. The child corroborates
+the held ID by returning one bounded commit record of the declared size.
+Git hashes the canonical commit header and decoded payload and compares
+the SHA-1 with the selected ID before extracting a subject. Malformed HEAD,
+ambiguous refs, split or sparse index storage for a query, unproved object
+routes, and unsupported or oversized packs fail closed.
+
+The exact index bytes or their proved absence remain evidence independent of
+routing identity. Semantic index evidence awaits the scoped source-selection
+milestone. The [Windows sealed queries contract](windows-sealed-queries.md)
+owns native path operations and sealed query custody.
 
 Git repeats every required name query and exact miss, including the branch
 ref probe, before the Platform session verifies held names and rereads
@@ -82,7 +107,9 @@ drift on traversal-only ancestors. A parent whose exact miss matters must
 keep its full observation stable across closing replay and byte verification.
 Deliberate control listings and retained files still require strict
 stability. Material drift rejects the result and the session retires before
-settlement.
+settlement. A held-input session close failure rejects an otherwise
+successful query. If the sealed query already failed, Git preserves its
+`ERR_GIT_UNAVAILABLE` wrapper and cause and adds a fixed close diagnostic.
 See the [Windows Git native receipt](../testing/windows-git-acceptance.md)
 for the exact milestone cases.
 

@@ -7,10 +7,24 @@
 // entry point.
 // Its stdin and stdout carry only control frames; a stream launch's payload
 // bytes use separate host-created named pipes.
+import { QUERY_DESKTOP_SCRIPT } from "./query-desktop.js";
+import { QUERY_LIBRARIES, QUERY_POLICY } from "./query-policy.js";
+import { QUERY_PACKAGE_POLICY } from "./query-package-policy.js";
+import { SEALED_JOB_LINE_LIMIT } from "./query-packages.js";
+import { QUERY_STORAGE_SCRIPT } from "./query-storage.js";
 import {
-  BOOT_SEQUENCE_SCRIPT,
-  kernel32Prelude,
-} from "./process-facts/index.js";
+  STOCK_DIRECTORY_DENIALS,
+  STOCK_GIT_PROJECTION,
+  STOCK_DLL_NAMES_SCRIPT,
+  STOCK_DLL_PARENT,
+} from "./query-stock-directory.js";
+import { STOCK_SEAL_SECURITY_SCRIPT } from "./query-stock-seal-security.js";
+import { BOOT_SEQUENCE_SCRIPT, nativePrelude } from "./process-facts/index.js";
+
+import {
+  PROJECTION_BINDING_SCRIPT,
+  PROJECTION_SIGNATURES,
+} from "./query-file-binding.js";
 
 // Return type first, then parameters, in the prelude's type letters.
 const HOST_SIGNATURES = {
@@ -28,6 +42,9 @@ const HOST_SIGNATURES = {
   CreateProcessW: ["B", "H", "H", "H", "H", "B", "D", "H", "H", "H", "H"],
   ResumeThread: ["D", "H"],
   TerminateProcess: ["B", "H", "D"],
+  DuplicateHandle: ["B", "H", "H", "H", "H", "D", "B", "D"],
+  GetProcessId: ["D", "H"],
+  ProcessIdToSessionId: ["B", "D", "H"],
   OpenProcess: ["H", "D", "B", "D"],
   GetProcessTimes: ["B", "H", "H", "H", "H", "H"],
   QueryFullProcessImageNameW: ["B", "H", "D", "H", "H"],
@@ -35,16 +52,21 @@ const HOST_SIGNATURES = {
   GetHandleInformation: ["B", "H", "H"],
   WaitForSingleObject: ["D", "H", "D"],
   CloseHandle: ["B", "H"],
+  LocalFree: ["H", "H"],
   CreateNamedPipeW: ["H", "H", "D", "D", "D", "D", "D", "D", "H"],
   GetNamedPipeInfo: ["B", "H", "H", "H", "H", "H"],
   GetNamedPipeClientProcessId: ["B", "H", "H"],
   GetFileType: ["D", "H"],
+  ...PROJECTION_SIGNATURES,
 };
 
 // Fixed nonzero exit code for every termination request the host makes.
 export const TERMINATION_CODE = 0x4a4f4221;
 // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION
 export const JOB_LIMIT_FLAGS = 0x2400;
+// Add ACTIVE_PROCESS and JOB_MEMORY bounds only to sealed query jobs.
+export const QUERY_JOB_LIMIT_FLAGS = JOB_LIMIT_FLAGS | 0x208;
+const QUERY_JOB_MEMORY = 384 * 1024 * 1024;
 export const MAX_JOB_MEMBERS = 64;
 
 // The host creates no job or process until the parent confirms the ready
@@ -60,7 +82,10 @@ export const MAX_JOB_MEMBERS = 64;
 // release it reports the primary's exit once with a non-terminal `exited`
 // frame, and a failed wait retires the job at stage `wait`. Exactly one
 // terminal frame precedes a deliberate exit.
-export const HOST_SCRIPT = String.raw`
+function createJobHostScript() {
+  const stockGitSuffix = `\\${STOCK_GIT_PROJECTION.replaceAll("/", "\\")}`;
+  const stockDllParent = `\\${STOCK_DLL_PARENT.replaceAll("/", "\\")}`;
+  return String.raw`
 param($Reader, $Writer, $Encoding, $State)
 Set-StrictMode -Version 2.0
 $Marshal = [Runtime.InteropServices.Marshal]
@@ -88,8 +113,131 @@ if (-not [Environment]::Is64BitProcess -or $P -ne 8 -or
   throw 'Unexpected x64 structure layout.'
 }
 
-${kernel32Prelude(HOST_SIGNATURES)}
+${nativePrelude({
+  ...QUERY_LIBRARIES,
+  kernel32: { ...HOST_SIGNATURES, ...QUERY_LIBRARIES.kernel32 },
+  advapi32: {
+    ...QUERY_LIBRARIES.advapi32,
+    OpenProcessToken: ["B", "H", "D", "H"],
+    GetSecurityDescriptorDacl: ["B", "H", "H", "H", "H"],
+    SetSecurityInfo: ["D", "H", "D", "D", "H", "H", "H", "H"],
+    GetTokenInformation: ["B", "H", "D", "H", "D", "H"],
+    ConvertSidToStringSidW: ["B", "H", "H"],
+  },
+})}
 ${BOOT_SEQUENCE_SCRIPT}
+${PROJECTION_BINDING_SCRIPT}
+${STOCK_SEAL_SECURITY_SCRIPT}
+
+function Close-StockProjectionProbe([IntPtr]$Handle, [bool]$SecurityProbe = $true) {
+  try { $closed = Invoke-Native CloseHandle $Handle }
+  catch { $closed = @(0, 6) }
+  if ($closed[0] -eq 0) {
+    $Policy.fileCloseUnproved = $true
+    $status = if ($closed[1] -eq 0) { [uint32]6 } else { $closed[1] }
+    if ($SecurityProbe) { $Policy.fileCloseStatus = $status }
+    elseif ($Policy.status -eq 0) { $Policy.status = $status }
+  }
+}
+
+# Restriction has no write grants, and OWNER RIGHTS suppresses the implicit
+# WRITE_DAC grant if the restricted process has the same user as the owner.
+function Protect-Projection($Restriction) {
+  $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+  try { $user = $identity.User } finally { $identity.Dispose() }
+  $sid = [Security.Principal.SecurityIdentifier]::new($Restriction.sid)
+  $owner = [Security.Principal.SecurityIdentifier]::new('S-1-3-4')
+  $sealSecurity = if ($StockDlls.Count -ne 0) { New-StockSealSecurity $Restriction.sid }
+  foreach ($leaf in $Restriction.entries) {
+    $directory = $leaf.kind -ceq 'directory'
+    $access = [Security.AccessControl.FileSystemRights]::Read
+    if ($directory -or $leaf.kind -ceq 'image') {
+      $access = [Security.AccessControl.FileSystemRights]::ReadAndExecute
+    }
+    if ($StockDlls.ContainsKey($leaf.path)) {
+      $opened = Open-BoundProjectionEntry $leaf 0x20080 -CloseRejected {
+        param($Handle)
+        Close-StockProjectionProbe $Handle
+      }
+      if ($opened[0] -eq $Zero) {
+        if ($opened[1] -ne 0) { return [uint32]$opened[1] }
+        return [uint32]13
+      }
+      $status = [uint32]0
+      try {
+        if (-not (Test-StockSealSecurity $opened[0] $sealSecurity)) {
+          $status = [uint32]13
+        }
+      } finally { Close-StockProjectionProbe $opened[0] }
+      if ($status -ne 0 -or $Policy.fileCloseUnproved) { return $status }
+      continue
+    }
+    $security = if ($directory) { [Security.AccessControl.DirectorySecurity]::new() }
+      else { [Security.AccessControl.FileSecurity]::new() }
+    $security.SetAccessRuleProtection($true, $false)
+    $security.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($user, 'FullControl', 'Allow'))
+    $security.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($owner, $access, 'Allow'))
+    $security.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, $access, 'Allow'))
+    $bytes = $security.GetSecurityDescriptorBinaryForm()
+    # WRITE_DAC | READ_CONTROL | FILE_READ_ATTRIBUTES, on the verified handle.
+    $opened = Open-BoundProjectionEntry $leaf 0x60080
+    if ($opened[0] -eq $Zero) {
+      if ($opened[1] -ne 0) { return [uint32]$opened[1] }
+      throw 'Projection open or binding failed.'
+    }
+    $handle = $opened[0]
+    $descriptor = $Zero
+    try {
+      $descriptor = $Marshal::AllocHGlobal($bytes.Length)
+      $Marshal::Copy($bytes, 0, $descriptor, $bytes.Length)
+      $daclOut = [IntPtr]::Add($ScratchBuffer, 8)
+      $defaulted = [IntPtr]::Add($ScratchBuffer, 16)
+      $call = Invoke-Native GetSecurityDescriptorDacl $descriptor $ScratchBuffer $daclOut $defaulted
+      if ($call[0] -eq 0) {
+        if ($call[1] -ne 0) { return [uint32]$call[1] }
+        throw 'Projection DACL is unavailable.'
+      }
+      $dacl = $Marshal::ReadIntPtr($daclOut)
+      if ($Marshal::ReadInt32($ScratchBuffer) -eq 0 -or $dacl -eq $Zero) {
+        throw 'Projection DACL is unavailable.'
+      }
+      # SE_FILE_OBJECT, PROTECTED_DACL_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION.
+      $call = Invoke-Native SetSecurityInfo $handle 1 ([uint32]2147483652L) $Zero $Zero $dacl $Zero
+      if ($call[0] -ne 0) { return [uint32]$call[0] }
+      $readback = [IntPtr]::Add($ScratchBuffer, 24)
+      $call = Invoke-Native GetSecurityInfo $handle 1 5 $Zero $Zero $Zero $Zero $readback
+      if ($call[0] -ne 0) { return [uint32]$call[0] }
+      $native = $Marshal::ReadIntPtr($readback)
+      try {
+        $length = (Invoke-Native GetSecurityDescriptorLength $native)[0]
+        if ($length -lt 20 -or $length -gt 4096) { return [uint32]13 }
+        $actualBytes = [byte[]]::new($length)
+        $Marshal::Copy($native, $actualBytes, 0, $length)
+        $actual = [Security.AccessControl.RawSecurityDescriptor]::new($actualBytes, 0)
+        $expected = [Security.AccessControl.RawSecurityDescriptor]::new($bytes, 0)
+        if ($actual.Owner -ne $user -or
+            ($actual.ControlFlags -band [Security.AccessControl.ControlFlags]::DiscretionaryAclProtected) -eq 0 -or
+            -not (Test-ExactAcl $expected.DiscretionaryAcl $actual.DiscretionaryAcl)) { return [uint32]13 }
+      } finally { $null = Invoke-Native LocalFree $native }
+    } finally {
+      if ($descriptor -ne $Zero) { $Marshal::FreeHGlobal($descriptor) }
+      Close-Native $handle
+    }
+  }
+  return [uint32]0
+}
+
+${QUERY_DESKTOP_SCRIPT}
+${QUERY_PACKAGE_POLICY}
+${QUERY_STORAGE_SCRIPT}
+${QUERY_POLICY}
+
+function Test-QueryIdentity($Restriction) {
+  $image = $Members[0].image
+  return ($null -ne $image -and
+    [string]::Equals($image, $Request.file, [StringComparison]::OrdinalIgnoreCase) -and
+    (Test-QueryToken $Restriction))
+}
 
 function Read-UInt32([IntPtr]$Pointer, [int]$Offset) {
   return [uint32]([long]$Marshal::ReadInt32($Pointer, $Offset) -band 0xFFFFFFFFL)
@@ -119,12 +267,16 @@ function Send-Frame($Frame) {
 }
 
 function Send-Refused([string]$Stage, [uint32]$Code) {
+  Close-QueryStationSource
+  Close-QueryDesktop
   Send-Frame ([ordered]@{ type = 'refused'; stage = $Stage; error = $Code })
   $State.code = 0
 }
 
 # Only written while no process exists, so it proves no target was created.
 function Send-Stopped([string]$Stage) {
+  Close-QueryStationSource
+  Close-QueryDesktop
   Send-Frame ([ordered]@{ type = 'refused'; stage = $Stage; error = 0; reason = 'stop' })
   $State.code = 0
 }
@@ -320,17 +472,32 @@ function Invoke-Settlement {
     totalProcesses = [uint32]$totals.total; truncated = [bool]$S.truncated
     capped = [bool]$S.capped; unverified = [int]$S.unverified; members = $list.ToArray()
   }
+  $remaining = 5000 - $clock.ElapsedMilliseconds
+  if ($remaining -le 0 -or -not (Wait-QueryStationRecipient $remaining)) { return $late }
+  Close-QueryDesktop
+  if ($null -ne $Restriction -and $null -ne $Restriction.decoy) {
+    $receipt['stationRetirement'] = if ($Restriction.control) { 'duplicate-closed' }
+      elseif ($Transfer.retired) { 'recipient-exited' } else { 'not-transferred' }
+  }
+  if ($clock.ElapsedMilliseconds -ge 5000) { return $late }
   return @{ ok = $true; receipt = $receipt }
 }
 
-function Send-Unsettled([string]$Stage, [string]$Reason) {
-  Send-Frame ([ordered]@{ type = 'unsettled'; stage = $Stage; reason = $Reason; resume = $S.resume })
+function Send-Unsettled([string]$Stage, [string]$Reason, $Code = $null, $CloseStatus = $null) {
+  $frame = [ordered]@{ type = 'unsettled'; stage = $Stage; reason = $Reason; resume = $S.resume }
+  if ($null -ne $Code) { $frame['error'] = $Code }
+  if ($null -ne $CloseStatus) { $frame['closeStatus'] = $CloseStatus }
+  Send-Frame $frame
   $State.code = 1
 }
 
 function Complete-Retirement([string]$Stage, [uint32]$Code) {
   $result = Invoke-Settlement
-  if (-not $result.ok) { Send-Unsettled $Stage $result.reason; return }
+  if (-not $result.ok) {
+    $status = if ($Stage -cin @('query-station-duplicate', 'query-stock-directory')) { $Code } else { $null }
+    Send-Unsettled $Stage $result.reason $status
+    return
+  }
   Send-Frame ([ordered]@{ type = 'failed'; stage = $Stage; error = $Code; retirement = $result.receipt })
   $State.code = 0
 }
@@ -393,7 +560,7 @@ try {
   $Request = ConvertFrom-Json -InputObject $line
   $fields = @($Request.PSObject.Properties | ForEach-Object { $_.Name })
   foreach ($field in $fields) {
-    if ($field -cnotin @('file', 'commandLine', 'cwd', 'env', 'streams', 'testFailure')) { throw 'Unexpected request field.' }
+    if ($field -cnotin @('file', 'commandLine', 'cwd', 'env', 'streams', 'testFailure', 'restriction')) { throw 'Unexpected request field.' }
   }
   $PipeRequest = $null
   if ($fields -ccontains 'streams') {
@@ -421,7 +588,7 @@ try {
   }
   $TestFailure = $null
   if ($fields -ccontains 'testFailure') { $TestFailure = $Request.testFailure }
-  if ($TestFailure -cnotin @($null, 'before-create', 'after-create')) { throw 'Invalid test failure.' }
+  if ($TestFailure -cnotin @($null, 'before-create', 'after-create', 'station-reply-loss')) { throw 'Invalid test failure.' }
   Assert-Text $Request.file
   Assert-Text $Request.commandLine
   Assert-Text $Request.cwd
@@ -429,6 +596,77 @@ try {
   $AbsolutePath = '^(?:[A-Za-z]:\\|\\\\[^\\?.][^\\]*\\[^\\]+)'
   if ($Request.file -cnotmatch $AbsolutePath -or $Request.cwd -cnotmatch $AbsolutePath) {
     throw 'Request paths must be absolute.'
+  }
+  $Restriction = $null
+  $StockDirectory = $null
+  $StockDlls = @{}
+  $Packages = $null
+  if ($fields -ccontains 'restriction') {
+    $Restriction = $Request.restriction
+    try {
+      if ($Encoding.GetByteCount($line) + 1 -gt ${SEALED_JOB_LINE_LIMIT}) { throw 'Sealed request limit.' }
+      $Packages = Read-PackageRequest $Restriction.packages
+    } catch { Send-Refused 'query-package-request' 0; return }
+    if ($null -eq $PipeRequest -or $Restriction.profile.sid -cnotmatch '^S-1-15-2-(?:[0-9]{1,10}-){6}[0-9]{1,10}\z' -or
+      $Restriction.control -isnot [bool] -or ($Restriction.control -and $null -eq $Restriction.decoy) -or
+      @($Restriction.entries).Count -notin (1..256)) { throw 'Invalid restriction.' }
+    $stockGit = -not $Restriction.control -and [string]::Equals($Request.file,
+      ($Request.cwd.TrimEnd([char]92) + '${stockGitSuffix}'), [StringComparison]::OrdinalIgnoreCase)
+    $stockFields = @($Restriction.PSObject.Properties.Name | Where-Object {
+      $_ -in @('stockDirectory', 'stockDirectoryRights', 'stockImages')
+    })
+    if (($stockGit -and ($stockFields.Count -ne 2 -or $stockFields -cnotcontains 'stockDirectory' -or
+          $stockFields -cnotcontains 'stockImages')) -or
+        (-not $stockGit -and $stockFields.Count -ne 0)) { throw 'Invalid stock restriction.' }
+    if ($stockGit) {
+      $StockDirectory = $Restriction.stockDirectory
+      if ($null -eq $StockDirectory -or $Restriction.stockImages -isnot [array]) { throw 'Invalid stock restriction.' }
+      $parent = $Request.cwd.TrimEnd([char]92) + '${stockDllParent}'
+      $parents = @($Restriction.entries | Where-Object { $_.path -eq $parent })
+      $ids = @{}
+      foreach ($name in @(${STOCK_DLL_NAMES_SCRIPT})) {
+        $path = $parent + '\' + $name
+        $projections = @($Restriction.entries | Where-Object { $_.path -eq $path })
+        $bindings = @($Restriction.stockImages | Where-Object { $_.path -eq $path })
+        if ($projections.Count -eq 0 -and $bindings.Count -eq 0) { continue }
+        if ($projections.Count -ne 1 -or $bindings.Count -ne 1) { throw 'Ambiguous stock image.' }
+        $entry = $projections[0]
+        $binding = $bindings[0]
+        $fields = @('path', 'kind', 'volume', 'fileId', 'creationTime', 'links')
+        if (@($binding.PSObject.Properties).Count -ne ($fields.Count + 1) -or
+            $binding.PSObject.Properties.Name -cnotcontains 'parentId' -or
+            $binding.parentId -isnot [string] -or $binding.parentId -cnotmatch '^[0-9a-f]{32}\z' -or
+            $parents.Count -ne 1 -or $parents[0].path -cne $parent -or $parents[0].kind -cne 'directory' -or
+            $parents[0].volume -cne $entry.volume -or $parents[0].fileId -cne $binding.parentId -or
+            $entry.path -cne $path -or $entry.kind -cne 'image' -or $entry.links -cne '1') {
+          throw 'Invalid stock seal binding.'
+        }
+        foreach ($field in $fields) {
+          if ($binding.PSObject.Properties.Name -cnotcontains $field -or
+              $binding.$field -isnot [string] -or $binding.$field -cne $entry.$field) { throw 'Invalid stock image identity.' }
+        }
+        $identity = $entry.volume + ':' + $entry.fileId
+        $aliases = @($Restriction.entries | Where-Object { $_.volume -ceq $entry.volume -and $_.fileId -ceq $entry.fileId })
+        if ($ids.ContainsKey($identity) -or $aliases.Count -ne 1) { throw 'Duplicate stock image identity.' }
+        $ids.Add($identity, $true)
+        $StockDlls.Add($path, $entry)
+      }
+      if ($StockDlls.Count -ne $Restriction.stockImages.Count) { throw 'Extra stock image binding.' }
+    }
+    foreach ($leaf in @($Restriction.entries) + @($Restriction.profile.storage) + @($Restriction.decoy | Where-Object { $null -ne $_ })) {
+      Assert-Text $leaf.path
+      if ($leaf.path -cnotmatch '^[A-Za-z]:\\' -or $leaf.kind -cnotin @('directory', 'data', 'image') -or
+        $leaf.volume -cnotmatch '^[0-9a-f]{16}\z' -or $leaf.fileId -cnotmatch '^[0-9a-f]{32}\z' -or
+        $leaf.creationTime -cnotmatch '^[0-9]{1,19}\z' -or $leaf.links -cnotmatch '^[0-9]{1,10}\z') {
+        throw 'Invalid projection entry.'
+      }
+    }
+    if ($stockGit) {
+      Assert-Text $StockDirectory.path
+      if ($StockDirectory.path.Length -gt 32755 -or $StockDirectory.path -cnotmatch '^[A-Za-z]:\\' -or
+          $StockDirectory.volume -cnotmatch '^[0-9a-f]{16}\z' -or
+          $StockDirectory.fileId -cnotmatch '^[0-9a-f]{32}\z') { throw 'Invalid stock directory identity.' }
+    }
   }
   $Environment = @($Request.env)
   foreach ($entry in $Environment) {
@@ -479,12 +717,28 @@ try {
     }
   }
 
-  Send-Frame ([ordered]@{ type = 'ready' })
+  if ($null -eq $Restriction) {
+    Send-Frame ([ordered]@{ type = 'ready' })
+  } else {
+    $HostLogon = Get-QueryLogon ([IntPtr](-1))
+    if ($HostLogon.account -cne $Restriction.profile.account) { throw 'Query host account disagrees.' }
+    $hostBoot = Get-BootSequence
+    $hostCreated = Get-CreationTime ([IntPtr](-1))
+    if ($null -eq $hostBoot -or $null -eq $hostCreated -or $hostCreated -le 0) { throw 'Query host generation unproved.' }
+    Send-Frame ([ordered]@{
+      type = 'ready'; pid = [uint32]$PID; creationTime = [string]$hostCreated
+      build = [uint32]$hostBoot.build; bootSequence = [uint32]$hostBoot.bootSequence
+    })
+  }
 
-  # Only the parent's confirmation proves that ready was delivered.
+  # The control receives its offer on the private command channel. Its
+  # acknowledgement must reach the launcher before payload confirmation.
   $confirmation = Read-Command
   if ($null -eq $confirmation -or $confirmation -ceq 'stop') { Send-Stopped 'job'; return }
-  if ($confirmation -cne 'ready') { throw 'Invalid command.' }
+  $isControl = $null -ne $Restriction -and $Restriction.control
+  if ($isControl) {
+    if (-not $confirmation.StartsWith('station:', [StringComparison]::Ordinal)) { throw 'Missing station offer.' }
+  } elseif ($confirmation -cne 'ready') { throw 'Invalid command.' }
   if ($null -ne $Pipes) {
     # One instance per name, so a matching client is the only peer.
     foreach ($role in @($Pipes.Keys)) {
@@ -492,6 +746,17 @@ try {
       if ($call[0] -eq 0) { Send-Refused 'streams' $call[1]; return }
       if ((Read-UInt32 $ScratchBuffer 0) -ne $ClientPid) { Send-Refused 'streams' 0; return }
     }
+  }
+  if ($isControl) {
+    $envelope = $confirmation.Substring(8)
+    Receive-QueryStation $envelope
+    $desktopFailure = New-QueryDesktop
+    if ($null -ne $desktopFailure) { Send-Refused $Policy.stage $desktopFailure; return }
+    Send-Frame ([ordered]@{ type = 'station-accepted'; envelope = $envelope })
+    $confirmation = Read-Command
+    if ($null -eq $confirmation -or $confirmation -ceq 'stop') { Send-Stopped 'job'; return }
+    if ($confirmation -cne 'ready') { throw 'Invalid command.' }
+    Confirm-QueryStationSource
   }
   $call = Invoke-Native CreateJobObjectW $Zero $Zero
   if ($call[0] -eq $Zero) { Send-Refused 'job' $call[1]; return }
@@ -504,18 +769,31 @@ try {
   $call = Invoke-Native SetInformationJobObject $Job 7 $PortBuffer $Sizes.CompletionPort
   if ($call[0] -eq 0) { Send-Refused 'job' $call[1]; return }
 
+  if ($null -ne $Restriction) {
+    $Limits = [uint32]${QUERY_JOB_LIMIT_FLAGS}
+    $Marshal::WriteInt32($LimitBuffer, 40, 1)
+    $Marshal::WriteInt64($LimitBuffer, 120, ${QUERY_JOB_MEMORY})
+  }
   $Marshal::WriteInt32($LimitBuffer, 16, [int]$Limits)
   $call = Invoke-Native SetInformationJobObject $Job 9 $LimitBuffer $Sizes.ExtendedLimit
   if ($call[0] -eq 0) { Send-Refused 'limits' $call[1]; return }
   Clear-Buffer $LimitBuffer $Sizes.ExtendedLimit
   $call = Invoke-Native QueryInformationJobObject $Job 9 $LimitBuffer $Sizes.ExtendedLimit $Zero
   if ($call[0] -eq 0) { Send-Refused 'limits' $call[1]; return }
-  if ((Read-UInt32 $LimitBuffer 16) -ne $Limits) { Send-Refused 'limits' 0; return }
+  if ((Read-UInt32 $LimitBuffer 16) -ne $Limits -or ($null -ne $Restriction -and
+    ((Read-UInt32 $LimitBuffer 40) -ne 1 -or $Marshal::ReadInt64($LimitBuffer, 120) -ne ${QUERY_JOB_MEMORY}))) {
+    Send-Refused 'limits' 0
+    return
+  }
 
   if ($TestFailure -ceq 'before-create') { Send-Refused 'create' 0; return }
 
   $AttributeCount = 1
   if ($null -ne $Pipes) { $AttributeCount = 2 }
+  if ($null -ne $Restriction) {
+    $AttributeCount += 1
+    if (-not $Restriction.control) { $AttributeCount += 1 }
+  }
   $SizeOut = [IntPtr]::Add($ScratchBuffer, 8)
   $call = Invoke-Native InitializeProcThreadAttributeList $Zero $AttributeCount 0 $SizeOut
   $attributeSize = $Marshal::ReadInt64($SizeOut)
@@ -552,13 +830,30 @@ try {
     $Inherit = 1
   }
 
+  if ($null -ne $Restriction) {
+    # CreateProcessW also runs under the inbox host's deliberately minimal
+    # environment. Set its required account values from the verified profile.
+    $env:USERPROFILE = $Restriction.profile.userProfile
+    $env:APPDATA = $Restriction.profile.roaming
+    $env:LOCALAPPDATA = $Restriction.profile.local
+    if (-not $isControl) {
+      $desktopFailure = New-QueryDesktop
+      if ($null -ne $desktopFailure) { Send-Refused $Policy.stage $desktopFailure; return }
+    }
+    $attributes = Add-QueryAttributes
+    if ($attributes[0] -eq 0) { Send-Refused 'query-attributes' $attributes[1]; return }
+  }
+
   $block = [string][char]0
   if ($Environment.Count -gt 0) {
     $block = ''
     foreach ($entry in $Environment) { $block += $entry + [char]0 }
   }
-  # CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW
-  $flags = [uint32](0x4 -bor 0x80000 -bor 0x400 -bor 0x8000000)
+  # Ordinary Jobs use CREATE_NO_WINDOW. Restricted queries use explicit
+  # streams and DETACHED_PROCESS to avoid console helpers in their Jobs.
+  $consoleFlag = if ($null -eq $Restriction) { 0x8000000 } else { 0x8 }
+  # CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT
+  $flags = [uint32](0x4 -bor 0x80000 -bor 0x400 -bor $consoleFlag)
   if (Test-StopRequested) { Send-Stopped 'create'; return }
   $strings = [Collections.Generic.List[IntPtr]]::new()
   try {
@@ -566,7 +861,18 @@ try {
     $strings.Add($Marshal::StringToHGlobalUni($Request.commandLine))
     $strings.Add($Marshal::StringToHGlobalUni($block))
     $strings.Add($Marshal::StringToHGlobalUni($Request.cwd))
-    $call = Invoke-Native CreateProcessW $strings[0] $strings[1] $Zero $Zero $Inherit $flags $strings[2] $strings[3] $StartupBuffer $ProcessBuffer
+    if ($null -eq $Restriction) {
+      $call = Invoke-Native CreateProcessW $strings[0] $strings[1] $Zero $Zero $Inherit $flags $strings[2] $strings[3] $StartupBuffer $ProcessBuffer
+    } else {
+      try { $aclError = Protect-QueryProjection }
+      catch { $aclError = 31 } # ERROR_GEN_FAILURE when no native status is available.
+      if ($Policy.fileCloseUnproved) {
+        Send-Unsettled 'query-stock-seal-security' 'file-handle-close' $aclError $Policy.fileCloseStatus
+        return
+      }
+      if ($aclError -ne 0) { Send-Refused 'create' $aclError; return }
+      $call = Start-QueryProcess $strings
+    }
   } finally {
     $null = Invoke-Native DeleteProcThreadAttributeList $AttributeList
     $AttributesReady = $false
@@ -574,23 +880,64 @@ try {
     # Payload EOF then depends only on job members.
     Close-Pipes
   }
-  if ($call[0] -eq 0) { Send-Refused 'create' $call[1]; return }
+  if ($call[0] -eq 0) {
+    $stage = 'create'
+    if ($null -ne $Restriction) { $stage = 'query-create' }
+    Send-Refused $stage $call[1]
+    return
+  }
   $Process = $Marshal::ReadIntPtr($ProcessBuffer, 0)
   $Thread = $Marshal::ReadIntPtr($ProcessBuffer, 8)
   $PrimaryId = Read-UInt32 $ProcessBuffer 16
   Add-JobMember $PrimaryId $Process (Get-CreationTime $Process)
 
   if ($TestFailure -ceq 'after-create') { Complete-Retirement 'custody' 0; return }
+  if ($null -ne $Restriction -and -not (Test-QueryIdentity $Restriction)) {
+    if ($Policy.fileCloseUnproved) {
+      # Attempt Job retirement, but withhold the receipt while native
+      # file-handle retirement is unproved.
+      $null = Invoke-Settlement
+      Send-Unsettled $Policy.stage 'file-handle-close' $Policy.status $Policy.fileCloseStatus
+    } else {
+      Complete-Retirement $Policy.stage $Policy.status
+    }
+    return
+  }
   $failure = Test-Custody
   if ($null -ne $failure) { Complete-Retirement 'custody' $failure; return }
   # A stop that arrives once the target exists retires it before custody.
   if (Test-StopRequested) { Complete-Retirement 'custody' 0; return }
   # The creation FILETIME is unsigned.
   $created = [BitConverter]::ToUInt64([BitConverter]::GetBytes([long]$Members[0].creationTime), 0)
-  Send-Frame ([ordered]@{
+  $custodyFrame = [ordered]@{
     type = 'custody'; pid = [uint32]$PrimaryId; limits = $Limits; jobHandleInheritable = $false
     creationTime = [string]$created; build = [uint32]$S.boot.build; bootSequence = [uint32]$S.boot.bootSequence
-  })
+  }
+  if ($null -ne $Restriction) {
+    $mode = if ($Restriction.control) { 'appcontainer' } else { 'lpac' }
+    $custodyFrame['policy'] = [ordered]@{
+      mode = $mode; packageSid = $Restriction.profile.sid
+      capability = 'registryRead'; optOutProof = $Policy.optOutProof
+    }
+  }
+  if ($null -ne $StockDirectory) {
+    $denied = @( ${STOCK_DIRECTORY_DENIALS.join(", ")} )
+    $listGrant = $Policy.stockDirectoryOutcome
+    if ($listGrant -cnotin @('verified-list-grant', 'all-denied')) {
+      Complete-Retirement 'query-stock-directory' 13
+      return
+    }
+    if ($listGrant -ceq 'all-denied') { $denied = @(1) + $denied }
+    $custodyFrame['stockDirectoryRights'] = [ordered]@{
+      volume = $StockDirectory.volume; fileId = $StockDirectory.fileId
+      generation = [ordered]@{
+        pid = $custodyFrame.pid; creationTime = $custodyFrame.creationTime
+        build = $custodyFrame.build; bootSequence = $custodyFrame.bootSequence
+      }
+      listGrant = $listGrant; denied = $denied
+    }
+  }
+  Send-Frame $custodyFrame
 
   while ($true) {
     $failure = Wait-Command
@@ -598,7 +945,27 @@ try {
     $command = Read-Command
     if ($null -eq $command -or $command -ceq 'stop') { Complete-Stop; return }
     if ($command -ceq 'inspect') { Send-Members; continue }
-    if ($command -cne 'release' -or $S.resume -cne 'not-attempted') { throw 'Invalid command.' }
+    if ($command.StartsWith('duplicate:', [StringComparison]::Ordinal)) {
+      $duplicateFailure = Send-QueryStation $command.Substring(10)
+      if ($null -ne $duplicateFailure) {
+        Complete-Retirement 'query-station-duplicate' $duplicateFailure
+        return
+      }
+      continue
+    }
+    if ($command -ceq 'settle-station' -and $Transfer.recipient -ne $Zero -and $S.resume -ceq 'not-attempted') {
+      if (-not (Wait-QueryStationRecipient 4000)) { throw 'Station recipient is still live.' }
+      Send-Frame ([ordered]@{ type = 'station-retired'; proof = 'recipient-exited' })
+      continue
+    }
+    if ($command -ceq 'release' -and $isControl) {
+      Complete-Retirement 'query-control-release' 5
+      return
+    }
+    if ($command -cne 'release' -or $S.resume -cne 'not-attempted' -or
+        ($null -ne $Restriction -and $null -ne $Restriction.decoy -and -not $Transfer.retired)) {
+      throw 'Invalid command.'
+    }
     $call = Invoke-Native ResumeThread $Thread
     if ($call[0] -ne 1) {
       $S.resume = 'uncertain'
@@ -623,6 +990,11 @@ try {
   if ($Port -ne $Zero) { Close-Native $Port }
   if ($Job -ne $Zero) { Close-Native $Job }
   Close-Pipes
+  Close-QueryStationSource
+  if (Wait-QueryStationRecipient 0) { Close-QueryDesktop }
   foreach ($pointer in $Buffers) { $Marshal::FreeHGlobal($pointer) }
 }
 `.trim();
+}
+
+export const HOST_SCRIPT = createJobHostScript();

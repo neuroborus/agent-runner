@@ -17,6 +17,25 @@ import {
   SUPPORTED_BOOT_BUILDS,
 } from "./process-facts/index.js";
 
+import { QUERY_CREATION_SCRIPT } from "./query-creation.js";
+import {
+  PACKAGE_GUARD_SCRIPT,
+  PACKAGE_GUARD_SIGNATURES,
+} from "./query-package-guards.js";
+import { PACKAGE_BATCH_SCRIPT } from "./query-package-batch.js";
+import { PACKAGE_SLICE_MS } from "./query-packages.js";
+import {
+  STOCK_DLL_NAME,
+  STOCK_DLL_NAMES_SCRIPT,
+} from "./query-stock-directory.js";
+import { STOCK_SEAL_SCRIPT } from "./query-stock-seal.js";
+import {
+  STOCK_SEAL_FIXTURE_SCRIPT,
+  STOCK_SEAL_FIXTURE_SIGNATURES,
+} from "./query-stock-seal-fixture.js";
+import { STOCK_SEAL_SECURITY_SCRIPT } from "./query-stock-seal-security.js";
+import { QUERY_IMAGE_SECURITY } from "./query-image-security.js";
+
 const FRAME_LIMIT = 256 * 1024;
 export const LISTING_LIMIT = 100_000;
 export const READ_CHUNK = 65_536;
@@ -29,6 +48,66 @@ const BOUNDS = Object.freeze({
   close: 2_000,
   kill: 5_000,
 });
+const PACKAGE_REFUSAL_STAGES = new Map([
+  ["package-open", ["query-package-open"]],
+  [
+    "package-break",
+    [
+      "query-package-guard-complete",
+      "query-package-watch-submit",
+      "query-package-watch-fence",
+      "query-package-root-path",
+      "query-package-link-change",
+    ],
+  ],
+  [
+    "stock-seal",
+    [
+      "query-stock-seal-create",
+      "query-stock-seal-reopen",
+      "query-stock-seal-watch-open",
+      "query-stock-seal-watch-submit",
+      "query-stock-seal-watch-complete",
+      "query-stock-seal-route",
+      "query-stock-seal-route-attributes",
+      "query-stock-seal-link-change",
+      "query-stock-seal-fence",
+      "query-stock-seal-security",
+      "query-stock-seal-fixture",
+      "query-stock-seal-handle-close",
+    ],
+  ],
+  ["package-path", ["query-package-root-path"]],
+  [
+    "package-list",
+    ["query-package-list-reopen", "query-package-list-enumerate"],
+  ],
+  ["package-guard", ["query-package-guard-open", "query-package-watch-submit"]],
+  [
+    "package-retirement",
+    [
+      "query-package-guard-complete",
+      "query-package-guard-close",
+      "query-stock-seal-handle-close",
+      "query-package-witness-close",
+      "query-package-list-close",
+      "query-package-bind-close",
+    ],
+  ],
+]);
+const QUERY_WORK_FIELDS = [
+  "listingPages",
+  "listedEntries",
+  "listedDirectories",
+  "transferredBytes",
+  "rereadBytes",
+];
+const QUERY_WORK_OPERATIONS = [
+  "package-list-batch",
+  "read",
+  "read-next",
+  "verify-next",
+];
 const HOST_REFUSALS = new Set(["language-mode", "architecture", "build"]);
 // Return type first, then parameters, in the prelude's type letters.
 const KERNEL32_SIGNATURES = {
@@ -197,7 +276,8 @@ function Send-NameQuery($Request, [bool]$Routing = $false) {
 // dispatch, releases every held handle and exits with status 2. So does any
 // exception during dispatch, while an ordinary refusal is a reply frame.
 // Replies carry closed reasons only, never paths or native messages.
-export const FILESYSTEM_HOST_SCRIPT = String.raw`
+function filesystemHostScript(queryScratch, measure = false, stockFixture) {
+  return String.raw`
 param($Reader, $Writer, $Encoding, $State)
 Set-StrictMode -Version 2.0
 $Marshal = [Runtime.InteropServices.Marshal]
@@ -220,8 +300,30 @@ $Sizes = @{
 }
 $OverlappedZeros = [byte[]]::new($Sizes.Overlapped)
 
-${nativePrelude({ kernel32: KERNEL32_SIGNATURES, ntdll: NTDLL_SIGNATURES })}
+${nativePrelude({
+  kernel32: queryScratch
+    ? {
+        ...KERNEL32_SIGNATURES,
+        ...PACKAGE_GUARD_SIGNATURES,
+        ...(["sample", "reparse"].includes(stockFixture) &&
+          STOCK_SEAL_FIXTURE_SIGNATURES),
+        GetProcessTimes: ["B", "H", "H", "H", "H", "H"],
+        WaitForSingleObject: ["D", "H", "D"],
+        WriteFile: ["B", "H", "H", "D", "H", "H"],
+        LocalFree: ["H", "H"],
+      }
+    : KERNEL32_SIGNATURES,
+  ...(queryScratch && {
+    advapi32: {
+      GetSecurityInfo: ["D", "H", "D", "D", "H", "H", "H", "H", "H"],
+      GetSecurityDescriptorLength: ["D", "H"],
+    },
+  }),
+  ntdll: NTDLL_SIGNATURES,
+})}
 ${BOOT_SEQUENCE_SCRIPT}
+$FileInformationNative = $Methods.GetFileInformationByHandleEx.DeclaringType
+$FileOpenNative = $Methods.NtCreateFile.DeclaringType
 
 # FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE
 $DirectoryAccess = [uint32]0x1000A1
@@ -272,6 +374,40 @@ Add-Operation 'release' @('anchor')
 Add-Operation 'verify' @()
 Add-Operation 'verify-next' @('cursor')
 Add-Operation 'close' @()
+if (${queryScratch ? "$true" : "$false"}) {
+  Add-Operation 'query-generation' @()
+  Add-Operation 'bind-owned-package' @('handle', 'path', 'volume', 'fileId', 'creationTime', 'links')
+  Add-Operation 'open-owned-package' @('kind', 'parent', 'name')
+  Add-Operation 'create-scratch' @('kind', 'parent', 'name')
+  Add-Operation 'create-stock-seal' @('kind', 'parent', 'name', 'sid')
+  Add-Operation 'reopen-stock-seal' @('kind', 'parent', 'name')
+  Add-Operation 'stock-seal-guard' @('budget')
+  Add-Operation 'sample-stock-before-release' @()
+  Add-Operation 'verify-retired-stock' @()
+  Add-Operation 'stock-seal-proof' @()
+  Add-Operation 'finish-stock-seal' @('budget')
+  Add-Operation 'write-scratch' @('anchor', 'length')
+  Add-Operation 'verify-image-source' @('anchor')
+  Add-Operation 'package-bind' @('parent', 'members', 'budget')
+  Add-Operation 'package-list-batch' @('members', 'budget')
+  Add-Operation 'package-held' @('members', 'budget')
+  Add-Operation 'cancel-package-listings' @()
+  Add-Operation 'skip-package-work' @()
+  Add-Operation 'package-root' @('anchor')
+  Add-Operation 'package-root' @('anchor', 'owned')
+  Add-Operation 'package-guards' @('budget')
+  Add-Operation 'complete-package-collection' @('anchor', 'budget')
+  Add-Operation 'retire-package-guards' @('budget')
+  Add-Operation 'finish-package-guards' @('budget')
+}
+${
+  stockFixture === "sample"
+    ? String.raw`
+Add-Operation 'prove-stock-read-only-mapping' @('anchor')
+Add-Operation 'stock-seal-readback' @('anchor', 'maxBytes', 'links')
+`
+    : ""
+}
 $Escapes = @{ 34 = [char]34; 92 = [char]92; 47 = [char]47; 98 = [char]8; 102 = [char]12; 110 = [char]10; 114 = [char]13; 116 = [char]9 }
 # Each anchor id maps to its kind and its chain of handle entries from the
 # drive root. An entry is reference-counted by the anchors whose chains hold
@@ -283,7 +419,8 @@ $Listings = [Collections.Generic.Dictionary[long, object]]::new()
 $Reads = [Collections.Generic.Dictionary[long, object]]::new()
 $Verifications = [Collections.Generic.Dictionary[long, object]]::new()
 $Parse = @{ text = ''; length = 0; index = 0 }
-$Sequence = @{ next = [long]1; anchor = [long]1 }
+$Sequence = @{ next = [long]1; anchor = [long]1; listing = [long]1 }
+$PackageCustody = @{ handle = $Zero; binding = $null; anchor = $null }
 
 function Assert-Layout {
   # FILE_ID_EXTD_DIR_INFO starts with six DWORDs, six LARGE_INTEGERs and FILE_ID_128.
@@ -311,9 +448,24 @@ function Test-Same($Left, [string]$Right) {
 }
 
 function Send-Line([string]$Json) {
+  ${
+    measure
+      ? String.raw`
+  $QueryWork = $QueryMeasurement.pending
+  if ($null -ne $QueryWork) {
+    $measurement = '{"id":' + [string]$QueryWork.id + ',"type":"query-work"'
+    foreach ($field in @(${QUERY_WORK_FIELDS.map((field) => `'${field}'`).join(", ")})) {
+      $measurement += ',"' + $field + '":' + [string]$QueryWork[$field]
+    }
+    $Writer.WriteLine($measurement + '}')
+    $QueryMeasurement.pending = $null
+  }`
+      : ""
+  }
   $Writer.WriteLine($Json)
   $Writer.Flush()
 }
+${measure ? "$QueryMeasurement = @{ pending = $null }" : ""}
 
 function Send-Refused([string]$Reason) {
   Send-Line ('{"type":"refused","stage":"host","error":0,"reason":"' + $Reason + '"}')
@@ -327,15 +479,37 @@ function Send-Refusal($Id, [string]$Reason, $Anchor = $null) {
 }
 
 function Close-Held {
+  ${
+    queryScratch
+      ? String.raw`
+  $stockFailure = Close-StockWatches ([Diagnostics.Stopwatch]::StartNew()) 2000
+  $failure = Close-PackageResources
+  if ($null -ne $stockFailure) { return $stockFailure }
+  `
+      : "$failure = $null"
+  }
+  if ($null -ne $failure) { return $failure }
   foreach ($verification in $Verifications.Values) { Reset-VerificationRead $verification }
   $Verifications.Clear()
   foreach ($read in $Reads.Values) { $read.hash.Dispose() }
   $Reads.Clear()
-  foreach ($listing in $Listings.Values) { Close-Native $listing.handle }
-  $Listings.Clear()
-  foreach ($entry in $Entries) { Close-Native $entry.handle }
+  foreach ($cursor in @($Listings.Keys)) {
+    if (-not $Listings[$cursor].package) { $null = Close-ListingCursor $cursor $false }
+  }
+  ${
+    queryScratch
+      ? String.raw`
+  $failure = Close-StockAnchors
+  if ($null -ne $failure) { return $failure }
+  `
+      : ""
+  }
+  foreach ($entry in $Entries) {
+    if (-not $entry.package -and $entry.handle -ne $Zero) { Close-Native $entry.handle }
+  }
   $Entries.Clear()
   $Anchors.Clear()
+  return $failure
 }
 
 # Returns one LF-terminated line without its LF, or $null for EOF at a line
@@ -344,7 +518,8 @@ function Read-Request {
   $chars = [Text.StringBuilder]::new()
   $bytes = 0
   while ($true) {
-    $c = $Reader.Read()
+    $c = ${queryScratch ? "if ($chars.Length -eq 0) { Read-PackageInput } else { $Reader.Read() }" : "$Reader.Read()"}
+    ${queryScratch ? "if ($chars.Length -eq 0 -and $c -eq 33) { Complete-LatePackageCancel; continue }" : ""}
     if ($c -lt 0) {
       if ($chars.Length -eq 0) { return $null }
       throw 'Unterminated request.'
@@ -537,8 +712,10 @@ function Assert-Request($Request) {
   if ($Request.Contains('name')) { Assert-Component $Request['name'] }
   if ($Request.Contains('control')) { Assert-Component $Request['control'] }
   if ($Request.Contains('parent')) { $null = Get-Anchor $Request['parent'] 'directory' }
-  if (Test-Same $operation 'list') { $null = Get-Anchor $Request['anchor'] 'directory' }
-  elseif (Test-Same $operation 'read') {
+  if (Test-Same $operation 'list') {
+    $null = Get-Anchor $Request['anchor'] 'directory'
+  }
+  elseif ($operation -cin @('read', 'stock-seal-readback')) {
     $null = Get-Anchor $Request['anchor'] 'file'
     $maxBytes = $Request['maxBytes']
     if ($maxBytes -isnot [long] -or $maxBytes -gt 9007199254740991L) { throw 'Invalid read limit.' }
@@ -552,7 +729,30 @@ function Assert-Request($Request) {
     }
   }
   elseif ($Request.Contains('anchor')) { $null = Get-Anchor $Request['anchor'] $null }
-  if (Test-Same $operation 'list-next') { $null = Get-Listing $Request['cursor'] }
+  if ($Request.Contains('owned')) { $null = Get-Anchor $Request['owned'] 'directory' }
+  if ($operation -cin @('create-stock-seal', 'reopen-stock-seal')) {
+    if ($Request['kind'] -cne 'file' -or $Request['name'] -cnotin @(${STOCK_DLL_NAMES_SCRIPT}) -or
+        ($operation -ceq 'create-stock-seal' -and ($Request['sid'] -isnot [string] -or
+          $Request['sid'] -cnotmatch '^S-1-15-2-(?:[0-9]{1,10}-){6}[0-9]{1,10}\z'))) {
+      throw 'Invalid stock seal request.'
+    }
+  }
+  if ($operation -cin @('stock-seal-guard', 'finish-stock-seal') -and
+      ($Request['budget'] -isnot [long] -or $Request['budget'] -lt 1 -or $Request['budget'] -gt 10000)) {
+    throw 'Invalid stock seal budget.'
+  }
+  if ($operation -in @('package-guards', 'complete-package-collection', 'retire-package-guards', 'finish-package-guards') -and
+      ($Request['budget'] -isnot [long] -or $Request['budget'] -lt 1 -or $Request['budget'] -gt 10000)) {
+    throw 'Invalid package guard budget.'
+  }
+  if ($operation -in @('package-bind', 'package-list-batch', 'package-held') -and
+      ($Request['budget'] -isnot [long] -or $Request['budget'] -lt 1 -or $Request['budget'] -gt ${PACKAGE_SLICE_MS})) {
+    throw 'Invalid package work budget.'
+  }
+  if (Test-Same $operation 'list-next') {
+    $listing = Get-Listing $Request['cursor']
+    if ($listing.package) { throw 'Package listing requires a bound batch continuation.' }
+  }
   if (Test-Same $operation 'read-next') { $null = Get-Read $Request['cursor'] }
   if (Test-Same $operation 'verify-next') { $null = Get-Verification $Request['cursor'] }
   if ($Request.Contains('testFault')) {
@@ -570,7 +770,9 @@ function Read-UInt32([IntPtr]$Pointer, [int]$Offset) {
 # Opens one name relative to the parent entry's handle, or the drive root's
 # absolute NT name without a parent, case-insensitively and without following
 # a reparse point. Returns the handle, or null with the NTSTATUS.
-function Open-Native($Parent, [string]$Name, [uint32]$Access, [uint32]$Share, [uint32]$Options) {
+function Open-Native($Parent, [string]$Name, [uint32]$Access, [uint32]$Share, [uint32]$Options,
+    [uint32]$Disposition = 1, [IntPtr]$Security = [IntPtr]::Zero) {
+  ${queryScratch ? "Assert-PackageWork" : ""}
   $size = $Sizes.ObjectAttributes + $Sizes.UnicodeString + $Sizes.IoStatusBlock + $P
   $buffer = $Marshal::AllocHGlobal($size)
   $text = $Marshal::StringToHGlobalUni($Name)
@@ -587,11 +789,20 @@ function Open-Native($Parent, [string]$Name, [uint32]$Access, [uint32]$Share, [u
     $Marshal::WriteIntPtr($buffer, 16, $unicode)
     # OBJ_CASE_INSENSITIVE
     $Marshal::WriteInt32($buffer, 24, 0x40)
-    # FILE_OPEN
-    $call = Invoke-Native NtCreateFile $handle $Access $buffer $status $Zero 0 $Share 1 $Options $Zero 0
-    $code = [long]$call[0]
+    $Marshal::WriteIntPtr($buffer, 32, $Security)
+    # FILE_OPEN normally, FILE_CREATE for a new projection entry.
+    $code = [long]$FileOpenNative::NtCreateFile($handle, $Access, $buffer, $status, $Zero,
+      [uint32]0, $Share, $Disposition, $Options, $Zero, [uint32]0)
     # NT_SUCCESS
-    if ($code -lt 0x80000000L) { return @{ handle = $Marshal::ReadIntPtr($handle); status = $code } }
+    if ($code -lt 0x80000000L) {
+      $opened = $Marshal::ReadIntPtr($handle)
+      # FILE_CREATED is the only success accepted for an exclusive create.
+      if ($Disposition -eq 2 -and $Marshal::ReadInt64($status, 8) -ne 2) {
+        Close-Native $opened
+        throw 'Projection creation receipt mismatch.'
+      }
+      return @{ handle = $opened; status = $code }
+    }
     return @{ handle = $null; status = $code }
   } finally {
     $Marshal::FreeHGlobal($text)
@@ -606,8 +817,10 @@ function Get-OpenRefusal([long]$Status) {
 }
 
 function Read-Information([IntPtr]$Handle, [uint32]$Class, [IntPtr]$Buffer, [uint32]$Size) {
-  $call = Invoke-Native GetFileInformationByHandleEx $Handle $Class $Buffer $Size
-  if ($call[0] -eq 0) { throw 'File information is unavailable.' }
+  ${queryScratch ? "Assert-PackageWork" : ""}
+  if ($FileInformationNative::GetFileInformationByHandleEx($Handle, $Class, $Buffer, $Size) -eq 0) {
+    throw 'File information is unavailable.'
+  }
 }
 
 # Signed LARGE_INTEGER fields. A negative value throws, so dispatch fails.
@@ -652,12 +865,15 @@ function Get-Observation([IntPtr]$Handle) {
     $json = '{"kind":"' + $kind + '","volume":"' + $volume + '","fileId":"' + $fileId +
       '","links":"' + $links + '","size":"' + (Format-Count $size) +
       '","creationTime":"' + $creationTime +
-      '","lastWriteTime":"' + (Format-Count ($Marshal::ReadInt64($basic, 16))) +
-      '","changeTime":"' + (Format-Count ($Marshal::ReadInt64($basic, 24))) +
-      '","attributes":' + $attributes.ToString($Invariant) + '}'
+      '","lastWriteTime":"' + (Format-Count ($Marshal::ReadInt64($basic, 16)))
+    $changeTime = Format-Count ($Marshal::ReadInt64($basic, 24))
+    $attributeJson = '","attributes":' + $attributes.ToString($Invariant) + '}'
+    $shared = $json + $attributeJson
+    $json += '","changeTime":"' + $changeTime + $attributeJson
     return @{
       kind = $kind; volume = $volume; fileId = $fileId; links = $links; size = $size
       creationTime = $creationTime; attributes = $attributes; json = $json
+      ${queryScratch ? "shared = $shared; changeTime = $changeTime; lastAccessTime = $Marshal::ReadInt64($basic, 8).ToString($Invariant)" : ""}
     }
   } finally {
     $Marshal::FreeHGlobal($buffer)
@@ -681,6 +897,7 @@ function Get-FileSystem([IntPtr]$Handle) {
 function Test-FinalPath([IntPtr]$Handle, [string]$Path) {
   $capacity = 1024
   for ($attempt = 0; $attempt -lt 2; $attempt++) {
+    ${queryScratch ? "Assert-PackageWork" : ""}
     $buffer = $Marshal::AllocHGlobal($capacity * 2)
     try {
       # FILE_NAME_NORMALIZED | VOLUME_NAME_DOS
@@ -711,24 +928,45 @@ function Test-Identity($Entry, $Observation) {
 
 # Opens one held component and adds it to the acquired list at once. Returns
 # the entry, or a refusal reason.
-function Open-Entry($Parent, [string]$Name, [string]$Path, [bool]$Directory, [bool]$ShareDelete, $Acquired) {
+function Open-Entry($Parent, [string]$Name, [string]$Path, [bool]$Directory, [bool]$ShareDelete, $Acquired,
+    [bool]$Create = $false, [IntPtr]$Security = [IntPtr]::Zero, [bool]$Package = $false, [string]$Stock = '') {
   if ($Directory) { $access = $DirectoryAccess; $options = $OpenOptions -bor 0x1 }
   else { $access = $FileAccess; $options = $OpenOptions -bor 0x40 }
+  # Foreign package files carry identity evidence only. Attribute and
+  # security access do not participate in the ordinary file share checks.
+  if ($Package -and -not $Directory) { $access = [uint32]0x120080 }
   if ($ShareDelete) { $share = $ShareAll } else { $share = $ShareHeld }
-  $opened = Open-Native $Parent $Name $access $share $options
-  if ($null -eq $opened.handle) { return (Get-OpenRefusal $opened.status) }
+  $disposition = 1
+  if ($Create) {
+    $disposition = 2
+    if (-not $Directory) { $access = $access -bor 2 } # FILE_WRITE_DATA
+  }
+  if ($Package) { $options = $options -bor 0x100 } # FILE_COMPLETE_IF_OPLOCKED
+  if ($Stock -ceq 'writer') { $share = 0; $access = $access -bor 0x20000 }
+  if ($Stock -ceq 'reader') { $share = 1; $access = 0x1200a9 }
+  $opened = Open-Native $Parent $Name $access $share $options $disposition $Security
+  if ($null -eq $opened.handle) {
+    if ($Stock.Length -ne 0) { return @{ stockOpenFailure = [uint32]$opened.status } }
+    if ($Package) { return @{ nativeOpenFailure = [uint32]$opened.status } }
+    return (Get-OpenRefusal $opened.status)
+  }
   $entry = @{
     handle = $opened.handle; refs = 0; parent = $Parent; name = $Name; path = $Path
     volume = $null; fileId = $null; links = $null; observation = $null; fault = $null; readRecord = $null
+    scratch = $Create; protectedImageSource = $false; package = $Package; stockSeal = $Stock.Length -ne 0
   }
   $Acquired.Add($entry)
+  if ($Package -and $opened.status -ne 0) { return @{ nativeOpenFailure = [uint32]$opened.status } }
+  if ($Stock.Length -ne 0 -and $opened.status -ne 0) { return @{ stockOpenFailure = [uint32]$opened.status } }
   if ($null -eq $Parent -and -not [string]::Equals((Get-FileSystem $entry.handle), 'NTFS', [StringComparison]::Ordinal)) { return 'file-system' }
   $observation = Get-Observation $entry.handle
   if (Test-Same $observation.kind 'reparse') { return 'reparse-point' }
   if ($null -ne $Parent -and -not (Test-Same $observation.volume $Parent.volume)) { return 'volume' }
   if (-not (Test-FinalPath $entry.handle $Path)) { return 'alias' }
+  $entry.kind = $observation.kind
   $entry.volume = $observation.volume
   $entry.fileId = $observation.fileId
+  $entry.creationTime = $observation.creationTime
   $entry.links = $observation.links
   $entry.observation = $observation.json
   return $entry
@@ -739,12 +977,63 @@ function Join-Component([string]$Path, [string]$Name) {
   return $Path + '\' + $Name
 }
 
+${
+  queryScratch
+    ? String.raw`
+function Send-QueryGeneration($Request) {
+  $times = $Marshal::AllocHGlobal(32)
+  try {
+    $call = Invoke-Native GetProcessTimes ([IntPtr](-1)) $times ([IntPtr]::Add($times, 8)) ([IntPtr]::Add($times, 16)) ([IntPtr]::Add($times, 24))
+    if ($call[0] -eq 0) { throw 'Query filesystem generation is unproved.' }
+    $created = [BitConverter]::ToUInt64([BitConverter]::GetBytes($Marshal::ReadInt64($times)), 0)
+    Send-Line ('{"id":' + [string]$Request['id'] + ',"type":"query-generation","pid":' + [string]$PID +
+      ',"bootSequence":' + [string]$boot.bootSequence + ',"creationTime":"' + [string]$created + '"}')
+  } finally { $Marshal::FreeHGlobal($times) }
+}
+
+function Test-OwnedPackage($Observed, $Binding) {
+  return ((Test-Same $Observed.kind 'directory') -and (Test-Same $Observed.volume $Binding.volume) -and
+    (Test-Same $Observed.fileId $Binding.fileId) -and (Test-Same $Observed.creationTime $Binding.creationTime) -and
+    (Test-Same $Observed.links $Binding.links))
+}
+
+function Bind-OwnedPackage($Request) {
+  if ($PackageCustody.handle -ne $Zero -or $null -ne $PackageGuardState.root -or
+      $Request['handle'] -isnot [string] -or $Request['handle'] -cnotmatch '^[1-9][0-9]{0,18}\z' -or
+      $Request['path'] -isnot [string] -or
+      $Request['path'] -cnotmatch '^[A-Za-z]:\\.*\\(?i:packages)\\runnerquery[0-9a-f]{32}\z') {
+    throw 'Invalid owned package custody.'
+  }
+  $handle = [IntPtr][long]::Parse($Request['handle'], $Invariant)
+  $binding = @{
+    path = $Request['path']; volume = $Request['volume']; fileId = $Request['fileId']
+    creationTime = $Request['creationTime']; links = $Request['links']
+  }
+  if (-not (Test-OwnedPackage (Get-Observation $handle) $binding) -or
+      -not (Test-FinalPath $handle $binding.path)) { throw 'Owned package custody changed.' }
+
+  # This is a reduced-access duplicate of the original file object. Only
+  # process exit releases it, including on EOF and failed checked closure.
+  $PackageCustody.handle = $handle
+  $PackageCustody.binding = $binding
+  Send-Line ('{"id":' + [string]$Request['id'] + ',"type":"owned-package-bound"}')
+}
+`
+    : ""
+}
+
 # Walks from the drive root, or from a held directory anchor, one component at
 # a time. A refused walk closes every handle it acquired before replying.
-function Open-Anchor($Request) {
+function Open-Anchor($Request, [bool]$Create = $false) {
   $directory = Test-Same $Request['kind'] 'directory'
+  $stock = switch -CaseSensitive ($Request['type']) {
+    'create-stock-seal' { 'writer' }
+    'reopen-stock-seal' { 'reader' }
+    default { '' }
+  }
   $fault = $Request['testFault']
-  $shareDelete = Test-Same $fault 'share-delete'
+  $owned = Test-Same $Request['type'] 'open-owned-package'
+  $shareDelete = $owned -or (Test-Same $fault 'share-delete')
   $acquired = [Collections.Generic.List[object]]::new()
   $chain = [Collections.Generic.List[object]]::new()
   $result = $null
@@ -765,7 +1054,108 @@ function Open-Anchor($Request) {
       foreach ($held in $parent.chain) { $chain.Add($held) }
       $base = Get-Leaf $parent
       $name = $Request['name']
-      $result = Open-Entry $base $name (Join-Component $base.path $name) $directory $shareDelete $acquired
+      $path = Join-Component $base.path $name
+      if ($owned -and (-not $directory -or $null -eq $PackageCustody.binding -or
+          $null -ne $PackageCustody.anchor -or -not (Test-Same $path $PackageCustody.binding.path))) {
+        Send-Refusal $Request['id'] 'changed'
+        return
+      }
+      $security = $Zero
+      if ($Create) {
+        # Stock creation checks the entire route in Start-StockSeal.
+        if ($stock -cne 'writer' -and
+            ($null -eq (Get-HeldObservation $base) -or -not (Test-NameBinding $base $base.name))) {
+          Send-Refusal $Request['id'] 'changed'
+          return
+        }
+        if (-not $base.scratch) {
+          if (-not $directory -or $name -cnotmatch '^agent-runner-query-[0-9a-f]{32}\z') {
+            Send-Refusal $Request['id'] 'denied'
+            return
+          }
+        }
+        ${
+          queryScratch
+            ? String.raw`
+        if ($stock -ceq 'writer') {
+          if ($StockSeal.prepared -or $StockSeal.images.ContainsKey($name)) { throw 'Duplicate or late stock seal.' }
+          if ($null -eq $StockSeal.chain) {
+            Start-StockSeal $parent $Request['sid']
+            ${stockFixture === "reparse" ? "if ($null -eq $StockSeal.coverage) { Invoke-StockReparseControl }" : ""}
+          }
+          if ($null -ne $StockSeal.coverage) { Send-StockSealRefusal $Request['id']; return }
+          if (-not [object]::ReferenceEquals($StockSeal.chain[$StockSeal.chain.Count - 1], $base) -or
+              $StockSeal.sid -cne $Request['sid']) { throw 'Invalid stock seal route.' }
+          $descriptor = $StockSeal.security
+          ${
+            stockFixture === "security"
+              ? String.raw`
+          if ($name -ceq '${STOCK_DLL_NAME}') {
+            $descriptor = New-StockSealSecurity $Request['sid']
+            $descriptor.DiscretionaryAcl.RemoveAce($descriptor.DiscretionaryAcl.Count - 1)
+          }
+          `
+              : ""
+          }
+          $bytes = [byte[]]::new($descriptor.BinaryLength)
+          $descriptor.GetBinaryForm($bytes, 0)
+          $security = $Marshal::AllocHGlobal($bytes.Length)
+          $Marshal::Copy($bytes, 0, $security, $bytes.Length)
+        } else { $security = New-ScratchSecurity $directory }
+        `
+            : ""
+        }
+      }
+      try {
+        ${
+          queryScratch
+            ? String.raw`
+        if ($stock -ceq 'reader') {
+          $image = $StockSeal.images[$name]
+          if ($null -eq $image -or -not $image.writerClosed -or $null -ne $image.reader -or
+              -not [object]::ReferenceEquals($image.writer.parent, $base)) { throw 'Invalid stock seal reopen.' }
+        }
+        if ($stock -ceq 'reader' -and -not (Test-StockWriteDenials $image.writer)) {
+          Set-StockSealFailure 'query-stock-seal-security' 13
+          Send-StockSealRefusal $Request['id']
+          return
+        }
+        `
+            : ""
+        }
+        $result = Open-Entry $base $name $path $directory $shareDelete $acquired $Create $security $false $stock
+      } finally {
+        if ($security -ne $Zero) { $Marshal::FreeHGlobal($security) }
+      }
+    }
+    ${
+      queryScratch
+        ? String.raw`
+    if ($stock.Length -ne 0) {
+      $stage = if ($stock -ceq 'writer') { 'query-stock-seal-create' } else { 'query-stock-seal-reopen' }
+      if ($result -is [string] -or $result.ContainsKey('stockOpenFailure')) {
+        $status = if ($result -is [string]) { 13 } else { $result.stockOpenFailure }
+        Set-StockSealFailure $stage $status
+        Send-StockSealRefusal $Request['id']
+        return
+      }
+      if ($stock -ceq 'writer') {
+        if ($result.kind -cne 'file' -or $result.links -cne '1' -or
+            ($result.fileId -cnotmatch '^0000000000000000[0-9a-f]{16}\z' -or $StockSeal.identities.ContainsKey($result.fileId))) {
+          Set-StockSealFailure $stage 13
+          Send-StockSealRefusal $Request['id']
+          return
+        }
+      } elseif ($null -eq (Get-StockReaderObservation $image $result)) {
+        Set-StockSealFailure $stage 13
+        Send-StockSealRefusal $Request['id']
+        return
+      }
+    }
+    if ($owned -and $result -isnot [string] -and -not (Test-OwnedPackage $result $PackageCustody.binding)) {
+      $result = 'changed'
+    }`
+        : ""
     }
     if ($result -isnot [string]) {
       if (-not $shareDelete) { $result.fault = $fault }
@@ -775,10 +1165,35 @@ function Open-Anchor($Request) {
       $anchor = $Sequence.anchor
       $Sequence.anchor += 1
       $Anchors.Add($anchor, @{ kind = $Request['kind']; chain = $chain })
+      ${
+        queryScratch
+          ? String.raw`
+      # Provisional handles belong to $acquired until the verified anchor is registered.
+      if ($stock -ceq 'writer') {
+        $image = @{
+          writer = $result; writerClosed = $false; reader = $null; createdSeen = $false
+          record = $null; before = $null; terminal = $null
+        }
+        $StockSeal.images.Add($name, $image)
+        $StockSeal.identities.Add($result.fileId, $image)
+      } elseif ($stock -ceq 'reader') { $image.reader = $result }
+      `
+          : ""
+      }
+      if ($owned) { $PackageCustody.anchor = $anchor }
     }
   } finally {
     if ($null -eq $anchor) {
-      foreach ($entry in $acquired) { Close-Native $entry.handle }
+      foreach ($entry in $acquired) {
+        ${
+          queryScratch
+            ? String.raw`
+        if ($stock.Length -ne 0) { $null = Close-StockProbe $entry.handle; continue }
+        `
+            : ""
+        }
+        Close-Native $entry.handle
+      }
     }
   }
   if ($result -is [string]) { Send-Refusal $Request['id'] $result; return }
@@ -813,10 +1228,23 @@ function Send-Stat($Request) {
   Send-Line ('{"id":' + [string]$Request['id'] + ',"type":"stat","observation":' + $observation.json + '}')
 }
 
-function Remove-Listing([long]$Cursor) {
+# Keep a cursor whose checked close failed so teardown can still own it.
+function Close-ListingCursor([long]$Cursor, [bool]$Checked) {
   $listing = Get-Listing $Cursor
+  if ($listing.package) { $listing.retiring = $true }
+  ${queryScratch ? "if ($listing.package -and $listing.pending -ne $Zero) { $status = Stop-PackageListing $listing; if ($null -ne $status) { return $status } }" : ""}
+  $result = Invoke-Native CloseHandle $listing.handle
+  if ($Checked -and $result[0] -eq 0) { return $result[1] }
   $null = $Listings.Remove($Cursor)
-  Close-Native $listing.handle
+}
+
+function Remove-Listing([long]$Cursor, $Id, [bool]$Checked = ${queryScratch ? "$true" : "$false"}) {
+  $status = Close-ListingCursor $Cursor $Checked
+  if ($null -ne $status) {
+    Send-PackageNativeRefusal $Id 'package-retirement' 'query-package-list-close' $status
+    return $false
+  }
+  return $true
 }
 
 # Escape individual UTF-16 units outside safe ASCII, including lone surrogates.
@@ -827,7 +1255,30 @@ function Format-ListingName([string]$Name) {
   })
 }
 
-function Send-ListingPage($Id, [long]$Cursor, $Page, [string]$Observation) {
+function Send-ListingRefusal($Id, $Batch, [string]$Reason, $Stage = $null, $Status = $null, $CloseStatus = $null) {
+  if ($null -ne $Batch) {
+    Send-PackageListingRefusal $Id $Reason $Stage $Status $CloseStatus
+  } elseif ($null -ne $Stage) {
+    Send-PackageNativeRefusal $Id $Reason $Stage $Status $CloseStatus
+  } else { Send-Refusal $Id $Reason }
+}
+
+function Send-ListingPage($Id, [long]$Cursor, $Page, [string]$Observation, $Batch, $Anchor) {
+  if ($null -ne $Batch) {
+    ${
+      measure
+        ? String.raw`
+    if ($null -ne $QueryWork) {
+      $QueryWork.listingPages += 1
+      $QueryWork.listedEntries += $Page.Count
+      if ($Observation -cne 'null') { $QueryWork.listedDirectories += 1 }
+    }`
+        : ""
+    }
+    $Batch.pages.Add(('{"parent":' + [string]$Anchor + ',"cursor":' + [string]$Cursor +
+      ',"entries":[' + ($Page -join ',') + '],"observation":' + $Observation + '}'))
+    return
+  }
   $json = '{"id":' + [string]$Id + ',"type":"page","cursor":' + [string]$Cursor +
     ',"entries":[' + ($Page -join ',') + '],"observation":' + $Observation + '}'
   # Every unit in this frame is ASCII, so Length is also its UTF-8 byte count.
@@ -835,28 +1286,57 @@ function Send-ListingPage($Id, [long]$Cursor, $Page, [string]$Observation) {
   Send-Line $json
 }
 
-function Send-Listing($Id, [long]$Cursor) {
+function Send-Listing($Id, [long]$Cursor, $Batch = $null) {
   $listing = Get-Listing $Cursor
-  $io = $Marshal::AllocHGlobal($Sizes.IoStatusBlock + $DirectoryBufferSize)
+  $capacity = if ($null -eq $Batch) { $DirectoryBufferSize } else { 4096 }
+  $io = $Marshal::AllocHGlobal($Sizes.IoStatusBlock + $capacity)
   try {
     $buffer = [IntPtr]::Add($io, $Sizes.IoStatusBlock)
     $header = $Sizes.BothNameOffset
     do {
+      $Marshal::WriteInt64($io, 0, 0x103)
       $Marshal::WriteInt64($io, 8, 0)
       # Use the same full FileId and DOS-name record as the literal query.
-      $call = Invoke-Native NtQueryDirectoryFile $listing.handle $Zero $Zero $Zero $io $buffer $DirectoryBufferSize 63 0 $Zero 0
+      if ($null -ne $Batch -and (Get-PackageTime) -le 0) {
+        Send-ListingRefusal $Id $Batch 'package-deadline'
+        return
+      }
+      $call = Invoke-Native NtQueryDirectoryFile $listing.handle $Zero $Zero $Zero $io $buffer $capacity 63 0 $Zero 0
+      if ($null -ne $Batch -and $call[0] -eq 0x103) {
+        $wait = Wait-PackageListing $listing ([ref]$io)
+        if ($io -ne $Zero) {
+          $call = @((Read-UInt32 $io 0))
+        } else {
+          $status = if ($wait[0] -eq 0xFFFFFFFFL) { $wait[1] } elseif ($wait[0] -eq 0) { 0x103 } else { $wait[0] }
+          $closeStatus = Close-ListingCursor $Cursor $true
+          Send-ListingRefusal $Id $Batch 'package-list' 'query-package-list-enumerate' $status $closeStatus
+          return
+        }
+      }
+      ${queryScratch ? "if ($listing.package -and $call[0] -eq 0) { Assert-PackageWork }" : ""}
       $count = $Marshal::ReadInt64($io, 8)
       $ended = $call[0] -eq 0x80000006L -or (-not $listing.started -and $call[0] -eq 0xC000000FL)
       $listing.started = $true
       if ($ended -and $count -eq 0) {
-        Remove-Listing $Cursor
+        $closeStatus = Close-ListingCursor $Cursor ${queryScratch ? "$true" : "$false"}
+        if ($null -ne $closeStatus) {
+          Send-ListingRefusal $Id $Batch 'package-retirement' 'query-package-list-close' $closeStatus
+          return
+        }
         $terminal = Get-HeldObservation $listing.entry
         if ($null -eq $terminal -or -not (Test-Same $terminal.json $listing.initial)) {
-          Send-Refusal $Id 'changed'
-        } else { Send-ListingPage $Id $Cursor @() $terminal.json }
+          Send-ListingRefusal $Id $Batch 'changed'
+        } else { Send-ListingPage $Id $Cursor @() $terminal.json $Batch $listing.anchor }
         return
       }
-      if ($call[0] -ne 0 -or $count -lt $header -or $count -gt $DirectoryBufferSize) {
+      # A terminal status carrying data is malformed, as is an invalid
+      # count on a successful call. Neither is a native refusal.
+      if ($listing.package -and -not $ended -and $call[0] -ne 0) {
+        $closeStatus = Close-ListingCursor $Cursor $true
+        Send-ListingRefusal $Id $Batch 'package-list' 'query-package-list-enumerate' $call[0] $closeStatus
+        return
+      }
+      if ($call[0] -ne 0 -or $count -lt $header -or $count -gt $capacity) {
         throw 'Directory information is unavailable.'
       }
 
@@ -881,8 +1361,8 @@ function Send-Listing($Id, [long]$Cursor) {
         if (-not (Test-Same $name '.') -and -not (Test-Same $name '..')) {
           $listing.entryCount += 1
           if ($listing.entryCount -gt $ListingLimit) {
-            Remove-Listing $Cursor
-            Send-Refusal $Id 'limit'
+            if ($null -eq $Batch -and -not (Remove-Listing $Cursor $Id)) { return }
+            Send-ListingRefusal $Id $Batch 'limit'
             return
           }
           $page.Add((Format-NameEntry $record $name (Read-ShortName $record $shortLength)))
@@ -890,37 +1370,62 @@ function Send-Listing($Id, [long]$Cursor) {
         $offset += [int]$next
       } while ($next -ne 0)
     } while ($page.Count -eq 0)
-    Send-ListingPage $Id $Cursor $page 'null'
+    Send-ListingPage $Id $Cursor $page 'null' $Batch $listing.anchor
   } finally {
-    $Marshal::FreeHGlobal($io)
+    if ($io -ne $Zero) { $Marshal::FreeHGlobal($io) }
   }
 }
 
-function Start-Listing($Request) {
+function Start-Listing($Request, $Batch = $null) {
+  $Package = $null -ne $Batch
   $id = $Request['id']
   $anchor = $Request['anchor']
   $entry = Get-Leaf (Get-Anchor $anchor 'directory')
   $initial = Get-HeldObservation $entry
-  if ($null -eq $initial) { Send-Refusal $id 'changed'; return }
+  if ($null -eq $initial) { Send-ListingRefusal $id $Batch 'changed'; return }
 
   # Reopen the held leaf itself with a new enumeration position.
-  $opened = Open-Native $entry '' $DirectoryAccess $ShareHeld ($OpenOptions -bor 0x1)
-  if ($null -eq $opened.handle) { throw 'Directory reopen failed.' }
+  if ($Package -and (Get-PackageTime) -le 0) { Send-ListingRefusal $id $Batch 'package-deadline'; return }
+  $options = if ($Package) { 0x200101 } else { $OpenOptions -bor 0x1 }
+  $opened = Open-Native $entry '' $DirectoryAccess $ShareHeld $options
+  if ($null -eq $opened.handle -or ($Package -and $opened.status -ne 0)) {
+    if ($null -ne $opened.handle) { $closeStatus = Close-PackageHandle $opened.handle }
+    else { $closeStatus = $null }
+    if (-not $Package) { throw 'Directory reopen failed.' }
+    Send-ListingRefusal $id $Batch 'package-list' 'query-package-list-reopen' $opened.status $closeStatus
+    return
+  }
   $registered = $false
+  $reason = 'changed'
+  $closeStatus = $null
+  $cursor = $Sequence.listing
+  $Sequence.listing += 1
   try {
     if (Test-Identity $entry (Get-Observation $opened.handle)) {
-      # Use the initiating request id as the unique cursor for this listing.
-      $Listings.Add($id, @{
+      $Listings.Add($cursor, @{
         anchor = $anchor; entry = $entry; handle = $opened.handle; initial = $initial.json
-        started = $false; entryCount = 0
+        started = $false; entryCount = 0; package = $Package; retiring = $false; pending = $Zero
       })
       $registered = $true
     }
+  } catch [OperationCanceledException] {
+    if (-not $Package) { throw }
+    $reason = 'package-deadline'
   } finally {
-    if (-not $registered) { Close-Native $opened.handle }
+    if (-not $registered) {
+      if ($Package) { $closeStatus = Close-PackageHandle $opened.handle }
+      else { Close-Native $opened.handle }
+    }
   }
-  if (-not $registered) { Send-Refusal $id 'changed'; return }
-  Send-Listing $id $id
+  if (-not $registered) {
+    if ($null -ne $closeStatus) {
+      Send-PackageListingRefusal $id $reason $null $null $null @{
+        stage = 'query-package-list-close'; status = $closeStatus
+      }
+    } else { Send-ListingRefusal $id $Batch $reason }
+    return
+  }
+  Send-Listing $id $cursor $Batch
 }
 
 function Compare-OrdinalName([string]$Left, [string]$Right) {
@@ -958,8 +1463,19 @@ ${DIRECTORY_NAME_QUERY_SCRIPT}
 function Test-NameBinding($Entry, [string]$Name) {
   $opened = Open-Native $Entry.parent $Name $ProbeAccess $ShareAll $ProbeOptions
   if ($null -eq $opened.handle) { return $false }
-  try { return (Test-Identity $Entry (Get-Observation $opened.handle)) }
-  finally { Close-Native $opened.handle }
+  $closed = $true
+  try { $bound = Test-Identity $Entry (Get-Observation $opened.handle) }
+  finally {
+    ${
+      queryScratch
+        ? String.raw`
+    if ($Entry['stockSeal']) { $closed = Close-StockProbe $opened.handle }
+    else { Close-Native $opened.handle }
+    `
+        : "Close-Native $opened.handle"
+    }
+  }
+  return ($bound -and $closed)
 }
 
 function Test-DefaultStream([IntPtr]$Handle) {
@@ -1016,6 +1532,7 @@ function Remove-Read([long]$Cursor) {
 }
 
 function Send-ReadChunk($Id, [long]$Cursor, [byte[]]$Bytes, [string]$Observation, [string]$Digest) {
+  ${measure ? "if ($null -ne $QueryWork) { $QueryWork.transferredBytes = $Bytes.Length }" : ""}
   Send-Line ('{"id":' + [string]$Id + ',"type":"chunk","cursor":' + [string]$Cursor +
     ',"data":"' + [Convert]::ToBase64String($Bytes) + '","observation":' + $Observation + ',"digest":' + $Digest + '}')
 }
@@ -1086,16 +1603,18 @@ function Send-Read($Id, [long]$Cursor) {
     }
     $digest = Complete-Digest $read.hash
     $record = $read.entry.readRecord
-    if ($null -eq $record) {
+    # Fixture readback must never replace a frozen record after refusal.
+    if (-not $read.diagnostic -and $null -eq $record) {
       $read.entry.readRecord = @{
         byteCount = $read.consumed; digest = $digest; observation = $terminal.json; links = $read.links
+        ${queryScratch ? "shared = $terminal.shared; changeTime = $terminal.changeTime" : ""}
       }
-    } elseif ($record.byteCount -ne $read.consumed -or -not (Test-Same $record.digest $digest) -or
-      -not (Test-Same $record.observation $terminal.json)) {
+    } elseif (-not $read.diagnostic -and ($record.byteCount -ne $read.consumed -or
+      -not (Test-Same $record.digest $digest) -or -not (Test-Same $record.observation $terminal.json))) {
       Remove-Read $Cursor
       Send-Refusal $Id 'changed'
       return
-    } elseif (Test-Same $read.links 'single') {
+    } elseif (-not $read.diagnostic -and (Test-Same $read.links 'single')) {
       $record.links = 'single'
     }
     Remove-Read $Cursor
@@ -1110,6 +1629,16 @@ function Start-Read($Request) {
   $anchorId = $Request['anchor']
   $entry = Get-Leaf (Get-Anchor $anchorId 'file')
   $links = $Request['links']
+  $diagnostic = $Request['type'] -ceq 'stock-seal-readback'
+  ${queryScratch ? "if ($entry.stockSeal -and $StockSeal.prepared -and -not $diagnostic) { throw 'Stock read record is frozen.' }" : ""}
+  ${
+    stockFixture === "sample"
+      ? String.raw`
+  if ($diagnostic -and (-not [object]::ReferenceEquals($StockSeal.images[$entry.name].reader, $entry) -or
+      $null -eq $entry.readRecord -or $links -cne 'single')) { throw 'Invalid stock readback.' }
+  `
+      : ""
+  }
   $initial = Get-ReadGuard $entry $links $entry.name
   if ($initial -is [string]) { Send-Refusal $id $initial; return }
   if ($Request.Contains('expected')) {
@@ -1123,7 +1652,7 @@ function Start-Read($Request) {
   if ($initial.size -gt $maxBytes) { Send-Refusal $id 'limit'; return }
   $Reads.Add($id, @{
     anchor = $anchorId; entry = $entry; initial = $initial; maxBytes = $maxBytes
-    links = $links; consumed = [long]0
+    links = $links; consumed = [long]0; diagnostic = $diagnostic
     hash = [Security.Cryptography.SHA256CryptoServiceProvider]::new()
   })
   Send-Read $id $id
@@ -1133,18 +1662,46 @@ function Start-Read($Request) {
 function Remove-Anchor($Request) {
   $id = $Request['anchor']
   $anchor = Get-Anchor $id $null
+  ${queryScratch ? "if ($id -eq $PackageGuardState.root -or $id -eq $PackageGuardState.owned -or $PackageBindings.ContainsKey($id)) { throw 'Package bindings must survive until session close.' }" : ""}
   foreach ($cursor in @($Listings.Keys)) {
-    if ($Listings[$cursor].anchor -eq $id) { Remove-Listing $cursor }
+    if ($Listings[$cursor].anchor -eq $id -and -not (Remove-Listing $cursor $Request['id'])) { return }
   }
   foreach ($cursor in @($Reads.Keys)) {
     if ($Reads[$cursor].anchor -eq $id) { Remove-Read $cursor }
+  }
+  ${
+    queryScratch
+      ? String.raw`
+  $leaf = Get-Leaf $anchor
+  $image = $StockSeal.images[$leaf.name]
+  if (($null -ne $image -and [object]::ReferenceEquals($image.reader, $leaf)) -or
+      ($null -ne $StockSeal.chain -and $StockSeal.chain.Contains($leaf))) {
+    throw 'Stock seal route and reader must survive until session close.'
+  }
+  if ($null -ne $image -and [object]::ReferenceEquals($image.writer, $leaf)) {
+    if (-not (Test-StockSealSecurity $leaf.handle $StockSeal.security)) {
+      Set-StockSealFailure 'query-stock-seal-security' 13
+      Send-StockSealRefusal $Request['id']
+      return
+    }
+    $call = Invoke-Native CloseHandle $leaf.handle
+    if ($call[0] -eq 0) {
+      Set-StockSealFailure 'query-stock-seal-handle-close' $call[1]
+      Send-StockSealRefusal $Request['id']
+      return
+    }
+    $leaf.handle = $Zero
+    $image.writerClosed = $true
+  }
+  `
+      : ""
   }
   $null = $Anchors.Remove($id)
   foreach ($entry in $anchor.chain) {
     $entry.refs -= 1
     if ($entry.refs -eq 0) {
       $null = $Entries.Remove($entry)
-      Close-Native $entry.handle
+      if ($entry.handle -ne $Zero) { Close-Native $entry.handle }
     }
   }
   Send-Line ('{"id":' + [string]$Request['id'] + ',"type":"released"}')
@@ -1155,11 +1712,14 @@ function Remove-Anchor($Request) {
 # relative to its held parent and requires the same non-reparse object.
 function Test-Held {
   foreach ($entry in $Entries) {
+    if ($entry.package) { continue }
     $observation = Get-Observation $entry.handle
     if (-not (Test-Identity $entry $observation) -or -not (Test-Same $observation.links $entry.links)) { return $false }
   }
   foreach ($entry in $Entries) {
-    if (-not (Test-NameBinding $entry $entry.name)) { return $false }
+    # Package names are rebound by the budgeted parent-relative inventory.
+    if (-not $entry.package -and -not (Test-NameBinding $entry $entry.name)) { return $false }
+    if ($entry.protectedImageSource -and -not (Test-ImageSourceSecurity $entry)) { return $false }
   }
   return $true
 }
@@ -1186,7 +1746,16 @@ function Find-VerificationUnit($Verification) {
   }
 }
 
-function Test-RecordedObservation($Entry, $Record) {
+function Test-RecordedObservation($Verification, $Entry, $Record, [string]$Stage) {
+  ${
+    queryScratch
+      ? String.raw`
+  if ($Verification.postStock -and $Entry.stockSeal) {
+    return (Add-StockTerminalObservation $Entry $Record $Stage)
+  }
+  `
+      : ""
+  }
   $guard = Get-ReadGuard $Entry $Record.links $Entry.name
   return ($guard -isnot [string] -and (Test-Same $guard.json $Record.observation))
 }
@@ -1206,12 +1775,19 @@ function Read-VerificationAt($Verification, $Entry, $Record, [IntPtr]$Buffer, [i
       return $Wanted
     }
   }
-  return (Read-At $Entry.handle $Buffer $Verification.consumed $Wanted $Overlapped $ByteCount)
+  ${
+    measure
+      ? String.raw`
+  $count = Read-At $Entry.handle $Buffer $Verification.consumed $Wanted $Overlapped $ByteCount
+  if ($null -ne $QueryWork) { $QueryWork.rereadBytes += $count }
+  return $count`
+      : "return (Read-At $Entry.handle $Buffer $Verification.consumed $Wanted $Overlapped $ByteCount)"
+  }
 }
 
 function Test-VerificationContent($Verification, $Entry, $Record) {
   if ($null -eq $Verification.hash) {
-    if (-not (Test-RecordedObservation $Entry $Record)) { return $false }
+    if (-not (Test-RecordedObservation $Verification $Entry $Record 'prehash')) { return $false }
     $Verification.hash = [Security.Cryptography.SHA256CryptoServiceProvider]::new()
   }
 
@@ -1240,7 +1816,7 @@ function Test-VerificationContent($Verification, $Entry, $Record) {
     if ($probe -ne 0) { return $false }
     $digest = Complete-Digest $Verification.hash
     $matchesDigest = Test-Same $digest $Record.digest
-    $matchesObservation = Test-RecordedObservation $Entry $Record
+    $matchesObservation = Test-RecordedObservation $Verification $Entry $Record 'postEof'
     return ($matchesDigest -and $matchesObservation)
   } finally {
     $Marshal::FreeHGlobal($buffer)
@@ -1256,12 +1832,26 @@ function Start-Verification($Request) {
   if (-not (Test-Held)) { Send-Refusal $id 'changed'; return }
   $ids = [Collections.Generic.List[long]]::new()
   foreach ($anchorId in $Anchors.Keys) {
+    ${queryScratch ? "if ($PackageBindings.ContainsKey($anchorId)) { continue }" : ""}
     if ($null -ne (Get-Leaf $Anchors[$anchorId]).readRecord) { $ids.Add($anchorId) }
+  }
+  $postStock = $Request['type'] -ceq 'verify-retired-stock'
+  ${
+    queryScratch
+      ? String.raw`
+  if ($postStock) {
+    if (-not $StockSeal.prepared -or $StockSeal.postJob -or $StockSeal.finished -or $ids.Count -eq 0) {
+      throw 'Invalid stock verification phase.'
+    }
+    $StockSeal.postJob = $true
+  }
+  `
+      : ""
   }
   if ($ids.Count -eq 0) { Send-Verified $id 'null'; return }
   $ids.Sort()
   $Verifications.Add($id, @{
-    ids = $ids; index = 0; recheck = $false; hash = $null; consumed = [long]0; probed = $false
+    ids = $ids; index = 0; recheck = $false; hash = $null; consumed = [long]0; probed = $false; postStock = $postStock
   })
   Send-Verified $id ([string]$id)
 }
@@ -1272,7 +1862,7 @@ function Send-Verification($Id, [long]$Cursor) {
     $anchorId = $verification.ids[$verification.index]
     $entry = Get-Leaf $Anchors[$anchorId]
     $record = $entry.readRecord
-    if ($verification.recheck) { $valid = Test-RecordedObservation $entry $record }
+    if ($verification.recheck) { $valid = Test-RecordedObservation $verification $entry $record 'final' }
     else { $valid = Test-VerificationContent $verification $entry $record }
     if (-not $valid) {
       Reset-VerificationRead $verification
@@ -1287,13 +1877,44 @@ function Send-Verification($Id, [long]$Cursor) {
     if (Find-VerificationUnit $verification) { Send-Verified $Id ([string]$Cursor); return }
   }
   $null = $Verifications.Remove($Cursor)
-  if (Test-Held) { Send-Verified $Id 'null' }
-  else { Send-Refusal $Id 'changed' }
+  if (Test-Held) {
+    ${queryScratch ? "if ($verification.postStock) { $StockSeal.verified = $true }" : ""}
+    Send-Verified $Id 'null'
+  } else { Send-Refusal $Id 'changed' }
 }
+
+${queryScratch ? PACKAGE_GUARD_SCRIPT : ""}
+${queryScratch ? PACKAGE_BATCH_SCRIPT : ""}
+${queryScratch ? QUERY_CREATION_SCRIPT : ""}
+${queryScratch ? QUERY_IMAGE_SECURITY : ""}
+${queryScratch ? STOCK_SEAL_SECURITY_SCRIPT : ""}
+${queryScratch ? STOCK_SEAL_SCRIPT : ""}
+${["sample", "reparse"].includes(stockFixture) ? STOCK_SEAL_FIXTURE_SCRIPT : ""}
 
 function Invoke-Operation($Request) {
   $operation = $Request['type']
   if (Test-Same $operation 'open') { Open-Anchor $Request }
+  elseif (Test-Same $operation 'query-generation') { Send-QueryGeneration $Request }
+  elseif (Test-Same $operation 'bind-owned-package') { Bind-OwnedPackage $Request }
+  elseif (Test-Same $operation 'open-owned-package') { Open-Anchor $Request }
+  elseif ($operation -cin @('package-bind', 'package-list-batch', 'package-held')) {
+    Invoke-PackageWork $Request
+  }
+  elseif (Test-Same $operation 'cancel-package-listings') { Cancel-PackageListings $Request['id'] }
+  elseif (Test-Same $operation 'skip-package-work') { Send-Refusal $Request['id'] 'package-deadline' }
+  elseif (Test-Same $operation 'package-root') { Send-PackageRoot $Request }
+  elseif (Test-Same $operation 'package-guards') { Send-PackageGuardState $Request }
+  elseif (Test-Same $operation 'complete-package-collection') { Send-PackageGuardState $Request $true }
+  elseif ($operation -in @('retire-package-guards', 'finish-package-guards')) {
+    Complete-PackageGuards $Request (Test-Same $operation 'finish-package-guards')
+  }
+  elseif ($operation -cin @('create-scratch', 'create-stock-seal')) { Open-Anchor $Request $true }
+  elseif ($operation -ceq 'reopen-stock-seal') { Open-Anchor $Request }
+  elseif ($operation -cin @('stock-seal-guard', 'finish-stock-seal')) {
+    Send-StockGuard $Request ($operation -ceq 'finish-stock-seal')
+  }
+  elseif (Test-Same $operation 'write-scratch') { Write-Scratch $Request }
+  elseif (Test-Same $operation 'verify-image-source') { Confirm-ImageSourceSecurity $Request }
   elseif (Test-Same $operation 'metadata') { Send-Metadata $Request }
   elseif (Test-Same $operation 'query-name') { Send-NameQuery $Request }
   elseif (Test-Same $operation 'query-routing-name') { Send-NameQuery $Request $true }
@@ -1301,10 +1922,13 @@ function Invoke-Operation($Request) {
   elseif (Test-Same $operation 'stat') { Send-Stat $Request }
   elseif (Test-Same $operation 'list') { Start-Listing $Request }
   elseif (Test-Same $operation 'list-next') { Send-Listing $Request['id'] $Request['cursor'] }
-  elseif (Test-Same $operation 'read') { Start-Read $Request }
+  ${stockFixture === "sample" ? "elseif ($operation -ceq 'prove-stock-read-only-mapping') { Confirm-StockReadOnlyMapping $Request }" : ""}
+  elseif ($operation -cin @('read', 'stock-seal-readback')) { Start-Read $Request }
   elseif (Test-Same $operation 'read-next') { Send-Read $Request['id'] $Request['cursor'] }
   elseif (Test-Same $operation 'release') { Remove-Anchor $Request }
-  elseif (Test-Same $operation 'verify') { Start-Verification $Request }
+  elseif ($operation -cin @('verify', 'verify-retired-stock')) { Start-Verification $Request }
+  ${queryScratch ? "elseif ($operation -ceq 'sample-stock-before-release') { Save-StockReleaseSamples $Request }" : ""}
+  ${queryScratch ? "elseif ($operation -ceq 'stock-seal-proof') { Send-StockTerminalProof $Request }" : ""}
   else { Send-Verification $Request['id'] $Request['cursor'] }
 }
 
@@ -1318,16 +1942,23 @@ try {
   while ($true) {
     try {
       $line = Read-Request
-      if ($null -eq $line) { Close-Held; $State.code = 0; return }
+      if ($null -eq $line) {
+        if ($null -eq (Close-Held)) { $State.code = 0 }
+        return
+      }
       $request = ConvertFrom-RequestJson $line
       Assert-Request $request
     } catch {
-      Close-Held
+      $null = Close-Held
       Send-Line '{"type":"failed","reason":"protocol"}'
       return
     }
     if (Test-Same $request['type'] 'close') {
-      Close-Held
+      $failure = Close-Held
+      if ($null -ne $failure) {
+        Send-PackageNativeRefusal $request['id'] 'package-retirement' $failure.stage $failure.status
+        return
+      }
       Send-Line ('{"id":' + [string]$request['id'] + ',"type":"closed"}')
       $State.code = 0
       return
@@ -1335,17 +1966,30 @@ try {
     # Refusals are replies. Any exception, including invalid native data, is
     # fatal and leaves the exit code at 2.
     try {
+      ${
+        measure
+          ? String.raw`
+      $QueryWork = $null
+      if ($request['type'] -cin @(${QUERY_WORK_OPERATIONS.map((type) => `'${type}'`).join(", ")})) {
+        $QueryWork = @{ id = $request['id']; ${QUERY_WORK_FIELDS.map((field) => `${field} = 0`).join("; ")} }
+      }
+      $QueryMeasurement.pending = $QueryWork`
+          : ""
+      }
       Invoke-Operation $request
     } catch {
-      Close-Held
+      $null = Close-Held
       Send-Line '{"type":"failed","reason":"protocol"}'
       return
     }
   }
 } finally {
-  Close-Held
+  $null = Close-Held
 }
 `.trim();
+}
+
+export const FILESYSTEM_HOST_SCRIPT = filesystemHostScript(false);
 
 export function anchorError(reason, cause) {
   return Object.assign(
@@ -1361,6 +2005,10 @@ export function anchorError(reason, cause) {
 function assertAvailable() {
   if (process.platform !== "win32" || process.arch !== "x64")
     throw anchorError("unavailable");
+}
+
+function isUint32(value) {
+  return Number.isInteger(value) && value >= 0 && value <= 0xffff_ffff;
 }
 
 function exact(value, fields) {
@@ -1395,7 +2043,12 @@ function hostBounds(timeouts) {
 }
 
 // Starts the host and writes its script line. The caller owns the child.
-export function spawnFilesystemHost({ spawn = spawnChild } = {}) {
+export function spawnFilesystemHost({
+  spawn = spawnChild,
+  queryScratch = false,
+  measure = false,
+  stockFixture,
+} = {}) {
   assertAvailable();
   if (typeof spawn !== "function")
     throw new TypeError("spawn must be a function.");
@@ -1425,9 +2078,10 @@ export function spawnFilesystemHost({ spawn = spawnChild } = {}) {
     // Raw callers can still read a refusal if the bootstrap write fails.
     // Sessions also classify stdin errors alongside their reply stream.
     child.stdin.on("error", () => {});
-    child.stdin.write(
-      `${Buffer.from(FILESYSTEM_HOST_SCRIPT, "utf8").toString("base64")}\n`,
-    );
+    const script = queryScratch
+      ? filesystemHostScript(true, measure, stockFixture)
+      : FILESYSTEM_HOST_SCRIPT;
+    child.stdin.write(`${Buffer.from(script, "utf8").toString("base64")}\n`);
   } catch (cause) {
     // A failed spawn may have missing pipes and emit its error later.
     child.once("error", () => {});
@@ -1447,23 +2101,41 @@ export async function startWindowsFilesystemHost({
   signal,
   spawn = spawnChild,
   timeouts = {},
+  queryScratch = false,
+  onQueryWork,
+  stockFixture,
 } = {}) {
   assertAvailable();
+  if (
+    stockFixture !== undefined &&
+    (!queryScratch || !["sample", "reparse", "security"].includes(stockFixture))
+  )
+    throw new TypeError("Invalid stock seal fixture.");
+  if (
+    onQueryWork !== undefined &&
+    (!queryScratch || typeof onQueryWork !== "function")
+  )
+    throw new TypeError("Query measurements require a query filesystem host.");
   if (signal !== undefined && !(signal instanceof AbortSignal))
     throw new TypeError("signal must be an AbortSignal.");
   const bounds = hostBounds(timeouts);
   signal?.throwIfAborted();
   let child;
   try {
-    child = spawnFilesystemHost({ spawn });
+    child = spawnFilesystemHost({
+      spawn,
+      queryScratch,
+      measure: onQueryWork !== undefined,
+      stockFixture,
+    });
   } catch (error) {
     signal?.throwIfAborted();
     throw error;
   }
-  return superviseHost(child, signal, bounds);
+  return superviseHost(child, signal, bounds, queryScratch, onQueryWork);
 }
 
-function superviseHost(child, signal, bounds) {
+function superviseHost(child, signal, bounds, queryScratch, onQueryWork) {
   // Preserve a BOM so the JSON parser rejects it as invalid frame syntax.
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   const queue = [];
@@ -1496,10 +2168,16 @@ function superviseHost(child, signal, bounds) {
 
   function retireHost() {
     if (exited || retirementTimer !== undefined) return;
-    retirementTimer = setTimeout(
-      () => resolveRetired(Object.freeze({ verified: false })),
-      bounds.kill,
-    );
+    retirementTimer = setTimeout(() => {
+      resolveRetired(Object.freeze({ verified: false }));
+      if (queryScratch) {
+        // The abandoned host still owns its native work. Release the parent
+        // transport so an unproved exit cannot hold the caller open.
+        child.stdin.destroy();
+        child.stdout.destroy();
+        child.unref();
+      }
+    }, bounds.kill);
     try {
       child.kill();
     } catch {}
@@ -1519,6 +2197,7 @@ function superviseHost(child, signal, bounds) {
     }
     for (const entry of queue.splice(0)) {
       clearTimeout(entry.timer);
+      entry.abort?.[Symbol.dispose]();
       entry.reject(error);
     }
   }
@@ -1526,13 +2205,15 @@ function superviseHost(child, signal, bounds) {
   // Each request's bound starts when it reaches the head of the queue.
   function activate() {
     const head = queue[0];
-    if (head === undefined || head.timer !== undefined) return;
-    head.timer = setTimeout(head.expire, head.bound);
+    if (head === undefined || (queryScratch && head.dispatched)) return;
+    head.timer ??= setTimeout(head.expire, head.bound);
+    if (queryScratch) writeRequest(head);
   }
 
   function shift() {
     const head = queue.shift();
     clearTimeout(head.timer);
+    head.abort?.[Symbol.dispose]();
     activate();
     return head;
   }
@@ -1540,17 +2221,35 @@ function superviseHost(child, signal, bounds) {
   // The payload was serialized with the next id.
   function enqueue(entry, payload) {
     entry.id = nextId++;
+    entry.payload = `${payload}\n`;
+    if (onQueryWork && QUERY_WORK_OPERATIONS.includes(entry.type)) {
+      try {
+        entry.reportWork = onQueryWork();
+      } catch {
+        // A diagnostic consumer cannot change the query result.
+      }
+    }
     queue.push(entry);
     activate();
+    if (!queryScratch) writeRequest(entry);
+  }
+
+  function writeRequest(entry) {
+    entry.dispatched = true;
     try {
-      child.stdin.write(`${payload}\n`);
+      const payload =
+        entry.abandoned && entry.cancellable
+          ? `${JSON.stringify({ id: entry.id, type: "skip-package-work" })}\n`
+          : entry.payload;
+      entry.payload = undefined;
+      child.stdin.write(payload);
     } catch {
       end(anchorError("host"));
     }
   }
 
-  // Only path components and names vary in length, so an oversized payload
-  // is a `path` refusal. It consumes no id and writes no frame.
+  // Bound the control frame separately from a private projection data chunk.
+  // An oversized control frame consumes no id and writes nothing.
   function request(type, fields = {}, expectation = {}) {
     if (!accepting) return Promise.reject(anchorError("closed"));
     const {
@@ -1559,6 +2258,9 @@ function superviseHost(child, signal, bounds) {
       refusals = [],
       decodeRefusal,
       decode,
+      body,
+      timeout,
+      signal: requestSignal,
     } = expectation;
     if (
       typeof type !== "string" ||
@@ -1567,31 +2269,68 @@ function superviseHost(child, signal, bounds) {
       Array.isArray(fields) ||
       Object.hasOwn(fields, "id") ||
       Object.hasOwn(fields, "type") ||
+      (timeout !== undefined &&
+        (!Number.isSafeInteger(timeout) || timeout < 1)) ||
       typeof reply !== "string" ||
       !Array.isArray(replyFields) ||
       !Array.isArray(refusals) ||
       (decodeRefusal !== undefined && typeof decodeRefusal !== "function") ||
-      (decode !== undefined && typeof decode !== "function")
+      (decode !== undefined && typeof decode !== "function") ||
+      (type === "write-scratch") !== (body !== undefined) ||
+      (body !== undefined &&
+        (typeof body !== "string" ||
+          body.length !== fields.length ||
+          body.length % 4 !== 0 ||
+          body.length > 4 * Math.ceil(READ_CHUNK / 3) ||
+          !/^[A-Za-z0-9+/]+={0,2}$/u.test(body)))
     )
       throw new TypeError("The filesystem host request is invalid.");
+    if (requestSignal?.aborted) return Promise.reject(requestSignal.reason);
     const payload = JSON.stringify({ id: nextId, type, ...fields });
     if (Buffer.byteLength(payload) > REQUEST_LIMIT)
       return Promise.reject(anchorError("path"));
     return new Promise((resolve, reject) => {
-      enqueue(
-        {
-          reply,
-          fields: ["id", "type", ...replyFields],
-          refusals,
-          decodeRefusal,
-          decode,
-          resolve,
-          reject,
-          bound: bounds.request,
-          expire: () => end(anchorError("timeout")),
+      const entry = {
+        type,
+        cancellable:
+          type === "package-bind" ||
+          type === "package-list-batch" ||
+          type === "package-held",
+        reply,
+        fields: ["id", "type", ...replyFields],
+        refusals,
+        decodeRefusal,
+        decode,
+        resolve,
+        reject,
+        bound: Math.min(timeout ?? bounds.request, bounds.request),
+        expire() {
+          const cause = anchorError("timeout");
+          if (timeout === undefined) return end(cause);
+          entry.abandon(cause);
         },
-        payload,
-      );
+        abandon(cause) {
+          if (entry.abandoned) return;
+          entry.abandoned = true;
+          entry.failure = cause;
+          clearTimeout(entry.timer);
+          // Keep the FIFO channel alive briefly for checked retirement.
+          reject(cause);
+          entry.timer = setTimeout(() => end(cause), bounds.close);
+          if (entry.cancellable && entry.dispatched) {
+            try {
+              child.stdin.write("!");
+            } catch {
+              end(cause);
+            }
+          }
+        },
+      };
+      if (requestSignal)
+        entry.abort = addAbortListener(requestSignal, () =>
+          entry.abandon(requestSignal.reason),
+        );
+      enqueue(entry, body === undefined ? payload : `${payload}\n${body}`);
     });
   }
 
@@ -1602,22 +2341,119 @@ function superviseHost(child, signal, bounds) {
     const head = queue[0];
     if (head === undefined || head.acknowledged || frame?.id !== head.id)
       return end(anchorError("protocol"));
+    if (frame.type === "query-work") {
+      if (
+        onQueryWork === undefined ||
+        head.measured ||
+        !QUERY_WORK_OPERATIONS.includes(head.type) ||
+        !exact(frame, ["id", "type", ...QUERY_WORK_FIELDS]) ||
+        !QUERY_WORK_FIELDS.every((field) => isUint32(frame[field]))
+      )
+        return end(anchorError("protocol"));
+      head.measured = true;
+      try {
+        head.reportWork?.(
+          Object.fromEntries(
+            QUERY_WORK_FIELDS.map((field) => [field, frame[field]]),
+          ),
+        );
+      } catch {
+        // A diagnostic consumer cannot change the query result.
+      }
+      return;
+    }
     if (frame.type === "failed") return end(anchorError("protocol"));
     if (frame.type === "refused") {
       if (!head.refusals.includes(frame.reason))
         return end(anchorError("protocol"));
       const cause = anchorError(frame.reason);
-      if (!exact(frame, ["id", "type", "reason"])) {
+      const refusalFields = ["id", "type", "reason"];
+      const nativeFields = [...refusalFields, "stage", "nativeStatus"];
+      const retirementFields = ["retirementStage", "retirementStatus"];
+      const hasNative =
+        exact(frame, nativeFields) ||
+        exact(frame, [...nativeFields, "closeStatus"]) ||
+        exact(frame, [...nativeFields, ...retirementFields]) ||
+        exact(frame, [...nativeFields, "closeStatus", ...retirementFields]);
+      const hasRetirement = Object.hasOwn(frame, "retirementStage");
+      if (hasRetirement) {
         if (
-          !head.decodeRefusal ||
-          !exact(frame, ["id", "type", "reason", "anchor"])
+          (!hasNative &&
+            !exact(frame, [...refusalFields, ...retirementFields])) ||
+          (head.type !== "package-bind" &&
+            head.type !== "package-list-batch" &&
+            (head.type !== "finish-package-guards" ||
+              frame.reason !== "package-break" ||
+              !hasNative)) ||
+          !PACKAGE_REFUSAL_STAGES.get("package-retirement").includes(
+            frame.retirementStage,
+          ) ||
+          !isUint32(frame.retirementStatus)
         )
+          return end(anchorError("protocol"));
+        cause.packageCleanup = {
+          stage: frame.retirementStage,
+          nativeStatus: frame.retirementStatus,
+        };
+      }
+      if (hasNative) {
+        if (
+          !PACKAGE_REFUSAL_STAGES.get(frame.reason)?.includes(frame.stage) ||
+          !isUint32(frame.nativeStatus)
+        )
+          return end(anchorError("protocol"));
+        cause.stage = frame.stage;
+        cause.nativeStatus = frame.nativeStatus;
+        if (Object.hasOwn(frame, "closeStatus")) {
+          if (frame.reason !== "package-list" || !isUint32(frame.closeStatus))
+            return end(anchorError("protocol"));
+          cause.packageCleanup ??= {
+            stage: "query-package-list-close",
+            nativeStatus: frame.closeStatus,
+          };
+          if (hasRetirement)
+            cause.packageListingClose = {
+              stage: "query-package-list-close",
+              nativeStatus: frame.closeStatus,
+            };
+        }
+      } else if (
+        frame.reason === "stock-seal" ||
+        frame.reason === "package-open" ||
+        frame.reason === "package-list"
+      ) {
+        return end(anchorError("protocol"));
+      } else if (!hasRetirement && !exact(frame, refusalFields)) {
+        if (!head.decodeRefusal || !exact(frame, [...refusalFields, "anchor"]))
           return end(anchorError("protocol"));
         try {
           head.decodeRefusal(frame.anchor, cause);
         } catch {
           return end(anchorError("protocol"));
         }
+      }
+      if (
+        head.abandoned &&
+        head.failure instanceof Error &&
+        Object.isExtensible(head.failure) &&
+        (cause.stage !== undefined || cause.packageCleanup !== undefined)
+      ) {
+        head.failure.latePackageFailure = {
+          ...(cause.stage !== undefined && {
+            stage: cause.stage,
+            nativeStatus: cause.nativeStatus,
+          }),
+          ...(cause.packageCleanup && { cleanup: cause.packageCleanup }),
+          ...(cause.packageListingClose && {
+            listingClose: cause.packageListingClose,
+          }),
+        };
+      }
+      if (head.close) {
+        if (cause.stage === undefined) return end(anchorError("protocol"));
+        head.acknowledged = true;
+        head.closeFailure = cause;
+        return;
       }
       return shift().reject(cause);
     }
@@ -1626,6 +2462,10 @@ function superviseHost(child, signal, bounds) {
       // until exit. A reply alone does not prove retirement.
       if (head.close) {
         head.acknowledged = true;
+        return;
+      }
+      if (head.abandoned && head.cancellable) {
+        shift();
         return;
       }
       let value = frame;
@@ -1658,6 +2498,7 @@ function superviseHost(child, signal, bounds) {
       return resolve(
         Object.freeze({
           build: frame.build,
+          pid: child.pid,
           accepting: () => accepting,
           request,
           close,
@@ -1697,16 +2538,20 @@ function superviseHost(child, signal, bounds) {
   }
 
   function settleClose() {
-    const { resolve, reject } = shift();
+    const { resolve, reject, closeFailure } = shift();
     finish();
-    followRetirement(resolve, reject);
+    if (closeFailure !== undefined) reject(closeFailure);
+    else followRetirement(resolve, reject);
   }
 
   function forceClose() {
     // An exit verifies retirement but stdout may still contain a failure.
     // Keep the exchange live through child close, within the same kill bound.
     queue[0].timer = setTimeout(
-      () => end(anchorError(exited ? "host" : "retirement")),
+      () =>
+        end(
+          queue[0]?.closeFailure ?? anchorError(exited ? "host" : "retirement"),
+        ),
       bounds.kill,
     );
     retireHost();
@@ -1715,15 +2560,29 @@ function superviseHost(child, signal, bounds) {
   function close() {
     if (closing !== null) return closing;
     const { promise, resolve, reject } = Promise.withResolvers();
-    closing = promise;
-    if (ended) followRetirement(resolve, reject);
-    else {
+    // A forced stop can reject the exchange before the child exits. Keep
+    // projection teardown pending through the bounded exit observation.
+    // Even a verified exit cannot replace a checked query close reply.
+    closing = queryScratch
+      ? promise.catch(async (cause) => {
+          const { verified } = await retired;
+          if (cause instanceof Error && Object.isExtensible(cause))
+            cause.hostCleanupDiagnostic = verified
+              ? "Windows filesystem host exited without verified native cleanup."
+              : "Windows filesystem host exit was unproved.";
+          throw cause;
+        })
+      : promise;
+    if (ended) {
+      if (queryScratch) reject(anchorError("retirement"));
+      else followRetirement(resolve, reject);
+    } else {
       accepting = false;
       enqueue(
         {
           reply: "closed",
           fields: ["id", "type"],
-          refusals: [],
+          refusals: queryScratch ? ["package-retirement"] : [],
           resolve,
           reject,
           bound: bounds.close,
@@ -1756,9 +2615,17 @@ function superviseHost(child, signal, bounds) {
     child.once("exit", recordExit);
     // Every stdout byte has been delivered by now. A host that exits while
     // only `close` is outstanding has closed without its reply.
-    child.once("close", () => {
+    child.once("close", (code) => {
       if (ended) return;
-      if (exited && queue.length === 1 && queue[0].close) return settleClose();
+      if (
+        exited &&
+        queue.length === 1 &&
+        queue[0].close &&
+        (!queryScratch ||
+          (queue[0].acknowledged &&
+            (code === 0 || queue[0].closeFailure !== undefined)))
+      )
+        return settleClose();
       end(anchorError("host"));
     });
     child.stdin.on("error", () => {

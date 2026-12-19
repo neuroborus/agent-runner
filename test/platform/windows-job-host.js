@@ -6,14 +6,16 @@ import { launchJobProcess } from "../../src/platform/windows/job-launch.js";
 import { SUPPORTED_BOOT_BUILDS } from "../../src/platform/windows/process-facts/index.js";
 import { resolveWindowsDirectory } from "../../src/platform/windows/process-facts/powershell.js";
 
-export function createFakeJobHost(onCommand) {
+export function createFakeJobHost(onCommand, pid = PRIMARY_PID + 1) {
   const commands = [];
   let host;
   let request;
+  let requestBytes;
   let stdio;
   function spawn(_file, _args, options) {
     const child = new EventEmitter();
     host = child;
+    child.pid = pid;
     stdio = options.stdio;
     child.stdin = new PassThrough();
     child.stdout = new PassThrough();
@@ -31,10 +33,16 @@ export function createFakeJobHost(onCommand) {
       child.stdout.end(line);
     };
     child.stdin.on("data", (chunk) => {
-      // The script and request arrive together before any protocol command.
+      // The script and request both arrive before any protocol command.
       for (const command of chunk.toString().trimEnd().split("\n")) {
-        if (command.startsWith("{")) request ??= JSON.parse(command);
-        if (!["ready", "release", "inspect", "stop"].includes(command))
+        if (command.startsWith("{") && request === undefined) {
+          request = JSON.parse(command);
+          requestBytes = chunk.subarray(chunk.indexOf(0x7b));
+        }
+        if (
+          !["ready", "release", "inspect", "stop"].includes(command) &&
+          !command.startsWith("duplicate:")
+        )
           continue;
         commands.push(command);
         queueMicrotask(() => onCommand(command, reply, finish));
@@ -54,6 +62,9 @@ export function createFakeJobHost(onCommand) {
     // The parsed launch request and the host's spawn stdio.
     get request() {
       return request;
+    },
+    get requestBytes() {
+      return requestBytes;
     },
     get stdio() {
       return stdio;

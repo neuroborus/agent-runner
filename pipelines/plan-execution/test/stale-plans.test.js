@@ -31,10 +31,18 @@ const calls = (fixture) => Object.values(fixture.calls).flat();
 const git = (fixture, ...args) =>
   executeFile("git", ["-C", fixture.projectPath, ...args]);
 const head = async (fixture) =>
-  (await fixture.runtime.git.inspectHead({ projectPath: fixture.projectPath }))
-    .head;
+  (
+    await fixture.runtime.git.inspectHead({
+      projectPath: fixture.projectPath,
+      taskPath: fixture.taskPath,
+    })
+  ).head;
 function useHeadInspection(fixture) {
-  fixture.runtime.git.inspectHead = createGitService().inspectHead;
+  const { inspectHead } = createGitService();
+  fixture.runtime.git.inspectHead = (options) => {
+    assert.equal(options.taskPath, fixture.taskPath);
+    return inspectHead(options);
+  };
 }
 function assertRevision(run, baseline) {
   assert.equal(run.pipelineState.workflowState, "WAITING_FOR_USER");

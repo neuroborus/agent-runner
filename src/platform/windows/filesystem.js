@@ -10,6 +10,17 @@ import {
   READ_CHUNK,
   startWindowsFilesystemHost,
 } from "./filesystem-host.js";
+import { windowsProcessIdentity } from "./process-facts/index.js";
+import {
+  assertStockTimestampRetirement,
+  verifyStockTimestamps,
+} from "./query-stock-timestamps.js";
+
+import {
+  PACKAGE_BIND_SLICE,
+  PACKAGE_LIST_SLICE,
+  PACKAGE_SLICE_MS,
+} from "./query-packages.js";
 
 const RESERVED_DEVICE =
   /^(?:CON|PRN|AUX|NUL|COM[1-9\u00b9\u00b2\u00b3]|LPT[1-9\u00b9\u00b2\u00b3])$/iu;
@@ -157,6 +168,35 @@ function decodeListingEntry(entry) {
   });
 }
 
+function exactFields(value, fields) {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    Object.keys(value).length === fields.length &&
+    fields.every((field) => Object.hasOwn(value, field))
+  );
+}
+
+function decodePage({ cursor, entries, observation }, prior, limit) {
+  if (
+    !Number.isSafeInteger(cursor) ||
+    cursor < 0 ||
+    (prior !== null && cursor !== prior) ||
+    !Array.isArray(entries) ||
+    entries.length > limit ||
+    (observation === null && entries.length === 0)
+  )
+    throw anchorError("protocol");
+  const stats = observation === null ? null : decodeObservation(observation);
+  if (stats !== null && !stats.isDirectory()) throw anchorError("protocol");
+  return {
+    cursor,
+    entries: entries.map(decodeListingEntry),
+    stats,
+    observation,
+  };
+}
+
 // Only a clean first-call no-match or an exhausted unique match can finish
 // a literal query. A null match alone carries no absence evidence.
 export function decodeNameQuery({ status, match, observation }) {
@@ -212,8 +252,27 @@ function readOptions(options) {
 // Every operation except `close()` checks its anchor's closure, then the
 // session's acceptance, then its arguments, before writing a request. The
 // session and anchor `close()` promises are memoized.
-export async function openWindowsFilesystem({ signal, spawn, timeouts } = {}) {
-  const host = await startWindowsFilesystemHost({ signal, spawn, timeouts });
+export function openWindowsFilesystem(options) {
+  return openFilesystem(options, false);
+}
+
+// Write operations are private to the sealed-query adapter.
+export function openWindowsQueryFilesystem(options) {
+  return openFilesystem(options, true);
+}
+
+async function openFilesystem(
+  { signal, spawn, timeouts, onQueryWork, stockFixture } = {},
+  queryScratch,
+) {
+  const host = await startWindowsFilesystemHost({
+    signal,
+    spawn,
+    timeouts,
+    queryScratch,
+    onQueryWork,
+    stockFixture,
+  });
   // Only FIFO reply decoders update these records. Local close intent and
   // promise continuations can run at different points from native dispatch.
   const readRecords = new Map();
@@ -223,37 +282,54 @@ export async function openWindowsFilesystem({ signal, spawn, timeouts } = {}) {
     if (closed || !host.accepting()) throw anchorError("closed");
   }
 
-  function open(kind, fields) {
+  const directoryIds = new WeakMap();
+  const packageAnchors = new Set();
+  const anchorIds = new Set();
+  let guardsMayExist = false;
+  let guardsRetired = false;
+  let closing;
+
+  function open(kind, fields, operation = "open", timeout) {
+    const create =
+      operation === "create-scratch" || operation === "create-stock-seal";
     return host.request(
-      "open",
+      operation,
       { kind, ...fields },
       {
         reply: "anchor",
         fields: ["anchor", "observation"],
-        refusals: OPEN_REFUSALS,
+        timeout,
+        refusals:
+          operation === "open"
+            ? OPEN_REFUSALS
+            : [...OPEN_REFUSALS, "changed", "stock-seal"],
         decode: ({ anchor, observation }) => {
           const stats = decodeObservation(observation);
           if (
             !Number.isSafeInteger(anchor) ||
-            anchor < 0 ||
+            anchor < 1 ||
+            anchorIds.has(anchor) ||
             (kind === "directory" ? !stats.isDirectory() : !stats.isFile())
           )
             throw anchorError("protocol");
-          return createAnchor(anchor, kind);
+          const opened = createAnchor(anchor, kind, create, operation);
+          return create ? { anchor: opened, stat: stats } : opened;
         },
       },
     );
   }
 
-  function createAnchor(id, kind) {
+  function createAnchor(id, kind, create, operation) {
+    anchorIds.add(id);
     const state = { closing: null };
     const fileObservations = kind === "file" ? new WeakMap() : null;
-    const stat = async () => {
+    const stat = async (phase) => {
       assertOpen(state.closing !== null);
       return host.request(
         "stat",
         { anchor: id },
         {
+          timeout: phase?.(),
           reply: "stat",
           fields: ["observation"],
           refusals: ["changed"],
@@ -272,27 +348,94 @@ export async function openWindowsFilesystem({ signal, spawn, timeouts } = {}) {
         { anchor: id },
         {
           reply: "released",
+          refusals: queryScratch ? ["package-retirement", "stock-seal"] : [],
           decode: () => {
             readRecords.delete(id);
+            packageAnchors.delete(id);
           },
         },
       );
       return state.closing;
     };
+    async function proveProtectedImageSource(phase) {
+      assertOpen(state.closing !== null);
+      await host.request(
+        "verify-image-source",
+        { anchor: id },
+        {
+          timeout: phase?.(),
+          reply: "image-source-verified",
+          refusals: ["denied"],
+        },
+      );
+    }
     if (kind === "file") {
       const file = Object.freeze({
         stat,
-        read: (options) => read(options, []),
-        readDigest: (options, selected, checkpoint) =>
-          read(options, null, selected, checkpoint),
+        read: (options, phase) =>
+          read(options, [], undefined, undefined, phase),
+        readDigest: (options, selected, checkpoint, phase) =>
+          read(options, null, selected, checkpoint, phase),
         close,
+        ...(create && { write }),
+        ...(queryScratch && { proveProtectedImageSource }),
+        ...(stockFixture === "sample" &&
+          operation === "reopen-stock-seal" && {
+            async proveReadOnlyMapping(phase) {
+              assertOpen(state.closing !== null);
+              await host.request(
+                "prove-stock-read-only-mapping",
+                { anchor: id },
+                {
+                  timeout: phase(),
+                  reply: "stock-mapping-denied",
+                  refusals: ["changed", "stock-seal"],
+                },
+              );
+            },
+            readback: (maxBytes, phase) =>
+              read(
+                { maxBytes, links: "single" },
+                null,
+                undefined,
+                undefined,
+                phase,
+                true,
+              ),
+          }),
       });
 
-      async function read(options, chunks, selected, checkpoint) {
+      async function write(bytes, checkpoint) {
+        for (let offset = 0; offset < bytes.length; offset += READ_CHUNK) {
+          checkpoint();
+          assertOpen(state.closing !== null);
+          const data = bytes
+            .subarray(offset, offset + READ_CHUNK)
+            .toString("base64");
+          await host.request(
+            "write-scratch",
+            { anchor: id, length: data.length },
+            {
+              reply: "written",
+              refusals: ["changed", "denied", "stock-seal"],
+              body: data,
+            },
+          );
+        }
+      }
+
+      async function read(
+        options,
+        chunks,
+        selected,
+        checkpoint,
+        phase,
+        diagnostic = false,
+      ) {
         assertOpen(state.closing !== null);
         const { maxBytes, links } = readOptions(options);
         const fields = { anchor: id, maxBytes, links };
-        if (chunks === null) {
+        if (chunks === null && !diagnostic) {
           const observation = fileObservations.get(selected);
           if (!observation)
             throw new TypeError(
@@ -344,7 +487,7 @@ export async function openWindowsFilesystem({ signal, spawn, timeouts } = {}) {
               digest !== hash.digest("hex")
             )
               throw anchorError("protocol");
-            if (!readRecords.has(id))
+            if (!diagnostic && !readRecords.has(id))
               readRecords.set(id, { file, count: total });
             return { stats, digest };
           },
@@ -355,10 +498,15 @@ export async function openWindowsFilesystem({ signal, spawn, timeouts } = {}) {
           if (cursor !== null && checkpoint) await checkpoint();
           signal?.throwIfAborted();
           assertOpen(state.closing !== null);
+          const request = { ...expectation, timeout: phase?.() };
           terminal =
             cursor === null
-              ? await host.request("read", fields, expectation)
-              : await host.request("read-next", { cursor }, expectation);
+              ? await host.request(
+                  diagnostic ? "stock-seal-readback" : "read",
+                  fields,
+                  request,
+                )
+              : await host.request("read-next", { cursor }, request);
         } while (terminal === null);
         return Object.freeze(
           chunks === null
@@ -374,50 +522,43 @@ export async function openWindowsFilesystem({ signal, spawn, timeouts } = {}) {
       const entries = [];
       const byName = new Map();
       let cursor = null;
-      const expectation = {
-        reply: "page",
-        fields: ["cursor", "entries", "observation"],
-        refusals: ["changed", "limit"],
-        decode: ({ cursor: next, entries: page, observation }) => {
-          if (
-            !Number.isSafeInteger(next) ||
-            next < 0 ||
-            (cursor !== null && next !== cursor) ||
-            !Array.isArray(page) ||
-            (observation === null && page.length === 0) ||
-            entries.length + page.length > LISTING_LIMIT
-          )
-            throw anchorError("protocol");
-          cursor = next;
-          const stats =
-            observation === null ? null : decodeObservation(observation);
-          if (stats !== null && !stats.isDirectory())
-            throw anchorError("protocol");
-          for (const value of page) {
-            const entry = decodeListingEntry(value);
-            entries.push(entry);
-            byName.set(entry.name, entry);
-          }
-          return stats === null ? null : { stats, observation };
-        },
-      };
       let terminal;
       do {
         assertOpen(state.closing !== null);
-        terminal =
-          cursor === null
-            ? await host.request("list", { anchor: id }, expectation)
-            : await host.request("list-next", { cursor }, expectation);
-      } while (terminal === null);
+        terminal = await host.request(
+          cursor === null ? "list" : "list-next",
+          cursor === null ? { anchor: id } : { cursor },
+          {
+            reply: "page",
+            fields: ["cursor", "entries", "observation"],
+            refusals: queryScratch
+              ? ["changed", "limit", "package-retirement"]
+              : ["changed", "limit"],
+            decode: (frame) =>
+              decodePage(frame, cursor, LISTING_LIMIT - entries.length),
+          },
+        );
+        cursor = terminal.cursor;
+        for (const entry of terminal.entries) {
+          entries.push(entry);
+          byName.set(entry.name, entry);
+        }
+      } while (terminal.stats === null);
       if (byName.size !== entries.length) throw anchorError("changed");
-      return { ...terminal, byName, entries: Object.freeze(entries) };
+      return {
+        stats: terminal.stats,
+        observation: terminal.observation,
+        byName,
+        entries: Object.freeze(entries),
+      };
     }
 
-    function requestName(type, name) {
+    function requestName(type, name, phase) {
       return host.request(
         type,
         { parent: id, name },
         {
+          timeout: phase?.(),
           reply: "name-query",
           fields: ["status", "match", "observation"],
           refusals: ["changed", "query"],
@@ -426,8 +567,9 @@ export async function openWindowsFilesystem({ signal, spawn, timeouts } = {}) {
       );
     }
 
-    return Object.freeze({
+    const directory = Object.freeze({
       stat,
+      ...(queryScratch && { proveProtectedImageSource }),
       async list() {
         const inventory = await listDirectory();
         const listing = Object.freeze({
@@ -467,16 +609,158 @@ export async function openWindowsFilesystem({ signal, spawn, timeouts } = {}) {
           throw anchorError("changed");
         return Object.freeze({ stats, entry: Object.freeze(match) });
       },
-      async queryRoutingName(name) {
+      async queryRoutingName(name, phase) {
         assertOpen(state.closing !== null);
         assertComponent(name);
-        const { stats, match } = await requestName("query-routing-name", name);
+        const { stats, match } = await requestName(
+          "query-routing-name",
+          name,
+          phase,
+        );
         return Object.freeze({ stats, entry: Object.freeze(match) });
       },
-      async openDirectory(name) {
+      ...(queryScratch && {
+        openOwnedPackage(name, phase) {
+          assertOpen(state.closing !== null);
+          assertComponent(name);
+          return open(
+            "directory",
+            { parent: id, name },
+            "open-owned-package",
+            phase(),
+          );
+        },
+        async guardPackageAncestry(phase, ownedDirectory) {
+          assertOpen(state.closing !== null);
+          const timeout = phase();
+          const owned = directoryIds.get(ownedDirectory);
+          if (ownedDirectory !== undefined && owned === undefined)
+            throw new TypeError("Expected a held owned package directory.");
+          guardsMayExist = true;
+          return host.request(
+            "package-root",
+            { anchor: id, ...(owned === undefined ? {} : { owned }) },
+            {
+              timeout,
+              reply: "package-root",
+              fields: ["path", "observation"],
+              refusals: [
+                "changed",
+                "package-guard",
+                "package-path",
+                "package-break",
+              ],
+              decode: ({ path, observation }) => {
+                const stats = decodeObservation(observation);
+                if (
+                  !stats.isDirectory() ||
+                  typeof path !== "string" ||
+                  !/^\\Device\\[^\\\u0000]+\\/u.test(path) ||
+                  path.includes("\0")
+                )
+                  throw anchorError("protocol");
+                return { path, stats };
+              },
+            },
+          );
+        },
+        async bindPackages(members, volume, phase) {
+          assertOpen(state.closing !== null);
+          if (
+            !Array.isArray(members) ||
+            members.length < 1 ||
+            members.length > PACKAGE_BIND_SLICE
+          )
+            throw new TypeError("Invalid package binding slice.");
+          const requested = members.flatMap(({ name, kind, ino }) => {
+            assertComponent(name);
+            if (
+              (kind !== "file" && kind !== "directory") ||
+              typeof ino !== "bigint" ||
+              ino < 0n ||
+              ino >= 1n << 128n
+            )
+              throw new TypeError("Invalid package binding.");
+            return [name, kind, ino.toString(16).padStart(32, "0")];
+          });
+          const bindings = await packageRequest(
+            "package-bind",
+            { parent: id, members: requested },
+            phase,
+            {
+              reply: "package-bound",
+              fields: ["parent", "members"],
+              refusals: [
+                ...OPEN_REFUSALS,
+                "changed",
+                "limit",
+                "links",
+                "package-open",
+                "package-break",
+              ],
+              decode: (frame) => {
+                if (
+                  frame.parent !== id ||
+                  !Array.isArray(frame.members) ||
+                  frame.members.length !== members.length
+                )
+                  throw anchorError("protocol");
+                let previous = 0;
+                return frame.members.map((binding, index) => {
+                  if (!exactFields(binding, ["name", "anchor", "observation"]))
+                    throw anchorError("protocol");
+                  const { anchor, name, observation } = binding;
+                  const { kind, ino } = members[index];
+                  const stats = decodeObservation(observation);
+                  if (
+                    requested[index * 3] !== name ||
+                    !Number.isSafeInteger(anchor) ||
+                    anchor <= previous ||
+                    anchorIds.has(anchor) ||
+                    stats.dev !== volume ||
+                    stats.ino !== ino ||
+                    (kind === "file" && stats.nlink !== 1n) ||
+                    (kind === "directory"
+                      ? !stats.isDirectory()
+                      : !stats.isFile())
+                  )
+                    throw anchorError("protocol");
+                  previous = anchor;
+                  return { anchor, kind };
+                });
+              },
+            },
+          );
+          return bindings.map(({ anchor, kind }) => {
+            packageAnchors.add(anchor);
+            return createAnchor(anchor, kind, false);
+          });
+        },
+        completePackageCollection(phase) {
+          assertOpen(state.closing !== null);
+          return checkPackageGuards("complete-package-collection", phase, {
+            anchor: id,
+          });
+        },
+        listPackages,
+        createStockSeal(name, sid) {
+          assertOpen(state.closing !== null);
+          return open("file", { parent: id, name, sid }, "create-stock-seal");
+        },
+        reopenStockSeal(name) {
+          assertOpen(state.closing !== null);
+          return open("file", { parent: id, name }, "reopen-stock-seal");
+        },
+        createScratch(name, kind) {
+          assertOpen(state.closing !== null);
+          assertComponent(name);
+          return open(kind, { parent: id, name }, "create-scratch");
+        },
+      }),
+      async openDirectory(name, phase) {
         assertOpen(state.closing !== null);
         assertComponent(name);
-        return open("directory", { parent: id, name });
+        return open("directory", { parent: id, name }, "open", phase?.());
       },
       async openFile(name, options) {
         assertOpen(state.closing !== null);
@@ -500,12 +784,250 @@ export async function openWindowsFilesystem({ signal, spawn, timeouts } = {}) {
       },
       close,
     });
+    directoryIds.set(directory, id);
+    return directory;
+  }
+
+  async function packageRequest(type, fields, phase, expectation) {
+    const timeout = Math.min(phase(), 10_000);
+    const result = await host.request(
+      type,
+      {
+        ...fields,
+        budget: Math.min(
+          timeout,
+          PACKAGE_SLICE_MS,
+          timeouts?.request ?? timeout,
+        ),
+      },
+      {
+        ...expectation,
+        refusals: [...expectation.refusals, "package-deadline"],
+        timeout: Math.min(timeout, PACKAGE_SLICE_MS + 300),
+        signal: phase.signal,
+      },
+    );
+    phase();
+    return result;
+  }
+
+  async function listPackages(parents, phase, consume, complete) {
+    assertOpen();
+    if (parents.length < 1 || parents.length > PACKAGE_LIST_SLICE)
+      throw new TypeError("Invalid package listing slice.");
+    let active = parents.map((parent, index) => {
+      const id = directoryIds.get(parent);
+      if (id === undefined)
+        throw new TypeError("Expected a held package parent.");
+      return { id, index, cursor: null, count: 0 };
+    });
+    let pagesOwnedByClient = false;
+    try {
+      while (active.length > 0) {
+        // If a phase check rejects before dispatch, the previous page's
+        // cursors are still live. The native refusal path owns dispatched slices.
+        phase();
+        pagesOwnedByClient = false;
+        const pages = await packageRequest(
+          "package-list-batch",
+          {
+            members: active.flatMap(({ id, cursor }) => [
+              String(id),
+              cursor === null ? "" : String(cursor),
+            ]),
+          },
+          phase,
+          {
+            reply: "package-pages",
+            fields: ["pages"],
+            refusals: [
+              "changed",
+              "limit",
+              "package-list",
+              "package-retirement",
+            ],
+            decode: ({ pages }) => {
+              if (!Array.isArray(pages) || pages.length !== active.length)
+                throw anchorError("protocol");
+              const cursors = new Set();
+              return pages.map((page, index) => {
+                const { id, cursor, count } = active[index];
+                if (
+                  !exactFields(page, [
+                    "parent",
+                    "cursor",
+                    "entries",
+                    "observation",
+                  ]) ||
+                  page.parent !== id ||
+                  cursors.has(page.cursor)
+                )
+                  throw anchorError("protocol");
+                cursors.add(page.cursor);
+                return decodePage(page, cursor, LISTING_LIMIT - count);
+              });
+            },
+          },
+        );
+        pagesOwnedByClient = true;
+        const remaining = [];
+        for (const [offset, { cursor, entries, stats }] of pages.entries()) {
+          const { id, index, count } = active[offset];
+          for (const entry of entries) consume(index, entry);
+          if (stats === null)
+            remaining.push({
+              id,
+              index,
+              cursor,
+              count: count + entries.length,
+            });
+          else complete(index, stats);
+        }
+        active = remaining;
+      }
+    } catch (cause) {
+      // Native refusals already retired the entire group. A client-side
+      // refusal can discard a frame whose cursors still belong to the host.
+      if (
+        (pagesOwnedByClient ||
+          phase.signal?.aborted ||
+          cause?.reason === "timeout" ||
+          cause?.stage === "query-package-deadline") &&
+        host.accepting()
+      ) {
+        try {
+          await host.request(
+            "cancel-package-listings",
+            {},
+            {
+              reply: "package-listings-cancelled",
+              refusals: ["package-retirement"],
+            },
+          );
+        } catch (retirement) {
+          if (cause instanceof Error && retirement.stage !== undefined)
+            cause.packageCleanup ??= {
+              stage: retirement.stage,
+              nativeStatus: retirement.nativeStatus,
+            };
+        }
+      }
+      throw cause;
+    }
+  }
+
+  async function verifyPackageHandles(phase) {
+    const ids = [...packageAnchors];
+    for (let offset = 0; offset < ids.length; offset += PACKAGE_BIND_SLICE) {
+      await packageRequest(
+        "package-held",
+        {
+          members: ids.slice(offset, offset + PACKAGE_BIND_SLICE).map(String),
+        },
+        phase,
+        { reply: "package-held", refusals: ["changed"] },
+      );
+    }
+  }
+
+  async function checkPackageGuards(type, phase, fields) {
+    const timeout = phase();
+    await host.request(
+      type,
+      { ...fields, budget: Math.min(timeout, PACKAGE_SLICE_MS) },
+      {
+        timeout,
+        reply: "packages-guarded",
+        refusals: ["package-break"],
+      },
+    );
+    phase();
+  }
+
+  async function verify(checkpoint, phase, operation = "verify") {
+    assertOpen();
+    let records;
+    let index = 0;
+    let steps = 0;
+    let recheck = false;
+    let cursor = null;
+    function hasLiveUnit() {
+      while (true) {
+        while (index < records.length) {
+          if (readRecords.has(records[index])) return true;
+          index++;
+          steps = 0;
+        }
+        if (recheck) return false;
+        recheck = true;
+        index = 0;
+      }
+    }
+
+    const expectation = {
+      reply: "verified",
+      fields: ["cursor"],
+      refusals: ["changed"],
+      decode: ({ cursor: next }) => {
+        if (
+          next !== null &&
+          (!Number.isSafeInteger(next) ||
+            next < 0 ||
+            (cursor !== null && next !== cursor))
+        )
+          throw anchorError("protocol");
+
+        if (records === undefined) {
+          records = [...readRecords.keys()].sort((left, right) => left - right);
+        } else if (hasLiveUnit()) {
+          const { count } = readRecords.get(records[index]);
+          const required = recheck
+            ? 1
+            : Math.max(1, Math.ceil(count / READ_CHUNK));
+          if (++steps === required) {
+            index++;
+            steps = 0;
+          }
+        }
+        if (hasLiveUnit() !== (next !== null)) throw anchorError("protocol");
+        cursor = next;
+      },
+    };
+    const continuation = {
+      ...expectation,
+      decodeRefusal(id, cause) {
+        if (
+          cause.reason !== "changed" ||
+          !hasLiveUnit() ||
+          id !== records[index]
+        )
+          throw anchorError("protocol");
+        refusedFiles.set(cause, readRecords.get(id).file);
+      },
+    };
+    signal?.throwIfAborted();
+    if (checkpoint) await checkpoint();
+    signal?.throwIfAborted();
+    if (packageAnchors.size !== 0) await verifyPackageHandles(phase);
+    await host.request(operation, {}, { ...expectation, timeout: phase?.() });
+    while (cursor !== null) {
+      signal?.throwIfAborted();
+      if (checkpoint) await checkpoint();
+      signal?.throwIfAborted();
+      assertOpen();
+      await host.request(
+        "verify-next",
+        { cursor },
+        { ...continuation, timeout: phase?.() },
+      );
+    }
+    if (packageAnchors.size !== 0) await verifyPackageHandles(phase);
   }
 
   return Object.freeze({
-    async openDirectory(path) {
+    async openDirectory(path, phase) {
       assertOpen();
-      return open("directory", parseAnchorPath(path));
+      return open("directory", parseAnchorPath(path), "open", phase?.());
     },
     async openFile(path, options) {
       assertOpen();
@@ -534,82 +1056,165 @@ export async function openWindowsFilesystem({ signal, spawn, timeouts } = {}) {
       );
     },
     verificationFile: (cause) => refusedFiles.get(cause),
-    async verify(checkpoint) {
-      assertOpen();
-      let records;
-      let index = 0;
-      let steps = 0;
-      let recheck = false;
-      let cursor = null;
-      function hasLiveUnit() {
-        while (true) {
-          while (index < records.length) {
-            if (readRecords.has(records[index])) return true;
-            index++;
-            steps = 0;
-          }
-          if (recheck) return false;
-          recheck = true;
-          index = 0;
-        }
-      }
-
-      const expectation = {
-        reply: "verified",
-        fields: ["cursor"],
-        refusals: ["changed"],
-        decode: ({ cursor: next }) => {
-          if (
-            next !== null &&
-            (!Number.isSafeInteger(next) ||
-              next < 0 ||
-              (cursor !== null && next !== cursor))
-          )
-            throw anchorError("protocol");
-
-          if (records === undefined) {
-            records = [...readRecords.keys()].sort(
-              (left, right) => left - right,
-            );
-          } else if (hasLiveUnit()) {
-            const { count } = readRecords.get(records[index]);
-            const required = recheck
-              ? 1
-              : Math.max(1, Math.ceil(count / READ_CHUNK));
-            if (++steps === required) {
-              index++;
-              steps = 0;
-            }
-          }
-          if (hasLiveUnit() !== (next !== null)) throw anchorError("protocol");
-          cursor = next;
-        },
-      };
-      const continuation = {
-        ...expectation,
-        decodeRefusal(id, cause) {
-          if (
-            cause.reason !== "changed" ||
-            !hasLiveUnit() ||
-            id !== records[index]
-          )
-            throw anchorError("protocol");
-          refusedFiles.set(cause, readRecords.get(id).file);
-        },
-      };
-      signal?.throwIfAborted();
-      if (checkpoint) await checkpoint();
-      signal?.throwIfAborted();
-      await host.request("verify", {}, expectation);
-      while (cursor !== null) {
-        signal?.throwIfAborted();
-        if (checkpoint) await checkpoint();
-        signal?.throwIfAborted();
+    ...(queryScratch && {
+      async generation() {
         assertOpen();
-        await host.request("verify-next", { cursor }, continuation);
-      }
+        return host.request(
+          "query-generation",
+          {},
+          {
+            reply: "query-generation",
+            fields: ["pid", "bootSequence", "creationTime"],
+            decode: ({ pid, bootSequence, creationTime }) => {
+              if (!Number.isInteger(pid) || pid <= 0 || pid !== host.pid)
+                throw anchorError("protocol");
+              return Object.freeze({
+                pid,
+                ...windowsProcessIdentity({
+                  build: host.build,
+                  bootSequence,
+                  creationTime,
+                }),
+              });
+            },
+          },
+        );
+      },
+      async bindOwnedPackage(
+        handle,
+        { path, volume, fileId, creationTime, links },
+      ) {
+        assertOpen();
+        await host.request(
+          "bind-owned-package",
+          { handle, path, volume, fileId, creationTime, links },
+          { reply: "owned-package-bound" },
+        );
+      },
+      async sampleStockBeforeRelease(names, phase) {
+        assertOpen();
+        const samples = await host.request(
+          "sample-stock-before-release",
+          {},
+          {
+            timeout: phase(),
+            reply: "stock-sampled",
+            fields: ["samples"],
+            refusals: ["changed", "stock-seal"],
+            decode({ samples }) {
+              const pending = new Set(names);
+              if (!Array.isArray(samples) || samples.length !== pending.size)
+                throw anchorError("protocol");
+              for (const sample of samples) {
+                if (
+                  !pending.delete(sample?.name) ||
+                  Object.keys(sample).length !== 3 ||
+                  typeof sample.frozen !== "string" ||
+                  typeof sample.observed !== "string"
+                )
+                  throw anchorError("protocol");
+                for (const json of [sample.frozen, sample.observed]) {
+                  const stats = decodeObservation(JSON.parse(json));
+                  if (!stats.isFile() || stats.nlink !== 1n)
+                    throw anchorError("protocol");
+                }
+              }
+              return samples;
+            },
+          },
+        );
+        // A differing record is a safety refusal. The host still owns cleanup.
+        if (samples.some(({ frozen, observed }) => frozen !== observed))
+          throw anchorError("changed");
+      },
+      async verifyRetiredStock(bindings, retirement, phase) {
+        assertStockTimestampRetirement(retirement);
+        await verify(undefined, phase, "verify-retired-stock");
+        const observations = await host.request(
+          "stock-seal-proof",
+          {},
+          {
+            timeout: phase(),
+            reply: "stock-verified",
+            fields: ["images"],
+            refusals: ["stock-seal"],
+            decode: ({ images }) => images,
+          },
+        );
+        return verifyStockTimestamps(bindings, observations, retirement);
+      },
+      async verifyStockSeal(phase, finish = false) {
+        assertOpen();
+        const timeout = phase();
+        await host.request(
+          finish ? "finish-stock-seal" : "stock-seal-guard",
+          { budget: Math.min(timeout, finish ? 5_000 : PACKAGE_SLICE_MS) },
+          {
+            timeout,
+            reply: "stock-guarded",
+            refusals: ["stock-seal", "package-retirement"],
+          },
+        );
+      },
+      async finishPackageGuards(phase) {
+        assertOpen();
+        try {
+          const timeout = phase();
+          await host.request(
+            "finish-package-guards",
+            { budget: Math.min(timeout, 5_000) },
+            {
+              timeout,
+              reply: "package-guards-retired",
+              refusals: ["package-break", "package-retirement"],
+            },
+          );
+          guardsRetired = true;
+        } catch (cause) {
+          if (
+            cause?.reason === "package-break" &&
+            cause.packageCleanup === undefined
+          )
+            guardsRetired = true;
+          throw cause;
+        }
+      },
+      verifyPackageGuards(phase) {
+        assertOpen();
+        return checkPackageGuards("package-guards", phase);
+      },
+    }),
+    verify: (checkpoint, phase) => verify(checkpoint, phase),
+    close() {
+      closing ??= (async () => {
+        if (!guardsMayExist || guardsRetired) return host.close();
+        try {
+          await host.request(
+            "retire-package-guards",
+            { budget: 5_000 },
+            {
+              reply: "package-guards-retired",
+              refusals: ["package-retirement"],
+            },
+          );
+        } catch (cause) {
+          try {
+            await host.close();
+          } catch (retirement) {
+            if (retirement.hostCleanupDiagnostic !== undefined)
+              cause.hostCleanupDiagnostic ??= retirement.hostCleanupDiagnostic;
+            if (retirement.stage !== undefined)
+              cause.packageCleanup ??= {
+                stage: retirement.stage,
+                nativeStatus: retirement.nativeStatus,
+              };
+          }
+          throw cause;
+        }
+        return host.close();
+      })();
+      return closing;
     },
-    close: host.close,
     retired: host.retired,
   });
 }

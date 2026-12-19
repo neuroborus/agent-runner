@@ -7,6 +7,38 @@ remain in the owning documentation.
 
 ## 2026-12-19
 
+- **Admit access-time advances during sealed stock DLL readback.**
+  Windows can advance LastAccessTime during the protected same-handle digest
+  and EOF reread. ChangeTime must stay fixed, and exact final equality to the
+  accepted post-EOF pair confines the allowance to that read and catches
+  later drift.
+  [Windows sealed queries](docs/architecture/windows-sealed-queries.md)
+
+- **Admit paired access timestamps on sealed stock Git imports.**
+  Each selected DLL keeps its own creation and held-reader binding, with
+  checked write denials under both the standard account and suspended LPAC
+  token. After verified Job retirement, the terminal verifier accepts an
+  unchanged pair or a strict advance in both access and change time. The
+  pair stays stable through exact digest readback and final observation,
+  with the original record and other comparisons preserved.
+  [Windows sealed queries](docs/architecture/windows-sealed-queries.md)
+
+- **Seal the manifest-selected stock Git DLL from exclusive creation.**
+  Arm NTFS route and link watches before creating the DLL with its final
+  owner and protected DACL. After checked writer closure, pin the same
+  object with a read/execute handle through Job retirement and fenced
+  readback. The strict timestamp comparison remains in force pending
+  native continuity evidence.
+  [Windows sealed queries](docs/architecture/windows-sealed-queries.md)
+
+- **Stock Git queries bind the installation directory's exact list grant.**
+  The suspended LPAC probe accepts listing access only on the held protected
+  stock directory, with path and identity readback and checked closure. The
+  receipt binds that result and the eight separate denials to the same Job
+  generation. This accommodates the stock directory ACL while keeping
+  projected execution and the existing file and package boundaries.
+  [Windows sealed queries](docs/architecture/windows-sealed-queries.md)
+
 - **Claude skips workspace registration for read-only ordinary-directory turns.**
   The launch keeps the private native cwd and absolute file-tool paths, and its
   changed receipt requires a fresh run. The in-memory Claude Code 2.1.353
@@ -14,6 +46,39 @@ remain in the owning documentation.
   awaits both selectors on the same clean reviewed commit, with legacy adoption
   checked separately. Real-profile smoke remains deferred.
   [Claude native initialization](docs/architecture/providers/claude-storage.md#native-initialization)
+
+- **Windows sealed queries accept protected stock Git imports with hard links.**
+  Stock Git installations can link required sibling DLLs. Only the
+  machine-registered executable and its recursively selected imports use
+  the held multiple-link policy after owner and DACL checks on each source
+  and its canonical ancestry. Exact identity, positive and stable link
+  counts, held-byte digest rechecks, and checked retirement still apply.
+  Integer flag tests preserve the inherit-only ACE filter on PowerShell 5.1.
+  [Windows sealed queries](docs/architecture/windows-sealed-queries.md)
+
+## 2026-12-18
+
+- **Restricted Windows query payloads launch detached from the console.**
+  The LPAC primary and AppContainer control use explicit stream handles.
+  The Session 0 single-flag replay kept each restricted Job at one member.
+  Ordinary Jobs retain their existing console mode, and an unknown member
+  still prevents restricted Job retirement.
+  [Windows sealed queries](docs/architecture/windows-sealed-queries.md)
+
+- **Windows sealed queries exclusively create the logon-derived station.**
+  The LPAC Job host retains the verified private station. The decoy probe
+  duplicates only the rights needed for readback and a separate control
+  desktop into the exact control host generation. Control Job retirement and
+  duplicate settlement precede LPAC release. A collision refuses before
+  payload creation and preserves the existing station.
+  [Windows sealed queries](docs/architecture/windows-sealed-queries.md)
+
+- **Windows sealed queries bind collection to the original package custody.**
+  The filesystem host observes the exact Packages child while an
+  attribute-only duplicate preserves the original no-delete-sharing state.
+  Journal v2 binds that host before duplication and requires native exit
+  evidence before profile retirement or released recovery.
+  [Windows sealed queries](docs/architecture/windows-sealed-queries.md)
 
 ## 2026-12-17
 
@@ -24,6 +89,39 @@ remain in the owning documentation.
   independent review and preserves the implementation gate.
   [Delegation](.agents/skills/delegation/SKILL.md#authorship-and-operator-work)
 
+- **Windows sealed queries require a terminal notification on each native
+  watch.** The held Packages tree, its parent and its NTFS volume supply
+  continuous name and identity evidence while the query reuses its custody
+  inventory. Identity-checked witnesses establish terminal coverage before
+  the host retires the watches. The profile's durable binding also covers
+  the sibling witness path, so recovery requires its verified absence.
+  [Windows sealed queries](docs/architecture/windows-sealed-queries.md)
+
+- **The Windows custody host can retire one bound released diagnostic.**
+  Recovery requires the exact protected prefix, conclusive native generation
+  evidence and original registry and NTFS bindings. A flushed deletion intent
+  and a replayable completion preserve custody across disconnects. Registration
+  follows operator acknowledgement and closure of the separate recovery
+  exchange. [Windows sealed queries](docs/architecture/windows-sealed-queries.md#released-profile-recovery)
+
+- **Windows sealed queries separate ancestry pins from package-directory
+  guards.** Independently held no-delete NTFS ancestry handles keep the
+  path bound without arming read-cache oplocks on unrelated ancestor
+  contents. The adapter batches held-parent inventory work and drains
+  each package-directory guard after retained-input verification.
+  A raced break refuses the query while verified retirement still permits
+  cleanup. An abandoned slice discards late results and query closure waits
+  for bounded exit observation after forced retirement. Unproved cleanup
+  retains custody. [Windows sealed queries](docs/architecture/windows-sealed-queries.md)
+
+- **Windows sealed queries bind profile custody to one verified isolate.**
+  A fresh registered LPAC and private Low desktop supply the stock loader's
+  startup requirements. The per-user journal retains an interrupted
+  registration or unproved launch and prevents reuse until exact settlement.
+  Native acceptance is tied to the reviewed SHA and Windows product admission
+  remains closed.
+  [Windows sealed queries](docs/architecture/windows-sealed-queries.md)
+
 - **Adapter consistency is assessed at the observable contract.** Reviewers
   can verify equivalent guarantees and test coverage while each adapter keeps
   its native mechanics. Common service-directory criteria give reviewers a way
@@ -31,6 +129,13 @@ remain in the owning documentation.
   [Implementation consistency](.agents/skills/implementation-consistency/SKILL.md)
 
 ## 2026-12-16
+
+- **Windows Git confines pack-only HEAD decoding.** The adapter seals held
+  object storage and verified stock Git images for one restricted child.
+  Git corroborates the result with the SHA-1 selected from held HEAD and
+  refs, and rechecks live bindings after verified retirement. Native
+  acceptance remains operator-owned and Windows product admission stays closed.
+  [Git inspection](docs/architecture/git-inspection.md#windows-repository-routing)
 
 - **Windows Git tolerates incidental timestamps on routing ancestors.**
   Held directory identity and required names bind traversal while exact
