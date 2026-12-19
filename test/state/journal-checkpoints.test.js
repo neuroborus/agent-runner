@@ -47,6 +47,7 @@ import {
 } from "../../src/platform/index.js";
 
 import {
+  CONFIGURATION_REFUSAL_ACTIVITY,
   createRunStore,
   RunObservationBusyError,
 } from "../../src/state/index.js";
@@ -4824,8 +4825,9 @@ windowsPrivateStateTest(
     const journalPath = join(created.directoryPath, "events.jsonl");
     const intentPath = configurationRefusalIntentPath(created.directoryPath);
     const turn = { role: "planner", phase: "clarify" };
+    let started;
     try {
-      await store.startAgentTurn(lease, turn, {
+      started = await store.startAgentTurn(lease, turn, {
         activity: {
           actor: turn.role,
           phase: turn.phase,
@@ -4833,13 +4835,17 @@ windowsPrivateStateTest(
           message: "Planner turn started.",
         },
       });
-      assert.ok(await store.beginConfigurationGuard(lease, turn));
+      assert.ok(await store.beginConfigurationGuard(lease, started.activeTurn));
     } finally {
       await lease.release();
     }
 
+    const { activeTurn, revision: startRevision } = started;
     const intent = await readFile(intentPath);
-    const interruptedGuard = start("interrupt-configuration");
+    const interruptedGuard = start(
+      "interrupt-configuration",
+      JSON.stringify(activeTurn),
+    );
     const guardReport = await interruptedGuard.next();
     assert.equal(typeof guardReport.failure, "string");
     assert.equal(guardReport.interruptions, 1);
@@ -4849,7 +4855,6 @@ windowsPrivateStateTest(
     const reopened = createRunStore({ stateRoot });
     const continuation = await reopened.acquireRunLease(runId);
     try {
-      const { activeTurn } = await reopened.loadRun(runId);
       await assert.rejects(reopened.finishAgentTurn(continuation, activeTurn), {
         code: "ERR_EXECUTION_RECEIPT_UNPUBLISHED",
       });
@@ -4865,11 +4870,43 @@ windowsPrivateStateTest(
           intentPinned = true;
         },
       );
-      const refused = await reopened.recoverConfigurationRefusal(continuation);
+      await reopened.recoverConfigurationRefusal(continuation);
       assert.equal(intentPinned, true);
-      assert.ok(
-        await reopened.beginConfigurationGuard(continuation, activeTurn),
-      );
+      const journal = await readFile(journalPath, "utf8");
+      const event = JSON.parse(journal.trimEnd().split("\n").at(-1));
+      assert.deepEqual(event.activity, CONFIGURATION_REFUSAL_ACTIVITY);
+      assert.deepEqual(event.state.activeTurn, activeTurn);
+      assert.equal(event.revision, startRevision + 1);
+      await assert.rejects(readFile(intentPath), { code: "ENOENT" });
+    } finally {
+      await continuation.release();
+    }
+  },
+);
+
+windowsPrivateStateTest(
+  "Windows private state reuses certified configuration refusal",
+  async (t, native) => {
+    const { created, store } = await privateStateFixture(t, native);
+    const { lease } = created;
+    const journalPath = join(created.directoryPath, "events.jsonl");
+    const intentPath = configurationRefusalIntentPath(created.directoryPath);
+    const turn = { role: "planner", phase: "clarify" };
+    try {
+      const started = await store.startAgentTurn(lease, turn, {
+        activity: {
+          actor: turn.role,
+          phase: turn.phase,
+          kind: "turn-started",
+          message: "Planner turn started.",
+        },
+      });
+      const { activeTurn, revision: startRevision } = started;
+      const refused = await store.recordConfigurationRefusal(lease, {
+        activeTurn,
+        startRevision,
+      });
+      assert.ok(await store.beginConfigurationGuard(lease, activeTurn));
       const certifiedJournal = await readFile(journalPath);
       let refusalPinned = false;
       native.beforeRequest(
@@ -4882,16 +4919,13 @@ windowsPrivateStateTest(
           refusalPinned = true;
         },
       );
-      assert.deepEqual(
-        await reopened.recoverConfigurationRefusal(continuation),
-        refused,
-      );
+      assert.deepEqual(await store.recoverConfigurationRefusal(lease), refused);
       assert.equal(refusalPinned, true);
       assert.deepEqual(await readFile(journalPath), certifiedJournal);
-      const finished = await reopened.finishAgentTurn(continuation, activeTurn);
+      const finished = await store.finishAgentTurn(lease, activeTurn);
       assert.equal(finished.activeTurn, null);
     } finally {
-      await continuation.release();
+      await lease.release();
     }
   },
 );

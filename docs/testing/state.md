@@ -342,15 +342,16 @@ and the operator journal outside the fixture. The tests create their own
 state roots beneath it. The lab volume must support local NTFS transactions
 under that token. Preserve the shell's original settings.
 
-Run the four literal selectors below sequentially. Require five, five, four
-and one passes respectively within the existing case limits, with zero selected
-skips and a zero exit status for each invocation.
+Run the five literal selectors below sequentially. Require 16 passes across
+the five windows (5, 5, 4, 1, 1) within the existing case limits, with zero
+selected skips or cancellations and a zero exit status for each invocation.
 
 ```powershell
 node --test --test-reporter=spec --test-name-pattern='^(?:Windows anchors allow the root and descendants|Windows anchors refuse aliases|Windows anchors refuse reparse points without following them|Windows anchors detect a rebound name|Windows anchors retire their handles)$' test/platform/windows-filesystem.test.js
 node --test --test-reporter=spec --test-name-pattern='^(?:Windows private state grants exactly one durable execution lease|Windows private state retains unacknowledged lease publication across reopen|Windows private state reclaims abandoned leases and serializes worktree release|Windows private state refuses unsafe root and file bindings|Windows private state protects artifact and directory publication)$' test/state/safety.test.js
 node --test --test-reporter=spec --test-name-pattern='^(?:Windows private state refuses buffered registration on journal flush failure|Windows private state refuses live journal and snapshot substitutions|Windows private state replays synced buffered registration after snapshot interruption|Windows private state certifies interrupted configuration refusal)$' test/state/journal-checkpoints.test.js
 node --test --test-reporter=spec --test-name-pattern='^Windows private state refuses configuration intent rebinding and editing$' test/state/journal-checkpoints.test.js
+node --test --test-reporter=spec --test-name-pattern='^Windows private state reuses certified configuration refusal$' test/state/journal-checkpoints.test.js
 ```
 
 The five anchor cases cover root and descendant access, alias and reparse
@@ -375,8 +376,9 @@ safety cases cover the following native obligations.
   artifact substitution and tampering, directory flush refusal with no nested
   publication, and held-parent publication with both parent flushes.
 
-The four existing journal cases and the focused intent case cover the following
-native obligations.
+The four journal cases and the two individually selected cases cover the
+following native obligations. The interrupted certification and certified reuse
+cases each retain a 240-second limit.
 
 - `Windows private state refuses buffered registration on journal flush failure`
   checks initial journal and lease pins, flush refusal and recovery, and sealed
@@ -390,12 +392,16 @@ native obligations.
   read-only observation, journal and snapshot name substitution, and exact
   replay through a pinned journal.
 - `Windows private state certifies interrupted configuration refusal` checks
-  intent survival through a native host interruption and blocked turn
-  completion. Recovery pins the intent at snapshot replacement and the journal
-  during certified reuse, then completes the turn.
+  byte-identical intent survival through a native host interruption and blocked
+  turn completion after a cold reopen. Recovery pins the upgraded intent at
+  snapshot replacement, journals the exact refusal at the next revision for
+  the same turn, and removes the intent.
 - `Windows private state refuses configuration intent rebinding and editing`
   checks equal-byte intent substitution and in-place editing, the exact
   persisted intent bytes after both refusals, and blocked turn completion.
+- `Windows private state reuses certified configuration refusal` records a
+  refusal for the active turn, then verifies that recovery pins the journal
+  during intent removal, preserves its bytes, and allows turn completion.
 
 Record each exact title, outcome and elapsed time, every invocation's exit
 status and selected skip count, and the full SHA and preflight evidence.

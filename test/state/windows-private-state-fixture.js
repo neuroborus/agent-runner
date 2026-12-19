@@ -99,10 +99,10 @@ export async function privateStateFixture(t, native, options) {
   const store = createRunStore({ stateRoot, ...options });
   created = await store.createRun(input);
 
-  function start(mode) {
+  function start(mode, ...args) {
     const child = fork(
       fileURLToPath(new URL(import.meta.url)),
-      [mode, stateRoot, created.state.runId],
+      [mode, stateRoot, created.state.runId, ...args],
       { stdio: ["ignore", "ignore", "inherit", "ipc"], execArgv: [] },
     );
     const exit = once(child, "exit");
@@ -140,7 +140,7 @@ export async function privateStateFixture(t, native, options) {
   return { created, input, root, stateRoot, store, start };
 }
 
-async function childMain(native, mode, stateRoot, runId) {
+async function childMain(native, mode, stateRoot, runId, turnJson) {
   const send = (value) =>
     new Promise((resolve, reject) => {
       process.send(value, (error) => (error ? reject(error) : resolve()));
@@ -184,7 +184,7 @@ async function childMain(native, mode, stateRoot, runId) {
       await store.recordExecutionProcess(lease, process.pid);
       await send({ registered: true });
     } else if (mode === "interrupt-configuration") {
-      const { activeTurn } = await store.loadRun(runId);
+      const activeTurn = JSON.parse(turnJson);
       await store.prepareConfigurationRefusal(lease, activeTurn);
       await send({ prepared: true });
     } else {
