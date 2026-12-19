@@ -4039,10 +4039,10 @@ class FixtureFileOpen {
     $marshal = [Runtime.InteropServices.Marshal]
     $callIndex = [FixtureFileOpen]::Calls
     [FixtureFileOpen]::Calls = $callIndex + 1
-    $rights = [FixtureFileOpen]::Rights
-    $expected = [FixtureFileOpen]::Names[[int][Math]::Floor($callIndex / $rights.Length)]
+    $expectedRights = [FixtureFileOpen]::Rights
+    $expected = [FixtureFileOpen]::Names[[int][Math]::Floor($callIndex / $expectedRights.Length)]
     $unicode = $marshal::ReadIntPtr($Attributes, 16)
-    if ($Access -ne $rights[$callIndex % $rights.Length] -or $Share -ne 7 -or $Options -ne 0x200100 -or
+    if ($Access -ne $expectedRights[$callIndex % $expectedRights.Length] -or $Share -ne 7 -or $Options -ne 0x200100 -or
         $marshal::ReadInt32($Attributes, 0) -ne 48 -or $marshal::ReadIntPtr($Attributes, 8) -ne [IntPtr]::Zero -or
         $marshal::ReadInt32($Attributes, 24) -ne 0x40 -or
         $marshal::ReadIntPtr($Out) -ne [IntPtr]::Zero -or
