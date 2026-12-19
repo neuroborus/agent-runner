@@ -4751,15 +4751,10 @@ windowsPrivateStateTest(
 );
 
 windowsPrivateStateTest(
-  "Windows private state certifies interrupted configuration refusal",
+  "Windows private state refuses configuration intent rebinding and editing",
   async (t, native) => {
-    const { created, stateRoot, start, store } = await privateStateFixture(
-      t,
-      native,
-    );
-    const { runId } = created.state;
+    const { created, store } = await privateStateFixture(t, native);
     const { lease } = created;
-    const journalPath = join(created.directoryPath, "events.jsonl");
     const intentPath = configurationRefusalIntentPath(created.directoryPath);
     const originalIntent = join(created.directoryPath, "original-intent.txt");
     const substituteIntent = await store.writeRunArtifact(
@@ -4811,6 +4806,34 @@ windowsPrivateStateTest(
           await writeFile(intentPath, savedIntent);
         }
       }
+    } finally {
+      await lease.release();
+    }
+  },
+);
+
+windowsPrivateStateTest(
+  "Windows private state certifies interrupted configuration refusal",
+  async (t, native) => {
+    const { created, stateRoot, start, store } = await privateStateFixture(
+      t,
+      native,
+    );
+    const { runId } = created.state;
+    const { lease } = created;
+    const journalPath = join(created.directoryPath, "events.jsonl");
+    const intentPath = configurationRefusalIntentPath(created.directoryPath);
+    const turn = { role: "planner", phase: "clarify" };
+    try {
+      await store.startAgentTurn(lease, turn, {
+        activity: {
+          actor: turn.role,
+          phase: turn.phase,
+          kind: "turn-started",
+          message: "Planner turn started.",
+        },
+      });
+      assert.ok(await store.beginConfigurationGuard(lease, turn));
     } finally {
       await lease.release();
     }

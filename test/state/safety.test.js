@@ -1599,6 +1599,24 @@ windowsPrivateStateTest(
     } finally {
       await reconciled.release();
     }
+  },
+);
+
+windowsPrivateStateTest(
+  "Windows private state reclaims abandoned leases and serializes worktree release",
+  async (t, native) => {
+    const { created, stateRoot, store, start } = await privateStateFixture(
+      t,
+      native,
+    );
+    const { runId } = created.state;
+    const marker = join(created.directoryPath, ".lease-publication");
+    const leasePath = join(created.directoryPath, ".lease");
+    try {
+      await store.writeRunArtifact(created.lease, "lease-copy.txt", "fixture");
+    } finally {
+      await created.lease.release();
+    }
 
     const abandoned = start("abandon");
     const retiredPid = abandoned.child.pid;
@@ -1763,9 +1781,16 @@ windowsPrivateStateTest(
     );
     await rm(junction);
 
+    const overlapRoot = join(root, "overlap");
+    const containedTask = join(overlapRoot, "task");
+    await mkdir(containedTask, { recursive: true });
     const otherRoot = join(root, "replacement");
     const replacement = createRunStore({ stateRoot: otherRoot });
-    const other = await replacement.createRun({ ...input, runId });
+    const other = await replacement.createRun({
+      ...input,
+      runId,
+      taskPath: containedTask,
+    });
     await other.lease.release();
     const moved = join(root, "moved");
     await rename(stateRoot, moved);
@@ -1801,125 +1826,6 @@ windowsPrivateStateTest(
     });
     const retained = await leaseStore.acquireRunLease(runId);
     try {
-      await leaseStore.writeRunArtifact(retained, "notes.txt", "original");
-      await leaseStore.writeRunArtifact(
-        retained,
-        "next.txt",
-        "separate publication",
-      );
-      const notesPath = join(created.directoryPath, "notes.txt");
-      const originalNotesPath = join(root, "original-notes.txt");
-      let notesChanged = false;
-      native.beforeRequest(
-        ({ type, destination }) =>
-          type === "state-replace" && destination === "notes.txt",
-        () => {
-          renameSync(notesPath, originalNotesPath);
-          renameSync(join(created.directoryPath, "next.txt"), notesPath);
-          notesChanged = true;
-        },
-      );
-      await assert.rejects(
-        leaseStore.writeRunArtifact(retained, "notes.txt", "new notes"),
-        { code: "ERR_UNSAFE_STATE_FILE" },
-      );
-      assert.equal(notesChanged, true);
-      assert.equal(await readFile(notesPath, "utf8"), "separate publication");
-      assert.equal(await readFile(originalNotesPath, "utf8"), "original");
-
-      for (const [file, type] of [
-        ["notes.txt", "state-replace"],
-        ["new-notes.txt", "state-rename"],
-      ]) {
-        native.beforeRequest(
-          (request) => request.type === type && request.destination === file,
-          ({ name }) => {
-            writeFileSync(join(created.directoryPath, name), "bad notes");
-          },
-        );
-        await assert.rejects(
-          leaseStore.writeRunArtifact(retained, file, "new notes"),
-          {
-            code: "ERR_UNSAFE_STATE_FILE",
-          },
-        );
-      }
-      assert.equal(await readFile(notesPath, "utf8"), "separate publication");
-      await assert.rejects(
-        access(join(created.directoryPath, "new-notes.txt")),
-        { code: "ENOENT" },
-      );
-
-      const newDirectory = join(created.directoryPath, "new-directory");
-      let directoryPinned = false;
-      native.enableFlushFault();
-      native.beforeRequest(
-        ({ type, name, create }) =>
-          type === "state-open" && name === "new-directory" && create === "yes",
-        () => {
-          native.beforeRequest(
-            ({ type, name }) =>
-              type === "state-flush" ||
-              (type === "state-open" && name === "nested"),
-            ({ type }) => {
-              assert.equal(type, "state-flush");
-              assert.throws(
-                () => renameSync(newDirectory, `${newDirectory}.saved`),
-                {
-                  code: /^(?:EPERM|EACCES|EBUSY)$/u,
-                },
-              );
-              directoryPinned = true;
-              native.failNextFlush();
-            },
-          );
-        },
-      );
-      const artifact = "new-directory/nested/note.txt";
-      await assert.rejects(
-        leaseStore.writeRunArtifact(retained, artifact, "held parent"),
-        {
-          code: "ERR_STATE_SYNC_UNCONFIRMED",
-        },
-      );
-      assert.equal(directoryPinned, true);
-      assert.equal(native.flushAttempts(), 1);
-      await assert.rejects(access(join(newDirectory, "nested")), {
-        code: "ENOENT",
-      });
-
-      let parentsFlushed = 0;
-      native.beforeRequest(
-        ({ type, name }) => type === "state-open" && name === "new-directory",
-        () => {
-          native.beforeRequest(
-            ({ type, name }) =>
-              type === "state-flush" ||
-              (type === "state-open" && name === "nested"),
-            ({ type }) => {
-              assert.equal(type, "state-flush");
-              parentsFlushed++;
-              native.beforeRequest(
-                ({ type, destination }) =>
-                  type === "state-flush" ||
-                  (type === "state-rename" && destination === "note.txt"),
-                ({ type }) => {
-                  assert.equal(type, "state-flush");
-                  parentsFlushed++;
-                },
-              );
-            },
-          );
-        },
-      );
-      const writtenArtifact = await leaseStore.writeRunArtifact(
-        retained,
-        artifact,
-        "held parent",
-      );
-      assert.equal(await readFile(writtenArtifact, "utf8"), "held parent");
-      assert.equal(parentsFlushed, 2);
-
       let authorityPinned = false;
       afterProgress = () => {
         afterProgress = undefined;
@@ -1971,20 +1877,149 @@ windowsPrivateStateTest(
       await retained.release();
     }
 
-    const containedTask = join(otherRoot, "task");
-    await mkdir(containedTask);
-    const overlap = await store.createRun({
-      ...input,
-      taskPath: containedTask,
-    });
-    await overlap.lease.release();
-    const copiedPath = join(otherRoot, "runs", overlap.state.runId);
-    await rename(overlap.directoryPath, copiedPath);
-    await assert.rejects(replacement.acquireRunLease(overlap.state.runId), {
+    // Relocate the restored substitute so its saved task is inside its root.
+    await rename(overlapRoot, moved);
+    await rename(otherRoot, overlapRoot);
+    await rename(join(moved, "task"), containedTask);
+    const overlapping = createRunStore({ stateRoot: overlapRoot });
+    await assert.rejects(overlapping.acquireRunLease(runId), {
       code: "ERR_UNSAFE_STATE_ROOT",
+      message: /State root and task directory must remain disjoint/u,
     });
-    await assert.rejects(access(join(copiedPath, ".lease")), {
+    await assert.rejects(access(join(overlapRoot, "runs", runId, ".lease")), {
       code: "ENOENT",
     });
+  },
+);
+
+windowsPrivateStateTest(
+  "Windows private state protects artifact and directory publication",
+  async (t, native) => {
+    const { created, root, store } = await privateStateFixture(t, native);
+    const { runId } = created.state;
+    await created.lease.release();
+    const retained = await store.acquireRunLease(runId);
+    try {
+      await store.writeRunArtifact(retained, "notes.txt", "original");
+      await store.writeRunArtifact(
+        retained,
+        "next.txt",
+        "separate publication",
+      );
+      const notesPath = join(created.directoryPath, "notes.txt");
+      const originalNotesPath = join(root, "original-notes.txt");
+      let notesChanged = false;
+      native.beforeRequest(
+        ({ type, destination }) =>
+          type === "state-replace" && destination === "notes.txt",
+        () => {
+          renameSync(notesPath, originalNotesPath);
+          renameSync(join(created.directoryPath, "next.txt"), notesPath);
+          notesChanged = true;
+        },
+      );
+      await assert.rejects(
+        store.writeRunArtifact(retained, "notes.txt", "new notes"),
+        { code: "ERR_UNSAFE_STATE_FILE" },
+      );
+      assert.equal(notesChanged, true);
+      assert.equal(await readFile(notesPath, "utf8"), "separate publication");
+      assert.equal(await readFile(originalNotesPath, "utf8"), "original");
+
+      for (const [file, type] of [
+        ["notes.txt", "state-replace"],
+        ["new-notes.txt", "state-rename"],
+      ]) {
+        native.beforeRequest(
+          (request) => request.type === type && request.destination === file,
+          ({ name }) => {
+            writeFileSync(join(created.directoryPath, name), "bad notes");
+          },
+        );
+        await assert.rejects(
+          store.writeRunArtifact(retained, file, "new notes"),
+          {
+            code: "ERR_UNSAFE_STATE_FILE",
+          },
+        );
+      }
+      assert.equal(await readFile(notesPath, "utf8"), "separate publication");
+      await assert.rejects(
+        access(join(created.directoryPath, "new-notes.txt")),
+        { code: "ENOENT" },
+      );
+
+      const newDirectory = join(created.directoryPath, "new-directory");
+      let directoryPinned = false;
+      native.enableFlushFault();
+      native.beforeRequest(
+        ({ type, name, create }) =>
+          type === "state-open" && name === "new-directory" && create === "yes",
+        () => {
+          native.beforeRequest(
+            ({ type, name }) =>
+              type === "state-flush" ||
+              (type === "state-open" && name === "nested"),
+            ({ type }) => {
+              assert.equal(type, "state-flush");
+              assert.throws(
+                () => renameSync(newDirectory, `${newDirectory}.saved`),
+                {
+                  code: /^(?:EPERM|EACCES|EBUSY)$/u,
+                },
+              );
+              directoryPinned = true;
+              native.failNextFlush();
+            },
+          );
+        },
+      );
+      const artifact = "new-directory/nested/note.txt";
+      await assert.rejects(
+        store.writeRunArtifact(retained, artifact, "held parent"),
+        {
+          code: "ERR_STATE_SYNC_UNCONFIRMED",
+        },
+      );
+      assert.equal(directoryPinned, true);
+      assert.equal(native.flushAttempts(), 1);
+      await assert.rejects(access(join(newDirectory, "nested")), {
+        code: "ENOENT",
+      });
+
+      let parentsFlushed = 0;
+      native.beforeRequest(
+        ({ type, name }) => type === "state-open" && name === "new-directory",
+        () => {
+          native.beforeRequest(
+            ({ type, name }) =>
+              type === "state-flush" ||
+              (type === "state-open" && name === "nested"),
+            ({ type }) => {
+              assert.equal(type, "state-flush");
+              parentsFlushed++;
+              native.beforeRequest(
+                ({ type, destination }) =>
+                  type === "state-flush" ||
+                  (type === "state-rename" && destination === "note.txt"),
+                ({ type }) => {
+                  assert.equal(type, "state-flush");
+                  parentsFlushed++;
+                },
+              );
+            },
+          );
+        },
+      );
+      const writtenArtifact = await store.writeRunArtifact(
+        retained,
+        artifact,
+        "held parent",
+      );
+      assert.equal(await readFile(writtenArtifact, "utf8"), "held parent");
+      assert.equal(parentsFlushed, 2);
+    } finally {
+      await retained.release();
+    }
   },
 );

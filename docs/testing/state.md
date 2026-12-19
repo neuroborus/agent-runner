@@ -320,13 +320,18 @@ Read the [current contract](#state-and-journal-coverage).
 
 ## Windows private state preflight, fixture and receipt
 
-In plan execution, the supervising operator requests the revision-bound
-`after-current-commit` pause while the state step is selected. After the
-verified local commit, record its full SHA. Use a clean checkout at that SHA,
-Windows build 26300 on native x64, an NTFS lab volume and Node 24. Record PowerShell
-and Node versions, architecture and build, the filesystem, and evidence that
-the test process runs in the operator's genuine interactive, unelevated session.
-Use the existing session and token. No extra sign-in or provider is needed.
+The supervising operator runs this acceptance at the full, verified commit SHA
+after the one-step execution reaches `DONE`. For runs that must hold follow-on
+steps for acceptance, request a revision-bound `after-current-commit` pause
+while the state step is selected and use its verified commit SHA after
+settlement.
+
+Use a clean checkout at that SHA, Windows build 26300 on native x64, an NTFS
+lab volume and Node 24. Use the same Node and PowerShell settings for every
+selection. Record PowerShell and Node versions, architecture and build, the
+filesystem, and evidence that the test process runs in the operator's genuine
+interactive, unelevated session. Use the existing session and token. No extra
+sign-in or provider is needed.
 
 Create an exclusively owned disposable directory on the lab NTFS volume.
 Verify its owner and ACL, including that the parent cannot grant another
@@ -337,12 +342,41 @@ and the operator journal outside the fixture. The tests create their own
 state roots beneath it. The lab volume must support local NTFS transactions
 under that token. Preserve the shell's original settings.
 
-Run the three [literal direct selectors](native-acceptance.md#windows-private-state-acceptance).
-Require five, three and four passes respectively within the existing case
-limits, with zero selected skips and a zero exit status for each invocation.
-The unsafe root and file binding case covers protected file and directory
-publication, directory flush refusal and mutation authority. The four journal
-cases cover the following native obligations.
+Run the four literal selectors below sequentially. Require five, five, four
+and one passes respectively within the existing case limits, with zero selected
+skips and a zero exit status for each invocation.
+
+```powershell
+node --test --test-reporter=spec --test-name-pattern='^(?:Windows anchors allow the root and descendants|Windows anchors refuse aliases|Windows anchors refuse reparse points without following them|Windows anchors detect a rebound name|Windows anchors retire their handles)$' test/platform/windows-filesystem.test.js
+node --test --test-reporter=spec --test-name-pattern='^(?:Windows private state grants exactly one durable execution lease|Windows private state retains unacknowledged lease publication across reopen|Windows private state reclaims abandoned leases and serializes worktree release|Windows private state refuses unsafe root and file bindings|Windows private state protects artifact and directory publication)$' test/state/safety.test.js
+node --test --test-reporter=spec --test-name-pattern='^(?:Windows private state refuses buffered registration on journal flush failure|Windows private state refuses live journal and snapshot substitutions|Windows private state replays synced buffered registration after snapshot interruption|Windows private state certifies interrupted configuration refusal)$' test/state/journal-checkpoints.test.js
+node --test --test-reporter=spec --test-name-pattern='^Windows private state refuses configuration intent rebinding and editing$' test/state/journal-checkpoints.test.js
+```
+
+The five anchor cases cover root and descendant access, alias and reparse
+refusal, rebound-name detection, and handle retirement. The five lease and
+safety cases cover the following native obligations.
+
+- `Windows private state grants exactly one durable execution lease` checks
+  contention, marker and lease delete witnesses, wait and owner observations,
+  reacquisition with an authorized artifact write, and pinned reconciliation
+  and release after interrupted publication.
+- `Windows private state retains unacknowledged lease publication across reopen`
+  checks that reopening still refuses a claimant and preserves the
+  unacknowledged reservation's bytes and identity.
+- `Windows private state reclaims abandoned leases and serializes worktree release`
+  checks equal-byte lease substitution refusal by identity, restoration and
+  successful reclaim, and the mutation ticket held during worktree release.
+- `Windows private state refuses unsafe root and file bindings` checks
+  restricted-token denial and ordinary reopen, hard links and alternate
+  streams, ACLs, case aliases and junctions, root and run rebinding, mutation
+  authority pins, and saved-task overlap.
+- `Windows private state protects artifact and directory publication` checks
+  artifact substitution and tampering, directory flush refusal with no nested
+  publication, and held-parent publication with both parent flushes.
+
+The four existing journal cases and the focused intent case cover the following
+native obligations.
 
 - `Windows private state refuses buffered registration on journal flush failure`
   checks initial journal and lease pins, flush refusal and recovery, and sealed
@@ -356,20 +390,37 @@ cases cover the following native obligations.
   read-only observation, journal and snapshot name substitution, and exact
   replay through a pinned journal.
 - `Windows private state certifies interrupted configuration refusal` checks
-  intent name and content substitution, blocked turn completion, and intent
-  survival through a separate native host interruption. Recovery pins the
-  intent at snapshot replacement and the journal during certified reuse,
-  then completes the turn.
+  intent survival through a native host interruption and blocked turn
+  completion. Recovery pins the intent at snapshot replacement and the journal
+  during certified reuse, then completes the turn.
+- `Windows private state refuses configuration intent rebinding and editing`
+  checks equal-byte intent substitution and in-place editing, the exact
+  persisted intent bytes after both refusals, and blocked turn completion.
 
-Record each named case's outcome and elapsed time, every invocation's exit
-status and skip count, the full SHA and preflight evidence, native handle and
-child-process retirement, and fixture cleanup. Record supplemental anchor
-results and repeat lease timings separately from the three exact selections.
+Record each exact title, outcome and elapsed time, every invocation's exit
+status and selected skip count, and the full SHA and preflight evidence.
+Verify that the operator-owned scheduled tasks used for the selectors have
+been unregistered. Record that proof alongside native handle and child-process
+retirement and fixture cleanup.
 Distinguish an acceptance invocation interrupted before completion from a
-completed case that verified an injected native host interruption. Keep
-receipts private and external. The fixtures verify the original
-private root and bind each entry before removal. Check that the lab directory
-is empty and remove only the owned disposable root after retirement. If
-ownership or retirement is uncertain, retain the affected fixture and record
-the missing proof. Keep the prior 30-case Job receipt scoped to its own SHA
-and record this result separately.
+completed case that verified an injected native host interruption. Keep native,
+scheduler, stop and timing receipts private and external to Runner validation
+and review.
+Record supplemental anchor results and repeat lease timings separately from
+the exact selector results.
+
+In the private timing recipe, keep the 13-marker comparison on the original
+contention title through first reacquisition. Measure the moved tail and its
+teardown under the abandoned-lease and worktree-release title. If a regrouped
+case times out, isolate and time its necessary paths with genuine setup,
+custody transitions, release and verified cleanup. Split further only when
+cumulative independent work explains the timeout. A necessary path proven to
+exceed 240 seconds in isolation requires a separate reviewed performance change
+in the owning Windows adapter or portable capability, preserving identities
+and refusal reasons.
+
+The fixtures verify the original private root and bind each entry before
+removal. Check that the lab directory is empty and remove only the owned
+disposable root after retirement. If ownership or retirement is uncertain,
+retain the affected fixture and record the missing proof. Keep the prior
+30-case Job receipt scoped to its own SHA and record this result separately.
