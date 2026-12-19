@@ -5,7 +5,8 @@ import {
   createOwnershipDiagnostic,
   ownershipDiagnosticFrom,
 } from "../ownership-diagnostic.js";
-import { launchJobProcess } from "./job-launch.js";
+import { executeBufferedProcess } from "./buffered-process.js";
+import { launchJobProcess, provedNoJobPayload } from "./job-launch.js";
 import { createPayloadStreams, payloadStreamError } from "./payload-streams.js";
 import {
   parseWindowsBootId,
@@ -55,18 +56,26 @@ function streamMode(stdio) {
   return null;
 }
 
-function validateOptions(options) {
+function validateOrdinaryOptions(options) {
   if (options === null || typeof options !== "object")
     throw unverifiable(
       "Windows owned-process options must be an object.",
       "launcher-setup",
     );
-  const { onProcess, stdio, ownershipMode } = options;
+  if ("ownershipMode" in options && options.ownershipMode !== "ordinary")
+    throw unverifiable(
+      "Windows owned processes require ordinary ownership.",
+      "launcher-setup",
+    );
+}
+
+function validateOptions(options) {
+  validateOrdinaryOptions(options);
+  const { onProcess, stdio } = options;
   const mode = streamMode(stdio);
   if (
     typeof onProcess !== "function" ||
     mode === null ||
-    ("ownershipMode" in options && ownershipMode !== "ordinary") ||
     Reflect.ownKeys(options).some((key) => !LAUNCH_OPTIONS.has(key))
   )
     throw unverifiable(
@@ -146,6 +155,7 @@ function refuseMismatchedPid(owner, pid) {
 // factory while the adapter index exposes only the default instance's methods.
 export function createWindowsOwnedProcesses({
   launch = launchJobProcess,
+  monotonicNow = process.hrtime.bigint,
 } = {}) {
   const active = new Map();
   const retained = new Map();
@@ -157,8 +167,24 @@ export function createWindowsOwnedProcesses({
   }
 
   function spawnOwnedProcess(file, args, options = {}) {
+    return startOwnedProcess(file, args, options);
+  }
+
+  async function executeOwnedProcess(file, args, options = {}) {
+    validateOrdinaryOptions(options);
+    return executeBufferedProcess(
+      file,
+      args,
+      options,
+      startOwnedProcess,
+      monotonicNow,
+    );
+  }
+
+  function startOwnedProcess(file, args, options, checkDeadline) {
     const mode = validateOptions(options);
     const { onProcess, signal } = options;
+    checkDeadline?.();
     signal?.throwIfAborted();
     if (process.platform !== "win32" || process.arch !== "x64")
       throw unverifiable(
@@ -200,14 +226,23 @@ export function createWindowsOwnedProcesses({
       signal && addAbortListener(signal, () => cancel(signal.reason));
     // The launcher stops watching the payload sockets at custody, so the
     // adapter checks them synchronously in the same turn as the release.
-    const canRelease = () =>
-      cancellation === undefined &&
-      streamFailure === null &&
-      !signal?.aborted &&
-      !job.retiring &&
-      streams.transportIntact();
+    const canRelease = () => {
+      checkDeadline?.();
+      return (
+        cancellation === undefined &&
+        streamFailure === null &&
+        !signal?.aborted &&
+        !job.retiring &&
+        streams.transportIntact()
+      );
+    };
 
     async function register({ pid, identity }) {
+      const admission = { canRelease };
+      if (checkDeadline !== undefined)
+        Object.defineProperty(admission, "retirement", {
+          get: () => retirement,
+        });
       let allowed;
       try {
         allowed = await onProcess(
@@ -219,7 +254,7 @@ export function createWindowsOwnedProcesses({
             ancestryBaseline: null,
             controlGroup: null,
           },
-          { canRelease },
+          admission,
         );
       } catch (error) {
         requestStop(job);
@@ -236,17 +271,24 @@ export function createWindowsOwnedProcesses({
 
     async function supervise() {
       try {
-        job = await launch(
-          file,
-          args,
-          mode === "pipe" ? { cwd, env, streams: true } : { cwd, env },
-        );
+        job = await launch(file, args, {
+          cwd,
+          env,
+          ...(mode === "pipe" ? { streams: true } : {}),
+          ...(checkDeadline === undefined ? {} : { signal }),
+        });
       } catch (error) {
         retirement = failureReceipt(error);
         containmentRetained =
           retirement === null &&
           !(error instanceof TypeError) &&
           ownershipDiagnosticFrom(error)?.site !== "launcher-setup";
+        if (
+          checkDeadline !== undefined &&
+          cancellation !== undefined &&
+          (retirement !== null || provedNoJobPayload(error))
+        )
+          throw cancellation.reason;
         throw error;
       }
 
@@ -258,6 +300,7 @@ export function createWindowsOwnedProcesses({
       });
       void job.settled.then(streams.breakStdin, streams.breakStdin);
 
+      checkDeadline?.();
       const cancelledBeforeCustody = cancellation !== undefined;
       let registration;
       if (cancelledBeforeCustody) {
@@ -408,8 +451,8 @@ export function createWindowsOwnedProcesses({
     );
   }
 
-  return { spawnOwnedProcess, terminateOwnedProcess };
+  return { executeOwnedProcess, spawnOwnedProcess, terminateOwnedProcess };
 }
 
-export const { spawnOwnedProcess, terminateOwnedProcess } =
+export const { executeOwnedProcess, spawnOwnedProcess, terminateOwnedProcess } =
   createWindowsOwnedProcesses();

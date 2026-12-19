@@ -181,7 +181,7 @@ function text(value, name) {
   return value;
 }
 
-function absolutePath(value, name) {
+export function absoluteWindowsJobPath(value, name) {
   if (!ABSOLUTE_PATH.test(text(value, name)))
     throw new TypeError(`${name} must be an absolute drive or UNC path.`);
   return value;
@@ -322,10 +322,13 @@ function jobRequest(
   args,
   { cwd, env, streams, testFailure, restriction },
 ) {
-  const commandLine = quoteWindowsCommandLine(absolutePath(file, "file"), args);
+  const commandLine = quoteWindowsCommandLine(
+    absoluteWindowsJobPath(file, "file"),
+    args,
+  );
   if (commandLine.length > COMMAND_LINE_LIMIT)
     throw new TypeError("The command line exceeds the Windows limit.");
-  absolutePath(cwd, "cwd");
+  absoluteWindowsJobPath(cwd, "cwd");
   if (!TEST_FAILURES.has(testFailure))
     throw new TypeError("testFailure is invalid.");
   return {
@@ -583,12 +586,13 @@ function superviseHost(
       retire();
       return;
     }
-    const launchingQuery =
-      request.restriction !== undefined && custodyPid === null;
+    const interruptedLaunch =
+      custodyPid === null &&
+      (request.restriction !== undefined || signal?.aborted);
     retire().then(
       (receipt) =>
         reject(
-          launchingQuery
+          interruptedLaunch
             ? setupError(
                 "The Windows Job Object launch was interrupted and retired.",
                 { stage: "launch-interrupted", retirement: receipt },

@@ -102,8 +102,12 @@ optional `launchCapabilityCheck` afterward. The hook can only add a refusal.
 See the [Runner lifecycle](run-lifecycle.md#run-lifecycle) and
 [MCP dispatch ordering](mcp/dispatch.md#durable-actions-and-start-recovery).
 
-Windows `executeOwnedProcess`, launcher checks and scratch retirement refuse
-with `ERR_EXECUTION_PROCESS_UNVERIFIABLE` at `launcher-setup`. Capacity and
+Windows `executeOwnedProcess` supports ordinary buffered execution through the
+suspended Job and directional payload pipes, with absolute executable and working
+directory paths. Release requires acknowledged registration, and clearing custody
+requires verified retirement. Native provider isolation remains unavailable.
+Launcher checks and scratch retirement refuse with
+`ERR_EXECUTION_PROCESS_UNVERIFIABLE` at `launcher-setup`. The Linux-style capacity and
 session inspection return `null`, scratch binding resolves `null` before
 preparation, and isolation launcher checks fail with the closed `unavailable`
 reason. The product admission gate and detached dispatch refusal stay in place

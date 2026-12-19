@@ -77,10 +77,6 @@ export function ownedArgumentVectorBytes() {
   throw launchUnavailable();
 }
 
-export async function executeOwnedProcess() {
-  throw launchUnavailable();
-}
-
 export async function withScratchRetirement() {
   throw launchUnavailable();
 }

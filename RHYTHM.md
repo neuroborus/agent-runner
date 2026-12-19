@@ -7,6 +7,14 @@ remain in the owning documentation.
 
 ## 2026-12-19
 
+- **Windows buffers ordinary commands in suspended owned Jobs.**
+  Absolute executable and working directory paths bind before quoting. The
+  adapter preserves byte limits and cancellation while using the existing
+  registration gate and independent retirement proof. A failed drain cannot
+  delay custody clear after verified retirement, and an uncertain settlement
+  keeps the owner. Workflow admission and provider isolation remain closed.
+  [Windows Platform Adapter](docs/architecture/windows-platform.md#windows-owned-process-lifecycle)
+
 - **Stock Git queries bind the installation directory's exact list grant.**
   The suspended LPAC probe accepts listing access only on the held protected
   stock directory, with path and identity readback and checked closure. The
