@@ -6,6 +6,7 @@ import filesystem, {
   copyFile,
   mkdir,
   mkdtemp,
+  open,
   readFile,
   readdir,
   rename,
@@ -31,7 +32,14 @@ import {
   WindowsGitQueryError,
   withWindowsGitBindings,
 } from "../../src/git/windows-bindings.js";
-import { withStockSealFixture } from "../../src/platform/windows/query-stock-seal-fixture.js";
+import {
+  withStockSealFixture,
+  withStockSourceDriftFixture,
+} from "../../src/platform/windows/query-stock-seal-fixture.js";
+import {
+  STOCK_DLL_NAME,
+  STOCK_DLL_NAMES,
+} from "../../src/platform/windows/query-stock-directory.js";
 import { createFixtureGitBinary } from "../support/git.js";
 import { grantRestrictedPackageRead } from "../support/windows/index.js";
 import {
@@ -484,14 +492,21 @@ test(
       gitBinary: fixture.gitBinary,
     });
     const output = new Map();
+    let stockDirectory;
     const inspect = () =>
       fixture
-        .observe(() =>
-          service.inspectHead({
-            projectPath: fixture.repositoryPath,
-            taskPath: fixture.root,
-            signal: t.signal,
-          }),
+        .observe(
+          () =>
+            service.inspectHead({
+              projectPath: fixture.repositoryPath,
+              taskPath: fixture.root,
+              signal: t.signal,
+              onQueryReceipt: (receipt) => output.set("policy", receipt),
+            }),
+          ({ restriction }) => {
+            if (restriction?.stockDirectory !== undefined)
+              stockDirectory = restriction.stockDirectory.path;
+          },
         )
         .catch((error) => {
           const cause = error.cause ?? error;
@@ -519,23 +534,29 @@ test(
       },
     );
 
-    await assert.rejects(
-      withStockSealFixture(
+    for (const [mode, code, stage] of [
+      ["security", "ERR_GIT_UNAVAILABLE", "query-stock-seal-security"],
+      ["content", "ERR_GIT_SNAPSHOT_RACE", "query-projection-digest"],
+    ]) {
+      await assert.rejects(
+        withStockSealFixture(mode, undefined, inspect),
+        (error) => {
+          assert.equal(error.code, code);
+          assert.equal(error.cause?.stage, stage);
+          assert.equal(error.cause?.profileRetired, true);
+          assert.equal(queryFixtureMustBeRetained(error), false);
+          return true;
+        },
+      );
+    }
+
+    assert.deepEqual(
+      await withStockSealFixture(
         "sample",
         (phase, value) => output.set(phase, value),
         inspect,
       ),
-      (error) => {
-        assert.equal(error.code, "ERR_GIT_SNAPSHOT_RACE");
-        assert.ok(
-          output.has("strictRefusal"),
-          "verify-next must refuse the bound DLL",
-        );
-        assert.equal(error.cause, output.get("strictRefusal"));
-        assert.equal(error.cause?.profileRetired, true);
-        assert.equal(queryFixtureMustBeRetained(error), false);
-        return true;
-      },
+      { head, subject: "Initial subject" },
     );
     assert.equal(output.get("fenced"), true);
     const { stdout, stderr, exitCode, retirement } = output.get("job");
@@ -565,31 +586,89 @@ test(
       "Initial subject",
     );
 
-    const before = output.get("before");
-    const after = output.get("after");
-    assert.ok(BigInt(after.lastAccessTime) > BigInt(before.lastAccessTime));
-    assert.ok(after.observation.ctimeNs > before.observation.ctimeNs);
-    for (const field of [
-      "dev",
-      "ino",
-      "size",
-      "mode",
-      "nlink",
-      "birthtimeNs",
-      "mtimeNs",
-    ])
-      assert.equal(after.observation[field], before.observation[field], field);
-    assert.equal(after.observation.nlink, 1n);
-    assert.ok(
-      output.has("readback"),
-      `Same-handle readback failed: ${output.get("readbackFailure")?.reason ?? "missing result"}`,
+    const receipt = output.get("policy");
+    assert.equal(receipt.profileRetired, true);
+    const images = output.get("images");
+    assert.deepEqual([...images.keys()].sort(), [...STOCK_DLL_NAMES].sort());
+    assert.equal(images.get(STOCK_DLL_NAME).admission, "advanced");
+    const { generation, policy } = receipt.primary;
+    assert.equal(policy.mode, "lpac");
+    assert.equal(policy.capability, "registryRead");
+    assert.match(
+      policy.optOutProof,
+      /^(?:token-information|synthetic-access)$/u,
     );
+    t.diagnostic(
+      JSON.stringify({
+        generation,
+        policy,
+        retirement,
+        profileRetired: receipt.profileRetired,
+        guardFenced: output.get("fenced"),
+      }),
+    );
+    for (const image of images.values()) {
+      assert.equal(image.createdSeen, true);
+      assert.equal(image.writerClosed, true);
+      assert.equal(image.links, "1");
+      t.diagnostic(
+        JSON.stringify({
+          ...image,
+          standardAccountWriteDenied: true,
+          suspendedLpacWriteDenied: true,
+        }),
+      );
+    }
     const { stats, digest, expectedDigest, expectedLength } =
       output.get("readback");
+    const libiconv = images.get(STOCK_DLL_NAME);
     assert.equal(stats.size, BigInt(expectedLength));
-    assert.equal(stats.ino, before.observation.ino);
-    assert.equal(stats.dev, before.observation.dev);
+    assert.equal(stats.ino, BigInt(`0x${libiconv.fileId}`));
+    assert.equal(stats.dev, BigInt(`0x${libiconv.volume}`));
     assert.equal(digest, expectedDigest);
+
+    // Keep a byte-identical disposable source in the same verifier sweep as
+    // the real stock sources and the corresponding protected projection.
+    assert.ok(stockDirectory);
+    const sourceCopy = join(fixture.root, STOCK_DLL_NAME);
+    await copyFile(join(stockDirectory, STOCK_DLL_NAME), sourceCopy);
+    const source = await open(sourceCopy, "r+");
+    try {
+      const firstByte = Buffer.alloc(1);
+      assert.equal((await source.read(firstByte, 0, 1, 0)).bytesRead, 1);
+      firstByte[0] ^= 0xff;
+      let refused;
+      await assert.rejects(
+        withStockSourceDriftFixture(
+          {
+            path: sourceCopy,
+            async drift(retirement) {
+              assert.equal(retirement.resume, "resumed");
+              assert.equal(retirement.activeProcesses, 0);
+              assert.equal(retirement.totalProcesses, 1);
+              assert.equal(
+                (await source.write(firstByte, 0, 1, 0)).bytesWritten,
+                1,
+              );
+            },
+            refused(cause) {
+              refused = cause;
+            },
+          },
+          inspect,
+        ),
+        (error) => {
+          assert.equal(error.code, "ERR_GIT_SNAPSHOT_RACE");
+          assert.ok(refused, "verify-next must refuse the bound stock source");
+          assert.equal(error.cause, refused);
+          assert.equal(error.cause.profileRetired, true);
+          assert.equal(queryFixtureMustBeRetained(error), false);
+          return true;
+        },
+      );
+    } finally {
+      await source.close();
+    }
   }),
 );
 

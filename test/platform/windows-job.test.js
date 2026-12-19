@@ -54,7 +54,8 @@ import {
 } from "../../src/platform/windows/query-packages.js";
 import { removeQueryScratch } from "../../src/platform/windows/query-scratch.js";
 import {
-  STOCK_DLL_PROJECTION,
+  STOCK_DLL_NAMES,
+  STOCK_DLL_PARENT,
   STOCK_GIT_PROJECTION,
 } from "../../src/platform/windows/query-stock-directory.js";
 import {
@@ -206,6 +207,7 @@ test("sealed query publication gates release and preserves redacted pipe refusal
     const custody = { uncertain: false };
     const receipt = primaryReceipt({ exitCode, exitedBeforeStop: true });
     let released = false;
+    let sampled = false;
     let closed = false;
     const result = withQueryProjection(
       {
@@ -231,6 +233,11 @@ test("sealed query publication gates release and preserves redacted pipe refusal
             maxOutput: 512,
             signal: controller.signal,
             verify: async () => {},
+            async sampleBeforeRelease() {
+              assert.equal(released, false);
+              if (input === "") assert.equal(stdin.writableFinished, true);
+              sampled = true;
+            },
             custody,
             launch: async () => ({
               ...(pipeFailure === undefined &&
@@ -243,6 +250,7 @@ test("sealed query publication gates release and preserves redacted pipe refusal
               exited: exited.promise,
               settled: retirement.promise,
               release: async () => {
+                assert.equal(sampled, true);
                 released = true;
                 release.resolve();
               },
@@ -931,6 +939,87 @@ function mockWindowsPowerShell(t) {
     syncBuiltinESMExports();
   });
 }
+
+test("pre-release stock metadata drift retires the suspended Job without sending release", async (t) => {
+  mockWindowsPowerShell(t);
+  const name = STOCK_DLL_NAMES[0];
+  const frozen = {
+    kind: "file",
+    volume: "1".repeat(16),
+    fileId: "2".repeat(32),
+    links: "1",
+    size: "1",
+    creationTime: "100",
+    lastWriteTime: "200",
+    changeTime: "200",
+    attributes: 32,
+  };
+  for (const drift of [{ changeTime: "201" }, { lastWriteTime: "201" }]) {
+    const host = createFakeFilesystemHost((request, child) => {
+      if (request === null) return child.reply(line(FILESYSTEM_READY));
+      if (request.type === "close") {
+        child.reply(line({ id: request.id, type: "closed" }));
+        child.exit();
+        return;
+      }
+      assert.equal(request.type, "sample-stock-before-release");
+      child.reply(
+        line({
+          id: request.id,
+          type: "stock-sampled",
+          samples: [
+            {
+              name,
+              frozen: JSON.stringify(frozen),
+              observed: JSON.stringify({ ...frozen, ...drift }),
+            },
+          ],
+        }),
+      );
+    });
+    const filesystem = await openFakeQueryFilesystem(host);
+    const custody = { uncertain: false };
+    const close = t.mock.fn(async () => unreleasedReceipt);
+    const release = t.mock.fn(async () =>
+      assert.fail("Unexpected Job release."),
+    );
+    try {
+      await assert.rejects(
+        runJob(
+          "tool.exe",
+          [],
+          {},
+          {
+            input: "query\n",
+            maxOutput: 512,
+            custody,
+            verify: async () => {},
+            sampleBeforeRelease: (phase) =>
+              filesystem.sampleStockBeforeRelease([name], phase),
+            launch: async () => ({
+              streams: {
+                stdin: new PassThrough(),
+                stdout: new PassThrough(),
+                stderr: new PassThrough(),
+              },
+              exited: Promise.withResolvers().promise,
+              settled: Promise.withResolvers().promise,
+              release,
+              close,
+            }),
+          },
+        ),
+        { code: "ERR_WINDOWS_FILESYSTEM_ANCHOR", reason: "changed" },
+      );
+      assert.equal(release.mock.callCount(), 0);
+      assert.equal(close.mock.callCount(), 1);
+      assert.equal(custody.uncertain, false);
+      assert.equal(custody.receipt.resume, "not-attempted");
+    } finally {
+      await filesystem.close();
+    }
+  }
+});
 
 test("package filesystem refusals carry their native path, open, listing, and retirement status", async (t) => {
   mockWindowsPowerShell(t);
@@ -1681,10 +1770,10 @@ test("the Job host renders the stock Git path predicate as PowerShell", () => {
   const predicate = `$stockGit = -not $Restriction.control -and [string]::Equals($Request.file,
       ($Request.cwd.TrimEnd([char]92) + '${suffix}'), [StringComparison]::OrdinalIgnoreCase)`;
   assert.ok(HOST_SCRIPT.includes(predicate), `Missing predicate: ${predicate}`);
-  const dll = win32.join("\\", STOCK_DLL_PROJECTION);
+  const parent = win32.join("\\", STOCK_DLL_PARENT);
   assert.ok(
     HOST_SCRIPT.includes(
-      `$dllPath = $Request.cwd.TrimEnd([char]92) + '${dll}'`,
+      `$parent = $Request.cwd.TrimEnd([char]92) + '${parent}'`,
     ),
   );
 });
@@ -1860,7 +1949,7 @@ test("sealed query custody retains inputs after authorization without a native r
         restriction: {
           profile,
           control: false,
-          ...(stock && { stockDirectory }),
+          ...(stock && { stockDirectory, entries: [], stockImages: [] }),
           ...restrictionFields,
         },
         authorizeCreation,
@@ -1896,6 +1985,50 @@ test("sealed query custody retains inputs after authorization without a native r
             "The sealed Job stock directory binding is invalid.",
       );
     }
+  }
+
+  const parent = {
+    ...stockDirectory,
+    path: win32.join("C:\\scratch", STOCK_DLL_PARENT),
+    kind: "directory",
+    creationTime: "100",
+    links: "1",
+  };
+  const stockEntries = STOCK_DLL_NAMES.map((name, index) => ({
+    ...parent,
+    path: win32.join(parent.path, name),
+    kind: "image",
+    fileId: String(index + 3).repeat(32),
+  }));
+  const entries = [parent, ...stockEntries];
+  const stockImages = stockEntries.map((entry) => ({
+    ...entry,
+    parentId: parent.fileId,
+  }));
+  for (const fields of [
+    { entries, stockImages: stockImages.slice(1) },
+    { entries, stockImages: [stockImages[0], ...stockImages] },
+    { entries: entries.slice(0, -1), stockImages },
+    ...["fileId", "parentId"].map((field) => ({
+      entries,
+      stockImages: [
+        { ...stockImages[0], [field]: "a".repeat(32) },
+        ...stockImages.slice(1),
+      ],
+    })),
+  ]) {
+    await assert.rejects(
+      makeLaunch(
+        () => assert.fail("An ambiguous stock projection reached custody."),
+        undefined,
+        undefined,
+        true,
+        fields,
+      ),
+      (error) =>
+        provedNoJobPayload(error) &&
+        error.message === "The sealed Job stock image binding is invalid.",
+    );
   }
 
   const policy = {
@@ -1936,6 +2069,7 @@ test("sealed query custody retains inputs after authorization without a native r
     undefined,
     undefined,
     true,
+    { entries, stockImages },
   );
   try {
     assert.deepEqual(stockJob.stockDirectoryRights, rights);

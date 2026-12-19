@@ -7,6 +7,15 @@ remain in the owning documentation.
 
 ## 2026-12-19
 
+- **Admit paired access timestamps on sealed stock Git imports.**
+  Each selected DLL keeps its own creation and held-reader binding, with
+  checked write denials under both the standard account and suspended LPAC
+  token. After verified Job retirement, the terminal verifier accepts an
+  unchanged pair or a strict advance in both access and change time. The
+  pair stays stable through exact digest readback and final observation,
+  with the original record and other comparisons preserved.
+  [Windows sealed queries](docs/architecture/windows-sealed-queries.md)
+
 - **Seal the manifest-selected stock Git DLL from exclusive creation.**
   Arm NTFS route and link watches before creating the DLL with its final
   owner and protected DACL. After checked writer closure, pin the same

@@ -3,7 +3,11 @@ import { win32 } from "node:path";
 
 import { resolveWindowsDirectory } from "./process-facts/index.js";
 import { runQueryHostScript } from "./query-host-script.js";
-import { STOCK_GIT_BIN } from "./query-stock-directory.js";
+import {
+  STOCK_DLL_NAME,
+  STOCK_DLL_NAMES,
+  STOCK_GIT_BIN,
+} from "./query-stock-directory.js";
 import { workspaceInspection } from "./workspace-inspection.js";
 
 const IMAGE_LIMIT = 128 * 1024 * 1024;
@@ -164,7 +168,7 @@ async function isSystemImport(system32, name) {
 
 export async function collectQueryImages(
   binary,
-  { excluded, openOutside, probe, signal },
+  { excluded, openOutside, probe, signal, openFixtureSource },
 ) {
   const windowsDirectory = resolveWindowsDirectory();
   const system32 = win32.join(windowsDirectory, "System32");
@@ -184,16 +188,34 @@ export async function collectQueryImages(
     if (!probe) await file.proveProtectedImageSource();
     // Stock Git images can have installation hard links. The held canonical
     // source still verifies its count, identity and bytes.
-    const { bytes, stats } = await file.read({
+    const sourceRead = await file.read({
       maxBytes: remainingBytes,
       links: probe ? "single" : "any",
     });
-    if (stats.nlink === 0n) throw invalidImage();
+    if (sourceRead.stats.nlink === 0n) throw invalidImage();
+    let { bytes } = sourceRead;
+    const manifestName = name.toLowerCase();
+    if (openFixtureSource !== undefined && manifestName === STOCK_DLL_NAME) {
+      // The focused fixture adds an exact disposable stand-in to this same
+      // source sweep. Keep the protected installation bound independently.
+      const copy = await openFixtureSource();
+      const observed = await copy.read({
+        maxBytes: bytes.length,
+        links: "any",
+      });
+      if (!observed.bytes.equals(bytes) || observed.stats.nlink !== 1n)
+        throw invalidImage();
+      bytes = observed.bytes;
+    }
     remainingBytes -= bytes.length;
-    images.set(name.toLowerCase(), {
+    images.set(manifestName, {
       path: `${prefix}/${name}`,
       bytes,
       kind: "image",
+      ...(!probe &&
+        STOCK_DLL_NAMES.includes(manifestName) && {
+          stockName: manifestName,
+        }),
     });
     for (const dependency of imports(bytes)) {
       signal?.throwIfAborted();

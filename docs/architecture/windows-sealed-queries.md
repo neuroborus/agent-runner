@@ -36,49 +36,60 @@ System DLLs use the inbox loader and existing permissions.
 The adapter refuses dependencies it cannot establish and leaves installation
 and system ACLs intact.
 
-The manifest-selected stock `libiconv-2.dll` has a separate projection seal.
-The seal uses this lowercase basename in scratch while source checks keep
-the verified installation spelling.
-The filesystem host creates it relative to its held parent with zero sharing,
-requires `FILE_CREATED`, and writes through that exclusive handle. The final
-protected DACL is part of the create. The owning account gets read and execute
-plus `DELETE` for checked cleanup. OWNER RIGHTS and the LPAC SID get read and
-execute, and OWNER RIGHTS suppresses implicit owner `WRITE_DAC`. The Job host
-checks the bound DLL's exact owner and DACL without setting either. A failed
-close of the Job host's probe leaves scratch in custody, including when
-binding or ACL readback failed before payload creation. The filesystem host
-checks writer closure before reopening the literal name with
-`FILE_SHARE_READ`. The reader must identify the original single-link object
-and its default stream. The ordinary account and suspended LPAC token must
-receive access denied for separate data, attribute, EA, and security writes.
-The exclusive writer is never mapped or passed to the Job.
+The verified stock import manifest selects the seals for `libiconv-2.dll`,
+`libintl-8.dll`, `libpcre2-8-0.dll`, and `libz-1.dll`. The projection
+uses literal lowercase basenames and keeps installation spelling in source
+bindings. Each seal's private launch entry binds exactly one projected image,
+its parent identity and literal path, volume, file ID, creation time, and
+single link. Missing, extra, duplicate, or mismatched bindings refuse launch.
 
-Before DLL creation, the filesystem host arms extended NTFS notifications
-for file names, directory names, and attributes. Held route entries supply
-literal names, parent IDs, and file IDs. The volume root has no parent
-subscription and must pass the held trusted-owner and restricted-root DACL
-proof. Nonrecursive watches in owned scratch cover direct route children. A
-recursive watch covers the upper route, and a separate volume file-name watch
-detects further names for the DLL's file ID. The volume watch requires the
-original creation record with
-the bound parent and name. The route watches refuse a change even when
-readback shows the original binding. Timestamp filters stay outside these
-watches. Each nonrecursive stream must observe its own direct delete-on-close
-witness. The recursive and volume streams must observe the DLL-parent
-witness with its exact relative name and both IDs. Same-handle rearm,
-complete ordered record validation, checked cancellation and drain, and
-verified witness absence follow the Package watch mechanics.
+The filesystem host creates each image relative to the held parent with zero
+sharing and verifies `FILE_CREATED`. The final owner and protected DACL are
+part of creation. The account receives read, execute, and `DELETE` for checked
+cleanup. OWNER RIGHTS and the LPAC SID receive read and execute. OWNER RIGHTS
+suppresses implicit owner `WRITE_DAC`. The filesystem host checks writer closure
+and reopens the original object with `FILE_SHARE_READ`, proving its literal
+name and default stream. Under the ordinary account each image must deny
+separate data, attribute, EA, and security writes. The Job host verifies the
+exact owner and DACL without rewriting it, rebinds the image under the
+suspended LPAC token, and verifies the same write denials. It closes the
+probes with checked results before custody. An unproved probe closure retains
+scratch. The exclusive writers are never mapped or passed to the Job.
 
-The DLL reader stays open through Job retirement, strict readback, and
-guard retirement. The filesystem host checks closure of the seal's temporary
-name and security probes and tracks failed closes until retirement is proved.
-The strict comparison still refuses a change-time difference on the DLL.
-The separately selected native continuity case checks a restored in-place
-reparse change on a disposable route entry and captures both timestamps
-and independent byte readback on the original
-reader after a successful packed Git payload. The readback leaves the strict
-refusal and frozen read record intact. An unfenced stream, a failed checked
-closure, or a gap in the native receipt prevents qualification.
+Before any selected image is created, the filesystem host arms extended NTFS
+notifications for names and attributes on the held route and a names-only
+watch on the volume. The root must pass the held trusted-owner and restricted
+DACL proof. Nonrecursive watches in scratch cover the direct route children,
+and a recursive watch covers the upper route. The volume watch requires one
+original create for each image, bound to its file ID, literal name and parent.
+Further names for any selected file ID and restored changes to watched route
+entries refuse the query. Timestamp filters stay outside these watches.
+Each nonrecursive watch requires a direct delete-on-close witness. The
+recursive and volume watches require the DLL-parent witness with its exact
+relative name and both IDs. Same-handle rearm, ordered record validation,
+checked cancellation and drain, and verified witness absence follow the
+Package watch mechanics.
+
+After the custody reads, the original read record stays immutable. Immediately
+before release, each held reader must still match ChangeTime and every other
+shared field in that record. The filesystem host returns the frozen and
+current shared observations for comparison before the adapter sends release.
+The host retains its LastAccessTime and ChangeTime pair sampled at that point. Only the post-Job `verify-next` sweep
+for a successfully resumed and verified retired sole-member Job can use the
+timestamp exception. Each image supplies a single post-Job pair before
+rereading, and that pair must be unchanged or advance strictly in both
+timestamps. The prehash, post-EOF and final observations must all match
+that pair. All other fields, the exact length and EOF, and the complete
+digest match the frozen record. The held reader must still bind the literal
+name, original identity, single link, default stream, owner and DACL.
+
+The original readers and route watches survive readback and checked fencing.
+The adapter withholds output until inputs, terminal bindings, fences, and
+checked closure are verified. Installed stock images, projected `git.exe`
+and unsealed images, repository inputs, Packages, user paths, and live
+configuration keep their existing comparisons. The focused native case
+exercises the original libiconv reader, exact packed Git output, the restored
+route reparse refusal, and disposable content and DACL controls.
 
 For each sealed query the Windows adapter creates a unique, per-user
 AppContainer profile. An exclusive, protected NTFS custody file under

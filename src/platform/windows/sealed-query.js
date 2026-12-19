@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { win32 } from "node:path";
 
 import { assertComponent, openWindowsQueryFilesystem } from "./filesystem.js";
+import { anchorError } from "./filesystem-host.js";
 import { launchJobProcess, provedNoJobPayload } from "./job-launch.js";
 import {
   attachProfileCleanup,
@@ -16,7 +17,7 @@ import { collectQueryImages } from "./query-images.js";
 import { queryEntryBinding } from "./query-file-binding.js";
 import { collectQueryPackages, queryDeadline } from "./query-packages.js";
 import { currentStockSealFixture } from "./query-stock-seal-fixture.js";
-import { STOCK_DLL_PROJECTION } from "./query-stock-directory.js";
+import { STOCK_DLL_NAME, STOCK_DLL_PARENT } from "./query-stock-directory.js";
 import { removeQueryScratch } from "./query-scratch.js";
 import { workspaceInspection } from "./workspace-inspection.js";
 
@@ -170,6 +171,7 @@ export async function runJob(
     signal,
     verify,
     beforeRelease,
+    sampleBeforeRelease,
     custody,
     launch = launchJobProcess,
     suspendedBudget = QUERY_PHASE_MS,
@@ -249,14 +251,18 @@ export async function runJob(
       phase();
       await verify(phase);
       await beforeRelease?.(job, phase, bounded);
-      checkingSuspended = false;
-      markPhase?.("payload-and-job-retirement");
       phase();
       if (isEmpty) {
         stdin.end();
         await Promise.race([published, completed, ...interrupted]);
       }
       phase();
+      if (sampleBeforeRelease !== undefined) {
+        await sampleBeforeRelease(phase);
+        phase();
+      }
+      checkingSuspended = false;
+      markPhase?.("payload-and-job-retirement");
       // The host can resume the primary before acknowledging release.
       payloadDeadline = performance.now() + QUERY_PHASE_MS;
       payloadTimeout = AbortSignal.timeout(QUERY_PHASE_MS);
@@ -603,7 +609,9 @@ async function runSealedQuery(
   let primaryFailure;
   let packageInventory;
   let liveConfigBindings;
-  let stockReader;
+  const stockReaders = new Map();
+  let retiredJob;
+  let fixtureSourceAnchor;
   const stockFixture = probe ? undefined : currentStockSealFixture();
   const observeStock =
     stockFixture?.mode === "sample" ? stockFixture.observe : undefined;
@@ -717,6 +725,7 @@ async function runSealedQuery(
       return openOutside(path, undefined, stricter);
     }
 
+    const fixtureSource = stockFixture?.source;
     const {
       images,
       executable,
@@ -727,6 +736,12 @@ async function runSealedQuery(
     } = await collectQueryImages(binary, {
       excluded: sourceExclusions,
       openOutside: probe ? openOutside : openStockDirectory,
+      ...(fixtureSource !== undefined && {
+        async openFixtureSource() {
+          fixtureSourceAnchor = await session.openFile(fixtureSource.path);
+          return fixtureSourceAnchor;
+        },
+      }),
       probe,
       signal,
     });
@@ -755,7 +770,7 @@ async function runSealedQuery(
             kind === "directory" ? kind : "file",
           );
       entries.push({ path, kind, stat });
-      return { path, anchor, stat };
+      return { path, kind, anchor, stat };
     }
 
     async function directory(relative) {
@@ -778,48 +793,64 @@ async function runSealedQuery(
       ),
     );
     for (const relative of directories) await directory(relative);
-    const stockImage = probe
-      ? undefined
-      : images.find(({ path }) => path.toLowerCase() === STOCK_DLL_PROJECTION);
-    const projection = [
-      ...files,
-      ...images.filter((image) => image !== stockImage),
-    ];
-    if (stockImage !== undefined) {
-      // Reparse needs an empty route. Sampling must reach the sealed reader
-      // before another projected DLL can refuse verification.
-      if (stockFixture?.mode === "reparse" || stockFixture?.mode === "sample")
-        projection.unshift(stockImage);
-      else projection.push(stockImage);
+    const projection = [...files, ...images];
+    const manifestImages = new Set(images);
+    if (stockFixture?.mode === "reparse" || stockFixture?.mode === "sample") {
+      const index = projection.findIndex(
+        (image) =>
+          manifestImages.has(image) && image.stockName === STOCK_DLL_NAME,
+      );
+      if (index === -1) throw unavailable();
+      projection.unshift(...projection.splice(index, 1));
     }
     for (const image of projection) {
       const { bytes, kind = "data" } = image;
-      const stock = image === stockImage;
-      const relative = stock ? STOCK_DLL_PROJECTION : image.path;
+      const stockName = manifestImages.has(image) ? image.stockName : undefined;
+      const relative =
+        stockName === undefined
+          ? image.path
+          : `${STOCK_DLL_PARENT}/${stockName}`;
       signal?.throwIfAborted();
       const parts = relative.split("/");
       const name = parts.pop();
       assertComponent(name);
       const parent = await directory(parts.join("/"));
-      const file = await create(parent, name, kind, stock);
+      if (paths.has(relative) || stockReaders.has(stockName))
+        throw unavailable();
+      const file = await create(parent, name, kind, stockName !== undefined);
       try {
-        await file.anchor.write(bytes, () => signal?.throwIfAborted());
+        let projectedBytes = bytes;
+        if (stockFixture?.mode === "content" && stockName === STOCK_DLL_NAME) {
+          projectedBytes = Buffer.from(bytes);
+          projectedBytes[0] ^= 0xff;
+        }
+        await file.anchor.write(projectedBytes, () => signal?.throwIfAborted());
       } finally {
         await file.anchor.close();
       }
       // Drop data-write access before the child opens the file. The read
       // anchor must still identify the entry whose exclusive handle wrote it.
-      const anchor = stock
-        ? await parent.anchor.reopenStockSeal(name)
-        : await parent.anchor.openFile(name);
-      if (stock)
-        stockReader = { anchor, length: bytes.length, digest: digest(bytes) };
+      const anchor =
+        stockName === undefined
+          ? await parent.anchor.openFile(name)
+          : await parent.anchor.reopenStockSeal(name);
       const stat = await anchor.stat();
       if (
         identity(stat).join(":") !== identity(file.stat).join(":") ||
         stat.nlink !== file.stat.nlink
       )
         throw unavailable();
+      if (stockName !== undefined) {
+        stockReaders.set(stockName, {
+          anchor,
+          binding: {
+            ...queryEntryBinding({ path: file.path, kind, stat }),
+            parentId: queryEntryBinding(parent).fileId,
+          },
+          length: bytes.length,
+          digest: digest(bytes),
+        });
+      }
       paths.set(relative, { ...file, anchor });
       sealed.push({ anchor, bytes });
     }
@@ -933,7 +964,14 @@ async function runSealedQuery(
       },
       restriction: {
         ...restriction,
-        ...(stockDirectory === undefined ? {} : { stockDirectory }),
+        ...(stockDirectory === undefined
+          ? {}
+          : {
+              stockDirectory,
+              stockImages: [...stockReaders.values()].map(
+                ({ binding }) => binding,
+              ),
+            }),
       },
     };
     const verify = async (phase) => {
@@ -948,11 +986,14 @@ async function runSealedQuery(
           undefined,
           phase,
         );
-        if (read.digest !== digest(bytes)) throw unavailable();
+        if (read.digest !== digest(bytes))
+          throw Object.assign(anchorError("changed"), {
+            stage: "query-projection-digest",
+          });
       }
       await session.verify(undefined, phase);
       await session.verifyPackageGuards(phase);
-      if (stockReader !== undefined) await session.verifyStockSeal(phase);
+      if (stockReaders.size !== 0) await session.verifyStockSeal(phase);
     };
 
     const beforeRelease = async (job, phase, bounded) => {
@@ -1012,9 +1053,7 @@ async function runSealedQuery(
       await stockDirectoryAnchor?.proveProtectedImageSource(phase);
       await liveConfigBindings?.verify(phase);
       await session.verifyPackageGuards(phase);
-      if (stockReader !== undefined) await session.verifyStockSeal(phase);
-      if (observeStock !== undefined && stockReader !== undefined)
-        observeStock("before", await stockReader.anchor.sample(phase));
+      if (stockReaders.size !== 0) await session.verifyStockSeal(phase);
     };
     return () => {
       markPhase?.("suspended-probe");
@@ -1024,13 +1063,21 @@ async function runSealedQuery(
         signal,
         verify,
         beforeRelease,
+        ...(stockReaders.size !== 0 && {
+          async sampleBeforeRelease(phase) {
+            if (observeStock !== undefined)
+              await stockReaders
+                .get(STOCK_DLL_NAME)
+                .anchor.proveReadOnlyMapping(phase);
+            await session.sampleStockBeforeRelease(stockReaders.keys(), phase);
+          },
+        }),
         custody,
         suspendedBudget: PACKAGE_VERIFICATION_MS,
         markPhase,
       });
-      if (observeStock === undefined) return job;
       return job.then((result) => {
-        observeStock("job", result);
+        retiredJob = result;
         return result;
       });
     };
@@ -1039,7 +1086,9 @@ async function runSealedQuery(
     try {
       session = await openWindowsQueryFilesystem({
         onQueryWork: measurements?.onQueryWork,
-        stockFixture: stockFixture?.mode,
+        stockFixture: ["content", "source"].includes(stockFixture?.mode)
+          ? undefined
+          : stockFixture?.mode,
       });
     } catch (cause) {
       try {
@@ -1061,44 +1110,58 @@ async function runSealedQuery(
               afterQuery ? undefined : signal,
               performance.now() + PACKAGE_VERIFICATION_MS,
             );
-            const sample =
-              afterQuery &&
-              observeStock !== undefined &&
-              stockReader !== undefined &&
-              custody.receipt?.resume === "resumed";
-            if (sample)
-              observeStock("after", await stockReader.anchor.sample(phase));
             await packageInventory.verify(phase);
-            try {
-              await session.verify(undefined, phase);
-            } catch (cause) {
-              if (
-                sample &&
-                session.verificationFile(cause) === stockReader.anchor
-              ) {
-                observeStock("strictRefusal", cause);
-                try {
-                  const readback = await stockReader.anchor.readback(
-                    stockReader.length,
-                    phase,
-                  );
-                  observeStock("readback", {
-                    ...readback,
-                    expectedDigest: stockReader.digest,
-                    expectedLength: stockReader.length,
-                  });
-                } catch (readbackFailure) {
-                  observeStock("readbackFailure", readbackFailure);
-                }
+            if (
+              afterQuery &&
+              retiredJob !== undefined &&
+              stockReaders.size !== 0
+            ) {
+              const fixtureSource = stockFixture?.source;
+              if (fixtureSource !== undefined) {
+                if (fixtureSourceAnchor === undefined) throw unavailable();
+                await fixtureSource.drift(retiredJob.retirement);
               }
-              throw cause;
+              const admitted = await session
+                .verifyRetiredStock(
+                  new Map(
+                    [...stockReaders].map(([name, { binding }]) => [
+                      name,
+                      binding,
+                    ]),
+                  ),
+                  retiredJob.retirement,
+                  phase,
+                )
+                .catch((cause) => {
+                  if (
+                    fixtureSource !== undefined &&
+                    session.verificationFile(cause) === fixtureSourceAnchor
+                  )
+                    fixtureSource.refused(cause);
+                  throw cause;
+                });
+              if (observeStock !== undefined) {
+                observeStock("images", admitted);
+                const reader = stockReaders.get(STOCK_DLL_NAME);
+                const readback = await reader.anchor.readback(
+                  reader.length,
+                  phase,
+                );
+                observeStock("readback", {
+                  ...readback,
+                  expectedDigest: reader.digest,
+                  expectedLength: reader.length,
+                });
+              }
+            } else {
+              await session.verify(undefined, phase);
             }
             await liveConfigBindings?.verify(phase);
             await session.verifyPackageGuards(phase);
-            if (stockReader !== undefined) await session.verifyStockSeal(phase);
+            if (stockReaders.size !== 0) await session.verifyStockSeal(phase);
           },
           async finishStockSeal() {
-            if (stockReader === undefined) return;
+            if (stockReaders.size === 0) return;
             await session.verifyStockSeal(
               queryDeadline(undefined, performance.now() + 10_000),
               true,
@@ -1127,6 +1190,7 @@ async function runSealedQuery(
       },
       prepare,
     );
+    observeStock?.("job", result);
     return {
       ...result,
       profileRetired: ledger.profileRetired,

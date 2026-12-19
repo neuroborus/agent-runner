@@ -90,17 +90,45 @@ Windows x64 NTFS Session 0 fixture and stock Git version as above.
 node --test --test-reporter=spec --test-name-pattern='^Windows Git verifies continuity of the projected stock DLL$' test/git/repository-safety.test.js
 ```
 
-Record the focused result separately from the four unchanged stock acceptance
-cases. At the seal milestone the focused case requires a restored reparse
-change to be refused by the bound entry's attribute notification. The released
-trial requires normal packed-query output and sole-member retirement, a
-paired access-time and change-time transition on the original reader, an
-exact strict refusal on that reader, and independent length, EOF and digest
-readback while the seal remains held. A native refusal at any earlier stage
-or missing evidence leaves the timestamp acceptance step paused. Record the
-exact gap, the byte-identical original journal comparison, and verified Job,
-handle, profile and fixture retirement. Retain resources when retirement is
-unproved.
+For the first commit in the two-step projection change, require the focused
+case and `a restricted Windows Git query preserves prelaunch and filesystem controls`
+to pass before resuming. The first commit's focused trial must show the
+strict refusal on the original libiconv reader after the paired advance,
+with independent same-handle length, EOF and digest readback.
+
+For the timestamp acceptance commit, the focused case must return the
+packed HEAD and exact subject after sole-member Job retirement. Record the
+unchanged or advanced pair, the pre-release sample and terminal observations,
+and the identity, creation, and custody evidence for each of the four sealed
+images. Require a strict advance in both timestamps on the original libiconv
+reader and the independent same-handle length, EOF and digest readback.
+Require the restored reparse control to fail on the bound attribute event.
+Require the disposable projected content and security controls to refuse
+drift. The stock source control binds a byte-identical disposable copy in the
+query session, changes its bytes after verified Job retirement, and requires
+the terminal verifier to refuse that exact source record.
+
+Run the four original acceptance cases separately from the focused case on
+the same final SHA.
+
+```powershell
+$cases = @(
+  'a restricted Windows Git query preserves prelaunch and filesystem controls'
+  'Windows Git reads a packed HEAD from sealed inputs'
+  'Windows Git refuses unconfined pathname reopens'
+  'ignores ambient repository redirection'
+)
+$pattern = '^(' + ($cases -join '|') + ')$'
+node --test --test-reporter=spec --test-name-pattern=$pattern test/platform/windows-job.test.js test/git/repository-safety.test.js
+```
+
+Record the base and tested SHA, exact names and outcomes, verified Git version,
+standard-account and LPAC token and Session 0 evidence, the byte-identical
+original custody journal comparison, and checked Job, handle, profile and
+fixture retirement. Require zero failures, skips, omissions, or
+operator-added instrumentation. Retain resources when retirement is unproved.
+Keep delivery pending until the supervising operator records the exact-SHA
+native receipt.
 
 ## Confined HEAD queries
 

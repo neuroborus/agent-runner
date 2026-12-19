@@ -105,10 +105,23 @@ function Test-QueryStorage($Token) {
       }
       if ($null -ne $StockDirectory -and
           -not (Test-StockDirectoryDenials $StockDirectory)) { return $false }
-      if ($null -ne $StockDll) {
+      foreach ($image in $StockDlls.Values) {
         $Policy.stage = 'query-stock-seal-rights'
         $rights = [uint32[]]@(${STOCK_DLL_DENIALS.join(", ")})
-        if (-not (Test-QueryFileDenials ('\??\' + $StockDll.path) $Methods.NtOpenFile.DeclaringType $false $rights)) { return $false }
+        try {
+          $opened = Open-BoundProjectionEntry $image 0x80 -CloseRejected {
+            param($Handle)
+            Close-StockProjectionProbe $Handle $false
+          }
+          if ($opened[0] -eq $Zero) { return (Refuse-QueryNative $Policy.stage $opened[1]) }
+          try {
+            $denied = Test-QueryFileDenials ('\??\' + $image.path) $Methods.NtOpenFile.DeclaringType $false $rights
+          } finally { Close-StockProjectionProbe $opened[0] $false }
+          if (-not $denied -or $Policy.fileCloseUnproved) { return $false }
+        } catch {
+          if ($Policy.status -eq 0) { $Policy.status = [uint32]13 }
+          return $false
+        }
       }
       if ($null -ne $Restriction.sharedProbe) {
         $Policy.stage = 'query-shared-child'

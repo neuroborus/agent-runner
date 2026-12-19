@@ -11,6 +11,10 @@ import {
   startWindowsFilesystemHost,
 } from "./filesystem-host.js";
 import { windowsProcessIdentity } from "./process-facts/index.js";
+import {
+  assertStockTimestampRetirement,
+  verifyStockTimestamps,
+} from "./query-stock-timestamps.js";
 
 import {
   PACKAGE_BIND_SLICE,
@@ -377,26 +381,15 @@ async function openFilesystem(
         ...(queryScratch && { proveProtectedImageSource }),
         ...(stockFixture === "sample" &&
           operation === "reopen-stock-seal" && {
-            async sample(phase) {
+            async proveReadOnlyMapping(phase) {
               assertOpen(state.closing !== null);
-              return host.request(
-                "stock-seal-sample",
-                {},
+              await host.request(
+                "prove-stock-read-only-mapping",
+                { anchor: id },
                 {
                   timeout: phase(),
-                  reply: "stock-sample",
-                  fields: ["observation", "lastAccessTime"],
+                  reply: "stock-mapping-denied",
                   refusals: ["changed", "stock-seal"],
-                  decode({ observation, lastAccessTime }) {
-                    if (
-                      !decimal(lastAccessTime, LARGE_INTEGER, MAX_LARGE_INTEGER)
-                    )
-                      throw anchorError("protocol");
-                    return {
-                      observation: decodeObservation(observation),
-                      lastAccessTime,
-                    };
-                  },
                 },
               );
             },
@@ -951,6 +944,86 @@ async function openFilesystem(
     phase();
   }
 
+  async function verify(checkpoint, phase, operation = "verify") {
+    assertOpen();
+    let records;
+    let index = 0;
+    let steps = 0;
+    let recheck = false;
+    let cursor = null;
+    function hasLiveUnit() {
+      while (true) {
+        while (index < records.length) {
+          if (readRecords.has(records[index])) return true;
+          index++;
+          steps = 0;
+        }
+        if (recheck) return false;
+        recheck = true;
+        index = 0;
+      }
+    }
+
+    const expectation = {
+      reply: "verified",
+      fields: ["cursor"],
+      refusals: ["changed"],
+      decode: ({ cursor: next }) => {
+        if (
+          next !== null &&
+          (!Number.isSafeInteger(next) ||
+            next < 0 ||
+            (cursor !== null && next !== cursor))
+        )
+          throw anchorError("protocol");
+
+        if (records === undefined) {
+          records = [...readRecords.keys()].sort((left, right) => left - right);
+        } else if (hasLiveUnit()) {
+          const { count } = readRecords.get(records[index]);
+          const required = recheck
+            ? 1
+            : Math.max(1, Math.ceil(count / READ_CHUNK));
+          if (++steps === required) {
+            index++;
+            steps = 0;
+          }
+        }
+        if (hasLiveUnit() !== (next !== null)) throw anchorError("protocol");
+        cursor = next;
+      },
+    };
+    const continuation = {
+      ...expectation,
+      decodeRefusal(id, cause) {
+        if (
+          cause.reason !== "changed" ||
+          !hasLiveUnit() ||
+          id !== records[index]
+        )
+          throw anchorError("protocol");
+        refusedFiles.set(cause, readRecords.get(id).file);
+      },
+    };
+    signal?.throwIfAborted();
+    if (checkpoint) await checkpoint();
+    signal?.throwIfAborted();
+    if (packageAnchors.size !== 0) await verifyPackageHandles(phase);
+    await host.request(operation, {}, { ...expectation, timeout: phase?.() });
+    while (cursor !== null) {
+      signal?.throwIfAborted();
+      if (checkpoint) await checkpoint();
+      signal?.throwIfAborted();
+      assertOpen();
+      await host.request(
+        "verify-next",
+        { cursor },
+        { ...continuation, timeout: phase?.() },
+      );
+    }
+    if (packageAnchors.size !== 0) await verifyPackageHandles(phase);
+  }
+
   return Object.freeze({
     async openDirectory(path, phase) {
       assertOpen();
@@ -1018,6 +1091,58 @@ async function openFilesystem(
           { reply: "owned-package-bound" },
         );
       },
+      async sampleStockBeforeRelease(names, phase) {
+        assertOpen();
+        const samples = await host.request(
+          "sample-stock-before-release",
+          {},
+          {
+            timeout: phase(),
+            reply: "stock-sampled",
+            fields: ["samples"],
+            refusals: ["changed", "stock-seal"],
+            decode({ samples }) {
+              const pending = new Set(names);
+              if (!Array.isArray(samples) || samples.length !== pending.size)
+                throw anchorError("protocol");
+              for (const sample of samples) {
+                if (
+                  !pending.delete(sample?.name) ||
+                  Object.keys(sample).length !== 3 ||
+                  typeof sample.frozen !== "string" ||
+                  typeof sample.observed !== "string"
+                )
+                  throw anchorError("protocol");
+                for (const json of [sample.frozen, sample.observed]) {
+                  const stats = decodeObservation(JSON.parse(json));
+                  if (!stats.isFile() || stats.nlink !== 1n)
+                    throw anchorError("protocol");
+                }
+              }
+              return samples;
+            },
+          },
+        );
+        // A differing record is a safety refusal. The host still owns cleanup.
+        if (samples.some(({ frozen, observed }) => frozen !== observed))
+          throw anchorError("changed");
+      },
+      async verifyRetiredStock(bindings, retirement, phase) {
+        assertStockTimestampRetirement(retirement);
+        await verify(undefined, phase, "verify-retired-stock");
+        const observations = await host.request(
+          "stock-seal-proof",
+          {},
+          {
+            timeout: phase(),
+            reply: "stock-verified",
+            fields: ["images"],
+            refusals: ["stock-seal"],
+            decode: ({ images }) => images,
+          },
+        );
+        return verifyStockTimestamps(bindings, observations, retirement);
+      },
       async verifyStockSeal(phase, finish = false) {
         assertOpen();
         const timeout = phase();
@@ -1059,87 +1184,7 @@ async function openFilesystem(
         return checkPackageGuards("package-guards", phase);
       },
     }),
-    async verify(checkpoint, phase) {
-      assertOpen();
-      let records;
-      let index = 0;
-      let steps = 0;
-      let recheck = false;
-      let cursor = null;
-      function hasLiveUnit() {
-        while (true) {
-          while (index < records.length) {
-            if (readRecords.has(records[index])) return true;
-            index++;
-            steps = 0;
-          }
-          if (recheck) return false;
-          recheck = true;
-          index = 0;
-        }
-      }
-
-      const expectation = {
-        reply: "verified",
-        fields: ["cursor"],
-        refusals: ["changed"],
-        decode: ({ cursor: next }) => {
-          if (
-            next !== null &&
-            (!Number.isSafeInteger(next) ||
-              next < 0 ||
-              (cursor !== null && next !== cursor))
-          )
-            throw anchorError("protocol");
-
-          if (records === undefined) {
-            records = [...readRecords.keys()].sort(
-              (left, right) => left - right,
-            );
-          } else if (hasLiveUnit()) {
-            const { count } = readRecords.get(records[index]);
-            const required = recheck
-              ? 1
-              : Math.max(1, Math.ceil(count / READ_CHUNK));
-            if (++steps === required) {
-              index++;
-              steps = 0;
-            }
-          }
-          if (hasLiveUnit() !== (next !== null)) throw anchorError("protocol");
-          cursor = next;
-        },
-      };
-      const continuation = {
-        ...expectation,
-        decodeRefusal(id, cause) {
-          if (
-            cause.reason !== "changed" ||
-            !hasLiveUnit() ||
-            id !== records[index]
-          )
-            throw anchorError("protocol");
-          refusedFiles.set(cause, readRecords.get(id).file);
-        },
-      };
-      signal?.throwIfAborted();
-      if (checkpoint) await checkpoint();
-      signal?.throwIfAborted();
-      if (packageAnchors.size !== 0) await verifyPackageHandles(phase);
-      await host.request("verify", {}, { ...expectation, timeout: phase?.() });
-      while (cursor !== null) {
-        signal?.throwIfAborted();
-        if (checkpoint) await checkpoint();
-        signal?.throwIfAborted();
-        assertOpen();
-        await host.request(
-          "verify-next",
-          { cursor },
-          { ...continuation, timeout: phase?.() },
-        );
-      }
-      if (packageAnchors.size !== 0) await verifyPackageHandles(phase);
-    },
+    verify: (checkpoint, phase) => verify(checkpoint, phase),
     close() {
       closing ??= (async () => {
         if (!guardsMayExist || guardsRetired) return host.close();

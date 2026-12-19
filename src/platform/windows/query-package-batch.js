@@ -20,7 +20,7 @@ $PackageInput = @{
 function Read-PackageInput {
   $watch = $PackageGuardState.volumeWatch
   while (($null -ne $watch -and $null -eq $PackageGuardState.coverage) -or
-      ($null -ne $StockSeal.fileId -and -not $StockSeal.finished -and $null -eq $StockSeal.coverage)) {
+      ($StockSeal.identities.Count -ne 0 -and -not $StockSeal.finished -and $null -eq $StockSeal.coverage)) {
     if ($null -eq $PackageInput.read) {
       $PackageInput.read = $Reader.ReadAsync($PackageInput.buffer, 0, 1)
     }

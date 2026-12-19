@@ -30,6 +30,8 @@ import { queryCustodyDetails } from "./query-custody.js";
 import { SEALED_JOB_LINE_LIMIT } from "./query-packages.js";
 import {
   STOCK_DIRECTORY_DENIALS,
+  STOCK_DLL_NAMES,
+  STOCK_DLL_PARENT,
   STOCK_GIT_PROJECTION,
 } from "./query-stock-directory.js";
 
@@ -208,11 +210,17 @@ function sameNativeGeneration(value, expected) {
   );
 }
 
-function assertStockDirectory({ file, cwd, restriction }) {
+function isStockGitQuery({ file, cwd, restriction }) {
+  return (
+    restriction?.control === false &&
+    file.toUpperCase() === win32.join(cwd, STOCK_GIT_PROJECTION).toUpperCase()
+  );
+}
+
+function assertStockDirectory(request) {
+  const { restriction } = request;
   if (restriction === undefined) return;
-  const isStockGit =
-    restriction.control === false &&
-    file.toUpperCase() === win32.join(cwd, STOCK_GIT_PROJECTION).toUpperCase();
+  const isStockGit = isStockGitQuery(request);
   const binding = restriction.stockDirectory;
   if (
     isStockGit !== Object.hasOwn(restriction, "stockDirectory") ||
@@ -233,6 +241,76 @@ function assertStockDirectory({ file, cwd, restriction }) {
         !/^[0-9a-f]{32}$/u.test(binding.fileId)))
   )
     throw new TypeError("The sealed Job stock directory binding is invalid.");
+}
+
+function assertStockImages(request) {
+  const { cwd, restriction } = request;
+  if (restriction === undefined) return;
+  const isStockGit = isStockGitQuery(request);
+  const invalid = () =>
+    new TypeError("The sealed Job stock image binding is invalid.");
+  if (
+    isStockGit !== Object.hasOwn(restriction, "stockImages") ||
+    Object.getOwnPropertyNames(restriction).some(
+      (key) => key.toLowerCase() === "stockimages" && key !== "stockImages",
+    )
+  )
+    throw invalid();
+  if (!isStockGit) return;
+
+  const { entries, stockImages } = restriction;
+  if (!Array.isArray(entries) || !Array.isArray(stockImages)) throw invalid();
+  const fields = ["path", "kind", "volume", "fileId", "creationTime", "links"];
+  const matchesPath = (entry, path) =>
+    typeof entry?.path === "string" &&
+    entry.path.toUpperCase() === path.toUpperCase();
+  const parentPath = win32.join(cwd, STOCK_DLL_PARENT);
+  const parents = entries.filter((entry) => matchesPath(entry, parentPath));
+  const identities = new Set();
+  for (const name of STOCK_DLL_NAMES) {
+    const path = win32.join(parentPath, name);
+    const matches = entries.filter((entry) => matchesPath(entry, path));
+    const bindings = stockImages.filter((entry) => matchesPath(entry, path));
+    if (matches.length === 0 && bindings.length === 0) continue;
+    const [entry] = matches;
+    const [binding] = bindings;
+    if (
+      matches.length !== 1 ||
+      bindings.length !== 1 ||
+      !exact(binding, [...fields, "parentId"]) ||
+      parents.length !== 1 ||
+      parents[0].path !== parentPath ||
+      parents[0].kind !== "directory" ||
+      parents[0].volume !== binding.volume ||
+      parents[0].fileId !== binding.parentId ||
+      typeof binding.parentId !== "string" ||
+      !/^[0-9a-f]{32}$/u.test(binding.parentId) ||
+      fields.some(
+        (field) =>
+          typeof binding[field] !== "string" || binding[field] !== entry[field],
+      ) ||
+      entry.path !== path ||
+      entry.kind !== "image" ||
+      entry.links !== "1" ||
+      !/^[0-9a-f]{16}$/u.test(entry.volume) ||
+      !/^[0-9a-f]{32}$/u.test(entry.fileId) ||
+      !/^[0-9]{1,19}$/u.test(entry.creationTime)
+    )
+      throw invalid();
+    const identity = `${entry.volume}:${entry.fileId}`;
+    if (
+      identities.has(identity) ||
+      entries.some(
+        (other) =>
+          other !== entry &&
+          other?.volume === entry.volume &&
+          other?.fileId === entry.fileId,
+      )
+    )
+      throw invalid();
+    identities.add(identity);
+  }
+  if (identities.size !== stockImages.length) throw invalid();
 }
 
 function isStockDirectoryProof(value, binding, frame) {
@@ -405,6 +483,7 @@ export async function launchJobProcess(
       restriction,
     });
     assertStockDirectory(request);
+    assertStockImages(request);
     if (
       !Number.isSafeInteger(requestLimit) ||
       requestLimit < 1 ||

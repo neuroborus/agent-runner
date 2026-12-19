@@ -15,7 +15,8 @@ import { QUERY_STORAGE_SCRIPT } from "./query-storage.js";
 import {
   STOCK_DIRECTORY_DENIALS,
   STOCK_GIT_PROJECTION,
-  STOCK_DLL_PROJECTION,
+  STOCK_DLL_NAMES_SCRIPT,
+  STOCK_DLL_PARENT,
 } from "./query-stock-directory.js";
 import { STOCK_SEAL_SECURITY_SCRIPT } from "./query-stock-seal-security.js";
 import { BOOT_SEQUENCE_SCRIPT, nativePrelude } from "./process-facts/index.js";
@@ -83,7 +84,7 @@ export const MAX_JOB_MEMBERS = 64;
 // terminal frame precedes a deliberate exit.
 function createJobHostScript() {
   const stockGitSuffix = `\\${STOCK_GIT_PROJECTION.replaceAll("/", "\\")}`;
-  const stockDllSuffix = `\\${STOCK_DLL_PROJECTION.replaceAll("/", "\\")}`;
+  const stockDllParent = `\\${STOCK_DLL_PARENT.replaceAll("/", "\\")}`;
   return String.raw`
 param($Reader, $Writer, $Encoding, $State)
 Set-StrictMode -Version 2.0
@@ -128,12 +129,14 @@ ${BOOT_SEQUENCE_SCRIPT}
 ${PROJECTION_BINDING_SCRIPT}
 ${STOCK_SEAL_SECURITY_SCRIPT}
 
-function Close-StockProjectionProbe([IntPtr]$Handle) {
+function Close-StockProjectionProbe([IntPtr]$Handle, [bool]$SecurityProbe = $true) {
   try { $closed = Invoke-Native CloseHandle $Handle }
   catch { $closed = @(0, 6) }
   if ($closed[0] -eq 0) {
     $Policy.fileCloseUnproved = $true
-    $Policy.fileCloseStatus = if ($closed[1] -eq 0) { [uint32]6 } else { $closed[1] }
+    $status = if ($closed[1] -eq 0) { [uint32]6 } else { $closed[1] }
+    if ($SecurityProbe) { $Policy.fileCloseStatus = $status }
+    elseif ($Policy.status -eq 0) { $Policy.status = $status }
   }
 }
 
@@ -144,13 +147,14 @@ function Protect-Projection($Restriction) {
   try { $user = $identity.User } finally { $identity.Dispose() }
   $sid = [Security.Principal.SecurityIdentifier]::new($Restriction.sid)
   $owner = [Security.Principal.SecurityIdentifier]::new('S-1-3-4')
+  $sealSecurity = if ($StockDlls.Count -ne 0) { New-StockSealSecurity $Restriction.sid }
   foreach ($leaf in $Restriction.entries) {
     $directory = $leaf.kind -ceq 'directory'
     $access = [Security.AccessControl.FileSystemRights]::Read
     if ($directory -or $leaf.kind -ceq 'image') {
       $access = [Security.AccessControl.FileSystemRights]::ReadAndExecute
     }
-    if ($null -ne $StockDll -and [object]::ReferenceEquals($leaf, $StockDll)) {
+    if ($StockDlls.ContainsKey($leaf.path)) {
       $opened = Open-BoundProjectionEntry $leaf 0x20080 -CloseRejected {
         param($Handle)
         Close-StockProjectionProbe $Handle
@@ -161,7 +165,7 @@ function Protect-Projection($Restriction) {
       }
       $status = [uint32]0
       try {
-        if (-not (Test-StockSealSecurity $opened[0] (New-StockSealSecurity $Restriction.sid))) {
+        if (-not (Test-StockSealSecurity $opened[0] $sealSecurity)) {
           $status = [uint32]13
         }
       } finally { Close-StockProjectionProbe $opened[0] }
@@ -595,7 +599,7 @@ try {
   }
   $Restriction = $null
   $StockDirectory = $null
-  $StockDll = $null
+  $StockDlls = @{}
   $Packages = $null
   if ($fields -ccontains 'restriction') {
     $Restriction = $Request.restriction
@@ -609,21 +613,45 @@ try {
     $stockGit = -not $Restriction.control -and [string]::Equals($Request.file,
       ($Request.cwd.TrimEnd([char]92) + '${stockGitSuffix}'), [StringComparison]::OrdinalIgnoreCase)
     $stockFields = @($Restriction.PSObject.Properties.Name | Where-Object {
-      $_ -in @('stockDirectory', 'stockDirectoryRights')
+      $_ -in @('stockDirectory', 'stockDirectoryRights', 'stockImages')
     })
-    if (($stockGit -and ($stockFields.Count -ne 1 -or $stockFields[0] -cne 'stockDirectory')) -or
-        (-not $stockGit -and $stockFields.Count -ne 0)) { throw 'Invalid stock directory restriction.' }
+    if (($stockGit -and ($stockFields.Count -ne 2 -or $stockFields -cnotcontains 'stockDirectory' -or
+          $stockFields -cnotcontains 'stockImages')) -or
+        (-not $stockGit -and $stockFields.Count -ne 0)) { throw 'Invalid stock restriction.' }
     if ($stockGit) {
       $StockDirectory = $Restriction.stockDirectory
-      $dllPath = $Request.cwd.TrimEnd([char]92) + '${stockDllSuffix}'
-      foreach ($entry in $Restriction.entries) {
-        if (-not [string]::Equals($entry.path, $dllPath, [StringComparison]::OrdinalIgnoreCase)) { continue }
-        if ($null -ne $StockDll -or $entry.kind -cne 'image' -or $entry.links -cne '1') {
+      if ($null -eq $StockDirectory -or $Restriction.stockImages -isnot [array]) { throw 'Invalid stock restriction.' }
+      $parent = $Request.cwd.TrimEnd([char]92) + '${stockDllParent}'
+      $parents = @($Restriction.entries | Where-Object { $_.path -eq $parent })
+      $ids = @{}
+      foreach ($name in @(${STOCK_DLL_NAMES_SCRIPT})) {
+        $path = $parent + '\' + $name
+        $projections = @($Restriction.entries | Where-Object { $_.path -eq $path })
+        $bindings = @($Restriction.stockImages | Where-Object { $_.path -eq $path })
+        if ($projections.Count -eq 0 -and $bindings.Count -eq 0) { continue }
+        if ($projections.Count -ne 1 -or $bindings.Count -ne 1) { throw 'Ambiguous stock image.' }
+        $entry = $projections[0]
+        $binding = $bindings[0]
+        $fields = @('path', 'kind', 'volume', 'fileId', 'creationTime', 'links')
+        if (@($binding.PSObject.Properties).Count -ne ($fields.Count + 1) -or
+            $binding.PSObject.Properties.Name -cnotcontains 'parentId' -or
+            $binding.parentId -isnot [string] -or $binding.parentId -cnotmatch '^[0-9a-f]{32}\z' -or
+            $parents.Count -ne 1 -or $parents[0].path -cne $parent -or $parents[0].kind -cne 'directory' -or
+            $parents[0].volume -cne $entry.volume -or $parents[0].fileId -cne $binding.parentId -or
+            $entry.path -cne $path -or $entry.kind -cne 'image' -or $entry.links -cne '1') {
           throw 'Invalid stock seal binding.'
         }
-        $StockDll = $entry
+        foreach ($field in $fields) {
+          if ($binding.PSObject.Properties.Name -cnotcontains $field -or
+              $binding.$field -isnot [string] -or $binding.$field -cne $entry.$field) { throw 'Invalid stock image identity.' }
+        }
+        $identity = $entry.volume + ':' + $entry.fileId
+        $aliases = @($Restriction.entries | Where-Object { $_.volume -ceq $entry.volume -and $_.fileId -ceq $entry.fileId })
+        if ($ids.ContainsKey($identity) -or $aliases.Count -ne 1) { throw 'Duplicate stock image identity.' }
+        $ids.Add($identity, $true)
+        $StockDlls.Add($path, $entry)
       }
-      if ($null -eq $StockDirectory) { throw 'Invalid stock directory.' }
+      if ($StockDlls.Count -ne $Restriction.stockImages.Count) { throw 'Extra stock image binding.' }
     }
     foreach ($leaf in @($Restriction.entries) + @($Restriction.profile.storage) + @($Restriction.decoy | Where-Object { $null -ne $_ })) {
       Assert-Text $leaf.path

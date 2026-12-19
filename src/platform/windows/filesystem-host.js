@@ -24,7 +24,10 @@ import {
 } from "./query-package-guards.js";
 import { PACKAGE_BATCH_SCRIPT } from "./query-package-batch.js";
 import { PACKAGE_SLICE_MS } from "./query-packages.js";
-import { STOCK_DLL_NAME } from "./query-stock-directory.js";
+import {
+  STOCK_DLL_NAME,
+  STOCK_DLL_NAMES_SCRIPT,
+} from "./query-stock-directory.js";
 import { STOCK_SEAL_SCRIPT } from "./query-stock-seal.js";
 import {
   STOCK_SEAL_FIXTURE_SCRIPT,
@@ -302,7 +305,8 @@ ${nativePrelude({
     ? {
         ...KERNEL32_SIGNATURES,
         ...PACKAGE_GUARD_SIGNATURES,
-        ...(stockFixture && STOCK_SEAL_FIXTURE_SIGNATURES),
+        ...(["sample", "reparse"].includes(stockFixture) &&
+          STOCK_SEAL_FIXTURE_SIGNATURES),
         GetProcessTimes: ["B", "H", "H", "H", "H", "H"],
         WaitForSingleObject: ["D", "H", "D"],
         WriteFile: ["B", "H", "H", "D", "H", "H"],
@@ -378,6 +382,9 @@ if (${queryScratch ? "$true" : "$false"}) {
   Add-Operation 'create-stock-seal' @('kind', 'parent', 'name', 'sid')
   Add-Operation 'reopen-stock-seal' @('kind', 'parent', 'name')
   Add-Operation 'stock-seal-guard' @('budget')
+  Add-Operation 'sample-stock-before-release' @()
+  Add-Operation 'verify-retired-stock' @()
+  Add-Operation 'stock-seal-proof' @()
   Add-Operation 'finish-stock-seal' @('budget')
   Add-Operation 'write-scratch' @('anchor', 'length')
   Add-Operation 'verify-image-source' @('anchor')
@@ -396,7 +403,7 @@ if (${queryScratch ? "$true" : "$false"}) {
 ${
   stockFixture === "sample"
     ? String.raw`
-Add-Operation 'stock-seal-sample' @()
+Add-Operation 'prove-stock-read-only-mapping' @('anchor')
 Add-Operation 'stock-seal-readback' @('anchor', 'maxBytes', 'links')
 `
     : ""
@@ -724,7 +731,7 @@ function Assert-Request($Request) {
   elseif ($Request.Contains('anchor')) { $null = Get-Anchor $Request['anchor'] $null }
   if ($Request.Contains('owned')) { $null = Get-Anchor $Request['owned'] 'directory' }
   if ($operation -cin @('create-stock-seal', 'reopen-stock-seal')) {
-    if ($Request['kind'] -cne 'file' -or $Request['name'] -cne '${STOCK_DLL_NAME}' -or
+    if ($Request['kind'] -cne 'file' -or $Request['name'] -cnotin @(${STOCK_DLL_NAMES_SCRIPT}) -or
         ($operation -ceq 'create-stock-seal' -and ($Request['sid'] -isnot [string] -or
           $Request['sid'] -cnotmatch '^S-1-15-2-(?:[0-9]{1,10}-){6}[0-9]{1,10}\z'))) {
       throw 'Invalid stock seal request.'
@@ -858,13 +865,15 @@ function Get-Observation([IntPtr]$Handle) {
     $json = '{"kind":"' + $kind + '","volume":"' + $volume + '","fileId":"' + $fileId +
       '","links":"' + $links + '","size":"' + (Format-Count $size) +
       '","creationTime":"' + $creationTime +
-      '","lastWriteTime":"' + (Format-Count ($Marshal::ReadInt64($basic, 16))) +
-      '","changeTime":"' + (Format-Count ($Marshal::ReadInt64($basic, 24))) +
-      '","attributes":' + $attributes.ToString($Invariant) + '}'
+      '","lastWriteTime":"' + (Format-Count ($Marshal::ReadInt64($basic, 16)))
+    $changeTime = Format-Count ($Marshal::ReadInt64($basic, 24))
+    $attributeJson = '","attributes":' + $attributes.ToString($Invariant) + '}'
+    $shared = $json + $attributeJson
+    $json += '","changeTime":"' + $changeTime + $attributeJson
     return @{
       kind = $kind; volume = $volume; fileId = $fileId; links = $links; size = $size
       creationTime = $creationTime; attributes = $attributes; json = $json
-      ${stockFixture === "sample" ? "lastAccessTime = Format-Count ($Marshal::ReadInt64($basic, 8))" : ""}
+      ${queryScratch ? "shared = $shared; changeTime = $changeTime; lastAccessTime = $Marshal::ReadInt64($basic, 8).ToString($Invariant)" : ""}
     }
   } finally {
     $Marshal::FreeHGlobal($buffer)
@@ -1069,11 +1078,27 @@ function Open-Anchor($Request, [bool]$Create = $false) {
           queryScratch
             ? String.raw`
         if ($stock -ceq 'writer') {
-          Start-StockSeal $parent $Request['sid']
-          ${stockFixture === "reparse" ? "if ($null -eq $StockSeal.coverage) { Invoke-StockReparseControl }" : ""}
+          if ($StockSeal.prepared -or $StockSeal.images.ContainsKey($name)) { throw 'Duplicate or late stock seal.' }
+          if ($null -eq $StockSeal.chain) {
+            Start-StockSeal $parent $Request['sid']
+            ${stockFixture === "reparse" ? "if ($null -eq $StockSeal.coverage) { Invoke-StockReparseControl }" : ""}
+          }
           if ($null -ne $StockSeal.coverage) { Send-StockSealRefusal $Request['id']; return }
-          $bytes = [byte[]]::new($StockSeal.security.BinaryLength)
-          $StockSeal.security.GetBinaryForm($bytes, 0)
+          if (-not [object]::ReferenceEquals($StockSeal.chain[$StockSeal.chain.Count - 1], $base) -or
+              $StockSeal.sid -cne $Request['sid']) { throw 'Invalid stock seal route.' }
+          $descriptor = $StockSeal.security
+          ${
+            stockFixture === "security"
+              ? String.raw`
+          if ($name -ceq '${STOCK_DLL_NAME}') {
+            $descriptor = New-StockSealSecurity $Request['sid']
+            $descriptor.DiscretionaryAcl.RemoveAce($descriptor.DiscretionaryAcl.Count - 1)
+          }
+          `
+              : ""
+          }
+          $bytes = [byte[]]::new($descriptor.BinaryLength)
+          $descriptor.GetBinaryForm($bytes, 0)
           $security = $Marshal::AllocHGlobal($bytes.Length)
           $Marshal::Copy($bytes, 0, $security, $bytes.Length)
         } else { $security = New-ScratchSecurity $directory }
@@ -1085,9 +1110,12 @@ function Open-Anchor($Request, [bool]$Create = $false) {
         ${
           queryScratch
             ? String.raw`
-        if ($stock -ceq 'reader' -and (-not $StockSeal.writerClosed -or $null -ne $StockSeal.reader -or
-            -not [object]::ReferenceEquals($StockSeal.writer.parent, $base))) { throw 'Invalid stock seal reopen.' }
-        if ($stock -ceq 'reader' -and -not (Test-StockWriteDenials $StockSeal.writer)) {
+        if ($stock -ceq 'reader') {
+          $image = $StockSeal.images[$name]
+          if ($null -eq $image -or -not $image.writerClosed -or $null -ne $image.reader -or
+              -not [object]::ReferenceEquals($image.writer.parent, $base)) { throw 'Invalid stock seal reopen.' }
+        }
+        if ($stock -ceq 'reader' -and -not (Test-StockWriteDenials $image.writer)) {
           Set-StockSealFailure 'query-stock-seal-security' 13
           Send-StockSealRefusal $Request['id']
           return
@@ -1113,13 +1141,12 @@ function Open-Anchor($Request, [bool]$Create = $false) {
       }
       if ($stock -ceq 'writer') {
         if ($result.kind -cne 'file' -or $result.links -cne '1' -or
-            $result.fileId -cnotmatch '^0000000000000000[0-9a-f]{16}\z') {
+            ($result.fileId -cnotmatch '^0000000000000000[0-9a-f]{16}\z' -or $StockSeal.identities.ContainsKey($result.fileId))) {
           Set-StockSealFailure $stage 13
           Send-StockSealRefusal $Request['id']
           return
         }
-      } elseif ($result.fileId -cne $StockSeal.fileId -or $result.volume -cne $base.volume -or
-          $result.creationTime -cne $StockSeal.writer.creationTime -or -not (Test-StockReader $result)) {
+      } elseif ($null -eq (Get-StockReaderObservation $image $result)) {
         Set-StockSealFailure $stage 13
         Send-StockSealRefusal $Request['id']
         return
@@ -1143,9 +1170,13 @@ function Open-Anchor($Request, [bool]$Create = $false) {
           ? String.raw`
       # Provisional handles belong to $acquired until the verified anchor is registered.
       if ($stock -ceq 'writer') {
-        $StockSeal.writer = $result
-        $StockSeal.fileId = $result.fileId
-      } elseif ($stock -ceq 'reader') { $StockSeal.reader = $result }
+        $image = @{
+          writer = $result; writerClosed = $false; reader = $null; createdSeen = $false
+          record = $null; before = $null; terminal = $null
+        }
+        $StockSeal.images.Add($name, $image)
+        $StockSeal.identities.Add($result.fileId, $image)
+      } elseif ($stock -ceq 'reader') { $image.reader = $result }
       `
           : ""
       }
@@ -1576,6 +1607,7 @@ function Send-Read($Id, [long]$Cursor) {
     if (-not $read.diagnostic -and $null -eq $record) {
       $read.entry.readRecord = @{
         byteCount = $read.consumed; digest = $digest; observation = $terminal.json; links = $read.links
+        ${queryScratch ? "shared = $terminal.shared; changeTime = $terminal.changeTime" : ""}
       }
     } elseif (-not $read.diagnostic -and ($record.byteCount -ne $read.consumed -or
       -not (Test-Same $record.digest $digest) -or -not (Test-Same $record.observation $terminal.json))) {
@@ -1598,10 +1630,11 @@ function Start-Read($Request) {
   $entry = Get-Leaf (Get-Anchor $anchorId 'file')
   $links = $Request['links']
   $diagnostic = $Request['type'] -ceq 'stock-seal-readback'
+  ${queryScratch ? "if ($entry.stockSeal -and $StockSeal.prepared -and -not $diagnostic) { throw 'Stock read record is frozen.' }" : ""}
   ${
     stockFixture === "sample"
       ? String.raw`
-  if ($diagnostic -and (-not [object]::ReferenceEquals($StockSeal.reader, $entry) -or
+  if ($diagnostic -and (-not [object]::ReferenceEquals($StockSeal.images[$entry.name].reader, $entry) -or
       $null -eq $entry.readRecord -or $links -cne 'single')) { throw 'Invalid stock readback.' }
   `
       : ""
@@ -1640,11 +1673,12 @@ function Remove-Anchor($Request) {
     queryScratch
       ? String.raw`
   $leaf = Get-Leaf $anchor
-  if ([object]::ReferenceEquals($StockSeal.reader, $leaf) -or
+  $image = $StockSeal.images[$leaf.name]
+  if (($null -ne $image -and [object]::ReferenceEquals($image.reader, $leaf)) -or
       ($null -ne $StockSeal.chain -and $StockSeal.chain.Contains($leaf))) {
     throw 'Stock seal route and reader must survive until session close.'
   }
-  if ([object]::ReferenceEquals($StockSeal.writer, $leaf)) {
+  if ($null -ne $image -and [object]::ReferenceEquals($image.writer, $leaf)) {
     if (-not (Test-StockSealSecurity $leaf.handle $StockSeal.security)) {
       Set-StockSealFailure 'query-stock-seal-security' 13
       Send-StockSealRefusal $Request['id']
@@ -1657,7 +1691,7 @@ function Remove-Anchor($Request) {
       return
     }
     $leaf.handle = $Zero
-    $StockSeal.writerClosed = $true
+    $image.writerClosed = $true
   }
   `
       : ""
@@ -1712,7 +1746,16 @@ function Find-VerificationUnit($Verification) {
   }
 }
 
-function Test-RecordedObservation($Entry, $Record) {
+function Test-RecordedObservation($Verification, $Entry, $Record, [string]$Stage) {
+  ${
+    queryScratch
+      ? String.raw`
+  if ($Verification.postStock -and $Entry.stockSeal) {
+    return (Add-StockTerminalObservation $Entry $Record $Stage)
+  }
+  `
+      : ""
+  }
   $guard = Get-ReadGuard $Entry $Record.links $Entry.name
   return ($guard -isnot [string] -and (Test-Same $guard.json $Record.observation))
 }
@@ -1744,7 +1787,7 @@ function Read-VerificationAt($Verification, $Entry, $Record, [IntPtr]$Buffer, [i
 
 function Test-VerificationContent($Verification, $Entry, $Record) {
   if ($null -eq $Verification.hash) {
-    if (-not (Test-RecordedObservation $Entry $Record)) { return $false }
+    if (-not (Test-RecordedObservation $Verification $Entry $Record 'prehash')) { return $false }
     $Verification.hash = [Security.Cryptography.SHA256CryptoServiceProvider]::new()
   }
 
@@ -1773,7 +1816,7 @@ function Test-VerificationContent($Verification, $Entry, $Record) {
     if ($probe -ne 0) { return $false }
     $digest = Complete-Digest $Verification.hash
     $matchesDigest = Test-Same $digest $Record.digest
-    $matchesObservation = Test-RecordedObservation $Entry $Record
+    $matchesObservation = Test-RecordedObservation $Verification $Entry $Record 'postEof'
     return ($matchesDigest -and $matchesObservation)
   } finally {
     $Marshal::FreeHGlobal($buffer)
@@ -1792,10 +1835,23 @@ function Start-Verification($Request) {
     ${queryScratch ? "if ($PackageBindings.ContainsKey($anchorId)) { continue }" : ""}
     if ($null -ne (Get-Leaf $Anchors[$anchorId]).readRecord) { $ids.Add($anchorId) }
   }
+  $postStock = $Request['type'] -ceq 'verify-retired-stock'
+  ${
+    queryScratch
+      ? String.raw`
+  if ($postStock) {
+    if (-not $StockSeal.prepared -or $StockSeal.postJob -or $StockSeal.finished -or $ids.Count -eq 0) {
+      throw 'Invalid stock verification phase.'
+    }
+    $StockSeal.postJob = $true
+  }
+  `
+      : ""
+  }
   if ($ids.Count -eq 0) { Send-Verified $id 'null'; return }
   $ids.Sort()
   $Verifications.Add($id, @{
-    ids = $ids; index = 0; recheck = $false; hash = $null; consumed = [long]0; probed = $false
+    ids = $ids; index = 0; recheck = $false; hash = $null; consumed = [long]0; probed = $false; postStock = $postStock
   })
   Send-Verified $id ([string]$id)
 }
@@ -1806,7 +1862,7 @@ function Send-Verification($Id, [long]$Cursor) {
     $anchorId = $verification.ids[$verification.index]
     $entry = Get-Leaf $Anchors[$anchorId]
     $record = $entry.readRecord
-    if ($verification.recheck) { $valid = Test-RecordedObservation $entry $record }
+    if ($verification.recheck) { $valid = Test-RecordedObservation $verification $entry $record 'final' }
     else { $valid = Test-VerificationContent $verification $entry $record }
     if (-not $valid) {
       Reset-VerificationRead $verification
@@ -1821,8 +1877,10 @@ function Send-Verification($Id, [long]$Cursor) {
     if (Find-VerificationUnit $verification) { Send-Verified $Id ([string]$Cursor); return }
   }
   $null = $Verifications.Remove($Cursor)
-  if (Test-Held) { Send-Verified $Id 'null' }
-  else { Send-Refusal $Id 'changed' }
+  if (Test-Held) {
+    ${queryScratch ? "if ($verification.postStock) { $StockSeal.verified = $true }" : ""}
+    Send-Verified $Id 'null'
+  } else { Send-Refusal $Id 'changed' }
 }
 
 ${queryScratch ? PACKAGE_GUARD_SCRIPT : ""}
@@ -1831,7 +1889,7 @@ ${queryScratch ? QUERY_CREATION_SCRIPT : ""}
 ${queryScratch ? QUERY_IMAGE_SECURITY : ""}
 ${queryScratch ? STOCK_SEAL_SECURITY_SCRIPT : ""}
 ${queryScratch ? STOCK_SEAL_SCRIPT : ""}
-${stockFixture ? STOCK_SEAL_FIXTURE_SCRIPT : ""}
+${["sample", "reparse"].includes(stockFixture) ? STOCK_SEAL_FIXTURE_SCRIPT : ""}
 
 function Invoke-Operation($Request) {
   $operation = $Request['type']
@@ -1864,11 +1922,13 @@ function Invoke-Operation($Request) {
   elseif (Test-Same $operation 'stat') { Send-Stat $Request }
   elseif (Test-Same $operation 'list') { Start-Listing $Request }
   elseif (Test-Same $operation 'list-next') { Send-Listing $Request['id'] $Request['cursor'] }
-  ${stockFixture === "sample" ? "elseif ($operation -ceq 'stock-seal-sample') { Send-StockSample $Request }" : ""}
+  ${stockFixture === "sample" ? "elseif ($operation -ceq 'prove-stock-read-only-mapping') { Confirm-StockReadOnlyMapping $Request }" : ""}
   elseif ($operation -cin @('read', 'stock-seal-readback')) { Start-Read $Request }
   elseif (Test-Same $operation 'read-next') { Send-Read $Request['id'] $Request['cursor'] }
   elseif (Test-Same $operation 'release') { Remove-Anchor $Request }
-  elseif (Test-Same $operation 'verify') { Start-Verification $Request }
+  elseif ($operation -cin @('verify', 'verify-retired-stock')) { Start-Verification $Request }
+  ${queryScratch ? "elseif ($operation -ceq 'sample-stock-before-release') { Save-StockReleaseSamples $Request }" : ""}
+  ${queryScratch ? "elseif ($operation -ceq 'stock-seal-proof') { Send-StockTerminalProof $Request }" : ""}
   else { Send-Verification $Request['id'] $Request['cursor'] }
 }
 
@@ -2048,7 +2108,7 @@ export async function startWindowsFilesystemHost({
   assertAvailable();
   if (
     stockFixture !== undefined &&
-    (!queryScratch || !["sample", "reparse"].includes(stockFixture))
+    (!queryScratch || !["sample", "reparse", "security"].includes(stockFixture))
   )
     throw new TypeError("Invalid stock seal fixture.");
   if (

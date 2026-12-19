@@ -1,9 +1,15 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 
+import { STOCK_DLL_NAME } from "./query-stock-directory.js";
+
 const stockFixture = new AsyncLocalStorage();
 
 export function withStockSealFixture(mode, observe, run) {
   return stockFixture.run({ mode, observe }, run);
+}
+
+export function withStockSourceDriftFixture(source, run) {
+  return stockFixture.run({ mode: "source", source }, run);
 }
 
 export function currentStockSealFixture() {
@@ -17,12 +23,15 @@ export const STOCK_SEAL_FIXTURE_SIGNATURES = {
 };
 
 export const STOCK_SEAL_FIXTURE_SCRIPT = String.raw`
-$StockSample = @{ before = $false; after = $false }
-
-function Send-StockSample($Request) {
+function Confirm-StockReadOnlyMapping($Request) {
   $id = $Request['id']
-  if (-not (Test-StockReader)) { Send-Refusal $id 'changed'; return }
-  $entry = $StockSeal.reader
+  $entry = Get-Leaf (Get-Anchor $Request['anchor'] 'file')
+  $image = $StockSeal.images['${STOCK_DLL_NAME}']
+  if ($null -eq $image -or -not [object]::ReferenceEquals($entry, $image.reader) -or
+      $null -eq (Get-StockReaderObservation $image $entry)) {
+    Send-Refusal $id 'changed'
+    return
+  }
   if (-not (Test-StockWriteDenials $entry @(256))) {
     Set-StockSealFailure 'query-stock-seal-security' 13
     Send-StockSealRefusal $id
@@ -38,16 +47,7 @@ function Send-StockSample($Request) {
     return
   }
   if ($mapping[1] -ne 5) { Send-Refusal $id 'changed'; return }
-  $observed = Get-Observation $entry.handle
-  if ($null -eq $entry.readRecord -or $StockSample.after -or
-      (-not $StockSample.before -and $observed.json -cne $entry.readRecord.observation)) {
-    Send-Refusal $id 'changed'
-    return
-  }
-  $StockSample.after = $StockSample.before
-  $StockSample.before = $true
-  Send-Line ('{"id":' + [string]$id + ',"type":"stock-sample","observation":' + $observed.json +
-    ',"lastAccessTime":"' + $observed.lastAccessTime + '"}')
+  Send-Line ('{"id":' + [string]$id + ',"type":"stock-mapping-denied"}')
 }
 
 function Invoke-StockReparseControl {

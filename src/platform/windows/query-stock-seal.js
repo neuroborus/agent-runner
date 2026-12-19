@@ -1,11 +1,11 @@
-import { STOCK_DLL_DENIALS, STOCK_DLL_NAME } from "./query-stock-directory.js";
+import { STOCK_DLL_DENIALS } from "./query-stock-directory.js";
 
 export const STOCK_SEAL_SCRIPT = String.raw`
 $StockWatches = [Collections.Generic.List[object]]::new()
 $StockWitnesses = [Collections.Generic.List[object]]::new()
 $StockSeal = @{
-  chain = $null; security = $null; writer = $null; writerClosed = $false
-  reader = $null; coverage = $null; finished = $false; fileId = $null; createdSeen = $false
+  chain = $null; security = $null; sid = $null; images = @{}; identities = @{}
+  coverage = $null; finished = $false; prepared = $false; postJob = $false; verified = $false
 }
 
 function Set-StockSealFailure([string]$Stage, [uint32]$Status) {
@@ -39,7 +39,6 @@ function Add-StockWatch($Root, $Targets, [bool]$Recursive, [bool]$Volume) {
 }
 
 function Start-StockSeal($Anchor, [string]$Sid) {
-  if ($null -ne $StockSeal.chain) { throw 'Duplicate stock seal.' }
   $chain = $Anchor.chain
   $leaf = Get-Leaf $Anchor
   if ($chain.Count -lt 5 -or $chain.Count -gt 32 -or $leaf.path -cnotmatch
@@ -63,6 +62,7 @@ function Start-StockSeal($Anchor, [string]$Sid) {
     Set-StockSealFailure 'query-stock-seal-watch-open' 13
     return
   }
+  $StockSeal.sid = $Sid
   $StockSeal.security = New-StockSealSecurity $Sid
   $higher = [Collections.Generic.List[object]]::new()
   for ($i = 1; $i -lt $chain.Count; $i++) {
@@ -97,18 +97,19 @@ function Test-StockWatchRecords($Watch, [uint32]$Bytes) {
     if ($null -ne $Watch.witness -and $record.fileId -ceq $Watch.witness.fileId) {
       if (-not (Test-PackageWatchWitness $Watch $record.pointer $record.action $record.nameBytes)) { return $false }
     } elseif ($Watch.scope -ceq 'stock-volume') {
-      if ($record.fileId -ceq $StockSeal.fileId) {
+      $image = $StockSeal.identities[$record.fileId]
+      if ($null -ne $image) {
         # The only admissible name event is the original exclusive create.
         $name = $Marshal::PtrToStringUni([IntPtr]::Add($record.pointer, 84), [int]($record.nameBytes / 2))
         $parent = $StockSeal.chain[$StockSeal.chain.Count - 1]
-        $path = Join-Component $parent.path '${STOCK_DLL_NAME}'
+        $path = Join-Component $parent.path $image.writer.name
         $expected = $path.Substring($Watch.root.path.TrimEnd([char]92).Length + 1)
-        if ($StockSeal.createdSeen -or $record.action -ne 1 -or
+        if ($image.createdSeen -or $record.action -ne 1 -or
             $record.parentId -cne $parent.fileId -or $name -cne $expected) {
           Set-StockSealFailure 'query-stock-seal-link-change' 0
           return $false
         }
-        $StockSeal.createdSeen = $true
+        $image.createdSeen = $true
       }
     } else {
       $name = $Marshal::PtrToStringUni([IntPtr]::Add($record.pointer, 84), [int]($record.nameBytes / 2))
@@ -165,18 +166,105 @@ function Read-StockWatch($Watch, $Clock, [long]$Budget, [bool]$Fence = $false) {
 }
 
 function Drain-StockWatches {
-  if ($null -eq $StockSeal.fileId -or $StockSeal.finished -or $null -ne $StockSeal.coverage) { return }
+  if ($StockSeal.identities.Count -eq 0 -or $StockSeal.finished -or $null -ne $StockSeal.coverage) { return }
   $clock = [Diagnostics.Stopwatch]::StartNew()
   foreach ($watch in $StockWatches) {
     if ($Marshal::ReadInt64($watch.storage) -ne 0x103) { Read-StockWatch $watch $clock 100 }
   }
 }
 
-function Test-StockReader($Entry = $StockSeal.reader) {
-  if ($null -eq $Entry -or -not $StockSeal.writerClosed) { return $false }
+function Get-StockReaderObservation($Image, $Entry) {
+  if ($null -eq $Image -or $null -eq $Entry -or -not $Image.writerClosed -or
+      -not [object]::ReferenceEquals($Entry.parent, $Image.writer.parent) -or
+      $Entry.name -cne $Image.writer.name -or $Entry.volume -cne $Image.writer.volume -or
+      $Entry.fileId -cne $Image.writer.fileId -or $Entry.creationTime -cne $Image.writer.creationTime) { return $null }
   $observation = Get-ReadGuard $Entry 'single' $Entry.name
-  return ($observation -isnot [string] -and $observation.creationTime -ceq $Entry.creationTime -and
-    (Test-StockSealSecurity $Entry.handle $StockSeal.security))
+  if ($observation -is [string] -or $observation.creationTime -cne $Entry.creationTime -or
+      -not (Test-StockSealSecurity $Entry.handle $StockSeal.security)) { return $null }
+  return $observation
+}
+
+function Test-StockReaders {
+  foreach ($image in $StockSeal.images.Values) {
+    if ($null -eq (Get-StockReaderObservation $image $image.reader)) { return $false }
+  }
+  return ($StockSeal.images.Count -gt 0)
+}
+
+# Take a pair on the held reader only after all custody reads have completed.
+# The adapter compares both shared observations before issuing Job release.
+function Save-StockReleaseSamples($Request) {
+  if ($StockSeal.prepared -or $StockSeal.finished -or $StockSeal.images.Count -eq 0) {
+    throw 'Invalid stock release sample.'
+  }
+  if ($null -ne $StockSeal.coverage) { Send-StockSealRefusal $Request['id']; return }
+  $samples = @(foreach ($image in $StockSeal.images.Values) {
+    if (-not $image.createdSeen) {
+      Set-StockSealFailure 'query-stock-seal-fence' 1168
+      Send-StockSealRefusal $Request['id']
+      return
+    }
+    $record = $image.reader.readRecord
+    $observation = Get-StockReaderObservation $image $image.reader
+    if ($null -eq $record -or $record.links -cne 'single' -or
+        $null -eq $observation -or [long]$observation.lastAccessTime -lt 0) {
+      Send-Refusal $Request['id'] 'changed'
+      return
+    }
+    $image.record = $record
+    $image.before = @{
+      lastAccessTime = $observation.lastAccessTime; changeTime = $observation.changeTime
+    }
+    $image.terminal = @{}
+    @{
+      name = $image.reader.name
+      frozen = $record.observation
+      observed = $observation.json
+    }
+  })
+  $StockSeal.prepared = $true
+  $json = ConvertTo-Json -InputObject $samples -Compress -Depth 3
+  Send-Line ('{"id":' + [string]$Request['id'] + ',"type":"stock-sampled","samples":' + $json + '}')
+}
+
+function Add-StockTerminalObservation($Entry, $Record, [string]$Stage) {
+  $image = $StockSeal.images[$Entry.name]
+  if ($null -ne $StockSeal.coverage -or $null -eq $image -or
+      -not [object]::ReferenceEquals($Entry, $image.reader) -or
+      $null -eq $image.before -or -not [object]::ReferenceEquals($Record, $image.record) -or
+      $image.before.changeTime -cne $Record.changeTime -or
+      $image.terminal.ContainsKey($Stage)) { return $false }
+  $observation = Get-StockReaderObservation $image $Entry
+  if ($null -eq $observation -or $observation.shared -cne $Record.shared) { return $false }
+  $pair = @{
+    lastAccessTime = $observation.lastAccessTime; changeTime = $observation.changeTime
+  }
+  # This is the first observation on this record before the digest reread.
+  # Later checks compare against that sample, including after the EOF probe.
+  $expected = if ($Stage -ceq 'prehash') { $image.before } else { $image.terminal.prehash }
+  if ($null -eq $expected) { return $false }
+  $same = $pair.lastAccessTime -ceq $expected.lastAccessTime -and $pair.changeTime -ceq $expected.changeTime
+  if (-not $same -and ($Stage -cne 'prehash' -or
+      [long]$pair.lastAccessTime -le [long]$expected.lastAccessTime -or
+      [long]$pair.changeTime -le [long]$expected.changeTime)) { return $false }
+  $image.terminal.Add($Stage, $pair)
+  return $true
+}
+
+function Send-StockTerminalProof($Request) {
+  if (-not $StockSeal.verified -or $StockSeal.finished) { throw 'Invalid stock terminal proof.' }
+  if ($null -ne $StockSeal.coverage) { Send-StockSealRefusal $Request['id']; return }
+  $images = @(foreach ($image in $StockSeal.images.Values) {
+    $entry = $image.reader
+    @{
+      name = $entry.name; volume = $entry.volume; fileId = $entry.fileId; parentId = $entry.parent.fileId
+      createdSeen = $image.createdSeen
+      creationTime = $entry.creationTime; links = $entry.links; writerClosed = $image.writerClosed
+      frozenChangeTime = $image.record.changeTime; before = $image.before; terminal = $image.terminal
+    }
+  })
+  $json = ConvertTo-Json -InputObject $images -Compress -Depth 5
+  Send-Line ('{"id":' + [string]$Request['id'] + ',"type":"stock-verified","images":' + $json + '}')
 }
 
 function Test-StockWriteDenials($Entry, $Rights = @(${STOCK_DLL_DENIALS.join(", ")})) {
@@ -193,11 +281,11 @@ function Test-StockWriteDenials($Entry, $Rights = @(${STOCK_DLL_DENIALS.join(", 
 }
 
 function Confirm-StockFences($Clock, [long]$Budget) {
-  if (-not (Test-StockRoute) -or -not (Test-StockReader)) {
+  if (-not (Test-StockRoute) -or -not (Test-StockReaders)) {
     Set-StockSealFailure 'query-stock-seal-route' 13
     return
   }
-  $parent = $StockSeal.reader.parent
+  $parent = $StockSeal.chain[$StockSeal.chain.Count - 1]
   $fail = { param($Status) Set-StockSealFailure 'query-stock-seal-fence' $Status }
   $witness = New-DirectoryWatchWitness $parent ('agent-runner-stock-fence-' + [guid]::NewGuid().ToString('N')) $StockWitnesses $fail
   if ($null -eq $witness) { return }
@@ -217,7 +305,9 @@ function Confirm-StockFences($Clock, [long]$Budget) {
     if ($null -ne $StockSeal.coverage) { return }
     if (-not $watch.witnessSeen) { Set-StockSealFailure 'query-stock-seal-fence' 1168; return }
   }
-  if (-not $StockSeal.createdSeen) { Set-StockSealFailure 'query-stock-seal-fence' 1168 }
+  foreach ($image in $StockSeal.images.Values) {
+    if (-not $image.createdSeen) { Set-StockSealFailure 'query-stock-seal-fence' 1168 }
+  }
   foreach ($witness in $StockWitnesses) {
     if (-not (Test-PackageWitnessBinding $witness (Get-Observation $witness.handle))) {
       Set-StockSealFailure 'query-stock-seal-fence' 13
@@ -241,7 +331,8 @@ function Close-StockWatches($Clock, [long]$Budget) {
 function Close-StockAnchors {
   # Close children before the pinned route. Keep successfully closed handles
   # marked so an unsuccessful retirement can be retried without reusing them.
-  $held = @($StockSeal.reader, $StockSeal.writer)
+  $held = foreach ($image in $StockSeal.images.Values) { @($image.reader, $image.writer) }
+  $held = @($held)
   if ($null -ne $StockSeal.chain) {
     for ($i = $StockSeal.chain.Count - 1; $i -ge 0; $i--) { $held += $StockSeal.chain[$i] }
   }
@@ -256,14 +347,14 @@ function Close-StockAnchors {
 function Send-StockGuard($Request, [bool]$Finish) {
   $clock = [Diagnostics.Stopwatch]::StartNew()
   $budget = $Request['budget']
-  if ($StockSeal.finished -or $null -eq $StockSeal.reader) { throw 'Invalid stock seal guard.' }
+  if ($StockSeal.finished -or $StockSeal.images.Count -eq 0) { throw 'Invalid stock seal guard.' }
   $retirement = $null
   if ($Finish) {
     try {
       if ($null -eq $StockSeal.coverage) { Confirm-StockFences $clock ($budget - 1000) }
     } finally { $retirement = Close-StockWatches $clock $budget }
   } else {
-    if (-not (Test-StockRoute) -or -not (Test-StockReader)) { Set-StockSealFailure 'query-stock-seal-route' 13 }
+    if (-not (Test-StockRoute) -or -not (Test-StockReaders)) { Set-StockSealFailure 'query-stock-seal-route' 13 }
     foreach ($watch in $StockWatches) { Read-StockWatch $watch $clock $budget }
   }
   if ($null -ne $retirement) {
