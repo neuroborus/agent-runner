@@ -133,6 +133,9 @@ function launchPolicyReceipt(job, retirement) {
   return Object.freeze({
     generation: Object.freeze({ pid: job.pid, ...job.identity }),
     policy: job.policy,
+    ...(job.stockDirectoryRights && {
+      stockDirectoryRights: job.stockDirectoryRights,
+    }),
     resume,
     activeProcesses,
     totalProcesses,
@@ -345,6 +348,62 @@ export function probeSealedWindowsQuery(options, measurements) {
   return runSealedQuery(options, true, measurements);
 }
 
+// Keep existing components held and remember the first exact miss on each
+// optional configuration route. Replaying names also refuses a new alias.
+export async function bindQueryLiveConfigs(session, routes) {
+  const { paths, isSameDirectory } = workspaceInspection;
+  const bindings = [];
+  const names = [];
+  for (const route of routes) {
+    const { root, components } = paths.parts(route);
+    let path = root;
+    let anchor = await session.openDirectory(root);
+    let stat = await anchor.stat();
+    for (const [index, name] of components.entries()) {
+      const { entry, stats } = await anchor.queryRoutingName(name);
+      if (!isSameDirectory(stat, stats)) throw unavailable();
+      names.push({ anchor, name, stat, entry });
+      if (entry === null) {
+        bindings.push({ path: win32.join(path, ...components.slice(index)) });
+        break;
+      }
+      if (
+        !entry.admissible ||
+        entry.name.toUpperCase() !== name.toUpperCase() ||
+        (entry.kind !== "directory" &&
+          (entry.kind !== "file" || index !== components.length - 1))
+      )
+        throw unavailable();
+      path = win32.join(path, entry.name);
+      anchor =
+        entry.kind === "directory"
+          ? await anchor.openDirectory(entry.name)
+          : await anchor.openFile(entry.name);
+      stat = await anchor.stat();
+      if (stat.dev !== stats.dev || stat.ino !== entry.ino) throw unavailable();
+      if (index === components.length - 1) bindings.push({ path, stat });
+    }
+  }
+  return {
+    bindings,
+    async verify(phase) {
+      for (const { anchor, name, stat, entry } of names) {
+        const { entry: current, stats } = await anchor.queryRoutingName(
+          name,
+          phase,
+        );
+        if (
+          !isSameDirectory(stat, stats) ||
+          current?.name !== entry?.name ||
+          current?.ino !== entry?.ino ||
+          current?.kind !== entry?.kind
+        )
+          throw unavailable();
+      }
+    },
+  };
+}
+
 // Keep verification and cleanup failures bounded when a Job failure is primary.
 export async function withQueryProjection(
   { session, entries, custody, verifyInputs, retireProfile },
@@ -519,6 +578,7 @@ async function runSealedQuery(
   let bindingUnacknowledged = false;
   let primaryFailure;
   let packageInventory;
+  let liveConfigBindings;
 
   async function retireProfile(projectionSessionClosed) {
     if (control.uncertain) throw unavailable();
@@ -549,6 +609,7 @@ async function runSealedQuery(
 
   async function prepare() {
     signal?.throwIfAborted();
+    if (liveInputs.length > 512) throw unavailable();
     const profile = ledger.profile;
     if (probe)
       await verifyProfile?.({
@@ -565,19 +626,21 @@ async function runSealedQuery(
     const task =
       taskDirectory ?? (taskPath === undefined ? null : { path: taskPath });
     const sourceExclusions = task === null ? excluded : [...excluded, task];
-    const identities = new Set(
-      sourceExclusions.flatMap((entry) =>
-        entry.identity === undefined ? [] : [entry.identity.join(":")],
-      ),
-    );
-
-    async function openOutside(path, phase) {
+    async function openOutside(path, phase, exclusions = sourceExclusions) {
       if (
-        sourceExclusions.some((entry) =>
+        exclusions.some((entry) =>
           nativePaths.withinIgnoringCase(entry.path, path),
         )
       )
         throw unavailable();
+      const identities = new Set(
+        exclusions
+          .map(
+            (entry) => entry.identity ?? (entry.stat && identity(entry.stat)),
+          )
+          .filter(Boolean)
+          .map((parts) => parts.join(":")),
+      );
       const { root, components } = nativePaths.parts(path);
       let ancestor = await session.openDirectory(root, phase);
       for (const component of [null, ...components]) {
@@ -590,13 +653,65 @@ async function runSealedQuery(
     }
 
     const tempDirectory = await openOutside(temp);
-    const { images, executable, windowsDirectory, system32, sourceDirectory } =
-      await collectQueryImages(binary, {
-        excluded: sourceExclusions,
-        openOutside,
-        probe,
-        signal,
+    const packages = win32.dirname(profile.package.path);
+    const shared = new Set([
+      profile.userProfile,
+      profile.local,
+      profile.roaming,
+      temp,
+    ]);
+    const liveConfigs = probe ? [] : queryLiveConfigPaths(profile);
+    async function openStockDirectory(path) {
+      liveConfigBindings = await bindQueryLiveConfigs(session, liveConfigs);
+      const stricter = [
+        ...sourceExclusions,
+        ...liveInputs,
+        ...liveConfigs.map((path) => ({ path })),
+        ...liveConfigBindings.bindings,
+      ];
+      for (const route of new Set([...shared, packages])) {
+        const canonical = await realpath(route);
+        const anchor =
+          route === temp
+            ? tempDirectory
+            : await session.openDirectory(canonical);
+        stricter.push(
+          { path: route },
+          { path: canonical, stat: await anchor.stat() },
+        );
+      }
+      if (
+        stricter.some((entry) =>
+          nativePaths.withinIgnoringCase(path, entry.path),
+        )
+      )
+        throw unavailable();
+      return openOutside(path, undefined, stricter);
+    }
+
+    const {
+      images,
+      executable,
+      windowsDirectory,
+      system32,
+      sourceDirectory,
+      stockDirectoryAnchor,
+    } = await collectQueryImages(binary, {
+      excluded: sourceExclusions,
+      openOutside: probe ? openOutside : openStockDirectory,
+      probe,
+      signal,
+    });
+    let stockDirectory;
+    if (!probe) {
+      const { volume, fileId } = queryEntryBinding({
+        path: sourceDirectory,
+        kind: "directory",
+        stat: await stockDirectoryAnchor.stat(),
       });
+      stockDirectory = Object.freeze({ path: sourceDirectory, volume, fileId });
+    }
+    if (probe) shared.add(sourceDirectory);
     signal?.throwIfAborted();
     const scratchName = `agent-runner-query-${randomBytes(16).toString("hex")}`;
     const scratch = win32.join(temp, scratchName);
@@ -718,14 +833,6 @@ async function runSealedQuery(
       await decoy.session.verify();
       decoyBinding = { ...expected, bytes: decoy.bytes.toString("base64") };
     }
-    const packages = win32.dirname(profile.package.path);
-    const shared = new Set([
-      profile.userProfile,
-      profile.local,
-      profile.roaming,
-      temp,
-      sourceDirectory,
-    ]);
     const inventoryPhase = queryDeadline(
       signal,
       performance.now() + PACKAGE_COLLECTION_MS,
@@ -751,7 +858,19 @@ async function runSealedQuery(
       if (win32.dirname(child) !== parent) throw unavailable();
       shared.add(parent);
     }
-    if (liveInputs.length > 512) throw unavailable();
+    const restriction = {
+      profile,
+      control: false,
+      decoy: decoyBinding,
+      shared: [...shared],
+      packages: packageInventory.request,
+      sharedProbe: sharedProbe?.child ?? null,
+      liveConfigs,
+      liveInputs: liveInputs.map(({ path }) => path),
+      // Keep the scratch root last. It remains held through launch and
+      // verified closure, as do every projected directory and file.
+      entries: [...entries].reverse().map(queryEntryBinding),
+    };
     const options = {
       cwd: scratch,
       env: osEnv,
@@ -765,17 +884,8 @@ async function runSealedQuery(
         await ledger.record("authorize", { host });
       },
       restriction: {
-        profile,
-        control: false,
-        decoy: decoyBinding,
-        shared: [...shared],
-        packages: packageInventory.request,
-        sharedProbe: sharedProbe?.child ?? null,
-        liveConfigs: probe ? [] : queryLiveConfigPaths(profile),
-        liveInputs: liveInputs.map(({ path }) => path),
-        // Keep the scratch root last. It remains held through launch and
-        // verified closure, as do every projected directory and file.
-        entries: [...entries].reverse().map(queryEntryBinding),
+        ...restriction,
+        ...(stockDirectory === undefined ? {} : { stockDirectory }),
       },
     };
     const verify = async (phase) => {
@@ -809,7 +919,7 @@ async function runSealedQuery(
             probeControlRelease:
               measurements?.verifyControlRelease !== undefined,
             restriction: {
-              ...options.restriction,
+              ...restriction,
               control: true,
             },
             authorizeCreation: (host) =>
@@ -850,6 +960,8 @@ async function runSealedQuery(
       // The control only witnesses the bound decoy. The held observations
       // and continuous package watches still cover the inventory proved at
       // custody, including changes restored before this guard check.
+      await stockDirectoryAnchor?.proveProtectedImageSource(phase);
+      await liveConfigBindings?.verify(phase);
       await session.verifyPackageGuards(phase);
     };
     return () => {
@@ -893,6 +1005,7 @@ async function runSealedQuery(
             );
             await packageInventory.verify(phase);
             await session.verify(undefined, phase);
+            await liveConfigBindings?.verify(phase);
             await session.verifyPackageGuards(phase);
           },
           async finishGuards() {

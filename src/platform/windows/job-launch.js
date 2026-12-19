@@ -10,6 +10,7 @@ import { spawn as spawnChild } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { addAbortListener } from "node:events";
 import { connect as connectPipe } from "node:net";
+import { win32 } from "node:path";
 
 import { createOwnershipDiagnostic } from "../ownership-diagnostic.js";
 import {
@@ -27,6 +28,10 @@ import {
 } from "./process-facts/index.js";
 import { queryCustodyDetails } from "./query-custody.js";
 import { SEALED_JOB_LINE_LIMIT } from "./query-packages.js";
+import {
+  STOCK_DIRECTORY_DENIALS,
+  STOCK_GIT_PROJECTION,
+} from "./query-stock-directory.js";
 
 const FRAME_LIMIT = 256 * 1024;
 const LAUNCH_BOUND_MS = 15_000;
@@ -60,6 +65,7 @@ const QUERY_SETUP_STAGES = new Set([
 const QUERY_FILE_DENIAL_STAGES = new Set([
   "query-shared-file",
   "query-shared-child",
+  "query-stock-directory",
   "query-live-config",
   "query-live-input",
 ]);
@@ -198,6 +204,53 @@ function sameNativeGeneration(value, expected) {
   const keys = ["pid", "creationTime", "build", "bootSequence"];
   return (
     exact(value, keys) && keys.every((key) => value[key] === expected[key])
+  );
+}
+
+function assertStockDirectory({ file, cwd, restriction }) {
+  if (restriction === undefined) return;
+  const isStockGit =
+    restriction.control === false &&
+    file.toUpperCase() === win32.join(cwd, STOCK_GIT_PROJECTION).toUpperCase();
+  const binding = restriction.stockDirectory;
+  if (
+    isStockGit !== Object.hasOwn(restriction, "stockDirectory") ||
+    Object.getOwnPropertyNames(restriction).some(
+      (key) =>
+        key.toLowerCase() === "stockdirectoryrights" ||
+        (key.toLowerCase() === "stockdirectory" && key !== "stockDirectory"),
+    ) ||
+    (isStockGit &&
+      (!exact(binding, ["path", "volume", "fileId"]) ||
+        typeof binding.path !== "string" ||
+        binding.path.length > 32755 ||
+        !/^[a-z]:\\/iu.test(binding.path) ||
+        binding.path.includes("\0") ||
+        typeof binding.volume !== "string" ||
+        !/^[0-9a-f]{16}$/u.test(binding.volume) ||
+        typeof binding.fileId !== "string" ||
+        !/^[0-9a-f]{32}$/u.test(binding.fileId)))
+  )
+    throw new TypeError("The sealed Job stock directory binding is invalid.");
+}
+
+function isStockDirectoryProof(value, binding, frame) {
+  if (
+    !exact(value, ["generation", "volume", "fileId", "listGrant", "denied"]) ||
+    !sameNativeGeneration(value.generation, frame) ||
+    value.volume !== binding.volume ||
+    value.fileId !== binding.fileId ||
+    !["all-denied", "verified-list-grant"].includes(value.listGrant)
+  )
+    return false;
+  const denied =
+    value.listGrant === "all-denied"
+      ? [1, ...STOCK_DIRECTORY_DENIALS]
+      : STOCK_DIRECTORY_DENIALS;
+  return (
+    Array.isArray(value.denied) &&
+    value.denied.length === denied.length &&
+    denied.every((right, index) => value.denied[index] === right)
   );
 }
 
@@ -350,14 +403,18 @@ export async function launchJobProcess(
       testFailure,
       restriction,
     });
+    assertStockDirectory(request);
     if (
       !Number.isSafeInteger(requestLimit) ||
       requestLimit < 1 ||
       requestLimit > SEALED_JOB_LINE_LIMIT
     )
       throw new TypeError("The sealed Job request limit is invalid.");
-    line = Buffer.from(JSON.stringify(request) + "\n", "utf8");
-    if (restriction !== undefined && line.length > requestLimit)
+    line = JSON.stringify(request) + "\n";
+    if (
+      restriction !== undefined &&
+      Buffer.byteLength(line, "utf8") > requestLimit
+    )
       throw setupError(
         "The sealed Windows Job request exceeds its line limit.",
         { stage: "query-request-limit" },
@@ -792,6 +849,9 @@ function superviseHost(
             ...(Object.hasOwn(frame, "error")
               ? { nativeStatus: frame.error }
               : {}),
+            ...(Object.hasOwn(frame, "closeStatus")
+              ? { closeStatus: frame.closeStatus }
+              : {}),
           },
         ),
       );
@@ -896,7 +956,15 @@ function superviseHost(
 
   function acceptUnsettled(frame, stage) {
     const fields = ["type", "stage", "reason", "resume"];
-    if (stage === "query-station-duplicate") {
+    if (
+      stage === "query-stock-directory" &&
+      request.restriction?.stockDirectory === undefined
+    )
+      return invalid(INVALID);
+    if (
+      stage === "query-station-duplicate" ||
+      stage === "query-stock-directory"
+    ) {
       if (!isUint32(frame.error)) return invalid(INVALID);
       fields.push("error");
     }
@@ -934,12 +1002,20 @@ function superviseHost(
     if (frame.type === "custody") {
       const policy = frame.policy;
       const restriction = request.restriction;
+      const stockDirectory = restriction?.stockDirectory;
+      const rights = frame.stockDirectoryRights;
       const fields =
         restriction === undefined
           ? CUSTODY_FIELDS
-          : [...CUSTODY_FIELDS, "policy"];
+          : [
+              ...CUSTODY_FIELDS,
+              "policy",
+              ...(stockDirectory === undefined ? [] : ["stockDirectoryRights"]),
+            ];
       if (
         !exact(frame, fields) ||
+        (stockDirectory !== undefined &&
+          !isStockDirectoryProof(rights, stockDirectory, frame)) ||
         (restriction !== undefined &&
           (!exact(policy, [
             "mode",
@@ -997,6 +1073,15 @@ function superviseHost(
           pid: custodyPid,
           identity,
           ...(policy === undefined ? {} : { policy: Object.freeze(policy) }),
+          ...(rights === undefined
+            ? {}
+            : {
+                stockDirectoryRights: Object.freeze({
+                  ...rights,
+                  generation: Object.freeze(rights.generation),
+                  denied: Object.freeze(rights.denied),
+                }),
+              }),
           streams,
           exited: exitReported,
           settled,
@@ -1067,13 +1152,19 @@ function superviseHost(
           (QUERY_FILE_DENIAL_STAGES.has(frame.stage) &&
             frame.reason === "file-handle-close"))
       ) {
+        const fields = ["type", "stage", "reason", "resume", "error"];
+        const stockClose = frame.stage === "query-stock-directory";
         if (
-          !exact(frame, ["type", "stage", "reason", "resume", "error"]) ||
+          !exact(frame, stockClose ? [...fields, "closeStatus"] : fields) ||
+          (stockClose &&
+            (request.restriction.stockDirectory === undefined ||
+              !isUint32(frame.closeStatus) ||
+              frame.closeStatus === 0)) ||
           (frame.stage === "query-revert-token" &&
             frame.reason !== "impersonation") ||
           frame.resume !== "not-attempted" ||
           !isUint32(frame.error) ||
-          frame.error === 0
+          (!stockClose && frame.error === 0)
         )
           return invalid(INVALID);
         return finish(frame);
@@ -1397,6 +1488,6 @@ function superviseHost(
     `${Buffer.from(HOST_SCRIPT, "utf8").toString("base64")}\n`,
     () => {},
   );
-  child.stdin.write(line, () => {});
+  child.stdin.write(line, "utf8", () => {});
   return launched;
 }

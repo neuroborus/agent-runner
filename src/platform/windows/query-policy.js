@@ -34,7 +34,7 @@ export const QUERY_POLICY = String.raw`
 $Policy = @{
   package = $Zero; capability = $Zero; station = $Zero; desktop = $Zero
   stage = 'query-token'; status = [uint32]0; optOutProof = $null
-  fileCloseUnproved = $false
+  fileCloseUnproved = $false; fileCloseStatus = $null; stockDirectoryOutcome = $null
 }
 
 function Refuse-QueryNative([string]$Stage, [uint32]$Status) {

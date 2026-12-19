@@ -57,6 +57,7 @@ import {
   QUERY_STORAGE_SCRIPT,
 } from "../../src/platform/windows/query-storage.js";
 import {
+  bindQueryLiveConfigs,
   probeSealedWindowsQuery,
   runJob,
   withQueryProjection,
@@ -1622,6 +1623,62 @@ test("sealed station reply loss and native refusal preserve checked retirement",
   }
 });
 
+test("stock Git config bindings replay held names and the first missing component", async () => {
+  const directory = {
+    dev: 1n,
+    ino: 1n,
+    birthtimeNs: 0n,
+    nlink: 1n,
+    isDirectory: () => true,
+  };
+  const file = { dev: 1n, ino: 2n };
+  const config = {
+    name: "GitConfig",
+    kind: "file",
+    ino: file.ino,
+    admissible: true,
+  };
+  const entries = new Map([["gitconfig", config]]);
+  const root = {
+    stat: async () => directory,
+    async queryRoutingName(name) {
+      return { stats: directory, entry: entries.get(name) ?? null };
+    },
+    async openFile(name) {
+      assert.equal(name, config.name);
+      return { stat: async () => file };
+    },
+  };
+  const session = {
+    async openDirectory(path) {
+      assert.equal(path, "C:\\");
+      return root;
+    },
+  };
+  const routes = ["C:\\gitconfig", "C:\\config\\git\\config"];
+  const { bindings, verify } = await bindQueryLiveConfigs(session, routes);
+  assert.deepEqual(bindings, [
+    { path: "C:\\GitConfig", stat: file },
+    { path: routes[1] },
+  ]);
+  await verify();
+  entries.set("config", {
+    name: "config",
+    kind: "directory",
+    ino: 3n,
+    admissible: true,
+  });
+  await assert.rejects(verify, /query custody or projection/u);
+  entries.delete("config");
+  entries.set("gitconfig", { ...config, ino: 4n });
+  await assert.rejects(verify, /query custody or projection/u);
+  entries.set("gitconfig", { ...config, kind: "reparse" });
+  await assert.rejects(
+    bindQueryLiveConfigs(session, routes),
+    /query custody or projection/u,
+  );
+});
+
 test("sealed query custody retains inputs after authorization without a native receipt", async (t) => {
   mockWindowsPowerShell(t);
 
@@ -1701,7 +1758,18 @@ test("sealed query custody retains inputs after authorization without a native r
   assert.deepEqual(events, ["close inputs"]);
 
   const profile = { sid: "S-1-15-2-1-2-3-4-5-6-7" };
-  const makeLaunch = (terminal, authorizeCreation = async () => {}, signal) => {
+  const stockDirectory = {
+    path: "C:\\installation\\ucrt64\\bin",
+    volume: "1".repeat(16),
+    fileId: "2".repeat(32),
+  };
+  const makeLaunch = (
+    terminal,
+    authorizeCreation = async () => {},
+    signal,
+    stock = false,
+    restrictionFields = {},
+  ) => {
     const fake = createFakeJobHost((command, reply, finish) => {
       if (command === null) {
         const { pid, build, bootSequence, creationTime } = custodyFrame(
@@ -1716,12 +1784,21 @@ test("sealed query custody retains inputs after authorization without a native r
     try {
       Object.defineProperty(process, "platform", { value: "win32" });
       Object.defineProperty(process, "arch", { value: "x64" });
-      return launchJobProcess("C:\\scratch\\tool.exe", [], {
+      const file = stock
+        ? "C:\\scratch\\distribution\\ucrt64\\bin\\git.exe"
+        : "C:\\scratch\\tool.exe";
+      return launchJobProcess(file, [], {
         cwd: "C:\\scratch",
         env: {},
         streams: true,
-        restriction: { profile, control: false },
+        restriction: {
+          profile,
+          control: false,
+          ...(stock && { stockDirectory }),
+          ...restrictionFields,
+        },
         authorizeCreation,
+        offerStation: async () => {},
         signal,
         spawn: fake.spawn,
         connect: createFakeConnector().connect,
@@ -1730,6 +1807,30 @@ test("sealed query custody retains inputs after authorization without a native r
       Object.defineProperties(process, { platform, arch });
     }
   };
+
+  for (const control of [false, true]) {
+    for (const field of [
+      "stockDirectory",
+      "StockDirectory",
+      "stockDirectoryRights",
+      "StockDirectoryRights",
+    ]) {
+      await assert.rejects(
+        makeLaunch(
+          () =>
+            assert.fail("A non-stock Job reached custody with a stock field."),
+          undefined,
+          undefined,
+          false,
+          { control, [field]: stockDirectory },
+        ),
+        (error) =>
+          provedNoJobPayload(error) &&
+          error.message ===
+            "The sealed Job stock directory binding is invalid.",
+      );
+    }
+  }
 
   const policy = {
     mode: "lpac",
@@ -1749,9 +1850,49 @@ test("sealed query custody retains inputs after authorization without a native r
   try {
     assert.equal(job.pid, PRIMARY_PID);
     assert.deepEqual(job.policy, policy);
+    assert.equal(Object.hasOwn(job, "stockDirectoryRights"), false);
   } finally {
     await job.close();
     for (const stream of Object.values(job.streams)) stream.destroy();
+  }
+
+  const { pid, build, bootSequence, creationTime } = custodyFrame();
+  const rights = {
+    volume: stockDirectory.volume,
+    fileId: stockDirectory.fileId,
+    generation: { pid, build, bootSequence, creationTime },
+    listGrant: "verified-list-grant",
+    denied: [2, 4, 16, 64, 256, 65536, 262144, 524288],
+  };
+  const stockCustody = { ...custodyFrame(), limits: 0x2608, policy };
+  const stockJob = await makeLaunch(
+    (reply) => reply(line({ ...stockCustody, stockDirectoryRights: rights })),
+    undefined,
+    undefined,
+    true,
+  );
+  try {
+    assert.deepEqual(stockJob.stockDirectoryRights, rights);
+  } finally {
+    await stockJob.close();
+    for (const stream of Object.values(stockJob.streams)) stream.destroy();
+  }
+  for (const [stock, proof] of [
+    [false, rights],
+    [true, undefined],
+    [true, { ...rights, denied: rights.denied.slice(1) }],
+    [true, { ...rights, generation: { ...rights.generation, pid: pid + 1 } }],
+  ]) {
+    await assert.rejects(
+      makeLaunch(
+        (reply) =>
+          reply(line({ ...stockCustody, stockDirectoryRights: proof })),
+        undefined,
+        undefined,
+        stock,
+      ),
+      rejectAt("parent-invalid-frame"),
+    );
   }
 
   const cancellation = new AbortController();
@@ -1797,7 +1938,12 @@ test("sealed query custody retains inputs after authorization without a native r
   for (const [stage, reason] of [
     ["query-revert-token", "impersonation"],
     ["query-shared-child", "file-handle-close"],
+    ["query-stock-directory", "file-handle-close"],
+    ["query-stock-directory", "deadline"],
   ]) {
+    const stock = stage === "query-stock-directory";
+    const closeStatus = stock && reason === "file-handle-close" ? 6 : undefined;
+    const nativeStatus = stock ? 13 : 5;
     const unsettledCustody = { uncertain: false };
     await assert.rejects(
       runJob(
@@ -1809,29 +1955,62 @@ test("sealed query custody retains inputs after authorization without a native r
           signal: new AbortController().signal,
           custody: unsettledCustody,
           launch: () =>
-            makeLaunch((_, finish) =>
-              finish(
-                line({
-                  type: "unsettled",
-                  stage,
-                  reason,
-                  resume: "not-attempted",
-                  error: 5,
-                }),
-                { code: 1 },
-              ),
+            makeLaunch(
+              (_, finish) =>
+                finish(
+                  line({
+                    type: "unsettled",
+                    stage,
+                    reason,
+                    resume: "not-attempted",
+                    error: nativeStatus,
+                    ...(closeStatus === undefined ? {} : { closeStatus }),
+                  }),
+                  { code: 1 },
+                ),
+              undefined,
+              undefined,
+              stock,
             ),
         },
       ),
       (error) =>
         error.stage === stage &&
         error.reason === reason &&
-        error.nativeStatus === 5 &&
+        error.resume === "not-attempted" &&
+        error.nativeStatus === nativeStatus &&
+        error.closeStatus === closeStatus &&
         error.retirement === undefined &&
         !provedNoJobPayload(error),
     );
     assert.equal(unsettledCustody.uncertain, true);
     assert.equal(unsettledCustody.receipt, undefined);
+  }
+
+  for (const [stock, reason, error] of [
+    [true, "deadline", undefined],
+    [true, "unknown", 13],
+    [false, "deadline", 13],
+  ]) {
+    await assert.rejects(
+      makeLaunch(
+        (_, finish) =>
+          finish(
+            line({
+              type: "unsettled",
+              stage: "query-stock-directory",
+              reason,
+              resume: "not-attempted",
+              error,
+            }),
+            { code: 1 },
+          ),
+        undefined,
+        undefined,
+        stock,
+      ),
+      rejectAt("parent-invalid-frame"),
+    );
   }
 
   await assert.rejects(
@@ -4033,6 +4212,7 @@ class FixtureFileOpen {
   static [uint32[]]$Rights
   static [int]$Calls
   static [uint32]$Status = 0xC0000022L
+  static [uint32]$Options = 0x200100
   static [IntPtr]$Handle = [IntPtr]::Zero
 
   static [uint32] NtOpenFile([IntPtr]$Out, [uint32]$Access, [IntPtr]$Attributes, [IntPtr]$Io, [uint32]$Share, [uint32]$Options) {
@@ -4042,7 +4222,7 @@ class FixtureFileOpen {
     $expectedRights = [FixtureFileOpen]::Rights
     $expected = [FixtureFileOpen]::Names[[int][Math]::Floor($callIndex / $expectedRights.Length)]
     $unicode = $marshal::ReadIntPtr($Attributes, 16)
-    if ($Access -ne $expectedRights[$callIndex % $expectedRights.Length] -or $Share -ne 7 -or $Options -ne 0x200100 -or
+    if ($Access -ne $expectedRights[$callIndex % $expectedRights.Length] -or $Share -ne 7 -or $Options -ne [FixtureFileOpen]::Options -or
         $marshal::ReadInt32($Attributes, 0) -ne 48 -or $marshal::ReadIntPtr($Attributes, 8) -ne [IntPtr]::Zero -or
         $marshal::ReadInt32($Attributes, 24) -ne 0x40 -or
         $marshal::ReadIntPtr($Out) -ne [IntPtr]::Zero -or
@@ -4063,13 +4243,28 @@ class FixtureFileOpen {
 
 ${QUERY_PACKAGE_POLICY}
 ${QUERY_STORAGE_SCRIPT}
+${PROJECTION_BINDING_SCRIPT}
 function Test-StopRequested { return $false }
 function Refuse-QueryNative($Stage, $Status) { $Policy.status = $Status; return $false }
 $close = @{ count = 0; succeed = 1 }
-function Invoke-Native($Name, $Handle) {
-  if ($Name -cne 'CloseHandle' -or $Handle -ne [FixtureFileOpen]::Handle) { throw 'Unexpected handle operation.' }
-  $close.count++
-  return ,@($close.succeed, 6)
+$readback = @{ identities = 0; path = '\\?\C:\literal' }
+function Invoke-Native($Name, $Handle, $Argument1, $Argument2, $Argument3) {
+  if ($Handle -ne [FixtureFileOpen]::Handle) { throw 'Unexpected handle.' }
+  if ($Name -ceq 'CloseHandle') {
+    $close.count++
+    return ,@($close.succeed, 6)
+  }
+  if ($Name -ceq 'GetFinalPathNameByHandleW' -and $Argument2 -eq 32768 -and $Argument3 -eq 0) {
+    $Marshal::Copy($readback.path.ToCharArray(), 0, $Argument1, $readback.path.Length)
+    return ,@($readback.path.Length, 0)
+  }
+  if ($Name -ceq 'GetFileInformationByHandleEx' -and $Argument1 -eq 18 -and $Argument3 -eq 24) {
+    $readback.identities++
+    # Return the expected volume and a different file ID.
+    $Marshal::Copy([byte[]]::new(24), 0, $Argument2, 24)
+    return ,@(1, 0)
+  }
+  throw 'Unexpected handle operation.'
 }
 
 $request = ConvertFrom-Json ($Reader.ReadLine())
@@ -4109,6 +4304,29 @@ foreach ($case in @(
     throw 'Native open evidence changed.'
   }
 }
+$ImageBuffer = $Marshal::AllocHGlobal(65536)
+try {
+  [FixtureFileOpen]::Rights = @(1, 2, 4, 16, 64, 256, 65536, 262144, 524288)
+  [FixtureFileOpen]::Options = 0x200101
+  [FixtureFileOpen]::Handle = [IntPtr]42
+  [FixtureFileOpen]::Status = 0
+  $binding = @{ path = 'C:\literal'; volume = ('0' * 16); fileId = ('1' * 32) }
+  foreach ($closeSucceeded in @(1, 0)) {
+    [FixtureFileOpen]::Calls = 0
+    $readback.identities = 0
+    $close.count = 0
+    $close.succeed = $closeSucceeded
+    $Policy.fileCloseStatus = $null
+    $expectedCloseStatus = if ($closeSucceeded) { $null } else { 6 }
+    if ((Test-StockDirectoryDenials $binding) -or [FixtureFileOpen]::Calls -ne 1 -or
+        $readback.identities -ne 1 -or $close.count -ne 1 -or
+        $null -ne $Policy.stockDirectoryOutcome -or $Policy.status -ne 13 -or
+        $Policy.fileCloseStatus -ne $expectedCloseStatus -or
+        $Policy.fileCloseUnproved -ne (-not $closeSucceeded)) {
+      throw 'A mismatched stock directory handle permitted launch or lacked checked closure.'
+    }
+  }
+} finally { $Marshal::FreeHGlobal($ImageBuffer) }
 $State.code = 44
 `,
         `${JSON.stringify(request)}\n`,

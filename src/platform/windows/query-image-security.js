@@ -5,7 +5,7 @@ $ImageOwners = @(
   'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464' # TrustedInstaller
 )
 
-function Test-ImageSourceSecurity($Entry) {
+function Test-ImageSourceSecurity($Entry, [bool]$PinSecurity = $false) {
   # Read the security descriptor through a handle to the same anchored NTFS
   # object. The original data/ancestry handle remains open without delete sharing.
   $opened = Open-Native $Entry.parent $Entry.name 0x20080 $ShareAll $ProbeOptions
@@ -41,6 +41,10 @@ function Test-ImageSourceSecurity($Entry) {
           ($ace.AccessMask -band $mutating) -ne 0 -and
           $ace.SecurityIdentifier.Value -cnotin $ImageOwners) { return $false }
     }
+    if ($Entry.ContainsKey('stockDirectorySecurity')) {
+      return ($Entry.stockDirectorySecurity -ceq [Convert]::ToBase64String($bytes))
+    }
+    if ($PinSecurity) { $Entry.stockDirectorySecurity = [Convert]::ToBase64String($bytes) }
     return $true
   } finally {
     if ($native -ne $Zero) { $null = Invoke-Native LocalFree $native }
@@ -50,9 +54,10 @@ function Test-ImageSourceSecurity($Entry) {
 }
 
 function Confirm-ImageSourceSecurity($Request) {
-  $anchor = Get-Anchor $Request['anchor'] 'file'
+  $anchor = Get-Anchor $Request['anchor'] $null
+  $pinSecurity = $anchor.kind -ceq 'directory'
   foreach ($entry in $anchor.chain) {
-    if (-not (Test-ImageSourceSecurity $entry)) {
+    if (-not (Test-ImageSourceSecurity $entry $pinSecurity)) {
       Send-Refusal $Request['id'] 'denied'
       return
     }

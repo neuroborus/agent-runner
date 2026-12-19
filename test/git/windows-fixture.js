@@ -147,16 +147,12 @@ export async function createWindowsGitFixture(t) {
       const child = spawn(file, ...args);
       hosts.push(observeNativeHost(child));
       const write = child.stdin.write.bind(child.stdin);
-      let bootstrap = true;
       child.stdin.write = (frame, ...rest) => {
-        if (bootstrap) {
-          bootstrap = false;
-          // The Job launch's bootstrap write also contains its initial
-          // request. The filesystem host writes its requests separately.
-          const request = frame.split("\n")[1];
+        if (typeof frame === "string") {
+          // The custody host receives its script and initial request together.
+          const [first, second] = frame.split("\n", 2);
+          const request = first.startsWith("{") ? first : second;
           if (request?.startsWith("{")) beforeRequest(JSON.parse(request));
-        } else if (frame.startsWith("{")) {
-          beforeRequest(JSON.parse(frame.split("\n", 1)[0]));
         }
         return write(frame, ...rest);
       };

@@ -312,6 +312,22 @@ async function assertPackedWindowsHead(
     receipt.primary.policy.packageSid,
     request.restriction.profile.sid,
   );
+  const { stockDirectory } = request.restriction;
+  assert.match(stockDirectory.path, /\\ucrt64\\bin$/iu);
+  assert.equal(request.restriction.shared.includes(stockDirectory.path), false);
+  const rights = receipt.primary.stockDirectoryRights;
+  assert.equal(rights.volume, stockDirectory.volume);
+  assert.equal(rights.fileId, stockDirectory.fileId);
+  assert.equal(rights.generation.pid, receipt.primary.generation.pid);
+  assert.equal(
+    rights.generation.creationTime,
+    receipt.primary.generation.startTicks,
+  );
+  assert.equal(rights.listGrant, "verified-list-grant");
+  assert.deepEqual(
+    rights.denied,
+    [0x2, 0x4, 0x10, 0x40, 0x100, 0x10000, 0x40000, 0x80000],
+  );
   assert.ok(
     request.restriction.liveInputs.includes(fixture.env.GIT_CONFIG_GLOBAL),
   );

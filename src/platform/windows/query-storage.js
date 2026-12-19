@@ -102,6 +102,8 @@ function Test-QueryStorage($Token) {
       foreach ($path in $Restriction.shared) {
         if (-not (Test-SharedFile $path $false)) { return $false }
       }
+      if ($null -ne $StockDirectory -and
+          -not (Test-StockDirectoryDenials $StockDirectory)) { return $false }
       if ($null -ne $Restriction.sharedProbe) {
         $Policy.stage = 'query-shared-child'
         # The opt-in fixture control proves FILE_READ_DATA on its child.

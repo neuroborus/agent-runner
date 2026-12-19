@@ -7,6 +7,14 @@ remain in the owning documentation.
 
 ## 2026-12-19
 
+- **Stock Git queries bind the installation directory's exact list grant.**
+  The suspended LPAC probe accepts listing access only on the held protected
+  stock directory, with path and identity readback and checked closure. The
+  receipt binds that result and the eight separate denials to the same Job
+  generation. This accommodates the stock directory ACL while keeping
+  projected execution and the existing file and package boundaries.
+  [Windows sealed queries](docs/architecture/windows-sealed-queries.md)
+
 - **Windows sealed queries accept protected stock Git imports with hard links.**
   Stock Git installations can link required sibling DLLs. Only the
   machine-registered executable and its recursively selected imports use

@@ -164,6 +164,34 @@ Other statuses and inconsistent results cause bounded native refusals at
 the owning stage. If closure is unproved, Runner refuses and retains query
 custody pending verified retirement. Registry storage has separate checks.
 
+Production stock Git queries have one directory exception. The 64-bit machine
+registration and held protected-image ancestry identify the ordinary NTFS
+`ucrt64/bin` directory. The adapter rejects overlap and aliases with stricter
+routes and keeps the directory and its ancestors bound with unchanged owner
+and DACL through retirement. Optional live configuration routes retain held
+canonical components and replay exact name observations, including the first
+absent component, before launch, before release and after retirement.
+Under the suspended LPAC token, only an exact
+`FILE_LIST_DIRECTORY` (`0x1`) grant is acceptable there. The Job host verifies
+the granted handle's canonical path, volume and file ID before checking its
+closure, even when readback fails. It requires separate handle-free denials
+for masks `0x2`, `0x4`, `0x10`, `0x40`, `0x100`, `DELETE`, `WRITE_DAC` and
+`WRITE_OWNER`. If identity readback and closure both fail, the launch refusal
+preserves the readback failure and reports a separate close status. After
+checked closure, unproved Job retirement still retains the stock proof status
+alongside the retirement reason and supplies no retirement receipt.
+
+The custody frame and query receipt bind the exact rights results to the
+directory identity and suspended Job generation. They distinguish a verified,
+closed list grant from an all-denied result. The adapter checks the frame
+and rechecks the held directory before release. Missing or ambiguous binding,
+failed proof or unproved closure prevents resume. The exception applies only
+to the directory itself and leaves image files, live inputs, projected
+content, Packages and shared paths under their existing checks. Node probes
+and AppContainer controls carry neither stock field. The executable and its
+selected imports still run from the private projection with system libraries
+and the stock installation remains untouched.
+
 Normal list-directory handles with no delete sharing pin the NTFS ancestry,
 the exact Packages directory, and the bound private package root. The guard
 reopens the held Packages directory and its held parent on separate

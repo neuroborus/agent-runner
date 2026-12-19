@@ -3,11 +3,11 @@ import { win32 } from "node:path";
 
 import { resolveWindowsDirectory } from "./process-facts/index.js";
 import { runQueryHostScript } from "./query-host-script.js";
+import { STOCK_GIT_BIN } from "./query-stock-directory.js";
 import { workspaceInspection } from "./workspace-inspection.js";
 
 const IMAGE_LIMIT = 128 * 1024 * 1024;
 const MAX_IMAGES = 32;
-const STOCK_GIT_BIN = "ucrt64/bin";
 
 function invalidImage() {
   return new Error("The Windows query image or its imports cannot be bound.");
@@ -171,7 +171,9 @@ export async function collectQueryImages(
   const source = probe
     ? await realpath(process.execPath)
     : await stockGitPath(binary, excluded);
-  const directory = await openOutside(win32.dirname(source));
+  const sourceDirectory = win32.dirname(source);
+  const directory = await openOutside(sourceDirectory);
+  if (!probe) await directory.proveProtectedImageSource();
   const prefix = probe ? "distribution" : `distribution/${STOCK_GIT_BIN}`;
   const images = new Map();
   let remainingBytes = IMAGE_LIMIT;
@@ -210,7 +212,8 @@ export async function collectQueryImages(
   const basename = win32.basename(source);
   await collect(basename);
   return {
-    sourceDirectory: win32.dirname(source),
+    sourceDirectory,
+    ...(probe ? {} : { stockDirectoryAnchor: directory }),
     system32,
     windowsDirectory,
     images: [...images.values()],

@@ -18,6 +18,31 @@ export function queryEntryBinding({ path, kind, stat }) {
 // Returns a verified handle and zero, or a zero handle and the native status.
 // Structural mismatches throw. Only the verified handle may be used.
 export const PROJECTION_BINDING_SCRIPT = String.raw`
+# Checks the path and FILE_ID_INFO on the original handle without needing a
+# second open or adding FILE_READ_ATTRIBUTES to the requested access mask.
+function Test-QueryEntryIdentity($handle, $entry, $buffer, [string]$expected, [uint32]$finalMode) {
+  $call = Invoke-Native GetFinalPathNameByHandleW $handle $buffer 32768 $finalMode
+  $length = $call[0]
+  if ($length -eq 0) { return ,@($false, $call[1]) }
+  if ($length -ne $expected.Length) { throw 'Projection identity mismatch.' }
+  $final = $Marshal::PtrToStringUni($buffer, [int]$length)
+  if ($finalMode -eq 2) {
+    if (-not [string]::Equals($final, $expected, [StringComparison]::Ordinal)) { throw 'Projection identity mismatch.' }
+  } elseif (-not [string]::Equals($final.Substring(0, 5), $expected.Substring(0, 5), [StringComparison]::OrdinalIgnoreCase) -or
+      -not [string]::Equals($final.Substring(5), $expected.Substring(5), [StringComparison]::Ordinal)) { throw 'Projection identity mismatch.' }
+  $call = Invoke-Native GetFileInformationByHandleEx $handle 18 $buffer 24
+  if ($call[0] -eq 0) { return ,@($false, $call[1]) }
+  $identity = [byte[]]::new(24)
+  $Marshal::Copy($buffer, $identity, 0, 24)
+  $volume = [BitConverter]::ToUInt64($identity, 0).ToString('x16')
+  $id = [byte[]]::new(16)
+  [Array]::Copy($identity, 8, $id, 0, 16)
+  [Array]::Reverse($id)
+  if ($volume -cne $entry.volume -or
+      [BitConverter]::ToString($id).Replace('-', '').ToLowerInvariant() -cne $entry.fileId) { throw 'Projection identity mismatch.' }
+  return ,@($true, [uint32]0)
+}
+
 function Open-BoundProjectionEntry($entry, [uint32]$access, [uint32]$share = 3, [string]$nativePath = '') {
   $expected = '\\?\' + $entry.path
   $finalMode = 0
@@ -40,25 +65,8 @@ function Open-BoundProjectionEntry($entry, [uint32]$access, [uint32]$share = 3, 
   $verified = $false
   try {
     $buffer = $Marshal::AllocHGlobal(65536)
-    $call = Invoke-Native GetFinalPathNameByHandleW $handle $buffer 32768 $finalMode
-    $length = $call[0]
-    if ($length -eq 0) { return ,@($Zero, $call[1]) }
-    if ($length -ne $expected.Length) { throw 'Projection identity mismatch.' }
-    $final = $Marshal::PtrToStringUni($buffer, [int]$length)
-    if ($finalMode -eq 2) {
-      if (-not [string]::Equals($final, $expected, [StringComparison]::Ordinal)) { throw 'Projection identity mismatch.' }
-    } elseif (-not [string]::Equals($final.Substring(0, 5), $expected.Substring(0, 5), [StringComparison]::OrdinalIgnoreCase) -or
-        -not [string]::Equals($final.Substring(5), $expected.Substring(5), [StringComparison]::Ordinal)) { throw 'Projection identity mismatch.' }
-    $call = Invoke-Native GetFileInformationByHandleEx $handle 18 $buffer 24
-    if ($call[0] -eq 0) { return ,@($Zero, $call[1]) }
-    $identity = [byte[]]::new(24)
-    $Marshal::Copy($buffer, $identity, 0, 24)
-    $volume = [BitConverter]::ToUInt64($identity, 0).ToString('x16')
-    $id = [byte[]]::new(16)
-    [Array]::Copy($identity, 8, $id, 0, 16)
-    [Array]::Reverse($id)
-    if ($volume -cne $entry.volume -or
-        [BitConverter]::ToString($id).Replace('-', '').ToLowerInvariant() -cne $entry.fileId) { throw 'Projection identity mismatch.' }
+    $bound = Test-QueryEntryIdentity $handle $entry $buffer $expected $finalMode
+    if (-not $bound[0]) { return ,@($Zero, $bound[1]) }
 
     $call = Invoke-Native GetFileInformationByHandleEx $handle 0 $buffer 40
     if ($call[0] -eq 0) { return ,@($Zero, $call[1]) }

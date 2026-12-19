@@ -1,22 +1,26 @@
 import { QUERY_NATIVE_OPEN_LAYOUT } from "./query-native-open.js";
 import { PACKAGE_ENTRY_LIMIT } from "./query-packages.js";
+import { STOCK_DIRECTORY_SCRIPT } from "./query-stock-directory.js";
 
 export const QUERY_PACKAGE_POLICY = String.raw`
 ${QUERY_NATIVE_OPEN_LAYOUT}
+${STOCK_DIRECTORY_SCRIPT}
 
 $SharedFileRights = [uint32[]]@(1, 2, 4, 16, 64, 256, 65536, 262144, 524288)
 
-function Test-QueryFileDenials([string]$Path, $Native, [bool]$MayBeAbsent, $Rights = $SharedFileRights) {
+function Test-QueryFileDenials([string]$Path, $Native, [bool]$MayBeAbsent, $Rights = $SharedFileRights, $StockDirectory = $null) {
   $buffer = $Zero
   try {
     $buffer = New-QueryOpenName $Path $Zero
     $io = [IntPtr]::Add($buffer, 64)
     $out = [IntPtr]::Add($buffer, 80)
+    $options = if ($null -eq $StockDirectory) { 0x200100 } else { 0x200101 } # FILE_DIRECTORY_FILE
+    $listGranted = $false
     foreach ($right in $Rights) {
       $Marshal::WriteIntPtr($out, $Zero)
       # Full sharing, FILE_OPEN_REPARSE_POINT | FILE_COMPLETE_IF_OPLOCKED.
       # Keep the typed call on the hot path and request only this access bit.
-      $status = $Native::NtOpenFile($out, $right, $buffer, $io, [uint32]7, [uint32]0x200100)
+      $status = $Native::NtOpenFile($out, $right, $buffer, $io, [uint32]7, [uint32]$options)
       $handle = $Marshal::ReadIntPtr($out)
       if ($handle -eq $Zero) {
         if ($status -eq 0xC0000022L) { continue } # STATUS_ACCESS_DENIED
@@ -28,16 +32,40 @@ function Test-QueryFileDenials([string]$Path, $Native, [bool]$MayBeAbsent, $Righ
       # User file handles are positive. Negative values include pseudo-handles.
       if ($handle.ToInt64() -lt 0) { return (Refuse-QueryNative $Policy.stage 13) }
       $Policy.fileCloseUnproved = $true
-      $closed = Invoke-Native CloseHandle $handle
+      $listing = $null -ne $StockDirectory -and $right -eq 1 -and $status -in @(0, 0x108)
+      $bound = $null
+      try {
+        if ($listing) {
+          $bound = Test-QueryEntryIdentity $handle $StockDirectory $ImageBuffer ('\\?\' + $StockDirectory.path) 0
+        }
+      } catch {
+        $bound = @($false, 13)
+      } finally {
+        try { $closed = Invoke-Native CloseHandle $handle }
+        catch { $closed = @(0, 6) }
+      }
       if ($closed[0] -eq 0) {
-        $status = if ($closed[1] -eq 0) { 6 } else { $closed[1] }
+        $closeStatus = if ($closed[1] -eq 0) { 6 } else { $closed[1] }
+        if ($null -ne $StockDirectory) {
+          $Policy.fileCloseStatus = [uint32]$closeStatus
+          if ($listing -and -not $bound[0]) { $status = $bound[1] }
+          elseif ($status -eq 0x108) { $status = 0 }
+        } else { $status = $closeStatus }
         return (Refuse-QueryNative $Policy.stage $status)
       }
       $Policy.fileCloseUnproved = $false
+      if ($listing) {
+        if (-not $bound[0]) { return (Refuse-QueryNative $Policy.stage $bound[1]) }
+        $listGranted = $true
+        continue
+      }
       # STATUS_SUCCESS and STATUS_OPLOCK_BREAK_IN_PROGRESS with a handle
       # prove a grant. The checked close is the only operation on it.
       if ($status -in @(0, 0x108)) { return (Refuse-QueryNative $Policy.stage 0) }
       return (Refuse-QueryNative $Policy.stage $status)
+    }
+    if ($null -ne $StockDirectory) {
+      $Policy.stockDirectoryOutcome = if ($listGranted) { 'verified-list-grant' } else { 'all-denied' }
     }
     return $true
   } catch {

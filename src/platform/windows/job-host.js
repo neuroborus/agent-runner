@@ -12,6 +12,10 @@ import { QUERY_LIBRARIES, QUERY_POLICY } from "./query-policy.js";
 import { QUERY_PACKAGE_POLICY } from "./query-package-policy.js";
 import { SEALED_JOB_LINE_LIMIT } from "./query-packages.js";
 import { QUERY_STORAGE_SCRIPT } from "./query-storage.js";
+import {
+  STOCK_DIRECTORY_DENIALS,
+  STOCK_GIT_PROJECTION,
+} from "./query-stock-directory.js";
 import { BOOT_SEQUENCE_SCRIPT, nativePrelude } from "./process-facts/index.js";
 
 import {
@@ -443,9 +447,10 @@ function Invoke-Settlement {
   return @{ ok = $true; receipt = $receipt }
 }
 
-function Send-Unsettled([string]$Stage, [string]$Reason, $Code = $null) {
+function Send-Unsettled([string]$Stage, [string]$Reason, $Code = $null, $CloseStatus = $null) {
   $frame = [ordered]@{ type = 'unsettled'; stage = $Stage; reason = $Reason; resume = $S.resume }
   if ($null -ne $Code) { $frame['error'] = $Code }
+  if ($null -ne $CloseStatus) { $frame['closeStatus'] = $CloseStatus }
   Send-Frame $frame
   $State.code = 1
 }
@@ -453,7 +458,7 @@ function Send-Unsettled([string]$Stage, [string]$Reason, $Code = $null) {
 function Complete-Retirement([string]$Stage, [uint32]$Code) {
   $result = Invoke-Settlement
   if (-not $result.ok) {
-    $status = if ($Stage -ceq 'query-station-duplicate') { $Code } else { $null }
+    $status = if ($Stage -cin @('query-station-duplicate', 'query-stock-directory')) { $Code } else { $null }
     Send-Unsettled $Stage $result.reason $status
     return
   }
@@ -557,6 +562,7 @@ try {
     throw 'Request paths must be absolute.'
   }
   $Restriction = $null
+  $StockDirectory = $null
   $Packages = $null
   if ($fields -ccontains 'restriction') {
     $Restriction = $Request.restriction
@@ -567,6 +573,17 @@ try {
     if ($null -eq $PipeRequest -or $Restriction.profile.sid -cnotmatch '^S-1-15-2-(?:[0-9]{1,10}-){6}[0-9]{1,10}\z' -or
       $Restriction.control -isnot [bool] -or ($Restriction.control -and $null -eq $Restriction.decoy) -or
       @($Restriction.entries).Count -notin (1..256)) { throw 'Invalid restriction.' }
+    $stockGit = -not $Restriction.control -and [string]::Equals($Request.file,
+      ($Request.cwd.TrimEnd([char]92) + '\${STOCK_GIT_PROJECTION.replaceAll("/", "\\")}'), [StringComparison]::OrdinalIgnoreCase)
+    $stockFields = @($Restriction.PSObject.Properties.Name | Where-Object {
+      $_ -in @('stockDirectory', 'stockDirectoryRights')
+    })
+    if (($stockGit -and ($stockFields.Count -ne 1 -or $stockFields[0] -cne 'stockDirectory')) -or
+        (-not $stockGit -and $stockFields.Count -ne 0)) { throw 'Invalid stock directory restriction.' }
+    if ($stockGit) {
+      $StockDirectory = $Restriction.stockDirectory
+      if ($null -eq $StockDirectory) { throw 'Invalid stock directory.' }
+    }
     foreach ($leaf in @($Restriction.entries) + @($Restriction.profile.storage) + @($Restriction.decoy | Where-Object { $null -ne $_ })) {
       Assert-Text $leaf.path
       if ($leaf.path -cnotmatch '^[A-Za-z]:\\' -or $leaf.kind -cnotin @('directory', 'data', 'image') -or
@@ -574,6 +591,12 @@ try {
         $leaf.creationTime -cnotmatch '^[0-9]{1,19}\z' -or $leaf.links -cnotmatch '^[0-9]{1,10}\z') {
         throw 'Invalid projection entry.'
       }
+    }
+    if ($stockGit) {
+      Assert-Text $StockDirectory.path
+      if ($StockDirectory.path.Length -gt 32755 -or $StockDirectory.path -cnotmatch '^[A-Za-z]:\\' -or
+          $StockDirectory.volume -cnotmatch '^[0-9a-f]{16}\z' -or
+          $StockDirectory.fileId -cnotmatch '^[0-9a-f]{32}\z') { throw 'Invalid stock directory identity.' }
     }
   }
   $Environment = @($Request.env)
@@ -801,7 +824,7 @@ try {
       # Attempt Job retirement, but withhold the receipt while native
       # file-handle retirement is unproved.
       $null = Invoke-Settlement
-      Send-Unsettled $Policy.stage 'file-handle-close' $Policy.status
+      Send-Unsettled $Policy.stage 'file-handle-close' $Policy.status $Policy.fileCloseStatus
     } else {
       Complete-Retirement $Policy.stage $Policy.status
     }
@@ -822,6 +845,23 @@ try {
     $custodyFrame['policy'] = [ordered]@{
       mode = $mode; packageSid = $Restriction.profile.sid
       capability = 'registryRead'; optOutProof = $Policy.optOutProof
+    }
+  }
+  if ($null -ne $StockDirectory) {
+    $denied = @( ${STOCK_DIRECTORY_DENIALS.join(", ")} )
+    $listGrant = $Policy.stockDirectoryOutcome
+    if ($listGrant -cnotin @('verified-list-grant', 'all-denied')) {
+      Complete-Retirement 'query-stock-directory' 13
+      return
+    }
+    if ($listGrant -ceq 'all-denied') { $denied = @(1) + $denied }
+    $custodyFrame['stockDirectoryRights'] = [ordered]@{
+      volume = $StockDirectory.volume; fileId = $StockDirectory.fileId
+      generation = [ordered]@{
+        pid = $custodyFrame.pid; creationTime = $custodyFrame.creationTime
+        build = $custodyFrame.build; bootSequence = $custodyFrame.bootSequence
+      }
+      listGrant = $listGrant; denied = $denied
     }
   }
   Send-Frame $custodyFrame

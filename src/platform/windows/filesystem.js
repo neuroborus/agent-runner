@@ -354,6 +354,18 @@ async function openFilesystem(
       );
       return state.closing;
     };
+    async function proveProtectedImageSource(phase) {
+      assertOpen(state.closing !== null);
+      await host.request(
+        "verify-image-source",
+        { anchor: id },
+        {
+          timeout: phase?.(),
+          reply: "image-source-verified",
+          refusals: ["denied"],
+        },
+      );
+    }
     if (kind === "file") {
       const file = Object.freeze({
         stat,
@@ -363,16 +375,7 @@ async function openFilesystem(
           read(options, null, selected, checkpoint, phase),
         close,
         ...(create && { write }),
-        ...(queryScratch && {
-          async proveProtectedImageSource() {
-            assertOpen(state.closing !== null);
-            await host.request(
-              "verify-image-source",
-              { anchor: id },
-              { reply: "image-source-verified", refusals: ["denied"] },
-            );
-          },
-        }),
+        ...(queryScratch && { proveProtectedImageSource }),
       });
 
       async function write(bytes, checkpoint) {
@@ -512,11 +515,12 @@ async function openFilesystem(
       };
     }
 
-    function requestName(type, name) {
+    function requestName(type, name, phase) {
       return host.request(
         type,
         { parent: id, name },
         {
+          timeout: phase?.(),
           reply: "name-query",
           fields: ["status", "match", "observation"],
           refusals: ["changed", "query"],
@@ -527,6 +531,7 @@ async function openFilesystem(
 
     const directory = Object.freeze({
       stat,
+      ...(queryScratch && { proveProtectedImageSource }),
       async list() {
         const inventory = await listDirectory();
         const listing = Object.freeze({
@@ -566,10 +571,14 @@ async function openFilesystem(
           throw anchorError("changed");
         return Object.freeze({ stats, entry: Object.freeze(match) });
       },
-      async queryRoutingName(name) {
+      async queryRoutingName(name, phase) {
         assertOpen(state.closing !== null);
         assertComponent(name);
-        const { stats, match } = await requestName("query-routing-name", name);
+        const { stats, match } = await requestName(
+          "query-routing-name",
+          name,
+          phase,
+        );
         return Object.freeze({ stats, entry: Object.freeze(match) });
       },
       ...(queryScratch && {
