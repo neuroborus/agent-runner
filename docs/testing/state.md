@@ -338,14 +338,38 @@ state roots beneath it. The lab volume must support local NTFS transactions
 under that token. Preserve the shell's original settings.
 
 Run the three [literal direct selectors](native-acceptance.md#windows-private-state-acceptance).
-Require five, three and two passes respectively, with zero skips, a zero
-exit status for each invocation, and verified cleanup. The replay case
-interrupts the native host at the rename boundary and verifies that the
-previous canonical snapshot and the unresolved configuration intent survive. Record every named
-result, invocation exit and skip count, the full SHA and preflight evidence,
-native handle and child-process retirement, and fixture cleanup. The fixtures
-verify the original private root and bind each entry before removal. Check
-that the lab directory is empty and remove only the owned disposable root
-after retirement. If ownership or retirement is uncertain, retain the affected
-fixture and record the missing proof. Keep the prior 30-case Job receipt
-scoped to its own SHA and record this result separately.
+Require five, three and four passes respectively within the existing case
+limits, with zero selected skips and a zero exit status for each invocation.
+The unsafe root and file binding case covers protected file and directory
+publication, directory flush refusal and mutation authority. The four journal
+cases cover the following native obligations.
+
+- `Windows private state refuses buffered registration on journal flush failure`
+  checks initial journal and lease pins, flush refusal and recovery, and sealed
+  segment custody during append and partial-tail repair.
+- `Windows private state refuses live journal and snapshot substitutions`
+  checks equal-byte journal name substitution, an equivalent in-place journal
+  rewrite, and oversized snapshot drift after append, with recovery and
+  clearance of the synced registrations.
+- `Windows private state replays synced buffered registration after snapshot interruption`
+  interrupts the child's native host at snapshot replacement and checks cold
+  read-only observation, journal and snapshot name substitution, and exact
+  replay through a pinned journal.
+- `Windows private state certifies interrupted configuration refusal` checks
+  intent name and content substitution, blocked turn completion, and intent
+  survival through a separate native host interruption. Recovery pins the
+  intent at snapshot replacement and the journal during certified reuse,
+  then completes the turn.
+
+Record each named case's outcome and elapsed time, every invocation's exit
+status and skip count, the full SHA and preflight evidence, native handle and
+child-process retirement, and fixture cleanup. Record supplemental anchor
+results and repeat lease timings separately from the three exact selections.
+Distinguish an acceptance invocation interrupted before completion from a
+completed case that verified an injected native host interruption. Keep
+receipts private and external. The fixtures verify the original
+private root and bind each entry before removal. Check that the lab directory
+is empty and remove only the owned disposable root after retirement. If
+ownership or retirement is uncertain, retain the affected fixture and record
+the missing proof. Keep the prior 30-case Job receipt scoped to its own SHA
+and record this result separately.

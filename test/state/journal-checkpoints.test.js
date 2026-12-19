@@ -4478,14 +4478,11 @@ windowsPrivateStateTest(
     );
     assert.equal(native.flushAttempts(), 1);
     assert.deepEqual(await readFile(path), snapshot);
-    await store.recoverRun(created.lease);
-    await store.recordExecutionProcess(created.lease, null);
+    const recovered = await store.recoverRun(created.lease);
+    assert.equal(recovered.executionProcess?.pid, process.pid);
+    const cleared = await store.recordExecutionProcess(created.lease, null);
+    assert.equal(cleared.executionProcess, null);
 
-    const substitute = await store.writeRunArtifact(
-      created.lease,
-      "live-prefix.txt",
-      "fixture",
-    );
     const activeFixture = await store.writeRunArtifact(
       created.lease,
       "active-segment.txt",
@@ -4522,11 +4519,10 @@ windowsPrivateStateTest(
       },
     );
     afterAppend = assertSealed;
-    await store.recordExecutionProcess(created.lease, process.pid);
+    await store.transitionRun(created.lease, { counters: { rounds: 1 } });
     afterAppend = undefined;
     assert.equal(sealedChecks, 2);
     assert.equal(await readFile(sealed, "utf8"), history.slice(0, split));
-    await store.recordExecutionProcess(created.lease, null);
 
     const activePrefix = await readFile(journal, "utf8");
     const beforeRepair = await readFile(path);
@@ -4547,11 +4543,30 @@ windowsPrivateStateTest(
     assert.equal(await readFile(sealed, "utf8"), history.slice(0, split));
     assert.equal(await readFile(journal, "utf8"), activePrefix);
     assert.deepEqual(await readFile(path), beforeRepair);
+  },
+);
 
+windowsPrivateStateTest(
+  "Windows private state refuses live journal and snapshot substitutions",
+  async (t, native) => {
+    let afterAppend;
+    const { created, store } = await privateStateFixture(t, native, {
+      async onTransitionBoundary(phase) {
+        if (phase === "before-journal-directory-sync") await afterAppend?.();
+      },
+    });
+    const path = join(created.directoryPath, "state.json");
+    const journal = join(created.directoryPath, "events.jsonl");
+    const substitute = await store.writeRunArtifact(
+      created.lease,
+      "live-prefix.txt",
+      "fixture",
+    );
     const original = join(created.directoryPath, "live-prefix-original.txt");
     for (const rebind of [true, false]) {
       const before = await readFile(path);
       let written;
+      // Verification opens the publication witness after the synced append.
       native.beforeRequest(
         ({ type, name, access }) =>
           type === "state-open" &&
@@ -4573,6 +4588,11 @@ windowsPrivateStateTest(
               JSON.stringify({ ...rest, schemaVersion }) +
               "\n";
             assert.notEqual(changed, written);
+            assert.equal(
+              Buffer.byteLength(changed),
+              Buffer.byteLength(written),
+            );
+            assert.deepEqual(JSON.parse(changed.slice(end)), event);
             writeFileSync(journal, changed);
           }
         },
@@ -4589,14 +4609,17 @@ windowsPrivateStateTest(
         await rename(journal, substitute);
         await rename(original, journal);
       } else await writeFile(journal, written);
-      await store.recoverRun(created.lease);
-      await store.recordExecutionProcess(created.lease, null);
+      const recovered = await store.recoverRun(created.lease);
+      assert.equal(recovered.executionProcess?.pid, process.pid);
+      const cleared = await store.recordExecutionProcess(created.lease, null);
+      assert.equal(cleared.executionProcess, null);
     }
 
     await store.transitionRun(created.lease, {
       pipelineState: { payload: "x".repeat(8_192) },
     });
     const prior = await readFile(path, "utf8");
+    assert.ok(Buffer.byteLength(prior) > 8_192);
     const changed = prior.slice(0, -1) + " ";
     afterAppend = async () => {
       afterAppend = undefined;
@@ -4610,8 +4633,10 @@ windowsPrivateStateTest(
     );
     assert.equal(await readFile(path, "utf8"), changed);
     await writeFile(path, prior);
-    await store.recoverRun(created.lease);
-    await store.recordExecutionProcess(created.lease, null);
+    const recovered = await store.recoverRun(created.lease);
+    assert.equal(recovered.executionProcess?.pid, process.pid);
+    const cleared = await store.recordExecutionProcess(created.lease, null);
+    assert.equal(cleared.executionProcess, null);
   },
 );
 
@@ -4623,25 +4648,14 @@ windowsPrivateStateTest(
       native,
     );
     const { runId } = created.state;
-    const substituteJournal = await store.writeRunArtifact(
+    const substitute = await store.writeRunArtifact(
       created.lease,
-      "replay-prefix.txt",
-      "fixture",
-    );
-    const substituteIntent = await store.writeRunArtifact(
-      created.lease,
-      "intent-copy.txt",
-      "fixture",
-    );
-    const substituteState = await store.writeRunArtifact(
-      created.lease,
-      "state-copy.txt",
+      "replay-copy.txt",
       "fixture",
     );
     await created.lease.release();
     const snapshotPath = join(created.directoryPath, "state.json");
     const journalPath = join(created.directoryPath, "events.jsonl");
-    const intentPath = configurationRefusalIntentPath(created.directoryPath);
     const before = await readFile(snapshotPath);
     const writer = start("interrupt-registration");
     const pid = writer.child.pid;
@@ -4660,12 +4674,12 @@ windowsPrivateStateTest(
         if (phase === "replay-snapshot-prepared" && rebindJournal) {
           rebindJournal = false;
           await rename(journalPath, originalJournal);
-          await rename(substituteJournal, journalPath);
+          await rename(substitute, journalPath);
         }
         if (phase === "replay-snapshot-prepared" && rebindState) {
           rebindState = false;
           await rename(snapshotPath, `${snapshotPath}.saved`);
-          await rename(substituteState, snapshotPath);
+          await rename(substitute, snapshotPath);
         }
       },
     });
@@ -4686,18 +4700,18 @@ windowsPrivateStateTest(
     assert.deepEqual(await readFile(snapshotPath), before);
     const lease = await cold.acquireRunLease(runId);
     try {
-      await writeFile(substituteJournal, journal);
+      await writeFile(substitute, journal);
       rebindJournal = true;
       await assert.rejects(cold.recoverRun(lease), {
         code: "ERR_INVALID_EVENT_LOG",
       });
       assert.equal(rebindJournal, false);
       assert.deepEqual(await readFile(snapshotPath), before);
-      await rename(journalPath, substituteJournal);
+      await rename(journalPath, substitute);
       await rename(originalJournal, journalPath);
 
-      await writeFile(substituteState, before);
-      const substituteId = (await stat(substituteState, { bigint: true })).ino;
+      await writeFile(substitute, before);
+      const substituteId = (await stat(substitute, { bigint: true })).ino;
       rebindState = true;
       await assert.rejects(cold.recoverRun(lease), {
         code: "ERR_UNSAFE_STATE_FILE",
@@ -4708,7 +4722,7 @@ windowsPrivateStateTest(
         substituteId,
       );
       assert.deepEqual(await readFile(snapshotPath), before);
-      await rename(snapshotPath, substituteState);
+      await rename(snapshotPath, substitute);
       await rename(`${snapshotPath}.saved`, snapshotPath);
 
       let checkedPin = false;
@@ -4725,13 +4739,37 @@ windowsPrivateStateTest(
       assert.deepEqual(await cold.recoverRun(lease), observed);
       assert.equal(checkedPin, true);
       assert.deepEqual(
-        JSON.parse(await readFile(snapshotPath, "utf8")),
-        observed,
+        await readFile(snapshotPath),
+        Buffer.from(`${JSON.stringify(observed, null, 2)}\n`),
       );
       assert.deepEqual(await readFile(journalPath), journal);
       await cold.recordExecutionProcess(lease, null);
-      const turn = { role: "planner", phase: "clarify" };
-      await cold.startAgentTurn(lease, turn, {
+    } finally {
+      await lease.release();
+    }
+  },
+);
+
+windowsPrivateStateTest(
+  "Windows private state certifies interrupted configuration refusal",
+  async (t, native) => {
+    const { created, stateRoot, start, store } = await privateStateFixture(
+      t,
+      native,
+    );
+    const { runId } = created.state;
+    const { lease } = created;
+    const journalPath = join(created.directoryPath, "events.jsonl");
+    const intentPath = configurationRefusalIntentPath(created.directoryPath);
+    const originalIntent = join(created.directoryPath, "original-intent.txt");
+    const substituteIntent = await store.writeRunArtifact(
+      lease,
+      "intent-copy.txt",
+      "fixture",
+    );
+    const turn = { role: "planner", phase: "clarify" };
+    try {
+      await store.startAgentTurn(lease, turn, {
         activity: {
           actor: turn.role,
           phase: turn.phase,
@@ -4740,12 +4778,8 @@ windowsPrivateStateTest(
         },
       });
       for (const rebind of [true, false]) {
-        const binding = await cold.beginConfigurationGuard(lease, turn);
+        const binding = await store.beginConfigurationGuard(lease, turn);
         const savedIntent = await readFile(intentPath, "utf8");
-        const originalIntent = join(
-          created.directoryPath,
-          "original-intent.txt",
-        );
         const changedIntent = rebind
           ? savedIntent
           : savedIntent.replace('"checking":true', '"checking":null');
@@ -4763,11 +4797,11 @@ windowsPrivateStateTest(
             }
           },
         );
-        await assert.rejects(cold.finishConfigurationGuard(lease, binding), {
+        await assert.rejects(store.finishConfigurationGuard(lease, binding), {
           code: "ERR_UNSAFE_STATE_FILE",
         });
         assert.equal(await readFile(intentPath, "utf8"), changedIntent);
-        await assert.rejects(cold.finishAgentTurn(lease, turn), {
+        await assert.rejects(store.finishAgentTurn(lease, turn), {
           code: "ERR_EXECUTION_RECEIPT_UNPUBLISHED",
         });
         if (rebind) {
@@ -4819,7 +4853,7 @@ windowsPrivateStateTest(
         ({ type, name }) =>
           type === "state-remove" && name === basename(intentPath),
         () => {
-          assert.throws(() => renameSync(journalPath, originalJournal), {
+          assert.throws(() => renameSync(journalPath, `${journalPath}.saved`), {
             code: /^(?:EPERM|EACCES|EBUSY)$/u,
           });
           refusalPinned = true;
@@ -4831,7 +4865,8 @@ windowsPrivateStateTest(
       );
       assert.equal(refusalPinned, true);
       assert.deepEqual(await readFile(journalPath), certifiedJournal);
-      await reopened.finishAgentTurn(continuation, activeTurn);
+      const finished = await reopened.finishAgentTurn(continuation, activeTurn);
+      assert.equal(finished.activeTurn, null);
     } finally {
       await continuation.release();
     }

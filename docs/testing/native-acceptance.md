@@ -429,7 +429,7 @@ Follow the [private-state preflight, fixture and receipt procedure](state.md#win
 ```powershell
 node --test --test-reporter=spec --test-name-pattern='^(?:Windows anchors allow the root and descendants|Windows anchors refuse aliases|Windows anchors refuse reparse points without following them|Windows anchors detect a rebound name|Windows anchors retire their handles)$' test/platform/windows-filesystem.test.js
 node --test --test-reporter=spec --test-name-pattern='^(?:Windows private state grants exactly one durable execution lease|Windows private state retains unacknowledged lease publication across reopen|Windows private state refuses unsafe root and file bindings)$' test/state/safety.test.js
-node --test --test-reporter=spec --test-name-pattern='^(?:Windows private state refuses buffered registration on journal flush failure|Windows private state replays synced buffered registration after snapshot interruption)$' test/state/journal-checkpoints.test.js
+node --test --test-reporter=spec --test-name-pattern='^(?:Windows private state refuses buffered registration on journal flush failure|Windows private state refuses live journal and snapshot substitutions|Windows private state replays synced buffered registration after snapshot interruption|Windows private state certifies interrupted configuration refusal)$' test/state/journal-checkpoints.test.js
 ```
 
 ## Live providers
