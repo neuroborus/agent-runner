@@ -15,12 +15,13 @@ import {
 } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, win32 } from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import test from "node:test";
 
 import { ownershipDiagnosticFrom } from "../../src/platform/ownership-diagnostic.js";
 import { openWindowsQueryFilesystem } from "../../src/platform/windows/filesystem.js";
+import { HOST_SCRIPT } from "../../src/platform/windows/job-host.js";
 import {
   launchJobProcess,
   provedNoJobPayload,
@@ -52,6 +53,7 @@ import {
   packageNameDigest,
 } from "../../src/platform/windows/query-packages.js";
 import { removeQueryScratch } from "../../src/platform/windows/query-scratch.js";
+import { STOCK_GIT_PROJECTION } from "../../src/platform/windows/query-stock-directory.js";
 import {
   APP_CONTAINER_KEY,
   QUERY_STORAGE_SCRIPT,
@@ -1621,6 +1623,13 @@ test("sealed station reply loss and native refusal preserve checked retirement",
       for (const stream of Object.values(job.streams)) stream.destroy();
     }
   }
+});
+
+test("the Job host renders the stock Git path predicate as PowerShell", () => {
+  const suffix = win32.join("\\", STOCK_GIT_PROJECTION);
+  const predicate = `$stockGit = -not $Restriction.control -and [string]::Equals($Request.file,
+      ($Request.cwd.TrimEnd([char]92) + '${suffix}'), [StringComparison]::OrdinalIgnoreCase)`;
+  assert.ok(HOST_SCRIPT.includes(predicate), `Missing predicate: ${predicate}`);
 });
 
 test("stock Git config bindings replay held names and the first missing component", async () => {

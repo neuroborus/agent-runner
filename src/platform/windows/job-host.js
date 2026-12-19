@@ -80,6 +80,7 @@ export const MAX_JOB_MEMBERS = 64;
 // frame, and a failed wait retires the job at stage `wait`. Exactly one
 // terminal frame precedes a deliberate exit.
 function createJobHostScript() {
+  const stockGitSuffix = `\\${STOCK_GIT_PROJECTION.replaceAll("/", "\\")}`;
   return String.raw`
 param($Reader, $Writer, $Encoding, $State)
 Set-StrictMode -Version 2.0
@@ -574,7 +575,7 @@ try {
       $Restriction.control -isnot [bool] -or ($Restriction.control -and $null -eq $Restriction.decoy) -or
       @($Restriction.entries).Count -notin (1..256)) { throw 'Invalid restriction.' }
     $stockGit = -not $Restriction.control -and [string]::Equals($Request.file,
-      ($Request.cwd.TrimEnd([char]92) + '\${STOCK_GIT_PROJECTION.replaceAll("/", "\\")}'), [StringComparison]::OrdinalIgnoreCase)
+      ($Request.cwd.TrimEnd([char]92) + '${stockGitSuffix}'), [StringComparison]::OrdinalIgnoreCase)
     $stockFields = @($Restriction.PSObject.Properties.Name | Where-Object {
       $_ -in @('stockDirectory', 'stockDirectoryRights')
     })
