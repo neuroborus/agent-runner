@@ -152,7 +152,7 @@ function Test-StateDirectoryAccess($Entry) {
   $opened = Open-Native $Entry '' 0x1201ff $ShareAll ($OpenOptions -bor 1)
   if ($null -eq $opened.handle) { return $false }
   try {
-    $observed = Get-Observation $opened.handle
+    $observed = Get-Observation $opened.handle -BindingOnly
     return ((Test-Identity $Entry $observed) -and $observed.creationTime -ceq $Entry.creationTime)
   } finally { Close-Native $opened.handle }
 }
@@ -174,9 +174,9 @@ function Test-NoDirectoryStreams([IntPtr]$Handle) {
 }
 
 function Test-StateEntry($Entry, [bool]$Private) {
-  $observed = Get-HeldObservation $Entry
+  $observed = Get-HeldObservation $Entry -BindingOnly
   if ($null -eq $observed -or $observed.creationTime -cne $Entry.creationTime -or
-      -not (Test-NameBinding $Entry $Entry.name) -or -not (Test-StateSecurity $Entry $Private)) {
+      -not (Test-NameBinding $Entry $Entry.name -BindingOnly) -or -not (Test-StateSecurity $Entry $Private)) {
     return $false
   }
   if (-not $Private) { return $true }

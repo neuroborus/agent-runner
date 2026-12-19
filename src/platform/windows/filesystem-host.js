@@ -796,9 +796,9 @@ function Get-Kind([uint32]$Attributes) {
   return 'file'
 }
 
-# Queries FileBasicInfo, FileStandardInfo and FileIdInfo and returns the
-# identity fields with the observation's wire JSON.
-function Get-Observation([IntPtr]$Handle) {
+# Queries FileBasicInfo, FileStandardInfo and FileIdInfo. Private state guards
+# can request binding fields without constructing the wire JSON.
+function Get-Observation([IntPtr]$Handle, [switch]$BindingOnly) {
   $buffer = $Marshal::AllocHGlobal($Sizes.BasicInfo + $Sizes.StandardInfo + $Sizes.IdInfo)
   try {
     $basic = $buffer
@@ -814,6 +814,12 @@ function Get-Observation([IntPtr]$Handle) {
     $links = (Read-UInt32 $standard 16).ToString($Invariant)
     $size = $Marshal::ReadInt64($standard, 8)
     $creationTime = Format-Count ($Marshal::ReadInt64($basic, 0))
+    if ($BindingOnly) {
+      # Preserve the wire path's signed-field checks before comparing bindings.
+      if ($size -lt 0 -or $Marshal::ReadInt64($basic, 16) -lt 0 -or
+          $Marshal::ReadInt64($basic, 24) -lt 0) { throw 'Negative file information.' }
+      return @{ kind = $kind; volume = $volume; fileId = $fileId; links = $links; creationTime = $creationTime }
+    }
     $json = '{"kind":"' + $kind + '","volume":"' + $volume + '","fileId":"' + $fileId +
       '","links":"' + $links + '","size":"' + (Format-Count $size) +
       '","creationTime":"' + $creationTime +
@@ -1063,8 +1069,8 @@ function Send-Metadata($Request) {
   Send-Line ('{"id":' + [string]$Request['id'] + ',"type":"metadata","observation":' + $observation + '}')
 }
 
-function Get-HeldObservation($Entry) {
-  $observation = Get-Observation $Entry.handle
+function Get-HeldObservation($Entry, [switch]$BindingOnly) {
+  $observation = Get-Observation $Entry.handle -BindingOnly:$BindingOnly
   if (-not (Test-Identity $Entry $observation) -or -not (Test-FinalPath $Entry.handle $Entry.path)) {
     return $null
   }
@@ -1329,10 +1335,10 @@ function Send-ControlComparison($Request) {
 
 ${DIRECTORY_NAME_QUERY_SCRIPT}
 
-function Test-NameBinding($Entry, [string]$Name) {
+function Test-NameBinding($Entry, [string]$Name, [switch]$BindingOnly) {
   $opened = Open-Native $Entry.parent $Name $ProbeAccess $ShareAll $ProbeOptions
   if ($null -eq $opened.handle) { return $false }
-  try { return (Test-Identity $Entry (Get-Observation $opened.handle)) }
+  try { return (Test-Identity $Entry (Get-Observation $opened.handle -BindingOnly:$BindingOnly)) }
   finally { Close-Native $opened.handle }
 }
 
