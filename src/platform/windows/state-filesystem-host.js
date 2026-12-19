@@ -129,7 +129,7 @@ function Test-StateSecurity($Entry, [bool]$Private) {
         # and inherit-only entries. Effective owner access is checked below.
         if ($sid -cne $account -or $ace.AceQualifier -ne 'AccessAllowed' -or $ace.IsInherited) { return $false }
       } elseif ($ace.AceQualifier -eq 'AccessAllowed' -and
-          ($ace.AceFlags -band [Security.AccessControl.AceFlags]::InheritOnly) -eq 0 -and
+          ([int]$ace.AceFlags -band [int][Security.AccessControl.AceFlags]::InheritOnly) -eq 0 -and
           ($ace.AccessMask -band 0x500d0150) -ne 0 -and
           $sid -cne $account -and $sid -cnotin $TrustedAncestors) {
         # Includes DELETE_CHILD, so a private leaf DACL alone is insufficient.
@@ -408,7 +408,8 @@ function Set-StateName($Request) {
 ${STATE_REPLACEMENT_SCRIPT}
 
 function Sync-StateDirectory($Entry) {
-  $opened = Open-Native $Entry '' 0x40100000 $ShareAll ($OpenOptions -bor 1)
+  # Include FILE_READ_ATTRIBUTES to verify the reopened directory before flushing.
+  $opened = Open-Native $Entry '' 0x40100080 $ShareAll ($OpenOptions -bor 1)
   if ($null -eq $opened.handle) { return $false }
   try {
     return ((Test-Identity $Entry (Get-Observation $opened.handle)) -and
