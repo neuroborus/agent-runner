@@ -108,7 +108,8 @@ function storageDriver(fs, rootPath, root, rootIdentity) {
   const directories = new Map([[rootPath, Promise.resolve(root)]]);
   const protectedFiles = new WeakMap();
 
-  async function directory(path) {
+  // Operations consuming a held directory verify its chain in the host.
+  async function heldDirectory(path) {
     if (!directories.has(path)) {
       const fromRoot = relative(rootPath, path);
       if (
@@ -117,7 +118,7 @@ function storageDriver(fs, rootPath, root, rootIdentity) {
         fromRoot.split(sep).includes("..")
       )
         throw storageError({ code: "ERR_WINDOWS_FILESYSTEM_ANCHOR" }, true);
-      const pending = directory(dirname(path)).then((parent) =>
+      const pending = heldDirectory(dirname(path)).then((parent) =>
         parent.openState(basename(path), "directory"),
       );
       directories.set(path, pending);
@@ -125,7 +126,11 @@ function storageDriver(fs, rootPath, root, rootIdentity) {
         if (directories.get(path) === pending) directories.delete(path);
       });
     }
-    const anchor = await directories.get(path);
+    return directories.get(path);
+  }
+
+  async function inspectDirectory(path) {
+    const anchor = await heldDirectory(path);
     await anchor.verifyState();
     return anchor;
   }
@@ -139,7 +144,7 @@ function storageDriver(fs, rootPath, root, rootIdentity) {
       observe = false,
     } = {},
   ) {
-    const parent = await directory(dirname(path));
+    const parent = await heldDirectory(dirname(path));
     const name = basename(path);
     let anchor;
     if (!exclusive) {
@@ -147,8 +152,8 @@ function storageDriver(fs, rootPath, root, rootIdentity) {
         const open = () => parent.openState(name, "file", { access });
         anchor = observe ? await open() : await retrySharing(open);
       } catch (cause) {
-        // Only a refusal from the exact leaf open counts as publication
-        // contention. Failures while binding its directory remain unsafe.
+        // The host refuses an unsafe parent as changed before opening the
+        // leaf. Only contention from that leaf open is retryable here.
         if (observe && ["sharing", "retiring"].includes(cause?.reason)) {
           throw Object.assign(storageError(cause), {
             code: "ERR_STATE_NAME_BUSY",
@@ -187,13 +192,13 @@ function storageDriver(fs, rootPath, root, rootIdentity) {
     binding: guarded(
       async (path) => ({
         root: rootIdentity,
-        directory: identity(await (await directory(path)).stat()),
+        directory: identity(await (await heldDirectory(path)).stat()),
       }),
       true,
     ),
-    inspectDirectory: guarded(directory, true),
+    inspectDirectory: guarded(inspectDirectory, true),
     mkdir: guarded(async (path, { allowExisting = false } = {}) => {
-      const parent = await directory(dirname(path));
+      const parent = await heldDirectory(dirname(path));
       let anchor;
       try {
         anchor = await parent.openState(basename(path), "directory", {
@@ -201,7 +206,7 @@ function storageDriver(fs, rootPath, root, rootIdentity) {
         });
       } catch (cause) {
         if (!allowExisting || cause?.reason !== "exists") throw cause;
-        await directory(path);
+        await inspectDirectory(path);
         // A prior attempt may have created the name without syncing it.
         await parent.syncState();
         return;
@@ -211,11 +216,11 @@ function storageDriver(fs, rootPath, root, rootIdentity) {
       await durable;
     }, true),
     statDirectory: guarded(
-      async (path) => (await directory(path)).stat(),
+      async (path) => (await heldDirectory(path)).stat(),
       true,
     ),
     readdir: guarded(async (path) => {
-      const anchor = await directory(path);
+      const anchor = await inspectDirectory(path);
       const { entries } = await anchor.list();
       await anchor.verifyState();
       return entries.map(({ name }) => name);
@@ -245,9 +250,11 @@ function storageDriver(fs, rootPath, root, rootIdentity) {
       protectedFiles.set(handle, anchor);
       return handle;
     }),
-    syncDirectory: guarded(async (path) => (await directory(path)).syncState()),
+    syncDirectory: guarded(async (path) =>
+      (await heldDirectory(path)).syncState(),
+    ),
     syncAncestry: guarded(async (path) =>
-      (await directory(path)).syncState(true),
+      (await heldDirectory(path)).syncState(true),
     ),
     withPublishedFile: guarded(async (path, expected, proof, operation) => {
       const anchor = await openFileAnchor(path, { access: "verify" });
@@ -272,7 +279,7 @@ function storageDriver(fs, rootPath, root, rootIdentity) {
       ) => {
         if (destination !== undefined && dirname(destination) !== dirname(path))
           throw storageError({ code: "ERR_WINDOWS_FILESYSTEM_ANCHOR" });
-        const parent = await directory(dirname(path));
+        const parent = await heldDirectory(dirname(path));
         // The native mutation binds the original identity before checking
         // contents or applying any disposition.
         const prepared =
