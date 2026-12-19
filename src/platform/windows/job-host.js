@@ -15,7 +15,9 @@ import { QUERY_STORAGE_SCRIPT } from "./query-storage.js";
 import {
   STOCK_DIRECTORY_DENIALS,
   STOCK_GIT_PROJECTION,
+  STOCK_DLL_PROJECTION,
 } from "./query-stock-directory.js";
+import { STOCK_SEAL_SECURITY_SCRIPT } from "./query-stock-seal-security.js";
 import { BOOT_SEQUENCE_SCRIPT, nativePrelude } from "./process-facts/index.js";
 
 import {
@@ -81,6 +83,7 @@ export const MAX_JOB_MEMBERS = 64;
 // terminal frame precedes a deliberate exit.
 function createJobHostScript() {
   const stockGitSuffix = `\\${STOCK_GIT_PROJECTION.replaceAll("/", "\\")}`;
+  const stockDllSuffix = `\\${STOCK_DLL_PROJECTION.replaceAll("/", "\\")}`;
   return String.raw`
 param($Reader, $Writer, $Encoding, $State)
 Set-StrictMode -Version 2.0
@@ -123,6 +126,16 @@ ${nativePrelude({
 })}
 ${BOOT_SEQUENCE_SCRIPT}
 ${PROJECTION_BINDING_SCRIPT}
+${STOCK_SEAL_SECURITY_SCRIPT}
+
+function Close-StockProjectionProbe([IntPtr]$Handle) {
+  try { $closed = Invoke-Native CloseHandle $Handle }
+  catch { $closed = @(0, 6) }
+  if ($closed[0] -eq 0) {
+    $Policy.fileCloseUnproved = $true
+    $Policy.fileCloseStatus = if ($closed[1] -eq 0) { [uint32]6 } else { $closed[1] }
+  }
+}
 
 # Restriction has no write grants, and OWNER RIGHTS suppresses the implicit
 # WRITE_DAC grant if the restricted process has the same user as the owner.
@@ -136,6 +149,24 @@ function Protect-Projection($Restriction) {
     $access = [Security.AccessControl.FileSystemRights]::Read
     if ($directory -or $leaf.kind -ceq 'image') {
       $access = [Security.AccessControl.FileSystemRights]::ReadAndExecute
+    }
+    if ($null -ne $StockDll -and [object]::ReferenceEquals($leaf, $StockDll)) {
+      $opened = Open-BoundProjectionEntry $leaf 0x20080 -CloseRejected {
+        param($Handle)
+        Close-StockProjectionProbe $Handle
+      }
+      if ($opened[0] -eq $Zero) {
+        if ($opened[1] -ne 0) { return [uint32]$opened[1] }
+        return [uint32]13
+      }
+      $status = [uint32]0
+      try {
+        if (-not (Test-StockSealSecurity $opened[0] (New-StockSealSecurity $Restriction.sid))) {
+          $status = [uint32]13
+        }
+      } finally { Close-StockProjectionProbe $opened[0] }
+      if ($status -ne 0 -or $Policy.fileCloseUnproved) { return $status }
+      continue
     }
     $security = if ($directory) { [Security.AccessControl.DirectorySecurity]::new() }
       else { [Security.AccessControl.FileSecurity]::new() }
@@ -564,6 +595,7 @@ try {
   }
   $Restriction = $null
   $StockDirectory = $null
+  $StockDll = $null
   $Packages = $null
   if ($fields -ccontains 'restriction') {
     $Restriction = $Request.restriction
@@ -583,6 +615,14 @@ try {
         (-not $stockGit -and $stockFields.Count -ne 0)) { throw 'Invalid stock directory restriction.' }
     if ($stockGit) {
       $StockDirectory = $Restriction.stockDirectory
+      $dllPath = $Request.cwd.TrimEnd([char]92) + '${stockDllSuffix}'
+      foreach ($entry in $Restriction.entries) {
+        if (-not [string]::Equals($entry.path, $dllPath, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        if ($null -ne $StockDll -or $entry.kind -cne 'image' -or $entry.links -cne '1') {
+          throw 'Invalid stock seal binding.'
+        }
+        $StockDll = $entry
+      }
       if ($null -eq $StockDirectory) { throw 'Invalid stock directory.' }
     }
     foreach ($leaf in @($Restriction.entries) + @($Restriction.profile.storage) + @($Restriction.decoy | Where-Object { $null -ne $_ })) {
@@ -798,6 +838,10 @@ try {
     } else {
       try { $aclError = Protect-QueryProjection }
       catch { $aclError = 31 } # ERROR_GEN_FAILURE when no native status is available.
+      if ($Policy.fileCloseUnproved) {
+        Send-Unsettled 'query-stock-seal-security' 'file-handle-close' $aclError $Policy.fileCloseStatus
+        return
+      }
       if ($aclError -ne 0) { Send-Refused 'create' $aclError; return }
       $call = Start-QueryProcess $strings
     }

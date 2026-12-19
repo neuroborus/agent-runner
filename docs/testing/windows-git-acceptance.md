@@ -80,6 +80,28 @@ Keep the run paused after recording the focused receipt. Interactive
 qualification remains pending while the separate `CreateProcessW` error 5
 issue `9dc684d4` persists.
 
+## Stock projection continuity
+
+Run the focused seal case from the clean reviewed SHA after the selected
+commit's deferred pause settles. Use the same disposable standard-account
+Windows x64 NTFS Session 0 fixture and stock Git version as above.
+
+```powershell
+node --test --test-reporter=spec --test-name-pattern='^Windows Git verifies continuity of the projected stock DLL$' test/git/repository-safety.test.js
+```
+
+Record the focused result separately from the four unchanged stock acceptance
+cases. At the seal milestone the focused case requires a restored reparse
+change to be refused by the bound entry's attribute notification. The released
+trial requires normal packed-query output and sole-member retirement, a
+paired access-time and change-time transition on the original reader, an
+exact strict refusal on that reader, and independent length, EOF and digest
+readback while the seal remains held. A native refusal at any earlier stage
+or missing evidence leaves the timestamp acceptance step paused. Record the
+exact gap, the byte-identical original journal comparison, and verified Job,
+handle, profile and fixture retirement. Retain resources when retirement is
+unproved.
+
 ## Confined HEAD queries
 
 For a polishing delivery, complete independent candidate review and terminal

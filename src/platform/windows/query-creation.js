@@ -40,6 +40,12 @@ function Write-Scratch($Request) {
   if ($bytes.Length -eq 0 -or $bytes.Length -gt $ReadChunk -or
       -not (Test-Same ([Convert]::ToBase64String($bytes)) $data)) { throw 'Invalid projection chunk.' }
   if (-not $entry.scratch) { Send-Refusal $id 'denied'; return }
+  if ([object]::ReferenceEquals($StockSeal.writer, $entry) -and
+      -not (Test-StockSealSecurity $entry.handle $StockSeal.security)) {
+    Set-StockSealFailure 'query-stock-seal-security' 13
+    Send-StockSealRefusal $id
+    return
+  }
   $observed = Get-HeldObservation $entry
   if ($null -eq $observed -or $observed.links -cne '1' -or
       -not (Test-NameBinding $entry $entry.name)) { Send-Refusal $id 'changed'; return }

@@ -17,6 +17,7 @@ export function queryEntryBinding({ path, kind, stat }) {
 
 // Returns a verified handle and zero, or a zero handle and the native status.
 // Structural mismatches throw. Only the verified handle may be used.
+// A caller that needs checked closure supplies cleanup for a rejected handle.
 export const PROJECTION_BINDING_SCRIPT = String.raw`
 # Checks the path and FILE_ID_INFO on the original handle without needing a
 # second open or adding FILE_READ_ATTRIBUTES to the requested access mask.
@@ -43,7 +44,8 @@ function Test-QueryEntryIdentity($handle, $entry, $buffer, [string]$expected, [u
   return ,@($true, [uint32]0)
 }
 
-function Open-BoundProjectionEntry($entry, [uint32]$access, [uint32]$share = 3, [string]$nativePath = '') {
+function Open-BoundProjectionEntry($entry, [uint32]$access, [uint32]$share = 3, [string]$nativePath = '',
+    [scriptblock]$CloseRejected) {
   $expected = '\\?\' + $entry.path
   $finalMode = 0
   $openPath = $expected
@@ -82,8 +84,14 @@ function Open-BoundProjectionEntry($entry, [uint32]$access, [uint32]$share = 3, 
     $verified = $true
     return ,@($handle, [uint32]0)
   } finally {
-    if (-not $verified) { Close-Native $handle }
-    if ($buffer -ne $Zero) { $Marshal::FreeHGlobal($buffer) }
+    try {
+      if (-not $verified) {
+        if ($null -eq $CloseRejected) { Close-Native $handle }
+        else { $null = & $CloseRejected $handle }
+      }
+    } finally {
+      if ($buffer -ne $Zero) { $Marshal::FreeHGlobal($buffer) }
+    }
   }
 }
 `.trim();

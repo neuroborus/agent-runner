@@ -66,6 +66,7 @@ const QUERY_FILE_DENIAL_STAGES = new Set([
   "query-shared-file",
   "query-shared-child",
   "query-stock-directory",
+  "query-stock-seal-rights",
   "query-live-config",
   "query-live-input",
 ]);
@@ -1146,18 +1147,22 @@ function superviseHost(
       return acceptRetirement(frame, frame.retirement, false);
     }
     if (frame.type === "unsettled") {
+      const stockSealClose = frame.stage === "query-stock-seal-security";
       if (
         request.restriction !== undefined &&
-        (frame.stage === "query-revert-token" ||
+        (stockSealClose ||
+          frame.stage === "query-revert-token" ||
           (QUERY_FILE_DENIAL_STAGES.has(frame.stage) &&
             frame.reason === "file-handle-close"))
       ) {
         const fields = ["type", "stage", "reason", "resume", "error"];
-        const stockClose = frame.stage === "query-stock-directory";
+        const stockClose =
+          stockSealClose || frame.stage === "query-stock-directory";
         if (
           !exact(frame, stockClose ? [...fields, "closeStatus"] : fields) ||
           (stockClose &&
             (request.restriction.stockDirectory === undefined ||
+              frame.reason !== "file-handle-close" ||
               !isUint32(frame.closeStatus) ||
               frame.closeStatus === 0)) ||
           (frame.stage === "query-revert-token" &&

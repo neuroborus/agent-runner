@@ -53,7 +53,10 @@ import {
   packageNameDigest,
 } from "../../src/platform/windows/query-packages.js";
 import { removeQueryScratch } from "../../src/platform/windows/query-scratch.js";
-import { STOCK_GIT_PROJECTION } from "../../src/platform/windows/query-stock-directory.js";
+import {
+  STOCK_DLL_PROJECTION,
+  STOCK_GIT_PROJECTION,
+} from "../../src/platform/windows/query-stock-directory.js";
 import {
   APP_CONTAINER_KEY,
   QUERY_STORAGE_SCRIPT,
@@ -653,6 +656,54 @@ test("a prelaunch package refusal skips the post-query sweep and retains cleanup
     },
   );
   assert.equal(verifications, 1);
+});
+
+test("stock projection fences and closes its reader after a strict verification refusal", async () => {
+  const calls = [];
+  const refusal = new Error("Synthetic strict DLL refusal.");
+  const fence = Object.assign(new Error("Synthetic fence refusal."), {
+    stage: "query-stock-seal-fence",
+    nativeStatus: 1168,
+  });
+  await assert.rejects(
+    withQueryProjection(
+      {
+        session: {
+          async verify({ afterQuery = false } = {}) {
+            calls.push(afterQuery ? "readback" : "prelaunch");
+            if (afterQuery) throw refusal;
+          },
+          async finishStockSeal() {
+            calls.push("fence");
+            throw fence;
+          },
+          async close() {
+            calls.push("close");
+          },
+        },
+        entries: [],
+        custody: { uncertain: false },
+        verifyInputs: () => assert.fail("Strict readback refused."),
+        retireProfile: () => calls.push("retire profile"),
+      },
+      async () => async () => {
+        calls.push("retire Job");
+        return Buffer.from("withheld");
+      },
+    ),
+    (error) =>
+      error === refusal &&
+      error.stockSealFailure?.stage === fence.stage &&
+      error.stockSealFailure.nativeStatus === fence.nativeStatus,
+  );
+  assert.deepEqual(calls, [
+    "prelaunch",
+    "retire Job",
+    "readback",
+    "fence",
+    "close",
+    "retire profile",
+  ]);
 });
 
 test("post-query listing diagnostics preserve primary exit and timeout refusals", async () => {
@@ -1630,6 +1681,12 @@ test("the Job host renders the stock Git path predicate as PowerShell", () => {
   const predicate = `$stockGit = -not $Restriction.control -and [string]::Equals($Request.file,
       ($Request.cwd.TrimEnd([char]92) + '${suffix}'), [StringComparison]::OrdinalIgnoreCase)`;
   assert.ok(HOST_SCRIPT.includes(predicate), `Missing predicate: ${predicate}`);
+  const dll = win32.join("\\", STOCK_DLL_PROJECTION);
+  assert.ok(
+    HOST_SCRIPT.includes(
+      `$dllPath = $Request.cwd.TrimEnd([char]92) + '${dll}'`,
+    ),
+  );
 });
 
 test("stock Git config bindings replay held names and the first missing component", async () => {
@@ -1944,15 +2001,16 @@ test("sealed query custody retains inputs after authorization without a native r
     ),
   });
 
-  for (const [stage, reason] of [
-    ["query-revert-token", "impersonation"],
-    ["query-shared-child", "file-handle-close"],
-    ["query-stock-directory", "file-handle-close"],
-    ["query-stock-directory", "deadline"],
+  for (const [stage, reason, nativeStatus, closeStatus] of [
+    ["query-revert-token", "impersonation", 5],
+    ["query-shared-child", "file-handle-close", 5],
+    ["query-stock-directory", "file-handle-close", 13, 6],
+    ["query-stock-directory", "deadline", 13],
+    ["query-stock-seal-security", "file-handle-close", 0, 6],
   ]) {
-    const stock = stage === "query-stock-directory";
-    const closeStatus = stock && reason === "file-handle-close" ? 6 : undefined;
-    const nativeStatus = stock ? 13 : 5;
+    const stock =
+      stage === "query-stock-directory" ||
+      stage === "query-stock-seal-security";
     const unsettledCustody = { uncertain: false };
     await assert.rejects(
       runJob(
@@ -1996,10 +2054,14 @@ test("sealed query custody retains inputs after authorization without a native r
     assert.equal(unsettledCustody.receipt, undefined);
   }
 
-  for (const [stock, reason, error] of [
-    [true, "deadline", undefined],
-    [true, "unknown", 13],
-    [false, "deadline", 13],
+  for (const [stock, stage, reason, error, closeStatus] of [
+    [true, "query-stock-directory", "deadline", undefined],
+    [true, "query-stock-directory", "unknown", 13],
+    [false, "query-stock-directory", "deadline", 13],
+    [false, "query-stock-seal-security", "file-handle-close", 13, 6],
+    [true, "query-stock-seal-security", "file-handle-close", 13],
+    [true, "query-stock-seal-security", "file-handle-close", 13, 0],
+    [true, "query-stock-seal-security", "deadline", 13, 6],
   ]) {
     await assert.rejects(
       makeLaunch(
@@ -2007,10 +2069,11 @@ test("sealed query custody retains inputs after authorization without a native r
           finish(
             line({
               type: "unsettled",
-              stage: "query-stock-directory",
+              stage,
               reason,
               resume: "not-attempted",
               error,
+              ...(closeStatus === undefined ? {} : { closeStatus }),
             }),
             { code: 1 },
           ),

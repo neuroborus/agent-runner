@@ -1,3 +1,4 @@
+import { STOCK_DLL_DENIALS } from "./query-stock-directory.js";
 export const APP_CONTAINER_KEY = String.raw`Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer`;
 
 export const QUERY_STORAGE_SCRIPT = String.raw`
@@ -104,6 +105,11 @@ function Test-QueryStorage($Token) {
       }
       if ($null -ne $StockDirectory -and
           -not (Test-StockDirectoryDenials $StockDirectory)) { return $false }
+      if ($null -ne $StockDll) {
+        $Policy.stage = 'query-stock-seal-rights'
+        $rights = [uint32[]]@(${STOCK_DLL_DENIALS.join(", ")})
+        if (-not (Test-QueryFileDenials ('\??\' + $StockDll.path) $Methods.NtOpenFile.DeclaringType $false $rights)) { return $false }
+      }
       if ($null -ne $Restriction.sharedProbe) {
         $Policy.stage = 'query-shared-child'
         # The opt-in fixture control proves FILE_READ_DATA on its child.

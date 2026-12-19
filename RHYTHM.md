@@ -7,6 +7,14 @@ remain in the owning documentation.
 
 ## 2026-12-19
 
+- **Seal the manifest-selected stock Git DLL from exclusive creation.**
+  Arm NTFS route and link watches before creating the DLL with its final
+  owner and protected DACL. After checked writer closure, pin the same
+  object with a read/execute handle through Job retirement and fenced
+  readback. The strict timestamp comparison remains in force pending
+  native continuity evidence.
+  [Windows sealed queries](docs/architecture/windows-sealed-queries.md)
+
 - **Stock Git queries bind the installation directory's exact list grant.**
   The suspended LPAC probe accepts listing access only on the held protected
   stock directory, with path and identity readback and checked closure. The

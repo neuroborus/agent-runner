@@ -24,6 +24,13 @@ import {
 } from "./query-package-guards.js";
 import { PACKAGE_BATCH_SCRIPT } from "./query-package-batch.js";
 import { PACKAGE_SLICE_MS } from "./query-packages.js";
+import { STOCK_DLL_NAME } from "./query-stock-directory.js";
+import { STOCK_SEAL_SCRIPT } from "./query-stock-seal.js";
+import {
+  STOCK_SEAL_FIXTURE_SCRIPT,
+  STOCK_SEAL_FIXTURE_SIGNATURES,
+} from "./query-stock-seal-fixture.js";
+import { STOCK_SEAL_SECURITY_SCRIPT } from "./query-stock-seal-security.js";
 import { QUERY_IMAGE_SECURITY } from "./query-image-security.js";
 
 const FRAME_LIMIT = 256 * 1024;
@@ -50,6 +57,23 @@ const PACKAGE_REFUSAL_STAGES = new Map([
       "query-package-link-change",
     ],
   ],
+  [
+    "stock-seal",
+    [
+      "query-stock-seal-create",
+      "query-stock-seal-reopen",
+      "query-stock-seal-watch-open",
+      "query-stock-seal-watch-submit",
+      "query-stock-seal-watch-complete",
+      "query-stock-seal-route",
+      "query-stock-seal-route-attributes",
+      "query-stock-seal-link-change",
+      "query-stock-seal-fence",
+      "query-stock-seal-security",
+      "query-stock-seal-fixture",
+      "query-stock-seal-handle-close",
+    ],
+  ],
   ["package-path", ["query-package-root-path"]],
   [
     "package-list",
@@ -61,6 +85,7 @@ const PACKAGE_REFUSAL_STAGES = new Map([
     [
       "query-package-guard-complete",
       "query-package-guard-close",
+      "query-stock-seal-handle-close",
       "query-package-witness-close",
       "query-package-list-close",
       "query-package-bind-close",
@@ -248,7 +273,7 @@ function Send-NameQuery($Request, [bool]$Routing = $false) {
 // dispatch, releases every held handle and exits with status 2. So does any
 // exception during dispatch, while an ordinary refusal is a reply frame.
 // Replies carry closed reasons only, never paths or native messages.
-function filesystemHostScript(queryScratch, measure = false) {
+function filesystemHostScript(queryScratch, measure = false, stockFixture) {
   return String.raw`
 param($Reader, $Writer, $Encoding, $State)
 Set-StrictMode -Version 2.0
@@ -277,6 +302,7 @@ ${nativePrelude({
     ? {
         ...KERNEL32_SIGNATURES,
         ...PACKAGE_GUARD_SIGNATURES,
+        ...(stockFixture && STOCK_SEAL_FIXTURE_SIGNATURES),
         GetProcessTimes: ["B", "H", "H", "H", "H", "H"],
         WaitForSingleObject: ["D", "H", "D"],
         WriteFile: ["B", "H", "H", "D", "H", "H"],
@@ -349,6 +375,10 @@ if (${queryScratch ? "$true" : "$false"}) {
   Add-Operation 'bind-owned-package' @('handle', 'path', 'volume', 'fileId', 'creationTime', 'links')
   Add-Operation 'open-owned-package' @('kind', 'parent', 'name')
   Add-Operation 'create-scratch' @('kind', 'parent', 'name')
+  Add-Operation 'create-stock-seal' @('kind', 'parent', 'name', 'sid')
+  Add-Operation 'reopen-stock-seal' @('kind', 'parent', 'name')
+  Add-Operation 'stock-seal-guard' @('budget')
+  Add-Operation 'finish-stock-seal' @('budget')
   Add-Operation 'write-scratch' @('anchor', 'length')
   Add-Operation 'verify-image-source' @('anchor')
   Add-Operation 'package-bind' @('parent', 'members', 'budget')
@@ -362,6 +392,14 @@ if (${queryScratch ? "$true" : "$false"}) {
   Add-Operation 'complete-package-collection' @('anchor', 'budget')
   Add-Operation 'retire-package-guards' @('budget')
   Add-Operation 'finish-package-guards' @('budget')
+}
+${
+  stockFixture === "sample"
+    ? String.raw`
+Add-Operation 'stock-seal-sample' @()
+Add-Operation 'stock-seal-readback' @('anchor', 'maxBytes', 'links')
+`
+    : ""
 }
 $Escapes = @{ 34 = [char]34; 92 = [char]92; 47 = [char]47; 98 = [char]8; 102 = [char]12; 110 = [char]10; 114 = [char]13; 116 = [char]9 }
 # Each anchor id maps to its kind and its chain of handle entries from the
@@ -434,7 +472,15 @@ function Send-Refusal($Id, [string]$Reason, $Anchor = $null) {
 }
 
 function Close-Held {
-  $failure = ${queryScratch ? "Close-PackageResources" : "$null"}
+  ${
+    queryScratch
+      ? String.raw`
+  $stockFailure = Close-StockWatches ([Diagnostics.Stopwatch]::StartNew()) 2000
+  $failure = Close-PackageResources
+  if ($null -ne $stockFailure) { return $stockFailure }
+  `
+      : "$failure = $null"
+  }
   if ($null -ne $failure) { return $failure }
   foreach ($verification in $Verifications.Values) { Reset-VerificationRead $verification }
   $Verifications.Clear()
@@ -443,8 +489,16 @@ function Close-Held {
   foreach ($cursor in @($Listings.Keys)) {
     if (-not $Listings[$cursor].package) { $null = Close-ListingCursor $cursor $false }
   }
+  ${
+    queryScratch
+      ? String.raw`
+  $failure = Close-StockAnchors
+  if ($null -ne $failure) { return $failure }
+  `
+      : ""
+  }
   foreach ($entry in $Entries) {
-    if (-not $entry.package) { Close-Native $entry.handle }
+    if (-not $entry.package -and $entry.handle -ne $Zero) { Close-Native $entry.handle }
   }
   $Entries.Clear()
   $Anchors.Clear()
@@ -654,7 +708,7 @@ function Assert-Request($Request) {
   if (Test-Same $operation 'list') {
     $null = Get-Anchor $Request['anchor'] 'directory'
   }
-  elseif (Test-Same $operation 'read') {
+  elseif ($operation -cin @('read', 'stock-seal-readback')) {
     $null = Get-Anchor $Request['anchor'] 'file'
     $maxBytes = $Request['maxBytes']
     if ($maxBytes -isnot [long] -or $maxBytes -gt 9007199254740991L) { throw 'Invalid read limit.' }
@@ -669,6 +723,17 @@ function Assert-Request($Request) {
   }
   elseif ($Request.Contains('anchor')) { $null = Get-Anchor $Request['anchor'] $null }
   if ($Request.Contains('owned')) { $null = Get-Anchor $Request['owned'] 'directory' }
+  if ($operation -cin @('create-stock-seal', 'reopen-stock-seal')) {
+    if ($Request['kind'] -cne 'file' -or $Request['name'] -cne '${STOCK_DLL_NAME}' -or
+        ($operation -ceq 'create-stock-seal' -and ($Request['sid'] -isnot [string] -or
+          $Request['sid'] -cnotmatch '^S-1-15-2-(?:[0-9]{1,10}-){6}[0-9]{1,10}\z'))) {
+      throw 'Invalid stock seal request.'
+    }
+  }
+  if ($operation -cin @('stock-seal-guard', 'finish-stock-seal') -and
+      ($Request['budget'] -isnot [long] -or $Request['budget'] -lt 1 -or $Request['budget'] -gt 10000)) {
+    throw 'Invalid stock seal budget.'
+  }
   if ($operation -in @('package-guards', 'complete-package-collection', 'retire-package-guards', 'finish-package-guards') -and
       ($Request['budget'] -isnot [long] -or $Request['budget'] -lt 1 -or $Request['budget'] -gt 10000)) {
     throw 'Invalid package guard budget.'
@@ -799,6 +864,7 @@ function Get-Observation([IntPtr]$Handle) {
     return @{
       kind = $kind; volume = $volume; fileId = $fileId; links = $links; size = $size
       creationTime = $creationTime; attributes = $attributes; json = $json
+      ${stockFixture === "sample" ? "lastAccessTime = Format-Count ($Marshal::ReadInt64($basic, 8))" : ""}
     }
   } finally {
     $Marshal::FreeHGlobal($buffer)
@@ -854,7 +920,7 @@ function Test-Identity($Entry, $Observation) {
 # Opens one held component and adds it to the acquired list at once. Returns
 # the entry, or a refusal reason.
 function Open-Entry($Parent, [string]$Name, [string]$Path, [bool]$Directory, [bool]$ShareDelete, $Acquired,
-    [bool]$Create = $false, [IntPtr]$Security = [IntPtr]::Zero, [bool]$Package = $false) {
+    [bool]$Create = $false, [IntPtr]$Security = [IntPtr]::Zero, [bool]$Package = $false, [string]$Stock = '') {
   if ($Directory) { $access = $DirectoryAccess; $options = $OpenOptions -bor 0x1 }
   else { $access = $FileAccess; $options = $OpenOptions -bor 0x40 }
   # Foreign package files carry identity evidence only. Attribute and
@@ -867,18 +933,22 @@ function Open-Entry($Parent, [string]$Name, [string]$Path, [bool]$Directory, [bo
     if (-not $Directory) { $access = $access -bor 2 } # FILE_WRITE_DATA
   }
   if ($Package) { $options = $options -bor 0x100 } # FILE_COMPLETE_IF_OPLOCKED
+  if ($Stock -ceq 'writer') { $share = 0; $access = $access -bor 0x20000 }
+  if ($Stock -ceq 'reader') { $share = 1; $access = 0x1200a9 }
   $opened = Open-Native $Parent $Name $access $share $options $disposition $Security
   if ($null -eq $opened.handle) {
+    if ($Stock.Length -ne 0) { return @{ stockOpenFailure = [uint32]$opened.status } }
     if ($Package) { return @{ nativeOpenFailure = [uint32]$opened.status } }
     return (Get-OpenRefusal $opened.status)
   }
   $entry = @{
     handle = $opened.handle; refs = 0; parent = $Parent; name = $Name; path = $Path
     volume = $null; fileId = $null; links = $null; observation = $null; fault = $null; readRecord = $null
-    scratch = $Create; protectedImageSource = $false; package = $Package
+    scratch = $Create; protectedImageSource = $false; package = $Package; stockSeal = $Stock.Length -ne 0
   }
   $Acquired.Add($entry)
   if ($Package -and $opened.status -ne 0) { return @{ nativeOpenFailure = [uint32]$opened.status } }
+  if ($Stock.Length -ne 0 -and $opened.status -ne 0) { return @{ stockOpenFailure = [uint32]$opened.status } }
   if ($null -eq $Parent -and -not [string]::Equals((Get-FileSystem $entry.handle), 'NTFS', [StringComparison]::Ordinal)) { return 'file-system' }
   $observation = Get-Observation $entry.handle
   if (Test-Same $observation.kind 'reparse') { return 'reparse-point' }
@@ -947,6 +1017,11 @@ function Bind-OwnedPackage($Request) {
 # a time. A refused walk closes every handle it acquired before replying.
 function Open-Anchor($Request, [bool]$Create = $false) {
   $directory = Test-Same $Request['kind'] 'directory'
+  $stock = switch -CaseSensitive ($Request['type']) {
+    'create-stock-seal' { 'writer' }
+    'reopen-stock-seal' { 'reader' }
+    default { '' }
+  }
   $fault = $Request['testFault']
   $owned = Test-Same $Request['type'] 'open-owned-package'
   $shareDelete = $owned -or (Test-Same $fault 'share-delete')
@@ -978,7 +1053,9 @@ function Open-Anchor($Request, [bool]$Create = $false) {
       }
       $security = $Zero
       if ($Create) {
-        if ($null -eq (Get-HeldObservation $base) -or -not (Test-NameBinding $base $base.name)) {
+        # Stock creation checks the entire route in Start-StockSeal.
+        if ($stock -cne 'writer' -and
+            ($null -eq (Get-HeldObservation $base) -or -not (Test-NameBinding $base $base.name))) {
           Send-Refusal $Request['id'] 'changed'
           return
         }
@@ -988,10 +1065,37 @@ function Open-Anchor($Request, [bool]$Create = $false) {
             return
           }
         }
-        $security = New-ScratchSecurity $directory
+        ${
+          queryScratch
+            ? String.raw`
+        if ($stock -ceq 'writer') {
+          Start-StockSeal $parent $Request['sid']
+          ${stockFixture === "reparse" ? "if ($null -eq $StockSeal.coverage) { Invoke-StockReparseControl }" : ""}
+          if ($null -ne $StockSeal.coverage) { Send-StockSealRefusal $Request['id']; return }
+          $bytes = [byte[]]::new($StockSeal.security.BinaryLength)
+          $StockSeal.security.GetBinaryForm($bytes, 0)
+          $security = $Marshal::AllocHGlobal($bytes.Length)
+          $Marshal::Copy($bytes, 0, $security, $bytes.Length)
+        } else { $security = New-ScratchSecurity $directory }
+        `
+            : ""
+        }
       }
       try {
-        $result = Open-Entry $base $name $path $directory $shareDelete $acquired $Create $security
+        ${
+          queryScratch
+            ? String.raw`
+        if ($stock -ceq 'reader' -and (-not $StockSeal.writerClosed -or $null -ne $StockSeal.reader -or
+            -not [object]::ReferenceEquals($StockSeal.writer.parent, $base))) { throw 'Invalid stock seal reopen.' }
+        if ($stock -ceq 'reader' -and -not (Test-StockWriteDenials $StockSeal.writer)) {
+          Set-StockSealFailure 'query-stock-seal-security' 13
+          Send-StockSealRefusal $Request['id']
+          return
+        }
+        `
+            : ""
+        }
+        $result = Open-Entry $base $name $path $directory $shareDelete $acquired $Create $security $false $stock
       } finally {
         if ($security -ne $Zero) { $Marshal::FreeHGlobal($security) }
       }
@@ -999,6 +1103,28 @@ function Open-Anchor($Request, [bool]$Create = $false) {
     ${
       queryScratch
         ? String.raw`
+    if ($stock.Length -ne 0) {
+      $stage = if ($stock -ceq 'writer') { 'query-stock-seal-create' } else { 'query-stock-seal-reopen' }
+      if ($result -is [string] -or $result.ContainsKey('stockOpenFailure')) {
+        $status = if ($result -is [string]) { 13 } else { $result.stockOpenFailure }
+        Set-StockSealFailure $stage $status
+        Send-StockSealRefusal $Request['id']
+        return
+      }
+      if ($stock -ceq 'writer') {
+        if ($result.kind -cne 'file' -or $result.links -cne '1' -or
+            $result.fileId -cnotmatch '^0000000000000000[0-9a-f]{16}\z') {
+          Set-StockSealFailure $stage 13
+          Send-StockSealRefusal $Request['id']
+          return
+        }
+      } elseif ($result.fileId -cne $StockSeal.fileId -or $result.volume -cne $base.volume -or
+          $result.creationTime -cne $StockSeal.writer.creationTime -or -not (Test-StockReader $result)) {
+        Set-StockSealFailure $stage 13
+        Send-StockSealRefusal $Request['id']
+        return
+      }
+    }
     if ($owned -and $result -isnot [string] -and -not (Test-OwnedPackage $result $PackageCustody.binding)) {
       $result = 'changed'
     }`
@@ -1012,11 +1138,31 @@ function Open-Anchor($Request, [bool]$Create = $false) {
       $anchor = $Sequence.anchor
       $Sequence.anchor += 1
       $Anchors.Add($anchor, @{ kind = $Request['kind']; chain = $chain })
+      ${
+        queryScratch
+          ? String.raw`
+      # Provisional handles belong to $acquired until the verified anchor is registered.
+      if ($stock -ceq 'writer') {
+        $StockSeal.writer = $result
+        $StockSeal.fileId = $result.fileId
+      } elseif ($stock -ceq 'reader') { $StockSeal.reader = $result }
+      `
+          : ""
+      }
       if ($owned) { $PackageCustody.anchor = $anchor }
     }
   } finally {
     if ($null -eq $anchor) {
-      foreach ($entry in $acquired) { Close-Native $entry.handle }
+      foreach ($entry in $acquired) {
+        ${
+          queryScratch
+            ? String.raw`
+        if ($stock.Length -ne 0) { $null = Close-StockProbe $entry.handle; continue }
+        `
+            : ""
+        }
+        Close-Native $entry.handle
+      }
     }
   }
   if ($result -is [string]) { Send-Refusal $Request['id'] $result; return }
@@ -1286,8 +1432,19 @@ ${DIRECTORY_NAME_QUERY_SCRIPT}
 function Test-NameBinding($Entry, [string]$Name) {
   $opened = Open-Native $Entry.parent $Name $ProbeAccess $ShareAll $ProbeOptions
   if ($null -eq $opened.handle) { return $false }
-  try { return (Test-Identity $Entry (Get-Observation $opened.handle)) }
-  finally { Close-Native $opened.handle }
+  $closed = $true
+  try { $bound = Test-Identity $Entry (Get-Observation $opened.handle) }
+  finally {
+    ${
+      queryScratch
+        ? String.raw`
+    if ($Entry['stockSeal']) { $closed = Close-StockProbe $opened.handle }
+    else { Close-Native $opened.handle }
+    `
+        : "Close-Native $opened.handle"
+    }
+  }
+  return ($bound -and $closed)
 }
 
 function Test-DefaultStream([IntPtr]$Handle) {
@@ -1415,16 +1572,17 @@ function Send-Read($Id, [long]$Cursor) {
     }
     $digest = Complete-Digest $read.hash
     $record = $read.entry.readRecord
-    if ($null -eq $record) {
+    # Fixture readback must never replace a frozen record after refusal.
+    if (-not $read.diagnostic -and $null -eq $record) {
       $read.entry.readRecord = @{
         byteCount = $read.consumed; digest = $digest; observation = $terminal.json; links = $read.links
       }
-    } elseif ($record.byteCount -ne $read.consumed -or -not (Test-Same $record.digest $digest) -or
-      -not (Test-Same $record.observation $terminal.json)) {
+    } elseif (-not $read.diagnostic -and ($record.byteCount -ne $read.consumed -or
+      -not (Test-Same $record.digest $digest) -or -not (Test-Same $record.observation $terminal.json))) {
       Remove-Read $Cursor
       Send-Refusal $Id 'changed'
       return
-    } elseif (Test-Same $read.links 'single') {
+    } elseif (-not $read.diagnostic -and (Test-Same $read.links 'single')) {
       $record.links = 'single'
     }
     Remove-Read $Cursor
@@ -1439,6 +1597,15 @@ function Start-Read($Request) {
   $anchorId = $Request['anchor']
   $entry = Get-Leaf (Get-Anchor $anchorId 'file')
   $links = $Request['links']
+  $diagnostic = $Request['type'] -ceq 'stock-seal-readback'
+  ${
+    stockFixture === "sample"
+      ? String.raw`
+  if ($diagnostic -and (-not [object]::ReferenceEquals($StockSeal.reader, $entry) -or
+      $null -eq $entry.readRecord -or $links -cne 'single')) { throw 'Invalid stock readback.' }
+  `
+      : ""
+  }
   $initial = Get-ReadGuard $entry $links $entry.name
   if ($initial -is [string]) { Send-Refusal $id $initial; return }
   if ($Request.Contains('expected')) {
@@ -1452,7 +1619,7 @@ function Start-Read($Request) {
   if ($initial.size -gt $maxBytes) { Send-Refusal $id 'limit'; return }
   $Reads.Add($id, @{
     anchor = $anchorId; entry = $entry; initial = $initial; maxBytes = $maxBytes
-    links = $links; consumed = [long]0
+    links = $links; consumed = [long]0; diagnostic = $diagnostic
     hash = [Security.Cryptography.SHA256CryptoServiceProvider]::new()
   })
   Send-Read $id $id
@@ -1469,12 +1636,38 @@ function Remove-Anchor($Request) {
   foreach ($cursor in @($Reads.Keys)) {
     if ($Reads[$cursor].anchor -eq $id) { Remove-Read $cursor }
   }
+  ${
+    queryScratch
+      ? String.raw`
+  $leaf = Get-Leaf $anchor
+  if ([object]::ReferenceEquals($StockSeal.reader, $leaf) -or
+      ($null -ne $StockSeal.chain -and $StockSeal.chain.Contains($leaf))) {
+    throw 'Stock seal route and reader must survive until session close.'
+  }
+  if ([object]::ReferenceEquals($StockSeal.writer, $leaf)) {
+    if (-not (Test-StockSealSecurity $leaf.handle $StockSeal.security)) {
+      Set-StockSealFailure 'query-stock-seal-security' 13
+      Send-StockSealRefusal $Request['id']
+      return
+    }
+    $call = Invoke-Native CloseHandle $leaf.handle
+    if ($call[0] -eq 0) {
+      Set-StockSealFailure 'query-stock-seal-handle-close' $call[1]
+      Send-StockSealRefusal $Request['id']
+      return
+    }
+    $leaf.handle = $Zero
+    $StockSeal.writerClosed = $true
+  }
+  `
+      : ""
+  }
   $null = $Anchors.Remove($id)
   foreach ($entry in $anchor.chain) {
     $entry.refs -= 1
     if ($entry.refs -eq 0) {
       $null = $Entries.Remove($entry)
-      Close-Native $entry.handle
+      if ($entry.handle -ne $Zero) { Close-Native $entry.handle }
     }
   }
   Send-Line ('{"id":' + [string]$Request['id'] + ',"type":"released"}')
@@ -1636,6 +1829,9 @@ ${queryScratch ? PACKAGE_GUARD_SCRIPT : ""}
 ${queryScratch ? PACKAGE_BATCH_SCRIPT : ""}
 ${queryScratch ? QUERY_CREATION_SCRIPT : ""}
 ${queryScratch ? QUERY_IMAGE_SECURITY : ""}
+${queryScratch ? STOCK_SEAL_SECURITY_SCRIPT : ""}
+${queryScratch ? STOCK_SEAL_SCRIPT : ""}
+${stockFixture ? STOCK_SEAL_FIXTURE_SCRIPT : ""}
 
 function Invoke-Operation($Request) {
   $operation = $Request['type']
@@ -1654,7 +1850,11 @@ function Invoke-Operation($Request) {
   elseif ($operation -in @('retire-package-guards', 'finish-package-guards')) {
     Complete-PackageGuards $Request (Test-Same $operation 'finish-package-guards')
   }
-  elseif (Test-Same $operation 'create-scratch') { Open-Anchor $Request $true }
+  elseif ($operation -cin @('create-scratch', 'create-stock-seal')) { Open-Anchor $Request $true }
+  elseif ($operation -ceq 'reopen-stock-seal') { Open-Anchor $Request }
+  elseif ($operation -cin @('stock-seal-guard', 'finish-stock-seal')) {
+    Send-StockGuard $Request ($operation -ceq 'finish-stock-seal')
+  }
   elseif (Test-Same $operation 'write-scratch') { Write-Scratch $Request }
   elseif (Test-Same $operation 'verify-image-source') { Confirm-ImageSourceSecurity $Request }
   elseif (Test-Same $operation 'metadata') { Send-Metadata $Request }
@@ -1664,7 +1864,8 @@ function Invoke-Operation($Request) {
   elseif (Test-Same $operation 'stat') { Send-Stat $Request }
   elseif (Test-Same $operation 'list') { Start-Listing $Request }
   elseif (Test-Same $operation 'list-next') { Send-Listing $Request['id'] $Request['cursor'] }
-  elseif (Test-Same $operation 'read') { Start-Read $Request }
+  ${stockFixture === "sample" ? "elseif ($operation -ceq 'stock-seal-sample') { Send-StockSample $Request }" : ""}
+  elseif ($operation -cin @('read', 'stock-seal-readback')) { Start-Read $Request }
   elseif (Test-Same $operation 'read-next') { Send-Read $Request['id'] $Request['cursor'] }
   elseif (Test-Same $operation 'release') { Remove-Anchor $Request }
   elseif (Test-Same $operation 'verify') { Start-Verification $Request }
@@ -1786,6 +1987,7 @@ export function spawnFilesystemHost({
   spawn = spawnChild,
   queryScratch = false,
   measure = false,
+  stockFixture,
 } = {}) {
   assertAvailable();
   if (typeof spawn !== "function")
@@ -1817,7 +2019,7 @@ export function spawnFilesystemHost({
     // Sessions also classify stdin errors alongside their reply stream.
     child.stdin.on("error", () => {});
     const script = queryScratch
-      ? filesystemHostScript(true, measure)
+      ? filesystemHostScript(true, measure, stockFixture)
       : FILESYSTEM_HOST_SCRIPT;
     child.stdin.write(`${Buffer.from(script, "utf8").toString("base64")}\n`);
   } catch (cause) {
@@ -1841,8 +2043,14 @@ export async function startWindowsFilesystemHost({
   timeouts = {},
   queryScratch = false,
   onQueryWork,
+  stockFixture,
 } = {}) {
   assertAvailable();
+  if (
+    stockFixture !== undefined &&
+    (!queryScratch || !["sample", "reparse"].includes(stockFixture))
+  )
+    throw new TypeError("Invalid stock seal fixture.");
   if (
     onQueryWork !== undefined &&
     (!queryScratch || typeof onQueryWork !== "function")
@@ -1858,6 +2066,7 @@ export async function startWindowsFilesystemHost({
       spawn,
       queryScratch,
       measure: onQueryWork !== undefined,
+      stockFixture,
     });
   } catch (error) {
     signal?.throwIfAborted();
@@ -2149,6 +2358,7 @@ function superviseHost(child, signal, bounds, queryScratch, onQueryWork) {
             };
         }
       } else if (
+        frame.reason === "stock-seal" ||
         frame.reason === "package-open" ||
         frame.reason === "package-list"
       ) {

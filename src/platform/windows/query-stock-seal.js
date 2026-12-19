@@ -1,0 +1,282 @@
+import { STOCK_DLL_DENIALS, STOCK_DLL_NAME } from "./query-stock-directory.js";
+
+export const STOCK_SEAL_SCRIPT = String.raw`
+$StockWatches = [Collections.Generic.List[object]]::new()
+$StockWitnesses = [Collections.Generic.List[object]]::new()
+$StockSeal = @{
+  chain = $null; security = $null; writer = $null; writerClosed = $false
+  reader = $null; coverage = $null; finished = $false; fileId = $null; createdSeen = $false
+}
+
+function Set-StockSealFailure([string]$Stage, [uint32]$Status) {
+  if ($null -eq $StockSeal.coverage) {
+    $StockSeal.coverage = @{ stage = $Stage; status = $Status }
+  }
+}
+
+function Close-StockProbe([IntPtr]$Handle) {
+  # Failed closes remain in the filesystem host's retirement inventory.
+  $status = Close-PackageHandle $Handle
+  if ($null -eq $status) { return $true }
+  Set-StockSealFailure 'query-stock-seal-handle-close' $status
+  return $false
+}
+
+function Add-StockWatch($Root, $Targets, [bool]$Recursive, [bool]$Volume) {
+  $filter = if ($Volume) { 1 } else { 7 }
+  $capacity = if ($Recursive) { 65536 } else { 16384 }
+  $opened = Open-DirectoryWatch $Root $StockWatches $Recursive $filter $capacity
+  if ($null -ne $opened.failure) {
+    Set-StockSealFailure 'query-stock-seal-watch-open' $opened.failure.status
+    return
+  }
+  $watch = $opened.guard
+  $watch.root = $Root
+  $watch.targets = $Targets
+  $watch.scope = if ($Volume) { 'stock-volume' } else { 'stock-route' }
+  $failure = Submit-PackageWatch $watch
+  if ($null -ne $failure) { Set-StockSealFailure 'query-stock-seal-watch-submit' $failure.status }
+}
+
+function Start-StockSeal($Anchor, [string]$Sid) {
+  if ($null -ne $StockSeal.chain) { throw 'Duplicate stock seal.' }
+  $chain = $Anchor.chain
+  $leaf = Get-Leaf $Anchor
+  if ($chain.Count -lt 5 -or $chain.Count -gt 32 -or $leaf.path -cnotmatch
+      '\\agent-runner-query-[0-9a-f]{32}\\distribution\\ucrt64\\bin\z' -or
+      -not $leaf.scratch -or -not $leaf.parent.scratch -or -not $leaf.parent.parent.scratch -or
+      -not $leaf.parent.parent.parent.scratch) { throw 'Invalid stock seal route.' }
+  $StockSeal.chain = $chain
+  foreach ($entry in $chain) { $entry.stockSeal = $true }
+  $volume = $chain[0]
+  # The root has no parent to notify on its own entry. Require the existing
+  # trusted-owner and restricted-root DACL proof for that held handle.
+  if (-not (Test-ImageSourceSecurity $volume $true)) {
+    Set-StockSealFailure 'query-stock-seal-route' 13
+    return
+  }
+  $parentRoute = Read-PackageRoute $leaf
+  $volumeRoute = Read-PackageRoute $volume
+  if ($null -eq $volumeRoute.path -or $null -eq $parentRoute.path -or
+      $volumeRoute.path -cnotmatch '^\\Device\\[^\\]+\\?$' -or
+      -not $parentRoute.path.StartsWith(($volumeRoute.path.TrimEnd([char]92) + '\'), [StringComparison]::Ordinal)) {
+    Set-StockSealFailure 'query-stock-seal-watch-open' 13
+    return
+  }
+  $StockSeal.security = New-StockSealSecurity $Sid
+  $higher = [Collections.Generic.List[object]]::new()
+  for ($i = 1; $i -lt $chain.Count; $i++) {
+    $entry = $chain[$i]
+    if ($entry.parent.scratch) { Add-StockWatch $entry.parent @($entry) $false $false }
+    else { $higher.Add($entry) }
+    if ($null -ne $StockSeal.coverage) { return }
+  }
+  Add-StockWatch $higher[0].parent $higher $true $false
+  if ($null -eq $StockSeal.coverage) { Add-StockWatch $volume @() $true $true }
+  if ($null -eq $StockSeal.coverage -and -not (Test-StockRoute)) {
+    Set-StockSealFailure 'query-stock-seal-route' 13
+  }
+}
+
+function Test-StockRoute {
+  foreach ($entry in $StockSeal.chain) {
+    $observed = Get-HeldObservation $entry
+    if ($null -eq $observed -or $observed.kind -cne 'directory' -or
+        $observed.creationTime -cne $entry.creationTime -or $observed.links -cne $entry.links -or
+        -not (Test-NameBinding $entry $entry.name) -or
+        ($null -eq $entry.parent -and -not (Test-ImageSourceSecurity $entry))) { return $false }
+  }
+  return $true
+}
+
+function Test-StockWatchRecords($Watch, [uint32]$Bytes) {
+  $offset = 0
+  while ($true) {
+    $record = Read-DirectoryWatchRecord $Watch $Bytes $offset
+    if ($null -eq $record -or $record.parentId -ceq '00000000000000000000000000000000') { return $false }
+    if ($null -ne $Watch.witness -and $record.fileId -ceq $Watch.witness.fileId) {
+      if (-not (Test-PackageWatchWitness $Watch $record.pointer $record.action $record.nameBytes)) { return $false }
+    } elseif ($Watch.scope -ceq 'stock-volume') {
+      if ($record.fileId -ceq $StockSeal.fileId) {
+        # The only admissible name event is the original exclusive create.
+        $name = $Marshal::PtrToStringUni([IntPtr]::Add($record.pointer, 84), [int]($record.nameBytes / 2))
+        $parent = $StockSeal.chain[$StockSeal.chain.Count - 1]
+        $path = Join-Component $parent.path '${STOCK_DLL_NAME}'
+        $expected = $path.Substring($Watch.root.path.TrimEnd([char]92).Length + 1)
+        if ($StockSeal.createdSeen -or $record.action -ne 1 -or
+            $record.parentId -cne $parent.fileId -or $name -cne $expected) {
+          Set-StockSealFailure 'query-stock-seal-link-change' 0
+          return $false
+        }
+        $StockSeal.createdSeen = $true
+      }
+    } else {
+      $name = $Marshal::PtrToStringUni([IntPtr]::Add($record.pointer, 84), [int]($record.nameBytes / 2))
+      $parts = $name.Split([char]92)
+      if (-not $Watch.recursive -and ($parts.Length -ne 1 -or $record.parentId -cne $Watch.fileId)) {
+        return $false
+      }
+      # Unrelated names can contain extended NTFS spellings.
+      if ($name -cmatch '(^|\\)\.{1,2}(\\|$)|(^|\\)\\|^$|\\$|[:/\x00]') { return $false }
+      foreach ($target in $Watch.targets) {
+        $relative = $target.path.Substring($Watch.root.path.TrimEnd([char]92).Length + 1)
+        if ($record.fileId -ceq $target.fileId -or
+            [string]::Equals($name, $relative, [StringComparison]::OrdinalIgnoreCase) -or
+            ($record.parentId -ceq $target.parent.fileId -and
+              [string]::Equals($parts[-1], $target.name, [StringComparison]::OrdinalIgnoreCase))) {
+          $stage = if ($record.action -eq 3 -and $record.fileId -ceq $target.fileId -and
+            $record.parentId -ceq $target.parent.fileId -and $name -ceq $relative) {
+            'query-stock-seal-route-attributes'
+          } else { 'query-stock-seal-route' }
+          Set-StockSealFailure $stage 0
+          return $false
+        }
+      }
+    }
+    if ($record.next -eq 0) { return $true }
+    $offset += $record.next
+  }
+}
+
+function Read-StockWatch($Watch, $Clock, [long]$Budget, [bool]$Fence = $false) {
+  while ($null -eq $StockSeal.coverage) {
+    $remaining = $Budget - $Clock.ElapsedMilliseconds
+    if (-not $Watch.pending -or $remaining -le 0) {
+      Set-StockSealFailure 'query-stock-seal-watch-complete' 1460
+      return
+    }
+    $wait = if ($Fence) { $remaining } else { 0 }
+    $result = Observe-PackageWatch $Watch ([uint32]$wait)
+    if ($result.pending) {
+      if ($Fence -or $result.status -notin @(258, 996, 1460)) {
+        Set-StockSealFailure 'query-stock-seal-watch-complete' $result.status
+      }
+      return
+    }
+    if ($result.status -ne 0 -or -not (Test-StockWatchRecords $Watch $result.bytes)) {
+      $status = if ($result.status -eq 0 -and $result.bytes -eq 0) { 1022 } else { $result.status }
+      Set-StockSealFailure 'query-stock-seal-watch-complete' $status
+      return
+    }
+    if ($Watch.witnessSeen) { return }
+    $failure = Submit-PackageWatch $Watch
+    if ($null -ne $failure) { Set-StockSealFailure 'query-stock-seal-watch-submit' $failure.status }
+  }
+}
+
+function Drain-StockWatches {
+  if ($null -eq $StockSeal.fileId -or $StockSeal.finished -or $null -ne $StockSeal.coverage) { return }
+  $clock = [Diagnostics.Stopwatch]::StartNew()
+  foreach ($watch in $StockWatches) {
+    if ($Marshal::ReadInt64($watch.storage) -ne 0x103) { Read-StockWatch $watch $clock 100 }
+  }
+}
+
+function Test-StockReader($Entry = $StockSeal.reader) {
+  if ($null -eq $Entry -or -not $StockSeal.writerClosed) { return $false }
+  $observation = Get-ReadGuard $Entry 'single' $Entry.name
+  return ($observation -isnot [string] -and $observation.creationTime -ceq $Entry.creationTime -and
+    (Test-StockSealSecurity $Entry.handle $StockSeal.security))
+}
+
+function Test-StockWriteDenials($Entry, $Rights = @(${STOCK_DLL_DENIALS.join(", ")})) {
+  # Share checks do not exclude attribute-only or security-only opens.
+  foreach ($right in $Rights) {
+    $opened = Open-Native $Entry.parent $Entry.name $right $ShareAll 0x200140
+    if ($null -ne $opened.handle) {
+      $null = Close-StockProbe $opened.handle
+      return $false
+    }
+    if ($opened.status -ne 0xC0000022L) { return $false }
+  }
+  return $true
+}
+
+function Confirm-StockFences($Clock, [long]$Budget) {
+  if (-not (Test-StockRoute) -or -not (Test-StockReader)) {
+    Set-StockSealFailure 'query-stock-seal-route' 13
+    return
+  }
+  $parent = $StockSeal.reader.parent
+  $fail = { param($Status) Set-StockSealFailure 'query-stock-seal-fence' $Status }
+  $witness = New-DirectoryWatchWitness $parent ('agent-runner-stock-fence-' + [guid]::NewGuid().ToString('N')) $StockWitnesses $fail
+  if ($null -eq $witness) { return }
+  foreach ($watch in $StockWatches) {
+    if ($Clock.ElapsedMilliseconds -ge $Budget) {
+      Set-StockSealFailure 'query-stock-seal-fence' 1460
+      return
+    }
+    $watch.witness = if ($watch.recursive) { $witness } else {
+      New-DirectoryWatchWitness $watch.root ('agent-runner-stock-fence-' + [guid]::NewGuid().ToString('N')) $StockWitnesses $fail
+    }
+    if ($null -eq $watch.witness) { return }
+    $watch.witnessName = if ($watch.recursive) {
+      (Join-Component $parent.path $witness.name).Substring($watch.root.path.TrimEnd([char]92).Length + 1)
+    } else { $watch.witness.name }
+    Read-StockWatch $watch $Clock $Budget $true
+    if ($null -ne $StockSeal.coverage) { return }
+    if (-not $watch.witnessSeen) { Set-StockSealFailure 'query-stock-seal-fence' 1168; return }
+  }
+  if (-not $StockSeal.createdSeen) { Set-StockSealFailure 'query-stock-seal-fence' 1168 }
+  foreach ($witness in $StockWitnesses) {
+    if (-not (Test-PackageWitnessBinding $witness (Get-Observation $witness.handle))) {
+      Set-StockSealFailure 'query-stock-seal-fence' 13
+    }
+  }
+}
+
+function Close-StockWatches($Clock, [long]$Budget) {
+  $StockSeal.finished = $true
+  $retirement = $null
+  foreach ($watch in $StockWatches.ToArray()) {
+    $failure = Close-DirectoryWatch $watch $Clock $Budget
+    if ($null -eq $failure) { $null = $StockWatches.Remove($watch) }
+    elseif ($null -eq $retirement) { $retirement = $failure }
+  }
+  $witnessFailure = Close-DirectoryWatchWitnesses $StockWitnesses
+  if ($null -eq $retirement) { $retirement = $witnessFailure }
+  return $retirement
+}
+
+function Close-StockAnchors {
+  # Close children before the pinned route. Keep successfully closed handles
+  # marked so an unsuccessful retirement can be retried without reusing them.
+  $held = @($StockSeal.reader, $StockSeal.writer)
+  if ($null -ne $StockSeal.chain) {
+    for ($i = $StockSeal.chain.Count - 1; $i -ge 0; $i--) { $held += $StockSeal.chain[$i] }
+  }
+  foreach ($entry in $held) {
+    if ($null -eq $entry -or $entry.handle -eq $Zero) { continue }
+    $call = Invoke-Native CloseHandle $entry.handle
+    if ($call[0] -eq 0) { return @{ stage = 'query-stock-seal-handle-close'; status = $call[1] } }
+    $entry.handle = $Zero
+  }
+}
+
+function Send-StockGuard($Request, [bool]$Finish) {
+  $clock = [Diagnostics.Stopwatch]::StartNew()
+  $budget = $Request['budget']
+  if ($StockSeal.finished -or $null -eq $StockSeal.reader) { throw 'Invalid stock seal guard.' }
+  $retirement = $null
+  if ($Finish) {
+    try {
+      if ($null -eq $StockSeal.coverage) { Confirm-StockFences $clock ($budget - 1000) }
+    } finally { $retirement = Close-StockWatches $clock $budget }
+  } else {
+    if (-not (Test-StockRoute) -or -not (Test-StockReader)) { Set-StockSealFailure 'query-stock-seal-route' 13 }
+    foreach ($watch in $StockWatches) { Read-StockWatch $watch $clock $budget }
+  }
+  if ($null -ne $retirement) {
+    Send-PackageNativeRefusal $Request['id'] 'package-retirement' $retirement.stage $retirement.status
+  } elseif ($null -ne $StockSeal.coverage) {
+    Send-StockSealRefusal $Request['id']
+  } else {
+    Send-Line ('{"id":' + [string]$Request['id'] + ',"type":"stock-guarded"}')
+  }
+}
+
+function Send-StockSealRefusal($Id) {
+  $failure = $StockSeal.coverage
+  Send-PackageNativeRefusal $Id 'stock-seal' $failure.stage $failure.status
+}
+`.trim();

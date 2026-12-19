@@ -41,16 +41,19 @@ function Test-ImageSourceSecurity($Entry, [bool]$PinSecurity = $false) {
           ($ace.AccessMask -band $mutating) -ne 0 -and
           $ace.SecurityIdentifier.Value -cnotin $ImageOwners) { return $false }
     }
-    if ($Entry.ContainsKey('stockDirectorySecurity')) {
-      return ($Entry.stockDirectorySecurity -ceq [Convert]::ToBase64String($bytes))
-    }
-    if ($PinSecurity) { $Entry.stockDirectorySecurity = [Convert]::ToBase64String($bytes) }
-    return $true
   } finally {
     if ($native -ne $Zero) { $null = Invoke-Native LocalFree $native }
     if ($out -ne $Zero) { $Marshal::FreeHGlobal($out) }
-    Close-Native $opened.handle
+    $closed = $true
+    if ($Entry['stockSeal']) { $closed = Close-StockProbe $opened.handle }
+    else { Close-Native $opened.handle }
   }
+  if (-not $closed) { return $false }
+  if ($Entry.ContainsKey('stockDirectorySecurity')) {
+    return ($Entry.stockDirectorySecurity -ceq [Convert]::ToBase64String($bytes))
+  }
+  if ($PinSecurity) { $Entry.stockDirectorySecurity = [Convert]::ToBase64String($bytes) }
+  return $true
 }
 
 function Confirm-ImageSourceSecurity($Request) {

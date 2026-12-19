@@ -258,7 +258,7 @@ export function openWindowsQueryFilesystem(options) {
 }
 
 async function openFilesystem(
-  { signal, spawn, timeouts, onQueryWork } = {},
+  { signal, spawn, timeouts, onQueryWork, stockFixture } = {},
   queryScratch,
 ) {
   const host = await startWindowsFilesystemHost({
@@ -267,6 +267,7 @@ async function openFilesystem(
     timeouts,
     queryScratch,
     onQueryWork,
+    stockFixture,
   });
   // Only FIFO reply decoders update these records. Local close intent and
   // promise continuations can run at different points from native dispatch.
@@ -285,6 +286,8 @@ async function openFilesystem(
   let closing;
 
   function open(kind, fields, operation = "open", timeout) {
+    const create =
+      operation === "create-scratch" || operation === "create-stock-seal";
     return host.request(
       operation,
       { kind, ...fields },
@@ -293,7 +296,9 @@ async function openFilesystem(
         fields: ["anchor", "observation"],
         timeout,
         refusals:
-          operation === "open" ? OPEN_REFUSALS : [...OPEN_REFUSALS, "changed"],
+          operation === "open"
+            ? OPEN_REFUSALS
+            : [...OPEN_REFUSALS, "changed", "stock-seal"],
         decode: ({ anchor, observation }) => {
           const stats = decodeObservation(observation);
           if (
@@ -303,20 +308,14 @@ async function openFilesystem(
             (kind === "directory" ? !stats.isDirectory() : !stats.isFile())
           )
             throw anchorError("protocol");
-          const opened = createAnchor(
-            anchor,
-            kind,
-            operation === "create-scratch",
-          );
-          return operation === "create-scratch"
-            ? { anchor: opened, stat: stats }
-            : opened;
+          const opened = createAnchor(anchor, kind, create, operation);
+          return create ? { anchor: opened, stat: stats } : opened;
         },
       },
     );
   }
 
-  function createAnchor(id, kind, create) {
+  function createAnchor(id, kind, create, operation) {
     anchorIds.add(id);
     const state = { closing: null };
     const fileObservations = kind === "file" ? new WeakMap() : null;
@@ -345,7 +344,7 @@ async function openFilesystem(
         { anchor: id },
         {
           reply: "released",
-          refusals: queryScratch ? ["package-retirement"] : [],
+          refusals: queryScratch ? ["package-retirement", "stock-seal"] : [],
           decode: () => {
             readRecords.delete(id);
             packageAnchors.delete(id);
@@ -376,6 +375,41 @@ async function openFilesystem(
         close,
         ...(create && { write }),
         ...(queryScratch && { proveProtectedImageSource }),
+        ...(stockFixture === "sample" &&
+          operation === "reopen-stock-seal" && {
+            async sample(phase) {
+              assertOpen(state.closing !== null);
+              return host.request(
+                "stock-seal-sample",
+                {},
+                {
+                  timeout: phase(),
+                  reply: "stock-sample",
+                  fields: ["observation", "lastAccessTime"],
+                  refusals: ["changed", "stock-seal"],
+                  decode({ observation, lastAccessTime }) {
+                    if (
+                      !decimal(lastAccessTime, LARGE_INTEGER, MAX_LARGE_INTEGER)
+                    )
+                      throw anchorError("protocol");
+                    return {
+                      observation: decodeObservation(observation),
+                      lastAccessTime,
+                    };
+                  },
+                },
+              );
+            },
+            readback: (maxBytes, phase) =>
+              read(
+                { maxBytes, links: "single" },
+                null,
+                undefined,
+                undefined,
+                phase,
+                true,
+              ),
+          }),
       });
 
       async function write(bytes, checkpoint) {
@@ -390,18 +424,25 @@ async function openFilesystem(
             { anchor: id, length: data.length },
             {
               reply: "written",
-              refusals: ["changed", "denied"],
+              refusals: ["changed", "denied", "stock-seal"],
               body: data,
             },
           );
         }
       }
 
-      async function read(options, chunks, selected, checkpoint, phase) {
+      async function read(
+        options,
+        chunks,
+        selected,
+        checkpoint,
+        phase,
+        diagnostic = false,
+      ) {
         assertOpen(state.closing !== null);
         const { maxBytes, links } = readOptions(options);
         const fields = { anchor: id, maxBytes, links };
-        if (chunks === null) {
+        if (chunks === null && !diagnostic) {
           const observation = fileObservations.get(selected);
           if (!observation)
             throw new TypeError(
@@ -453,7 +494,7 @@ async function openFilesystem(
               digest !== hash.digest("hex")
             )
               throw anchorError("protocol");
-            if (!readRecords.has(id))
+            if (!diagnostic && !readRecords.has(id))
               readRecords.set(id, { file, count: total });
             return { stats, digest };
           },
@@ -467,7 +508,11 @@ async function openFilesystem(
           const request = { ...expectation, timeout: phase?.() };
           terminal =
             cursor === null
-              ? await host.request("read", fields, request)
+              ? await host.request(
+                  diagnostic ? "stock-seal-readback" : "read",
+                  fields,
+                  request,
+                )
               : await host.request("read-next", { cursor }, request);
         } while (terminal === null);
         return Object.freeze(
@@ -705,6 +750,14 @@ async function openFilesystem(
           });
         },
         listPackages,
+        createStockSeal(name, sid) {
+          assertOpen(state.closing !== null);
+          return open("file", { parent: id, name, sid }, "create-stock-seal");
+        },
+        reopenStockSeal(name) {
+          assertOpen(state.closing !== null);
+          return open("file", { parent: id, name }, "reopen-stock-seal");
+        },
         createScratch(name, kind) {
           assertOpen(state.closing !== null);
           assertComponent(name);
@@ -963,6 +1016,19 @@ async function openFilesystem(
           "bind-owned-package",
           { handle, path, volume, fileId, creationTime, links },
           { reply: "owned-package-bound" },
+        );
+      },
+      async verifyStockSeal(phase, finish = false) {
+        assertOpen();
+        const timeout = phase();
+        await host.request(
+          finish ? "finish-stock-seal" : "stock-seal-guard",
+          { budget: Math.min(timeout, finish ? 5_000 : PACKAGE_SLICE_MS) },
+          {
+            timeout,
+            reply: "stock-guarded",
+            refusals: ["stock-seal", "package-retirement"],
+          },
         );
       },
       async finishPackageGuards(phase) {

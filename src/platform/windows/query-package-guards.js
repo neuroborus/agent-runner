@@ -56,23 +56,19 @@ function Submit-PackageWatch($Guard) {
   }
 }
 
-function Start-PackageWatch($Entry, [string]$Scope) {
+function Open-DirectoryWatch($Entry, $Guards, [bool]$Recursive, [uint32]$Filter, [int]$Capacity) {
   # Reopen asynchronously without following reparses or waiting for oplocks.
   $opened = Open-Native $Entry '' $DirectoryAccess $ShareAll 0x200101
   if ($null -eq $opened.handle) {
-    return @{ stage = 'query-package-guard-open'; status = $opened.status }
+    return @{ failure = @{ stage = 'query-package-guard-open'; status = $opened.status } }
   }
   $guard = @{
     handle = $opened.handle; storage = $Zero; pending = $false
-    scope = $Scope; recursive = $Scope -cne 'parent'
-    fileId = $Entry.fileId; buffer = $Zero
+    recursive = $Recursive; fileId = $Entry.fileId; buffer = $Zero
     witness = $null; witnessName = $null; witnessSeen = $false
-    # Outside Packages only file-name changes matter. Keep content reads,
-    # writes and metadata activity elsewhere out of the volume stream.
-    filter = $(if ($Scope -ceq 'volume') { 1 } else { 0x107 })
-    capacity = $(if ($Scope -ceq 'volume') { 64 * 1024 } else { 16 * 1024 })
+    filter = $Filter; capacity = $Capacity
   }
-  $PackageGuards.Add($guard)
+  $Guards.Add($guard)
   $observation = Get-HeldObservation @{
     handle = $guard.handle; volume = $Entry.volume; fileId = $Entry.fileId; path = $Entry.path
   }
@@ -80,12 +76,43 @@ function Start-PackageWatch($Entry, [string]$Scope) {
       -not (Test-Same $observation.kind 'directory') -or
       $observation.creationTime -cne $Entry.creationTime -or
       $Entry.fileId -cnotmatch '^0000000000000000[0-9a-f]{16}\z') {
-    return @{ stage = 'query-package-guard-open'; status = $opened.status }
+    return @{ failure = @{ stage = 'query-package-guard-open'; status = $opened.status } }
   }
   $guard.storage = $Marshal::AllocHGlobal(40 + $guard.capacity)
   $guard.buffer = [IntPtr]::Add($guard.storage, 40)
-  if ($Scope -ceq 'volume') { $PackageGuardState.volumeWatch = $guard }
+  return @{ guard = $guard; failure = $null }
+}
+
+function Start-PackageWatch($Entry, [string]$Scope) {
+  $volume = $Scope -ceq 'volume'
+  $filter = if ($volume) { 1 } else { 0x107 }
+  $capacity = if ($volume) { 65536 } else { 16384 }
+  $opened = Open-DirectoryWatch $Entry $PackageGuards ($Scope -cne 'parent') $filter $capacity
+  if ($null -ne $opened.failure) { return $opened.failure }
+  $guard = $opened.guard
+  $guard.scope = $Scope
+  if ($volume) { $PackageGuardState.volumeWatch = $guard }
   return (Submit-PackageWatch $guard)
+}
+
+function Read-DirectoryWatchRecord($Guard, [uint32]$Bytes, [int]$Offset) {
+  if ($Bytes -gt $Guard.capacity -or $Bytes - $Offset -lt 84) { return $null }
+  $record = [IntPtr]::Add($Guard.buffer, $Offset)
+  $next = Read-UInt32 $record 0
+  $action = Read-UInt32 $record 4
+  $nameBytes = Read-UInt32 $record 80
+  $length = 84 + [long]$nameBytes
+  $remaining = $Bytes - $Offset
+  $span = if ($next -eq 0) { $remaining } else { $next }
+  if ($action -lt 1 -or $action -gt 5 -or $nameBytes -eq 0 -or $nameBytes % 2 -ne 0 -or
+      $span -lt $length -or $span -gt $remaining -or $span - $length -gt 7 -or
+      ($next -ne 0 -and $next % 4 -ne 0)) { return $null }
+  $fileId = '0000000000000000' + $Marshal::ReadInt64($record, 64).ToString('x16')
+  if ($fileId -ceq '00000000000000000000000000000000') { return $null }
+  return @{
+    pointer = $record; next = $next; action = $action; nameBytes = $nameBytes; fileId = $fileId
+    parentId = '0000000000000000' + $Marshal::ReadInt64($record, 72).ToString('x16')
+  }
 }
 
 function Test-PackageWatchRecords($Guard, [uint32]$Bytes) {
@@ -96,19 +123,14 @@ function Test-PackageWatchRecords($Guard, [uint32]$Bytes) {
     Get-Leaf (Get-Anchor $PackageGuardState.owned 'directory')
   }
   $offset = 0
-  while ($Bytes -le $Guard.capacity -and $Bytes - $offset -ge 84) {
-    $record = [IntPtr]::Add($Guard.buffer, $offset)
-    $next = Read-UInt32 $record 0
-    $action = Read-UInt32 $record 4
-    $nameBytes = Read-UInt32 $record 80
-    $length = 84 + [long]$nameBytes
-    $remaining = $Bytes - $offset
-    $span = if ($next -eq 0) { $remaining } else { $next }
-    if ($action -lt 1 -or $action -gt 5 -or $nameBytes -eq 0 -or $nameBytes % 2 -ne 0 -or
-        $span -lt $length -or $span -gt $remaining -or $span - $length -gt 7 -or
-        ($next -ne 0 -and $next % 4 -ne 0)) { return $false }
-    $fileId = '0000000000000000' + $Marshal::ReadInt64($record, 64).ToString('x16')
-    if ($fileId -ceq '00000000000000000000000000000000') { return $false }
+  while ($true) {
+    $decoded = Read-DirectoryWatchRecord $Guard $Bytes $offset
+    if ($null -eq $decoded) { return $false }
+    $record = $decoded.pointer
+    $next = $decoded.next
+    $action = $decoded.action
+    $nameBytes = $decoded.nameBytes
+    $fileId = $decoded.fileId
     if ($PackageForeignIds.Contains($fileId)) {
       if ($Guard.scope -ceq 'volume') {
         Add-PackageCoverageFailure 'query-package-link-change' 0
@@ -138,7 +160,7 @@ function Test-PackageWatchRecords($Guard, [uint32]$Bytes) {
     $name = $Marshal::PtrToStringUni([IntPtr]::Add($record, 84), [int]($nameBytes / 2))
     $parts = $name.Split([char]92)
     try { foreach ($part in $parts) { Assert-Component $part } } catch { return $false }
-    $parentId = '0000000000000000' + $Marshal::ReadInt64($record, 72).ToString('x16')
+    $parentId = $decoded.parentId
     if ($parentId -ceq '00000000000000000000000000000000') { return $false }
 
     if ($Guard.recursive) {
@@ -270,6 +292,24 @@ function Send-PackageGuardState($Request, [bool]$CompleteCollection = $false) {
 
 ${PACKAGE_FENCE_SCRIPT}
 
+function Close-DirectoryWatch($Guard, $Clock, [long]$Budget) {
+  if ($Guard.pending) {
+    $null = Invoke-Native CancelIoEx $Guard.handle $Guard.storage
+    $remaining = [uint32][Math]::Max(0, $Budget - $Clock.ElapsedMilliseconds)
+    # ERROR_NOT_FOUND can race with completion. The actual result settles I/O.
+    $result = Observe-PackageWatch $Guard $remaining
+    if ($result.pending) {
+      return @{ stage = 'query-package-guard-complete'; status = $result.status }
+    }
+  }
+  if ($Guard.storage -ne $Zero) {
+    $Marshal::FreeHGlobal($Guard.storage)
+    $Guard.storage = $Zero
+  }
+  $call = Invoke-Native CloseHandle $Guard.handle
+  if ($call[0] -eq 0) { return @{ stage = 'query-package-guard-close'; status = $call[1] } }
+}
+
 function Close-PackageGuards([long]$Budget, [bool]$CheckCoverage = $false) {
   # Terminal checks now own all remaining drains, including retirement retries.
   $PackageGuardState.volumeWatch = $null
@@ -288,29 +328,9 @@ function Close-PackageGuards([long]$Budget, [bool]$CheckCoverage = $false) {
     if ($CheckCoverage -and -not $guard.witnessSeen) {
       Add-PackageCoverageFailure 'query-package-watch-fence' 1168
     }
-    if ($guard.pending) {
-      $null = Invoke-Native CancelIoEx $guard.handle $guard.storage
-      $remaining = [uint32][Math]::Max(0, $Budget - $clock.ElapsedMilliseconds)
-      # ERROR_NOT_FOUND can mean successful I/O won the race. Always
-      # inspect the actual completion before releasing native storage. This
-      # settles I/O only, even when cancellation reports ERROR_OPERATION_ABORTED.
-      $result = Observe-PackageWatch $guard $remaining
-      if ($result.pending) {
-        if ($null -eq $retirement) {
-          $retirement = @{ stage = 'query-package-guard-complete'; status = $result.status }
-        }
-        continue
-      }
-    }
-    if ($guard.storage -ne $Zero) {
-      $Marshal::FreeHGlobal($guard.storage)
-      $guard.storage = $Zero
-    }
-    $call = Invoke-Native CloseHandle $guard.handle
-    if ($call[0] -ne 0) { $null = $PackageGuards.Remove($guard) }
-    elseif ($null -eq $retirement) {
-      $retirement = @{ stage = 'query-package-guard-close'; status = $call[1] }
-    }
+    $failure = Close-DirectoryWatch $guard $clock $Budget
+    if ($null -eq $failure) { $null = $PackageGuards.Remove($guard) }
+    elseif ($null -eq $retirement) { $retirement = $failure }
   }
   $witnessFailure = Close-PackageWatchWitnesses
   if ($null -eq $retirement) { $retirement = $witnessFailure }

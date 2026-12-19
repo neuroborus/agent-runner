@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { utimesSync, writeFileSync } from "node:fs";
 import filesystem, {
   copyFile,
@@ -30,6 +31,7 @@ import {
   WindowsGitQueryError,
   withWindowsGitBindings,
 } from "../../src/git/windows-bindings.js";
+import { withStockSealFixture } from "../../src/platform/windows/query-stock-seal-fixture.js";
 import { createFixtureGitBinary } from "../support/git.js";
 import { grantRestrictedPackageRead } from "../support/windows/index.js";
 import {
@@ -468,6 +470,126 @@ test(
         t.diagnostic(JSON.stringify(cause));
       throw error;
     });
+  }),
+);
+
+test(
+  "Windows Git verifies continuity of the projected stock DLL",
+  { skip: !windowsX64, timeout: 900_000 },
+  withWindowsQueryFixture(async (t) => {
+    const fixture = await createWindowsGitFixture(t);
+    const { head } = await packWindowsHead(fixture);
+    const service = createGitService({
+      env: fixture.env,
+      gitBinary: fixture.gitBinary,
+    });
+    const output = new Map();
+    const inspect = () =>
+      fixture
+        .observe(() =>
+          service.inspectHead({
+            projectPath: fixture.repositoryPath,
+            taskPath: fixture.root,
+            signal: t.signal,
+          }),
+        )
+        .catch((error) => {
+          const cause = error.cause ?? error;
+          t.diagnostic(
+            JSON.stringify({
+              code: error.code,
+              stage: cause.stage,
+              nativeStatus: cause.nativeStatus,
+              reason: cause.reason,
+              stockSealFailure: cause.stockSealFailure,
+            }),
+          );
+          throw error;
+        });
+
+    await assert.rejects(
+      withStockSealFixture("reparse", undefined, inspect),
+      (error) => {
+        assert.equal(error.code, "ERR_GIT_UNAVAILABLE");
+        assert.equal(error.cause?.stage, "query-stock-seal-route-attributes");
+        assert.equal(error.cause?.nativeStatus, 0);
+        assert.equal(error.cause?.profileRetired, true);
+        assert.equal(queryFixtureMustBeRetained(error), false);
+        return true;
+      },
+    );
+
+    await assert.rejects(
+      withStockSealFixture(
+        "sample",
+        (phase, value) => output.set(phase, value),
+        inspect,
+      ),
+      (error) => {
+        assert.equal(error.code, "ERR_GIT_SNAPSHOT_RACE");
+        assert.ok(
+          output.has("strictRefusal"),
+          "verify-next must refuse the bound DLL",
+        );
+        assert.equal(error.cause, output.get("strictRefusal"));
+        assert.equal(error.cause?.profileRetired, true);
+        assert.equal(queryFixtureMustBeRetained(error), false);
+        return true;
+      },
+    );
+    assert.equal(output.get("fenced"), true);
+    const { stdout, stderr, exitCode, retirement } = output.get("job");
+    assert.equal(exitCode, 0);
+    assert.equal(stderr.length, 0);
+    assert.equal(retirement.resume, "resumed");
+    assert.equal(retirement.totalProcesses, 1);
+    assert.equal(retirement.activeProcesses, 0);
+    assert.equal(retirement.members.length, 1);
+    assert.equal(retirement.members[0].exitedBeforeStop, true);
+    const boundary = stdout.indexOf(0x0a);
+    assert.ok(boundary > 0 && stdout.at(-1) === 0x0a);
+    const bytes = stdout.subarray(boundary + 1, -1);
+    assert.equal(
+      stdout.subarray(0, boundary).toString(),
+      `${head} commit ${bytes.length}`,
+    );
+    assert.equal(
+      createHash("sha1")
+        .update(`commit ${bytes.length}\0`)
+        .update(bytes)
+        .digest("hex"),
+      head,
+    );
+    assert.equal(
+      bytes.toString().split("\n\n", 2)[1]?.split("\n", 1)[0],
+      "Initial subject",
+    );
+
+    const before = output.get("before");
+    const after = output.get("after");
+    assert.ok(BigInt(after.lastAccessTime) > BigInt(before.lastAccessTime));
+    assert.ok(after.observation.ctimeNs > before.observation.ctimeNs);
+    for (const field of [
+      "dev",
+      "ino",
+      "size",
+      "mode",
+      "nlink",
+      "birthtimeNs",
+      "mtimeNs",
+    ])
+      assert.equal(after.observation[field], before.observation[field], field);
+    assert.equal(after.observation.nlink, 1n);
+    assert.ok(
+      output.has("readback"),
+      `Same-handle readback failed: ${output.get("readbackFailure")?.reason ?? "missing result"}`,
+    );
+    const { stats, digest, expectedDigest, expectedLength } =
+      output.get("readback");
+    assert.equal(stats.size, BigInt(expectedLength));
+    assert.equal(stats.ino, before.observation.ino);
+    assert.equal(stats.dev, before.observation.dev);
+    assert.equal(digest, expectedDigest);
   }),
 );
 

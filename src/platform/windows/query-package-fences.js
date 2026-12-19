@@ -53,9 +53,9 @@ function Test-PackageWitnessBinding($Witness, $Observed) {
     (Test-FinalPath $Witness.handle (Join-Component $Witness.parent.path $Witness.name)))
 }
 
-function New-PackageWatchWitness($Parent, [string]$Name) {
+function New-DirectoryWatchWitness($Parent, [string]$Name, $Witnesses, $Fail) {
   if ($null -eq (Get-HeldObservation $Parent) -or -not (Test-NameBinding $Parent $Parent.name)) {
-    Add-PackageCoverageFailure 'query-package-watch-fence' 13
+    & $Fail 13
     return
   }
   $security = New-ScratchSecurity $false
@@ -65,20 +65,27 @@ function New-PackageWatchWitness($Parent, [string]$Name) {
     $opened = Open-Native $Parent $name 0x110080 0 0x201060 2 $security
   } finally { $Marshal::FreeHGlobal($security) }
   if ($null -eq $opened.handle) {
-    Add-PackageCoverageFailure 'query-package-watch-fence' $opened.status
+    & $Fail $opened.status
     return
   }
   $witness = @{
     handle = $opened.handle; parent = $Parent; name = $name; fileId = $null
   }
-  $PackageWatchWitnesses.Add($witness)
+  $Witnesses.Add($witness)
   $observed = Get-Observation $witness.handle
   $witness.fileId = $observed.fileId
   if ($opened.status -ne 0 -or -not (Test-PackageWitnessBinding $witness $observed)) {
-    Add-PackageCoverageFailure 'query-package-watch-fence' 13
+    & $Fail 13
     return
   }
   return $witness
+}
+
+function New-PackageWatchWitness($Parent, [string]$Name) {
+  return (New-DirectoryWatchWitness $Parent $Name $PackageWatchWitnesses {
+    param($Status)
+    Add-PackageCoverageFailure 'query-package-watch-fence' $Status
+  })
 }
 
 function Test-PackageWatchWitness($Guard, $Record, [uint32]$Action, [uint32]$NameBytes) {
@@ -155,9 +162,9 @@ function Confirm-PackageWatchFences($Clock, [long]$Budget) {
   }
 }
 
-function Close-PackageWatchWitnesses {
+function Close-DirectoryWatchWitnesses($Witnesses) {
   $retirement = $null
-  foreach ($witness in $PackageWatchWitnesses.ToArray()) {
+  foreach ($witness in $Witnesses.ToArray()) {
     if ($witness.handle -ne $Zero) {
       $call = Invoke-Native CloseHandle $witness.handle
       if ($call[0] -eq 0) {
@@ -168,7 +175,7 @@ function Close-PackageWatchWitnesses {
     }
     $opened = Open-Native $witness.parent $witness.name $ProbeAccess $ShareAll $ProbeOptions
     if ($null -eq $opened.handle -and (Get-OpenRefusal $opened.status) -ceq 'missing') {
-      $null = $PackageWatchWitnesses.Remove($witness)
+      $null = $Witnesses.Remove($witness)
     } else {
       if ($null -ne $opened.handle) { $null = Close-PackageHandle $opened.handle }
       if ($null -eq $retirement) {
@@ -178,5 +185,8 @@ function Close-PackageWatchWitnesses {
     }
   }
   return $retirement
+}
+function Close-PackageWatchWitnesses {
+  return (Close-DirectoryWatchWitnesses $PackageWatchWitnesses)
 }
 `.trim();

@@ -19,18 +19,20 @@ $PackageInput = @{
 
 function Read-PackageInput {
   $watch = $PackageGuardState.volumeWatch
-  if ($null -ne $watch -and $null -eq $PackageGuardState.coverage) {
+  while (($null -ne $watch -and $null -eq $PackageGuardState.coverage) -or
+      ($null -ne $StockSeal.fileId -and -not $StockSeal.finished -and $null -eq $StockSeal.coverage)) {
     if ($null -eq $PackageInput.read) {
       $PackageInput.read = $Reader.ReadAsync($PackageInput.buffer, 0, 1)
     }
-    # Keep one input read pending while draining the busy volume stream.
+    # Keep one input read pending while draining both busy volume streams.
     # A drain also runs between requests so a queue of fast requests cannot
     # starve it. A package bind publishes its IDs before the next drain.
-    do {
-      if ($Marshal::ReadInt64($watch.storage) -ne 0x103) {
-        Drain-PackageWatch $watch ([Diagnostics.Stopwatch]::StartNew()) 100
-      }
-    } while ($null -eq $PackageGuardState.coverage -and -not $PackageInput.read.Wait(100))
+    if ($null -ne $watch -and $null -eq $PackageGuardState.coverage -and
+        $Marshal::ReadInt64($watch.storage) -ne 0x103) {
+      Drain-PackageWatch $watch ([Diagnostics.Stopwatch]::StartNew()) 100
+    }
+    Drain-StockWatches
+    if ($PackageInput.read.Wait(100)) { break }
   }
   if ($null -eq $PackageInput.read) { return $Reader.Read() }
   $count = $PackageInput.read.GetAwaiter().GetResult()
