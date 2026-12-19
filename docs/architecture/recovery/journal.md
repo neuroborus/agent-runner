@@ -49,6 +49,52 @@ without changing stale-revision, ownership, compatibility, or receipt rules.
 The owning [execution specification](../../../pipelines/plan-execution/docs/SPEC.md)
 defines eligibility and revalidation; the state layer owns all journal I/O.
 
+## Windows write-ahead durability
+
+RunStore uses the held private NTFS storage for snapshots and journal segments.
+Before acknowledging ordinary buffered process registration, including an
+unscoped registration, it syncs the certified predecessor, the complete
+appended event and the required segment publication metadata. Snapshot
+publication follows this boundary. The Windows adapter commits replacement
+of the verified file as one NTFS transaction. Until commit, the prior canonical
+snapshot or configuration intent remains published. A crashed publisher leaves
+either the original or the complete successor at that name. A failed flush or
+interrupted publication returns no registration acknowledgement.
+
+Live publication and replay replace only the snapshot observed when the
+operation began. The native transaction verifies its exact size, bytes and
+identity before disposition. Observed absence authorizes no-replace
+publication only.
+
+The active segment's identity, exact endpoint and bytes are certified again
+through the append handle before the first write. Certification of the result
+requires the original prefix plus the exact bytes issued on that handle.
+Append holds the sealed segments alongside that handle through the required
+flushes. Rotation holds the complete predecessor through guarded no-replace
+publication and flushes. Initial publication also uses no-replace publication.
+Certification retains the identity returned by durable segment publication,
+checks the exact published bytes, and holds that segment through snapshot
+replacement and its directory flush.
+
+After syncing the prepared snapshot, both live publication and leased replay
+certify the exact accepted prefix on held handles that exclude ordinary writes
+and deletion. Both flush every held segment and the required publication
+metadata and retain the handles through snapshot replacement. The native
+transaction rechecks those bindings and observations before commit. A lock-free
+read can observe a complete journal event while the snapshot lags. This gives it no repair or process
+release authority. Journal records and supported legacy parsing use the same
+formats. Windows controller-loss recovery remains a separate milestone.
+
+Configuration-guard mutations bind the intent bytes to their NTFS file
+identity. Creation after observing absence uses no-replace publication. Clean
+completion requires the original guard's intent, and replacement or retirement
+checks the authorizing bytes and identity on the native disposition handle.
+Recovery pins that intent through durable refusal-event publication before
+guarded retirement. When an earlier refusal authorizes retiring a checking
+intent for the same turn, recovery verifies the full certified prefix and
+holds it through guarded deletion and directory flush. A live refusal has
+the current turn's own authority.
+
 ## Independent authoring Reviewer transport recovery
 
 Authoring's bounded transition proof binds the exact review start to a
@@ -122,8 +168,11 @@ cannot make those older bytes durable.
 Each state transition is a small write-ahead transaction:
 
 1. append and sync a complete journal record containing the next state;
-2. atomically replace `state.json` using a temporary file and rename;
-3. atomically regenerate the derived `progress.md` projection.
+2. publish complete `state.json` using a synced temporary file and rename;
+3. publish the complete derived `progress.md` projection.
+
+Windows uses the [identity-bound transaction](#windows-write-ahead-durability)
+for atomic replacement of an existing projection.
 
 Revisions start at `1` and remain contiguous. Recovery ignores and removes only
 an incomplete final event fragment, rejects malformed durable records, advances
@@ -300,6 +349,8 @@ the original consumed ranges and digests, exact recognized namespace, directory
 identity and captured file observations through safe file access. It truncates
 and syncs only the incomplete active tail, then proves that same prefix and
 namespace with stable handle/path observations and the exact repaired size.
+Windows pins the sealed segments alongside the active mutation handle through
+verification, truncation and sync.
 Only successful verification returns an immutable snapshot with post-truncation
 observations and `hasPartialTail: false`; the original capture, certificate,
 state and revision endpoint remain unchanged. The journal recovery wrapper

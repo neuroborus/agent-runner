@@ -1,5 +1,5 @@
 import { isUtf8 } from "node:buffer";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import {
   link,
@@ -22,11 +22,13 @@ import {
   sep,
 } from "node:path";
 
+import { privateStorageFor } from "./private-storage.js";
 import { RunStoreError } from "./validation.js";
 
 const RESERVED_RUN_PATHS = new Set([
   ".lease",
   ".lease-reclaiming",
+  ".lease-publication",
   "events.jsonl",
   "progress.md",
   "state.json",
@@ -35,6 +37,16 @@ const RESERVED_RUN_PATHS = new Set([
 const NO_FOLLOW = constants.O_NOFOLLOW ?? 0;
 const READ_REPLACEMENT_ATTEMPTS = 5;
 export const PENDING_PUBLICATION = Symbol("pending publication");
+
+export async function statManagedFile(path, options) {
+  const storage = await privateStorageFor(path);
+  return storage ? storage.lstat(path, options) : lstat(path, options);
+}
+
+export async function listManagedDirectory(path) {
+  const storage = await privateStorageFor(path);
+  return storage ? storage.readdir(path) : readdir(path);
+}
 
 export async function openRegularFile(filePath, flags, mode) {
   const { handle } = await openManagedFile(filePath, flags, mode);
@@ -48,6 +60,21 @@ export function openObservationSnapshot(filePath, allowDetached) {
 }
 
 async function openManagedFile(filePath, flags, mode, observation) {
+  const storage = await privateStorageFor(filePath);
+  if (storage !== null) {
+    const handle = await storage.open(filePath, flags, {
+      observe: observation?.singleAttempt === true,
+    });
+    try {
+      return {
+        handle,
+        metadata: observation ? await handle.stat({ bigint: true }) : undefined,
+      };
+    } catch (cause) {
+      await handle.close();
+      throw cause;
+    }
+  }
   const attempts =
     flags === constants.O_RDONLY && observation?.allowDetached !== false
       ? READ_REPLACEMENT_ATTEMPTS
@@ -126,6 +153,8 @@ async function openManagedFile(filePath, flags, mode, observation) {
 }
 
 export async function syncDirectory(directoryPath, { required = false } = {}) {
+  const storage = await privateStorageFor(directoryPath);
+  if (storage !== null) return storage.syncDirectory(directoryPath);
   let handle;
   try {
     handle = await open(directoryPath, "r");
@@ -142,9 +171,12 @@ export async function syncDirectory(directoryPath, { required = false } = {}) {
   }
 }
 
-async function unlinkIfPresent(filePath) {
+async function unlinkIfPresent(filePath, expected, expectedText) {
   try {
-    await unlink(filePath);
+    const storage = await privateStorageFor(filePath);
+    if (storage !== null)
+      await storage.changeName(filePath, undefined, expected, { expectedText });
+    else await unlink(filePath);
   } catch (cause) {
     if (cause?.code !== "ENOENT") {
       throw cause;
@@ -155,22 +187,78 @@ async function unlinkIfPresent(filePath) {
 export async function atomicWriteFile(
   filePath,
   content,
-  { requireDirectorySync = false } = {},
+  {
+    requireDirectorySync = false,
+    beforeDirectorySync,
+    withPublication,
+    priorIdentity,
+    priorText,
+    priorProof,
+  } = {},
 ) {
   const temporaryPath = join(
     dirname(filePath),
     `.${basename(filePath)}.${process.pid}.${randomUUID()}.tmp`,
   );
-  let handle;
+  const storage = await privateStorageFor(filePath);
+  // An explicit null means the caller verified absence. Publish without
+  // replacement even if another file appears while preparing the successor.
+  let previous = priorIdentity ?? undefined;
 
+  if (storage !== null && priorIdentity === undefined) {
+    try {
+      previous = await storage.fileIdentity(filePath);
+    } catch (cause) {
+      if (cause?.code !== "ENOENT") throw cause;
+    }
+  }
+
+  if (storage !== null) {
+    const prepared = await preparePrivateFile(storage, temporaryPath, content);
+    try {
+      const publish = async (witnesses) => {
+        await storage.changeName(temporaryPath, filePath, prepared.identity, {
+          previous,
+          witnesses,
+          expectedText: priorText,
+          expectedProof: priorProof,
+          sourceProof: prepared.proof,
+        });
+        await storage.withPublishedFile(
+          filePath,
+          prepared.identity,
+          prepared.proof,
+          async () => {
+            await beforeDirectorySync?.();
+            await storage.syncDirectory(dirname(filePath));
+          },
+        );
+      };
+      if (withPublication === undefined) await publish();
+      else await withPublication(publish);
+      return prepared.identity;
+    } catch (cause) {
+      await prepared.discard();
+      throw cause;
+    }
+  }
+
+  let handle;
   try {
     handle = await open(temporaryPath, "wx", 0o600);
     await handle.writeFile(content);
     await handle.sync();
     await handle.close();
     handle = undefined;
-    await rename(temporaryPath, filePath);
-    await syncDirectory(dirname(filePath), { required: requireDirectorySync });
+    const publish = async () => {
+      await rename(temporaryPath, filePath);
+      await beforeDirectorySync?.();
+      await syncDirectory(dirname(filePath), {
+        required: requireDirectorySync,
+      });
+    };
+    if (withPublication === undefined) await publish();
+    else await withPublication(publish);
   } catch (cause) {
     await handle?.close();
     await unlinkIfPresent(temporaryPath);
@@ -181,24 +269,37 @@ export async function atomicWriteFile(
 export async function appendDurableLine(
   filePath,
   value,
-  { stable = false, requireDirectorySync = false } = {},
+  {
+    stable = false,
+    requireDirectorySync = false,
+    beforeDirectorySync,
+    verifyAppendHandle,
+    withAppend,
+  } = {},
 ) {
+  stable ||= privateStorageFor(filePath) !== null;
+  const access =
+    verifyAppendHandle === undefined
+      ? constants.O_CREAT | constants.O_WRONLY
+      : constants.O_RDWR;
   const handle = await openRegularFile(
     filePath,
-    constants.O_APPEND | constants.O_CREAT | constants.O_WRONLY,
+    constants.O_APPEND | access,
     0o600,
   );
-  try {
+  const append = async () => {
     const before = stable ? await handle.stat({ bigint: true }) : null;
     const line = `${value}\n`;
+    await verifyAppendHandle?.(handle);
     await handle.writeFile(line);
     await handle.sync();
     if (stable) {
+      await beforeDirectorySync?.();
       await syncDirectory(dirname(filePath), {
         required: requireDirectorySync,
       });
       const after = await handle.stat({ bigint: true });
-      const path = await lstat(filePath, { bigint: true });
+      const path = await statManagedFile(filePath, { bigint: true });
       const identity = ["dev", "ino", "mode", "uid", "gid", "nlink"];
       if (
         path.isSymbolicLink() ||
@@ -212,12 +313,23 @@ export async function appendDurableLine(
         throw new RunStoreError("Compact publication changed during append.", {
           code: "ERR_UNSAFE_STATE_FILE",
         });
+      return after;
     }
+  };
+  let written;
+  try {
+    written =
+      withAppend === undefined
+        ? await append()
+        : await withAppend(handle, append);
   } finally {
     await handle.close();
   }
-  if (!stable)
+  if (!stable) {
+    await beforeDirectorySync?.();
     await syncDirectory(dirname(filePath), { required: requireDirectorySync });
+  }
+  return written;
 }
 
 function isPublicationTemporaryName(filePath, name) {
@@ -304,16 +416,123 @@ async function settleExclusivePublication(filePath) {
   await syncDirectory(dirname(filePath));
 }
 
+function publicationTemporaryPath(filePath) {
+  return join(
+    dirname(filePath),
+    `.${basename(filePath)}.publish.${process.pid}.${randomUUID()}.tmp`,
+  );
+}
+
+async function preparePrivateFile(storage, temporaryPath, content) {
+  const handle = await storage.open(
+    temporaryPath,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL,
+  );
+  let identity;
+  let size = 0;
+  const hash = createHash("sha256");
+  const chunks =
+    typeof content === "string" || ArrayBuffer.isView(content)
+      ? [content]
+      : content;
+  try {
+    try {
+      identity = await handle.stat({ bigint: true });
+      for await (const chunk of chunks) {
+        const bytes = Buffer.from(chunk);
+        hash.update(bytes);
+        size += bytes.length;
+        await handle.writeFile(bytes);
+      }
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+  } catch (cause) {
+    if (identity !== undefined) await unlinkIfPresent(temporaryPath, identity);
+    throw cause;
+  }
+  return {
+    identity,
+    proof: { size, digest: hash.digest("hex") },
+    discard: () => unlinkIfPresent(temporaryPath, identity),
+  };
+}
+
+// Prepare a complete isolated file so admission can bind it before publication.
+export async function preparePrivatePublication(
+  filePath,
+  content,
+  storage,
+  { atomicIdentity = false } = {},
+) {
+  const temporaryPath = publicationTemporaryPath(filePath);
+  const { identity, proof, discard } = await preparePrivateFile(
+    storage,
+    temporaryPath,
+    content,
+  );
+  return {
+    binding: storage.identityKey(identity),
+    identity,
+    async publish({
+      onPublicationBoundary = async () => {},
+      beforeDirectorySync,
+      withPublication,
+    } = {}) {
+      const publish = async (witnesses) => {
+        await onPublicationBoundary({ filePath, phase: "prepared" });
+        await storage.changeName(temporaryPath, filePath, identity, {
+          atomicIdentity,
+          witnesses,
+          sourceProof: proof,
+        });
+        await storage.withPublishedFile(filePath, identity, proof, async () => {
+          await onPublicationBoundary({ filePath, phase: "published" });
+          await beforeDirectorySync?.();
+          await storage.syncDirectory(dirname(filePath));
+        });
+      };
+      if (withPublication === undefined) await publish();
+      else await withPublication(publish);
+    },
+    discard,
+  };
+}
+
 export async function publishExclusiveFile(
   filePath,
   content,
-  { onPublicationBoundary = async () => {} } = {},
+  {
+    onPublicationBoundary = async () => {},
+    beforeDirectorySync,
+    atomicIdentity,
+    withPublication,
+  } = {},
 ) {
+  const storage = await privateStorageFor(filePath);
+  if (storage !== null) {
+    const prepared = await preparePrivatePublication(
+      filePath,
+      content,
+      storage,
+      { atomicIdentity },
+    );
+    try {
+      await prepared.publish({
+        onPublicationBoundary,
+        beforeDirectorySync,
+        withPublication,
+      });
+      return prepared.identity;
+    } catch (cause) {
+      // The final name may already be visible. Never erase uncertain evidence.
+      await prepared.discard();
+      throw cause;
+    }
+  }
   const directoryPath = dirname(filePath);
-  const temporaryPath = join(
-    directoryPath,
-    `.${basename(filePath)}.publish.${process.pid}.${randomUUID()}.tmp`,
-  );
+  const temporaryPath = publicationTemporaryPath(filePath);
   let handle;
   let preparedMetadata;
   let published = false;
@@ -421,6 +640,8 @@ export async function readOptionalPublishedText(
   filePath,
   { observe = false, ...options } = {},
 ) {
+  if (privateStorageFor(filePath) !== null)
+    return readOptionalText(filePath, options);
   for (let attempt = 0; ; attempt += 1) {
     if (!observe) await settleExclusivePublication(filePath);
     try {
@@ -444,12 +665,57 @@ export async function readStableText(filePath, maxBytes) {
   return (await readStableFile(filePath, maxBytes)).text;
 }
 
-// Returns the path metadata proven to describe the inode whose bytes were read.
-export async function readStableFile(filePath, maxBytes) {
-  const handle = await openRegularFile(filePath, constants.O_RDONLY);
+// Hold the same compact record against writes and deletion across its effect.
+export async function withHeldRecord(
+  storage,
+  path,
+  maxBytes,
+  expected,
+  operation,
+  { writable = false } = {},
+) {
+  const handle = await storage.openPublicationWitness(path, { writable });
   try {
-    const before = await handle.stat({ bigint: true });
-    if (before.size > BigInt(maxBytes))
+    const current = await readStableFile(path, maxBytes, {
+      heldHandle: handle,
+    });
+    if (
+      current.text !== expected.text ||
+      storage.identityKey(current.metadata) !==
+        storage.identityKey(expected.metadata)
+    ) {
+      throw new RunStoreError(
+        "Protected state record changed before its effect.",
+        {
+          code: "ERR_UNSAFE_STATE_FILE",
+        },
+      );
+    }
+    return await operation(handle);
+  } finally {
+    await handle.close();
+  }
+}
+
+// Returns the path metadata proven to describe the inode whose bytes were read.
+export async function readStableFile(
+  filePath,
+  maxBytes,
+  { observe = false, heldHandle } = {},
+) {
+  const { handle, metadata } =
+    heldHandle === undefined
+      ? await openManagedFile(
+          filePath,
+          constants.O_RDONLY,
+          undefined,
+          observe ? { singleAttempt: true } : undefined,
+        )
+      : { handle: heldHandle };
+  try {
+    const before =
+      (observe ? metadata : undefined) ?? (await handle.stat({ bigint: true }));
+    if (maxBytes !== null && before.size > BigInt(maxBytes))
       throw new RunStoreError("Compact state exceeds its bound.", {
         code: "ERR_UNSAFE_STATE_FILE",
       });
@@ -471,7 +737,12 @@ export async function readStableFile(filePath, maxBytes) {
       });
     const source = buffer.toString("utf8", 0, length);
     const after = await handle.stat({ bigint: true });
-    const path = await lstat(filePath, { bigint: true });
+    // The Windows handle's stat verifies the full native name chain. Its
+    // delete-sharing restriction holds that binding through this read.
+    const windows = privateStorageFor(filePath) !== null;
+    const path = windows
+      ? after
+      : await statManagedFile(filePath, { bigint: true });
     const fields = [
       "dev",
       "ino",
@@ -482,6 +753,7 @@ export async function readStableFile(filePath, maxBytes) {
       "size",
       "mtimeNs",
       "ctimeNs",
+      ...(windows ? ["birthtimeNs"] : []),
     ];
     if (
       before.nlink !== 1n ||
@@ -496,12 +768,12 @@ export async function readStableFile(filePath, maxBytes) {
       });
     return { text: source, metadata: path };
   } finally {
-    await handle.close();
+    if (heldHandle === undefined) await handle.close();
   }
 }
 
-export async function removeFile(filePath) {
-  await unlinkIfPresent(filePath);
+export async function removeFile(filePath, expected, expectedText) {
+  await unlinkIfPresent(filePath, expected, expectedText);
   await syncDirectory(dirname(filePath));
 }
 
@@ -516,6 +788,11 @@ function isWithin(parentPath, childPath) {
 }
 
 async function ensureDirectoryWithoutSymlink(directoryPath) {
+  const storage = await privateStorageFor(directoryPath);
+  if (storage !== null) {
+    await storage.mkdir(directoryPath, { allowExisting: true });
+    return;
+  }
   try {
     const metadata = await lstat(directoryPath);
     if (metadata.isSymbolicLink() || !metadata.isDirectory()) {
@@ -581,7 +858,9 @@ export async function resolveRunArtifactPath(runDirectory, relativePath) {
     });
   }
 
-  const canonicalRunDirectory = await realpath(runDirectory);
+  const storage = await privateStorageFor(runDirectory);
+  const canonicalRunDirectory =
+    storage === null ? await realpath(runDirectory) : runDirectory;
   const artifactPath = resolve(runDirectory, normalizedPath);
   const parentPath = dirname(artifactPath);
   const parentFromRun = relative(runDirectory, parentPath);
@@ -592,7 +871,8 @@ export async function resolveRunArtifactPath(runDirectory, relativePath) {
     await ensureDirectoryWithoutSymlink(currentPath);
   }
 
-  const canonicalParent = await realpath(parentPath);
+  const canonicalParent =
+    storage === null ? await realpath(parentPath) : parentPath;
   if (!isWithin(canonicalRunDirectory, canonicalParent)) {
     throw new RunStoreError("Run artifact path escapes through a symlink.", {
       code: "ERR_UNSAFE_RUN_ARTIFACT_PATH",
@@ -600,7 +880,7 @@ export async function resolveRunArtifactPath(runDirectory, relativePath) {
   }
 
   try {
-    const metadata = await lstat(artifactPath);
+    const metadata = await statManagedFile(artifactPath);
     if (metadata.isSymbolicLink() || !metadata.isFile()) {
       throw new RunStoreError(
         `Run artifact target is not a regular file: ${relativePath}.`,

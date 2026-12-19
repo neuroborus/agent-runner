@@ -959,8 +959,35 @@ handles live through closing verification and awaits session retirement.
 Startup failure also waits for retirement proof. The
 [Workspace inspection contract](workspace-inspection.md) lists the available
 operations, including held-handle snapshots and declared-input captures.
-Git integration, durable state, runtime, trusted-operation and live provider
-acceptance, and native CI remain separate milestones. Product, provider and
+Runtime admission, trusted-operation and live provider acceptance, and
+native CI remain separate milestones. Product, provider and
 detached admission stay closed.
 Operator acceptance is the
 [Windows filesystem anchor acceptance](../testing/native-acceptance.md#windows-filesystem-anchor-acceptance).
+
+## Private NTFS state storage
+
+Handle-relative, no-follow opens bind the parent chain before root creation
+and retain NTFS volume, file ID and creation evidence. The effective account
+must own the private entry with a protected account-only DACL. The adapter
+checks discretionary access and opens the bound directory with the access
+storage requires, including actual token and integrity restrictions. Ancestor
+checks refuse modification or replacement grants, including `DELETE_CHILD`.
+The existing unelevated token requires no privileged volume handle.
+
+Opens reject reparse points, aliases, file hard links and extra streams.
+New directories stay anchored through parent flush and access. Enumeration
+uses the verified directory identity and tolerates namespace timestamp churn.
+File I/O uses checked handles. State writers exclude concurrent writes and
+deletion. Guarded retirement verifies the authorizing bytes and identity on
+the disposition handle.
+
+Same-directory renames are no-replace. Publication verifies source identity
+and bytes before rename, restores the prepared creation time if NTFS name
+tunneling changes it, and pins the verified successor through both flushes.
+Local NTFS transactions atomically commit the verified destination disposition
+and no-replace rename, or the lease rename and creation-time preservation.
+Missing transaction support or unconfirmed settlement refuses publication.
+See the [lease reservation](state/leases.md#pending-windows-lease-publication)
+and [journal durability](recovery/journal.md#windows-write-ahead-durability)
+contracts for effect authorization and acknowledgement.

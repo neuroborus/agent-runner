@@ -26,7 +26,7 @@ reservation until reconciliation permits its release.
 
 ## Atomic Lease Publication
 
-Run, canonical-worktree, reclaiming, and MCP action leases share one durable
+On Linux, run, canonical-worktree, reclaiming, and MCP action leases share one durable
 no-replace publication primitive. It writes and syncs the complete JSON record
 to an isolated in-directory temporary file, atomically links that inode at the
 lease path only when the path is absent, removes the temporary link, and syncs
@@ -47,6 +47,51 @@ or worktree lease with a complete boot/PID/start identity is reclaimable
 immediately only when that exact owner is dead or replaced. Acquisition time is
 neither a delay nor ownership proof. Legacy, identity-free, foreign-host, live,
 invalid, and otherwise unverifiable records remain exclusion barriers.
+
+### Pending Windows lease publication
+
+Under the exact lease target's mutation boundary, both fresh acquisition and
+dead-owner reclamation first check the current lease and any pending evidence.
+Reclamation rechecks the full prior owner and eligibility before reserving or
+removing that lease. Worktree reclamation and release acquire the exact target
+boundary before the owning run's mutation boundary, which serializes their
+eligibility checks and disposition with stop acceptance. A guidance owner
+without a run uses its target boundary. A synced `.lease-publication` binds the
+held root and target directory, lease name, prepared file identity, exact claimant and any
+prior owner. Prior ownership and identity are read from the same held file.
+Only the reservation's issuer may publish the complete synced lease. The
+publisher holds the exact reservation against writes and deletion through
+directory flush and lease readback. The native transaction rechecks it before
+committing the no-replace rename and
+any creation-time restoration. Verify the published identity and flush
+directory metadata before retiring that exact reservation and acknowledging
+ownership.
+
+An acknowledged lease retains the root, target directory and file identities.
+Every later leased operation binds the held directory before publishing a
+mutation claim and rechecks the exact owner before acting.
+
+Keep the reservation, and any published lease, when publication is uncertain.
+After publisher exit, serialized reconciliation can retire a reservation only
+after proving that the exact claimant's complete lease is present, syncing its
+bytes and publication metadata, and rechecking the bindings. Both the publisher
+and cold reconciliation hold that verified lease against writes and deletion
+through durable reservation retirement. Retirement checks the reservation's
+exact bytes and identity. A reservation without matching publication remains
+an exclusion barrier. Lock-free ownership inspection, status and wait report
+pending publication as unverifiable even if only the reservation survives.
+Observation captures reservation bytes and
+identity from one held file. Native sharing and delete-pending refusals on
+the publication names are retried within the bounded observation. Exhaustion
+reports unverifiable ownership. Unsafe bindings still refuse, and observation
+leaves the evidence intact.
+
+On Windows the mutation boundary keeps each choosing record in place until
+release. Its immutable sibling ticket binds the same exact claimant, so ticket
+publication never creates a gap in exclusion. Retirement requires the exact
+claim and ticket bytes and identities captured together or verified on publication.
+The mutation holds those exact records throughout the operation. Leased
+operations also pin the applicable lease through their effects.
 
 ## Fixed Correctness Guards
 

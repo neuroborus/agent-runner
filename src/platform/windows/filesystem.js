@@ -261,9 +261,14 @@ export function openWindowsQueryFilesystem(options) {
   return openFilesystem(options, true);
 }
 
+export function openWindowsStateFilesystem(options) {
+  return openFilesystem(options, false, true);
+}
+
 async function openFilesystem(
   { signal, spawn, timeouts, onQueryWork, stockFixture } = {},
   queryScratch,
+  privateState = false,
 ) {
   const host = await startWindowsFilesystemHost({
     signal,
@@ -272,6 +277,7 @@ async function openFilesystem(
     queryScratch,
     onQueryWork,
     stockFixture,
+    privateState,
   });
   // Only FIFO reply decoders update these records. Local close intent and
   // promise continuations can run at different points from native dispatch.
@@ -283,6 +289,7 @@ async function openFilesystem(
   }
 
   const directoryIds = new WeakMap();
+  const stateFileIds = new WeakMap();
   const packageAnchors = new Set();
   const anchorIds = new Set();
   let guardsMayExist = false;
@@ -299,10 +306,16 @@ async function openFilesystem(
         reply: "anchor",
         fields: ["anchor", "observation"],
         timeout,
-        refusals:
-          operation === "open"
-            ? OPEN_REFUSALS
-            : [...OPEN_REFUSALS, "changed", "stock-seal"],
+        refusals: [
+          ...OPEN_REFUSALS,
+          ...(operation === "open" ? [] : ["changed"]),
+          ...(queryScratch && operation !== "open" ? ["stock-seal"] : []),
+          ...(privateState ? ["sharing", "retiring"] : []),
+          ...(privateState && operation !== "open" ? ["exists"] : []),
+          ...(operation === "state-root" && fields.create === "yes"
+            ? ["flush"]
+            : []),
+        ],
         decode: ({ anchor, observation }) => {
           const stats = decodeObservation(observation);
           if (
@@ -319,6 +332,21 @@ async function openFilesystem(
     );
   }
 
+  function stateRequest(operation, fields, body) {
+    return host.request(operation, fields, {
+      body,
+      reply: "state-verified",
+      refusals: [
+        ...OPEN_REFUSALS,
+        "changed",
+        "exists",
+        "sharing",
+        "retiring",
+        "flush",
+      ],
+    });
+  }
+
   function createAnchor(id, kind, create, operation) {
     anchorIds.add(id);
     const state = { closing: null };
@@ -326,7 +354,7 @@ async function openFilesystem(
     const stat = async (phase) => {
       assertOpen(state.closing !== null);
       return host.request(
-        "stat",
+        privateState ? "state-stat" : "stat",
         { anchor: id },
         {
           timeout: phase?.(),
@@ -341,6 +369,29 @@ async function openFilesystem(
         },
       );
     };
+    const verifyState = () => stateRequest("state-check", { anchor: id });
+    function stateRead(offset, count) {
+      return host.request(
+        "state-read",
+        { anchor: id, offset, count },
+        {
+          reply: "state-data",
+          fields: ["data"],
+          refusals: ["changed"],
+          decode: ({ data }) => {
+            if (
+              typeof data !== "string" ||
+              data.length > 4 * Math.ceil(count / 3)
+            )
+              throw anchorError("protocol");
+            const bytes = Buffer.from(data, "base64");
+            if (bytes.length > count || bytes.toString("base64") !== data)
+              throw anchorError("protocol");
+            return bytes;
+          },
+        },
+      );
+    }
     // Requests already queued for this anchor settle before its release.
     const close = () => {
       state.closing ??= host.request(
@@ -376,6 +427,22 @@ async function openFilesystem(
           read(options, [], undefined, undefined, phase),
         readDigest: (options, selected, checkpoint, phase) =>
           read(options, null, selected, checkpoint, phase),
+        ...(privateState && {
+          stateRead,
+          stateWrite(offset, bytes) {
+            const data = bytes.toString("base64");
+            return stateRequest(
+              "state-write",
+              { anchor: id, offset, length: data.length },
+              data,
+            );
+          },
+          stateTruncate: (size) =>
+            stateRequest("state-truncate", { anchor: id, size }),
+          stateSync: () => stateRequest("state-flush-file", { anchor: id }),
+          verifyStateContent: ({ size, digest }) =>
+            stateRequest("state-content", { anchor: id, size, digest }),
+        }),
         close,
         ...(create && { write }),
         ...(queryScratch && { proveProtectedImageSource }),
@@ -514,6 +581,7 @@ async function openFilesystem(
             : { bytes: Buffer.concat(chunks, total), stats: terminal.stats },
         );
       }
+      if (privateState) stateFileIds.set(file, id);
       return file;
     }
     const inventories = new WeakMap();
@@ -782,6 +850,85 @@ async function openFilesystem(
           },
         );
       },
+      ...(privateState && {
+        openState(
+          name,
+          kind,
+          { access = "read", create = false, root = false } = {},
+        ) {
+          assertComponent(name);
+          return open(
+            kind,
+            { parent: id, name, access, create: create ? "yes" : "no" },
+            root ? "state-root" : "state-open",
+          );
+        },
+        verifyState,
+        syncState: (ancestry = false) =>
+          stateRequest(ancestry ? "state-flush-ancestry" : "state-flush", {
+            anchor: id,
+          }),
+        changeStateName(
+          name,
+          stats,
+          destination,
+          {
+            previous,
+            atomicIdentity = false,
+            witnesses,
+            expectedDigest,
+            expectedSize,
+            sourceProof,
+          } = {},
+        ) {
+          assertComponent(name);
+          if (destination !== undefined) assertComponent(destination);
+          const type =
+            destination === undefined
+              ? "state-remove"
+              : previous === undefined &&
+                  !atomicIdentity &&
+                  witnesses === undefined
+                ? "state-rename"
+                : "state-replace";
+          return stateRequest(type, {
+            parent: id,
+            name,
+            volume: stats.dev.toString(16).padStart(16, "0"),
+            fileId: stats.ino.toString(16).padStart(32, "0"),
+            creationTime: String(
+              stats.birthtimeNs / 100n + FILETIME_UNIX_EPOCH,
+            ),
+            ...(destination === undefined ? {} : { destination }),
+            ...(sourceProof === undefined
+              ? {}
+              : {
+                  sourceSize: sourceProof.size,
+                  sourceDigest: sourceProof.digest,
+                }),
+            ...(expectedDigest === undefined ? {} : { expectedDigest }),
+            ...(expectedSize === undefined ? {} : { expectedSize }),
+            ...(witnesses === undefined
+              ? {}
+              : {
+                  witnesses: witnesses.map((file) => {
+                    const witness = stateFileIds.get(file);
+                    if (witness === undefined) throw anchorError("protocol");
+                    return String(witness);
+                  }),
+                }),
+            ...(previous === undefined
+              ? {}
+              : {
+                  priorVolume: previous.dev.toString(16).padStart(16, "0"),
+                  priorFileId: previous.ino.toString(16).padStart(32, "0"),
+                  priorCreationTime: String(
+                    previous.birthtimeNs / 100n + FILETIME_UNIX_EPOCH,
+                  ),
+                }),
+          });
+        },
+      }),
       close,
     });
     directoryIds.set(directory, id);

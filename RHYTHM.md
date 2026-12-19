@@ -7,6 +7,12 @@ remain in the owning documentation.
 
 ## 2026-12-19
 
+- **Windows run state uses verified private NTFS custody.**
+  RunStore reserves a lease target before publication and preserves uncertain
+  claims across publisher exit. Buffered registration and leased replay
+  establish write-ahead durability before replacing the snapshot.
+  [External State Storage](docs/architecture/state/storage.md#private-windows-run-state)
+
 - **Admit access-time advances during sealed stock DLL readback.**
   Windows can advance LastAccessTime during the protected same-handle digest
   and EOF reread. ChangeTime must stay fixed, and exact final equality to the

@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { readdirSync, renameSync, writeFileSync } from "node:fs";
 import filesystem, {
   access,
   appendFile,
@@ -11,15 +13,23 @@ import filesystem, {
   rename,
   rm,
   symlink,
+  unlink,
   writeFile,
 } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import test from "node:test";
+import { promisify } from "node:util";
 
 import { createRunStore, RunStoreError } from "../../src/state/index.js";
 
+import {
+  privateStateFixture,
+  windowsPrivateStateTest,
+} from "./windows-private-state-fixture.js";
+
+const execFileAsync = promisify(execFile);
 const TEST_BOOT_ID = "11111111-1111-4111-8111-111111111111";
 
 function processIdentity(pid, bootId = TEST_BOOT_ID) {
@@ -1464,3 +1474,552 @@ test("rejects linked managed state files", async (t) => {
   );
   assert.equal(await readFile(outsidePath, "utf8"), outsideContent);
 });
+
+windowsPrivateStateTest(
+  "Windows private state grants exactly one durable execution lease",
+  async (t, native) => {
+    const { created, stateRoot, store, start } = await privateStateFixture(
+      t,
+      native,
+    );
+    const { runId } = created.state;
+    const inspect = () => store.inspectRunLeaseOwner(runId, { observe: true });
+    await created.lease.release();
+    const first = start("hold");
+    assert.deepEqual(await first.next(), { phase: "reserved" });
+    const marker = join(created.directoryPath, ".lease-publication");
+    const leasePath = join(created.directoryPath, ".lease");
+    const pending = await readFile(marker);
+    assert.deepEqual(await inspect(), { status: "unverifiable" });
+    await native.withDeleteWitness(
+      stateRoot,
+      runId,
+      ".lease-publication",
+      async () => {
+        assert.deepEqual(await inspect(), { status: "unverifiable" });
+      },
+    );
+    const second = start("claim");
+    assert.deepEqual(await second.next(), { failure: "ERR_RUN_LEASED" });
+    assert.deepEqual(await second.exit, [0, null]);
+    assert.deepEqual(await readFile(marker), pending);
+    await assert.rejects(access(leasePath), { code: "ENOENT" });
+    first.child.send("publish");
+    assert.deepEqual(await first.next(), { acquired: true });
+    await assert.rejects(access(marker), { code: "ENOENT" });
+    await native.withDeleteWitness(stateRoot, runId, ".lease", async () => {
+      assert.deepEqual(await inspect(), { status: "unverifiable" });
+      const waiting = await store.waitForRunChange(runId, {
+        afterRevision: created.state.revision,
+        includeOwnership: true,
+        ownerBaseline: "live",
+        observe: true,
+        signal: AbortSignal.timeout(30_000),
+        timeoutMs: 60_000,
+      });
+      assert.equal(waiting.revision, created.state.revision);
+    });
+    const published = await inspect();
+    assert.equal(published.status, "live");
+    assert.equal(published.pid, first.child.pid);
+    assert.equal((await lstat(leasePath)).nlink, 1);
+    first.child.send("release");
+    assert.deepEqual(await first.exit, [0, null]);
+    function watchReservationRetirement(assertPinned) {
+      native.beforeRequest(
+        ({ type, name }) =>
+          type === "state-remove" && name === ".lease-publication",
+        () => {
+          native.beforeRequest(
+            ({ type }) => type === "state-flush",
+            () => {
+              assert.throws(() => renameSync(leasePath, `${leasePath}.saved`), {
+                code: /^(?:EPERM|EACCES|EBUSY)$/u,
+              });
+              assertPinned();
+            },
+          );
+        },
+      );
+    }
+
+    let reservationPinned = false;
+    let publicationFlushPinned = false;
+    let liveLeasePinned = false;
+    native.beforeRequest(
+      ({ type, destination }) =>
+        type === "state-replace" && destination === ".lease",
+      () => {
+        assert.throws(() => renameSync(marker, `${marker}.saved`), {
+          code: /^(?:EPERM|EACCES|EBUSY)$/u,
+        });
+        reservationPinned = true;
+        native.beforeRequest(
+          ({ type }) => type === "state-flush",
+          () => {
+            assert.throws(() => renameSync(marker, `${marker}.saved`), {
+              code: /^(?:EPERM|EACCES|EBUSY)$/u,
+            });
+            publicationFlushPinned = true;
+            watchReservationRetirement(() => {
+              liveLeasePinned = true;
+            });
+          },
+        );
+      },
+    );
+    const reacquired = await store.acquireRunLease(runId);
+    try {
+      assert.equal(reservationPinned, true);
+      assert.equal(publicationFlushPinned, true);
+      assert.equal(liveLeasePinned, true);
+      assert.equal((await inspect()).status, "live");
+      assert.equal((await inspect()).pid, process.pid);
+      await assert.rejects(access(marker), { code: "ENOENT" });
+      await store.writeRunArtifact(reacquired, "lease-copy.txt", "fixture");
+    } finally {
+      await reacquired.release();
+    }
+    const interrupted = start("abandon-publication");
+    assert.deepEqual(await interrupted.next(), {
+      failure: "Interrupted after lease publication.",
+    });
+    assert.deepEqual(await interrupted.exit, [0, null]);
+    assert.deepEqual(await inspect(), { status: "unverifiable" });
+    let reconciledLeasePinned = false;
+    watchReservationRetirement(() => {
+      reconciledLeasePinned = true;
+    });
+    const reconciled = await createRunStore({ stateRoot }).acquireRunLease(
+      runId,
+    );
+    try {
+      assert.equal(reconciledLeasePinned, true);
+      await assert.rejects(access(marker), { code: "ENOENT" });
+    } finally {
+      await reconciled.release();
+    }
+  },
+);
+
+windowsPrivateStateTest(
+  "Windows private state reclaims abandoned leases and serializes worktree release",
+  async (t, native) => {
+    const { created, stateRoot, store, start } = await privateStateFixture(
+      t,
+      native,
+    );
+    const { runId } = created.state;
+    const marker = join(created.directoryPath, ".lease-publication");
+    const leasePath = join(created.directoryPath, ".lease");
+    try {
+      await store.writeRunArtifact(created.lease, "lease-copy.txt", "fixture");
+    } finally {
+      await created.lease.release();
+    }
+
+    const abandoned = start("abandon");
+    const retiredPid = abandoned.child.pid;
+    assert.deepEqual(await abandoned.next(), { acquired: true });
+    assert.deepEqual(await abandoned.exit, [0, null]);
+
+    const copy = join(created.directoryPath, "lease-copy.txt");
+    const original = join(created.directoryPath, "original-lease.txt");
+    const bytes = await readFile(leasePath);
+    await writeFile(copy, bytes);
+    const substitute = (await lstat(copy, { bigint: true })).ino;
+    let exchanged = false;
+    const reclaim = createRunStore({
+      stateRoot,
+      processIsAlive(pid) {
+        if (pid !== retiredPid) return true;
+        if (!exchanged) {
+          renameSync(leasePath, original);
+          renameSync(copy, leasePath);
+          exchanged = true;
+        }
+        return false;
+      },
+    });
+    await assert.rejects(reclaim.acquireRunLease(runId), {
+      code: "ERR_RUN_LEASED",
+    });
+    assert.equal(exchanged, true);
+    assert.equal((await lstat(leasePath, { bigint: true })).ino, substitute);
+    assert.deepEqual(await readFile(leasePath), bytes);
+    await assert.rejects(access(marker), { code: "ENOENT" });
+    await rename(leasePath, copy);
+    await rename(original, leasePath);
+    const reclaimed = await store.acquireRunLease(runId);
+    await reclaimed.release();
+
+    const workspace = created.state.projectPath;
+    const workspaceLease = await store.acquireWorktreeLease(workspace, runId);
+    let ownerSerialized = false;
+    native.beforeRequest(
+      ({ type, name }) => type === "state-remove" && name === ".lease",
+      () => {
+        assert.equal(
+          readdirSync(created.directoryPath).filter(
+            (name) => name.startsWith(".mutation-") && name.endsWith(".ticket"),
+          ).length,
+          1,
+        );
+        ownerSerialized = true;
+      },
+    );
+    await workspaceLease.release();
+    assert.equal(ownerSerialized, true);
+  },
+);
+
+windowsPrivateStateTest(
+  "Windows private state retains unacknowledged lease publication across reopen",
+  async (t, native) => {
+    const { created, start } = await privateStateFixture(t, native);
+    await created.lease.release();
+    const failed = start("fail-lease");
+    const interruption = await failed.next();
+    assert.equal(typeof interruption.failure, "string");
+    assert.equal(interruption.interruptions, 1);
+    assert.deepEqual(await failed.exit, [0, null]);
+    const marker = join(created.directoryPath, ".lease-publication");
+    const leasePath = join(created.directoryPath, ".lease");
+    const pending = await readFile(marker);
+    const markerIdentity = (await lstat(marker, { bigint: true })).ino;
+    assert.deepEqual(
+      (await readdir(created.directoryPath)).filter((name) =>
+        name.startsWith(".lease"),
+      ),
+      [".lease-publication"],
+    );
+    const reopened = start("observe");
+    assert.deepEqual(await reopened.next(), {
+      observation: { status: "unverifiable" },
+    });
+    assert.deepEqual(await readFile(marker), pending);
+    await assert.rejects(access(leasePath), { code: "ENOENT" });
+    reopened.child.send("claim");
+    assert.deepEqual(await reopened.next(), { failure: "ERR_RUN_LEASED" });
+    assert.deepEqual(await reopened.exit, [0, null]);
+    assert.deepEqual(await readFile(marker), pending);
+    assert.equal((await lstat(marker, { bigint: true })).ino, markerIdentity);
+    await assert.rejects(access(leasePath), { code: "ENOENT" });
+  },
+);
+
+windowsPrivateStateTest(
+  "Windows private state refuses unsafe root and file bindings",
+  async (t, native) => {
+    const { created, input, root, stateRoot, store } =
+      await privateStateFixture(t, native);
+    const { runId } = created.state;
+    await created.lease.release();
+    assert.equal((await store.loadRun(runId)).taskPath, input.taskPath);
+
+    native.restrictNextHost();
+    await assert.rejects(
+      createRunStore({ stateRoot }).acquireRunLease(runId),
+      (error) =>
+        error.code === "ERR_UNSAFE_STATE_ROOT" &&
+        error.cause?.reason === "denied",
+    );
+    await assert.rejects(access(join(created.directoryPath, ".lease")), {
+      code: "ENOENT",
+    });
+    const ordinary = await createRunStore({ stateRoot }).acquireRunLease(runId);
+    await ordinary.release();
+
+    const state = join(created.directoryPath, "state.json");
+    const alias = join(root, "state-link");
+    await link(state, alias);
+    await assert.rejects(store.loadRun(runId), {
+      code: "ERR_UNSAFE_STATE_FILE",
+    });
+    await rm(alias);
+    const stream = `${state}:foreign`;
+    await writeFile(stream, "alternate stream");
+    await assert.rejects(store.loadRun(runId), {
+      code: "ERR_UNSAFE_STATE_FILE",
+    });
+    await unlink(stream);
+
+    const grant = (path, ...args) =>
+      execFileAsync(join(process.env.SystemRoot, "System32", "icacls.exe"), [
+        path,
+        ...args,
+      ]);
+    for (const [path, rights] of [
+      [stateRoot, "RX"],
+      [root, "DC"],
+    ]) {
+      await grant(path, "/grant", `*S-1-5-32-545:(${rights})`);
+      try {
+        await assert.rejects(
+          createRunStore({ stateRoot }).acquireRunLease(runId),
+          { code: "ERR_UNSAFE_STATE_ROOT" },
+        );
+        await assert.rejects(access(join(created.directoryPath, ".lease")), {
+          code: "ENOENT",
+        });
+      } finally {
+        await grant(path, "/remove:g", "*S-1-5-32-545");
+      }
+    }
+
+    await assert.rejects(
+      createRunStore({ stateRoot: join(root, "STATE") }).loadRun(runId),
+      { code: "ERR_UNSAFE_STATE_ROOT" },
+    );
+    const junction = join(root, "junction");
+    await symlink(stateRoot, junction, "junction");
+    await assert.rejects(
+      createRunStore({ stateRoot: junction }).loadRun(runId),
+      {
+        code: "ERR_UNSAFE_STATE_ROOT",
+      },
+    );
+    await rm(junction);
+
+    const overlapRoot = join(root, "overlap");
+    const containedTask = join(overlapRoot, "task");
+    await mkdir(containedTask, { recursive: true });
+    const otherRoot = join(root, "replacement");
+    const replacement = createRunStore({ stateRoot: otherRoot });
+    const other = await replacement.createRun({
+      ...input,
+      runId,
+      taskPath: containedTask,
+    });
+    await other.lease.release();
+    const moved = join(root, "moved");
+    await rename(stateRoot, moved);
+    await rename(otherRoot, stateRoot);
+    try {
+      const substitute = join(stateRoot, "runs", runId);
+      const originalNames = await readdir(substitute);
+      const originalState = await readFile(join(substitute, "state.json"));
+      await assert.rejects(store.acquireRunLease(runId), {
+        code: "ERR_UNSAFE_STATE_ROOT",
+      });
+      assert.deepEqual(await readdir(substitute), originalNames);
+      assert.deepEqual(
+        await readFile(join(substitute, "state.json")),
+        originalState,
+      );
+    } finally {
+      await rename(stateRoot, otherRoot);
+      await rename(moved, stateRoot);
+    }
+
+    let mutationPublications = 0;
+    let afterProgress;
+    const leaseStore = createRunStore({
+      stateRoot,
+      onTransitionBoundary(phase) {
+        if (phase === "progress-replaced") afterProgress?.();
+      },
+      onLeasePublicationBoundary({ filePath, phase }) {
+        if (phase === "prepared" && basename(filePath).startsWith(".mutation-"))
+          mutationPublications++;
+      },
+    });
+    const retained = await leaseStore.acquireRunLease(runId);
+    try {
+      let authorityPinned = false;
+      afterProgress = () => {
+        afterProgress = undefined;
+        const tickets = readdirSync(created.directoryPath).filter(
+          (name) => name.startsWith(".mutation-") && name.endsWith(".ticket"),
+        );
+        assert.equal(tickets.length, 1);
+        for (const name of [
+          tickets[0],
+          tickets[0].slice(0, -".ticket".length),
+          ".lease",
+        ]) {
+          const path = join(created.directoryPath, name);
+          assert.throws(() => renameSync(path, `${path}.saved`), {
+            code: /^(?:EPERM|EACCES|EBUSY)$/u,
+          });
+        }
+        authorityPinned = true;
+      };
+      await leaseStore.transitionRun(retained, {
+        pipelineState: { cleanupWitness: true },
+      });
+      assert.equal(authorityPinned, true);
+
+      const oldDirectory = join(root, "original-run");
+      const directory = created.directoryPath;
+      const substituteNames = await readdir(other.directoryPath);
+      await rename(directory, oldDirectory);
+      await rename(other.directoryPath, directory);
+      const leasePath = join(directory, ".lease");
+      const originalLeasePath = join(oldDirectory, ".lease");
+      await rename(originalLeasePath, leasePath);
+      mutationPublications = 0;
+      try {
+        await assert.rejects(leaseStore.recoverRun(retained), {
+          code: "ERR_INVALID_RUN_LEASE",
+        });
+        assert.equal(mutationPublications, 0);
+        assert.deepEqual(
+          (await readdir(directory)).sort(),
+          [".lease", ...substituteNames].sort(),
+        );
+      } finally {
+        await rename(leasePath, originalLeasePath);
+        await rename(directory, other.directoryPath);
+        await rename(oldDirectory, directory);
+      }
+    } finally {
+      await retained.release();
+    }
+
+    // Relocate the restored substitute so its saved task is inside its root.
+    await rename(overlapRoot, moved);
+    await rename(otherRoot, overlapRoot);
+    await rename(join(moved, "task"), containedTask);
+    const overlapping = createRunStore({ stateRoot: overlapRoot });
+    await assert.rejects(overlapping.acquireRunLease(runId), {
+      code: "ERR_UNSAFE_STATE_ROOT",
+      message: /State root and task directory must remain disjoint/u,
+    });
+    await assert.rejects(access(join(overlapRoot, "runs", runId, ".lease")), {
+      code: "ENOENT",
+    });
+  },
+);
+
+windowsPrivateStateTest(
+  "Windows private state protects artifact and directory publication",
+  async (t, native) => {
+    const { created, root, store } = await privateStateFixture(t, native);
+    const { runId } = created.state;
+    await created.lease.release();
+    const retained = await store.acquireRunLease(runId);
+    try {
+      await store.writeRunArtifact(retained, "notes.txt", "original");
+      await store.writeRunArtifact(
+        retained,
+        "next.txt",
+        "separate publication",
+      );
+      const notesPath = join(created.directoryPath, "notes.txt");
+      const originalNotesPath = join(root, "original-notes.txt");
+      let notesChanged = false;
+      native.beforeRequest(
+        ({ type, destination }) =>
+          type === "state-replace" && destination === "notes.txt",
+        () => {
+          renameSync(notesPath, originalNotesPath);
+          renameSync(join(created.directoryPath, "next.txt"), notesPath);
+          notesChanged = true;
+        },
+      );
+      await assert.rejects(
+        store.writeRunArtifact(retained, "notes.txt", "new notes"),
+        { code: "ERR_UNSAFE_STATE_FILE" },
+      );
+      assert.equal(notesChanged, true);
+      assert.equal(await readFile(notesPath, "utf8"), "separate publication");
+      assert.equal(await readFile(originalNotesPath, "utf8"), "original");
+
+      for (const [file, type] of [
+        ["notes.txt", "state-replace"],
+        ["new-notes.txt", "state-rename"],
+      ]) {
+        native.beforeRequest(
+          (request) => request.type === type && request.destination === file,
+          ({ name }) => {
+            writeFileSync(join(created.directoryPath, name), "bad notes");
+          },
+        );
+        await assert.rejects(
+          store.writeRunArtifact(retained, file, "new notes"),
+          {
+            code: "ERR_UNSAFE_STATE_FILE",
+          },
+        );
+      }
+      assert.equal(await readFile(notesPath, "utf8"), "separate publication");
+      await assert.rejects(
+        access(join(created.directoryPath, "new-notes.txt")),
+        { code: "ENOENT" },
+      );
+
+      const newDirectory = join(created.directoryPath, "new-directory");
+      let directoryPinned = false;
+      native.enableFlushFault();
+      native.beforeRequest(
+        ({ type, name, create }) =>
+          type === "state-open" && name === "new-directory" && create === "yes",
+        () => {
+          native.beforeRequest(
+            ({ type, name }) =>
+              type === "state-flush" ||
+              (type === "state-open" && name === "nested"),
+            ({ type }) => {
+              assert.equal(type, "state-flush");
+              assert.throws(
+                () => renameSync(newDirectory, `${newDirectory}.saved`),
+                {
+                  code: /^(?:EPERM|EACCES|EBUSY)$/u,
+                },
+              );
+              directoryPinned = true;
+              native.failNextFlush();
+            },
+          );
+        },
+      );
+      const artifact = "new-directory/nested/note.txt";
+      await assert.rejects(
+        store.writeRunArtifact(retained, artifact, "held parent"),
+        {
+          code: "ERR_STATE_SYNC_UNCONFIRMED",
+        },
+      );
+      assert.equal(directoryPinned, true);
+      assert.equal(native.flushAttempts(), 1);
+      await assert.rejects(access(join(newDirectory, "nested")), {
+        code: "ENOENT",
+      });
+
+      let parentsFlushed = 0;
+      native.beforeRequest(
+        ({ type, name }) => type === "state-open" && name === "new-directory",
+        () => {
+          native.beforeRequest(
+            ({ type, name }) =>
+              type === "state-flush" ||
+              (type === "state-open" && name === "nested"),
+            ({ type }) => {
+              assert.equal(type, "state-flush");
+              parentsFlushed++;
+              native.beforeRequest(
+                ({ type, destination }) =>
+                  type === "state-flush" ||
+                  (type === "state-rename" && destination === "note.txt"),
+                ({ type }) => {
+                  assert.equal(type, "state-flush");
+                  parentsFlushed++;
+                },
+              );
+            },
+          );
+        },
+      );
+      const writtenArtifact = await store.writeRunArtifact(
+        retained,
+        artifact,
+        "held parent",
+      );
+      assert.equal(await readFile(writtenArtifact, "utf8"), "held parent");
+      assert.equal(parentsFlushed, 2);
+    } finally {
+      await retained.release();
+    }
+  },
+);

@@ -48,6 +48,8 @@ export const {
   // Git observation probes.
   gitPathProbe,
   runSealedWindowsQuery,
+  // Private Runner state storage.
+  createPrivateStateStorage,
   // Workspace inspection.
   workspaceInspection,
 } = adapter;

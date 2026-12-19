@@ -58,7 +58,7 @@ function New-DirectoryWatchWitness($Parent, [string]$Name, $Witnesses, $Fail) {
     & $Fail 13
     return
   }
-  $security = New-ScratchSecurity $false
+  $security = New-PrivateSecurity $false
   try {
     # Exclusive create, DELETE | SYNCHRONIZE | FILE_READ_ATTRIBUTES,
     # OPEN_REPARSE_POINT | DELETE_ON_CLOSE | NON_DIRECTORY | SYNCHRONOUS.

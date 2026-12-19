@@ -335,7 +335,7 @@ Require every case below and every
   `Windows reads bound concurrent change`.
 - `Windows anchor verification rereads recorded content`.
 
-ACCEPT requires successful preflight, exit status 0, 44 tests, 43 passes and
+ACCEPT requires successful preflight, exit status 0, 45 tests, 44 passes and
 only the skip of `the Windows filesystem host refuses off Windows x64 before spawn`.
 Any other skip or failure is REJECT. An unrun suite is NOT_RUN. Remove fixtures
 from the real temporary directory only after verifying host retirement. Leave
@@ -421,6 +421,10 @@ Resume a paused execution only after recording ACCEPT for each completed
 step that requires native acceptance at its exact SHA. Keep follow-on work
 pending while acceptance is REJECT or NOT_RUN. Any subsequent fix needs its
 own reviewed revision and receipt.
+
+## Windows private state acceptance
+
+Follow the [private-state preflight, fixture and receipt procedure](state.md#windows-private-state-preflight-fixture-and-receipt).
 
 ## Live providers
 

@@ -1,12 +1,17 @@
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 import {
   PENDING_PUBLICATION,
+  preparePrivatePublication,
   publishExclusiveFile,
   readOptionalPublishedText,
+  readStableFile,
   readStableText,
   removeFile,
+  withHeldRecord,
 } from "./files.js";
+import { privateStorageFor } from "./private-storage.js";
 import { inspectProcessOwner } from "./process-owner.js";
 import {
   assertRunId,
@@ -117,6 +122,7 @@ async function readLease(
 
 export function createLeaseManager({
   activeLeaseDescription = "Execution lease",
+  withOwnerMutation = (_record, _directory, operation) => operation(),
   allowIdentityFreeReclaim = false,
   includeRunId = true,
   leaseFilename = LEASE_FILENAME,
@@ -137,6 +143,7 @@ export function createLeaseManager({
   requireMatchingRunId = true,
   timestamp,
   tokenFactory,
+  wrap = (operation) => operation,
 }) {
   const activeLeases = new WeakMap();
   const activeLeaseName =
@@ -184,14 +191,16 @@ export function createLeaseManager({
     return ["dead", "replaced"].includes(await inspectOwner(lease));
   }
 
-  function createLeaseHandle(runDirectory, record) {
+  function createLeaseHandle(runDirectory, record, identity, binding) {
     let lease;
     lease = Object.freeze({
       runId: record.runId,
-      release: () => release(lease),
+      release: wrap(() => release(lease)),
     });
     activeLeases.set(lease, {
+      binding,
       busy: false,
+      identity,
       record,
       released: false,
       runDirectory,
@@ -293,7 +302,320 @@ export function createLeaseManager({
     });
   }
 
+  const publicationPath = (directory) => join(directory, ".lease-publication");
+
+  function publicationConflict(runId) {
+    return new RunStoreError(
+      `${leaseSubject(runId)} has an unconfirmed lease publication.`,
+      { code: conflictCode },
+    );
+  }
+
+  async function capturePublication(path, maxBytes, observe) {
+    try {
+      return await readStableFile(path, maxBytes, { observe });
+    } catch (cause) {
+      if (cause?.code === "ENOENT") return null;
+      if (observe && cause?.code === "ERR_STATE_NAME_BUSY")
+        return PENDING_PUBLICATION;
+      throw cause;
+    }
+  }
+
+  async function readReservation(directory, runId, storage, observe = false) {
+    const captured = await capturePublication(
+      publicationPath(directory),
+      8192,
+      observe,
+    );
+    if (captured === null || captured === PENDING_PUBLICATION) return captured;
+    const { text: source, metadata: identity } = captured;
+    const value = parseJson(
+      source,
+      "Lease publication reservation",
+      invalidLeaseCode,
+    );
+    const invalid = () =>
+      new RunStoreError("Invalid lease publication reservation.", {
+        code: invalidLeaseCode,
+      });
+    if (
+      value === null ||
+      typeof value !== "object" ||
+      Object.keys(value).sort().join() !==
+        "binding,claim,prepared,previous,target" ||
+      typeof value.prepared !== "string" ||
+      !/^\d{1,20}:\d{1,39}:-?\d{1,24}$/u.test(value.prepared) ||
+      value.target !== leaseFilename ||
+      !isDeepStrictEqual(value.binding, await storage.binding(directory))
+    )
+      throw invalid();
+    const parseRecord = (record) =>
+      parseLease(
+        JSON.stringify(record),
+        expectedRunId(runId),
+        leaseDescription,
+        invalidLeaseCode,
+        includeRunId,
+      );
+    if (value.previous !== null) parseRecord(value.previous);
+    return {
+      source,
+      identity,
+      prepared: value.prepared,
+      claim: parseRecord(value.claim),
+    };
+  }
+
+  async function readPrivateLease(path, runId, description, observe = false) {
+    const captured = await capturePublication(path, 4096, observe);
+    if (captured === null || captured === PENDING_PUBLICATION) return captured;
+    return {
+      source: captured.text,
+      identity: captured.metadata,
+      record: parseLease(
+        captured.text,
+        expectedRunId(runId),
+        description,
+        invalidLeaseCode,
+        includeRunId,
+      ),
+    };
+  }
+
+  function samePublication(storage, previous, current) {
+    if (previous === null || current === null) return previous === current;
+    return (
+      previous.source === current.source &&
+      storage.identityKey(previous.identity) ===
+        storage.identityKey(current.identity)
+    );
+  }
+
+  async function inspectPrivate(directory, runId, storage) {
+    const leasePath = join(directory, leaseFilename);
+    const inspectRecord = (path, description) =>
+      readPrivateLease(path, runId, description, true);
+
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const first = await readReservation(directory, runId, storage, true);
+      if (first === PENDING_PUBLICATION) continue;
+      if (first !== null)
+        return { status: "unverifiable", reservationRunId: first.claim.runId };
+
+      const record = await inspectRecord(leasePath, leaseDescription);
+      if (record === PENDING_PUBLICATION) continue;
+      const status = record === null ? null : await inspectOwner(record.record);
+      const current = await inspectRecord(leasePath, leaseDescription);
+      const last = await readReservation(directory, runId, storage, true);
+      if (last === PENDING_PUBLICATION) continue;
+      if (last !== null)
+        return { status: "unverifiable", reservationRunId: last.claim.runId };
+
+      if (
+        current === PENDING_PUBLICATION ||
+        !samePublication(storage, record, current)
+      )
+        continue;
+      if (record !== null) return { ...record.record, status };
+      const legacy = await inspectRecord(
+        join(directory, reclaimingFilename),
+        reclaimingLeaseDescription,
+      );
+      if (legacy === PENDING_PUBLICATION) continue;
+      return legacy === null
+        ? null
+        : { status: "unverifiable", reservationRunId: legacy.record.runId };
+    }
+    return { status: "unverifiable" };
+  }
+
+  function privateReservationOwner(owner) {
+    const runId = owner.runId ?? owner.reservationRunId;
+    if (runId === undefined)
+      throw new RunStoreError("Lease ownership changed during inspection.", {
+        code: invalidLeaseCode,
+      });
+    return runId;
+  }
+
+  async function acquirePrivate(directory, runId, storage) {
+    const claim = await createLeaseRecord(runId);
+    if ((await inspectOwner(claim)) !== "live")
+      throw new RunStoreError("Lease claimant identity cannot be verified.", {
+        code: invalidLeaseCode,
+      });
+    const leasePath = join(directory, leaseFilename);
+    const path = publicationPath(directory);
+    const content = `${JSON.stringify(claim)}\n`;
+    async function withPublicationWitness(
+      file,
+      maxBytes,
+      expected,
+      operation,
+      writable,
+    ) {
+      try {
+        return await withHeldRecord(
+          storage,
+          file,
+          maxBytes,
+          { text: expected.source, metadata: expected.identity },
+          operation,
+          { writable },
+        );
+      } catch (cause) {
+        if (cause?.code === "ENOENT") throw publicationConflict(runId);
+        throw cause;
+      }
+    }
+
+    async function retirePublication(file, expected, witness) {
+      await storage.changeName(file, undefined, expected.identity, {
+        expectedText: expected.source,
+        witnesses: [witness],
+      });
+      await storage.syncDirectory(directory);
+      await witness.stat();
+    }
+
+    async function retireReservation(reservation, lease, syncLease = false) {
+      await withPublicationWitness(
+        leasePath,
+        4096,
+        lease,
+        async (handle) => {
+          if (syncLease) {
+            await handle.sync();
+            await storage.syncDirectory(directory);
+          }
+          await retirePublication(path, reservation, handle);
+        },
+        syncLease,
+      );
+    }
+
+    let prepared;
+    try {
+      const reservation = await mutate(claim, directory, async () => {
+        const current = await readReservation(directory, runId, storage);
+        const previous = await readPrivateLease(
+          leasePath,
+          runId,
+          leaseDescription,
+        );
+        if (current !== null) {
+          // Publisher exit permits reconciliation only of the originally
+          // prepared file. Missing publication leaves the reservation intact.
+          if (
+            previous === null ||
+            !isDeepStrictEqual(current.claim, previous.record) ||
+            !(await leaseIsReclaimable(current.claim)) ||
+            storage.identityKey(previous.identity) !== current.prepared ||
+            previous.source !== `${JSON.stringify(current.claim)}\n`
+          )
+            throw publicationConflict(runId);
+          await retireReservation(current, previous, true);
+        }
+
+        const legacyBarrier = await readManagedLease(
+          join(directory, reclaimingFilename),
+          runId,
+        );
+        if (legacyBarrier !== null) throw publicationConflict(runId);
+
+        const canReplace = async (lease) =>
+          lease === null ||
+          ((await leaseIsReclaimable(lease)) &&
+            (await canReclaim(lease, runId)));
+
+        const prior = previous?.record ?? null;
+        const reserve = async () => {
+          if (!(await canReplace(prior))) {
+            throw new RunStoreError(
+              `${leaseSubject(runId, prior.runId)} is already leased.`,
+              { code: conflictCode },
+            );
+          }
+
+          await storage.syncAncestry(directory);
+          prepared = await preparePrivatePublication(
+            leasePath,
+            content,
+            storage,
+            {
+              atomicIdentity: true,
+            },
+          );
+          if (
+            !(await canReplace(prior)) ||
+            !samePublication(
+              storage,
+              previous,
+              await readPrivateLease(leasePath, runId, leaseDescription),
+            )
+          )
+            throw publicationConflict(runId);
+
+          const binding = await storage.binding(directory);
+          const source = `${JSON.stringify({
+            binding,
+            target: leaseFilename,
+            claim,
+            prepared: prepared.binding,
+            previous: prior,
+          })}\n`;
+          const identity = await publishExclusiveFile(path, source, {
+            atomicIdentity: true,
+          });
+          const published = { source, identity, binding };
+          if (previous !== null)
+            await withPublicationWitness(
+              path,
+              8192,
+              published,
+              async (handle) => {
+                if (!(await canReplace(prior)))
+                  throw publicationConflict(runId);
+                await retirePublication(leasePath, previous, handle);
+              },
+            );
+          return published;
+        };
+        return prior === null
+          ? reserve()
+          : withOwnerMutation(prior, directory, reserve);
+      });
+
+      await onPublicationBoundary?.({ filePath: leasePath, phase: "reserved" });
+      await prepared.publish({
+        onPublicationBoundary,
+        withPublication: (publish) =>
+          withPublicationWitness(path, 8192, reservation, (handle) =>
+            publish([handle]),
+          ),
+      });
+      await mutate(claim, directory, () =>
+        retireReservation(reservation, {
+          source: content,
+          identity: prepared.identity,
+        }),
+      );
+      return createLeaseHandle(
+        directory,
+        claim,
+        prepared.identity,
+        reservation.binding,
+      );
+    } catch (cause) {
+      await prepared?.discard();
+      throw cause;
+    }
+  }
+
   async function acquire(runDirectory, runId) {
+    const storage = await privateStorageFor(runDirectory);
+    if (storage !== null) return acquirePrivate(runDirectory, runId, storage);
     const leasePath = join(runDirectory, leaseFilename);
     const markerPath = join(runDirectory, reclaimingFilename);
 
@@ -395,6 +717,17 @@ export function createLeaseManager({
   }
 
   async function owner(runDirectory, runId) {
+    const storage = await privateStorageFor(runDirectory);
+    if (storage !== null) {
+      const result = await inspectPrivate(runDirectory, runId, storage);
+      if (result === null) return null;
+      if (result.status === "unverifiable")
+        return privateReservationOwner(result);
+      return !["dead", "replaced"].includes(result.status) ||
+        !(await canReclaim(result, null))
+        ? result.runId
+        : null;
+    }
     const lease = await readManagedLease(
       join(runDirectory, leaseFilename),
       runId,
@@ -419,6 +752,11 @@ export function createLeaseManager({
   }
 
   async function ownerIsLive(runDirectory, runId) {
+    const storage = await privateStorageFor(runDirectory);
+    if (storage !== null) {
+      const owner = await inspectPrivate(runDirectory, runId, storage);
+      return owner !== null && !["dead", "replaced"].includes(owner.status);
+    }
     const lease = await readManagedLease(
       join(runDirectory, leaseFilename),
       runId,
@@ -429,11 +767,48 @@ export function createLeaseManager({
     );
   }
 
+  async function assertLeaseBinding(metadata) {
+    const storage = await privateStorageFor(metadata.runDirectory);
+    if (
+      storage === null ||
+      !isDeepStrictEqual(
+        metadata.binding,
+        await storage.binding(metadata.runDirectory),
+      )
+    ) {
+      throw new RunStoreError("Execution lease directory binding changed.", {
+        code: invalidLeaseCode,
+      });
+    }
+  }
+
   async function assertLeaseFile(metadata) {
-    const persistedLease = await readManagedLease(
-      join(metadata.runDirectory, leaseFilename),
-      metadata.record.runId,
-    );
+    if (metadata.binding !== undefined) await assertLeaseBinding(metadata);
+    const path = join(metadata.runDirectory, leaseFilename);
+    const storage = await privateStorageFor(metadata.runDirectory);
+    if (storage !== null) {
+      const current = await readPrivateLease(
+        path,
+        metadata.record.runId,
+        leaseDescription,
+      );
+      if (
+        current !== null &&
+        samePublication(
+          storage,
+          {
+            identity: metadata.identity,
+            source: `${JSON.stringify(metadata.record)}\n`,
+          },
+          current,
+        )
+      )
+        return current;
+      throw new RunStoreError(`${activeLeaseDescription} is no longer owned.`, {
+        code: invalidLeaseCode,
+      });
+    }
+    const persistedLease = await readManagedLease(path, metadata.record.runId);
     if (persistedLease?.token !== metadata.record.token) {
       throw new RunStoreError(`${activeLeaseDescription} is no longer owned.`, {
         code: invalidLeaseCode,
@@ -457,10 +832,10 @@ export function createLeaseManager({
 
     metadata.busy = true;
     try {
-      return await mutate(metadata.record, metadata.runDirectory, async () => {
-        await assertLeaseFile(metadata);
-        return operation(metadata);
-      });
+      if (metadata.binding !== undefined) await assertLeaseBinding(metadata);
+      return await mutate(metadata.record, metadata.runDirectory, () =>
+        withActiveLease(metadata, () => operation(metadata)),
+      );
     } finally {
       metadata.busy = false;
     }
@@ -477,15 +852,45 @@ export function createLeaseManager({
       });
     }
 
-    await mutate(metadata.record, metadata.runDirectory, async () => {
-      await assertLeaseFile(metadata);
-      await beforeRelease(metadata.record);
-      await removeFile(join(metadata.runDirectory, leaseFilename));
-      metadata.released = true;
-    });
+    if (metadata.binding !== undefined) await assertLeaseBinding(metadata);
+    await mutate(metadata.record, metadata.runDirectory, () =>
+      withOwnerMutation(metadata.record, metadata.runDirectory, async () => {
+        const current = await assertLeaseFile(metadata);
+        await beforeRelease(metadata.record);
+        await removeFile(
+          join(metadata.runDirectory, leaseFilename),
+          metadata.identity,
+          current?.source,
+        );
+        metadata.released = true;
+      }),
+    );
+  }
+
+  async function withActiveLease(metadata, operation) {
+    const current = await assertLeaseFile(metadata);
+    if (current === undefined) return operation();
+    const path = join(metadata.runDirectory, leaseFilename);
+    return withHeldRecord(
+      await privateStorageFor(path),
+      path,
+      4096,
+      { text: current.source, metadata: current.identity },
+      operation,
+    );
   }
 
   async function inspect(runDirectory, runId, { observe = false } = {}) {
+    const storage = await privateStorageFor(runDirectory);
+    if (storage !== null) {
+      const owner = await inspectPrivate(runDirectory, runId, storage);
+      if (owner === null) return null;
+      return Object.freeze(
+        Object.hasOwn(owner, "reservationRunId")
+          ? { status: "unverifiable" }
+          : owner,
+      );
+    }
     const record = await readManagedLease(
       join(runDirectory, leaseFilename),
       runId,
@@ -509,10 +914,11 @@ export function createLeaseManager({
       metadata.busy = true;
       try {
         const assertCurrent = () => assertLeaseFile(metadata);
-        await assertCurrent();
-        const result = await operation(metadata, assertCurrent);
-        await assertCurrent();
-        return result;
+        return await withActiveLease(metadata, async () => {
+          const result = await operation(metadata, assertCurrent);
+          await assertCurrent();
+          return result;
+        });
       } finally {
         metadata.busy = false;
       }
@@ -524,6 +930,13 @@ export function createLeaseManager({
           code: invalidLeaseCode,
         });
       const assertOwner = async () => {
+        if (metadata.binding !== undefined) {
+          const current = await assertLeaseFile(metadata);
+          if ((await inspectOwner(current.record)) === "live") return;
+          throw new RunStoreError("Execution ownership changed.", {
+            code: invalidLeaseCode,
+          });
+        }
         let source;
         try {
           source = await readStableText(
@@ -551,14 +964,25 @@ export function createLeaseManager({
             code: invalidLeaseCode,
           });
       };
-      await assertOwner();
-      return operation({ ...metadata, assertOwner });
+      if (metadata.binding === undefined) {
+        await assertOwner();
+        return operation({ ...metadata, assertOwner });
+      }
+      return withActiveLease(metadata, async () => {
+        await assertOwner();
+        return operation({ ...metadata, assertOwner });
+      });
     },
     acquire,
     inspect,
     // A different scope cannot reclaim this reservation. Only acquisition of
     // its exact key may reconcile process ownership and raced stop requests.
     async reservationOwner(runDirectory, runId) {
+      const storage = await privateStorageFor(runDirectory);
+      if (storage !== null) {
+        const owner = await inspectPrivate(runDirectory, runId, storage);
+        return owner === null ? null : privateReservationOwner(owner);
+      }
       const record =
         (await readManagedLease(join(runDirectory, leaseFilename), runId)) ??
         (await readManagedLease(join(runDirectory, reclaimingFilename), runId));

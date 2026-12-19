@@ -3,8 +3,8 @@
 // admits only a native x64 host on a supported build, and exchanges strictly
 // validated, bounded LF-delimited JSON frames with it. Requests settle in FIFO
 // order, and the session reports whether the host's exit, which releases every
-// native handle it holds, was verified. Its only consumer is the private
-// anchor client in `filesystem.js`, which has no product consumer.
+// native handle it holds, was verified. The private anchor client in
+// `filesystem.js` owns the host transport.
 import { spawn as spawnChild } from "node:child_process";
 import { addAbortListener } from "node:events";
 
@@ -35,6 +35,15 @@ import {
 } from "./query-stock-seal-fixture.js";
 import { STOCK_SEAL_SECURITY_SCRIPT } from "./query-stock-seal-security.js";
 import { QUERY_IMAGE_SECURITY } from "./query-image-security.js";
+
+import {
+  STATE_ADVAPI32,
+  STATE_FILESYSTEM_SCRIPT,
+  STATE_KERNEL32,
+  STATE_KTMW32,
+  STATE_NTDLL,
+  STATE_OPERATIONS,
+} from "./state-filesystem-host.js";
 
 const FRAME_LIMIT = 256 * 1024;
 export const LISTING_LIMIT = 100_000;
@@ -276,7 +285,12 @@ function Send-NameQuery($Request, [bool]$Routing = $false) {
 // dispatch, releases every held handle and exits with status 2. So does any
 // exception during dispatch, while an ordinary refusal is a reply frame.
 // Replies carry closed reasons only, never paths or native messages.
-function filesystemHostScript(queryScratch, measure = false, stockFixture) {
+function filesystemHostScript(
+  queryScratch,
+  measure = false,
+  privateState = false,
+  stockFixture,
+) {
   return String.raw`
 param($Reader, $Writer, $Encoding, $State)
 Set-StrictMode -Version 2.0
@@ -312,14 +326,15 @@ ${nativePrelude({
         WriteFile: ["B", "H", "H", "D", "H", "H"],
         LocalFree: ["H", "H"],
       }
-    : KERNEL32_SIGNATURES,
+    : { ...KERNEL32_SIGNATURES, ...(privateState && STATE_KERNEL32) },
   ...(queryScratch && {
     advapi32: {
       GetSecurityInfo: ["D", "H", "D", "D", "H", "H", "H", "H", "H"],
       GetSecurityDescriptorLength: ["D", "H"],
     },
   }),
-  ntdll: NTDLL_SIGNATURES,
+  ...(privateState && { advapi32: STATE_ADVAPI32, ktmw32: STATE_KTMW32 }),
+  ntdll: { ...NTDLL_SIGNATURES, ...(privateState && STATE_NTDLL) },
 })}
 ${BOOT_SEQUENCE_SCRIPT}
 $FileInformationNative = $Methods.GetFileInformationByHandleEx.DeclaringType
@@ -408,6 +423,7 @@ Add-Operation 'stock-seal-readback' @('anchor', 'maxBytes', 'links')
 `
     : ""
 }
+${privateState ? STATE_OPERATIONS : ""}
 $Escapes = @{ 34 = [char]34; 92 = [char]92; 47 = [char]47; 98 = [char]8; 102 = [char]12; 110 = [char]10; 114 = [char]13; 116 = [char]9 }
 # Each anchor id maps to its kind and its chain of handle entries from the
 # drive root. An entry is reference-counted by the anchors whose chains hold
@@ -813,6 +829,15 @@ function Open-Native($Parent, [string]$Name, [uint32]$Access, [uint32]$Share, [u
 function Get-OpenRefusal([long]$Status) {
   if ($MissingStatuses -contains $Status) { return 'missing' }
   if ($KindStatuses -contains $Status) { return 'kind' }
+  ${privateState ? "if ($Status -eq 0xC0000035L) { return 'exists' }" : ""}
+  ${
+    privateState
+      ? String.raw`
+  if ($Status -eq 0xC0000043L) { return 'sharing' }
+  if ($Status -eq 0xC0000056L) { return 'retiring' }
+  `
+      : ""
+  }
   return 'denied'
 }
 
@@ -844,9 +869,8 @@ function Get-Kind([uint32]$Attributes) {
   return 'file'
 }
 
-# Queries FileBasicInfo, FileStandardInfo and FileIdInfo and returns the
-# identity fields with the observation's wire JSON.
-function Get-Observation([IntPtr]$Handle) {
+# Queries FileBasicInfo, FileStandardInfo and FileIdInfo for a wire observation.
+function Get-Observation([IntPtr]$Handle, [switch]$CaptureStateBinding) {
   $buffer = $Marshal::AllocHGlobal($Sizes.BasicInfo + $Sizes.StandardInfo + $Sizes.IdInfo)
   try {
     $basic = $buffer
@@ -861,7 +885,8 @@ function Get-Observation([IntPtr]$Handle) {
     $fileId = Format-FileId $identity 8
     $links = (Read-UInt32 $standard 16).ToString($Invariant)
     $size = $Marshal::ReadInt64($standard, 8)
-    $creationTime = Format-Count ($Marshal::ReadInt64($basic, 0))
+    $created = $Marshal::ReadInt64($basic, 0)
+    $creationTime = Format-Count $created
     $json = '{"kind":"' + $kind + '","volume":"' + $volume + '","fileId":"' + $fileId +
       '","links":"' + $links + '","size":"' + (Format-Count $size) +
       '","creationTime":"' + $creationTime +
@@ -870,11 +895,22 @@ function Get-Observation([IntPtr]$Handle) {
     $attributeJson = '","attributes":' + $attributes.ToString($Invariant) + '}'
     $shared = $json + $attributeJson
     $json += '","changeTime":"' + $changeTime + $attributeJson
-    return @{
+    $observation = @{
       kind = $kind; volume = $volume; fileId = $fileId; links = $links; size = $size
       creationTime = $creationTime; attributes = $attributes; json = $json
       ${queryScratch ? "shared = $shared; changeTime = $changeTime; lastAccessTime = $Marshal::ReadInt64($basic, 8).ToString($Invariant)" : ""}
     }
+    if ($CaptureStateBinding) {
+      # Signed reads retain every bit of the volume serial and FILE_ID_128.
+      $observation.stateBinding = @{
+        volume = $Marshal::ReadInt64($identity, 0)
+        fileIdLow = $Marshal::ReadInt64($identity, 8)
+        fileIdHigh = $Marshal::ReadInt64($identity, 16)
+        kindBits = $attributes -band 0x410 # DIRECTORY and REPARSE_POINT
+        creationTime = $created
+      }
+    }
+    return $observation
   } finally {
     $Marshal::FreeHGlobal($buffer)
   }
@@ -929,18 +965,22 @@ function Test-Identity($Entry, $Observation) {
 # Opens one held component and adds it to the acquired list at once. Returns
 # the entry, or a refusal reason.
 function Open-Entry($Parent, [string]$Name, [string]$Path, [bool]$Directory, [bool]$ShareDelete, $Acquired,
-    [bool]$Create = $false, [IntPtr]$Security = [IntPtr]::Zero, [bool]$Package = $false, [string]$Stock = '') {
+    [bool]$Create = $false, [IntPtr]$Security = [IntPtr]::Zero, [bool]$Package = $false,
+    [uint32]$WriteAccess = 0, [bool]$ProtectState = $false, [string]$Stock = '') {
   if ($Directory) { $access = $DirectoryAccess; $options = $OpenOptions -bor 0x1 }
   else { $access = $FileAccess; $options = $OpenOptions -bor 0x40 }
   # Foreign package files carry identity evidence only. Attribute and
   # security access do not participate in the ordinary file share checks.
+  ${privateState ? "$access = $access -bor 0x20000 # READ_CONTROL" : ""}
   if ($Package -and -not $Directory) { $access = [uint32]0x120080 }
   if ($ShareDelete) { $share = $ShareAll } else { $share = $ShareHeld }
+  if ($ProtectState -or ($WriteAccess -band 6) -ne 0) { $share = [uint32]1 } # FILE_SHARE_READ
   $disposition = 1
   if ($Create) {
     $disposition = 2
     if (-not $Directory) { $access = $access -bor 2 } # FILE_WRITE_DATA
   }
+  $access = $access -bor $WriteAccess
   if ($Package) { $options = $options -bor 0x100 } # FILE_COMPLETE_IF_OPLOCKED
   if ($Stock -ceq 'writer') { $share = 0; $access = $access -bor 0x20000 }
   if ($Stock -ceq 'reader') { $share = 1; $access = 0x1200a9 }
@@ -959,7 +999,7 @@ function Open-Entry($Parent, [string]$Name, [string]$Path, [bool]$Directory, [bo
   if ($Package -and $opened.status -ne 0) { return @{ nativeOpenFailure = [uint32]$opened.status } }
   if ($Stock.Length -ne 0 -and $opened.status -ne 0) { return @{ stockOpenFailure = [uint32]$opened.status } }
   if ($null -eq $Parent -and -not [string]::Equals((Get-FileSystem $entry.handle), 'NTFS', [StringComparison]::Ordinal)) { return 'file-system' }
-  $observation = Get-Observation $entry.handle
+  $observation = Get-Observation $entry.handle${privateState ? " -CaptureStateBinding" : ""}
   if (Test-Same $observation.kind 'reparse') { return 'reparse-point' }
   if ($null -ne $Parent -and -not (Test-Same $observation.volume $Parent.volume)) { return 'volume' }
   if (-not (Test-FinalPath $entry.handle $Path)) { return 'alias' }
@@ -969,6 +1009,7 @@ function Open-Entry($Parent, [string]$Name, [string]$Path, [bool]$Directory, [bo
   $entry.creationTime = $observation.creationTime
   $entry.links = $observation.links
   $entry.observation = $observation.json
+  ${privateState ? "$entry.stateBinding = $observation.stateBinding" : ""}
   return $entry
 }
 
@@ -1101,7 +1142,7 @@ function Open-Anchor($Request, [bool]$Create = $false) {
           $descriptor.GetBinaryForm($bytes, 0)
           $security = $Marshal::AllocHGlobal($bytes.Length)
           $Marshal::Copy($bytes, 0, $security, $bytes.Length)
-        } else { $security = New-ScratchSecurity $directory }
+        } else { $security = New-PrivateSecurity $directory }
         `
             : ""
         }
@@ -1123,7 +1164,7 @@ function Open-Anchor($Request, [bool]$Create = $false) {
         `
             : ""
         }
-        $result = Open-Entry $base $name $path $directory $shareDelete $acquired $Create $security $false $stock
+        $result = Open-Entry $base $name $path $directory $shareDelete $acquired $Create $security -Stock $stock
       } finally {
         if ($security -ne $Zero) { $Marshal::FreeHGlobal($security) }
       }
@@ -1324,7 +1365,16 @@ function Send-Listing($Id, [long]$Cursor, $Batch = $null) {
           return
         }
         $terminal = Get-HeldObservation $listing.entry
-        if ($null -eq $terminal -or -not (Test-Same $terminal.json $listing.initial)) {
+        ${
+          privateState
+            ? String.raw`
+        $stable = $null -ne $terminal -and
+          (Test-QueryParent $listing.initial $terminal) -and
+          (Test-StateChain (Get-Anchor $listing.anchor 'directory'))
+        `
+            : "$stable = $null -ne $terminal -and (Test-Same $terminal.json $listing.initial)"
+        }
+        if (-not $stable) {
           Send-ListingRefusal $Id $Batch 'changed'
         } else { Send-ListingPage $Id $Cursor @() $terminal.json $Batch $listing.anchor }
         return
@@ -1380,7 +1430,17 @@ function Start-Listing($Request, $Batch = $null) {
   $Package = $null -ne $Batch
   $id = $Request['id']
   $anchor = $Request['anchor']
-  $entry = Get-Leaf (Get-Anchor $anchor 'directory')
+  $selected = Get-Anchor $anchor 'directory'
+  $entry = Get-Leaf $selected
+  ${
+    privateState
+      ? String.raw`
+  if (-not (Test-StateChain $selected)) {
+    Send-ListingRefusal $id $Batch 'changed'; return
+  }
+  `
+      : ""
+  }
   $initial = Get-HeldObservation $entry
   if ($null -eq $initial) { Send-ListingRefusal $id $Batch 'changed'; return }
 
@@ -1403,7 +1463,7 @@ function Start-Listing($Request, $Batch = $null) {
   try {
     if (Test-Identity $entry (Get-Observation $opened.handle)) {
       $Listings.Add($cursor, @{
-        anchor = $anchor; entry = $entry; handle = $opened.handle; initial = $initial.json
+        anchor = $anchor; entry = $entry; handle = $opened.handle; initial = ${privateState ? "$initial" : "$initial.json"}
         started = $false; entryCount = 0; package = $Package; retiring = $false; pending = $Zero
       })
       $registered = $true
@@ -1891,6 +1951,8 @@ ${queryScratch ? STOCK_SEAL_SECURITY_SCRIPT : ""}
 ${queryScratch ? STOCK_SEAL_SCRIPT : ""}
 ${["sample", "reparse"].includes(stockFixture) ? STOCK_SEAL_FIXTURE_SCRIPT : ""}
 
+${privateState ? STATE_FILESYSTEM_SCRIPT : ""}
+
 function Invoke-Operation($Request) {
   $operation = $Request['type']
   if (Test-Same $operation 'open') { Open-Anchor $Request }
@@ -1915,6 +1977,21 @@ function Invoke-Operation($Request) {
   }
   elseif (Test-Same $operation 'write-scratch') { Write-Scratch $Request }
   elseif (Test-Same $operation 'verify-image-source') { Confirm-ImageSourceSecurity $Request }
+  ${
+    privateState
+      ? String.raw`
+  elseif ($operation -cin @('state-root', 'state-open')) { Open-State $Request }
+  elseif ($operation -cin @('state-check', 'state-stat', 'state-flush', 'state-flush-ancestry')) { Confirm-State $Request }
+  elseif ($operation -ceq 'state-content') { Confirm-State $Request }
+  elseif ($operation -cin @('state-read', 'state-write', 'state-truncate', 'state-flush-file')) {
+    if ($operation -ceq 'state-write') { Read-StateWriteBody $Request }
+    Invoke-StateFile $Request
+  }
+  elseif ($operation -cin @('state-rename', 'state-remove')) { Set-StateName $Request }
+  elseif ($operation -ceq 'state-replace') { Replace-StateName $Request }
+  `
+      : ""
+  }
   elseif (Test-Same $operation 'metadata') { Send-Metadata $Request }
   elseif (Test-Same $operation 'query-name') { Send-NameQuery $Request }
   elseif (Test-Same $operation 'query-routing-name') { Send-NameQuery $Request $true }
@@ -2048,10 +2125,15 @@ export function spawnFilesystemHost({
   queryScratch = false,
   measure = false,
   stockFixture,
+  privateState = false,
 } = {}) {
   assertAvailable();
   if (typeof spawn !== "function")
     throw new TypeError("spawn must be a function.");
+  if (queryScratch && privateState)
+    throw new TypeError(
+      "Query and private-state filesystem modes are exclusive.",
+    );
   let child;
   try {
     const host = resolveWindowsPowerShell();
@@ -2078,9 +2160,15 @@ export function spawnFilesystemHost({
     // Raw callers can still read a refusal if the bootstrap write fails.
     // Sessions also classify stdin errors alongside their reply stream.
     child.stdin.on("error", () => {});
-    const script = queryScratch
-      ? filesystemHostScript(true, measure, stockFixture)
-      : FILESYSTEM_HOST_SCRIPT;
+    const script =
+      queryScratch || privateState
+        ? filesystemHostScript(
+            queryScratch,
+            measure,
+            privateState,
+            queryScratch ? stockFixture : undefined,
+          )
+        : FILESYSTEM_HOST_SCRIPT;
     child.stdin.write(`${Buffer.from(script, "utf8").toString("base64")}\n`);
   } catch (cause) {
     // A failed spawn may have missing pipes and emit its error later.
@@ -2104,6 +2192,7 @@ export async function startWindowsFilesystemHost({
   queryScratch = false,
   onQueryWork,
   stockFixture,
+  privateState = false,
 } = {}) {
   assertAvailable();
   if (
@@ -2127,15 +2216,30 @@ export async function startWindowsFilesystemHost({
       queryScratch,
       measure: onQueryWork !== undefined,
       stockFixture,
+      privateState,
     });
   } catch (error) {
     signal?.throwIfAborted();
     throw error;
   }
-  return superviseHost(child, signal, bounds, queryScratch, onQueryWork);
+  return superviseHost(
+    child,
+    signal,
+    bounds,
+    queryScratch,
+    onQueryWork,
+    privateState,
+  );
 }
 
-function superviseHost(child, signal, bounds, queryScratch, onQueryWork) {
+function superviseHost(
+  child,
+  signal,
+  bounds,
+  queryScratch,
+  onQueryWork,
+  privateState,
+) {
   // Preserve a BOM so the JSON parser rejects it as invalid frame syntax.
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   const queue = [];
@@ -2170,7 +2274,7 @@ function superviseHost(child, signal, bounds, queryScratch, onQueryWork) {
     if (exited || retirementTimer !== undefined) return;
     retirementTimer = setTimeout(() => {
       resolveRetired(Object.freeze({ verified: false }));
-      if (queryScratch) {
+      if (queryScratch || privateState) {
         // The abandoned host still owns its native work. Release the parent
         // transport so an unproved exit cannot hold the caller open.
         child.stdin.destroy();
@@ -2248,7 +2352,7 @@ function superviseHost(child, signal, bounds, queryScratch, onQueryWork) {
     }
   }
 
-  // Bound the control frame separately from a private projection data chunk.
+  // Bound the control frame separately from a native write data chunk.
   // An oversized control frame consumes no id and writes nothing.
   function request(type, fields = {}, expectation = {}) {
     if (!accepting) return Promise.reject(anchorError("closed"));
@@ -2276,7 +2380,8 @@ function superviseHost(child, signal, bounds, queryScratch, onQueryWork) {
       !Array.isArray(refusals) ||
       (decodeRefusal !== undefined && typeof decodeRefusal !== "function") ||
       (decode !== undefined && typeof decode !== "function") ||
-      (type === "write-scratch") !== (body !== undefined) ||
+      (type === "write-scratch" || (privateState && type === "state-write")) !==
+        (body !== undefined) ||
       (body !== undefined &&
         (typeof body !== "string" ||
           body.length !== fields.length ||
@@ -2621,7 +2726,7 @@ function superviseHost(child, signal, bounds, queryScratch, onQueryWork) {
         exited &&
         queue.length === 1 &&
         queue[0].close &&
-        (!queryScratch ||
+        (!(queryScratch || privateState) ||
           (queue[0].acknowledged &&
             (code === 0 || queue[0].closeFailure !== undefined)))
       )

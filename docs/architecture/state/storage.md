@@ -44,6 +44,25 @@ Pipeline descriptors can certify initial state before the first live append
 and on first-event replay. A rejected initial state prevents creation or
 causes replay to fail with `ERR_INVALID_EVENT_LOG`.
 
+## Private Windows run state
+
+On the supported Windows NTFS host, RunStore holds the root's parent before
+creating a private root relative to it. An existing root must pass the same
+identity, access and confinement checks. The store holds verified directories
+through each operation and refuses a different root identity on subsequent
+operations. Managed directory creation flushes the held parent before the
+child is used. Retrying nested artifact publication also flushes the parents
+of existing artifact directories, which may have survived an unconfirmed
+flush. Before lease acquisition or replay, the store checks the external root
+itself against both saved trees in both containment directions. A task may
+reside inside its workspace. Read-only inspection does not create missing
+storage.
+
+The [Windows adapter](../windows-platform.md#private-ntfs-state-storage)
+owns native access, naming, and publication mechanics. RunStore owns lease
+admission and journal authority. This boundary supports ordinary buffered
+registration and does not open Windows workflow or detached admission.
+
 ## Configuration Refusal Evidence
 
 The write-ahead journal reserves the Runner activity

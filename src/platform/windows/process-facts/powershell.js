@@ -121,6 +121,11 @@ const NATIVE_LIBRARIES = Object.freeze({
     dll: "userenv.dll",
     type: "AgentRunnerJobHost.Userenv",
   }),
+  ktmw32: Object.freeze({
+    dll: "ktmw32.dll",
+    type: "AgentRunnerJobHost.Ktmw32",
+    systemDirectory: true,
+  }),
   ntdll: Object.freeze({ dll: "ntdll.dll", type: "AgentRunnerJobHost.Ntdll" }),
 });
 
@@ -154,8 +159,11 @@ export function nativePrelude(libraries) {
       names.add(name.toLowerCase());
       return `    ${name} = @(${types.map((type) => `$${type}`).join(", ")})`;
     });
-    const { dll, type } = NATIVE_LIBRARIES[library];
-    return `  @{ type = '${type}'; dll = '${dll}'; signatures = [ordered]@{
+    const { dll, type, systemDirectory } = NATIVE_LIBRARIES[library];
+    const libraryPath = systemDirectory
+      ? `[IO.Path]::Combine([Environment]::SystemDirectory, '${dll}')`
+      : `'${dll}'`;
+    return `  @{ type = '${type}'; dll = ${libraryPath}; signatures = [ordered]@{
 ${table.join("\n")}
   } }`;
   });
