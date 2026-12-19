@@ -269,13 +269,18 @@ async function assertPackedWindowsHead(
 ) {
   const { head, controls, pack, names } = packed;
   const { observe, repositoryPath } = fixture;
-  const paths = [
+  const packName = names.find((name) => name.endsWith(".pack"));
+  const packStem = packName.replace(/\.pack$/u, "");
+  const indexName = `${packStem}.idx`;
+  const reverseIndexName = `${packStem}.rev`;
+  assert.ok(names.includes(indexName));
+  const controlPaths = [
     join(controls, "index"),
     join(controls, "HEAD"),
     join(controls, "refs", "heads", "main"),
     join(controls, "config"),
-    ...names.map((name) => join(pack, name)),
   ];
+  const paths = [...controlPaths, ...names.map((name) => join(pack, name))];
   const readInputs = () => Promise.all(paths.map((path) => readFile(path)));
   const before = await readInputs();
   const launches = [];
@@ -338,12 +343,16 @@ async function assertPackedWindowsHead(
     rights.denied,
     [0x2, 0x4, 0x10, 0x40, 0x100, 0x10000, 0x40000, 0x80000],
   );
-  assert.ok(
-    request.restriction.liveInputs.includes(fixture.env.GIT_CONFIG_GLOBAL),
-  );
-  assert.ok(
-    paths.every((path) => request.restriction.liveInputs.includes(path)),
-  );
+  const { liveInputs } = request.restriction;
+  for (const path of [
+    ...controlPaths,
+    fixture.env.GIT_CONFIG_GLOBAL,
+    join(pack, indexName),
+    join(pack, packName),
+  ])
+    assert.ok(liveInputs.includes(path), `Missing live input ${path}`);
+  if (names.includes(reverseIndexName))
+    assert.equal(liveInputs.includes(join(pack, reverseIndexName)), false);
   for (const name of ["HOME", "USERPROFILE", "XDG_CONFIG_HOME"])
     assert.ok(request.env.includes(`${name}=${request.cwd}`));
   assert.ok(
