@@ -846,8 +846,12 @@ to the held parent. The probe must find the same non-reparse volume and FileId.
 The guard then checks the held identity and final path as in `stat()`. Either
 failure refuses `changed`. Next it checks the stream set and link policy, in
 that order. `single` requires exactly one link and refuses `links` otherwise.
-`any` allows hard links and reports the count in `stats.nlink`. The initial
-`EndOfFile` must fit in `maxBytes` before the host consumes data.
+`any` allows hard links and reports the count in `stats.nlink`. The read guard,
+read records, verification and read recheck compare the native fields the wire
+observation encodes; negative counts fail. Beyond replies, they format JSON only
+to hash a digest read's initial observation for `expected` before any cursor or
+read; a mismatch refuses `changed`. Buffered text reads keep their guard. The
+initial `EndOfFile` must fit in `maxBytes` before the host consumes data.
 
 The stream probe queries `FileStreamInfo` (7) in a zeroed 4 KiB buffer. Each
 24-byte record header and its nonempty, even-length UTF-16 name must fit in the
@@ -855,10 +859,6 @@ buffer. A nonzero next offset must be 8-byte aligned, span the header and name,
 and leave room for the next header. Malformed records and unexpected native
 failures are fatal `protocol`. Only one stream named exactly `::$DATA` is
 accepted. Other sets and `ERROR_MORE_DATA` refuse `streams`.
-
-For a digest read, the host compares the initial guard's full observation
-digest with `expected` before allocating a read cursor or reading bytes.
-A mismatch refuses `changed`. Buffered text reads keep their existing guard.
 
 Each read cursor keeps its byte offset and incremental
 `SHA256CryptoServiceProvider` hash. `ReadFile` uses that offset in an explicit
@@ -870,7 +870,7 @@ excess byte refuses `limit`, which also bounds consumption if the file grows. An
 exact chunk multiple ends with an empty terminal chunk after the EOF probe.
 
 At EOF the host repeats the guard with the same link policy and requires the
-consumed byte count and terminal observation JSON to match the initial size and
+consumed byte count and terminal observation to match the initial size and
 observation. A terminal guard failure or a mismatch refuses `changed`. On
 success, the terminal frame carries the matched observation and digest of the
 bytes read. The host disposes of the hash and drops the cursor on completion,

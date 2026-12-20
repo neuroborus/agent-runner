@@ -879,12 +879,6 @@ function Read-Information([IntPtr]$Handle, [uint32]$Class, [IntPtr]$Buffer, [uin
   }
 }
 
-# Signed LARGE_INTEGER fields. A negative value throws, so dispatch fails.
-function Format-Count([long]$Value) {
-  if ($Value -lt 0) { throw 'Negative file information.' }
-  return $Value.ToString($Invariant)
-}
-
 function Format-FileId([IntPtr]$Pointer, [int]$Offset) {
   # FILE_ID_128 is a little-endian integer; write its most significant digit first.
   $bytes = [byte[]]::new(16)
@@ -900,51 +894,86 @@ function Get-Kind([uint32]$Attributes) {
   return 'file'
 }
 
-# Queries FileBasicInfo, FileStandardInfo and FileIdInfo for a wire observation.
-function Get-Observation([IntPtr]$Handle, [switch]$CaptureStateBinding) {
-  $buffer = $Marshal::AllocHGlobal($Sizes.BasicInfo + $Sizes.StandardInfo + $Sizes.IdInfo)
-  try {
-    $basic = $buffer
-    $standard = [IntPtr]::Add($basic, $Sizes.BasicInfo)
-    $identity = [IntPtr]::Add($standard, $Sizes.StandardInfo)
-    Read-Information $Handle 0 $basic $Sizes.BasicInfo
-    Read-Information $Handle 1 $standard $Sizes.StandardInfo
-    Read-Information $Handle 18 $identity $Sizes.IdInfo
-    $attributes = Read-UInt32 $basic 32
-    $kind = Get-Kind $attributes
-    $volume = [BitConverter]::ToUInt64([BitConverter]::GetBytes($Marshal::ReadInt64($identity, 0)), 0).ToString('x16', $Invariant)
-    $fileId = Format-FileId $identity 8
-    $links = (Read-UInt32 $standard 16).ToString($Invariant)
-    $size = $Marshal::ReadInt64($standard, 8)
-    $created = $Marshal::ReadInt64($basic, 0)
-    $creationTime = Format-Count $created
-    $json = '{"kind":"' + $kind + '","volume":"' + $volume + '","fileId":"' + $fileId +
-      '","links":"' + $links + '","size":"' + (Format-Count $size) +
-      '","creationTime":"' + $creationTime +
-      '","lastWriteTime":"' + (Format-Count ($Marshal::ReadInt64($basic, 16)))
-    $changeTime = Format-Count ($Marshal::ReadInt64($basic, 24))
-    $attributeJson = '","attributes":' + $attributes.ToString($Invariant) + '}'
-    $shared = $json + $attributeJson
-    $json += '","changeTime":"' + $changeTime + $attributeJson
-    $observation = @{
-      kind = $kind; volume = $volume; fileId = $fileId; links = $links; size = $size
-      creationTime = $creationTime; attributes = $attributes; json = $json
-      ${queryScratch ? "shared = $shared; changeTime = $changeTime; lastAccessTime = $Marshal::ReadInt64($basic, 8).ToString($Invariant)" : ""}
-    }
-    if ($CaptureStateBinding) {
-      # Signed reads retain every bit of the volume serial and FILE_ID_128.
-      $observation.stateBinding = @{
-        volume = $Marshal::ReadInt64($identity, 0)
-        fileIdLow = $Marshal::ReadInt64($identity, 8)
-        fileIdHigh = $Marshal::ReadInt64($identity, 16)
-        kindBits = $attributes -band 0x410 # DIRECTORY and REPARSE_POINT
-        creationTime = $created
-      }
-    }
-    return $observation
-  } finally {
-    $Marshal::FreeHGlobal($buffer)
+# Queries FileBasicInfo, FileStandardInfo and FileIdInfo into the host buffer.
+# Returns attributes, volume, fileIdLow, fileIdHigh, links, size, creation,
+# last-write, change and last-access time. Signed reads retain every bit of
+# the volume serial and FILE_ID_128. A negative signed LARGE_INTEGER among the
+# wire fields throws, so dispatch fails.
+function Read-RawObservation([IntPtr]$Handle) {
+  $basic = $ObservationBuffer
+  $standard = [IntPtr]::Add($basic, $Sizes.BasicInfo)
+  $identity = [IntPtr]::Add($standard, $Sizes.StandardInfo)
+  Read-Information $Handle 0 $basic $Sizes.BasicInfo
+  Read-Information $Handle 1 $standard $Sizes.StandardInfo
+  Read-Information $Handle 18 $identity $Sizes.IdInfo
+  $raw = [long[]]@(
+    ([long]$Marshal::ReadInt32($basic, 32) -band 0xFFFFFFFFL), $Marshal::ReadInt64($identity, 0),
+    $Marshal::ReadInt64($identity, 8), $Marshal::ReadInt64($identity, 16),
+    ([long]$Marshal::ReadInt32($standard, 16) -band 0xFFFFFFFFL), $Marshal::ReadInt64($standard, 8),
+    $Marshal::ReadInt64($basic, 0), $Marshal::ReadInt64($basic, 16), $Marshal::ReadInt64($basic, 24),
+    $Marshal::ReadInt64($basic, 8))
+  if ($raw[5] -lt 0 -or $raw[6] -lt 0 -or $raw[7] -lt 0 -or $raw[8] -lt 0) {
+    throw 'Negative file information.'
   }
+  return ,$raw
+}
+
+function Format-Unsigned([long]$Value) {
+  return [BitConverter]::ToUInt64([BitConverter]::GetBytes($Value), 0).ToString('x16', $Invariant)
+}
+
+# Builds the wire observation from a raw observation.
+function Format-Observation([long[]]$Raw, [switch]$CaptureStateBinding) {
+  $attributes = [uint32]$Raw[0]
+  $kind = Get-Kind $attributes
+  $volume = Format-Unsigned $Raw[1]
+  # FILE_ID_128 is a little-endian integer; write its most significant half first.
+  $fileId = (Format-Unsigned $Raw[3]) + (Format-Unsigned $Raw[2])
+  $links = $Raw[4].ToString($Invariant)
+  $creationTime = $Raw[6].ToString($Invariant)
+  $json = '{"kind":"' + $kind + '","volume":"' + $volume + '","fileId":"' + $fileId +
+    '","links":"' + $links + '","size":"' + $Raw[5].ToString($Invariant) +
+    '","creationTime":"' + $creationTime +
+    '","lastWriteTime":"' + $Raw[7].ToString($Invariant)
+  $changeTime = $Raw[8].ToString($Invariant)
+  $attributeJson = '","attributes":' + $attributes.ToString($Invariant) + '}'
+  $shared = $json + $attributeJson
+  $json += '","changeTime":"' + $changeTime + $attributeJson
+  $observation = @{
+    kind = $kind; volume = $volume; fileId = $fileId; links = $links; size = $Raw[5]
+    creationTime = $creationTime; attributes = $attributes; json = $json; raw = $Raw
+    ${queryScratch ? "shared = $shared; changeTime = $changeTime; lastAccessTime = $Raw[9].ToString($Invariant)" : ""}
+  }
+  if ($CaptureStateBinding) {
+    $observation.stateBinding = @{
+      volume = $Raw[1]
+      fileIdLow = $Raw[2]
+      fileIdHigh = $Raw[3]
+      kindBits = $attributes -band 0x410 # DIRECTORY and REPARSE_POINT
+      creationTime = $Raw[6]
+    }
+  }
+  return $observation
+}
+
+# Queries a wire observation.
+function Get-Observation([IntPtr]$Handle, [switch]$CaptureStateBinding) {
+  return (Format-Observation (Read-RawObservation $Handle) -CaptureStateBinding:$CaptureStateBinding)
+}
+
+# The same non-reparse volume and FileId as the Open-Entry entry's raw identity.
+function Test-RawIdentity($Entry, [long[]]$Raw) {
+  return (($Raw[0] -band 0x400) -eq 0 -and $Raw[1] -eq $Entry.raw[1] -and
+    $Raw[2] -eq $Entry.raw[2] -and $Raw[3] -eq $Entry.raw[3])
+}
+
+# Compares exactly the fields the wire observation encodes, so last-access
+# time stays excluded.
+function Test-SameObservation([long[]]$Left, [long[]]$Right) {
+  for ($i = 0; $i -lt 9; $i++) {
+    if ($Left[$i] -ne $Right[$i]) { return $false }
+  }
+  return $true
 }
 
 function Get-FileSystem([IntPtr]$Handle) {
@@ -1023,7 +1052,7 @@ function Open-Entry($Parent, [string]$Name, [string]$Path, [bool]$Directory, [bo
   }
   $entry = @{
     handle = $opened.handle; refs = 0; parent = $Parent; name = $Name; path = $Path
-    volume = $null; fileId = $null; links = $null; observation = $null; fault = $null; readRecord = $null
+    volume = $null; fileId = $null; links = $null; raw = $null; observation = $null; fault = $null; readRecord = $null
     scratch = $Create; protectedImageSource = $false; package = $Package; stockSeal = $Stock.Length -ne 0
   }
   $Acquired.Add($entry)
@@ -1039,6 +1068,7 @@ function Open-Entry($Parent, [string]$Name, [string]$Path, [bool]$Directory, [bo
   $entry.fileId = $observation.fileId
   $entry.creationTime = $observation.creationTime
   $entry.links = $observation.links
+  $entry.raw = $observation.raw
   $entry.observation = $observation.json
   ${privateState ? "$entry.stateBinding = $observation.stateBinding" : ""}
   return $entry
@@ -1291,6 +1321,15 @@ function Get-HeldObservation($Entry) {
     return $null
   }
   return $observation
+}
+
+# Get-HeldObservation's raw form, only for Open-Entry entries.
+function Get-RawHeldObservation($Entry) {
+  $raw = Read-RawObservation $Entry.handle
+  if (-not (Test-RawIdentity $Entry $raw) -or -not (Test-FinalPath $Entry.handle $Entry.path)) {
+    return $null
+  }
+  return ,$raw
 }
 
 function Send-Stat($Request) {
@@ -1551,11 +1590,15 @@ function Send-ControlComparison($Request) {
 
 ${DIRECTORY_NAME_QUERY_SCRIPT}
 
-function Test-NameBinding($Entry, [string]$Name) {
+# The raw mode compares an Open-Entry entry's raw identity.
+function Test-NameBinding($Entry, [string]$Name, [switch]$Raw) {
   $opened = Open-Native $Entry.parent $Name $ProbeAccess $ShareAll $ProbeOptions
   if ($null -eq $opened.handle) { return $false }
   $closed = $true
-  try { $bound = Test-Identity $Entry (Get-Observation $opened.handle) }
+  try {
+    if ($Raw) { $bound = Test-RawIdentity $Entry (Read-RawObservation $opened.handle) }
+    else { $bound = Test-Identity $Entry (Get-Observation $opened.handle) }
+  }
   finally {
     ${
       queryScratch
@@ -1607,13 +1650,20 @@ function Test-DefaultStream([IntPtr]$Handle) {
   }
 }
 
-function Get-ReadGuard($Entry, [string]$Links, [string]$Name) {
-  if (-not (Test-NameBinding $Entry $Name)) { return 'changed' }
-  $observation = Get-HeldObservation $Entry
-  if ($null -eq $observation) { return 'changed' }
+# Returns a refusal reason or the guarded raw observation.
+function Get-RawReadGuard($Entry, [string]$Links, [string]$Name) {
+  if (-not (Test-NameBinding $Entry $Name -Raw)) { return 'changed' }
+  $raw = Get-RawHeldObservation $Entry
+  if ($null -eq $raw) { return 'changed' }
   if (-not (Test-DefaultStream $Entry.handle)) { return 'streams' }
-  if ((Test-Same $Links 'single') -and -not (Test-Same $observation.links '1')) { return 'links' }
-  return $observation
+  if ((Test-Same $Links 'single') -and $raw[4] -ne 1) { return 'links' }
+  return ,$raw
+}
+
+function Get-ReadGuard($Entry, [string]$Links, [string]$Name) {
+  $guard = Get-RawReadGuard $Entry $Links $Name
+  if ($guard -is [string]) { return $guard }
+  return (Format-Observation $guard)
 }
 
 function Remove-Read([long]$Cursor) {
@@ -1681,27 +1731,29 @@ function Send-Read($Id, [long]$Cursor) {
 
     $name = $read.entry.name
     if (Test-Same $read.entry.fault 'rebound-name') { $name += '.rebound' }
-    $terminal = Get-ReadGuard $read.entry $read.links $name
+    $terminal = Get-RawReadGuard $read.entry $read.links $name
     if ($terminal -is [string]) {
       Remove-Read $Cursor
       Send-Refusal $Id 'changed'
       return
     }
-    if ($read.consumed -ne $read.initial.size -or -not (Test-Same $terminal.json $read.initial.json)) {
+    if ($read.consumed -ne $read.initial[5] -or -not (Test-SameObservation $terminal $read.initial)) {
       Remove-Read $Cursor
       Send-Refusal $Id 'changed'
       return
     }
+    $observation = Format-Observation $terminal
     $digest = Complete-Digest $read.hash
     $record = $read.entry.readRecord
     # Fixture readback must never replace a frozen record after refusal.
     if (-not $read.diagnostic -and $null -eq $record) {
       $read.entry.readRecord = @{
-        byteCount = $read.consumed; digest = $digest; observation = $terminal.json; links = $read.links
-        ${queryScratch ? "shared = $terminal.shared; changeTime = $terminal.changeTime" : ""}
+        byteCount = $read.consumed; digest = $digest; observation = $observation.json; raw = $terminal
+        links = $read.links
+        ${queryScratch ? "shared = $observation.shared; changeTime = $observation.changeTime" : ""}
       }
     } elseif (-not $read.diagnostic -and ($record.byteCount -ne $read.consumed -or
-      -not (Test-Same $record.digest $digest) -or -not (Test-Same $record.observation $terminal.json))) {
+      -not (Test-Same $record.digest $digest) -or -not (Test-SameObservation $record.raw $terminal))) {
       Remove-Read $Cursor
       Send-Refusal $Id 'changed'
       return
@@ -1709,7 +1761,7 @@ function Send-Read($Id, [long]$Cursor) {
       $record.links = 'single'
     }
     Remove-Read $Cursor
-    Send-ReadChunk $Id $Cursor $bytes $terminal.json ('"' + $digest + '"')
+    Send-ReadChunk $Id $Cursor $bytes $observation.json ('"' + $digest + '"')
   } finally {
     $Marshal::FreeHGlobal($buffer)
   }
@@ -1730,17 +1782,18 @@ function Start-Read($Request) {
   `
       : ""
   }
-  $initial = Get-ReadGuard $entry $links $entry.name
+  $initial = Get-RawReadGuard $entry $links $entry.name
   if ($initial -is [string]) { Send-Refusal $id $initial; return }
   if ($Request.Contains('expected')) {
+    $json = (Format-Observation $initial).json
     $hasher = [Security.Cryptography.SHA256CryptoServiceProvider]::new()
     try {
-      $digest = [BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($initial.json))).Replace('-', '').ToLowerInvariant()
+      $digest = [BitConverter]::ToString($hasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($json))).Replace('-', '').ToLowerInvariant()
     } finally { $hasher.Dispose() }
     if (-not (Test-Same $digest $Request['expected'])) { Send-Refusal $id 'changed'; return }
   }
   $maxBytes = $Request['maxBytes']
-  if ($initial.size -gt $maxBytes) { Send-Refusal $id 'limit'; return }
+  if ($initial[5] -gt $maxBytes) { Send-Refusal $id 'limit'; return }
   $Reads.Add($id, @{
     anchor = $anchorId; entry = $entry; initial = $initial; maxBytes = $maxBytes
     links = $links; consumed = [long]0; diagnostic = $diagnostic
@@ -1804,12 +1857,12 @@ function Remove-Anchor($Request) {
 function Test-Held {
   foreach ($entry in $Entries) {
     if ($entry.package) { continue }
-    $observation = Get-Observation $entry.handle
-    if (-not (Test-Identity $entry $observation) -or -not (Test-Same $observation.links $entry.links)) { return $false }
+    $raw = Read-RawObservation $entry.handle
+    if (-not (Test-RawIdentity $entry $raw) -or $raw[4] -ne $entry.raw[4]) { return $false }
   }
   foreach ($entry in $Entries) {
     # Package names are rebound by the budgeted parent-relative inventory.
-    if (-not $entry.package -and -not (Test-NameBinding $entry $entry.name)) { return $false }
+    if (-not $entry.package -and -not (Test-NameBinding $entry $entry.name -Raw)) { return $false }
     if ($entry.protectedImageSource -and -not (Test-ImageSourceSecurity $entry)) { return $false }
   }
   return $true
@@ -1847,8 +1900,8 @@ function Test-RecordedObservation($Verification, $Entry, $Record, [string]$Stage
   `
       : ""
   }
-  $guard = Get-ReadGuard $Entry $Record.links $Entry.name
-  return ($guard -isnot [string] -and (Test-Same $guard.json $Record.observation))
+  $guard = Get-RawReadGuard $Entry $Record.links $Entry.name
+  return ($guard -isnot [string] -and (Test-SameObservation $guard $Record.raw))
 }
 
 function Read-VerificationAt($Verification, $Entry, $Record, [IntPtr]$Buffer, [int]$Wanted,
@@ -2004,8 +2057,8 @@ function Send-ReadRecheck($Request) {
   foreach ($text in $Request['anchors']) {
     $anchorId = [long]::Parse($text, [Globalization.NumberStyles]::None, $Invariant)
     $entry = Get-Leaf $Anchors[$anchorId]
-    $observation = Get-HeldObservation $entry
-    if ($null -eq $observation -or -not (Test-Same $observation.json $entry.readRecord.observation)) {
+    $raw = Get-RawHeldObservation $entry
+    if ($null -eq $raw -or -not (Test-SameObservation $raw $entry.readRecord.raw)) {
       Send-Refusal $Request['id'] 'changed' $anchorId
       return
     }
@@ -2081,12 +2134,15 @@ function Invoke-Operation($Request) {
   else { Send-Verification $Request['id'] $Request['cursor'] $Request['budget'] }
 }
 
+# Raw observations reuse one host-lifetime buffer, allocated only after admission.
+$ObservationBuffer = $Zero
 try {
   if (-not (Test-NativeX64)) { Send-Refused 'architecture'; return }
   Assert-Layout
   # Null when the shared boot evidence is unavailable or unsupported.
   $boot = Get-BootSequence
   if ($null -eq $boot) { Send-Refused 'build'; return }
+  $ObservationBuffer = $Marshal::AllocHGlobal($Sizes.BasicInfo + $Sizes.StandardInfo + $Sizes.IdInfo)
   Send-Line ('{"type":"ready","build":' + [string]$boot.build + '}')
   while ($true) {
     try {
@@ -2134,6 +2190,10 @@ try {
   }
 } finally {
   $null = Close-Held
+  if ($ObservationBuffer -ne $Zero) {
+    $Marshal::FreeHGlobal($ObservationBuffer)
+    $ObservationBuffer = $Zero
+  }
 }
 `.trim();
 }

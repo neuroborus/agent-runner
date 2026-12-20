@@ -14,6 +14,7 @@ import fs, {
   rmSync,
   symlinkSync,
   unlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -3584,6 +3585,23 @@ test(
       appendFileSync(path("appended"), "x");
       await refusedAt(filesystem.verify(), appended);
       await appended.close();
+
+      // A timestamp-only change keeps bytes and size but changes the
+      // recorded observation and the selected one.
+      writeFileSync(path("touched"), "a");
+      const touched = await base.openFile("touched");
+      const selected = await touched.stat();
+      const recorded = await touched.readDigest(single(1), selected);
+      assert.equal(recorded.stats.size, 1n);
+      const later = new Date(Date.now() + 3_600_000);
+      utimesSync(path("touched"), later, later);
+      await assert.rejects(
+        touched.readDigest(single(0), selected),
+        anchorFailure("changed"),
+      );
+      await refusedAt(filesystem.verify(), touched);
+      await refusedAt(filesystem.recheckReads([touched]), touched);
+      await touched.close();
 
       const first = await record("first", 1);
       const second = await record("second", 1);
